@@ -362,6 +362,21 @@ pub(crate) async fn dingtalk_status(root: &str, profile: &str) -> Result<Value, 
     dingtalk_call_checked(root, &args).await
 }
 
+/// True when another process is consuming this identity right now.
+///
+/// `event status` reports `bus.live.consumers` only while a consumer runs.
+/// `subscriptions` is the account's durable registry: DWS keeps those rows
+/// between runs and `event consume` re-registers them, so they never conflict
+/// with a new listener. `bus.entry.state`/`holder_pid` are stale files from a
+/// previous run and must not be read as occupancy either.
+pub(crate) fn has_live_consumers(status: &Value) -> bool {
+    status
+        .pointer("/bus/live/consumers")
+        .and_then(Value::as_array)
+        .map(|rows| !rows.is_empty())
+        .unwrap_or(false)
+}
+
 pub(crate) fn dingtalk_identity_matches(value: &Value, profile: &str) -> bool {
     let corp = value
         .pointer("/identity/corp_id")

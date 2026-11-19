@@ -1119,18 +1119,13 @@ impl MessagingService {
             .as_str()
             .or(identity["openDingTalkId"].as_str())
             .unwrap_or("");
-        let consumers = status
-            .pointer("/bus/live/consumers")
-            .and_then(Value::as_array)
-            .map(|rows| !rows.is_empty())
-            .unwrap_or(false);
-        let subscriptions = status["subscriptions"]
-            .as_array()
-            .map(|rows| !rows.is_empty())
-            .unwrap_or(false);
-        if consumers || subscriptions {
+        // `subscriptions` lists the account's server-side registry, which DWS
+        // keeps between consumer runs and `event consume` reuses. Only a live
+        // consumer is a real occupant; treating idle rows as occupied left the
+        // binding reconnecting forever and never reached the CLI at all.
+        if has_live_consumers(&status) {
             return Err(MessageError::bad(
-                "已有个人消息桥正在监听此身份，或存在个人事件订阅；等待占用释放后自动连接，不会抢占或删除订阅",
+                "已有个人消息桥正在监听此身份；等待占用释放后自动连接，不会抢占或删除订阅",
             ));
         }
         {

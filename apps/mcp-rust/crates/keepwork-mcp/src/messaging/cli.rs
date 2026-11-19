@@ -32,6 +32,51 @@ pub(crate) fn is_directory(dir: &Path) -> bool {
     std::fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false)
 }
 
+/// npm's global prefix: where `npm install -g` puts its shims, and the parent of
+/// the `node_modules` tree. `%APPDATA%\npm` is the Windows default; a Node
+/// runtime installed from nodejs.org or through nvm-windows keeps the same
+/// layout beside `node.exe`, so its root is a valid prefix too.
+fn npm_global_prefixes(home: &Path) -> Vec<PathBuf> {
+    npm_global_prefixes_from(home, &|key| std::env::var_os(key))
+}
+
+/// Reads the prefix sources through `variable` so a test can supply a fixture
+/// environment without mutating the process environment.
+fn npm_global_prefixes_from(
+    home: &Path,
+    variable: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut prefixes = Vec::new();
+    if let Some(appdata) = variable("APPDATA") {
+        prefixes.push(PathBuf::from(appdata).join("npm"));
+    }
+    if let Some(custom) = variable("npm_config_prefix").map(PathBuf::from) {
+        if custom.is_absolute() {
+            prefixes.push(custom);
+        }
+    }
+    let nvm_home = variable("NVM_HOME").map(PathBuf::from);
+    for name in ["NVM_SYMLINK", "ProgramFiles"] {
+        if let Some(dir) = variable(name).map(PathBuf::from) {
+            prefixes.push(dir.clone());
+            prefixes.push(dir.join("nodejs"));
+        }
+    }
+    if let Some(local) = variable("LOCALAPPDATA").map(PathBuf::from) {
+        prefixes.push(local.join("nvm").join("nodejs"));
+    }
+    if let Some(nvm_home) = nvm_home {
+        prefixes.push(nvm_home.join("nodejs"));
+        if let Ok(versions) = std::fs::read_dir(&nvm_home) {
+            for version in versions.flatten() {
+                prefixes.push(version.path());
+            }
+        }
+    }
+    prefixes.push(home.join(".npm-global"));
+    prefixes
+}
+
 pub(crate) fn version_prefixes() -> Vec<PathBuf> {
     let home = crate::config::os_home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let roots: [(PathBuf, &str); 3] = [
@@ -72,6 +117,10 @@ pub(crate) fn cli_search_dirs() -> Vec<PathBuf> {
     }
     for prefix in version_prefixes() {
         dirs.push(prefix.join("bin"));
+    }
+    if cfg!(windows) {
+        // Shims and vendored executables land directly in the npm prefix.
+        dirs.extend(npm_global_prefixes(&home));
     }
     if let Some(custom) = std::env::var_os("KEEPWORK_CLI_BIN") {
         dirs.insert(0, PathBuf::from(custom));
@@ -159,6 +208,9 @@ pub(crate) fn global_module_dirs() -> Vec<PathBuf> {
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         dirs.insert(0, PathBuf::from(appdata).join("npm"));
+    }
+    if cfg!(windows) {
+        dirs.extend(npm_global_prefixes(&home));
     }
     dirs.into_iter().filter(|dir| is_directory(dir)).collect()
 }
@@ -414,5 +466,40 @@ mod tests {
         let inherited = std::ffi::OsString::from("/definitely/missing/kp-cli");
         let merged = merged_path(vec![PathBuf::from("/also/missing")], &inherited);
         assert_eq!(merged, "/definitely/missing/kp-cli");
+    }
+
+    #[test]
+    fn npm_prefixes_cover_the_node_runtime_and_the_custom_prefix() {
+        let base = scratch("npm-prefixes");
+        let home = base.join("home");
+        let nvm = base.join("nvm");
+        let custom = scratch("npm-custom");
+        let env: std::collections::HashMap<&str, std::ffi::OsString> = [
+            ("NVM_HOME", nvm.clone()),
+            ("NVM_SYMLINK", nvm.join("nodejs")),
+            ("npm_config_prefix", custom.clone()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key, value.into_os_string()))
+        .collect();
+        let prefixes = npm_global_prefixes_from(&home, &|key| env.get(key).cloned());
+        for expected in [nvm.join("nodejs"), custom.clone(), home.join(".npm-global")] {
+            assert!(
+                prefixes.contains(&expected),
+                "npm prefix lookup is missing {}: {prefixes:?}",
+                expected.display()
+            );
+        }
+        std::fs::remove_dir_all(base).ok();
+        std::fs::remove_dir_all(custom).ok();
+    }
+
+    #[test]
+    fn npm_prefixes_ignore_a_relative_custom_prefix() {
+        let home = PathBuf::from("/fixture/home");
+        let prefixes = npm_global_prefixes_from(&home, &|key| {
+            (key == "npm_config_prefix").then(|| std::ffi::OsString::from("relative/prefix"))
+        });
+        assert_eq!(prefixes, vec![home.join(".npm-global")]);
     }
 }

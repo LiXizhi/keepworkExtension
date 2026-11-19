@@ -31,6 +31,8 @@ case "$1:$2" in
   event:status)
     if [ -f .external-consumer ]; then
       printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[{"id":"external-owner"}]}}}'
+    elif [ -f .idle-subscriptions ]; then
+      printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[]},"entry":{"state":"not_running","holder_pid":0}},"subscriptions":[{"subscribe_id":"subId-fixture","event_key":"user_im_message_receive_at","status":"active"},{"subscribe_id":"subId-fixture-group","event_key":"user_im_message_receive_group","status":"active"}]}'
     else
       printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[]}}}'
     fi
@@ -470,6 +472,22 @@ async fn an_external_consumer_is_left_untouched_and_does_not_hide_history() {
     assert_eq!(f.service.view(BINDING).unwrap()["status"], "reconnecting");
     f.assert_cached_message().await;
     f.service.close().await;
+}
+
+#[tokio::test]
+async fn idle_subscription_rows_do_not_block_a_new_listener() {
+    let _env = CLI_ENV.lock().await;
+    let f = Fixture::new();
+    // DWS keeps the account's subscription registry between consumer runs and
+    // `event consume` reuses those rows. They are not occupants.
+    f.flag(".idle-subscriptions");
+    f.service.start(BINDING).await.unwrap();
+    let view = f.service.view(BINDING).unwrap();
+    assert_eq!(view["status"], "listening");
+    assert!(view["error"].as_str().unwrap().is_empty());
+    let pids = f.wait_for_pids(2).await;
+    f.service.close().await;
+    f.assert_dead(&pids).await;
 }
 
 #[tokio::test]

@@ -566,6 +566,11 @@ async fn start_failures_classify_occupied_and_invalid_identities_without_live_cl
             "reconnecting",
         ),
         (
+            "idle-subscriptions",
+            json!({"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[]},"entry":{"state":"not_running","holder_pid":0}},"subscriptions":[{"subscribe_id":"subId-1","event_key":"user_im_message_receive_at","status":"active"}]}),
+            "error",
+        ),
+        (
             "invalid-identity",
             json!({"identity":{"corp_id":"another-corp","user_id":"user"}}),
             "error",
@@ -612,6 +617,13 @@ async fn start_failures_classify_occupied_and_invalid_identities_without_live_cl
         assert!(!error.message.is_empty());
         let view = f.service.view("binding").unwrap();
         assert_eq!(view["status"], expected, "{name}: {view}");
+        if name == "idle-subscriptions" {
+            // The registry rows must not be read as an occupant: startup has to
+            // reach the CLI, whose real failure is then reported.
+            let message = view["error"].as_str().unwrap();
+            assert!(!message.contains("已有个人消息桥"), "{message}");
+            assert!(message.contains("update required"), "{message}");
+        }
         assert_eq!(view["autoReply"], true);
         assert_eq!(view["needsRepair"], expected == "error");
         assert_eq!(view["nextRetryAt"].is_number(), expected == "reconnecting");

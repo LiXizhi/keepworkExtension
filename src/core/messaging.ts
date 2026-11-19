@@ -7,7 +7,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { configValue, confined, defaultMessageConfig, DEFAULT_PROMPT, digestMessage, incoming, Incoming, knowledgeContext, knowledgeDirectory, MessageConfig, readRules, RULE_DIR, trigger, conversationContext, automatedText } from './messagingPolicy';
 import { FeishuDelivery, feishuIdentity, pollFeishu, feishuConversation, feishuGroups, feishuNickname, setFeishuNickname, feishuGroupName, feishuSenderName } from './messagingFeishu';
-import { DingTalkDelivery, DwsError, dws, listenDws, loginDws, dingtalkConversation, dingtalkNickname, setDingtalkNickname, dingtalkGroupName, dingtalkSenderName } from './messagingDingtalk';
+import { DingTalkDelivery, DwsError, dws, hasLiveConsumers, listenDws, loginDws, dingtalkConversation, dingtalkNickname, setDingtalkNickname, dingtalkGroupName, dingtalkSenderName } from './messagingDingtalk';
 import { replyImageCapability, ReplyImageMetadata, parseReplyImage, stageReplyImage, saveReplyImageLedger, imageSendReceipt, imageReceiptIds, coalesceImageEchoes } from './messagingImage';
 import { AnswerInput, BeforeSubmission, messagingExecutorChoice, restrictedCliAnswer, MessagingWorkers } from './messagingExecutor';
 import { MessagingNicknames, NicknameTarget, nicknameKey } from './messagingNicknames';
@@ -934,7 +934,7 @@ export class MessagingService {
             const identity = status.identity;
             if (!identity?.corp_id || !identity?.user_id) throw new Error('DingTalk login required');
             if (`${identity.corp_id}:${identity.user_id}` !== r.binding.profile) throw new Error('DWS identity does not match configured profile');
-            if (status.bus?.live?.consumers?.length || status.subscriptions?.length) throw new Error('已有个人消息桥正在监听此身份，或存在个人事件订阅；等待占用释放后自动连接，不会抢占或删除订阅');
+            if (hasLiveConsumers(status)) throw new Error('已有个人消息桥正在监听此身份；等待占用释放后自动连接，不会抢占或删除订阅');
             r.identity = r.binding.profile; r.self = identity.open_dingtalk_id || '';
             if (this.identities.has(r.identity)) throw new Error('This account already has a listener');
             this.identities.add(r.identity); r.ownsIdentity = true;

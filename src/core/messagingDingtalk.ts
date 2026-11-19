@@ -14,6 +14,15 @@ export function resolveDws(): string {
     throw new Error('DWS CLI unavailable; install dingtalk-workspace-cli or set KEEPWORK_DWS_PATH to its native executable');
 }
 export class DwsError extends Error { constructor(public uncertain: boolean, public detail?: any, reason = '') { super((uncertain ? 'DWS result unknown; not retried' : 'DWS rejected the operation') + (reason ? ` (${reason})` : '')); } }
+
+// `event status` lists live consumers only while a consumer runs.
+// `subscriptions` is the account's durable registry: DWS keeps those rows
+// between runs and `event consume` re-registers them, so idle rows never
+// conflict with a new listener. Counting them left the binding reconnecting
+// forever and never reached the CLI at all.
+export function hasLiveConsumers(status: any): boolean {
+    return Array.isArray(status?.bus?.live?.consumers) && status.bus.live.consumers.length > 0;
+}
 export function dws(args: string[], cwd: string, timeoutMs = 45000): Promise<any> {
     return new Promise((resolve, reject) => {
         let child: ChildProcessWithoutNullStreams;

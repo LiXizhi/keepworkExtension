@@ -26,6 +26,31 @@ function versionPrefixes(): string[] {
     return prefixes;
 }
 
+// npm's global prefix holds the `dws`/`lark-cli` shims and the `node_modules`
+// tree beside them. `%APPDATA%\npm` is the Windows default; a Node runtime from
+// nodejs.org or nvm-windows keeps that layout next to `node.exe` instead, which
+// is where `npm prefix -g` points on a Windows nvm install.
+function npmGlobalPrefixes(): string[] {
+    const prefixes: string[] = [];
+    if (process.env.APPDATA) prefixes.push(path.join(process.env.APPDATA, 'npm'));
+    const custom = process.env.npm_config_prefix;
+    if (custom && path.isAbsolute(custom)) prefixes.push(custom);
+    const nvmHome = process.env.NVM_HOME;
+    for (const dir of [process.env.NVM_SYMLINK, process.env.ProgramFiles]) {
+        if (!dir) continue;
+        prefixes.push(dir, path.join(dir, 'nodejs'));
+    }
+    if (process.env.LOCALAPPDATA) prefixes.push(path.join(process.env.LOCALAPPDATA, 'nvm', 'nodejs'));
+    if (nvmHome) {
+        prefixes.push(path.join(nvmHome, 'nodejs'));
+        let versions: string[] = [];
+        try { versions = fs.readdirSync(nvmHome); } catch { /* nvm home may be absent */ }
+        for (const version of versions) prefixes.push(path.join(nvmHome, version));
+    }
+    prefixes.push(path.join(os.homedir(), '.npm-global'));
+    return prefixes;
+}
+
 /** Directories that may hold globally installed executables. */
 export function cliSearchDirs(): string[] {
     const home = os.homedir();
@@ -41,6 +66,7 @@ export function cliSearchDirs(): string[] {
         '/opt/homebrew/bin',
         '/usr/local/bin',
         ...versionPrefixes().map(prefix => path.join(prefix, 'bin')),
+        ...(process.platform === 'win32' ? npmGlobalPrefixes() : []),
     ];
     return dirs.filter(dir => dir && isDirectory(dir));
 }
@@ -54,6 +80,7 @@ export function globalModuleDirs(): string[] {
         '/usr/local/lib',
         '/opt/homebrew/lib',
         ...versionPrefixes().map(prefix => path.join(prefix, 'lib')),
+        ...(process.platform === 'win32' ? npmGlobalPrefixes() : []),
     ];
     return dirs.filter(dir => dir && isDirectory(dir));
 }
