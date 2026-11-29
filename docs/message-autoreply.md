@@ -150,7 +150,7 @@ and remains stopped across restarts. A CLI login alone is not a saved messaging 
 
 The Rust runtime holds a stdin pipe for each DWS listener it starts. Parent exit closes
 that pipe, allowing DWS to clean up on EOF. Normal stop, partial startup failure and
-listener replacement close stdin first and allow two seconds for a clean exit; only
+listener replacement close stdin first and allow three seconds for a clean exit; only
 an unresponsive child still owned by its `Child` handle is force-reaped. Replacement
 waits for those children to exit. This does not stop the shared DWS bus or other
 applications' consumers, delete unknown subscriptions, or automatically adopt historical

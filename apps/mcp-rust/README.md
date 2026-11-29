@@ -312,7 +312,7 @@ a partial startup failure, a listener disconnect or graceful daemon shutdown
 cleans up those children; a replacement waits for the previous children to exit.
 Each listener keeps a stdin pipe held by the daemon, so parent exit closes the
 pipe and DWS can clean up on EOF. Normal shutdown closes that pipe first and
-allows two seconds for DWS to exit and release its own consumers and subscriptions.
+allows three seconds for DWS to exit and release its own consumers and subscriptions.
 Only an unresponsive child still owned by its `Child` handle is force-reaped.
 Events and exit callbacks from an older listener generation cannot affect its
 replacement. External consumers and subscriptions remain protected: the runtime
