@@ -101,6 +101,7 @@ async function prepareClassroom(t) {
             renderer.shadowMap.enabled = false;
             render(scene, camera);
             window.classroom = { scene, camera, canvas: renderer.domElement };
+            window.observeClassroomRender?.();
           };
           return renderer;
         } }) });
@@ -1154,43 +1155,93 @@ test("classroom remote accelerates from rest, turns on hold, and brakes on relea
   assert.deepEqual(errors, []);
 });
 
-test("Bumi plays mechanical footsteps while walking and goes quiet when stopped", browserOptions, async t => {
+test("Bumi starts each mechanical footstep in its rendered landing frame", browserOptions, async t => {
   const { page, errors, openClassroom } = await prepareClassroom(t);
   const frame = await openClassroom();
-  const audio = frame.locator("#bumi-footstep");
   await page.evaluate(() => document.querySelector("iframe").focus());
-  await audio.evaluate(element => {
-    element.dataset.steps = "0";
-    element.addEventListener("playing", () => {
-      element.dataset.steps = String(Number(element.dataset.steps) + 1);
-    });
+  await frame.evaluate(() => {
+    const { scene } = window.classroom;
+    const bounds = new THREE.Box3();
+    const floor = bounds.setFromObject(scene.getObjectByName("classroom-floor")).max.y;
+    const robot = scene.getObjectByName("bumi");
+    const soles = ["left", "right"].map(side =>
+      robot.getObjectByName(`bumi-ankle-${side}`).getObjectByName("bumi-sole"));
+    const soleHeights = () => soles.map(sole => bounds.setFromObject(sole).min.y);
+    const trace = window.footstepTrace = { steps: [], contacts: [], active: 0, resetInterruptedSample: false };
+    let renderFrame = 0;
+    let before = soleHeights();
+    let rendered;
+    window.observeClassroomRender = () => {
+      const heights = soleHeights();
+      const landed = heights.map((height, index) =>
+        height - floor <= 0.003 && before[index] - height >= 0.0025);
+      rendered = { renderFrame: ++renderFrame, before, heights, landed };
+      if (landed.some(Boolean)) trace.contacts.push(renderFrame);
+      before = heights;
+    };
+    const active = new Set();
+    const start = AudioBufferSourceNode.prototype.start;
+    const stop = AudioBufferSourceNode.prototype.stop;
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      const at = this.context.currentTime;
+      start.apply(this, args);
+      const { buffer } = this;
+      const firstImpact = buffer.getChannelData(0).findIndex(sample => Math.abs(sample) >= 0.03);
+      trace.steps.push({ ...rendered, delay: Math.max(0, (args[0] ?? 0) - at), attack: firstImpact / buffer.sampleRate });
+      active.add(this);
+      trace.active = active.size;
+      this.addEventListener("ended", () => {
+        active.delete(this);
+        trace.active = active.size;
+      }, { once: true });
+      if (trace.resetAtNextStep) {
+        trace.resetAtNextStep = false;
+        const source = this;
+        queueMicrotask(() => {
+          trace.resetSource = source;
+          document.querySelector('.mi-remote [data-rc-pose="reset"]').click();
+        });
+      }
+    };
+    AudioBufferSourceNode.prototype.stop = function (...args) {
+      stop.apply(this, args);
+      if (this === trace.resetSource && active.has(this)) trace.resetInterruptedSample = true;
+    };
   });
-  const playback = () => audio.evaluate(element => ({
-    steps: Number(element.dataset.steps),
-    paused: element.paused,
-  }));
 
-  assert.deepEqual(await playback(), { steps: 0, paused: true });
-  const startZ = (await readClassroomScene(frame)).robot[2];
+  assert.equal(await frame.evaluate(() => window.footstepTrace.steps.length), 0);
   await page.keyboard.down("w");
   try {
-    await frame.waitForFunction(z => {
-      const footstep = document.getElementById("bumi-footstep");
-      return Number(footstep.dataset.steps) >= 2 && window.classroom.scene.getObjectByName("bumi").position.z < z;
-    }, startZ);
+    await frame.waitForFunction(() => window.footstepTrace.steps.length >= 3);
   } finally {
     await page.keyboard.up("w");
+  }
+  const { forwardSteps, contactFrames } = await frame.evaluate(() => {
+    const { steps, contacts } = window.footstepTrace;
+    const forwardSteps = steps.slice(0, 3);
+    return { forwardSteps, contactFrames: contacts.filter(number => number <= forwardSteps.at(-1).renderFrame) };
+  });
+  assert.deepEqual(forwardSteps.map(step => step.renderFrame), contactFrames, "one sample per rendered floor contact");
+  let lastFoot = -1;
+  for (const step of forwardSteps) {
+    assert.equal(step.landed.filter(Boolean).length, 1, `the audio starts when one sole reaches the floor: ${JSON.stringify(step)}`);
+    const foot = step.landed.indexOf(true);
+    assert.notEqual(foot, lastFoot, "successive walking steps alternate feet");
+    assert.ok(step.delay <= 0.01 && step.attack >= 0 && step.attack <= 0.012,
+      `start a decoded impact immediately on the landing frame: ${JSON.stringify(step)}`);
+    lastFoot = foot;
   }
 
   // Measure silence in animation time so that slow software rendering can
   // finish the last step before the idle check.
-  const stoppedSteps = await audio.evaluate(element => new Promise(resolve => {
+  const stoppedSteps = await frame.evaluate(() => new Promise(resolve => {
+    const trace = window.footstepTrace;
     let previous = performance.now();
-    let steps = Number(element.dataset.steps);
+    let steps = trace.steps.length;
     let silentTime = 0;
     function observe(now) {
-      const count = Number(element.dataset.steps);
-      silentTime = element.paused && count === steps ? silentTime + Math.min(now - previous, 100) : 0;
+      const count = trace.steps.length;
+      silentTime = !trace.active && count === steps ? silentTime + Math.min(now - previous, 100) : 0;
       previous = now;
       steps = count;
       if (silentTime >= 550) resolve(steps);
@@ -1198,22 +1249,21 @@ test("Bumi plays mechanical footsteps while walking and goes quiet when stopped"
     }
     requestAnimationFrame(observe);
   }));
-  // Reset while a new sample is actually playing to catch an orphaned sound.
-  await audio.evaluate(element => {
-    element.addEventListener("playing", () => {
-      document.querySelector('.mi-remote [data-rc-pose="reset"]').click();
-      element.dataset.pausedOnReset = String(element.paused);
-    }, { once: true });
-  });
+  await frame.evaluate(() => { window.footstepTrace.resetAtNextStep = true; });
   await page.keyboard.down("s");
   try {
-    await frame.waitForFunction(() => document.getElementById("bumi-footstep").dataset.pausedOnReset);
-    assert.equal(await audio.getAttribute("data-paused-on-reset"), "true");
+    await frame.waitForFunction(() => window.footstepTrace.resetInterruptedSample);
   } finally {
     await page.keyboard.up("s");
   }
   await page.waitForTimeout(550);
-  assert.deepEqual(await playback(), { steps: stoppedSteps + 1, paused: true });
+  const result = await frame.evaluate(() => {
+    const { steps, active } = window.footstepTrace;
+    return { steps: steps.length, active, last: steps.at(-1) };
+  });
+  assert.equal(result.steps, stoppedSteps + 1);
+  assert.equal(result.active, 0);
+  assert.equal(result.last.landed.filter(Boolean).length, 1, "backward audio also starts on a rendered landing");
   assert.deepEqual(errors, []);
 });
 

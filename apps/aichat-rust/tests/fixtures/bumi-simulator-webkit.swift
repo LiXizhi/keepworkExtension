@@ -29,12 +29,27 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
             const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
             document.getElementById('simulator-mount').dispatchEvent(event);
             webkit.messageHandlers.result.postMessage(event.defaultPrevented ? 'menu-blocked' : 'menu-allowed');
-            for (const name of ['greeting', 'footstep']) {
-              const audio = document.getElementById('bumi-' + name);
-              audio.muted = true;
-              audio.addEventListener('ended', () => webkit.messageHandlers.result.postMessage(name + '-ended'));
-              audio.play().catch(error => webkit.messageHandlers.result.postMessage(name + ': ' + error.message));
-            }
+            const result = webkit.messageHandlers.result;
+            const greeting = document.getElementById('bumi-greeting');
+            greeting.muted = true;
+            greeting.addEventListener('ended', () => result.postMessage('greeting-ended'));
+            greeting.play().catch(error => result.postMessage(error.message));
+
+            const start = AudioBufferSourceNode.prototype.start;
+            AudioBufferSourceNode.prototype.start = function(...args) {
+              if (!this.buffer?.length) throw new Error('Footstep buffer was not decoded');
+              const mute = this.context.createGain();
+              mute.gain.value = 0;
+              this.disconnect();
+              this.connect(mute).connect(this.context.destination);
+              this.addEventListener('ended', () => result.postMessage('footstep-ended'), { once: true });
+              return start.apply(this, args);
+            };
+            void (async () => {
+              const footstep = window.createBumiFootstepAudio();
+              await Promise.all([footstep.ready, footstep.resume()]);
+              if (!footstep.play()) throw new Error('Footstep playback did not start');
+            })().catch(error => result.postMessage(error.message));
           });
         }
         """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -53,7 +68,7 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
             return
         }
         let file = url.lastPathComponent
-        if ["bumi-greeting.mp3", "bumi-footstep.mp3"].contains(file) {
+        if file == "bumi-greeting.mp3" {
             guard let audio = try? Data(contentsOf: source.appendingPathComponent(file)) else {
                 fail("Missing bundled audio \(file)")
             }
@@ -72,7 +87,7 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
             <!doctype html><meta http-equiv="Content-Security-Policy" content="frame-src 'self'">
             <iframe sandbox="allow-scripts" src="./bumi-simulator.html" title="Classroom"></iframe>
             """
-        case "bumi-simulator.html", "bumi-classroom-scene.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css":
+        case "bumi-simulator.html", "bumi-classroom-scene.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css", "bumi-footstep.js":
             guard let raw = try? String(contentsOf: source.appendingPathComponent(file), encoding: .utf8) else {
                 fail("Missing simulator fixture asset \(file)")
             }
@@ -105,7 +120,7 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        let localAssetsLoaded = served.isSuperset(of: ["bumi-classroom-scene.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css"])
+        let localAssetsLoaded = served.isSuperset(of: ["bumi-classroom-scene.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css", "bumi-footstep.js"])
         guard let result = message.body as? String,
               ["menu-blocked", "greeting-ended", "footstep-ended"].contains(result)
                 || (result == "unavailable" && (parent.scheme == "http" || localAssetsLoaded)) else {

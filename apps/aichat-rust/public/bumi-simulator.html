@@ -13,6 +13,9 @@
       http://127.0.0.1:1430/bumi-classroom-scene.js
       tauri://localhost/bumi-classroom-scene.js
       http://tauri.localhost/bumi-classroom-scene.js
+      http://127.0.0.1:1430/bumi-footstep.js
+      tauri://localhost/bumi-footstep.js
+      http://tauri.localhost/bumi-footstep.js
       https://cdn.keepwork.com/npm/three@0.128.0/build/three.min.js
       https://cdn.keepwork.com/npm/three@0.128.0/examples/js/controls/OrbitControls.js;
     style-src 'self'
@@ -22,10 +25,7 @@
       https://cdn.keepwork.com/keepwork/cdn/bumi-classroom-lessons/course.css;
     media-src http://127.0.0.1:1430/bumi-greeting.mp3
       tauri://localhost/bumi-greeting.mp3
-      http://tauri.localhost/bumi-greeting.mp3
-      http://127.0.0.1:1430/bumi-footstep.mp3
-      tauri://localhost/bumi-footstep.mp3
-      http://tauri.localhost/bumi-footstep.mp3;
+      http://tauri.localhost/bumi-greeting.mp3;
     img-src blob:; base-uri 'none'; form-action 'none'">
   <title>小布米虚拟教室</title>
   <link id="classroom-style" rel="stylesheet" href="https://cdn.keepwork.com/keepwork/cdn/bumi-classroom-lessons/course.css?v=20261129-video" integrity="sha384-fjz5jy22RMEuxf3N5cpbrol9VYz7RJ0LevmVV85oi9O+8a4uM2O34+A5tUSNt8Ee" crossorigin="anonymous">
@@ -33,11 +33,11 @@
   <script defer src="https://cdn.keepwork.com/npm/three@0.128.0/build/three.min.js" integrity="sha384-CI3ELBVUz9XQO+97x6nwMDPosPR5XvsxW2ua7N1Xeygeh1IxtgqtCkGfQY9WWdHu" crossorigin="anonymous"></script>
   <script defer src="https://cdn.keepwork.com/npm/three@0.128.0/examples/js/controls/OrbitControls.js" integrity="sha384-wagZhIFgY4hD+7awjQjR4e2E294y6J2HSnd8eTNc15ZubTeQeVRZwhQJ+W6hnBsf" crossorigin="anonymous"></script>
   <script defer src="./bumi-classroom-scene.js"></script>
+  <script defer src="./bumi-footstep.js"></script>
   <script defer src="./bumi-simulator-frame.js"></script>
 </head>
 <body>
   <main id="simulator-mount" aria-label="小布米课堂仿真"></main>
   <audio id="bumi-greeting" src="./bumi-greeting.mp3" preload="none"></audio>
-  <audio id="bumi-footstep" src="./bumi-footstep.mp3" preload="auto"></audio>
 </body>
 </html>

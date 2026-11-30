@@ -29,7 +29,7 @@ test("macOS WebKit plays the classroom's bundled audio on both desktop origins",
       ["/bumi-simulator-frame.js", "text/javascript"],
       ["/bumi-simulator-frame.css", "text/css"],
       ["/bumi-greeting.mp3", "audio/mpeg"],
-      ["/bumi-footstep.mp3", "audio/mpeg"],
+      ["/bumi-footstep.js", "text/javascript"],
     ]);
     for (const asset of localAssets.keys()) {
       assert.ok(html.includes(`http://127.0.0.1:1430${asset}`));

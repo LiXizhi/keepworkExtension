@@ -4,7 +4,6 @@
 
   const mount = document.getElementById("simulator-mount");
   const greeting = document.getElementById("bumi-greeting");
-  const footstep = document.getElementById("bumi-footstep");
   const notify = (state, data = {}) => parent.postMessage({ bumiSimulator: state, ...data }, "*");
   const classroomMenuColumns = 2;
   const arrowOffsets = new Map([
@@ -32,12 +31,13 @@
     notify("layout-request");
   });
   let simulator;
+  let footsteps;
   try {
     simulator = window.mountClassroomSimulator(mount, "english", dismissRemoteMenu, playGreeting, {
       savedLayout,
       onLayoutChange: layout => notify("layout-save", { layout: JSON.stringify(layout) }),
-      onFootstep: playFootstep,
-      onFootstepsStopped: () => footstep.pause(),
+      onFootstep: () => footsteps?.play(),
+      onFootstepsStopped: () => footsteps?.stop(),
     });
     // The upstream 2D fallback only draws the scene. Movement is implemented
     // in the WebGL animation loop.
@@ -56,9 +56,12 @@
     void greeting.play().catch(error => console.warn("Bumi greeting could not play", error));
   }
 
-  function playFootstep() {
-    footstep.currentTime = 0;
-    void footstep.play().catch(() => {});
+  footsteps = window.createBumiFootstepAudio?.();
+  if (footsteps) {
+    const resumeFootsteps = event => { if (event.isTrusted) void footsteps.resume(); };
+    window.addEventListener("keydown", resumeFootsteps, true);
+    window.addEventListener("pointerup", resumeFootsteps, true);
+    void footsteps.resume();
   }
 
   const menu = mount.querySelector("#bumi-actions");
@@ -180,12 +183,16 @@
   window.addEventListener("keydown", handleKey, true);
   window.addEventListener("keyup", handleKey, true);
   // WebKit can notify only the focused frame when the native window regains focus.
-  window.addEventListener("focus", () => notify("focus"));
+  window.addEventListener("focus", () => {
+    void footsteps?.resume();
+    notify("focus");
+  });
   window.addEventListener("blur", () => simulator?.stopInput());
   document.addEventListener("visibilitychange", () => { if (document.hidden) simulator?.stopInput(); });
   window.addEventListener("pagehide", () => {
     greeting.pause();
     simulator.dispose();
+    footsteps?.dispose();
     simulator = undefined;
   }, { once: true });
   notify("ready");

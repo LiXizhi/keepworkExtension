@@ -10,6 +10,7 @@
   const wallClearance = { side: 0.23, front: 0.36 };
   const geometryTolerance = 1e-8;
   const robotClearance = 0.16;
+  const footContactHeight = 0.003;
   const bumiForwardSpeed = 0.5;
   const bumiBackwardSpeed = 0.32;
   const bumiSideSpeed = 0.36;
@@ -1604,6 +1605,7 @@
       const maxLegReach = thighLength + shinLength - 0.0004;
       let swing = null;
       let nextLeg = null;
+      let footstepPending = false;
 
       function stanceFoot(leg, x = state.rx, z = state.rz, yaw = state.ry) {
         const width = leg.pivot.position.x + (state.pose === 'dance' ? leg.side * 0.027 : 0);
@@ -1643,9 +1645,9 @@
 
       function advanceFeet(dt, forward, lateral, turn, command) {
         const moving = Boolean(command.forward || command.side || command.turn);
-        if (swing?.moving && !moving) {
+        if (swing?.moving && !swing.planted && !moving) {
           // Finish the airborne step under the braking body, then gather the support foot.
-          const { leg, duration, elapsed } = swing;
+          const { leg, duration, elapsed, lifted } = swing;
           const brakeDistance = (speed, max, time) => speed * Math.abs(speed) / max * time / 2;
           const to = projectedFoot(leg, brakeDistance(forward, bumiForwardSpeed, driveStopTime),
             brakeDistance(lateral, bumiSideSpeed, driveStopTime),
@@ -1654,7 +1656,7 @@
             0.075 * (to.yaw - leg.foot.yaw)) > 0.015;
           swing = {
             leg, duration: T.MathUtils.clamp(duration - elapsed, 0.09, 0.20), elapsed: 0,
-            from: { ...leg.foot }, to, settling: true,
+            from: { ...leg.foot }, to, settling: true, lifted,
             height: repositioning ? Math.max(0, 0.023 - leg.foot.lift) : 0,
           };
         }
@@ -1677,16 +1679,25 @@
         const { leg, from, to } = swing;
         swing.elapsed += dt;
         const progress = Math.min(1, swing.elapsed / swing.duration);
-        const travel = T.MathUtils.smootherstep(progress, 0, 1);
         const lift = Math.sin(Math.PI * progress);
-        leg.foot.x = T.MathUtils.lerp(from.x, to.x, travel);
-        leg.foot.z = T.MathUtils.lerp(from.z, to.z, travel);
-        leg.foot.yaw = T.MathUtils.lerp(from.yaw, to.yaw, travel);
-        leg.foot.lift = swing.height * lift ** 2 + (swing.settling ? from.lift * (1 - travel) : 0);
+        if (!swing.planted) {
+          const travel = T.MathUtils.smootherstep(progress, 0, 1);
+          leg.foot.lift = swing.height * lift ** 2 + (swing.settling ? from.lift * (1 - travel) : 0);
+          if (leg.foot.lift > footContactHeight) swing.lifted = true;
+          if (progress >= 0.5 && leg.foot.lift <= footContactHeight) {
+            // Plant the sole in this frame, before the easing curve finishes.
+            Object.assign(leg.foot, to);
+            swing.planted = true;
+            footstepPending = footstepsActive && swing.lifted;
+          } else {
+            leg.foot.x = T.MathUtils.lerp(from.x, to.x, travel);
+            leg.foot.z = T.MathUtils.lerp(from.z, to.z, travel);
+            leg.foot.yaw = T.MathUtils.lerp(from.yaw, to.yaw, travel);
+          }
+        }
         if (progress === 1) {
           swing = null;
           nextLeg = legs[leg.side > 0 ? 1 : 0];
-          if (footstepsActive) onFootstep?.();
         }
         return leg.side * lift;
       }
@@ -2678,6 +2689,10 @@
         positionActions();
 
         renderer.render(scene, activeCamera);
+        if (footstepPending) {
+          footstepPending = false;
+          onFootstep?.();
+        }
         rafId = requestAnimationFrame(animate);
       }
       rafId = requestAnimationFrame(animate);
