@@ -45,6 +45,7 @@ test("virtual classroom animates Bumi and updates its TV, configuration and furn
       window.screenshotRequests = 0;
       window.addEventListener("message", event => {
         if (event.data?.bumiSimulator === "screenshot-request") window.screenshotRequests++;
+        if (event.data?.bumiSimulator === "focus") window.classroomFocused = true;
         window.simulatorStatus = event.data?.bumiSimulator;
         if (window.simulatorStatus === "pet-menu") {
           window.petMenu = event.data;
@@ -158,6 +159,19 @@ test("virtual classroom animates Bumi and updates its TV, configuration and furn
     throw error;
   }
   const remoteReset = frame.locator('.mi-remote [data-rc-pose="reset"]');
+  await t.test("focusing the iframe enables keyboard movement before any mouse click", async () => {
+    const initialZ = (await readScene()).robot[2];
+    await page.evaluate(() => document.querySelector("iframe").focus({ preventScroll: true }));
+    await page.waitForFunction(() => window.classroomFocused);
+    await page.keyboard.down("w");
+    try {
+      await frame.waitForFunction(z =>
+        Math.abs(window.classroom.scene.getObjectByName("bumi").position.z - z) > 0.05, initialZ);
+    } finally {
+      await page.keyboard.up("w");
+    }
+    await remoteReset.evaluate(button => button.click());
+  });
   await t.test("the TV displays a fresh frame per screen remote press", async () => {
     assert.equal(await frame.locator('[data-sim-mode]').count(), 0);
     const remoteButton = frame.locator('.mi-remote [data-rc-dir="up"]');
