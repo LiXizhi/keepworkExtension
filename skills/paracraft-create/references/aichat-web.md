@@ -13,6 +13,11 @@ Paracraft tools directly. Keepwork MCP supplies the authoring schemas, reads the
 interpret an empty desktop list as a missing web client. Do not switch clients unless the user requests opening a client or world.
 
 For reference pages use the exposed `paracraft_cli` skill action with a relative path. Read the selected engine wiki through the bound tool. A CLI session should obtain both from MCP even when its host has a local skill installation.
+For movement, block placement or lever activation, read `references/commands.md`
+with `paracraft_read_creation_skill({path:"references/commands.md"})` or the
+MCP skill action, then use the bound `paracraft_command_catalog` and
+`paracraft_run_command`. If the catalog is unavailable, read the selected
+engine's `paracraft-cmds.md`. These tasks do not require `run_npl_code`.
 
 ## Open Clients and Worlds
 “打开客户端”, “打开 Paracraft”, and requests to open Paracraft without specifying a version mean Web Paracraft. Use `open_client({})` (defaults to web); use

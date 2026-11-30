@@ -1,5 +1,6 @@
 import {advanceWebAuthoring, creationTools, executeAuthoring, getAuthoringCatalog} from './paracraftAuthoring';
 import { createParacraftLauncher } from './paracraftLaunch';
+import { readCreationGuide } from '../mcp/paracraftGuide';
 import { randomUUID } from 'node:crypto';
 import * as http from 'node:http';
 
@@ -20,7 +21,7 @@ const MAX_HISTORY = 40;
 const MAX_SHOTS = 6;
 const SUMMARY_LEN = 160;
 const PING_ACTIONS = new Set(['health']);
-const ACTIONS = new Set(['health', 'world_status', 'read_official_wiki', 'world_files', 'world_docs', 'analyze_world', 'get_scene_info', 'query_scene', 'read_scene_object', 'get_creation_capabilities', 'find_build_site', 'run_code', 'code_job', 'run_command', 'screenshot', 'camera_capture', 'open_world', 'exit', 'bring_to_front']);
+const ACTIONS = new Set(['health', 'world_status', 'read_official_wiki', 'command_catalog', 'world_files', 'world_docs', 'analyze_world', 'get_scene_info', 'query_scene', 'read_scene_object', 'get_creation_capabilities', 'find_build_site', 'run_code', 'code_job', 'run_command', 'screenshot', 'camera_capture', 'open_world', 'exit', 'bring_to_front']);
 
 export function listParacraftActions(): string[] {
     return [...ACTIONS, ...creationTools.map(t=>t.function.name)];
@@ -201,8 +202,8 @@ async function loopbackJson(port: number, path: string, init?: RequestInit, time
             res.on('error', reject);
             res.on('end', () => {
                 try {
-                    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
                     const status = res.statusCode || 0;
+                    const parsed: unknown = status === 204 && !chunks.length ? {} : JSON.parse(Buffer.concat(chunks).toString('utf8'));
                     resolve({ ok: status >= 200 && status < 300, status,
                         body: parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {} });
                 } catch (error) { reject(error); }
@@ -282,6 +283,9 @@ async function dispatchNpl(client: RegisteredClient, action: string, params: Rec
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ v: 1, id: randomUUID(), action, params }),
         }, JOB_WAIT_MS);
+    }
+    if (action === 'command_catalog' && raw.status === 204) {
+        throw new Error('unsupported_action: read the selected engine’s paracraft-cmds.md instead');
     }
     if (!raw.ok || raw.body.ok === false) {
         throw new Error(String(raw.body.error || `npl ${raw.status}`));
@@ -910,7 +914,12 @@ export async function tryHandleParacraft(opts: {
     }
     if (pathname === '/paracraft/authoring' && method === 'GET') {
         if (!assertAuth()) return true;
-        sendJson(200,getAuthoringCatalog());
+        const skill = new URL(opts.req.url || pathname, 'http://127.0.0.1').searchParams.get('skill');
+        try {
+            sendJson(200, skill === 'cmd' ? { skill: readCreationGuide('references/commands.md') } : getAuthoringCatalog());
+        } catch (error) {
+            sendJson(500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
         return true;
     }
     if (pathname === '/paracraft/register' && method === 'POST') {

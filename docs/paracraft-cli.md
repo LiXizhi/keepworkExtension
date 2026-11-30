@@ -22,7 +22,9 @@ Desktop Paracraft registers on start (`POST /paracraft/register`). While this da
 - Otherwise the client long-polls `POST /paracraft/:id/jobs/poll` (and heartbeats) until the hub goes down.
 - `GET /paracraft/clients` lists **desktop** clients only. WASM (`platform=wasm`) is omitted so AIChat does not duplicate the web iframe as a desktop tile.
 
-Public actions: `health`, `world_status`, `get_scene_info`, `query_scene`, `read_scene_object`, `run_command`, `screenshot`, `camera_capture`, `open_world`, `exit`, `bring_to_front`. Do not put `http_request` on this allowlist or on the timeline.
+Public actions include `health`, `world_status`, `get_scene_info`, `query_scene`, `read_scene_object`, `command_catalog`, `run_command`, `screenshot`, `camera_capture`, `open_world`, `exit`, `bring_to_front`. Do not put `http_request` on this allowlist or on the timeline.
+
+Use `paracraft_cli({action:"skill",params:{path:"references/commands.md"}})` for common slash-command workflows and `action:"command_catalog"` with the selected `clientId` for read-only discovery. With an older engine, read its bundled `paracraft-cmds.md` instead. A listed command may still require a specific game mode or host permission.
 
 MCP tools `paracraft_clients`, `paracraft_get_scene_info`, `paracraft_query_scene`
 and `paracraft_read_scene_object` expose progressive read-only scene inspection.

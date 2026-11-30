@@ -28,6 +28,10 @@ palette and placement examples in [voxel-art.md](references/voxel-art.md).
 
 ## AIChat Text Composer and external CLI
 
+For slash commands (player movement, placing blocks, levers, time or weather),
+load [the CMD skill](references/commands.md) through `paracraft_cli` with
+`action:"skill"`. Discover syntax from the selected engine's `command_catalog`.
+
 For local development or debugging the active runtime, read [development checks](references/local-development.md).
 
 See [launching a client from AIChat](references/aichat-launch.md) for client selection and project IDs.
