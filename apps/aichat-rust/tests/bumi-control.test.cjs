@@ -9,7 +9,7 @@ const read = relative => fs.readFileSync(path.join(root, relative), "utf8");
 test("a new Bumi connection selects the robot pet", () => {
   const bluetooth = read("src-tauri/src/app/bumi/bluetooth.rs");
   const connectArm = bluetooth.match(
-    /Request::Connect \{ id, attempt_id \} if self\.connection\.is_none\(\) => \{([\s\S]+?)\n\s*\}\n\s*Request::Scan/,
+    /Request::Connect \{ id, attempt_id \} if self\.connection\.is_none\(\) => \{([\s\S]+?)\r?\n\s*\}\r?\n\s*Request::Scan/,
   )?.[1];
   assert.ok(connectArm, "the new-connection arm must exist");
   assert.match(connectArm, /connect\([^;]*&mut lifetime\)\.await\?;[\s\S]*self\.connection = Some\(connection\);\s*crate::app::pet_host::set_pet_appearance\(app, "bumi"\);/);
