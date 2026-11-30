@@ -28,7 +28,9 @@ pub(in crate::app) async fn open(app: &AppHandle) -> Result<(), String> {
     let handle = app.clone();
     let (done, result) = oneshot::channel();
     run_on_window_thread(app, move || {
-        let _ = done.send(open_on_window_thread(&handle).map_err(|error| error.to_string()));
+        let result = super::super::membership::require(&handle)
+            .and_then(|()| open_on_window_thread(&handle).map_err(|error| error.to_string()));
+        let _ = done.send(result);
     })
     .map_err(|error| error.to_string())?;
     result.await.map_err(|error| error.to_string())?
@@ -167,6 +169,7 @@ pub(in crate::app) async fn bumi_simulator_screenshot(
     if !trusted() || !window.is_focused().unwrap_or(false) || !window.is_visible().unwrap_or(false) {
         return Err("只能在前台的虚拟教室截取电视画面。".into());
     }
+    super::super::membership::require(window.app_handle())?;
     let control = window.state::<Arc<Control>>();
     let session_id = || {
         control
@@ -183,6 +186,7 @@ pub(in crate::app) async fn bumi_simulator_screenshot(
     if session_id() != Some(id) || !trusted() {
         return Err("原截图页面已关闭或重新加载。".into());
     }
+    super::super::membership::require(window.app_handle())?;
     Ok(tauri::ipc::Response::new(jpeg))
 }
 

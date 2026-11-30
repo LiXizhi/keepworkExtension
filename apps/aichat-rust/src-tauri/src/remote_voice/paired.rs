@@ -244,6 +244,23 @@ pub(super) async fn paired_remote(config_device: &str) -> Result<Probe, String> 
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) async fn connected_xiaomi_remote_names() -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    let candidates = platform::inventory().await.ok()?.candidates;
+    #[cfg(windows)]
+    let candidates = platform::candidates("").await.ok()?;
+    let mut names: Vec<_> = eligible(candidates)
+        .ok()?
+        .into_iter()
+        .filter(|remote| remote.connected)
+        .map(|remote| remote.name.trim().chars().take(120).collect())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    Some(names)
+}
+
 #[cfg(target_os = "macos")]
 async fn probe_macos(
     candidates: Vec<PairedRemote>, config_device: &str, bluetooth_allowed: bool, bluetooth_not_determined: bool,

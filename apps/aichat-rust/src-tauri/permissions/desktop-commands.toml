@@ -31,6 +31,7 @@ commands.allow = [
   "desktop_file",
   "desktop_terminal",
   "desktop_status",
+  "desktop_classroom_device_status",
   "desktop_check_updates",
   "desktop_install_update",
   "desktop_run_menu_command",

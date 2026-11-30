@@ -59,6 +59,9 @@ pub(in crate::app) async fn bumi_simulator_menu(
         dismiss(app);
         return false;
     }
+    if core.membership.access().require().is_err() {
+        return false;
+    }
     let Some(main) = app.get_webview_window("main") else {
         return false;
     };

@@ -129,6 +129,7 @@ impl Bluetooth {
                     connect(app, device, peripheral, adapter, attempt_id, &mut lifetime).await?;
                 set_bumi_link(BumiLink {
                     id: connection.id.clone(),
+                    device_name: connection.device.name.clone(),
                     window: owner,
                     disconnected: connection.cancel_link_monitor.subscribe(),
                     lost: Arc::clone(&connection.link_lost),

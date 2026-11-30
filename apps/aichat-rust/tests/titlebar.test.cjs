@@ -3,6 +3,179 @@ const assert = require("node:assert/strict");
 const { renderer } = require("./helpers/desktop-renderer.cjs");
 
 for (const implementation of ["typescript", "rust-init-script"]) {
+  for (const platform of ["darwin", "win32"]) {
+    test(`${implementation} ${platform}: devices update independently and open their own panels when connected`, async () => {
+      let status = { xiaomiRemoteConnected: true, bumiConnected: false };
+      const timers = new Set();
+      const bar = renderer(implementation, platform, false, false, {
+        classroomToolbar: true,
+        invoke(command) {
+          return Promise.resolve(command === "desktop_classroom_device_status" ? { access: "granted", ...status } : true);
+        },
+        setTimeout(callback, delay) {
+          assert.equal(delay, 3000);
+          timers.add(callback);
+          return callback;
+        },
+        clearTimeout(callback) { timers.delete(callback); },
+      });
+      const remote = bar.element('[data-device="xiaomiRemoteConnected"]');
+      const robot = bar.element('[data-device="bumiConnected"]');
+      const classroom = bar.element(".open-classroom");
+      assert.equal(bar.element(".classroom-tools").parentElement, bar.element(".right"));
+      assert.deepEqual([remote.dataset.state, robot.dataset.state], ["unknown", "unknown"]);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual([remote.dataset.state, robot.dataset.state], ["connected", "disconnected"]);
+      assert.equal(remote.title, "小米语音遥控器：已连接");
+      assert.equal(robot.getAttribute("aria-label"), "Bumi 机器人：未连接");
+
+      status = { xiaomiRemoteConnected: true, bumiConnected: true };
+      const refresh = [...timers][0];
+      assert.ok(refresh, "status refresh is scheduled while the document is visible");
+      await refresh();
+      assert.deepEqual([remote.dataset.state, robot.dataset.state], ["connected", "connected"]);
+      status = { xiaomiRemoteConnected: false, bumiConnected: true };
+      await refresh();
+      assert.deepEqual([remote.dataset.state, robot.dataset.state], ["disconnected", "connected"]);
+
+      bar.document.hidden = true;
+      bar.fire(bar.document, "visibilitychange");
+      assert.equal(timers.size, 0);
+      status = { xiaomiRemoteConnected: null, bumiConnected: false };
+      bar.document.hidden = false;
+      bar.fire(bar.document, "visibilitychange");
+      await new Promise(resolve => setImmediate(resolve));
+      bar.document.documentElement.lang = "en";
+      bar.mutation(bar.document.documentElement, "lang");
+      assert.equal(remote.title, "Xiaomi voice remote: Status unavailable");
+      assert.equal(robot.title, "Bumi robot: Disconnected");
+      assert.equal(classroom.getAttribute("aria-label"), "Open Virtual Classroom");
+
+      const detail = () => bar.element(".classroom-device-status-detail").textContent;
+      const names = () => bar.element(".classroom-device-status-names").textContent;
+      const action = () => bar.element(".classroom-device-action");
+      const menuCommands = () => bar.calls.filter(call => call.command === "desktop_run_menu_command").map(call => call.args.id);
+      status = {
+        xiaomiRemoteConnected: true,
+        xiaomiRemoteNames: ["Xiaomi RC003", "Xiaomi RC001"],
+        bumiConnected: false,
+      };
+      bar.fire(bar.child(remote, "svg"), "click");
+      assert.equal(remote.type, "button");
+      assert.equal(remote.getAttribute("aria-expanded"), "true");
+      assert.equal(detail(), "Checking Bluetooth connection…");
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(detail(), "Bluetooth connected");
+      assert.equal(names(), "Xiaomi RC003\nXiaomi RC001");
+      assert.equal(action().textContent, "Open Remote Panel");
+      assert.equal(action().hidden, false);
+
+      status = { xiaomiRemoteConnected: false, bumiConnected: false };
+      await refresh();
+      assert.equal(detail(), "Bluetooth disconnected");
+      assert.equal(names(), "");
+      assert.equal(action().hidden, true);
+      bar.fire(action(), "click");
+      assert.deepEqual(menuCommands(), []);
+
+      status = { xiaomiRemoteConnected: true, xiaomiRemoteNames: ["Xiaomi RC003"], bumiConnected: false };
+      await refresh();
+      bar.fire(action(), "click");
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(menuCommands(), ["remote-voice"]);
+      assert.equal(remote.getAttribute("aria-expanded"), "false");
+      assert.equal(bar.element(".classroom-device-status"), undefined);
+
+      bar.fire(robot, "click");
+      assert.equal(remote.getAttribute("aria-expanded"), "false");
+      assert.equal(robot.getAttribute("aria-expanded"), "true");
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(detail(), "Bluetooth disconnected");
+      assert.equal(names(), "");
+      assert.equal(action().hidden, true);
+
+      status = { xiaomiRemoteConnected: false, bumiConnected: true, bumiName: "Bumi <Classroom>" };
+      await [...timers][0]();
+      assert.equal(detail(), "Bluetooth connected");
+      assert.equal(names(), "Bumi <Classroom>");
+      bar.document.documentElement.lang = "zh-CN";
+      bar.mutation(bar.document.documentElement, "lang");
+      assert.equal(detail(), "蓝牙已连接");
+      assert.equal(action().textContent, "打开机器人面板");
+      assert.equal(action().hidden, false);
+
+      status = { xiaomiRemoteConnected: true, bumiConnected: false };
+      await refresh();
+      assert.deepEqual([remote.dataset.state, robot.dataset.state], ["connected", "disconnected"]);
+      assert.equal(detail(), "蓝牙未连接");
+      assert.equal(action().hidden, true);
+      bar.fire(action(), "click");
+      assert.deepEqual(menuCommands(), ["remote-voice"]);
+
+      status = { xiaomiRemoteConnected: true, bumiConnected: true, bumiName: "Bumi <Classroom>" };
+      await refresh();
+      action().focus();
+      bar.fire(action(), "keydown", { key: "Escape" });
+      assert.equal(bar.document.activeElement, robot);
+      assert.equal(robot.getAttribute("aria-expanded"), "false");
+      bar.fire(robot, "click");
+      await new Promise(resolve => setImmediate(resolve));
+      bar.fire(action(), "click");
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(menuCommands(), ["remote-voice", "bumi-control"]);
+      assert.equal(robot.getAttribute("aria-expanded"), "false");
+      assert.equal(bar.element(".classroom-device-status"), undefined);
+
+      bar.fire(remote, "click");
+      bar.fire(bar.document.body, "pointerdown");
+      assert.equal(remote.getAttribute("aria-expanded"), "false");
+      assert.equal(bar.element(".classroom-device-status"), undefined);
+
+      bar.calls.length = 0;
+      for (const control of [remote, robot, classroom]) bar.doubleClick(bar.child(control, "svg"));
+      assert.deepEqual(bar.actions(), []);
+      bar.fire(bar.child(classroom, "svg"), "click");
+      assert.deepEqual(bar.actions(), ["desktop_run_menu_command"]);
+      assert.equal(bar.calls[0].args.id, "bumi-classroom");
+      bar.fire(bar.window, "pagehide");
+      assert.equal(timers.size, 0);
+    });
+  }
+}
+
+for (const implementation of ["typescript", "rust-init-script"]) {
+  test(`${implementation}: locked classroom controls explain access and launch no commands`, async () => {
+    let status = { access: "signInRequired" };
+    const bar = renderer(implementation, "darwin", false, false, {
+      classroomToolbar: true,
+      invoke(command) {
+        return Promise.resolve(command === "desktop_classroom_device_status" ? status : true);
+      },
+      setTimeout() {},
+      clearTimeout() {},
+    });
+    const tools = [bar.element('[data-device="xiaomiRemoteConnected"]'),
+      bar.element('[data-device="bumiConnected"]'), bar.element(".open-classroom")];
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    for (const [access, message] of [
+      ["signInRequired", "请登录 Keepwork SVIP 账号后使用。"],
+      ["svipRequired", "此功能仅限 Keepwork SVIP 会员使用。"],
+      [undefined, "暂时无法验证 SVIP 会员资格，请稍后重试。"],
+    ]) {
+      status = { access, xiaomiRemoteConnected: true, bumiConnected: true };
+      await flush();
+      bar.fire(bar.document, "aichat:auth-changed");
+      await flush();
+      for (const tool of tools) {
+        bar.fire(tool, "click");
+        assert.equal(bar.element(".classroom-device-status-detail").textContent, message);
+        assert.equal(bar.element(".classroom-device-action").hidden, true);
+        bar.fire(tool, "click");
+      }
+    }
+    assert.equal(bar.calls.some(call => call.command === "desktop_run_menu_command"), false);
+  });
+
   for (const platform of ["win32", "windows", "linux"]) {
     test(`${implementation} ${platform}: frameless window buttons remain visible and dispatch only their own action`, () => {
       const bar = renderer(implementation, platform);

@@ -8,6 +8,7 @@ mod host_menu;
 mod launch;
 mod main_window;
 mod markdown_export;
+mod membership;
 mod native_startup;
 mod pet_approval;
 mod pet_audio_host;

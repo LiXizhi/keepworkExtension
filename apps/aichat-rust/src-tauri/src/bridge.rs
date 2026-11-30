@@ -48,6 +48,7 @@ pub fn build_main_window_init_script_with_launch_capability(
         "hostCommands": HOST_COMMANDS,
         "pageCommands": PAGE_COMMANDS,
         "entryUrl": entry,
+        "classroomToolbar": true,
     });
 
     let chat_pet_appearance =
@@ -56,6 +57,8 @@ pub fn build_main_window_init_script_with_launch_capability(
         include_str!("../../src/chatPetSizeMenu.js").replacen("export function", "function", 1);
     let menu_chrome =
         include_str!("../../src/menuChrome.js").replacen("export function", "function", 1);
+    let classroom_toolbar =
+        include_str!("../../src/classroomToolbar.js").replacen("export function", "function", 1);
 
     let chrome_theme =
         include_str!("../../src/chromeTheme.js").replacen("export function", "function", 1);
@@ -70,6 +73,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   const bootstrap = {bootstrap};
   const launchCapability = {launch_capability};
   {menu_chrome}
+  {classroom_toolbar}
   {chrome_theme}
   {page_theme}
   {local_mcp_fetch}
@@ -461,7 +465,10 @@ pub fn build_main_window_init_script_with_launch_capability(
   }}
 
 
-    mountDesktopMenus({{ host, shadow, left, invoke, menus: isMac ? [] : (bootstrap.menus || []), nativeMenu: isMac }});
+    const onLanguage = bootstrap.classroomToolbar ? mountClassroomToolbar({{
+      host, right, shadow, invoke, bluetoothSupported: isMac || ["win32", "windows"].includes(bootstrap.platform),
+    }}) : undefined;
+    mountDesktopMenus({{ host, shadow, left, invoke, menus: isMac ? [] : (bootstrap.menus || []), nativeMenu: isMac, onLanguage }});
 
     let pendingMaximize = null;
     const isInteractive = (event) => {{

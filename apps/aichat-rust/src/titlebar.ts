@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { mountDesktopMenus } from "./menuChrome.js";
 import { mountDesktopTheme } from "./chromeTheme.js";
+import { mountClassroomToolbar } from "./classroomToolbar.js";
 
 const TITLEBAR_CSS = `
 :host{
@@ -167,6 +168,7 @@ export function mountDesktopTitlebar(options: {
   platform: string;
   iconDataUrl: string;
   menus: Array<{ id: string; label: string }>;
+  classroomToolbar?: boolean;
 }): void {
   if (window !== window.top) return;
   if (document.getElementById("keepwork-desktop-titlebar")) return;
@@ -261,7 +263,10 @@ export function mountDesktopTitlebar(options: {
     shadow.append(controls);
   }
 
-  mountDesktopMenus({ host, shadow, left, invoke, menus: isMac ? [] : options.menus, nativeMenu: isMac });
+  const onLanguage = options.classroomToolbar ? mountClassroomToolbar({
+    host, right, shadow, invoke, bluetoothSupported: isMac || ["win32", "windows"].includes(options.platform),
+  }) : undefined;
+  mountDesktopMenus({ host, shadow, left, invoke, menus: isMac ? [] : options.menus, nativeMenu: isMac, onLanguage });
 
   let pendingMaximize: { x: number; y: number } | null = null;
   const isInteractive = (event: MouseEvent): boolean => {

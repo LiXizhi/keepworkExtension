@@ -25,6 +25,8 @@ mod focus_highlight;
 mod native_input;
 #[path = "remote_voice/paired.rs"]
 mod paired;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) use paired::connected_xiaomi_remote_names;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[path = "remote_voice/power.rs"]
 mod power;
@@ -141,6 +143,7 @@ impl DemoMode {
 
 struct Inner {
     generation: u64,
+    membership_allowed: bool,
     cancel: Option<watch::Sender<bool>>,
     native: Option<Arc<NativeInput>>,
     buttons: Buttons,
@@ -196,6 +199,7 @@ impl RemoteVoice {
             key_activity_callback: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner {
                 generation: 0,
+                membership_allowed: true,
                 cancel: None,
                 native: None,
                 buttons: Buttons::new(),
@@ -306,6 +310,9 @@ impl RemoteVoice {
             return Err("蓝牙设备 ID 无效。".into());
         }
         let mut inner = self.inner.lock().unwrap();
+        if !inner.membership_allowed {
+            return Err("此功能仅限 Keepwork SVIP 会员使用。".into());
+        }
         if !inner.snapshot.supported {
             return Err("遥控器语音输入目前支持 Windows 和 macOS。".into());
         }
@@ -423,6 +430,23 @@ impl RemoteVoice {
         };
         self.publish_key_activity(activity);
         snapshot
+    }
+    pub(crate) fn set_membership_allowed(&self, allowed: bool) {
+        let activity = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.membership_allowed == allowed {
+                return;
+            }
+            inner.membership_allowed = allowed;
+            inner.automatic.invalidate_probe();
+            self.auto_events.send_replace(());
+            if allowed || (inner.cancel.is_none() && inner.resume_config.is_none()) {
+                None
+            } else {
+                Self::stop_locked(&mut inner)
+            }
+        };
+        self.publish_key_activity(activity);
     }
     fn stop_locked(inner: &mut Inner) -> Option<RemoteKeyActivity> {
         inner.resume_config = None;
@@ -548,7 +572,7 @@ impl RemoteVoice {
     }
 
     fn take_resume(inner: &mut Inner) -> Option<VoiceConfig> {
-        if inner.snapshot.running || inner.automatic.asleep() || inner.automatic.shutdown { return None; }
+        if !inner.membership_allowed || inner.snapshot.running || inner.automatic.asleep() || inner.automatic.shutdown { return None; }
         inner.resume_config.take()
     }
 
@@ -585,7 +609,7 @@ impl RemoteVoice {
                                 inner.snapshot.error = error;
                             }
                         }
-                        inner.automatic.ticket(inner.snapshot.config.auto_start, inner.snapshot.running)
+                        inner.automatic.ticket(inner.membership_allowed && inner.snapshot.config.auto_start, inner.snapshot.running)
                             .map(|revision| (revision, inner.snapshot.config.clone()))
                     };
                     drop(service);
@@ -602,7 +626,7 @@ impl RemoteVoice {
                                 let request = {
                                     let focused = foreground();
                                     let mut inner = service.inner.lock().unwrap();
-                                    let enabled = inner.snapshot.config.auto_start;
+                                    let enabled = inner.membership_allowed && inner.snapshot.config.auto_start;
                                     let running = inner.snapshot.running;
                                     inner.automatic.request_bluetooth(revision, enabled, running, focused)
                                 };
@@ -629,7 +653,7 @@ impl RemoteVoice {
     }
     fn apply_auto_probe(self: &Arc<Self>, revision: u64, result: Result<paired::Probe, String>) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.automatic.accepts(revision, inner.snapshot.config.auto_start, inner.snapshot.running) { return false; }
+        if !inner.automatic.accepts(revision, inner.membership_allowed && inner.snapshot.config.auto_start, inner.snapshot.running) { return false; }
         match result {
             Ok(paired::Probe::Waiting) => {
                 inner.snapshot.state = "waiting-paired".into();
@@ -679,7 +703,7 @@ impl RemoteVoice {
         Self::session_current(&inner, generation)
     }
     fn session_current(inner: &Inner, generation: u64) -> bool {
-        inner.generation == generation && inner.snapshot.running
+        inner.membership_allowed && inner.generation == generation && inner.snapshot.running
             && inner.cancel.as_ref().is_some_and(|c| !*c.borrow())
     }
     pub(crate) fn input_allowed(&self, generation: u64, at: Instant) -> bool {
@@ -1526,6 +1550,21 @@ mod tests {
         voice.stop();
         voice.deliver_recognition(1, Some(&owner), "late", true).await;
         assert_eq!(edits.lock().unwrap().len(), 5);
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn membership_revocation_cancels_voice_and_rejects_old_pairing_probes() {
+        let (voice, cancelled, profile) = active_voice_before_sleep(true);
+        let voice = Arc::new(voice);
+        let revision = voice.inner.lock().unwrap().automatic.ticket(true, false).unwrap();
+        voice.set_membership_allowed(false);
+        assert!(*cancelled.borrow());
+        assert!(!voice.input_allowed(1, Instant::now()));
+        assert!(voice.start(VoiceConfig::default()).is_err());
+        voice.set_membership_allowed(true);
+        assert!(!voice.apply_auto_probe(revision, Ok(paired::Probe::NeedsPermission("stale"))));
+        assert!(!voice.input_allowed(1, Instant::now()));
         std::fs::remove_dir_all(profile).unwrap();
     }
 

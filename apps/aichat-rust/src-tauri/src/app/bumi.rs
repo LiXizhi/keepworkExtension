@@ -479,7 +479,9 @@ pub(super) async fn open(app: &AppHandle) -> Result<(), String> {
     let handle = app.clone();
     let (done, result) = oneshot::channel();
     run_on_window_thread(app, move || {
-        let _ = done.send(open_on_window_thread(&handle).map_err(|error| error.to_string()));
+        let result = super::membership::require(&handle)
+            .and_then(|()| open_on_window_thread(&handle).map_err(|error| error.to_string()));
+        let _ = done.send(result);
     })
     .map_err(|error| error.to_string())?;
     result.await.map_err(|error| error.to_string())?
@@ -601,6 +603,20 @@ pub(super) async fn bumi_control(
         .is_ok_and(|url| trusted_page(window.label(), &url))
     {
         return Err("只能在 Bumi 控制窗口操作机器人。".into());
+    }
+    if !matches!(
+        &request,
+        Request::CancelConnection { .. }
+            | Request::Disconnect
+            | Request::Listen { enabled: false }
+            | Request::ClassroomStop { .. }
+            | Request::EndClassroom { .. }
+            | Request::Send {
+                command: Command::Move { vx: 0, vyaw: 0, vy: 0 } | Command::StopTeach,
+                ..
+            }
+    ) {
+        super::membership::require(window.app_handle())?;
     }
     #[cfg(any(target_os = "macos", windows))]
     {

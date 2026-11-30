@@ -21,6 +21,7 @@ namespace keepwork_cef {
 class RemoteVoiceController {
  public:
   ~RemoteVoiceController() { Shutdown(); }
+  static bool PlatformSupported() { return SupportedWindows(); }
   void Initialize(const std::wstring& profile) {
     Shutdown();
     profile_ = profile;

@@ -399,6 +399,9 @@ pub(crate) async fn bumi_remote_input(
     if !classroom_window && !trusted_page(window.label(), &url) {
         return Err("只能在虚拟教室或 Bumi 控制窗口读取遥控方向键。".into());
     }
+    if enabled {
+        super::super::membership::require(window.app_handle())?;
+    }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (

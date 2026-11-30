@@ -8,6 +8,8 @@ const sampleTimeout = 500;
 const loadTimeout = 30_000;
 const remoteRetry = 1_000;
 const keyboardHelp = "可使用屏幕遥控器，或在教室内用方向键或 WASD。";
+const layoutKey = "keepwork.bumi-classroom.layout.v1";
+const maxLayoutLength = 8_192;
 
 interface Sample {
   keys: string[];
@@ -56,6 +58,25 @@ function send(bumiSimulator: string, payload = {}) {
   // A scripts-only sandbox has an opaque origin. Incoming messages are checked
   // against the window of this frame.
   frame?.contentWindow?.postMessage({ bumiSimulator, ...payload }, "*");
+}
+
+function readLayout() {
+  try {
+    const layout = window.localStorage.getItem(layoutKey);
+    return layout && layout.length <= maxLayoutLength ? layout : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLayout(layout: unknown) {
+  if (typeof layout !== "string" || !layout.length || layout.length > maxLayoutLength) return false;
+  try {
+    window.localStorage.setItem(layoutKey, layout);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function screenshotError(message: string) {
@@ -218,6 +239,10 @@ closeButton.addEventListener("click", close);
 document.addEventListener("contextmenu", event => event.preventDefault(), true);
 window.addEventListener("message", event => {
   if (leaving || !frame || event.origin !== "null" || event.source !== frame.contentWindow) return;
+  if (event.data?.bumiSimulator === "layout-save" && frameReady) {
+    send("layout-save-result", { saved: saveLayout(event.data.layout) });
+    return;
+  }
   if (event.data?.bumiSimulator === "close") {
     void close();
     return;
@@ -240,6 +265,9 @@ window.addEventListener("message", event => {
   }
   if (loadTimer === undefined) return;
   switch (event.data?.bumiSimulator) {
+    case "layout-request":
+      send("layout-load", { layout: readLayout() });
+      break;
     case "ready":
       window.clearTimeout(loadTimer);
       loadTimer = undefined;

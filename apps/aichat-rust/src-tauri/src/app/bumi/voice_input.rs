@@ -3,7 +3,10 @@ use crate::remote_voice::asr::SpeechConnection;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use tauri::{ipc::{Channel, JavaScriptChannelId}, Webview, WebviewWindow};
+use tauri::{
+    ipc::{Channel, JavaScriptChannelId},
+    Manager, Webview, WebviewWindow,
+};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Deserialize)]
@@ -139,6 +142,9 @@ pub(in crate::app) async fn bumi_voice_input(
         .is_ok_and(|url| trusted_page(window.label(), &url))
     {
         return Err("只能在 Bumi 控制窗口使用语音输入。".into());
+    }
+    if matches!(&request, Request::Start { .. } | Request::Audio { .. }) {
+        super::super::membership::require(window.app_handle())?;
     }
     let id = match &request {
         Request::Start { id }

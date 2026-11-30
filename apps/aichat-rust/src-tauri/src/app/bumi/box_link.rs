@@ -14,7 +14,7 @@ use std::{
     },
     time::Duration,
 };
-use tauri::{ipc::Channel, WebviewWindow};
+use tauri::{ipc::Channel, Manager, WebviewWindow};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpStream, UdpSocket},
@@ -182,6 +182,9 @@ pub(in crate::app) async fn bumi_box_link(
         .is_ok_and(|url| trusted_page(window.label(), &url))
     {
         return Err("只能在 Bumi 控制窗口连接视频语音盒子。".into());
+    }
+    if !matches!(&request, Request::Disconnect) {
+        super::super::membership::require(window.app_handle())?;
     }
     let mut cancelled = {
         let owner = control.window.lock().unwrap();
@@ -886,6 +889,7 @@ pub(in crate::app) async fn bumi_box_camera(
         control.box_link.lock().unwrap().stop_camera();
         return Ok(());
     }
+    super::super::membership::require(window.app_handle())?;
     let (ip, key, mut cancelled) = control.box_link.lock().unwrap().begin_camera()?;
     let opened = tokio::select! {
         _ = cancelled.changed() => Err(CANCELLED.into()),

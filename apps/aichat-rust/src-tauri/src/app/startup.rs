@@ -345,6 +345,7 @@ pub fn run() {
         pet_approval_return: Mutex::new(None),
         pet_audio: Arc::new(pet_audio::PetAudioRelay::default()),
         remote_voice: Arc::new(crate::remote_voice::RemoteVoice::new(&profile_dir)),
+        membership: Default::default(),
         remote_demo: Default::default(),
         pet_menu: pet_menu::Session::default(),
         dev_server: Mutex::new(initial_dev_srv),
@@ -492,6 +493,7 @@ pub fn run() {
             });
             let voice_app = app_handle.clone();
             let voice_foreground_app = app_handle.clone();
+            core_for_setup.remote_voice.set_membership_allowed(false);
             core_for_setup.remote_voice.start_automatic(move || {
                 super::remote_voice_host::show_voice_setup_if_focused(&voice_app)
             }, move || {
@@ -623,6 +625,7 @@ pub fn run() {
                 error
             });
             let main_win = main_win?;
+            super::membership::monitor(app_handle.clone(), Arc::clone(&core_for_setup));
             #[cfg(windows)]
             install_main_accelerator_guard(&main_win);
             super::pet_approval::observe_main(&main_win, Arc::clone(&core_for_setup));
@@ -795,6 +798,7 @@ pub fn run() {
             commands::desktop_file,
             commands::desktop_terminal,
             commands::desktop_status,
+            commands::desktop_classroom_device_status,
             updates_window::desktop_check_updates,
             updates_window::desktop_install_update,
             commands::desktop_run_menu_command,

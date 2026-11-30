@@ -1,4 +1,4 @@
-(() => {
+(async () => {
   // The sandbox handles its own events. RC003 Menu arrives separately via postMessage.
   document.addEventListener("contextmenu", event => event.preventDefault(), true);
 
@@ -15,13 +15,27 @@
   let menuRevision = 0;
   let screenshotRevision = 0;
   let displayedScreenshot = 0;
+  if (!document.getElementById("classroom-style")?.sheet ||
+      !window.THREE?.OrbitControls || typeof window.mountClassroomSimulator !== "function") {
+    notify("unavailable");
+    return;
+  }
+  // The sandbox has an opaque origin. Its desktop parent owns localStorage.
+  const savedLayout = await new Promise(resolve => {
+    function receiveLayout(event) {
+      if (event.source !== parent || event.data?.bumiSimulator !== "layout-load") return;
+      window.removeEventListener("message", receiveLayout);
+      resolve(event.data.layout);
+    }
+    window.addEventListener("message", receiveLayout);
+    notify("layout-request");
+  });
   let simulator;
   try {
-    if (!document.getElementById("classroom-style")?.sheet ||
-        !window.THREE?.OrbitControls || typeof window.mountClassroomSimulator !== "function") {
-      throw new Error("assets unavailable");
-    }
-    simulator = window.mountClassroomSimulator(mount, "english", dismissRemoteMenu, playGreeting);
+    simulator = window.mountClassroomSimulator(mount, "english", dismissRemoteMenu, playGreeting, {
+      savedLayout,
+      onLayoutChange: layout => notify("layout-save", { layout: JSON.stringify(layout) }),
+    });
     // The upstream 2D fallback only draws the scene. Movement is implemented
     // in the WebGL animation loop.
     if (mount.querySelector("canvas")?.getContext("2d") !== null) {
@@ -113,6 +127,8 @@
       if (remoteMenu && message.revision === menuRevision) {
         menu.classList.toggle("presented-at-chat-pet", message.presented === true);
       }
+    } else if (message?.bumiSimulator === "layout-save-result") {
+      simulator.setLayoutSaveResult(message.saved === true);
     } else if (simulator.editingLayout) {
       return;
     } else if (message?.bumiSimulator === "key" && remote && arrowOffsets.has(message.code)) {
@@ -157,7 +173,8 @@
   window.addEventListener("keyup", handleKey, true);
   // WebKit can notify only the focused frame when the native window regains focus.
   window.addEventListener("focus", () => notify("focus"));
-  window.addEventListener("blur", () => { if (!remote) simulator.stopInput(); });
+  window.addEventListener("blur", () => simulator?.stopInput());
+  document.addEventListener("visibilitychange", () => { if (document.hidden) simulator?.stopInput(); });
   window.addEventListener("pagehide", () => {
     greeting.pause();
     simulator.dispose();

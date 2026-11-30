@@ -9,6 +9,7 @@ use tokio::sync::{broadcast, watch};
 #[derive(Clone)]
 pub(crate) struct BumiLink {
     pub(crate) id: String,
+    pub(crate) device_name: String,
     pub(crate) window: watch::Receiver<()>,
     pub(crate) disconnected: watch::Receiver<()>,
     pub(crate) lost: Arc<AtomicBool>,
@@ -47,11 +48,13 @@ impl BumiConnections {
         {
             return Some(BumiConnection::Simulator);
         }
-        self.bluetooth
-            .as_ref()
-            .filter(|link| link.is_live())
+        self.live_bluetooth()
             .cloned()
             .map(BumiConnection::Bluetooth)
+    }
+
+    fn live_bluetooth(&self) -> Option<&BumiLink> {
+        self.bluetooth.as_ref().filter(|link| link.is_live())
     }
 
     fn close_simulator(&mut self, window: &watch::Receiver<()>, id: Option<u64>) {
@@ -82,6 +85,14 @@ pub(crate) fn close_bumi_simulator(window: &watch::Receiver<()>, id: Option<u64>
 
 pub(crate) fn active_bumi_connection() -> Option<BumiConnection> {
     BUMI_CONNECTIONS.lock().unwrap().active()
+}
+
+pub(crate) fn connected_bumi_name() -> Option<String> {
+    BUMI_CONNECTIONS
+        .lock()
+        .unwrap()
+        .live_bluetooth()
+        .map(|link| link.device_name.clone())
 }
 
 pub(crate) fn bumi_robot_is_connected() -> bool {
@@ -257,6 +268,7 @@ mod tests {
             let lost = Arc::new(AtomicBool::new(false));
             let link = BumiLink {
                 id: reason.into(),
+                device_name: "Bumi test robot".into(),
                 window: owner,
                 disconnected,
                 lost: Arc::clone(&lost),
@@ -284,9 +296,11 @@ mod tests {
             window: simulator_owner.clone(),
         });
         assert!(matches!(connections.active(), Some(BumiConnection::Simulator)));
+        assert!(connections.live_bluetooth().is_none());
 
         connections.bluetooth = Some(BumiLink {
             id: "real-robot".into(),
+            device_name: "Bumi test robot".into(),
             window: owner.clone(),
             disconnected,
             lost: Arc::new(AtomicBool::new(false)),
@@ -294,6 +308,7 @@ mod tests {
         connections.close_simulator(&simulator_owner, Some(1));
         connections.close_simulator(&owner, Some(2));
         assert!(matches!(connections.active(), Some(BumiConnection::Simulator)));
+        assert!(connections.live_bluetooth().is_some());
 
         connections.close_simulator(&simulator_owner, Some(2));
         assert!(matches!(
@@ -306,6 +321,7 @@ mod tests {
         });
         disconnect.send(()).unwrap();
         assert!(matches!(connections.active(), Some(BumiConnection::Simulator)));
+        assert!(connections.live_bluetooth().is_none());
         drop(simulator_window);
         assert!(connections.active().is_none());
     }

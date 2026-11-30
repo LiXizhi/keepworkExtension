@@ -4,14 +4,43 @@
   'use strict';
 
   const deskSize = { halfX: 0.46, halfZ: 0.29 };
-  const seatSize = { halfX: 0.23, halfZ: 0.20 };
+  const seatSize = { halfX: 0.23, halfZ: 0.175 };
+  const desktopHeight = 0.65;
+  const seatHeight = 0.39;
   const wallClearance = { side: 0.23, front: 0.36 };
   const geometryTolerance = 1e-8;
   const robotClearance = 0.16;
   const bumiForwardSpeed = 0.5;
   const bumiBackwardSpeed = 0.32;
   const bumiSideSpeed = 0.36;
-  const bumiTurnSpeed = 2;
+  const bumiTurnSpeed = 1.65;
+  const driveStartTime = 0.16;
+  const driveStopTime = 0.10;
+  const turnStartTime = 0.13;
+  const turnStopTime = 0.09;
+  const doublePressMs = 280;
+  const turnHoldMs = 105;
+  const directionKeys = {
+    ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down',
+    ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right',
+  };
+  const isTurn = dir => dir === 'left' || dir === 'right';
+  const turnSign = dir => dir === 'left' ? 1 : -1;
+  const strideSpeed = dir => dir === 'up' ? bumiForwardSpeed : -bumiBackwardSpeed;
+
+  function rampSpeed(speed, target, dt, maxSpeed, rise, brake, commandTime = dt) {
+    const slowing = speed !== 0 && (Math.sign(speed) !== Math.sign(target) || Math.abs(target) < Math.abs(speed));
+    const rate = maxSpeed / (slowing ? brake : rise);
+    const delta = target - speed;
+    const timeToTarget = Math.abs(delta) / rate;
+    const activeTime = target === 0 ? dt : commandTime;
+    const rampTime = Math.min(activeTime, timeToTarget);
+    const next = timeToTarget <= activeTime ? target : speed + Math.sign(delta) * rate * rampTime;
+    const travel = (speed + next) * rampTime / 2 + target * (activeTime - rampTime);
+    if (activeTime === dt) return { next, travel };
+    const stopped = rampSpeed(next, 0, dt - activeTime, maxSpeed, rise, brake);
+    return { next: stopped.next, travel: travel + stopped.travel };
+  }
   const poseDurations = { dance: 3.8, wave: 2.4, handshake: 2.5, cheer: 2.1, tilt: 1.5 };
   const podiumBounds = { x: -2.35, z: -3.15, halfX: 0.57, halfZ: 0.35 };
   const teacherBounds = { x: 4.05, z: -2.05, halfX: 0.28, halfZ: 0.28 };
@@ -19,11 +48,12 @@
   const mathStart = { x: -0.67, z: -1.58 };
   const mathGoal = { x: 0.67, z: -2.92 };
   const mathCones = [{ x: -0.22, z: -2.02 }, { x: 0.22, z: -2.48 }];
+  const mathConeClearance = 0.25;
   const rowCountField = { key: 'rowCount', label: '行数', min: 1, max: 5, step: 1 };
   const columnCountField = { key: 'columnCount', label: '列数', min: 1, max: 8, step: 1 };
   const defaultColumnCount = 4;
   const defaultStudentCount = 8;
-  const defaultSeatOffsetZ = 0.52;
+  const defaultSeatOffsetZ = 0.51;
   const rounded = value => Math.round(value * 1000) / 1000;
   const rowSpacingField = { key: 'rowSpacing', label: '行距', min: 1.35, max: 3.5, step: 0.001, value: 2.2 };
   const roomWidthField = { key: 'roomWidth', label: '教室宽度', min: 8, max: 16, value: 10.6, dragStep: 0.1 };
@@ -61,6 +91,7 @@
       rows: [{ x: 0, z: -0.95 }, { x: 0, z: 1.25 }],
       columns: Array.from({ length: defaultColumnCount }, () => ({ x: 0, z: 0 })),
       deskColor: '#dba670',
+      deskDragMode: 'rows',
       seats: Array.from({ length: 2 }, () => Array.from({ length: defaultColumnCount }, defaultSeat))
     };
   }
@@ -120,9 +151,15 @@
       Math.abs(a.z - b.z) < a.halfZ + b.halfZ + margin - geometryTolerance;
   }
 
+  function overlapsCircle(item, center, radius) {
+    const dx = Math.max(0, Math.abs(center.x - item.x) - item.halfX);
+    const dz = Math.max(0, Math.abs(center.z - item.z) - item.halfZ);
+    return Math.hypot(dx, dz) < radius - geometryTolerance;
+  }
+
   const pointAt = ({ x, z }) => ({ x, z, halfX: 0, halfZ: 0 });
 
-  function classroomGeometry({ roomWidth, roomDepth }) {
+  function classroomGeometry({ roomWidth, roomDepth, podium }) {
     const halfWidth = roomWidth / 2;
     const halfDepth = roomDepth / 2;
     const depthChange = halfDepth - roomDepthField.value / 2;
@@ -133,7 +170,7 @@
         left: -halfWidth + wallClearance.side, right: halfWidth - wallClearance.side,
         front: -halfDepth + wallClearance.front, rear: halfDepth
       },
-      podium: { ...podiumBounds, z: podiumBounds.z - depthChange },
+      podium: { ...podiumBounds, x: podium?.x ?? podiumBounds.x, z: podium?.z ?? podiumBounds.z - depthChange },
       teacher: { ...teacherBounds, x: halfWidth - 1.25, z: teacherBounds.z - Math.max(0, depthChange) }
     };
   }
@@ -153,12 +190,14 @@
     if (obstacles.some(other => other !== item && overlaps(item, other))) {
       return '家具与课桌或座位重叠。';
     }
-    if (overlaps(item, room.podium) || overlaps(item, room.teacher)) {
-      return '请避开讲台和老师。';
+    if (overlaps(item, room.teacher)) return '请避开老师。';
+    if ([classroomStart, robot].some(location => overlaps(item, pointAt(location), robotClearance))) {
+      return '请为小布米和教室起点留出空间。';
     }
-    if ([classroomStart, mathStart, mathGoal, robot].some(location => overlaps(item, pointAt(location), robotClearance)) ||
-        mathCones.some(cone => overlaps(item, pointAt(cone), 0.25))) {
-      return '请为小布米、起点和数学课道具留出空间。';
+    if (item !== room.podium &&
+        ([mathStart, mathGoal].some(location => overlaps(item, pointAt(location), robotClearance)) ||
+         mathCones.some(cone => overlapsCircle(item, cone, mathConeClearance)))) {
+      return '请为数学课起点、终点和道具留出空间。';
     }
     return '';
   }
@@ -173,11 +212,39 @@
       return '请先将小布米移到调整后的教室空地。';
     }
     const obstacles = placements.flatMap(({ desk, seat }) => [desk, seat]);
-    for (const item of obstacles) {
+    for (const item of [room.podium, ...obstacles]) {
       const error = placementError(item, obstacles, room, robot);
       if (error) return error;
     }
     return '';
+  }
+
+  function restoreLayout(savedLayout) {
+    if (typeof savedLayout !== 'string') return;
+    let layout;
+    try {
+      layout = JSON.parse(savedLayout);
+    } catch {
+      return;
+    }
+    if (!layout || typeof layout !== 'object') return;
+    const { rows, columns, seats, studentCount, deskColor, deskDragMode, podium } = layout;
+    const validPosition = point => point && Number.isFinite(point.x) && Number.isFinite(point.z);
+    const validPositions = (positions, { min, max }) => Array.isArray(positions) &&
+      positions.length >= min && positions.length <= max && positions.every(validPosition);
+    const validColor = color => typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color);
+    const validSeat = seat => seat && (seat.kind === 'chair' || seat.kind === 'stool') &&
+      validColor(seat.color) && Number.isFinite(seat.dx) && Number.isFinite(seat.dz);
+    if ((podium !== undefined && !validPosition(podium)) ||
+        !validPositions(rows, rowCountField) || !validPositions(columns, columnCountField) ||
+        !Array.isArray(seats) || seats.length !== rows.length ||
+        !seats.every(row => Array.isArray(row) && row.length === columns.length && row.every(validSeat)) ||
+        !Number.isInteger(studentCount) || studentCount < 0 || studentCount > rows.length * columns.length ||
+        !validColor(deskColor) || (deskDragMode !== 'rows' && deskDragMode !== 'columns') ||
+        !roomFields.every(({ key, min, max }) => Number.isFinite(layout[key]) && layout[key] >= min && layout[key] <= max)) {
+      return;
+    }
+    if (!layoutError(layout, furniturePositions(layout), classroomGeometry(layout), classroomStart)) return layout;
   }
 
   function fitSeating(next, robot) {
@@ -208,7 +275,7 @@
         const candidate = { ...next, roomWidth, roomDepth: Math.max(next.roomDepth, requiredDepth), rows };
         const placements = furniturePositions(candidate);
         if (!layoutError(candidate, placements, classroomGeometry(candidate), robot)) return candidate;
-        // A deeper room also moves the podium and teacher towards the front wall.
+        // A deeper room also moves the teacher and the default podium towards the front wall.
         if (candidate.roomDepth < roomDepthField.max) {
           candidate.roomDepth = roomDepthField.max;
           if (!layoutError(candidate, placements, classroomGeometry(candidate), robot)) return candidate;
@@ -305,7 +372,9 @@
     };
   }
 
-  window.mountClassroomSimulator = function mountClassroomSimulator(container, initialMode = 'english', onActionsClosed, onWave) {
+  window.mountClassroomSimulator = function mountClassroomSimulator(
+    container, initialMode = 'english', onActionsClosed, onWave, { savedLayout, onLayoutChange } = {}
+  ) {
     const state = {
       mode: initialMode,
       rx: classroomStart.x,
@@ -313,13 +382,6 @@
       ry: Math.PI, // facing -Z (toward smartboard & students)
       targetX: null,
       targetZ: null,
-      keys: { up: false, down: false, left: false, right: false },
-      stepPulse: 0,
-      stepDir: 0,
-      turnPulse: 0,
-      turnDir: 0,
-      sidePulse: 0,
-      sideDir: 0,
       pose: '',
       poseTime: 0,
       resetMotion: true,
@@ -368,6 +430,7 @@
           </div>
           <aside id="classroom-layout" class="classroom-layout" aria-label="教室布置" hidden>
             <div class="classroom-layout-scroll">
+              <p>在画面中拖动讲台以调整位置。</p>
               <form id="classroom-grid">
                 <section class="classroom-capacity" aria-labelledby="classroom-capacity-heading">
                   <h2 id="classroom-capacity-heading">座位数量（当前 <span id="classroom-seat-count"></span> 个）</h2>
@@ -416,57 +479,75 @@
     const layoutScroll = layoutPanel.querySelector('.classroom-layout-scroll');
     const layoutToggle = container.querySelector('#classroom-layout-toggle');
     let camMode = 'overview';
-    const horizontal = {
-      left: { held: false, timer: undefined },
-      right: { held: false, timer: undefined },
-    };
-    const doublePressMs = 280;
+    const held = new Map();
+    let direction = null;
+    let pendingTurn = null;
+    let pulse = null;
+    let flashTimer;
+    let forwardSpeed = 0, sideSpeed = 0, turnSpeed = 0;
 
     function flashRemote() {
       state.remoteFlash = 0.35;
       ledEl?.classList.add('on');
-      setTimeout(() => ledEl?.classList.remove('on'), 220);
+      clearTimeout(flashTimer);
+      flashTimer = setTimeout(() => ledEl?.classList.remove('on'), 220);
     }
 
-    function pressHorizontal(dir) {
-      const input = horizontal[dir];
-      if (input.held || !actions.hidden || !layoutPanel.hidden) return;
-      input.held = true;
+    function clearPendingTurn() {
+      if (pendingTurn) clearTimeout(pendingTurn.timer);
+      pendingTurn = null;
+    }
+
+    function pressDirection(dir, source) {
+      if (held.has(source) || !actions.hidden || !layoutPanel.hidden) return false;
+      held.set(source, dir);
       state.targetX = state.targetZ = null;
-      const sign = dir === 'left' ? 1 : -1;
-      if (input.timer !== undefined) {
-        clearTimeout(input.timer);
-        input.timer = undefined;
-        state.turnPulse = 0;
-        state.sideDir = sign;
-        state.sidePulse = 0.31;
-      } else {
-        // Wait for the second press before choosing between turning and sidestepping.
-        input.timer = setTimeout(() => {
-          input.timer = undefined;
-          if (input.held) state.keys[dir] = true;
-          else {
-            state.turnDir = sign;
-            state.turnPulse = 0.32;
-          }
-        }, doublePressMs);
-      }
       flashRemote();
+      if (held.size > 1) {
+        if (direction !== dir) {
+          direction = pulse = null;
+          clearPendingTurn();
+        }
+        return true;
+      }
+      pulse = null;
+      direction = dir;
+      const now = performance.now();
+      const doubleTap = pendingTurn?.dir === dir && now <= pendingTurn.deadline;
+      clearPendingTurn();
+      if (doubleTap) {
+        direction = null;
+        pulse = { axis: 'side', speed: turnSign(dir) * bumiSideSpeed, remaining: 0.37 };
+      } else if (isTurn(dir)) {
+        // A held button commits early. Only a released tap needs the full double-tap window.
+        pendingTurn = { dir, deadline: now + doublePressMs, timer: setTimeout(clearPendingTurn, turnHoldMs) };
+      }
+      return true;
     }
 
-    function releaseHorizontal(dir) {
-      horizontal[dir].held = false;
-      state.keys[dir] = false;
+    function releaseDirection(source) {
+      if (!held.delete(source) || held.size || !direction) return;
+      const dir = direction;
+      direction = null;
+      if (pendingTurn) {
+        const { deadline } = pendingTurn;
+        clearTimeout(pendingTurn.timer);
+        pendingTurn.timer = setTimeout(() => {
+          pendingTurn = null;
+          pulse = { axis: 'turn', speed: turnSign(dir) * bumiTurnSpeed, remaining: 0.25 };
+        }, Math.max(0, deadline - performance.now()));
+      } else {
+        // The confirmed command can end before its first render. Preserve a small impulse.
+        if (isTurn(dir) && turnSpeed === 0) turnSpeed = turnSign(dir) * bumiTurnSpeed * 0.18;
+        if (!isTurn(dir) && forwardSpeed === 0) forwardSpeed = strideSpeed(dir) * 0.18;
+      }
     }
 
     function stopInput() {
-      for (const dir of ['left', 'right']) {
-        clearTimeout(horizontal[dir].timer);
-        horizontal[dir].timer = undefined;
-        releaseHorizontal(dir);
-      }
-      state.keys.up = state.keys.down = false;
-      state.stepPulse = state.turnPulse = state.sidePulse = 0;
+      held.clear();
+      clearPendingTurn();
+      direction = pulse = null;
+      forwardSpeed = sideSpeed = turnSpeed = 0;
       state.targetX = state.targetZ = null;
     }
 
@@ -491,31 +572,20 @@
     // The on-screen controller also supports a short press and press-and-hold.
     container.querySelectorAll('[data-rc-dir]').forEach(btn => {
       const dir = btn.dataset.rcDir;
-      const start = e => {
+      btn.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || !pressDirection(dir, e.pointerId)) return;
         e.preventDefault();
-        if (dir in horizontal) {
-          pressHorizontal(dir);
-          return;
-        }
-        if (!actions.hidden || !layoutPanel.hidden) return;
-        state.targetX = state.targetZ = null;
-        state.keys[dir] = true;
-        state.stepPulse = Math.max(state.stepPulse, 0.31);
-        state.stepDir = dir === 'up' ? 1 : -1;
-        flashRemote();
-      };
-      const stop = () => {
-        if (dir in horizontal) releaseHorizontal(dir);
-        else state.keys[dir] = false;
-      };
-      btn.addEventListener('pointerdown', start);
-      btn.addEventListener('pointerup', stop);
-      btn.addEventListener('pointerleave', stop);
-      btn.addEventListener('pointercancel', stop);
+        btn.setPointerCapture(e.pointerId);
+      });
+      btn.addEventListener('pointerup', e => releaseDirection(e.pointerId));
+      for (const type of ['pointercancel', 'lostpointercapture']) {
+        btn.addEventListener(type, e => { if (held.has(e.pointerId)) stopInput(); });
+      }
       btn.addEventListener('click', e => {
-        if (e.detail === 0) {
-          start(e);
-          stop();
+        // Keyboard and assistive technology activate buttons without pointer events.
+        if (e.detail === 0 && pressDirection(dir, btn)) {
+          releaseDirection(btn);
+          if (!isTurn(dir) && !held.size) pulse = { axis: 'forward', speed: strideSpeed(dir), remaining: 0.15 };
         }
       });
     });
@@ -540,27 +610,15 @@
     });
 
     const onKeyDown = e => {
-      if (e.altKey || e.ctrlKey || e.metaKey || e.target.matches('input,textarea,select')) return;
-      const map = { ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right' };
-      const dir = map[e.code];
+      if (e.altKey || e.ctrlKey || e.metaKey || e.target.matches?.('input,textarea,select')) return;
+      const dir = directionKeys[e.code];
       if (!dir || !actions.hidden || !layoutPanel.hidden) return;
       const rect = stageEl.getBoundingClientRect();
       if (rect.bottom < 0 || rect.top > window.innerHeight) return;
       e.preventDefault();
-      if (dir in horizontal) {
-        if (!e.repeat) pressHorizontal(dir);
-        return;
-      }
-      state.targetX = state.targetZ = null;
-      state.keys[dir] = true;
-      flashRemote();
+      if (!e.repeat) pressDirection(dir, e.code);
     };
-    const onKeyUp = e => {
-      const map = { ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right' };
-      const dir = map[e.code];
-      if (dir in horizontal) releaseHorizontal(dir);
-      else if (dir) state.keys[dir] = false;
-    };
+    const onKeyUp = e => releaseDirection(e.code);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
 
@@ -694,7 +752,7 @@
           }
           limbGeometries.set(key, geometry);
         }
-        part(parent, geometry, mat(color));
+        return part(parent, geometry, mat(color));
       }
 
       function headGeometry(hair, style) {
@@ -755,7 +813,8 @@
       }
 
       // Upper-primary pupils are about 1.4 classroom units tall with their legs straight.
-      const studentHipHeight = 0.452;
+      const studentHipHeight = seatHeight + 0.052;
+      const studentRestArmPitch = -0.065;
       const studentShirt = moldedShell([
         [-0.035, 0.101, 0.070], [0.005, 0.133, 0.089], [0.079, 0.126, 0.081],
         [0.179, 0.131, 0.086], [0.261, 0.154, 0.095, 0.004],
@@ -771,8 +830,9 @@
           const x = side * 0.084;
           const knee = [x * 1.18, 0.391, 0.356], ankle = [x * 1.23, 0.034, 0.388];
           clothedLimb(body, trousers, [[x, studentHipHeight, 0.010], [x, 0.429, 0.168], knee,
-            [ankle[0], 0.225, 0.386], ankle], 0.061);
+            [ankle[0], 0.225, 0.386], ankle], 0.061).name = 'student-leg';
           const foot = part(body, humanShoe, mat(0x27313e), ankle[0], 0, ankle[2]);
+          foot.name = 'student-shoe';
           foot.scale.set(1.07, 1.06, 1.09);
           foot.rotation.y = side * 0.07;
         }
@@ -791,11 +851,12 @@
         function studentArm(side) {
           const arm = new T.Group();
           arm.position.set(side * 0.150, 0.339, 0.004);
+          arm.rotation.x = studentRestArmPitch;
           torso.add(arm);
           const elbow = [side * 0.034, -0.183, 0.075];
           const wrist = [side * 0.015, -0.109, 0.268];
           clothedLimb(arm, profile.shirt, [[-side * 0.016, 0.018, -0.006],
-            [side * 0.022, -0.081, 0.018], elbow, [side * 0.021, -0.114, 0.177], wrist], 0.053);
+            [side * 0.022, -0.081, 0.018], elbow, [side * 0.021, -0.114, 0.177], wrist], 0.053).name = 'student-sleeve';
           const grip = new T.Group();
           grip.position.set(wrist[0], -0.112, 0.291);
           arm.add(grip);
@@ -817,7 +878,7 @@
         return { torso, head, rArm: studentArm(-1), lArm: studentArm(1) };
       }
 
-      let layout = defaultLayout();
+      let layout = restoreLayout(savedLayout) ?? defaultLayout();
       let room = classroomGeometry(layout);
       let placements = furniturePositions(layout);
       const { roomWidth, roomDepth } = layout;
@@ -890,6 +951,7 @@
       // Teacher's wooden podium on front-left + spare mask prop
       const podium = new T.Group();
       podium.name = 'classroom-podium';
+      podium.userData.furniture = { kind: 'podium' };
       scene.add(podium);
       addBox(podium, 0xb57c49, 0, 0.52, 0, 1.05, 1.04, 0.62);
       addBox(podium, 0xd49b66, 0, 1.06, 0, 1.14, 0.07, 0.70);
@@ -934,32 +996,41 @@
         const d = { ...studentProfiles[idx % studentProfiles.length], shy: row === 1 && column === 1 };
         const dg = new T.Group();
 
-        // Desk steel legs + wood desktop + book cubby
+        // Keep the cubby shallow and set it back from the pupil's knees.
+        const desktopThickness = 0.04;
+        const deskUnderside = desktopHeight - desktopThickness;
         for (const lx of [-0.38, 0.38]) {
-          for (const lz of [-0.22, 0.22]) addCyl(dg, 0x64748b, lx, 0.31, lz, 0.025, 0.62);
+          for (const lz of [-0.22, 0.22]) addCyl(dg, 0x64748b, lx, deskUnderside / 2, lz, 0.025, deskUnderside);
         }
-        addBox(dg, 0x94a3b8, 0, 0.53, 0.02, 0.78, 0.11, 0.46);
-        const deskTop = addBox(dg, 0xdba670, 0, 0.62, 0, 2 * deskSize.halfX, 0.05, 2 * deskSize.halfZ);
+        const cubbyHeight = 0.075;
+        addBox(dg, 0x94a3b8, 0, deskUnderside - cubbyHeight / 2, -0.035, 0.78, cubbyHeight, 0.35).name = 'desk-cubby';
+        const deskTop = addBox(dg, 0xdba670, 0, desktopHeight - desktopThickness / 2, 0,
+          2 * deskSize.halfX, desktopThickness, 2 * deskSize.halfZ);
         deskTop.name = 'desk-surface';
         deskTop.material = deskMaterial;
         // Open white notebook & colorful pencil case on desk
-        addBox(dg, 0xffffff, -0.08, 0.655, 0.05, 0.34, 0.015, 0.24);
-        addBox(dg, d.shy ? 0x60a5fa : (idx % 2 ? 0xf472b6 : 0x34d399), 0.24, 0.665, -0.06, 0.20, 0.04, 0.09);
+        addBox(dg, 0xffffff, -0.08, desktopHeight + 0.0075, 0.01, 0.34, 0.015, 0.24);
+        addBox(dg, d.shy ? 0x60a5fa : (idx % 2 ? 0xf472b6 : 0x34d399), 0.24, desktopHeight + 0.02, -0.06, 0.20, 0.04, 0.09);
 
         // The backrest is optional. The chair and stool share the same seat and legs.
         const seatGroup = new T.Group();
+        const seatThickness = 0.035;
+        const seatUnderside = seatHeight - seatThickness;
         for (const lx of [-0.20, 0.20]) {
-          for (const lz of [-0.16, 0.16]) addCyl(seatGroup, 0x64748b, lx, 0.19, lz, 0.022, 0.38);
+          for (const lz of [-0.145, 0.145]) addCyl(seatGroup, 0x64748b, lx, seatUnderside / 2, lz, 0.022, seatUnderside);
         }
-        const seatTop = addBox(seatGroup, 0xc68b53, 0, 0.38, 0, 2 * seatSize.halfX, 0.04, 2 * seatSize.halfZ);
+        const seatTop = addBox(seatGroup, 0xc68b53, 0, seatHeight - seatThickness / 2, 0,
+          2 * seatSize.halfX, seatThickness, 2 * seatSize.halfZ);
         seatTop.name = 'seat-surface';
         seatTop.material = seatTop.material.clone();
         const backrest = new T.Group();
         backrest.name = 'seat-backrest';
         seatGroup.add(backrest);
-        const backPanel = addBox(backrest, 0xc68b53, 0, 0.64, 0.18, 0.44, 0.26, 0.04);
+        const backPanel = addBox(backrest, 0xc68b53, 0, 0.63, 0.145, 0.44, 0.25, 0.035);
         backPanel.material = seatTop.material;
-        for (const lx of [-0.19, 0.19]) addBox(backrest, 0x64748b, lx, 0.46, 0.17, 0.025, 0.15, 0.025);
+        for (const lx of [-0.19, 0.19]) {
+          addBox(backrest, 0x64748b, lx, seatHeight + 0.07, 0.145, 0.025, 0.16, 0.025);
+        }
 
         const sg = new T.Group();
         sg.name = 'seated-student';
@@ -983,7 +1054,7 @@
         const colors = landmarkColors[`${row}:${column}`];
         const landmark = colors ? addLandmarkMini(dg, ...colors) : null;
         if (landmark) landmark.visible = state.mode === 'english';
-        const scroll = addCyl(dg, 0xfef3c7, 0.18, 0.665, 0.12, 0.025, 0.24);
+        const scroll = addCyl(dg, 0xfef3c7, 0.18, desktopHeight + 0.025, 0.12, 0.025, 0.24);
         scroll.name = 'chinese-scroll';
         scroll.rotation.z = Math.PI / 2;
         scroll.visible = state.mode === 'chinese';
@@ -1038,7 +1109,7 @@
       function addLandmarkMini(deskGroup, color, roof) {
         const g = new T.Group();
         g.name = 'english-landmark';
-        g.position.set(0, 0.65, -0.18);
+        g.position.set(0, desktopHeight, -0.18);
         addBox(g, color, 0, 0.06, 0, 0.14, 0.12, 0.12);
         const cone = new T.Mesh(new T.ConeGeometry(0.11, 0.09, 4), mat(roof));
         cone.position.set(0, 0.16, 0);
@@ -1128,6 +1199,10 @@
       signalRing.position.y = 0.020;
       teacherRemote.add(signalRing);
 
+      function positionPodium({ x, z }) {
+        podium.position.set(x, 0, z);
+      }
+
       let displayedRoom;
       function renderRoom(next) {
         displayedRoom = next;
@@ -1145,7 +1220,7 @@
         for (const panel of sidePanels) panel.scale.z = floor.scale.z;
         door.position.z = -halfDepth + 1.25;
         windows.forEach((item, index) => { item.position.z = (index - 1) * 2.4 * floor.scale.z / roomDepthField.value; });
-        podium.position.set(podiumPosition.x, 0, podiumPosition.z);
+        positionPodium(podiumPosition);
         teacher.position.set(teacherPosition.x, 0, teacherPosition.z);
 
         const shadowScale = Math.max(1, next.viewScale);
@@ -1532,24 +1607,23 @@
         };
       }
 
+      function projectedFoot(leg, travel, sideTravel, yawTravel) {
+        const middleYaw = state.ry + yawTravel / 2;
+        return stanceFoot(leg,
+          state.rx + Math.sin(middleYaw) * travel + Math.cos(middleYaw) * sideTravel,
+          state.rz + Math.cos(middleYaw) * travel - Math.sin(middleYaw) * sideTravel,
+          state.ry + yawTravel);
+      }
+
       function startStep(leg, forward, lateral, turn, moving) {
-        const duration = moving ? 0.32 : 0.22;
-        // Place the foot slightly ahead of the hip so it can remain planted
-        // while the next foot swings. A short remote pulse has a known end.
-        let horizon = duration + 0.10;
-        if (lateral) horizon = Math.min(horizon, Math.max(0, state.sidePulse));
-        if (state.turnPulse > 0) horizon = Math.min(horizon, state.turnPulse);
-        if (state.stepPulse > 0 && !state.keys.up && !state.keys.down) {
-          horizon = Math.min(horizon, state.stepPulse);
-        }
-        const middleYaw = state.ry + turn * horizon / 2;
+        const duration = moving ? 0.30 : 0.20;
+        // Land ahead of the hips so the support foot can stay planted through
+        // the next step. A discrete tap or side step has a known travel limit.
+        const horizon = Math.min(duration + 0.08, (pulse?.remaining ?? Infinity) + driveStopTime / 2);
         swing = {
-          leg, duration, elapsed: 0,
+          leg, duration, elapsed: 0, moving,
           from: { ...leg.foot },
-          to: stanceFoot(leg,
-            state.rx + (Math.sin(middleYaw) * forward + Math.cos(middleYaw) * lateral) * horizon,
-            state.rz + (Math.cos(middleYaw) * forward - Math.sin(middleYaw) * lateral) * horizon,
-            state.ry + turn * horizon),
+          to: projectedFoot(leg, forward * horizon, lateral * horizon, turn * horizon),
           height: forward ? 0.045 : moving ? 0.032 : 0.023,
         };
       }
@@ -1559,10 +1633,27 @@
         return Math.hypot(rest.x - leg.foot.x, rest.z - leg.foot.z, 0.075 * (rest.yaw - leg.foot.yaw));
       }
 
-      function advanceFeet(dt, forward, lateral, turn, moving) {
+      function advanceFeet(dt, forward, lateral, turn, command) {
+        const moving = Boolean(command.forward || command.side || command.turn);
+        if (swing?.moving && !moving) {
+          // Finish the airborne step under the braking body, then gather the support foot.
+          const { leg, duration, elapsed } = swing;
+          const brakeDistance = (speed, max, time) => speed * Math.abs(speed) / max * time / 2;
+          const to = projectedFoot(leg, brakeDistance(forward, bumiForwardSpeed, driveStopTime),
+            brakeDistance(lateral, bumiSideSpeed, driveStopTime),
+            brakeDistance(turn, bumiTurnSpeed, turnStopTime));
+          const repositioning = Math.hypot(to.x - leg.foot.x, to.z - leg.foot.z,
+            0.075 * (to.yaw - leg.foot.yaw)) > 0.015;
+          swing = {
+            leg, duration: T.MathUtils.clamp(duration - elapsed, 0.09, 0.20), elapsed: 0,
+            from: { ...leg.foot }, to, settling: true,
+            height: repositioning ? Math.max(0, 0.023 - leg.foot.lift) : 0,
+          };
+        }
         if (!swing && moving) {
-          const direction = lateral || turn;
-          startStep(nextLeg ?? legs[direction < 0 ? 1 : 0], forward, lateral, turn, true);
+          const turnDirection = command.side || command.turn;
+          startStep(nextLeg ?? legs[turnDirection < 0 ? 1 : 0],
+            (forward + command.forward) / 2, (lateral + command.side) / 2, (turn + command.turn) / 2, true);
         } else if (!swing) {
           const leftDistance = restDistance(legs[0]);
           const rightDistance = restDistance(legs[1]);
@@ -1580,7 +1671,7 @@
         leg.foot.x = T.MathUtils.lerp(from.x, to.x, travel);
         leg.foot.z = T.MathUtils.lerp(from.z, to.z, travel);
         leg.foot.yaw = T.MathUtils.lerp(from.yaw, to.yaw, travel);
-        leg.foot.lift = swing.height * lift ** 2;
+        leg.foot.lift = swing.height * lift ** 2 + (swing.settling ? from.lift * (1 - travel) : 0);
         if (progress === 1) {
           swing = null;
           nextLeg = legs[leg.side > 0 ? 1 : 0];
@@ -1607,17 +1698,18 @@
           .invert().multiply(footYaw);
       }
 
-      function animateBumi(dt, forward, lateral, turn) {
+      function animateBumi(dt, forward, lateral, turn, command) {
         if (state.resetMotion) {
           for (const leg of legs) Object.assign(leg.foot, stanceFoot(leg));
           swing = nextLeg = null;
         }
         const moving = Boolean(forward || lateral || turn);
         if (moving && state.pose) startPose('');
-        const transfer = advanceFeet(dt, forward, lateral, turn, moving);
-        let shift = -transfer * 0.023;
+        const preparingTurn = direction && pendingTurn ? turnSign(direction) : 0;
+        const transfer = advanceFeet(dt, forward, lateral, turn, command);
+        let shift = -transfer * 0.023 - preparingTurn * 0.012;
         let bodyHeight = -0.006 - Math.abs(transfer) * 0.013;
-        let bodyPitch = 0;
+        let bodyPitch = forward * 0.08;
         let waistYaw = transfer * 0.055 + turn * 0.035;
         let waistRoll = 0;
         const armSwing = transfer * forward * 0.22;
@@ -1831,8 +1923,12 @@
       });
 
       const currentRobot = () => ({ x: state.rx, z: state.rz });
-      function report(message) {
-        if (layoutStatus.textContent !== message) layoutStatus.textContent = message;
+      let layoutMessage = '';
+      let saveFailed = false;
+      function report(message = layoutMessage) {
+        layoutMessage = message;
+        const status = saveFailed ? `${message}布局未能保存到本机。` : message;
+        if (layoutStatus.textContent !== status) layoutStatus.textContent = status;
       }
       let selectedSeat = 0;
       let drag = null;
@@ -1849,6 +1945,7 @@
         gridForm.elements.columnCount.value = layout.columns.length;
         for (const { key } of layoutFields) gridForm.elements.namedItem(key).value = layout[key];
         gridForm.elements.deskColor.value = layout.deskColor;
+        gridForm.elements.deskDragMode.value = layout.deskDragMode;
       }
 
       function syncSeatOptions() {
@@ -1907,9 +2004,12 @@
         if (resized) {
           renderRoom(room);
           frameOverview(!layoutPanel.hidden);
+        } else {
+          positionPodium(room.podium);
         }
         selectSeat(selectedSeat);
         report(message);
+        onLayoutChange?.(layout);
         return true;
       }
 
@@ -1963,7 +2063,7 @@
       function previewDrag(event) {
         aimRay(event);
         const point = raycaster.ray.intersectPlane(ground, groundHit);
-        const { index, group, groupIndex, edge, originX, originZ } = drag;
+        const { kind, index, group, groupIndex, edge, originX, originZ } = drag;
         drag.preview = null;
         if (!point) {
           report('请将指针拖向教室地面。');
@@ -1975,6 +2075,15 @@
         if (edge) {
           const delta = edge.axis === 'x' ? dx : dz;
           next = layoutWithRoomSize(edge.field, layout[edge.field.key] + 2 * edge.direction * delta);
+        } else if (kind === 'podium') {
+          const { x, z } = room.podium;
+          const position = { x: rounded(x + dx), z: rounded(z + dz) };
+          if (position.x === rounded(x) && position.z === rounded(z)) {
+            positionPodium(room.podium);
+            report('');
+            return;
+          }
+          next = { ...layout, podium: position };
         } else if (group) {
           const offsets = layout[group].slice();
           const { x, z } = offsets[groupIndex];
@@ -1986,13 +2095,15 @@
           next = layoutWithSeat(index, { dx: rounded(seat.dx + dx), dz: rounded(seat.dz + dz) });
         }
         const preview = furniturePositions(next);
-        const previewRoom = edge ? classroomGeometry(next) : room;
+        const previewRoom = edge || kind === 'podium' ? classroomGeometry(next) : room;
         const error = layoutError(next, preview, previewRoom, currentRobot());
         if (!error) {
           drag.preview = next;
           if (edge) {
             renderRoom(previewRoom);
             gridForm.elements.namedItem(edge.field.key).value = next[edge.field.key];
+          } else if (kind === 'podium') {
+            positionPodium(previewRoom.podium);
           } else {
             positionFurniture(preview);
             if (group) showGroupMarkers(preview, group, groupIndex);
@@ -2003,16 +2114,18 @@
 
       function finishDrag(commit = false) {
         if (!drag) return;
-        const { index, group, groupIndex, edge, pointerId, preview } = drag;
+        const { kind, index, group, groupIndex, edge, pointerId, preview } = drag;
         drag = null;
         if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
         stageEl.classList.remove('classroom-furniture-dragging');
         groupMarkers.forEach(marker => { marker.visible = false; });
         selectedRing.visible = !layoutPanel.hidden;
         if (controls) controls.enabled = true;
-        const message = edge ? '教室尺寸已更新。' : group
-          ? `第 ${groupIndex + 1} ${group === 'rows' ? '行' : '列'}桌椅已移动。`
-          : `${index + 1} 号座位已更新。`;
+        let message;
+        if (edge) message = '教室尺寸已更新。';
+        else if (kind === 'podium') message = '讲台已移动。';
+        else if (group) message = `第 ${groupIndex + 1} ${group === 'rows' ? '行' : '列'}桌椅已移动。`;
+        else message = `${index + 1} 号座位已更新。`;
         if (commit && preview && applyLayout(preview, message)) {
           if (group === 'rows') syncRowSpacing();
           return;
@@ -2020,6 +2133,8 @@
         if (edge) {
           renderRoom(room);
           gridForm.elements.namedItem(edge.field.key).value = layout[edge.field.key];
+        } else if (kind === 'podium') {
+          positionPodium(room.podium);
         } else positionFurniture(placements);
         if (!commit) report('已取消拖动。');
       }
@@ -2136,6 +2251,10 @@
 
       layoutToggle.disabled = false;
       layoutToggle.addEventListener('click', () => setEditing(layoutPanel.hidden));
+      gridForm.elements.deskDragMode.addEventListener('change', event => {
+        layout = { ...layout, deskDragMode: event.target.value };
+        onLayoutChange?.(layout);
+      });
       bindLayoutForm(gridForm, () => {
         const fields = gridForm.elements;
         const rowCount = fields.rowCount.valueAsNumber;
@@ -2216,7 +2335,11 @@
           const picked = furnitureAtPointer();
           if (!picked || !raycaster.ray.intersectPlane(ground, groundHit)) return;
           const { index, kind } = picked;
-          const group = kind === 'desk' ? gridForm.elements.deskDragMode.value : null;
+          if (kind === 'podium') {
+            startDrag(e, picked);
+            return;
+          }
+          const group = kind === 'desk' ? layout.deskDragMode : null;
           const { rowIndex, columnIndex } = placements[index];
           const groupIndex = group === 'rows' ? rowIndex : columnIndex;
           selectSeat(index);
@@ -2284,7 +2407,8 @@
 
       syncSceneMode = () => {
         cancelDrag();
-        resetRobot(startPosition());
+        const start = startPosition();
+        resetRobot(blocked(start.x, start.z) ? classroomStart : start);
         if (!actions.hidden) showActions(false);
         furniture.forEach(({ landmark, scroll }) => {
           if (landmark) landmark.visible = state.mode === 'english';
@@ -2308,7 +2432,7 @@
         }
         if (state.mode === 'math') {
           for (const c of mathCones) {
-            if (Math.hypot(nx - c.x, nz - c.z) < 0.25) return 'cone';
+            if (Math.hypot(nx - c.x, nz - c.z) < mathConeClearance) return 'cone';
           }
         }
         return '';
@@ -2338,6 +2462,7 @@
           controls.update();
         }
       }
+      frameOverview(false);
 
       let prevTime = performance.now();
       let movementHit = '';
@@ -2382,32 +2507,18 @@
 
       function animate(now) {
         if (paused) return;
-        const dt = Math.min(0.05, (now - prevTime) * 0.001);
+        const dt = Math.min(0.10, Math.max(0, (now - prevTime) * 0.001));
         prevTime = now;
         const sec = now * 0.001;
 
-        // Movement & Turning
-        let moveVel = 0;
-        let turnVel = 0;
-        let sideVel = 0;
-        if (state.keys.up !== state.keys.down) moveVel = state.keys.up ? bumiForwardSpeed : -bumiBackwardSpeed;
-        if (state.stepPulse > 0) {
-          state.stepPulse -= dt;
-          moveVel = state.stepDir > 0 ? bumiForwardSpeed : -bumiBackwardSpeed;
+        const command = { forward: 0, side: 0, turn: 0 };
+        if (pulse) command[pulse.axis] = pulse.speed;
+        else if (direction && !pendingTurn) {
+          if (isTurn(direction)) command.turn = turnSign(direction) * bumiTurnSpeed;
+          else command.forward = strideSpeed(direction);
         }
-        if (state.keys.left) turnVel += bumiTurnSpeed;
-        if (state.keys.right) turnVel -= bumiTurnSpeed;
-        if (state.turnPulse > 0) {
-          state.turnPulse -= dt;
-          turnVel = state.turnDir * bumiTurnSpeed;
-        }
-        if (state.sidePulse > 0) {
-          state.sidePulse -= dt;
-          sideVel = state.sideDir * bumiSideSpeed;
-          turnVel = 0;
-        }
-
-        if (state.targetX !== null && state.targetZ !== null) {
+        const navigating = state.targetX !== null && state.targetZ !== null;
+        if (navigating) {
           clickRing.position.set(state.targetX, 0.012, state.targetZ);
           clickRing.material.opacity = 0.7;
           const dx = state.targetX - state.rx;
@@ -2420,31 +2531,48 @@
             let diff = desiredYaw - state.ry;
             while (diff > Math.PI) diff -= Math.PI * 2;
             while (diff < -Math.PI) diff += Math.PI * 2;
-            if (Math.abs(diff) > 0.18) turnVel = Math.sign(diff) * bumiTurnSpeed;
-            else moveVel = bumiForwardSpeed;
+            if (Math.abs(diff) > 0.18) command.turn = Math.sign(diff) * bumiTurnSpeed;
+            else command.forward = bumiForwardSpeed;
           }
         } else {
           clickRing.material.opacity = 0;
         }
 
-        const speed = Math.hypot(moveVel, sideVel);
-        if (speed > bumiForwardSpeed) {
-          moveVel *= bumiForwardSpeed / speed;
-          sideVel *= bumiForwardSpeed / speed;
+        let travel, sideTravel, yawChange;
+        if (navigating) {
+          forwardSpeed = command.forward;
+          sideSpeed = 0;
+          turnSpeed = command.turn;
+          travel = forwardSpeed * dt;
+          sideTravel = 0;
+          yawChange = turnSpeed * dt;
+        } else {
+          const commandTime = Math.min(dt, pulse?.remaining ?? dt);
+          const strideLimit = (command.forward || forwardSpeed) < 0 ? bumiBackwardSpeed : bumiForwardSpeed;
+          const forward = rampSpeed(forwardSpeed, command.forward, dt, strideLimit, driveStartTime, driveStopTime, commandTime);
+          const side = rampSpeed(sideSpeed, command.side, dt, bumiSideSpeed, driveStartTime, driveStopTime, commandTime);
+          const turn = rampSpeed(turnSpeed, command.turn, dt, bumiTurnSpeed, turnStartTime, turnStopTime, commandTime);
+          forwardSpeed = forward.next;
+          sideSpeed = side.next;
+          turnSpeed = turn.next;
+          travel = forward.travel;
+          sideTravel = side.travel;
+          yawChange = turn.travel;
         }
-        state.ry += turnVel * dt;
+        const middleYaw = state.ry + yawChange / 2;
+        state.ry += yawChange;
         let hit = '';
-        if (moveVel || sideVel) {
-          const sine = Math.sin(state.ry), cosine = Math.cos(state.ry);
-          const nx = state.rx + (sine * moveVel + cosine * sideVel) * dt;
-          const nz = state.rz + (cosine * moveVel - sine * sideVel) * dt;
+        if (travel || sideTravel) {
+          const sine = Math.sin(middleYaw), cosine = Math.cos(middleYaw);
+          const nx = state.rx + sine * travel + cosine * sideTravel;
+          const nz = state.rz + cosine * travel - sine * sideTravel;
           hit = blocked(nx, nz);
           if (!hit) {
             state.rx = nx;
             state.rz = nz;
           } else {
             state.targetX = state.targetZ = null;
-            moveVel = sideVel = 0;
+            forwardSpeed = sideSpeed = command.forward = command.side = 0;
             if (hit !== movementHit && (hit === 'cone' || hit === 'furniture')) startPose('tilt');
           }
         }
@@ -2452,7 +2580,8 @@
 
         bumi.position.set(state.rx, 0, state.rz);
         bumi.rotation.y = state.ry;
-        animateBumi(dt, moveVel, sideVel, turnVel);
+        animateBumi(dt, forwardSpeed, sideSpeed, turnSpeed, command);
+        if (pulse && (pulse.remaining -= dt) <= 0) pulse = null;
 
         // Check proximity to students (especially SHY student!) & math star goal
         let nearShy = false;
@@ -2468,14 +2597,15 @@
             shySpotRing.material.color.setHex(active ? 0xeab308 : 0xa855f7);
             shySpotRing.scale.setScalar(1 + Math.sin(sec * 3.5) * 0.08);
             drawShyBubble(st.bubble, active);
-            // Shy student sits hunched looking down until Bumi approaches at eye level -> sits up & holds out pencil!
-            const targetLean = active ? 0.03 : 0.10;
+            // The shy pupil looks down at the desk, then straightens to hold out the pencil.
+            const targetLean = active ? 0.015 : 0.03;
             const targetHeadPitch = active ? -0.06 : 0.28;
-            const targetArmLift = active ? -0.75 + Math.sin(sec * 4) * 0.08 : -0.10;
+            const restPitch = studentRestArmPitch - targetLean * 1.6;
+            const targetArmLift = active ? -0.75 + Math.sin(sec * 4) * 0.08 : restPitch;
             st.torso.rotation.x += (targetLean - st.torso.rotation.x) * 0.1;
             st.head.rotation.x += (targetHeadPitch - st.head.rotation.x) * 0.1;
             st.rArm.rotation.x += (targetArmLift - st.rArm.rotation.x) * 0.12;
-            st.lArm.rotation.x += ((active ? 0 : -0.10) - st.lArm.rotation.x) * 0.12;
+            st.lArm.rotation.x += (restPitch - st.lArm.rotation.x) * 0.12;
             if (active) {
               st.head.rotation.y = Math.max(-0.6, Math.min(0.6, Math.atan2(-fromStudentX, -fromStudentZ) * 0.4));
             } else {
@@ -2485,9 +2615,9 @@
             // Other kids turn head gently toward Bumi when nearby & cheer when Bumi dances!
             const watch = dist < 2.2 ? Math.max(-0.5, Math.min(0.5, -fromStudentX * 0.25)) : 0;
             st.head.rotation.y += (watch - st.head.rotation.y) * 0.08;
-            const cheer = state.pose === 'dance' ? -1.4 + Math.sin(sec * 9 + x) * 0.2 : 0;
-            st.lArm.rotation.x += (cheer - st.lArm.rotation.x) * 0.12;
-            st.rArm.rotation.x += (cheer - st.rArm.rotation.x) * 0.12;
+            const armPitch = state.pose === 'dance' ? -1.4 + Math.sin(sec * 9 + x) * 0.2 : studentRestArmPitch;
+            st.lArm.rotation.x += (armPitch - st.lArm.rotation.x) * 0.12;
+            st.rArm.rotation.x += (armPitch - st.rArm.rotation.x) * 0.12;
           }
         });
 
@@ -2537,6 +2667,10 @@
       rafId = requestAnimationFrame(animate);
 
       simCtrl = {
+        setLayoutSaveResult(saved) {
+          saveFailed = !saved;
+          report();
+        },
         setTelevisionImage(image) {
           drawTelevision(sbCtx, 0, 0, sbCanvas.width, sbCanvas.height, image);
           sbTex.needsUpdate = true;
@@ -2599,12 +2733,14 @@
         state.mode = mode;
         syncSceneMode();
       },
+      setLayoutSaveResult: saved => simCtrl?.setLayoutSaveResult?.(saved),
       setTelevisionImage: image => simCtrl.setTelevisionImage(image),
       stopInput,
       get editingLayout() { return !layoutPanel.hidden; },
       cancelLayoutInteraction: () => simCtrl?.cancelLayoutInteraction?.() ?? false,
       dispose: () => {
         stopInput();
+        clearTimeout(flashTimer);
         window.removeEventListener('keydown', onKeyDown);
         window.removeEventListener('keyup', onKeyUp);
         simCtrl?.dispose();

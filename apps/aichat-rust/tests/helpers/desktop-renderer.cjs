@@ -13,6 +13,7 @@ const titlebarJs = ts.transpileModule(titlebarSource, {
 const bridgeSource = fs.readFileSync(path.join(appRoot, "src-tauri/src/bridge.rs"), "utf8");
 const rawBridge = bridgeSource.match(/r#"([\s\S]*?)"#/)[1];
 const menuSource = fs.readFileSync(path.join(appRoot, "src/menuChrome.js"), "utf8").replace("export function", "function");
+const classroomToolbarSource = fs.readFileSync(path.join(appRoot, "src/classroomToolbar.js"), "utf8").replace("export function", "function");
 const themeSource = fs.readFileSync(path.join(appRoot, "src/chromeTheme.js"), "utf8").replace("export function", "function");
 const pageThemeSource = fs.readFileSync(path.join(appRoot, "src/pageTheme.js"), "utf8").replace("export function", "function");
 const chatPetSource = fs.readFileSync(path.join(appRoot, "src/chatPetAppearance.js"), "utf8").replace("export function", "function");
@@ -24,6 +25,7 @@ const localMcpSource = fs.readFileSync(path.join(appRoot, "src/localMcpFetch.js"
 function rustInitScript(bootstrap, launchCapability = "fixture-launch-token") {
   return rawBridge.replaceAll("{{", "{").replaceAll("}}", "}")
     .replace("{bootstrap}", JSON.stringify(bootstrap)).replace("{menu_chrome}", menuSource)
+    .replace("{classroom_toolbar}", () => classroomToolbarSource)
     .replace("{chrome_theme}", themeSource).replace("{page_theme}", pageThemeSource)
     .replace("{local_mcp_fetch}", localMcpSource).replace("{chat_pet_appearance}", () => chatPetSource)
     .replace("{chat_pet_size_menu}", () => chatPetSizeMenu)
@@ -188,13 +190,15 @@ function renderer(implementation, platform = "darwin", subframe = false, menuErr
   const context = {
     window, document, Element, HTMLElement: Element, URL, URLSearchParams,
     crypto: config.crypto,
-    exports: {}, require: () => ({ invoke, mountDesktopMenus: context.mountDesktopMenus, mountDesktopTheme: context.mountDesktopTheme }),
+    exports: {}, require: () => ({ invoke, mountDesktopMenus: context.mountDesktopMenus, mountDesktopTheme: context.mountDesktopTheme, mountClassroomToolbar: context.mountClassroomToolbar }),
     MutationObserver: class {
       constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }
       observe(target, options) { this.targets.push({ target, options }); }
       disconnect() { this.targets = []; }
     },
-    setTimeout, clearTimeout, requestAnimationFrame: callback => callback(),
+    setTimeout: config.setTimeout || setTimeout,
+    clearTimeout: config.clearTimeout || clearTimeout,
+    requestAnimationFrame: callback => callback(),
     getComputedStyle: element => {
       const supplied = typeof config.computedStyle === "function"
         ? config.computedStyle(element, document) : config.computedStyle || {};
@@ -206,8 +210,10 @@ function renderer(implementation, platform = "darwin", subframe = false, menuErr
   const bootstrap = { platform, iconDataUrl: "", menus: config.menus || [{ id: "file", label: "文件" }, { id: "edit", label: "编辑" }, { id: "view", label: "视图" }, { id: "help", label: "帮助" }], hostCommands: [], pageCommands: [] };
   bootstrap.petScales = [0.5, 1, 1.5, 2, 3, 4];
   if (config.entryUrl) bootstrap.entryUrl = config.entryUrl;
+  if (config.classroomToolbar) bootstrap.classroomToolbar = true;
   if (implementation === "typescript") {
     vm.runInNewContext(menuSource, context);
+    vm.runInNewContext(classroomToolbarSource, context);
     vm.runInNewContext(themeSource, context);
     vm.runInNewContext(titlebarJs, context);
     context.exports.mountDesktopTitlebar(bootstrap);

@@ -29,6 +29,9 @@ impl AutoPolicy {
     pub fn asleep(&self) -> bool {
         self.sleeping == Some(true)
     }
+    pub fn invalidate_probe(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
     pub fn power_changed(&mut self, sleeping: bool) -> bool {
         if self.shutdown || self.sleeping == Some(sleeping) { return false; }
         self.sleeping = Some(sleeping);

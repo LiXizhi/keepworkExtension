@@ -148,6 +148,9 @@ pub async fn execute_host_command(
         broadcast_to_main(app, "menu-message", &json!({ "type": "command", "id": id }));
         return Ok(());
     }
+    if matches!(id, "remote-voice" | "bumi-classroom" | "bumi-control") {
+        core.membership.refresh(app, core).await.require()?;
+    }
     match id {
         "open-folder" => {
             use tauri_plugin_dialog::DialogExt;
@@ -160,7 +163,7 @@ pub async fn execute_host_command(
         }
         "close-window" => dismiss_main_window(app, core, DismissAction::Close),
         "reload" => reload_main_window(app, core),
-        "remote-voice" => super::remote_voice_host::open_remote_voice_window(app),
+        "remote-voice" => super::remote_voice_host::open_remote_voice_window(app)?,
         "bumi-classroom" => super::bumi::simulator::open(app).await?,
         "bumi-control" => super::bumi::open(app).await?,
         "fullscreen" => {
@@ -639,7 +642,7 @@ pub(super) fn setup_mac_native_menu(
     Ok(())
 }
 
-fn show_host_error(app: &AppHandle, message: &str) {
+pub(super) fn show_host_error(app: &AppHandle, message: &str) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     app.dialog()
         .message(message)

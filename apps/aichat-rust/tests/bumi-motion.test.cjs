@@ -423,6 +423,7 @@ test("an event registration failure is visible and a retry registers each listen
 function simulatorRenderer(t, {
   remote = true, beforeCapture = () => {}, useExistingTimers = false,
   screenshot = () => { throw new Error("Screen recording is unavailable in this fixture"); },
+  localStorage,
 } = {}) {
   if (!useExistingTimers) t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   const ids = new Map();
@@ -437,7 +438,7 @@ function simulatorRenderer(t, {
     getElementById: id => ids.get(id),
     createElement: () => new Control(),
   });
-  const window = Object.assign(new Control(), { setTimeout, clearTimeout, setInterval, clearInterval });
+  const window = Object.assign(new Control(), { setTimeout, clearTimeout, setInterval, clearInterval, localStorage });
   const captures = [];
   const captureStops = [];
   const simulatorMenus = [];
@@ -476,6 +477,52 @@ function simulatorRenderer(t, {
     async tick(ms) { t.mock.timers.tick(ms); await settle(); },
   };
 }
+
+test("classroom layout storage is limited to the active sandbox with bounded messages", t => {
+  const key = "keepwork.bumi-classroom.layout.v1";
+  let saved = '{"studentCount":6}';
+  let available = true;
+  const ui = simulatorRenderer(t, { remote: false, localStorage: {
+    getItem(name) {
+      assert.equal(name, key);
+      return saved;
+    },
+    setItem(name, layout) {
+      assert.equal(name, key);
+      if (!available) throw new Error("storage unavailable");
+      saved = layout;
+    },
+  } });
+  const posted = [];
+  const frame = ui.document.getElementById("simulator-stage").children[0];
+  frame.contentWindow = { postMessage: message => posted.push({ ...message }) };
+  const message = (bumiSimulator, layout, source = frame.contentWindow, origin = "null") => {
+    ui.window.fire("message", { source, origin, data: { bumiSimulator, layout } });
+  };
+  const next = '{"studentCount":3}';
+  message("layout-request", null, {});
+  message("layout-request", null, frame.contentWindow, "https://keepwork.com");
+  message("layout-save", next);
+  assert.deepEqual(posted, []);
+  assert.equal(saved, '{"studentCount":6}');
+  message("layout-request");
+  assert.deepEqual(posted.splice(0), [{ bumiSimulator: "layout-load", layout: saved }]);
+
+  message("ready");
+  message("layout-request");
+  message("layout-save", next, {});
+  assert.deepEqual(posted, []);
+  message("layout-save", "x".repeat(8_193));
+  assert.deepEqual(posted.pop(), { bumiSimulator: "layout-save-result", saved: false });
+  assert.equal(saved, '{"studentCount":6}');
+  message("layout-save", next);
+  assert.deepEqual(posted.pop(), { bumiSimulator: "layout-save-result", saved: true });
+  assert.equal(saved, next);
+  available = false;
+  message("layout-save", '{"studentCount":0}');
+  assert.deepEqual(posted.pop(), { bumiSimulator: "layout-save-result", saved: false });
+  assert.equal(saved, next);
+});
 
 test("the virtual classroom routes RC003 edges to its own sandbox and releases on close", async t => {
   const ui = simulatorRenderer(t);
@@ -718,6 +765,10 @@ test("virtual classroom retries an unavailable RC003 and restores input after re
     { bumiSimulator: "key", code: "ArrowUp", pressed: true },
     { bumiSimulator: "key", code: "ArrowUp", pressed: false },
   ]);
+  focused = false;
+  ui.window.dispatchEvent(new Event("blur"));
+  await ui.tick(0);
+  assert.deepEqual(ui.captureStops, [current.captureId, ui.captures[2].captureId]);
 });
 
 test("a classroom load without a ready message times out and can retry", async t => {

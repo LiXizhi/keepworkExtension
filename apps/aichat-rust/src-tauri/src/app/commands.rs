@@ -183,11 +183,51 @@ pub(super) fn desktop_status(
 }
 
 #[tauri::command]
+pub(super) async fn desktop_classroom_device_status(
+    window: WebviewWindow,
+    state: tauri::State<'_, Arc<AppCore>>,
+) -> Result<Value, String> {
+    verify_main_sender(&window, &state)?;
+    let access = state.membership.refresh(window.app_handle(), &state).await;
+    if access != super::membership::Access::Granted {
+        return Ok(json!({ "access": access }));
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        use crate::remote_voice::{buttons::directions, connected_xiaomi_remote_names};
+        static PROBE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let remote_names = if let Ok(_permit) = PROBE.try_acquire() {
+            tokio::time::timeout(std::time::Duration::from_secs(2), connected_xiaomi_remote_names())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let access = state.membership.access();
+        if access != super::membership::Access::Granted {
+            return Ok(json!({ "access": access }));
+        }
+        let bumi_name = directions::connected_bumi_name();
+        Ok(json!({
+            "access": access,
+            "xiaomiRemoteConnected": remote_names.as_ref().map(|names| !names.is_empty()),
+            "xiaomiRemoteNames": remote_names,
+            "bumiConnected": bumi_name.is_some(),
+            "bumiName": bumi_name,
+        }))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    Ok(json!({ "access": access, "xiaomiRemoteConnected": null, "bumiConnected": null }))
+}
+
+#[tauri::command]
 pub(super) async fn desktop_run_menu_command(
     app: AppHandle,
     window: WebviewWindow,
     state: tauri::State<'_, Arc<AppCore>>,
     id: String,
+    show_membership_error: Option<bool>,
 ) -> Result<bool, String> {
     verify_main_sender(&window, &state)?;
     // 页面动作（含旧 id 别名映射到的新页面 id）只投递给 AIChat 页面。
@@ -205,7 +245,12 @@ pub(super) async fn desktop_run_menu_command(
     if !is_allowed_host_command(&id) {
         return Err(format!("Unsupported menu command: {id}"));
     }
-    execute_host_command(&app, &state, &id).await?;
+    if let Err(error) = execute_host_command(&app, &state, &id).await {
+        if show_membership_error == Some(true) && super::membership::is_membership_error(&error) {
+            super::host_menu::show_host_error(&app, &error);
+        }
+        return Err(error);
+    }
     Ok(true)
 }
 
