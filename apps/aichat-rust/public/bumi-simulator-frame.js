@@ -155,6 +155,8 @@
   }
   window.addEventListener("keydown", handleKey, true);
   window.addEventListener("keyup", handleKey, true);
+  // WebKit can notify only the focused frame when the native window regains focus.
+  window.addEventListener("focus", () => notify("focus"));
   window.addEventListener("blur", () => { if (!remote) simulator.stopInput(); });
   window.addEventListener("pagehide", () => {
     greeting.pause();

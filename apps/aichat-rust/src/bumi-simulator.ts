@@ -226,6 +226,10 @@ window.addEventListener("message", event => {
     refreshTelevision();
     return;
   }
+  if (event.data?.bumiSimulator === "focus") {
+    tryRemote();
+    return;
+  }
   if (event.data?.bumiSimulator === "pet-menu" && frameReady) {
     const { selection, revision } = event.data;
     if (Number.isSafeInteger(revision) &&
