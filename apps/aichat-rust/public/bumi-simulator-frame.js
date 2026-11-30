@@ -4,6 +4,7 @@
 
   const mount = document.getElementById("simulator-mount");
   const greeting = document.getElementById("bumi-greeting");
+  const footstep = document.getElementById("bumi-footstep");
   const notify = (state, data = {}) => parent.postMessage({ bumiSimulator: state, ...data }, "*");
   const classroomMenuColumns = 2;
   const arrowOffsets = new Map([
@@ -35,6 +36,8 @@
     simulator = window.mountClassroomSimulator(mount, "english", dismissRemoteMenu, playGreeting, {
       savedLayout,
       onLayoutChange: layout => notify("layout-save", { layout: JSON.stringify(layout) }),
+      onFootstep: playFootstep,
+      onFootstepsStopped: () => footstep.pause(),
     });
     // The upstream 2D fallback only draws the scene. Movement is implemented
     // in the WebGL animation loop.
@@ -51,6 +54,11 @@
   function playGreeting() {
     if (!greeting.paused) return;
     void greeting.play().catch(error => console.warn("Bumi greeting could not play", error));
+  }
+
+  function playFootstep() {
+    footstep.currentTime = 0;
+    void footstep.play().catch(() => {});
   }
 
   const menu = mount.querySelector("#bumi-actions");

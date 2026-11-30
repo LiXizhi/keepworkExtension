@@ -373,7 +373,8 @@
   }
 
   window.mountClassroomSimulator = function mountClassroomSimulator(
-    container, initialMode = 'english', onActionsClosed, onWave, { savedLayout, onLayoutChange } = {}
+    container, initialMode = 'english', onActionsClosed, onWave,
+    { savedLayout, onLayoutChange, onFootstep, onFootstepsStopped } = {}
   ) {
     const state = {
       mode: initialMode,
@@ -485,6 +486,7 @@
     let pulse = null;
     let flashTimer;
     let forwardSpeed = 0, sideSpeed = 0, turnSpeed = 0;
+    let footstepsActive = false;
 
     function flashRemote() {
       state.remoteFlash = 0.35;
@@ -543,12 +545,18 @@
       }
     }
 
+    function stopFootsteps() {
+      footstepsActive = false;
+      onFootstepsStopped?.();
+    }
+
     function stopInput() {
       held.clear();
       clearPendingTurn();
       direction = pulse = null;
       forwardSpeed = sideSpeed = turnSpeed = 0;
       state.targetX = state.targetZ = null;
+      stopFootsteps();
     }
 
     function startPose(pose) {
@@ -1661,7 +1669,10 @@
             startStep(legs[leftDistance >= rightDistance ? 0 : 1], 0, 0, 0, false);
           } else nextLeg = null;
         }
-        if (!swing) return 0;
+        if (!swing) {
+          footstepsActive = false;
+          return 0;
+        }
 
         const { leg, from, to } = swing;
         swing.elapsed += dt;
@@ -1675,6 +1686,7 @@
         if (progress === 1) {
           swing = null;
           nextLeg = legs[leg.side > 0 ? 1 : 0];
+          if (footstepsActive) onFootstep?.();
         }
         return leg.side * lift;
       }
@@ -2573,9 +2585,13 @@
           } else {
             state.targetX = state.targetZ = null;
             forwardSpeed = sideSpeed = command.forward = command.side = 0;
-            if (hit !== movementHit && (hit === 'cone' || hit === 'furniture')) startPose('tilt');
+            if (hit !== movementHit) {
+              stopFootsteps();
+              if (hit === 'cone' || hit === 'furniture') startPose('tilt');
+            }
           }
         }
+        if (!hit && (travel || sideTravel || yawChange)) footstepsActive = true;
         movementHit = hit;
 
         bumi.position.set(state.rx, 0, state.rz);

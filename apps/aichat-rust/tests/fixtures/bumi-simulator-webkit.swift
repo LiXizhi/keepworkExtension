@@ -29,10 +29,12 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
             const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
             document.getElementById('simulator-mount').dispatchEvent(event);
             webkit.messageHandlers.result.postMessage(event.defaultPrevented ? 'menu-blocked' : 'menu-allowed');
-            const greeting = document.getElementById('bumi-greeting');
-            greeting.muted = true;
-            greeting.addEventListener('ended', () => webkit.messageHandlers.result.postMessage('greeting-ended'));
-            greeting.play().catch(error => webkit.messageHandlers.result.postMessage(error.message));
+            for (const name of ['greeting', 'footstep']) {
+              const audio = document.getElementById('bumi-' + name);
+              audio.muted = true;
+              audio.addEventListener('ended', () => webkit.messageHandlers.result.postMessage(name + '-ended'));
+              audio.play().catch(error => webkit.messageHandlers.result.postMessage(name + ': ' + error.message));
+            }
           });
         }
         """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -51,9 +53,9 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
             return
         }
         let file = url.lastPathComponent
-        if file == "bumi-greeting.mp3" {
+        if ["bumi-greeting.mp3", "bumi-footstep.mp3"].contains(file) {
             guard let audio = try? Data(contentsOf: source.appendingPathComponent(file)) else {
-                fail("Missing bundled greeting")
+                fail("Missing bundled audio \(file)")
             }
             served.insert(file)
             task.didReceive(URLResponse(url: url, mimeType: "audio/mpeg", expectedContentLength: audio.count, textEncodingName: nil))
@@ -105,12 +107,12 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         let localAssetsLoaded = served.isSuperset(of: ["bumi-classroom-scene.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css"])
         guard let result = message.body as? String,
-              result == "menu-blocked" || result == "greeting-ended"
+              ["menu-blocked", "greeting-ended", "footstep-ended"].contains(result)
                 || (result == "unavailable" && (parent.scheme == "http" || localAssetsLoaded)) else {
             fail("Unexpected simulator result \(message.body). Served \(served.sorted())")
         }
         results.insert(result)
-        if results.count == 3 { exit(0) }
+        if results.count == 4 { exit(0) }
     }
 
     private func fail(_ reason: String) -> Never {

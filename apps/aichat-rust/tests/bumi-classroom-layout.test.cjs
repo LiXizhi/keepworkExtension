@@ -1154,6 +1154,69 @@ test("classroom remote accelerates from rest, turns on hold, and brakes on relea
   assert.deepEqual(errors, []);
 });
 
+test("Bumi plays mechanical footsteps while walking and goes quiet when stopped", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t);
+  const frame = await openClassroom();
+  const audio = frame.locator("#bumi-footstep");
+  await page.evaluate(() => document.querySelector("iframe").focus());
+  await audio.evaluate(element => {
+    element.dataset.steps = "0";
+    element.addEventListener("playing", () => {
+      element.dataset.steps = String(Number(element.dataset.steps) + 1);
+    });
+  });
+  const playback = () => audio.evaluate(element => ({
+    steps: Number(element.dataset.steps),
+    paused: element.paused,
+  }));
+
+  assert.deepEqual(await playback(), { steps: 0, paused: true });
+  const startZ = (await readClassroomScene(frame)).robot[2];
+  await page.keyboard.down("w");
+  try {
+    await frame.waitForFunction(z => {
+      const footstep = document.getElementById("bumi-footstep");
+      return Number(footstep.dataset.steps) >= 2 && window.classroom.scene.getObjectByName("bumi").position.z < z;
+    }, startZ);
+  } finally {
+    await page.keyboard.up("w");
+  }
+
+  // Measure silence in animation time so that slow software rendering can
+  // finish the last step before the idle check.
+  const stoppedSteps = await audio.evaluate(element => new Promise(resolve => {
+    let previous = performance.now();
+    let steps = Number(element.dataset.steps);
+    let silentTime = 0;
+    function observe(now) {
+      const count = Number(element.dataset.steps);
+      silentTime = element.paused && count === steps ? silentTime + Math.min(now - previous, 100) : 0;
+      previous = now;
+      steps = count;
+      if (silentTime >= 550) resolve(steps);
+      else requestAnimationFrame(observe);
+    }
+    requestAnimationFrame(observe);
+  }));
+  // Reset while a new sample is actually playing to catch an orphaned sound.
+  await audio.evaluate(element => {
+    element.addEventListener("playing", () => {
+      document.querySelector('.mi-remote [data-rc-pose="reset"]').click();
+      element.dataset.pausedOnReset = String(element.paused);
+    }, { once: true });
+  });
+  await page.keyboard.down("s");
+  try {
+    await frame.waitForFunction(() => document.getElementById("bumi-footstep").dataset.pausedOnReset);
+    assert.equal(await audio.getAttribute("data-paused-on-reset"), "true");
+  } finally {
+    await page.keyboard.up("s");
+  }
+  await page.waitForTimeout(550);
+  assert.deepEqual(await playback(), { steps: stoppedSteps + 1, paused: true });
+  assert.deepEqual(errors, []);
+});
+
 test("the lectern can use math reservations in a 12-student classroom", browserOptions, async t => {
   const { page, errors, openClassroom } = await prepareClassroom(t);
   const shell = "/bumi-classroom.html";
