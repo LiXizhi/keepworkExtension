@@ -203,6 +203,6 @@ export const commandLabels: Record<string, string> = {
 };
 
 // BLE status labels used by NOETIX Run 3.2.2 for the gait and power states.
-const bleStatusLabels: Record<number, string> = {
+export const bleStatusLabels: Record<number, string> = {
   0: "未启动", 1: "准备", 2: "行走", 3: "全身行走", 26: "保护", 30: "失能",
 };

@@ -69,4 +69,4 @@ commands.allow = ["bumi_control", "bumi_remote_input", "bumi_voice_input", "bumi
 [[permission]]
 identifier = "allow-bumi-classroom"
 description = "Allows the bundled virtual classroom to handle simulator inputs, capture the TV image and close its window."
-commands.allow = ["bumi_simulator_close", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_remote_input"]
+commands.allow = ["bumi_simulator_close", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_remote_input"]

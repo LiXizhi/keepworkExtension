@@ -128,7 +128,9 @@
   window.addEventListener("message", event => {
     if (!simulator || event.source !== parent) return;
     const message = event.data;
-    if (message?.bumiSimulator === "screenshot" && message.jpeg instanceof ArrayBuffer) {
+    if (message?.bumiSimulator === "twin-state") {
+      simulator.setTwinState(message.state);
+    } else if (message?.bumiSimulator === "screenshot" && message.jpeg instanceof ArrayBuffer) {
       showScreenshot(message.jpeg);
     } else if (message?.bumiSimulator === "remote") {
       simulator.stopInput();

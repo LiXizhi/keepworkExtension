@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { bleStatusLabels } from "./bumi-workspace";
 
 const directionCodes = new Map([
   ["up", "ArrowUp"], ["down", "ArrowDown"], ["left", "ArrowLeft"], ["right", "ArrowRight"],
@@ -42,6 +43,67 @@ let leaving = false;
 let closePending = false;
 let menuUpdate = Promise.resolve();
 let screenshotQueue = Promise.resolve();
+let twinTimer: number | undefined;
+let twinGeneration = 0;
+let readingTwin = false;
+let lastTwinMessage = "";
+
+interface TwinSnapshot {
+  connected: boolean;
+  deviceName: string | null;
+  battery: number | null;
+  status: number | null;
+}
+
+function telemetryInteger(value: unknown, min: number, max: number) {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max ? value : null;
+}
+
+function pauseTwin() {
+  window.clearTimeout(twinTimer);
+  twinGeneration++;
+  lastTwinMessage = "";
+}
+
+async function refreshTwin() {
+  if (readingTwin || !frameReady || leaving || document.hidden) return;
+  window.clearTimeout(twinTimer);
+  readingTwin = true;
+  const generation = twinGeneration;
+  let snapshot: TwinSnapshot | undefined;
+  let error: string | undefined;
+  try {
+    snapshot = await invoke<TwinSnapshot>("bumi_simulator_twin");
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    error = /command .*not found/i.test(message)
+      ? "当前桌面版本未提供实体状态同步。" : message.slice(0, 160);
+  } finally {
+    readingTwin = false;
+  }
+  if (!frameReady || leaving || document.hidden) return;
+  if (generation !== twinGeneration) {
+    void refreshTwin();
+    return;
+  }
+  const available = typeof snapshot?.connected === "boolean";
+  const device = snapshot?.connected === true ? snapshot : null;
+  const status = telemetryInteger(device?.status, -128, 127);
+  const state = {
+    available,
+    ...(error && { error }),
+    deviceName: device ? device.deviceName || "Bumi" : null,
+    battery: telemetryInteger(device?.battery, 0, 100),
+    status,
+    statusLabel: status === null ? null : bleStatusLabels[status] ?? null,
+  };
+  const serialized = JSON.stringify(state);
+  if (serialized !== lastTwinMessage) {
+    send("twin-state", { state });
+    lastTwinMessage = serialized;
+  }
+  twinTimer = window.setTimeout(refreshTwin, available ? 500 : 3000);
+}
 
 function presentPetMenu(selection: string | null, revision?: number) {
   const owner = frame;
@@ -120,6 +182,7 @@ function stopRemote(note: string) {
 }
 
 function removeFrame() {
+  pauseTwin();
   window.clearTimeout(loadTimer);
   loadTimer = undefined;
   frame?.remove();
@@ -274,6 +337,7 @@ window.addEventListener("message", event => {
       frameReady = true;
       status.textContent = keyboardHelp;
       frame.focus({ preventScroll: true });
+      void refreshTwin();
       tryRemote();
       break;
     case "no-webgl":
@@ -298,8 +362,13 @@ window.addEventListener("blur", () => {
   }, 0);
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) stopRemote("窗口已隐藏。返回后会自动恢复遥控。");
-  else tryRemote();
+  if (document.hidden) {
+    pauseTwin();
+    stopRemote("窗口已隐藏。返回后会自动恢复遥控。");
+  } else {
+    void refreshTwin();
+    tryRemote();
+  }
 });
 window.addEventListener("focus", tryRemote);
 window.addEventListener("pagehide", () => {

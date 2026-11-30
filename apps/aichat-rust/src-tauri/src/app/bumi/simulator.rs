@@ -158,6 +158,36 @@ pub(in crate::app) async fn bumi_simulator_close(window: WebviewWindow) -> Resul
 }
 
 #[tauri::command]
+pub(in crate::app) async fn bumi_simulator_twin(
+    window: WebviewWindow,
+) -> Result<TwinSnapshot, String> {
+    if !window
+        .url()
+        .is_ok_and(|url| trusted_page(window.label(), &url))
+    {
+        return Err("只能在虚拟教室窗口读取机器人状态。".into());
+    }
+    super::super::membership::require(window.app_handle())?;
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let control = window.state::<Arc<Control>>();
+        let source = control.twin.lock().unwrap();
+        super::twin::snapshot(source.as_ref())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    Err(super::UNSUPPORTED.into())
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::app) struct TwinSnapshot {
+    pub(super) connected: bool,
+    pub(super) device_name: Option<String>,
+    pub(super) battery: Option<u8>,
+    pub(super) status: Option<i8>,
+}
+
+#[tauri::command]
 pub(in crate::app) async fn bumi_simulator_screenshot(
     window: WebviewWindow,
 ) -> Result<tauri::ipc::Response, String> {

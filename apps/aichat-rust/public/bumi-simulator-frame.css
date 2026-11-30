@@ -20,6 +20,16 @@ body { margin: 0; overflow: hidden; }
   min-height: 0;
 }
 .sim3d-workspace .sim3d-stage { min-width: 0; }
+#bumi-twin-status {
+  flex: none;
+  margin: 0;
+  padding: 5px 10px;
+  border-top: 1px solid #c1d3cb;
+  background: #f6faf7;
+  color: #17362b;
+  overflow-wrap: anywhere;
+  font: 13px/1.4 system-ui, sans-serif;
+}
 .sim3d-topbar { padding: 8px 10px; gap: 6px; }
 .sim3d-topbar button { padding: 5px 9px; }
 .sim3d-topbar button:disabled { opacity: 0.55; }

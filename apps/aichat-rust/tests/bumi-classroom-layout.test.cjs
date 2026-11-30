@@ -2,6 +2,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { readFile } = require("node:fs/promises");
 const path = require("node:path");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
 
 const origin = "http://127.0.0.1:1430";
 const browserOptions = { skip: process.env.KEEPWORK_CLASSROOM_BROWSER_TESTS !== "1", timeout: 120_000 };
@@ -27,14 +29,18 @@ async function prepareClassroom(t) {
     if (name === "closed") return route.fulfill({ contentType: "text/html", body: "<title>Classroom closed</title>" });
     if (name === "tauri-core.js") return route.fulfill({ contentType: "text/javascript", body: `
       export class Channel {}
-      export async function invoke(command) {
+      export async function invoke(command, args) {
+        if (command === "bumi_simulator_twin" && args === undefined) {
+          if (window.twinUnavailable) throw new Error("command unavailable");
+          return window.twinSnapshot ?? { connected: false, deviceName: null, battery: null, status: null };
+        }
         if (command !== "bumi_simulator_close") throw new Error("Unexpected native call: " + command);
         location.assign("/closed");
       }
     ` });
-    if (name === "src/bumi-simulator.ts") {
+    if (name === "src/bumi-simulator.ts" || name === "src/bumi-workspace") {
       const ts = require("typescript");
-      const source = (await readFile(path.join(app, name), "utf8"))
+      const source = (await readFile(path.join(app, name.endsWith(".ts") ? name : name + ".ts"), "utf8"))
         .replace('"@tauri-apps/api/core"', '"/tauri-core.js"');
       const { outputText } = ts.transpileModule(source, {
         compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
@@ -169,6 +175,65 @@ function readClassroomScene(frame) {
     };
   });
 }
+
+test("BLE notifications update the classroom readout and the rendered Bumi", {
+  skip: browserOptions.skip || !["darwin", "win32"].includes(process.platform), timeout: 600_000,
+}, async t => {
+  // Feed the desktop's actual Rust notification decoder and IPC serialization
+  // into the webview. Only GATT delivery and the Tauri invoke transport are simulated.
+  const { stdout } = await promisify(execFile)("cargo", [
+    "test", "--manifest-path", path.join(__dirname, "../src-tauri/Cargo.toml"), "--features", "dev-bins",
+    "--lib", "ble_fixture_emits_classroom_ipc_snapshots", "--", "--nocapture",
+  ], { timeout: 540_000 });
+  const snapshots = Array.from(stdout.matchAll(/^BUMI_TWIN_IPC (.+)$/gm), match => JSON.parse(match[1]));
+  const fixture = require("./fixtures/bumi-twin-notifications.json");
+  assert.deepEqual(snapshots, fixture.map(item => item.expected));
+  const { page, errors, openClassroom } = await prepareClassroom(t);
+  const frame = await openClassroom("/bumi-classroom.html");
+  const status = frame.locator("#bumi-twin-status");
+  const setSnapshot = snapshot => page.evaluate(value => { window.twinSnapshot = value; }, snapshot);
+  const readRing = () => frame.evaluate(() => {
+    const bumi = window.classroom.scene.getObjectByName("bumi");
+    const ring = bumi.getObjectByName("bumi-twin-ring");
+    return { visible: ring.visible, color: ring.material.color.getHex(), position: bumi.position.toArray() };
+  });
+  const expectText = async text => {
+    await status.filter({ hasText: text }).waitFor({ state: "visible", timeout: 10_000 });
+    return status.textContent();
+  };
+
+  await expectText("实体 Bumi 未连接");
+  const initial = await readRing();
+  assert.equal(initial.visible, false);
+  await setSnapshot(snapshots[0]);
+  assert.match(await expectText("83%"), /NTXB-A.*运行状态 待上报/);
+  await setSnapshot(snapshots[1]);
+  const walking = await expectText("行走（2）");
+  assert.match(walking, /NTXB-A.*83%/);
+  const walkingRing = await readRing();
+  assert.equal(walkingRing.visible, true);
+  assert.deepEqual(walkingRing.position, initial.position, "a gait report is not odometry");
+  await setSnapshot(snapshots[2]);
+  assert.match(await expectText("电量 0%"), /行走（2）/);
+  await setSnapshot(snapshots[3]);
+  assert.match(await expectText("保护（26）"), /NTXB-A.*0%/);
+  assert.notEqual((await readRing()).color, walkingRing.color);
+  await setSnapshot({ ...snapshots[4], addedField: "future" });
+  await expectText("状态码（87）");
+  await setSnapshot({ connected: false, deviceName: null, battery: null, status: null });
+  assert.doesNotMatch(await expectText("未连接"), /NTXB-A|0%|87/);
+  assert.equal((await readRing()).visible, false);
+  await setSnapshot({ connected: true, deviceName: "NTXB-B", status: null, battery: null });
+  assert.match(await expectText("NTXB-B"), /电量 待上报.*运行状态 待上报/);
+  assert.equal((await readRing()).visible, true);
+  await page.evaluate(() => { window.twinUnavailable = true; });
+  assert.doesNotMatch(await expectText("状态暂不可用"), /NTXB-B/);
+  assert.equal((await readRing()).visible, false);
+  await page.evaluate(() => { window.twinUnavailable = false; });
+  await setSnapshot({ connected: true, deviceName: "NTXB-B", status: 0, battery: 91 });
+  assert.match(await expectText("未启动（0）"), /91%/);
+  assert.deepEqual(errors, []);
+});
 
 async function dragClassroomFurniture(page, frame, kind, index, fromOffset, destination, cancel = false) {
   const [from, to] = await frame.evaluate(({ kind, index, fromOffset, destination }) => {

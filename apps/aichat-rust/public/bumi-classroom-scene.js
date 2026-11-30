@@ -21,6 +21,9 @@
   const turnStopTime = 0.09;
   const doublePressMs = 280;
   const turnHoldMs = 105;
+  const twinStatusColors = {
+    1: 0x14825a, 2: 0x1675bf, 3: 0x1675bf, 26: 0xe19816, 30: 0xd04848,
+  };
   const directionKeys = {
     ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down',
     ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right',
@@ -470,6 +473,7 @@
             <p id="classroom-layout-status" role="status"></p>
           </aside>
         </div>
+        <p id="bumi-twin-status" role="status" aria-atomic="true">正在读取实体 Bumi 的状态…</p>
       </div>
     `;
 
@@ -480,6 +484,7 @@
     const layoutPanel = container.querySelector('#classroom-layout');
     const layoutScroll = layoutPanel.querySelector('.classroom-layout-scroll');
     const layoutToggle = container.querySelector('#classroom-layout-toggle');
+    const twinStatus = container.querySelector('#bumi-twin-status');
     let camMode = 'overview';
     const held = new Map();
     let direction = null;
@@ -1446,6 +1451,16 @@
       mathRing.rotation.x = -Math.PI / 2;
       mathRing.position.y = 0.012;
       bumi.add(mathRing);
+
+      const twinRing = new T.Mesh(
+        new T.RingGeometry(0.25, 0.28, 48),
+        new T.MeshBasicMaterial({ side: T.DoubleSide })
+      );
+      twinRing.name = 'bumi-twin-ring';
+      twinRing.rotation.x = -Math.PI / 2;
+      twinRing.position.y = 0.014;
+      twinRing.visible = false;
+      bumi.add(twinRing);
 
       // Keep the motion pivots at the shoulders, elbows, hips, knees and ankles.
       const upperArm = moldedShell([
@@ -2698,6 +2713,10 @@
       rafId = requestAnimationFrame(animate);
 
       simCtrl = {
+        setTwinIndicator(color) {
+          twinRing.visible = color !== null;
+          if (color !== null) twinRing.material.color.setHex(color);
+        },
         setLayoutSaveResult(saved) {
           saveFailed = !saved;
           report();
@@ -2734,6 +2753,8 @@
           window.removeEventListener('blur', cancelDrag);
           ro?.disconnect();
           controls?.dispose();
+          twinRing.geometry.dispose();
+          twinRing.material.dispose();
           sbTex.dispose();
           for (const material of [chestFinish, glass, thighFinish, shinFinish]) {
             material.map.dispose();
@@ -2757,6 +2778,23 @@
     }
 
     return {
+      setTwinState(reading) {
+        const available = reading?.available === true;
+        const connected = available && typeof reading.deviceName === 'string';
+        let text = available ? '实体 Bumi 未连接' : '实体 Bumi 状态暂不可用';
+        if (!available && reading?.error) text += ' · ' + reading.error;
+        let color = null;
+        if (connected) {
+          const { battery, status, statusLabel } = reading;
+          const percent = Number.isInteger(battery) && battery >= 0 && battery <= 100 ? `${battery}%` : '待上报';
+          const mode = Number.isInteger(status) ? `${statusLabel || '状态码'}（${status}）` : '待上报';
+          text = `实体 ${reading.deviceName || 'Bumi'} · 最近上报 · 电量 ${percent} · 运行状态 ${mode}`;
+          // Last reported gait is a mode, not evidence of a step or a position.
+          color = twinStatusColors[status] ?? 0x75848a;
+        }
+        if (twinStatus.textContent !== text) twinStatus.textContent = text;
+        simCtrl?.setTwinIndicator?.(color);
+      },
       pause: () => simCtrl?.pause(),
       resume: () => simCtrl?.resume(),
       setMode: mode => {

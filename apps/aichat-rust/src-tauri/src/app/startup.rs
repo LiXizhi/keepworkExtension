@@ -763,6 +763,7 @@ pub fn run() {
             super::bumi::bumi_control,
             super::bumi::simulator::bumi_simulator_close,
             super::bumi::simulator::bumi_simulator_screenshot,
+            super::bumi::simulator::bumi_simulator_twin,
             super::bumi::simulator_menu::bumi_simulator_menu,
             super::bumi::box_link::bumi_box_link,
             super::bumi::box_link::bumi_box_camera,

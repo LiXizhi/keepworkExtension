@@ -44,14 +44,14 @@ test("Bumi IPC is limited to the bundled local robot and virtual classroom windo
     assert.equal(simulator.includes(`"${command}"`), false);
     assert.equal(bridge.includes(command), false);
   }
-  for (const command of ["bumi_simulator_close", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_remote_input"]) {
+  for (const command of ["bumi_simulator_close", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_remote_input"]) {
     assert.ok(simulator.includes(`"${command}"`));
     assert.equal(main.includes(`"${command}"`), false);
     assert.equal(bridge.includes(command), false);
     assert.equal(own.includes(`"${command}"`), command === "bumi_remote_input");
   }
   assert.deepEqual(Array.from(simulator.matchAll(/"(bumi_\w+)"/g), m => m[1]).sort(),
-    ["bumi_remote_input", "bumi_simulator_close", "bumi_simulator_menu", "bumi_simulator_screenshot"]);
+    ["bumi_remote_input", "bumi_simulator_close", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin"]);
 
   const host = read("src-tauri/src/app/bumi.rs");
   assert.match(host, /fn trusted_page\(label: &str, url: &Url\)/);

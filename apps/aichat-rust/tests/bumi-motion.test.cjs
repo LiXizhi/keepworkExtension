@@ -423,6 +423,7 @@ test("an event registration failure is visible and a retry registers each listen
 function simulatorRenderer(t, {
   remote = true, beforeCapture = () => {}, useExistingTimers = false,
   screenshot = () => { throw new Error("Screen recording is unavailable in this fixture"); },
+  readTwin = () => ({ connected: false, deviceName: null, battery: null, status: null }),
   localStorage,
 } = {}) {
   if (!useExistingTimers) t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
@@ -444,6 +445,10 @@ function simulatorRenderer(t, {
   const simulatorMenus = [];
   let closeRequests = 0;
   async function invoke(name, args) {
+    if (name === "bumi_simulator_twin") {
+      assert.equal(args, undefined);
+      return readTwin();
+    }
     if (name === "bumi_simulator_screenshot") return screenshot();
     if (name === "bumi_simulator_close") {
       closeRequests++;
@@ -466,6 +471,11 @@ function simulatorRenderer(t, {
   }
   const context = vm.createContext({ exports: {}, document, window, Date, setTimeout, clearTimeout,
     require(name) {
+      if (name === "./bumi-workspace") {
+        const exports = {};
+        classroomModules[name].runInContext(context)(exports);
+        return exports;
+      }
       assert.equal(name, "@tauri-apps/api/core");
       return { invoke, Channel: class {} };
     },
@@ -524,6 +534,73 @@ test("classroom layout storage is limited to the active sandbox with bounded mes
   assert.equal(saved, next);
 });
 
+test("classroom twin reads are single-flight, pause while hidden and ignore replies after closing", async t => {
+  const pending = [];
+  const ui = simulatorRenderer(t, {
+    remote: false,
+    readTwin: () => new Promise(resolve => pending.push(resolve)),
+  });
+  const [frame] = ui.document.getElementById("simulator-stage").children;
+  const states = [];
+  frame.contentWindow = { postMessage(message) {
+    if (message.bumiSimulator === "twin-state") states.push(message.state);
+  } };
+  const ready = { origin: "null", data: { bumiSimulator: "ready" } };
+  ui.window.fire("message", { ...ready, source: {} });
+  await settle();
+  assert.equal(pending.length, 0);
+  ui.window.fire("message", { ...ready, source: frame.contentWindow });
+  await ui.tick(2_000);
+  assert.equal(pending.length, 1);
+  pending[0]({ connected: true, deviceName: "NTXB-A", battery: 80, status: 1 });
+  await settle();
+  assert.equal(states.at(-1).statusLabel, "准备");
+  await ui.tick(1_000);
+  assert.equal(pending.length, 2);
+  ui.document.hidden = true;
+  ui.document.fire("visibilitychange");
+  await ui.tick(3_000);
+  assert.equal(pending.length, 2);
+  ui.document.hidden = false;
+  ui.document.fire("visibilitychange");
+  await ui.tick(1_000);
+  assert.equal(pending.length, 2);
+  // The pending read belongs to the previous visible generation. Even if
+  // it resolves after the window returns, request a fresh snapshot.
+  const countAtResume = states.length;
+  pending[1]({ connected: true, deviceName: "NTXB-A", battery: 79, status: 26 });
+  await settle();
+  assert.equal(states.length, countAtResume);
+  assert.equal(pending.length, 3);
+  ui.window.fire("pagehide");
+  const countAtClose = states.length;
+  pending[2]({ connected: false });
+  await ui.tick(3_000);
+  assert.equal(states.length, countAtClose);
+  assert.equal(pending.length, 3);
+});
+
+test("the classroom distinguishes a missing native twin command from a telemetry failure", async t => {
+  let fail = "Command bumi_simulator_twin not found";
+  const ui = simulatorRenderer(t, {
+    remote: false,
+    readTwin() { throw fail; },
+  });
+  const [frame] = ui.document.getElementById("simulator-stage").children;
+  const states = [];
+  frame.contentWindow = { postMessage(message) {
+    if (message.bumiSimulator === "twin-state") states.push(message.state);
+  } };
+  ui.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
+  await settle();
+  assert.equal(states.at(-1).available, false);
+  assert.match(states.at(-1).error, /当前桌面版本未提供/);
+  fail = "机器人状态通知暂不可用。";
+  await ui.tick(3_000);
+  assert.equal(states.at(-1).available, false);
+  assert.equal(states.at(-1).error, fail);
+});
+
 test("the virtual classroom routes RC003 edges to its own sandbox and releases on close", async t => {
   const ui = simulatorRenderer(t);
   const get = id => ui.document.getElementById(id);
@@ -564,7 +641,7 @@ test("the virtual classroom routes RC003 edges to its own sandbox and releases o
   sample([]);
   sample(["menu"]);
   sample(["menu"]);
-  assert.deepEqual(posted, [
+  assert.deepEqual(posted.filter(message => message.bumiSimulator !== "twin-state"), [
     { bumiSimulator: "remote", enabled: true },
     ...directions.flatMap(([, code]) => [
       { bumiSimulator: "key", code, pressed: true },
@@ -675,7 +752,7 @@ test("switching between Bumi and the independent classroom returns RC003 to the 
   pushKeys(real, "up");
   await settle();
   assert.deepEqual(robot.moves, []);
-  assert.deepEqual(posted, []);
+  assert.deepEqual(posted.filter(message => message.bumiSimulator !== "twin-state"), []);
   finishRealRelease();
   finishRealRelease = undefined;
   await classroom.tick(1_000);
@@ -721,7 +798,8 @@ test("closing the virtual classroom while RC003 is starting suppresses late inpu
   await ui.tick(1_000);
   assert.equal(ui.captures.length, 1);
   assert.ok(ui.captureStops.length > 0 && ui.captureStops.every(id => id === capture.captureId));
-  assert.ok(posted.every(message => message.bumiSimulator === "remote" && message.enabled === false));
+  assert.ok(posted.filter(message => message.bumiSimulator !== "twin-state")
+    .every(message => message.bumiSimulator === "remote" && message.enabled === false));
 });
 
 test("virtual classroom retries an unavailable RC003 and restores input after returning to the window", async t => {
@@ -736,7 +814,7 @@ test("virtual classroom retries an unavailable RC003 and restores input after re
   frame.contentWindow = { postMessage: message => posted.push(JSON.parse(JSON.stringify(message))) };
   ui.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
   await settle();
-  assert.deepEqual(posted, []);
+  assert.deepEqual(posted.filter(message => message.bumiSimulator !== "twin-state"), []);
   deviceReady = true;
   await ui.tick(1_000);
   const current = ui.captures[1];
@@ -759,7 +837,7 @@ test("virtual classroom retries an unavailable RC003 and restores input after re
   await settle();
   pushKeys(ui.captures[2], "up");
   pushKeys(ui.captures[2]);
-  assert.deepEqual(posted, [
+  assert.deepEqual(posted.filter(message => message.bumiSimulator !== "twin-state"), [
     { bumiSimulator: "remote", enabled: true }, { bumiSimulator: "remote", enabled: false },
     { bumiSimulator: "remote", enabled: true },
     { bumiSimulator: "key", code: "ArrowUp", pressed: true },
@@ -785,7 +863,7 @@ test("a classroom load without a ready message times out and can retry", async t
   assert.equal(retry.hidden, false);
   retry.click();
   const [second] = stage.children;
-  second.contentWindow = {};
+  second.contentWindow = { postMessage() {} };
   assert.notEqual(first, second);
   const data = { bumiSimulator: "ready" };
   ui.window.fire("message", { origin: "null", source: first.contentWindow, data });

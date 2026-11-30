@@ -1,0 +1,22 @@
+[
+  {
+    "frame": [85, 170, 6, 38, 83, 6],
+    "expected": { "connected": true, "deviceName": "NTXB-A", "battery": 83, "status": null }
+  },
+  {
+    "frame": [85, 170, 6, 81, 2, 6],
+    "expected": { "connected": true, "deviceName": "NTXB-A", "battery": 83, "status": 2 }
+  },
+  {
+    "frame": [85, 170, 6, 38, 0, 6],
+    "expected": { "connected": true, "deviceName": "NTXB-A", "battery": 0, "status": 2 }
+  },
+  {
+    "frame": [85, 170, 6, 81, 26, 6],
+    "expected": { "connected": true, "deviceName": "NTXB-A", "battery": 0, "status": 26 }
+  },
+  {
+    "frame": [85, 170, 6, 81, 87, 6],
+    "expected": { "connected": true, "deviceName": "NTXB-A", "battery": 0, "status": 87 }
+  }
+]

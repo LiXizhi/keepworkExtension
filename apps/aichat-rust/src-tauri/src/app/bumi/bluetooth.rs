@@ -1,5 +1,5 @@
 use super::protocol::{self, Reading, TeachListAssembler, NOTIFY, SERVICE, WRITE};
-use super::{Command, Device, LocomotionMode, Request, Snapshot, TeachAction};
+use super::{twin, Command, Control, Device, LocomotionMode, Request, Snapshot, TeachAction};
 use crate::remote_voice::buttons::directions::{set_bumi_link, BumiLink};
 use btleplug::api::{
     Central, CentralEvent, CentralState, CharPropFlags, Characteristic, Manager as _,
@@ -14,7 +14,7 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager as _};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
@@ -125,15 +125,18 @@ impl Bluetooth {
                     .find(|(device, _, _)| device.id == id)
                     .cloned()
                     .ok_or("请从最近一次扫描结果中选择机器人。")?;
-                let connection =
+                let (connection, readings) =
                     connect(app, device, peripheral, adapter, attempt_id, &mut lifetime).await?;
-                set_bumi_link(BumiLink {
+                let link = BumiLink {
                     id: connection.id.clone(),
                     device_name: connection.device.name.clone(),
                     window: owner,
                     disconnected: connection.cancel_link_monitor.subscribe(),
                     lost: Arc::clone(&connection.link_lost),
-                });
+                };
+                set_bumi_link(link.clone());
+                *app.state::<Arc<Control>>().twin.lock().unwrap() =
+                    Some(twin::Source { link, readings });
                 self.connection = Some(connection);
                 crate::app::pet_host::set_pet_appearance(app, "bumi");
             }
@@ -556,7 +559,7 @@ async fn connect(
     adapter: Adapter,
     attempt_id: Option<String>,
     lifetime: &mut watch::Receiver<()>,
-) -> Result<Connection, String> {
+) -> Result<(Connection, watch::Receiver<twin::Readings>), String> {
     let events = during(lifetime, 2, adapter.events().map(map_error)).await?;
     let setup = during(lifetime, 18, async {
         peripheral.connect().await.map_err(ble_error)?;
@@ -588,12 +591,15 @@ async fn connect(
         } else {
             return Err(incompatible.into());
         };
+        // Install the local receiver before subscribing to the characteristic:
+        // some devices notify as soon as GATT subscription succeeds.
+        let notifications = peripheral.notifications().await.ok();
         peripheral.subscribe(rx).await.map_err(ble_error)?;
-        Ok((tx, write_type))
+        Ok((tx, write_type, notifications))
     })
     .await;
     match setup {
-        Ok((tx, write_type)) => {
+        Ok((tx, write_type, notifications)) => {
             let id = uuid::Uuid::new_v4().to_string();
             let link_lost = Arc::new(AtomicBool::new(false));
             let (cancel_link_monitor, cancelled) = watch::channel(());
@@ -602,32 +608,47 @@ async fn connect(
             let device_id = device.id.clone();
             let connection_id = id.clone();
             let lost = link_lost.clone();
+            let (updates, readings) = watch::channel(twin::Readings::default());
             tauri::async_runtime::spawn(async move {
-                if wait_for_link_loss(events, cancelled, peripheral_id).await {
+                let monitor = wait_for_link_loss(events, cancelled, peripheral_id);
+                tokio::pin!(monitor);
+                let disconnected = if let Some(notifications) = notifications {
+                    tokio::select! {
+                        lost = &mut monitor => lost,
+                        () = twin::observe(notifications, updates) => monitor.await,
+                    }
+                } else {
+                    drop(updates);
+                    monitor.await
+                };
+                if disconnected {
                     report_link_loss(&app, &device_id, &connection_id, &lost);
                 }
             });
-            Ok(Connection {
-                device,
-                id,
-                attempt_id,
-                link_lost,
-                cancel_link_monitor,
-                peripheral,
-                tx,
-                write_type,
-                last_motion_write: None,
-                battery: None,
-                status: None,
-                moving: false,
-                motion_owner: None,
-                locomotion_mode: None,
-                gait_confirmed: false,
-                voice_posture_owner: None,
-                teach_recording: false,
-                teach_actions: Vec::new(),
-                teach_saved_at: None,
-            })
+            Ok((
+                Connection {
+                    device,
+                    id,
+                    attempt_id,
+                    link_lost,
+                    cancel_link_monitor,
+                    peripheral,
+                    tx,
+                    write_type,
+                    last_motion_write: None,
+                    battery: None,
+                    status: None,
+                    moving: false,
+                    motion_owner: None,
+                    locomotion_mode: None,
+                    gait_confirmed: false,
+                    voice_posture_owner: None,
+                    teach_recording: false,
+                    teach_actions: Vec::new(),
+                    teach_saved_at: None,
+                },
+                readings,
+            ))
         }
         Err(error) => {
             disconnect(&peripheral).await;

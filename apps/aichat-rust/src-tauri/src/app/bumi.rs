@@ -20,6 +20,8 @@ mod protocol;
 pub(super) mod remote_input;
 pub(super) mod simulator;
 pub(super) mod simulator_menu;
+#[cfg(any(target_os = "macos", windows))]
+mod twin;
 mod vision;
 pub(super) mod voice_input;
 mod walk_intent;
@@ -38,6 +40,8 @@ pub(super) struct Control {
     voice_input: Mutex<voice_input::Sessions>,
     #[cfg(any(target_os = "macos", windows))]
     bluetooth: tokio::sync::Mutex<bluetooth::Bluetooth>,
+    #[cfg(any(target_os = "macos", windows))]
+    twin: Mutex<Option<twin::Source>>,
     #[cfg(any(target_os = "macos", windows))]
     attempts: Mutex<ConnectionAttempts>,
     #[cfg(any(target_os = "macos", windows))]
