@@ -6,6 +6,7 @@ export function mountDesktopMenus({ host, shadow, left, invoke, menus, nativeMen
     return /^en(?:[-_]|$)/i.test(lang || "");
   };
   const labels = { file: "File", edit: "Edit", view: "View", help: "Help",
+    "bumi-classroom": "Virtual Classroom…",
     "bumi-control": "Bumi Robot…",
     "new-chat": "New chat", "open-folder": "Open folder…", reload: "Reload", "check-updates": "Check for updates…", "toggle-login": "Launch at login", quit: "Quit",
     undo: "Undo", redo: "Redo", cut: "Cut", copy: "Copy", paste: "Paste", "select-all": "Select all", "remote-voice": "Remote voice input…",

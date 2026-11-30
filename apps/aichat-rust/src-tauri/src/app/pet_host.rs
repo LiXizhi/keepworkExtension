@@ -38,6 +38,16 @@ pub(super) fn broadcast_pet_state(app: &AppHandle, core: &AppCore) {
     let _ = app.emit("aichat-desktop:pet-state", &snap);
 }
 
+pub(super) fn set_pet_appearance(app: &AppHandle, appearance: &str) {
+    let core = app.state::<Arc<AppCore>>();
+    broadcast_pet_appearance(app, &core.pet.set_appearance(appearance));
+}
+
+pub(super) fn broadcast_pet_appearance(app: &AppHandle, snapshot: &Value) {
+    let _ = app.emit("aichat-desktop:pet-state", snapshot);
+    broadcast_to_main(app, "pet-appearance", &snapshot["preferences"]["appearance"]);
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn primary_button_from_macos_mask(buttons: usize) -> bool {
     buttons & 1 != 0
@@ -881,8 +891,7 @@ fn execute_pet_menu_action(
             broadcast_pet_state(app, core);
         }
         pet_menu::Action::Appearance(appearance) => {
-            core.pet.set_appearance(appearance);
-            broadcast_pet_state(app, core);
+            set_pet_appearance(app, appearance);
         }
         pet_menu::Action::ChooseAppearance => open_in_system_browser(pet_menu::APPEARANCE_URL)?,
         pet_menu::Action::Open => show_main_window(app, core),

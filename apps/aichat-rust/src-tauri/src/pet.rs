@@ -1,4 +1,3 @@
-use crate::files::atomic_json_write;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -13,10 +12,13 @@ use tokio::sync::oneshot;
 use url::Url;
 use uuid::Uuid;
 
+#[path = "pet_preferences.rs"]
+mod preferences;
+pub use preferences::{compute_pet_pixels, normalize_scale, PetPreferences, ALLOWED_SCALES};
+use preferences::pet_pixels_for;
+
 pub const MAX_PET_INPUT_CHARS: usize = 32_000;
 pub const MAX_PET_IMAGE_DATA_BYTES: usize = 8 * 1024 * 1024;
-pub const ALLOWED_SCALES: &[f64] = &[0.5, 1.0, 1.5, 2.0, 3.0, 4.0];
-
 /// Classify clicks that start microphone capture. Legacy main-page capture on
 /// macOS needs a visible page; negotiated pet capture keeps the main page hidden.
 pub fn starts_media_capture(snapshot: &Value, action: &str) -> bool {
@@ -52,34 +54,6 @@ pub fn uses_pet_audio(snapshot: &Value, action: &str) -> bool {
             || (action == "call"
                 && snapshot["target"].as_str() == Some("persona")
                 && snapshot["petVoiceAudioVersion"].as_u64() == Some(1)))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct PetPreferences {
-    pub appearance: String,
-    pub scale: f64,
-    pub left: Option<i32>,
-    pub top: Option<i32>,
-    /// Top-left of the monitor that owned `left`/`top`, in shared logical points.
-    /// Absent prefs keep the primary monitor.
-    #[serde(default)]
-    pub monitor_x: Option<i32>,
-    #[serde(default)]
-    pub monitor_y: Option<i32>,
-}
-
-impl Default for PetPreferences {
-    fn default() -> Self {
-        Self {
-            appearance: "follow".to_string(),
-            scale: 1.0,
-            left: None,
-            top: None,
-            monitor_x: None,
-            monitor_y: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,23 +165,6 @@ pub struct PetPermissionPrompt {
     pub client: String,
 }
 
-pub fn normalize_scale(raw: f64) -> f64 {
-    for &s in ALLOWED_SCALES {
-        if (raw - s).abs() < 0.01 {
-            return s;
-        }
-    }
-    1.0
-}
-
-pub fn compute_pet_pixels(scale: f64, work_area: WorkArea) -> i32 {
-    let s = normalize_scale(scale);
-    let raw = (112.0 * s).round() as i32;
-    let max_w = (work_area.width - 16).max(32);
-    let max_h = (work_area.height - 300).max(32);
-    raw.clamp(32, max_w.min(max_h))
-}
-
 pub fn clamp_pet_position(
     left: Option<i32>,
     top: Option<i32>,
@@ -280,7 +237,7 @@ pub fn place_dragged_pet(
 ) -> Option<(WorkArea, i32, i32)> {
     let monitor = monitor_at(monitors, cursor_x, cursor_y)?;
     Some(place_pet_on_monitor(
-        monitor, cursor_x, cursor_y, grab_x, grab_y, scale,
+        monitor, cursor_x, cursor_y, grab_x, grab_y, compute_pet_pixels(scale, monitor),
     ))
 }
 
@@ -290,9 +247,8 @@ fn place_pet_on_monitor(
     cursor_y: i32,
     grab_x: i32,
     grab_y: i32,
-    scale: f64,
+    pixels: i32,
 ) -> (WorkArea, i32, i32) {
-    let pixels = compute_pet_pixels(scale, monitor);
     let local_x = sub_i32(sub_i32(cursor_x, grab_x), monitor.x);
     let local_y = sub_i32(sub_i32(cursor_y, grab_y), monitor.y);
     let (left, top) = clamp_pet_position(Some(local_x), Some(local_y), pixels, monitor);
@@ -360,7 +316,7 @@ pub fn sanitize_pet_state(
     exit_prompt: Option<&PetExitPrompt>,
     permission_prompt: Option<&PetPermissionPrompt>,
 ) -> Value {
-    let pet_pixels = compute_pet_pixels(prefs.scale, work_area);
+    let pet_pixels = pet_pixels_for(&prefs.appearance, prefs.scale, work_area);
     let (mut pet_left, mut pet_top) =
         clamp_pet_position(prefs.left, prefs.top, pet_pixels, work_area);
 
@@ -661,6 +617,7 @@ pub struct PetController {
     page_state: Mutex<PetPageState>,
     expanded: Mutex<bool>,
     prefs: Mutex<PetPreferences>,
+    bumi_simulator: Mutex<Option<u64>>,
     work_area: Mutex<WorkArea>,
     exit_prompt: Mutex<Option<PetExitPrompt>>,
     permission_prompt: Mutex<Option<PetPermissionPrompt>>,
@@ -680,6 +637,7 @@ impl PetController {
             page_state: Mutex::new(PetPageState::default()),
             expanded: Mutex::new(false),
             prefs: Mutex::new(prefs),
+            bumi_simulator: Mutex::new(None),
             work_area: Mutex::new(WorkArea::default()),
             exit_prompt: Mutex::new(None),
             permission_prompt: Mutex::new(None),
@@ -690,24 +648,6 @@ impl PetController {
             canvas_synced: Mutex::new(None),
             pointer_state: Mutex::new(PetPointerState::default()),
         }
-    }
-
-    fn load_prefs(path: &Path) -> PetPreferences {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PetPreferences>(&raw).ok())
-            .map(|mut p| {
-                p.scale = normalize_scale(p.scale);
-                if p.appearance != "dragon" && p.appearance != "follow" {
-                    p.appearance = "follow".to_string();
-                }
-                p
-            })
-            .unwrap_or_default()
-    }
-
-    fn save_prefs(&self, prefs: &PetPreferences) {
-        let _ = atomic_json_write(&self.prefs_path, prefs);
     }
 
     pub fn set_work_area(&self, area: WorkArea) {
@@ -773,7 +713,7 @@ impl PetController {
 
     pub fn pointer_interactive(&self, cursor: Option<(i32, i32)>, primary_down: bool) -> bool {
         let area = self.work_area();
-        let prefs = self.preferences();
+        let prefs = self.display_preferences();
         let dragging = self.is_dragging();
         let Ok(mut pointer) = self.pointer_state.lock() else {
             return false;
@@ -798,7 +738,7 @@ impl PetController {
         }
         // The native sprite bounds remain usable even before the first layout
         // report, and immediately after a move onto another monitor.
-        let pixels = compute_pet_pixels(prefs.scale, area);
+        let pixels = pet_pixels_for(&prefs.appearance, prefs.scale, area);
         let (left, top) = clamp_pet_position(prefs.left, prefs.top, pixels, area);
         (local_x >= left as f64
             && local_x < (left + pixels) as f64
@@ -846,13 +786,6 @@ impl PetController {
         }
     }
 
-    pub fn preferences(&self) -> PetPreferences {
-        self.prefs
-            .lock()
-            .map(|prefs| prefs.clone())
-            .unwrap_or_default()
-    }
-
     pub fn note_canvas(&self, area: WorkArea) {
         if let Ok(mut synced) = self.canvas_synced.lock() {
             *synced = Some(area);
@@ -897,7 +830,7 @@ impl PetController {
             .map(|g| g.raw.clone())
             .unwrap_or_else(|_| json!({}));
         let expanded = self.expanded.lock().map(|g| *g).unwrap_or(false);
-        let prefs = self.prefs.lock().map(|g| g.clone()).unwrap_or_default();
+        let prefs = self.display_preferences();
         let area = self.work_area();
         let exit = self.exit_prompt.lock().ok().and_then(|g| g.clone());
         let perm = self.permission_prompt.lock().ok().and_then(|g| g.clone());
@@ -1054,31 +987,6 @@ impl PetController {
         self.snapshot()
     }
 
-    pub fn set_scale(&self, scale: f64) -> Value {
-        self.clear_hit_regions();
-        if let Ok(mut prefs) = self.prefs.lock() {
-            prefs.scale = normalize_scale(scale);
-            let px = compute_pet_pixels(prefs.scale, self.work_area());
-            let (l, t) = clamp_pet_position(prefs.left, prefs.top, px, self.work_area());
-            prefs.left = Some(l);
-            prefs.top = Some(t);
-            self.save_prefs(&prefs);
-        }
-        self.snapshot()
-    }
-
-    pub fn set_appearance(&self, appearance: &str) -> Value {
-        if let Ok(mut prefs) = self.prefs.lock() {
-            prefs.appearance = if appearance == "dragon" {
-                "dragon".to_string()
-            } else {
-                "follow".to_string()
-            };
-            self.save_prefs(&prefs);
-        }
-        self.snapshot()
-    }
-
     pub fn start_drag(&self, cursor_x: i32, cursor_y: i32) {
         self.drag_moved.store(false, Ordering::Relaxed);
         self.native_drag_tracking.store(false, Ordering::Relaxed);
@@ -1152,17 +1060,13 @@ impl PetController {
             }
             _ => return None,
         };
-        let scale = self
-            .prefs
-            .lock()
-            .ok()
-            .map(|prefs| prefs.scale)
-            .unwrap_or(1.0);
         let previous = self.work_area();
         let monitor = monitor_at_preferred(monitors, cursor_x, cursor_y, Some(previous))?;
-        let (_, left, top) =
-            place_pet_on_monitor(monitor, cursor_x, cursor_y, grab_x, grab_y, scale);
         if let Ok(mut prefs) = self.prefs.lock() {
+            let pixels =
+                pet_pixels_for(self.effective_appearance(&prefs.appearance), prefs.scale, monitor);
+            let (_, left, top) =
+                place_pet_on_monitor(monitor, cursor_x, cursor_y, grab_x, grab_y, pixels);
             if previous != monitor || prefs.left != Some(left) || prefs.top != Some(top) {
                 self.clear_hit_regions();
                 self.set_work_area(monitor);
@@ -1197,12 +1101,14 @@ impl PetController {
             let dx = cursor_x - start_x;
             let dy = cursor_y - start_y;
             if let Ok(mut prefs) = self.prefs.lock() {
-                let px = compute_pet_pixels(prefs.scale, self.work_area());
+                let area = self.work_area();
+                let px =
+                    pet_pixels_for(self.effective_appearance(&prefs.appearance), prefs.scale, area);
                 let (l, t) = clamp_pet_position(
                     Some(start_left + dx),
                     Some(start_top + dy),
                     px,
-                    self.work_area(),
+                    area,
                 );
                 prefs.left = Some(l);
                 prefs.top = Some(t);
@@ -1366,6 +1272,7 @@ mod speech_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::atomic_json_write;
     use std::net::TcpListener;
     use std::thread;
 
@@ -1375,6 +1282,70 @@ mod tests {
         );
         controller.update_raw_state(json!({ "context": "alice", "ready": true }));
         controller
+    }
+
+    #[test]
+    fn virtual_classroom_restores_follow_for_legacy_bumi_preferences() {
+        let profile = command_controller().prefs_path;
+        atomic_json_write(
+            &profile,
+            &json!({ "appearance": "bumi", "scale": 1.5, "left": 60, "top": 80 }),
+        )
+        .unwrap();
+
+        let pet = PetController::new(profile.clone());
+        let original = pet.snapshot();
+        assert_eq!(original["preferences"]["appearance"], "follow");
+        assert_eq!(original["preferences"]["scale"], 1.5);
+        assert_eq!(original["petLeft"], 60);
+        assert_eq!(original["petTop"], 80);
+        assert!(pet.start_bumi_simulator(1));
+        assert_eq!(pet.snapshot()["preferences"]["appearance"], "bumi");
+        assert!(pet.stop_bumi_simulator(Some(1)));
+        assert_eq!(pet.snapshot()["preferences"], original["preferences"]);
+
+        pet.set_appearance("bumi");
+        let reloaded = PetController::new(profile.clone());
+        assert_eq!(reloaded.displayed_appearance(), "bumi");
+        let saved: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+        assert_eq!(saved["persistentBumi"], true);
+        fs::remove_file(profile).unwrap();
+    }
+
+    #[test]
+    fn virtual_classroom_temporarily_displays_bumi() {
+        let pet = command_controller();
+        for appearance in ["follow", "dragon", "bumi"] {
+            let original = pet.set_appearance(appearance);
+            let saved = fs::read(&pet.prefs_path).unwrap();
+
+            assert!(pet.start_bumi_simulator(1));
+            assert_eq!(pet.displayed_appearance(), "bumi");
+            assert_eq!(pet.snapshot()["preferences"]["appearance"], "bumi");
+            assert_eq!(pet.snapshot()["petPixels"], 224);
+            assert_eq!(pet.preferences().appearance, appearance);
+            assert_eq!(fs::read(&pet.prefs_path).unwrap(), saved);
+            assert_eq!(PetController::new(pet.prefs_path.clone()).displayed_appearance(), appearance);
+
+            assert!(!pet.start_bumi_simulator(2));
+            assert!(!pet.stop_bumi_simulator(Some(1)));
+            assert_eq!(pet.displayed_appearance(), "bumi");
+            assert!(pet.stop_bumi_simulator(Some(2)));
+            assert_eq!(pet.displayed_appearance(), appearance);
+            assert_eq!(pet.snapshot()["petPixels"], original["petPixels"]);
+            assert_eq!(fs::read(&pet.prefs_path).unwrap(), saved);
+        }
+
+        assert!(pet.start_bumi_simulator(3));
+        assert_eq!(pet.set_appearance("dragon")["preferences"]["appearance"], "bumi");
+        assert_eq!(pet.set_scale(0.5)["petPixels"], 112);
+        assert!(pet.stop_bumi_simulator(None));
+        assert_eq!(pet.snapshot()["preferences"]["appearance"], "dragon");
+        assert_eq!(pet.snapshot()["petPixels"], 56);
+        let reloaded = PetController::new(pet.prefs_path.clone());
+        assert_eq!(reloaded.displayed_appearance(), "dragon");
+        assert_eq!(reloaded.preferences().scale, 0.5);
+        fs::remove_file(&pet.prefs_path).unwrap();
     }
 
     #[test]

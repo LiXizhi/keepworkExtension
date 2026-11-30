@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ipc: http://ipc.localhost tauri://localhost; frame-src 'self'; base-uri 'none'">
+  <title>虚拟教室</title>
+  <link rel="stylesheet" href="/src/typography.css">
+  <link rel="stylesheet" href="/src/bumi-classroom.css">
+</head>
+<body>
+  <main aria-label="虚拟教室">
+    <div id="simulator-stage"></div>
+    <footer>
+      <p id="simulator-status" role="status"></p>
+      <p id="simulator-tv-status" role="status" hidden></p>
+      <button type="button" id="retry-simulator" hidden>重试加载</button>
+      <button type="button" id="close-simulator">关闭教室</button>
+    </footer>
+  </main>
+  <script type="module" src="/src/bumi-simulator.ts"></script>
+</body>
+</html>

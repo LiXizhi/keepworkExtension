@@ -832,13 +832,14 @@ impl HomeListener {
         }
     }
 
-    pub(super) fn directions_released(&self, menu_switch: bool) -> bool {
+    pub(super) fn directions_released(&self, menu_switch: bool, include_ok: bool) -> bool {
         // Windows can report an autorepeat as an ordinary make. Use global
         // key state only as a veto at arming, never as a source of movement.
         MONITOR.lock().is_ok_and(|monitor| {
             matches!(&monitor.presses.choice, SourceChoice::Unique { handles, .. } if handles.len() == 1)
-                && [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_APPS].into_iter().all(|key| {
+                && [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_APPS, VK_RETURN].into_iter().all(|key| {
                     (!menu_switch && key == VK_APPS) ||
+                        (!include_ok && key == VK_RETURN) ||
                         (!monitor.presses.visual_held.contains(&key) && unsafe { GetAsyncKeyState(key.into()) >= 0 })
                 })
         })

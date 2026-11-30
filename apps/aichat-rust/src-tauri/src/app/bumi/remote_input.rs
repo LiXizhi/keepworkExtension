@@ -8,7 +8,11 @@ use tauri::{ipc::Channel, AppHandle, Manager};
 use tauri::{ipc::JavaScriptChannelId, Webview, WebviewWindow};
 
 #[cfg(any(target_os = "macos", windows))]
-use crate::remote_voice::buttons::directions::DirectionReader;
+use crate::remote_voice::buttons::directions::{
+    active_bumi_connection, BumiConnection, BumiLink, DirectionReader,
+};
+#[cfg(any(target_os = "macos", windows))]
+use crate::remote_voice::{BumiDelivery, VoiceTarget};
 #[cfg(any(target_os = "macos", windows))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(any(target_os = "macos", windows))]
@@ -23,6 +27,8 @@ pub(crate) struct DirectionEvent {
     sampled_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_unavailable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     voice_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,6 +90,7 @@ impl VoiceTurn {
 struct Capture {
     id: u64,
     drive: bool,
+    link: Option<BumiLink>,
     voice_channel: Option<Channel<DirectionEvent>>,
     voice_turn: VoiceTurn,
     armed_at: Instant,
@@ -130,7 +137,7 @@ fn focused(window: &WebviewWindow) -> bool {
 #[cfg(any(target_os = "macos", windows))]
 impl Capture {
     fn voice_live(&self) -> bool {
-        self.drive
+        self.link.as_ref().is_some_and(BumiLink::is_live)
             && self.voice_channel.is_some()
             && !*self.cancel.borrow()
             && self.window.has_changed().is_ok()
@@ -145,7 +152,22 @@ pub(in super::super) fn bind_voice(
     app: &AppHandle,
     pressed: Instant,
     source: &str,
-) -> Option<crate::remote_voice::BumiDelivery> {
+) -> VoiceTarget {
+    match active_bumi_connection() {
+        Some(BumiConnection::Bluetooth(link)) => bind_capture_voice(app, &link, pressed, source)
+            .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi),
+        Some(BumiConnection::Simulator) => VoiceTarget::Blocked,
+        None => VoiceTarget::Desktop,
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn bind_capture_voice(
+    app: &AppHandle,
+    link: &BumiLink,
+    pressed: Instant,
+    source: &str,
+) -> Option<BumiDelivery> {
     let core = app.state::<Arc<Control>>().inner().clone();
     if !core
         .remote
@@ -164,7 +186,11 @@ pub(in super::super) fn bind_voice(
     let (owner, revision) = {
         let mut sessions = core.remote.lock().unwrap();
         let capture = sessions.active.as_mut()?;
-        if !capture.voice_live() || pressed < capture.armed_at || capture.reader.is_none() {
+        if !capture.voice_live()
+            || capture.link.as_ref().is_none_or(|armed| armed.id != link.id)
+            || pressed < capture.armed_at
+            || capture.reader.is_none()
+        {
             return None;
         }
         (capture.cancel.subscribe(), capture.voice_turn.begin()?)
@@ -316,6 +342,7 @@ pub(super) fn verify_direction(
         if let Some(capture) = &mut session.active {
             if capture.drive
                 && capture.id == id
+                && capture.link.as_ref().is_some_and(BumiLink::is_live)
                 && !*capture.cancel.borrow()
                 && capture.last_sample.elapsed() < STALE
             {
@@ -346,6 +373,7 @@ fn event(keys: Vec<String>, age: Duration, error: Option<String>) -> DirectionEv
         strafe: None,
         sampled_at: epoch.saturating_sub(age).as_millis() as u64,
         error,
+        device_unavailable: None,
         voice_command: None,
         voice_error: None,
         voice_id: None,
@@ -363,12 +391,13 @@ pub(crate) async fn bumi_remote_input(
     drive: Option<bool>,
     voice_commands: Option<bool>,
     menu_switch: Option<bool>,
+    connection_id: Option<String>,
+    simulation: Option<bool>,
 ) -> Result<String, String> {
-    if !window
-        .url()
-        .is_ok_and(|url| trusted_page(window.label(), &url))
-    {
-        return Err("只能在 Bumi 控制窗口读取遥控方向键。".into());
+    let url = window.url().map_err(|error| error.to_string())?;
+    let classroom_window = super::simulator::trusted_page(window.label(), &url);
+    if !classroom_window && !trusted_page(window.label(), &url) {
+        return Err("只能在虚拟教室或 Bumi 控制窗口读取遥控方向键。".into());
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -381,39 +410,78 @@ pub(crate) async fn bumi_remote_input(
             drive,
             voice_commands,
             menu_switch,
+            connection_id,
+            simulation,
         );
         Err(super::UNSUPPORTED.into())
     }
     #[cfg(any(target_os = "macos", windows))]
     {
         let core = control.inner().clone();
+        let lifetime = if classroom_window {
+            let owner = core.simulator.lock().unwrap();
+            owner.as_ref().ok_or("虚拟教室窗口已关闭。")?.lifetime.subscribe()
+        } else {
+            let owner = core.window.lock().unwrap();
+            owner.as_ref().ok_or("Bumi 控制窗口已关闭。")?.subscribe()
+        };
         if !enabled {
-            let session = core.remote.lock().unwrap();
-            if let Some(capture) = session
-                .active
-                .as_ref()
-                .filter(|capture| capture.id == capture_id)
-            {
-                capture.cancel.send_replace(true);
+            let stopped = {
+                let session = core.remote.lock().unwrap();
+                session
+                    .active
+                    .as_ref()
+                    .filter(|c| c.id == capture_id && c.window.same_channel(&lifetime))
+                    .map(|capture| {
+                        capture.cancel.send_replace(true);
+                        capture.cancel.subscribe()
+                    })
+            };
+            if let Some(mut stopped) = stopped {
+                // The sender drops when the capture slot has been released.
+                while stopped.changed().await.is_ok() {}
             }
             return Ok(String::new());
         }
         let channel = events.ok_or("缺少遥控按键接收通道。")?.channel_on(webview);
         if !focused(&window) {
-            return Err("请先激活 Bumi 控制窗口。".into());
+            return Err("请先激活遥控窗口。".into());
         }
         let (cancel, mut cancelled) = watch::channel(false);
-        let lifetime = {
-            let owner = core.window.lock().unwrap();
-            let lifetime = owner.as_ref().ok_or("Bumi 控制窗口已关闭。")?.subscribe();
+        let drive = drive.unwrap_or(false);
+        let simulation = simulation.unwrap_or(false);
+        let menu_switch = menu_switch.unwrap_or(false);
+        if simulation != classroom_window {
+            return Err("遥控模式与当前窗口不符。".into());
+        }
+        if simulation
+            && (drive || menu_switch || voice_commands == Some(true) || connection_id.is_some())
+        {
+            return Err("虚拟教室仅接收方向键、确认键和菜单键。".into());
+        }
+        let link = {
+            let link = if drive {
+                match active_bumi_connection() {
+                    Some(BumiConnection::Bluetooth(link))
+                        if link.window.same_channel(&lifetime)
+                            && connection_id.as_ref().is_none_or(|id| *id == link.id) =>
+                    {
+                        Some(link)
+                    }
+                    _ => return Err("Bumi 蓝牙连接已改变，请重新开启遥控。".into()),
+                }
+            } else {
+                None
+            };
             let mut session = core.remote.lock().unwrap();
             if session.active.is_some() {
                 return Err("方向键监听尚未结束，请稍后重试。".into());
             }
             session.active = Some(Capture {
                 id: capture_id,
-                drive: drive.unwrap_or(false),
-                voice_channel: if drive == Some(true) && voice_commands == Some(true) {
+                drive,
+                link: link.clone(),
+                voice_channel: if drive && voice_commands == Some(true) {
                     Some(channel.clone())
                 } else {
                     None
@@ -427,20 +495,25 @@ pub(crate) async fn bumi_remote_input(
                 delivered_revision: 0,
                 issued_motion: false,
             });
-            lifetime
+            link
         };
-        core.guide.lock().unwrap().arm(capture_id);
-        super::classroom::end_window(&core, &lifetime);
-        let menu_switch = menu_switch.unwrap_or(false);
-        let setup = DirectionReader::open(menu_switch).and_then(|(reader, edges)| {
-            if *cancelled.borrow() || !focused(&window) || lifetime.has_changed().is_err() {
-                return Err("Bumi 窗口已失去焦点。".into());
-            }
-            let mut initial = event(Vec::new(), Duration::ZERO, None);
-            initial.strafe = menu_switch.then_some(false);
-            channel.send(initial).map_err(|e| e.to_string())?;
-            Ok((Arc::new(reader), edges))
-        });
+        if !simulation {
+            core.guide.lock().unwrap().arm(capture_id);
+            super::classroom::end_window(&core, &lifetime);
+        }
+        let setup =
+            DirectionReader::open(menu_switch, simulation, link.clone()).and_then(|(reader, edges)| {
+                if *cancelled.borrow() || !focused(&window) || lifetime.has_changed().is_err() {
+                    return Err("Bumi 窗口已失去焦点。".into());
+                }
+                if link.as_ref().is_some_and(|link| !link.is_live()) {
+                    return Err("机器人蓝牙连接已断开。".into());
+                }
+                let mut initial = event(Vec::new(), Duration::ZERO, None);
+                initial.strafe = menu_switch.then_some(false);
+                channel.send(initial).map_err(|e| e.to_string())?;
+                Ok((Arc::new(reader), edges))
+            });
         let (reader, mut edges) = match setup {
             Ok(result) => result,
             Err(error) => {
@@ -457,6 +530,7 @@ pub(crate) async fn bumi_remote_input(
             let mut keys = Vec::new();
             let mut strafe = false;
             let mut delivered_revision = 0;
+            let mut device_unavailable = false;
             let reason = loop {
                 let mut age = Duration::ZERO;
                 let mut must_stop = false;
@@ -470,7 +544,7 @@ pub(crate) async fn bumi_remote_input(
                             must_stop = state.keys.first().is_none_or(|key| !state.permits(key));
                             strafe = state.strafe;
                             keys = state.keys;
-                            if !keys.is_empty() {
+                            if !simulation && !keys.is_empty() {
                                 super::classroom::end_window(&core, &lifetime);
                             }
                         }
@@ -482,9 +556,13 @@ pub(crate) async fn bumi_remote_input(
                     break "遥控输入已超时，请重新启用。";
                 }
                 if !focused(&window) || lifetime.has_changed().is_err() {
-                    break "Bumi 控制窗口已失去焦点。";
+                    break "遥控窗口已失去焦点。";
+                }
+                if link.as_ref().is_some_and(|link| !link.is_live()) {
+                    break "机器人蓝牙连接已断开。";
                 }
                 if reader.state().is_err() {
+                    device_unavailable = true;
                     break "遥控器已断开或来源发生变化。";
                 }
                 last = Instant::now();
@@ -523,14 +601,21 @@ pub(crate) async fn bumi_remote_input(
             if let Some(capture) = core.remote.lock().unwrap().active.as_ref() {
                 capture.cancel.send_replace(true);
             }
-            let _ = channel.send(event(Vec::new(), Duration::ZERO, Some(reason.into())));
-            super::classroom::end_window(&core, &lifetime);
-            let _ = core
-                .bluetooth
-                .lock()
-                .await
-                .stop_remote_if_moving(&lifetime, capture_id)
-                .await;
+            let mut final_sample = event(Vec::new(), Duration::ZERO, Some(reason.into()));
+            final_sample.device_unavailable = device_unavailable.then_some(true);
+            let _ = channel.send(final_sample);
+            if !simulation {
+                super::classroom::end_window(&core, &lifetime);
+            }
+            if drive {
+                let _ = core
+                    .bluetooth
+                    .lock()
+                    .await
+                    .stop_remote_if_moving(&lifetime, capture_id)
+                    .await;
+            }
+            drop(reader);
             core.remote.lock().unwrap().active.take();
         });
         Ok(device)

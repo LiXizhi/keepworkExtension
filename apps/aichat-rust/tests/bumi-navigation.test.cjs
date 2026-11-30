@@ -28,6 +28,7 @@ test("section navigation reaches each control group and offers one stop without 
   assert.deepEqual(Array.from(nav.matchAll(/<button\b[^>]*\bdata-bumi-target="([^"]+)"/g), m => m[1]),
     ["manual-controls", "classroom-home", "robot-actions", "device-tools"]);
   assert.doesNotMatch(nav, /\bhref="#/);
+  assert.doesNotMatch(html, /id="(?:open-simulator|classroom-simulator)"/);
   assert.match(html, /<\/nav>\s*<button\b[^>]*\bid="stop-move"/);
   for (const id of ["manual-controls", "classroom-home", "robot-actions", "device-tools", "stop-move"]) {
     assert.equal(html.split('id="' + id + '"').length - 1, 1, id);

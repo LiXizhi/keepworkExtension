@@ -61,7 +61,21 @@ pub(crate) type RecordingTarget = Result<Option<RecordingFeedback>, String>;
 /// Bound at the physical key-down. A Bumi recording can only deliver a complete
 /// transcript to this capture, even if another window gains focus before release.
 pub(crate) type BumiDelivery = Arc<dyn Fn(Result<&str, &str>) -> Result<(), String> + Send + Sync>;
-type BumiTargetCallback = dyn Fn(Instant, &str) -> Option<BumiDelivery> + Send + Sync;
+pub(crate) enum VoiceTarget {
+    Desktop,
+    Bumi(BumiDelivery),
+    Blocked,
+}
+#[cfg(any(target_os = "macos", windows))]
+impl VoiceTarget {
+    fn bumi_delivery(&self) -> Option<BumiDelivery> {
+        match self {
+            Self::Bumi(deliver) => Some(Arc::clone(deliver)),
+            _ => None,
+        }
+    }
+}
+type BumiTargetCallback = dyn Fn(Instant, &str) -> VoiceTarget + Send + Sync;
 type RecordingFocusCallback = dyn Fn() -> RecordingTarget + Send + Sync;
 type ComposerFocusCallback = dyn Fn() -> RecordingFocus + Send + Sync;
 
@@ -222,11 +236,11 @@ impl RemoteVoice {
     pub(crate) fn set_recording_focus(&self, callback: impl Fn() -> RecordingTarget + Send + Sync + 'static) {
         let _ = self.recording_focus.set(Box::new(callback));
     }
-    pub(crate) fn set_bumi_target(&self, callback: impl Fn(Instant, &str) -> Option<BumiDelivery> + Send + Sync + 'static) {
+    pub(crate) fn set_bumi_target(&self, callback: impl Fn(Instant, &str) -> VoiceTarget + Send + Sync + 'static) {
         let _ = self.bumi_target.set(Box::new(callback));
     }
-    fn bumi_target_at(&self, at: Instant, source: &str) -> Option<BumiDelivery> {
-        self.bumi_target.get().and_then(|callback| callback(at, source))
+    fn voice_target_at(&self, at: Instant, source: &str) -> VoiceTarget {
+        self.bumi_target.get().map_or(VoiceTarget::Desktop, |callback| callback(at, source))
     }
     pub(crate) fn set_composer_focus(&self, callback: impl Fn() -> RecordingFocus + Send + Sync + 'static) {
         let _ = self.composer_focus.set(Box::new(callback));

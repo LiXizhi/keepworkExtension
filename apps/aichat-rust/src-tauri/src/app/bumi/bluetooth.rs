@@ -1,5 +1,6 @@
 use super::protocol::{self, Reading, TeachListAssembler, NOTIFY, SERVICE, WRITE};
 use super::{Command, Device, LocomotionMode, Request, Snapshot, TeachAction};
+use crate::remote_voice::buttons::directions::{set_bumi_link, BumiLink};
 use btleplug::api::{
     Central, CentralEvent, CentralState, CharPropFlags, Characteristic, Manager as _,
     Peripheral as _, ScanFilter, ValueNotification, WriteType,
@@ -75,7 +76,7 @@ impl Bluetooth {
         }
         if !self.owned_by(&owner) {
             self.reset().await;
-            self.owner = Some(owner);
+            self.owner = Some(owner.clone());
         }
         if let Some(connection) = &self.connection {
             // A stop must not wait for a separate peripheral status query. The
@@ -124,9 +125,16 @@ impl Bluetooth {
                     .find(|(device, _, _)| device.id == id)
                     .cloned()
                     .ok_or("请从最近一次扫描结果中选择机器人。")?;
-                self.connection = Some(
-                    connect(app, device, peripheral, adapter, attempt_id, &mut lifetime).await?,
-                );
+                let connection =
+                    connect(app, device, peripheral, adapter, attempt_id, &mut lifetime).await?;
+                set_bumi_link(BumiLink {
+                    id: connection.id.clone(),
+                    window: owner,
+                    disconnected: connection.cancel_link_monitor.subscribe(),
+                    lost: Arc::clone(&connection.link_lost),
+                });
+                self.connection = Some(connection);
+                crate::app::pet_host::set_pet_appearance(app, "bumi");
             }
             Request::Scan { .. } | Request::Connect { .. } => {
                 return Err("请先断开当前机器人。".into())
@@ -190,6 +198,7 @@ impl Bluetooth {
             available: true,
             guided_motion_version: Some(1),
             remote_motion_version: Some(2),
+            remote_auto_route: Some(true),
             remote_menu_switch: Some(true),
             remote_voice_command_version: Some(1),
             remote_voice_gestures: Some(true),
@@ -238,6 +247,7 @@ impl Bluetooth {
                 .is_some_and(|connection| connection.moving),
             walk_mode: locomotion_mode == Some(LocomotionMode::Walk),
             locomotion_mode,
+            gait_confirmed: self.connection.as_ref().map(|c| c.gait_confirmed),
             teach_recording: self
                 .connection
                 .as_ref()
@@ -699,6 +709,7 @@ fn prepare_locomotion_mode(
 fn needs_voice_status(
     moving: bool,
     confirmed: bool,
+    selecting_gait: bool,
     previous: Option<&watch::Receiver<bool>>,
     session: &watch::Receiver<bool>,
 ) -> Result<bool, &'static str> {
@@ -708,7 +719,7 @@ fn needs_voice_status(
     if confirmed {
         return Ok(false);
     }
-    if previous.is_some_and(|capture| capture.same_channel(session)) {
+    if selecting_gait || previous.is_some_and(|capture| capture.same_channel(session)) {
         return Ok(true);
     }
     Err("请先确认 Bumi 已进入所选步态，再开启遥控。")
@@ -752,9 +763,11 @@ impl Connection {
         session: watch::Receiver<bool>,
         verify_turn: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
+        let gait = matches!(command, Command::Walk | Command::Run);
         if needs_voice_status(
             self.moving,
             self.gait_confirmed,
+            gait,
             self.voice_posture_owner.as_ref(),
             &session,
         )? {
@@ -764,7 +777,6 @@ impl Connection {
         // A new recording, a held key or a focus change during the status query
         // invalidates the old command even when the robot itself is ready.
         verify_turn()?;
-        let gait = matches!(command, Command::Walk | Command::Run);
         // A timed-out write could have reached the robot. A new turn from this
         // exact capture may check its current status without replaying the write.
         self.voice_posture_owner = Some(session);
@@ -1047,20 +1059,34 @@ mod tests {
         use super::{ensure_ready_for_voice, needs_voice_status};
         let (_first, first) = tokio::sync::watch::channel(false);
         let (_new, new) = tokio::sync::watch::channel(false);
-        assert_eq!(needs_voice_status(false, true, None, &first), Ok(false));
         assert_eq!(
-            needs_voice_status(false, false, Some(&first), &first),
+            needs_voice_status(false, true, false, None, &first),
+            Ok(false)
+        );
+        assert_eq!(
+            needs_voice_status(false, false, false, Some(&first), &first),
             Ok(true)
         );
-        assert!(needs_voice_status(true, true, Some(&first), &first).is_err());
-        assert!(needs_voice_status(false, false, None, &first).is_err());
-        assert!(needs_voice_status(false, false, Some(&first), &new).is_err());
+        assert!(needs_voice_status(true, true, false, Some(&first), &first).is_err());
+        assert!(needs_voice_status(false, false, false, None, &first).is_err());
+        assert!(needs_voice_status(false, false, false, Some(&first), &new).is_err());
         for code in [1, 2, 3] {
             assert!(ensure_ready_for_voice(Some(code)).is_ok());
         }
         for status in [None, Some(0), Some(26), Some(30), Some(99)] {
             assert!(ensure_ready_for_voice(status).is_err());
         }
+    }
+
+    #[test]
+    fn first_spoken_gait_requires_fresh_ready_status_and_no_motion() {
+        use super::needs_voice_status;
+        let (_tx, session) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            needs_voice_status(false, false, true, None, &session),
+            Ok(true)
+        );
+        assert!(needs_voice_status(true, false, true, None, &session).is_err());
     }
 
     #[test]
@@ -1087,7 +1113,7 @@ mod tests {
             )
             .is_err());
             assert_eq!(
-                needs_voice_status(false, confirmed, Some(&session), &session),
+                needs_voice_status(false, confirmed, false, Some(&session), &session),
                 Ok(true)
             );
         }

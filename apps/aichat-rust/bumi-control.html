@@ -70,9 +70,11 @@
         <h2 id="movement-title">手动遥控</h2>
       </div>
       <p class="description">让机器人在平坦、空旷的地面站稳，再选择步态。全身行走时，手臂会随步伐摆动。</p>
-      <div class="mode-row">
-        <button id="walk-mode" class="primary" type="button" disabled>进入行走模式</button>
-        <button id="run-mode" class="secondary" type="button" hidden disabled>进入全身行走模式</button>
+      <div id="gait-home">
+        <div class="mode-row" id="gait-controls">
+          <button id="walk-mode" class="primary" type="button" disabled>进入行走模式</button>
+          <button id="run-mode" class="secondary" type="button" hidden disabled>进入全身行走模式</button>
+        </div>
       </div>
       <div class="movement-layout">
         <div class="direction-pad" id="direction-pad" role="group" aria-label="步伐控制">
@@ -103,7 +105,7 @@
       <div class="classroom-remote">
         <div><h3>小米遥控器</h3><p class="movement-note">RC003 可用方向键移动，按住语音键说话，松开执行。</p></div>
         <div class="classroom-command-actions">
-          <button type="button" class="secondary" id="remote-toggle" disabled>开启方向键遥控</button>
+          <button type="button" class="secondary" id="remote-toggle" hidden disabled>开启方向键遥控</button>
           <button type="button" class="text-button" id="remote-diagnose">检查按键</button>
         </div>
         <p id="remote-status" class="operation" role="status"></p>

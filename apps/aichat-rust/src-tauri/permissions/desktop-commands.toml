@@ -64,3 +64,8 @@ commands.allow = [
 identifier = "allow-bumi-control"
 description = "Allows the bundled Bumi window to discover and operate a selected robot, connect its Box Link device, and use its camera and microphone."
 commands.allow = ["bumi_control", "bumi_remote_input", "bumi_voice_input", "bumi_chat_handoff", "bumi_box_link", "bumi_box_camera"]
+
+[[permission]]
+identifier = "allow-bumi-classroom"
+description = "Allows the bundled virtual classroom to handle simulator inputs, capture the TV image and close its window."
+commands.allow = ["bumi_simulator_close", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_remote_input"]

@@ -29,6 +29,7 @@ const ALLOWED_HOST_COMMANDS = new Set([
   "copy",
   "paste",
   "remote-voice",
+  "bumi-classroom",
   "bumi-control",
   "select-all",
   "zoom-in",

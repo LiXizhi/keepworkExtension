@@ -2,7 +2,8 @@
 //! paired HID remotes often stop advertising while the OS owns their keyboard.
 use super::gestures::{Edge, Press, RecordGesture, Release};
 use super::atvv::{Action, Caps, Ptt, CHUNK_SAMPLES, AUDIO, CONTROL, GET_CAPS, SERVICE, TX};
-use super::{asr, cancelled, RecordingFeedback, RecordingFocus, RecordingPhase, RecordingTarget, RemoteVoice, VoiceConfig, VoiceDevice};
+use super::buttons::directions::bumi_robot_is_connected;
+use super::{asr, cancelled, RecordingFeedback, RecordingFocus, RecordingPhase, RecordingTarget, RemoteVoice, VoiceConfig, VoiceDevice, VoiceTarget};
 use btleplug::api::{
     Central, CentralEvent, CentralState, Characteristic, Manager as _, Peripheral as _,
     RetrievePeripheralsOptions, ScanFilter, WriteType,
@@ -628,14 +629,20 @@ fn cancel_utterance(ptt: &mut Ptt, recognition: &mut Option<Recognition>) {
     ptt.cancel_current();
 }
 fn handle_record_control(
-    data: &[u8], now: Instant, dialogue: &std::sync::Arc<super::dialogue::Dialogue>, bumi: bool,
+    data: &[u8], now: Instant, dialogue: &std::sync::Arc<super::dialogue::Dialogue>, target: &VoiceTarget,
     gesture: &mut RecordGesture, ptt: &mut Ptt, recognition: &mut Option<Recognition>,
 ) -> Result<Vec<Action>, String> {
-    if bumi {
-        // Keep the remote microphone for Bumi even if a desktop call is open.
-        // Two short robot commands must never become a phone double-tap.
-        *gesture = RecordGesture::default();
-        return ptt.control(data);
+    match target {
+        VoiceTarget::Desktop => {}
+        VoiceTarget::Blocked => {
+            *gesture = RecordGesture::default();
+            return ptt.discard_buffered_control(data);
+        }
+        VoiceTarget::Bumi(_) => {
+            // Two short robot commands must never become a desktop double-tap.
+            *gesture = RecordGesture::default();
+            return ptt.control(data);
+        }
     }
     // Firmware can report a press twice (request + stream start),
     // or release before the first audio frame arrives.
@@ -763,7 +770,7 @@ async fn connection(
     };
     let setup_mode = *service.demo_mode.borrow();
     let mut startup_target = None;
-    let mut bumi_press = None;
+    let mut voice_target = VoiceTarget::Desktop;
     let mut startup_press_bound = false;
     let mut stop = cancel.clone();
     let negotiation = tokio::select! {
@@ -771,10 +778,12 @@ async fn connection(
         _ = cancelled(&mut stop) => return Ok(()),
         result = with_idle_buttons(service, generation, startup::negotiate(&mut notifications, setup, |at| {
             if setup_mode.active || *service.demo_mode.borrow() != setup_mode { return; }
-            service.update(generation, "preparing-microphone", "", None);
             startup_press_bound = true;
-            bumi_press = service.bumi_target_at(at, &voice_source);
-            if bumi_press.is_none() && !service.dialogue.active() {
+            voice_target = service.voice_target_at(at, &voice_source);
+            if !matches!(voice_target, VoiceTarget::Blocked) {
+                service.update(generation, "preparing-microphone", "", None);
+            }
+            if matches!(voice_target, VoiceTarget::Desktop) && !service.dialogue.active() {
                 startup_target = Some(service.prepare_recording_focus(generation));
             }
         })) => result,
@@ -898,7 +907,12 @@ async fn connection(
                     if let Some(pressed) = edge {
                         if pressed && !voice_pressed {
                             if !std::mem::take(&mut startup_press_bound) {
-                                bumi_press = if discard_demo { None } else { service.bumi_target_at(at, &voice_source) };
+                                startup_target.take();
+                                voice_target = if discard_demo { VoiceTarget::Desktop } else { service.voice_target_at(at, &voice_source) };
+                            }
+                            if matches!(voice_target, VoiceTarget::Blocked) {
+                                cancel_utterance(&mut ptt, &mut recognition);
+                                service.update(generation, "input-blocked", "请在前台 Bumi 窗口开启遥控，再按住语音键。", None);
                             }
                         }
                         voice_pressed = pressed;
@@ -911,7 +925,7 @@ async fn connection(
                     if discard_demo || cleared_at.is_some_and(|cutoff| at <= cutoff) {
                         ptt.discard_buffered_control(&notification.value)
                     } else {
-                        handle_record_control(&notification.value, at, &service.dialogue, bumi_press.is_some(),
+                        handle_record_control(&notification.value, at, &service.dialogue, &voice_target,
                             &mut gesture, &mut ptt, &mut recognition)
                     }
                 } else if notification.uuid==AUDIO { ptt.audio(&notification.value).map(|_|vec![]) } else { Ok(vec![]) };
@@ -965,7 +979,7 @@ async fn connection(
                             // before waiting for its GATT response or the first audio packet.
                             service.update(generation, "preparing-microphone", "", None);
                             let mut job = Recognition::start(
-                                bumi_press.clone(),
+                                voice_target.bumi_delivery(),
                                 || startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation)),
                                 cancel.clone(), speech.clone());
                             notifications.drain_available(&mut backlog)?;
@@ -995,7 +1009,7 @@ async fn connection(
                                     recognition = None;
                                 }
                                 let job = recognition.get_or_insert_with(|| Recognition::start(
-                                    bumi_press.clone(),
+                                    voice_target.bumi_delivery(),
                                     || startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation)),
                                     cancel.clone(), speech.clone()));
                                 job.stream_started = true;
@@ -1039,6 +1053,12 @@ async fn connection(
             if !operation(cancel, peripheral.is_connected(), 5).await? {
                 return Err(Failure::temporary("识别结束前蓝牙已断开，本段结果已丢弃。"));
             }
+            // A desktop utterance already in progress can finish after the
+            // Bumi window takes focus. Do not prepare or edit that window.
+            if job.bumi.is_none() && bumi_robot_is_connected() {
+                service.update(generation, "ready", "", None);
+                continue;
+            }
             let pending_text = match &result {
                 Ok(text) | Err(RecognitionError::Partial(text, _)) => !text.is_empty(),
                 _ => false,
@@ -1060,7 +1080,7 @@ async fn connection(
                 service.clear(generation);
                 continue;
             }
-            if !service.input_allowed(generation, started) {
+            if !service.input_allowed(generation, started) || (job.bumi.is_none() && bumi_robot_is_connected()) {
                 service.update(generation, "ready", "", None);
                 continue;
             }

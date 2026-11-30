@@ -46,6 +46,10 @@ header { display: flex; align-items: center; justify-content: flex-end; }
 
 /* Same default 抱抱龙 and idle frame as AIChat, including before the first snapshot. */
 #art{background-image:url("https://cdn.keepwork.com/maisi/magichaqi/pet/dragon_green_20260528090748.webp");background-size:400% 400%;background-position:0% 0%}
+#art[data-appearance="bumi"] { background-image: url("./assets/bumi-pet.svg"); }
+@media (prefers-reduced-motion: reduce) {
+  #art[data-appearance="bumi"] { background-image: url("./assets/bumi-pet-still.webp"); }
+}
 /* Native canvas is stable; only these DOM layers animate or change visibility. */
 #pet{width:var(--pet-pixels,112px);height:calc(var(--pet-pixels,112px) + 16px);left:0;top:0;will-change:transform;backface-visibility:hidden}
 #art{width:var(--pet-pixels,112px);height:var(--pet-pixels,112px);transform-origin:50% 90%;will-change:transform}

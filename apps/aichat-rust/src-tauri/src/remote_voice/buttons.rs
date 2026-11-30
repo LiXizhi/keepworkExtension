@@ -285,13 +285,13 @@ mod platform {
         fn keepwork_remote_buttons_poll() -> bool;
         fn keepwork_remote_home_poll() -> bool;
         fn keepwork_remote_buttons_set_demo_mode(active: bool);
-        fn keepwork_remote_directions_released(menu_switch: bool) -> bool;
+        fn keepwork_remote_directions_released(menu_switch: bool, include_ok: bool) -> bool;
         fn keepwork_remote_buttons_status(out: *mut Snapshot);
     }
     pub struct Listener;
 
-    pub(super) fn directions_released(_: &Listener, menu_switch: bool) -> bool {
-        unsafe { keepwork_remote_directions_released(menu_switch) }
+    pub(super) fn directions_released(_: &Listener, menu_switch: bool, include_ok: bool) -> bool {
+        unsafe { keepwork_remote_directions_released(menu_switch, include_ok) }
     }
 
     pub fn start() -> Result<Listener, String> {
@@ -395,8 +395,8 @@ mod platform {
     pub fn start() -> Result<Listener, String> {
         Listener::start()
     }
-    pub(super) fn directions_released(listener: &Listener, menu_switch: bool) -> bool {
-        listener.directions_released(menu_switch)
+    pub(super) fn directions_released(listener: &Listener, menu_switch: bool, include_ok: bool) -> bool {
+        listener.directions_released(menu_switch, include_ok)
     }
     pub fn poll_home(listener: &Listener) -> bool {
         listener.poll()

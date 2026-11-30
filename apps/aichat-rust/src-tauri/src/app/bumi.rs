@@ -18,6 +18,8 @@ mod model;
 #[cfg(any(target_os = "macos", windows, test))]
 mod protocol;
 pub(super) mod remote_input;
+pub(super) mod simulator;
+pub(super) mod simulator_menu;
 mod vision;
 pub(super) mod voice_input;
 mod walk_intent;
@@ -30,6 +32,7 @@ const UNSUPPORTED: &str = "Bumi 蓝牙控制需要 macOS 或 Windows 桌面版�
 #[derive(Default)]
 pub(super) struct Control {
     window: Mutex<Option<watch::Sender<()>>>,
+    simulator: Mutex<Option<simulator::Session>>,
     box_link: Mutex<box_link::Link>,
     chat: Mutex<chat::Bridge>,
     voice_input: Mutex<voice_input::Sessions>,
@@ -335,6 +338,8 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_motion_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    remote_auto_route: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     remote_menu_switch: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_voice_command_version: Option<u8>,
@@ -390,6 +395,8 @@ pub(super) struct Snapshot {
     moving: bool,
     walk_mode: bool,
     locomotion_mode: Option<LocomotionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gait_confirmed: Option<bool>,
     teach_recording: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     teach_actions: Option<Vec<TeachAction>>,
@@ -406,6 +413,7 @@ impl Snapshot {
             available: true,
             guided_motion_version: Some(1),
             remote_motion_version: Some(2),
+            remote_auto_route: Some(true),
             remote_menu_switch: Some(true),
             remote_voice_command_version: Some(1),
             remote_voice_gestures: Some(true),
@@ -438,6 +446,7 @@ impl Snapshot {
             moving: false,
             walk_mode: false,
             locomotion_mode: None,
+            gait_confirmed: None,
             teach_recording: false,
             teach_actions: None,
             listening: false,
@@ -446,9 +455,11 @@ impl Snapshot {
 }
 
 fn trusted_page(label: &str, url: &Url) -> bool {
-    if label != LABEL
-        || url.path() != "/bumi-control.html"
-        || url.query().is_some()
+    label == LABEL && url.path() == "/bumi-control.html" && local_page(url)
+}
+
+fn local_page(url: &Url) -> bool {
+    if url.query().is_some()
         || url.fragment().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -486,10 +497,13 @@ fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
     *control.window.lock().unwrap() = Some(lifetime);
     let navigation_owner = (Arc::clone(&control), closed.clone());
     let theme = app.state::<Arc<AppCore>>().theme.current();
+    // Tauri's overflow check already accounts for the title bar on Windows.
+    let title_bar_margin = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PAGE.into()))
         .title("Bumi 机器人")
-        .inner_size(680.0, 660.0)
+        .inner_size(1062.0, 932.0)
         .min_inner_size(450.0, 440.0)
+        .prevent_overflow_with_margin(tauri::LogicalSize::new(0.0, title_bar_margin))
         .theme(Some(theme.native()))
         .background_color(theme.background())
         .initialization_script(&theme.document_theme_script())
@@ -763,6 +777,7 @@ pub(super) async fn bumi_control(
                 available: false,
                 guided_motion_version: None,
                 remote_motion_version: None,
+                remote_auto_route: None,
                 remote_menu_switch: None,
                 remote_voice_command_version: None,
                 remote_voice_gestures: None,
@@ -795,6 +810,7 @@ pub(super) async fn bumi_control(
                 moving: false,
                 walk_mode: false,
                 locomotion_mode: None,
+                gait_confirmed: None,
                 teach_recording: false,
                 teach_actions: None,
                 listening: false,
@@ -890,6 +906,7 @@ mod tests {
         for url in [
             "http://tauri.localhost:8080/bumi-control.html",
             "https://keepwork.com/bumi-control.html",
+            "tauri://localhost/bumi-simulator.html",
             "http://localhost:1430/bumi-control.html",
             "http://127.0.0.1:1431/bumi-control.html",
             "tauri://user@localhost/bumi-control.html",

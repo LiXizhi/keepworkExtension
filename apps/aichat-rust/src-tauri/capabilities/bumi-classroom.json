@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "bumi-classroom",
+  "description": "Local virtual classroom window.",
+  "local": true,
+  "windows": ["bumi-classroom"],
+  "permissions": ["allow-bumi-classroom"]
+}

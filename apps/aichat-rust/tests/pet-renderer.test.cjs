@@ -282,6 +282,30 @@ const finalPetReply = (text, extra = {}) => ({
   reply: { requestId: "pet-turn-1", thinking: false, text, speechText: text, options: [], ...extra },
 });
 
+test("Bumi replaces the followed artwork, tracks its mood and restores the latest pet when deselected", async () => {
+  const followed = {
+    name: "小绿", imageData: "data:image/png;base64,AA==", bgSize: "400% 400%", bgPos: "0% 0%",
+  };
+  const pet = await renderer(snapshot({ pet: followed }));
+  const art = pet.element("art");
+  assert.ok(art.style.backgroundImage.includes(followed.imageData));
+
+  pet.publish({ preferences: { appearance: "bumi" } });
+  assert.equal(art.dataset.appearance, "bumi");
+  assert.doesNotMatch(art.style.backgroundImage, /data:image\/png/);
+  assert.match(pet.element("pet").title, /Bumi/i);
+  pet.publish({ pet: { ...followed, name: "新宠物", bgPos: "100% 66.667%" } });
+  assert.equal(art.dataset.appearance, "bumi");
+  assert.equal(art.style.backgroundPosition, "100% 66.667%");
+  assert.match(pet.element("pet").title, /Bumi/i);
+
+  pet.publish({ preferences: { appearance: "follow" } });
+  assert.notEqual(art.dataset.appearance, "bumi");
+  assert.ok(art.style.backgroundImage.includes(followed.imageData));
+  assert.equal(art.style.backgroundPosition, "100% 66.667%");
+  assert.match(pet.element("pet").title, /新宠物/);
+});
+
 test("restored quick replies stay in the composer and leave the collapsed pet alone", async () => {
   const speech = speechBrowser();
   const reply = { text: "An answer from before this pet session.", options: [{ icon: "🆕", text: "从零制作" }] };

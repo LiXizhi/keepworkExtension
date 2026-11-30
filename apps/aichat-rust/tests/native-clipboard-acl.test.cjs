@@ -58,6 +58,7 @@ test('registered desktop bridge commands have matching explicit IPC permissions'
   const allowed = [...permissions.matchAll(/commands\.allow\s*=\s*\[([\s\S]*?)\]/g)]
     .flatMap(match => [...match[1].matchAll(/"([^"]+)"/g)].map(command => command[1]));
   assert.ok(registered.includes('desktop_set_menu_language'), 'native menu language updates stay registered');
-  assert.deepEqual([...registered].sort(), [...allowed].sort(),
+  // Separate local window permissions can grant the same command.
+  assert.deepEqual([...registered].sort(), [...new Set(allowed)].sort(),
     'every registered bridge command needs an explicit permission, with no stale permissions');
 });

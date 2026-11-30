@@ -1,0 +1,222 @@
+use super::{local_page, simulator_menu, Control};
+use crate::app::main_window::run_on_window_thread;
+use crate::app::pet_host::broadcast_pet_appearance;
+use crate::app::state::AppCore;
+#[cfg(any(target_os = "macos", windows))]
+use crate::remote_voice::buttons::directions::{close_bumi_simulator, open_bumi_simulator};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tokio::sync::{oneshot, watch};
+use url::Url;
+
+pub(in crate::app) const LABEL: &str = "bumi-classroom";
+const PAGE: &str = "bumi-classroom.html";
+const FRAME: &str = "/bumi-simulator.html";
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct Session {
+    pub(super) id: u64,
+    pub(super) lifetime: watch::Sender<()>,
+}
+
+pub(super) fn trusted_page(label: &str, url: &Url) -> bool {
+    label == LABEL && url.path() == "/bumi-classroom.html" && local_page(url)
+}
+
+pub(in crate::app) async fn open(app: &AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    let (done, result) = oneshot::channel();
+    run_on_window_thread(app, move || {
+        let _ = done.send(open_on_window_thread(&handle).map_err(|error| error.to_string()));
+    })
+    .map_err(|error| error.to_string())?;
+    result.await.map_err(|error| error.to_string())?
+}
+
+fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(LABEL) {
+        window.unminimize()?;
+        return show_and_focus(&window);
+    }
+
+    let control = app.state::<Arc<Control>>().inner().clone();
+    let core = app.state::<Arc<AppCore>>();
+    let theme = core.theme.current();
+    let (sender, lifetime) = watch::channel(());
+    let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    let navigation_control = control.clone();
+    let navigation_lifetime = lifetime.clone();
+    let navigation_app = app.clone();
+    let title_bar_margin = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+    let init = format!(
+        "const setupClassroom = () => {{
+            {}
+            document.documentElement.dataset.remoteSupported = '{}';
+        }};
+        if (document.documentElement) setupClassroom();
+        else document.addEventListener('DOMContentLoaded', setupClassroom, {{ once: true }});",
+        theme.document_theme_script(),
+        cfg!(any(target_os = "macos", windows))
+    );
+    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PAGE.into()))
+        .title("虚拟教室")
+        .inner_size(1100.0, 760.0)
+        .min_inner_size(450.0, 440.0)
+        .prevent_overflow_with_margin(tauri::LogicalSize::new(0.0, title_bar_margin))
+        .theme(Some(theme.native()))
+        .background_color(theme.background())
+        .initialization_script(init)
+        .visible(false)
+        .on_navigation(move |url| {
+            if trusted_page(LABEL, url) {
+                pause_input(
+                    &navigation_app,
+                    &navigation_control,
+                    id,
+                    &navigation_lifetime,
+                );
+                return true;
+            }
+            url.path() == FRAME && local_page(url)
+        })
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .build()?;
+
+    *control.simulator.lock().unwrap() = Some(Session {
+        id,
+        lifetime: sender,
+    });
+    if core.pet.start_bumi_simulator(id) {
+        broadcast_pet_appearance(app, &core.pet.snapshot());
+    }
+    let app = app.clone();
+    window.on_window_event(move |event| {
+        let mut session = control.simulator.lock().unwrap();
+        if !session.as_ref().is_some_and(|session| session.id == id) {
+            return;
+        }
+        match event {
+            #[cfg(any(target_os = "macos", windows))]
+            WindowEvent::Focused(true) => open_bumi_simulator(lifetime.clone(), id),
+            WindowEvent::Focused(false) => {
+                drop(session);
+                pause_input(&app, &control, id, &lifetime);
+                #[cfg(any(target_os = "macos", windows))]
+                close_bumi_simulator(&lifetime, Some(id));
+            }
+            WindowEvent::Destroyed => {
+                session.take();
+                drop(session);
+                pause_input(&app, &control, id, &lifetime);
+                #[cfg(any(target_os = "macos", windows))]
+                close_bumi_simulator(&lifetime, Some(id));
+                let core = app.state::<Arc<AppCore>>();
+                if core.pet.stop_bumi_simulator(Some(id)) {
+                    broadcast_pet_appearance(&app, &core.pet.snapshot());
+                }
+            }
+            _ => {}
+        }
+    });
+    let presentation = show_and_focus(&window);
+    if presentation.is_err() {
+        let _ = window.destroy();
+    }
+    presentation
+}
+
+fn show_and_focus(window: &WebviewWindow) -> tauri::Result<()> {
+    window.show()?;
+    window.set_focus()?;
+    // A WebView created in a hidden macOS window can lack keyboard focus.
+    window.as_ref().set_focus()
+}
+
+fn pause_input(app: &AppHandle, control: &Control, id: u64, lifetime: &watch::Receiver<()>) {
+    #[cfg(any(target_os = "macos", windows))]
+    control.remote.lock().unwrap().revoke_window(lifetime);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = (control, lifetime);
+
+    if app.state::<Arc<AppCore>>().pet.owns_bumi_simulator(id) {
+        simulator_menu::dismiss(app);
+    }
+}
+
+#[tauri::command]
+pub(in crate::app) async fn bumi_simulator_close(window: WebviewWindow) -> Result<(), String> {
+    if !window
+        .url()
+        .is_ok_and(|url| trusted_page(window.label(), &url))
+    {
+        return Err("只能在虚拟教室窗口关闭教室。".into());
+    }
+    window.close().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(in crate::app) async fn bumi_simulator_screenshot(
+    window: WebviewWindow,
+) -> Result<tauri::ipc::Response, String> {
+    let trusted = || {
+        window
+            .url()
+            .is_ok_and(|url| trusted_page(window.label(), &url))
+    };
+    if !trusted() || !window.is_focused().unwrap_or(false) || !window.is_visible().unwrap_or(false) {
+        return Err("只能在前台的虚拟教室截取电视画面。".into());
+    }
+    let control = window.state::<Arc<Control>>();
+    let session_id = || {
+        control
+            .simulator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|session| session.id)
+    };
+    let id = session_id().ok_or("虚拟教室已关闭。")?;
+    let jpeg = tauri::async_runtime::spawn_blocking(crate::app::screenshot::capture_primary_jpeg)
+        .await
+        .map_err(|_| "无法截取主屏幕。")??;
+    if session_id() != Some(id) || !trusted() {
+        return Err("原截图页面已关闭或重新加载。".into());
+    }
+    Ok(tauri::ipc::Response::new(jpeg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_classroom_shell_can_invoke_simulator_commands() {
+        for origin in ["tauri://localhost", "http://tauri.localhost"] {
+            let document = Url::parse(&format!("{origin}/{PAGE}")).unwrap();
+            assert!(trusted_page(LABEL, &document));
+            assert!(!trusted_page("bumi-control", &document));
+            for path in [
+                FRAME,
+                "/bumi-control.html",
+                "/bumi-classroom.html?query",
+                "/bumi-classroom.html#fragment",
+            ] {
+                assert!(!trusted_page(
+                    LABEL,
+                    &Url::parse(&format!("{origin}{path}")).unwrap()
+                ));
+            }
+        }
+        for origin in [
+            "https://keepwork.com",
+            "http://localhost:1430",
+            "http://127.0.0.1:1431",
+        ] {
+            let document = Url::parse(&format!("{origin}/{PAGE}")).unwrap();
+            assert!(!trusted_page(LABEL, &document));
+        }
+        let dev = Url::parse("http://127.0.0.1:1430/bumi-classroom.html").unwrap();
+        assert_eq!(trusted_page(LABEL, &dev), cfg!(debug_assertions));
+    }
+}

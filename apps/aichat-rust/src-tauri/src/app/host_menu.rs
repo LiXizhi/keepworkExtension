@@ -161,6 +161,7 @@ pub async fn execute_host_command(
         "close-window" => dismiss_main_window(app, core, DismissAction::Close),
         "reload" => reload_main_window(app, core),
         "remote-voice" => super::remote_voice_host::open_remote_voice_window(app),
+        "bumi-classroom" => super::bumi::simulator::open(app).await?,
         "bumi-control" => super::bumi::open(app).await?,
         "fullscreen" => {
             core.pet_approval_return.lock().unwrap().take();
@@ -300,6 +301,7 @@ pub(super) fn setup_native_menu_and_tray(
         MenuItem::with_id(app, "help:check-updates", "检查更新…", true, None::<&str>)?;
     let remote_voice =
         MenuItem::with_id(app, "remote-voice", "遥控器语音输入…", true, None::<&str>)?;
+    let classroom = MenuItem::with_id(app, "bumi-classroom", "虚拟教室…", true, None::<&str>)?;
     let bumi = MenuItem::with_id(app, "bumi-control", "Bumi 机器人…", true, None::<&str>)?;
     let tray_version = MenuItem::with_id(
         app,
@@ -321,6 +323,7 @@ pub(super) fn setup_native_menu_and_tray(
             &new_chat,
             &open_settings,
             &remote_voice,
+            &classroom,
             &bumi,
             &sep4,
             &open_folder,
@@ -588,6 +591,13 @@ pub(super) fn setup_mac_native_menu(
                 None::<&str>,
             )?,
             &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(
+                app,
+                "bumi-classroom",
+                mac_menu_text(language, "虚拟教室…"),
+                true,
+                None::<&str>,
+            )?,
             &MenuItem::with_id(
                 app,
                 "bumi-control",

@@ -31,6 +31,7 @@ pub fn action(id: &str) -> Option<Action> {
         "scale:5" => Some(Action::Scale(ALLOWED_SCALES[5])),
         "appearance:follow" => Some(Action::Appearance("follow")),
         "appearance:dragon" => Some(Action::Appearance("dragon")),
+        "appearance:bumi" => Some(Action::Appearance("bumi")),
         "appearance:choose" => Some(Action::ChooseAppearance),
         "open" => Some(Action::Open),
         "hide" => Some(Action::Hide),
@@ -63,14 +64,14 @@ fn item(id: &str, label: &str, checked: Option<bool>) -> Entry {
 }
 
 pub fn entries(preferences: &PetPreferences, snapshot: &Value) -> Vec<Entry> {
-    let name = if preferences.appearance == "dragon" {
-        "抱抱龙"
-    } else {
-        snapshot["pet"]["name"]
+    let name = match preferences.appearance.as_str() {
+        "dragon" => "抱抱龙",
+        "bumi" => "Bumi 机器人",
+        _ => snapshot["pet"]["name"]
             .as_str()
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .unwrap_or("桌面宠物")
+            .unwrap_or("桌面宠物"),
     };
     vec![
         Entry::Title(name.chars().take(160).collect()),
@@ -100,6 +101,11 @@ pub fn entries(preferences: &PetPreferences, snapshot: &Value) -> Vec<Entry> {
                     "appearance:dragon",
                     "抱抱龙",
                     Some(preferences.appearance == "dragon"),
+                ),
+                item(
+                    "appearance:bumi",
+                    "Bumi 机器人",
+                    Some(preferences.appearance == "bumi"),
                 ),
                 Entry::Separator,
                 item("appearance:choose", "在哈奇星球更换宠物…", None),
@@ -215,26 +221,20 @@ mod tests {
     #[test]
     fn native_menu_has_fixed_local_choices_and_only_current_preferences_checked() {
         for scale in ALLOWED_SCALES {
-            for appearance in ["follow", "dragon"] {
+            for (appearance, title) in [
+                ("follow", "小绿"),
+                ("dragon", "抱抱龙"),
+                ("bumi", "Bumi 机器人"),
+            ] {
                 let preferences = PetPreferences {
                     scale: *scale,
                     appearance: appearance.to_string(),
                     ..Default::default()
                 };
                 let menu = entries(&preferences, &json!({"ready":false,"pet":{"name":"小绿"}}));
-                assert_eq!(
-                    menu[0],
-                    Entry::Title(
-                        if appearance == "dragon" {
-                            "抱抱龙"
-                        } else {
-                            "小绿"
-                        }
-                        .to_string()
-                    )
-                );
+                assert_eq!(menu[0], Entry::Title(title.to_string()));
                 let choices = actions(&menu);
-                assert_eq!(choices.len(), 12);
+                assert_eq!(choices.len(), 13);
                 let checked: Vec<_> = choices
                     .iter()
                     .filter(|(_, checked)| *checked == Some(true))
@@ -250,6 +250,62 @@ mod tests {
                 assert_eq!(action(choices.last().unwrap().0), Some(Action::RequestExit));
             }
         }
+    }
+
+    #[test]
+    fn bumi_appearance_survives_chat_updates_and_reload_until_changed() {
+        use crate::pet::PetController;
+
+        let path = std::env::temp_dir().join(format!("pet-appearance-{}.json", uuid::Uuid::new_v4()));
+        let pet = PetController::new(path.clone());
+        let selected = pet.set_appearance("bumi");
+        assert_eq!(selected["preferences"]["appearance"], "bumi");
+        let updated = pet.update_raw_state(json!({"pet": {"name": "小绿"}}));
+        assert_eq!(updated["preferences"]["appearance"], "bumi");
+        let reloaded = PetController::new(path.clone());
+        assert_eq!(reloaded.preferences().appearance, "bumi");
+        assert_eq!(reloaded.set_appearance("follow")["preferences"]["appearance"], "follow");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn native_size_choices_scale_from_the_current_appearance_base() {
+        use crate::pet::{PetController, WorkArea};
+
+        let path = std::env::temp_dir().join(format!("pet-size-{}.json", uuid::Uuid::new_v4()));
+        let pet = PetController::new(path.clone());
+        let area = WorkArea { width: 1920, height: 1440, ..Default::default() };
+        pet.set_work_area(area);
+        assert_eq!(pet.snapshot()["petPixels"], 112);
+        assert_eq!(pet.set_appearance("bumi")["petPixels"], 224);
+        for (index, pixels) in [112, 224, 336, 448, 672, 896].into_iter().enumerate() {
+            let Some(Action::Scale(scale)) = action(&format!("pet-menu:scale:{index}")) else {
+                panic!("missing size menu item {index}");
+            };
+            let snapshot = pet.set_scale(scale);
+            assert_eq!(snapshot["petPixels"], pixels);
+            let x = snapshot["petLeft"].as_i64().unwrap() as i32 + pixels - 1;
+            let y = snapshot["petTop"].as_i64().unwrap() as i32 + pixels - 1;
+            assert!(pet.pointer_interactive(Some((x, y)), false));
+            assert!(!pet.pointer_interactive(Some((x + 1, y)), false));
+        }
+        let origin = pet.preferences();
+        pet.begin_global_drag(origin.left.unwrap() + 16, origin.top.unwrap() + 16);
+        pet.drag_global(area.width - 1, area.height - 1, &[area]);
+        pet.end_drag();
+        let dragged = pet.preferences();
+        assert_eq!(dragged.left, Some(area.width - 896 - 8));
+        assert_eq!(dragged.top, Some(area.height - 896 - 24));
+        // Small screens reserve space for the pet's chat panel at every scale.
+        pet.set_work_area(WorkArea { height: 600, ..area });
+        assert_eq!(pet.snapshot()["petPixels"], 300);
+        assert_eq!(pet.set_scale(0.5)["petPixels"], 112);
+        let reloaded = PetController::new(path.clone());
+        assert_eq!(reloaded.snapshot()["petPixels"], 112);
+        assert_eq!(reloaded.set_appearance("follow")["petPixels"], 56);
+        assert_eq!(reloaded.set_appearance("dragon")["petPixels"], 56);
+        assert_eq!(reloaded.set_scale(1.0)["petPixels"], 112);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

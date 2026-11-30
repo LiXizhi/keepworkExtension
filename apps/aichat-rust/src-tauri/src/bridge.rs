@@ -1,4 +1,5 @@
 use crate::menu::{top_menu_bar_labels, HOST_COMMANDS, PAGE_COMMANDS};
+use base64::Engine;
 use serde_json::json;
 
 /// Generates the main-frame initialization script injected into `KeepWork 第二大脑` (`main` window).
@@ -35,15 +36,24 @@ pub fn build_main_window_init_script_with_launch_capability(
             url.to_string()
         })
         .unwrap_or_else(|| crate::security::ENTRY.to_string());
+    let bumi_sheet = base64::engine::general_purpose::STANDARD
+        .encode(include_bytes!("../../src/assets/bumi-pet.svg"));
+    let bumi_still = base64::engine::general_purpose::STANDARD
+        .encode(include_bytes!("../../src/assets/bumi-pet-still.webp"));
     let bootstrap = json!({
         "platform": platform,
         "iconDataUrl": icon_data_url,
         "menus": top_menu_bar_labels(),
+        "petScales": crate::pet::ALLOWED_SCALES,
         "hostCommands": HOST_COMMANDS,
         "pageCommands": PAGE_COMMANDS,
         "entryUrl": entry,
     });
 
+    let chat_pet_appearance =
+        include_str!("../../src/chatPetAppearance.js").replacen("export function", "function", 1);
+    let chat_pet_size_menu =
+        include_str!("../../src/chatPetSizeMenu.js").replacen("export function", "function", 1);
     let menu_chrome =
         include_str!("../../src/menuChrome.js").replacen("export function", "function", 1);
 
@@ -63,6 +73,8 @@ pub fn build_main_window_init_script_with_launch_capability(
   {chrome_theme}
   {page_theme}
   {local_mcp_fetch}
+  {chat_pet_appearance}
+  {chat_pet_size_menu}
   installLocalMcpFetch(bootstrap);
   installPageTheme(bootstrap.entryUrl);
   window.__AICHAT_DESKTOP_BOOTSTRAP__ = bootstrap;
@@ -117,8 +129,8 @@ pub fn build_main_window_init_script_with_launch_capability(
   const browserListeners = new Set();
   const launchListeners = new Set();
   const launchDocument = globalThis.crypto?.randomUUID?.() || "";
-  const launchEnabled = (() => {{
-    if (!launchCapability || !launchDocument || window.__AICHAT_PAGE_CONNECTION__) return false;
+  const chatPage = (() => {{
+    if (window.__AICHAT_PAGE_CONNECTION__) return false;
     try {{
       const current = new URL(window.location.href);
       const entry = new URL(bootstrap.entryUrl || "https://keepwork.com/chat");
@@ -129,6 +141,8 @@ pub fn build_main_window_init_script_with_launch_capability(
           && current.pathname.endsWith("/AIChat.html")));
     }} catch {{ return false; }}
   }})();
+  if (chatPage) installChatPetSizeMenu(bootstrap.petScales);
+  const launchEnabled = !!launchCapability && !!launchDocument && chatPage;
   let launchLive = launchEnabled;
   window.addEventListener("pagehide", () => {{ launchLive = false; launchListeners.clear(); }}, {{ once: true }});
   const invokeLaunch = (command, args = {{}}) => launchLive
@@ -141,6 +155,12 @@ pub fn build_main_window_init_script_with_launch_capability(
       for (const cb of launchListeners) {{ try {{ cb(); }} catch {{}} }}
     }} else if (detail.event === "browser-surface") {{
       for (const cb of browserListeners) {{ try {{ cb(detail.payload); }} catch {{}} }}
+    }} else if (detail.event === "pet-appearance" && chatPage) {{
+      if (setChatPetAppearance(detail.payload, "data:image/svg+xml;base64,{bumi_sheet}", "data:image/webp;base64,{bumi_still}")) {{
+        setChatPetSize(1.5);
+      }}
+    }} else if (detail.event === "bumi-action-menu" && chatPage) {{
+      if (presentChatBumiActions(detail.payload)) e.preventDefault();
     }} else if (detail.event === "pet-command") {{
       for (const cb of petListeners) {{ try {{ cb(detail.payload); }} catch {{}} }}
     }} else if (detail.event === "pet-audio") {{

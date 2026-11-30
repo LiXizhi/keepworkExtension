@@ -21,7 +21,9 @@ export interface Snapshot {
   moving: boolean;
   walkMode: boolean;
   locomotionMode?: LocomotionMode | null;
+  gaitConfirmed?: boolean;
   remoteMotionVersion?: number;
+  remoteAutoRoute?: boolean;
   remoteMenuSwitch?: boolean;
   remoteVoiceCommandVersion?: number;
   remoteVoiceGestures?: boolean;

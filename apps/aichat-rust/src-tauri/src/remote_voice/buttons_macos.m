@@ -666,13 +666,13 @@ bool keepwork_remote_home_sender(uint64_t sender) {
     return false;
 }
 
-bool keepwork_remote_directions_released(bool menuSwitch) {
+bool keepwork_remote_directions_released(bool menuSwitch, bool includeOk) {
     bool released = false;
     pthread_mutex_lock(&buttonsLifecycle);
     if (activeButtons) {
         pthread_mutex_lock(&activeButtons->mutex);
         released = activeButtons->ready && !activeButtons->blocked;
-        for (RemoteButton key = menuSwitch ? MenuButton : UpButton; key <= RightButton; key++) {
+        for (RemoteButton key = menuSwitch ? MenuButton : UpButton; key <= (includeOk ? OkButton : RightButton); key++) {
             if (activeButtons->edges[key].releaseMask || activeButtons->edges[key].downMask) released = false;
         }
         pthread_mutex_unlock(&activeButtons->mutex);

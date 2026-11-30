@@ -1,0 +1,165 @@
+(() => {
+  // The sandbox handles its own events. RC003 Menu arrives separately via postMessage.
+  document.addEventListener("contextmenu", event => event.preventDefault(), true);
+
+  const mount = document.getElementById("simulator-mount");
+  const greeting = document.getElementById("bumi-greeting");
+  const notify = (state, data = {}) => parent.postMessage({ bumiSimulator: state, ...data }, "*");
+  const classroomMenuColumns = 2;
+  const arrowOffsets = new Map([
+    ["ArrowUp", [-1, 0]], ["ArrowDown", [1, 0]],
+    ["ArrowLeft", [0, -1]], ["ArrowRight", [0, 1]],
+  ]);
+  let remote = false;
+  let remoteMenu = false;
+  let menuRevision = 0;
+  let screenshotRevision = 0;
+  let displayedScreenshot = 0;
+  let simulator;
+  try {
+    if (!document.getElementById("classroom-style")?.sheet ||
+        !window.THREE?.OrbitControls || typeof window.mountClassroomSimulator !== "function") {
+      throw new Error("assets unavailable");
+    }
+    simulator = window.mountClassroomSimulator(mount, "english", dismissRemoteMenu, playGreeting);
+    // The upstream 2D fallback only draws the scene. Movement is implemented
+    // in the WebGL animation loop.
+    if (mount.querySelector("canvas")?.getContext("2d") !== null) {
+      simulator.dispose();
+      notify("no-webgl");
+      return;
+    }
+  } catch {
+    notify("unavailable");
+    return;
+  }
+
+  function playGreeting() {
+    if (!greeting.paused) return;
+    void greeting.play().catch(error => console.warn("Bumi greeting could not play", error));
+  }
+
+  const menu = mount.querySelector("#bumi-actions");
+  const toggle = mount.querySelector("#bumi-actions-toggle");
+  const actions = Array.from(menu.querySelectorAll("button"));
+  const controller = mount.querySelector(".mi-remote");
+  controller.addEventListener("pointerdown", event => {
+    if (event.isTrusted && event.button === 0 && event.target.closest("button")) notify("screenshot-request");
+  });
+  controller.addEventListener("click", event => {
+    // Keyboard and assistive activations do not have a preceding pointer press.
+    if (event.isTrusted && event.detail === 0 && event.target.closest("button")) notify("screenshot-request");
+  });
+
+  function showScreenshot(jpeg) {
+    const revision = ++screenshotRevision;
+    const url = URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" }));
+    const image = new Image();
+    image.onload = () => {
+      URL.revokeObjectURL(url);
+      if (simulator && revision > displayedScreenshot) {
+        simulator.setTelevisionImage(image);
+        displayedScreenshot = revision;
+      }
+    };
+    image.onerror = () => URL.revokeObjectURL(url);
+    image.src = url;
+  }
+
+  function showRemoteMenu(selection) {
+    notify("pet-menu", { selection, revision: ++menuRevision });
+  }
+
+  function dismissRemoteMenu() {
+    if (!remoteMenu) return;
+    remoteMenu = false;
+    menu.classList.remove("presented-at-chat-pet");
+    showRemoteMenu(null);
+  }
+
+  function navigateMenu(code) {
+    const columns = menu.classList.contains("presented-at-chat-pet") ? 1 : classroomMenuColumns;
+    const current = Math.max(0, actions.indexOf(document.activeElement));
+    const [rowOffset, columnOffset] = arrowOffsets.get(code);
+    const row = Math.floor(current / columns) + rowOffset;
+    const column = current % columns + columnOffset;
+    if (column < 0 || column >= columns) return;
+    const next = actions[row * columns + column];
+    if (!next) return;
+    next.focus({ preventScroll: true });
+    if (remoteMenu) showRemoteMenu(next.dataset.rcPose);
+  }
+
+  function key(code, pressed) {
+    if (!menu.hidden) {
+      if (pressed) navigateMenu(code);
+      return;
+    }
+    mount.dispatchEvent(new KeyboardEvent(pressed ? "keydown" : "keyup", {
+      bubbles: true, cancelable: true, code,
+    }));
+  }
+
+  window.addEventListener("message", event => {
+    if (!simulator || event.source !== parent) return;
+    const message = event.data;
+    if (message?.bumiSimulator === "screenshot" && message.jpeg instanceof ArrayBuffer) {
+      showScreenshot(message.jpeg);
+    } else if (message?.bumiSimulator === "remote") {
+      simulator.stopInput();
+      if (!menu.hidden) toggle.click();
+      remote = message.enabled === true;
+    } else if (message?.bumiSimulator === "pet-menu-result") {
+      if (remoteMenu && message.revision === menuRevision) {
+        menu.classList.toggle("presented-at-chat-pet", message.presented === true);
+      }
+    } else if (simulator.editingLayout) {
+      return;
+    } else if (message?.bumiSimulator === "key" && remote && arrowOffsets.has(message.code)) {
+      key(message.code, message.pressed === true);
+    } else if (message?.bumiSimulator === "menu" && remote) {
+      if (menu.hidden) {
+        remoteMenu = true;
+        menu.classList.add("presented-at-chat-pet");
+      }
+      toggle.click();
+      if (remoteMenu) showRemoteMenu(actions[0].dataset.rcPose);
+    } else if (message?.bumiSimulator === "ok" && remote) {
+      if (menu.hidden) mount.querySelector('.mi-ok[data-rc-pose="wave"]')?.click();
+      else if (actions.includes(document.activeElement)) document.activeElement.click();
+    }
+  });
+
+  function handleKey(event) {
+    if (!event.isTrusted) return;
+    if (simulator.editingLayout) {
+      if (event.type === "keydown" && event.key === "Escape" && simulator.cancelLayoutInteraction()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+    if (remote && (arrowOffsets.has(event.code) || event.key === "Enter")) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (event.type === "keydown" && event.key === "Escape") {
+      event.preventDefault();
+      if (menu.hidden) notify("close");
+      else toggle.click();
+    } else if (event.type === "keydown" && !menu.hidden && arrowOffsets.has(event.code)) {
+      event.preventDefault();
+      navigateMenu(event.code);
+    }
+  }
+  window.addEventListener("keydown", handleKey, true);
+  window.addEventListener("keyup", handleKey, true);
+  window.addEventListener("blur", () => { if (!remote) simulator.stopInput(); });
+  window.addEventListener("pagehide", () => {
+    greeting.pause();
+    simulator.dispose();
+    simulator = undefined;
+  }, { once: true });
+  notify("ready");
+})();

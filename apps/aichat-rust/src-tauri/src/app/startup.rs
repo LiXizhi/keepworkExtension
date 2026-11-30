@@ -579,6 +579,15 @@ pub fn run() {
                         notify_pet_audio_stopped(window.app_handle(), identity, "录音页面已重新加载", false);
                     }
                 }
+                if payload.event() == PageLoadEvent::Finished
+                    && crate::security::trusted_page(
+                        payload.url().as_str(), core_for_page_load.current_dev_url().as_deref(),
+                    )
+                {
+                    super::events::broadcast_to_main(
+                        window.app_handle(), "pet-appearance", &json!(core_for_page_load.pet.displayed_appearance()),
+                    );
+                }
                 if handle_main_page_load(
                     payload.event(),
                     &core_for_page_load.terminals,
@@ -749,6 +758,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             super::bumi::bumi_control,
+            super::bumi::simulator::bumi_simulator_close,
+            super::bumi::simulator::bumi_simulator_screenshot,
+            super::bumi::simulator_menu::bumi_simulator_menu,
             super::bumi::box_link::bumi_box_link,
             super::bumi::box_link::bumi_box_camera,
             super::bumi::chat::desktop_bumi_classroom,

@@ -21,6 +21,7 @@ export default defineConfig({
         updates: resolve(__dirname, "updates.html"),
         remoteVoice: resolve(__dirname, "remote-voice.html"),
         bumiControl: resolve(__dirname, "bumi-control.html"),
+        bumiClassroom: resolve(__dirname, "bumi-classroom.html"),
       },
     },
   },

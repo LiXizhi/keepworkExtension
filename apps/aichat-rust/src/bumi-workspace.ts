@@ -1,3 +1,11 @@
+import type { Snapshot, TeachAction } from "./bumi-control-types";
+
+export function button(id: string) { return document.getElementById(id) as HTMLButtonElement; }
+export function text(id: string, value: string) {
+  const element = document.getElementById(id)!;
+  if (element.textContent !== value) element.textContent = value;
+}
+
 // The native control window requires its exact URL, including an empty fragment.
 // Scroll within the document so that navigating never reloads a live connection.
 export function bindSectionShortcuts() {
@@ -71,7 +79,7 @@ export function bindStickHorizontal(onChange: () => void) {
 export interface Device { id: string; name: string; rssi: number | null }
 
 let deviceList = "";
-export function renderDevices(picker: HTMLSelectElement, devices: Device[]) {
+function renderDevices(picker: HTMLSelectElement, devices: Device[]) {
   const selected = picker.value;
   const serialized = JSON.stringify(devices);
   if (serialized !== deviceList) {
@@ -92,6 +100,95 @@ export function renderDevices(picker: HTMLSelectElement, devices: Device[]) {
   document.getElementById("device-id")!.textContent = device ? `设备 ID：${device.id}` : "";
 }
 
+export function renderConnectionPanel(picker: HTMLSelectElement, snapshot: Snapshot, {
+  pending, connecting, disconnecting, moving, teaching,
+}: {
+  pending: boolean; connecting: boolean; disconnecting: boolean;
+  moving: boolean; teaching: boolean;
+}) {
+  renderDevices(picker, snapshot.devices);
+  const device = snapshot.connected;
+  const connected = device !== null;
+  const unavailable = !snapshot.available;
+  const connectionState = document.getElementById("connection-state")!;
+  connectionState.dataset.state = connected ? "connected" : pending ? "working" : "offline";
+  const bluetoothLabel = connected ? teaching ? "示教录制中" : moving ? "移动控制中" : "已连接"
+    : pending ? "处理中" : "未连接";
+  text("connection-state", bluetoothLabel);
+  text("device-help", device ? `当前设备：${device.name || "Bumi"}` : "开启机器人并退出手机 App，可连接 Bumi 或 NTXB 设备。");
+  const showChoice = !connected && !pending && snapshot.devices.length > 1;
+  document.getElementById("device-choice")!.hidden = !showChoice;
+  picker.disabled = !showChoice || unavailable;
+  button("connect").disabled = pending || unavailable || (showChoice && !picker.value);
+  button("connect").hidden = connected;
+  button("cancel-connect").hidden = !connecting;
+  text("connect", pending && !connected ? "请稍候…" : showChoice ? "连接所选机器人" : "连接机器人");
+  button("rescan").hidden = !showChoice;
+  button("rescan").disabled = pending || unavailable;
+  button("disconnect").hidden = !connected;
+  button("disconnect").disabled = !connected || disconnecting;
+  text("battery", snapshot.battery === null ? "—" : `${snapshot.battery}%`);
+  const status = snapshot.status;
+  text("robot-status", status === null ? "—" : `${bleStatusLabels[status] ?? "状态码"}（${status}）`);
+}
+
+export function renderTeachActions(
+  container: HTMLElement,
+  actions: TeachAction[],
+  connected: boolean,
+  disabled: boolean,
+  onPlay: (action: TeachAction) => Promise<void>,
+  onDelete: (action: TeachAction) => Promise<void>,
+) {
+  if (!actions.length) {
+    const empty = document.createElement("p");
+    empty.className = "teach-empty";
+    empty.textContent = connected
+      ? "暂无已加载的自定义动作。录制保存后或点“刷新动作库”查看。"
+      : "连接后点击“刷新动作库”，查看或回放已录制的自定义动作。";
+    container.replaceChildren(empty);
+    return;
+  }
+  const items: HTMLElement[] = [];
+  for (const action of actions) {
+    const item = document.createElement("div");
+    item.className = "teach-item";
+    item.setAttribute("role", "listitem");
+    const info = document.createElement("div");
+    info.className = "teach-item-info";
+    const name = document.createElement("strong");
+    name.className = "teach-item-name";
+    name.textContent = action.name;
+    const metaParts = [`#${action.id}`];
+    if (action.duration) metaParts.push(`${action.duration} 秒`);
+    if (action.time) metaParts.push(action.time);
+    const meta = document.createElement("span");
+    meta.className = "teach-item-meta";
+    meta.textContent = metaParts.join(" · ");
+    info.append(name, meta);
+    const buttons = document.createElement("div");
+    buttons.className = "teach-item-actions";
+    const play = document.createElement("button");
+    play.type = "button";
+    play.className = "secondary";
+    play.textContent = "回放";
+    play.disabled = disabled;
+    play.dataset.teachPlay = String(action.id);
+    play.addEventListener("click", () => { void onPlay(action); });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "teach-delete";
+    remove.textContent = "删除";
+    remove.disabled = disabled;
+    remove.dataset.teachDelete = String(action.id);
+    remove.addEventListener("click", () => { void onDelete(action); });
+    buttons.append(play, remove);
+    item.append(info, buttons);
+    items.push(item);
+  }
+  container.replaceChildren(...items);
+}
+
 export const commandLabels: Record<string, string> = {
   battery: "电量已更新", status: "状态已更新", dance: "跳舞指令已发送",
   wave: "挥手指令已发送", handshake: "握手指令已发送", cheer: "欢呼指令已发送",
@@ -106,6 +203,6 @@ export const commandLabels: Record<string, string> = {
 };
 
 // BLE status labels used by NOETIX Run 3.2.2 for the gait and power states.
-export const bleStatusLabels: Record<number, string> = {
+const bleStatusLabels: Record<number, string> = {
   0: "未启动", 1: "准备", 2: "行走", 3: "全身行走", 26: "保护", 30: "失能",
 };
