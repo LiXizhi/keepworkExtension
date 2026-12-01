@@ -162,6 +162,21 @@ test('a paired actor trace retains the reference position from each native sampl
   assert.deepEqual(result.trace.at(-1).position, [calls,5,0]);
 });
 
+test('voxel creation rejects a changed world session before writing the model', async () => {
+  const { executeAuthoring } = require('../src/core/paracraftAuthoring.ts');
+  const identity = { clientId: 'desktop', worldPath: '/worlds/test/', sessionId: 1 };
+  const args = {
+    worldPath: identity.worldPath, expectedIdentity: { ...identity, sessionId: 0 },
+    filename: 'blocktemplates/bird.bmax', boxes: [{ at: [0,0,0], size: [1,1,1], color: '#ffc000' }],
+  };
+  const calls = [];
+  await assert.rejects(executeAuthoring('make_voxel_model', args, async action => {
+    calls.push(action);
+    return { identity };
+  }), /world session changed/);
+  assert.deepEqual(calls, ['world_files']);
+});
+
 test('the dev server reads skill edits on the next request', t => {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'paracraft-skill-'));
   const previous = process.env.KEEPWORK_PARACRAFT_DEV_SKILL_ROOT;

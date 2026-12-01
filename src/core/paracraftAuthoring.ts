@@ -6,6 +6,10 @@ const vector = { type: 'array', minItems: 3, maxItems: 3, items: { type: 'intege
 const color = { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' };
 const name = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,39}$' };
 const file = { type: 'string', pattern: '^blocktemplates/[A-Za-z0-9_-]+\\.bmax$' };
+const expectedIdentity = {
+    type: 'object', required: ['clientId', 'worldPath', 'sessionId'], additionalProperties: false,
+    properties: { clientId: { type: 'string' }, worldPath: { type: 'string' }, sessionId: { type: 'integer' } },
+};
 
 function boxes(voxel: boolean) {
     const properties: Record<string, unknown> = { at: vector, size: vector, color };
@@ -40,7 +44,7 @@ export const creationTools = [
         ['origin','boxes'],{origin:vector,boxes:boxes(false)}),
     tool('make_voxel_model',
         'Design a new world-local BMax from your own colored cuboids in integer voxel coordinates. Choose the actor scale separately. Later boxes override earlier ones in the same model. Limit 4096 generated cells. Returns actual filename and occupied voxel count.',
-        ['filename','boxes'],{filename:file,boxes:boxes(true)}),
+        ['filename','boxes'],{filename:file,boxes:boxes(true),expectedIdentity}),
     tool('create_scripted_actor',
         'Create and start a named movie actor controlled by your supplied editable CodeBlock program. Absolute block coordinates: station is the movie block; its code block is one cell along +Z. position is the actor starting point. Use human or the returned world BMax filename as model.',
         ['name','model','position','station','code'],{name,model:{type:'string'},scale:{type:'number',minimum:0.01,maximum:8},position:vector,station:vector,code:{type:'string',minLength:1,maxLength:16000}}),
@@ -79,6 +83,10 @@ export async function executeAuthoring(name:string, args:Record<string,unknown>,
     }
     const {identity} = await dest('world_files',{operation:'identity'});
     if (!identity || identity.worldPath !== args.worldPath || !Number.isInteger(identity.sessionId)) throw new Error('Selected world changed; inspect status');
+    const expected = args.expectedIdentity as typeof identity | undefined;
+    if (expected && (expected.clientId !== identity.clientId || expected.worldPath !== identity.worldPath || expected.sessionId !== identity.sessionId)) {
+        throw new Error('Selected world session changed; inspect status');
+    }
     const json = JSON.stringify({operation:name,args,worldPath:identity.worldPath,sessionId:identity.sessionId});
     let delim='=';
     while(json.includes(']'+delim+']')) delim+='=';
