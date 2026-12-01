@@ -407,7 +407,7 @@ pub(super) fn show_voice_setup_if_focused(app: &AppHandle) -> bool {
         return false;
     }
     let core = app.state::<Arc<AppCore>>();
-    if !["needs-permission", "waiting-selection"].contains(&core.remote_voice.snapshot().state.as_str()) { return false; }
+    if !core.remote_voice.should_show_setup() { return false; }
     build_voice_settings(app, false, false).is_ok()
 }
 

@@ -787,6 +787,7 @@ pub fn run() {
             commands::desktop_status,
             commands::desktop_classroom_device_status,
             commands::desktop_bumi_connection,
+            commands::desktop_remote_voice_connection,
             updates_window::desktop_check_updates,
             updates_window::desktop_install_update,
             commands::desktop_run_menu_command,

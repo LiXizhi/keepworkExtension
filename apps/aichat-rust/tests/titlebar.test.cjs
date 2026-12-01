@@ -301,52 +301,148 @@ for (const implementation of ["typescript", "rust-init-script"]) {
     assert.equal(trigger.dataset.state, "disconnected");
   });
 
-  test(`${implementation}: the remote connection and settings still open the remote panel`, async () => {
-    const status = { access: "granted", xiaomiRemoteConnected: false, bumiConnected: false };
-    const bar = renderer(implementation, "darwin", false, false, {
+  async function openRemotePopover(xiaomiRemoteConnected, handleConnection) {
+    const status = {
+      access: "granted",
+      xiaomiRemoteConnected,
+      xiaomiRemoteNames: xiaomiRemoteConnected ? ["Xiaomi RC003"] : [],
+      bumiConnected: false,
+      remoteVoice: { state: "idle", devices: [], error: "" },
+    };
+    const bar = renderer(implementation, "win32", false, false, {
       classroomToolbar: true,
-      invoke: command => Promise.resolve(command === "desktop_classroom_device_status" ? status : true),
+      invoke(command, args) {
+        if (command === "desktop_classroom_device_status") return Promise.resolve({ ...status });
+        if (command === "desktop_remote_voice_connection") return handleConnection(args, status);
+        return Promise.resolve(true);
+      },
       setTimeout() {},
       clearTimeout() {},
     });
-    const actions = () => [bar.element(".classroom-device-connect"), bar.element(".classroom-device-settings")];
-    const commands = () => bar.calls.filter(call => call.command === "desktop_run_menu_command").map(call => ({ ...call.args }));
     await flush();
     const trigger = bar.element('[data-device="xiaomiRemoteConnected"]');
-    const connectCommand = { id: "remote-voice", connectDevice: token };
     bar.fire(trigger, "click");
-    assert.ok(actions().every(button => button.hidden), "hide actions while checking");
+    assert.equal(bar.element(".classroom-device-connect").hidden, true, "hide connection while checking");
     await flush();
-    const [connect, settings] = actions();
-    assert.deepEqual(actions().map(button => button.textContent), ["连接遥控器", "打开设置"]);
-    assert.ok(actions().every(button => !button.hidden));
+    return {
+      bar, trigger, status,
+      connect: bar.element(".classroom-device-connect"),
+      detail: bar.element(".classroom-device-status-detail"),
+      refresh: async () => {
+        bar.fire(bar.window, "focus");
+        await flush();
+      },
+      connectionCalls: () => bar.calls.filter(call => call.command === "desktop_remote_voice_connection").map(call => call.args),
+      menuCalls: () => bar.calls.filter(call => call.command === "desktop_run_menu_command").map(call => call.args),
+    };
+  }
+
+  test(`${implementation}: an OS-connected remote can start voice input directly from the popover`, async () => {
+    let finishStart;
+    const start = new Promise(resolve => { finishStart = resolve; });
+    const { bar, trigger, status, connect, detail, refresh, connectionCalls, menuCalls } =
+      await openRemotePopover(true, () => start);
+    assert.equal(connect.textContent, "连接遥控器");
+    assert.equal(connect.hidden, false);
+    assert.equal(bar.element(".classroom-device-action").hidden, false);
+    assert.equal(bar.element(".classroom-device-settings").hidden, true);
     bar.fire(connect, "click");
-    assert.ok(actions().every(button => button.disabled));
-    bar.fire(settings, "click");
-    assert.deepEqual(commands(), [connectCommand]);
+    assert.ok(connect.hidden || connect.disabled);
+    assert.match(detail.textContent, /搜索|查找|连接|扫描/);
+    bar.fire(connect, "click");
+    bar.fire(bar.window, "blur");
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(connectionCalls(), [{ token, id: null }]);
+    assert.deepEqual(menuCalls(), []);
+
+    status.remoteVoice = { state: "searching", devices: [], error: "" };
+    finishStart(status.remoteVoice);
     await flush();
+    assert.ok(connect.hidden || connect.disabled);
+    status.remoteVoice = { state: "connecting", devices: [], error: "" };
+    await refresh();
+    assert.match(detail.textContent, /正在连接/);
+    status.remoteVoice = { state: "connected", devices: [], error: "" };
+    await refresh();
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    assert.equal(trigger.dataset.state, "connected");
+    assert.match(detail.textContent, /已连接|已就绪/);
+    assert.equal(bar.element(".classroom-device-status-names").textContent, "Xiaomi RC003");
+    assert.equal(connect.hidden, true);
+    assert.deepEqual(menuCalls(), []);
+
+    const panel = bar.element(".classroom-device-action");
+    assert.equal(panel.hidden, false);
+    bar.fire(panel, "click");
+    await flush();
+    assert.deepEqual(menuCalls(), [{ id: "remote-voice" }]);
     assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  });
 
-    bar.fire(trigger, "click");
-    await flush();
-    status.xiaomiRemoteConnected = true;
-    bar.fire(bar.window, "focus");
-    await flush();
-    assert.ok(actions().every(button => button.hidden));
+  test(`${implementation}: remote discovery presents a choice and shows failures without a panel`, async () => {
+    const devices = [{ id: "remote-a", name: "Xiaomi Remote" }, { id: "remote-b", name: "Xiaomi Remote" }];
+    const failure = "未找到遥控器，请按键唤醒后再试。";
+    const { bar, trigger, status, connect, refresh, connectionCalls, menuCalls } =
+      await openRemotePopover(false, (args, status) => {
+        status.remoteVoice = { state: args.id ? "connecting" : "searching", devices: [], error: "" };
+        return Promise.resolve(status.remoteVoice);
+      });
     bar.fire(connect, "click");
-    bar.fire(settings, "click");
-    assert.deepEqual(commands(), [connectCommand]);
+    await flush();
+    status.remoteVoice = { state: "select", devices, error: "" };
+    await refresh();
+    const picker = bar.element(".classroom-device-picker");
+    assert.equal(picker.hidden, false);
+    const options = picker.children.filter(option => option.value);
+    assert.deepEqual(options.map(option => option.value), devices.map(device => device.id));
+    options.forEach((option, index) => assert.ok(option.textContent.includes(devices[index].name)));
+    assert.equal(new Set(options.map(option => option.textContent)).size, devices.length);
+    assert.equal(connect.disabled, true);
+    bar.fire(connect, "click");
+    assert.deepEqual(connectionCalls(), [{ token, id: null }]);
 
-    status.xiaomiRemoteConnected = null;
-    bar.fire(bar.window, "focus");
+    picker.value = devices[1].id;
+    bar.fire(picker, "change");
+    await refresh();
+    assert.equal(picker.value, devices[1].id);
+    assert.equal(connect.disabled, false);
+    assert.equal(connectionCalls().length, 1);
+    bar.fire(connect, "click");
     await flush();
-    assert.ok(actions().every(button => button.hidden));
-    status.xiaomiRemoteConnected = false;
-    bar.fire(bar.window, "focus");
-    await flush();
+    assert.deepEqual(connectionCalls(), [{ token, id: null }, { token, id: devices[1].id }]);
+
+    status.remoteVoice = { state: "idle", devices: [], error: failure };
+    await refresh();
+    const error = bar.element(".classroom-device-action-error");
+    assert.equal(error.hidden, false);
+    assert.ok(error.textContent.includes(failure));
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    assert.equal(picker.hidden, true);
+    assert.equal(connect.hidden, false);
+    assert.equal(connect.disabled, false);
+    assert.deepEqual(menuCalls(), []);
+
+    const settings = bar.element(".classroom-device-settings");
+    assert.equal(settings.hidden, false);
     bar.fire(settings, "click");
     await flush();
-    assert.deepEqual(commands(), [connectCommand, { id: "remote-voice" }]);
+    assert.deepEqual(menuCalls(), [{ id: "remote-voice" }]);
+  });
+
+  test(`${implementation}: a host without remote connection status still offers remote settings`, async () => {
+    const { bar, status, connect, refresh, connectionCalls, menuCalls } =
+      await openRemotePopover(false, () => assert.fail("legacy host cannot connect directly"));
+    delete status.remoteVoice;
+    await refresh();
+    assert.equal(connect.hidden, true);
+    bar.fire(connect, "click");
+    assert.deepEqual(connectionCalls(), []);
+
+    const settings = bar.element(".classroom-device-settings");
+    assert.equal(settings.hidden, false);
+    bar.fire(settings, "click");
+    await flush();
+    assert.deepEqual(menuCalls(), [{ id: "remote-voice" }]);
   });
 
   test(`${implementation}: locked classroom controls explain access and launch no commands`, async () => {
@@ -366,7 +462,7 @@ for (const implementation of ["typescript", "rust-init-script"]) {
       ["svipRequired", "此功能仅限 Keepwork SVIP 会员使用。"],
       [undefined, "暂时无法验证 SVIP 会员资格，请稍后重试。"],
     ]) {
-      status = { access, xiaomiRemoteConnected: true, bumiConnected: true };
+      status = { access, xiaomiRemoteConnected: true, bumiConnected: true, remoteVoice: { state: "idle" } };
       await flush();
       bar.fire(bar.document, "aichat:auth-changed");
       await flush();
@@ -379,7 +475,9 @@ for (const implementation of ["typescript", "rust-init-script"]) {
         bar.fire(tool, "click");
       }
     }
-    assert.equal(bar.calls.some(call => ["desktop_run_menu_command", "desktop_bumi_connection"].includes(call.command)), false);
+    assert.equal(bar.calls.some(call => [
+      "desktop_run_menu_command", "desktop_bumi_connection", "desktop_remote_voice_connection",
+    ].includes(call.command)), false);
   });
 
   for (const platform of ["win32", "windows", "linux"]) {

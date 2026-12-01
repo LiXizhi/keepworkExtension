@@ -110,6 +110,10 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
   let robotOperation;
   let robotError;
   let robotStatusRevision = 0;
+  let remoteStarting = false;
+  let remoteError;
+  let remoteStatusRevision = 0;
+  let deviceChoices = "";
   let timer;
   let pending = false;
   let active = true;
@@ -150,22 +154,23 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
   const panelConnect = document.createElement("button");
   panelConnect.className = "classroom-device-action classroom-device-connect";
   panelConnect.type = "button";
-  const robotPicker = document.createElement("select");
-  robotPicker.className = "classroom-device-picker";
-  const robotPlaceholder = document.createElement("option");
-  robotPlaceholder.value = "";
-  robotPicker.append(robotPlaceholder);
-  robotPicker.value = "";
+  const devicePicker = document.createElement("select");
+  devicePicker.className = "classroom-device-picker";
+  const devicePlaceholder = document.createElement("option");
+  devicePlaceholder.value = "";
+  devicePicker.append(devicePlaceholder);
+  devicePicker.value = "";
   const panelSettings = document.createElement("button");
   panelSettings.className = "classroom-device-action classroom-device-settings";
   panelSettings.type = "button";
   const panelActionError = document.createElement("div");
   panelActionError.className = "classroom-device-action-error";
   panelActionError.setAttribute("role", "alert");
-  panel.append(panelTitle, panelStatus, panelAction, robotPicker, panelConnect, panelSettings, panelActionError);
+  panel.append(panelTitle, panelStatus, panelAction, devicePicker, panelConnect, panelSettings, panelActionError);
 
   const localized = pair => pair[english ? 1 : 0];
   const deviceState = key => {
+    if (key === "xiaomiRemoteConnected" && status?.remoteVoice?.state === "connected") return "connected";
     const connected = status?.[key];
     return connected === true ? "connected" : connected === false ? "disconnected" : "unknown";
   };
@@ -177,6 +182,28 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
       element.title = label;
       element.setAttribute("aria-label", label);
     }
+  };
+  const setDeviceChoices = devices => {
+    const choices = JSON.stringify(devices);
+    if (choices === deviceChoices) return;
+    deviceChoices = choices;
+    const previous = devicePicker.value;
+    devicePicker.replaceChildren(devicePlaceholder);
+    for (const { id, name } of devices) {
+      const option = document.createElement("option");
+      option.value = id;
+      const duplicate = name && devices.some(device => device.name === name && device.id !== id);
+      option.textContent = duplicate ? `${name} · ${id.slice(-8)}` : name || id;
+      devicePicker.append(option);
+    }
+    devicePicker.value = devices.some(device => device.id === previous) ? previous : "";
+  };
+  const remoteConnectionLabels = {
+    searching: ["正在搜索小米遥控器… 请按键唤醒遥控器。", "Searching for a Xiaomi remote… Press a button to wake it."],
+    connecting: ["正在连接遥控器…", "Connecting to the remote…"],
+    reconnecting: ["正在恢复遥控器连接…", "Reconnecting to the remote…"],
+    connected: ["遥控器已就绪", "Remote ready"],
+    select: ["发现多只遥控器，请选择一只。", "Multiple remotes found. Choose one to connect."],
   };
   const render = () => {
     const granted = access === "granted";
@@ -201,7 +228,7 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
       setText(panelNames, "");
       panelNames.hidden = true;
       panelAction.hidden = true;
-      robotPicker.hidden = true;
+      devicePicker.hidden = true;
       panelConnect.hidden = true;
       panelSettings.hidden = true;
       panelActionError.hidden = true;
@@ -209,14 +236,21 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     }
     const robot = selected.key === "bumiConnected";
     const state = awaitingStatus ? "checking" : deviceState(selected.key);
-    const choosingRobot = robot && state === "disconnected" && robotPicker.children.length > 1;
-    const connectionLabel = robot && robotOperation === "scan"
-      ? ["正在搜索附近的 Bumi，每轮约 20 秒。未发现时会再搜一轮。如系统提示，请允许蓝牙访问。", "Searching for nearby Bumi robots. Each scan takes about 20 seconds. If none are found, a second scan runs. Allow Bluetooth access if prompted."]
-      : robot && robotOperation === "connect"
-        ? ["正在连接 Bumi…", "Connecting to Bumi…"]
-        : choosingRobot
-          ? ["发现多台 Bumi，请选择一台。", "Multiple Bumi robots found. Choose one to connect."]
-          : bluetoothLabels[state];
+    const remote = robot ? undefined : status?.remoteVoice;
+    if (!robot) setDeviceChoices(remote?.devices || []);
+    const choosing = state !== "checking" && devicePicker.children.length > 1 &&
+      (robot ? state === "disconnected" : remote?.state === "select");
+    let connectionLabel = bluetoothLabels[state];
+    if (robot && robotOperation === "scan") {
+      connectionLabel = ["正在搜索附近的 Bumi，每轮约 20 秒。未发现时会再搜一轮。如系统提示，请允许蓝牙访问。", "Searching for nearby Bumi robots. Each scan takes about 20 seconds. If none are found, a second scan runs. Allow Bluetooth access if prompted."];
+    } else if (robot && robotOperation === "connect") {
+      connectionLabel = ["正在连接 Bumi…", "Connecting to Bumi…"];
+    } else if (robot && choosing) {
+      connectionLabel = ["发现多台 Bumi，请选择一台。", "Multiple Bumi robots found. Choose one to connect."];
+    } else if (!robot && state !== "checking") {
+      const remotePhase = remoteStarting ? (choosing ? "connecting" : "searching") : remote?.state;
+      if (Object.hasOwn(remoteConnectionLabels, remotePhase)) connectionLabel = remoteConnectionLabels[remotePhase];
+    }
     setText(panelDetail, localized(connectionLabel));
     const reportedNames = selected.key === "xiaomiRemoteConnected" ? status?.xiaomiRemoteNames : [status?.bumiName];
     const names = Array.isArray(reportedNames) ? reportedNames.filter(name => typeof name === "string" && name.trim()) : [];
@@ -227,18 +261,20 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     setText(panelAction, localized(selected.actionLabel));
     setText(panelConnect, localized(robot ? ["连接机器人", "Connect Robot"] : ["连接遥控器", "Connect Remote"]));
     setText(panelSettings, localized(["打开设置", "Open Settings"]));
-    describe(robotPicker, localized(["选择机器人", "Choose a robot"]));
-    setText(robotPlaceholder, robotPicker.title);
-    robotPicker.hidden = !choosingRobot;
-    robotPicker.disabled = !!robotOperation;
+    describe(devicePicker, localized(robot ? ["选择机器人", "Choose a robot"] : ["选择遥控器", "Choose a remote"]));
+    setText(devicePlaceholder, devicePicker.title);
+    devicePicker.hidden = !choosing;
+    const working = openingPanel || (robot ? !!robotOperation : remoteStarting);
+    devicePicker.disabled = working;
     panelAction.hidden = state !== "connected";
-    panelConnect.hidden = panelSettings.hidden = state !== "disconnected";
-    const working = openingPanel || (robot && !!robotOperation);
+    panelConnect.hidden = state === "checking" || (robot ? state !== "disconnected" : !["idle", "select"].includes(remote?.state));
+    panelSettings.hidden = state === "checking" || !panelAction.hidden || (state !== "disconnected" && !remote);
     panelAction.disabled = panelSettings.disabled = working;
-    panelConnect.disabled = working || (choosingRobot && !robotPicker.value);
-    const detail = (robot && robotError) || (panelOpenFailed && ["无法打开设备面板", "Couldn’t open the device panel"]);
+    panelConnect.disabled = working || (choosing && !devicePicker.value);
+    const detail = (robot ? robotError : remoteError || remote?.error) ||
+      (panelOpenFailed && ["无法打开设备面板", "Couldn’t open the device panel"]);
     setText(panelActionError, (Array.isArray(detail) ? localized(detail) : detail) || "");
-    panelActionError.hidden = !detail || state === "checking" || state === "unknown";
+    panelActionError.hidden = !detail || working || state === "checking";
   };
 
   const closePanel = () => {
@@ -250,8 +286,8 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     awaitingStatus = false;
     panelOpenFailed = false;
     robotError = undefined;
-    robotPicker.replaceChildren(robotPlaceholder);
-    robotPicker.value = "";
+    remoteError = undefined;
+    setDeviceChoices([]);
     panel.remove();
   };
   const openPanel = tool => {
@@ -264,16 +300,14 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     void refresh();
   };
 
-  const runDeviceAction = async (state, connectDevice = false) => {
+  const runDeviceAction = async button => {
     const device = selected;
-    if (access !== "granted" || !device?.key || openingPanel || awaitingStatus || deviceState(device.key) !== state ||
-        (device.key === "bumiConnected" && robotOperation)) return;
+    if (access !== "granted" || !device?.key || button.hidden || button.disabled) return;
     openingPanel = true;
     panelOpenFailed = false;
     render();
     try {
-      const args = connectDevice ? { id: device.command, connectDevice: deviceConnectToken } : { id: device.command };
-      await invoke("desktop_run_menu_command", args);
+      await invoke("desktop_run_menu_command", { id: device.command });
       if (selected === device) closePanel();
     } catch {
       if (selected === device) panelOpenFailed = true;
@@ -287,8 +321,8 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
   const connectRobot = async () => {
     if (access !== "granted" || selected?.key !== "bumiConnected" || openingPanel || robotOperation ||
         awaitingStatus || deviceState("bumiConnected") !== "disconnected") return;
-    let id = robotPicker.value;
-    if (robotPicker.children.length > 1 && !id) return;
+    let id = devicePicker.value;
+    if (devicePicker.children.length > 1 && !id) return;
     const generation = panelGeneration;
     const isCurrent = () => active && generation === panelGeneration && access === "granted";
     const invokeConnection = request => invoke("desktop_bumi_connection", { token: deviceConnectToken, request });
@@ -306,13 +340,7 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
           return;
         }
         if (devices.length > 1) {
-          devices.forEach(({ id, name }) => {
-            const option = document.createElement("option");
-            option.value = id;
-            option.textContent = name || id;
-            robotPicker.append(option);
-          });
-          robotPicker.value = "";
+          setDeviceChoices(devices);
           return;
         }
         id = devices[0].id;
@@ -327,8 +355,7 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
       }
     } catch (error) {
       if (isCurrent()) {
-        robotPicker.replaceChildren(robotPlaceholder);
-        robotPicker.value = "";
+        setDeviceChoices([]);
         robotError = error instanceof Error ? error.message : String(error);
       }
     } finally {
@@ -336,21 +363,47 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
       render();
     }
   };
-  robotPicker.addEventListener("change", render);
-  panelAction.addEventListener("click", () => void runDeviceAction("connected"));
+  const connectRemote = async () => {
+    if (access !== "granted" || selected?.key !== "xiaomiRemoteConnected" || panelConnect.hidden || panelConnect.disabled) return;
+    const generation = panelGeneration;
+    const id = devicePicker.value || null;
+    remoteStarting = true;
+    remoteError = undefined;
+    panelOpenFailed = false;
+    render();
+    try {
+      const remoteVoice = await invoke("desktop_remote_voice_connection", { token: deviceConnectToken, id });
+      if (active && access === "granted") {
+        remoteStatusRevision++;
+        status = { ...status, remoteVoice };
+      }
+    } catch (error) {
+      if (active && access === "granted" && generation === panelGeneration) {
+        remoteError = error instanceof Error ? error.message : String(error);
+      }
+      void refresh();
+    } finally {
+      remoteStarting = false;
+      render();
+    }
+  };
+  devicePicker.addEventListener("change", render);
+  panelAction.addEventListener("click", () => void runDeviceAction(panelAction));
   panelConnect.addEventListener("click", () => {
     if (selected?.key === "bumiConnected") void connectRobot();
-    else void runDeviceAction("disconnected", true);
+    else void connectRemote();
   });
-  panelSettings.addEventListener("click", () => void runDeviceAction("disconnected"));
+  panelSettings.addEventListener("click", () => void runDeviceAction(panelSettings));
 
   const refresh = async () => {
     clearTimeout(timer);
     if (!active || document.hidden || pending) return;
     pending = true;
     const robotRevision = robotStatusRevision;
+    const remoteRevision = remoteStatusRevision;
     try {
-      const next = await invoke("desktop_classroom_device_status");
+      let next = await invoke("desktop_classroom_device_status", { token: deviceConnectToken });
+      if (remoteRevision !== remoteStatusRevision && next?.access === "granted") next = { ...next, remoteVoice: status?.remoteVoice };
       status = robotRevision !== robotStatusRevision && next?.access === "granted"
         ? { ...next, bumiConnected: status?.bumiConnected, bumiName: status?.bumiName }
         : next;
@@ -410,7 +463,10 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
   }, true);
   window.addEventListener("blur", () => {
     // The OS Bluetooth permission dialog can take focus during first use.
-    if (!(selected?.key === "bumiConnected" && robotOperation)) closePanel();
+    if (selected?.key === "bumiConnected" && robotOperation) return;
+    if (selected?.key === "xiaomiRemoteConnected" &&
+        (remoteStarting || ["searching", "connecting"].includes(status?.remoteVoice?.state))) return;
+    closePanel();
   });
   document.addEventListener("visibilitychange", refresh);
   document.addEventListener("aichat:auth-changed", refresh);

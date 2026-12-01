@@ -186,6 +186,7 @@ pub(super) fn desktop_status(
 pub(super) async fn desktop_classroom_device_status(
     window: WebviewWindow,
     state: tauri::State<'_, Arc<AppCore>>,
+    token: Option<String>,
 ) -> Result<Value, String> {
     verify_main_sender(&window, &state)?;
     let access = state.membership.refresh(window.app_handle(), &state).await;
@@ -212,16 +213,23 @@ pub(super) async fn desktop_classroom_device_status(
             return Ok(json!({ "access": access }));
         }
         let bumi_name = directions::connected_bumi_name();
-        Ok(json!({
+        let mut status = json!({
             "access": access,
             "xiaomiRemoteConnected": remote_names.as_ref().map(|names| !names.is_empty()),
             "xiaomiRemoteNames": remote_names,
             "bumiConnected": bumi_name.is_some(),
             "bumiName": bumi_name,
-        }))
+        });
+        if verify_device_connect_sender(&window, &state, token.as_deref().unwrap_or_default()).is_ok() {
+            status["remoteVoice"] = json!(state.remote_voice.toolbar_status());
+        }
+        Ok(status)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
-    Ok(json!({ "access": access, "xiaomiRemoteConnected": null, "bumiConnected": null }))
+    {
+        let _ = token;
+        Ok(json!({ "access": access, "xiaomiRemoteConnected": null, "bumiConnected": null }))
+    }
 }
 
 #[tauri::command]
@@ -234,6 +242,23 @@ pub(super) async fn desktop_bumi_connection(
     verify_main_sender(&window, &state)?;
     verify_device_connect_sender(&window, &state, &token)?;
     super::bumi::toolbar_connection(window.app_handle(), request).await
+}
+
+#[tauri::command]
+pub(super) async fn desktop_remote_voice_connection(
+    window: WebviewWindow,
+    state: tauri::State<'_, Arc<AppCore>>,
+    token: String,
+    id: Option<String>,
+) -> Result<crate::remote_voice::ToolbarStatus, String> {
+    verify_main_sender(&window, &state)?;
+    verify_device_connect_sender(&window, &state, &token)?;
+    state.membership.refresh(window.app_handle(), &state).await.require()?;
+    // The main document can navigate while membership is being checked.
+    verify_main_sender(&window, &state)?;
+    verify_device_connect_sender(&window, &state, &token)?;
+    state.remote_voice.connect_from_toolbar(id)?;
+    Ok(state.remote_voice.toolbar_status())
 }
 
 fn verify_device_connect_sender(

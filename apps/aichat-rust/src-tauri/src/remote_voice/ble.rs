@@ -370,6 +370,7 @@ pub(super) async fn run(
     generation: u64,
     config: VoiceConfig,
     cancel: watch::Receiver<bool>,
+    toolbar_attempt: bool,
 ) -> Result<(), String> {
     let requested = if config.device.is_empty() {
         None
@@ -377,6 +378,7 @@ pub(super) async fn run(
         Some(requested_id(&config.device).map_err(|error| error.message)?)
     };
     let mut delay = 2;
+    let mut initial_retries = toolbar_attempt.then_some(1);
     // Partial discovery can be a transient OS cache failure. Retry once, keeping
     // the exact identity even if another remote becomes available meanwhile.
     let mut retry_target = None;
@@ -395,7 +397,7 @@ pub(super) async fn run(
             );
             #[cfg(target_os = "windows")]
             ensure_windows_paired(service, generation, &peripheral, &cancel).await?;
-            let mut result = connection(service, generation, &adapter, &peripheral, &cancel).await;
+            let mut result = connection(service, generation, &adapter, &peripheral, &cancel, &mut initial_retries).await;
             if let Err(error) = &mut result {
                 recover_missing_atvv(error, peripheral.id(), &mut retry_target);
             }
@@ -425,7 +427,13 @@ pub(super) async fn run(
                 return Ok(());
             }
             Err(error) if !error.retry => return Err(error.message),
-            Err(error) => service.update(generation, "reconnecting", &error.message, None),
+            Err(error) => {
+                if let Some(retries) = &mut initial_retries {
+                    if *retries == 0 { return Err(error.message); }
+                    *retries -= 1;
+                }
+                service.update(generation, "reconnecting", &error.message, None);
+            }
         }
         let mut stop = cancel.clone();
         tokio::select! {
@@ -740,6 +748,7 @@ async fn connection(
     adapter: &Adapter,
     peripheral: &Peripheral,
     cancel: &watch::Receiver<bool>,
+    initial_retries: &mut Option<u8>,
 ) -> Result<(), Failure> {
     let mut events = with_idle_buttons(service, generation, operation(cancel, adapter.events(), 5)).await?;
     if !with_idle_buttons(service, generation, operation(cancel, peripheral.is_connected(), 5)).await? {
@@ -800,6 +809,8 @@ async fn connection(
         if let Some(Ok(Some(owner))) = &startup_target { (owner.notify)(RecordingPhase::NoAudio); }
         return Err(Failure::permanent(&message));
     }
+    // A usable connection retains the normal background reconnection policy.
+    *initial_retries = None;
     if startup_target.is_none() { service.update(generation, "ready", "", None); }
     let mut ptt = Ptt::new(caps);
     let mut gesture = RecordGesture::default();

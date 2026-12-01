@@ -161,6 +161,10 @@ impl NativeInput {
         Ok(())
     }
 
+    pub(super) fn is_armed(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
     /// Keep F5 and remote button guards active across reconnects until the user stops.
     pub fn disarm_ptt(&self) {
         #[cfg(windows)]

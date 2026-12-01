@@ -1413,7 +1413,7 @@
         ctx.font = 'italic 24px Arial, sans-serif';
         ctx.textAlign = 'center';
         ctx.fillStyle = '#9ca1a5';
-        ctx.fillText('NOETIX', 512, 184);
+        ctx.fillText('bumi', 512, 184);
         for (let i = 0; i < 4; i++) {
           ctx.beginPath();
           ctx.ellipse(640 - i * 1.5, 338 + i * 10, 2.3, 5.8, -0.55, 0, Math.PI * 2);

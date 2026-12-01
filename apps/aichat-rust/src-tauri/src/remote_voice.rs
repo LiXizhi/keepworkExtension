@@ -129,6 +129,13 @@ pub struct VoiceSnapshot {
     pub pressed_keys: Vec<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct ToolbarStatus {
+    state: &'static str,
+    devices: Vec<VoiceDevice>,
+    error: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct DemoMode {
     active: bool,
@@ -149,6 +156,7 @@ struct Inner {
     buttons: Buttons,
     snapshot: VoiceSnapshot,
     automatic: AutoPolicy,
+    toolbar_start: bool,
     session_config: Option<VoiceConfig>,
     resume_config: Option<VoiceConfig>,
     voice_pressed: bool,
@@ -204,6 +212,7 @@ impl RemoteVoice {
                 native: None,
                 buttons: Buttons::new(),
                 automatic: AutoPolicy::default(),
+                toolbar_start: false,
                 session_config: None,
                 resume_config: None,
                 voice_pressed: false,
@@ -228,6 +237,28 @@ impl RemoteVoice {
     pub fn snapshot(&self) -> VoiceSnapshot {
         let inner = self.inner.lock().unwrap();
         Self::snapshot_locked(&inner)
+    }
+    pub(crate) fn toolbar_status(&self) -> ToolbarStatus {
+        let inner = self.inner.lock().unwrap();
+        let snapshot = &inner.snapshot;
+        let state = match snapshot.state.as_str() {
+            _ if inner.native.as_deref().is_some_and(NativeInput::is_armed) => "connected",
+            "scanning" => "searching",
+            "connecting" | "preparing-microphone" => "connecting",
+            "reconnecting" | "sleeping" | "stopping" => "reconnecting",
+            "waiting-selection" if snapshot.running => "searching",
+            _ if Self::toolbar_has_choices(&inner) => "select",
+            _ => "idle",
+        };
+        ToolbarStatus {
+            state,
+            devices: if state == "select" { snapshot.devices.clone() } else { Vec::new() },
+            error: if state == "connected" { String::new() } else { snapshot.error.clone() },
+        }
+    }
+    pub(crate) fn should_show_setup(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !inner.toolbar_start && matches!(inner.snapshot.state.as_str(), "needs-permission" | "waiting-selection")
     }
     pub(crate) fn pet_readiness(&self) -> String {
         let inner = self.inner.lock().unwrap();
@@ -304,12 +335,36 @@ impl RemoteVoice {
         snapshot
     }
 
-    pub fn start(self: &Arc<Self>, mut config: VoiceConfig) -> Result<VoiceSnapshot, String> {
+    pub fn start(self: &Arc<Self>, config: VoiceConfig) -> Result<VoiceSnapshot, String> {
+        let mut inner = self.inner.lock().unwrap();
+        self.start_locked(&mut inner, config, false)?;
+        Ok(Self::snapshot_locked(&inner))
+    }
+
+    pub(crate) fn connect_from_toolbar(self: &Arc<Self>, id: Option<String>) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut config = inner.snapshot.config.clone();
+        if Self::toolbar_has_choices(&inner) {
+            let id = id.filter(|id| inner.snapshot.devices.iter().any(|device| device.id == *id))
+                .ok_or("请选择当前列表中的遥控器。")?;
+            config.device = id;
+        } else if id.is_some() {
+            return Err("遥控器列表已更新，请重新查找。".into());
+        }
+        self.start_locked(&mut inner, config, true)
+    }
+
+    fn toolbar_has_choices(inner: &Inner) -> bool {
+        !inner.snapshot.running && !inner.snapshot.devices.is_empty() &&
+            (matches!(inner.snapshot.state.as_str(), "waiting-selection" | "needs-permission") ||
+                (inner.toolbar_start && inner.snapshot.state == "error"))
+    }
+
+    fn start_locked(self: &Arc<Self>, inner: &mut Inner, mut config: VoiceConfig, toolbar: bool) -> Result<(), String> {
         config.device = config.device.trim().to_string();
         if config.device.len() > 256 || config.device.contains('\0') {
             return Err("蓝牙设备 ID 无效。".into());
         }
-        let mut inner = self.inner.lock().unwrap();
         if !inner.membership_allowed {
             return Err("此功能仅限 Keepwork SVIP 会员使用。".into());
         }
@@ -322,12 +377,13 @@ impl RemoteVoice {
         if inner.automatic.shutdown { return Err("客户端正在退出。".into()); }
         if inner.automatic.asleep() { return Err("电脑休眠中，请在唤醒后启动。".into()); }
         inner.resume_config = None;
-        // Only a Start click from the verified local settings can request input consent.
+        inner.toolbar_start = toolbar;
+        // Both verified desktop entry points require an explicit start to request input consent.
         #[cfg(target_os = "macos")]
         if let Err(error) = NativeInput::request_permissions() {
             // Preserve the selected target. A matching automatic preference may
             // keep checking consent; a different unsaved target requires retry.
-            if config.auto_start && inner.snapshot.config.auto_start
+            if !toolbar && config.auto_start && inner.snapshot.config.auto_start
                 && inner.snapshot.config.device == config.device {
                 inner.automatic.explicit_start();
             } else {
@@ -336,15 +392,16 @@ impl RemoteVoice {
             inner.snapshot.state = "needs-permission".into();
             inner.snapshot.error = error;
             self.auto_events.send_replace(());
-            return Ok(Self::snapshot_locked(&inner));
+            return Ok(());
         }
         inner.automatic.explicit_start();
-        let result = self.launch_locked(&mut inner, config, true);
+        // The titlebar selection applies to this session. Preferences are edited in settings.
+        let result = self.launch_locked(inner, config, !toolbar, toolbar);
         if result.is_err() { inner.automatic.block(); }
         self.auto_events.send_replace(());
-        result.map(|()| Self::snapshot_locked(&inner))
+        result
     }
-    fn launch_locked(self: &Arc<Self>, inner: &mut Inner, config: VoiceConfig, save: bool) -> Result<(), String> {
+    fn launch_locked(self: &Arc<Self>, inner: &mut Inner, config: VoiceConfig, save: bool, toolbar_attempt: bool) -> Result<(), String> {
         let native = Arc::new(NativeInput::new()?);
         if save {
             atomic_json_write(&self.config_path, &config)?;
@@ -371,12 +428,12 @@ impl RemoteVoice {
         {
             let service = Arc::clone(self);
             tauri::async_runtime::spawn(async move {
-                let result = ble::run(&service, generation, config, receiver).await;
+                let result = ble::run(&service, generation, config, receiver, toolbar_attempt).await;
                 service.finish(generation, result.err());
             });
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let _ = (generation, receiver);
+        let _ = (generation, receiver, toolbar_attempt);
         Ok(())
     }
     pub(crate) fn update_key_activity(&self, generation: u64, voice_pressed: Option<bool>) {
@@ -487,6 +544,7 @@ impl RemoteVoice {
             atomic_json_write(&self.config_path, &config)?;
             inner.snapshot.config = config;
             let activity = if enabled {
+                if !inner.snapshot.running { inner.toolbar_start = false; }
                 inner.automatic.explicit_start();
                 if !inner.snapshot.running {
                     inner.snapshot.state = "waiting-paired".into();
@@ -512,6 +570,7 @@ impl RemoteVoice {
         if inner.snapshot.running { return Err("请先停止语音输入，再刷新遥控器。".into()); }
         if inner.automatic.shutdown { return Err("客户端正在退出。".into()); }
         if inner.automatic.asleep() { return Err("电脑休眠中，请在唤醒后刷新。".into()); }
+        inner.toolbar_start = false;
         inner.automatic.block();
         inner.resume_config = None;
         inner.generation += 1;
@@ -603,7 +662,7 @@ impl RemoteVoice {
                         if inner.automatic.shutdown { return; }
                         if let Some(config) = Self::take_resume(&mut inner) {
                             // The previous generation is fully disarmed before a new one starts.
-                            if let Err(error) = service.launch_locked(&mut inner, config, false) {
+                            if let Err(error) = service.launch_locked(&mut inner, config, false, false) {
                                 inner.automatic.block();
                                 inner.snapshot.state = "error".into();
                                 inner.snapshot.error = error;
@@ -684,7 +743,7 @@ impl RemoteVoice {
                 let mut runtime_config = inner.snapshot.config.clone();
                 if runtime_config.device.is_empty() { runtime_config.device = device; }
                 inner.automatic.explicit_start();
-                if let Err(error) = self.launch_locked(&mut inner, runtime_config, false) {
+                if let Err(error) = self.launch_locked(&mut inner, runtime_config, false, false) {
                     inner.automatic.block();
                     inner.snapshot.state = "auto-error".into();
                     inner.snapshot.error = error;
@@ -730,11 +789,12 @@ impl RemoteVoice {
         }
     }
     fn arm(&self, generation: u64) -> Result<(), String> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         if inner.generation != generation || inner.cancel.as_ref().is_none_or(|c| *c.borrow()) {
             return Err("已停止。".into());
         }
         inner.native.as_ref().ok_or("系统输入未就绪。")?.start()?;
+        if inner.toolbar_start { inner.snapshot.devices.clear(); }
         // Button availability is optional; it cannot disable working dictation.
         let _ = inner.buttons.start();
         inner.buttons.set_demo_mode(self.demo_mode.borrow().active);
