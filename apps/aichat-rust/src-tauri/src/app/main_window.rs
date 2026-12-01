@@ -155,16 +155,21 @@ fn observe_main_focus(main: &WebviewWindow) {
                 {
                     return;
                 }
+                let wants_foreground = core.page_connection.lock().unwrap().wants_foreground();
                 if focused {
-                    // A native restore can bypass show_main_window.
-                    if app.get_webview_window("pet")
-                        .is_some_and(|pet| pet.is_visible().unwrap_or(false))
-                    {
+                    let Some(pet) = app.get_webview_window("pet")
+                        .filter(|pet| pet.is_visible().unwrap_or(false)) else {
+                        return;
+                    };
+                    if !wants_foreground {
+                        // A native restore can bypass show_main_window.
                         show_main_window(app, &core);
+                    } else if let Err(error) = super::pet_host::dismiss_pet_view(&pet) {
+                        eprintln!("[desktop] Cannot hide desktop pet on main focus: {error}");
+                    } else {
+                        stop_pet_audio(app, &core, None, "已打开主窗口，语音输入已停止", false);
                     }
-                } else if core.settings().pet_visible
-                    && core.page_connection.lock().unwrap().wants_foreground()
-                {
+                } else if wants_foreground && core.settings().pet_visible {
                     super::pet_host::show_pet_for_unfocused_main(app, &core);
                 }
             });

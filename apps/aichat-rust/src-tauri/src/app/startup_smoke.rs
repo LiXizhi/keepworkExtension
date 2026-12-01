@@ -1112,7 +1112,11 @@ async fn zoomed_home(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
     Ok(())
 }
 
-async fn wait_for_pet_focus(app: &AppHandle, main_focused: bool, pet_visible: bool) -> Result<(), String> {
+async fn wait_for_pet_focus(
+    app: &AppHandle,
+    main_focused: bool,
+    pet_visible: bool,
+) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut settled = None;
     loop {
@@ -1144,7 +1148,10 @@ async fn wait_for_pet_focus(app: &AppHandle, main_focused: bool, pet_visible: bo
             settled = None;
         }
         if Instant::now() >= deadline {
-            return Err(format!("Expected main focused={main_focused}, pet visible={pet_visible}; got {state:?} (main focus, target focus, pet visible, pet focus)"));
+            return Err(format!(
+                "Expected main focus={main_focused} and pet visibility={pet_visible}. \
+                 Observed {state:?} (main focus, target focus, pet visibility, pet focus)"
+            ));
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -1152,7 +1159,8 @@ async fn wait_for_pet_focus(app: &AppHandle, main_focused: bool, pet_visible: bo
 
 async fn exercise_pet_focus(app: &AppHandle) -> Result<(), String> {
     ui(app, |app, _| {
-        WebviewWindowBuilder::new(app, "focus-target", WebviewUrl::default())
+        let url = "about:blank".parse::<url::Url>().map_err(|e| e.to_string())?;
+        WebviewWindowBuilder::new(app, "focus-target", WebviewUrl::External(url))
             .title("Isolated focus target")
             .inner_size(360.0, 240.0)
             .focused(false)
@@ -1180,7 +1188,12 @@ async fn exercise_pet_focus(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-async fn exercise(app: AppHandle, fixture: Arc<FixtureState>, home_overlay: bool, pet_focus: bool) -> Result<(), String> {
+async fn exercise(
+    app: AppHandle,
+    fixture: Arc<FixtureState>,
+    home_overlay: bool,
+    pet_focus: bool,
+) -> Result<(), String> {
     wait_count(&fixture.statuses, 1, "private status IPC").await?;
     wait_count(&fixture.retries, 1, "coalesced private retry IPC").await?;
     wait_view(
