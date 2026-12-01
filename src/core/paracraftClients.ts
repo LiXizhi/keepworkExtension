@@ -22,9 +22,15 @@ const MAX_SHOTS = 6;
 const SUMMARY_LEN = 160;
 const PING_ACTIONS = new Set(['health']);
 const ACTIONS = new Set(['health', 'world_status', 'read_official_wiki', 'command_catalog', 'world_files', 'world_docs', 'analyze_world', 'get_scene_info', 'query_scene', 'read_scene_object', 'get_creation_capabilities', 'find_build_site', 'run_code', 'code_job', 'run_command', 'screenshot', 'camera_capture', 'open_world', 'exit', 'bring_to_front']);
+const registryActions = new Set(['api_catalog', 'capability_catalog', 'capability_call']);
+
+function unsupportedRegistry(action: string) {
+    const registry = action === 'api_catalog' ? 'API catalog' : 'capability registry';
+    return { ok: false, code: 'unsupported_capability', error: `unsupported_capability: selected engine has no ${registry}` };
+}
 
 export function listParacraftActions(): string[] {
-    return [...ACTIONS, ...creationTools.map(t=>t.function.name)];
+    return [...ACTIONS, ...registryActions, ...creationTools.map(t=>t.function.name)];
 }
 
 export interface ParacraftIdentity {
@@ -287,7 +293,10 @@ async function dispatchNpl(client: RegisteredClient, action: string, params: Rec
     if (action === 'command_catalog' && raw.status === 204) {
         throw new Error('unsupported_action: read the selected engine’s paracraft-cmds.md instead');
     }
-    if (!raw.ok || raw.body.ok === false) {
+    if (registryActions.has(action) && (raw.status === 204 || raw.body.error === `unknown action: ${action}`)) {
+        return unsupportedRegistry(action);
+    }
+    if (!raw.ok || (raw.body.ok === false && !registryActions.has(action))) {
         throw new Error(String(raw.body.error || `npl ${raw.status}`));
     }
     if (action === 'camera_capture') {
@@ -824,7 +833,7 @@ export async function dispatchAction(id: string, action: string, params: Record<
             return { status: 400, body: { ok: false, error: error instanceof Error ? error.message : String(error) } };
         }
     }
-    if (!ACTIONS.has(action)) {
+    if (!ACTIONS.has(action) && !registryActions.has(action)) {
         return { status: 400, body: { ok: false, error: `unknown action: ${action}` } };
     }
     return dispatchNative(id, action, params);
@@ -837,9 +846,10 @@ async function dispatchNative(id:string,action:string,params:Record<string,unkno
             const result = await dispatchNpl(client, action, params);
             if (result && typeof result === 'object') cacheScreenshot(client, result as Record<string, unknown>, action === 'camera_capture');
             if (action === 'open_world') applyOpenWorldIdentity(client, params);
-            recordEvent(client, action, params, result, true);
+            const succeeded = (result as { ok?: boolean } | undefined)?.ok !== false;
+            recordEvent(client, action, params, result, succeeded);
             if (action === 'exit') dropClient(id, client);
-            return { status: 200, body: result };
+            return { status: succeeded ? 200 : 400, body: result };
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             if (action === 'screenshot' && client.lastScreenshot && !wantsFreshScreenshot(params)) {
@@ -869,6 +879,9 @@ async function dispatchNative(id:string,action:string,params:Record<string,unkno
     }
     try {
         const result = await enqueue(client, action, params);
+        if (registryActions.has(action) && (result as {error?: string})?.error === `unknown action: ${action}`) {
+            return { status: 400, body: unsupportedRegistry(action) };
+        }
         if (action === 'open_world') applyOpenWorldIdentity(client, params);
         if (action === 'exit') dropClient(id, client);
         return { status: 200, body: result };

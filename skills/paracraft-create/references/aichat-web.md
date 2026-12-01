@@ -19,6 +19,20 @@ MCP skill action, then use the bound `paracraft_command_catalog` and
 `paracraft_run_command`. If the catalog is unavailable, read the selected
 engine's `paracraft-cmds.md`. These tasks do not require `run_npl_code`.
 
+When you need to find an existing Paracraft API, call `paracraft_api_catalog`
+with short task keywords. Use a returned ID to get CodeBlock syntax and examples.
+Use the existing CodeBlock workflow for CodeBlock APIs, `command_catalog` and
+`run_command` for slash commands, or `capability_catalog` and `capability_call`
+for structured capabilities. If search returns no relevant results, try a
+shorter synonym or the English name of the operation.
+
+For a structured capability, use the API entry's `name` as the ID in
+`capability_catalog({id})`. Check its argument schema, access, world context,
+`supported` and `ready`. AIChat binds the selected world for
+`capability_call({id,args})`. With the direct MCP `paracraft_cli`, provide the
+same client ID and include the catalog's `identity` as `expectedIdentity` and
+the entry's `access` as `expectedAccess` in the call parameters.
+
 ## Open Clients and Worlds
 “打开客户端”, “打开 Paracraft”, and requests to open Paracraft without specifying a version mean Web Paracraft. Use `open_client({})` (defaults to web); use
 `open_client({mode:"desktop"})` only when the user explicitly requests desktop.
