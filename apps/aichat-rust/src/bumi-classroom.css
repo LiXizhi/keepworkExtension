@@ -45,3 +45,21 @@ button {
   cursor: pointer;
 }
 button:hover { border-color: currentColor; }
+#sync-simulator, #sync-setup, #sync-options summary {
+  min-height: 44px;
+  min-width: 44px;
+  box-sizing: border-box;
+  touch-action: manipulation;
+}
+#sync-simulator {
+  padding-inline: 22px;
+  background: #09694f;
+  border-color: #09694f;
+  color: white;
+  font-weight: 600;
+}
+#sync-simulator:disabled { opacity: .6; }
+#sync-options { position: relative; }
+#sync-options summary { display: flex; align-items: center; justify-content: center; cursor: pointer; }
+#sync-setup { position: absolute; bottom: 100%; left: 0; white-space: nowrap; z-index: 1; }
+#sync-status { width: 100%; margin: 0; font-size: .875rem; }

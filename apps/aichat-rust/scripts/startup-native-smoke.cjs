@@ -22,13 +22,17 @@ const target = process.env.CARGO_TARGET_DIR
   : path.join(appRoot, 'src-tauri/target');
 const suppliedExecutable = process.argv.find(arg => arg.startsWith('--executable='))?.slice('--executable='.length);
 const executable = suppliedExecutable || path.join(target, 'debug/startup-smoke');
+const petFocus = process.argv.includes('--pet-focus');
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'keepwork-native-startup-run-'));
 try {
-  const output = execFileSync(executable, [`--profile-dir=${path.join(scratch, 'profile')}`], {
+  const args = [`--profile-dir=${path.join(scratch, 'profile')}`];
+  if (petFocus) args.push('--pet-focus');
+  const output = execFileSync(executable, args, {
     cwd: appRoot, encoding: 'utf8', timeout: 90000, killSignal: 'SIGKILL', maxBuffer: 2 * 1024 * 1024,
   });
   process.stdout.write(output);
   assert.match(output, /startup-smoke: OK/);
+  if (petFocus) assert.match(output, /real AppKit window focus \+ desktop pet/);
   assert.equal(fs.existsSync(path.join(scratch, 'profile')), false, 'the native process must release its isolated profile');
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });

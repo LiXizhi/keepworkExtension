@@ -185,6 +185,36 @@ pub(in crate::app) struct TwinSnapshot {
     pub(super) device_name: Option<String>,
     pub(super) battery: Option<u8>,
     pub(super) status: Option<i8>,
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) command_pose: Option<super::command_pose::CommandPose>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) telemetry_error: Option<&'static str>,
+}
+
+#[tauri::command]
+pub(in crate::app) async fn bumi_simulator_locate(
+    window: WebviewWindow,
+    image_data_url: String,
+) -> Result<super::vision::Inspection, String> {
+    let foreground = || {
+        window.url().is_ok_and(|url| trusted_page(window.label(), &url))
+            && window.is_focused().unwrap_or(false)
+            && window.is_visible().unwrap_or(false)
+    };
+    if !foreground() {
+        return Err("请在前台的虚拟教室同步机器人。".into());
+    }
+    super::super::membership::require(window.app_handle())?;
+    let control = window.state::<Arc<Control>>();
+    let lifetime = control.simulator.lock().unwrap().as_ref()
+        .map(|session| session.lifetime.subscribe()).ok_or("虚拟教室已关闭。")?;
+    let marks = super::vision::locate_classroom_robot(window.app_handle(), &image_data_url, lifetime).await?;
+    if !foreground() {
+        return Err("教室已失去焦点，请重新同步。".into());
+    }
+    super::super::membership::require(window.app_handle())?;
+    Ok(marks)
 }
 
 #[tauri::command]

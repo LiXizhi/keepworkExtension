@@ -25,6 +25,10 @@ export interface Snapshot {
   remoteMotionVersion?: number;
   remoteAutoRoute?: boolean;
   remoteMenuSwitch?: boolean;
+  remoteClassroomKeysVersion?: number;
+  remoteNativeStrafe?: boolean;
+  remoteNativeMotionVersion?: number;
+  remoteBackgroundVersion?: number;
   remoteVoiceCommandVersion?: number;
   remoteVoiceGestures?: boolean;
   remoteVoiceContinue?: boolean;
@@ -76,3 +80,44 @@ export type Request =
   | { operation: "classroomStop"; taskId: string; sequence: number }
   | { operation: "send"; command: Command; remoteCaptureId?: number; voiceId?: number };
 export interface Motion { vx: number; vyaw: number; vy?: number }
+export type RemoteKey = "up" | "down" | "left" | "right" | "menu" | "ok" | "back";
+export type RemoteMotion = "forward" | "backward" | "turnLeft" | "turnRight" | "strafeLeft" | "strafeRight";
+export interface RemoteSample {
+  keys: RemoteKey[];
+  sampledAt: number;
+  error?: string;
+  strafe?: boolean;
+  motion?: RemoteMotion | null;
+  menuIndex?: number | null;
+  nativeStopped?: boolean;
+  menuStopped?: boolean;
+  strafeReport?: string;
+  voiceCommand?: string;
+  voiceError?: string;
+  voiceId?: number;
+}
+export interface RemoteSession {
+  id: number;
+  drive: boolean;
+  automatic: boolean;
+  menuSwitch: boolean;
+  classroomKeys: boolean;
+  nativeStrafe: boolean;
+  nativeMotion: boolean;
+  nativeMoving: boolean;
+  strafeReport?: string;
+  background: boolean;
+  menuIndex: number | null;
+  allowMotion: boolean;
+  strafe: boolean;
+  ready: boolean;
+  gaitReady: boolean;
+  stopping: boolean;
+  lastSample: number;
+  held: string | null;
+  blocked: boolean;
+  connectionId: string | null | undefined;
+  lastVoiceId: number;
+  releaseWakeLock?: () => void;
+  watchdog?: number;
+}

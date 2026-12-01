@@ -136,27 +136,37 @@ fn main_did_minimize(app: &AppHandle) {
     }
 }
 
-// A native restore (for example from the taskbar) can bypass show_main_window.
 fn observe_main_focus(main: &WebviewWindow) {
     let window = main.clone();
     main.on_window_event(move |event| {
-        if !matches!(event, tauri::WindowEvent::Focused(true)) {
+        let tauri::WindowEvent::Focused(focused) = *event else {
             return;
-        }
+        };
         let window = window.clone();
         tauri::async_runtime::spawn(async move {
             let app = window.app_handle().clone();
             let _ = run_on_window_thread(&app, move || {
                 let app = window.app_handle();
-                if !window.is_focused().unwrap_or(false)
+                let core = app.state::<Arc<AppCore>>();
+                if core.quitting.load(Ordering::Relaxed)
+                    || window.is_focused().ok() != Some(focused)
                     || !window.is_visible().unwrap_or(false)
                     || window.is_minimized().unwrap_or(true)
-                    || !app.get_webview_window("pet")
-                        .is_some_and(|pet| pet.is_visible().unwrap_or(false))
                 {
                     return;
                 }
-                show_main_window(app, &app.state::<Arc<AppCore>>());
+                if focused {
+                    // A native restore can bypass show_main_window.
+                    if app.get_webview_window("pet")
+                        .is_some_and(|pet| pet.is_visible().unwrap_or(false))
+                    {
+                        show_main_window(app, &core);
+                    }
+                } else if core.settings().pet_visible
+                    && core.page_connection.lock().unwrap().wants_foreground()
+                {
+                    super::pet_host::show_pet_for_unfocused_main(app, &core);
+                }
             });
         });
     });

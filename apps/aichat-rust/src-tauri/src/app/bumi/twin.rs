@@ -1,8 +1,11 @@
+use super::command_pose::DriveEstimate;
 use super::protocol::{reading, Reading, NOTIFY, SERVICE};
 use super::simulator::TwinSnapshot;
 use crate::remote_voice::buttons::directions::BumiLink;
 use btleplug::api::ValueNotification;
 use futures_util::{Stream, StreamExt};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Default)]
@@ -14,21 +17,30 @@ pub(super) struct Readings {
 pub(super) struct Source {
     pub(super) link: BumiLink,
     pub(super) readings: watch::Receiver<Readings>,
+    pub(super) drive: Arc<Mutex<DriveEstimate>>,
 }
 
 pub(super) fn snapshot(source: Option<&Source>) -> Result<TwinSnapshot, String> {
     let Some(source) = source.filter(|s| s.link.is_live()) else {
         return Ok(TwinSnapshot::default());
     };
-    if source.readings.has_changed().is_err() {
-        return Err("机器人状态通知暂不可用。".into());
-    }
-    let readings = *source.readings.borrow();
+    let telemetry_error = source
+        .readings
+        .has_changed()
+        .is_err()
+        .then_some("机器人状态通知暂不可用。");
+    let readings = if telemetry_error.is_some() {
+        Readings::default()
+    } else {
+        *source.readings.borrow()
+    };
     Ok(TwinSnapshot {
         connected: true,
         device_name: Some(source.link.device_name.clone()),
         battery: readings.battery,
         status: readings.status,
+        command_pose: Some(source.drive.lock().unwrap().sample(Instant::now())),
+        telemetry_error,
     })
 }
 
@@ -72,7 +84,14 @@ mod tests {
             disconnected: disconnect.subscribe(),
             lost: Arc::new(AtomicBool::new(false)),
         };
-        (Source { link, readings }, updates)
+        (
+            Source {
+                link,
+                readings,
+                drive: Default::default(),
+            },
+            updates,
+        )
     }
 
     #[tokio::test]
@@ -96,9 +115,15 @@ mod tests {
                 value: example.frame,
             };
             observe(stream::iter([notification]), updates.clone()).await;
-            let actual = to_value(snapshot(Some(&source)).unwrap()).unwrap();
-            // The WebGL integration test replays these serialized IPC replies.
+            let mut actual = to_value(snapshot(Some(&source)).unwrap()).unwrap();
+            // The WebGL test replays the actual additive fields too.
             println!("BUMI_TWIN_IPC {actual}");
+            let pose = actual
+                .as_object_mut()
+                .unwrap()
+                .remove("commandPose")
+                .unwrap();
+            assert_eq!(pose["moving"], false);
             assert_eq!(actual, example.expected);
         }
     }
@@ -108,7 +133,11 @@ mod tests {
         let (window, _) = watch::channel(());
         let (disconnect, _) = watch::channel(());
         let (first, updates) = source("Bumi A", &window, &disconnect);
-        let wire = |source: &Source| to_value(snapshot(Some(source)).unwrap()).unwrap();
+        let wire = |source: &Source| {
+            let mut value = to_value(snapshot(Some(source)).unwrap()).unwrap();
+            value.as_object_mut().unwrap().remove("commandPose");
+            value
+        };
         let empty =
             json!({"connected": false, "deviceName": null, "battery": null, "status": null});
         assert_eq!(to_value(snapshot(None).unwrap()).unwrap(), empty);
@@ -155,7 +184,7 @@ mod tests {
             json!({"connected": true, "deviceName": "Bumi B", "battery": null, "status": null})
         );
         drop(next_updates);
-        assert!(snapshot(Some(&second)).is_err());
+        assert!(snapshot(Some(&second)).unwrap().telemetry_error.is_some());
         disconnect.send(()).unwrap();
         assert_eq!(wire(&second), empty);
 

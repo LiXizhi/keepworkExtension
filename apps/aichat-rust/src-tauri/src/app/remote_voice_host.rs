@@ -1,4 +1,5 @@
 //! Only the local settings window can start/stop native cloud dictation.
+use super::events::{device_connection_on_load, request_device_connection};
 use super::state::AppCore;
 use crate::remote_voice::{RecordingFocus, VoiceConfig, VoiceSnapshot};
 use std::sync::Arc;
@@ -377,7 +378,7 @@ fn verify(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
-pub(super) fn open_remote_voice_window(app: &AppHandle) -> Result<(), String> {
+pub(super) fn open_remote_voice_window(app: &AppHandle, connect_device: bool) -> Result<(), String> {
     super::membership::require(app)?;
     let theme = app.state::<Arc<AppCore>>().theme.current();
     if let Some(window) = app.get_webview_window("remote-voice") {
@@ -387,9 +388,14 @@ pub(super) fn open_remote_voice_window(app: &AppHandle) -> Result<(), String> {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        if connect_device {
+            request_device_connection(&window).map_err(|error| error.to_string())?;
+        }
         return Ok(());
     }
-    build_voice_settings(app, true).map(|_| ()).map_err(|error| error.to_string())
+    build_voice_settings(app, true, connect_device)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// First-use setup is only presented beside a focused main window. A hidden
@@ -402,7 +408,7 @@ pub(super) fn show_voice_setup_if_focused(app: &AppHandle) -> bool {
     }
     let core = app.state::<Arc<AppCore>>();
     if !["needs-permission", "waiting-selection"].contains(&core.remote_voice.snapshot().state.as_str()) { return false; }
-    build_voice_settings(app, false).is_ok()
+    build_voice_settings(app, false, false).is_ok()
 }
 
 fn voice_settings_inner_size(app: &AppHandle) -> (f64, f64) {
@@ -437,7 +443,11 @@ fn voice_settings_inner_size(app: &AppHandle) -> (f64, f64) {
     (width, height)
 }
 
-fn build_voice_settings(app: &AppHandle, focus: bool) -> tauri::Result<WebviewWindow> {
+fn build_voice_settings(
+    app: &AppHandle,
+    focus: bool,
+    connect_device: bool,
+) -> tauri::Result<WebviewWindow> {
     let (width, height) = voice_settings_inner_size(app);
     let core = app.state::<Arc<AppCore>>();
     let theme = core.theme.current();
@@ -463,6 +473,7 @@ fn build_voice_settings(app: &AppHandle, focus: bool) -> tauri::Result<WebviewWi
         trusted
     })
     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+    .on_page_load(device_connection_on_load(connect_device, trusted_voice_settings))
     .build()?;
     #[cfg(windows)]
     super::remote_demo::prepare_window(&window);

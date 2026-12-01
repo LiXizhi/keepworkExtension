@@ -61,7 +61,7 @@
         </nav>
         <button type="button" id="stop-move" class="stop-move" disabled>停止</button>
       </div>
-      <p id="operation" class="operation" role="status" aria-live="polite">查找设备约需 20 秒，未连接时最多自动重试 3 次。</p>
+      <p id="operation" class="operation" role="status" aria-live="polite">每轮搜索约 20 秒，未发现设备会再搜一轮。连接失败后最多自动重试 3 次。</p>
       <p id="error" class="error" role="alert"></p>
     </div>
 
@@ -69,7 +69,7 @@
       <div class="movement-heading">
         <h2 id="movement-title">手动遥控</h2>
       </div>
-      <p class="description">让机器人在平坦、空旷的地面站稳，再选择步态。全身行走时，手臂会随步伐摆动。</p>
+      <p class="description" id="gait-help">请让机器人在平坦、空旷的地面站稳。全身行走时，手臂会随步伐摆动。</p>
       <div id="gait-home">
         <div class="mode-row" id="gait-controls">
           <button id="walk-mode" class="primary" type="button" disabled>进入行走模式</button>
@@ -103,12 +103,16 @@
         </div>
       </div>
       <div class="classroom-remote">
-        <div><h3>小米遥控器</h3><p class="movement-note">RC003 可用方向键移动，按住语音键说话，松开执行。</p></div>
+        <div><h3>小米遥控器</h3><p class="movement-note" id="remote-help">RC003 可用方向键移动，按住语音键说话，松开执行。</p></div>
         <div class="classroom-command-actions">
           <button type="button" class="secondary" id="remote-toggle" hidden disabled>开启方向键遥控</button>
           <button type="button" class="text-button" id="remote-diagnose">检查按键</button>
         </div>
         <p id="remote-status" class="operation" role="status"></p>
+        <p id="remote-strafe-report" class="operation" role="status" hidden></p>
+        <ul id="remote-action-menu" class="remote-actions" aria-label="遥控器动作" aria-live="polite" hidden>
+          <li>跳舞</li><li>挥手</li><li>握手</li><li>欢呼</li>
+        </ul>
       </div>
     </section>
 
@@ -381,7 +385,7 @@
         </details>
         <details class="protocol-details">
           <summary>连接说明与协议信息</summary>
-          <p>电脑通过 BLE 向机器人发送动作指令。遥控器的录音使用已有的 mi-remote-voice 语音输入服务，由 Keepwork 云端识别。打开窗口后手动连接，关闭窗口会断开机器人。</p>
+          <p>电脑通过 BLE 向机器人发送动作指令。遥控器录音通过 mi-remote-voice 由 Keepwork 云端识别。连接机器人后，关闭控制台仍可用遥控器。要结束遥控，请断开机器人或退出 Keepwork。</p>
           <dl>
             <div><dt>GATT 服务</dt><dd>061e8f00-8a56-11f0-a62c-00155dff3a7e</dd></div>
             <div><dt>数据帧</dt><dd>55 AA · 长度 · 指令 · 长度校验</dd></div>
@@ -397,9 +401,13 @@
       </div>
       <p id="remote-shield-help">保持此窗口在前台。按住方向键移动或转向，松开即请求停止。</p>
       <p id="remote-shield-status" class="operation" role="status"></p>
+      <ul id="remote-shield-actions" class="remote-actions" aria-label="遥控器动作" aria-live="polite" hidden>
+        <li>跳舞</li><li>挥手</li><li>握手</li><li>欢呼</li>
+      </ul>
       <p id="remote-shield-voice" class="operation" role="status"></p>
       <div id="classroom-shield"></div>
     </dialog>
+    <audio id="remote-greeting" src="./bumi-greeting.mp3" preload="none"></audio>
   </main>
   <script type="module" src="/src/bumi-control.ts"></script>
   <script type="module" src="/src/bumi-box-link.ts"></script>

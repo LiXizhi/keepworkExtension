@@ -7,6 +7,8 @@ use std::time::Duration;
 use tauri::AppHandle;
 use tokio::sync::watch;
 
+mod classroom_sync;
+pub(super) use classroom_sync::locate_classroom_robot;
 mod directions;
 mod single_frame_route;
 mod walk_continue;
@@ -66,7 +68,7 @@ impl FloorPoint {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Inspection {
+pub(in crate::app) struct Inspection {
     #[serde(skip_serializing_if = "Option::is_none")]
     robot: Option<FloorPoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -988,18 +990,42 @@ fn parse_walk_path_view(raw: &str, dominant: bool, needs_distance: bool) -> Resu
     })
 }
 
-async fn request_pose(input: LocateInput, token: &str, url: &str) -> Result<VisionPose, String> {
-    let prompt = build_prompt(&input);
+async fn request_frame_markers(
+    image: &str,
+    prompt: &str,
+    token: &str,
+    url: &str,
+    timeout: Duration,
+    max_tokens: usize,
+) -> Result<(String, ResponseTiming), String> {
     let body = serde_json::json!({
         "model": "keepwork-pro", "stream": true, "reasoning": false,
-        "max_tokens": if input.single_frame_route.is_some() { 1024 } else if input.scene_target.is_some() || input.walk_path.is_some() { 512 } else { 256 },
+        "max_tokens": max_tokens,
         "messages": [{ "role": "user", "content": [
             { "type": "text", "text": prompt },
-            { "type": "image_url", "image_url": { "url": input.image_data_url } }
+            { "type": "image_url", "image_url": { "url": image } }
         ] }]
     });
-    let (text, timing) =
-        request_model(token, url, &body, input.request_timeout(), "视觉定位").await?;
+    request_model(token, url, &body, timeout, "视觉定位").await
+}
+
+async fn request_pose(input: LocateInput, token: &str, url: &str) -> Result<VisionPose, String> {
+    let max_tokens = if input.single_frame_route.is_some() {
+        1024
+    } else if input.scene_target.is_some() || input.walk_path.is_some() {
+        512
+    } else {
+        256
+    };
+    let (text, timing) = request_frame_markers(
+        &input.image_data_url,
+        &build_prompt(&input),
+        token,
+        url,
+        input.request_timeout(),
+        max_tokens,
+    )
+    .await?;
     let mut pose = if let Some(query) = &input.single_frame_route {
         query.parse_reply(&text).map(|route| VisionPose {
             single_frame_route: Some(route),

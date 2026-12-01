@@ -197,10 +197,13 @@ pub(super) async fn desktop_classroom_device_status(
         use crate::remote_voice::{buttons::directions, connected_xiaomi_remote_names};
         static PROBE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let remote_names = if let Ok(_permit) = PROBE.try_acquire() {
-            tokio::time::timeout(std::time::Duration::from_secs(2), connected_xiaomi_remote_names())
-                .await
-                .ok()
-                .flatten()
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                connected_xiaomi_remote_names(),
+            )
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         };
@@ -222,12 +225,43 @@ pub(super) async fn desktop_classroom_device_status(
 }
 
 #[tauri::command]
+pub(super) async fn desktop_bumi_connection(
+    window: WebviewWindow,
+    state: tauri::State<'_, Arc<AppCore>>,
+    token: String,
+    request: super::bumi::ToolbarRequest,
+) -> Result<super::bumi::ToolbarConnection, String> {
+    verify_main_sender(&window, &state)?;
+    verify_device_connect_sender(&window, &state, &token)?;
+    super::bumi::toolbar_connection(window.app_handle(), request).await
+}
+
+fn verify_device_connect_sender(
+    window: &WebviewWindow,
+    state: &AppCore,
+    token: &str,
+) -> Result<(), String> {
+    // The bundled fallback has its own titlebar. The remote page must present
+    // the capability kept by the injected titlebar.
+    let url = window.url().map_err(|error| error.to_string())?;
+    let shell = state.page_connection.lock().unwrap().is_shell(&url);
+    let desktop_chrome =
+        !token.is_empty() && state.launch_intents.lock().unwrap().capability() == token;
+    if shell || desktop_chrome {
+        Ok(())
+    } else {
+        Err("Unauthorized device connection request".into())
+    }
+}
+
+#[tauri::command]
 pub(super) async fn desktop_run_menu_command(
     app: AppHandle,
     window: WebviewWindow,
     state: tauri::State<'_, Arc<AppCore>>,
     id: String,
     show_membership_error: Option<bool>,
+    connect_device: Option<String>,
 ) -> Result<bool, String> {
     verify_main_sender(&window, &state)?;
     // 页面动作（含旧 id 别名映射到的新页面 id）只投递给 AIChat 页面。
@@ -245,7 +279,13 @@ pub(super) async fn desktop_run_menu_command(
     if !is_allowed_host_command(&id) {
         return Err(format!("Unsupported menu command: {id}"));
     }
-    if let Err(error) = execute_host_command(&app, &state, &id).await {
+    if let Some(token) = &connect_device {
+        if !matches!(canonical.as_str(), "bumi-control" | "remote-voice") {
+            return Err("Unauthorized device connection request".into());
+        }
+        verify_device_connect_sender(&window, &state, token)?;
+    }
+    if let Err(error) = execute_host_command(&app, &state, &id, connect_device.is_some()).await {
         if show_membership_error == Some(true) && super::membership::is_membership_error(&error) {
             super::host_menu::show_host_error(&app, &error);
         }

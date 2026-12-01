@@ -224,7 +224,7 @@ fn sync_pet_pointer(window: &WebviewWindow, pet: &PetController, app: &AppHandle
         .try_state::<Arc<AppCore>>()
         .is_some_and(|core| core.pet_menu.is_showing())
     {
-        if window.set_ignore_cursor_events(false).is_ok() {
+        if set_pet_pointer_passthrough(window, false).is_ok() {
             pet.record_pointer_interactive(true);
         }
         return;
@@ -262,7 +262,7 @@ fn sync_pet_pointer(window: &WebviewWindow, pet: &PetController, app: &AppHandle
     })();
     let interactive = pet.pointer_interactive(cursor, primary_down);
     if pet.pointer_needs_update(interactive)
-        && window.set_ignore_cursor_events(!interactive).is_ok()
+        && set_pet_pointer_passthrough(window, !interactive).is_ok()
     {
         pet.record_pointer_interactive(interactive);
     }
@@ -440,6 +440,12 @@ pub(super) fn focus_pet_for_remote_voice(
     #[cfg(not(target_os = "macos"))]
     let activate_window = true;
     if activate_window {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+            SetForegroundWindow(pet.hwnd().map_err(|_| UNAVAILABLE)?.0);
+        }
+        #[cfg(not(windows))]
         pet.set_focus().map_err(|_| UNAVAILABLE)?;
         app.get_webview("pet").ok_or(UNAVAILABLE)?.set_focus().map_err(|_| UNAVAILABLE)?;
     }
@@ -509,25 +515,111 @@ pub fn ensure_pet_window(app: &AppHandle, core: &Arc<AppCore>, show_now: bool) {
         {
             return;
         }
-        ensure_pet_window_on_ui(&handle, &core, show_now);
+        let presentation = if show_now { PetPresentation::Standalone } else { PetPresentation::Hidden };
+        ensure_pet_window_on_ui(&handle, &core, presentation);
     });
 }
 
-fn ensure_pet_window_on_ui(app: &AppHandle, core: &Arc<AppCore>, show_now: bool) {
-    if let Some(existing) = app.get_webview_window("pet") {
-        if show_now {
+pub(super) fn show_pet_for_unfocused_main(app: &AppHandle, core: &Arc<AppCore>) {
+    if !app.get_webview_window("pet").is_some_and(|pet| pet.is_visible().unwrap_or(false)) {
+        ensure_pet_window_on_ui(app, core, PetPresentation::UnfocusedMain);
+    }
+}
+
+// Windows visibility and hit testing share one native path. Tao's style
+// updates otherwise use its cached visibility and can activate the window.
+#[cfg(windows)]
+fn set_pet_pointer_passthrough(window: &WebviewWindow, passthrough: bool) -> tauri::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, SetLastError},
+        UI::WindowsAndMessaging::{
+            GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        },
+    };
+    let hwnd = window.hwnd()?.0;
+    unsafe {
+        let styles = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let mask = (WS_EX_TRANSPARENT | WS_EX_LAYERED) as i32;
+        let next = if passthrough { styles | mask } else { styles & !mask };
+        if next != styles {
+            SetLastError(0);
+            if SetWindowLongW(hwnd, GWL_EXSTYLE, next) == 0 && GetLastError() != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if SetWindowPos(
+                hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            ) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn set_pet_pointer_passthrough(window: &WebviewWindow, passthrough: bool) -> tauri::Result<()> {
+    window.set_ignore_cursor_events(passthrough)
+}
+
+fn present_pet_window(window: &WebviewWindow, activate: bool) -> tauri::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SW_SHOW,
+        };
+        let hwnd = window.hwnd()?.0;
+        unsafe {
+            if activate {
+                ShowWindow(hwnd, SW_SHOW);
+            } else if SetWindowPos(
+                hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            ) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        if !activate {
+            extern "C" { fn keepwork_show_pet_without_activation(window: *mut std::ffi::c_void); }
+            unsafe { keepwork_show_pet_without_activation(window.ns_window()?) };
+            return Ok(());
+        }
+        let _ = activate;
+        window.show()
+    }
+}
+
+enum PetPresentation {
+    Hidden,
+    Standalone,
+    UnfocusedMain,
+}
+
+fn ensure_pet_window_on_ui(app: &AppHandle, core: &Arc<AppCore>, presentation: PetPresentation) {
+    if let Some(window) = app.get_webview_window("pet").or_else(|| create_pet_window(app, core)) {
+        if !matches!(presentation, PetPresentation::Hidden) {
             #[cfg(target_os = "macos")]
-            super::pet_home_overlay::finish(&existing, core);
-            let _ = existing.show();
+            super::pet_home_overlay::finish(&window, core);
+            if let Err(error) = present_pet_window(&window, matches!(presentation, PetPresentation::Standalone)) {
+                eprintln!("[desktop] Cannot show desktop pet: {error}");
+            }
             #[cfg(target_os = "macos")]
-            watch_pet_ok(&existing);
+            watch_pet_ok(&window);
             super::remote_phone_view::sync(app);
-            sync_pet_pointer(&existing, &core.pet, app);
+            sync_pet_pointer(&window, &core.pet, app);
         }
         broadcast_pet_state(app, core);
-        return;
     }
+}
 
+fn create_pet_window(app: &AppHandle, core: &Arc<AppCore>) -> Option<WebviewWindow> {
     let area = initial_pet_work_area(app, &core.pet);
     core.pet.set_work_area(area);
 
@@ -543,14 +635,15 @@ fn ensure_pet_window_on_ui(app: &AppHandle, core: &Arc<AppCore>, show_now: bool)
         .skip_taskbar(true)
         .accept_first_mouse(true)
         .resizable(false)
-        .visible(show_now)
+        .visible(false)
+        .focused(false)
         .build()
     {
         if pet_canvas::sync_pet_canvas(&builder, area).is_ok() {
             core.pet.note_canvas(area);
         }
         let _ = builder.set_shadow(false);
-        let _ = builder.set_ignore_cursor_events(true);
+        let _ = set_pet_pointer_passthrough(&builder, true);
         core.pet.clear_hit_regions();
         core.pet.suspend_pointer_tracking();
         let controller = Arc::clone(&core.pet);
@@ -579,8 +672,9 @@ fn ensure_pet_window_on_ui(app: &AppHandle, core: &Arc<AppCore>, show_now: bool)
         #[cfg(target_os = "macos")]
         watch_pet_ok(&builder);
         start_pet_pointer_tracker(app, &builder, &core.pet);
-        broadcast_pet_state(app, core);
+        return Some(builder);
     }
+    None
 }
 
 #[tauri::command]
@@ -800,6 +894,12 @@ fn cancel_pet_speech(app: &AppHandle, core: &AppCore) {
 }
 
 pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        ShowWindow(window.hwnd()?.0, SW_HIDE);
+    }
+    #[cfg(not(windows))]
     window.hide()?;
     #[cfg(target_os = "macos")]
     watch_pet_ok(window);

@@ -1112,7 +1112,75 @@ async fn zoomed_home(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
     Ok(())
 }
 
-async fn exercise(app: AppHandle, fixture: Arc<FixtureState>, home_overlay: bool) -> Result<(), String> {
+async fn wait_for_pet_focus(app: &AppHandle, main_focused: bool, pet_visible: bool) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut settled = None;
+    loop {
+        let state = ui(app, |app, core| {
+            let main = app.get_webview_window("main").ok_or("Missing main window")?;
+            let target = app.get_webview_window("focus-target").ok_or("Missing focus target")?;
+            let pet = app.get_webview_window("pet");
+            let native = main.ns_window().map_err(|e| e.to_string())?;
+            if !main.is_visible().map_err(|e| e.to_string())?
+                || main.is_minimized().map_err(|e| e.to_string())?
+                || core.page_connection.lock().unwrap().presentation() != Presentation::Main
+                || !unsafe { keepwork_startup_smoke_main_intact(native) }
+            {
+                return Err("Focus switching disturbed the retained main window".into());
+            }
+            Ok((
+                main.is_focused().map_err(|e| e.to_string())?,
+                target.is_focused().map_err(|e| e.to_string())?,
+                pet.as_ref().map_or(Ok(false), |pet| pet.is_visible()).map_err(|e| e.to_string())?,
+                pet.as_ref().map_or(Ok(false), |pet| pet.is_focused()).map_err(|e| e.to_string())?,
+            ))
+        }).await?;
+        if state == (main_focused, !main_focused, pet_visible, false) {
+            // Check the settled state after the deferred focus handler has run.
+            if settled.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250) {
+                return Ok(());
+            }
+        } else {
+            settled = None;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("Expected main focused={main_focused}, pet visible={pet_visible}; got {state:?} (main focus, target focus, pet visible, pet focus)"));
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn exercise_pet_focus(app: &AppHandle) -> Result<(), String> {
+    ui(app, |app, _| {
+        WebviewWindowBuilder::new(app, "focus-target", WebviewUrl::default())
+            .title("Isolated focus target")
+            .inner_size(360.0, 240.0)
+            .focused(false)
+            .visible(false)
+            .build()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }).await?;
+    wait_for_pet_focus(app, true, false).await?;
+    for enabled in [true, true, false] {
+        ui(app, move |app, core| {
+            core.update_settings(|settings| settings.pet_visible = enabled);
+            let target = app.get_webview_window("focus-target").ok_or("Missing focus target")?;
+            target.show().and_then(|_| target.set_focus()).map_err(|e| e.to_string())
+        }).await?;
+        wait_for_pet_focus(app, false, enabled).await?;
+        ui(app, |app, _| {
+            app.get_webview_window("main").ok_or("Missing main window")?
+                .set_focus().map_err(|e| e.to_string())
+        }).await?;
+        wait_for_pet_focus(app, true, false).await?;
+        println!("{}", json!({"case": "main-window-focus-pet", "petEnabled": enabled}));
+    }
+    println!("startup-smoke: OK (real AppKit window focus + desktop pet)");
+    Ok(())
+}
+
+async fn exercise(app: AppHandle, fixture: Arc<FixtureState>, home_overlay: bool, pet_focus: bool) -> Result<(), String> {
     wait_count(&fixture.statuses, 1, "private status IPC").await?;
     wait_count(&fixture.retries, 1, "coalesced private retry IPC").await?;
     wait_view(
@@ -1164,6 +1232,7 @@ async fn exercise(app: AppHandle, fixture: Arc<FixtureState>, home_overlay: bool
     wait_view(&app, "first-screen-marker-awaits-css", Phase::Connecting, false, None, 2).await?;
     wait_view(&app, "foreground-ready", Phase::Ready, true, Some(false), 8).await?;
 
+    if pet_focus { return exercise_pet_focus(&app).await; }
     if home_overlay { return zoomed_home(&app, &fixture).await; }
 
     let card_url = ui(&app, |app, core| {
@@ -1356,8 +1425,10 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
         let mut context = tauri::generate_context!(test = true);
         context.config_mut().build.dev_url = Some(fixture.origin.parse().unwrap());
         let home_overlay = std::env::args().any(|arg| arg == "--home-overlay");
+        let pet_focus = std::env::args().any(|arg| arg == "--pet-focus");
+        let foreground = home_overlay || pet_focus;
         let app = tauri::Builder::default()
-            .activate_ignoring_other_apps(home_overlay)
+            .activate_ignoring_other_apps(foreground)
             .enable_macos_default_menu(false)
             .manage(core)
             .manage(super::screenshot::ScreenshotAccess::default())
@@ -1376,8 +1447,8 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
             ])
             .setup(move |app| {
                 let handle = app.handle().clone();
-                handle.set_activation_policy(if home_overlay { tauri::ActivationPolicy::Regular } else { tauri::ActivationPolicy::Accessory })?;
-                if !home_overlay && !unsafe { keepwork_startup_smoke_passive_application() } {
+                handle.set_activation_policy(if foreground { tauri::ActivationPolicy::Regular } else { tauri::ActivationPolicy::Accessory })?;
+                if !foreground && !unsafe { keepwork_startup_smoke_passive_application() } {
                     return Err("Cannot suppress activation for isolated smoke".into());
                 }
                 let page_core = setup_core.clone();
@@ -1423,7 +1494,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                     .build()?;
                 super::pet_approval::observe_main(&main, Arc::clone(&setup_core));
                 main_window::observe_main_minimize(&main)?;
-                main.set_focusable(home_overlay)?;
+                main.set_focusable(foreground)?;
                 main.set_ignore_cursor_events(true)?;
                 let native = main.ns_window()?;
                 if !unsafe { keepwork_startup_smoke_capture_main(native) } {
@@ -1465,7 +1536,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                 main_window::sync_window_presentation(&handle, false);
                 let test_app = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let code = match exercise(test_app.clone(), state, home_overlay).await {
+                    let code = match exercise(test_app.clone(), state, home_overlay, pet_focus).await {
                         Ok(()) => 0,
                         Err(error) => {
                             eprintln!("startup-smoke: FAILED: {error}");

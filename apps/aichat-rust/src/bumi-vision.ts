@@ -96,7 +96,7 @@ function validPoint(point: unknown): point is Point2D {
     && (point as Point2D).y >= 0 && (point as Point2D).y <= 1;
 }
 
-function validFloorQuad(quad: FloorQuad): boolean {
+export function validFloorQuad(quad: FloorQuad): boolean {
   const turns = quad.map((a, i) => {
     const b = quad[(i + 1) % 4];
     const c = quad[(i + 2) % 4];
@@ -231,7 +231,7 @@ function classroomRawRect(side: number, videoWidth: number, videoHeight: number)
 
 // Keep the highest-resolution encoding that fits the native request. All
 // attempts below use the already captured pixels, including the rectified floor.
-function classroomJpeg(canvas: HTMLCanvasElement): string {
+export function classroomJpeg(canvas: HTMLCanvasElement): string {
   let reduced: HTMLCanvasElement | undefined;
   for (const [scale, quality] of [[1, 0.88], [1, 0.72], [0.75, 0.8], [0.5, 0.76], [0.25, 0.72]]) {
     let frame = canvas;

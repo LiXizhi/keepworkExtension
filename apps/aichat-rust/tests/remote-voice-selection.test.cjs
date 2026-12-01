@@ -187,6 +187,7 @@ async function renderer(initial = snapshot(), responses = {}) {
     get(id) { const element = elements.get(id); assert.ok(element, 'missing settings element #' + id); return element; },
     async choose(id) { const picker = this.get('device-picker'); picker.value = id; picker.fire('change'); await settle(); },
     async click(id) { this.get(id).click(); await settle(); },
+    async requestConnection() { windowListeners.get('aichat:device-connect')(); await settle(); },
     async blur() { windowListeners.get('blur')?.(); await settle(); },
     async poll(next) {
       current = copy(next);
@@ -209,6 +210,18 @@ async function renderer(initial = snapshot(), responses = {}) {
     },
   };
 }
+
+test('the titlebar connection request refreshes discovery or focuses the existing device picker', async () => {
+  const empty = await renderer(snapshot({ devices: [] }));
+  await empty.requestConnection();
+  assert.deepEqual(empty.calls.map(call => call.command), ['remote_voice_status', 'remote_voice_refresh_devices']);
+
+  const choices = await renderer();
+  await choices.requestConnection();
+  assert.equal(choices.document.activeElement, choices.get('device-picker'));
+  assert.deepEqual(choices.calls.map(call => call.command), ['remote_voice_status']);
+  assert.equal(choices.get('device-picker').value, '');
+});
 
 test('native key activity highlights exactly the pressed diagram keys and releases them in order', async () => {
   const view = await renderer();

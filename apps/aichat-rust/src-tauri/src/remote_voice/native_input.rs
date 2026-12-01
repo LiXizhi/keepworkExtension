@@ -406,7 +406,9 @@ mod platform {
             if MENU_GUARD.load(Ordering::Acquire)
                 && kb.vkCode < 256
                 && kb.flags & LLKHF_INJECTED == 0
-                && super::super::home_windows::is_suppressed_remote_vk(kb.vkCode as u16)
+                && (super::super::home_windows::is_suppressed_remote_vk(kb.vkCode as u16)
+                    || (kb.vkCode == VK_RETURN as u32
+                        && super::super::buttons::directions::owns_background_remote()))
             {
                 let vk = kb.vkCode as u16;
                 if vk == VK_BROWSER_BACK && super::super::home_windows::has_unique_remote() {

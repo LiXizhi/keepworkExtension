@@ -446,6 +446,30 @@ static void recordDirectionMask(uint32_t mask) {
 static int sourceChangeCount;
 static void countSourceChange(void) { sourceChangeCount++; }
 
+static bool backgroundOwnsBack;
+static bool ownsBack(void) { return backgroundOwnsBack; }
+
+static void background_back_stays_claimed_until_release(void) {
+    ButtonContext context;
+    initialize(&context);
+    ButtonSource remote = source(7, "remote");
+    applySources(&context, &remote, 1);
+    activeButtons = &context;
+    context.ownsBack = ownsBack;
+    backgroundOwnsBack = true;
+    buttonEdge(&context, 7, 7, buttonUsage[BackButton], true, 100);
+    assert(!keepwork_remote_directions_released(true, true, true));
+    backgroundOwnsBack = false;
+    buttonEdge(&context, 7, 7, buttonUsage[BackButton], false, 120);
+    assert(keepwork_remote_directions_released(true, true, true));
+    assert(!pollTapAt(&context, BackButton, 125));
+    buttonEdge(&context, 7, 7, buttonUsage[BackButton], true, 130);
+    buttonEdge(&context, 7, 7, buttonUsage[BackButton], false, 150);
+    assert(pollTapAt(&context, BackButton, 155));
+    activeButtons = NULL;
+    finish(&context);
+}
+
 static void direction_capture_requires_neutral_and_expires_on_reenumeration(void) {
     ButtonContext context;
     initialize(&context);
@@ -455,24 +479,24 @@ static void direction_capture_requires_neutral_and_expires_on_reenumeration(void
     remote.needsRelease[MenuButton] = true;
     applySources(&context, &remote, 1);
     activeButtons = &context;
-    assert(!keepwork_remote_directions_released(false, false));
+    assert(!keepwork_remote_directions_released(false, false, false));
     buttonEdge(&context, 7, 7, buttonUsage[LeftButton], false, 20);
-    assert(keepwork_remote_directions_released(false, false));
-    assert(!keepwork_remote_directions_released(true, false));
+    assert(keepwork_remote_directions_released(false, false, false));
+    assert(!keepwork_remote_directions_released(true, false, false));
     buttonEdge(&context, 7, 7, buttonUsage[MenuButton], false, 21);
-    assert(keepwork_remote_directions_released(true, false));
+    assert(keepwork_remote_directions_released(true, false, false));
     buttonEdge(&context, 7, 7, buttonUsage[MenuButton], true, 22);
-    assert(keepwork_remote_directions_released(false, false));
-    assert(!keepwork_remote_directions_released(true, false));
+    assert(keepwork_remote_directions_released(false, false, false));
+    assert(!keepwork_remote_directions_released(true, false, false));
     buttonEdge(&context, 7, 7, buttonUsage[MenuButton], false, 23);
     buttonEdge(&context, 7, 7, buttonUsage[OkButton], true, 24);
-    assert(keepwork_remote_directions_released(false, false));
-    assert(!keepwork_remote_directions_released(false, true));
+    assert(keepwork_remote_directions_released(false, false, false));
+    assert(!keepwork_remote_directions_released(false, true, false));
     buttonEdge(&context, 7, 7, buttonUsage[OkButton], false, 25);
-    assert(keepwork_remote_directions_released(false, true));
+    assert(keepwork_remote_directions_released(false, true, false));
     buttonEdge(&context, 7, 7, buttonUsage[RightButton], true, 30);
-    assert(!keepwork_remote_directions_released(false, false));
-    assert(!keepwork_remote_directions_released(true, false));
+    assert(!keepwork_remote_directions_released(false, false, false));
+    assert(!keepwork_remote_directions_released(true, false, false));
     ButtonSource replacement = source(8, "remote");
     applySources(&context, &replacement, 1);
     assert(sourceChangeCount == 1);
@@ -499,6 +523,28 @@ static void rapid_directions_report_every_device_scoped_edge(void) {
     finish(&context);
 }
 
+static void horizontal_double_click_reports_both_presses_and_releases(void) {
+    for (RemoteButton button = LeftButton; button <= RightButton; button++) {
+        ButtonContext context;
+        initialize(&context);
+        ButtonSource remote = source(1, "physical-remote-A");
+        applySources(&context, &remote, 1);
+        reportedDirectionCount = 0;
+        context.reportPressed = recordDirectionMask;
+        for (uint64_t pressed = 100; pressed <= 240; pressed += 140) {
+            buttonEdge(&context, 1, 7, buttonUsage[button], true, pressed);
+            buttonEdge(&context, 1, 7, buttonUsage[button], true, pressed + 2);
+            buttonEdge(&context, 1, 7, buttonUsage[button], false, pressed + 60);
+        }
+        assert(reportedDirectionCount == 4);
+        assert(reportedDirections[0] == (1u << button));
+        assert(reportedDirections[1] == 0);
+        assert(reportedDirections[2] == (1u << button));
+        assert(reportedDirections[3] == 0);
+        finish(&context);
+    }
+}
+
 int main(void) {
     assert(activeButtons == NULL);
     known_device_and_source_selection();
@@ -515,7 +561,9 @@ int main(void) {
     demo_mode_keeps_visual_feedback_and_discards_taps();
     volume_feedback_uses_the_selected_remote_keyboard_page();
     rapid_directions_report_every_device_scoped_edge();
+    horizontal_double_click_reports_both_presses_and_releases();
     direction_capture_requires_neutral_and_expires_on_reenumeration();
+    background_back_stays_claimed_until_release();
     assert(activeButtons == NULL);
     puts("device-scoped remote button fixtures passed");
     return 0;

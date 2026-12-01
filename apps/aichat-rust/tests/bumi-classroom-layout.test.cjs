@@ -8,15 +8,17 @@ const { promisify } = require("node:util");
 const origin = "http://127.0.0.1:1430";
 const browserOptions = { skip: process.env.KEEPWORK_CLASSROOM_BROWSER_TESTS !== "1", timeout: 120_000 };
 
-async function prepareClassroom(t) {
+async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}) {
   const { chromium } = require("playwright-core");
   const browser = await chromium.launch({
     channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || "chrome",
     args: ["--enable-webgl", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-      "--autoplay-policy=no-user-gesture-required"],
+      "--autoplay-policy=no-user-gesture-required",
+      ...(fakeCamera ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] : [])],
   });
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 1040, height: 700 } });
+  const page = await browser.newPage({ viewport: { width: 1040, height: 700 }, hasTouch });
+  if (fakeCamera) await page.context().grantPermissions(["camera"], { origin });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   const app = path.join(__dirname, "..");
@@ -30,6 +32,13 @@ async function prepareClassroom(t) {
     if (name === "tauri-core.js") return route.fulfill({ contentType: "text/javascript", body: `
       export class Channel {}
       export async function invoke(command, args) {
+        (window.classroomCalls ??= []).push(command);
+        if (command === "bumi_simulator_locate") {
+          if (!args.imageDataUrl?.startsWith("data:image/jpeg;base64,")) throw new Error("Expected a fresh camera JPEG");
+          const result = window.cameraObservations?.shift();
+          if (!result) throw new Error("模拟视觉未能确认机器人朝向。");
+          return result;
+        }
         if (command === "bumi_simulator_twin" && args === undefined) {
           if (window.twinUnavailable) throw new Error("command unavailable");
           return window.twinSnapshot ?? { connected: false, deviceName: null, battery: null, status: null };
@@ -38,7 +47,7 @@ async function prepareClassroom(t) {
         location.assign("/closed");
       }
     ` });
-    if (name === "src/bumi-simulator.ts" || name === "src/bumi-workspace") {
+    if (["src/bumi-simulator.ts", "src/bumi-workspace", "src/bumi-start-camera", "src/bumi-vision", "src/bumi-embodied"].includes(name)) {
       const ts = require("typescript");
       const source = (await readFile(path.join(app, name.endsWith(".ts") ? name : name + ".ts"), "utf8"))
         .replace('"@tauri-apps/api/core"', '"/tauri-core.js"');
@@ -48,7 +57,7 @@ async function prepareClassroom(t) {
       return route.fulfill({ contentType: "text/javascript", body: outputText });
     }
     const contentType = types[path.extname(name)];
-    if (["bumi-classroom.html", "src/typography.css", "src/bumi-classroom.css"].includes(name)) {
+    if (["bumi-classroom.html", "src/typography.css", "src/bumi-classroom.css", "src/bumi-start-camera.css"].includes(name)) {
       return route.fulfill({ contentType, body: await readFile(path.join(app, name)) });
     }
     if (!name.startsWith("bumi-")) return route.abort();
@@ -176,6 +185,261 @@ function readClassroomScene(frame) {
   });
 }
 
+test("classroom start calibration previews only the virtual pose and restores the confirmed start", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t);
+  const shell = "/bumi-classroom.html";
+  const storageKey = "keepwork.bumi-classroom.layout.v1";
+  let frame = await openClassroom(shell);
+  const click = selector => frame.locator(selector).click();
+  const open = () => click("#classroom-calibrate");
+  const step = direction => click(`[data-calibration-step="${direction}"]`);
+  const pose = () => frame.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return { x: robot.position.x, z: robot.position.z, yaw: robot.rotation.y };
+  });
+  const stored = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), storageKey);
+  const original = await pose();
+  const before = await stored();
+  await open();
+  await step("front");
+  await step("turn-left");
+  const preview = await pose();
+  assert.notEqual(preview.z, original.z);
+  assert.notEqual(preview.yaw, original.yaw);
+  assert.deepEqual(await stored(), before, "previewing must not write storage");
+  await page.evaluate(() => {
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function () {
+      Storage.prototype.setItem = write;
+      throw new DOMException("Storage full", "QuotaExceededError");
+    };
+  });
+  await click("#classroom-calibration-save");
+  await frame.locator("#classroom-calibration-status").filter({ hasText: /失败|未能|无法|未保存/ }).waitFor();
+  assert.deepEqual(await stored(), before);
+  await click("#classroom-calibration-cancel");
+  assert.deepEqual(await pose(), original);
+  assert.deepEqual(await stored(), before);
+
+  await open();
+  await click("#classroom-calibration-camera");
+  const camera = page.locator("dialog#bumi-start-camera");
+  await camera.getByRole("button", { name: "取消" }).click();
+  assert.deepEqual(await pose(), original, "dismissing the camera must not commit a position");
+  await step("front");
+  await step("turn-right");
+  const confirmed = await pose();
+  await click("#classroom-calibration-save");
+  await page.waitForFunction(key => Boolean(JSON.parse(localStorage.getItem(key))?.initialPose), storageKey);
+  const saved = await stored();
+  assert.ok(Math.abs(saved.initialPose.x - confirmed.x) < 0.001);
+  assert.ok(Math.abs(saved.initialPose.z - confirmed.z) < 0.001);
+  assert.ok(Math.abs(Math.sin((saved.initialPose.yaw - confirmed.yaw) / 2)) < 0.001);
+  const calls = await page.evaluate(() => window.classroomCalls);
+  assert.ok(calls.every(cmd => ["bumi_simulator_twin", "bumi_simulator_menu"].includes(cmd)),
+    `calibration issued a native command: ${calls}`);
+
+  frame = await openClassroom(shell);
+  const restored = await pose();
+  assert.ok(Math.abs(confirmed.x - restored.x) < 0.001 && Math.abs(confirmed.z - restored.z) < 0.001);
+  assert.ok(Math.abs(Math.sin((confirmed.yaw - restored.yaw) / 2)) < 0.001);
+  await page.evaluate(() => document.querySelector("iframe").focus());
+  await page.keyboard.down("w");
+  try {
+    await frame.waitForFunction(({ x, z }) => {
+      const robot = window.classroom.scene.getObjectByName("bumi");
+      return Math.hypot(robot.position.x - x, robot.position.z - z) > 0.04;
+    }, restored);
+  } finally {
+    await page.keyboard.up("w");
+  }
+  await click('[data-rc-pose="reset"]');
+  assert.deepEqual(await pose(), restored);
+  assert.deepEqual(errors, []);
+});
+
+test("camera calibration uses a captured video frame to locate the robot on the classroom floor", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t, { fakeCamera: true });
+  const frame = await openClassroom("/bumi-classroom.html");
+  await frame.locator("#classroom-calibrate").click();
+  await frame.locator("#classroom-calibration-camera").click();
+  const camera = page.locator("dialog#bumi-start-camera");
+  await camera.getByRole("button", { name: "开启摄像头" }).click();
+  const video = camera.locator("video");
+  await camera.locator("video:visible").or(camera.getByRole("button", { name: "重新开启摄像头" })).waitFor();
+  assert.ok(await video.isVisible(), await camera.getByRole("status").textContent());
+  await video.evaluate(el => {
+    window.calibrationVideo = el.srcObject.getVideoTracks()[0];
+  });
+  await camera.getByRole("button", { name: "拍照", exact: true }).click();
+  const photo = camera.locator("canvas");
+  await photo.waitFor({ state: "visible" });
+  assert.equal(await page.evaluate(() => window.calibrationVideo.readyState), "ended");
+  const { width, height } = await photo.boundingBox();
+  // The middle of the four floor corners is the room origin. Pointing
+  // toward the rear wall is +Z (yaw 0).
+  for (const [u, v] of [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9], [0.5, 0.5], [0.5, 0.7]]) {
+    await photo.click({ position: { x: width * u, y: height * v } });
+  }
+  await camera.getByRole("button", { name: "采用此位置" }).click();
+  await frame.waitForFunction(() => {
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return Math.hypot(robot.position.x, robot.position.z) < 0.08 && Math.abs(robot.rotation.y) < 0.03;
+  });
+  const key = "keepwork.bumi-classroom.layout.v1";
+  assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key))?.initialPose, key), undefined);
+  await frame.locator("#classroom-calibration-save").click();
+  await page.waitForFunction(key => {
+    const saved = JSON.parse(localStorage.getItem(key))?.initialPose;
+    return saved && Math.hypot(saved.x, saved.z) < 0.08 && Math.abs(saved.yaw) < 0.03;
+  }, key);
+  assert.deepEqual(errors, []);
+});
+
+test("one touch syncs the camera position and both signed turns across the yaw boundary", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t, { fakeCamera: true, hasTouch: true });
+  const frame = await openClassroom("/bumi-classroom.html");
+  const sync = page.locator("#sync-simulator");
+  const status = page.locator("#sync-status");
+  const syncSize = await sync.boundingBox();
+  assert.ok(syncSize.width >= 44 && syncSize.height >= 44, "touch target must fit a fingertip");
+  const key = "keepwork.bumi-classroom.layout.v1";
+  const readSaved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key))?.initialPose, key);
+  const readRobot = () => frame.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return { x: robot.position.x, z: robot.position.z, yaw: robot.rotation.y };
+  });
+  const room = { width: 10.6, depth: 8.6 };
+  const robot = { x: 0.4, z: 0.6 };
+  // The fixture camera sees the entire floor in the middle 80% of the frame.
+  // Coordinates are observations of a standing robot in the photo, not key events.
+  const photoPoint = ({ x, z }) => ({ x: 0.5 + 0.8 * x / room.width, y: 0.5 + 0.8 * z / room.depth });
+  const angles = [170, -160, 155];
+  const observations = angles.map(degrees => {
+    const a = degrees * Math.PI / 180;
+    return { robot: photoPoint(robot), headingPoint: photoPoint({ x: robot.x + 2 * Math.sin(a), z: robot.z + 2 * Math.cos(a) }) };
+  });
+  await page.evaluate(samples => { window.cameraObservations = samples; }, observations);
+  const signedDegrees = rad => Math.atan2(Math.sin(rad), Math.cos(rad)) * 180 / Math.PI;
+  let previous;
+  for (let i = 0; i < angles.length; i++) {
+    const before = await readSaved();
+    await sync.tap();
+    if (i === 0) {
+      const dialog = page.locator("#bumi-start-camera");
+      const snap = dialog.getByRole("button", { name: "拍照", exact: true });
+      try {
+        await snap.tap();
+      } catch (cause) {
+        throw new Error(`${await page.locator("body").innerText()} · ${errors.join(", ")}`, { cause });
+      }
+      const canvas = dialog.locator("canvas");
+      await canvas.waitFor({ state: "visible" });
+      const { width, height } = await canvas.boundingBox();
+      for (const [u, v] of [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]) {
+        await canvas.tap({ position: { x: width * u, y: height * v } });
+      }
+      await dialog.getByRole("button", { name: "建立参照并同步" }).tap();
+    }
+    await page.waitForFunction(({ key, before }) => {
+      const pose = JSON.parse(localStorage.getItem(key))?.initialPose;
+      return pose && pose.yaw !== before?.yaw;
+    }, { key, before });
+    const saved = await readSaved();
+    const actual = await readRobot();
+    assert.deepEqual(actual, saved);
+    await status.filter({ hasText: /已同步位置和朝向/ }).waitFor();
+    const positionError = Math.hypot(actual.x - robot.x, actual.z - robot.z);
+    const angleError = signedDegrees(actual.yaw - angles[i] * Math.PI / 180);
+    assert.ok(positionError < 0.08, `position error ${positionError} scene units`);
+    assert.ok(Math.abs(angleError) < 1.5, `heading error ${angleError}°`);
+    if (previous) {
+      const turn = signedDegrees(actual.yaw - previous.yaw);
+      const expectedTurn = i === 1 ? 30 : -45;
+      assert.ok(Math.abs(turn - expectedTurn) < 1.5, `expected ${expectedTurn}°, observed ${turn}°`);
+      assert.match(await status.textContent(), i === 1 ? /相机估计左转 30°，虚拟0°/ : /相机估计右转 45°，虚拟0°/);
+      t.diagnostic(`Camera fixture ${expectedTurn > 0 ? "left" : "right"} turn ${expectedTurn}°, displayed ${turn.toFixed(2)}°, position error ${positionError.toFixed(3)} scene units`);
+    }
+    previous = actual;
+  }
+  // No observation remains. The fourth exposure fails and keeps the last confirmed start.
+  await sync.tap();
+  const failure = page.locator("#bumi-start-camera");
+  await failure.getByRole("status").filter({ hasText: /同步失败/ }).waitFor();
+  await failure.getByRole("button", { name: "取消" }).tap();
+  assert.deepEqual(await readSaved(), previous);
+  assert.deepEqual(await readRobot(), previous);
+  await page.evaluate(() => {
+    window.twinSnapshot = { connected: true, deviceName: "Motion fixture", battery: 80, status: 2,
+      commandPose: { epoch: 1, x: 0, z: 0, yaw: 0, moving: false } };
+    window.cameraObservations = [new Promise(resolve => { window.finishCameraObservation = resolve; })];
+  });
+  const twin = frame.locator("#bumi-twin-status");
+  await twin.filter({ hasText: /Motion fixture/ }).waitFor();
+  await sync.tap();
+  await page.waitForFunction(() => window.classroomCalls.filter(cmd => cmd === "bumi_simulator_locate").length === 5);
+  await page.evaluate(() => {
+    window.twinSnapshot.commandPose.moving = true;
+    window.twinSnapshot.battery = 79;
+  });
+  await status.filter({ hasText: /同步期间检测到运动/ }).waitFor();
+  await page.evaluate(sample => { window.finishCameraObservation(sample); }, observations[0]);
+  assert.deepEqual(await readSaved(), previous, "late recognition after motion must not replace the start");
+  assert.deepEqual(await readRobot(), previous);
+  await sync.tap();
+  await status.filter({ hasText: /仍在接收运动指令/ }).waitFor();
+  assert.equal(await page.locator("#bumi-start-camera").count(), 0);
+  const calls = await page.evaluate(() => window.classroomCalls);
+  assert.equal(calls.filter(command => command === "bumi_simulator_locate").length, 5);
+  assert.ok(calls.every(command => ["bumi_simulator_locate", "bumi_simulator_twin", "bumi_simulator_menu"].includes(command)));
+  assert.deepEqual(errors, []);
+});
+
+test("the classroom mirrors left and right cumulative BLE turns from a calibrated pose", {
+  skip: browserOptions.skip || !["darwin", "win32"].includes(process.platform), timeout: 600_000,
+}, async t => {
+  const { stdout } = await promisify(execFile)("cargo", [
+    "test", "--manifest-path", path.join(__dirname, "../src-tauri/Cargo.toml"), "--features", "dev-bins",
+    "--lib", "wire_turn_samples_reach_the_classroom", "--", "--nocapture",
+  ], { timeout: 540_000 });
+  const poses = Array.from(stdout.matchAll(/^BUMI_TURN_SAMPLE (.+)$/gm), match => JSON.parse(match[1]));
+  assert.equal(poses.length, 4);
+  const { page, errors, openClassroom } = await prepareClassroom(t);
+  const frame = await openClassroom("/bumi-classroom.html");
+  await frame.locator("#classroom-calibrate").click();
+  for (const step of ["right", "front", "turn-right"]) {
+    await frame.locator(`[data-calibration-step="${step}"]`).click();
+  }
+  await frame.locator("#classroom-calibration-save").click();
+  await frame.locator("#classroom-calibration").waitFor({ state: "hidden" });
+  const displayed = () => frame.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return { x: robot.position.x, z: robot.position.z, yaw: robot.rotation.y };
+  });
+  const origin = await displayed();
+  assert.ok(origin.x !== 0 && origin.z !== 0 && origin.yaw !== Math.PI);
+  const degrees = radians => Math.atan2(Math.sin(radians), Math.cos(radians)) * 180 / Math.PI;
+  let previous = origin;
+  for (const [i, expectedTurn] of [0, 30, -45, 0].entries()) {
+    const battery = 80 - i;
+    await page.evaluate(({ battery, commandPose }) => {
+      window.twinSnapshot = { connected: true, deviceName: "Command fixture", status: 2, battery,
+        commandPose };
+    }, { battery, commandPose: poses[i] });
+    await frame.locator("#bumi-twin-status").filter({ hasText: `${battery}%` }).waitFor();
+    const robot = await displayed();
+    assert.ok(Math.hypot(robot.x - origin.x, robot.z - origin.z) < 1e-6, "a turn must not displace the robot");
+    const turn = degrees(robot.yaw - previous.yaw);
+    assert.ok(Math.abs(turn - expectedTurn) < .01, `commanded ${expectedTurn}°, rendered ${turn}°`);
+    if (expectedTurn) t.diagnostic(`Command fixture ${expectedTurn}°, rendered ${turn.toFixed(2)}°, zero displacement`);
+    previous = robot;
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("BLE notifications update the classroom readout and the rendered Bumi", {
   skip: browserOptions.skip || !["darwin", "win32"].includes(process.platform), timeout: 600_000,
 }, async t => {
@@ -187,7 +451,11 @@ test("BLE notifications update the classroom readout and the rendered Bumi", {
   ], { timeout: 540_000 });
   const snapshots = Array.from(stdout.matchAll(/^BUMI_TWIN_IPC (.+)$/gm), match => JSON.parse(match[1]));
   const fixture = require("./fixtures/bumi-twin-notifications.json");
-  assert.deepEqual(snapshots, fixture.map(item => item.expected));
+  assert.deepEqual(snapshots.map(({ commandPose, ...telemetry }) => {
+    assert.ok(commandPose.epoch > 0);
+    assert.equal(commandPose.moving, false);
+    return telemetry;
+  }), fixture.map(item => item.expected));
   const { page, errors, openClassroom } = await prepareClassroom(t);
   const frame = await openClassroom("/bumi-classroom.html");
   const status = frame.locator("#bumi-twin-status");
@@ -499,7 +767,7 @@ test("virtual classroom animates Bumi and updates its TV, configuration and furn
   };
   for (const code of [
     "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
-    "ArrowDown", "ArrowDown", "ArrowDown", "ArrowUp",
+    "ArrowDown", "ArrowDown", "ArrowDown", "ArrowDown", "ArrowUp",
   ]) {
     await pressRemote(code);
   }
@@ -527,6 +795,26 @@ test("virtual classroom animates Bumi and updates its TV, configuration and furn
   await send("remote", { enabled: false });
   await selection(null);
 
+  await send("remote", { enabled: true });
+  await send("remote-state", { motion: null, menuIndex: 0, action: "stop" });
+  await send("pet-menu-result", { revision: await selection("dance"), presented: false });
+  await send("remote-state", { motion: null, menuIndex: 2 });
+  await selection("handshake");
+  await frame.evaluate(() => { window.confirmedAction = undefined; });
+  await send("remote-state", { motion: null, menuIndex: null, action: "handshake" });
+  await selection(null);
+  assert.equal(await frame.evaluate(() => window.confirmedAction), "handshake");
+  await frame.waitForFunction(() => {
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return robot.getObjectByName("bumi-shoulder-right").rotation.x < -0.4;
+  });
+  await send("remote-state", { motion: null, menuIndex: null, action: "stop" });
+  await frame.waitForFunction(() => {
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return Math.abs(robot.getObjectByName("bumi-shoulder-right").rotation.x) < 0.3;
+  }, undefined, { timeout: 600 });
+  await send("remote", { enabled: false });
+
   const startAction = async action => {
     await remoteReset.click();
     await actionToggle.click();
@@ -546,6 +834,15 @@ test("virtual classroom animates Bumi and updates its TV, configuration and furn
     const width = Math.abs(ankle("right").x - ankle("left").x);
     return width > 0.18 && Math.abs(robot.getObjectByName("bumi-waist").rotation.y) > 0.12;
   });
+  await actionToggle.click();
+  assert.deepEqual(await actions.getByRole("button").allTextContents(), ["跳舞", "挥手", "握手", "欢呼"]);
+  assert.equal(await actions.isVisible(), true);
+  await frame.waitForFunction(() => {
+    const waist = window.classroom.scene.getObjectByName("bumi-waist");
+    return Math.abs(waist.rotation.y) < 0.05;
+  }, undefined, { timeout: 600 });
+  await actionToggle.click();
+  assert.equal(await actions.isHidden(), true);
 
   async function recordWalk({ key, button, taps = 1, hold = 0, duration }) {
     await remoteReset.click();
@@ -1187,6 +1484,14 @@ test("classroom remote accelerates from rest, turns on hold, and brakes on relea
   assert.ok(side.frames.at(-1).x - side.frames[0].x > 0.07);
   assert.ok(side.frames.every(sample => Math.abs(sample.yaw - side.frames[0].yaw) < 1e-5));
 
+  const nativeSide = await trace(async () => {
+    await remoteInput({ bumiSimulator: "remote-state", motion: "strafeRight", menuIndex: null });
+    await frame.waitForFunction(() => window.classroom.scene.getObjectByName("bumi").position.x > 0.04);
+    await remoteInput({ bumiSimulator: "remote-state", motion: null, menuIndex: null });
+  });
+  assert.ok(nativeSide.frames.at(-1).x - nativeSide.frames[0].x > 0.04);
+  assert.ok(nativeSide.frames.every(sample => Math.abs(sample.yaw - nativeSide.frames[0].yaw) < 1e-5));
+
   const conflict = await trace(async () => {
     await remoteInput(rc("ArrowLeft", true), rc("ArrowUp", true), rc("ArrowLeft", false));
     await page.waitForTimeout(360);
@@ -1525,10 +1830,20 @@ test("the desktop classroom restores its saved layout after closing and reopenin
   await page.evaluate(({ key, layout }) => localStorage.setItem(key, JSON.stringify(layout)), { key: storageKey, layout: legacy });
   await closeClassroom();
   frame = await openClassroom(shell);
-  const restoredLegacy = await readScene();
+  const restoredLegacy = await readClassroomScene(frame);
   assert.deepEqual(restoredLegacy.furniture, expected.furniture);
   assert.deepEqual(restoredLegacy.room.floor, expected.room.floor);
   assert.ok(Math.abs(restoredLegacy.room.podium[2] + 4.05) < 0.001);
+
+  // An obsolete calibration can put the robot outside a resized room.
+  // Recover the ordinary start while keeping the user's desk and seat edits.
+  legacy.initialPose = { x: 99, z: -99, yaw: 0 };
+  await page.evaluate(({ key, layout }) => localStorage.setItem(key, JSON.stringify(layout)), { key: storageKey, layout: legacy });
+  await closeClassroom();
+  frame = await openClassroom(shell);
+  const invalidStart = await readClassroomScene(frame);
+  assert.deepEqual(invalidStart.furniture, expected.furniture);
+  assert.deepEqual(invalidStart.robot, restoredLegacy.robot);
 
   await page.evaluate(key => localStorage.setItem(key, '{"columns":[],"rows":[]}'), storageKey);
   await closeClassroom();

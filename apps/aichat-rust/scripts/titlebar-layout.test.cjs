@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
+const { rustInitScript, typescriptTitlebarScript } = require('../tests/helpers/desktop-renderer.cjs');
 
 // Manual browser regression; no application server, accounts or SDK build.
 // TEST_BROWSER_EXECUTABLE=/path/to/chrome node --test apps/aichat-rust/scripts/titlebar-layout.test.cjs
@@ -27,6 +28,81 @@ test.before(async () => {
     });
 });
 test.after(async () => { await browser?.close(); });
+
+for (const [name, titlebarScript] of [
+    ['Rust initialization', rustInitScript],
+    ['TypeScript titlebar', typescriptTitlebarScript],
+]) test(`${name}: Windows classroom and window controls receive separate pointer clicks`, async () => {
+    const page = await browser.newPage({ viewport: { width: 1360, height: 700 } });
+    try {
+        // AIChat's global reset reaches the titlebar host across the shadow boundary.
+        await page.setContent(`<!doctype html><html lang="en"><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+        </style>`);
+        await page.evaluate(() => {
+            const attachShadow = Element.prototype.attachShadow;
+            Element.prototype.attachShadow = function (options) {
+                const root = attachShadow.call(this, options);
+                if (this.id === 'keepwork-desktop-titlebar') {
+                    window.testTitlebar = root;
+                    Element.prototype.attachShadow = attachShadow;
+                }
+                return root;
+            };
+            window.testTitlebarCalls = [];
+            window.__TAURI_INTERNALS__ = {
+                async invoke(command, args) {
+                    if (command === 'desktop_classroom_device_status') {
+                        return { access: 'granted', xiaomiRemoteConnected: true, bumiConnected: true };
+                    }
+                    if (command === 'desktop_titlebar_action' || command === 'desktop_run_menu_command') {
+                        window.testTitlebarCalls.push({ command, args });
+                    }
+                },
+            };
+        });
+        await page.addScriptTag({ content: titlebarScript({
+            platform: 'win32', classroomToolbar: true,
+            menus: [{ id: 'file', label: '文件' }, { id: 'edit', label: '编辑' },
+                { id: 'view', label: '视图' }, { id: 'help', label: '帮助' }],
+        }) });
+        await page.waitForFunction(() => window.testTitlebar.querySelector('.open-classroom').title === 'Open Virtual Classroom');
+
+        const deviceSelectors = ['[data-device="xiaomiRemoteConnected"]', '[data-device="bumiConnected"]'];
+        const windowActions = ['minimize', 'toggle-maximize', 'close'];
+        const selectors = [...deviceSelectors, '.open-classroom',
+            ...windowActions.map(action => `[data-window-action="${action}"]`)];
+
+        for (const width of [1360, 851, 850, 640, 481, 480, 390, 213]) {
+            await page.setViewportSize({ width, height: 700 });
+            const bounds = await page.evaluate(buttons => buttons.map(selector =>
+                window.testTitlebar.querySelector(selector).getBoundingClientRect().toJSON()), selectors);
+            for (const [index, button] of bounds.entries()) {
+                assert.ok(button.width > 0 && button.height > 0 && button.left >= 0 && button.right <= width &&
+                    button.top >= 0 && button.bottom <= 34,
+                    `${width}px: ${selectors[index]} is fully inside the titlebar (${button.left}–${button.right})`);
+                if (index > 0) assert.ok(bounds[index - 1].right <= button.left,
+                    `${width}px: ${selectors[index - 1]} and ${selectors[index]} do not overlap`);
+            }
+            assert.ok(bounds[2].right < bounds[3].left, `${width}px: a gap separates the two button groups`);
+            assert.equal(bounds.at(-1).right, width, 'the close button reaches the right edge');
+
+            await page.evaluate(() => { window.testTitlebarCalls.length = 0; });
+            for (const [index, button] of bounds.entries()) {
+                await page.mouse.click(button.left + button.width / 2, button.top + button.height / 2);
+                if (index < deviceSelectors.length) {
+                    assert.equal(await page.evaluate(selector => window.testTitlebar.querySelector(selector)
+                        .getAttribute('aria-expanded'), selectors[index]), 'true',
+                    `${width}px: ${selectors[index]} opens its popover`);
+                }
+            }
+            assert.deepEqual(await page.evaluate(() => window.testTitlebarCalls), [
+                { command: 'desktop_run_menu_command', args: { id: 'bumi-classroom' } },
+                ...windowActions.map(action => ({ command: 'desktop_titlebar_action', args: { action } })),
+            ], `${width}px: the classroom and window buttons dispatch their own actions`);
+        }
+    } finally { await page.close(); }
+});
 
 async function geometry(page) {
     return page.evaluate(() => {

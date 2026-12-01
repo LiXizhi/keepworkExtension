@@ -35,9 +35,17 @@
   try {
     simulator = window.mountClassroomSimulator(mount, "english", dismissRemoteMenu, playGreeting, {
       savedLayout,
-      onLayoutChange: layout => notify("layout-save", { layout: JSON.stringify(layout) }),
+      onLayoutChange: (layout, calibrationId) => notify("layout-save", { layout: JSON.stringify(layout), calibrationId }),
+      onCalibrationChange: (active, saved, syncId, error) => notify("calibration-active", { active, saved, syncId, error }),
+      onCameraRequest: request => notify("camera-request", request),
+      onCameraCancel: requestId => notify("camera-cancel", { requestId }),
       onFootstep: () => footsteps?.play(),
       onFootstepsStopped: () => footsteps?.stop(),
+      onActionStop: () => {
+        if (greeting.paused) return;
+        greeting.pause();
+        greeting.currentTime = 0;
+      },
     });
     // The upstream 2D fallback only draws the scene. Movement is implemented
     // in the WebGL animation loop.
@@ -125,6 +133,26 @@
     }));
   }
 
+  function applyRemoteState({ motion, menuIndex, action }) {
+    if (action === "stop") simulator.stopAction();
+    if (action && action !== "stop") {
+      actions.find(button => button.dataset.rcPose === action)?.click();
+    } else if (menuIndex === null) {
+      if (!menu.hidden && (remoteMenu || motion || action === "stop")) toggle.click();
+    } else if (actions[menuIndex]) {
+      if (!remoteMenu) {
+        if (!menu.hidden) toggle.click();
+        remoteMenu = true;
+        menu.classList.add("presented-at-chat-pet");
+        toggle.click();
+      }
+      const selection = actions[menuIndex];
+      selection.focus({ preventScroll: true });
+      showRemoteMenu(selection.dataset.rcPose);
+    }
+    simulator.setRemoteMotion(motion);
+  }
+
   window.addEventListener("message", event => {
     if (!simulator || event.source !== parent) return;
     const message = event.data;
@@ -141,9 +169,20 @@
         menu.classList.toggle("presented-at-chat-pet", message.presented === true);
       }
     } else if (message?.bumiSimulator === "layout-save-result") {
-      simulator.setLayoutSaveResult(message.saved === true);
-    } else if (simulator.editingLayout) {
+      simulator.setLayoutSaveResult(message.saved === true, message.calibrationId);
+    } else if (message?.bumiSimulator === "camera-result") {
+      simulator.cameraResult(message);
+    } else if (message?.bumiSimulator === "sync-start") {
+      const room = simulator.beginSync(message.syncId);
+      notify("sync-ready", { syncId: message.syncId, room });
+    } else if (message?.bumiSimulator === "sync-apply") {
+      simulator.applySync(message.syncId, message.pose);
+    } else if (message?.bumiSimulator === "calibration-cancel") {
+      simulator.cancelCalibration(message.syncId);
+    } else if (simulator.editingLayout || simulator.calibrating) {
       return;
+    } else if (message?.bumiSimulator === "remote-state" && remote) {
+      applyRemoteState(message);
     } else if (message?.bumiSimulator === "key" && remote && arrowOffsets.has(message.code)) {
       key(message.code, message.pressed === true);
     } else if (message?.bumiSimulator === "menu" && remote) {
@@ -161,6 +200,14 @@
 
   function handleKey(event) {
     if (!event.isTrusted) return;
+    if (simulator.calibrating) {
+      if (event.type === "keydown" && event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        simulator.cancelCalibration();
+      }
+      return;
+    }
     if (simulator.editingLayout) {
       if (event.type === "keydown" && event.key === "Escape" && simulator.cancelLayoutInteraction()) {
         event.preventDefault();

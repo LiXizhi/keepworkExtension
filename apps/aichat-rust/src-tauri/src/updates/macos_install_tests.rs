@@ -171,7 +171,7 @@ fn native_dmg_overwrite_and_restart_smoke() {
         .unwrap()
         .success());
     let mut parent = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-    launch_for_bundle(&dmg, "1.1.0", true, &target, parent.id(), &profile_alias).unwrap();
+    launch_for_bundle(&dmg, "1.1.0", || true, &target, parent.id(), &profile_alias).unwrap();
     let record: Transaction =
         serde_json::from_slice(&fs::read(downloads.join("macos-install.json")).unwrap()).unwrap();
     assert_eq!(bundle_info(&target).unwrap().version, "1.0.0");

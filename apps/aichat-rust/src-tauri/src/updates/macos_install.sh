@@ -48,8 +48,8 @@ fi
 if [ "$relaunch" = 1 ] && ! /usr/bin/open -n "$target" --args "--user-data-dir=$profile"; then
     /bin/mv "$target" "$failed" || { printf 'failed: cannot move rejected replacement; original retained in previous.app\n' > "$status"; exit 8; }
     /bin/mv "$previous" "$target" || { printf 'failed: rollback failed; original retained in previous.app\n' > "$status"; exit 8; }
-    /usr/bin/open -n "$target" --args "--user-data-dir=$profile" || true
     printf 'failed: launch rejected; previous application restored\n' > "$status"
+    /usr/bin/open -n "$target" --args "--user-data-dir=$profile" || true
     exit 7
 fi
 # Keep this previous.app for recovery. Only older successfully completed

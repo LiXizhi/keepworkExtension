@@ -1,0 +1,43 @@
+#bumi-start-camera {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+  box-sizing: border-box;
+  max-width: min(680px, calc(100vw - 24px));
+  width: 100%;
+  max-height: calc(100vh - 24px);
+  margin: auto;
+  padding: 18px;
+  overflow: auto;
+  border: 1px solid GrayText;
+  border-radius: 12px;
+  color: CanvasText;
+  background: Canvas;
+}
+#bumi-start-camera::backdrop { background: rgb(12 27 23 / 60%); }
+#bumi-start-camera [hidden] { display: none; }
+#bumi-start-camera h2 { margin: 0; font-size: 1.2rem; }
+#bumi-start-camera p { margin: 10px 0; line-height: 1.5; }
+#bumi-start-camera details, #bumi-start-camera .camera-choice { margin-bottom: 10px; }
+#bumi-start-camera summary { cursor: pointer; }
+#bumi-start-camera .camera-rect, #bumi-start-camera .camera-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+#bumi-start-camera input { width: 5em; font: inherit; }
+#bumi-start-camera video, #bumi-start-camera canvas {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 47vh;
+  margin: 8px auto;
+}
+#bumi-start-camera canvas { cursor: crosshair; touch-action: manipulation; }
+#bumi-start-camera :is(button, select, input, summary) {
+  box-sizing: border-box;
+  min-height: 44px;
+  touch-action: manipulation;
+}

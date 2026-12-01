@@ -88,6 +88,8 @@ bool keepwork_remote_home_sender(uint64_t sender) { return sender == 42; }
 #include "../../src-tauri/src/remote_voice/native_input_macos.m"
 CFTypeRef fixtureCopyHID(CGEventRef event) { return CFRetain(event); }
 uint64_t fixtureSenderID(CFTypeRef hid) { return fixtureSender; }
+static bool bumiOwnsRemote;
+bool keepwork_bumi_owns_remote(void) { return bumiOwnsRemote; }
 static bool dialogueActive;
 static unsigned dialogueDownEdges, dialogueUpEdges;
 bool keepwork_remote_dialogue_ok_edge(bool down) {
@@ -349,6 +351,30 @@ static void remote_ok_routes_only_the_active_dialogue_without_an_extra_enter(voi
     dialogueActive = false;
 }
 
+static void background_bumi_consumes_only_the_paired_remotes_motion_keys(void) {
+    KeepworkVoiceTap tap = {0};
+    atomic_init(&tap.enabled, true);
+    const CGKeyCode keys[] = {36, 76, 123, 124, 125, 126};
+    const unsigned before = dialogueDownEdges + dialogueUpEdges;
+    bumiOwnsRemote = true;
+    for (size_t index = 0; index < sizeof(keys) / sizeof(keys[0]); index++) {
+        for (int down = 0; down <= 1; down++) {
+            CGEventType type = down ? kCGEventKeyDown : kCGEventKeyUp;
+            CGEventRef event = fixtureCreateKeyboardEvent(NULL, keys[index], down);
+            fixtureSender = 7;
+            assert(voiceKey(NULL, type, event, &tap) == event);
+            fixtureSender = 42;
+            assert(voiceKey(NULL, type, event, &tap) == NULL);
+            CFRelease(event);
+        }
+    }
+    assert(dialogueDownEdges + dialogueUpEdges == before);
+    CGEventRef ordinary = fixtureCreateKeyboardEvent(NULL, 0, true);
+    assert(voiceKey(NULL, kCGEventKeyDown, ordinary, &tap) == ordinary);
+    CFRelease(ordinary);
+    bumiOwnsRemote = false;
+}
+
 static void fixturePost(CGEventTapLocation location, CGEventRef event) {
     assert(location == kCGHIDEventTap);
     FixtureEvent *keyboard = keyboardEvent(event);
@@ -390,6 +416,7 @@ int main(void) {
         home_does_not_type_into_the_foreground_app();
         main_narration_ok_only_owns_verified_remote_down_and_up();
         remote_ok_routes_only_the_active_dialogue_without_an_extra_enter();
+        background_bumi_consumes_only_the_paired_remotes_motion_keys();
         trusted = false;
         assert(keepwork_voice_input_permissions(false) == 1);
         assert(keepwork_voice_input_start() == 1 && axRequests == 0 && listenRequests == 0);

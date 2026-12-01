@@ -14,7 +14,7 @@ const TITLEBAR_CSS = `
   align-items:center;
   justify-content:space-between;
   box-sizing:border-box;
-  padding:0 145px 0 10px;
+  padding-left:10px;
   font:14px/1.4 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
   color:var(--chrome-text,#1a1a2e);
   background:var(--chrome-bg,#f2f3f7);
@@ -48,7 +48,8 @@ const TITLEBAR_CSS = `
 }
 .right{
   flex:1;
-  height:100%;
+  min-width:max-content;
+  justify-content:flex-end;
 }
 .center{
   position:absolute;
@@ -100,7 +101,10 @@ button:focus-visible{
   :host{column-gap:8px;}
   .title{display:none;}
   .center{position:static;transform:none;max-width:none;margin-inline:auto;}
-  .right{display:none;}
+  :host(:not([data-platform="darwin"])) .left{flex-shrink:1;overflow-x:auto;scrollbar-width:none;}
+  :host(:not([data-platform="darwin"])) .center{overflow:hidden;}
+  .right{flex:none;}
+  .right:empty{display:none;}
 }
 .address{
   display:block;
@@ -130,10 +134,8 @@ button:focus-visible{
   stroke-linejoin:round;
 }
 .window-controls{
-  position:absolute;
-  top:0;
-  right:0;
   display:flex;
+  flex:none;
   height:34px;
   -webkit-app-region:no-drag;
 }
@@ -156,7 +158,7 @@ button:focus-visible{
   pointer-events:none;
 }
 @media (max-width:480px){
-  :host(:not([data-platform="darwin"])){padding:0 82px 0 6px;}
+  :host(:not([data-platform="darwin"])){column-gap:4px;padding-left:6px;}
   :host(:not([data-platform="darwin"])) .address{display:none;}
   .icon{margin-left:4px;}
   .left .menu-heading{padding-inline:5px;}
@@ -240,6 +242,11 @@ export function mountDesktopTitlebar(options: {
   center.append(title, address, refresh);
   shadow.append(style, left, center, right);
 
+  // Keep both button groups in flow inside the shadow root. Page styles can reset host padding.
+  const onLanguage = options.classroomToolbar ? mountClassroomToolbar({
+    host, right, shadow, invoke, bluetoothSupported: isMac || ["win32", "windows"].includes(options.platform),
+  }) : undefined;
+
   // Frameless Windows/Linux windows have no native caption buttons.
   if (!isMac) {
     const controls = document.createElement("div");
@@ -260,12 +267,9 @@ export function mountDesktopTitlebar(options: {
       });
       controls.appendChild(button);
     }
-    shadow.append(controls);
+    right.append(controls);
   }
 
-  const onLanguage = options.classroomToolbar ? mountClassroomToolbar({
-    host, right, shadow, invoke, bluetoothSupported: isMac || ["win32", "windows"].includes(options.platform),
-  }) : undefined;
   mountDesktopMenus({ host, shadow, left, invoke, menus: isMac ? [] : options.menus, nativeMenu: isMac, onLanguage });
 
   let pendingMaximize: { x: number; y: number } | null = null;

@@ -144,6 +144,211 @@ for (const implementation of ["typescript", "rust-init-script"]) {
 }
 
 for (const implementation of ["typescript", "rust-init-script"]) {
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const token = implementation === "rust-init-script" ? "fixture-launch-token" : "";
+  const robotA = { id: "nearby-a", name: "Bumi A" };
+  const robotB = { id: "nearby-b", name: "Bumi B" };
+
+  async function openRobotPopover(handleConnection) {
+    const status = { access: "granted", xiaomiRemoteConnected: true, bumiConnected: false };
+    const bar = renderer(implementation, "darwin", false, false, {
+      classroomToolbar: true,
+      invoke(command, args) {
+        if (command === "desktop_classroom_device_status") return Promise.resolve(status);
+        if (command === "desktop_bumi_connection") return handleConnection(args.request, status);
+        return Promise.resolve(true);
+      },
+      setTimeout() {},
+      clearTimeout() {},
+    });
+    const trigger = bar.element('[data-device="bumiConnected"]');
+    await flush();
+    bar.fire(trigger, "click");
+    assert.equal(bar.element(".classroom-device-connect").hidden, true);
+    await flush();
+    return {
+      bar, trigger,
+      connect: bar.element(".classroom-device-connect"),
+      settings: bar.element(".classroom-device-settings"),
+      detail: bar.element(".classroom-device-status-detail"),
+      connectionCalls: () => bar.calls.filter(call => call.command === "desktop_bumi_connection").map(call => call.args),
+      menuCalls: () => bar.calls.filter(call => call.command === "desktop_run_menu_command").map(call => call.args),
+    };
+  }
+
+  test(`${implementation}: a single Bumi connects and updates its popover without opening the console`, async () => {
+    let finishScan;
+    let finishConnect;
+    const scan = new Promise(resolve => { finishScan = resolve; });
+    const connection = new Promise(resolve => { finishConnect = resolve; });
+    const { bar, trigger, connect, settings, detail, connectionCalls, menuCalls } = await openRobotPopover(
+      request => request.operation === "scan" ? scan : connection,
+    );
+    assert.equal(connect.textContent, "连接机器人");
+    bar.fire(connect, "click");
+    assert.equal(connect.disabled, true);
+    assert.match(detail.textContent, /搜索|查找|扫描/);
+    bar.fire(connect, "click");
+    bar.fire(settings, "click");
+    assert.deepEqual(connectionCalls(), [{ token, request: { operation: "scan" } }]);
+    assert.deepEqual(menuCalls(), []);
+
+    finishScan({ devices: [robotA], connected: null });
+    await flush();
+    assert.match(detail.textContent, /正在连接/);
+    assert.deepEqual(connectionCalls(), [
+      { token, request: { operation: "scan" } },
+      { token, request: { operation: "connect", id: robotA.id } },
+    ]);
+
+    finishConnect({ devices: [robotA], connected: robotA });
+    await flush();
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    assert.equal(trigger.dataset.state, "connected");
+    assert.equal(detail.textContent, "蓝牙已连接");
+    assert.equal(bar.element(".classroom-device-status-names").textContent, robotA.name);
+    assert.equal(connect.hidden, true);
+    assert.deepEqual(menuCalls(), []);
+
+    bar.fire(bar.element(".classroom-device-action"), "click");
+    await flush();
+    assert.deepEqual(menuCalls(), [{ id: "bumi-control" }]);
+  });
+
+  test(`${implementation}: a first-use Bluetooth prompt can take focus without losing the requested connection`, async () => {
+    for (const focusBeforeScanFinishes of [true, false]) {
+      let finishScan;
+      const scan = new Promise(resolve => { finishScan = resolve; });
+      const { bar, trigger, connect, connectionCalls } = await openRobotPopover((request, status) => {
+        if (request.operation === "scan") return scan;
+        status.bumiConnected = true;
+        status.bumiName = robotA.name;
+        return Promise.resolve({ connected: robotA });
+      });
+      bar.fire(connect, "click");
+      bar.fire(bar.window, "blur");
+      if (focusBeforeScanFinishes) {
+        bar.fire(bar.window, "focus");
+        await flush();
+      }
+      finishScan({ devices: [robotA], connected: null });
+      await flush();
+      if (!focusBeforeScanFinishes) {
+        bar.fire(bar.window, "focus");
+        await flush();
+      }
+
+      assert.deepEqual(connectionCalls(), [
+        { token, request: { operation: "scan" } },
+        { token, request: { operation: "connect", id: robotA.id } },
+      ]);
+      assert.equal(trigger.dataset.state, "connected");
+    }
+  });
+
+  test(`${implementation}: multiple Bumi devices wait for a choice and keep failures in the popover`, async () => {
+    const devices = [robotA, robotB];
+    const failure = "测试：机器人拒绝连接。";
+    const { bar, trigger, connect, settings, connectionCalls, menuCalls } = await openRobotPopover(request => (
+      request.operation === "scan"
+        ? Promise.resolve({ devices, connected: null })
+        : Promise.reject(failure)
+    ));
+    bar.fire(connect, "click");
+    await flush();
+    assert.deepEqual(connectionCalls(), [{ token, request: { operation: "scan" } }]);
+    const picker = bar.element(".classroom-device-picker");
+    assert.equal(picker.tagName, "SELECT");
+    const options = bar.elements("option").filter(option => option.parentElement === picker && option.value);
+    assert.deepEqual(options.map(option => [option.value, option.textContent]), devices.map(device => [device.id, device.name]));
+    assert.equal(connect.disabled, true);
+    bar.fire(connect, "click");
+    assert.equal(connectionCalls().length, 1, "the unselected placeholder cannot start a connection");
+
+    picker.value = robotB.id;
+    bar.fire(picker, "change");
+    assert.equal(connectionCalls().length, 1, "choosing an entry does not send a connection yet");
+    bar.fire(connect, "click");
+    await flush();
+    assert.deepEqual(connectionCalls().at(-1), { token, request: { operation: "connect", id: robotB.id } });
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    const error = bar.element(".classroom-device-action-error");
+    assert.equal(error.hidden, false);
+    assert.ok(error.textContent.includes(failure));
+    assert.equal(connect.disabled, false);
+    assert.deepEqual(menuCalls(), []);
+
+    bar.fire(settings, "click");
+    await flush();
+    assert.deepEqual(menuCalls(), [{ id: "bumi-control" }]);
+  });
+
+  test(`${implementation}: a scan result cannot start a Bumi connection after its popover closes`, async () => {
+    let finishScan;
+    const scan = new Promise(resolve => { finishScan = resolve; });
+    const { bar, trigger, connect, connectionCalls, menuCalls } = await openRobotPopover(() => scan);
+    bar.fire(connect, "click");
+    bar.fire(connect, "keydown", { key: "Escape" });
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
+    assert.equal(bar.document.activeElement, trigger);
+    bar.fire(trigger, "click");
+    await flush();
+
+    finishScan({ devices: [robotA], connected: null });
+    await flush();
+    assert.deepEqual(connectionCalls(), [{ token, request: { operation: "scan" } }]);
+    assert.deepEqual(menuCalls(), []);
+    assert.equal(trigger.dataset.state, "disconnected");
+  });
+
+  test(`${implementation}: the remote connection and settings still open the remote panel`, async () => {
+    const status = { access: "granted", xiaomiRemoteConnected: false, bumiConnected: false };
+    const bar = renderer(implementation, "darwin", false, false, {
+      classroomToolbar: true,
+      invoke: command => Promise.resolve(command === "desktop_classroom_device_status" ? status : true),
+      setTimeout() {},
+      clearTimeout() {},
+    });
+    const actions = () => [bar.element(".classroom-device-connect"), bar.element(".classroom-device-settings")];
+    const commands = () => bar.calls.filter(call => call.command === "desktop_run_menu_command").map(call => ({ ...call.args }));
+    await flush();
+    const trigger = bar.element('[data-device="xiaomiRemoteConnected"]');
+    const connectCommand = { id: "remote-voice", connectDevice: token };
+    bar.fire(trigger, "click");
+    assert.ok(actions().every(button => button.hidden), "hide actions while checking");
+    await flush();
+    const [connect, settings] = actions();
+    assert.deepEqual(actions().map(button => button.textContent), ["连接遥控器", "打开设置"]);
+    assert.ok(actions().every(button => !button.hidden));
+    bar.fire(connect, "click");
+    assert.ok(actions().every(button => button.disabled));
+    bar.fire(settings, "click");
+    assert.deepEqual(commands(), [connectCommand]);
+    await flush();
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
+
+    bar.fire(trigger, "click");
+    await flush();
+    status.xiaomiRemoteConnected = true;
+    bar.fire(bar.window, "focus");
+    await flush();
+    assert.ok(actions().every(button => button.hidden));
+    bar.fire(connect, "click");
+    bar.fire(settings, "click");
+    assert.deepEqual(commands(), [connectCommand]);
+
+    status.xiaomiRemoteConnected = null;
+    bar.fire(bar.window, "focus");
+    await flush();
+    assert.ok(actions().every(button => button.hidden));
+    status.xiaomiRemoteConnected = false;
+    bar.fire(bar.window, "focus");
+    await flush();
+    bar.fire(settings, "click");
+    await flush();
+    assert.deepEqual(commands(), [connectCommand, { id: "remote-voice" }]);
+  });
+
   test(`${implementation}: locked classroom controls explain access and launch no commands`, async () => {
     let status = { access: "signInRequired" };
     const bar = renderer(implementation, "darwin", false, false, {
@@ -156,7 +361,6 @@ for (const implementation of ["typescript", "rust-init-script"]) {
     });
     const tools = [bar.element('[data-device="xiaomiRemoteConnected"]'),
       bar.element('[data-device="bumiConnected"]'), bar.element(".open-classroom")];
-    const flush = () => new Promise(resolve => setImmediate(resolve));
     for (const [access, message] of [
       ["signInRequired", "请登录 Keepwork SVIP 账号后使用。"],
       ["svipRequired", "此功能仅限 Keepwork SVIP 会员使用。"],
@@ -170,10 +374,12 @@ for (const implementation of ["typescript", "rust-init-script"]) {
         bar.fire(tool, "click");
         assert.equal(bar.element(".classroom-device-status-detail").textContent, message);
         assert.equal(bar.element(".classroom-device-action").hidden, true);
+        assert.equal(bar.element(".classroom-device-connect").hidden, true);
+        assert.equal(bar.element(".classroom-device-settings").hidden, true);
         bar.fire(tool, "click");
       }
     }
-    assert.equal(bar.calls.some(call => call.command === "desktop_run_menu_command"), false);
+    assert.equal(bar.calls.some(call => ["desktop_run_menu_command", "desktop_bumi_connection"].includes(call.command)), false);
   });
 
   for (const platform of ["win32", "windows", "linux"]) {

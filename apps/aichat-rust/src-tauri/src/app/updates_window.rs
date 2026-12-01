@@ -1,6 +1,7 @@
 //! Update status delivery, update window and installation commands.
 
 use super::events::broadcast_to_main;
+use super::host_menu::quit_desktop;
 use super::sender::{verify_main_sender, verify_updates_sender};
 use super::state::AppCore;
 use crate::updates::{DesktopInstallOutcome, UpdatesSnapshot};
@@ -8,11 +9,57 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_notification::NotificationExt;
 
 pub(super) fn broadcast_update_status(app: &AppHandle, core: &AppCore) {
     let snap = core.updates.snapshot(&core.mcp_supervisor.snapshot());
     broadcast_to_main(app, "update-status", &json!(snap));
     let _ = app.emit("aichat-desktop:update-status", &snap);
+}
+
+pub(super) async fn check_for_updates(
+    app: &AppHandle,
+    core: &Arc<AppCore>,
+) -> (UpdatesSnapshot, bool) {
+    let result = core
+        .updates
+        .check_all(&core.mcp_supervisor, || async {
+            broadcast_update_status(app, core);
+            if cfg!(debug_assertions) || !cfg!(any(target_os = "macos", windows)) {
+                return;
+            }
+            let app = app.clone();
+            let core = Arc::clone(core);
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let is_quitting = || core.quitting.load(Ordering::Relaxed);
+                match core.updates.install_automatically(is_quitting) {
+                    Ok(DesktopInstallOutcome::Launched) if !is_quitting() => {
+                        let _ = app
+                            .notification()
+                            .builder()
+                            .title("Keepwork 桌面应用正在更新")
+                            .body("安装完成后，应用将自动重新打开。")
+                            .show();
+                        quit_desktop(&app, &core);
+                    }
+                    Err(error) => {
+                        eprintln!("自动更新未启动：{error}");
+                        let _ = app
+                            .notification()
+                            .builder()
+                            .title("Keepwork 桌面应用更新未完成")
+                            .body("打开「检查更新」可查看原因并重试。")
+                            .show();
+                    }
+                    Ok(_) => {}
+                }
+                broadcast_update_status(&app, &core);
+            })
+            .await;
+        })
+        .await;
+    broadcast_update_status(app, core);
+    result
 }
 
 pub fn open_updates_window(app: &AppHandle, core: &Arc<AppCore>) {
@@ -52,8 +99,7 @@ pub(super) async fn desktop_check_updates(
     state: tauri::State<'_, Arc<AppCore>>,
 ) -> Result<UpdatesSnapshot, String> {
     verify_main_sender(&window, &state)?;
-    let (snap, _newly_staged) = state.updates.check_all(&state.mcp_supervisor).await;
-    broadcast_update_status(&app, &state);
+    let (snap, _) = check_for_updates(&app, &state).await;
     Ok(snap)
 }
 
@@ -65,11 +111,7 @@ pub(super) async fn desktop_install_update(
 ) -> Result<Value, String> {
     verify_main_sender(&window, &state)?;
     if install_desktop_from_ui(&app, &state)? == DesktopInstallOutcome::Launched {
-        state.quitting.store(true, Ordering::Relaxed);
-        state.terminals.close_all();
-        state.mcp_supervisor.stop();
-        state.local_model_supervisor.stop();
-        app.exit(0);
+        quit_desktop(&app, &state);
         return Ok(json!({ "ok": true, "restarting": true }));
     }
     Ok(json!(state
@@ -116,8 +158,7 @@ pub(super) async fn updates_window_check(
     state: tauri::State<'_, Arc<AppCore>>,
 ) -> Result<UpdatesSnapshot, String> {
     verify_updates_sender(&window, &state)?;
-    let (snap, _) = state.updates.check_all(&state.mcp_supervisor).await;
-    broadcast_update_status(&app, &state);
+    let (snap, _) = check_for_updates(&app, &state).await;
     Ok(snap)
 }
 
@@ -154,11 +195,7 @@ pub(super) async fn updates_window_apply_desktop(
 ) -> Result<UpdatesSnapshot, String> {
     verify_updates_sender(&window, &state)?;
     if install_desktop_from_ui(&app, &state)? == DesktopInstallOutcome::Launched {
-        state.quitting.store(true, Ordering::Relaxed);
-        state.terminals.close_all();
-        state.mcp_supervisor.stop();
-        state.local_model_supervisor.stop();
-        app.exit(0);
+        quit_desktop(&app, &state);
     }
     Ok(state.updates.snapshot(&state.mcp_supervisor.snapshot()))
 }

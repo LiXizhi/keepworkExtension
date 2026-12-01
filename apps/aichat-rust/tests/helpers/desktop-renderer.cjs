@@ -33,6 +33,19 @@ function rustInitScript(bootstrap, launchCapability = "fixture-launch-token") {
     .replace("{launch_capability}", JSON.stringify(launchCapability));
 }
 
+function typescriptTitlebarScript(bootstrap) {
+  return `(() => {
+    const exports = {};
+    const require = () => ({ invoke: window.__TAURI_INTERNALS__.invoke,
+      mountDesktopMenus, mountDesktopTheme, mountClassroomToolbar });
+    ${menuSource}
+    ${classroomToolbarSource}
+    ${themeSource}
+    ${titlebarJs}
+    exports.mountDesktopTitlebar(${JSON.stringify(bootstrap)});
+  })();`;
+}
+
 // Model composed event bubbling across a CLOSED shadow root: listeners inside
 // see the real target; host/document/window listeners see only the host. A
 // duplicate host handler must therefore fail the same way it would in a webview.
@@ -276,4 +289,4 @@ function renderer(implementation, platform = "darwin", subframe = false, menuErr
   };
 }
 
-module.exports = { renderer, rustInitScript };
+module.exports = { renderer, rustInitScript, typescriptTitlebarScript };

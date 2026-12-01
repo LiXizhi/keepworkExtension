@@ -14,18 +14,56 @@ pub(in crate::app) enum Action {
     Cheer,
 }
 
-fn menu_script(selection: Option<Action>) -> String {
+#[cfg(any(target_os = "macos", windows))]
+impl Action {
+    pub(super) fn from_remote_index(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(Self::Dance),
+            1 => Some(Self::Wave),
+            2 => Some(Self::Handshake),
+            3 => Some(Self::Cheer),
+            _ => None,
+        }
+    }
+}
+
+fn menu_script(selection: Option<Action>, source: &str) -> String {
     let selection = serde_json::json!(selection);
+    let source = serde_json::json!(source);
     format!(
         "!window.dispatchEvent(new CustomEvent('__aichat_desktop_event__', {{
-            cancelable: true, detail: {{ event: 'bumi-action-menu', payload: {selection} }}
+            cancelable: true, detail: {{ event: 'bumi-action-menu', payload: {selection}, source: {source} }}
         }}))"
     )
 }
 
+fn trusted_main(app: &AppHandle, core: &AppCore) -> Option<WebviewWindow> {
+    let main = app.get_webview_window("main")?;
+    verify_main_sender(&main, core).ok()?;
+    Some(main)
+}
+
+fn visible(main: &WebviewWindow) -> bool {
+    main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(true)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn present_robot_menu(app: &AppHandle, selection: Option<Action>) {
+    let handle = app.clone();
+    // A hidden or busy chat renderer must never delay remote input or BLE stops.
+    let _ = super::super::main_window::run_on_window_thread(app, move || {
+        let core = handle.state::<Arc<AppCore>>();
+        if let Some(main) = trusted_main(&handle, &core) {
+            let selection =
+                selection.filter(|_| visible(&main) && core.membership.access().require().is_ok());
+            let _ = main.eval(menu_script(selection, "robot"));
+        }
+    });
+}
+
 pub(super) fn dismiss(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
-        let _ = main.eval(menu_script(None));
+        let _ = main.eval(menu_script(None, "simulator"));
     }
 }
 
@@ -62,20 +100,16 @@ pub(in crate::app) async fn bumi_simulator_menu(
     if core.membership.access().require().is_err() {
         return false;
     }
-    let Some(main) = app.get_webview_window("main") else {
+    let Some(main) = trusted_main(app, &core) else {
         return false;
     };
-    if !window.is_focused().unwrap_or(false)
-        || !main.is_visible().unwrap_or(false)
-        || main.is_minimized().unwrap_or(true)
-        || verify_main_sender(&main, &core).is_err()
-    {
+    if !window.is_focused().unwrap_or(false) || !visible(&main) {
         return false;
     }
     let (reply, result) = oneshot::channel();
     let reply = Mutex::new(Some(reply));
     if main
-        .eval_with_callback(menu_script(selection), move |value| {
+        .eval_with_callback(menu_script(selection, "simulator"), move |value| {
             if let Some(reply) = reply.lock().unwrap().take() {
                 let _ = reply.send(value);
             }
@@ -91,6 +125,38 @@ pub(in crate::app) async fn bumi_simulator_menu(
                 dismiss(app);
             }
             false
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
+mod tests {
+    use super::*;
+    use crate::remote_voice::buttons::directions::Directions;
+    use std::time::Instant;
+
+    #[test]
+    fn physical_remote_selection_uses_the_chat_menu_actions() {
+        let mut state = Directions::for_capture(false, false, true, true);
+        for (key, selection) in [
+            ("menu", "\"dance\""),
+            ("down", "\"wave\""),
+            ("down", "\"handshake\""),
+            ("down", "\"cheer\""),
+            ("down", "\"cheer\""),
+            ("ok", "null"),
+            ("menu", "\"dance\""),
+            ("back", "null"),
+            ("menu", "\"dance\""),
+            ("menu", "null"),
+        ] {
+            state.update_at(&[key.into()], Instant::now());
+            let script = menu_script(
+                state.menu_index().and_then(Action::from_remote_index),
+                "robot",
+            );
+            assert!(script.contains(&format!("payload: {selection}, source: \"robot\"")));
+            state.update_at(&[], Instant::now());
         }
     }
 }

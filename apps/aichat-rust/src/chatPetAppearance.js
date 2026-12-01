@@ -7,11 +7,11 @@ const chatBumiActions = new Map([
   ["dance", "跳舞"], ["wave", "挥手"], ["handshake", "握手"], ["cheer", "欢呼"],
 ]);
 
-function presentChatBumiActions(selection) {
+function presentChatBumiActions(selection, source) {
   const id = "keepwork-chat-bumi-actions";
   let menu = document.getElementById(id);
   if (!bumiStyle || !chatBumiActions.has(selection) || document.hidden) {
-    menu?.remove();
+    if (!source || menu?.dataset.source === source) menu?.remove();
     return false;
   }
   const anchor = document.getElementById("petBuddy");
@@ -49,6 +49,7 @@ function presentChatBumiActions(selection) {
     }
     document.body.append(menu);
   }
+  menu.dataset.source = source;
   for (const item of menu.querySelectorAll("[data-action]")) {
     item.setAttribute("aria-selected", String(item.dataset.action === selection));
   }

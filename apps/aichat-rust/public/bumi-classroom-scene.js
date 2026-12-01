@@ -31,6 +31,11 @@
   const isTurn = dir => dir === 'left' || dir === 'right';
   const turnSign = dir => dir === 'left' ? 1 : -1;
   const strideSpeed = dir => dir === 'up' ? bumiForwardSpeed : -bumiBackwardSpeed;
+  const remoteMotionVectors = {
+    forward: ['forward', bumiForwardSpeed], backward: ['forward', -bumiBackwardSpeed],
+    turnLeft: ['turn', bumiTurnSpeed], turnRight: ['turn', -bumiTurnSpeed],
+    strafeLeft: ['side', bumiSideSpeed], strafeRight: ['side', -bumiSideSpeed],
+  };
 
   function rampSpeed(speed, target, dt, maxSpeed, rise, brake, commandTime = dt) {
     const slowing = speed !== 0 && (Math.sign(speed) !== Math.sign(target) || Math.abs(target) < Math.abs(speed));
@@ -163,6 +168,18 @@
 
   const pointAt = ({ x, z }) => ({ x, z, halfX: 0, halfZ: 0 });
 
+  function robotObstacle(position, placements, room) {
+    const robot = pointAt(position);
+    if (!withinClassroom(robot, room, robotClearance)) return 'wall';
+    const touches = item => overlaps(robot, item, robotClearance);
+    return touches(room.podium) || touches(room.teacher) ||
+      placements.some(({ desk, seat }) => touches(desk) || touches(seat)) ? 'furniture' : '';
+  }
+
+  function validPose(pose) {
+    return pose && [pose.x, pose.z, pose.yaw].every(Number.isFinite) && Math.abs(pose.yaw) <= Math.PI;
+  }
+
   function classroomGeometry({ roomWidth, roomDepth, podium }) {
     const halfWidth = roomWidth / 2;
     const halfDepth = roomDepth / 2;
@@ -207,6 +224,9 @@
   }
 
   function layoutError(layout, placements, room, robot) {
+    if (layout.initialPose && robotObstacle(layout.initialPose, placements, room)) {
+      return '请为已校准的起点留出空间，或先重新校准起点。';
+    }
     if (adjacentRowSpacings(layout.rows).some(gap => gap < rowSpacingField.min || gap > rowSpacingField.max)) {
       return `相邻两行的行距需为 ${rowSpacingField.min}–${rowSpacingField.max}。`;
     }
@@ -248,7 +268,9 @@
         !roomFields.every(({ key, min, max }) => Number.isFinite(layout[key]) && layout[key] >= min && layout[key] <= max)) {
       return;
     }
-    if (!layoutError(layout, furniturePositions(layout), classroomGeometry(layout), classroomStart)) return layout;
+    const placements = furniturePositions(layout), room = classroomGeometry(layout);
+    if (!validPose(layout.initialPose) || robotObstacle(layout.initialPose, placements, room)) delete layout.initialPose;
+    if (!layoutError(layout, placements, room, classroomStart)) return layout;
   }
 
   function fitSeating(next, robot) {
@@ -378,7 +400,8 @@
 
   window.mountClassroomSimulator = function mountClassroomSimulator(
     container, initialMode = 'english', onActionsClosed, onWave,
-    { savedLayout, onLayoutChange, onFootstep, onFootstepsStopped } = {}
+    { savedLayout, onLayoutChange, onFootstep, onFootstepsStopped,
+      onCalibrationChange, onCameraRequest, onCameraCancel, onActionStop } = {}
   ) {
     const state = {
       mode: initialMode,
@@ -401,7 +424,10 @@
             <button type="button" data-sim-cam="follow" aria-pressed="false">🤖 跟拍小布米</button>
             <button type="button" data-sim-cam="first-person" aria-pressed="false" title="从小布米眼睛的位置向前看">👁️ 主视角</button>
           </div>
-          <button type="button" id="classroom-layout-toggle" aria-pressed="false" aria-controls="classroom-layout" disabled>布置教室</button>
+          <div class="sim3d-tools">
+            <button type="button" id="classroom-calibrate" aria-expanded="false" aria-controls="classroom-calibration" disabled>手动校准</button>
+            <button type="button" id="classroom-layout-toggle" aria-pressed="false" aria-controls="classroom-layout" disabled>布置教室</button>
+          </div>
         </div>
         <div class="sim3d-workspace">
           <div class="sim3d-stage" id="sim3d-stage" aria-label="3D 教室互动仿真画面">
@@ -428,11 +454,33 @@
               <div class="mi-subbtns">
                 <button type="button" data-rc-pose="tilt" title="歪头示弱请教">🤔</button>
                 <button type="button" data-rc-pose="dance" title="庆祝跳舞">🎉</button>
-                <button type="button" data-rc-pose="reset" title="回到教室后方起点">↺</button>
+                <button type="button" data-rc-pose="reset" title="回到初始位置">↺</button>
                 <button type="button" id="bumi-actions-toggle" aria-controls="bumi-actions" aria-expanded="false" aria-label="小布米动作菜单">⋯</button>
               </div>
             </div>
           </div>
+          <aside id="classroom-calibration" class="classroom-layout" aria-label="初始位置校准" hidden>
+            <div class="classroom-layout-scroll">
+              <h2>初始位置校准</h2>
+              <p>让实体 Bumi 站稳，放下实体遥控器。</p>
+              <button type="button" id="classroom-calibration-camera">摄像头校准…</button>
+              <h3>手动校准</h3>
+              <p class="manual-help">点击地面放置虚拟 Bumi，或用按钮每次平移 0.1 个场景单位。教室前方为黑板。</p>
+              <div class="calibration-steps">
+                <button type="button" data-calibration-step="front">向前</button>
+                <button type="button" data-calibration-step="back">向后</button>
+                <button type="button" data-calibration-step="left">向左</button>
+                <button type="button" data-calibration-step="right">向右</button>
+                <button type="button" data-calibration-step="turn-left">左转 5°</button>
+                <button type="button" data-calibration-step="turn-right">右转 5°</button>
+              </div>
+              <p id="classroom-calibration-status" role="status"></p>
+              <div class="classroom-layout-actions">
+                <button type="button" id="classroom-calibration-save">设为初始位置</button>
+                <button type="button" id="classroom-calibration-cancel">取消</button>
+              </div>
+            </div>
+          </aside>
           <aside id="classroom-layout" class="classroom-layout" aria-label="教室布置" hidden>
             <div class="classroom-layout-scroll">
               <p>在画面中拖动讲台以调整位置。</p>
@@ -484,10 +532,13 @@
     const layoutPanel = container.querySelector('#classroom-layout');
     const layoutScroll = layoutPanel.querySelector('.classroom-layout-scroll');
     const layoutToggle = container.querySelector('#classroom-layout-toggle');
+    const calibrationPanel = container.querySelector('#classroom-calibration');
+    const calibrationToggle = container.querySelector('#classroom-calibrate');
     const twinStatus = container.querySelector('#bumi-twin-status');
     let camMode = 'overview';
     const held = new Map();
     let direction = null;
+    let remoteMotion = null;
     let pendingTurn = null;
     let pulse = null;
     let flashTimer;
@@ -507,7 +558,7 @@
     }
 
     function pressDirection(dir, source) {
-      if (held.has(source) || !actions.hidden || !layoutPanel.hidden) return false;
+      if (remoteMotion || held.has(source) || !actions.hidden || !layoutPanel.hidden || !calibrationPanel.hidden) return false;
       held.set(source, dir);
       state.targetX = state.targetZ = null;
       flashRemote();
@@ -560,9 +611,26 @@
       held.clear();
       clearPendingTurn();
       direction = pulse = null;
+      remoteMotion = null;
       forwardSpeed = sideSpeed = turnSpeed = 0;
       state.targetX = state.targetZ = null;
       stopFootsteps();
+    }
+
+    function setRemoteMotion(motion) {
+      if (!motion) {
+        remoteMotion = null;
+        return;
+      }
+      if (!Object.prototype.hasOwnProperty.call(remoteMotionVectors, motion) || !actions.hidden || !layoutPanel.hidden || !calibrationPanel.hidden) return;
+      if (!remoteMotion) {
+        held.clear();
+        clearPendingTurn();
+        direction = pulse = null;
+        flashRemote();
+      }
+      state.targetX = state.targetZ = null;
+      remoteMotion = remoteMotionVectors[motion];
     }
 
     function startPose(pose) {
@@ -570,9 +638,23 @@
       state.poseTime = 0;
     }
 
+    function stopAction() {
+      stopInput();
+      startPose('');
+      state.resetMotion = true;
+      onActionStop?.();
+    }
+
+    function resetRobot({ x, z, yaw = Math.PI }) {
+      stopInput();
+      state.rx = x; state.rz = z; state.ry = yaw;
+      state.resetMotion = true;
+      startPose('');
+    }
+
     function showActions(open) {
       if (open === !actions.hidden) return;
-      stopInput();
+      stopAction();
       actions.hidden = !open;
       actionToggle.setAttribute('aria-expanded', String(open));
       if (open) actions.querySelector('button').focus({ preventScroll: true });
@@ -581,7 +663,7 @@
         onActionsClosed?.();
       }
     }
-    actionToggle.addEventListener('click', () => showActions(actions.hidden));
+    actionToggle.addEventListener('click', () => { if (calibrationPanel.hidden) showActions(actions.hidden); });
 
     // The on-screen controller also supports a short press and press-and-hold.
     container.querySelectorAll('[data-rc-dir]').forEach(btn => {
@@ -606,15 +688,12 @@
 
     container.querySelectorAll('[data-rc-pose]').forEach(btn => {
       btn.addEventListener('click', () => {
-        if (!layoutPanel.hidden) return;
+        if (!layoutPanel.hidden || !calibrationPanel.hidden) return;
         const p = btn.dataset.rcPose;
         if (!actions.hidden) showActions(false);
         flashRemote();
         if (p === 'reset') {
-          stopInput();
-          state.rx = classroomStart.x; state.rz = classroomStart.z; state.ry = Math.PI;
-          state.resetMotion = true;
-          startPose('');
+          resetRobot(simCtrl?.startPosition?.(classroomStart) ?? classroomStart);
         } else {
           stopInput();
           startPose(p);
@@ -626,7 +705,7 @@
     const onKeyDown = e => {
       if (e.altKey || e.ctrlKey || e.metaKey || e.target.matches?.('input,textarea,select')) return;
       const dir = directionKeys[e.code];
-      if (!dir || !actions.hidden || !layoutPanel.hidden) return;
+      if (!dir || !actions.hidden || !layoutPanel.hidden || !calibrationPanel.hidden) return;
       const rect = stageEl.getBoundingClientRect();
       if (rect.bottom < 0 || rect.top > window.innerHeight) return;
       e.preventDefault();
@@ -2254,6 +2333,7 @@
           selectSeat(selectedSeat);
         }
         layoutPanel.hidden = !editing;
+        calibrationToggle.disabled = editing;
         if (editing) layoutScroll.scrollTop = 0;
         resizeHandles.hidden = !editing;
         frameOverview(editing);
@@ -2329,7 +2409,9 @@
       });
       container.querySelector('#classroom-layout-reset').addEventListener('click', () => {
         cancelDrag();
-        if (applyLayout(defaultLayout(), '已恢复默认布局。', { robot: startPosition() })) {
+        const next = defaultLayout();
+        if (layout.initialPose) next.initialPose = layout.initialPose;
+        if (applyLayout(next, '已恢复默认布局。', { robot: startPosition() })) {
           resetRobot(startPosition());
           syncGridForm();
         }
@@ -2411,8 +2493,12 @@
         aimRay(e);
         const hits = raycaster.intersectObject(floor);
         if (hits.length) {
-          stopInput();
           const { x: hitX, z: hitZ } = hits[0].point;
+          if (!calibrationPanel.hidden) {
+            previewPose({ x: hitX, z: hitZ, yaw: currentPose().yaw });
+            return;
+          }
+          stopInput();
           const { left, right, front, rear } = room.bounds;
           const pad = robotClearance + 0.02;
           state.targetX = T.MathUtils.clamp(hitX, left + pad, right - pad);
@@ -2432,21 +2518,185 @@
       }
       window.addEventListener('blur', cancelDrag);
 
-      function startPosition() {
-        return state.mode === 'math' ? mathStart : classroomStart;
+      function startPosition(fallback = state.mode === 'math' ? mathStart : classroomStart) {
+        const pose = layout.initialPose;
+        if (pose && !blocked(pose.x, pose.z)) return pose;
+        return blocked(fallback.x, fallback.z) ? classroomStart : fallback;
       }
 
-      function resetRobot({ x, z }) {
+      const calibrationStatus = container.querySelector('#classroom-calibration-status');
+      const cameraButton = container.querySelector('#classroom-calibration-camera');
+      const saveButton = container.querySelector('#classroom-calibration-save');
+      const cancelButton = container.querySelector('#classroom-calibration-cancel');
+      const stepButtons = calibrationPanel.querySelectorAll('[data-calibration-step]');
+      let calibration = null;
+      let previousCommandPose = null;
+      let driveBlocked = false;
+      let driveGait = null;
+      let driveGaitAt = 0;
+      let nextRequestId = 0;
+      const currentPose = () => ({
+        ...currentRobot(), yaw: Math.atan2(Math.sin(state.ry), Math.cos(state.ry))
+      });
+
+      function previewPose(pose) {
+        if (!calibration || calibration.syncId || calibration.saving || calibration.camera) return;
+        if (!validPose(pose) || blocked(pose.x, pose.z)) {
+          calibrationStatus.textContent = '此位置无法站立，请选择教室内的空地。';
+          return;
+        }
+        resetRobot(pose);
+        calibrationStatus.textContent = `预览位置 X ${pose.x.toFixed(2)}，Z ${pose.z.toFixed(2)}。对齐后即可保存。`;
+      }
+
+      function endCalibration(saved, error) {
+        if (!calibration) return;
+        if (calibration.camera) onCameraCancel?.(calibration.camera);
+        if (!saved) resetRobot(calibration.original);
+        const camera = calibration.view;
+        const { syncId } = calibration;
+        calibration = null;
+        previousCommandPose = null;
+        driveGait = null;
+        driveBlocked = false;
+        calibrationPanel.hidden = true;
+        calibrationToggle.setAttribute('aria-expanded', 'false');
+        stageEl.classList.remove('classroom-calibrating');
+        layoutToggle.disabled = false;
+        cameraButtons.forEach(button => { button.disabled = false; });
+        container.querySelector(`[data-sim-cam="${camera}"]`).click();
+        resize();
+        calibrationToggle.focus({ preventScroll: true });
+        onCalibrationChange?.(false, saved, syncId, error);
+      }
+
+      function updateCalibrationControls() {
+        const busy = Boolean(calibration.camera || calibration.saving);
+        cameraButton.disabled = busy;
+        saveButton.disabled = busy;
+        cancelButton.disabled = Boolean(calibration.saving);
+        stepButtons.forEach(button => { button.disabled = busy; });
+      }
+
+      calibrationToggle.disabled = false;
+      function beginCalibration(syncId) {
+        if (calibration || !layoutPanel.hidden) return;
+        downPt = null;
+        if (!actions.hidden) showActions(false);
         stopInput();
-        state.rx = x; state.rz = z; state.ry = Math.PI;
-        state.resetMotion = true;
-        startPose('');
+        calibration = { original: currentPose(), view: camMode, camera: null, saving: null, syncId };
+        resetRobot(calibration.original);
+        cameraButtons[0].click();
+        calibrationPanel.hidden = false;
+        calibrationToggle.setAttribute('aria-expanded', 'true');
+        stageEl.classList.add('classroom-calibrating');
+        layoutToggle.disabled = true;
+        cameraButtons.forEach(button => { button.disabled = true; });
+        updateCalibrationControls();
+        frameOverview(true);
+        resize();
+        calibrationPanel.classList.toggle('syncing', Boolean(syncId));
+        calibrationPanel.querySelector('h2').textContent = syncId ? '同步 Bumi' : '初始位置校准';
+        calibrationStatus.textContent = syncId ? '请保持真机静止，正在定位。' : '';
+        (syncId ? cancelButton : cameraButton).focus({ preventScroll: true });
+        onCalibrationChange?.(true, false, syncId);
+        return { roomWidth: layout.roomWidth, roomDepth: layout.roomDepth, before: calibration.original };
+      }
+      calibrationToggle.addEventListener('click', () => {
+        if (!calibration) beginCalibration();
+        else if (!calibration.saving) endCalibration(false);
+      });
+      cancelButton.addEventListener('click', () => endCalibration(false));
+      const increments = {
+        front: [0, -0.1, 0], back: [0, 0.1, 0], left: [-0.1, 0, 0], right: [0.1, 0, 0],
+        'turn-left': [0, 0, Math.PI / 36], 'turn-right': [0, 0, -Math.PI / 36]
+      };
+      stepButtons.forEach(button => button.addEventListener('click', () => {
+        const [dx, dz, dyaw] = increments[button.dataset.calibrationStep];
+        const angle = state.ry + dyaw;
+        previewPose({ x: rounded(state.rx + dx), z: rounded(state.rz + dz), yaw: Math.atan2(Math.sin(angle), Math.cos(angle)) });
+      }));
+      cameraButton.addEventListener('click', () => {
+        calibration.camera = ++nextRequestId;
+        updateCalibrationControls();
+        onCameraRequest?.({ requestId: calibration.camera, roomWidth: layout.roomWidth, roomDepth: layout.roomDepth });
+      });
+      function saveInitialPose(pose) {
+        calibration.saving = ++nextRequestId;
+        calibration.submitted = pose;
+        updateCalibrationControls();
+        onLayoutChange?.({ ...layout, initialPose: calibration.submitted }, calibration.saving);
+      }
+      saveButton.addEventListener('click', () => saveInitialPose(currentPose()));
+
+      function applySync(id, pose) {
+        if (!calibration || calibration.syncId !== id || calibration.saving) return;
+        if (!validPose(pose) || blocked(pose.x, pose.z)) {
+          endCalibration(false, '定位点超出可站立区域或与家具重叠。请检查参照区和教室布置。');
+          return;
+        }
+        saveInitialPose({ x: pose.x, z: pose.z, yaw: pose.yaw });
+      }
+
+      function cameraResult({ requestId, pose, error }) {
+        if (!calibration?.camera || calibration.camera !== requestId) return;
+        calibration.camera = null;
+        updateCalibrationControls();
+        if (pose) previewPose(pose);
+        else calibrationStatus.textContent = error || '已取消拍摄，可继续手动校准。';
+      }
+
+      function followCommandPose(pose) {
+        const previous = previousCommandPose;
+        const elapsed = (performance.now() - driveGaitAt) / 1000;
+        previousCommandPose = pose || null;
+        driveGait = null;
+        driveGaitAt = performance.now();
+        if (!pose || !previous || previous.epoch !== pose.epoch) {
+          driveBlocked = false;
+          return;
+        }
+        if (calibration || !layoutPanel.hidden) return;
+        const dx = pose.x - previous.x, dz = pose.z - previous.z;
+        const turn = pose.yaw - previous.yaw;
+        if (![dx, dz, turn, state.ry + turn].every(Number.isFinite)) { driveBlocked = true; return; }
+        if (!dx && !dz && !turn) return;
+        if (held.size || direction || pulse || remoteMotion || pendingTurn ||
+            forwardSpeed || sideSpeed || turnSpeed || state.targetX !== null) stopInput();
+        if (state.pose) startPose('');
+        // Rotate the connection-relative displacement into the classroom's
+        // calibrated coordinate system. Yaw deltas retain their signed angle.
+        const offset = state.ry - previous.yaw;
+        const x = Math.cos(offset) * dx + Math.sin(offset) * dz;
+        const z = -Math.sin(offset) * dx + Math.cos(offset) * dz;
+        const heading = state.ry + turn / 2;
+        state.ry += turn;
+        const length = Math.hypot(x, z);
+        if (!Number.isFinite(length) || length > Math.hypot(layout.roomWidth, layout.roomDepth)) {
+          driveBlocked = true;
+          return;
+        }
+        const slices = Math.max(1, Math.ceil(length / robotClearance));
+        driveBlocked = false;
+        for (let i = 0; i < slices; i++) {
+          const nx = state.rx + x / slices, nz = state.rz + z / slices;
+          if (blocked(nx, nz)) { driveBlocked = true; break; }
+          state.rx = nx;
+          state.rz = nz;
+        }
+        if (pose.moving && !driveBlocked && elapsed >= 0.01 && elapsed <= 0.5) {
+          driveGait = {
+            forward: (x * Math.sin(heading) + z * Math.cos(heading)) / elapsed,
+            side: (x * Math.cos(heading) - z * Math.sin(heading)) / elapsed,
+            turn: turn / elapsed,
+          };
+          footstepsActive = true;
+        }
       }
 
       syncSceneMode = () => {
         cancelDrag();
-        const start = startPosition();
-        resetRobot(blocked(start.x, start.z) ? classroomStart : start);
+        resetRobot(startPosition());
         if (!actions.hidden) showActions(false);
         furniture.forEach(({ landmark, scroll }) => {
           if (landmark) landmark.visible = state.mode === 'english';
@@ -2462,12 +2712,8 @@
       syncSceneMode();
 
       function blocked(nx, nz) {
-        const robot = pointAt({ x: nx, z: nz });
-        if (!withinClassroom(robot, room, robotClearance)) return 'wall';
-        if (overlaps(robot, room.podium, robotClearance) || overlaps(robot, room.teacher, robotClearance)) return 'furniture';
-        for (const { desk, seat } of placements) {
-          if (overlaps(robot, desk, robotClearance) || overlaps(robot, seat, robotClearance)) return 'furniture';
-        }
+        const obstacle = robotObstacle({ x: nx, z: nz }, placements, room);
+        if (obstacle) return obstacle;
         if (state.mode === 'math') {
           for (const c of mathCones) {
             if (Math.hypot(nx - c.x, nz - c.z) < mathConeClearance) return 'cone';
@@ -2482,7 +2728,7 @@
         renderer.setSize(w, h, false);
         camera.aspect = w / h;
         // Fit the floor horizontally when the configuration panel shares the window.
-        camera.fov = layoutPanel.hidden ? 40 : Math.max(40, T.MathUtils.radToDeg(2 * Math.atan(0.6 / camera.aspect)));
+        camera.fov = layoutPanel.hidden && calibrationPanel.hidden ? 40 : Math.max(40, T.MathUtils.radToDeg(2 * Math.atan(0.6 / camera.aspect)));
         camera.updateProjectionMatrix();
         firstPersonCamera.aspect = w / h;
         firstPersonCamera.updateProjectionMatrix();
@@ -2550,12 +2796,13 @@
         const sec = now * 0.001;
 
         const command = { forward: 0, side: 0, turn: 0 };
-        if (pulse) command[pulse.axis] = pulse.speed;
+        if (remoteMotion) command[remoteMotion[0]] = remoteMotion[1];
+        else if (pulse) command[pulse.axis] = pulse.speed;
         else if (direction && !pendingTurn) {
           if (isTurn(direction)) command.turn = turnSign(direction) * bumiTurnSpeed;
           else command.forward = strideSpeed(direction);
         }
-        const navigating = state.targetX !== null && state.targetZ !== null;
+        const navigating = !remoteMotion && state.targetX !== null && state.targetZ !== null;
         if (navigating) {
           clickRing.position.set(state.targetX, 0.012, state.targetZ);
           clickRing.material.opacity = 0.7;
@@ -2566,9 +2813,8 @@
             state.targetX = state.targetZ = null;
           } else {
             const desiredYaw = Math.atan2(dx, dz);
-            let diff = desiredYaw - state.ry;
-            while (diff > Math.PI) diff -= Math.PI * 2;
-            while (diff < -Math.PI) diff += Math.PI * 2;
+            const angle = desiredYaw - state.ry;
+            const diff = Math.atan2(Math.sin(angle), Math.cos(angle));
             if (Math.abs(diff) > 0.18) command.turn = Math.sign(diff) * bumiTurnSpeed;
             else command.forward = bumiForwardSpeed;
           }
@@ -2622,7 +2868,11 @@
 
         bumi.position.set(state.rx, 0, state.rz);
         bumi.rotation.y = state.ry;
-        animateBumi(dt, forwardSpeed, sideSpeed, turnSpeed, command);
+        if (driveGait && performance.now() - driveGaitAt < 250 && !calibration && layoutPanel.hidden) {
+          animateBumi(dt, driveGait.forward, driveGait.side, driveGait.turn, driveGait);
+        } else {
+          animateBumi(dt, forwardSpeed, sideSpeed, turnSpeed, command);
+        }
         if (pulse && (pulse.remaining -= dt) <= 0) pulse = null;
 
         // Check proximity to students (especially SHY student!) & math star goal
@@ -2713,11 +2963,35 @@
       rafId = requestAnimationFrame(animate);
 
       simCtrl = {
+        followCommandPose,
+        get driveBlocked() { return driveBlocked; },
+        beginCalibration,
+        applySync,
+        startPosition,
+        cameraResult,
+        cancelCalibration(id) {
+          if (calibration && !calibration.saving && (id === undefined || calibration.syncId === id)) endCalibration(false);
+        },
         setTwinIndicator(color) {
           twinRing.visible = color !== null;
           if (color !== null) twinRing.material.color.setHex(color);
         },
-        setLayoutSaveResult(saved) {
+        setLayoutSaveResult(saved, calibrationId) {
+          if (calibrationId !== undefined) {
+            if (!calibration?.saving || calibration.saving !== calibrationId) return;
+            if (saved) {
+              layout = { ...layout, initialPose: calibration.submitted };
+              if (calibration.syncId) resetRobot(calibration.submitted);
+              endCalibration(true);
+            } else if (calibration.syncId) {
+              endCalibration(false, '起点未能保存到本机，请重试。');
+            } else {
+              calibration.saving = null;
+              updateCalibrationControls();
+              calibrationStatus.textContent = '未能保存到本机。请重试，或取消校准。';
+            }
+            return;
+          }
           saveFailed = !saved;
           report();
         },
@@ -2784,11 +3058,15 @@
         let text = available ? '实体 Bumi 未连接' : '实体 Bumi 状态暂不可用';
         if (!available && reading?.error) text += ' · ' + reading.error;
         let color = null;
+        simCtrl?.followCommandPose?.(connected ? reading.commandPose : null);
         if (connected) {
           const { battery, status, statusLabel } = reading;
           const percent = Number.isInteger(battery) && battery >= 0 && battery <= 100 ? `${battery}%` : '待上报';
           const mode = Number.isInteger(status) ? `${statusLabel || '状态码'}（${status}）` : '待上报';
           text = `实体 ${reading.deviceName || 'Bumi'} · 最近上报 · 电量 ${percent} · 运行状态 ${mode}`;
+          if (reading.telemetryError) text += ' · ' + reading.telemetryError;
+          if (reading.commandPose) text += simCtrl?.driveBlocked
+            ? ' · 预计位置与教室障碍冲突，请检查布置并同步' : ' · 位姿按运动指令估算';
           // Last reported gait is a mode, not evidence of a step or a position.
           color = twinStatusColors[status] ?? 0x75848a;
         }
@@ -2802,9 +3080,16 @@
         state.mode = mode;
         syncSceneMode();
       },
-      setLayoutSaveResult: saved => simCtrl?.setLayoutSaveResult?.(saved),
+      setLayoutSaveResult: (saved, id) => simCtrl?.setLayoutSaveResult?.(saved, id),
+      get calibrating() { return !calibrationPanel.hidden; },
+      beginSync: id => simCtrl?.beginCalibration?.(id),
+      applySync: (id, pose) => simCtrl?.applySync?.(id, pose),
+      cameraResult: result => simCtrl?.cameraResult?.(result),
+      cancelCalibration: id => simCtrl?.cancelCalibration?.(id),
       setTelevisionImage: image => simCtrl.setTelevisionImage(image),
+      setRemoteMotion,
       stopInput,
+      stopAction,
       get editingLayout() { return !layoutPanel.hidden; },
       cancelLayoutInteraction: () => simCtrl?.cancelLayoutInteraction?.() ?? false,
       dispose: () => {

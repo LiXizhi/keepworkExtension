@@ -1,6 +1,38 @@
 import type { Snapshot, TeachAction } from "./bumi-control-types";
 
 export function button(id: string) { return document.getElementById(id) as HTMLButtonElement; }
+export const remoteActions = ["dance", "wave", "handshake", "cheer"] as const;
+
+export function syncRemoteMenu(id: string, selection: number | null) {
+  const menu = document.getElementById(id)!;
+  menu.hidden = selection === null;
+  Array.from(menu.children).forEach((item, index) => item.setAttribute("aria-current", String(selection === index)));
+}
+
+export function playRemoteGreeting() {
+  const audio = document.getElementById("remote-greeting") as HTMLAudioElement;
+  if (audio.paused) void audio.play().catch(() => {});
+}
+
+export function stopRemoteGreeting() {
+  const audio = document.getElementById("remote-greeting") as HTMLAudioElement;
+  if (audio.paused !== false) return;
+  audio.pause();
+  audio.currentTime = 0;
+}
+
+export function bindVolume(volume: HTMLInputElement, setVolume: (percent: number) => void) {
+  volume.addEventListener("input", () => { text("volume-value", `${volume.value}%`); });
+  button("set-volume").addEventListener("click", () => setVolume(Number(volume.value)));
+}
+export function bindSpeech(speech: HTMLInputElement, onInput: () => void, speak: (value: string) => void) {
+  const submit = button("speak");
+  speech.addEventListener("input", onInput);
+  speech.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !submit.disabled) submit.click();
+  });
+  submit.addEventListener("click", () => speak(speech.value));
+}
 export function text(id: string, value: string) {
   const element = document.getElementById(id)!;
   if (element.textContent !== value) element.textContent = value;

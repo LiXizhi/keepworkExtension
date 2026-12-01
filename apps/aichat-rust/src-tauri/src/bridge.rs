@@ -164,7 +164,7 @@ pub fn build_main_window_init_script_with_launch_capability(
         setChatPetSize(1.5);
       }}
     }} else if (detail.event === "bumi-action-menu" && chatPage) {{
-      if (presentChatBumiActions(detail.payload)) e.preventDefault();
+      if (presentChatBumiActions(detail.payload, detail.source === "robot" ? "robot" : "simulator")) e.preventDefault();
     }} else if (detail.event === "pet-command") {{
       for (const cb of petListeners) {{ try {{ cb(detail.payload); }} catch {{}} }}
     }} else if (detail.event === "pet-audio") {{
@@ -313,7 +313,7 @@ pub fn build_main_window_init_script_with_launch_capability(
         align-items: center;
         justify-content: space-between;
         box-sizing: border-box;
-        padding: 0 145px 0 10px;
+        padding-left: 10px;
         font: 14px/1.4 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         color: var(--chrome-text, #1a1a2e);
         background: var(--chrome-bg, #f2f3f7);
@@ -334,7 +334,7 @@ pub fn build_main_window_init_script_with_launch_capability(
       :host([data-platform="darwin"]) {{ padding-left: 80px; padding-right: 0; }}
       .left, .center, .right {{ display: flex; align-items: center; min-width: 0; height: 100%; }}
       .left {{ flex: none; gap: 2px; }}
-      .right {{ flex: 1; height: 100%; }}
+      .right {{ flex: 1; min-width: max-content; justify-content: flex-end; }}
       .center {{ position: absolute; left: 50%; transform: translateX(-50%); gap: 8px; max-width: calc(100% - 448px); }}
       .icon {{ width: 18px; height: 18px; margin-left: 12px; margin-right: 2px; flex: none; pointer-events: none; display: block; line-height: 0; transform: none; object-fit: contain; }}
       button {{
@@ -357,16 +357,17 @@ pub fn build_main_window_init_script_with_launch_capability(
         :host {{ column-gap: 8px; }}
         .title {{ display: none; }}
         .center {{ position: static; transform: none; max-width: none; margin-inline: auto; }}
-        .right {{ display: none; }}
+        :host(:not([data-platform="darwin"])) .left {{ flex-shrink: 1; overflow-x: auto; scrollbar-width: none; }}
+        :host(:not([data-platform="darwin"])) .center {{ overflow: hidden; }}
+        .right {{ flex: none; }}
+        .right:empty {{ display: none; }}
       }}
       .address {{ display: block; min-width: 0; padding: 0 10px; height: 24px; border-radius: 4px; color: var(--chrome-address, #4a4a5a); background: var(--chrome-pill, #e2e6ef); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
       .refresh {{ flex: none; width: 28px; height: 28px; padding: 0; }}
       .refresh svg {{ width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }}
 .window-controls{{
-  position:absolute;
-  top:0;
-  right:0;
   display:flex;
+  flex:none;
   height:34px;
   -webkit-app-region:no-drag;
 }}
@@ -389,7 +390,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   pointer-events:none;
 }}
 @media (max-width:480px){{
-  :host(:not([data-platform="darwin"])){{padding:0 82px 0 6px;}}
+  :host(:not([data-platform="darwin"])){{column-gap:4px;padding-left:6px;}}
   :host(:not([data-platform="darwin"])) .address{{display:none;}}
   .icon{{margin-left:4px;}}
   .left .menu-heading{{padding-inline:5px;}}
@@ -441,6 +442,13 @@ pub fn build_main_window_init_script_with_launch_capability(
 
     center.append(title, address, refresh);
     shadow.append(style, left, center, right);
+
+    // Keep both button groups in flow inside the shadow root. Page styles can reset host padding.
+    const onLanguage = bootstrap.classroomToolbar ? mountClassroomToolbar({{
+      host, right, shadow, invoke, bluetoothSupported: isMac || ["win32", "windows"].includes(bootstrap.platform),
+      deviceConnectToken: launchCapability,
+    }}) : undefined;
+
   // Frameless Windows/Linux windows have no native caption buttons.
   if (!isMac) {{
     const controls = document.createElement("div");
@@ -461,13 +469,10 @@ pub fn build_main_window_init_script_with_launch_capability(
       }});
       controls.appendChild(button);
     }}
-    shadow.append(controls);
+    right.append(controls);
   }}
 
 
-    const onLanguage = bootstrap.classroomToolbar ? mountClassroomToolbar({{
-      host, right, shadow, invoke, bluetoothSupported: isMac || ["win32", "windows"].includes(bootstrap.platform),
-    }}) : undefined;
     mountDesktopMenus({{ host, shadow, left, invoke, menus: isMac ? [] : (bootstrap.menus || []), nativeMenu: isMac, onLanguage }});
 
     let pendingMaximize = null;

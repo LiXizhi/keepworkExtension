@@ -33,6 +33,24 @@ body { margin: 0; overflow: hidden; }
 .sim3d-topbar { padding: 8px 10px; gap: 6px; }
 .sim3d-topbar button { padding: 5px 9px; }
 .sim3d-topbar button:disabled { opacity: 0.55; }
+.sim3d-topbar { flex-wrap: wrap; }
+.sim3d-tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.classroom-calibrating .mi-remote { display: none; }
+.classroom-calibrating .sim-canvas { cursor: crosshair; }
+.calibration-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+#classroom-calibration button, #classroom-calibrate { min-height: 44px; touch-action: manipulation; }
+#classroom-calibration.syncing h3,
+#classroom-calibration.syncing .calibration-steps,
+#classroom-calibration.syncing #classroom-calibration-camera,
+#classroom-calibration.syncing #classroom-calibration-save,
+#classroom-calibration.syncing .manual-help { display: none; }
+#classroom-calibration h3 { font-size: 14px; margin-bottom: 4px; }
+#classroom-calibration-save { background: #067a5a; color: white; }
+#classroom-calibration-status { min-height: 2.8em; }
 .sim3d-first-person .sim-canvas { cursor: crosshair; }
 .classroom-layout-editing .mi-remote { display: none; }
 .classroom-layout-editing .sim-canvas { touch-action: none; }

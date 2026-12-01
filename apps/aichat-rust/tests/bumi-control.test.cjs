@@ -44,14 +44,14 @@ test("Bumi IPC is limited to the bundled local robot and virtual classroom windo
     assert.equal(simulator.includes(`"${command}"`), false);
     assert.equal(bridge.includes(command), false);
   }
-  for (const command of ["bumi_simulator_close", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_remote_input"]) {
+  for (const command of ["bumi_simulator_close", "bumi_simulator_locate", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_remote_input"]) {
     assert.ok(simulator.includes(`"${command}"`));
     assert.equal(main.includes(`"${command}"`), false);
     assert.equal(bridge.includes(command), false);
     assert.equal(own.includes(`"${command}"`), command === "bumi_remote_input");
   }
   assert.deepEqual(Array.from(simulator.matchAll(/"(bumi_\w+)"/g), m => m[1]).sort(),
-    ["bumi_remote_input", "bumi_simulator_close", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin"]);
+    ["bumi_remote_input", "bumi_simulator_close", "bumi_simulator_locate", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin"]);
 
   const host = read("src-tauri/src/app/bumi.rs");
   assert.match(host, /fn trusted_page\(label: &str, url: &Url\)/);
@@ -68,7 +68,7 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   const hostMenu = read("src-tauri/src/app/host_menu.rs");
   assert.ok(menu.includes('"bumi-control",'));
   assert.ok(menu.includes('{ "id": "bumi-control", "label": "Bumi 机器人…" }'));
-  assert.ok(hostMenu.includes('"bumi-control" => super::bumi::open(app).await?'));
+  assert.ok(hostMenu.includes('"bumi-control" => super::bumi::open(app, connect_device).await?'));
   assert.ok(hostMenu.includes('MenuItem::with_id(app, "bumi-control"'));
   assert.ok(read("src/bridge.ts").includes('"bumi-control"'));
   assert.ok(read("src/menuChrome.js").includes('"bumi-control": "Bumi Robot…"'));
@@ -140,7 +140,7 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   assert.match(voiceControl, /createLocalBumiVoiceInput\(/);
   assert.match(voiceControl, /command\.value = words\.slice\(0, 128\)\.join/);
   assert.match(voiceControl, /window\.addEventListener\("pagehide", \(\) => input\.cancel\(\)\)/);
-  assert.match(renderer, /window\.addEventListener\("pagehide", \(\) => \{[^}]*void cancelConnection\(\)/);
+  assert.match(renderer, /window\.addEventListener\("pagehide", \(\) => \{[^}]*void connection\.cancel\(\)/);
   const voiceHost = read("src-tauri/src/app/bumi/voice_input.rs");
   assert.match(voiceHost, /trusted_page\(window\.label\(\), &url\)/);
   assert.match(voiceHost, /revoke_window/);
@@ -148,7 +148,7 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   assert.match(html, /mi-remote-voice/);
   assert.match(html, /20 秒/);
   assert.doesNotMatch(html, /id="scan"/);
-  assert.match(renderer, /请等待约 20 秒/);
+  assert.match(read("src/bumi-connection.ts"), /请等待约 20 秒/);
   assert.ok(html.includes('id="speech-text"'));
   assert.match(html, /<section\b[^>]*aria-labelledby="speech-title"[^>]*\bhidden\b/);
   assert.ok(html.includes('id="listen-toggle"'));

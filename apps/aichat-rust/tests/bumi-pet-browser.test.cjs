@@ -101,9 +101,9 @@ test("Bumi artwork in the desktop pet and chat composer", {
       await expectSize(72, 168);
       await choose("bumi");
       await expectSize(144, 336);
-      const present = payload => page.evaluate(payload => !window.dispatchEvent(new CustomEvent("__aichat_desktop_event__", {
-        cancelable: true, detail: { event: "bumi-action-menu", payload },
-      })), payload);
+      const present = (payload, source) => page.evaluate(detail => !window.dispatchEvent(new CustomEvent("__aichat_desktop_event__", {
+        cancelable: true, detail,
+      })), { event: "bumi-action-menu", payload, source });
       const actionMenu = page.getByRole("listbox", { name: "小布米动作" });
       const focusBefore = await page.evaluate(() => document.activeElement.tagName);
       assert.equal(await present("dance"), true);
@@ -130,6 +130,23 @@ test("Bumi artwork in the desktop pet and chat composer", {
       await page.locator("#petBuddy").evaluate(el => { el.hidden = false; });
       assert.equal(await present("wave"), true);
       await present(null);
+      assert.equal(await actionMenu.count(), 0);
+
+      assert.equal(await present("dance", "robot"), true);
+      assert.equal(await actionMenu.getByRole("option", { name: "跳舞", selected: true }).count(), 1);
+      assert.equal(await present("wave", "robot"), true);
+      assert.equal(await actionMenu.getByRole("option", { name: "挥手", selected: true }).count(), 1);
+      assert.equal(await present("cheer", "robot"), true);
+      await present(null, "simulator");
+      assert.equal(await actionMenu.getByRole("option", { name: "欢呼", selected: true }).count(), 1);
+      assert.equal(await present("stop", "robot"), false);
+      await present(null, "robot");
+      assert.equal(await actionMenu.count(), 0);
+
+      assert.equal(await present("cheer", "simulator"), true);
+      await present(null, "robot");
+      assert.equal(await actionMenu.getByRole("option", { name: "欢呼", selected: true }).count(), 1);
+      await present(null, "simulator");
       assert.equal(await actionMenu.count(), 0);
 
       const art = page.locator("#petBuddy .pet-buddy-art");

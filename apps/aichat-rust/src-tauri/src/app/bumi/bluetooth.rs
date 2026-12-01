@@ -1,9 +1,9 @@
 use super::protocol::{self, Reading, TeachListAssembler, NOTIFY, SERVICE, WRITE};
 use super::{twin, Command, Control, Device, LocomotionMode, Request, Snapshot, TeachAction};
-use crate::remote_voice::buttons::directions::{set_bumi_link, BumiLink};
+use crate::remote_voice::buttons::directions::{set_bumi_link, BumiLink, Motion};
 use btleplug::api::{
     Central, CentralEvent, CentralState, CharPropFlags, Characteristic, Manager as _,
-    Peripheral as _, ScanFilter, ValueNotification, WriteType,
+    Peripheral as _, RetrievePeripheralsOptions, ScanFilter, ValueNotification, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures_util::{future::Shared, FutureExt, Stream, StreamExt};
@@ -39,6 +39,11 @@ struct Listener {
     active: Arc<AtomicBool>,
 }
 
+pub(super) enum RemoteWrite {
+    Sent,
+    Blocked(&'static str),
+}
+
 struct Connection {
     device: Device,
     id: String,
@@ -49,6 +54,7 @@ struct Connection {
     tx: Characteristic,
     write_type: WriteType,
     last_motion_write: Option<Instant>,
+    drive_estimate: Arc<std::sync::Mutex<super::command_pose::DriveEstimate>>,
     battery: Option<u8>,
     status: Option<i8>,
     moving: bool,
@@ -125,8 +131,19 @@ impl Bluetooth {
                     .find(|(device, _, _)| device.id == id)
                     .cloned()
                     .ok_or("请从最近一次扫描结果中选择机器人。")?;
-                let (connection, readings) =
+                let (mut connection, readings) =
                     connect(app, device, peripheral, adapter, attempt_id, &mut lifetime).await?;
+                // A robot that is not ready for walk can still be controlled
+                // once the operator has checked its posture.
+                let _ = connection.select_default_walk(&mut lifetime).await;
+                if owner.has_changed().is_err() || lifetime.has_changed().is_err() {
+                    self.connection = Some(connection);
+                    self.disconnect().await;
+                    return Err(CLOSED.into());
+                }
+                if connection.link_lost.load(Ordering::Acquire) {
+                    return Err("Bumi 蓝牙连接已中断，请重新连接。".into());
+                }
                 let link = BumiLink {
                     id: connection.id.clone(),
                     device_name: connection.device.name.clone(),
@@ -136,7 +153,7 @@ impl Bluetooth {
                 };
                 set_bumi_link(link.clone());
                 *app.state::<Arc<Control>>().twin.lock().unwrap() =
-                    Some(twin::Source { link, readings });
+                    Some(twin::Source { link, readings, drive: Arc::clone(&connection.drive_estimate) });
                 self.connection = Some(connection);
                 crate::app::pet_host::set_pet_appearance(app, "bumi");
             }
@@ -204,6 +221,10 @@ impl Bluetooth {
             remote_motion_version: Some(2),
             remote_auto_route: Some(true),
             remote_menu_switch: Some(true),
+            remote_classroom_keys_version: Some(1),
+            remote_native_strafe: Some(true),
+            remote_native_motion_version: Some(1),
+            remote_background_version: Some(1),
             remote_voice_command_version: Some(1),
             remote_voice_gestures: Some(true),
             remote_voice_continue: Some(true),
@@ -350,21 +371,36 @@ impl Bluetooth {
             .boxed()
             .shared()
         });
-        let adapters = during(lifetime, 8, pending.clone()).await?;
-        if adapters.is_empty() {
+        let result = during(lifetime, 60, async {
+            let adapters = pending.clone().await?;
+            loop {
+                if permission_denied() {
+                    return Err(PERMISSION.into());
+                }
+                let mut initializing = false;
+                for adapter in &adapters {
+                    match adapter.adapter_state().await.map_err(ble_error)? {
+                        CentralState::PoweredOn => return Ok(adapter.clone()),
+                        CentralState::Unknown => initializing = true,
+                        CentralState::PoweredOff => {}
+                    }
+                }
+                if !initializing {
+                    return Err("没有可用的蓝牙适配器。请开启系统蓝牙，然后重试。".into());
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await;
+        // A completed error is cached by Shared too. Drop it so the next
+        // request can initialize again, while retaining unfinished work.
+        if pending
+            .peek()
+            .is_some_and(|list| list.as_ref().map_or(true, Vec::is_empty))
+        {
             self.adapters = None;
         }
-        for adapter in adapters {
-            if during(lifetime, 3, adapter.adapter_state().map(map_error)).await?
-                == CentralState::PoweredOn
-            {
-                return Ok(adapter);
-            }
-        }
-        if permission_denied() {
-            return Err(PERMISSION.into());
-        }
-        Err("没有可用的蓝牙适配器。请开启系统蓝牙，然后重试。".into())
+        result
     }
 
     pub(super) fn owned_by(&self, lifetime: &watch::Receiver<()>) -> bool {
@@ -385,21 +421,101 @@ impl Bluetooth {
         lifetime: &watch::Receiver<()>,
         capture_id: u64,
     ) -> Result<(), String> {
+        self.stop_remote_with_monitor(lifetime, capture_id, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn write_remote_motion(
+        &mut self,
+        app: &AppHandle,
+        lifetime: &watch::Receiver<()>,
+        link: &BumiLink,
+        capture_id: u64,
+        motion: Motion,
+        refreshing: bool,
+    ) -> Result<RemoteWrite, String> {
+        super::super::membership::require(app)?;
+        if !self.owned_by(lifetime) || !link.is_live() {
+            return Ok(RemoteWrite::Blocked("机器人连接已变化"));
+        }
+        let Some(connection) = self
+            .connection
+            .as_mut()
+            .filter(|connection| connection.id == link.id)
+        else {
+            return Ok(RemoteWrite::Blocked("机器人连接已变化"));
+        };
+        if !connection.gait_confirmed {
+            return Ok(RemoteWrite::Blocked("行走步态尚未确认"));
+        }
+        if connection.teach_recording {
+            return Ok(RemoteWrite::Blocked("正在录制示教动作"));
+        }
+        if (refreshing && connection.motion_owner != Some(capture_id))
+            || (!refreshing && connection.moving)
+        {
+            return Ok(RemoteWrite::Blocked("当前运动控制权已变化"));
+        }
+        let monitor = self
+            .listener
+            .as_ref()
+            .filter(|listener| listener.active.load(Ordering::Relaxed))
+            .map(|_| app);
+        connection
+            .send(
+                remote_motion_command(motion),
+                &mut lifetime.clone(),
+                monitor,
+                Some(capture_id),
+            )
+            .await?;
+        Ok(RemoteWrite::Sent)
+    }
+
+    pub(super) async fn stop_remote_with_monitor(
+        &mut self,
+        lifetime: &watch::Receiver<()>,
+        capture_id: u64,
+        app: Option<&AppHandle>,
+    ) -> Result<bool, String> {
+        self.stop_with_monitor(lifetime, app, |c| c.motion_owner == Some(capture_id))
+            .await
+    }
+
+    pub(super) async fn stop_for_menu(
+        &mut self,
+        lifetime: &watch::Receiver<()>,
+        link: &BumiLink,
+        app: &AppHandle,
+    ) -> Result<bool, String> {
+        self.stop_with_monitor(lifetime, Some(app), |c| c.id == link.id)
+            .await
+    }
+
+    async fn stop_with_monitor(
+        &mut self,
+        lifetime: &watch::Receiver<()>,
+        app: Option<&AppHandle>,
+        matches_connection: impl FnOnce(&Connection) -> bool,
+    ) -> Result<bool, String> {
         if self.owned_by(lifetime) {
-            if let Some(connection) = self
-                .connection
-                .as_mut()
-                .filter(|c| c.motion_owner == Some(capture_id))
-            {
+            let monitor = self
+                .listener
+                .as_ref()
+                .filter(|listener| listener.active.load(Ordering::Relaxed))
+                .and(app);
+            if let Some(connection) = self.connection.as_mut().filter(|c| matches_connection(c)) {
                 if connection.link_lost.load(Ordering::Acquire) {
                     return Err("机器人蓝牙已断开，停止状态未知。".into());
                 }
                 connection
-                    .send(Command::STOP, &mut lifetime.clone(), None, None)
+                    .send(Command::STOP, &mut lifetime.clone(), monitor, None)
                     .await?;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn reset(&mut self) {
@@ -438,6 +554,19 @@ impl Bluetooth {
     }
 }
 
+pub(super) fn remote_motion_command(motion: Motion) -> Command {
+    let axis = Command::REMOTE_AXIS_MAX;
+    let (vx, vyaw, vy) = match motion {
+        Motion::Forward => (axis, 0, 0),
+        Motion::Backward => (-axis, 0, 0),
+        Motion::TurnLeft => (0, axis, 0),
+        Motion::TurnRight => (0, -axis, 0),
+        Motion::StrafeLeft => (0, 0, axis),
+        Motion::StrafeRight => (0, 0, -axis),
+    };
+    Command::Move { vx, vyaw, vy }
+}
+
 fn emit_frame(app: &AppHandle, direction: &str, bytes: &[u8], description: protocol::Description) {
     let size = bytes.len();
     let captured = &bytes[..size.min(1024)];
@@ -472,6 +601,19 @@ fn supported_name(name: &str) -> bool {
 
 async fn scan(
     adapter: Adapter,
+    lifetime: &mut watch::Receiver<()>,
+) -> Result<Vec<(Device, Peripheral, Adapter)>, String> {
+    let devices = scan_once(&adapter, lifetime).await?;
+    // The first window can miss all advertisements while a previous system
+    // connection is dropping. Retry discovery only, before choosing a robot.
+    if devices.is_empty() {
+        return scan_once(&adapter, lifetime).await;
+    }
+    Ok(devices)
+}
+
+async fn scan_once(
+    adapter: &Adapter,
     lifetime: &mut watch::Receiver<()>,
 ) -> Result<Vec<(Device, Peripheral, Adapter)>, String> {
     let mut events = during(lifetime, 3, adapter.events().map(map_error)).await?;
@@ -514,10 +656,35 @@ async fn scan(
         .map_err(|_| "停止蓝牙扫描超时。")?
         .map_err(ble_error)?;
 
+    // A robot connected to this computer can stop advertising. Merge the
+    // system's live service matches with this scan before offering a choice.
+    let lookup = adapter.retrieve_peripherals(RetrievePeripheralsOptions {
+        identifiers: None,
+        services: Some(vec![SERVICE]),
+    });
+    let lookup = during(lifetime, 8, async {
+        match lookup.await {
+            Err(btleplug::Error::NotSupported(_)) => Ok(Vec::new()),
+            result => map_error(result),
+        }
+    })
+    .await;
+    let (system_connected, lookup_error) = match lookup {
+        Ok(connected) => (
+            connected
+                .iter()
+                .map(Peripheral::id)
+                .collect::<BTreeSet<_>>(),
+            None,
+        ),
+        Err(error) if error == CLOSED || error == PERMISSION => return Err(error),
+        Err(error) => (BTreeSet::new(), Some(error)),
+    };
+
     during(lifetime, 5, async {
         let mut devices = Vec::new();
-        for id in seen {
-            let Ok(peripheral) = adapter.peripheral(&id).await else {
+        for id in seen.union(&system_connected) {
+            let Ok(peripheral) = adapter.peripheral(id).await else {
                 continue;
             };
             let Ok(Some(properties)) = peripheral.properties().await else {
@@ -528,6 +695,29 @@ async fn scan(
                 .as_deref()
                 .filter(|name| !name.trim().is_empty())
                 .or(properties.local_name.as_deref());
+            // WinRT service retrieval can return a peripheral with no cached
+            // advertisement. Use the OS name only for a live service match.
+            #[cfg(windows)]
+            let system_name = if name.is_none_or(|name| name.trim().is_empty())
+                && system_connected.contains(id)
+            {
+                use windows::Devices::Bluetooth::BluetoothLEDevice;
+                let query =
+                    BluetoothLEDevice::FromBluetoothAddressAsync(peripheral.address().into());
+                if let Ok(query) = query {
+                    query
+                        .await
+                        .ok()
+                        .and_then(|device| device.Name().ok())
+                        .map(|name| name.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            let name = system_name.as_deref().or(name);
             if let Some(name) = name.filter(|name| supported_name(name)) {
                 devices.push((
                     Device {
@@ -538,6 +728,11 @@ async fn scan(
                     peripheral,
                     adapter.clone(),
                 ));
+            }
+        }
+        if devices.is_empty() {
+            if let Some(error) = lookup_error {
+                return Err(error);
             }
         }
         devices.sort_by(|(left, _, _), (right, _, _)| {
@@ -552,16 +747,13 @@ async fn scan(
     .await
 }
 
-async fn connect(
-    app: &AppHandle,
-    device: Device,
-    peripheral: Peripheral,
-    adapter: Adapter,
-    attempt_id: Option<String>,
+type Notifications = std::pin::Pin<Box<dyn Stream<Item = ValueNotification> + Send>>;
+
+async fn open_gatt(
+    peripheral: &Peripheral,
     lifetime: &mut watch::Receiver<()>,
-) -> Result<(Connection, watch::Receiver<twin::Readings>), String> {
-    let events = during(lifetime, 2, adapter.events().map(map_error)).await?;
-    let setup = during(lifetime, 18, async {
+) -> Result<(Characteristic, WriteType, Option<Notifications>), String> {
+    during(lifetime, 18, async {
         peripheral.connect().await.map_err(ble_error)?;
         peripheral.discover_services().await.map_err(ble_error)?;
         let characteristics = peripheral.characteristics();
@@ -597,7 +789,19 @@ async fn connect(
         peripheral.subscribe(rx).await.map_err(ble_error)?;
         Ok((tx, write_type, notifications))
     })
-    .await;
+    .await
+}
+
+async fn connect(
+    app: &AppHandle,
+    device: Device,
+    peripheral: Peripheral,
+    adapter: Adapter,
+    attempt_id: Option<String>,
+    lifetime: &mut watch::Receiver<()>,
+) -> Result<(Connection, watch::Receiver<twin::Readings>), String> {
+    let events = during(lifetime, 2, adapter.events().map(map_error)).await?;
+    let setup = open_gatt(&peripheral, lifetime).await;
     match setup {
         Ok((tx, write_type, notifications)) => {
             let id = uuid::Uuid::new_v4().to_string();
@@ -636,6 +840,7 @@ async fn connect(
                     tx,
                     write_type,
                     last_motion_write: None,
+                    drive_estimate: Default::default(),
                     battery: None,
                     status: None,
                     moving: false,
@@ -747,17 +952,17 @@ fn needs_voice_status(
     Err("请先确认 Bumi 已进入所选步态，再开启遥控。")
 }
 
-fn ensure_ready_for_voice(status: Option<i8>) -> Result<(), String> {
+fn ensure_ready_for_posture(status: Option<i8>) -> Result<(), String> {
     match status {
         Some(1..=3) => Ok(()),
         Some(code) => Err(format!(
-            "机器人当前状态码为 {code}。请等机器人站稳并进入准备或行走状态后再说指令。"
+            "机器人当前状态码为 {code}。请等机器人站稳并进入准备或行走状态后重试。"
         )),
         None => Err("未能确认机器人当前状态，请稍后再说指令。".into()),
     }
 }
 
-fn confirm_voice_gait(
+fn confirm_gait(
     mode: &mut Option<LocomotionMode>,
     confirmed: &mut bool,
     status_result: Result<(), String>,
@@ -766,7 +971,7 @@ fn confirm_voice_gait(
         if *confirmed {
             Ok(())
         } else {
-            Err("机器人还未确认所选步态。请等机器人站稳后重新说步态指令。".into())
+            Err("机器人还未确认所选步态。请等机器人站稳后重新选择步态。".into())
         }
     });
     if result.is_err() {
@@ -777,6 +982,30 @@ fn confirm_voice_gait(
 }
 
 impl Connection {
+    async fn select_default_walk(
+        &mut self,
+        lifetime: &mut watch::Receiver<()>,
+    ) -> Result<(), String> {
+        self.send(Command::Status, lifetime, None, None).await?;
+        ensure_ready_for_posture(self.status)?;
+        if self.status == Some(2) {
+            // This is a fresh reply on the current connection. Keep its
+            // confirmed gait instead of writing the same mode and losing it
+            // if the robot misses the immediate follow-up query.
+            self.locomotion_mode = Some(LocomotionMode::Walk);
+            self.gait_confirmed = true;
+            return Ok(());
+        }
+        self.send(Command::Walk, lifetime, None, None).await?;
+        let mut status = self.send(Command::Status, lifetime, None, None).await;
+        if status.is_err() || self.status == Some(1) {
+            // Some firmware briefly reports Ready while it switches gait.
+            sleep(Duration::from_millis(200)).await;
+            status = self.send(Command::Status, lifetime, None, None).await;
+        }
+        confirm_gait(&mut self.locomotion_mode, &mut self.gait_confirmed, status)
+    }
+
     async fn send_voice_action(
         &mut self,
         command: Command,
@@ -794,7 +1023,7 @@ impl Connection {
             &session,
         )? {
             self.send(Command::Status, lifetime, monitor, None).await?;
-            ensure_ready_for_voice(self.status)?;
+            ensure_ready_for_posture(self.status)?;
         }
         // A new recording, a held key or a focus change during the status query
         // invalidates the old command even when the robot itself is ready.
@@ -805,7 +1034,7 @@ impl Connection {
         self.send(command, lifetime, monitor, None).await?;
         if gait {
             let status = self.send(Command::Status, lifetime, monitor, None).await;
-            confirm_voice_gait(
+            confirm_gait(
                 &mut self.locomotion_mode,
                 &mut self.gait_confirmed,
                 status.and_then(|()| verify_turn()),
@@ -912,14 +1141,22 @@ impl Connection {
             if self.link_lost.load(Ordering::Acquire) {
                 return Err("Bumi 蓝牙连接已中断，请重新连接。".into());
             }
-            during(
+            let result = during(
                 lifetime,
                 3,
                 self.peripheral
                     .write(&self.tx, chunk, self.write_type)
                     .map(map_error),
             )
-            .await?;
+            .await;
+            if let Err(error) = result {
+                if matches!(frame, [_, _, _, 0x13, _, _, _, _]) {
+                    // A failed or cancelled write can have reached the robot.
+                    // Invalidate the baseline instead of integrating through it.
+                    *self.drive_estimate.lock().unwrap() = Default::default();
+                }
+                return Err(error);
+            }
             if frame.len() > 20 && matches!(self.write_type, WriteType::WithoutResponse) {
                 sleep(Duration::from_millis(15)).await;
             }
@@ -927,6 +1164,7 @@ impl Connection {
         if self.link_lost.load(Ordering::Acquire) {
             return Err("Bumi 蓝牙连接已中断，指令执行结果未知。".into());
         }
+        self.drive_estimate.lock().unwrap().written(frame, Instant::now());
         if let Some(app) = monitor {
             let mut description = protocol::describe_write(frame);
             if let [_, _, _, 0x13, vx, yaw, vy, _] = frame {
@@ -1078,7 +1316,7 @@ mod tests {
 
     #[test]
     fn only_the_session_that_sent_the_posture_can_use_a_fresh_ready_status() {
-        use super::{ensure_ready_for_voice, needs_voice_status};
+        use super::{ensure_ready_for_posture, needs_voice_status};
         let (_first, first) = tokio::sync::watch::channel(false);
         let (_new, new) = tokio::sync::watch::channel(false);
         assert_eq!(
@@ -1093,10 +1331,10 @@ mod tests {
         assert!(needs_voice_status(false, false, false, None, &first).is_err());
         assert!(needs_voice_status(false, false, false, Some(&first), &new).is_err());
         for code in [1, 2, 3] {
-            assert!(ensure_ready_for_voice(Some(code)).is_ok());
+            assert!(ensure_ready_for_posture(Some(code)).is_ok());
         }
         for status in [None, Some(0), Some(26), Some(30), Some(99)] {
-            assert!(ensure_ready_for_voice(status).is_err());
+            assert!(ensure_ready_for_posture(status).is_err());
         }
     }
 
@@ -1113,7 +1351,7 @@ mod tests {
 
     #[test]
     fn unconfirmed_spoken_gait_allows_another_utterance_but_never_a_step() {
-        use super::{confirm_voice_gait, needs_voice_status};
+        use super::{confirm_gait, needs_voice_status};
         let (_tx, session) = tokio::sync::watch::channel(false);
         for (matched, status) in [
             (false, Ok(())),
@@ -1122,7 +1360,7 @@ mod tests {
         ] {
             let mut mode = Some(LocomotionMode::Run);
             let mut confirmed = matched;
-            assert!(confirm_voice_gait(&mut mode, &mut confirmed, status).is_err());
+            assert!(confirm_gait(&mut mode, &mut confirmed, status).is_err());
             assert!(!confirmed);
             assert_eq!(mode, None);
             assert!(prepare_locomotion_mode(
@@ -1141,7 +1379,7 @@ mod tests {
         }
         let mut mode = Some(LocomotionMode::Walk);
         let mut confirmed = true;
-        assert!(confirm_voice_gait(&mut mode, &mut confirmed, Ok(())).is_ok());
+        assert!(confirm_gait(&mut mode, &mut confirmed, Ok(())).is_ok());
         assert_eq!(mode, Some(LocomotionMode::Walk));
         assert!(confirmed);
     }
@@ -1379,6 +1617,61 @@ mod tests {
             .await
             .unwrap_err()
             .contains("未收到 Bumi 的蓝牙通知"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adapter_initialization_can_outlast_eight_seconds_and_recover_from_an_os_error() {
+        use super::*;
+
+        let (_owner, mut lifetime) = watch::channel(());
+        let mut bluetooth = Bluetooth::default();
+        bluetooth.adapters = Some(
+            async {
+                sleep(Duration::from_secs(12)).await;
+                Err("initialization failed".to_owned())
+            }
+            .boxed()
+            .shared(),
+        );
+        assert_eq!(
+            bluetooth.adapter(&mut lifetime).await.unwrap_err(),
+            "initialization failed"
+        );
+        assert!(bluetooth.adapters.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires exactly one nearby Bumi robot and system Bluetooth access"]
+    async fn live_bumi_first_connection() {
+        use super::*;
+
+        let (_owner, mut lifetime) = watch::channel(());
+        let mut bluetooth = Bluetooth::default();
+        let adapter = bluetooth.adapter(&mut lifetime).await.unwrap();
+        let devices = scan(adapter, &mut lifetime).await.unwrap();
+        assert_eq!(devices.len(), 1, "expected exactly one Bumi");
+        let (device, peripheral, _) = devices.into_iter().next().unwrap();
+        // Confirm a working GATT session without selecting a gait or moving the robot.
+        let result: Result<Reading, String> = async {
+            let (tx, write_type, notifications) = open_gatt(&peripheral, &mut lifetime).await?;
+            let notifications = notifications.ok_or("no notification stream")?;
+            let frame = protocol::frame(Command::Battery)?;
+            during(
+                &mut lifetime,
+                3,
+                peripheral.write(&tx, &frame, write_type).map(map_error),
+            )
+            .await?;
+            query_reading(notifications, &Command::Battery, &mut lifetime).await
+        }
+        .await;
+        disconnect(&peripheral).await;
+        let reading = result.unwrap();
+        assert!(matches!(reading, Reading::Battery(_)));
+        println!(
+            "First connection to {} confirmed by {reading:?}",
+            device.name
+        );
     }
 
     #[test]

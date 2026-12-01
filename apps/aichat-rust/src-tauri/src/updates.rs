@@ -7,6 +7,7 @@ use crate::runtime::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -166,6 +167,7 @@ pub struct UpdateManager {
     launcher_exe: Option<PathBuf>,
     desktop_state: Arc<Mutex<DesktopUpdateRuntimeState>>,
     desktop_install_busy: AtomicBool,
+    automatic_install: Mutex<()>,
 }
 
 impl UpdateManager {
@@ -222,6 +224,7 @@ impl UpdateManager {
                 meta,
             })),
             desktop_install_busy: AtomicBool::new(false),
+            automatic_install: Mutex::new(()),
         }
     }
 
@@ -373,10 +376,10 @@ impl UpdateManager {
         }
     }
 
-    pub async fn check_desktop_update(&self) {
+    pub async fn check_desktop_update(&self) -> bool {
         let previous_meta = if let Ok(mut ds) = self.desktop_state.lock() {
-            if ds.checking {
-                return;
+            if ds.checking || self.desktop_install_busy.load(Ordering::Acquire) {
+                return false;
             }
             ds.checking = true;
             ds.state = "checking".to_string();
@@ -384,7 +387,7 @@ impl UpdateManager {
             ds.stale = false;
             ds.meta.clone()
         } else {
-            return;
+            return false;
         };
 
         let res = self.fetch_and_stage_desktop_update().await;
@@ -406,7 +409,11 @@ impl UpdateManager {
                 ds.stale = has_cached;
                 ds.error = err;
             }
+            return false;
         }
+        self.desktop_state
+            .lock()
+            .is_ok_and(|ds| self.desktop_can_apply(&ds))
     }
 
     async fn fetch_and_stage_desktop_update(&self) -> Result<(), String> {
@@ -525,13 +532,12 @@ impl UpdateManager {
         let existing_path = self.downloads_dir.join(format!("{version}-{file_name}"));
         if existing_path.is_file() && !sha256.is_empty() {
             if let Ok(bytes) = fs::read(&existing_path) {
-                if sha256_hex(&bytes) == sha256 {
+                if (size == 0 || bytes.len() as u64 == size) && sha256_hex(&bytes) == sha256 {
                     if let Ok(mut ds) = self.desktop_state.lock() {
                         ds.checking = false;
                         ds.state = "ready".to_string();
                         ds.progress = Some(100);
                         ds.stale = false;
-                        ds.error.clear();
                         ds.meta = PersistedDesktopUpdateMeta {
                             feed_url: self.feed_url.clone(),
                             latest_version: version,
@@ -542,6 +548,11 @@ impl UpdateManager {
                             size: bytes.len() as u64,
                             downloaded_path: existing_path.to_string_lossy().into_owned(),
                         };
+                        ds.error = Self::cached_install_error(
+                            &ds.meta,
+                            &self.downloads_dir,
+                            &self.desktop_version,
+                        );
                         self.save_meta(&ds.meta);
                     }
                     return Ok(());
@@ -605,7 +616,6 @@ impl UpdateManager {
             ds.state = "ready".to_string();
             ds.progress = Some(100);
             ds.stale = false;
-            ds.error.clear();
             ds.meta = PersistedDesktopUpdateMeta {
                 feed_url: self.feed_url.clone(),
                 latest_version: version,
@@ -616,16 +626,25 @@ impl UpdateManager {
                 size: pkg_bytes.len() as u64,
                 downloaded_path: existing_path.to_string_lossy().into_owned(),
             };
+            ds.error =
+                Self::cached_install_error(&ds.meta, &self.downloads_dir, &self.desktop_version);
             self.save_meta(&ds.meta);
         }
         Ok(())
     }
 
-    pub async fn check_all(&self, mcp_supervisor: &RuntimeSupervisor) -> (UpdatesSnapshot, bool) {
-        let ((_, newly_staged_mcp), ()) = tokio::join!(
-            mcp_supervisor.check_for_update(),
-            self.check_desktop_update()
-        );
+    pub async fn check_all<F: Future<Output = ()>>(
+        &self,
+        mcp_supervisor: &RuntimeSupervisor,
+        on_desktop_ready: impl FnOnce() -> F,
+    ) -> (UpdatesSnapshot, bool) {
+        let check_desktop = async {
+            if self.check_desktop_update().await {
+                on_desktop_ready().await;
+            }
+        };
+        let ((_, newly_staged_mcp), ()) =
+            tokio::join!(mcp_supervisor.check_for_update(), check_desktop);
         let snap = self.snapshot(&mcp_supervisor.snapshot());
         (snap, newly_staged_mcp)
     }
@@ -652,6 +671,15 @@ impl UpdateManager {
         confirm: impl FnOnce() -> bool,
         launch: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<DesktopInstallOutcome, String> {
+        self.install_desktop(false, confirm, launch)
+    }
+
+    fn install_desktop(
+        &self,
+        automatic: bool,
+        confirm: impl FnOnce() -> bool,
+        launch: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<DesktopInstallOutcome, String> {
         if self
             .desktop_install_busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -668,13 +696,18 @@ impl UpdateManager {
             if !self.desktop_can_apply(&state) {
                 return Ok(DesktopInstallOutcome::Unavailable);
             }
+            if automatic && (state.stale || !state.error.is_empty()) {
+                return Ok(DesktopInstallOutcome::Unavailable);
+            }
             state.meta.clone()
         };
         if !confirm() {
             return Ok(DesktopInstallOutcome::Cancelled);
         }
-        let package = self.prepare_desktop_install_expected(Some(&candidate))?;
-        if let Err(error) = launch(&package) {
+        let launched = self
+            .prepare_desktop_install_expected(Some(&candidate))
+            .and_then(|package| launch(&package));
+        if let Err(error) = launched {
             self.record_install_failure(&error);
             return Err(error);
         }
@@ -733,22 +766,36 @@ impl UpdateManager {
         }
     }
 
+    /// Reuse the verified native handoff and let an explicit quit suppress relaunch.
+    pub fn install_automatically(
+        &self,
+        is_quitting: impl Fn() -> bool,
+    ) -> Result<DesktopInstallOutcome, String> {
+        let _automatic = self.automatic_install.lock().map_err(|_| "Lock poisoned")?;
+        self.install_desktop(
+            true,
+            || !is_quitting(),
+            |package| self.launch_desktop_installer_with_restart(package, || !is_quitting()),
+        )
+    }
+
     /// Apply on an explicit full quit, without reopening a deliberately closed app.
     pub fn install_on_exit(&self) -> Result<DesktopInstallOutcome, String> {
+        let _automatic = self.automatic_install.lock().map_err(|_| "Lock poisoned")?;
         self.install_desktop_with_confirmation(
             || true,
-            |package| self.launch_desktop_installer_with_restart(package, false),
+            |package| self.launch_desktop_installer_with_restart(package, || false),
         )
     }
 
     pub fn launch_desktop_installer(&self, package_path: &Path) -> Result<(), String> {
-        self.launch_desktop_installer_with_restart(package_path, true)
+        self.launch_desktop_installer_with_restart(package_path, || true)
     }
 
     fn launch_desktop_installer_with_restart(
         &self,
         package_path: &Path,
-        relaunch: bool,
+        relaunch: impl FnOnce() -> bool,
     ) -> Result<(), String> {
         let package = package_path
             .canonicalize()
@@ -1352,22 +1399,23 @@ mod tests {
             feed,
             None,
         ));
+        let (desktop_ready, desktop_handoff) = tokio::sync::oneshot::channel();
         let checking = {
             let manager = Arc::clone(&manager);
             let mcp = Arc::clone(&mcp);
-            tokio::spawn(async move { manager.check_all(&mcp).await })
+            tokio::spawn(async move {
+                manager
+                    .check_all(&mcp, || async { desktop_ready.send(()).unwrap() })
+                    .await
+            })
         };
         tokio::time::timeout(Duration::from_secs(3), mcp_request)
             .await
             .unwrap()
             .unwrap();
-        let ready_before_mcp_finished = tokio::time::timeout(Duration::from_secs(3), async {
-            while !manager.snapshot(&mcp.snapshot()).desktop.can_apply {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .is_ok();
+        let ready_before_mcp_finished = tokio::time::timeout(Duration::from_secs(3), desktop_handoff)
+            .await
+            .is_ok_and(|ready| ready.is_ok());
         assert!(!checking.is_finished());
         release.send(()).unwrap();
         let (snap, _) = checking.await.unwrap();
@@ -1375,7 +1423,7 @@ mod tests {
         desktop_server.join().unwrap();
         assert!(
             ready_before_mcp_finished,
-            "the desktop download must not await MCP's response"
+            "the desktop handoff must not await MCP's response"
         );
         assert!(snap.desktop.can_apply);
         assert!(!snap.mcp.error.is_empty());

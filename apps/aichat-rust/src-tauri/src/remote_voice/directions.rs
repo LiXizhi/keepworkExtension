@@ -3,7 +3,7 @@
 use super::{platform, shared_listener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 
 #[derive(Clone)]
@@ -95,8 +95,146 @@ pub(crate) fn connected_bumi_name() -> Option<String> {
         .map(|link| link.device_name.clone())
 }
 
+pub(crate) fn owns_live_bumi_link(window: &watch::Receiver<()>) -> bool {
+    BUMI_CONNECTIONS
+        .lock()
+        .unwrap()
+        .live_bluetooth()
+        .is_some_and(|link| link.window.same_channel(window))
+}
+
+pub(crate) fn live_bumi_link() -> Option<BumiLink> {
+    BUMI_CONNECTIONS.lock().unwrap().live_bluetooth().cloned()
+}
+
 pub(crate) fn bumi_robot_is_connected() -> bool {
     active_bumi_connection().is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Motion {
+    Forward,
+    Backward,
+    TurnLeft,
+    TurnRight,
+    StrafeLeft,
+    StrafeRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StrafePulse {
+    pub(crate) motion: Motion,
+    pub(crate) started: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    fn motion(self, strafe: bool) -> Motion {
+        match (self, strafe) {
+            (Self::Left, false) => Motion::TurnLeft,
+            (Self::Right, false) => Motion::TurnRight,
+            (Self::Left, true) => Motion::StrafeLeft,
+            (Self::Right, true) => Motion::StrafeRight,
+        }
+    }
+}
+
+// An ordinary RC003 double press can hold the first key for over 150 ms.
+const TURN_HOLD: Duration = Duration::from_millis(200);
+const DOUBLE_PRESS: Duration = Duration::from_millis(280);
+const TURN_PULSE: Duration = Duration::from_millis(250);
+const ROBOT_STRAFE_PULSE: Duration = Duration::from_millis(1_200);
+const SIMULATOR_STRAFE_PULSE: Duration = Duration::from_millis(370);
+
+#[derive(Clone, Copy)]
+enum Horizontal {
+    Pressed(Side, Instant),
+    Tapped(Side, Instant),
+    Strafe(Side, Instant),
+}
+
+#[derive(Clone)]
+struct ClassroomKeys {
+    horizontal: Option<Horizontal>,
+    menu_index: Option<u8>,
+    strafe_duration: Duration,
+}
+
+impl ClassroomKeys {
+    fn update(&mut self, key: Option<&str>, conflicted: bool, now: Instant) {
+        use Horizontal::*;
+        if conflicted {
+            self.horizontal = None;
+            return;
+        }
+        match key {
+            Some("menu") => self.menu_index = self.menu_index.is_none().then_some(0),
+            Some("ok" | "back") => self.menu_index = None,
+            Some("up") => self.menu_index = self.menu_index.map(|index| index.saturating_sub(1)),
+            Some("down") => self.menu_index = self.menu_index.map(|index| (index + 1).min(3)),
+            _ => {}
+        }
+        self.horizontal = if self.menu_index.is_some() {
+            None
+        } else {
+            match (key, self.horizontal) {
+                (Some("left"), Some(Tapped(Side::Left, start))) if now <= start + DOUBLE_PRESS => {
+                    Some(Strafe(Side::Left, now))
+                }
+                (Some("right"), Some(Tapped(Side::Right, start)))
+                    if now <= start + DOUBLE_PRESS =>
+                {
+                    Some(Strafe(Side::Right, now))
+                }
+                (Some("left"), _) => Some(Pressed(Side::Left, now)),
+                (Some("right"), _) => Some(Pressed(Side::Right, now)),
+                (None, Some(Pressed(side, start))) if now < start + TURN_HOLD => {
+                    Some(Tapped(side, start))
+                }
+                (None, Some(pulse @ Strafe(..))) => Some(pulse),
+                _ => None,
+            }
+        };
+    }
+
+    fn motion_at(&self, key: Option<&str>, now: Instant) -> Option<Motion> {
+        if self.menu_index.is_some() {
+            return None;
+        }
+        match (key, self.horizontal) {
+            (Some("up"), _) => Some(Motion::Forward),
+            (Some("down"), _) => Some(Motion::Backward),
+            (_, Some(Horizontal::Pressed(side, at))) if now >= at + TURN_HOLD => {
+                Some(side.motion(false))
+            }
+            (_, Some(Horizontal::Tapped(side, at)))
+                if now >= at + DOUBLE_PRESS && now < at + DOUBLE_PRESS + TURN_PULSE =>
+            {
+                Some(side.motion(false))
+            }
+            (_, Some(Horizontal::Strafe(side, at))) if now < at + self.strafe_duration => {
+                Some(side.motion(true))
+            }
+            _ => None,
+        }
+    }
+
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        match self.horizontal? {
+            Horizontal::Pressed(_, at) => Some(at + TURN_HOLD).filter(|at| *at > now),
+            Horizontal::Tapped(_, at) if now < at + DOUBLE_PRESS => Some(at + DOUBLE_PRESS),
+            Horizontal::Tapped(_, at) => {
+                Some(at + DOUBLE_PRESS + TURN_PULSE).filter(|at| *at > now)
+            }
+            Horizontal::Strafe(_, at) => Some(at + self.strafe_duration).filter(|at| *at > now),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -106,18 +244,50 @@ pub(crate) struct Directions {
     pub(crate) strafe: bool,
     menu_switch: bool,
     simulation: bool,
+    background: bool,
+    classroom: Option<ClassroomKeys>,
     conflicted: bool,
     revoked: bool,
 }
 
 impl Directions {
+    pub(crate) fn for_capture(
+        menu_switch: bool,
+        simulation: bool,
+        classroom_keys: bool,
+        background: bool,
+    ) -> Self {
+        Self {
+            menu_switch,
+            simulation,
+            background,
+            classroom: classroom_keys.then(|| ClassroomKeys {
+                horizontal: None,
+                menu_index: None,
+                strafe_duration: if simulation {
+                    SIMULATOR_STRAFE_PULSE
+                } else {
+                    ROBOT_STRAFE_PULSE
+                },
+            }),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     fn update(&mut self, keys: &[String]) -> bool {
+        self.update_at(keys, Instant::now())
+    }
+
+    pub(crate) fn update_at(&mut self, keys: &[String], now: Instant) -> bool {
         let directions: Vec<_> = keys
             .iter()
             .filter(|k| {
                 matches!(k.as_str(), "up" | "down" | "left" | "right")
                     || (self.menu_switch && k.as_str() == "menu")
-                    || (self.simulation && matches!(k.as_str(), "ok" | "menu"))
+                    || ((self.simulation || self.classroom.is_some())
+                        && matches!(k.as_str(), "ok" | "menu"))
+                    || ((self.background || self.classroom.is_some()) && k.as_str() == "back")
             })
             .cloned()
             .collect();
@@ -125,6 +295,10 @@ impl Directions {
             return false;
         }
         self.conflicted = directions.len() > 1 || (self.conflicted && !directions.is_empty());
+        if let Some(classroom) = &mut self.classroom {
+            self.conflicted |= !self.keys.is_empty() && !directions.is_empty();
+            classroom.update(directions.first().map(String::as_str), self.conflicted, now);
+        }
         if self.menu_switch && self.keys.is_empty() && keys.len() == 1 && directions == ["menu"] {
             self.strafe = !self.strafe;
         }
@@ -138,7 +312,32 @@ impl Directions {
             && !self.conflicted
             && self.keys.len() == 1
             && self.keys[0] == direction
-            && !matches!(direction, "menu" | "ok")
+            && !matches!(direction, "menu" | "ok" | "back")
+    }
+
+    pub(crate) fn motion_at(&self, now: Instant) -> Option<Motion> {
+        if self.revoked || self.conflicted {
+            return None;
+        }
+        self.classroom
+            .as_ref()?
+            .motion_at(self.keys.first().map(String::as_str), now)
+    }
+
+    pub(crate) fn next_motion_deadline(&self, now: Instant) -> Option<Instant> {
+        self.classroom.as_ref()?.next_deadline(now)
+    }
+
+    pub(crate) fn strafe_pulse(&self, now: Instant) -> Option<StrafePulse> {
+        let Horizontal::Strafe(side, started) = self.classroom.as_ref()?.horizontal? else {
+            return None;
+        };
+        let motion = side.motion(true);
+        (self.motion_at(now) == Some(motion)).then_some(StrafePulse { motion, started })
+    }
+
+    pub(crate) fn menu_index(&self) -> Option<u8> {
+        self.classroom.as_ref()?.menu_index
     }
 }
 
@@ -148,21 +347,66 @@ struct Feed {
     link: Option<BumiLink>,
 }
 
-static ACTIVE: Mutex<Weak<Feed>> = Mutex::new(Weak::new());
+struct Feeds {
+    robot: Weak<Feed>,
+    simulator: Weak<Feed>,
+}
+
+impl Feeds {
+    fn live(&self) -> impl Iterator<Item = Arc<Feed>> + '_ {
+        [&self.robot, &self.simulator]
+            .into_iter()
+            .filter_map(Weak::upgrade)
+    }
+
+    fn record(&self, keys: &[String], now: Instant) -> bool {
+        let mut menu_owned = false;
+        for feed in self.live() {
+            let mut state = feed.state.lock().unwrap();
+            if state.update_at(keys, now) {
+                let _ = feed.sender.send((now, state.clone()));
+            }
+            menu_owned |= (state.menu_switch || state.simulation || state.classroom.is_some())
+                && !state.revoked
+                && feed.link.as_ref().is_none_or(BumiLink::is_live);
+        }
+        menu_owned
+    }
+
+    fn attach(&mut self, feed: &Arc<Feed>, simulation: bool) -> Result<(), String> {
+        let (slot, peer) = if simulation {
+            (&mut self.simulator, &self.robot)
+        } else {
+            (&mut self.robot, &self.simulator)
+        };
+        if let Some(peer) = peer.upgrade() {
+            let state = peer.state.lock().unwrap();
+            let mut joining = feed.state.lock().unwrap();
+            if !state.revoked && state.classroom.is_some() && joining.classroom.is_some() {
+                let now = Instant::now();
+                if !state.keys.is_empty()
+                    || state.motion_at(now).is_some()
+                    || state.next_motion_deadline(now).is_some()
+                {
+                    return Err("请松开遥控器，等当前动作结束后重试。".into());
+                }
+                joining.classroom.as_mut().unwrap().menu_index = state.menu_index();
+            }
+        }
+        *slot = Arc::downgrade(feed);
+        Ok(())
+    }
+}
+
+static ACTIVE: Mutex<Feeds> = Mutex::new(Feeds {
+    robot: Weak::new(),
+    simulator: Weak::new(),
+});
 
 /// Returns whether this report belongs to a capture that owns the Menu key.
 pub(super) fn record(keys: &[String]) -> bool {
-    if let Some(feed) = ACTIVE.lock().unwrap().upgrade() {
-        let mut state = feed.state.lock().unwrap();
-        if state.update(keys) {
-            let _ = feed.sender.send((Instant::now(), state.clone()));
-        }
-        if (state.menu_switch || state.simulation)
-            && !state.revoked
-            && feed.link.as_ref().is_none_or(BumiLink::is_live)
-        {
-            return true;
-        }
+    if ACTIVE.lock().unwrap().record(keys, Instant::now()) {
+        return true;
     }
     // Windows Menu is also the desktop Clear key. Reserve it from make to
     // break while the robot or the simulator owns the controls.
@@ -173,11 +417,25 @@ pub(super) fn record(keys: &[String]) -> bool {
 }
 
 pub(in super::super) fn source_changed() {
-    if let Some(feed) = ACTIVE.lock().unwrap().upgrade() {
+    let now = Instant::now();
+    for feed in ACTIVE.lock().unwrap().live() {
         let mut state = feed.state.lock().unwrap();
         state.revoked = true;
-        let _ = feed.sender.send((Instant::now(), state.clone()));
+        let _ = feed.sender.send((now, state.clone()));
     }
+}
+
+pub(crate) fn owns_background_remote() -> bool {
+    ACTIVE.lock().unwrap().robot.upgrade().is_some_and(|feed| {
+        let state = feed.state.lock().unwrap();
+        state.background && !state.revoked && feed.link.as_ref().is_some_and(BumiLink::is_live)
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+extern "C" fn keepwork_bumi_owns_remote() -> bool {
+    owns_background_remote()
 }
 
 pub(crate) struct DirectionReader {
@@ -196,32 +454,43 @@ impl DirectionReader {
     pub(crate) fn open(
         menu_switch: bool,
         simulation: bool,
+        classroom_keys: bool,
+        background: bool,
         link: Option<BumiLink>,
-    ) -> Result<(Self, Edges), String> {
+    ) -> Result<(Self, Edges, Directions), String> {
         let listener = shared_listener().map_err(|error| format!("无法读取遥控方向键。{error}"))?;
         let (sender, edges) = broadcast::channel(32);
         let feed = Arc::new(Feed {
-            state: Mutex::new(Directions {
+            state: Mutex::new(Directions::for_capture(
                 menu_switch,
                 simulation,
-                ..Directions::default()
-            }),
+                classroom_keys,
+                background,
+            )),
             sender,
             link,
         });
         // Install before sampling. Any change during startup makes the caller
         // release and retry instead of replaying a key held at registration.
-        *ACTIVE.lock().unwrap() = Arc::downgrade(&feed);
+        ACTIVE.lock().unwrap().attach(&feed, simulation)?;
         let status = platform::status(&listener);
         if !status.ready || status.device.is_empty() {
             return Err(
                 "未找到可用的唯一 RC003 蓝牙遥控器。请检查配对和输入监控权限，然后重试。".into(),
             );
         }
-        if !platform::directions_released(&listener, menu_switch || simulation, simulation)
-            || !edges.is_empty()
-        {
-            let buttons = if simulation {
+        let include_ok = simulation || classroom_keys;
+        let released = platform::directions_released(
+            &listener,
+            menu_switch || include_ok,
+            include_ok,
+            background || classroom_keys,
+        );
+        let state = feed.state.lock().unwrap().clone();
+        if !released || !edges.is_empty() || state.revoked {
+            let buttons = if background || classroom_keys {
+                "方向键、确认键、菜单键和返回键"
+            } else if include_ok {
                 "方向键、确认键和菜单键"
             } else if menu_switch {
                 "方向键和菜单键"
@@ -239,6 +508,7 @@ impl DirectionReader {
                 feed,
             },
             edges,
+            state,
         ))
     }
 
@@ -258,6 +528,69 @@ mod tests {
 
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn one_rc003_report_reaches_both_consumers_without_replaying_a_previous_press() {
+        fn feed(simulation: bool) -> (Arc<Feed>, Edges) {
+            let (sender, edges) = broadcast::channel(16);
+            (
+                Arc::new(Feed {
+                    state: Mutex::new(Directions::for_capture(
+                        false,
+                        simulation,
+                        true,
+                        !simulation,
+                    )),
+                    sender,
+                    link: None,
+                }),
+                edges,
+            )
+        }
+
+        for classroom_first in [false, true] {
+            let mut feeds = Feeds {
+                robot: Weak::new(),
+                simulator: Weak::new(),
+            };
+            let (first, mut first_edges) = feed(classroom_first);
+            let (second, mut second_edges) = feed(!classroom_first);
+            feeds.attach(&first, classroom_first).unwrap();
+            let at = Instant::now();
+            assert!(feeds.record(&keys(&["menu"]), at));
+            assert!(feeds.attach(&second, !classroom_first).is_err());
+            feeds.record(&[], at);
+            feeds.record(&keys(&["down"]), at);
+            feeds.record(&[], at);
+            feeds.attach(&second, !classroom_first).unwrap();
+            assert_eq!(second.state.lock().unwrap().menu_index(), Some(1));
+            assert!(second_edges.is_empty());
+            while first_edges.try_recv().is_ok() {}
+
+            for report in [
+                keys(&["down"]),
+                keys(&[]),
+                keys(&["ok"]),
+                keys(&[]),
+                keys(&["up"]),
+                keys(&[]),
+            ] {
+                assert!(feeds.record(&report, at));
+                let (first_at, first_state) = first_edges.try_recv().unwrap();
+                let (second_at, second_state) = second_edges.try_recv().unwrap();
+                assert_eq!((first_at, second_at), (at, at));
+                assert_eq!(first_state.keys, second_state.keys);
+                assert_eq!(first_state.menu_index(), second_state.menu_index());
+                assert_eq!(first_state.motion_at(at), second_state.motion_at(at));
+            }
+            drop(first);
+            feeds.record(&keys(&["up"]), at);
+            assert_eq!(
+                second_edges.try_recv().unwrap().1.motion_at(at),
+                Some(Motion::Forward)
+            );
+        }
     }
 
     #[test]
@@ -295,7 +628,10 @@ mod tests {
             id: 2,
             window: simulator_owner.clone(),
         });
-        assert!(matches!(connections.active(), Some(BumiConnection::Simulator)));
+        assert!(matches!(
+            connections.active(),
+            Some(BumiConnection::Simulator)
+        ));
         assert!(connections.live_bluetooth().is_none());
 
         connections.bluetooth = Some(BumiLink {
@@ -307,7 +643,10 @@ mod tests {
         });
         connections.close_simulator(&simulator_owner, Some(1));
         connections.close_simulator(&owner, Some(2));
-        assert!(matches!(connections.active(), Some(BumiConnection::Simulator)));
+        assert!(matches!(
+            connections.active(),
+            Some(BumiConnection::Simulator)
+        ));
         assert!(connections.live_bluetooth().is_some());
 
         connections.close_simulator(&simulator_owner, Some(2));
@@ -320,7 +659,10 @@ mod tests {
             window: simulator_owner,
         });
         disconnect.send(()).unwrap();
-        assert!(matches!(connections.active(), Some(BumiConnection::Simulator)));
+        assert!(matches!(
+            connections.active(),
+            Some(BumiConnection::Simulator)
+        ));
         assert!(connections.live_bluetooth().is_none());
         drop(simulator_window);
         assert!(connections.active().is_none());
@@ -410,5 +752,148 @@ mod tests {
         assert!(state.permits("left"));
         state.revoked = true;
         assert!(!state.permits("left"));
+    }
+
+    fn classroom_keys() -> Directions {
+        Directions::for_capture(false, false, true, false)
+    }
+
+    #[test]
+    fn classroom_double_press_moves_laterally_through_release_without_yaw() {
+        // Replay timings captured from both physical RC003 buttons.
+        for (key, motion, first_release, second_press, second_release) in [
+            ("left", Motion::StrafeLeft, 167, 270, 435),
+            ("right", Motion::StrafeRight, 150, 271, 435),
+        ] {
+            let mut state = classroom_keys();
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            assert!(state.update_at(&keys(&[key]), start));
+            assert_eq!(state.next_motion_deadline(start), Some(at(200)));
+            assert!(!state.update_at(&keys(&[key]), at(50)));
+            assert_eq!(state.motion_at(at(first_release - 1)), None);
+            assert!(state.update_at(&[], at(first_release)));
+            assert_eq!(state.motion_at(at(second_press - 1)), None);
+            assert_eq!(
+                state.next_motion_deadline(at(second_press - 1)),
+                Some(at(280))
+            );
+            assert!(state.update_at(&keys(&[key]), at(second_press)));
+            let pulse = state.strafe_pulse(at(second_press)).unwrap();
+            assert_eq!(pulse.motion, motion);
+            assert!(state.update_at(&[], at(second_release)));
+            assert_eq!(state.strafe_pulse(at(second_release)), Some(pulse));
+            let stop = second_press + 1_200;
+            assert_eq!(state.motion_at(at(stop - 1)), Some(motion));
+            assert_eq!(state.next_motion_deadline(at(stop - 1)), Some(at(stop)));
+            assert_eq!(state.motion_at(at(stop)), None);
+            assert_eq!(state.next_motion_deadline(at(stop)), None);
+        }
+    }
+
+    #[test]
+    fn simulator_keeps_its_side_step_duration_for_the_same_remote_press() {
+        let mut state = Directions::for_capture(false, true, true, false);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        state.update_at(&keys(&["right"]), start);
+        state.update_at(&[], at(150));
+        state.update_at(&keys(&["right"]), at(250));
+        state.update_at(&[], at(260));
+        assert_eq!(state.motion_at(at(619)), Some(Motion::StrafeRight));
+        assert_eq!(state.next_motion_deadline(at(619)), Some(at(620)));
+        assert_eq!(state.motion_at(at(620)), None);
+    }
+
+    #[test]
+    fn classroom_tap_and_hold_turn_and_an_unrelated_press_cancels_a_tap() {
+        for (key, turn) in [("left", Motion::TurnLeft), ("right", Motion::TurnRight)] {
+            let mut state = classroom_keys();
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            state.update_at(&keys(&[key]), start);
+            state.update_at(&[], at(150));
+            assert_eq!(state.motion_at(at(279)), None);
+            assert_eq!(state.motion_at(at(280)), Some(turn));
+            assert_eq!(state.motion_at(at(529)), Some(turn));
+            assert_eq!(state.motion_at(at(530)), None);
+
+            state.update_at(&keys(&[key]), at(600));
+            assert_eq!(state.motion_at(at(799)), None);
+            assert_eq!(state.motion_at(at(800)), Some(turn));
+            state.update_at(&[], at(850));
+            assert_eq!(state.motion_at(at(850)), None);
+            state.update_at(&keys(&[key]), at(900));
+            state.update_at(&[], at(950));
+            state.update_at(&keys(&["up"]), at(1000));
+            assert_eq!(state.motion_at(at(1000)), Some(Motion::Forward));
+            state.update_at(&[], at(1020));
+            assert_eq!(state.motion_at(at(1180)), None);
+        }
+    }
+
+    #[test]
+    fn classroom_menu_navigates_once_per_press_and_chords_cancel_motion() {
+        let mut state = classroom_keys();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        state.update_at(&keys(&["down"]), start);
+        assert_eq!(state.motion_at(start), Some(Motion::Backward));
+        state.update_at(&keys(&["down", "left"]), at(10));
+        assert_eq!(state.motion_at(at(10)), None);
+        state.update_at(&keys(&["left"]), at(20));
+        assert_eq!(state.motion_at(at(200)), None);
+        state.update_at(&[], at(210));
+
+        for (i, (key, index)) in [
+            ("menu", Some(0)),
+            ("up", Some(0)),
+            ("right", Some(0)),
+            ("down", Some(1)),
+            ("down", Some(2)),
+            ("down", Some(3)),
+            ("down", Some(3)),
+            ("down", Some(3)),
+            ("left", Some(3)),
+            ("ok", None),
+            ("menu", Some(0)),
+            ("menu", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ms = 300 + i as u64 * 100;
+            assert!(state.update_at(&keys(&[key]), at(ms)));
+            assert!(!state.update_at(&keys(&[key]), at(ms + 10)));
+            assert_eq!(state.menu_index(), index);
+            assert_eq!(state.motion_at(at(ms + 30)), None);
+            state.update_at(&[], at(ms + 40));
+        }
+    }
+
+    #[test]
+    fn classroom_chord_menu_and_source_revocation_cancel_active_pulses() {
+        for interrupt in [
+            keys(&["up", "right"]),
+            keys(&["menu"]),
+            keys(&["ok"]),
+            keys(&["back"]),
+            keys(&[]),
+        ] {
+            let mut state = classroom_keys();
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            state.update_at(&keys(&["left"]), start);
+            state.update_at(&[], at(40));
+            state.update_at(&keys(&["left"]), at(100));
+            state.update_at(&[], at(130));
+            assert_eq!(state.motion_at(at(999)), Some(Motion::StrafeLeft));
+            if interrupt.is_empty() {
+                state.revoked = true;
+            } else {
+                state.update_at(&interrupt, at(1000));
+            }
+            assert_eq!(state.motion_at(at(1000)), None);
+        }
     }
 }

@@ -46,6 +46,12 @@ impl Lease {
         (self.capture, self.press) == (capture, press)
     }
 
+    pub(super) fn interrupt(&mut self, capture: u64) {
+        if self.capture == capture {
+            self.active = None;
+        }
+    }
+
     fn valid(&self, now: Instant) -> bool {
         let limit = if self.voice_id.is_some() {
             MAX_VOICE_PULSE
@@ -275,6 +281,27 @@ mod tests {
         assert!(lease.release(4, 2));
         assert_eq!(
             lease.renew(4, 3, GuidedDirection::Right, None, now),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn menu_interrupts_the_current_step_and_allows_only_a_new_press() {
+        let now = Instant::now();
+        let mut lease = Lease::default();
+        lease.arm(4);
+        lease
+            .renew(4, 1, GuidedDirection::Forward, Some(5), now)
+            .unwrap();
+        lease.interrupt(3);
+        assert!(lease.valid(now));
+        lease.interrupt(4);
+        assert!(!lease.valid(now));
+        assert!(lease
+            .renew(4, 1, GuidedDirection::Forward, Some(5), now)
+            .is_err());
+        assert_eq!(
+            lease.renew(4, 2, GuidedDirection::Left, Some(6), now),
             Ok(true)
         );
     }

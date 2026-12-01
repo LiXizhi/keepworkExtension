@@ -46,5 +46,5 @@ export function createBumiVoiceControl(options: VoiceControlOptions) {
   });
   window.addEventListener("pagehide", () => input.cancel());
 
-  return { active: input.active, render };
+  return { active: input.active, cancel: input.cancel, render };
 }
