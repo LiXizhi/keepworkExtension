@@ -927,9 +927,15 @@ export async function tryHandleParacraft(opts: {
     }
     if (pathname === '/paracraft/authoring' && method === 'GET') {
         if (!assertAuth()) return true;
-        const skill = new URL(opts.req.url || pathname, 'http://127.0.0.1').searchParams.get('skill');
+        const query = new URL(opts.req.url || pathname, 'http://127.0.0.1').searchParams;
+        const guidePath = query.get('path');
+        if (guidePath !== null && !/^references\/[a-z0-9/-]+\.md$/.test(guidePath)) {
+            sendJson(400, { ok: false, error: 'Expected a relative Markdown reference path' });
+            return true;
+        }
         try {
-            sendJson(200, skill === 'cmd' ? { skill: readCreationGuide('references/commands.md') } : getAuthoringCatalog());
+            const page = guidePath ?? (query.get('skill') === 'cmd' ? 'references/commands.md' : null);
+            sendJson(200, page ? { skill: readCreationGuide(page) } : getAuthoringCatalog());
         } catch (error) {
             sendJson(500, { ok: false, error: error instanceof Error ? error.message : String(error) });
         }

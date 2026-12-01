@@ -11,6 +11,28 @@ const { createMcpServer } = require('../src/mcp/server.ts');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
 
+test('authoring HTTP serves linked pages, legacy commands and the default catalog', async () => {
+  const { tryHandleParacraft } = require('../src/core/paracraftClients.ts');
+  const pathname = '/paracraft/authoring';
+  for (const [query, expected] of [
+    ['', 'references/aichat-web.md'], ['?skill=cmd', 'references/commands.md'],
+    ['?path=references%2Fcodeblock-patterns.md', 'references/codeblock-patterns.md'],
+    ['?path=../SKILL.md', null], ['?path=references/missing.md', null],
+  ]) {
+    let response;
+    await tryHandleParacraft({ pathname, req: {url: pathname + query}, method: 'GET',
+      assertAuth: () => true, sendJson: (status, body) => { response = {status, body}; } });
+    if (expected) {
+      assert.equal(response.status, 200);
+      assert.equal(response.body.skill.path, expected);
+      assert.equal(response.body.skill.content, readCreationGuide(expected).content);
+    } else {
+      assert.ok(response.status >= 400);
+      assert.equal(response.body.skill, undefined);
+    }
+  }
+});
+
 test('all local skill links resolve and files fit transport limits', () => {
   const files = loadCreationGuide();
   assert.ok(files.has('SKILL.md') && files.has('examples/idle-wave.lua'));
