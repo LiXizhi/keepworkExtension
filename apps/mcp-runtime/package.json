@@ -1,6 +1,6 @@
 {
   "name": "keepwork-mcp-runtime",
-  "version": "0.1.92",
+  "version": "0.1.97",
   "private": false,
   "description": "Standalone Keepwork MCP runtime",
   "license": "MIT",
