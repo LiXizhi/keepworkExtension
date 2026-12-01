@@ -57,7 +57,13 @@ with `paracraft_`.
 
 ### 用体素设计 BMax
 
-make_voxel_model 从你提供的 boxes 生成新模型。按轮廓分体块，设计剪影、配色及正反面；细节可在同批次覆盖基础体块。每个 at、size 都是模型局部的整数体素。返回世界相对 filename 和实际 voxels。显示尺寸约为体素跨度乘 actor scale，8 个体素宽的物体在 scale=0.125 时约一格。需要静态道具时用 spawn_live_model。需要行为时直接将 filename 交给 create_scripted_actor：先 spawn_live_model 会在同一位置留下另一个全尺寸静态实体，遮挡真正的演员。模型看起来尺寸异常时，先比对 sample_actor 的实际 scale、模型包围盒和已有实体，再改动。
+make_voxel_model 从你提供的 boxes 生成新模型。按轮廓分体块，设计剪影、配色及正反面；细节可在同批次覆盖基础体块。每个 at、size 都是模型局部的整数体素。返回世界相对 filename 和实际 voxels。需要静态道具时用 spawn_live_model；需要可编辑 CodeBlock 驱动的电影演员时把 filename 直接交给 create_scripted_actor。先 spawn_live_model 会留下另外一个实体。模型看起来尺寸异常时，先比对实际比例、模型包围盒和已有实体，再改动。
+
+### 活动模型跟随主角
+
+1. 在所选客户端查询 `api_catalog({query:"跟随",kind:"capability"})`。按返回条目的 `name` 向 `capability_catalog` 查询创建与采样能力的参数、读写权限及当前可用状态。若客户端缺少目录或所需能力，说明具体缺项。
+2. 在可编辑的本地世界取已有 BMax 的路径，或用 `make_voxel_model` 生成一个。用 `capability_call` 调用查到的创建能力，传世界内的 `filename` 和主角附近空地的绝对方块坐标 `position`。保留回执中的 `entityId`。
+3. 对同一世界、同一实体调用查到的采样能力。传 `entityId` 取单帧，另传 `seconds`（1–10）可采一段轨迹。比较主角两次移动前后模型的位置、水平间距和绑定状态。两次都重新靠近并稳定后可确认跟随；主角静止时只能确认绑定。绑定在当前世界会话内有效。
 
 ### 写代码控制演员
 

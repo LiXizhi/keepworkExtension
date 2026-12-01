@@ -219,7 +219,9 @@ and actor responsibilities from the requested gameplay; use
 [codeblock-lessons.md](references/codeblock-lessons.md) for the F1 tutorials and
 project 530 source map. The editable
 [codeblock-playground.lua](examples/codeblock-playground.lua) demonstrates a timed
-collection game and patrol/follow/idle NPC. Adapt it to the task; its geometry and
+collection game and patrol/follow/idle NPC. For a native LiveModel following the main
+player, use the [API discovery and verification example](references/aichat-web.md#活动模型跟随主角).
+Adapt the playground to the task; its geometry and
 rules are examples. Click handlers should submit requests to a movement/game
 worker: repeated native events can interrupt an earlier yielding handler.
 For this ready-made combination, inspect `template_info` with
