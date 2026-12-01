@@ -3,10 +3,25 @@ import type { Snapshot, TeachAction } from "./bumi-control-types";
 export function button(id: string) { return document.getElementById(id) as HTMLButtonElement; }
 export const remoteActions = ["dance", "wave", "handshake", "cheer"] as const;
 
-export function syncRemoteMenu(id: string, selection: number | null) {
+export function syncRemoteMenu(id: string, selection: number | null, actions: TeachAction[] = []) {
   const menu = document.getElementById(id)!;
   menu.hidden = selection === null;
+  const custom = Array.from(menu.children).slice(remoteActions.length);
+  if (custom.length !== actions.length || actions.some((action, index) => custom[index].textContent !== action.name)) {
+    for (const item of custom) item.remove();
+    for (const action of actions) {
+      const item = document.createElement("li");
+      item.textContent = action.name;
+      menu.appendChild(item);
+    }
+  }
   Array.from(menu.children).forEach((item, index) => item.setAttribute("aria-current", String(selection === index)));
+  const selected = selection === null ? undefined : menu.children[selection] as HTMLElement | undefined;
+  if (selected) {
+    if (selected.offsetTop < menu.scrollTop) menu.scrollTop = selected.offsetTop;
+    const bottom = selected.offsetTop + selected.offsetHeight;
+    if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+  }
 }
 
 export function playRemoteGreeting() {
@@ -164,7 +179,47 @@ export function renderConnectionPanel(picker: HTMLSelectElement, snapshot: Snaps
   text("robot-status", status === null ? "—" : `${bleStatusLabels[status] ?? "状态码"}（${status}）`);
 }
 
-export function renderTeachActions(
+export function createTeachPanel(
+  name: HTMLInputElement,
+  onPlay: (action: TeachAction) => Promise<void>,
+  onDelete: (action: TeachAction) => Promise<void>,
+) {
+  let listKey = "";
+  return {
+    reset() { listKey = ""; },
+    render(snapshot: Snapshot, { pending, disconnecting, controlsBusy, motionFailed, namingTeach, teachRemaining, teachNote }: {
+      pending: boolean; disconnecting: boolean; controlsBusy: boolean; motionFailed: boolean;
+      namingTeach: boolean; teachRemaining: number; teachNote: string;
+    }) {
+      const supported = snapshot.teachVersion === 1;
+      document.getElementById("teach-panel")!.hidden = !supported;
+      if (!supported) return;
+      const connected = snapshot.connected !== null;
+      const teaching = snapshot.teachRecording === true;
+      const controlsLocked = pending || !connected || disconnecting;
+      const disabled = controlsBusy || motionFailed;
+      button("teach-start").hidden = teaching || namingTeach;
+      button("teach-start").disabled = disabled;
+      button("teach-stop").hidden = !teaching || namingTeach;
+      button("teach-stop").disabled = controlsLocked;
+      document.getElementById("teach-timer")!.hidden = !teaching;
+      text("teach-timer", teaching ? `录制中 · 剩余 ${teachRemaining} 秒` : "");
+      document.getElementById("teach-save-box")!.hidden = !connected || !namingTeach;
+      name.disabled = controlsLocked;
+      button("teach-save").disabled = controlsLocked || !name.value.trim();
+      button("teach-discard").disabled = pending || disconnecting;
+      button("teach-refresh").disabled = controlsBusy;
+      text("teach-status", teachNote);
+      const actions = snapshot.teachActions ?? [];
+      const key = JSON.stringify({ connected, disabled, actions });
+      if (listKey === key) return;
+      listKey = key;
+      renderTeachActions(document.getElementById("teach-list")!, actions, connected, disabled, onPlay, onDelete);
+    },
+  };
+}
+
+function renderTeachActions(
   container: HTMLElement,
   actions: TeachAction[],
   connected: boolean,
@@ -177,7 +232,7 @@ export function renderTeachActions(
     empty.className = "teach-empty";
     empty.textContent = connected
       ? "暂无已加载的自定义动作。录制保存后或点“刷新动作库”查看。"
-      : "连接后点击“刷新动作库”，查看或回放已录制的自定义动作。";
+      : "连接机器人后自动读取自定义动作。";
     container.replaceChildren(empty);
     return;
   }

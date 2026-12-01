@@ -10,7 +10,13 @@ const chatBumiActions = new Map([
 function presentChatBumiActions(selection, source) {
   const id = "keepwork-chat-bumi-actions";
   let menu = document.getElementById(id);
-  if (!bumiStyle || !chatBumiActions.has(selection) || document.hidden) {
+  const actions = [...chatBumiActions];
+  let selectedAction = selection;
+  if (source === "robot" && Array.isArray(selection?.teachActions)) {
+    for (const [index, label] of selection.teachActions.entries()) actions.push([`teach-${index}`, label]);
+    selectedAction = actions[selection.selection]?.[0];
+  }
+  if (!bumiStyle || !actions.some(([action]) => action === selectedAction) || document.hidden) {
     if (!source || menu?.dataset.source === source) menu?.remove();
     return false;
   }
@@ -31,27 +37,36 @@ function presentChatBumiActions(selection, source) {
     const style = document.createElement("style");
     style.textContent = `
       #${id} {
-        position: fixed; z-index: 2147483646; display: grid; grid-template-columns: max-content;
+        position: fixed; z-index: 2147483646; display: grid; grid-template-columns: minmax(0, max-content);
         gap: 2px; padding: 4px; border-radius: 10px; pointer-events: none;
+        box-sizing: border-box; max-width: calc(100vw - 16px); max-height: 50vh; overflow: auto;
         border: 1px solid var(--border-card, #ccc); box-shadow: 0 4px 16px rgba(0,0,0,.18);
         color: var(--text-primary, #222); background: var(--bg-card, #fff); font: 600 14px system-ui, sans-serif;
       }
-      #${id} [role="option"] { padding: 5px 9px; border-radius: 6px; border: 2px solid transparent; }
+      #${id} [role="option"] { padding: 5px 9px; border-radius: 6px; border: 2px solid transparent; overflow-wrap: anywhere; }
       #${id} [aria-selected="true"] { border-color: #bf622e; background: var(--bg-hover, rgba(128,128,128,.16)); }
     `;
     menu.append(style);
-    for (const [action, label] of chatBumiActions) {
+    document.body.append(menu);
+  }
+  const previous = [...menu.querySelectorAll("[data-action]")];
+  if (previous.length !== actions.length || actions.some(([action, label], index) =>
+    previous[index].dataset.action !== action || previous[index].textContent !== label)) {
+    for (const item of previous) item.remove();
+    for (const [action, label] of actions) {
       const item = document.createElement("span");
       item.dataset.action = action;
       item.setAttribute("role", "option");
       item.textContent = label;
       menu.append(item);
     }
-    document.body.append(menu);
   }
   menu.dataset.source = source;
+  let selected;
   for (const item of menu.querySelectorAll("[data-action]")) {
-    item.setAttribute("aria-selected", String(item.dataset.action === selection));
+    const active = item.dataset.action === selectedAction;
+    item.setAttribute("aria-selected", String(active));
+    if (active) selected = item;
   }
   const { width, height } = menu.getBoundingClientRect();
   const gap = 8;
@@ -60,6 +75,9 @@ function presentChatBumiActions(selection, source) {
   const top = above >= gap ? above : rect.bottom + gap;
   menu.style.left = `${Math.max(gap, Math.min(left, window.innerWidth - width - gap))}px`;
   menu.style.top = `${Math.max(gap, Math.min(top, window.innerHeight - height - gap))}px`;
+  if (selected.offsetTop < menu.scrollTop) menu.scrollTop = selected.offsetTop;
+  const bottom = selected.offsetTop + selected.offsetHeight;
+  if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
   return true;
 }
 

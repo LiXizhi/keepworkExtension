@@ -1,6 +1,7 @@
 //! RC003 movement controls have their own bounded queue. A capture can claim
 //! the Menu button for Bumi while dictation keeps receiving its other keys.
 use super::{platform, shared_listener};
+use crate::app::TeachAction;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ pub(crate) struct BumiLink {
     pub(crate) window: watch::Receiver<()>,
     pub(crate) disconnected: watch::Receiver<()>,
     pub(crate) lost: Arc<AtomicBool>,
+    pub(crate) teach_actions: watch::Receiver<Arc<[TeachAction]>>,
 }
 
 impl BumiLink {
@@ -162,7 +164,8 @@ enum Horizontal {
 #[derive(Clone)]
 struct ClassroomKeys {
     horizontal: Option<Horizontal>,
-    menu_index: Option<u8>,
+    menu_index: Option<usize>,
+    teach_actions: Option<Arc<[TeachAction]>>,
     strafe_duration: Duration,
 }
 
@@ -177,12 +180,16 @@ impl ClassroomKeys {
             Some("menu") => self.menu_index = self.menu_index.is_none().then_some(0),
             Some("ok" | "back") => self.menu_index = None,
             Some("up") => self.menu_index = self.menu_index.map(|index| index.saturating_sub(1)),
-            Some("down") => self.menu_index = self.menu_index.map(|index| (index + 1).min(3)),
+            Some("down") => {
+                let last = 3 + self.teach_actions.as_ref().map_or(0, |actions| actions.len());
+                self.menu_index = self.menu_index.map(|index| (index + 1).min(last));
+            }
             _ => {}
         }
         self.horizontal = if self.menu_index.is_some() {
             None
         } else {
+            self.teach_actions = None;
             match (key, self.horizontal) {
                 (Some("left"), Some(Tapped(Side::Left, start))) if now <= start + DOUBLE_PRESS => {
                     Some(Strafe(Side::Left, now))
@@ -264,6 +271,7 @@ impl Directions {
             classroom: classroom_keys.then(|| ClassroomKeys {
                 horizontal: None,
                 menu_index: None,
+                teach_actions: None,
                 strafe_duration: if simulation {
                     SIMULATOR_STRAFE_PULSE
                 } else {
@@ -336,8 +344,12 @@ impl Directions {
         (self.motion_at(now) == Some(motion)).then_some(StrafePulse { motion, started })
     }
 
-    pub(crate) fn menu_index(&self) -> Option<u8> {
+    pub(crate) fn menu_index(&self) -> Option<usize> {
         self.classroom.as_ref()?.menu_index
+    }
+
+    pub(crate) fn menu_teach_actions(&self) -> Option<&Arc<[TeachAction]>> {
+        self.classroom.as_ref()?.teach_actions.as_ref()
     }
 }
 
@@ -361,8 +373,21 @@ impl Feeds {
 
     fn record(&self, keys: &[String], now: Instant) -> bool {
         let mut menu_owned = false;
+        // Paired feeds must interpret the same buttons as the same actions.
+        let simulator = self.simulator.upgrade();
         for feed in self.live() {
             let mut state = feed.state.lock().unwrap();
+            if simulator.is_none() && keys == ["menu"] && state.keys.is_empty() {
+                if let Some(classroom) = state.classroom.as_mut().filter(|keys| keys.menu_index.is_none()) {
+                    // Keep indices stable until the menu closes, even if the library is refreshed.
+                    classroom.teach_actions = feed.link.as_ref()
+                        .filter(|link| link.is_live())
+                        .and_then(|link| {
+                            let actions = link.teach_actions.borrow();
+                            (!actions.is_empty()).then(|| Arc::clone(&actions))
+                        });
+                }
+            }
             if state.update_at(keys, now) {
                 let _ = feed.sender.send((now, state.clone()));
             }
@@ -387,8 +412,9 @@ impl Feeds {
                 if !state.keys.is_empty()
                     || state.motion_at(now).is_some()
                     || state.next_motion_deadline(now).is_some()
+                    || state.menu_teach_actions().is_some()
                 {
-                    return Err("请松开遥控器，等当前动作结束后重试。".into());
+                    return Err("请关闭动作菜单，松开遥控器并等当前动作结束后重试。".into());
                 }
                 joining.classroom.as_mut().unwrap().menu_index = state.menu_index();
             }
@@ -594,6 +620,58 @@ mod tests {
     }
 
     #[test]
+    fn robot_menu_keeps_its_library_until_closed_and_shares_builtin_indices_with_the_simulator() {
+        let (_window, owner) = watch::channel(());
+        let (_disconnect, disconnected) = watch::channel(());
+        let action = |id| TeachAction { id, name: "测试".into(), duration: None, time: None };
+        let (library, teach_actions) = watch::channel::<Arc<[TeachAction]>>(Arc::from([action(1), action(2)]));
+        let robot = Arc::new(Feed {
+            state: Mutex::new(Directions::for_capture(false, false, true, true)),
+            sender: broadcast::channel(32).0,
+            link: Some(BumiLink {
+                id: "robot".into(), device_name: "Bumi".into(), window: owner, disconnected,
+                lost: Default::default(), teach_actions,
+            }),
+        });
+        let simulator = Arc::new(Feed {
+            state: Mutex::new(Directions::for_capture(false, true, true, false)),
+            sender: broadcast::channel(32).0,
+            link: None,
+        });
+        let mut feeds = Feeds { robot: Weak::new(), simulator: Weak::new() };
+        feeds.attach(&robot, false).unwrap();
+        let press = |feeds: &Feeds, key| {
+            feeds.record(&keys(&[key]), Instant::now());
+            feeds.record(&[], Instant::now());
+        };
+        press(&feeds, "menu");
+        library.send_replace(Arc::from([action(9)]));
+        for _ in 0..7 {
+            press(&feeds, "down");
+        }
+        {
+            let state = robot.state.lock().unwrap();
+            assert_eq!(state.menu_index(), Some(5));
+            assert_eq!(state.menu_teach_actions().unwrap()[1].id, 2);
+        }
+        assert!(feeds.attach(&simulator, true).is_err());
+        press(&feeds, "back");
+        press(&feeds, "menu");
+        assert_eq!(robot.state.lock().unwrap().menu_teach_actions().unwrap()[0].id, 9);
+        press(&feeds, "back");
+        feeds.attach(&simulator, true).unwrap();
+        press(&feeds, "menu");
+        for _ in 0..5 {
+            press(&feeds, "down");
+        }
+        for feed in [&robot, &simulator] {
+            let state = feed.state.lock().unwrap();
+            assert_eq!(state.menu_index(), Some(3));
+            assert!(state.menu_teach_actions().is_none());
+        }
+    }
+
+    #[test]
     fn remote_link_expires_on_disconnect_loss_or_window_close() {
         for reason in ["disconnect", "link loss", "window close"] {
             let (window, owner) = watch::channel(());
@@ -605,6 +683,7 @@ mod tests {
                 window: owner,
                 disconnected,
                 lost: Arc::clone(&lost),
+                teach_actions: watch::channel(Arc::from([])).1,
             };
             assert!(link.is_live());
             let capture = link.clone();
@@ -640,6 +719,7 @@ mod tests {
             window: owner.clone(),
             disconnected,
             lost: Arc::new(AtomicBool::new(false)),
+            teach_actions: watch::channel(Arc::from([])).1,
         });
         connections.close_simulator(&simulator_owner, Some(1));
         connections.close_simulator(&owner, Some(2));

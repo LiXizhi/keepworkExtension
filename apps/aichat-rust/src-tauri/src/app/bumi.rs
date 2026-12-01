@@ -126,6 +126,8 @@ pub(super) enum Request {
     },
     Send {
         command: Command,
+        #[serde(rename = "connectionId", default)]
+        connection_id: Option<String>,
         #[serde(rename = "remoteCaptureId", default)]
         remote_capture_id: Option<u64>,
         #[serde(rename = "voiceId", default)]
@@ -156,6 +158,7 @@ impl Request {
                     | Command::Run,
                 remote_capture_id: Some(id),
                 voice_id: Some(voice_id),
+                ..
             } => Ok(Some((*id, *voice_id))),
             Self::Send {
                 voice_id: Some(_), ..
@@ -355,11 +358,11 @@ pub(super) struct ToolbarConnection {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct TeachAction {
-    pub(super) id: u8,
-    pub(super) name: String,
-    pub(super) duration: Option<u8>,
-    pub(super) time: Option<String>,
+pub(crate) struct TeachAction {
+    pub(crate) id: u8,
+    pub(crate) name: String,
+    pub(crate) duration: Option<u8>,
+    pub(crate) time: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1014,6 +1017,7 @@ mod tests {
     fn spoken_postures_and_gaits_require_a_capture_and_exclude_other_commands() {
         let request = |command, remote_capture_id| Request::Send {
             command,
+            connection_id: None,
             remote_capture_id,
             voice_id: Some(2),
         };

@@ -63,7 +63,7 @@ struct Connection {
     gait_confirmed: bool,
     voice_posture_owner: Option<watch::Receiver<bool>>,
     teach_recording: bool,
-    teach_actions: Vec<TeachAction>,
+    teach_actions: watch::Sender<Arc<[TeachAction]>>,
     teach_saved_at: Option<Instant>,
 }
 
@@ -136,6 +136,13 @@ impl Bluetooth {
                 // A robot that is not ready for walk can still be controlled
                 // once the operator has checked its posture.
                 let _ = connection.select_default_walk(&mut lifetime).await;
+                if !connection.link_lost.load(Ordering::Acquire)
+                    && owner.has_changed().is_ok()
+                    && lifetime.has_changed().is_ok()
+                {
+                    // Some firmware does not return a teach list. The usual controls remain available.
+                    let _ = connection.send(Command::TeachList, &mut lifetime, None, None).await;
+                }
                 if owner.has_changed().is_err() || lifetime.has_changed().is_err() {
                     self.connection = Some(connection);
                     self.disconnect().await;
@@ -150,6 +157,7 @@ impl Bluetooth {
                     window: owner,
                     disconnected: connection.cancel_link_monitor.subscribe(),
                     lost: Arc::clone(&connection.link_lost),
+                    teach_actions: connection.teach_actions.subscribe(),
                 };
                 set_bumi_link(link.clone());
                 *app.state::<Arc<Control>>().twin.lock().unwrap() =
@@ -171,6 +179,7 @@ impl Bluetooth {
             Request::Listen { enabled } => self.set_listening(app, enabled, &mut lifetime).await?,
             Request::Send {
                 command,
+                connection_id,
                 remote_capture_id,
                 ..
             } => {
@@ -180,6 +189,18 @@ impl Bluetooth {
                     .filter(|listener| listener.active.load(Ordering::Relaxed))
                     .map(|_| app);
                 let connection = self.connection.as_mut().ok_or(DISCONNECTED)?;
+                if let Some(expected) = connection_id {
+                    if expected != connection.id {
+                        return Err("原机器人连接已改变。".into());
+                    }
+                    if let Command::PlayTeach { id } = &command {
+                        if connection.moving
+                            || !connection.teach_actions.borrow().iter().any(|action| action.id == *id)
+                        {
+                            return Err("请等机器人停稳，并确认该动作仍在动作库中。".into());
+                        }
+                    }
+                }
                 if let Some(session) = voice_session {
                     connection
                         .send_voice_action(command, &mut lifetime, monitor, session, verify_remote)
@@ -280,7 +301,7 @@ impl Bluetooth {
             teach_actions: Some(
                 self.connection
                     .as_ref()
-                    .map(|connection| connection.teach_actions.clone())
+                    .map(|connection| connection.teach_actions.borrow().to_vec())
                     .unwrap_or_default(),
             ),
             listening: self
@@ -849,7 +870,7 @@ async fn connect(
                     gait_confirmed: false,
                     voice_posture_owner: None,
                     teach_recording: false,
-                    teach_actions: Vec::new(),
+                    teach_actions: watch::Sender::new(Arc::from([])),
                     teach_saved_at: None,
                 },
                 readings,
@@ -1104,7 +1125,20 @@ impl Connection {
                 self.teach_recording = false;
                 self.teach_saved_at = Some(Instant::now());
             }
-            Command::DeleteTeach { id } => self.teach_actions.retain(|item| item.id != *id),
+            Command::DeleteTeach { id } => {
+                self.teach_actions.send_if_modified(|actions| {
+                    let retained: Arc<[TeachAction]> = actions
+                        .iter()
+                        .filter(|item| item.id != *id)
+                        .cloned()
+                        .collect();
+                    let changed = retained.len() != actions.len();
+                    if changed {
+                        *actions = retained;
+                    }
+                    changed
+                });
+            }
             _ => {}
         }
         if motion_active == Some(false) {
@@ -1114,7 +1148,8 @@ impl Connection {
 
         if let Some(notifications) = &mut notifications {
             if matches!(command, Command::TeachList) {
-                self.teach_actions = query_teach_list(notifications, lifetime).await?;
+                let actions = query_teach_list(notifications, lifetime).await?;
+                self.teach_actions.send_replace(actions.into());
             } else {
                 match query_reading(notifications, &command, lifetime).await? {
                     Reading::Battery(percent) => self.battery = Some(percent),

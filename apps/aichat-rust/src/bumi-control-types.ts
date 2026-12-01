@@ -78,7 +78,7 @@ export type Request =
   | { operation: "classroomStep"; taskId: string; sequence: number; action: EmbodiedDirection | "handshake" | "wave" | "greet" | "askDoorOrLectern" | "askWhich" }
   | { operation: "endClassroom"; taskId: string }
   | { operation: "classroomStop"; taskId: string; sequence: number }
-  | { operation: "send"; command: Command; remoteCaptureId?: number; voiceId?: number };
+  | { operation: "send"; command: Command; connectionId?: string; remoteCaptureId?: number; voiceId?: number };
 export interface Motion { vx: number; vyaw: number; vy?: number }
 export type RemoteKey = "up" | "down" | "left" | "right" | "menu" | "ok" | "back";
 export type RemoteMotion = "forward" | "backward" | "turnLeft" | "turnRight" | "strafeLeft" | "strafeRight";
@@ -89,6 +89,7 @@ export interface RemoteSample {
   strafe?: boolean;
   motion?: RemoteMotion | null;
   menuIndex?: number | null;
+  menuTeachActions?: TeachAction[];
   nativeStopped?: boolean;
   menuStopped?: boolean;
   strafeReport?: string;
@@ -108,6 +109,7 @@ export interface RemoteSession {
   strafeReport?: string;
   background: boolean;
   menuIndex: number | null;
+  menuTeachActions?: TeachAction[];
   allowMotion: boolean;
   strafe: boolean;
   ready: boolean;

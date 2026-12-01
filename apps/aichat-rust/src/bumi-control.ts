@@ -1,5 +1,5 @@
 import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteKey, RemoteMotion, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
-import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, playRemoteGreeting, remoteActions, renderConnectionPanel, renderTeachActions, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
+import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createTeachPanel, playRemoteGreeting, remoteActions, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision } from "./bumi-vision";
@@ -57,7 +57,7 @@ let teachRemaining = 0;
 let namingTeach = false;
 let awaitingTeach: { name: string; previousIds: Set<number> } | null = null;
 let teachNote = "";
-let teachListKey = "";
+const teachPanel = createTeachPanel(teachName, playTeachAction, deleteTeachAction);
 
 const remoteMotions: Record<RemoteMotion, Motion> = {
   forward: moveVectors.forward, backward: moveVectors.backward,
@@ -505,17 +505,7 @@ function resetTeachState() {
   awaitingTeach = null;
   teachName.value = "";
   teachNote = "";
-  teachListKey = "";
-}
-
-function renderTeachList(disabled: boolean) {
-  const container = document.getElementById("teach-list")!;
-  const actions = snapshot.teachActions ?? [];
-  const connected = snapshot.connected !== null;
-  const key = JSON.stringify({ connected, disabled, actions });
-  if (key === teachListKey) return;
-  teachListKey = key;
-  renderTeachActions(container, actions, connected, disabled, playTeachAction, deleteTeachAction);
+  teachPanel.reset();
 }
 
 function render() {
@@ -539,24 +529,7 @@ function render() {
   const controlsBusy = classroomBusy || pending || !connected || disconnecting || isMoving || teachBusy;
   for (const control of queryButtons) control.disabled = controlsBusy;
   for (const control of actionButtons) control.disabled = controlsBusy || motionFailed;
-  const supportsTeach = snapshot.teachVersion === 1;
-  document.getElementById("teach-panel")!.hidden = !supportsTeach;
-  if (supportsTeach) {
-    button("teach-start").hidden = teachBusy;
-    button("teach-start").disabled = controlsBusy || motionFailed;
-    button("teach-stop").hidden = !isTeaching || namingTeach;
-    button("teach-stop").disabled = pending || !connected || disconnecting;
-    const timerEl = document.getElementById("teach-timer")!;
-    timerEl.hidden = !isTeaching;
-    text("teach-timer", isTeaching ? `录制中 · 剩余 ${teachRemaining} 秒` : "");
-    document.getElementById("teach-save-box")!.hidden = !connected || !namingTeach;
-    teachName.disabled = pending || !connected || disconnecting;
-    button("teach-save").disabled = pending || !connected || disconnecting || !teachName.value.trim();
-    button("teach-discard").disabled = pending || disconnecting;
-    button("teach-refresh").disabled = controlsBusy;
-    text("teach-status", teachNote);
-    renderTeachList(controlsBusy || motionFailed);
-  }
+  teachPanel.render(snapshot, { pending, disconnecting, controlsBusy, motionFailed, namingTeach, teachRemaining, teachNote });
   const mode = requestedMode();
   text("gait-help", connected && !mode
     ? "尚未进入行走模式。请让机器人在平坦、空旷的地面站稳，再手动选择步态。"
@@ -622,7 +595,8 @@ function render() {
   report.hidden = !remote?.strafeReport;
   text("remote-strafe-report", remote?.strafeReport ?? "");
   text("remote-help", remote?.classroomKeys ? remoteClassroomHelp : "RC003 可用方向键移动，按住语音键说话，松开执行。");
-  syncRemoteMenu("remote-action-menu", remote?.automatic ? remote.menuIndex : null);
+  syncRemoteMenu("remote-action-menu", remote?.automatic ? remote.menuIndex : null,
+    remote?.automatic ? remote.menuTeachActions : undefined);
   button("listen-toggle").disabled = classroomBusy || pending || !connected || isMoving || disconnecting;
   text("listen-toggle", bluetoothLog.active ? "停止监听" : "开始监听");
   bluetoothLog.render();
@@ -963,13 +937,14 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
     return;
   }
   if (session.nativeMotion && Number.isFinite(age) && age > REMOTE_TIMEOUT_MS) return;
+  const menuSize = remoteActions.length + ((sample.menuTeachActions ?? session.menuTeachActions)?.length ?? 0);
   if (!Number.isFinite(age) || age < -REMOTE_TIMEOUT_MS || age > REMOTE_TIMEOUT_MS ||
       (session.menuSwitch && typeof sample.strafe !== "boolean") ||
       (session.classroomKeys && sample.motion !== null &&
         (typeof sample.motion !== "string" || !Object.prototype.hasOwnProperty.call(remoteMotions, sample.motion))) ||
       (session.classroomKeys && sample.menuIndex !== null &&
         (typeof sample.menuIndex !== "number" || !Number.isInteger(sample.menuIndex) ||
-          sample.menuIndex < 0 || sample.menuIndex >= remoteActions.length)) ||
+          sample.menuIndex < 0 || sample.menuIndex >= menuSize)) ||
       !Array.isArray(sample.keys) || sample.keys.some(key => !Object.prototype.hasOwnProperty.call(remoteKeys, key) ||
         (key === "menu" && !session.menuSwitch && !session.classroomKeys) ||
         (key === "ok" && !session.classroomKeys) ||
@@ -1037,7 +1012,9 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
 function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, previous: string | null) {
   const held = session.held;
   const priorSelection = session.menuIndex;
+  const priorTeachActions = session.menuTeachActions;
   session.menuIndex = sample.menuIndex ?? null;
+  session.menuTeachActions = session.menuIndex === null ? undefined : sample.menuTeachActions ?? priorTeachActions;
   const nativeMoving = session.nativeMotion ? sample.motion != null :
     session.nativeStrafe && (sample.motion === "strafeLeft" || sample.motion === "strafeRight");
   const nativeStopped = sample.nativeStopped || (session.nativeMotion && !nativeMoving);
@@ -1064,7 +1041,8 @@ function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, pre
     } else {
       session.allowMotion = false;
       const key = sample.keys[0];
-      const action = key === "ok" ? (priorSelection === null ? "wave" : remoteActions[priorSelection]) : undefined;
+      const action = key === "ok" ? (priorSelection === null ? "wave" :
+        remoteActions[priorSelection] ?? priorTeachActions?.[priorSelection - remoteActions.length]) : undefined;
       const singlePress = drivingHere(session) && previous === "" && sample.keys.length === 1;
       if (sample.keys.includes("menu") && !previous?.split("+").includes("menu") && drivingHere(session)) {
         session.blocked ||= !singlePress;
@@ -1115,13 +1093,17 @@ function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, pre
   render();
 }
 
-async function runRemoteAction(session: RemoteSession, action: Gesture) {
+async function runRemoteAction(session: RemoteSession, action: Gesture | TeachAction) {
   if (!drivingHere(session) || pending || disconnecting || moving() || motionBusy || stopQueued ||
       motionFailed || teaching() || namingTeach || classroom || classroomClosing) {
     remoteNote = "请等机器人停稳后再按确认键。";
     return;
   }
   try {
+    if (typeof action !== "string") {
+      await playTeachAction(action, session);
+      return;
+    }
     if (action === "handshake") await settledHandshake(session);
     else if (!await sendPostureCommand(action, session)) return;
     if (!drivingHere(session)) return;
@@ -1291,7 +1273,8 @@ function syncRemoteShield(status: string) {
   text("remote-shield-help", remote?.ready && !remote.gaitReady
     ? "保持此窗口在前台。按住语音键说指令，松开后执行。"
     : remote?.classroomKeys ? remoteClassroomHelp : "保持此窗口在前台。按住方向键移动或转向，松开即请求停止。");
-  syncRemoteMenu("remote-shield-actions", active ? remote?.menuIndex ?? null : null);
+  syncRemoteMenu("remote-shield-actions", active ? remote?.menuIndex ?? null : null,
+    active ? remote?.menuTeachActions : undefined);
   document.getElementById("remote-shield-help")!.hidden = remotePaused;
   document.getElementById("remote-shield-voice")!.hidden = remotePaused;
   text("remote-shield-status", status);
@@ -1584,21 +1567,24 @@ async function refreshTeachList() {
   render();
 }
 
-async function playTeachAction(action: TeachAction) {
+async function playTeachAction(action: TeachAction, session?: RemoteSession) {
   if (pending || disconnecting || moving() || motionFailed || teaching() || namingTeach || !snapshot.connected) return;
-  if (remote) endRemote("已切换为自定义动作回放，请重新开启遥控。");
+  const connectionId = snapshot.connectionId;
+  const deviceId = snapshot.connected.id;
+  if (session) session.gaitReady = false;
+  else if (remote) endRemote("已切换为自定义动作回放，请重新开启遥控。");
   vision.resetTracking();
   snapshot.walkMode = false;
   if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
   await request(
-    { operation: "send", command: { action: "playTeach", id: action.id } },
+    { operation: "send", command: { action: "playTeach", id: action.id }, ...(connectionId && { connectionId }) },
     `自定义动作“${action.name}”回放指令已发送。`,
     `正在回放“${action.name}”…`,
   );
-  if (!error) {
-    teachNote = `已发送回放：${action.name}（#${action.id}）。`;
-    render();
-  }
+  if (snapshot.connectionId !== connectionId || snapshot.connected?.id !== deviceId) return;
+  if (!error) teachNote = `已发送回放：${action.name}（#${action.id}）。`;
+  if (session && remote === session) remoteNote = error || teachNote;
+  render();
 }
 
 async function deleteTeachAction(action: TeachAction) {

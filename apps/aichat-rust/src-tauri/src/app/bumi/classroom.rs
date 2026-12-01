@@ -227,6 +227,7 @@ async fn write(
             window.app_handle(),
             Request::Send {
                 command,
+                connection_id: None,
                 remote_capture_id: capture,
                 voice_id: None,
             },

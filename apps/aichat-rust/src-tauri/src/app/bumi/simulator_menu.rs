@@ -16,7 +16,7 @@ pub(in crate::app) enum Action {
 
 #[cfg(any(target_os = "macos", windows))]
 impl Action {
-    pub(super) fn from_remote_index(index: u8) -> Option<Self> {
+    fn from_remote_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::Dance),
             1 => Some(Self::Wave),
@@ -27,14 +27,24 @@ impl Action {
     }
 }
 
-fn menu_script(selection: Option<Action>, source: &str) -> String {
-    let selection = serde_json::json!(selection);
+fn menu_script(selection: serde_json::Value, source: &str) -> String {
     let source = serde_json::json!(source);
     format!(
         "!window.dispatchEvent(new CustomEvent('__aichat_desktop_event__', {{
             cancelable: true, detail: {{ event: 'bumi-action-menu', payload: {selection}, source: {source} }}
         }}))"
     )
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn robot_selection(selection: Option<usize>, actions: &[super::TeachAction]) -> serde_json::Value {
+    match selection {
+        Some(index) if !actions.is_empty() => serde_json::json!({
+            "selection": index,
+            "teachActions": actions.iter().map(|action| &action.name).collect::<Vec<_>>(),
+        }),
+        index => serde_json::json!(index.and_then(Action::from_remote_index)),
+    }
 }
 
 fn trusted_main(app: &AppHandle, core: &AppCore) -> Option<WebviewWindow> {
@@ -48,7 +58,11 @@ fn visible(main: &WebviewWindow) -> bool {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-pub(super) fn present_robot_menu(app: &AppHandle, selection: Option<Action>) {
+pub(super) fn present_robot_menu(
+    app: &AppHandle,
+    selection: Option<usize>,
+    actions: Option<Arc<[super::TeachAction]>>,
+) {
     let handle = app.clone();
     // A hidden or busy chat renderer must never delay remote input or BLE stops.
     let _ = super::super::main_window::run_on_window_thread(app, move || {
@@ -56,6 +70,7 @@ pub(super) fn present_robot_menu(app: &AppHandle, selection: Option<Action>) {
         if let Some(main) = trusted_main(&handle, &core) {
             let selection =
                 selection.filter(|_| visible(&main) && core.membership.access().require().is_ok());
+            let selection = robot_selection(selection, actions.as_deref().unwrap_or_default());
             let _ = main.eval(menu_script(selection, "robot"));
         }
     });
@@ -63,7 +78,7 @@ pub(super) fn present_robot_menu(app: &AppHandle, selection: Option<Action>) {
 
 pub(super) fn dismiss(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
-        let _ = main.eval(menu_script(None, "simulator"));
+        let _ = main.eval(menu_script(serde_json::Value::Null, "simulator"));
     }
 }
 
@@ -108,8 +123,9 @@ pub(in crate::app) async fn bumi_simulator_menu(
     }
     let (reply, result) = oneshot::channel();
     let reply = Mutex::new(Some(reply));
+    let script = menu_script(serde_json::json!(selection), "simulator");
     if main
-        .eval_with_callback(menu_script(selection, "simulator"), move |value| {
+        .eval_with_callback(script, move |value| {
             if let Some(reply) = reply.lock().unwrap().take() {
                 let _ = reply.send(value);
             }
@@ -152,7 +168,7 @@ mod tests {
         ] {
             state.update_at(&[key.into()], Instant::now());
             let script = menu_script(
-                state.menu_index().and_then(Action::from_remote_index),
+                robot_selection(state.menu_index(), &[]),
                 "robot",
             );
             assert!(script.contains(&format!("payload: {selection}, source: \"robot\"")));

@@ -143,9 +143,29 @@ test("Bumi artwork in the desktop pet and chat composer", {
       await present(null, "robot");
       assert.equal(await actionMenu.count(), 0);
 
+      const teachActions = ["测试一", "测试二"];
+      assert.equal(await present({ selection: 0, teachActions }, "robot"), true);
+      assert.deepEqual(await actionMenu.getByRole("option").allTextContents(),
+        ["跳舞", "挥手", "握手", "欢呼", ...teachActions]);
+      assert.equal(await present({ selection: 5, teachActions }, "robot"), true);
+      assert.equal(await actionMenu.getByRole("option", { name: "测试二", selected: true }).count(), 1);
+
+      const longLibrary = Array.from({ length: 24 }, (_, index) => `自定义动作 ${index + 1}`);
+      assert.equal(await present({ selection: longLibrary.length + 3, teachActions: longLibrary }, "robot"), true);
+      await present(null, "simulator");
+      const selected = actionMenu.getByRole("option", { name: "自定义动作 24", selected: true });
+      const selectedBox = await selected.boundingBox();
+      const menuBox = await actionMenu.boundingBox();
+      assert.ok(await actionMenu.evaluate(element => element.scrollTop > 0));
+      assert.ok(selectedBox.y >= menuBox.y && selectedBox.y + selectedBox.height <= menuBox.y + menuBox.height);
+      assert.equal(await page.evaluate(() => document.activeElement.tagName), focusBefore);
+      await present(null, "robot");
+      assert.equal(await actionMenu.count(), 0);
+
       assert.equal(await present("cheer", "simulator"), true);
       await present(null, "robot");
       assert.equal(await actionMenu.getByRole("option", { name: "欢呼", selected: true }).count(), 1);
+      assert.equal(await actionMenu.getByRole("option").count(), 4);
       await present(null, "simulator");
       assert.equal(await actionMenu.count(), 0);
 

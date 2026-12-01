@@ -1,5 +1,5 @@
 #[cfg(any(target_os = "macos", windows))]
-use super::simulator_menu::{present_robot_menu, Action};
+use super::simulator_menu::present_robot_menu;
 #[cfg(any(target_os = "macos", windows))]
 use super::{bluetooth::RemoteWrite, RemoteDirection};
 use super::{trusted_page, Control};
@@ -32,7 +32,10 @@ pub(crate) struct DirectionEvent {
     motion: Option<Option<Motion>>,
     #[cfg(any(target_os = "macos", windows))]
     #[serde(skip_serializing_if = "Option::is_none")]
-    menu_index: Option<Option<u8>>,
+    menu_index: Option<Option<usize>>,
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    menu_teach_actions: Option<Vec<super::TeachAction>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     parallel_robot: bool,
     /// A paired classroom consumes successful GATT writes via its read-only twin.
@@ -595,6 +598,7 @@ fn event(keys: Vec<String>, age: Duration, error: Option<String>) -> DirectionEv
         strafe: None,
         motion: None,
         menu_index: None,
+        menu_teach_actions: None,
         parallel_robot: false,
         follows_command_pose: false,
         native_stopped: false,
@@ -818,6 +822,7 @@ pub(crate) async fn bumi_remote_input(
             let mut last = Instant::now();
             let mut native: Option<NativeMotion> = None;
             let mut published_menu = None;
+            let mut published_teach_actions: Option<Arc<[super::TeachAction]>> = None;
             let mut device_unavailable = false;
             let reason = loop {
                 let mut age = Duration::ZERO;
@@ -1011,6 +1016,11 @@ pub(crate) async fn bumi_remote_input(
                 sample.motion = normalized_keys.then_some(reported_motion);
                 let menu_index = state.menu_index();
                 sample.menu_index = normalized_keys.then_some(menu_index);
+                let teach_actions = state.menu_teach_actions();
+                sample.menu_teach_actions = teach_actions
+                    .filter(|actions| published_teach_actions.as_ref().is_none_or(|last| !Arc::ptr_eq(last, actions)))
+                    .map(|actions| actions.to_vec());
+                published_teach_actions = teach_actions.cloned();
                 sample.parallel_robot = simulation && owns_background_remote();
                 sample.follows_command_pose = sample.parallel_robot;
                 sample.native_stopped = (native_motion || native_strafe) && motion_ended;
@@ -1023,10 +1033,7 @@ pub(crate) async fn bumi_remote_input(
                         menu_index.filter(|_| !core.remote.lock().unwrap().simulator_listening());
                     if selection != published_menu {
                         published_menu = selection;
-                        present_robot_menu(
-                            window.app_handle(),
-                            selection.and_then(Action::from_remote_index),
-                        );
+                        present_robot_menu(window.app_handle(), selection, teach_actions.cloned());
                     }
                 }
             };
@@ -1036,7 +1043,7 @@ pub(crate) async fn bumi_remote_input(
                 capture.cancel.send_replace(true);
             }
             if published_menu.is_some() {
-                present_robot_menu(window.app_handle(), None);
+                present_robot_menu(window.app_handle(), None, None);
             }
             let mut final_sample = event(Vec::new(), Duration::ZERO, Some(reason.into()));
             final_sample.device_unavailable = device_unavailable.then_some(true);

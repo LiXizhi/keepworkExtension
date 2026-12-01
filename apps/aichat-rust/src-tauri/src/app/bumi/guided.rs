@@ -188,6 +188,7 @@ pub(super) async fn request(
             window.app_handle(),
             Request::Send {
                 command,
+                connection_id: None,
                 remote_capture_id: Some(capture),
                 voice_id: None,
             },

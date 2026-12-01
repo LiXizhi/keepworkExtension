@@ -83,6 +83,7 @@ mod tests {
             window: window.subscribe(),
             disconnected: disconnect.subscribe(),
             lost: Arc::new(AtomicBool::new(false)),
+            teach_actions: watch::channel(Arc::from([])).1,
         };
         (
             Source {

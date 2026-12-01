@@ -1988,6 +1988,46 @@ test("classroom remote diagnostics show OK and never send an action or movement"
   assert.deepEqual(ui.moves, []);
 });
 
+test("connection actions appear immediately and remote OK plays the selected ID once", async t => {
+  const teachActions = [{ id: 1, name: "测试" }, { id: 2, name: "测试" }];
+  const connectSnapshot = { teachActions, walkMode: true, locomotionMode: "walk", gaitConfirmed: true, status: 2 };
+  const ui = await renderer(t, {
+    remote: true, scanDevices: [{ id: "robot", name: "Bumi", rssi: -50 }], connectSnapshot,
+    initial: { connected: null, connectionId: null, teachVersion: 1, remoteAutoRoute: true, remoteClassroomKeysVersion: 1 },
+  });
+  await click(ui, "connect");
+  assert.deepEqual(ui.document.getElementById("teach-list").children.map(item => item.children[1].children[0].dataset.teachPlay), ["1", "2"]);
+  assert.equal(ui.actions.includes("teachList"), false, "the native connection already loaded the library");
+  const [capture] = ui.captures;
+  pushClassroomKeys(capture);
+  capture.events.onmessage({ keys: ["menu"], motion: null, menuIndex: 0, menuStopped: true, menuTeachActions: teachActions, sampledAt: Date.now() });
+  pushClassroomKeys(capture, [], null, 0);
+  for (let index = 1; index <= 5; index++) {
+    pushClassroomKeys(capture, ["down"], null, index);
+    pushClassroomKeys(capture, [], null, index);
+  }
+  const menu = ui.document.getElementById("remote-action-menu");
+  assert.deepEqual(menu.children.slice(4).map(item => [item.textContent, item["aria-current"]]), [["测试", "false"], ["测试", "true"]]);
+  pushClassroomKeys(capture, ["ok"]);
+  pushClassroomKeys(capture, ["ok"]);
+  pushClassroomKeys(capture);
+  await settle();
+  assert.deepEqual(ui.commandRequests.filter(request => request.command.action === "playTeach"), [
+    { operation: "send", command: { action: "playTeach", id: 2 }, connectionId: capture.connectionId },
+  ]);
+  assert.equal(menu.hidden, true);
+  assert.deepEqual(ui.captureStops, []);
+
+  await click(ui, "disconnect");
+  connectSnapshot.teachActions = [{ id: 2, name: "新连接的动作" }];
+  await click(ui, "connect");
+  assert.equal(ui.document.getElementById("teach-list").children[0].children[0].children[0].textContent, "新连接的动作");
+  assert.notEqual(ui.captures.at(-1).connectionId, capture.connectionId);
+  pushClassroomKeys(capture, ["ok"]);
+  await settle();
+  assert.equal(ui.actions.filter(action => action === "playTeach").length, 1);
+});
+
 test("RC003 Menu stops active motion and a spoken step with the console hidden", async t => {
   const ui = await renderer(t, { remote: true, robotStatus: 2, initial: {
     remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,

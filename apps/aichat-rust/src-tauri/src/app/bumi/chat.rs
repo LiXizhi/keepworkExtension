@@ -289,6 +289,7 @@ pub(crate) async fn bumi_chat_handoff(
                         window.app_handle(),
                         super::Request::Send {
                             command: super::Command::STOP,
+                            connection_id: None,
                             remote_capture_id: None,
                             voice_id: None,
                         },

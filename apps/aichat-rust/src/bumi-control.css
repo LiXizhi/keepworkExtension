@@ -353,8 +353,8 @@ input[type="range"] { width: 100%; accent-color: var(--primary); }
 .classroom-remote { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-top: 12px; }
 .classroom-remote .operation { flex-basis: 100%; margin: 0; }
 .classroom-remote .operation:empty { display: none; }
-.remote-actions { flex-basis: 100%; width: fit-content; margin: 0; padding: 0; list-style: none; }
-.remote-actions li { width: fit-content; padding: 4px 10px; border-inline-start: 3px solid transparent; }
+.remote-actions { position: relative; flex-basis: 100%; width: fit-content; max-height: 30vh; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.remote-actions li { width: fit-content; padding: 4px 10px; border-inline-start: 3px solid transparent; overflow-wrap: anywhere; }
 .remote-actions [aria-current="true"] { border-inline-start-color: currentColor; font-weight: 700; }
 .classroom-grant { align-items: baseline; }
 .classroom-panel .operation:empty { display: none; }
