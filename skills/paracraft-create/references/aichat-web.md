@@ -26,6 +26,13 @@ Use the existing CodeBlock workflow for CodeBlock APIs, `command_catalog` and
 for structured capabilities. If search returns no relevant results, try a
 shorter synonym or the English name of the operation.
 
+For requests such as “让它陪我聊天”, “点击角色回答我的问题” or “做个数字人”,
+inspect the current world to identify the intended entity, its model and any
+existing CodeBlock. Read `references/codeblock-patterns.md` for the native
+click → player input → AI reply workflow. Discover names, coordinates and
+supported APIs from the selected client. Ask the player to choose only when
+the scene and request leave several plausible targets.
+
 For a structured capability, use the API entry's `name` as the ID in
 `capability_catalog({id})`. Check its argument schema, access, world context,
 `supported` and `ready`. AIChat binds the selected world for

@@ -210,7 +210,9 @@ behavior, then compose and adapt modules rather than copy a fixed layout. Verify
 combinations, propagation, timing and reset with functional native blocks;
 a powered-state screenshot alone does not establish working behavior.
 
-For CodeBlock interactions, minigames, NPC behavior, dialogue, click/key input,
+For free-form conversations with an existing character (数字人、陪聊、回答问题),
+read [codeblock-patterns.md](references/codeblock-patterns.md) for actor binding, input and model replies.
+For other CodeBlock interactions, minigames, NPC behavior, dialogue, click/key input,
 cloning, scoring, timers or puzzles (代码方块、小游戏、角色行为与交互), read
 [code-blocks.md](references/code-blocks.md). Build the physical CodeBlock,
 MovieClip actor and activation chain, then verify behavior and reset. Use
