@@ -14,7 +14,7 @@ const TITLEBAR_CSS = `
   justify-content:space-between;
   box-sizing:border-box;
   padding:0 145px 0 10px;
-  font:12px/1 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  font:14px/1.4 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
   color:var(--chrome-text,#1a1a2e);
   background:var(--chrome-bg,#f2f3f7);
   user-select:none;
@@ -42,6 +42,7 @@ const TITLEBAR_CSS = `
   height:100%;
 }
 .left{
+  flex:none;
   gap:2px;
 }
 .right{
@@ -53,7 +54,7 @@ const TITLEBAR_CSS = `
   left:50%;
   transform:translateX(-50%);
   gap:8px;
-  max-width:calc(100% - 360px);
+  max-width:calc(100% - 448px);
 }
 .icon{
   width:18px;
@@ -95,17 +96,25 @@ button:focus-visible{
   text-overflow:ellipsis;
 }
 @media (max-width:850px){
+  :host{column-gap:8px;}
   .title{display:none;}
+  .center{position:static;transform:none;max-width:none;margin-inline:auto;}
+  .right{display:none;}
 }
 .address{
-  padding:5px 10px;
+  display:block;
+  min-width:0;
+  padding:0 10px;
   height:24px;
   border-radius:4px;
   color:var(--chrome-address,#4a4a5a);
   background:var(--chrome-pill,#e2e6ef);
   white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
 }
 .refresh{
+  flex:none;
   width:28px;
   height:28px;
   padding:0;
@@ -144,6 +153,13 @@ button:focus-visible{
   stroke:currentColor;
   stroke-width:1.2;
   pointer-events:none;
+}
+@media (max-width:480px){
+  :host(:not([data-platform="darwin"])){padding:0 82px 0 6px;}
+  :host(:not([data-platform="darwin"])) .address{display:none;}
+  .icon{margin-left:4px;}
+  .left .menu-heading{padding-inline:5px;}
+  .window-controls button{width:26px;}
 }
 `;
 
@@ -302,13 +318,54 @@ export function mountDesktopTitlebar(options: {
 
   const pageOffsetStyle = document.createElement("style");
   pageOffsetStyle.id = "keepwork-desktop-offset";
+  // A body transform makes fixed menus use body coordinates and applies the
+  // titlebar offset twice to menus positioned with getBoundingClientRect().
   pageOffsetStyle.textContent = `
     body {
       height: calc(100vh - 34px) !important;
-      transform: translateY(34px);
+      margin-top: 34px !important;
+      position: relative;
     }
     .app-shell {
       height: calc(100vh - 34px) !important;
+    }
+    .brain-onboarding, #chatSidePanel.chat-side-onboarding-mode, .image-viewer, .workspace-git-overlay,
+    #aichatGlobalSettingsModal {
+      top: 34px !important;
+    }
+    #aichatGlobalSettingsModal > .gs-box {
+      display: flex;
+      flex-direction: column;
+      max-height: calc(100% - 24px) !important;
+    }
+    #aichatGlobalSettingsModal > .gs-box > :not(.gs-body) {
+      flex-shrink: 0;
+    }
+    #aichatGlobalSettingsModal > .gs-box > .gs-body {
+      min-height: 0;
+    }
+    /* Center the native dialog in the area below the title bar, preserving both gutters. */
+    .chat-changes-dialog {
+      top: 34px !important;
+      max-height: calc(100% - 34px - 2 * var(--chat-changes-inset, 0px)) !important;
+    }
+    .chat-changes-dialog::backdrop {
+      top: 34px !important;
+    }
+    /* Resolve the close button's existing safe-area inset inside the viewer. */
+    .image-viewer > .image-viewer-close {
+      position: absolute;
+    }
+    /* The wizard header is absolutely positioned inside .bo-main, so moving the
+       overlay alone still leaves its "×" under the fixed title bar. Shift the
+       header band down by the title bar height in every layout. */
+    .brain-onboarding .bo-main > header {
+      top: calc(12px + 34px) !important;
+    }
+    .brain-onboarding .bo-main > header > .bo-close,
+    .brain-onboarding .bo-main > header > .bo-btn {
+      position: relative;
+      z-index: 1;
     }
   `;
 

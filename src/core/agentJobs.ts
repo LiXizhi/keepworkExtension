@@ -3,6 +3,7 @@ import {SalesCycle, SalesState, nextCampaignCycle, campaignGrants, salesConfigur
 export {salesSkillContext as agentJobSkillContext} from './personaSales';
 import {AGENT_JOB_PROTOCOL,validAgentJobRole} from './agentJobProtocol';
 import type {AgentJobCapabilities,AgentJobRecord} from './agentJobProtocol';
+import {credentialUnavailable,validCrmToken} from './personaCredentials';
 
 export type AgentJobState = {
     url:string; token:string; crmPersonaId:string; credentialId:string; expiresAt:string;
@@ -17,11 +18,12 @@ export type AgentJobState = {
 };
 
 // Campaign records saved before Agent Jobs have no role; job records always carry one.
-export type CrmRuntimeState = (SalesState | AgentJobState) & {consecutiveErrors?:number};
+export type CrmRuntimeState = (SalesState | AgentJobState) & {consecutiveErrors?:number;credentialRevoked?:true};
 
 export function agentJobView(s?:CrmRuntimeState) {
     if (!s) return null;
     const {token,...view}=s;
+    if(!token && !s.credentialRevoked)return {...view,enabled:false,status:'需重新连接 CRM',lastError:credentialUnavailable};
     return view;
 }
 
@@ -30,7 +32,7 @@ export function agentJobConfiguration(input:any, previous?:AgentJobState):AgentJ
     if ((url.protocol!=='https:' && !(url.protocol==='http:' && ['localhost','127.0.0.1','[::1]'].includes(url.hostname))) ||
         url.username || url.password || url.search || url.hash || !/^[\w/-]*$/.test(url.pathname))
         throw Error('需要 HTTPS CRM 地址或本机测试地址');
-    if (!/^kwcrm_[a-f0-9]{64}$/.test(input.token||'')) throw Error('CRM 授权无效');
+    if (!validCrmToken(input.token)) throw Error('CRM 授权无效');
     for (const key of ['crmPersonaId','credentialId'])
         if (typeof input[key]!=='string' || !/^[\w-]{1,160}$/.test(input[key])) throw Error('CRM 记录标识无效');
     const role=String(input.role||previous?.role||'SDR');
@@ -102,7 +104,15 @@ export async function verifyAgentJobConnection(s:AgentJobState, permissions?:str
 export const agentJobTools = [
     ['job_read','读取本轮作业或作业关联记录。只能读取服务端能力目录授予的作业范围。',{method:{type:'string',enum:['GET']},path:{type:'string'}}],
     ['job_knowledge','检索 CRM 已启用知识库，返回可引用的知识 ID、类别与摘录。答复须仅引用返回的真实知识 ID。',{query:{type:'string'},limit:{type:'integer',minimum:1,maximum:20},category:{type:'string'}}],
-    ['job_result','提交当前作业的真实结果。对外消息同时提供正文和证据；若引用知识库，请通过 citedKnowledgeIds 传入真实知识 ID。',{content:{type:'string'},result:{type:'object'},evidence:{type:'array',items:{type:'string'}},citedKnowledgeIds:{type:'array',items:{type:'string'}},facts:{type:'array',items:{type:'string'}},body:{type:'string'},channel:{type:'string'},customerId:{type:'string'},leadId:{type:'string'}}],
+    ['job_result','提交当前作业的真实结果。对外消息同时提供正文和证据；若引用知识库，请通过 citedKnowledgeIds 传入真实知识 ID。',{
+        content:{type:'string'},
+        result:{
+            type:'object',
+            description:'线索研究作业使用 result.fields 补全档案。每项包含字段名 field、字段值 value 和来源链接 evidence_url。仅提交摘要时省略 fields。',
+        },
+        evidence:{type:'array',items:{type:'string'}},citedKnowledgeIds:{type:'array',items:{type:'string'}},facts:{type:'array',items:{type:'string'}},
+        body:{type:'string'},channel:{type:'string'},customerId:{type:'string'},leadId:{type:'string'},
+    }],
     ['job_learn','保存一条有证据的本地复盘；不会改变 CRM 权限或作业状态。',{observation:{type:'string'},nextAction:{type:'string'},evidence:{type:'array',items:{type:'string'}}}],
     ['job_human','把当前作业交给人工。若需要审核对外消息，提供 body；CRM 会创建待审批消息，否则作业标记为结果未知。',{question:{type:'string'},recommendation:{type:'string'},evidence:{type:'array',items:{type:'string'}},citedKnowledgeIds:{type:'array',items:{type:'string'}},facts:{type:'array',items:{type:'string'}},body:{type:'string'},channel:{type:'string'},customerId:{type:'string'},leadId:{type:'string'}}],
 ].map(([name,description,properties])=>({type:'function',function:{name,description,parameters:{type:'object',properties}}}));
@@ -124,7 +134,7 @@ export class AgentJobCycle {
     readonly tools = agentJobTools;
     evidence:Set<string>;
     knowledgeIds:Set<string>;
-    toolSteps=0;
+    private localSteps=0;
     reported=false;
     finishedJob=false;
     private outcome='';
@@ -156,7 +166,6 @@ export class AgentJobCycle {
     private check(signal:AbortSignal) { if(signal.aborted || !this.state.enabled || Date.parse(this.state.expiresAt)<=Date.now())throw Error('销售工作已停止或授权已过期'); }
     async tool(name:string,a:any,signal:AbortSignal) {
         const s=this.state;this.check(signal);
-        this.toolSteps++;
         const meta={jobId:this.job};
         if(name==='job_read'||name==='crm_request'){
             if(a?.method!=='GET'||typeof a.path!=='string'||!(a.path==='/agent-jobs/'+this.job||this.subjectPath(a.path)))throw Error('本轮只允许读取当前作业及其关联记录');
@@ -184,7 +193,12 @@ export class AgentJobCycle {
         const field=(key:string)=>{if(typeof a?.[key]!=='string'||!a[key].trim()||a[key].length>2400)throw Error('需要简明的'+key);return a[key].trim();};
         if(name==='job_learn'||name==='sales_learn'){
             const observation=field('observation'),nextAction=field('nextAction');
-            const reportId='learning-'+randomUUID();s.learning=[...s.learning,{observation,nextAction,evidence,reportId}].slice(-12);this.save();this.notify('已保存复盘：'+observation,reportId);return {id:reportId,status:'已保存'};
+            const reportId='learning-'+randomUUID();
+            s.learning=[...s.learning,{observation,nextAction,evidence,reportId}].slice(-12);
+            this.save();
+            this.localSteps++;
+            this.notify('已保存复盘：'+observation,reportId);
+            return {id:reportId,status:'已保存'};
         }
         if(!['job_result','job_human','sales_report','sales_ask_human'].includes(name))throw Error('本轮未提供该工具');
         const human=name==='job_human'||name==='sales_ask_human';
@@ -208,13 +222,19 @@ export class AgentJobCycle {
                 ...(body?{body}:{}),
             },
         };
+        const details=a?.result && typeof a.result==='object' && !Array.isArray(a.result) ? a.result : undefined;
+        const fields=this.jobRecord.kind==='research_lead' && !human ? details?.fields : undefined;
+        if (fields!==undefined && (!Array.isArray(fields) || !fields.length))
+            throw Error('线索补全 fields 需为非空数组；仅提交摘要时请省略 fields');
         const result={
             summary:content,
-            details:a?.result&&typeof a.result==='object'&&!Array.isArray(a.result)?a.result:undefined,
+            details,
+            ...(fields!==undefined?{fields}:{}),
             evidence,
             ...(citedKnowledgeIds.length?{cited_knowledge_ids:citedKnowledgeIds,citations:citedKnowledgeIds}:{}),
             ...(this.jobRecord.context?.actionSpec||payload.require_action_nodes===true||citedKnowledgeIds.length?{nodes}:{}),
-            usage:{steps:this.toolSteps},
+            // CRM meters tagged reads and searches on arrival. Only local work and this submission remain.
+            usage:{steps:this.localSteps+1},
             job_kind:this.jobRecord.kind||null,
             learning:s.learning.slice(-3),
         };
@@ -223,7 +243,10 @@ export class AgentJobCycle {
         this.finishedJob=true;this.reported=true;this.asked=human;this.outcome=content;
         const id=String(receipt.approvalId||receipt.recordId||this.job);s.lastReport={id,content,evidence};
         s.status=receipt.pendingApproval?'待 CRM 审批':receipt.status==='人工待办'?'人工待处理':(this.asked?'人工待处理':'待巡查');
-        this.save();this.notify((receipt.pendingApproval?'已提交 CRM 审批：':'已完成 CRM 作业：')+content,id);return receipt;
+        this.save();
+        const status=receipt.status==='已完成'?'已完成 CRM 作业':(receipt.status || '已提交 CRM 作业');
+        this.notify((receipt.pendingApproval?'已提交 CRM 审批':status)+'：'+content,id);
+        return receipt;
     }
 }
 
@@ -272,6 +295,13 @@ export class AgentJobsRuntime {
     private runs=new Map<AgentJobHostPersona,AgentJobCycle | SalesCycle>();
     constructor(private readonly host:AgentJobRuntimeHost) {}
 
+    private markRevoked(persona:AgentJobHostPersona,state:CrmRuntimeState) {
+        if(!this.host.current(persona)||persona.sales!==state)return;
+        const message='CRM 授权已失效，请重新绑定 CRM';
+        persona.sales={...state,token:'',enabled:false,credentialRevoked:true,status:message,lastError:message};
+        this.host.save(persona);
+    }
+
     hasRun(persona:AgentJobHostPersona) { return this.runs.has(persona); }
     cycleFor(persona:AgentJobHostPersona,jobId?:string) {
         const cycle=this.runs.get(persona);
@@ -285,9 +315,15 @@ export class AgentJobsRuntime {
     async sales(owner:string,id:string,input:any) {
         const persona=this.host.get(owner,id),state=persona.sales;
         if (id==='default-persona') throw Error('请使用自定义销售分身');
+        if (input.action==='disconnect') {
+            if (this.host.active(persona)||this.runs.has(persona)||this.checks.has(persona)) throw Error('请等待当前工作结束');
+            delete persona.sales;
+            try { this.host.save(persona); } catch(error) { persona.sales=state;throw error; }
+            return null;
+        }
         if (input.action==='start') {
             if (this.host.active(persona)||this.runs.has(persona)||this.checks.has(persona)) throw Error('请等待当前工作结束');
-            if (state?.pending) throw Error('请先处理已有请示');
+            if (state?.pending && state.token) throw Error('请先处理已有请示');
             const previousJob = state && 'role' in state ? state : undefined;
             const nextJob = agentJobConfiguration(input,previousJob);
             const grants = await salesPermissions(nextJob);
@@ -301,17 +337,36 @@ export class AgentJobsRuntime {
             } else {
                 await verifyAgentJobConnection(nextJob,grants);
             }
-            if (!this.host.current(persona)||persona.sales!==state||this.host.active(persona)||this.checks.has(persona)||this.runs.has(persona)||state?.pending) throw Error('分身状态已改变');
+            if (!this.host.current(persona)||persona.sales!==state||this.host.active(persona)||this.checks.has(persona)||this.runs.has(persona)||(state?.pending && state.token)) throw Error('分身状态已改变');
+            if (state && !state.token) {
+                const same = state.url===next.url && state.crmPersonaId===next.crmPersonaId &&
+                    ('role' in state ? 'role' in next && state.role===next.role : !('role' in next)) && state.campaignId===next.campaignId;
+                if (!same) throw Error('请先断开原 CRM 绑定再连接其他分身');
+                next={...state,token:next.token,credentialId:next.credentialId,expiresAt:next.expiresAt};
+                if(next.credentialRevoked){
+                    delete next.credentialRevoked;
+                    delete next.lastError;
+                    next.enabled=true;next.status=next.pending?'等你决定':'待巡查';next.next=Date.now();
+                }
+            }
             persona.sales=next;
+            try { this.host.save(persona); } catch(error) { persona.sales=state;throw error; }
+            return agentJobView(next);
         } else {
             if (!state) throw Error('尚未开启自主销售');
+            if (!state.token) throw Error(state.credentialRevoked?state.status:credentialUnavailable);
             if (input.action==='pause') {
                 state.enabled=false;state.status='已暂停';
                 if (this.runs.has(persona)) this.host.abort(owner,id);
             } else if (input.action==='resume') {
                 if (state.pending||this.host.active(persona)) throw Error('请先完成请示或当前工作');
-                if ('role' in state) await verifyAgentJobConnection(state);
-                else await verifySalesConnection(state);
+                try {
+                    if ('role' in state) await verifyAgentJobConnection(state);
+                    else await verifySalesConnection(state);
+                } catch(error){
+                    if((error as {status?:number})?.status===401)this.markRevoked(persona,state);
+                    throw error;
+                }
                 if (!this.host.current(persona)||persona.sales!==state||this.host.active(persona)||state.pending) throw Error('分身状态已改变');
                 state.enabled=true;state.next=Date.now();state.status='待巡查';delete state.lastError;
             } else if (input.action==='decide') {
@@ -332,7 +387,7 @@ export class AgentJobsRuntime {
 
     async poll(persona:AgentJobHostPersona,now:number) {
         const state=persona.sales;
-        if (!state?.enabled||state.pending||state.next>now||this.host.active(persona)||this.host.busy(persona.owner,persona.id)||this.checks.has(persona)||this.runs.has(persona)) return;
+        if (!state?.enabled||!state.token||state.pending||state.next>now||this.host.active(persona)||this.host.busy(persona.owner,persona.id)||this.checks.has(persona)||this.runs.has(persona)) return;
         const valid=()=>!this.host.closed()&&this.host.current(persona)&&persona.sales===state&&state.enabled&&!state.pending&&!this.host.active(persona);
         this.checks.add(persona);
         try {
@@ -358,6 +413,7 @@ export class AgentJobsRuntime {
         } catch (error) {
             if (valid()) {
                 this.runs.delete(persona);
+                if((error as {status?:number})?.status===401){this.markRevoked(persona,state);return;}
                 state.lastError=(error as Error).message;
                 const failures=Number(state.consecutiveErrors||0)+1;
                 if (isTransientPollError(error) && failures<=BACKOFF_MINUTES.length) {

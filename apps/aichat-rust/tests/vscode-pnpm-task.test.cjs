@@ -28,15 +28,27 @@ function assertTaskCwd(stdout, cwd) {
 
 function runTask(home, cwd, pathPrefix, zshrc) {
   const zdot = path.join(home, "zdot");
+  const launcher = path.join(home, "vscode-pnpm-task.zsh");
+  const initialPath = pathPrefix ? `${pathPrefix}:/usr/bin:/bin` : "/usr/bin:/bin";
   fs.mkdirSync(cwd, { recursive: true });
   fs.mkdirSync(zdot, { recursive: true });
+  // macOS path_helper runs before the fixture's login profile and can add
+  // host Node and pnpm installations to the interactive PATH.
+  fs.writeFileSync(path.join(zdot, ".zprofile"), 'export PATH="$KEEPWORK_PNPM_FIXTURE_PATH"\n');
   fs.writeFileSync(path.join(zdot, ".zshrc"), zshrc);
-  return spawnSync(zsh, [script, "tauri", "dev"], {
+  // The launcher probes two system install directories independently of PATH.
+  // Point just those probes at empty fixture locations on every host.
+  const globalDirs = /^    "(?:\/opt\/homebrew\/bin|\/usr\/local\/bin)"$/gm;
+  const source = fs.readFileSync(script, "utf8");
+  assert.equal([...source.matchAll(globalDirs)].length, 2);
+  fs.writeFileSync(launcher, source.replace(globalDirs, '    "$HOME/no-system-pnpm"'));
+  return spawnSync(zsh, [launcher, "tauri", "dev"], {
     cwd,
     env: {
       HOME: home,
       ZDOTDIR: zdot,
-      PATH: pathPrefix ? `${pathPrefix}:/usr/bin:/bin` : "/usr/bin:/bin",
+      PATH: initialPath,
+      KEEPWORK_PNPM_FIXTURE_PATH: initialPath,
       TERM: "dumb",
       LANG: "C",
       DEBIAN_PREVENT_KEYBOARD_CHANGES: "1",
@@ -59,6 +71,29 @@ launcherTest("macOS task launcher keeps pnpm already visible to the login shell"
     assert.match(result.stdout, /ARGS=tauri dev/);
     assertTaskCwd(result.stdout, cwd);
     assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /SOURCED/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+launcherTest("macOS task uses pnpm beside a symlinked Node, including for nested commands", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pnpm-task-"));
+  try {
+    const cwd = path.join(home, "work dir");
+    const bin = path.join(home, "Node distribution", "bin");
+    const shims = path.join(home, "shims");
+    const fallback = path.join(home, "fallback");
+    writeExe(path.join(bin, "node"), "#!/bin/sh\nexit 0\n");
+    fs.mkdirSync(shims);
+    fs.symlinkSync(path.join(bin, "node"), path.join(shims, "node"));
+    writeExe(path.join(fallback, "pnpm"), "#!/bin/sh\nexit 42\n");
+    writeExe(path.join(bin, "pnpm"),
+      "#!/bin/sh\nif [ \"$1\" = nested ]; then pwd; exit 0; fi\n" +
+      "printf 'ARGS=%s\\n' \"$*\"\nprintf 'CWD='; exec pnpm nested\n");
+    const result = runTask(home, cwd, "", `export PATH="${shims}:${fallback}:$PATH"\n`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /ARGS=tauri dev/);
+    assertTaskCwd(result.stdout, cwd);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

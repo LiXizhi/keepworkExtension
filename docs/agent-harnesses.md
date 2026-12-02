@@ -117,6 +117,43 @@ Snapshots carry status, thread/turn/item IDs, the last submission ID/state, boun
 requests. Disconnects remove listeners without interrupting execution. No arbitrary
 RPC forwarding or browser-supplied executable commands are accepted.
 
+Rust daemons advertising `agentAccountApi: "codex-profiles-v1"` support named
+Codex accounts. Each named account has a `CODEX_HOME` managed by Codex and
+an independent process. Signing in uses Codex's own authorization flow.
+Profile metadata contains only an opaque ID and a display name. The `default`
+account uses the daemon's existing native CLI environment.
+
+On systems with GrokX installed, the Rust daemon also lists GrokX's registered
+Codex profiles with a `(GrokX)` suffix. It reads account IDs and labels from
+GrokX's `state.db` (or legacy `state.json`) and points Codex directly at
+`<GrokX AppData>/cli-accounts/codex/<id>`. On macOS this AppData directory is
+`~/Library/Application Support/com.chenliao.grokx`. The roster is managed in
+GrokX. Keepwork uses the same CLI sign-in for a listed GrokX profile and leaves
+existing Keepwork profiles and their session bindings in place. The legacy
+Win7 runtime does not discover GrokX profiles.
+
+Keepwork-created profiles remain private to their agent owner and Origin.
+GrokX profiles are native machine accounts, like `default`. Keepwork exposes
+owner- and Origin-scoped references to them. Sessions remain owner-scoped.
+If a GrokX profile disappears, its bound named session reports that the
+account is unavailable.
+
+| Endpoint | Request / result |
+| --- | --- |
+| `GET /agents/codex/accounts` | `{accounts: [{id, name}]}` including `default` |
+| `POST /agents/codex/accounts` | `{name}` creates a named account and returns `{id, name}` |
+| `POST /agents/codex/accounts/:id/login` | `{}` starts authorization for this account and returns `{url}` |
+| `GET /agents/backends?backend=codex&accountId=:id` | Native readiness and models for that account; named responses echo `accountId` |
+| `POST /agents/account-sessions` or `POST /agents/account-approval-sessions` | Existing create payload with required named `accountId`; same approval rules |
+| `/agents/account-sessions/:id` and its `turns`, `approval-turns`, `image-turns`, `approval-image-turns`, `respond`, `interrupt`, and `events` paths | Existing owned session contracts for the stored account |
+
+The stored account is immutable on a native session. Switching the visible
+chat starts a new native execution context on its next send, with conversation
+history provided as context. Other chats continue with their own accounts.
+Dedicated named paths let clients reject a downgrade before attempting a
+mutation with different account semantics. Legacy default session routes
+and the default native history browser remain available.
+
 The picker uses targeted backend queries. The unfiltered endpoint remains an
 explicit all-provider diagnostic and can wait for a slow provider's handshake.
 For ACP model discovery, targeted queries accept `cwd` and `conversationId` before
@@ -142,6 +179,44 @@ platform selection. A busy status alone does not discard a card click. Only
 duplicate clicks on the current pending selection are coalesced; switching away
 and back gives the last selection priority, and closing the picker cancels its
 pending selection without cancelling native work.
+
+### OpenCode custom API
+
+In the AIChat platform picker, open the OpenCode gear and choose **自定义 API**.
+Enter a provider name, an OpenAI Chat Completions base URL and the API key, then
+fetch the provider catalog and check the models to use. For OpenRouter, use
+`https://openrouter.ai/api/v1` and the full model ID including its namespace.
+The first checked model is the default; after saving, select any saved model in
+a new OpenCode conversation. A model ID can also be added manually when the
+service exposes no catalog.
+
+Node and Rust advertise `opencodeConfigApi: "openai-compatible-v1"` and
+`opencodeModelCatalogApi: "openai-models-v1"` in `/health`. The guarded
+`/agents/opencode/config` route supports GET, PATCH and DELETE. PATCH accepts
+`{name, baseUrl, models, apiKey?}`; legacy clients may send a single `model`
+instead of `models`. Enter a new key when changing the Base URL. The daemon
+stores one local provider per OS user and returns only metadata. Saving does not
+send an inference request.
+
+`POST /agents/opencode/models` accepts `{baseUrl, apiKey?}` and performs the
+provider request server-side, so the key never reaches a cross-origin browser
+request. Omitting `apiKey` reuses the saved key for the same Base URL. It returns
+`{version: 1, status, models: [{id, name?}], message?}` where `status` is `ok`,
+`empty`, `auth`, `unreachable`, `timeout` or `error`; a missing key is a 400 with
+`code: "AUTH_REQUIRED"`. Nothing is saved.
+
+The selected list is persisted in `opencode-provider-v2.json`, while the legacy
+`opencode-provider-v1.json` keeps the first model as `model`. Older daemons only
+read and rewrite v1, so a downgraded daemon collapses the provider to that one
+model; the newer daemon accepts v2 only when it still describes the same
+provider as v1.
+
+New AIChat clients opt into managed model discovery with
+`includeManagedOpenCode=1` on the targeted backend query. Ordinary OpenCode
+requests retain native discovery and defaults. The daemon supplies the provider
+to the native CLI for the explicitly selected managed model. Live sessions
+retain their process configuration. If a removed or changed provider is
+needed after a process restart, start a new conversation with the current model.
 
 Installation discovery, protocol connection, authentication and successful turns
 are separate observations. An inventory-only response uses `probe: "executable"`

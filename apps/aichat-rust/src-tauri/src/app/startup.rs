@@ -45,8 +45,22 @@ use std::time::Duration;
 use tauri::image::Image;
 use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
-    Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
+
+pub(super) fn handle_new_window(
+    url: &url::Url,
+    dev_url: Option<&str>,
+    open_browser: impl FnOnce(&str) -> Result<(), String>,
+) -> NewWindowResponse<tauri::Wry> {
+    if allowed_in_app_popup(url.as_str(), dev_url) {
+        return NewWindowResponse::Allow;
+    }
+    if let Err(err) = open_browser(url.as_str()) {
+        eprintln!("open external window failed: {err}");
+    }
+    NewWindowResponse::Deny
+}
 
 fn local_source_startup_warning(error: &str, fallback_entry: &str) -> String {
     let origin = url::Url::parse(fallback_entry)
@@ -327,9 +341,11 @@ pub fn run() {
         local_model_supervisor,
         updates,
         pet: Arc::new(PetController::new(pet_prefs_path)),
+        pet_camera_view: Mutex::new(None),
         pet_approval_return: Mutex::new(None),
         pet_audio: Arc::new(pet_audio::PetAudioRelay::default()),
         remote_voice: Arc::new(crate::remote_voice::RemoteVoice::new(&profile_dir)),
+        remote_demo: Default::default(),
         pet_menu: pet_menu::Session::default(),
         dev_server: Mutex::new(initial_dev_srv),
         entry_url: Mutex::new(initial_entry),
@@ -368,6 +384,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(Arc::clone(&core))
         .manage(super::screenshot::ScreenshotAccess::default())
+        .manage(Arc::new(super::bumi::Control::default()))
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
@@ -411,6 +428,21 @@ pub fn run() {
             core_for_setup.remote_voice.set_recording_focus(move || {
                 super::pet_host::focus_pet_for_remote_voice(&pet_app)
             });
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                let bumi_app = app_handle.clone();
+                core_for_setup.remote_voice.set_bumi_target(move |pressed, source| {
+                    super::bumi::remote_input::bind_voice(&bumi_app, pressed, source)
+                });
+            }
+            let key_activity_app = app_handle.clone();
+            core_for_setup.remote_voice.set_key_activity_callback(move |activity| {
+                let _ = key_activity_app.emit_to(
+                    "remote-voice",
+                    "aichat-desktop:remote-voice-keys",
+                    activity,
+                );
+            });
             #[cfg(windows)]
             crate::remote_voice::home_windows::install();
             let back_app = app_handle.clone();
@@ -423,7 +455,7 @@ pub fn run() {
                 // expired or disconnected input without clearing another app.
                 main_window::run_on_window_thread(&back_app, move || {
                     let active = pressed.elapsed() < Duration::from_secs(1)
-                        && handle.state::<Arc<AppCore>>().remote_voice.current(generation);
+                        && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed);
                     let routed = if active { super::pet_host::route_remote_back(&handle) } else { Ok(true) };
                     let _ = done.send(routed);
                 }).map_err(|e| e.to_string())?;
@@ -432,7 +464,7 @@ pub fn run() {
                 #[cfg(any(target_os = "macos", windows))]
                 {
                     let voice = back_app.state::<Arc<AppCore>>().remote_voice.clone();
-                    if super::remote_voice_host::clear_main_composer(&back_app, pressed, move || voice.current(generation))? {
+                    if super::remote_voice_host::clear_main_composer(&back_app, pressed, move || voice.input_allowed(generation, pressed))? {
                         return Ok(BackRoute::MainComposer);
                     }
                 }
@@ -444,7 +476,7 @@ pub fn run() {
                 let pressed = std::time::Instant::now();
                 let _ = main_window::run_on_window_thread(&home_app, move || {
                     if pressed.elapsed() < Duration::from_secs(1)
-                        && handle.state::<Arc<AppCore>>().remote_voice.current(generation)
+                        && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed)
                     {
                         main_window::toggle_remote_home(&handle);
                     }
@@ -535,10 +567,12 @@ pub fn run() {
                 // Finished can arrive after the new page has published its pet
                 // snapshot, so it must leave that state intact.
                 if payload.event() == PageLoadEvent::Started {
+                    core_for_page_load.pet_camera_view.lock().unwrap().take();
                     core_for_page_load.remote_voice.dialogue.exit("navigation");
                     super::remote_phone_view::sync(window.app_handle());
                     core_for_page_load.pet_approval_return.lock().unwrap().take();
                     core_for_page_load.launch_intents.lock().unwrap().invalidate_document();
+                    super::bumi::chat::invalidate_main(window.app_handle());
                     #[cfg(any(target_os = "macos", windows))]
                     super::browser_surface::reset(&window);
                     if let Some(identity) = core_for_page_load.pet_audio.reset_page() {
@@ -554,17 +588,7 @@ pub fn run() {
                 }
             })
             .on_new_window(move |url, _features| {
-                let dev_url = core_for_popup.current_dev_url();
-                if allowed_in_app_popup(url.as_str(), dev_url.as_deref()) {
-                    // Login popups (Google / Feishu / DingTalk) need window.opener
-                    // and the /sso callback to complete inside the app.
-                    NewWindowResponse::Allow
-                } else {
-                    if let Err(err) = open_in_system_browser(url.as_str()) {
-                        eprintln!("open external window failed: {err}");
-                    }
-                    NewWindowResponse::Deny
-                }
+                handle_new_window(&url, core_for_popup.current_dev_url().as_deref(), open_in_system_browser)
             });
 
             #[cfg(target_os = "macos")]
@@ -724,12 +748,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            super::bumi::bumi_control,
+            super::bumi::chat::desktop_bumi_classroom,
+            super::bumi::chat::bumi_chat_handoff,
+            super::bumi::remote_input::bumi_remote_input,
             super::browser_surface::desktop_browser_surface,
             super::screenshot::desktop_capture_screenshot,
             super::screenshot::desktop_get_screenshot_permission,
             super::screenshot::desktop_set_screenshot_permission,
             super::pet_approval::desktop_return_to_pet_after_approval,
             super::pet_approval::desktop_reveal_pet_approval,
+            super::remote_phone_view::desktop_present_pet_camera,
             main_window::desktop_page_connection_status,
             main_window::desktop_retry_page_connection,
             main_window::desktop_page_connection_attempt,
@@ -745,6 +774,7 @@ pub fn run() {
             commands::desktop_install_git,
             commands::desktop_roots,
             commands::desktop_pick_folder,
+            super::markdown_export::desktop_save_markdown_export,
             commands::desktop_default_brain_folder,
             commands::desktop_revoke_folder,
             commands::desktop_file,
@@ -763,6 +793,8 @@ pub fn run() {
             updates_window::updates_window_apply_mcp,
             updates_window::updates_window_apply_desktop,
             super::remote_voice_host::remote_voice_status,
+            super::remote_voice_host::remote_voice_set_demo_mode,
+            super::remote_voice_host::remote_voice_enter_demo,
             super::remote_dialogue::remote_voice_dialogue_closed,
             super::remote_voice_host::remote_voice_start,
             super::remote_voice_host::remote_voice_stop,
@@ -813,6 +845,7 @@ pub fn run() {
                     }
                 }
                 if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+                    core_for_events.remote_demo.stop(&voice);
                     voice.shutdown();
                 }
             });

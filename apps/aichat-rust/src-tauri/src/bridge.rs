@@ -157,6 +157,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   const allowedHostCommands = new Set(bootstrap.hostCommands || []);
   const capabilities = Object.freeze({{
     files: true,
+    markdownExportVersion: 1,
     terminal: true,
     defaultBrainFolder: true,
     gitSetup: true,
@@ -167,7 +168,8 @@ pub fn build_main_window_init_script_with_launch_capability(
     petDictationAudioVersion: 1,
     petVoiceAudioVersion: 1,
     startupSignIn: true,
-    ...(launchEnabled && ["darwin", "win32"].includes(bootstrap.platform) ? {{ desktopScreenshotVersion: 1 }} : {{}}),
+    ...(launchEnabled && ["darwin", "win32"].includes(bootstrap.platform) ? {{ desktopScreenshotVersion: 1, bumiClassroomVersion: 1, bumiCountedWalkVersion: 1, bumiWalkIntentVersion: 1 }} : {{}}),
+    ...(launchEnabled && bootstrap.platform === "darwin" ? {{ petCameraPresentationVersion: 1 }} : {{}}),
     ...(launchEnabled ? {{ launchIntents: true, petApprovalRevealVersion: 1, petApprovalReturnVersion: 1 }} : {{}}),
     ...(["darwin", "win32"].includes(bootstrap.platform) ? {{ browserSurfaceVersion: 1, remoteDialogueVersion: 1, remotePhoneVersion: 1, remotePhoneCaptionVersion: 1, remotePhoneActivityVersion: 1 }} : {{}}),
     ...(bootstrap.platform === "darwin" ? {{ browserSurfaceViewportVersion: 1, browserSurfaceScaleVersion: 1 }} : {{}}),
@@ -177,6 +179,16 @@ pub fn build_main_window_init_script_with_launch_capability(
     const bridge = Object.freeze({{
       version: 1,
       capabilities,
+      ...(capabilities.petCameraPresentationVersion === 1 ? {{
+        presentPetCamera: (active) => invokeLaunch("desktop_present_pet_camera", {{ active }}),
+      }} : {{}}),
+      ...(capabilities.bumiClassroomVersion === 1 ? {{
+        bumiClassroom: async (request) => {{
+          const result = await invokeLaunch("desktop_bumi_classroom", {{ request }});
+          if (!launchLive) throw new Error("Classroom document is no longer active");
+          return result;
+        }},
+      }} : {{}}),
       ...(capabilities.desktopScreenshotVersion === 1 ? {{
         captureScreenshot: async () => {{
           const shot = await invokeLaunch("desktop_capture_screenshot");
@@ -222,6 +234,7 @@ pub fn build_main_window_init_script_with_launch_capability(
       installGit: () => invoke("desktop_install_git"),
       roots: () => invoke("desktop_roots"),
       pickFolder: () => invoke("desktop_pick_folder"),
+      saveMarkdownExport: (fileName, data) => invoke("desktop_save_markdown_export", {{ fileName, data }}),
       defaultBrainFolder: (prepare = false) => invoke("desktop_default_brain_folder", {{ prepare: !!prepare }}),
       revokeFolder: (rootId) => invoke("desktop_revoke_folder", {{ rootId: String(rootId || "") }}),
       file: (op, args = {{}}) => invoke("desktop_file", {{ op: String(op || ""), args: args || {{}} }}),
@@ -277,7 +290,7 @@ pub fn build_main_window_init_script_with_launch_capability(
         justify-content: space-between;
         box-sizing: border-box;
         padding: 0 145px 0 10px;
-        font: 12px/1 system-ui, -apple-system, sans-serif;
+        font: 14px/1.4 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         color: var(--chrome-text, #1a1a2e);
         background: var(--chrome-bg, #f2f3f7);
         user-select: none;
@@ -296,9 +309,9 @@ pub fn build_main_window_init_script_with_launch_capability(
       }}
       :host([data-platform="darwin"]) {{ padding-left: 80px; padding-right: 0; }}
       .left, .center, .right {{ display: flex; align-items: center; min-width: 0; height: 100%; }}
-      .left {{ gap: 2px; }}
+      .left {{ flex: none; gap: 2px; }}
       .right {{ flex: 1; height: 100%; }}
-      .center {{ position: absolute; left: 50%; transform: translateX(-50%); gap: 8px; max-width: calc(100% - 360px); }}
+      .center {{ position: absolute; left: 50%; transform: translateX(-50%); gap: 8px; max-width: calc(100% - 448px); }}
       .icon {{ width: 18px; height: 18px; margin-left: 12px; margin-right: 2px; flex: none; pointer-events: none; display: block; line-height: 0; transform: none; object-fit: contain; }}
       button {{
         all: unset;
@@ -316,9 +329,14 @@ pub fn build_main_window_init_script_with_launch_capability(
       }}
       button:hover, button[aria-expanded="true"] {{ background: var(--chrome-hover, #e2e6ef); }}
       .title {{ font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-      @media (max-width: 850px) {{ .title {{ display: none; }} }}
-      .address {{ padding: 5px 10px; height: 24px; border-radius: 4px; color: var(--chrome-address, #4a4a5a); background: var(--chrome-pill, #e2e6ef); white-space: nowrap; }}
-      .refresh {{ width: 28px; height: 28px; padding: 0; }}
+      @media (max-width: 850px) {{
+        :host {{ column-gap: 8px; }}
+        .title {{ display: none; }}
+        .center {{ position: static; transform: none; max-width: none; margin-inline: auto; }}
+        .right {{ display: none; }}
+      }}
+      .address {{ display: block; min-width: 0; padding: 0 10px; height: 24px; border-radius: 4px; color: var(--chrome-address, #4a4a5a); background: var(--chrome-pill, #e2e6ef); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+      .refresh {{ flex: none; width: 28px; height: 28px; padding: 0; }}
       .refresh svg {{ width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }}
 .window-controls{{
   position:absolute;
@@ -345,6 +363,13 @@ pub fn build_main_window_init_script_with_launch_capability(
   stroke:currentColor;
   stroke-width:1.2;
   pointer-events:none;
+}}
+@media (max-width:480px){{
+  :host(:not([data-platform="darwin"])){{padding:0 82px 0 6px;}}
+  :host(:not([data-platform="darwin"])) .address{{display:none;}}
+  .icon{{margin-left:4px;}}
+  .left .menu-heading{{padding-inline:5px;}}
+  .window-controls button{{width:26px;}}
 }}
     `;
 
@@ -473,7 +498,30 @@ pub fn build_main_window_init_script_with_launch_capability(
 
     const offsetStyle = document.createElement("style");
     offsetStyle.id = "keepwork-desktop-offset";
-    offsetStyle.textContent = "body {{ height: calc(100vh - 34px) !important; transform: translateY(34px); }} .app-shell {{ height: calc(100vh - 34px) !important; }}";
+    // Keep viewport coordinates for anchored menus and reserve space for the fixed onboarding views.
+    // The wizard header is absolutely positioned inside .bo-main, so shifting the
+    // overlay alone still leaves its "×" under the fixed title bar; offset the
+    // header band by the title bar height as well.
+    offsetStyle.textContent = `body {{ height: calc(100vh - 34px) !important; margin-top: 34px !important; position: relative; }}
+      .app-shell {{ height: calc(100vh - 34px) !important; }}
+      .brain-onboarding, #chatSidePanel.chat-side-onboarding-mode, .image-viewer, .workspace-git-overlay,
+      #aichatGlobalSettingsModal {{ top: 34px !important; }}
+      #aichatGlobalSettingsModal > .gs-box {{
+        display: flex;
+        flex-direction: column;
+        max-height: calc(100% - 24px) !important;
+      }}
+      #aichatGlobalSettingsModal > .gs-box > :not(.gs-body) {{ flex-shrink: 0; }}
+      #aichatGlobalSettingsModal > .gs-box > .gs-body {{ min-height: 0; }}
+      .image-viewer > .image-viewer-close {{ position: absolute; }}
+      .brain-onboarding .bo-main > header {{ top: calc(12px + 34px) !important; }}
+      .brain-onboarding .bo-main > header > .bo-close, .brain-onboarding .bo-main > header > .bo-btn {{ position: relative; z-index: 1; }}
+      /* Center the native dialog in the area below the title bar, preserving both gutters. */
+      .chat-changes-dialog {{
+        top: 34px !important;
+        max-height: calc(100% - 34px - 2 * var(--chat-changes-inset, 0px)) !important;
+      }}
+      .chat-changes-dialog::backdrop {{ top: 34px !important; }}`;
     if (document.head && !document.getElementById("keepwork-desktop-offset")) {{
       document.head.appendChild(offsetStyle);
     }}
@@ -529,6 +577,8 @@ mod tests {
         assert!(script.contains("Object.freeze"));
         assert!(script.contains("reportStartupSignIn"));
         assert!(script.contains("defaultBrainFolder"));
+        assert!(script.contains("markdownExportVersion: 1"));
+        assert!(script.contains("saveMarkdownExport: (fileName, data) => invoke(\"desktop_save_markdown_export\", { fileName, data })"));
         assert!(script.contains("checkUpdates"));
         assert!(script.contains("installUpdate"));
     }

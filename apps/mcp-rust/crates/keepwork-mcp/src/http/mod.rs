@@ -147,11 +147,23 @@ impl AppState {
         );
         caps.insert("agentSessionApi".into(), serde_json::json!("v1"));
         caps.insert("agentInventoryApi".into(), serde_json::json!("v1"));
+        caps.insert(
+            "agentAccountApi".into(),
+            serde_json::json!("codex-profiles-v1"),
+        );
         caps.insert("agentContextApi".into(), serde_json::json!("v1"));
         caps.insert("agentModeApi".into(), serde_json::json!("v1"));
         caps.insert("agentApprovalApi".into(), serde_json::json!("codex-v1"));
         caps.insert("agentImageTurnApi".into(), serde_json::json!("v1"));
         caps.insert("claudeConfigApi".into(), serde_json::json!("profiles-v1"));
+        caps.insert(
+            "opencodeConfigApi".into(),
+            serde_json::json!("openai-compatible-v1"),
+        );
+        caps.insert(
+            "opencodeModelCatalogApi".into(),
+            serde_json::json!("openai-models-v1"),
+        );
         // Editor-model surfaces and non-Codex history stay unadvertised.
         caps
     }

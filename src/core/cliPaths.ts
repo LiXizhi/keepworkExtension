@@ -10,6 +10,10 @@ function isDirectory(dir: string): boolean {
     try { return fs.statSync(dir).isDirectory(); } catch { return false; }
 }
 
+function npmPrefix(): string {
+    return process.env.npm_config_prefix || process.env.NPM_CONFIG_PREFIX || '';
+}
+
 function versionPrefixes(): string[] {
     const home = os.homedir();
     const roots: Array<[string, string]> = [
@@ -33,7 +37,7 @@ function versionPrefixes(): string[] {
 function npmGlobalPrefixes(): string[] {
     const prefixes: string[] = [];
     if (process.env.APPDATA) prefixes.push(path.join(process.env.APPDATA, 'npm'));
-    const custom = process.env.npm_config_prefix;
+    const custom = npmPrefix();
     if (custom && path.isAbsolute(custom)) prefixes.push(custom);
     const nvmHome = process.env.NVM_HOME;
     for (const dir of [process.env.NVM_SYMLINK, process.env.ProgramFiles]) {
@@ -54,6 +58,7 @@ function npmGlobalPrefixes(): string[] {
 /** Directories that may hold globally installed executables. */
 export function cliSearchDirs(): string[] {
     const home = os.homedir();
+    const prefix = npmPrefix();
     const dirs = [
         process.env.KEEPWORK_CLI_BIN || '',
         path.join(home, '.local', 'bin'),
@@ -67,6 +72,7 @@ export function cliSearchDirs(): string[] {
         '/usr/local/bin',
         ...versionPrefixes().map(prefix => path.join(prefix, 'bin')),
         ...(process.platform === 'win32' ? npmGlobalPrefixes() : []),
+        ...(prefix && process.platform !== 'win32' ? [path.join(prefix, 'bin')] : []),
     ];
     return dirs.filter(dir => dir && isDirectory(dir));
 }
@@ -74,6 +80,7 @@ export function cliSearchDirs(): string[] {
 /** `node_modules` parents of global installs (npm prefixes and version managers). */
 export function globalModuleDirs(): string[] {
     const home = os.homedir();
+    const prefix = npmPrefix();
     const dirs = [
         ...(process.env.APPDATA ? [path.join(process.env.APPDATA, 'npm')] : []),
         path.join(home, '.npm-global', 'lib'),
@@ -81,8 +88,16 @@ export function globalModuleDirs(): string[] {
         '/opt/homebrew/lib',
         ...versionPrefixes().map(prefix => path.join(prefix, 'lib')),
         ...(process.platform === 'win32' ? npmGlobalPrefixes() : []),
+        ...(prefix ? [prefix, path.join(prefix, 'lib')] : []),
     ];
-    return dirs.filter(dir => dir && isDirectory(dir));
+    // Windows npm puts node_modules beside its PATH shims; POSIX npm puts it
+    // in ../lib relative to the bin directory. Never execute a .cmd/.ps1 shim:
+    // the channel resolves the package's native binary beneath these roots.
+    for (const dir of [...(process.env.PATH || process.env.Path || '').split(path.delimiter), ...cliSearchDirs()]) {
+        if (!path.isAbsolute(dir)) continue;
+        dirs.push(dir, path.join(path.dirname(dir), 'lib'));
+    }
+    return [...new Set(dirs)].filter(dir => path.isAbsolute(dir) && isDirectory(dir));
 }
 
 // npm installs CLIs as `#!/usr/bin/env node` shims. A GUI-launched daemon has

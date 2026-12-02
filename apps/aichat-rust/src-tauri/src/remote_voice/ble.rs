@@ -353,10 +353,12 @@ async fn with_idle_buttons<T>(
     tokio::pin!(work);
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut key_changes = super::buttons::activity_changes();
     loop {
         tokio::select! {
             biased;
             output = &mut work => return output,
+            _ = key_changes.changed() => service.dispatch_idle_buttons(generation),
             _ = tick.tick() => service.dispatch_idle_buttons(generation),
         }
     }
@@ -449,6 +451,7 @@ const MAX_PENDING_CHUNKS: usize = 16_000 * 60 / CHUNK_SAMPLES;
 
 struct Recognition {
     work: RecognitionWork,
+    bumi: Option<super::BumiDelivery>,
     audio: Option<tokio::sync::mpsc::Sender<Vec<i16>>>,
     feedback: Option<std::sync::Arc<RecordingFeedback>>,
     stream_started: bool,
@@ -459,10 +462,18 @@ struct Recognition {
 }
 
 impl Recognition {
-    fn start(target: RecordingTarget, cancel: watch::Receiver<bool>, speech: std::sync::Arc<asr::SpeechConnection>) -> Self {
-        Self::with_transcriber(target, move |pcm, preview| {
+    fn start(
+        bumi: Option<super::BumiDelivery>,
+        editor_target: impl FnOnce() -> RecordingTarget,
+        cancel: watch::Receiver<bool>,
+        speech: std::sync::Arc<asr::SpeechConnection>,
+    ) -> Self {
+        let target = if bumi.is_some() { Ok(None) } else { editor_target() };
+        let mut job = Self::with_transcriber(target, move |pcm, preview| {
             Box::pin(async move { speech.transcribe(pcm, cancel, preview).await })
-        })
+        });
+        job.bumi = bumi;
+        job
     }
     fn with_transcriber(
         target: RecordingTarget,
@@ -483,9 +494,27 @@ impl Recognition {
             });
             recognize_for_focus(focus, stream, move |pcm| transcribe(pcm, preview)).await
         };
-        Self { work: Box::pin(work), audio: Some(audio), feedback, stream_started: false, received_audio: false,
+        Self { work: Box::pin(work), bumi: None, audio: Some(audio), feedback, stream_started: false, received_audio: false,
             released: false, interrupted: None, result: None }
     }
+    fn live_status(&self, phase: &'static str) -> (&'static str, &str) {
+        match self.result.as_ref() {
+            Some(Err(RecognitionError::Focus(message))) => ("input-blocked", message),
+            Some(Err(RecognitionError::Cloud(message))) => ("cloud-error", message),
+            _ => (phase, ""),
+        }
+    }
+
+    fn set_result(&mut self, result: Result<String, RecognitionError>) {
+        if matches!(result, Err(RecognitionError::Focus(_) | RecognitionError::Cloud(_))) {
+            if let Some(owner) = self.feedback.take() {
+                (owner.notify)(RecordingPhase::Preview(String::new()));
+                // Dropping the feedback also ends the pet indicator for this press.
+            }
+        }
+        self.result = Some(result);
+    }
+
     // Report recording only after actual decoded PCM arrives. A stream-start
     // notification by itself is possible even when a waking mic sends no audio.
     fn enqueue(&mut self, pcm: Vec<i16>) -> bool {
@@ -549,15 +578,65 @@ async fn confirm_composer(focus: RecordingFocus) -> Result<(), RecognitionError>
     }
     Ok(())
 }
+
+fn deliver_bumi_result(
+    deliver: &super::BumiDelivery,
+    result: Result<String, RecognitionError>,
+) -> (&'static str, String) {
+    let (status, message) = match result {
+        Ok(text) if text.trim().is_empty() => return ("ready", String::new()),
+        Ok(text) if text.encode_utf16().take(121).count() > 120 || text.contains('\0') => {
+            ("input-blocked", "请重新说一句简短的 Bumi 指令。".to_owned())
+        }
+        Ok(text) => return match deliver(Ok(text.trim())) {
+            Ok(()) => ("ready", String::new()),
+            Err(error) => ("input-blocked", error),
+        },
+        Err(RecognitionError::Partial(_, _) | RecognitionError::Cloud(_)) => {
+            ("cloud-error", "未能完整识别 Bumi 指令，请重新按住语音键说一次。".into())
+        }
+        Err(RecognitionError::Focus(error)) => ("input-blocked", error),
+    };
+    let _ = deliver(Err(&message));
+    (status, message)
+}
+
+#[cfg(target_os = "macos")]
+async fn only_connected_bumi_voice_source(adapter: &Adapter, source: &PeripheralId) -> bool {
+    // HID reports hardware identity, CoreBluetooth reports UUIDs. There is
+    // no public MAC-to-UUID mapping. The connected RC003 exposes ATVV, so
+    // only accept a unique system-wide ATVV result matching the actual press.
+    let options = RetrievePeripheralsOptions { identifiers: None, services: Some(vec![SERVICE]) };
+    let Ok(Ok(connected)) = timeout(Duration::from_secs(2), adapter.retrieve_peripherals(options)).await else {
+        return false;
+    };
+    same_voice_source_only(source, connected.iter().map(|device| device.id()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn same_voice_source_only<T: PartialEq>(source: &T, connected: impl IntoIterator<Item = T>) -> bool {
+    let mut found = false;
+    for candidate in connected {
+        if candidate != *source { return false; }
+        found = true;
+    }
+    found
+}
 fn cancel_utterance(ptt: &mut Ptt, recognition: &mut Option<Recognition>) {
     // Drop the owned socket lease and upload future before clearing the current input.
     *recognition = None;
     ptt.cancel_current();
 }
 fn handle_record_control(
-    data: &[u8], now: Instant, dialogue: &std::sync::Arc<super::dialogue::Dialogue>,
+    data: &[u8], now: Instant, dialogue: &std::sync::Arc<super::dialogue::Dialogue>, bumi: bool,
     gesture: &mut RecordGesture, ptt: &mut Ptt, recognition: &mut Option<Recognition>,
 ) -> Result<Vec<Action>, String> {
+    if bumi {
+        // Keep the remote microphone for Bumi even if a desktop call is open.
+        // Two short robot commands must never become a phone double-tap.
+        *gesture = RecordGesture::default();
+        return ptt.control(data);
+    }
     // Firmware can report a press twice (request + stream start),
     // or release before the first audio frame arrives.
     match gesture.control(data, now, dialogue.active()) {
@@ -664,6 +743,7 @@ async fn connection(
     // the last successfully negotiated device across reconnects and service restarts.
     static LAST_VALIDATED: std::sync::Mutex<Option<PeripheralId>> = std::sync::Mutex::new(None);
     let device_id = peripheral.id();
+    let voice_source = device_id.to_string();
     let chars = peripheral.characteristics();
     service.set_diagnostic(generation, gatt::report(&device_id.to_string(), &peripheral.services(), &chars));
     let gatt::Channels { tx, control, audio } = gatt::channels(&chars).ok_or_else(|| {
@@ -681,14 +761,20 @@ async fn connection(
         )?;
         write(peripheral, &tx, GET_CAPS, cancel).await
     };
+    let setup_mode = *service.demo_mode.borrow();
     let mut startup_target = None;
+    let mut bumi_press = None;
+    let mut startup_press_bound = false;
     let mut stop = cancel.clone();
     let negotiation = tokio::select! {
         biased;
         _ = cancelled(&mut stop) => return Ok(()),
-        result = with_idle_buttons(service, generation, startup::negotiate(&mut notifications, setup, || {
+        result = with_idle_buttons(service, generation, startup::negotiate(&mut notifications, setup, |at| {
+            if setup_mode.active || *service.demo_mode.borrow() != setup_mode { return; }
             service.update(generation, "preparing-microphone", "", None);
-            if !service.dialogue.active() {
+            startup_press_bound = true;
+            bumi_press = service.bumi_target_at(at, &voice_source);
+            if bumi_press.is_none() && !service.dialogue.active() {
                 startup_target = Some(service.prepare_recording_focus(generation));
             }
         })) => result,
@@ -714,9 +800,28 @@ async fn connection(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut health_ticks = 0;
     let mut cleared_at = None;
+    let mut demo_mode = setup_mode;
+    let mut demo_changes = service.demo_mode.subscribe();
+    let mut key_changes = super::buttons::activity_changes();
+    let mut voice_pressed = false;
+    let mut demo_press = false;
     loop {
+        let latest_mode = *demo_changes.borrow_and_update();
+        if latest_mode != demo_mode {
+            demo_mode = latest_mode;
+            let had_target = startup_target.take().is_some();
+            let was_recognizing = recognition.is_some();
+            demo_press |= voice_pressed;
+            gesture = RecordGesture::default();
+            cancel_utterance(&mut ptt, &mut recognition);
+            if had_target || was_recognizing {
+                service.update(generation, "ready", "", None);
+            }
+        }
         service.dispatch_home(generation);
-        if super::dialogue::take_ok() { service.dialogue.record("ok"); }
+        if super::dialogue::take_ok() && !service.demo_mode.borrow().active {
+            service.dialogue.record("ok");
+        }
         if service.poll_clear(generation) {
             cleared_at = Some(Instant::now());
             startup_target.take();
@@ -728,6 +833,8 @@ async fn connection(
         tokio::select! {
             biased;
             _=cancelled(&mut stop)=>return Ok(()),
+            _=demo_changes.changed()=>continue,
+            _=key_changes.changed()=>continue,
             event=events.next()=>match event {
                 Some(CentralEvent::DeviceDisconnected(id)) if id==peripheral.id()=>return Err(Failure::temporary("遥控器蓝牙已断开，将重新连接；上一段录音不会重发。")),
                 Some(CentralEvent::StateUpdate(CentralState::PoweredOff))=>return Err(Failure::temporary("蓝牙已关闭，请开启后重新连接。")),
@@ -739,10 +846,11 @@ async fn connection(
                 else { pending().await }
             }=>{
                 if let Some(job) = &mut recognition {
-                    if result.is_err() {
-                        if let Some(owner) = &job.feedback { (owner.notify)(RecordingPhase::Preview(String::new())); }
+                    job.set_result(result);
+                    if matches!(job.result, Some(Err(_))) {
+                        let (state, error) = job.live_status("transcribing");
+                        service.update(generation, state, error, None);
                     }
-                    job.result = Some(result);
                 }
             },
             _=heartbeat.tick()=>{
@@ -753,7 +861,17 @@ async fn connection(
                     cancel_utterance(&mut ptt,&mut recognition);
                     service.clear(generation);
                 }
-                if ptt.open_timed_out() || ptt.expired() {
+                if ptt.preparation_timed_out() {
+                    let reason = "未收到足够的遥控器音频，正在重新连接语音通道；请松开语音键后重试。";
+                    service.update(generation, "reconnecting", reason, None);
+                    if let Some(owner) = recognition.as_ref().and_then(|job| job.feedback.as_ref()) {
+                        (owner.notify)(RecordingPhase::NoAudio);
+                    }
+                    let close = ptt.abort();
+                    write(peripheral, &tx, &close, cancel).await?;
+                    return Err(Failure::temporary(reason));
+                }
+                if ptt.expired() {
                     if let Some(tail) = ptt.interrupt_capture() {
                         let Some(job) = &mut recognition else { return Err(Failure::temporary("录音状态失效，请重新按键。")); };
                         job.enqueue(tail);
@@ -761,12 +879,6 @@ async fn connection(
                         job.interrupted = Some(message.into());
                         job.audio.take();
                         service.update(generation, "recording-limit", message, None);
-                    } else {
-                        if let Some(owner) = recognition.as_ref().and_then(|job| job.feedback.as_ref()) {
-                            (owner.notify)(RecordingPhase::NoAudio);
-                        }
-                        let close=ptt.abort(); write(peripheral,&tx,&close,cancel).await?;
-                        return Err(Failure::temporary("遥控器未开始传输音频，正在重新连接语音通道；请松开语音键后重试。"));
                     }
                 }
                 health_ticks+=1;
@@ -776,12 +888,31 @@ async fn connection(
                 if let Some(item) = backlog.pop() { Ok(item) } else { notifications.next().await }
             } => {
                 let TimedNotification { packet: notification, at } = received?;
+                let discard_demo = demo_press || service.demo_mode.borrow().blocks(at);
+                if notification.uuid == CONTROL {
+                    let edge = match notification.value.as_slice() {
+                        [0x08 | 0x10, ..] | [0x04 | 0x11, _, 2, _, ..] => Some(true),
+                        [0x00 | 0x13, ..] => Some(false),
+                        _ => None,
+                    };
+                    if let Some(pressed) = edge {
+                        if pressed && !voice_pressed {
+                            if !std::mem::take(&mut startup_press_bound) {
+                                bumi_press = if discard_demo { None } else { service.bumi_target_at(at, &voice_source) };
+                            }
+                        }
+                        voice_pressed = pressed;
+                        demo_press = pressed && discard_demo;
+                        service.update_key_activity(generation, Some(pressed));
+                    }
+                }
                 let actions=if notification.uuid==CONTROL {
                     if !service.current(generation) { return Ok(()); }
-                    if cleared_at.is_some_and(|cutoff| at <= cutoff) {
+                    if discard_demo || cleared_at.is_some_and(|cutoff| at <= cutoff) {
                         ptt.discard_buffered_control(&notification.value)
                     } else {
-                        handle_record_control(&notification.value, at, &service.dialogue, &mut gesture, &mut ptt, &mut recognition)
+                        handle_record_control(&notification.value, at, &service.dialogue, bumi_press.is_some(),
+                            &mut gesture, &mut ptt, &mut recognition)
                     }
                 } else if notification.uuid==AUDIO { ptt.audio(&notification.value).map(|_|vec![]) } else { Ok(vec![]) };
                 let actions=match actions {
@@ -833,8 +964,10 @@ async fn connection(
                             // MIC_OPEN is the earliest accepted key-down indication. Signal the pet
                             // before waiting for its GATT response or the first audio packet.
                             service.update(generation, "preparing-microphone", "", None);
-                            let target = startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation));
-                            let mut job = Recognition::start(target, cancel.clone(), speech.clone());
+                            let mut job = Recognition::start(
+                                bumi_press.clone(),
+                                || startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation)),
+                                cancel.clone(), speech.clone());
                             notifications.drain_available(&mut backlog)?;
                             if backlog.mic_open_obsolete() {
                                 recognition = Some(job);
@@ -846,7 +979,9 @@ async fn connection(
                             tokio::pin!(mic);
                             tokio::select! {
                                 result = job.work.as_mut() => {
-                                    job.result = Some(result);
+                                    job.set_result(result);
+                                    let (state, error) = job.live_status("preparing-microphone");
+                                    service.update(generation, state, error, None);
                                     mic.await?;
                                 }
                                 result = &mut mic => { result?; }
@@ -860,24 +995,30 @@ async fn connection(
                                     recognition = None;
                                 }
                                 let job = recognition.get_or_insert_with(|| Recognition::start(
-                                    startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation)),
+                                    bumi_press.clone(),
+                                    || startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation)),
                                     cancel.clone(), speech.clone()));
                                 job.stream_started = true;
-                                service.update(generation, "preparing-microphone", "", None);
+                                let (state, error) = job.live_status("preparing-microphone");
+                                service.update(generation, state, error, None);
                                 continue;
                             } else if state != "busy" {
+                                let (phase, error) = recognition.as_ref().map_or((state, ""), |job| job.live_status(state));
+                                service.update(generation, phase, error, None);
                                 if state == "no-audio" {
                                     if let Some(owner) = recognition.as_ref().and_then(|job| job.feedback.as_ref()) {
                                         (owner.notify)(RecordingPhase::NoAudio);
                                     }
                                 }
                                 recognition = None;
+                            } else {
+                                service.update(generation,state,"",None);
                             }
-                            service.update(generation,state,"",None);
                         }
                         Action::Recognize{samples}=>{
-                            service.update(generation,"transcribing","",None);
                             let Some(job) = &mut recognition else { return Err(Failure::temporary("录音状态失效，请重新按键。")); };
+                            let (phase, error) = job.live_status("transcribing");
+                            service.update(generation,phase,error,None);
                             job.enqueue(samples);
                             job.release();
                         }
@@ -887,9 +1028,14 @@ async fn connection(
 
         }
         if !gesture.defer_result(Instant::now()) && recognition.as_ref().is_some_and(|job| job.released && job.result.is_some()) {
+            let started = Instant::now();
             let mut job = recognition.take().unwrap();
             let mut result = job.finish();
             ptt.busy = false;
+            if *service.demo_mode.borrow() != demo_mode {
+                service.update(generation, "ready", "", None);
+                continue;
+            }
             if !operation(cancel, peripheral.is_connected(), 5).await? {
                 return Err(Failure::temporary("识别结束前蓝牙已断开，本段结果已丢弃。"));
             }
@@ -898,7 +1044,7 @@ async fn connection(
                 _ => false,
             };
             let owner = job.feedback.as_deref();
-            if pending_text && !owner.is_some_and(|target| target.pet_delivery.is_some()) {
+            if job.bumi.is_none() && pending_text && !owner.is_some_and(|target| target.pet_delivery.is_some()) {
                 let ready = tokio::select! {
                     biased;
                     _=cancelled(&mut stop)=>return Ok(()),
@@ -912,6 +1058,22 @@ async fn connection(
                 gesture = RecordGesture::default();
                 cancel_utterance(&mut ptt, &mut recognition);
                 service.clear(generation);
+                continue;
+            }
+            if !service.input_allowed(generation, started) {
+                service.update(generation, "ready", "", None);
+                continue;
+            }
+            if let Some(deliver) = &job.bumi {
+                #[cfg(target_os = "macos")]
+                if matches!(&result, Ok(text) if !text.trim().is_empty()) {
+                    if !only_connected_bumi_voice_source(adapter, &peripheral.id()).await {
+                        result = Err(RecognitionError::Focus("无法确认语音来自方向键所用的遥控器。请只连接一只 RC003 并重试。".into()));
+                    }
+                    if !service.input_allowed(generation, started) { continue; }
+                }
+                let (state, error) = deliver_bumi_result(deliver, result);
+                service.update(generation, state, &error, None);
                 continue;
             }
             match result {
@@ -940,6 +1102,38 @@ mod gesture_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bumi_rejects_another_connected_atvv_even_if_a_voice_device_was_explicitly_selected() {
+        assert!(!same_voice_source_only(&"RC001-uuid", []));
+        assert!(!same_voice_source_only(&"RC001-uuid", ["RC003-uuid"]));
+        assert!(!same_voice_source_only(&"RC001-uuid", ["RC001-uuid", "RC003-uuid"]));
+        assert!(same_voice_source_only(&"RC003-uuid", ["RC003-uuid", "RC003-uuid"]));
+    }
+
+    #[test]
+    fn bumi_press_never_focuses_an_editor_or_turns_partial_audio_into_a_command() {
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = delivered.clone();
+        let target: super::super::BumiDelivery = std::sync::Arc::new(move |outcome| {
+            if let Ok(text) = outcome { received.lock().unwrap().push(text.to_owned()); }
+            Ok(())
+        });
+        let (_cancel, receiver) = watch::channel(false);
+        let job = Recognition::start(Some(target),
+            || panic!("a Bumi recording must not prepare chat, pet, or system input"),
+            receiver, std::sync::Arc::new(asr::SpeechConnection::default()));
+        let bound = job.bumi.as_ref().unwrap();
+        for partial in ["跳舞", "走到讲台", "停止"] {
+            let result = Err(RecognitionError::Partial(partial.into(), "断线".into()));
+            assert_eq!(deliver_bumi_result(bound, result).0, "cloud-error");
+        }
+        assert_eq!(deliver_bumi_result(bound, Ok("跳舞".repeat(161))).0, "input-blocked");
+        assert_eq!(deliver_bumi_result(bound, Ok("跳舞\0停止".into())).0, "input-blocked");
+        assert_eq!(deliver_bumi_result(bound, Ok(" 跳舞。 ".into())).0, "ready");
+        assert_eq!(deliver_bumi_result(bound, Ok("走到讲台".into())).0, "ready");
+        assert_eq!(&delivered.lock().unwrap()[..], &["跳舞。", "走到讲台"]);
+    }
     use std::sync::Arc;
     fn released_job(target: RecordingTarget, work: impl Future<Output = Result<String, String>> + Send + 'static) -> Recognition {
         let mut job = Recognition::with_transcriber(target, move |_, _| Box::pin(work));
@@ -1080,6 +1274,34 @@ mod tests {
         assert!(bluetooth_error(btleplug::Error::NotConnected).retry);
         assert!(remote_name("Xiaomi Bluetooth Remote 2 Pro"));
         assert!(!remote_name("普通键盘"));
+    }
+
+    #[tokio::test]
+    async fn early_recognition_failure_ends_pet_feedback_before_release() {
+        for (focus_allowed, expected) in [(false, "input-blocked"), (true, "cloud-error")] {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observed = events.clone();
+            let (ack, focus) = tokio::sync::oneshot::channel();
+            ack.send(focus_allowed).unwrap();
+            let target = RecordingFeedback {
+                pet_delivery: None, focus: Some(focus),
+                notify: Box::new(move |phase| observed.lock().unwrap().push(phase)),
+            };
+            let mut job = Recognition::with_transcriber(Ok(Some(target)), |_, _| {
+                Box::pin(async { Err("ASR unavailable".into()) })
+            });
+            let result = job.work.as_mut().await;
+            job.set_result(result);
+            assert!(!job.released);
+            for phase in ["preparing-microphone", "transcribing", "no-audio"] {
+                let (state, reason) = job.live_status(phase);
+                assert_eq!(state, expected);
+                assert!(!reason.is_empty());
+            }
+            assert!(!job.enqueue(vec![0; CHUNK_SAMPLES]));
+            job.release();
+            assert!(matches!(&events.lock().unwrap()[..], [RecordingPhase::Preview(_), RecordingPhase::End]));
+        }
     }
 
     #[tokio::test]

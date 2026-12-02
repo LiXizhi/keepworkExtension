@@ -2,7 +2,7 @@
 name: rust-release
 description: 打包或发布 KeepWork AIChat Rust 桌面端及 MCP Rust 服务器；默认包含现代版和 Win7/Win8 专版，也支持仅现代版、仅 MCP 或仅兼容版。用于版本打包、发布与排查。
 metadata:
-  version: "1.1.3"
+  version: "1.1.7"
 ---
 
 # Rust 全平台发布
@@ -17,6 +17,8 @@ metadata:
 | macOS Universal DMG | `Keepwork_<version>_universal.dmg` | Intel x86_64 + Apple Silicon arm64 |
 | 现代 Windows x64 EXE | `Keepwork_<version>_x64-setup.exe` | x86_64（64 位），不提供 32 位 x86 安装包 |
 | 现代 Windows ARM64 EXE | `Keepwork_<version>_arm64-setup.exe` | ARM64 |
+
+**所有正式发布的 macOS DMG 必须使用帕拉卡 Developer ID 签名、通过 Apple 公证并装订验证票据。** 此要求适用于 `all`、`modern` 和含 macOS 的仅桌面发布。按[本机签名与公证](#macos-universal-dmg-本机签名与公证)验证最终 DMG 后，再上传桌面安装包、更新 feed 或公开 Release。
 
 `all` 和 `modern` 模式中，除非用户明确限定“只发桌面”，不能省略 `Rust MCP daemon` 构建 Action 和现代独立 MCP CDN 发布。
 GitHub Actions 负责构建和保存 artifacts；**此设备经 `http://127.0.0.1:7890` 下载，再由此设备直连七牛上传**。
@@ -61,7 +63,7 @@ Win7/Win8 专版保持独立产物、发布器和更新渠道；`modern` 与 `mc
 
 该模式执行第 1、3、4 节、第 5 节的 MCP 核验及第 6、7 节的收尾，跳过第 2 节桌面发布。
 不触发桌面打包、不创建桌面 `v<desktop_version>` tag、不更新桌面 feed 或桌面 Release 的 Latest 标记。
-未知参数先澄清，不回退为默认全量发布；指定版本不得被自动替换。
+已识别的命令按表中范围执行，只读预检和核验直接完成，不询问用户是否继续核验。未知参数先澄清，不回退为默认全量发布；指定版本不得被自动替换。提交、推送和前台部署的授权分别按第 6 节和前台发布流程处理。
 
 | 产品 | 构建 Action / 文件 | CDN 发布 |
 | --- | --- | --- |
@@ -76,6 +78,18 @@ Win7/Win8 专版保持独立产物、发布器和更新渠道；`modern` 与 `mc
 
 优先从最新 `main` 发布，先同步远端并检查工作区、已有 tag 和线上 feed。保留用户尚未提交的其他工作，
 不要仅凭历史分支名判断哪条线更新。桌面和 MCP 独立升版，不要求版本相等；不能用更高版本号掩盖功能回退。
+
+### 重复调用与未完成发布
+
+当前源提交和所选版本已有 tag、构建、Release 或 feed 时，在升版或执行任何发布写入之前，按所选范围核对已有进度：
+
+1. 用完整源提交和所选产品版本核对远端 `main`、所用 tag 及 GitHub Release。桌面发布核对公开 Release、附件和第 5 节要求的渠道。仅 MCP 模式核对 MCP 发布回执，有指定的 GitHub Release 时再核对该 Release。
+2. 按第 5 节校验所选 CDN feed、实际归档和签名。默认 `all` 包含三个现代桌面 feed、四个现代 MCP feed，以及 Win7/Win8 客户端、专用 MCP、CEF 三个签名 feed；CEF 使用本次绑定的实际版本。相同完整提交和版本的本地核验回执可作为校验依据，仍需确认当前渠道和 GitHub Release 与回执匹配。
+3. 所选范围包含桌面时，按前台流程核对线上下载入口和复制安装说明。优先检查当前链接和已留存的部署核验记录，避免因源码已经更新就推断前台已上线。
+
+若所选范围已全部核验，且没有相关待发改动或更新的明确目标，直接报告「当前提交已发布，无新增待发」，并列出对应版本、提交及核验结果。无需空升版本、重跑构建、重复推送或再次确认是否改发 `modern` 或 `mcp-server`。
+
+同一版本和提交只完成了部分步骤时，先核对现有产物和远端实际状态。继续本次授权范围内可恢复的缺项，复用校验通过的构建和归档，保留已有 tag 及已验证的渠道。身份冲突、超时、验签失败或证据不足时，先核对固定地址、同次构建及本地回执，再报告具体未核验项。只在需要用户补充确实缺失的授权、凭据位置或明确版本选择时提问。源提交确有待发改动时，继续正常版本准备和构建流程。
 
 ```bash
 git status --short --branch
@@ -156,8 +170,8 @@ gh workflow run aichat-rust-windows-release.yml --ref v<desktop_version> -f edit
 实际 `all` 发布必须显式选择 `legacy-signing=production`；构建入口的 preview 默认值仅用于构建预览，缺正式 secret 时不得回退临时密钥。
 
 记录这次 dispatch 的 `desktop_run_id` 和完整 `desktop_commit`，等待 validate、Windows x64/ARM64、
-macOS Universal、`prepare-release` 全部成功。汇总 artifact 包含三个安装包、Windows manifests 和
-`SHA256SUMS-<desktop_version>.txt`。在此设备下载、预检，再执行本地发布：
+macOS Universal、`prepare-release` 全部成功。汇总 artifact 包含 Windows 安装包、CI 生成的 macOS DMG、Windows manifests 和
+`SHA256SUMS-<desktop_version>.txt`。在此设备下载并预检原始 CI 产物：
 
 ```bash
 node .github/skills/rust-release/scripts/download-artifacts.cjs \
@@ -166,15 +180,41 @@ node .github/skills/rust-release/scripts/download-artifacts.cjs \
 node .github/skills/rust-release/scripts/publish-local.cjs \
   --product desktop --artifacts .tmp/rust-release/desktop-<desktop_run_id> \
   --version <desktop_version> --commit <desktop_commit> --tag v<desktop_version>
-node .github/skills/rust-release/scripts/publish-local.cjs \
-  --product desktop --artifacts .tmp/rust-release/desktop-<desktop_run_id> \
-  --version <desktop_version> --commit <desktop_commit> --tag v<desktop_version> --publish true
 ```
 
-本地脚本核对下载回执与构建校验和，再创建或复用 draft Release，调用原桌面发布器上传三个安装包。
-三个安装包全部验证后才提升三个 `latest-client.json`，在 Release 正文的
+预检核对下载回执、构建校验和与 Windows 清单。正式发布须通过[本机签名与公证](#macos-universal-dmg-本机签名与公证)的门禁。
+发布入口预检通过后才创建或复用 draft Release 并上传三个安装包。三个安装包全部验证后才提升三个 `latest-client.json`，在 Release 正文的
 `<!-- keepwork-cdn-downloads:start -->` / `<!-- keepwork-cdn-downloads:end -->` 区块写 CDN 下载表，
 最后上传 GitHub 附件并公开 Release。失败时新建 Release 保持草稿；不得提前公开或替换附件绕过 CDN 校验。
+
+### macOS Universal DMG 本机签名与公证
+
+使用帕拉卡团队 `5QLPT4C3EB` 的 `Developer ID Application` 证书，确认证书和对应私钥已安装在构建 Mac 的登录钥匙串。
+首次配置时，用「钥匙串访问」创建 CSR，在 Apple Developer 团队后台签发证书，再把下载的 `.cer` 导入生成 CSR 的同一台 Mac。
+`security find-identity -v -p codesigning` 应能列出该团队的有效签名身份。[Apple Developer ID 证书说明](https://developer.apple.com/help/account/certificates/create-developer-id-certificates)
+
+正式产物从目标 `v<desktop_version>` tag 对应的干净工作区构建。安装 Apple Silicon 和 Intel 的 Rust 目标 `aarch64-apple-darwin`、`x86_64-apple-darwin`，并用 `pnpm --prefix apps/aichat-rust install --frozen-lockfile` 安装依赖。
+正式公证复用登录钥匙串中的 `KeepworkNotary` profile。首次配置执行 `xcrun notarytool store-credentials "KeepworkNotary" --apple-id "<Apple 账号邮箱>" --team-id 5QLPT4C3EB`，在交互提示中输入 Apple 的 App 专用密码。私钥和密码留在钥匙串或受保护的凭据存储。
+
+从仓库根目录运行，输出使用已存在父目录下的全新目录。脚本把完整 Git 提交写入应用签名覆盖的 `Info.plist`，签署两个 MCP 切片后由 Tauri 签署应用和 DMG，再提交 Apple 公证。只有 `Accepted` 才装订票据并产出回执。
+
+```bash
+node .github/skills/rust-release/scripts/build-macos.cjs \
+  --tag v<desktop_version> --output .tmp/rust-release/macos-v<desktop_version>
+```
+
+构建器和发布入口都验证 `hdiutil verify`、Developer ID 签名、安全时间戳、装订票据与 `spctl`。只读挂载后核对应用版本、签名保护的提交、两个原生架构，及两个同源的 MCP 二进制签名和嵌入身份。公证仍在处理时，等待同一笔提交。被拒绝时，用 `xcrun notarytool log "$submission_id" --keychain-profile "KeepworkNotary"` 查看原因。
+
+保留正式 DMG 和同目录的 `macos-release-receipt.json`。回执记录公证提交 ID、完整源提交和装订后的大小及 SHA-256。原始 CI 下载目录单独保留。正式入口以已验下载的 Windows 安装包和装订后 DMG 生成附件校验和，并保留 CI 原始校验和。先预检正式产物，成功后用同一组参数追加 `--publish true`：
+
+```bash
+node .github/skills/rust-release/scripts/publish-local.cjs \
+  --product desktop --artifacts .tmp/rust-release/desktop-<desktop_run_id> \
+  --version <desktop_version> --commit <desktop_commit> --tag v<desktop_version> \
+  --macos-receipt .tmp/rust-release/macos-v<desktop_version>/macos-release-receipt.json
+```
+
+装订会改变文件字节，发布校验和与大小以装订后的文件为准。装订后保留该文件原样用于分发。[Apple 公证工作流](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
 ### 每次桌面发布同步前台下载页（必做）
 
@@ -308,6 +348,7 @@ node .github/skills/rust-release/scripts/publish-local.cjs \
 ## 5. 核对所选渠道的 CDN，并补 GitHub Release
 
 `all` 和 `modern` 模式检查桌面 Release 非 draft、三个现代安装包可下载、三个现代 `latest-client.json` 指向预期桌面版本。
+核对 CDN 下载的 DMG、GitHub Release 附件和 macOS feed 的大小与 SHA-256 均对应同一个已签名、公证并装订的最终 DMG。
 `mcp-server` 模式跳过桌面检查及下列桌面示例命令，只检查 MCP。
 MCP：对每个已发布 target 检查固定 feed 的 `version`、完整 `commit`、`url`、`size`、`sha256`，
 然后直连 CDN 下载**实际归档**核对大小和 SHA-256。不能只看 workflow 绿灯、本地命令退出码或 HTTP HEAD 200。
@@ -372,7 +413,7 @@ git push origin main
 
 默认 `all` 发布只有在以下步骤完成后才算结束：
 
-1. 桌面 Action 生成安装包，此设备经 `127.0.0.1:7890` 下载、本地上传并完成桌面 CDN 发布。
+1. 桌面 Action 生成安装包，此设备经 `127.0.0.1:7890` 下载。macOS 正式 DMG 通过 Developer ID 签名、Apple 公证和票据装订验证后，由此设备上传安装包并完成桌面 CDN 核验。
 2. **Rust MCP daemon** 构建成功，覆盖现代桌面三个安装包对应的四个 MCP target，版本和源提交正确。
 3. 此设备经同一本机代理下载三个 MCP artifacts，本地发布命令完成四个目标的 ZIP 上传和固定 feed 提升。
 4. Win7/Win8 job 成功，其 artifact 经本机代理下载；正式签名通过，三系统验收通过或已记录当次用户授权豁免，专版客户端、MCP、CEF 的独立归档和三个签名 feed 均由本地发布器上传并核验。豁免只表示允许发布，不表示旧系统已验收。

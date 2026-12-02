@@ -1,4 +1,5 @@
 export interface DesktopCapabilities {
+  markdownExportVersion?: 1;
   readonly browserSurfaceVersion?: 1;
   readonly browserSurfaceViewportVersion?: 1;
   readonly browserSurfaceScaleVersion?: 1;
@@ -7,8 +8,12 @@ export interface DesktopCapabilities {
   readonly defaultBrainFolder: true;
   readonly gitSetup: true;
   readonly floatingPet: true;
+  readonly petCameraPresentationVersion?: 1;
   readonly petApprovalReturnVersion?: 1;
   readonly desktopScreenshotVersion?: 1;
+  readonly bumiClassroomVersion?: 1;
+  readonly bumiCountedWalkVersion?: 1;
+  readonly bumiWalkIntentVersion?: 1;
   readonly petApprovalRevealVersion?: 1;
   readonly petReplyPresentationVersion?: 1;
   readonly petStreamingSpeechVersion?: 1;
@@ -21,6 +26,21 @@ export interface DesktopCapabilities {
   readonly petVoiceAudioVersion?: 1;
   readonly startupSignIn: true;
   readonly launchIntents?: true;
+}
+
+export type BumiClassroomRequest =
+  | { operation: "start"; taskId: string; command: string; afterTaskId?: string }
+  | { operation: "clarify"; taskId: string; command: string }
+  | { operation: "status"; taskId: string }
+  | { operation: "stop"; taskId?: string; global?: boolean }
+  | { operation: "observe"; taskId?: string };
+
+export interface BumiClassroomResult {
+  status: "accepted" | "running" | "awaitingChoice" | "completed" | "stopping" | "stopped" | "failed" | "unavailable";
+  taskId?: string;
+  message?: string;
+  imageDataUrl?: string;
+  capturedAt?: number;
 }
 
 export interface LaunchIntent {
@@ -83,6 +103,7 @@ export interface UpdateComponentStatus {
   runningVersion?: string;
   owner?: string;
   latestVersion: string;
+  pendingVersion?: string;
   publishedAt: string;
   state: "idle" | "checking" | "downloading" | "ready" | "up-to-date" | "error";
   progress: number | null;
@@ -131,10 +152,12 @@ export interface AIChatDesktopBridge {
   onLaunchIntent?(callback: () => void): () => void;
   reportStartupSignIn(signedIn: boolean): Promise<boolean>;
   closeRemoteDialogue?(id: string): Promise<boolean>;
+  bumiClassroom?(request: BumiClassroomRequest): Promise<BumiClassroomResult>;
   captureScreenshot?(): Promise<DesktopScreenshot>;
   getScreenshotPermission?(): Promise<ScreenshotPermission>;
   setScreenshotPermission?(enabled: boolean): Promise<ScreenshotPermission>;
   revealPetApproval?(options?: { returnToPet?: boolean }): Promise<boolean>;
+  presentPetCamera?(active: boolean): Promise<boolean>;
   returnToPetAfterApproval?(): Promise<boolean>;
   publishPetState(state: Record<string, unknown>): Promise<boolean>;
   petResult(result: Record<string, unknown>): Promise<boolean>;
@@ -145,6 +168,7 @@ export interface AIChatDesktopBridge {
   installGit(): Promise<GitInstallResult>;
   roots(): Promise<RootGrant[]>;
   pickFolder(): Promise<RootGrant | null>;
+  saveMarkdownExport?(fileName: string, base64url: string): Promise<boolean>;
   defaultBrainFolder(prepare?: boolean): Promise<BrainFolderResult>;
   revokeFolder(rootId: string): Promise<boolean>;
   file(op: string, args?: Record<string, unknown>): Promise<unknown>;

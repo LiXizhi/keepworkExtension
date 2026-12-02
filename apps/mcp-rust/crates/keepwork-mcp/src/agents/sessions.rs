@@ -116,6 +116,10 @@ impl AgentManager {
         if selected.is_some_and(|id| definition(id).is_none()) {
             return Err("Unsupported agent backend".into());
         }
+        let requested = query.get("accountId").map(|id| json!(id));
+        let requested_account =
+            codex_accounts::account_id(selected.unwrap_or(""), requested.as_ref())?;
+        let executable_only = query.get("probe").map(String::as_str) == Some("executable");
         let mut result = serde_json::Map::new();
         for backend in BACKENDS
             .iter()
@@ -125,6 +129,27 @@ impl AgentManager {
             let spec = definition(backend).unwrap();
             let launch = discover(backend);
             let mut value = json!({"name":spec.name,"protocol":spec.protocol.as_str(),"protocolSupported":spec.protocol.supported(),"installUrl":spec.install_url,"available":launch.is_ok(),"authenticated":null,"authState":"unknown","probe":"executable","models":[]});
+            let scoped = if let Some(session_id) = query.get("sessionId").filter(|_| {
+                requested.is_some()
+                    || (!executable_only && launch.is_ok() && spec.protocol.supported())
+            }) {
+                let data = self.view(session_id, owner)?;
+                if data["backend"] != backend {
+                    return Err("Agent backend mismatch".into());
+                }
+                if requested.is_some() && data["accountId"].as_str() != requested_account {
+                    return Err("Agent session account mismatch".into());
+                }
+                Some(data)
+            } else {
+                None
+            };
+            let account = requested_account
+                .or_else(|| scoped.as_ref().and_then(|data| data["accountId"].as_str()));
+            let codex_home = account.map(|id| self.codex_home(owner, id)).transpose()?;
+            if let Some(account) = account {
+                value["accountId"] = json!(account);
+            }
             if backend == "trae" {
                 value["aichatContext"] = json!(false);
                 value["executionMode"] = json!("one-shot");
@@ -140,7 +165,7 @@ impl AgentManager {
                     continue;
                 }
             }
-            if query.get("probe").map(String::as_str) == Some("executable") {
+            if executable_only {
                 result.insert(backend.into(), value);
                 continue;
             }
@@ -159,15 +184,6 @@ impl AgentManager {
                 result.insert(backend.into(), value);
                 continue;
             }
-            let scoped = if let Some(session_id) = query.get("sessionId") {
-                let data = self.view(session_id, owner)?;
-                if data["backend"] != backend {
-                    return Err("Agent backend mismatch".into());
-                }
-                Some(data)
-            } else {
-                None
-            };
             if let Some(conversation) = query.get("conversationId") {
                 if !valid_id(conversation) {
                     return Err("Invalid conversation ID".into());
@@ -188,18 +204,28 @@ impl AgentManager {
                 canonical_root(&cwd.to_string_lossy())?
             };
             let status: Result<Value, String> = async {
-                // Cursor caches the native login state at process startup. Keep
-                // prompt-free previews separate so a rejected preview can be
-                // retired without interrupting an owned or in-flight session.
-                let cursor_preview = backend == "cursor" && scoped.is_none();
+                // These ACP providers may snapshot login at process startup.
+                // A rejected preview can be retired without interrupting a session.
+                let auth_preview = matches!(backend, "cursor" | "copilot") && scoped.is_none();
                 // Acquire the preview under the catalog lock as well: a queued
                 // probe must not retain a process retired by an earlier probe.
-                let mut preview_catalog = if cursor_preview {
+                let mut preview_catalog = if auth_preview {
                     Some(self.catalogs.lock().await)
                 } else {
                     None
                 };
-                let harness = self.harness_for(backend, &cwd, cursor_preview).await?;
+                let include_custom = backend == "opencode" && scoped.is_none() && query.get("includeManagedOpenCode").is_some_and(|v| v == "1");
+                let owned_opencode = scoped.as_ref().filter(|_| backend == "opencode").and_then(|data| {
+                    self.sessions.lock().unwrap().get(data["id"].as_str()?)?.harness.as_ref().filter(|h| h.alive()).cloned()
+                });
+                let harness = match owned_opencode {
+                    Some(harness) => harness,
+                    None => {
+                        let custom = scoped.as_ref().and_then(|data| data["model"].as_str()).filter(|model| backend == "opencode" && opencode_config::is_managed_model(model));
+                        let provider = if include_custom || custom.is_some() { self.opencode_config.launch(custom)? } else { None };
+                        self.harness_with_provider(backend, &cwd, auth_preview, codex_home.as_deref(), provider, None).await?
+                    }
+                };
                 value["probe"] = json!("protocol");
                 value["cli"] = harness.cli_info();
                 if matches!(spec.protocol, Protocol::Codex | Protocol::Claude | Protocol::Antigravity | Protocol::Trae) {
@@ -299,7 +325,7 @@ impl AgentManager {
                                 native
                             }
                             Err(error) => {
-                                if cursor_preview
+                                if auth_preview
                                     && error == "Native RPC rejected: Authentication required"
                                 {
                                     // Do not replay this request or start browser
@@ -339,7 +365,15 @@ impl AgentManager {
                             }
                         }
                     }
-                    value["models"] = json!(harness::normalize_models(&metadata));
+                    let mut models = harness::normalize_models(&metadata);
+                    if include_custom {
+                        for model in &mut models {
+                            if model["id"].as_str().is_some_and(opencode_config::is_managed_model) {
+                                model["isDefault"] = json!(false);
+                            }
+                        }
+                    }
+                    value["models"] = json!(models);
                     if value["modelsError"]
                         .as_str()
                         .is_some_and(|e| e.to_ascii_lowercase().contains("authentication required"))
@@ -363,9 +397,14 @@ impl AgentManager {
         Ok(Value::Object(result))
     }
 
-    pub(super) async fn login(self: &Arc<Self>, input: &Value) -> Result<Value, String> {
+    pub(super) async fn login(
+        self: &Arc<Self>,
+        owner: &str,
+        input: &Value,
+    ) -> Result<Value, String> {
         let backend = input["backend"].as_str().unwrap_or("codex");
         let spec = definition(backend).ok_or("Unsupported agent backend")?;
+        let account = codex_accounts::account_id(backend, input.get("accountId"))?;
         if backend == "trae" {
             return Ok(
                 json!({"command":"trae-cli --help","message":"Configure your provider API key and model in Trae Agent’s native trae_config.yaml or environment, then reconnect. Trae Agent has no account login command."}),
@@ -376,6 +415,15 @@ impl AgentManager {
                 json!({"command":spec.login,"message":"Run this command in your terminal to sign in, then reconnect."}),
             );
         }
+        self.login_codex(owner, account).await
+    }
+
+    pub(super) async fn login_codex(
+        self: &Arc<Self>,
+        owner: &str,
+        account: Option<&str>,
+    ) -> Result<Value, String> {
+        let codex_home = account.map(|id| self.codex_home(owner, id)).transpose()?;
         let cwd = self
             .file
             .parent()
@@ -383,7 +431,7 @@ impl AgentManager {
             .join("agent-workspaces/model-discovery");
         std::fs::create_dir_all(&cwd).map_err(|_| "Workspace unavailable")?;
         let result = self
-            .harness(backend, &cwd)
+            .harness_for("codex", &cwd, false, codex_home.as_deref())
             .await?
             .call(
                 "account/login/start",
@@ -411,6 +459,8 @@ impl AgentManager {
         let backend = optional_text(input, "backend", 160)?.unwrap_or_else(|| "codex".into());
         let backend = backend.as_str();
         let spec = definition(backend).ok_or("Unsupported agent backend")?;
+        let account = codex_accounts::account_id(backend, input.get("accountId"))?;
+        let codex_home = account.map(|id| self.codex_home(owner, id)).transpose()?;
         let requested_model = optional_text(input, "model", 1024)?;
         if optional_text(input, "effort", 256)?.is_some() {
             return Err(
@@ -458,6 +508,11 @@ impl AgentManager {
                     && s.data["backend"] == backend
                     && s.data["removed"] != true
             }) {
+                if s.data["accountId"].as_str() != account {
+                    return Err(
+                        "Existing session account differs; start a new execution context".into(),
+                    );
+                }
                 if contextual && s.data["aichatContext"] != true {
                     return Err("UNSUPPORTED_FEATURE: This existing session has no AIChat context; start a new conversation".into());
                 }
@@ -583,7 +638,24 @@ impl AgentManager {
                     })
             })
             .collect::<Vec<_>>();
-        let harness = self.harness(backend, Path::new(&roots[0])).await?;
+        let provider = match requested_model
+            .as_deref()
+            .filter(|model| backend == "opencode" && opencode_config::is_managed_model(model))
+        {
+            Some(model) => self.opencode_config.launch(Some(model))?,
+            None => None,
+        };
+        let session_id = id();
+        let harness = self
+            .harness_with_provider(
+                backend,
+                Path::new(&roots[0]),
+                false,
+                codex_home.as_deref(),
+                provider,
+                (backend == "opencode" && contextual).then_some(session_id.as_str()),
+            )
+            .await?;
         self.context.set_mode(owner, conversation, &selected_mode);
         self.context
             .set_approval_mode(owner, conversation, selected_approval.as_deref());
@@ -654,8 +726,10 @@ impl AgentManager {
         if contextual && self.context.marker(owner, conversation).ok() != context_marker {
             return Err("AIChat page changed while creating the native tool bridge; reconnect before sending".into());
         }
-        let session_id = id();
         let mut data = json!({"id":session_id,"owner":owner,"backend":backend,"conversationId":conversation,"threadId":thread,"title":spec.name,"roots":roots,"worktrees":roots,"rootNames":root_names,"model":input["model"],"archived":false,"removed":false,"status":"idle","mode":selected_mode,"cursor":0,"items":[],"pending":[],"submissions":{},"updatedAt":now(),"aichatContext":contextual,"nativeMetadata":native});
+        if let Some(account) = account {
+            data["accountId"] = json!(account);
+        }
         if let Some(approval) = selected_approval {
             data["approvalMode"] = json!(approval);
         }
@@ -729,8 +803,17 @@ impl AgentManager {
             .join("agent-workspaces/model-discovery");
         std::fs::create_dir_all(&cwd)
             .map_err(|_| "Legacy Codex history query workspace unavailable")?;
+        let codex_home = data["accountId"]
+            .as_str()
+            .map(|id| self.codex_home(owner, id))
+            .transpose()?;
         let harness = self
-            .harness("codex", &canonical_root(&cwd.to_string_lossy())?)
+            .harness_for(
+                "codex",
+                &canonical_root(&cwd.to_string_lossy())?,
+                false,
+                codex_home.as_deref(),
+            )
             .await
             .map_err(|error| {
                 format!(
@@ -782,6 +865,9 @@ impl AgentManager {
         owner: &str,
         input: &Value,
     ) -> Result<Value, String> {
+        if input.get("accountId").is_some() {
+            return Err("A native session cannot be moved to another account".into());
+        }
         self.view(session_id, owner)?;
         self.edit(session_id, |s| {
             if ACTIVE.contains(&s.data["status"].as_str().unwrap_or(""))
@@ -821,12 +907,40 @@ impl AgentManager {
                 return Err("Workspace root changed; reconnect the original local folder".into());
             }
         }
-        let harness = self
-            .harness(
-                data["backend"].as_str().unwrap(),
-                Path::new(data["roots"][0].as_str().unwrap()),
-            )
-            .await?;
+        let codex_home = data["accountId"]
+            .as_str()
+            .map(|id| self.codex_home(owner, id))
+            .transpose()?;
+        let backend = data["backend"].as_str().unwrap();
+        let owned_opencode = (backend == "opencode")
+            .then(|| {
+                self.sessions.lock().unwrap()[session_id]
+                    .harness
+                    .as_ref()
+                    .filter(|h| h.alive())
+                    .cloned()
+            })
+            .flatten();
+        let harness = match owned_opencode {
+            Some(harness) => harness,
+            None => {
+                let provider = match data["model"].as_str().filter(|model| {
+                    backend == "opencode" && opencode_config::is_managed_model(model)
+                }) {
+                    Some(model) => self.opencode_config.launch(Some(model))?,
+                    None => None,
+                };
+                self.harness_with_provider(
+                    backend,
+                    Path::new(data["roots"][0].as_str().unwrap()),
+                    false,
+                    codex_home.as_deref(),
+                    provider,
+                    (backend == "opencode" && data["aichatContext"] == true).then_some(session_id),
+                )
+                .await?
+            }
+        };
         let contextual = data["aichatContext"] == true;
         let conversation = data["conversationId"].as_str().unwrap();
         let current_marker = if contextual {
@@ -1108,6 +1222,12 @@ impl AgentManager {
                     return Err("UNSUPPORTED_FEATURE: This ACP agent does not advertise image input. Remove the images or switch agents.".into());
                 }
                 let mut native = { self.sessions.lock().unwrap()[session_id].native.clone() };
+                if data["backend"] == "opencode" && requested_model.as_deref().is_some_and(|next| {
+                    data["model"].as_str() != Some(next)
+                        && (opencode_config::is_managed_model(next) || data["model"].as_str().is_some_and(opencode_config::is_managed_model))
+                }) {
+                    return Err("Start a new OpenCode conversation to switch custom providers.".into());
+                }
                 if let Some(model) = requested_model
                     .as_deref()
                     .or(data["model"].as_str().filter(|s| !s.is_empty()))
