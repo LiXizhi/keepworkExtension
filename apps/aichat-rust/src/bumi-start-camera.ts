@@ -25,6 +25,12 @@ function readReference(room: Room): FloorReference | undefined {
   } catch { return; }
 }
 
+/** A changed camera or floor map requires a new physical/virtual baseline. */
+export function cameraReferenceFingerprint(room: Room): string {
+  const reference = readReference(room);
+  return reference ? JSON.stringify(reference) : "";
+}
+
 const unitFloor: FloorQuad = [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
 const marks = ["左前角", "右前角", "右后角", "左后角", "小布米双脚之间的地面", "小布米正前方的地面"];
 

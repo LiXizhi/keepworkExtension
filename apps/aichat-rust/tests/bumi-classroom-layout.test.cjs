@@ -20,7 +20,11 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
   const page = await browser.newPage({ viewport: { width: 1040, height: 700 }, hasTouch });
   if (fakeCamera) await page.context().grantPermissions(["camera"], { origin });
   const errors = [];
-  page.on("pageerror", error => errors.push(error.message));
+  page.on("pageerror", error => errors.push(error.stack || error.message));
+  page.on("console", message => {
+    if (message.type() === "error") console.error("Classroom console:", message.text());
+  });
+  page.on("requestfailed", request => console.error("Classroom request failed:", request.url(), request.failure()));
   const app = path.join(__dirname, "..");
   const types = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".mp3": "audio/mpeg" };
   await page.route(origin + "/**", async route => {
@@ -94,6 +98,11 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
       });
       return;
     }
+    window.addEventListener("message", event => {
+      if (event.source === parent && event.data?.bumiSimulator === "sync-apply") {
+        window.appliedSync = event.data;
+      }
+    });
     Object.defineProperty(window, "mountClassroomSimulator", { configurable: true, set(mount) {
       Object.defineProperty(window, "mountClassroomSimulator", { value: (...args) => {
         const simulator = mount(...args);
@@ -125,7 +134,21 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
   });
   async function openClassroom(pathname = "/") {
     await page.goto(origin + pathname);
-    await page.waitForFunction(() => window.simulatorStatus);
+    try {
+      await page.waitForFunction(() => window.simulatorStatus);
+    } catch (error) {
+      console.error("Classroom initialization", { errors, status: await page.evaluate(() => ({
+        url: location.href, body: document.body?.innerText, simulatorStatus: window.simulatorStatus,
+      })),
+        frames: await Promise.all(page.frames().map(async frame => {
+          try {
+            return await frame.evaluate(() => ({ url: location.href, body: document.body?.innerText,
+              mount: typeof window.mountClassroomSimulator, three: typeof window.THREE,
+              controls: typeof window.THREE?.OrbitControls, stylesheet: Boolean(document.querySelector("#classroom-style")?.sheet) }));
+          } catch (cause) { return { url: frame.url(), error: cause.message }; }
+        })) });
+      throw error;
+    }
     assert.equal(await page.evaluate(() => window.simulatorStatus), "ready");
     assert.equal(await page.locator("iframe").getAttribute("sandbox"), "allow-scripts");
     const frame = page.frames().find(item => item.url().endsWith("/bumi-simulator.html"));
@@ -297,103 +320,278 @@ test("camera calibration uses a captured video frame to locate the robot on the 
   assert.deepEqual(errors, []);
 });
 
-test("one touch syncs the camera position and both signed turns across the yaw boundary", browserOptions, async t => {
+test("B pins a twin baseline and camera deltas sync both signed turns across the yaw boundary", browserOptions, async t => {
   const { page, errors, openClassroom } = await prepareClassroom(t, { fakeCamera: true, hasTouch: true });
   const frame = await openClassroom("/bumi-classroom.html");
   const sync = page.locator("#sync-simulator");
+  const baseline = page.locator("#sync-baseline");
   const status = page.locator("#sync-status");
-  const syncSize = await sync.boundingBox();
-  assert.ok(syncSize.width >= 44 && syncSize.height >= 44, "touch target must fit a fingertip");
+  const waitForSync = async () => {
+    await page.waitForFunction(() => !document.querySelector("#sync-simulator").disabled);
+  };
+  const waitForObservations = remaining => page.waitForFunction(remaining =>
+    window.cameraObservations.length === remaining, remaining);
   const key = "keepwork.bumi-classroom.layout.v1";
-  const readSaved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key))?.initialPose, key);
+  const readSaved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
   const readRobot = () => frame.evaluate(async () => {
     await new Promise(requestAnimationFrame);
     const robot = window.classroom.scene.getObjectByName("bumi");
     return { x: robot.position.x, z: robot.position.z, yaw: robot.rotation.y };
   });
+  await frame.locator("#classroom-calibrate").click();
+  await frame.locator('[data-calibration-step="right"]').click();
+  await frame.locator('[data-calibration-step="back"]').click();
+  await frame.locator('[data-calibration-step="turn-left"]').click();
+  await frame.locator("#classroom-calibration-save").click();
+  await page.waitForFunction(key => Boolean(JSON.parse(localStorage.getItem(key))?.initialPose), key);
+  const origin = await readRobot();
   const room = { width: 10.6, depth: 8.6 };
-  const robot = { x: 0.4, z: 0.6 };
-  // The fixture camera sees the entire floor in the middle 80% of the frame.
-  // Coordinates are observations of a standing robot in the photo, not key events.
+  // Coordinates are observations of a standing robot in a newly captured photo.
   const photoPoint = ({ x, z }) => ({ x: 0.5 + 0.8 * x / room.width, y: 0.5 + 0.8 * z / room.depth });
-  const angles = [170, -160, 155];
-  const observations = angles.map(degrees => {
-    const a = degrees * Math.PI / 180;
-    return { robot: photoPoint(robot), headingPoint: photoPoint({ x: robot.x + 2 * Math.sin(a), z: robot.z + 2 * Math.cos(a) }) };
-  });
+  const observation = ({ x, z, yaw }) => {
+    const a = yaw * Math.PI / 180;
+    return { robot: photoPoint({ x, z }), headingPoint: photoPoint({ x: x + 2 * Math.sin(a), z: z + 2 * Math.cos(a) }) };
+  };
+  const physical = { x: -0.45, z: 0.6, yaw: 170 };
+  const nextPhysical = { x: 0.35, z: 1.3, yaw: -160 };
+  const finalPhysical = { x: -0.45, z: 0.6, yaw: 155 };
+  const observations = [physical, physical, nextPhysical, nextPhysical, finalPhysical, physical].map(observation);
   await page.evaluate(samples => { window.cameraObservations = samples; }, observations);
   const signedDegrees = rad => Math.atan2(Math.sin(rad), Math.cos(rad)) * 180 / Math.PI;
-  let previous;
-  for (let i = 0; i < angles.length; i++) {
-    const before = await readSaved();
-    await sync.tap();
-    if (i === 0) {
-      const dialog = page.locator("#bumi-start-camera");
-      const snap = dialog.getByRole("button", { name: "拍照", exact: true });
-      try {
-        await snap.tap();
-      } catch (cause) {
-        throw new Error(`${await page.locator("body").innerText()} · ${errors.join(", ")}`, { cause });
-      }
-      const canvas = dialog.locator("canvas");
-      await canvas.waitFor({ state: "visible" });
-      const { width, height } = await canvas.boundingBox();
-      for (const [u, v] of [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]) {
-        await canvas.tap({ position: { x: width * u, y: height * v } });
-      }
-      await dialog.getByRole("button", { name: "建立参照并同步" }).tap();
-    }
-    await page.waitForFunction(({ key, before }) => {
-      const pose = JSON.parse(localStorage.getItem(key))?.initialPose;
-      return pose && pose.yaw !== before?.yaw;
-    }, { key, before });
-    const saved = await readSaved();
-    const actual = await readRobot();
-    assert.deepEqual(actual, saved);
-    await status.filter({ hasText: /已同步位置和朝向/ }).waitFor();
-    const positionError = Math.hypot(actual.x - robot.x, actual.z - robot.z);
-    const angleError = signedDegrees(actual.yaw - angles[i] * Math.PI / 180);
-    assert.ok(positionError < 0.08, `position error ${positionError} scene units`);
-    assert.ok(Math.abs(angleError) < 1.5, `heading error ${angleError}°`);
-    if (previous) {
-      const turn = signedDegrees(actual.yaw - previous.yaw);
-      const expectedTurn = i === 1 ? 30 : -45;
-      assert.ok(Math.abs(turn - expectedTurn) < 1.5, `expected ${expectedTurn}°, observed ${turn}°`);
-      assert.match(await status.textContent(), i === 1 ? /相机估计左转 30°，虚拟0°/ : /相机估计右转 45°，虚拟0°/);
-      t.diagnostic(`Camera fixture ${expectedTurn > 0 ? "left" : "right"} turn ${expectedTurn}°, displayed ${turn.toFixed(2)}°, position error ${positionError.toFixed(3)} scene units`);
-    }
-    previous = actual;
+  const nearPose = (actual, expected) => {
+    assert.ok(Math.hypot(actual.x - expected.x, actual.z - expected.z) < 0.08,
+      `position error ${Math.hypot(actual.x - expected.x, actual.z - expected.z)} scene units`);
+    assert.ok(Math.abs(signedDegrees(actual.yaw - expected.yaw * Math.PI / 180)) < 1.5,
+      `heading error ${signedDegrees(actual.yaw - expected.yaw * Math.PI / 180)}°; actual ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
+  };
+
+  await frame.locator("#classroom-calibrate").focus();
+  await page.keyboard.press("b");
+  const setup = page.locator("#bumi-start-camera");
+  await setup.getByRole("button", { name: "拍照", exact: true }).tap();
+  const canvas = setup.locator("canvas");
+  await canvas.waitFor({ state: "visible" });
+  const { width, height } = await canvas.boundingBox();
+  for (const [u, v] of [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]) {
+    await canvas.tap({ position: { x: width * u, y: height * v } });
   }
-  // No observation remains. The fourth exposure fails and keeps the last confirmed start.
+  await setup.getByRole("button", { name: "建立参照并同步" }).tap();
+  await status.filter({ hasText: /已固化数字孪生基准/ }).waitFor();
+  assert.equal(await baseline.getAttribute("aria-pressed"), "true");
+  assert.equal(await sync.textContent(), "同步增量");
+  const initialBaseline = (await readSaved()).twinBaseline;
+  nearPose(initialBaseline.physical, physical);
+  assert.deepEqual(initialBaseline.virtual, origin);
+  assert.deepEqual(await readRobot(), origin, "pinning a baseline must preserve the virtual position");
+  for (const button of [baseline, sync]) {
+    const size = await button.boundingBox();
+    assert.ok(size.width >= 44 && size.height >= 44, "both sync controls must fit a fingertip");
+  }
+
+  await baseline.tap();
+  await status.filter({ hasText: /已固化数字孪生基准/ }).waitFor();
+  assert.equal(await page.evaluate(() => window.classroomCalls.filter(command => command === "bumi_simulator_locate").length), 2);
+  assert.deepEqual(await readRobot(), origin, "a repeated B baseline keeps the virtual anchor");
+  assert.deepEqual((await readSaved()).twinBaseline, initialBaseline);
+
+  const syncIncrement = async (remaining) => {
+    await waitForSync();
+    await sync.tap();
+    await waitForObservations(remaining);
+    await waitForSync();
+  };
+  await syncIncrement(4);
+  await status.filter({ hasText: /ΔX 0.80，ΔZ 0.70，左转 30°/ }).waitFor();
+  nearPose(await readRobot(), { x: origin.x + 0.8, z: origin.z + 0.7, yaw: origin.yaw * 180 / Math.PI + 30 });
+  await syncIncrement(3);
+  await status.filter({ hasText: /ΔX 0.80，ΔZ 0.70，左转 30°/ }).waitFor();
+  await status.filter({ hasText: /本次校正 0.00 个场景单位、0.0°/ }).waitFor();
+  const unchanged = (await readSaved()).initialPose;
+  assert.deepEqual(await readRobot(), unchanged, "the same observation needs no further virtual correction");
+  await syncIncrement(2);
+  await status.filter({ hasText: /ΔX 0.00，ΔZ 0.00，右转 15°/ }).waitFor();
+  nearPose(await readRobot(), { x: origin.x, z: origin.z, yaw: origin.yaw * 180 / Math.PI - 15 });
+  await syncIncrement(1);
+  await status.filter({ hasText: /ΔX 0.00，ΔZ 0.00，0°/ }).waitFor();
+  nearPose(await readRobot(), { x: origin.x, z: origin.z, yaw: origin.yaw * 180 / Math.PI });
+  assert.deepEqual((await readSaved()).twinBaseline, initialBaseline, "ordinary sync retains the pinned baseline");
+
   await sync.tap();
   const failure = page.locator("#bumi-start-camera");
   await failure.getByRole("status").filter({ hasText: /同步失败/ }).waitFor();
   await failure.getByRole("button", { name: "取消" }).tap();
-  assert.deepEqual(await readSaved(), previous);
-  assert.deepEqual(await readRobot(), previous);
-  await page.evaluate(() => {
-    window.twinSnapshot = { connected: true, deviceName: "Motion fixture", battery: 80, status: 2,
-      commandPose: { epoch: 1, x: 0, z: 0, yaw: 0, moving: false } };
-    window.cameraObservations = [new Promise(resolve => { window.finishCameraObservation = resolve; })];
+  await status.filter({ hasText: /本次同步已取消/ }).waitFor();
+  nearPose(await readRobot(), { x: origin.x, z: origin.z, yaw: origin.yaw * 180 / Math.PI });
+  assert.deepEqual((await readSaved()).twinBaseline, initialBaseline);
+  await page.keyboard.press("b");
+  await page.locator("#bumi-start-camera").getByRole("button", { name: "取消" }).click();
+  await status.filter({ hasText: /本次同步已取消/ }).waitFor();
+  assert.deepEqual((await readSaved()).twinBaseline, initialBaseline);
+  assert.deepEqual(errors, []);
+});
+
+test("camera increments restore their baseline and reject failed saves, obstacles and stale references", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t, { fakeCamera: true, hasTouch: true });
+  const shell = "/bumi-classroom.html";
+  let frame = await openClassroom(shell);
+  const sync = page.locator("#sync-simulator");
+  const baseline = page.locator("#sync-baseline");
+  const status = page.locator("#sync-status");
+  const key = "keepwork.bumi-classroom.layout.v1";
+  const floorKey = "keepwork.bumi-classroom.camera-floor.v1";
+  const readSaved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  const readRobot = () => frame.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return { x: robot.position.x, z: robot.position.z, yaw: robot.rotation.y };
   });
-  const twin = frame.locator("#bumi-twin-status");
-  await twin.filter({ hasText: /Motion fixture/ }).waitFor();
+  const nearPose = (actual, expected) => {
+    const degrees = rad => Math.atan2(Math.sin(rad), Math.cos(rad)) * 180 / Math.PI;
+    assert.ok(Math.hypot(actual.x - expected.x, actual.z - expected.z) < 0.001,
+      `position mismatch: ${JSON.stringify({ actual, expected })}`);
+    assert.ok(Math.abs(degrees(actual.yaw - expected.yaw)) < 0.1,
+      `heading mismatch: ${JSON.stringify({ actual, expected })}`);
+  };
+  const room = { width: 10.6, depth: 8.6 };
+  const photoPoint = ({ x, z }) => ({ x: 0.5 + 0.8 * x / room.width, y: 0.5 + 0.8 * z / room.depth });
+  const observation = ({ x, z, yaw }) => {
+    const angle = yaw * Math.PI / 180;
+    return { robot: photoPoint({ x, z }),
+      headingPoint: photoPoint({ x: x + 2 * Math.sin(angle), z: z + 2 * Math.cos(angle) }) };
+  };
+  const physical = { x: -0.45, z: 0.6, yaw: 170 };
+  const moved = { x: 0.35, z: 1.3, yaw: -160 };
+  const nearDegrees = (actual, expected, tolerance = 0.01) => {
+    assert.ok(Math.abs(Math.atan2(Math.sin(actual - expected), Math.cos(actual - expected))) < tolerance,
+      `heading mismatch: actual ${actual}, expected ${expected}`);
+  };
+  const nearPhysical = (actual, expected) => {
+    assert.ok(Math.hypot(actual.x - expected.x, actual.z - expected.z) < 0.02,
+      `physical observation mismatch: ${JSON.stringify({ actual, expected })}`);
+    nearDegrees(actual.yaw, expected.yaw * Math.PI / 180, Math.PI / 180);
+  };
+  const observe = pose => page.evaluate(sample => { window.cameraObservations = [sample]; }, observation(pose));
+  const observePhysical = async pose => {
+    const sample = observation(pose);
+    await page.evaluate(sample => { window.cameraObservations = [sample]; }, sample);
+    return page.evaluate(async ({ sample, key }) => {
+      const { cameraFloorPose } = await import("/src/bumi-start-camera");
+      const reference = JSON.parse(localStorage.getItem(key));
+      return cameraFloorPose([...reference.corners, sample.robot, sample.headingPoint],
+        { roomWidth: reference.roomWidth, roomDepth: reference.roomDepth }, reference.region);
+    }, { sample, key: floorKey });
+  };
+  const syncOnce = async () => {
+    await page.waitForFunction(() => !document.querySelector("#sync-simulator").disabled);
+    await sync.tap();
+    await page.waitForFunction(() => window.cameraObservations?.length === 0);
+    await page.waitForFunction(() => !document.querySelector("#sync-simulator").disabled);
+  };
+
+  assert.equal(await sync.textContent(), "同步并建基准");
+  assert.equal(await baseline.getAttribute("aria-pressed"), "false");
+  await observe(physical);
   await sync.tap();
-  await page.waitForFunction(() => window.classroomCalls.filter(cmd => cmd === "bumi_simulator_locate").length === 5);
+  const camera = page.locator("#bumi-start-camera");
+  await camera.getByRole("button", { name: "拍照", exact: true }).tap();
+  const canvas = camera.locator("canvas");
+  await canvas.waitFor({ state: "visible" });
+  const { width, height } = await canvas.boundingBox();
+  for (const [u, v] of [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]) {
+    await canvas.tap({ position: { x: width * u, y: height * v } });
+  }
+  await camera.getByRole("button", { name: "建立参照并同步" }).tap();
+  await status.filter({ hasText: /已固化数字孪生基准/ }).waitFor();
+  const origin = await readRobot();
+  const first = await readSaved();
+  nearPhysical(first.twinBaseline.physical, physical);
+  nearPose(first.twinBaseline.virtual, origin);
+  nearPose(first.initialPose, origin);
+  assert.equal(await sync.textContent(), "同步增量");
+
+  frame = await openClassroom(shell);
+  await page.waitForFunction(() => document.querySelector("#sync-simulator").textContent === "同步增量");
+  assert.equal(await baseline.getAttribute("aria-pressed"), "true");
+  nearPose(await readRobot(), origin);
+  const movedPhysical = await observePhysical(moved);
+  nearPhysical(movedPhysical, moved);
+  await syncOnce();
+  await status.filter({ hasText: /ΔX 0.80，ΔZ 0.70，左转 30°/ }).waitFor();
+  const yawDelta = (to, from) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
+  const movedVirtual = {
+    x: origin.x + movedPhysical.x - first.twinBaseline.physical.x,
+    z: origin.z + movedPhysical.z - first.twinBaseline.physical.z,
+    yaw: yawDelta(origin.yaw + yawDelta(movedPhysical.yaw, first.twinBaseline.physical.yaw), 0),
+  };
+  const applied = await frame.evaluate(() => window.appliedSync);
+  nearPose(applied.pose, movedVirtual);
+  assert.deepEqual(applied.twinBaseline, first.twinBaseline);
+  nearPose(await readRobot(), movedVirtual);
+  const confirmed = await readSaved();
+  nearPose(confirmed.initialPose, movedVirtual);
+  assert.deepEqual(confirmed.twinBaseline, first.twinBaseline);
+
   await page.evaluate(() => {
-    window.twinSnapshot.commandPose.moving = true;
-    window.twinSnapshot.battery = 79;
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function () {
+      Storage.prototype.setItem = write;
+      throw new DOMException("Storage full", "QuotaExceededError");
+    };
   });
-  await status.filter({ hasText: /同步期间检测到运动/ }).waitFor();
-  await page.evaluate(sample => { window.finishCameraObservation(sample); }, observations[0]);
-  assert.deepEqual(await readSaved(), previous, "late recognition after motion must not replace the start");
-  assert.deepEqual(await readRobot(), previous);
-  await sync.tap();
-  await status.filter({ hasText: /仍在接收运动指令/ }).waitFor();
-  assert.equal(await page.locator("#bumi-start-camera").count(), 0);
-  const calls = await page.evaluate(() => window.classroomCalls);
-  assert.equal(calls.filter(command => command === "bumi_simulator_locate").length, 5);
-  assert.ok(calls.every(command => ["bumi_simulator_locate", "bumi_simulator_twin", "bumi_simulator_menu"].includes(command)));
+  await observe(physical);
+  await syncOnce();
+  await status.filter({ hasText: /位置和基准未能保存到本机.*原有基准保持不变/ }).waitFor();
+  nearPose(await readRobot(), movedVirtual);
+  assert.deepEqual(await readSaved(), confirmed, "a failed save retains the last confirmed pose and baseline");
+
+  await observe({ x: 5, z: 0, yaw: -160 });
+  await syncOnce();
+  await status.filter({ hasText: /超出可站立区域或与家具重叠/ }).waitFor();
+  nearPose(await readRobot(), movedVirtual);
+  assert.deepEqual(await readSaved(), confirmed, "an obstacle retains the last confirmed pose and baseline");
+  assert.equal(await baseline.getAttribute("aria-pressed"), "true");
+
+  await page.evaluate(key => {
+    const reference = JSON.parse(localStorage.getItem(key));
+    reference.corners[0].x += 0.02;
+    localStorage.setItem(key, JSON.stringify(reference));
+  }, floorKey);
+  const changedReferencePhysical = await observePhysical(moved);
+  await syncOnce();
+  await status.filter({ hasText: /已固化数字孪生基准/ }).waitFor();
+  const reanchored = await readSaved();
+  nearPose(reanchored.initialPose, movedVirtual);
+  nearPose(reanchored.twinBaseline.physical, changedReferencePhysical);
+  nearPose(reanchored.twinBaseline.virtual, movedVirtual);
+  nearPose((await frame.evaluate(() => window.appliedSync)).twinBaseline.physical, changedReferencePhysical);
+  assert.notEqual(reanchored.twinBaseline.reference, confirmed.twinBaseline.reference);
+
+  await frame.locator("#classroom-calibrate").click();
+  await frame.locator('[data-calibration-step="right"]').click();
+  await frame.locator("#classroom-calibration-save").click();
+  await page.waitForFunction(() => document.querySelector("#sync-simulator").textContent === "同步并建基准");
+  assert.equal(await baseline.getAttribute("aria-pressed"), "false");
+  assert.equal((await readSaved()).twinBaseline, undefined, "a manually saved start invalidates the old physical anchor");
+
+  for (const viewport of [{ width: 1040, height: 700 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    const controls = await page.locator("#sync-baseline, #sync-simulator, #sync-options summary, #close-simulator").evaluateAll(elements =>
+      elements.map(element => {
+        const rect = element.getBoundingClientRect();
+        return { left: rect.left, right: rect.right, width: rect.width, height: rect.height };
+      }));
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the footer must not overflow horizontally");
+    for (const rect of controls) {
+      assert.ok(rect.left >= 0 && rect.right <= viewport.width, `control must fit the ${viewport.width}px viewport`);
+      assert.ok(rect.width >= 44 && rect.height >= 44, "all primary sync actions remain touch sized");
+    }
+    await page.locator("#sync-options summary").tap();
+    assert.equal(await page.locator("#sync-options").getAttribute("open"), "");
+    const settings = await page.locator("#sync-setup").boundingBox();
+    assert.ok(settings.x >= 0 && settings.x + settings.width <= viewport.width && settings.y >= 0,
+      "the camera setup action must stay inside the viewport");
+    await page.locator("#sync-options summary").tap();
+  }
   assert.deepEqual(errors, []);
 });
 
@@ -500,6 +698,189 @@ test("BLE notifications update the classroom readout and the rendered Bumi", {
   await page.evaluate(() => { window.twinUnavailable = false; });
   await setSnapshot({ connected: true, deviceName: "NTXB-B", status: 0, battery: 91 });
   assert.match(await expectText("未启动（0）"), /91%/);
+  assert.deepEqual(errors, []);
+});
+
+test("touch dragging Bumi follows the finger and turns along each ground-path segment", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t, { hasTouch: true });
+  const frame = await openClassroom();
+  const cdp = await page.context().newCDPSession(page);
+  const closeTo = (actual, expected, tolerance = 0.015) => {
+    assert.ok(Math.abs(actual - expected) < tolerance, `expected ${actual} within ${tolerance} of ${expected}`);
+  };
+  const readPose = () => frame.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    // The shoe is an independent, visible +Z landmark on this model.
+    const shoe = robot.getObjectByName("bumi-shoe");
+    const toe = shoe.localToWorld(new THREE.Vector3(0, -0.02, 0.074));
+    const heel = shoe.localToWorld(new THREE.Vector3(0, -0.02, -0.045));
+    const forward = toe.sub(heel).setY(0).normalize();
+    return { x: robot.position.x, z: robot.position.z, yaw: robot.rotation.y,
+      front: { x: forward.x, z: forward.z },
+      touchAction: getComputedStyle(window.classroom.canvas).touchAction };
+  });
+  assert.equal((await readPose()).touchAction, "none");
+
+  async function dragBumi(destination, { release = "end", bend = 0, allowBlocked = false } = {}) {
+    const points = await frame.evaluate(async destination => {
+      // Reset and entity-sync commands update the model on the next rendered frame.
+      await new Promise(requestAnimationFrame);
+      const { scene, camera, canvas } = window.classroom;
+      const robot = scene.getObjectByName("bumi");
+      const chest = robot.localToWorld(new THREE.Vector3(0, 0.75, 0.07));
+      const raycaster = new THREE.Raycaster();
+      raycaster.setFromCamera(chest.clone().project(camera), camera);
+      const ground = raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
+      const rect = canvas.getBoundingClientRect();
+      const screen = point => {
+        const projected = point.clone().project(camera);
+        return { x: rect.left + (projected.x + 1) * rect.width / 2,
+          y: rect.top + (1 - projected.y) * rect.height / 2 };
+      };
+      return {
+        from: screen(chest),
+        to: screen(new THREE.Vector3(destination[0] + ground.x - robot.position.x, 0,
+          destination[1] + ground.z - robot.position.z)),
+        offsetX: robot.position.x - ground.x, offsetZ: robot.position.z - ground.z,
+      };
+    }, destination);
+    const frameBox = await (await frame.frameElement()).boundingBox();
+    assert.ok(frameBox);
+    const from = { x: frameBox.x + points.from.x, y: frameBox.y + points.from.y };
+    const to = { x: frameBox.x + points.to.x, y: frameBox.y + points.to.y };
+    const before = await readPose();
+    const sequence = await frame.evaluate(() => window.bumiTouchSequence);
+    const touch = (x, y) => [{ x, y, id: 0, radiusX: 8, radiusY: 8, force: 1 }];
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: touch(from.x, from.y) });
+    await frame.locator(".classroom-bumi-dragging").waitFor({ timeout: 3000 });
+    assert.deepEqual(await readPose(), before, "grabbing a body part must preserve its pointer offset");
+    let previous = before;
+    for (let step = 1; step <= 8; step++) {
+      const amount = step / 8;
+      const arc = Math.sin(amount * Math.PI) * bend;
+      const x = from.x + (to.x - from.x) * amount - (to.y - from.y) * arc / 160;
+      const y = from.y + (to.y - from.y) * amount + (to.x - from.x) * arc / 160;
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: touch(x, y) });
+      await frame.waitForFunction(expected => window.draggedBumiTouch?.sequence === expected, sequence + step, { timeout: 3000 });
+      const ground = await frame.evaluate(() => window.draggedBumiTouch.ground);
+      const pose = await readPose();
+      const dx = pose.x - previous.x, dz = pose.z - previous.z;
+      if (!allowBlocked || Math.hypot(dx, dz) > 1e-5) {
+        closeTo(pose.x, ground[0] + points.offsetX);
+        closeTo(pose.z, ground[1] + points.offsetZ);
+      }
+      if (Math.hypot(dx, dz) > 1e-5) {
+        const expectedYaw = Math.atan2(dx, dz);
+        closeTo(Math.atan2(Math.sin(pose.yaw - expectedYaw), Math.cos(pose.yaw - expectedYaw)), 0, 1e-8);
+        // Each shoe has a deliberate 0.04-radian outward stance around the body's heading.
+        closeTo(pose.front.x, Math.sin(expectedYaw), 0.05);
+        closeTo(pose.front.z, Math.cos(expectedYaw), 0.05);
+        assert.ok(pose.front.x * Math.sin(pose.yaw) + pose.front.z * Math.cos(pose.yaw) > 0.999,
+          "the rendered shoes must agree with the model heading at every movement");
+      }
+      previous = pose;
+    }
+    const released = await readPose();
+    if (release === "lost") {
+      await frame.evaluate(() => {
+        const { canvas } = window.classroom;
+        canvas.releasePointerCapture(window.draggedBumiTouch.pointerId);
+      });
+    }
+    await cdp.send("Input.dispatchTouchEvent", { type: release === "cancel" ? "touchCancel" : "touchEnd", touchPoints: [] });
+    await frame.locator(".classroom-bumi-dragging").waitFor({ state: "detached", timeout: 3000 });
+    if (release === "lost") {
+      const events = await frame.evaluate(() => window.bumiTouchEvents.slice(-8));
+      assert.equal(events.find(event => event.type === "lostpointercapture")?.dragging, false);
+      assert.deepEqual(await readPose(), released, "the finger must stop moving Bumi after pointer capture is lost");
+    }
+    await frame.waitForTimeout(100);
+    const after = await readPose();
+    return { before, after };
+  }
+
+  await frame.evaluate(() => {
+    const canvas = window.classroom.canvas;
+    const raycaster = new THREE.Raycaster();
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    window.bumiTouchSequence = 0;
+    window.bumiTouchEvents = [];
+    for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel", "gotpointercapture", "lostpointercapture"]) {
+      canvas.addEventListener(type, event => {
+        if (event.pointerType !== "touch") return;
+        const robot = window.classroom.scene.getObjectByName("bumi");
+        window.bumiTouchEvents.push({ type, id: event.pointerId, primary: event.isPrimary, button: event.button,
+          x: event.clientX, y: event.clientY, robot: robot.position.toArray(), yaw: robot.rotation.y,
+          dragging: document.querySelector(".classroom-bumi-dragging") !== null });
+        if (type !== "pointermove") {
+          window.draggedBumiTouch = null;
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        raycaster.setFromCamera(new THREE.Vector2((event.clientX - rect.left) / rect.width * 2 - 1,
+          -(event.clientY - rect.top) / rect.height * 2 + 1), window.classroom.camera);
+        const point = raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+        window.draggedBumiTouch = {
+          pointerId: event.pointerId, sequence: ++window.bumiTouchSequence,
+          ground: point && [point.x, point.z],
+        };
+      });
+    }
+  });
+
+  for (const [destination, bend] of [[[0.85, 2.85], 70], [[-0.45, 2.85], -50]]) {
+    const { after } = await dragBumi(destination, { bend });
+    closeTo(after.x, destination[0]);
+    closeTo(after.z, destination[1]);
+  }
+
+  const ended = await readPose();
+  await frame.waitForTimeout(220);
+  assert.deepEqual(await readPose(), ended, "touch release must not leave click navigation running");
+  for (const [release, x] of [["cancel", 0.7], ["lost", 0.95]]) {
+    const { after } = await dragBumi([x, 2.9], { release });
+    closeTo(after.x, x);
+    closeTo(after.z, 2.9);
+    await frame.waitForTimeout(150);
+    assert.deepEqual(await readPose(), after, `${release} must end following without starting navigation`);
+  }
+  await frame.locator('[data-rc-pose="reset"]').click();
+
+  const desk = await frame.evaluate(() => window.classroom.scene.getObjectByName("desk-1").position.toArray());
+  const blocked = await dragBumi([desk[0], desk[2]], { allowBlocked: true });
+  assert.ok(Math.hypot(blocked.after.x - desk[0], blocked.after.z - desk[2]) > 0.3,
+    "a dragged robot must not enter a desk");
+
+  // Use the clear central aisle to check that a ground touch still navigates.
+  await frame.locator('[data-rc-pose="reset"]').click();
+  await frame.waitForFunction(() => {
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return Math.abs(robot.position.x) < 1e-8 && Math.abs(robot.position.z - 2.15) < 1e-8;
+  }, undefined, { timeout: 5000 });
+  const clicked = await frame.evaluate(() => {
+    const { camera, canvas } = window.classroom;
+    const point = new THREE.Vector3(0, 0, 1.4).project(camera);
+    const rect = canvas.getBoundingClientRect();
+    return { x: rect.left + (point.x + 1) * rect.width / 2,
+      y: rect.top + (1 - point.y) * rect.height / 2 };
+  });
+  const frameBox = await (await frame.frameElement()).boundingBox();
+  await page.touchscreen.tap(frameBox.x + clicked.x, frameBox.y + clicked.y);
+  await frame.waitForFunction(() => {
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return Math.hypot(robot.position.x, robot.position.z - 1.4) < 0.16;
+  }, undefined, { timeout: 6000 });
+  await frame.locator('[data-rc-pose="reset"]').click();
+  await frame.waitForFunction(() => {
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return Math.abs(robot.position.x) < 1e-8 && Math.abs(robot.position.z - 2.15) < 1e-8;
+  });
+  await dragBumi([0.6, 2.8]);
+  await frame.locator("#classroom-layout-toggle").click();
+  await dragClassroomFurniture(page, frame, "seat", 1, [0.12, 0.65, 0.16], [-4.3, 0.3]);
+  assert.ok(Math.abs((await readClassroomScene(frame)).furniture[0].seat[0] + 4.3) < 0.03);
+  await frame.locator("#classroom-layout-toggle").click();
   assert.deepEqual(errors, []);
 });
 

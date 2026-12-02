@@ -53,8 +53,9 @@ body { margin: 0; overflow: hidden; }
 #classroom-calibration-status { min-height: 2.8em; }
 .sim3d-first-person .sim-canvas { cursor: crosshair; }
 .classroom-layout-editing .mi-remote { display: none; }
-.classroom-layout-editing .sim-canvas { touch-action: none; }
-.classroom-furniture-dragging .sim-canvas { cursor: grabbing; }
+.sim-canvas { touch-action: none; }
+.classroom-furniture-dragging .sim-canvas,
+.classroom-bumi-dragging .sim-canvas { cursor: grabbing; }
 .classroom-resize-handles {
   position: absolute;
   inset: 0;

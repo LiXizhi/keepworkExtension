@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { RemoteMotion } from "./bumi-control-types";
 import { bleStatusLabels, remoteActions } from "./bumi-workspace";
-import { captureStartPose, syncStartPose } from "./bumi-start-camera";
+import { cameraReferenceFingerprint, captureStartPose, syncStartPose } from "./bumi-start-camera";
 
 const directionCodes = new Map([
   ["up", "ArrowUp"], ["down", "ArrowDown"], ["left", "ArrowLeft"], ["right", "ArrowRight"],
@@ -36,6 +36,7 @@ interface Capture {
 
 const closeButton = document.getElementById("close-simulator") as HTMLButtonElement;
 const syncButton = document.getElementById("sync-simulator") as HTMLButtonElement;
+const baselineButton = document.getElementById("sync-baseline") as HTMLButtonElement;
 const setupButton = document.getElementById("sync-setup") as HTMLButtonElement;
 const syncStatus = document.getElementById("sync-status")!;
 const stage = document.getElementById("simulator-stage")!;
@@ -60,21 +61,33 @@ let twinGeneration = 0;
 let readingTwin = false;
 let lastTwinMessage = "";
 let calibrating = false;
+let editingLayout = false;
 let cameraCapture: { requestId: number; controller: AbortController } | undefined;
 
 interface Pose { x: number; z: number; yaw: number }
+interface TwinBaseline {
+  physical: Pose;
+  virtual: Pose;
+  reference: string;
+  roomWidth: number;
+  roomDepth: number;
+}
 interface SyncOperation {
   id: number;
   controller: AbortController;
   setup: boolean;
+  baseline: boolean;
   waiting: boolean;
   timer?: number;
   before?: Pose;
   observed?: Pose;
+  submitted?: Pose;
+  reference?: string;
+  nextBaseline?: TwinBaseline;
   error?: string;
 }
 let syncOperation: SyncOperation | undefined;
-let previousObservation: Pose | undefined;
+let twinBaseline: TwinBaseline | undefined;
 let lastCommandPose: TwinSnapshot["commandPose"];
 
 interface TwinSnapshot {
@@ -123,7 +136,6 @@ async function refreshTwin() {
   const pose = device?.commandPose;
   const commandPose = pose && Number.isSafeInteger(pose.epoch) && pose.epoch > 0 &&
     [pose.x, pose.z, pose.yaw].every(Number.isFinite) && typeof pose.moving === "boolean" ? pose : undefined;
-  if (lastCommandPose && lastCommandPose.epoch !== commandPose?.epoch) previousObservation = undefined;
   if (syncOperation && !syncOperation.observed && (commandPose?.moving || (lastCommandPose &&
       (lastCommandPose.epoch !== commandPose?.epoch || lastCommandPose.x !== commandPose.x ||
        lastCommandPose.z !== commandPose.z || lastCommandPose.yaw !== commandPose.yaw)))) {
@@ -185,6 +197,227 @@ function saveLayout(layout: unknown) {
   }
 }
 
+interface CloudLayoutEntry {
+  id: string;
+  name: string;
+  updatedAt: number;
+  file: string;
+}
+interface CloudLayoutIndex {
+  schemaVersion: 1;
+  revision: number;
+  layouts: CloudLayoutEntry[];
+}
+interface CloudLoadReply {
+  generation: number;
+  resolve: (result: { ok: boolean; localSaved?: boolean; error?: string }) => void;
+  timer: number;
+}
+
+const cloudPanel = document.getElementById("cloud-layouts") as HTMLDetailsElement;
+const cloudSelect = document.getElementById("cloud-layout-select") as HTMLSelectElement;
+const cloudName = document.getElementById("cloud-layout-name") as HTMLInputElement;
+const cloudSave = document.getElementById("cloud-layout-save") as HTMLButtonElement;
+const cloudRefresh = document.getElementById("cloud-layout-refresh") as HTMLButtonElement;
+const cloudStatus = document.getElementById("cloud-layout-status")!;
+const cloudLoadReplies = new Map<number, CloudLoadReply>();
+const cloudId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+let cloudReady = false;
+let cloudBusy = false;
+let cloudGeneration = 0;
+let nextCloudRequestId = 0;
+let currentCloudId = "";
+
+function cloudMessage(cause: unknown) {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return /command .*not found/i.test(message)
+    ? "当前桌面版本未提供云布局，本机布局仍可正常使用。"
+    : message.slice(0, 1000);
+}
+
+function validCloudIndex(value: unknown): CloudLayoutIndex {
+  const index = value as CloudLayoutIndex;
+  if (!index || index.schemaVersion !== 1 || !Number.isSafeInteger(index.revision) ||
+      !Array.isArray(index.layouts) || index.layouts.length > 200) throw new Error("云端布局列表格式无效。");
+  const ids = new Set<string>();
+  for (const entry of index.layouts) {
+    if (!entry || !cloudId.test(entry.id) || ids.has(entry.id) || typeof entry.name !== "string" ||
+        !entry.name.trim() || entry.name.length > 48 || !Number.isSafeInteger(entry.updatedAt) ||
+        entry.file !== `bumi/classroom-layouts/layouts/${entry.id}.json`) {
+      throw new Error("云端布局列表包含无效条目。");
+    }
+    ids.add(entry.id);
+  }
+  return index;
+}
+
+function presentCloudIndex(index: CloudLayoutIndex) {
+  const selected = index.layouts.some(entry => entry.id === currentCloudId) ? currentCloudId : "";
+  cloudSelect.replaceChildren(new Option("选择要切换的布局…", ""));
+  for (const entry of index.layouts) cloudSelect.add(new Option(entry.name, entry.id));
+  cloudSelect.value = selected;
+  currentCloudId = selected;
+  updateCloudControls();
+}
+
+function updateCloudControls() {
+  const available = cloudReady && frameReady && !leaving && !calibrating && !editingLayout;
+  cloudSelect.disabled = !available || cloudBusy || cloudSelect.options.length < 2;
+  cloudName.disabled = !available || cloudBusy;
+  cloudSave.disabled = !available || cloudBusy;
+  cloudRefresh.disabled = !available || cloudBusy;
+  cloudPanel.dataset.busy = String(cloudBusy);
+}
+
+function resetCloudLayouts() {
+  cloudGeneration++;
+  cloudReady = false;
+  cloudBusy = false;
+  currentCloudId = "";
+  for (const { resolve, timer } of cloudLoadReplies.values()) {
+    window.clearTimeout(timer);
+    resolve({ ok: false, error: "教室已重新加载，云布局切换已取消。" });
+  }
+  cloudLoadReplies.clear();
+  presentCloudIndex({ schemaVersion: 1, revision: 0, layouts: [] });
+  cloudName.value = "";
+  cloudStatus.textContent = "正在连接云布局服务…";
+  updateCloudControls();
+}
+
+async function applyCloudLayout(layout: unknown, generation: number) {
+  if (typeof layout !== "string" || !layout.length || layout.length > maxLayoutLength ||
+      cloudLoadReplies.size || generation !== cloudGeneration || !frameReady) {
+    return { ok: false, error: "云端布局内容无效或教室已变化。" };
+  }
+  const requestId = ++nextCloudRequestId;
+  const applied = new Promise<{ ok: boolean; localSaved?: boolean; error?: string }>(resolve => {
+    const timer = window.setTimeout(() => {
+      cloudLoadReplies.delete(requestId);
+      resolve({ ok: false, error: "教室加载云布局超时，请重试。" });
+    }, 5000);
+    cloudLoadReplies.set(requestId, { generation, resolve, timer });
+    send("cloud-layout-load", { requestId, layout });
+  });
+  return applied;
+}
+
+async function cloudOperation(work: () => Promise<void>) {
+  if (cloudBusy || !frameReady || !cloudReady || calibrating || editingLayout) return;
+  cloudBusy = true;
+  updateCloudControls();
+  const generation = cloudGeneration;
+  try {
+    await work();
+  } catch (cause) {
+    if (generation === cloudGeneration) {
+      cloudStatus.textContent = cloudMessage(cause);
+      if (/command .*not found/i.test(String(cause))) {
+        cloudReady = false;
+        updateCloudControls();
+      }
+    }
+    throw cause;
+  } finally {
+    if (generation === cloudGeneration) {
+      cloudBusy = false;
+      updateCloudControls();
+    }
+  }
+}
+
+function refreshCloudLayouts() {
+  return cloudOperation(async () => {
+    cloudStatus.textContent = "正在读取云布局列表…";
+    const generation = cloudGeneration;
+    const index = validCloudIndex(await invoke("bumi_simulator_layout", { request: { operation: "list" } }));
+    if (generation !== cloudGeneration) return;
+    presentCloudIndex(index);
+    cloudStatus.textContent = index.layouts.length
+      ? `已读取 ${index.layouts.length} 套布局，可通过下拉框切换。`
+      : "还没有云布局。输入名称并保存当前布局。";
+  });
+}
+
+cloudRefresh.addEventListener("click", () => { void refreshCloudLayouts().catch(() => {}); });
+cloudSave.addEventListener("click", () => { void cloudOperation(async () => {
+  const name = cloudName.value.trim().normalize("NFC");
+  if (!name || Array.from(name).length > 48 || /[\u0000-\u001f\u007f]/.test(name)) {
+    cloudStatus.textContent = "请输入 1–48 个字符的布局名称。";
+    cloudName.focus();
+    return;
+  }
+  const layout = readLayout();
+  if (!layout) {
+    cloudStatus.textContent = "本机布局尚未保存，请检查浏览器存储后重试。";
+    return;
+  }
+  const key = name.toLocaleLowerCase("zh-CN");
+  const overwritten = Array.from(cloudSelect.options).some(option =>
+    option.value && option.textContent?.trim().normalize("NFC").toLocaleLowerCase("zh-CN") === key);
+  cloudStatus.textContent = `正在保存“${name}”，等待云端确认…`;
+  const generation = cloudGeneration;
+  const result = await invoke<{ index: unknown; entry: CloudLayoutEntry }>("bumi_simulator_layout", {
+    request: { operation: "save", name, layout },
+  });
+  if (generation !== cloudGeneration) return;
+  const index = validCloudIndex(result.index);
+  const entry = index.layouts.find(item => item.id === result.entry?.id && item.name === result.entry.name);
+  if (!entry) throw new Error("云端保存确认与布局列表不一致。");
+  presentCloudIndex(index);
+  currentCloudId = entry.id;
+  cloudSelect.value = currentCloudId;
+  cloudName.value = entry.name;
+  cloudStatus.textContent = `已保存“${entry.name}”，云端布局内容和索引均已确认。${overwritten ? "同名布局已覆盖。" : ""}`;
+}).catch(() => {}); });
+cloudSelect.addEventListener("change", () => {
+  const id = cloudSelect.value;
+  const name = cloudSelect.selectedOptions[0]?.textContent || "云布局";
+  const previousId = currentCloudId;
+  if (!cloudId.test(id)) {
+    cloudSelect.value = currentCloudId;
+    return;
+  }
+  void cloudOperation(async () => {
+    cloudStatus.textContent = `正在加载“${name}”…`;
+    const generation = cloudGeneration;
+    const result = await invoke<{ entry: CloudLayoutEntry; layout: string }>("bumi_simulator_layout", {
+      request: { operation: "load", id },
+    });
+    if (generation !== cloudGeneration) return;
+    cloudSelect.value = previousId;
+    let parsed: unknown;
+    try { parsed = JSON.parse(result.layout); }
+    catch { throw new Error("云端布局 JSON 无效，当前教室保持不变。"); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("云端布局必须是 JSON 对象，当前教室保持不变。");
+    }
+    const entry = parsed as { roomWidth?: unknown; roomDepth?: unknown };
+    if (typeof entry.roomWidth !== "number" || typeof entry.roomDepth !== "number" ||
+        result.entry?.id !== id || result.entry.name !== name || !cloudId.test(result.entry.id)) {
+      throw new Error("云端布局确认与所选布局不一致。");
+    }
+    const applied = await applyCloudLayout(result.layout, generation);
+    if (generation !== cloudGeneration) return;
+    if (!applied.ok) {
+      cloudSelect.value = previousId;
+      cloudStatus.textContent = applied.error || "加载失败，当前教室保持不变。";
+      return;
+    }
+    currentCloudId = id;
+    cloudSelect.value = id;
+    cloudName.value = result.entry.name;
+    restoreBaseline(parsed, { roomWidth: entry.roomWidth, roomDepth: entry.roomDepth });
+    updateSyncButtons();
+    cloudStatus.textContent = applied.localSaved === true
+      ? `已切换到“${result.entry.name}”，本机也已自动保存。`
+      : `已切换到“${result.entry.name}”，但本机自动保存未确认；重载后可能恢复之前的布局。`;
+  }).catch(cause => {
+    cloudSelect.value = previousId;
+    cloudStatus.textContent = cloudMessage(cause);
+  });
+});
+
 function screenshotError(message: string) {
   tvStatus.textContent = message;
   tvStatus.hidden = !message;
@@ -229,9 +462,12 @@ function stopRemote(note: string) {
 
 function removeFrame() {
   calibrating = false;
+  editingLayout = false;
+  resetCloudLayouts();
   cameraCapture?.controller.abort();
   releaseSync();
-  previousObservation = undefined;
+  twinBaseline = undefined;
+
   lastCommandPose = undefined;
   pauseTwin();
   window.clearTimeout(loadTimer);
@@ -372,7 +608,12 @@ closeButton.addEventListener("click", close);
 document.addEventListener("contextmenu", event => event.preventDefault(), true);
 
 function updateSyncButtons() {
-  syncButton.disabled = setupButton.disabled = !frameReady || calibrating || Boolean(syncOperation);
+  syncButton.disabled = baselineButton.disabled = setupButton.disabled = !frameReady || calibrating || Boolean(syncOperation);
+  baselineButton.setAttribute("aria-pressed", String(Boolean(twinBaseline)));
+  syncButton.textContent = twinBaseline ? "同步增量" : "同步并建基准";
+  syncButton.title = twinBaseline
+    ? "以物理世界为准，将相对基准的位移和转角应用到虚拟 Bumi"
+    : "拍摄物理位姿，与当前虚拟位姿一起保存为数字孪生基准";
 }
 
 function releaseSync() {
@@ -388,17 +629,41 @@ function showSyncStatus(message: string) {
   syncStatus.textContent = message;
 }
 
-function startSync(event: MouseEvent, setup: boolean) {
+function yawDelta(to: number, from: number) {
+  return Math.atan2(Math.sin(to - from), Math.cos(to - from));
+}
+
+function validPose(pose: unknown): pose is Pose {
+  if (!pose || typeof pose !== "object") return false;
+  const { x, z, yaw } = pose as Pose;
+  return [x, z, yaw].every(Number.isFinite) && Math.abs(yaw) <= Math.PI + 1e-8;
+}
+
+function restoreBaseline(layout: unknown, room: { roomWidth: number; roomDepth: number }) {
+  twinBaseline = undefined;
+  if (!layout || typeof layout !== "object") return;
+  const candidate = (layout as { twinBaseline?: unknown }).twinBaseline;
+  if (!candidate || typeof candidate !== "object") return;
+  const value = candidate as TwinBaseline;
+  if (validPose(value.physical) && validPose(value.virtual) && typeof value.reference === "string" &&
+      value.roomWidth === room.roomWidth && value.roomDepth === room.roomDepth &&
+      value.reference === cameraReferenceFingerprint(room)) {
+    twinBaseline = { physical: { ...value.physical }, virtual: { ...value.virtual },
+      reference: value.reference, roomWidth: value.roomWidth, roomDepth: value.roomDepth };
+  }
+}
+
+function startSync(event: Event, setup: boolean, baseline = false) {
   if (!event.isTrusted || !frameReady || calibrating || syncOperation || leaving || document.hidden) return;
   if (lastCommandPose?.moving) {
     showSyncStatus("真机仍在接收运动指令，请松手并等它站稳后再同步。");
     return;
   }
-  const op: SyncOperation = { id: ++nextId, controller: new AbortController(), setup, waiting: true };
+  const op: SyncOperation = { id: ++nextId, controller: new AbortController(), setup, baseline, waiting: true };
   syncOperation = op;
   (document.getElementById("sync-options") as HTMLDetailsElement).open = false;
   updateSyncButtons();
-  showSyncStatus("请保持真机静止，正在同步位置和朝向…");
+  showSyncStatus(baseline ? "请保持真机静止，正在固化物理和虚拟位姿基准…" : "请保持真机静止，正在同步位置和朝向…");
   op.timer = window.setTimeout(() => {
     if (syncOperation !== op || !op.waiting) return;
     send("calibration-cancel", { syncId: op.id });
@@ -408,10 +673,11 @@ function startSync(event: MouseEvent, setup: boolean) {
   send("sync-start", { syncId: op.id });
 }
 syncButton.addEventListener("click", event => startSync(event, false));
-setupButton.addEventListener("click", event => startSync(event, true));
+baselineButton.addEventListener("click", event => startSync(event, false, true));
+setupButton.addEventListener("click", event => startSync(event, true, true));
 
 function yawDegrees(to: number, from: number) {
-  return Math.atan2(Math.sin(to - from), Math.cos(to - from)) * 180 / Math.PI;
+  return yawDelta(to, from) * 180 / Math.PI;
 }
 
 function turnLabel(angle: number) {
@@ -419,12 +685,17 @@ function turnLabel(angle: number) {
   return degrees ? `${angle > 0 ? "左转" : "右转"} ${degrees}°` : "0°";
 }
 
-function describeSync(before: Pose, observed: Pose, previous?: Pose) {
-  const distance = Math.hypot(observed.x - before.x, observed.z - before.z);
-  const angle = Math.abs(yawDegrees(observed.yaw, before.yaw));
-  const turn = previous ? ` 距上次同步的净转角：相机估计${turnLabel(yawDegrees(observed.yaw, previous.yaw))}，虚拟${turnLabel(yawDegrees(before.yaw, previous.yaw))}。` : "";
-  const heading = yawDegrees(Math.PI, observed.yaw);
-  return `已同步位置和朝向。X ${observed.x.toFixed(2)}，Z ${observed.z.toFixed(2)}，朝向 ${heading.toFixed(1)}°（黑板为 0°，向右为正）。同步前相差 ${distance.toFixed(2)} 个场景单位、${angle.toFixed(1)}°。${turn}`;
+function describeSync(op: SyncOperation) {
+  const before = op.before!, observed = op.observed!, pose = op.submitted!;
+  if (op.baseline) {
+    return `已固化数字孪生基准。物理 X ${observed.x.toFixed(2)}，Z ${observed.z.toFixed(2)}；虚拟 X ${pose.x.toFixed(2)}，Z ${pose.z.toFixed(2)}。后续同步将应用物理位移和转角。`;
+  }
+  const dx = observed.x - twinBaseline!.physical.x;
+  const dz = observed.z - twinBaseline!.physical.z;
+  const angle = yawDegrees(observed.yaw, twinBaseline!.physical.yaw);
+  const distance = Math.hypot(pose.x - before.x, pose.z - before.z);
+  const correction = yawDegrees(pose.yaw, before.yaw);
+  return `已同步物理增量：ΔX ${dx.toFixed(2)}，ΔZ ${dz.toFixed(2)}，${turnLabel(angle)}。虚拟位置 X ${pose.x.toFixed(2)}，Z ${pose.z.toFixed(2)}；本次校正 ${distance.toFixed(2)} 个场景单位、${Math.abs(correction).toFixed(1)}°。`;
 }
 
 async function locateForSync(op: SyncOperation, room: { roomWidth: number; roomDepth: number; before: Pose }) {
@@ -438,15 +709,40 @@ async function locateForSync(op: SyncOperation, room: { roomWidth: number; roomD
     if (document.hidden || !document.hasFocus()) throw new Error("请将教室切回前台。");
     op.before = room.before;
     const { roomWidth, roomDepth } = room;
+    const reference = cameraReferenceFingerprint({ roomWidth, roomDepth });
+    if (!op.baseline && (!twinBaseline || twinBaseline.roomWidth !== roomWidth ||
+        twinBaseline.roomDepth !== roomDepth || twinBaseline.reference !== reference)) {
+      op.baseline = true;
+      showSyncStatus("摄像头或教室参照已变化，本次将重新固化物理和虚拟位姿基准。");
+    }
+    op.reference = reference;
     const pose = await syncStartPose({ roomWidth, roomDepth }, signal, imageDataUrl => {
       if (signal.aborted || document.hidden || !document.hasFocus()) throw new Error("本次同步已取消。");
       return invoke("bumi_simulator_locate", { imageDataUrl });
     }, op.setup);
     if (syncOperation !== op) return;
     if (!pose || signal.aborted || document.hidden || !document.hasFocus()) throw new Error("本次同步已取消。");
-    if (pose.reconfigured) previousObservation = undefined;
-    op.observed = { x: pose.x, z: pose.z, yaw: pose.yaw };
-    send("sync-apply", { syncId: op.id, pose: op.observed });
+    const observed = { x: pose.x, z: pose.z, yaw: pose.yaw };
+    op.observed = observed;
+    const currentReference = cameraReferenceFingerprint({ roomWidth, roomDepth });
+    if (currentReference !== op.reference) {
+      op.reference = currentReference;
+      op.baseline = true;
+    }
+    if (op.baseline) {
+      op.submitted = { ...room.before };
+      op.nextBaseline = { physical: { ...observed }, virtual: { ...room.before },
+        reference: op.reference, roomWidth, roomDepth };
+    } else {
+      if (!twinBaseline || twinBaseline.reference !== op.reference) throw new Error("物理基准已失效，请按 B 重新固化基准。");
+      const { physical, virtual } = twinBaseline;
+      op.submitted = {
+        x: virtual.x + observed.x - physical.x,
+        z: virtual.z + observed.z - physical.z,
+        yaw: yawDelta(virtual.yaw + yawDelta(observed.yaw, physical.yaw), 0),
+      };
+    }
+    send("sync-apply", { syncId: op.id, pose: op.submitted, twinBaseline: op.nextBaseline ?? twinBaseline });
   } catch (cause) {
     if (syncOperation !== op) return;
     op.error ??= cause instanceof Error ? cause.message : String(cause);
@@ -492,28 +788,52 @@ window.addEventListener("message", event => {
       showSyncStatus("请先完成当前教室布置或校准，再点按同步。");
       return;
     }
+    restoreBaseline(event.data.layout, event.data.room);
+    updateSyncButtons();
     void locateForSync(op, event.data.room);
+    return;
+  }
+  if (event.data?.bumiSimulator === "layout-state" && frameReady && event.data.room) {
+    restoreBaseline(event.data.layout, event.data.room);
+    updateSyncButtons();
+    return;
+  }
+  if (event.data?.bumiSimulator === "cloud-layout-result" && frameReady) {
+    const { requestId, ...result } = event.data;
+    const pending = cloudLoadReplies.get(requestId);
+    if (!pending || pending.generation !== cloudGeneration || typeof result.ok !== "boolean") return;
+    cloudLoadReplies.delete(requestId);
+    window.clearTimeout(pending.timer);
+    pending.resolve({ ok: result.ok, localSaved: result.localSaved === true,
+      ...(typeof result.error === "string" && { error: result.error.slice(0, 1000) }) });
+    return;
+  }
+  if (event.data?.bumiSimulator === "layout-editing" && frameReady) {
+    editingLayout = event.data.active === true;
+    updateCloudControls();
     return;
   }
   if (event.data?.bumiSimulator === "calibration-active" && frameReady) {
     calibrating = event.data.active === true;
     if (calibrating) {
       screenshotGeneration++;
+      updateCloudControls();
       void stopRemote("");
       status.textContent = "正在校准虚拟 Bumi 的初始位置。";
     } else {
       cameraCapture?.controller.abort();
       const op = syncOperation;
       if (op && event.data.syncId === op.id) {
-        if (event.data.saved === true && op.before && op.observed) {
-          showSyncStatus(describeSync(op.before, op.observed, op.setup ? undefined : previousObservation));
-          previousObservation = op.observed;
+        if (event.data.saved === true && op.before && op.observed && op.submitted &&
+            (!op.nextBaseline || event.data.baselineSaved === true)) {
+          if (op.nextBaseline) twinBaseline = op.nextBaseline;
+          showSyncStatus(describeSync(op));
         } else {
-          showSyncStatus(event.data.error || op.error || "已取消同步。");
+          showSyncStatus(event.data.error || op.error || "已取消同步。原有数字孪生基准保持不变。");
         }
         releaseSync();
       } else if (event.data.saved === true) {
-        previousObservation = undefined;
+        twinBaseline = undefined;
         syncStatus.hidden = true;
       }
       status.textContent = event.data.saved === true && !op ? "已保存初始位置和朝向。" : keyboardHelp;
@@ -526,6 +846,10 @@ window.addEventListener("message", event => {
     updateSyncButtons();
     return;
   }
+  if (event.data?.bumiSimulator === "baseline-request") {
+    if (frameReady && !calibrating) startSync(event, false, true);
+    return;
+  }
   if (event.data?.bumiSimulator === "camera-request" && calibrating && frameReady && !syncOperation) {
     const { requestId, roomWidth, roomDepth } = event.data;
     void requestCamera(frame, requestId, roomWidth, roomDepth);
@@ -536,10 +860,11 @@ window.addEventListener("message", event => {
     return;
   }
   if (event.data?.bumiSimulator === "layout-save" && frameReady) {
-    const { calibrationId } = event.data;
+    const { calibrationId, cloudRequestId } = event.data;
     send("layout-save-result", {
       saved: saveLayout(event.data.layout),
       ...(Number.isSafeInteger(calibrationId) && { calibrationId }),
+      ...(Number.isSafeInteger(cloudRequestId) && { cloudRequestId }),
     });
     return;
   }
@@ -572,7 +897,10 @@ window.addEventListener("message", event => {
       window.clearTimeout(loadTimer);
       loadTimer = undefined;
       frameReady = true;
+      cloudReady = true;
+      updateCloudControls();
       updateSyncButtons();
+      void refreshCloudLayouts().catch(() => {});
       status.textContent = keyboardHelp;
       frame.focus({ preventScroll: true });
       void refreshTwin();
@@ -588,10 +916,17 @@ window.addEventListener("message", event => {
 });
 window.addEventListener("keydown", event => {
   if (calibrating) {
-    if (!cameraCapture && !syncOperation && event.key === "Escape") {
+    if (event.code === "Escape" && !event.repeat && !cameraCapture) {
       event.preventDefault();
-      send("calibration-cancel");
+      send("calibration-cancel", { syncId: syncOperation?.id });
     }
+    return;
+  }
+  if (event.code === "KeyB" && !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey &&
+      !(event.target instanceof Element && event.target.closest("input,textarea,select,[contenteditable]")) &&
+      !document.querySelector("dialog[open]")) {
+    event.preventDefault();
+    startSync(event, false, true);
     return;
   }
   if (event.key === "Escape") {

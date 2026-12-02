@@ -45,7 +45,7 @@ button {
   cursor: pointer;
 }
 button:hover { border-color: currentColor; }
-#sync-simulator, #sync-setup, #sync-options summary {
+#sync-baseline, #sync-simulator, #sync-setup, #sync-options summary, #close-simulator {
   min-height: 44px;
   min-width: 44px;
   box-sizing: border-box;
@@ -61,5 +61,31 @@ button:hover { border-color: currentColor; }
 #sync-simulator:disabled { opacity: .6; }
 #sync-options { position: relative; }
 #sync-options summary { display: flex; align-items: center; justify-content: center; cursor: pointer; }
-#sync-setup { position: absolute; bottom: 100%; left: 0; white-space: nowrap; z-index: 1; }
+#cloud-layouts { position: relative; }
+#cloud-layouts > summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+#cloud-layout-panel {
+  box-sizing: border-box;
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: auto minmax(150px, 240px);
+  align-items: center;
+  gap: 8px;
+  width: min(370px, calc(100vw - 20px));
+  padding: 12px;
+  border: 1px solid GrayText;
+  border-radius: 8px;
+  background: Canvas;
+  box-shadow: 0 2px 10px #0003;
+}
+.cloud-layout-actions { display: flex; flex-wrap: wrap; gap: 8px; grid-column: 1 / -1; }
+#cloud-layout-status { grid-column: 1 / -1; margin: 0; font-size: .875rem; overflow-wrap: anywhere; }
+#cloud-layouts[data-busy="true"] #cloud-layout-panel { cursor: progress; }
+@media (max-width: 600px) {
+  #cloud-layout-panel { grid-template-columns: minmax(0, 1fr); }
+  #cloud-layout-panel > * { grid-column: 1; }
+}
+#sync-setup { position: absolute; bottom: 100%; right: 0; white-space: nowrap; z-index: 1; }
 #sync-status { width: 100%; margin: 0; font-size: .875rem; }

@@ -13,10 +13,25 @@
   <main aria-label="虚拟教室">
     <div id="simulator-stage"></div>
     <footer>
-      <button type="button" id="sync-simulator" title="用固定摄像头同步 Bumi 的位置和朝向" disabled>同步</button>
+      <button type="button" id="sync-baseline" title="固化当前虚拟位姿与摄像头测得的物理位姿（快捷键 B）" disabled>固化基准 <kbd>B</kbd></button>
+      <button type="button" id="sync-simulator" title="用固定摄像头同步 Bumi 的位置和朝向" disabled>同步并建基准</button>
       <details id="sync-options">
         <summary aria-label="同步设置">设置</summary>
         <button type="button" id="sync-setup" disabled>重新标定相机地面</button>
+      </details>
+      <details id="cloud-layouts">
+        <summary>云布局</summary>
+        <div id="cloud-layout-panel">
+          <label for="cloud-layout-select">切换布局</label>
+          <select id="cloud-layout-select" disabled><option value="">正在读取布局列表…</option></select>
+          <label for="cloud-layout-name">布局名称</label>
+          <input id="cloud-layout-name" maxlength="48" placeholder="例如：一班分组讨论" autocomplete="off" disabled>
+          <div class="cloud-layout-actions">
+            <button type="button" id="cloud-layout-save" disabled>保存当前布局</button>
+            <button type="button" id="cloud-layout-refresh" disabled>刷新列表</button>
+          </div>
+          <p id="cloud-layout-status" role="status">正在连接云布局服务…</p>
+        </div>
       </details>
       <p id="simulator-status" role="status"></p>
       <p id="simulator-tv-status" role="status" hidden></p>

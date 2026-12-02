@@ -21,6 +21,7 @@ mod protocol;
 pub(super) mod remote_input;
 pub(super) mod simulator;
 pub(super) mod simulator_menu;
+pub(super) mod simulator_layout;
 #[cfg(any(target_os = "macos", windows))]
 mod twin;
 #[cfg(any(target_os = "macos", windows))]
@@ -38,6 +39,7 @@ const UNSUPPORTED: &str = "Bumi 蓝牙控制需要 macOS 或 Windows 桌面版�
 pub(super) struct Control {
     window: Mutex<Option<watch::Sender<()>>>,
     simulator: Mutex<Option<simulator::Session>>,
+    layout_requests: simulator_layout::Requests,
     box_link: Mutex<box_link::Link>,
     chat: Mutex<chat::Bridge>,
     voice_input: Mutex<voice_input::Sessions>,
