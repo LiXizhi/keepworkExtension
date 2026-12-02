@@ -24,11 +24,12 @@ test("the native pet appearance event updates the current chat without launch in
   select("follow");
   assert.equal(buddy.title, "小绿");
   assert.equal(root.style.getPropertyValue("--pet-size-scale"), "1.5");
+  assert.ok(chat.document.getElementById("keepwork-client-pet-visibility"));
 });
 
 // Build the desktop frontend before running the opt-in browser suite. Serve
 // those exact files to exercise Vite's asset URLs and the packaged pet CSP.
-test("Bumi artwork in the desktop pet and chat composer", {
+test("Bumi artwork in the desktop pet and hidden Client pet components", {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== "1",
   timeout: 60000,
 }, async t => {
@@ -36,202 +37,53 @@ test("Bumi artwork in the desktop pet and chat composer", {
   const browser = await chromium.launch({ channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || "chrome" });
   t.after(() => browser.close());
   const dist = path.resolve(__dirname, "../dist");
-  for (const legacy of [false, true]) {
-    await t.test(`the ${legacy ? "legacy" : "current"} chat size control scales Bumi from its own default`, async t => {
-      const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-      t.after(() => page.close());
-      // AIChat is shipped separately. Model its two composer sizing contracts
-      // and its saved size selector, then measure the real desktop override.
-      const buddyRules = legacy ? `
-        .pet-buddy { top: calc(-72px * var(--pet-size-scale, 1));
-          width: calc(72px * var(--pet-size-scale, 1)); height: calc(72px * var(--pet-size-scale, 1)); }
-        .aichat-layout-compact .pet-buddy { top: calc(-58px * var(--pet-size-scale, 1));
-          width: calc(56px * var(--pet-size-scale, 1)); height: calc(56px * var(--pet-size-scale, 1)); }
-      ` : `
-        .pet-buddy { --pet-buddy-scaled-size: calc(72px * var(--pet-size-scale, 1));
-          --pet-buddy-size: min(var(--pet-buddy-scaled-size), var(--pet-buddy-max-size, 100vw));
-          width: var(--pet-buddy-size); height: var(--pet-buddy-size); top: calc(-1 * var(--pet-buddy-size)); }
-        .aichat-layout-compact .pet-buddy { --pet-buddy-scaled-size: calc(56px * var(--pet-size-scale, 1)); }
-      `;
-      const scales = [0.5, 1, 1.5, 2, 3, 4];
-      const html = `<style>
-        .composer { position: relative; margin-top: 600px; }
-        .pet-buddy { position: absolute; }
-        ${buddyRules}
-        .pet-buddy-art, .chat-empty-pet-sprite { width: 100%; height: 100%; }
-        .chat-empty-pet { display: flex; flex-direction: column; align-items: center; padding: 0;
-          border: 0; width: min(200px, 46vw); }
-        .chat-empty-pet-stage { display: grid; place-items: center; width: min(168px, 40vw); height: min(168px, 40vw); }
-        .chat-empty--classic .chat-empty-pet { width: 88px; }
-        .chat-empty--classic .chat-empty-pet-stage { width: 88px; height: 88px; }
-      </style>
-      <div class="composer"><div class="pet-buddy" id="petBuddy"><div class="pet-buddy-art"></div></div></div>
-      <div class="chat-empty"><button class="chat-empty-pet" id="chatEmptyPet"><div class="chat-empty-pet-stage">
-        <div class="chat-empty-pet-sprite" id="chatEmptyPetSprite"></div></div></button></div>
-      <select id="gsPetBuddySize">${scales.map(n => `<option>${n}</option>`).join("")}</select>
-      <script>
-        const key = "aichat_pet_buddy_size", select = document.getElementById("gsPetBuddySize");
-        const url = new URL(location.href);
-        const fixedScale = url.searchParams.get("petSize") ?? new URLSearchParams(url.hash.slice(1)).get("petSize");
-        select.value = localStorage.getItem(key) || "1";
-        document.documentElement.style.setProperty("--pet-size-scale", fixedScale || select.value);
-        select.onchange = () => {
-          if (select.value === "1") localStorage.removeItem(key);
-          else localStorage.setItem(key, select.value);
-          document.documentElement.style.setProperty("--pet-size-scale", select.value);
-        };
-      </script>`;
-      await page.route("https://chat.test/**", route => route.fulfill({ contentType: "text/html", body: html }));
-      await page.addInitScript({ content: rustInitScript({
-        platform: "darwin", entryUrl: "https://chat.test/", menus: [], petScales: scales,
-      }, "") });
-      await page.goto("https://chat.test/");
-      const choose = name => page.evaluate(payload => window.dispatchEvent(new CustomEvent("__aichat_desktop_event__", {
-        detail: { event: "pet-appearance", payload },
-      })), name);
-      const sizes = page.locator("#gsPetBuddySize");
-      async function expectSize(buddy, hero) {
-        const boxes = await page.locator("#petBuddy, .pet-buddy-art, #chatEmptyPetSprite")
-          .evaluateAll(nodes => nodes.map(el => {
-            const { width, height } = el.getBoundingClientRect();
-            return [width, height];
-          }));
-        assert.deepEqual(boxes, [[buddy, buddy], [buddy, buddy], [hero, hero]]);
-      }
-      await expectSize(72, 168);
-      await choose("bumi");
-      await expectSize(144, 336);
-      const present = (payload, source) => page.evaluate(detail => !window.dispatchEvent(new CustomEvent("__aichat_desktop_event__", {
-        cancelable: true, detail,
-      })), { event: "bumi-action-menu", payload, source });
-      const actionMenu = page.getByRole("listbox", { name: "小布米动作" });
-      const focusBefore = await page.evaluate(() => document.activeElement.tagName);
-      assert.equal(await present("dance"), true);
-      assert.equal(await actionMenu.getByRole("option", { name: "跳舞", selected: true }).count(), 1);
-      const options = await actionMenu.getByRole("option").evaluateAll(items => items.map(item => {
-        const { left, top, bottom } = item.getBoundingClientRect();
-        return { label: item.textContent, left, top, bottom };
-      }));
-      assert.deepEqual(options.map(option => option.label), ["跳舞", "挥手", "握手", "欢呼"]);
-      for (let i = 1; i < options.length; i++) {
-        assert.equal(options[i].left, options[0].left);
-        assert.ok(options[i].top > options[i - 1].bottom);
-      }
-      const anchor = await page.locator("#petBuddy").boundingBox();
-      const popup = await actionMenu.boundingBox();
-      assert.equal(popup.y + popup.height + 8, anchor.y);
-      assert.ok(Math.abs(popup.x + popup.width / 2 - anchor.x - anchor.width / 2) < 1);
-      assert.equal(await page.evaluate(() => document.activeElement.tagName), focusBefore);
-      assert.equal(await present("handshake"), true);
-      assert.equal(await actionMenu.getByRole("option", { name: "握手", selected: true }).count(), 1);
-      await page.locator("#petBuddy").evaluate(el => { el.hidden = true; });
-      assert.equal(await present("dance"), false);
-      assert.equal(await actionMenu.count(), 0);
-      await page.locator("#petBuddy").evaluate(el => { el.hidden = false; });
-      assert.equal(await present("wave"), true);
-      await present(null);
-      assert.equal(await actionMenu.count(), 0);
 
-      assert.equal(await present("dance", "robot"), true);
-      assert.equal(await actionMenu.getByRole("option", { name: "跳舞", selected: true }).count(), 1);
-      assert.equal(await present("wave", "robot"), true);
-      assert.equal(await actionMenu.getByRole("option", { name: "挥手", selected: true }).count(), 1);
-      assert.equal(await present("cheer", "robot"), true);
-      await present(null, "simulator");
-      assert.equal(await actionMenu.getByRole("option", { name: "欢呼", selected: true }).count(), 1);
-      assert.equal(await present("stop", "robot"), false);
-      await present(null, "robot");
-      assert.equal(await actionMenu.count(), 0);
+  await t.test("Client keeps composer and empty-state pets hidden across redraws", async t => {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+    t.after(() => page.close());
+    const html = `<style>
+      .pet-buddy { display: block; width: 72px; height: 72px; }
+      #chatEmptyPet { display: flex; width: 168px; height: 168px; }
+    </style>
+    <div id="petBuddy"><div class="pet-buddy-art"></div></div>
+    <button id="chatEmptyPet"><span id="chatEmptyPetSprite"></span></button>
+    <select id="gsPetBuddySize"><option>1</option><option>1.5</option></select>`;
+    await page.route("https://chat.test/**", route => route.fulfill({ contentType: "text/html", body: html }));
+    await page.addInitScript({ content: rustInitScript({
+      platform: "win32", entryUrl: "https://chat.test/", menus: [], petScales: [0.5, 1, 1.5, 2, 3, 4],
+    }, "") });
+    await page.goto("https://chat.test/");
+    const pets = page.locator("#petBuddy, #chatEmptyPet");
+    const displays = () => pets.evaluateAll(elements => elements.map(el => getComputedStyle(el).display));
+    assert.deepEqual(await displays(), ["none", "none"]);
 
-      const teachActions = ["测试一", "测试二"];
-      assert.equal(await present({ selection: 0, teachActions }, "robot"), true);
-      assert.deepEqual(await actionMenu.getByRole("option").allTextContents(),
-        ["跳舞", "挥手", "握手", "欢呼", ...teachActions]);
-      assert.equal(await present({ selection: 5, teachActions }, "robot"), true);
-      assert.equal(await actionMenu.getByRole("option", { name: "测试二", selected: true }).count(), 1);
-
-      const longLibrary = Array.from({ length: 24 }, (_, index) => `自定义动作 ${index + 1}`);
-      assert.equal(await present({ selection: longLibrary.length + 3, teachActions: longLibrary }, "robot"), true);
-      await present(null, "simulator");
-      const selected = actionMenu.getByRole("option", { name: "自定义动作 24", selected: true });
-      const selectedBox = await selected.boundingBox();
-      const menuBox = await actionMenu.boundingBox();
-      assert.ok(await actionMenu.evaluate(element => element.scrollTop > 0));
-      assert.ok(selectedBox.y >= menuBox.y && selectedBox.y + selectedBox.height <= menuBox.y + menuBox.height);
-      assert.equal(await page.evaluate(() => document.activeElement.tagName), focusBefore);
-      await present(null, "robot");
-      assert.equal(await actionMenu.count(), 0);
-
-      assert.equal(await present("cheer", "simulator"), true);
-      await present(null, "robot");
-      assert.equal(await actionMenu.getByRole("option", { name: "欢呼", selected: true }).count(), 1);
-      assert.equal(await actionMenu.getByRole("option").count(), 4);
-      await present(null, "simulator");
-      assert.equal(await actionMenu.count(), 0);
-
-      const art = page.locator("#petBuddy .pet-buddy-art");
-      const menu = page.getByRole("menu", { name: "宠物大小" });
-      const enlarge = menu.getByRole("menuitem", { name: /放大/ });
-      const shrink = menu.getByRole("menuitem", { name: /缩小/ });
-      const rightClick = () => art.click({ button: "right" });
-      await rightClick();
-      await enlarge.click();
-      await expectSize(216, 504);
-      assert.equal(await sizes.inputValue(), "1.5");
-      await rightClick();
-      await shrink.click();
-      await expectSize(144, 336);
-      assert.equal(await page.evaluate(() => localStorage.getItem("aichat_pet_buddy_size")), null);
-      await sizes.selectOption("0.5");
-      await expectSize(72, 168);
-      await rightClick();
-      assert.equal(await shrink.isDisabled(), true);
-      await page.keyboard.press("Escape");
-      assert.equal(await menu.count(), 0);
-      await sizes.selectOption("4");
-      await expectSize(576, 1344);
-      await rightClick();
-      assert.equal(await enlarge.isDisabled(), true);
-      await shrink.click();
-      await rightClick();
-      await shrink.click();
-      await expectSize(288, 672);
-      await page.reload();
-      await expectSize(144, 168);
-      await choose("bumi");
-      await expectSize(288, 672);
-      await page.evaluate(() => {
-        document.body.classList.add("aichat-layout-compact");
-        document.querySelector(".chat-empty").classList.add("chat-empty--classic");
-      });
-      await expectSize(224, 352);
-      if (!legacy) {
-        await page.locator("#petBuddy").evaluate(el => el.style.setProperty("--pet-buddy-max-size", "200px"));
-        await expectSize(200, 352);
-      }
-      await page.locator(".chat-empty").evaluate(el => { el.style.width = "240px"; });
-      await expectSize(legacy ? 224 : 200, 240);
-      await choose("follow");
-      await expectSize(84, 88);
-      assert.equal(await sizes.inputValue(), "1.5");
-      const savedSize = () => page.evaluate(() => localStorage.getItem("aichat_pet_buddy_size"));
-      assert.equal(await savedSize(), "1.5");
-      await page.reload();
-      await expectSize(108, 168);
-      await sizes.selectOption("1");
-      await choose("follow");
-      await expectSize(72, 168);
-      assert.equal(await savedSize(), null);
-
-      await page.goto(legacy ? "https://chat.test/?embed=1#petSize=2" : "https://chat.test/?petSize=2");
-      await choose("bumi");
-      await expectSize(288, 672);
-      await choose("follow");
-      await expectSize(144, 168);
-      assert.equal(await savedSize(), null);
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("__aichat_desktop_event__", {
+      detail: { event: "pet-appearance", payload: "bumi" },
+    })));
+    await page.evaluate(() => {
+      const buddy = document.getElementById("petBuddy");
+      buddy.hidden = false;
+      buddy.classList.remove("hidden");
+      buddy.style.setProperty("display", "block");
+      buddy.replaceChildren(document.createElement("div"));
+      document.dispatchEvent(new Event("aichat:pet-updated"));
     });
-  }
-  await t.test("chat pets created or repainted after selection use Bumi and retain their chosen mood", async t => {
+    assert.deepEqual(await displays(), ["none", "none"]);
+    const actionPresented = await page.evaluate(() => !window.dispatchEvent(new CustomEvent("__aichat_desktop_event__", {
+      cancelable: true, detail: { event: "bumi-action-menu", payload: "dance", source: "simulator" },
+    })));
+    assert.equal(actionPresented, false);
+    assert.equal(await page.locator("#keepwork-chat-bumi-actions, #keepwork-chat-pet-size-menu").count(), 0);
+    assert.equal(await page.locator("#keepwork-client-pet-visibility").count(), 1);
+
+    await page.reload();
+    assert.deepEqual(await displays(), ["none", "none"]);
+    await page.goto("https://chat.test/other-window");
+    assert.deepEqual(await displays(), ["block", "flex"]);
+    assert.equal(await page.locator("#keepwork-client-pet-visibility").count(), 0);
+  });
+
+  await t.test("the appearance helper updates pets repainted after selection", async t => {
     const page = await browser.newPage();
     t.after(() => page.close());
     const source = path.resolve(__dirname, "../src");
@@ -295,6 +147,7 @@ test("Bumi artwork in the desktop pet and chat composer", {
       });
       await page.goto("https://pet.test/pet.html");
       const art = page.locator("#art");
+      assert.equal(await art.isVisible(), true);
       const sheet = () => art.evaluate(el => getComputedStyle(el).backgroundImage);
       const dragon = await sheet();
       await page.evaluate(() => window.selectPet("bumi"));
@@ -338,6 +191,7 @@ test("Bumi artwork in the desktop pet and chat composer", {
       assert.equal(moved, reducedMotion === "no-preference", "sampled pixels follow the system motion setting");
       await page.evaluate(() => window.selectPet("follow"));
       assert.equal(await sheet(), dragon);
+      assert.equal(await art.isVisible(), true);
     });
   }
 });

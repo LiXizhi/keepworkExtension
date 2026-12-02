@@ -145,7 +145,10 @@ pub fn build_main_window_init_script_with_launch_capability(
           && current.pathname.endsWith("/AIChat.html")));
     }} catch {{ return false; }}
   }})();
-  if (chatPage) installChatPetSizeMenu(bootstrap.petScales);
+  if (chatPage) {{
+    installClientPetVisibility();
+    installChatPetSizeMenu(bootstrap.petScales);
+  }}
   const launchEnabled = !!launchCapability && !!launchDocument && chatPage;
   let launchLive = launchEnabled;
   window.addEventListener("pagehide", () => {{ launchLive = false; launchListeners.clear(); }}, {{ once: true }});

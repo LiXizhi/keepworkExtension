@@ -186,13 +186,7 @@ pub async fn execute_host_command(
             if !next.pet_visible {
                 hide_pet_window(app, core);
             } else {
-                let main_visible = app
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(true);
-                if !main_visible {
-                    ensure_pet_window(app, core, true);
-                }
+                ensure_pet_window(app, core, true);
             }
         }
         "toggle-login" => {

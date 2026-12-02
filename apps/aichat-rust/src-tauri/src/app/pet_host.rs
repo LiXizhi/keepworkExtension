@@ -507,12 +507,7 @@ pub fn ensure_pet_window(app: &AppHandle, core: &Arc<AppCore>, show_now: bool) {
         if core.quitting.load(Ordering::Relaxed) {
             return;
         }
-        if show_now && (!core.settings().pet_visible
-            || core.page_connection.lock().unwrap().wants_foreground()
-            || handle.get_webview_window("main").is_some_and(|main| {
-                main.is_visible().unwrap_or(true) && !main.is_minimized().unwrap_or(false)
-            }))
-        {
+        if show_now && !core.settings().pet_visible {
             return;
         }
         let presentation = if show_now { PetPresentation::Standalone } else { PetPresentation::Hidden };
@@ -520,9 +515,19 @@ pub fn ensure_pet_window(app: &AppHandle, core: &Arc<AppCore>, show_now: bool) {
     });
 }
 
-pub(super) fn show_pet_for_unfocused_main(app: &AppHandle, core: &Arc<AppCore>) {
+pub(super) fn sync_pet_visibility(app: &AppHandle, core: &Arc<AppCore>) {
+    if !core.settings().pet_visible {
+        if let Some(pet) = app.get_webview_window("pet")
+            .filter(|pet| pet.is_visible().unwrap_or(false))
+        {
+            if let Err(error) = dismiss_pet_view(&pet) {
+                eprintln!("[desktop] Cannot hide disabled desktop pet: {error}");
+            }
+        }
+        return;
+    }
     if !app.get_webview_window("pet").is_some_and(|pet| pet.is_visible().unwrap_or(false)) {
-        ensure_pet_window_on_ui(app, core, PetPresentation::UnfocusedMain);
+        ensure_pet_window_on_ui(app, core, PetPresentation::NonActivating);
     }
 }
 
@@ -599,7 +604,7 @@ fn present_pet_window(window: &WebviewWindow, activate: bool) -> tauri::Result<(
 enum PetPresentation {
     Hidden,
     Standalone,
-    UnfocusedMain,
+    NonActivating,
 }
 
 fn ensure_pet_window_on_ui(app: &AppHandle, core: &Arc<AppCore>, presentation: PetPresentation) {

@@ -157,20 +157,12 @@ fn observe_main_focus(main: &WebviewWindow) {
                 }
                 let wants_foreground = core.page_connection.lock().unwrap().wants_foreground();
                 if focused {
-                    let Some(pet) = app.get_webview_window("pet")
-                        .filter(|pet| pet.is_visible().unwrap_or(false)) else {
-                        return;
-                    };
                     if !wants_foreground {
                         // A native restore can bypass show_main_window.
                         show_main_window(app, &core);
-                    } else if let Err(error) = super::pet_host::dismiss_pet_view(&pet) {
-                        eprintln!("[desktop] Cannot hide desktop pet on main focus: {error}");
-                    } else {
-                        stop_pet_audio(app, &core, None, "已打开主窗口，语音输入已停止", false);
                     }
-                } else if wants_foreground && core.settings().pet_visible {
-                    super::pet_host::show_pet_for_unfocused_main(app, &core);
+                } else if wants_foreground {
+                    super::pet_host::sync_pet_visibility(app, &core);
                 }
             });
         });
@@ -311,13 +303,9 @@ pub(super) fn sync_window_presentation(app: &AppHandle, focus: bool) {
             return;
         }
         if foreground {
-            if let Some(pet) = handle.get_webview_window("pet")
-                .filter(|pet| pet.is_visible().unwrap_or(true))
-            {
-                if let Err(err) = super::pet_host::dismiss_pet_view(&pet) {
-                    eprintln!("[desktop] Cannot hide desktop pet before showing chat: {err}");
-                    return;
-                }
+            #[cfg(target_os = "macos")]
+            if let Some(pet) = handle.get_webview_window("pet") {
+                super::pet_home_overlay::finish(&pet, &core);
             }
         }
         match presentation {
@@ -373,6 +361,7 @@ pub(super) fn sync_window_presentation(app: &AppHandle, focus: bool) {
                 }
             }
         }
+        super::pet_host::sync_pet_visibility(&handle, &core);
     });
 }
 

@@ -3,6 +3,18 @@ let bumiStyle;
 let buddy;
 let originalTitle;
 
+function installClientPetVisibility() {
+  const mount = () => {
+    if (document.getElementById("keepwork-client-pet-visibility")) return;
+    const style = document.createElement("style");
+    style.id = "keepwork-client-pet-visibility";
+    style.textContent = "#petBuddy, #chatEmptyPet { display: none !important; }";
+    (document.head || document.documentElement).appendChild(style);
+  };
+  if (document.documentElement) mount();
+  else document.addEventListener("DOMContentLoaded", mount, { once: true });
+}
+
 const chatBumiActions = new Map([
   ["dance", "跳舞"], ["wave", "挥手"], ["handshake", "握手"], ["cheer", "欢呼"],
 ]);
