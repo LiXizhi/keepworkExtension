@@ -27,6 +27,7 @@ mod platform {
         device: BluetoothLEDevice,
         token: i64,
         connected: watch::Receiver<bool>,
+        closed: bool,
     }
 
     impl ConnectionWatch {
@@ -42,7 +43,7 @@ mod platform {
                 Ok(())
             });
             let token = device.ConnectionStatusChanged(&handler).ok()?;
-            Some(Self { device, token, connected })
+            Some(Self { device, token, connected, closed: false })
         }
 
         pub(in crate::remote_voice::ble) fn connected(&self) -> bool {
@@ -66,9 +67,19 @@ mod platform {
         }
     }
 
+    impl ConnectionWatch {
+        pub(in crate::remote_voice::ble) fn close(&mut self) {
+            if self.closed { return; }
+            self.closed = true;
+            let _ = self.device.RemoveConnectionStatusChanged(self.token);
+            // Release this independent device reference as well as the GATT session.
+            let _ = self.device.Close();
+        }
+    }
+
     impl Drop for ConnectionWatch {
         fn drop(&mut self) {
-            let _ = self.device.RemoveConnectionStatusChanged(self.token);
+            self.close();
         }
     }
 

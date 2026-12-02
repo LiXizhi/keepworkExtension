@@ -170,7 +170,11 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
 
   const localized = pair => pair[english ? 1 : 0];
   const deviceState = key => {
-    if (key === "xiaomiRemoteConnected" && status?.remoteVoice?.state === "connected") return "connected";
+    if (key === "xiaomiRemoteConnected" && status?.remoteVoice) {
+      // The live session supersedes the OS cache; only the absence of this
+      // projection on an older host uses the independent OS enumeration.
+      return status.remoteVoice.state === "connected" ? "connected" : "disconnected";
+    }
     const connected = status?.[key];
     return connected === true ? "connected" : connected === false ? "disconnected" : "unknown";
   };

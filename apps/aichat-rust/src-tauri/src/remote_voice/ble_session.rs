@@ -1,14 +1,15 @@
 //! Windows ATVV session built on the system GATT cache. A paired remote may bring
 //! its link up only briefly for each key press, so discovery must work while the
 //! link is down and the session must survive link loss instead of being rebuilt.
-use super::{Failure, AUDIO, CONTROL, SERVICE, TX, wake::ConnectionWatch};
+use super::wake::ConnectionWatch;
+use super::{Failure, AUDIO, CONTROL, SERVICE, TX};
 use btleplug::api::{CharPropFlags, Characteristic, Service, ValueNotification};
 use futures_util::Stream;
 use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 use windows::core::GUID;
 use windows::Devices::Bluetooth::{
@@ -16,7 +17,7 @@ use windows::Devices::Bluetooth::{
     GenericAttributeProfile::{
         GattCharacteristic, GattCharacteristicProperties,
         GattClientCharacteristicConfigurationDescriptorValue as Descriptor, GattCommunicationStatus,
-        GattDeviceService, GattValueChangedEventArgs, GattWriteOption,
+        GattDeviceService, GattSession, GattValueChangedEventArgs, GattWriteOption,
     },
 };
 use windows::Foundation::TypedEventHandler;
@@ -168,7 +169,8 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
         (Some(service), Some(list)) => match (with_uuid(&list, TX).cloned(), with_uuid(&list, CONTROL).cloned(), with_uuid(&list, AUDIO).cloned()) {
             (Some(tx), Some(control), Some(audio)) => {
                 let (notifications, _) = broadcast::channel(1024);
-                Some(Session { device, service, tx, control, audio, handlers: Mutex::new(Vec::new()), notifications, link })
+                let gatt_session = service.Session().ok();
+                Some(Session { device, service, gatt_session, tx: Some(tx), control: Some(control), audio: Some(audio), handlers: Mutex::new(Vec::new()), notifications, link: Some(link), closed: false })
             }
             _ => None,
         },
@@ -177,35 +179,106 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
     Ok(Opened { session, services, chars, open, discovery, refresh, note })
 }
 
+trait NotificationChannel {
+    async fn stop_notifications(&mut self) -> Result<(), Failure>;
+    fn detach(&mut self);
+}
+
+trait DisconnectResources {
+    type Channel<'a>: NotificationChannel where Self: 'a;
+    fn channel(&self, id: Uuid) -> Option<Self::Channel<'_>>;
+    fn is_closed(&self) -> bool;
+    fn mark_closed(&mut self);
+    fn detach(&self, id: Uuid);
+    fn close_watch(&mut self);
+    fn close_gatt_session(&mut self);
+    fn close_characteristic(&mut self, id: Uuid);
+    fn close_service_and_device(&self);
+}
+
+#[derive(Clone, Copy)]
+struct NativeChannel<'a> {
+    target: &'a GattCharacteristic,
+    handlers: &'a Mutex<Vec<(Uuid, i64)>>,
+}
+impl NotificationChannel for NativeChannel<'_> {
+    async fn stop_notifications(&mut self) -> Result<(), Failure> {
+        if self.target.CharacteristicProperties().map(properties).is_ok_and(|props| props.intersects(CharPropFlags::NOTIFY | CharPropFlags::INDICATE)) {
+            let status = self.target.WriteClientCharacteristicConfigurationDescriptorAsync(Descriptor::None).map_err(plain)?.await.map_err(plain)?;
+            communication(status, "停止语音通知")?;
+        }
+        Ok(())
+    }
+    fn detach(&mut self) {
+        let Ok(mut handlers) = self.handlers.lock() else { return; };
+        if let Some(index) = handlers.iter().position(|(uuid, _)| *uuid == id(self.target)) {
+            let (_, token) = handlers.remove(index);
+            let _ = self.target.RemoveValueChanged(token);
+        }
+    }
+}
+fn id(target: &GattCharacteristic) -> Uuid {
+    target.Uuid().map(uuid).unwrap_or_default()
+}
+
 pub(in crate::remote_voice::ble) struct Session {
     device: BluetoothLEDevice,
     service: GattDeviceService,
-    tx: GattCharacteristic,
-    control: GattCharacteristic,
-    audio: GattCharacteristic,
+    gatt_session: Option<GattSession>,
+    tx: Option<GattCharacteristic>,
+    control: Option<GattCharacteristic>,
+    audio: Option<GattCharacteristic>,
     handlers: Mutex<Vec<(Uuid, i64)>>,
     notifications: broadcast::Sender<ValueNotification>,
-    link: ConnectionWatch,
+    link: Option<ConnectionWatch>,
+    closed: bool,
 }
 
 impl Session {
     pub(in crate::remote_voice::ble) fn link_connected(&self) -> bool {
-        self.link.connected()
+        self.link.as_ref().is_some_and(ConnectionWatch::connected)
     }
     pub(in crate::remote_voice::ble) fn receiver(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.link.receiver()
+        self.link.as_ref().map(ConnectionWatch::receiver).unwrap_or_else(|| {
+            let (_, receiver) = watch::channel(false);
+            receiver
+        })
     }
     /// Resolves once the OS reports the remote connected. A disconnect keeps waiting.
     pub(in crate::remote_voice::ble) async fn wait_connected(&self) {
-        self.link.wait_connected().await
+        super::wake::wait_connected(&self.link).await
+    }
+    fn channel(&self, id: Uuid) -> Option<NativeChannel<'_>> {
+        let target = self.characteristic_ref(id)?;
+        Some(NativeChannel { target, handlers: &self.handlers })
     }
     fn characteristic(&self, id: Uuid) -> Option<GattCharacteristic> {
+        self.characteristic_ref(id).cloned()
+    }
+    fn characteristic_ref(&self, id: Uuid) -> Option<&GattCharacteristic> {
+        self.characteristic_slot(id).as_ref()
+    }
+    fn characteristic_slot(&self, id: Uuid) -> &Option<GattCharacteristic> {
         match id {
-            TX => Some(self.tx.clone()),
-            CONTROL => Some(self.control.clone()),
-            AUDIO => Some(self.audio.clone()),
-            _ => None,
+            TX => &self.tx,
+            CONTROL => &self.control,
+            AUDIO => &self.audio,
+            _ => unreachable!("unknown ATVV characteristic"),
         }
+    }
+    fn take_characteristic(&mut self, id: Uuid) {
+        self.characteristic_slot_mut(id).take();
+    }
+    fn characteristic_slot_mut(&mut self, id: Uuid) -> &mut Option<GattCharacteristic> {
+        match id {
+            TX => &mut self.tx,
+            CONTROL => &mut self.control,
+            AUDIO => &mut self.audio,
+            _ => unreachable!("unknown ATVV characteristic"),
+        }
+    }
+    fn detach(&self, id: Uuid) {
+        if let Some(mut channel) = self.channel(id) { channel.detach(); }
     }
     pub(in crate::remote_voice::ble) fn notifications(&self) -> Pin<Box<dyn Stream<Item = ValueNotification> + Send>> {
         let receiver = self.notifications.subscribe();
@@ -244,15 +317,11 @@ impl Session {
         let status = target.WriteClientCharacteristicConfigurationDescriptorAsync(config).map_err(plain)?.await.map_err(plain)?;
         communication(status, "语音通知通道")
     }
-    pub(in crate::remote_voice::ble) async fn unsubscribe(&self, id: Uuid) -> Result<(), Failure> {
-        let mut handlers = self.handlers.lock().map_err(|_| Failure::permanent("语音通道状态不可用。"))?;
-        if let Some(index) = handlers.iter().position(|(uuid, _)| *uuid == id) {
-            let (_, token) = handlers.remove(index);
-            if let Some(target) = self.characteristic(id) {
-                let _ = target.RemoveValueChanged(token);
-            }
-        }
-        Ok(())
+    pub(in crate::remote_voice::ble) async fn disconnect(&mut self) {
+        disconnect_resources(self).await;
+    }
+    pub(in crate::remote_voice::ble) fn close(&mut self) {
+        close_resources(self);
     }
     pub(in crate::remote_voice::ble) async fn write(&self, id: Uuid, data: &[u8]) -> Result<(), Failure> {
         let target = self.characteristic(id).ok_or_else(|| Failure::permanent("遥控器不提供所需的语音通道。"))?;
@@ -268,16 +337,74 @@ impl Session {
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        if let Ok(mut handlers) = self.handlers.lock() {
-            for (id, token) in handlers.drain(..) {
-                if let Some(target) = self.characteristic(id) {
-                    let _ = target.RemoveValueChanged(token);
-                }
-            }
+impl DisconnectResources for Session {
+    type Channel<'a> = NativeChannel<'a>;
+    fn channel(&self, id: Uuid) -> Option<Self::Channel<'_>> {
+        Session::channel(self, id)
+    }
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+    fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+    fn detach(&self, id: Uuid) {
+        Session::detach(self, id);
+    }
+    fn close_watch(&mut self) {
+        if let Some(link) = &mut self.link { link.close(); }
+        self.link.take();
+    }
+    fn close_gatt_session(&mut self) {
+        if let Some(gatt_session) = self.gatt_session.take() {
+            let _ = gatt_session.SetMaintainConnection(false);
+            let _ = gatt_session.Close();
         }
+    }
+    fn close_characteristic(&mut self, id: Uuid) {
+        self.take_characteristic(id);
+    }
+    fn close_service_and_device(&self) {
         let _ = self.service.Close();
         let _ = self.device.Close();
     }
 }
+
+async fn disconnect_resources<R: DisconnectResources>(resources: &mut R) {
+    if resources.is_closed() { return; }
+    for id in [CONTROL, AUDIO] {
+        let notifications = resources.channel(id).map(|mut channel| async move {
+            let result = channel.stop_notifications().await;
+            channel.detach();
+            result
+        });
+        let Some(notifications) = notifications else { continue; };
+        match tokio::time::timeout(Duration::from_secs(1), notifications).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("[remote-voice] stop notifications: {}", error.message),
+            Err(_) => eprintln!("[remote-voice] stop notifications timed out"),
+        }
+    }
+    close_resources(resources);
+}
+
+fn close_resources<R: DisconnectResources>(resources: &mut R) {
+    if resources.is_closed() { return; }
+    resources.mark_closed();
+    for id in [TX, CONTROL, AUDIO] { resources.detach(id); }
+    resources.close_watch();
+    resources.close_gatt_session();
+    // A timed-out CCCD write may still own a cloned characteristic.
+    for id in [TX, CONTROL, AUDIO] { resources.close_characteristic(id); }
+    resources.close_service_and_device();
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+#[path = "ble_disconnect_tests.rs"]
+mod disconnect_tests;
