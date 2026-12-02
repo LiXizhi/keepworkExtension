@@ -427,6 +427,13 @@ pub(super) async fn ensure_paired(address: u64) -> Result<PairOutcome, String> {
     platform::ensure_paired(address).await
 }
 
+/// Removes the system pairing of a remote whose bond no longer sustains a link, so
+/// `ensure_paired` can establish a fresh one from pairing mode.
+#[cfg(target_os = "windows")]
+pub(super) async fn unpair(address: u64) -> Result<(), String> {
+    platform::unpair(address).await
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{canonical_mac, known_remote_name, InventoryError, PairOutcome, PairedRemote};
@@ -435,7 +442,7 @@ mod platform {
         Bluetooth::BluetoothLEDevice,
         Enumeration::{
             DeviceInformation, DeviceInformationCustomPairing, DevicePairingKinds,
-            DevicePairingRequestedEventArgs, DevicePairingResultStatus,
+            DevicePairingRequestedEventArgs, DevicePairingResultStatus, DeviceUnpairingResultStatus,
         },
     };
     use windows::Foundation::{IPropertyValue, TypedEventHandler};
@@ -578,6 +585,37 @@ mod platform {
             DevicePairingResultStatus::Paired => Ok(PairOutcome::NewlyPaired),
             DevicePairingResultStatus::AlreadyPaired => Ok(PairOutcome::AlreadyPaired),
             _ => Ok(PairOutcome::NeedsPairingMode),
+        }
+    }
+
+    /// Same as removing the device in Bluetooth settings, minus the device node:
+    /// the stale bond goes away and the remote can pair again from pairing mode.
+    pub(super) async fn unpair(address: u64) -> Result<(), String> {
+        let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
+            .map_err(pair_error)?
+            .await
+            .map_err(pair_error)?;
+        let pairing = device
+            .DeviceInformation()
+            .map_err(pair_error)?
+            .Pairing()
+            .map_err(pair_error)?;
+        if !pairing.IsPaired().map_err(pair_error)? {
+            return Ok(());
+        }
+        let status = pairing
+            .UnpairAsync()
+            .map_err(pair_error)?
+            .await
+            .map_err(pair_error)?
+            .Status()
+            .map_err(pair_error)?;
+        match status {
+            DeviceUnpairingResultStatus::Unpaired | DeviceUnpairingResultStatus::AlreadyUnpaired => Ok(()),
+            DeviceUnpairingResultStatus::AccessDenied => {
+                Err("系统拒绝清除遥控器配对信息，请在系统蓝牙设置中删除该设备。".into())
+            }
+            _ => Err("暂时无法清除遥控器配对信息，请稍后重试或在系统蓝牙设置中删除该设备。".into()),
         }
     }
 }

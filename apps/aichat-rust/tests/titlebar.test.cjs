@@ -382,7 +382,7 @@ for (const implementation of ["typescript", "rust-init-script"]) {
   test(`${implementation}: remote discovery presents a choice and shows failures without a panel`, async () => {
     const devices = [{ id: "remote-a", name: "Xiaomi Remote" }, { id: "remote-b", name: "Xiaomi Remote" }];
     const failure = "未找到遥控器，请按键唤醒后再试。";
-    const { bar, trigger, status, connect, refresh, connectionCalls, menuCalls } =
+    const { bar, trigger, status, connect, detail, refresh, connectionCalls, menuCalls } =
       await openRemotePopover(false, (args, status) => {
         status.remoteVoice = { state: args.id ? "connecting" : "searching", devices: [], error: "" };
         return Promise.resolve(status.remoteVoice);
@@ -398,6 +398,13 @@ for (const implementation of ["typescript", "rust-init-script"]) {
     options.forEach((option, index) => assert.ok(option.textContent.includes(devices[index].name)));
     assert.equal(new Set(options.map(option => option.textContent)).size, devices.length);
     assert.equal(connect.disabled, true);
+    assert.equal(detail.textContent, "发现多只遥控器，请选择一只。", "two remotes are described as multiple");
+    bar.document.documentElement.lang = "en";
+    bar.mutation(bar.document.documentElement, "lang");
+    assert.equal(detail.textContent, "Multiple remotes found. Choose one to connect.");
+    bar.document.documentElement.lang = "zh-CN";
+    bar.mutation(bar.document.documentElement, "lang");
+    assert.equal(detail.textContent, "发现多只遥控器，请选择一只。");
     bar.fire(connect, "click");
     assert.deepEqual(connectionCalls(), [{ token, id: null }]);
 
@@ -427,6 +434,54 @@ for (const implementation of ["typescript", "rust-init-script"]) {
     bar.fire(settings, "click");
     await flush();
     assert.deepEqual(menuCalls(), [{ id: "remote-voice" }]);
+  });
+
+  test(`${implementation}: a single discovered remote is described as one and still needs confirmation`, async () => {
+    const devices = [{ id: "remote-a", name: "小米蓝牙语音遥控器" }];
+    const failure = "系统尚未恢复遥控器的语音服务，将重新连接。";
+    const { bar, status, connect, detail, refresh, connectionCalls, menuCalls } =
+      await openRemotePopover(false, (args, status) => {
+        status.remoteVoice = args.id
+          ? { state: "select", devices, error: failure }
+          : { state: "searching", devices: [], error: "" };
+        return Promise.resolve(status.remoteVoice);
+      });
+    bar.fire(connect, "click");
+    await flush();
+    assert.match(detail.textContent, /搜索/);
+    status.remoteVoice = { state: "select", devices, error: failure };
+    await refresh();
+    const picker = bar.element(".classroom-device-picker");
+    assert.equal(picker.hidden, false);
+    const options = picker.children.filter(option => option.value);
+    assert.equal(options.length, 1, "the list holds exactly the one remote the backend offered");
+    assert.deepEqual(options.map(option => [option.value, option.textContent]), devices.map(device => [device.id, device.name]));
+    assert.equal(detail.textContent, "发现一只遥控器，请确认后连接。", "one remote is not described as multiple");
+    assert.equal(bar.element(".classroom-device-action-error").textContent, failure);
+    assert.equal(connect.disabled, true, "a lone remote is still confirmed explicitly");
+    bar.fire(connect, "click");
+    assert.deepEqual(connectionCalls(), [{ token, id: null }]);
+
+    picker.value = devices[0].id;
+    bar.fire(picker, "change");
+    await refresh();
+    assert.equal(picker.value, devices[0].id);
+    assert.equal(connect.disabled, false);
+    assert.equal(detail.textContent, "发现一只遥控器，请确认后连接。", "choosing the lone remote keeps the accurate copy");
+    bar.fire(connect, "click");
+    await flush();
+    assert.deepEqual(connectionCalls(), [{ token, id: null }, { token, id: devices[0].id }]);
+    // A failed attempt re-offers the same single remote beside its error.
+    assert.equal(picker.hidden, false);
+    assert.equal(picker.children.filter(option => option.value).length, 1);
+    assert.equal(detail.textContent, "发现一只遥控器，请确认后连接。");
+    assert.equal(bar.element(".classroom-device-action-error").textContent, failure);
+    assert.equal(connect.disabled, false);
+
+    bar.document.documentElement.lang = "en";
+    bar.mutation(bar.document.documentElement, "lang");
+    assert.equal(detail.textContent, "One remote found. Confirm it to connect.");
+    assert.deepEqual(menuCalls(), []);
   });
 
   test(`${implementation}: a host without remote connection status still offers remote settings`, async () => {

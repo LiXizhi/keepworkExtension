@@ -203,7 +203,9 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     connecting: ["正在连接遥控器…", "Connecting to the remote…"],
     reconnecting: ["正在恢复遥控器连接…", "Reconnecting to the remote…"],
     connected: ["遥控器已就绪", "Remote ready"],
-    select: ["发现多只遥控器，请选择一只。", "Multiple remotes found. Choose one to connect."],
+    // "select" only means a choice is required; the list may hold a single remote.
+    selectOne: ["发现一只遥控器，请确认后连接。", "One remote found. Confirm it to connect."],
+    selectMany: ["发现多只遥控器，请选择一只。", "Multiple remotes found. Choose one to connect."],
   };
   const render = () => {
     const granted = access === "granted";
@@ -249,7 +251,9 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
       connectionLabel = ["发现多台 Bumi，请选择一台。", "Multiple Bumi robots found. Choose one to connect."];
     } else if (!robot && state !== "checking") {
       const remotePhase = remoteStarting ? (choosing ? "connecting" : "searching") : remote?.state;
-      if (Object.hasOwn(remoteConnectionLabels, remotePhase)) connectionLabel = remoteConnectionLabels[remotePhase];
+      if (remotePhase === "select") {
+        connectionLabel = remoteConnectionLabels[remote?.devices?.length === 1 ? "selectOne" : "selectMany"];
+      } else if (Object.hasOwn(remoteConnectionLabels, remotePhase)) connectionLabel = remoteConnectionLabels[remotePhase];
     }
     setText(panelDetail, localized(connectionLabel));
     const reportedNames = selected.key === "xiaomiRemoteConnected" ? status?.xiaomiRemoteNames : [status?.bumiName];

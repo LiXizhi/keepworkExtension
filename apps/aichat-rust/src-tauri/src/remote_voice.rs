@@ -1651,4 +1651,79 @@ mod tests {
         drop(voice);
         std::fs::remove_dir_all(profile).unwrap();
     }
+
+    /// Real hardware only, e.g.
+    /// `KEEPWORK_LIVE_REMOTE=E8:55:40:EE:4D:D9 cargo test -j 2 --lib live_remote_session -- --ignored --nocapture`.
+    /// Each cycle waits for the remote to sleep, starts a session, and the tester presses
+    /// a key on the remote; the report lists start→ready and key-press→ready times.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[ignore = "live BLE: needs the paired Xiaomi remote and a key press"]
+    async fn live_remote_session_reaches_ready_across_reconnects_without_repairing() {
+        use std::sync::atomic::Ordering;
+        use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothLEDevice};
+        let Ok(address) = std::env::var("KEEPWORK_LIVE_REMOTE") else { return; };
+        let cycles: usize = std::env::var("KEEPWORK_LIVE_CYCLES").ok().and_then(|value| value.parse().ok()).unwrap_or(3);
+        let numeric = u64::from_str_radix(&address.replace(':', ""), 16).expect("bluetooth address");
+        let device = BluetoothLEDevice::FromBluetoothAddressAsync(numeric).unwrap().await.unwrap();
+        let os_connected = || device.ConnectionStatus().map(|status| status == BluetoothConnectionStatus::Connected).unwrap_or(false);
+        let profile = auto_profile("live-session");
+        let voice = Arc::new(RemoteVoice::new(&profile));
+        voice.set_membership_allowed(true);
+        let pause = std::time::Duration::from_millis(50);
+        let mut report = Vec::new();
+        for cycle in 1..=cycles {
+            // Let the remote drop its link so every cycle measures a wake-up reconnect.
+            let sleep_by = Instant::now();
+            while os_connected() && sleep_by.elapsed() < std::time::Duration::from_secs(90) { tokio::time::sleep(pause).await; }
+            // The second cycle exercises the stale-cache refresh against the real remote.
+            ble::SIMULATE_MISSING_ATVV.store(cycle == 2, Ordering::SeqCst);
+            let started = Instant::now();
+            let mut wake_at = os_connected().then_some(started);
+            voice.start(VoiceConfig { device: address.clone(), auto_start: false }).expect("explicit start");
+            eprintln!("[live] cycle {cycle}: session started; press a key on the remote");
+            let mut last = String::new();
+            let mut last_error = String::new();
+            let outcome = loop {
+                if wake_at.is_none() && os_connected() {
+                    wake_at = Some(Instant::now());
+                    eprintln!("[live] cycle {cycle} +{} ms: OS link connected (remote woke)", started.elapsed().as_millis());
+                }
+                let snapshot = voice.snapshot();
+                if snapshot.state != last {
+                    eprintln!("[live] cycle {cycle} +{} ms {}", started.elapsed().as_millis(), snapshot.state);
+                    last = snapshot.state.clone();
+                }
+                if snapshot.error != last_error {
+                    eprintln!("[live] cycle {cycle} +{} ms   error: {}", started.elapsed().as_millis(), snapshot.error);
+                    last_error = snapshot.error.clone();
+                }
+                if snapshot.state == "ready" { break Ok(()); }
+                if !snapshot.running { break Err(snapshot.error); }
+                if started.elapsed() > std::time::Duration::from_secs(120) { break Err("timeout waiting for the remote".into()); }
+                tokio::time::sleep(pause).await;
+            };
+            let elapsed = started.elapsed();
+            let since_wake = wake_at.map(|at| elapsed - at.duration_since(started));
+            let diagnostic = voice.snapshot().diagnostic;
+            let line = format!(
+                "[live] cycle {cycle} {} start->ready {} ms, key press->ready {} ms\n{diagnostic}",
+                if outcome.is_ok() { "ready" } else { "FAILED" },
+                elapsed.as_millis(),
+                since_wake.map_or("n/a".into(), |time| format!("{} ms", time.as_millis()))
+            );
+            eprintln!("{line}");
+            report.push(line);
+            voice.stop();
+            while voice.snapshot().running { tokio::time::sleep(pause).await; }
+            if let Err(error) = outcome {
+                drop(voice);
+                std::fs::remove_dir_all(&profile).unwrap();
+                panic!("cycle {cycle} failed: {error}");
+            }
+        }
+        drop(voice);
+        std::fs::remove_dir_all(profile).unwrap();
+        eprintln!("[live] report\n{}", report.join("\n"));
+    }
 }
