@@ -2,8 +2,22 @@ import { invoke } from "@tauri-apps/api/core";
 import type { CountedWalk } from "./bumi-embodied";
 import { observeWalkContinue, observeWalkPath, type ClassroomFrameSource } from "./bumi-classroom-vision";
 import type { SpokenWalkIntent } from "./bumi-voice-commands";
+import type { LocomotionMode, Snapshot } from "./bumi-control-types";
 
 export const MAX_AUTO_FORWARD_STEPS = 10;
+
+export function requestedMode(snapshot: Snapshot): LocomotionMode | null {
+  if (snapshot.locomotionMode === undefined) return snapshot.walkMode ? "walk" : null;
+  return snapshot.locomotionMode === "walk" || snapshot.locomotionMode === "run" ? snapshot.locomotionMode : null;
+}
+
+export function confirmedGait(snapshot: Snapshot, mode: LocomotionMode | null) {
+  if (mode === null || requestedMode(snapshot) !== mode || snapshot.gaitConfirmed === false) return false;
+  // Older hosts have no separate marker and retain the original walk-mode behavior.
+  if (snapshot.gaitConfirmed === undefined) return mode === "walk";
+  // Ready(1) is a known legacy walk acknowledgement; run needs full-body telemetry.
+  return mode === "walk" ? snapshot.status === 1 || snapshot.status === 2 : snapshot.status === 3;
+}
 
 // The model can confirm the single direction and number present in the
 // utterance. Motor commands are issued only by the owning classroom task.
