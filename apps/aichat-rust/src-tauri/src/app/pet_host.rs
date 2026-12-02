@@ -899,6 +899,7 @@ fn cancel_pet_speech(app: &AppHandle, core: &AppCore) {
 }
 
 pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
+    let held_focus = window.is_focused().unwrap_or(false);
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
@@ -909,6 +910,16 @@ pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     watch_pet_ok(window);
     let app = window.app_handle();
+    // Hiding the focused window makes the OS activate another one. When that
+    // is main, its Focused event belongs to this hide and must not undo it.
+    if held_focus && app
+        .get_webview_window("main")
+        .is_some_and(|main| main.is_focused().unwrap_or(false))
+    {
+        app.state::<Arc<AppCore>>()
+            .pet_hide_handoff
+            .store(true, Ordering::Relaxed);
+    }
     #[cfg(target_os = "macos")]
     super::pet_home_overlay::finish(window, &app.state::<Arc<AppCore>>());
     super::remote_phone_view::sync(app);

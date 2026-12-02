@@ -67,6 +67,9 @@ pub struct AppCore {
     pub zoom: Mutex<f64>,
     pub signed_in: AtomicBool,
     pub quitting: AtomicBool,
+    /// Hiding a focused pet lets the OS activate main. That one Focused event
+    /// belongs to the hide and must not restore the pet.
+    pub pet_hide_handoff: AtomicBool,
     /// Instance takeover exits must not also replace the application bundle.
     pub replacing_instance: AtomicBool,
     pub channels: Mutex<Vec<ChannelStatus>>,

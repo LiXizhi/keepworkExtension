@@ -274,6 +274,7 @@ fn core(profile: &Path, fixture: &Fixture) -> Result<Arc<AppCore>, String> {
         zoom: Mutex::new(1.0),
         signed_in: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
+        pet_hide_handoff: AtomicBool::new(false),
         #[cfg(target_os = "macos")]
         pet_home_overlay: Mutex::new(None),
         replacing_instance: AtomicBool::new(false),
@@ -527,13 +528,13 @@ fn check_temporary_pet_hide(app: &AppHandle, core: &AppCore) -> Result<(), Strin
 
     main_window::toggle_remote_home(app);
     let native = main.ns_window().map_err(|e| e.to_string())?;
+    // Returning to the chat restores a temporarily hidden pet as well.
     if !main.is_visible().map_err(|e| e.to_string())?
         || main.is_minimized().map_err(|e| e.to_string())?
-        || pet.is_visible().map_err(|e| e.to_string())?
+        || !pet.is_visible().map_err(|e| e.to_string())?
         || !unsafe { keepwork_startup_smoke_main_intact(native) }
-        || pet_host::route_remote_back(app)?
     {
-        return Err("Home from temporary hide failed to restore the retained main document".into());
+        return Err("Home from temporary hide failed to restore the chat with its pet".into());
     }
     main_window::toggle_remote_home(app);
     if main.is_visible().map_err(|e| e.to_string())?
@@ -1181,6 +1182,33 @@ async fn exercise_pet_focus(app: &AppHandle) -> Result<(), String> {
         wait_for_pet_focus(app, true, enabled).await?;
         println!("{}", json!({"case": "main-window-focus-pet", "petEnabled": enabled}));
     }
+    // A remote Back hides the pet without clearing the preference. Switching
+    // away keeps it hidden; only a return to the chat shows it again.
+    ui(app, |app, core| {
+        core.update_settings(|settings| settings.pet_visible = true);
+        pet_host::sync_pet_visibility(app, core);
+        Ok(())
+    }).await?;
+    wait_for_pet_focus(app, true, true).await?;
+    for (main_focused, pet_visible) in [(false, false), (true, true), (false, false), (true, true)] {
+        if !main_focused {
+            ui(app, |app, core| {
+                let snapshot = core.pet.set_expanded(true);
+                pet_host::temporarily_hide_pet(app, core, &snapshot["context"], true)
+            }).await?;
+        }
+        ui(app, move |app, _| {
+            if main_focused {
+                app.get_webview_window("main").ok_or("Missing main window")?
+                    .set_focus().map_err(|e| e.to_string())
+            } else {
+                let target = app.get_webview_window("focus-target").ok_or("Missing focus target")?;
+                target.show().and_then(|_| target.set_focus()).map_err(|e| e.to_string())
+            }
+        }).await?;
+        wait_for_pet_focus(app, main_focused, pet_visible).await?;
+    }
+    println!("{}", json!({"case": "main-window-focus-restores-hidden-pet"}));
     println!("startup-smoke: OK (real AppKit window focus + desktop pet)");
     Ok(())
 }

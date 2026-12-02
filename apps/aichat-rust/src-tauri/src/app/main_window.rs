@@ -148,6 +148,11 @@ fn observe_main_focus(main: &WebviewWindow) {
             let _ = run_on_window_thread(&app, move || {
                 let app = window.app_handle();
                 let core = app.state::<Arc<AppCore>>();
+                // Hiding a focused pet lets the OS activate main. That focus
+                // belongs to the hide, not to a return to the chat.
+                if focused && core.pet_hide_handoff.swap(false, Ordering::Relaxed) {
+                    return;
+                }
                 if core.quitting.load(Ordering::Relaxed)
                     || window.is_focused().ok() != Some(focused)
                     || !window.is_visible().unwrap_or(false)
@@ -155,13 +160,16 @@ fn observe_main_focus(main: &WebviewWindow) {
                 {
                     return;
                 }
-                let wants_foreground = core.page_connection.lock().unwrap().wants_foreground();
-                if focused {
-                    if !wants_foreground {
-                        // A native restore can bypass show_main_window.
-                        show_main_window(app, &core);
-                    }
-                } else if wants_foreground {
+                if !focused {
+                    // A temporary hide must outlive a switch to another window.
+                    return;
+                }
+                if !core.page_connection.lock().unwrap().wants_foreground() {
+                    // A native restore can bypass show_main_window.
+                    show_main_window(app, &core);
+                } else {
+                    // A remote Back hides the pet without clearing the
+                    // preference; returning to the chat shows it again.
                     super::pet_host::sync_pet_visibility(app, &core);
                 }
             });

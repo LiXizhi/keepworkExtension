@@ -354,6 +354,7 @@ pub fn run() {
         zoom: Mutex::new(1.0),
         signed_in: AtomicBool::new(true),
         quitting: AtomicBool::new(false),
+        pet_hide_handoff: AtomicBool::new(false),
         #[cfg(target_os = "macos")]
         pet_home_overlay: Mutex::new(None),
         replacing_instance: AtomicBool::new(false),
