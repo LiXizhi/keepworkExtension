@@ -159,10 +159,10 @@ export function renderConnectionPanel(picker: HTMLSelectElement, snapshot: Snaps
   const unavailable = !snapshot.available;
   const connectionState = document.getElementById("connection-state")!;
   connectionState.dataset.state = connected ? "connected" : pending ? "working" : "offline";
-  const bluetoothLabel = connected ? teaching ? "示教录制中" : moving ? "移动控制中" : "已连接"
+  const bluetoothLabel = connected ? teaching ? "BLE 已连接 · 示教录制中" : moving ? "BLE 已连接 · 移动控制中" : "BLE 已连接"
     : pending ? "处理中" : "未连接";
   text("connection-state", bluetoothLabel);
-  text("device-help", device ? `当前设备：${device.name || "Bumi"}` : "开启机器人并退出手机 App，可连接 Bumi 或 NTXB 设备。");
+  text("device-help", device ? `② BLE 已连接：${device.name || "Bumi"}。③ 请选择步态，等窗口确认对应步态和状态码后再移动。` : "① 按随机说明书或厂商说明开机，放在平坦地面并退出手机 App 的连接。② 点“连接机器人”，搜索名称含 Bumi 或以 NTXB 开头的设备。③ 连接后选择步态，等窗口确认才能移动。");
   const showChoice = !connected && !pending && snapshot.devices.length > 1;
   document.getElementById("device-choice")!.hidden = !showChoice;
   picker.disabled = !showChoice || unavailable;
