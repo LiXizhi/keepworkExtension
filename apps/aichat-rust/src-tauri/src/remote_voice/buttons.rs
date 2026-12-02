@@ -109,7 +109,7 @@ fn default_clear_key() -> String {
     if cfg!(target_os = "macos") {
         "返回键".into()
     } else if cfg!(windows) {
-        "菜单键".into()
+        "TV 键".into()
     } else {
         String::new()
     }

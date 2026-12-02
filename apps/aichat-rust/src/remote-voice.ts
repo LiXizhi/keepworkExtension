@@ -198,11 +198,11 @@ const keyGuides: Record<string, KeyGuide> = {
   left: { title: "左方向键", desc: "向左移动或选择。" },
   right: { title: "右方向键", desc: "向右移动或选择。" },
   ok: { title: "OK 键", desc: "确认选择，听写完成后按 OK 发送。" },
-  back: { title: "返回键", desc: "Mac 上短按清空输入并取消识别。Windows 请用菜单键 ≡。" },
+  back: { title: "返回键", desc: "Mac 上短按清空输入并取消识别。Windows 请用 TV 键。" },
   volume: { title: "音量键", desc: "调节电脑音量。" },
   home: { title: "主页键（小房子图标）", desc: "短按切换桌宠和聊天窗口（关闭桌宠时最小化/还原）。与菜单键（三条横线图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
-  menu: { title: "菜单键（三条横线图标）", desc: "Windows 上短按清空输入或退出通话。与主页键（小房子图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
-  tv: { title: "TV 键", desc: "电视 / 直播功能键，电脑语音输入中未使用。" },
+  menu: { title: "菜单键（三条横线图标）", desc: "小布米遥控时打开动作菜单。与主页键（小房子图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
+  tv: { title: "TV 键", desc: "Windows 上短按清空草稿、收起空输入框或临时隐藏桌宠，通话时退出；也可清空外部应用的普通文本框。", tone: "primary" },
 };
 
 const activationKey = (event: KeyboardEvent) => event.key === " " || event.key === "Enter";

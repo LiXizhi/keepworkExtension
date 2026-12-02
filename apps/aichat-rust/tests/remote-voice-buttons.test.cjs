@@ -32,7 +32,7 @@ test('begin-input is an explicit local settings action without a remote keyboard
   assert.doesNotMatch(bridge, /remote_voice_begin_input/);
 });
 
-test('Home and Back/Menu are independent device-scoped controls and the HID reader never synthesizes Enter', () => {
+test('Home and Back/TV are independent device-scoped controls and the HID reader never synthesizes Enter', () => {
   const source = read('src-tauri/src/remote_voice/buttons.rs');
   const mac = read('src-tauri/src/remote_voice/buttons_macos.m');
   const windows = read('src-tauri/src/remote_voice/home_windows.rs');
@@ -44,7 +44,12 @@ test('Home and Back/Menu are independent device-scoped controls and the HID read
   assert.match(source, /pub fn poll_home\(listener: &Listener\) -> bool\s*\{\s*listener\.poll\(\)/);
   assert.match(source, /pub fn poll_clear\(listener: &Listener\) -> bool\s*\{\s*listener\.poll_clear\(\)/);
   assert.match(windows, /attrs\.VendorID == 0x2717[\s\S]*?attrs\.ProductID == 0x32b8/);
-  assert.match(windows, /VK_APPS\s*=>\s*\(RemoteButton::Clear/);
+  assert.match(windows, /VK_OEM_3\s*=>\s*\(RemoteButton::Clear/);
+  assert.doesNotMatch(windows, /VK_APPS\s*=>\s*\(RemoteButton::Clear/);
+  assert.match(windows, /VK_OEM_3[\s\S]*?GetAsyncKeyState\(VK_OEM_3\.into\(\)\)/);
+  assert.match(windows, /!self\.has_handle\(device\)[\s\S]*?return false/);
+  assert.match(windows, /GetAsyncKeyState\(VK_OEM_3\.into\(\)\)/);
+  assert.match(windows, /clear_key: "TV 键"/);
   assert.match(startup, /#\[cfg\(any\(target_os = "macos", windows\)\)\]\s*\{\s*let voice = back_app[\s\S]*?clear_main_composer/);
   assert.match(host, /#\[cfg\(any\(target_os = "macos", windows\)\)\]\r?\npub\(super\) fn clear_main_composer/);
   const fallback = source.slice(source.indexOf('#[cfg(not(any(target_os = "macos", windows)))]'));
@@ -58,8 +63,13 @@ test('Home and Back/Menu are independent device-scoped controls and the HID read
 });
 
 test('clearing drops the owned ASR future before mutating the current input', () => {
-  const ble = read('src-tauri/src/remote_voice/ble.rs').split('#[cfg(test)]')[0];
-  const cancel = ble.slice(ble.indexOf('fn cancel_utterance('), ble.indexOf('async fn write('));
+  const source = read('src-tauri/src/remote_voice/ble.rs');
+  const ble = source.split('\n#[cfg(test)]\nmod tests {')[0];
+  assert.notEqual(ble, source, 'only exclude the final test module, not earlier test helpers');
+  const start = ble.indexOf('fn cancel_utterance(');
+  const end = ble.indexOf('\nfn handle_record_control(', start);
+  assert.ok(start >= 0 && end > start, 'locate the production cancellation helper');
+  const cancel = ble.slice(start, end);
   assert.match(cancel, /\*recognition\s*=\s*None/);
   assert.match(cancel, /ptt\.cancel_current\(\)/);
   assert.doesNotMatch(ble, /tokio::spawn|tauri::async_runtime::spawn/);
