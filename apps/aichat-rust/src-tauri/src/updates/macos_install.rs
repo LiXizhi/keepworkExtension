@@ -57,7 +57,7 @@ pub fn read_failure(downloads: &Path, expected_version: &str) -> Option<String> 
 pub fn launch(
     package: &Path,
     expected_version: &str,
-    relaunch: bool,
+    relaunch: impl FnOnce() -> bool,
     profile_dir: &Path,
 ) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -116,7 +116,7 @@ impl Drop for Mount {
 fn launch_for_bundle(
     package: &Path,
     expected_version: &str,
-    relaunch: bool,
+    relaunch: impl FnOnce() -> bool,
     target: &Path,
     pid: u32,
     profile_dir: &Path,
@@ -167,7 +167,7 @@ fn launch_for_bundle(
 fn stage_and_spawn(
     package: &Path,
     expected_version: &str,
-    relaunch: bool,
+    relaunch: impl FnOnce() -> bool,
     target: &Path,
     pid: u32,
     transaction: &Path,
@@ -251,7 +251,7 @@ fn stage_and_spawn(
         .arg(pid.to_string())
         .arg(target)
         .arg(transaction)
-        .arg(if relaunch { "1" } else { "0" })
+        .arg(if relaunch() { "1" } else { "0" })
         .arg(expected_version)
         .arg(identity)
         .arg(staged_identity)

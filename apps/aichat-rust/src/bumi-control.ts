@@ -1,82 +1,21 @@
+import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteKey, RemoteMotion, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
+import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createTeachPanel, playRemoteGreeting, remoteActions, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision } from "./bumi-vision";
 import { createEmbodiedController, defaultSceneConfidence, parseEmbodiedTask, usableMotionFrame, type CountedWalk, type EmbodiedTask, type EmbodiedDirection } from "./bumi-embodied";
 import { createChatHandoff, reportChat, isLiveChat, type ChatTask } from "./bumi-chat";
-import { executeCountedWalk, verifyWalkIntent } from "./bumi-walk";
-import { createPulseSettings, type ClassroomPulseProfile, inspectClassroom, observeClassroom, readCalibration, type ClassroomFrameSource } from "./bumi-classroom-vision";
-
+import { executeCountedWalk, executeForwardContinueWalk, verifyWalkIntent } from "./bumi-walk";
+import { bindRouteControls, classroomSettleMs, createRoutePreviewCache, executeSingleFrameRoute, planDirections, supportsRouteWalk } from "./bumi-route";
+import { createPulseSettings, inspectClassroom, observeClassroom, readCalibration, type ClassroomFrameSource } from "./bumi-classroom-vision";
+import { createBumiVoiceControl } from "./bumi-voice-control";
+import { bindBluetoothLog } from "./bumi-bluetooth-log";
+import { connectionHint, createBumiConnection } from "./bumi-connection";
 import { commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
 
-interface Device { id: string; name: string; rssi: number | null }
-interface TeachAction {
-  id: number;
-  name: string;
-  duration?: number | null;
-  time?: string | null;
-}
-type LocomotionMode = "walk" | "run";
-type Gesture = "dance" | "wave" | "handshake" | "cheer";
-type PostureAction = LocomotionMode | Gesture | "standUp" | "standToFall";
 const spokenGestures = new Map<string, Gesture>([
   ["跳舞", "dance"], ["挥手", "wave"], ["握手", "handshake"], ["握个手", "handshake"], ["欢呼", "cheer"],
 ]);
-interface Snapshot {
-  available: boolean;
-  devices: Device[];
-  connected: Device | null;
-  connectionId?: string | null;
-  battery: number | null;
-  status: number | null;
-  moving: boolean;
-  walkMode: boolean;
-  locomotionMode?: LocomotionMode | null;
-  remoteMotionVersion?: number;
-  remoteMenuSwitch?: boolean;
-  remoteVoiceCommandVersion?: number;
-  remoteVoiceGestures?: boolean;
-  remoteVoiceContinue?: boolean;
-  remoteVoiceStepDirections?: boolean;
-  guidedMotionVersion?: number;
-  sceneWalkPathVersion?: number;
-  walkIntentVersion?: number;
-  sceneVisionVersion?: number;
-  sceneConfidenceVersion?: number;
-  sceneInspectionVersion?: number;
-  classroomPulseVersion?: number;
-  sceneSpokenChoice?: boolean;
-  teachVersion?: number;
-  teachRecording?: boolean;
-  teachActions?: TeachAction[];
-  listening: boolean;
-}
-interface BluetoothMessage {
-  direction?: "tx" | "rx";
-  receivedAt: string;
-  size: number;
-  truncated: boolean;
-  hex: string;
-  opcode: number | null;
-  summary: string;
-  text: string | null;
-}
-type Command =
-  | { action: "battery" | "status" | PostureAction | "startTeach" | "stopTeach" | "teachList" }
-  | { action: "saveTeach"; name: string }
-  | { action: "playTeach" | "deleteTeach"; id: number }
-  | { action: "volume"; percent: number }
-  | ({ action: "move" } & Motion)
-  | { action: "speak"; text: string };
-type Request =
-  | { operation: "status" | "disconnect" }
-  | { operation: "listen"; enabled: boolean }
-  | { operation: "beginClassroom"; taskId: string; connectionId: string; captureId?: number; voiceId?: number; pulseProfile?: ClassroomPulseProfile }
-  | { operation: "classroomStep"; taskId: string; sequence: number; action: EmbodiedDirection | "handshake" | "wave" | "greet" | "askDoorOrLectern" | "askWhich" }
-  | { operation: "endClassroom"; taskId: string }
-  | { operation: "classroomStop"; taskId: string; sequence: number }
-  | { operation: "send"; command: Command; remoteCaptureId?: number; voiceId?: number };
-interface Motion { vx: number; vyaw: number; vy?: number }
-
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
 const volume = document.getElementById("volume") as HTMLInputElement;
 const speech = document.getElementById("speech-text") as HTMLInputElement;
@@ -84,21 +23,11 @@ const teachName = document.getElementById("teach-name") as HTMLInputElement;
 const actionButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-command]"));
 const queryButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-query]"));
 const moveButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-move]"));
+
+bindSectionShortcuts();
 const pad = document.getElementById("direction-pad")!;
 const stick = document.getElementById("motion-stick") as HTMLButtonElement;
-const stickHorizontal = document.getElementById("stick-horizontal") as HTMLSelectElement;
-const commandLabels: Record<string, string> = {
-  battery: "电量已更新", status: "状态已更新", dance: "跳舞指令已发送",
-  wave: "挥手指令已发送", handshake: "握手指令已发送", cheer: "欢呼指令已发送",
-  standUp: "一键起身指令已发送", standToFall: "一键收纳指令已发送，请在完成后扶稳机器人。",
-  walk: "行走模式指令已发送。",
-  run: "全身行走模式指令已发送。",
-  startTeach: "示教录制已开始，请手动引导 Bumi 手臂摆动。",
-  stopTeach: "示教录制已停止。",
-  saveTeach: "示教动作保存指令已发送。",
-  teachList: "示教动作库已刷新。",
-  volume: "音量指令已发送", speak: "说话指令已发送",
-};
+const stickHorizontal = bindStickHorizontal(render);
 // The remote and jog buttons use a fixed step. The virtual stick scales to ±127.
 const DIGITAL_AXIS = 80;
 const moveVectors: Record<string, Motion> = {
@@ -107,67 +36,44 @@ const moveVectors: Record<string, Motion> = {
 };
 const zeroMotion = (): Motion => ({ vx: 0, vyaw: 0 });
 const MOTION_REFRESH_MS = 100;
-// BLE status labels used by NOETIX Run 3.2.2 for the gait and power states.
-const bleStatusLabels: Record<number, string> = {
-  0: "未启动", 1: "准备", 2: "行走", 3: "全身行走", 26: "保护", 30: "失能",
-};
 let snapshot: Snapshot = { available: true, devices: [], connected: null, battery: null, status: null, moving: false, walkMode: false, listening: false };
 let pending = false;
-const CONNECT_RETRY_MS = 20_000;
-const MAX_CONNECT_RETRIES = 3;
-const connectionPageId = Math.random().toString(36).slice(2);
-let nextAttempt = 0;
-interface ConnectionAttempt { id: string; retryTimer?: number }
-let connectionAttempt: ConnectionAttempt | null = null;
 let motionBusy = false;
 let motionFailed = false;
 let disconnecting = false;
+const connectionPageId = Math.random().toString(36).slice(2);
 let stopQueued = false;
 let refreshTimer: number | undefined;
 let grip: { pointerId: number; x: number; y: number; radius: number } | null = null;
 let stickKey: string | null = null;
 let desiredMotion = zeroMotion();
 let sentMotion = zeroMotion();
-const connectionHint = "查找设备约需 20 秒，未连接时最多自动重试 3 次。";
+let motionRemote: RemoteSession | undefined;
 let operation = connectionHint;
 let error = "";
-let deviceList = "";
-let messages: BluetoothMessage[] = [];
-let sentFrames = 0;
-let receivedFrames = 0;
-let eventsRegistered = false;
 const TEACH_MAX_SECONDS = 60;
 let teachTimer: number | undefined;
 let teachRemaining = 0;
 let namingTeach = false;
 let awaitingTeach: { name: string; previousIds: Set<number> } | null = null;
 let teachNote = "";
-let teachListKey = "";
+const teachPanel = createTeachPanel(teachName, playTeachAction, deleteTeachAction);
 
-type RemoteKey = "up" | "down" | "left" | "right" | "menu";
-interface RemoteSample {
-  keys: RemoteKey[]; sampledAt: number; error?: string; strafe?: boolean;
-  voiceCommand?: string; voiceError?: string; voiceId?: number;
-}
-interface RemoteSession {
-  id: number;
-  drive: boolean;
-  menuSwitch: boolean;
-  strafe: boolean;
-  ready: boolean;
-  gaitReady: boolean;
-  stopping: boolean;
-  lastSample: number;
-  held: string | null;
-  blocked: boolean;
-  connectionId: string | null | undefined;
-  lastVoiceId: number;
-  watchdog?: number;
-}
-const remoteKeys: Record<RemoteKey, string> = { up: "上", down: "下", left: "左", right: "右", menu: "菜单" };
+const remoteMotions: Record<RemoteMotion, Motion> = {
+  forward: moveVectors.forward, backward: moveVectors.backward,
+  turnLeft: moveVectors.left, turnRight: moveVectors.right,
+  strafeLeft: { vx: 0, vyaw: 0, vy: DIGITAL_AXIS },
+  strafeRight: { vx: 0, vyaw: 0, vy: -DIGITAL_AXIS },
+};
+const remoteKeys: Record<RemoteKey, string> = { up: "上", down: "下", left: "左", right: "右", menu: "菜单", ok: "确认", back: "返回" };
+const remoteClassroomHelp = "上、下键控制前后，左右单击或长按转向，双击侧移。菜单键选择动作，确认键执行。";
 const REMOTE_TIMEOUT_MS = 500;
+const REMOTE_RETRY_MS = 1_000;
 let remote: RemoteSession | null = null;
 let remotePaused = false;
+let automaticRemoteTimer: number | undefined;
+let remoteRelease = Promise.resolve<unknown>(undefined);
+let leaving = false;
 let nextCapture = Date.now();
 let remoteNote = "可先检查按键，诊断期间不会发送运动指令。";
 let lostConnectionId: string | null = null;
@@ -177,6 +83,7 @@ let heldLeg: HeldLeg | null = null;
 let stoppingLeg: HeldLeg | null = null;
 let nextPress = 0;
 interface ClassroomRun extends ClassroomFrameSource {
+  directionsOnly: boolean;
   id: string;
   link: string;
   session?: RemoteSession;
@@ -191,7 +98,9 @@ let classroomClosing: Promise<void> | undefined;
 let nextClassroomId = 0;
 
 const voiceCommand = document.getElementById("voice-command") as HTMLInputElement;
+const routePreview = createRoutePreviewCache();
 const vision = createBumiVision({
+  onTrackingReset: routePreview.clear,
   inspectClassroom,
   inspectionTarget: () => inspectionTarget(voiceCommand.value),
   canInspectClassroom() {
@@ -202,10 +111,43 @@ const vision = createBumiVision({
   },
 });
 
+const voiceInput = createBumiVoiceControl({ note: voiceNote, refreshTarget: vision.refreshTarget });
+const routeControls = bindRouteControls({
+  command: voiceCommand, enabled: vision.routePlanEnabled, render, voiceActive: voiceInput.active, note: voiceNote,
+  start: task => { void startClassroom({ singleFrameWalk: task }); },
+});
+
+const bluetoothLog = bindBluetoothLog(() => snapshot.listening, active => {
+  snapshot = { ...snapshot, listening: active };
+  render();
+});
+const connection = createBumiConnection({
+  pageId: connectionPageId, picker, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote,
+  confirmedWalk: () => confirmedGait("walk"),
+  remoteDriving: () => remote?.drive === true,
+  isLost: id => id === lostConnectionId,
+  onConnected() {
+    const diagnosticStop = snapshot.remoteAutoRoute === true && remote && !remote.drive
+      ? endRemote("机器人已连接，正在切换到遥控模式。", true) : undefined;
+    resetConnectionMotion();
+    bluetoothLog.clear();
+    return diagnosticStop;
+  },
+  state: {
+    get snapshot() { return snapshot; },
+    get pending() { return pending; },
+    set pending(value) { pending = value; },
+    get error() { return error; },
+    set error(value) { error = value; },
+    set operation(value: string) { operation = value; },
+    get disconnecting() { return disconnecting; },
+    get leaving() { return leaving; },
+  },
+});
 const chatHandoff = createChatHandoff({
   connection: () => snapshot.connected && !disconnecting ? snapshot.connectionId ?? undefined : undefined,
   run: () => classroom,
-  busy: () => !!(classroom || classroomClosing || remote),
+  busy: () => !!(classroom || classroomClosing || (remote && !remote.automatic)),
   moving: () => moving() || motionBusy || stopQueued,
   getCamera: () => vision.acquireClassroomCamera(() => {}),
   watch: watchRobotDisconnect, say: classroomNote, render,
@@ -251,7 +193,7 @@ function classroomRequest(request: Request) {
 }
 function classroomStop() {
   const run = classroom;
-  if (!run || run.link !== snapshot.connectionId) return;
+  if (!run || run.directionsOnly || run.link !== snapshot.connectionId) return;
   if (run.halt) return run.halt;
   run.halt = classroomRequest({ operation: "classroomStop", taskId: run.id, sequence: run.sequence })
     .then(next => {
@@ -275,6 +217,10 @@ function releaseClassroom() {
   if (!run) return;
   classroom = undefined;
   run.camera?.release();
+  if (run.directionsOnly) {
+    render();
+    return Promise.resolve(true);
+  }
   const end = () => classroomRequest({ operation: "endClassroom", taskId: run.id });
   // classroomStop interrupts a pulse immediately. Keep ownership until its
   // zero-speed write finishes. End can also revoke a not-yet-delivered begin.
@@ -293,6 +239,13 @@ function releaseClassroom() {
 function cancelClassroom(reason: string, preserveFailureFrame = false) {
   if (!classroom) return;
   if (!preserveFailureFrame) classroom.camera?.clearObservation(true);
+  if (classroom.directionsOnly) {
+    const task = classroom.chat;
+    if (task && isLiveChat(task) && task.result.status !== "stopping") reportChat(task, "stopped", "规划已取消。");
+    classroomNote("规划已取消。");
+    void releaseClassroom();
+    return;
+  }
   singlePulse?.finish(false);
   if (embodied.isActive()) embodied.stop(reason);
   else {
@@ -309,22 +262,24 @@ function cancelClassroom(reason: string, preserveFailureFrame = false) {
   }
 }
 function currentClassroom(run?: ClassroomRun): ClassroomRun {
-  if (!run || run !== classroom || run.link !== snapshot.connectionId || disconnecting ||
+  if (!run || run !== classroom || run.link !== (snapshot.connectionId ?? "") || disconnecting ||
       motionFailed || !document.hasFocus() || document.hidden || (run.camera && !run.camera.isCurrent()) ||
       (run.session && !drivingHere(run.session))) throw new Error("课堂任务或摄像头已停止。");
   return run;
 }
-async function classroomAction(action: EmbodiedDirection | "handshake" | "wave" | "greet" | "askDoorOrLectern" | "askWhich", run = currentClassroom(classroom)) {
+async function classroomAction(action: EmbodiedDirection | "handshake" | "wave" | "greet" | "askDoorOrLectern" | "askWhich", run = currentClassroom(classroom), requireFrame: boolean | (() => void) = true) {
+  if (run.directionsOnly) throw new Error("单图指路只显示走法。");
   await run.halt;
   currentClassroom(run);
   const pulse = action === "forward" || action === "backward" || action === "left" || action === "right";
-  if (run.camera && (pulse || action === "handshake" || action === "wave")) {
+  if (requireFrame === true && run.camera && (pulse || action === "handshake" || action === "wave")) {
     const captured = run.motionFrameAt;
     if (captured === undefined || !usableMotionFrame(captured, Date.now())) throw new Error("动作前的画面已失效，请重新观察。");
     run.motionFrameAt = undefined;
   }
   if (pulse) run.camera?.clearObservation();
   run.halt = undefined;
+  if (typeof requireFrame === "function") requireFrame();
   const next = await classroomRequest({ operation: "classroomStep", taskId: run.id, sequence: ++run.sequence, action });
   currentClassroom(run);
   if (next.connectionId !== run.link || next.moving) throw new Error("未能确认原机器人已停止移动。");
@@ -332,7 +287,7 @@ async function classroomAction(action: EmbodiedDirection | "handshake" | "wave" 
   if (run.session && !requestedMode()) run.session.gaitReady = false;
   render();
   if (pulse) {
-    await new Promise<void>(resolve => window.setTimeout(resolve, 700));
+    await new Promise<void>(resolve => window.setTimeout(resolve, classroomSettleMs));
     currentClassroom(run);
   }
 }
@@ -352,27 +307,34 @@ const embodied = createEmbodiedController({
   pulse: classroomAction, gesture: classroomAction, greet: () => classroomAction("greet"),
   say: classroomNote, stop: classroomStop, ended: releaseClassroom,
 });
-async function startClassroom(command: EmbodiedTask | CountedWalk | SpokenWalkIntent | EmbodiedDirection | "wave" | "greet", session?: RemoteSession, voiceId?: number, chat?: ChatTask) {
+async function startClassroom(command: EmbodiedTask | { singleFrameWalk: EmbodiedTask } | CountedWalk | SpokenWalkIntent | EmbodiedDirection | "wave" | "greet" | "trialForward", session?: RemoteSession, voiceId?: number, chat?: ChatTask) {
   function declined(message: string) {
     classroomNote(message);
     if (chat) reportChat(chat, "failed", message);
   }
   const intent = typeof command === "object" && "walkText" in command ? command : undefined;
-  const task = typeof command === "object" && "walkText" in command
-    ? (command.expected.count === 1 ? command.expected.direction : command.expected) : command;
+  const routeWalk = typeof command === "object" && "singleFrameWalk" in command;
+  const normalized = routeWalk ? command.singleFrameWalk : command === "trialForward" ? "forward" : command;
+  const task = typeof normalized === "object" && "walkText" in normalized
+    ? (normalized.expected.count === 1 ? normalized.expected.direction : normalized.expected) : normalized;
   if (intent && snapshot.walkIntentVersion !== 1) { declined("当前桌面不支持 AI 理解步数，请直接说“向前走三步”或“向后走两步”。"); return; }
   if (typeof task === "object" && "count" in task && snapshot.sceneWalkPathVersion !== 1) { declined("当前桌面宿主不支持逐步观察通路，请分次发出单步指令。"); return; }
-  if (snapshot.sceneVisionVersion !== 1) { declined("当前桌面宿主没有课堂目标跟随能力。"); return; }
-  if (!snapshot.connectionId || !snapshot.connected || requestedMode() !== "walk") {
+  const directionsOnly = !routeWalk && typeof task === "object" && "target" in task && task.mode === "approach" && !task.gesture
+    && vision.routePlanEnabled();
+  if (routeWalk && (!supportsRouteWalk(snapshot) || !vision.routePlanEnabled())) { declined("当前未启用单图行走。"); return; }
+  const pulseDirections = (routeWalk || directionsOnly) && supportsRouteWalk(snapshot);
+  if (directionsOnly && !pulseDirections && snapshot.singleFrameDirectionsVersion !== 1) { declined("当前桌面不支持单图指路。"); return; }
+  if (!directionsOnly && !routeWalk && snapshot.sceneVisionVersion !== 1) { declined("当前桌面宿主没有课堂目标跟随能力。"); return; }
+  if (!directionsOnly && (!snapshot.connectionId || !snapshot.connected || requestedMode() !== "walk")) {
     declined("请连接 Bumi，进入行走模式并等它站稳。"); return;
   }
-  if (classroom || classroomClosing || remote !== (session ?? null) ||
+  if (classroom || classroomClosing || (session ? remote !== session : remote && !remote.automatic) ||
       pending || moving() || motionBusy || stopQueued || motionFailed || teaching() || disconnecting ||
-      !document.hasFocus() || document.hidden || (session && !session.gaitReady)) {
+      !document.hasFocus() || document.hidden || (!directionsOnly && session && !session.gaitReady)) {
     declined("请先结束当前控制，等机器人停稳后再执行。"); return;
   }
   let minConfidence: number | undefined;
-  if (typeof task === "object" && "target" in task) {
+  if (!directionsOnly && !routeWalk && typeof task === "object" && "target" in task) {
     try { minConfidence = vision.readConfidenceThreshold(); }
     catch (cause) { declined(cause instanceof Error ? cause.message : String(cause)); return; }
     if (minConfidence !== defaultSceneConfidence && snapshot.sceneConfidenceVersion !== 1) {
@@ -380,21 +342,57 @@ async function startClassroom(command: EmbodiedTask | CountedWalk | SpokenWalkIn
     }
   }
   const profile = pulseSettings.request(snapshot.classroomPulseVersion);
-  const run: ClassroomRun = { id: connectionPageId + "-" + ++nextClassroomId, link: snapshot.connectionId,
-    session, chat, interpreting: !!intent, calibration: readCalibration(false), frames: 0, sequence: 0 };
+  const run: ClassroomRun = { id: connectionPageId + "-" + ++nextClassroomId, link: snapshot.connectionId ?? "", directionsOnly,
+    session, chat, interpreting: !!intent, calibration: readCalibration(false),
+    automaticWalkClearance: snapshot.automaticWalkClearanceVersion === 1,
+    walkFloorScale: snapshot.walkFloorScaleVersion === 1, supportsSearchView: snapshot.searchViewVersion === 1,
+    frames: 0, sequence: 0 };
+  const released = !session && remote?.automatic ? endRemote("课堂任务进行中。", true) : undefined;
   classroom = run;
-  const pulse = typeof task === "string" && ["forward", "backward", "left", "right"].includes(task) ? beginSinglePulse(session) : undefined;
+  if (!routeWalk) routePreview.clear();
+  const autoContinueForward = command !== "trialForward" && task === "forward" && snapshot.walkContinueVersion === 1
+    && vision.walkContinueEnabled() && vision.isReady();
+  const pulse = typeof task === "string" && !autoContinueForward && ["forward", "backward", "left", "right"].includes(task) ? beginSinglePulse(session) : undefined;
+  async function complete(note: string) {
+    currentClassroom(run);
+    classroomNote(note);
+    const closed = await releaseClassroom();
+    pulse?.finish(closed === true);
+    if (chat && isLiveChat(chat) && chat.result.status !== "stopping") reportChat(chat, closed ? "completed" : "failed", closed ? note : "结束课堂会话未获确认。");
+  }
+  function fail(cause: unknown) {
+    pulse?.finish(false);
+    if (classroom !== run) return;
+    const problem = cause instanceof Error ? cause.message : String(cause);
+    const message = typeof task === "object" && "count" in task ? `${task.direction === "forward" ? "前进" : "后退"}${task.count}步。${problem}` : problem;
+    if (chat && isLiveChat(chat) && !chat.paused && chat.result.status !== "stopping") reportChat(chat, "failed", message);
+    if (directionsOnly) {
+      classroomNote(message);
+      void releaseClassroom();
+      return;
+    }
+    cancelClassroom(message, true);
+  }
   try {
-    if (typeof task !== "string") {
-      run.camera = vision.acquireClassroomCamera(cancelClassroom);
-      run.calibration = readCalibration(run.camera.calibrated);
+    if (released) { await released; currentClassroom(run); }
+    if (typeof task !== "string" || autoContinueForward) {
+      run.camera = vision.acquireClassroomCamera(cancelClassroom, pulseDirections);
+      if (!pulseDirections) run.calibration = readCalibration(run.camera.calibrated);
       run.calibration.minConfidence = minConfidence;
       if (chat) {
-        if ("target" in task) chat.description = { ...task };
+        if (typeof task === "object" && "target" in task) chat.description = { ...task };
         chat.sameCamera = run.camera.matchesSource;
       }
     }
     render();
+    if (directionsOnly) {
+      if (!run.camera) throw new Error("请先开启摄像头。");
+      if (chat) reportChat(chat, "running", "正在规划…");
+      classroomNote("正在规划…");
+      void planDirections(run.camera, task.target, pulseDirections ? { cache: routePreview, link: run.link,
+        profile: profile.pulseProfile, local: !chat && !session } : undefined).then(complete).catch(fail);
+      return;
+    }
     await watchRobotDisconnect();
     currentClassroom(run);
     if (intent) {
@@ -411,27 +409,37 @@ async function startClassroom(command: EmbodiedTask | CountedWalk | SpokenWalkIn
     await run.begin;
     run.begin = undefined;
     currentClassroom(run);
-    if (typeof task === "object" && "target" in task) { embodied.start(task); return; }
+    if (typeof task === "object" && "target" in task) {
+      if (routeWalk) {
+        const currentRouteRun = () => {
+          if (!supportsRouteWalk(snapshot) || requestedMode() !== "walk") throw new Error("当前连接的单图行走已中断。");
+          return currentClassroom(run);
+        };
+        const note = await executeSingleFrameRoute(currentRouteRun, task.target,
+          (direction, checkRoute) => classroomAction(direction, run, checkRoute), classroomNote, profile.pulseProfile,
+          { cache: routePreview, link: run.link });
+        await complete(note);
+        return;
+      }
+      embodied.start(task);
+      return;
+    }
     let note: string;
     if (typeof task !== "string") {
       if (chat) reportChat(chat, "running", "正在观察通路。");
       note = await executeCountedWalk(task, () => currentClassroom(run), direction => classroomAction(direction, run), classroomNote);
+    } else if (autoContinueForward) {
+      if (chat) reportChat(chat, "running", "正在向前移动，完成后将由 AI 判断是否继续行走。");
+      note = await executeForwardContinueWalk(() => currentClassroom(run), requireFrame => classroomAction("forward", run, requireFrame), classroomNote);
     } else {
       vision.resetTracking();
       if (task === "greet") await classroomAction("wave", run);
       await classroomAction(task, run);
       note = task === "wave" ? "挥手动作指令已写入。" : task === "greet" ? "挥手和问候语指令已写入。" : "本次点动和停止指令已写入，请核对实际位移或转角。";
     }
-    classroomNote(note);
-    const closed = await releaseClassroom();
-    pulse?.finish(closed === true);
-    if (chat && isLiveChat(chat) && chat.result.status !== "stopping") reportChat(chat, closed ? "completed" : "failed", closed ? note : "结束课堂会话未获确认。");
+    await complete(note);
   } catch (cause) {
-    pulse?.finish(false);
-    const problem = cause instanceof Error ? cause.message : String(cause);
-    const message = typeof task === "object" && "count" in task ? `${task.direction === "forward" ? "前进" : "后退"}${task.count}步。${problem}` : problem;
-    if (chat && isLiveChat(chat) && !chat.paused && chat.result.status !== "stopping") reportChat(chat, "failed", message);
-    if (classroom === run) cancelClassroom(message, true);
+    fail(cause);
   }
 }
 function handleSceneTask(phrase: string, session?: RemoteSession, voiceId?: number) {
@@ -451,107 +459,38 @@ const pulseSettings = createPulseSettings();
 function acceptSnapshot(next: Snapshot) {
   // A completed GATT request can arrive after its disconnect notification.
   if (next.connectionId && next.connectionId === lostConnectionId) return;
+  if (next.connectionId !== snapshot.connectionId || next.moving || !supportsRouteWalk(next)) routePreview.clear();
   snapshot = next;
+  if (remote?.drive && remote.ready && remote.connectionId === next.connectionId &&
+      !remote.gaitReady && confirmedGait(requestedMode())) {
+    remote.gaitReady = true;
+    if (remote.held !== "") remote.blocked = true;
+  }
 }
 
-function button(id: string) { return document.getElementById(id) as HTMLButtonElement; }
-function text(id: string, value: string) {
-  const element = document.getElementById(id)!;
-  if (element.textContent !== value) element.textContent = value;
-}
 function sameMotion(left: Motion, right: Motion) {
   return left.vx === right.vx && left.vyaw === right.vyaw && (left.vy ?? 0) === (right.vy ?? 0);
 }
 function isZero(motion: Motion) { return motion.vx === 0 && motion.vyaw === 0 && !motion.vy; }
-function moving() { return snapshot.moving || !isZero(desiredMotion) || !!grip || !!stickKey || !!heldLeg || !!stoppingLeg; }
+function moving() { return snapshot.moving || !!remote?.nativeMoving || !isZero(desiredMotion) || !!grip || !!stickKey || !!heldLeg || !!stoppingLeg; }
+function supportsAutomaticRemote() {
+  return snapshot.remoteAutoRoute === true && snapshot.remoteMotionVersion === 2 &&
+    (!snapshot.connected || !!snapshot.connectionId);
+}
 function requestedMode(): LocomotionMode | null {
   if (snapshot.locomotionMode === undefined) return snapshot.walkMode ? "walk" : null;
   return snapshot.locomotionMode === "walk" || snapshot.locomotionMode === "run" ? snapshot.locomotionMode : null;
 }
 function confirmedGait(mode: LocomotionMode | null) {
-  return mode !== null && requestedMode() === mode && snapshot.status === (mode === "walk" ? 2 : 3);
+  return mode !== null && requestedMode() === mode && snapshot.gaitConfirmed !== false && snapshot.status === (mode === "walk" ? 2 : 3);
 }
 function remoteGaitHint() {
+  if (remote?.automatic) {
+    return "等机器人站稳后，选择步态。待机器人确认后即可用方向键移动。";
+  }
   return snapshot.remoteVoiceContinue === true
     ? "移动前，请等机器人站稳后说“进入行走模式”或“进入全身行走模式”。"
     : "当前桌面版本需先关闭遥控，重新选择步态后再开启遥控。";
-}
-
-function renderDevices() {
-  const selected = picker.value;
-  const serialized = JSON.stringify(snapshot.devices);
-  if (serialized !== deviceList) {
-    deviceList = serialized;
-    const placeholder = document.createElement("option");
-    placeholder.value = "";
-    placeholder.textContent = snapshot.devices.length ? "请选择机器人…" : "未发现 Bumi 设备";
-    picker.replaceChildren(placeholder);
-    for (const device of snapshot.devices) {
-      const option = document.createElement("option");
-      option.value = device.id;
-      option.textContent = `${device.name}${device.rssi === null ? "" : ` · ${device.rssi} dBm`}`;
-      picker.appendChild(option);
-    }
-  }
-  if (snapshot.devices.some(device => device.id === selected)) picker.value = selected;
-  const device = snapshot.devices.find(item => item.id === picker.value);
-  text("device-id", device ? `设备 ID：${device.id}` : "");
-}
-
-function renderLogStatus() {
-  text("listener-status", snapshot.listening && eventsRegistered
-    ? `监听中 · 发送 ${sentFrames} 条 · 接收 ${receivedFrames} 条`
-    : messages.length ? `监听已停止 · 保留 ${messages.length} 条` : "未开启监听");
-  button("clear-messages").disabled = !messages.length;
-}
-
-function clearMessages() {
-  messages = [];
-  sentFrames = receivedFrames = 0;
-  const empty = document.createElement("p");
-  empty.className = "log-empty";
-  empty.textContent = "开启监听后，点“查询电量”可检查蓝牙收发。";
-  document.getElementById("message-log")!.replaceChildren(empty);
-  renderLogStatus();
-}
-
-function appendMessage(message: BluetoothMessage) {
-  const log = document.getElementById("message-log")!;
-  const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
-  if (!messages.length) log.replaceChildren();
-  messages.push(message);
-  if (message.direction === "tx") sentFrames++;
-  else receivedFrames++;
-  const received = new Date(message.receivedAt);
-  const item = document.createElement("article");
-  item.className = "message-item";
-  const heading = document.createElement("div");
-  heading.className = "message-heading";
-  const time = document.createElement("time");
-  time.textContent = `${received.toLocaleTimeString("zh-CN", { hour12: false })}.${String(received.getMilliseconds()).padStart(3, "0")}`;
-  const summary = document.createElement("strong");
-  summary.textContent = `${message.direction === "tx" ? "发送" : "接收"} · ${message.summary}`;
-  heading.append(time, summary);
-  const hex = document.createElement("code");
-  hex.className = "message-hex";
-  hex.textContent = message.hex.trim();
-  const meta = document.createElement("span");
-  meta.className = "message-meta";
-  meta.textContent = `${message.size} 字节${message.truncated ? " · 显示已截断" : ""}`;
-  item.append(heading, hex, meta);
-  if (message.text) {
-    const content = document.createElement("p");
-    content.className = "message-text";
-    content.textContent = message.text;
-    item.appendChild(content);
-  }
-  log.appendChild(item);
-  if (messages.length > 200) {
-    messages.shift();
-    log.firstElementChild?.remove();
-  }
-  renderLogStatus();
-  if (follow) log.scrollTop = log.scrollHeight;
 }
 
 function teaching() { return snapshot.teachRecording === true; }
@@ -566,131 +505,60 @@ function resetTeachState() {
   awaitingTeach = null;
   teachName.value = "";
   teachNote = "";
-  teachListKey = "";
-}
-
-function renderTeachList(disabled: boolean) {
-  const container = document.getElementById("teach-list")!;
-  const actions = snapshot.teachActions ?? [];
-  const connected = snapshot.connected !== null;
-  const key = JSON.stringify({ connected, disabled, actions });
-  if (key === teachListKey) return;
-  teachListKey = key;
-  if (!actions.length) {
-    const empty = document.createElement("p");
-    empty.className = "teach-empty";
-    empty.textContent = connected
-      ? "暂无已加载的自定义动作。录制保存后或点“刷新动作库”查看。"
-      : "连接后点击“刷新动作库”，查看或回放已录制的自定义动作。";
-    container.replaceChildren(empty);
-    return;
-  }
-  const items: HTMLElement[] = [];
-  for (const action of actions) {
-    const item = document.createElement("div");
-    item.className = "teach-item";
-    item.setAttribute("role", "listitem");
-    const info = document.createElement("div");
-    info.className = "teach-item-info";
-    const name = document.createElement("strong");
-    name.className = "teach-item-name";
-    name.textContent = action.name;
-    const metaParts = [`#${action.id}`];
-    if (action.duration) metaParts.push(`${action.duration} 秒`);
-    if (action.time) metaParts.push(action.time);
-    const meta = document.createElement("span");
-    meta.className = "teach-item-meta";
-    meta.textContent = metaParts.join(" · ");
-    info.append(name, meta);
-    const buttons = document.createElement("div");
-    buttons.className = "teach-item-actions";
-    const play = document.createElement("button");
-    play.type = "button";
-    play.className = "secondary";
-    play.textContent = "回放";
-    play.disabled = disabled;
-    play.dataset.teachPlay = String(action.id);
-    play.addEventListener("click", () => { void playTeachAction(action); });
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "teach-delete";
-    remove.textContent = "删除";
-    remove.disabled = disabled;
-    remove.dataset.teachDelete = String(action.id);
-    remove.addEventListener("click", () => { void deleteTeachAction(action); });
-    buttons.append(play, remove);
-    item.append(info, buttons);
-    items.push(item);
-  }
-  container.replaceChildren(...items);
+  teachPanel.reset();
 }
 
 function render() {
-  renderDevices();
   const connected = snapshot.connected !== null;
   const unavailable = !snapshot.available;
   const isMoving = moving();
   const isTeaching = teaching();
   const teachBusy = isTeaching || namingTeach;
-  const connectionState = document.getElementById("connection-state")!;
-  connectionState.dataset.state = connected ? "connected" : pending ? "working" : "offline";
-  text("connection-state", connected ? isTeaching ? "示教录制中" : isMoving ? "移动控制中" : "已连接" : pending ? "处理中" : "未连接");
-  text("device-help", snapshot.connected ? `当前设备：${snapshot.connected.name || "Bumi"}` : "开启机器人并退出手机 App，可连接 Bumi 或 NTXB 设备。");
-  const showChoice = !connected && !pending && snapshot.devices.length > 1;
-  document.getElementById("device-choice")!.hidden = !showChoice;
-  picker.disabled = !showChoice || unavailable;
-  button("connect").disabled = pending || unavailable || (showChoice && !picker.value);
-  button("connect").hidden = connected;
-  button("cancel-connect").hidden = !connectionAttempt;
-  text("connect", pending && !connected ? "请稍候…" : showChoice ? "连接所选机器人" : "连接机器人");
-  button("rescan").hidden = !showChoice;
-  button("rescan").disabled = pending || unavailable;
-  button("disconnect").hidden = !connected;
-  button("disconnect").disabled = !connected || disconnecting;
+  renderConnectionPanel(picker, snapshot, {
+    pending, connecting: connection.connecting(), disconnecting, moving: isMoving, teaching: isTeaching,
+  });
   chatHandoff.refresh(connected && !disconnecting && snapshot.sceneVisionVersion === 1);
   const classroomBusy = !!classroom || !!classroomClosing;
   pulseSettings.sync(snapshot.connected?.id, snapshot.classroomPulseVersion, classroomBusy || isMoving);
   for (const field of document.querySelectorAll<HTMLInputElement>("#classroom-settings input")) field.disabled = classroomBusy;
   vision.syncConfidenceField(snapshot.sceneConfidenceVersion === 1, classroomBusy);
+  vision.syncSearchView(snapshot.searchViewVersion === 1, classroomBusy);
+  vision.syncWalkContinue(snapshot.walkContinueVersion === 1, classroomBusy);
+  const routeWalkSupported = supportsRouteWalk(snapshot);
+  vision.syncRoutePlan(routeWalkSupported ? "walk" : snapshot.singleFrameDirectionsVersion === 1 ? "preview" : "unavailable", classroomBusy);
   const controlsBusy = classroomBusy || pending || !connected || disconnecting || isMoving || teachBusy;
   for (const control of queryButtons) control.disabled = controlsBusy;
   for (const control of actionButtons) control.disabled = controlsBusy || motionFailed;
-  const supportsTeach = snapshot.teachVersion === 1;
-  document.getElementById("teach-panel")!.hidden = !supportsTeach;
-  if (supportsTeach) {
-    button("teach-start").hidden = teachBusy;
-    button("teach-start").disabled = controlsBusy || motionFailed;
-    button("teach-stop").hidden = !isTeaching || namingTeach;
-    button("teach-stop").disabled = pending || !connected || disconnecting;
-    const timerEl = document.getElementById("teach-timer")!;
-    timerEl.hidden = !isTeaching;
-    text("teach-timer", isTeaching ? `录制中 · 剩余 ${teachRemaining} 秒` : "");
-    document.getElementById("teach-save-box")!.hidden = !connected || !namingTeach;
-    teachName.disabled = pending || !connected || disconnecting;
-    button("teach-save").disabled = pending || !connected || disconnecting || !teachName.value.trim();
-    button("teach-discard").disabled = pending || disconnecting;
-    button("teach-refresh").disabled = controlsBusy;
-    text("teach-status", teachNote);
-    renderTeachList(controlsBusy || motionFailed);
-  }
+  teachPanel.render(snapshot, { pending, disconnecting, controlsBusy, motionFailed, namingTeach, teachRemaining, teachNote });
   const mode = requestedMode();
+  text("gait-help", connected && !mode
+    ? "尚未进入行走模式。请让机器人在平坦、空旷的地面站稳，再手动选择步态。"
+    : "请让机器人在平坦、空旷的地面站稳。全身行走时，手臂会随步伐摆动。");
+  const trialStep = button("class-trial-step");
+  const exclusiveRemote = !!remote && !remote.automatic;
+  trialStep.hidden = snapshot.sceneVisionVersion !== 1 || exclusiveRemote;
+  trialStep.disabled = trialStep.hidden || mode !== "walk" || !snapshot.connectionId || unavailable ||
+    controlsBusy || motionFailed || motionBusy || stopQueued;
+  routeControls.sync(routeWalkSupported, !exclusiveRemote, controlsBusy || mode !== "walk" || !snapshot.connectionId ||
+    unavailable || motionFailed || motionBusy || stopQueued);
   const legacyHost = snapshot.locomotionMode === undefined;
   button("run-mode").hidden = legacyHost;
-  const modeDisabled = controlsBusy || motionFailed;
+  const modeDisabled = controlsBusy || motionFailed || !!(remote?.automatic && remote.ready && remote.held);
   button("walk-mode").disabled = modeDisabled;
   button("run-mode").disabled = legacyHost || modeDisabled;
   text("walk-mode", mode === "walk" ? "重发行走模式指令" : "进入行走模式");
   text("run-mode", mode === "run" ? "重发全身行走模式指令" : "进入全身行走模式");
-  const motionDisabled = classroomBusy || !!remote || !connected || unavailable || !mode || disconnecting || motionFailed || teachBusy || (pending && !motionBusy);
+  const motionDisabled = classroomBusy || exclusiveRemote || !!motionRemote || !connected || unavailable || !mode ||
+    disconnecting || motionFailed || teachBusy || (pending && !motionBusy);
   stick.disabled = motionDisabled || (isMoving && !grip && !stickKey);
   const supportsLateral = snapshot.remoteMotionVersion === 1 || snapshot.remoteMotionVersion === 2;
-  if (!supportsLateral || !connected) stickHorizontal.value = "yaw";
-  stickHorizontal.disabled = !supportsLateral || motionDisabled || isMoving || motionBusy || stopQueued;
+  stickHorizontal.sync({ connected, supportsLateral, gaitSelected: mode !== null,
+    locked: motionDisabled || isMoving || motionBusy || stopQueued });
   for (const control of moveButtons) {
     control.disabled = motionDisabled || !!grip || !!stickKey;
     const direction = control.dataset.move!;
     if (direction === "left" || direction === "right") {
-      const label = (direction === "left" ? "左" : "右") + (stickHorizontal.value === "lateral" ? "移" : "转");
+      const label = (direction === "left" ? "左" : "右") + (stickHorizontal.lateral ? "移" : "转");
       if (control.textContent !== label) {
         control.textContent = label;
         control.setAttribute("aria-label", `按住${label}`);
@@ -704,36 +572,49 @@ function render() {
   button("set-volume").disabled = classroomBusy || pending || !connected || isMoving || teachBusy;
   speech.disabled = classroomBusy || pending || !connected || isMoving || teachBusy;
   button("speak").disabled = classroomBusy || pending || !connected || isMoving || teachBusy || !speech.value.trim();
-  text("battery", snapshot.battery === null ? "—" : `${snapshot.battery}%`);
-  const status = snapshot.status;
-  text("robot-status", status === null ? "—" : `${bleStatusLabels[status] ?? "状态码"}（${status}）`);
+  button("remote-toggle").hidden = !snapshot.available || snapshot.remoteMotionVersion !== 2 || supportsAutomaticRemote();
   button("remote-toggle").disabled = remote ? !remote.drive :
-    snapshot.remoteMotionVersion !== 2 || !mode || controlsBusy || motionFailed;
-  button("remote-diagnose").disabled = remote ? remote.drive : classroomBusy || unavailable || pending || disconnecting || isMoving;
+    snapshot.remoteMotionVersion !== 2 || (!mode && snapshot.remoteAutoRoute !== true) || controlsBusy || motionFailed;
+  button("remote-diagnose").disabled = (remote?.drive === true && !remote.automatic) ||
+    classroomBusy || unavailable || pending || disconnecting || isMoving;
   text("remote-toggle", remote?.drive ? "关闭方向键遥控" : "开启方向键遥控");
   text("remote-diagnose", remote && !remote.drive ? "结束检查" : "检查按键");
   const keyStatus = remote?.menuSwitch && remote.ready
     ? `左右键：${remote.strafe ? "平移" : "转向"}（菜单键切换） · ${remoteNote}` : remoteNote;
-  const remoteStatus = remote?.drive && remote.ready && !remote.gaitReady ? remoteGaitHint() : keyStatus;
-  text("remote-status", !remote && connected && snapshot.remoteMotionVersion !== 2
-    ? "当前桌面接口不支持遥控器左右转向。可继续使用屏幕摇杆。" : remoteStatus);
+  const remoteStatus = remote?.drive && remote.ready && !remote.gaitReady && remote.menuIndex === null
+    ? (remote.classroomKeys ? `${error || keyStatus} ${remoteGaitHint()}` :
+      remote.automatic && error ? `${error} ${remoteGaitHint()}` : remoteGaitHint()) : keyStatus;
+  let panelRemoteStatus = remoteStatus;
+  if (!remote && connected && snapshot.remoteMotionVersion !== 2) {
+    panelRemoteStatus = "当前桌面接口不支持遥控器左右转向。可继续使用屏幕摇杆。";
+  } else if (!remote && !connected && supportsAutomaticRemote()) {
+    panelRemoteStatus = "连接 Bumi 后自动启用已配对的小米遥控器。";
+  }
+  text("remote-status", panelRemoteStatus);
+  const report = document.getElementById("remote-strafe-report")!;
+  report.hidden = !remote?.strafeReport;
+  text("remote-strafe-report", remote?.strafeReport ?? "");
+  text("remote-help", remote?.classroomKeys ? remoteClassroomHelp : "RC003 可用方向键移动，按住语音键说话，松开执行。");
+  syncRemoteMenu("remote-action-menu", remote?.automatic ? remote.menuIndex : null,
+    remote?.automatic ? remote.menuTeachActions : undefined);
   button("listen-toggle").disabled = classroomBusy || pending || !connected || isMoving || disconnecting;
-  text("listen-toggle", snapshot.listening && eventsRegistered ? "停止监听" : "开始监听");
-  renderLogStatus();
+  text("listen-toggle", bluetoothLog.active ? "停止监听" : "开始监听");
+  bluetoothLog.render();
   text("operation", operation);
   text("error", error || (unavailable ? "Bumi 蓝牙控制目前支持 macOS 和 Windows 桌面版。" : ""));
   vision.refreshTarget();
+  voiceInput.render();
   syncRemoteShield(remoteStatus);
 }
 
 async function pumpMotion(refresh = false) {
   if (pending || motionFailed || !snapshot.connected) return;
-  if (remote?.drive && !isZero(desiredMotion) && Date.now() - remote.lastSample > REMOTE_TIMEOUT_MS) {
-    endRemote("遥控器输入超时，请重新开启。");
+  if (motionRemote && Date.now() - motionRemote.lastSample > REMOTE_TIMEOUT_MS) {
+    endRemote("遥控器输入超时，已请求停止。");
     return;
   }
   const next = stopQueued ? zeroMotion() : { ...desiredMotion };
-  const source = remote?.drive && !isZero(next) ? remote : null;
+  const source = isZero(next) ? undefined : motionRemote;
   if (!stopQueued && sameMotion(next, sentMotion) && !(refresh && !isZero(next))) return;
   stopQueued = false;
   motionBusy = true;
@@ -741,11 +622,14 @@ async function pumpMotion(refresh = false) {
   error = "";
   if (!refresh) operation = isZero(next) ? "正在停止移动…" : "正在发送移动指令…";
   render();
+  let directionExpired = false;
   try {
-    acceptSnapshot(await invoke<Snapshot>("bumi_control", {
+    const result = await invoke<Snapshot>("bumi_control", {
       request: { operation: "send", command: { action: "move", ...next },
         remoteCaptureId: source?.id } satisfies Request,
-    }));
+    });
+    if (source?.nativeStrafe && (motionRemote !== source || !sameMotion(next, desiredMotion))) return;
+    acceptSnapshot(result);
     if (!snapshot.connected) return;
     sentMotion = next;
     if (isZero(next)) jogPulse?.finish(true);
@@ -753,10 +637,11 @@ async function pumpMotion(refresh = false) {
     operation = isZero(next) ? "停止指令已发送。" : "正在发送移动指令，松开即发送停止指令。";
   } catch (cause) {
     jogPulse?.finish(false);
-    // The native check runs immediately before the GATT write. A quick tap
-    // can be released while the request is waiting for that check.
-    if (source && remote === source && String(cause) === "遥控方向键已释放或遥控会话已结束。") {
-      if (!stopQueued) setMotion(zeroMotion(), true);
+    // The key or its capture can be released while the write waits for the
+    // native check.
+    if (source && String(cause) === "遥控方向键已释放或遥控会话已结束。") {
+      if (remote !== source || source.classroomKeys) directionExpired = true;
+      else if (!stopQueued) setMotion(zeroMotion(), true);
       return;
     }
     if (remote?.drive) endRemote("机器人通信异常，遥控已关闭。请确认机器人已停稳。");
@@ -764,6 +649,7 @@ async function pumpMotion(refresh = false) {
     resetStick();
     window.clearInterval(refreshTimer);
     desiredMotion = zeroMotion();
+    motionRemote = undefined;
     motionFailed = true;
     stopQueued = false;
     operation = isZero(next) ? "停止指令未确认，请立即断开连接。" : "移动指令异常，请检查连接。";
@@ -783,11 +669,12 @@ async function pumpMotion(refresh = false) {
     motionBusy = false;
     pending = false;
     render();
-    if (!motionFailed && snapshot.connected && (stopQueued || (isZero(sentMotion) && !isZero(desiredMotion)))) void pumpMotion();
+    if (!motionFailed && snapshot.connected && (stopQueued ||
+        (!directionExpired && isZero(sentMotion) && !isZero(desiredMotion)))) void pumpMotion();
   }
 }
 
-function setMotion(next: Motion, force = false) {
+function setMotion(next: Motion, force = false, source?: RemoteSession) {
   if (!snapshot.connected || (!force && sameMotion(next, desiredMotion))) return;
   if (!isZero(next) && (disconnecting || motionFailed || !requestedMode() || (pending && !motionBusy))) return;
   const starting = isZero(desiredMotion);
@@ -796,9 +683,12 @@ function setMotion(next: Motion, force = false) {
     stopQueued = true;
   } else if (starting) {
     vision.resetTracking();
-    refreshTimer = window.setInterval(() => void pumpMotion(true), MOTION_REFRESH_MS);
+    if (!source?.background) {
+      refreshTimer = window.setInterval(() => void pumpMotion(true), MOTION_REFRESH_MS);
+    }
   }
   desiredMotion = { ...next };
+  motionRemote = isZero(next) ? undefined : source;
   motionFailed = false;
   render();
   if (starting || stopQueued) void pumpMotion();
@@ -823,18 +713,26 @@ function endRemote(note: string, dismiss = false) {
   cancelHandshake?.();
   cancelClassroom(note);
   remote = null;
-  remotePaused = session.drive && session.ready && !dismiss;
+  remotePaused = session.drive && !session.automatic && session.ready && !dismiss;
   remoteNote = note;
   if (remotePaused) text("voice-status", note);
   stopLeg();
   window.clearInterval(session.watchdog);
-  if (session.drive && !isZero(desiredMotion)) stopInput();
-  void invoke("bumi_remote_input", { enabled: false, captureId: session.id }).catch(() => {});
+  session.releaseWakeLock?.();
+  if (motionRemote === session) stopInput();
+  remoteRelease = invoke("bumi_remote_input", { enabled: false, captureId: session.id }).catch(() => {});
   render();
+  if (session.automatic || !session.drive) void remoteRelease.then(tryAutomaticRemote);
+  return remoteRelease;
+}
+
+function consoleFocused() { return document.hasFocus() && !document.hidden; }
+function supportsBackgroundRemote() {
+  return snapshot.remoteBackgroundVersion === 1 && snapshot.remoteClassroomKeysVersion === 1;
 }
 
 function drivingHere(session: RemoteSession) {
-  return remote === session && session.drive && session.ready && document.hasFocus() && !document.hidden &&
+  return remote === session && session.drive && session.ready && (session.background || consoleFocused()) &&
     !disconnecting && !!snapshot.connected && !!session.connectionId && session.connectionId === snapshot.connectionId &&
     Date.now() - session.lastSample <= REMOTE_TIMEOUT_MS;
 }
@@ -916,6 +814,11 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
   if (typeof sample.voiceError === "string") { feedback(sample.voiceError.slice(0, 180)); return; }
   if (typeof raw !== "string" || !raw.trim() || raw.length > 120) return;
   const phrase = commandSentence(raw);
+  const background = session.background && !consoleFocused();
+  if (background && (observationRequest(phrase) !== undefined || parseEmbodiedTask(phrase))) {
+    feedback("请打开控制台并开启摄像头后，再说这条指令。");
+    return;
+  }
   if (isStopCommand(phrase)) {
     singlePulse?.finish(false);
     cancelHandshake?.();
@@ -964,9 +867,13 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
     return;
   }
   const walkCommand = walk ?? intent;
+  if (background && walkCommand) {
+    feedback("多步行走需要摄像头。请打开控制台后再试。");
+    return;
+  }
   if (walkCommand) { void startClassroom(walkCommand, session, voiceId); return; }
   if (step) {
-    if (snapshot.classroomPulseVersion === 1 && requestedMode() === "walk" && step !== "strafeLeft" && step !== "strafeRight") {
+    if (!background && snapshot.classroomPulseVersion === 1 && requestedMode() === "walk" && step !== "strafeLeft" && step !== "strafeRight") {
       void startClassroom(step, session, voiceId);
       return;
     }
@@ -1020,25 +927,42 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
 
 function remoteSample(session: RemoteSession, sample: RemoteSample) {
   if (session !== remote) return;
-  if (sample.error) { endRemote(sample.error); return; }
+  if (sample.error) {
+    endRemote(sample.error);
+    return;
+  }
   const age = Date.now() - sample.sampledAt;
   if (sample.voiceCommand !== undefined || sample.voiceError !== undefined) {
     if (Number.isFinite(age) && Math.abs(age) <= REMOTE_TIMEOUT_MS) remoteVoiceCommand(session, sample);
     return;
   }
+  if (session.nativeMotion && Number.isFinite(age) && age > REMOTE_TIMEOUT_MS) return;
+  const menuSize = remoteActions.length + ((sample.menuTeachActions ?? session.menuTeachActions)?.length ?? 0);
   if (!Number.isFinite(age) || age < -REMOTE_TIMEOUT_MS || age > REMOTE_TIMEOUT_MS ||
       (session.menuSwitch && typeof sample.strafe !== "boolean") ||
+      (session.classroomKeys && sample.motion !== null &&
+        (typeof sample.motion !== "string" || !Object.prototype.hasOwnProperty.call(remoteMotions, sample.motion))) ||
+      (session.classroomKeys && sample.menuIndex !== null &&
+        (typeof sample.menuIndex !== "number" || !Number.isInteger(sample.menuIndex) ||
+          sample.menuIndex < 0 || sample.menuIndex >= menuSize)) ||
       !Array.isArray(sample.keys) || sample.keys.some(key => !Object.prototype.hasOwnProperty.call(remoteKeys, key) ||
-        (key === "menu" && !session.menuSwitch))) {
+        (key === "menu" && !session.menuSwitch && !session.classroomKeys) ||
+        (key === "ok" && !session.classroomKeys) ||
+        (key === "back" && !session.background && !session.classroomKeys))) {
     endRemote("遥控器按键状态已失效，请重新开启。");
     return;
   }
   session.lastSample = sample.sampledAt;
+  if (typeof sample.strafeReport === "string") session.strafeReport = sample.strafeReport;
   session.strafe = session.menuSwitch && sample.strafe === true;
   const held = sample.keys.join("+");
-  if (held === session.held) return;
+  if (held === session.held && !(session.classroomKeys && session.drive)) return;
   const previous = session.held;
   session.held = held;
+  if (session.classroomKeys && session.drive) {
+    classroomRemoteSample(session, sample, previous);
+    return;
+  }
   if (held && cancelHandshake) {
     cancelHandshake();
     session.blocked = true;
@@ -1062,32 +986,143 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
     remoteNote = names ? `检测到按键：${names}` : "按键均已释放。";
   } else if (!held) {
     session.blocked = false;
-    if (!isZero(desiredMotion)) stopInput();
+    if (motionRemote === session) stopInput();
     if (session.ready) remoteNote = "按键均已释放。";
-  } else if (!session.ready || !session.gaitReady || session.stopping || previous !== "" || sample.keys.length !== 1 || (pending && !motionBusy)) {
+  } else if (!session.ready || !document.hasFocus() || document.hidden || !snapshot.connected ||
+      session.connectionId !== snapshot.connectionId || session.stopping || previous !== "" ||
+      sample.keys.length !== 1 || (pending && !motionBusy) ||
+      (session.automatic && motionRemote !== session && (moving() || motionBusy || stopQueued))) {
     session.blocked = true;
-    if (!isZero(desiredMotion)) stopInput();
+    if (motionRemote === session) stopInput();
     remoteNote = "请松开全部按键，再单独按一个键。";
   } else if (!session.blocked) {
     const key = sample.keys[0];
     if (key === "menu") {
       remoteNote = "松开菜单键后，按方向键移动。";
-    } else {
+    } else if (session.gaitReady) {
       const direction = key === "up" ? "forward" : key === "down" ? "backward" : key;
       const vector = moveVectors[direction];
       remoteNote = `方向键：${remoteKeys[key]} · 松开即停`;
-      setMotion(session.strafe && vector.vyaw ? { vx: 0, vyaw: 0, vy: vector.vyaw } : vector);
+      setMotion(session.strafe && vector.vyaw ? { vx: 0, vyaw: 0, vy: vector.vyaw } : vector, false, session);
     }
   }
   render();
+}
+
+function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, previous: string | null) {
+  const held = session.held;
+  const priorSelection = session.menuIndex;
+  const priorTeachActions = session.menuTeachActions;
+  session.menuIndex = sample.menuIndex ?? null;
+  session.menuTeachActions = session.menuIndex === null ? undefined : sample.menuTeachActions ?? priorTeachActions;
+  const nativeMoving = session.nativeMotion ? sample.motion != null :
+    session.nativeStrafe && (sample.motion === "strafeLeft" || sample.motion === "strafeRight");
+  const nativeStopped = sample.nativeStopped || (session.nativeMotion && !nativeMoving);
+  if (sample.menuStopped || ((session.nativeStrafe || session.nativeMotion) && nativeStopped &&
+      (motionRemote === session || session.nativeMoving))) {
+    // Native serialized zero against the earlier writes. Do not enqueue a
+    // second zero that could stop a new gesture after that acknowledgement.
+    window.clearInterval(refreshTimer);
+    motionRemote = undefined;
+    desiredMotion = sentMotion = zeroMotion();
+    snapshot = { ...snapshot, moving: false };
+    operation = "停止指令已发送。";
+    if (sample.menuStopped) {
+      resetStick();
+      stopQueued = false;
+      motionFailed = false;
+      session.stopping = false;
+    }
+  }
+  session.nativeMoving = nativeMoving;
+  if (held !== previous) {
+    if (!held) {
+      session.blocked = false;
+    } else {
+      session.allowMotion = false;
+      const key = sample.keys[0];
+      const action = key === "ok" ? (priorSelection === null ? "wave" :
+        remoteActions[priorSelection] ?? priorTeachActions?.[priorSelection - remoteActions.length]) : undefined;
+      const singlePress = drivingHere(session) && previous === "" && sample.keys.length === 1;
+      if (sample.keys.includes("menu") && !previous?.split("+").includes("menu") && drivingHere(session)) {
+        session.blocked ||= !singlePress;
+        remoteNote = !singlePress ? "已请求停止移动。请松开全部按键。" :
+          session.menuIndex === null ? "动作菜单已关闭。" : "上下选择，按确认执行，再按菜单关闭。";
+        stopRemoteGreeting();
+        stopAllInput(true, "已按下菜单键，停止当前动作。", session, sample.menuStopped === true);
+        render();
+        return;
+      }
+      if (singlePress && !session.blocked) {
+        if (session.background && priorSelection === null && (key === "back" || (key === "ok" && !consoleFocused()))) {
+          stopAllInput(true, "已请求停止移动。");
+          return;
+        }
+      }
+      if (cancelHandshake || classroom || heldLeg || stoppingLeg) {
+        cancelHandshake?.();
+        cancelClassroom("已按下遥控器按键，课堂任务已停止。请松开按键。");
+        stopLeg();
+        session.blocked = true;
+      } else if (!singlePress || session.stopping) {
+        session.blocked = true;
+        remoteNote = "请松开全部按键，再单独按一个键。";
+      } else if (!session.blocked) {
+        if (action) {
+          void runRemoteAction(session, action);
+        } else if (key === "back") {
+          remoteNote = "动作菜单已关闭。";
+        } else if (key !== "menu" && session.menuIndex === null) {
+          session.allowMotion = session.gaitReady && !motionFailed && !teaching() && !namingTeach && !classroomClosing &&
+            (motionRemote === session || (!moving() && !pending && !stopQueued));
+          remoteNote = `方向键：${remoteKeys[key]}`;
+        }
+      }
+    }
+  }
+  if (session.nativeMoving) {
+    remoteNote = sample.motion === "strafeLeft" ? "已发送向左侧移指令。" :
+      sample.motion === "strafeRight" ? "已发送向右侧移指令。" : "正在发送移动指令，松开即停。";
+  } else if (!session.nativeMotion && sample.motion && session.allowMotion && session.gaitReady && !session.blocked &&
+      !classroom && !classroomClosing && !cancelHandshake && drivingHere(session)) {
+    setMotion(remoteMotions[sample.motion], false, session);
+    if (session.background && motionRemote === session) void pumpMotion(true);
+  } else if (motionRemote === session) {
+    stopInput();
+  }
+  render();
+}
+
+async function runRemoteAction(session: RemoteSession, action: Gesture | TeachAction) {
+  if (!drivingHere(session) || pending || disconnecting || moving() || motionBusy || stopQueued ||
+      motionFailed || teaching() || namingTeach || classroom || classroomClosing) {
+    remoteNote = "请等机器人停稳后再按确认键。";
+    return;
+  }
+  try {
+    if (typeof action !== "string") {
+      await playTeachAction(action, session);
+      return;
+    }
+    if (action === "handshake") await settledHandshake(session);
+    else if (!await sendPostureCommand(action, session)) return;
+    if (!drivingHere(session)) return;
+    remoteNote = commandLabels[action];
+    if (action === "wave") playRemoteGreeting();
+  } catch (cause) {
+    if (remote === session) remoteNote = String(cause);
+  } finally {
+    if (remote === session) render();
+  }
 }
 
 function watchRobotDisconnect() {
   // Keep watching the BLE connection even if a failed write closes remote
   // input before the corresponding native disconnect event reaches the page.
   disconnectMonitor ??= listen<{ id: string; connectionId: string }>("bumi:disconnected", ({ payload }) => {
-    if (!payload.connectionId || snapshot.connectionId !== payload.connectionId ||
-        snapshot.connected?.id !== payload.id) return;
+    if (!payload.connectionId) return;
+    if (!snapshot.connected && connection.connecting()) lostConnectionId = payload.connectionId;
+    if (snapshot.connectionId !== payload.connectionId || snapshot.connected?.id !== payload.id) return;
     lostConnectionId = payload.connectionId;
     singlePulse?.finish(false);
     cancelHandshake?.();
@@ -1098,11 +1133,15 @@ function watchRobotDisconnect() {
       locomotionMode: null, teachRecording: false, teachActions: [], status: null, battery: null, listening: false };
     window.clearInterval(refreshTimer);
     desiredMotion = sentMotion = zeroMotion();
+    motionRemote = undefined;
     stopQueued = false;
     resetStick();
     operation = "机器人蓝牙连接已断开，停止状态未知。请现场确认机器人已停稳。";
-    if (remote?.drive) endRemote(operation);
-    else if (remotePaused) remoteNote = operation;
+    if (remote?.drive) endRemote(operation, snapshot.remoteAutoRoute === true);
+    else if (remotePaused) {
+      remoteNote = operation;
+      if (snapshot.remoteAutoRoute === true) remotePaused = false;
+    }
     render();
   }, { target: "bumi-control" }).then(() => {}).catch(cause => {
     disconnectMonitor = undefined;
@@ -1111,56 +1150,104 @@ function watchRobotDisconnect() {
   return disconnectMonitor;
 }
 
-async function startRemote(drive: boolean) {
+function tryAutomaticRemote() {
+  window.clearTimeout(automaticRemoteTimer);
+  const link = snapshot.connectionId;
+  if (!supportsAutomaticRemote() || !snapshot.connected || !link || leaving || remote || remotePaused ||
+      disconnecting || (!supportsBackgroundRemote() && !consoleFocused()) || motionFailed) return;
+  if (pending || moving() || motionBusy || stopQueued || teaching() || classroom || classroomClosing) {
+    automaticRemoteTimer = window.setTimeout(tryAutomaticRemote, REMOTE_RETRY_MS);
+    return;
+  }
+  return startRemote(true, true).then(() => {
+    if (!remote && snapshot.connectionId === link && !leaving) {
+      automaticRemoteTimer = window.setTimeout(tryAutomaticRemote, REMOTE_RETRY_MS);
+    }
+  });
+}
+
+async function startRemote(drive: boolean, automatic = false) {
   if (remotePaused) return;
-  if (remote) { endRemote("遥控器方向键已关闭。", true); return; }
+  if (remote) { closeRemote(); return; }
   if (pending || disconnecting || moving()) return;
-  if (drive && (!snapshot.connected || !requestedMode() || snapshot.remoteMotionVersion !== 2)) return;
+  if (drive && (!snapshot.connected || snapshot.remoteMotionVersion !== 2 ||
+      (!requestedMode() && snapshot.remoteAutoRoute !== true))) return;
+  const classroomKeys = snapshot.remoteClassroomKeysVersion === 1;
+  const background = drive && supportsBackgroundRemote();
   const session: RemoteSession = {
-    id: ++nextCapture, drive, ready: false, gaitReady: false, stopping: false, lastSample: Date.now(), held: null,
-    menuSwitch: snapshot.remoteMenuSwitch === true, strafe: false,
+    id: ++nextCapture, drive, automatic, ready: false, gaitReady: false, stopping: false, lastSample: Date.now(), held: null,
+    classroomKeys, nativeStrafe: drive && classroomKeys && snapshot.remoteNativeStrafe === true,
+    nativeMotion: background && snapshot.remoteNativeMotionVersion === 1,
+    nativeMoving: false, background, menuSwitch: !classroomKeys && snapshot.remoteMenuSwitch === true,
+    menuIndex: null, allowMotion: false, strafe: false,
     blocked: true, connectionId: snapshot.connectionId, lastVoiceId: 0,
   };
   remote = session;
-  remoteNote = drive ? "正在确认机器人当前步态…" : "正在识别已配对的小米遥控器…";
+  remoteNote = drive && requestedMode() && !automatic
+    ? "正在确认机器人当前步态…" : "正在识别已配对的小米遥控器…";
   render();
   try {
+    await remoteRelease;
+    if (remote !== session) return;
     if (drive) {
       await watchRobotDisconnect();
       if (remote !== session) return;
-      await request({ operation: "send", command: { action: "status" } });
-      if (remote !== session) return;
-      if (error || !snapshot.connected || !confirmedGait(requestedMode())) {
+      if (!automatic && requestedMode()) {
+        await request({ operation: "send", command: { action: "status" } });
+        if (remote !== session) return;
+      }
+      session.gaitReady = confirmedGait(requestedMode()) && (automatic || !error);
+      if (!snapshot.connected || snapshot.connectionId !== session.connectionId ||
+          (!session.gaitReady && snapshot.remoteAutoRoute !== true)) {
         endRemote("机器人尚未确认所选步态。请让它站稳并进入行走模式后重试。");
         return;
       }
-      session.gaitReady = true;
     }
     const events = new Channel<RemoteSample>();
     events.onmessage = sample => remoteSample(session, sample);
     const voiceCommands = drive && snapshot.remoteVoiceCommandVersion === 1;
     const device = await invoke<string>("bumi_remote_input", {
       enabled: true, captureId: session.id, events, drive, voiceCommands, menuSwitch: session.menuSwitch,
+      classroomKeys: classroomKeys || undefined,
+      nativeStrafe: session.nativeStrafe || undefined,
+      nativeMotion: session.nativeMotion || undefined,
+      background: session.background || undefined,
+      connectionId: drive ? session.connectionId ?? undefined : undefined,
     });
     if (remote !== session) {
       await invoke("bumi_remote_input", { enabled: false, captureId: session.id });
       return;
     }
     session.ready = true;
+    // WebView2 may throttle hidden documents. A held Web Lock keeps its
+    // timers active where the webview supports that scheduling exception.
+    const locks = globalThis.navigator?.locks;
+    if (session.background && locks) {
+      const released = new Promise<void>(resolve => { session.releaseWakeLock = resolve; });
+      void locks.request("keepwork-bumi-remote", () => released).catch(() => {});
+    }
     if (drive) text("remote-shield-voice", voiceCommands
       ? `按住小米遥控器语音键，说一句指令后松开。可说${remoteVoiceExamples(snapshot, spokenGestures.keys())}。`
       : "此版本支持方向键。可以输入目标，只识别当前位置。");
     if (session.held === null) session.lastSample = Date.now();
     remoteNote = drive ? `${device} · 上、下键控制前后。` :
-      `${device} · 请依次按下并松开方向键${session.menuSwitch ? "和菜单键" : ""}。`;
-    session.watchdog = window.setInterval(() => {
-      if (remote === session && Date.now() - session.lastSample > REMOTE_TIMEOUT_MS) {
-        endRemote("遥控器输入超时，请重新开启。");
-      }
-    }, MOTION_REFRESH_MS);
+      `${device} · 请依次按下并松开方向键${classroomKeys ? "、菜单键和确认键" : session.menuSwitch ? "和菜单键" : ""}。`;
+    if (!session.nativeMotion) {
+      session.watchdog = window.setInterval(() => {
+        if (remote === session && Date.now() - session.lastSample > REMOTE_TIMEOUT_MS) {
+          endRemote("遥控器输入超时，请重新开启。");
+        }
+      }, MOTION_REFRESH_MS);
+    }
     render();
   } catch (cause) {
-    if (remote === session) endRemote(`无法开启遥控器方向键：${String(cause)}`);
+    if (remote === session) {
+      // A failed open never acquired the native slot.
+      remote = null;
+      remoteNote = automatic ? `等待遥控器就绪。${String(cause)}` : `无法读取遥控器。${String(cause)}`;
+      render();
+      if (!drive) void tryAutomaticRemote();
+    }
   }
 }
 
@@ -1168,8 +1255,11 @@ const remoteShield = document.getElementById("remote-shield") as HTMLDialogEleme
 const classroomPanel = document.getElementById("classroom-panel")!;
 let panelInShield = false;
 function syncRemoteShield(status: string) {
-  const visible = remote?.drive === true || remotePaused;
-  const active = remote?.drive === true && remote.ready;
+  const visible = (remote?.drive === true && !remote.automatic) || remotePaused;
+  const active = visible && remote?.drive === true && remote.ready;
+  // Keep the classroom stop beside a running task, inside the remote modal,
+  // and for camera-only work when the main movement stop is disabled.
+  button("classroom-stop").hidden = !active && !classroom && !button("stop-move").disabled;
   if (panelInShield !== active) {
     panelInShield = active;
     const destination = document.getElementById(active ? "classroom-shield" : "classroom-home")!;
@@ -1181,7 +1271,10 @@ function syncRemoteShield(status: string) {
   text("remote-shield-title", remotePaused ? "遥控已暂停" : "小米遥控器控制 Bumi");
   text("remote-shield-close", remotePaused ? "返回控制面板" : "关闭遥控");
   text("remote-shield-help", remote?.ready && !remote.gaitReady
-    ? "按住语音键说下一句，松开后执行。" : "保持此窗口在前台。按住方向键移动或转向，松开即请求停止。");
+    ? "保持此窗口在前台。按住语音键说指令，松开后执行。"
+    : remote?.classroomKeys ? remoteClassroomHelp : "保持此窗口在前台。按住方向键移动或转向，松开即请求停止。");
+  syncRemoteMenu("remote-shield-actions", active ? remote?.menuIndex ?? null : null,
+    active ? remote?.menuTeachActions : undefined);
   document.getElementById("remote-shield-help")!.hidden = remotePaused;
   document.getElementById("remote-shield-voice")!.hidden = remotePaused;
   text("remote-shield-status", status);
@@ -1193,9 +1286,25 @@ function syncRemoteShield(status: string) {
   }
 }
 function swallowRemoteKeys(event: KeyboardEvent) {
+  // Native RC003 OK also arrives as Enter in the webview. Use the
+  // source-checked channel for robot actions, so Enter cannot activate a focused control.
+  if (remote?.drive && remote.ready && remote.classroomKeys && !event.isComposing &&
+      (event.key === "Enter" || event.key === "ContextMenu")) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
+  if (remote?.automatic && remote.ready && arrowDirections[event.key] &&
+      !(event.target as Element | null)?.closest?.("input, textarea, select, [contenteditable]")) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
   if (!remoteShield.open || remotePaused || event.key === "Tab" || event.target === voiceCommand) return;
   if ((event.target as Element | null)?.closest?.("#classroom-panel")) return;
-  if (event.target === button("classroom-stop") || event.target === button("remote-shield-close")) return;
+  if (event.target === button("classroom-stop") || event.target === button("remote-shield-close") ||
+      ((event.key === "Enter" || event.key === " ") &&
+        (event.target === button("walk-mode") || event.target === button("run-mode")))) return;
   event.preventDefault();
   event.stopImmediatePropagation();
 }
@@ -1207,19 +1316,25 @@ remoteShield.addEventListener("cancel", event => {
   if (remotePaused) button("remote-shield-close").click();
 });
 remoteShield.addEventListener("contextmenu", event => {
-  if (remote?.menuSwitch) event.preventDefault();
+  if (remote?.menuSwitch || remote?.classroomKeys) event.preventDefault();
 });
 remoteShield.addEventListener("close", () => {
   // A close event may arrive after a new session has reopened the dialog.
   if (remoteShield.open) return;
   remotePaused = false;
-  if (remote?.drive) endRemote("遥控器方向键已关闭。", true);
+  if (remote?.drive) closeRemote();
 });
+function closeRemote() {
+  endRemote("遥控器方向键已关闭。", true);
+}
 button("remote-shield-close").addEventListener("click", () => {
-  if (remote?.drive) endRemote("遥控器方向键已关闭。", true);
+  if (remote?.drive) closeRemote();
   else { remotePaused = false; render(); }
 });
-button("remote-diagnose").addEventListener("click", () => void startRemote(false));
+button("remote-diagnose").addEventListener("click", () => {
+  if (remote?.automatic) endRemote("正在切换到按键检查。", true);
+  void startRemote(false);
+});
 button("remote-toggle").addEventListener("click", () => void startRemote(true));
 
 async function request(request: Request, success = "", activity = "") {
@@ -1229,14 +1344,14 @@ async function request(request: Request, success = "", activity = "") {
   operation = activity || (request.operation === "disconnect" ? "正在断开连接…" : "正在与 Bumi 通信…");
   render();
   try {
-    if (request.operation === "listen" && request.enabled) await registerMonitorEvents();
+    if (request.operation === "listen" && request.enabled) await bluetoothLog.register();
     acceptSnapshot(await invoke<Snapshot>("bumi_control", { request }));
     if (remote?.drive && remote.ready && (!snapshot.connected || remote.connectionId !== snapshot.connectionId ||
         (remote.gaitReady && !confirmedGait(requestedMode())))) {
       endRemote("连接或步态已改变。请确认机器人状态后重新开启遥控。");
     }
     if (request.operation === "status") {
-      if (snapshot.listening) await registerMonitorEvents();
+      if (snapshot.listening) await bluetoothLog.register();
       operation = snapshot.connected ? "已读取机器人连接状态。" : connectionHint;
     } else {
       operation = success || (request.operation === "disconnect" ? "已断开连接。" : "状态已更新。");
@@ -1271,17 +1386,19 @@ async function settledHandshake(session?: RemoteSession, voiceId?: number) {
     cancel();
     if (!valid) throw new Error("点动结束未获确认或握手已取消。");
   }
-  if (!snapshot.connected || remote !== (session ?? null) || classroom || classroomClosing || pending ||
+  if (!snapshot.connected || (session ? remote !== session : remote && !remote.automatic) || classroom || classroomClosing || pending ||
       disconnecting || moving() || motionBusy || stopQueued || motionFailed || teaching() || namingTeach ||
-      !document.hasFocus() || document.hidden) {
+      (!session?.background && !consoleFocused())) {
     throw new Error("请先结束当前控制，等机器人静止后再握手。");
   }
   const device = snapshot.connected.id;
   const link = snapshot.connectionId;
+  const released = !session && remote?.automatic ? endRemote("正在确认机器人停稳。", true) : undefined;
   const assertCurrent = (state: Snapshot) => {
     if (cancelHandshake !== release || state.connected?.id !== device || state.connectionId !== link ||
-        state.moving || disconnecting || !document.hasFocus() || document.hidden ||
-        (session && (!drivingHere(session) || session.lastVoiceId !== voiceId || session.held !== ""))) {
+        state.moving || disconnecting || (!session?.background && !consoleFocused()) ||
+        (session && (!drivingHere(session) || (voiceId !== undefined && session.lastVoiceId !== voiceId) ||
+          (session.held !== "" && (voiceId !== undefined || session.held !== "ok"))))) {
       throw new Error("握手已取消或无法确认机器人静止。");
     }
   };
@@ -1298,6 +1415,7 @@ async function settledHandshake(session?: RemoteSession, voiceId?: number) {
   vision.resetTracking();
   render();
   try {
+    if (released) { await released; assertCurrent(snapshot); }
     const stopped = await classroomRequest({ operation: "send", command: { action: "move", vx: 0, vyaw: 0 } });
     assertCurrent(stopped);
     await new Promise<void>(resolve => window.setTimeout(resolve, 700));
@@ -1311,7 +1429,7 @@ async function settledHandshake(session?: RemoteSession, voiceId?: number) {
     snapshot.walkMode = false;
     if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
     const result = await classroomRequest({ operation: "send", command: { action: "handshake" },
-      ...(session ? { remoteCaptureId: session.id, voiceId } : {}) });
+      ...(session && voiceId !== undefined ? { remoteCaptureId: session.id, voiceId } : {}) });
     assertCurrent(result);
     acceptSnapshot(result);
     operation = commandLabels.handshake;
@@ -1320,15 +1438,29 @@ async function settledHandshake(session?: RemoteSession, voiceId?: number) {
   }
 }
 
-function sendPostureCommand(action: PostureAction) {
+async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSession) {
   if (pending || disconnecting || moving() || motionFailed || teaching() || namingTeach || !snapshot.connected) return;
   if (action === "run" && snapshot.locomotionMode === undefined) return;
-  if (remote) endRemote("步态或姿态已切换，请重新开启遥控。");
+  const gait = action === "walk" || action === "run" ? action : null;
+  const session = fromRemote ?? (remote?.automatic && remote.ready && remote.held === "" && gait ? remote : null);
+  const link = snapshot.connectionId;
+  if (session) {
+    if (!drivingHere(session) || (session.held !== "" && !(fromRemote && session.held === "ok")) || session.blocked) return;
+    session.gaitReady = false;
+  } else if (remote) endRemote("步态或姿态已切换，请重新开启遥控。");
   vision.resetTracking();
   // A failed write can leave the robot's gait unknown. Require a fresh selection.
   snapshot.walkMode = false;
   if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
-  void request({ operation: "send", command: { action } }, commandLabels[action]);
+  await request({ operation: "send", command: { action } }, commandLabels[action]);
+  if (!gait) return !error;
+  if (!gait || snapshot.remoteAutoRoute !== true || error || !snapshot.connected || snapshot.connectionId !== link ||
+      (session && remote !== session)) return;
+  await request({ operation: "send", command: { action: "status" } });
+  if (!session || remote !== session) return;
+  session.gaitReady = !error && confirmedGait(gait);
+  if (session.gaitReady) remoteNote = "步态已确认。按住方向键移动，松开即停。";
+  render();
 }
 
 async function startTeachRecording() {
@@ -1435,21 +1567,24 @@ async function refreshTeachList() {
   render();
 }
 
-async function playTeachAction(action: TeachAction) {
+async function playTeachAction(action: TeachAction, session?: RemoteSession) {
   if (pending || disconnecting || moving() || motionFailed || teaching() || namingTeach || !snapshot.connected) return;
-  if (remote) endRemote("已切换为自定义动作回放，请重新开启遥控。");
+  const connectionId = snapshot.connectionId;
+  const deviceId = snapshot.connected.id;
+  if (session) session.gaitReady = false;
+  else if (remote) endRemote("已切换为自定义动作回放，请重新开启遥控。");
   vision.resetTracking();
   snapshot.walkMode = false;
   if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
   await request(
-    { operation: "send", command: { action: "playTeach", id: action.id } },
+    { operation: "send", command: { action: "playTeach", id: action.id }, ...(connectionId && { connectionId }) },
     `自定义动作“${action.name}”回放指令已发送。`,
     `正在回放“${action.name}”…`,
   );
-  if (!error) {
-    teachNote = `已发送回放：${action.name}（#${action.id}）。`;
-    render();
-  }
+  if (snapshot.connectionId !== connectionId || snapshot.connected?.id !== deviceId) return;
+  if (!error) teachNote = `已发送回放：${action.name}（#${action.id}）。`;
+  if (session && remote === session) remoteNote = error || teachNote;
+  render();
 }
 
 async function deleteTeachAction(action: TeachAction) {
@@ -1481,133 +1616,13 @@ function resetConnectionMotion() {
   resetTeachState();
   desiredMotion = zeroMotion();
   sentMotion = zeroMotion();
+  motionRemote = undefined;
   motionFailed = false;
   stopQueued = false;
 }
 
-async function readConnectedRobot() {
-  if (!snapshot.connected || disconnecting) return;
-  const name = snapshot.connected.name || "Bumi";
-  await request(
-    { operation: "send", command: { action: "battery" } },
-    `已连接 ${name}。电量已更新。`,
-    `已连接 ${name}。正在查询电量和状态…`,
-  );
-  const batteryError = error;
-  if (!snapshot.connected || disconnecting) return;
-  await request(
-    { operation: "send", command: { action: "status" } },
-    batteryError ? `已连接 ${name}。状态已更新。` : `已连接 ${name}。电量和状态已更新。`,
-    `已连接 ${name}。正在查询状态…`,
-  );
-  if (!batteryError || !snapshot.connected || disconnecting) return;
-  if (error) {
-    error = `${batteryError} ${error}`;
-    render();
-    return;
-  }
-  error = batteryError;
-  operation = `已连接 ${name}。状态已更新，电量查询未完成。`;
-  render();
-}
-async function tryConnection(selectedId: string, retry = 0) {
-  const attempt: ConnectionAttempt = { id: `${connectionPageId}-${++nextAttempt}` };
-  const started = Date.now();
-  const prefix = retry ? `第 ${retry}/${MAX_CONNECT_RETRIES} 次重试。` : "";
-  connectionAttempt = attempt;
-  pending = true;
-  error = "";
-  let id = selectedId;
-  try {
-    if (!id) {
-      operation = prefix + "正在查找附近的 Bumi，请等待约 20 秒。";
-      render();
-      const found = await invoke<Snapshot>("bumi_control", { request: { operation: "scan", attemptId: attempt.id } });
-      if (connectionAttempt !== attempt) return;
-      acceptSnapshot(found);
-      if (snapshot.devices.length > 1) {
-        operation = `发现 ${snapshot.devices.length} 台设备，请选择要连接的一台。`;
-        return;
-      }
-      id = snapshot.devices[0]?.id;
-      if (!id) throw "未发现 Bumi。请确认机器人已开机，且未连接手机 App。";
-    }
-    operation = prefix + "正在连接并读取蓝牙服务…";
-    render();
-    const result = await invoke<Snapshot>("bumi_control", { request: { operation: "connect", id, attemptId: attempt.id } });
-    if (connectionAttempt !== attempt) return;
-    acceptSnapshot(result);
-    if (!snapshot.connected) throw "未能连接 Bumi。";
-    resetConnectionMotion();
-    clearMessages();
-  } catch (cause) {
-    if (connectionAttempt !== attempt) return;
-    error = String(cause);
-    if (retry === MAX_CONNECT_RETRIES) {
-      operation = `已重试 ${MAX_CONNECT_RETRIES} 次，仍未连接。请检查机器人和系统蓝牙后重新连接。`;
-      return;
-    }
-    // Native discovery needs its full scan window. Wait only the remainder
-    // after a fast failure, and never overlap two Bluetooth operations.
-    const remaining = Math.max(0, CONNECT_RETRY_MS - (Date.now() - started));
-    operation = remaining
-      ? `将在 ${Math.ceil(remaining / 1000)} 秒后进行第 ${retry + 1}/${MAX_CONNECT_RETRIES} 次重试。`
-      : `即将进行第 ${retry + 1}/${MAX_CONNECT_RETRIES} 次重试。`;
-    attempt.retryTimer = window.setTimeout(() => {
-      if (connectionAttempt === attempt) void tryConnection(selectedId, retry + 1);
-    }, remaining);
-    render();
-    return;
-  } finally {
-    if (connectionAttempt === attempt && attempt.retryTimer === undefined) {
-      connectionAttempt = null;
-      pending = false;
-      render();
-    }
-  }
-  await readConnectedRobot();
-}
-
-async function cancelConnection() {
-  const attempt = connectionAttempt;
-  if (!attempt) return;
-  connectionAttempt = null;
-  operation = "正在取消连接…";
-  error = "";
-  render();
-  try {
-    if (attempt.retryTimer !== undefined) {
-      window.clearTimeout(attempt.retryTimer);
-    } else {
-      acceptSnapshot(await invoke<Snapshot>("bumi_control", {
-        request: { operation: "cancelConnection", attemptId: attempt.id },
-      }));
-    }
-    operation = "已取消连接。";
-  } catch (cause) {
-    error = String(cause);
-    operation = "已停止重试，未能确认蓝牙连接状态。";
-  } finally {
-    pending = false;
-    render();
-  }
-}
-
-function connectRobot() {
-  if (pending || disconnecting || snapshot.connected || !snapshot.available) return;
-  if (snapshot.devices.length > 1) {
-    if (picker.value) void tryConnection(picker.value);
-    return;
-  }
-  void tryConnection("");
-}
-function rescanRobots() {
-  if (pending || disconnecting || snapshot.connected || !snapshot.available) return;
-  picker.value = "";
-  void tryConnection("");
-}
 function jog(direction: string) {
-  if (remote) { voiceNote("请先关闭小米遥控器方向键。"); return; }
+  if (remote && !remote.automatic) { voiceNote("请先关闭小米遥控器方向键。"); return; }
   if (!snapshot.connected || disconnecting) {
     voiceNote("请先连接机器人。");
     return;
@@ -1625,10 +1640,11 @@ function jog(direction: string) {
   jogPulse = beginSinglePulse();
   voiceNote("正在短距离点动，松手一样会停止。");
   window.setTimeout(() => {
-    if (!grip && stickKey === null && sameMotion(desiredMotion, motion)) stopInput();
+    if (!motionRemote && !grip && stickKey === null && sameMotion(desiredMotion, motion)) stopInput();
   }, 800);
 }
 function runVoiceCommand(raw: string) {
+  if (voiceInput.active()) { voiceNote("请先结束或取消本次语音输入。"); return; }
   const sentence = commandSentence(raw);
   const phrase = normalizeVoice(sentence);
   if (!phrase) {
@@ -1639,11 +1655,11 @@ function runVoiceCommand(raw: string) {
     stopAllInput(true); voiceNote("已请求停止。"); return;
   }
   if (inspectFromCommand(sentence)) return;
-  if (remote?.drive) {
+  if (remote?.drive && !remote.automatic) {
     voiceNote("遥控期间可输入目标进行识别，动作指令请按住遥控器语音键说出。");
     return;
   }
-  voiceCommand.value = "";
+  if (!routeControls.approach(sentence)) voiceCommand.value = "";
   vision.refreshTarget();
   if (classroom?.interpreting) { cancelClassroom("先前的步数分析已取消，请重新发出指令。"); return; }
   if (classroom && singlePulse && /^(?:握手|握个手)$/u.test(sentence)) {
@@ -1672,24 +1688,7 @@ function runVoiceCommand(raw: string) {
   if (walkCommand) { void startClassroom(walkCommand); return; }
   if (handleSceneTask(sentence)) return;
   if (/[？?]/u.test(sentence)) { voiceNote("请输入要执行的指令。"); return; }
-  if (phrase === "连接" || phrase === "连接机器人") {
-    if (snapshot.connected) {
-      voiceNote("已经连上了。");
-      return;
-    }
-    if (snapshot.devices.length > 1 && !picker.value) {
-      voiceNote("发现多台设备，请先在列表里选择一台。");
-      return;
-    }
-    voiceNote(snapshot.devices.length > 1 ? "正在连接所选机器人…" : "正在查找机器人，请等待约 20 秒。");
-    void connectRobot();
-    return;
-  }
-  if (phrase === "重新查找") {
-    voiceNote("正在重新查找，请等待约 20 秒。");
-    void rescanRobots();
-    return;
-  }
+  if (connection.handleVoiceCommand(phrase, voiceNote)) return;
   const volumeRequest = phrase.match(/^音量(\d{1,3})$/);
   if (volumeRequest) {
     const percent = Math.min(100, Number(volumeRequest[1]));
@@ -1767,7 +1766,7 @@ function runVoiceCommand(raw: string) {
     return;
   }
   if (phrase === "开始监听" || phrase === "停止监听") {
-    const active = snapshot.listening && eventsRegistered;
+    const active = bluetoothLog.active;
     const enable = phrase === "开始监听";
     if (active === enable) {
       voiceNote(enable ? "已经在监听。" : "监听未开启。");
@@ -1788,17 +1787,6 @@ function runVoiceCommand(raw: string) {
   }
   voiceNote("不认识这个指令。可以说：连接、行走、前进、停止、跳舞、音量50、说你好。");
 }
-picker.addEventListener("change", () => {
-  error = "";
-  if (!snapshot.connected && !pending && snapshot.devices.length > 1 && picker.value) {
-    connectRobot();
-    return;
-  }
-  render();
-});
-button("connect").addEventListener("click", () => { void connectRobot(); });
-button("cancel-connect").addEventListener("click", () => { void cancelConnection(); });
-button("rescan").addEventListener("click", () => { void rescanRobots(); });
 voiceCommand.addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.repeat && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
@@ -1806,14 +1794,18 @@ voiceCommand.addEventListener("keydown", event => {
   }
 });
 button("voice-run").addEventListener("click", () => runVoiceCommand(voiceCommand.value));
+button("class-trial-step").addEventListener("click", () => {
+  if (voiceInput.active()) { voiceNote("请先结束或取消本次语音输入。"); return; }
+  void startClassroom("trialForward");
+});
 button("vision-inspect-classroom").addEventListener("click", () => {
+  if (voiceInput.active()) { voiceNote("请先结束或取消本次语音输入。"); return; }
   void vision.inspectTarget(inspectionTarget(voiceCommand.value));
 });
 button("listen-toggle").addEventListener("click", () => {
-  const enabled = !(snapshot.listening && eventsRegistered);
+  const enabled = !bluetoothLog.active;
   void request({ operation: "listen", enabled }, enabled ? "蓝牙消息监听已开启。" : "蓝牙消息监听已停止。");
 });
-button("clear-messages").addEventListener("click", clearMessages);
 button("walk-mode").addEventListener("click", () => sendPostureCommand("walk"));
 button("run-mode").addEventListener("click", () => sendPostureCommand("run"));
 button("teach-start").addEventListener("click", () => { void startTeachRecording(); });
@@ -1873,13 +1865,12 @@ stick.addEventListener("pointermove", event => {
   setMotion(stickVector(signedAxis(-y), signedAxis(-x)));
 });
 function stickVector(vx: number, horizontal: number): Motion {
-  return stickHorizontal.value === "lateral" ? { vx, vyaw: 0, vy: horizontal } : { vx, vyaw: horizontal };
+  return stickHorizontal.lateral ? { vx, vyaw: 0, vy: horizontal } : { vx, vyaw: horizontal };
 }
 function padStep(direction: string): Motion {
   const { vx, vyaw } = moveVectors[direction];
   return stickVector(vx, vyaw);
 }
-stickHorizontal.addEventListener("change", render);
 function signedAxis(value: number) {
   const magnitude = Math.round(Math.abs(value) * 127);
   return value < 0 && magnitude > 0 ? -magnitude : magnitude;
@@ -1910,7 +1901,7 @@ for (const control of moveButtons) {
   const start = () => {
     if (!control.disabled) setMotion(padStep(control.dataset.move!));
   };
-  const stop = () => { if (!remote) setMotion(zeroMotion()); };
+  const stop = () => { if (!motionRemote && (!remote || remote.automatic)) setMotion(zeroMotion()); };
   control.addEventListener("pointerdown", event => {
     if (event.button !== 0) return;
     event.preventDefault();
@@ -1930,22 +1921,32 @@ for (const control of moveButtons) {
   control.addEventListener("blur", stop);
   control.addEventListener("contextmenu", event => event.preventDefault());
 }
-function stopAllInput(force = false, note = "已请求停止移动。再次使用时请手动开启遥控。") {
+function stopAllInput(force = false, note = "已请求停止移动。", keepRemote?: RemoteSession, nativeStopped = false) {
+  routePreview.clear();
   singlePulse?.finish(false);
   cancelHandshake?.();
-  if (force) chatHandoff.clearPaused(note);
-  const stoppingClassroom = !!classroom;
+  if (force) {
+    chatHandoff.clearPaused(note);
+  }
+  const stoppingClassroom = !!classroom && !classroom.directionsOnly;
   cancelClassroom(note);
   if (!stoppingClassroom && vision.classroomActive()) vision.resetTracking();
   else if (!stoppingClassroom && force) vision.clearSnapshot();
-  if (remote) {
-    const wasMoving = !isZero(desiredMotion);
+  if (remote && remote === keepRemote) {
+    if (!stoppingClassroom && !nativeStopped) remote.stopping = true;
+    stopLeg();
+  } else if (remote) {
+    const wasRemoteMoving = motionRemote === remote;
     endRemote(note);
-    if (wasMoving) return;
+    if (wasRemoteMoving) return;
   }
-  if (!stoppingClassroom) stopInput(force);
+  if (!stoppingClassroom && !nativeStopped) stopInput(force);
 }
 button("stop-move").addEventListener("click", () => stopAllInput(true));
+window.addEventListener("bumi:console-hidden", () => {
+  voiceInput.cancel("控制台已关闭。");
+  vision.stop();
+});
 button("classroom-stop").addEventListener("click", () => {
   stopAllInput(true);
   voiceNote(snapshot.connected ? "已请求停止。" : "已停止当前课堂操作。");
@@ -1955,38 +1956,30 @@ function suspendClassroomForFocusLoss(note: string) {
   // Ambiguity was reported only after a confirmed stop. Keep the question
   // without keeping a motion lease while the operator answers in main chat.
   if (task?.result.status === "awaitingChoice") task.paused = true;
-  stopAllInput(false, note);
-}
-window.addEventListener("blur", () => suspendClassroomForFocusLoss("Bumi 窗口已失去焦点。请确认机器人站稳后重新开启遥控。"));
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) suspendClassroomForFocusLoss("Bumi 窗口已隐藏。请确认机器人站稳后重新开启遥控。");
-});
-window.addEventListener("pagehide", () => { void cancelConnection(); stopAllInput(); });
-volume.addEventListener("input", () => { text("volume-value", `${volume.value}%`); });
-button("set-volume").addEventListener("click", () => {
-  void request({ operation: "send", command: { action: "volume", percent: Number(volume.value) } }, commandLabels.volume);
-});
-speech.addEventListener("input", render);
-speech.addEventListener("keydown", event => {
-  if (event.key === "Enter" && !button("speak").disabled) button("speak").click();
-});
-button("speak").addEventListener("click", () => {
-  void request({ operation: "send", command: { action: "speak", text: speech.value } }, commandLabels.speak);
-});
-async function registerMonitorEvents() {
-  if (eventsRegistered) return;
-  const options = { target: "bumi-control" };
-  const unlisten = await listen<BluetoothMessage>("bumi:message", event => appendMessage(event.payload), options);
-  try {
-    await listen<{ active: boolean }>("bumi:listener", event => {
-      snapshot = { ...snapshot, listening: event.payload.active };
-      render();
-    }, options);
-    eventsRegistered = true;
-  } catch (cause) {
-    await unlisten();
-    throw cause;
+  if (!remote?.background) {
+    stopAllInput(false, note);
+  } else {
+    cancelClassroom(note);
+    if (!motionRemote && !isZero(desiredMotion)) stopInput();
   }
 }
-render();
-void request({ operation: "status" });
+window.addEventListener("blur", () => {
+  suspendClassroomForFocusLoss("Bumi 窗口已失去焦点。请确认机器人站稳后重新开启遥控。");
+});
+window.addEventListener("focus", tryAutomaticRemote);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    suspendClassroomForFocusLoss("Bumi 窗口已隐藏。请确认机器人站稳后重新开启遥控。");
+  } else tryAutomaticRemote();
+});
+window.addEventListener("pagehide", () => {
+  leaving = true;
+  window.clearTimeout(automaticRemoteTimer);
+  void connection.cancel();
+  stopAllInput();
+});
+bindVolume(volume, percent => void request({ operation: "send", command: { action: "volume", percent } }, commandLabels.volume));
+bindSpeech(speech, render, utterance => {
+  void request({ operation: "send", command: { action: "speak", text: utterance } }, commandLabels.speak);
+});
+connection.initialize();

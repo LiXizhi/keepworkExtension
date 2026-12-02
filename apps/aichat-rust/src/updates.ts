@@ -54,7 +54,7 @@ function describeComponentStatus(item: UpdateComponentStatus): string {
     const pct = typeof item.progress === "number" ? ` ${Math.round(item.progress)}%` : "";
     parts.push(`正在下载更新${pct}…`);
   } else if (item.state === "ready") {
-    parts.push(item.id === "desktop" ? "已下载，完全退出时自动安装" : "已下载，可以更新");
+    parts.push(item.id === "desktop" ? "已下载并校验" : "已下载，可以更新");
   } else if (item.state === "up-to-date") {
     parts.push("当前无需更新");
   } else if (item.state === "error") {

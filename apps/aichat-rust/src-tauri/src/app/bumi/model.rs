@@ -1,13 +1,9 @@
 //! Authenticated Keepwork inference used by Bumi camera observations and spoken commands.
-use super::super::state::AppCore;
+pub(super) use super::super::membership::current_login;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
-use tokio::sync::oneshot;
 
 pub(super) const CHAT_URL: &str = "https://api.keepwork.com/core/v0/gpt/chat";
-const LOGIN_REQUIRED: &str = "请先在 AIChat 主窗口登录 Keepwork。";
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -15,55 +11,6 @@ pub(super) struct ResponseTiming {
     pub(super) headers: u64,
     pub(super) body: u64,
 }
-pub(super) async fn current_login(app: &AppHandle) -> Result<String, String> {
-    let main = app.get_webview_window("main").ok_or(LOGIN_REQUIRED)?;
-    let core = app.state::<Arc<AppCore>>();
-    let document = main.url().map_err(|_| LOGIN_REQUIRED)?;
-    if !matches!(document.scheme(), "http" | "https")
-        || !crate::security::trusted_page(document.as_str(), core.current_dev_url().as_deref())
-    {
-        return Err(LOGIN_REQUIRED.into());
-    }
-    // Check the committed top-level origin and path again inside the evaluated
-    // document. Do not embed URL queries, hashes or credentials in the script.
-    let origin = serde_json::json!(document.origin().ascii_serialization());
-    let path = serde_json::json!(document.path());
-    let script = format!(
-        r#"(() => {{
-        if (window !== window.top || location.origin !== {origin} || location.pathname !== {path})
-            return null;
-        const sdk = window.keepwork;
-        if (!sdk || typeof sdk.token !== "string" || !sdk.token || sdk.token.length > 8192)
-            return null;
-        const realm = new URL(sdk.baseURL, location.href).href.replace(/\/$/, "");
-        if (realm !== "https://api.keepwork.com/core/v0" && realm !== "https://keepwork.com/core/v0")
-            return null;
-        return sdk.token;
-    }})()"#
-    );
-    let (reply, result) = oneshot::channel();
-    let reply = Mutex::new(Some(reply));
-    main.eval_with_callback(script, move |value| {
-        if let Some(reply) = reply.lock().unwrap().take() {
-            let _ = reply.send(value);
-        }
-    })
-    .map_err(|_| LOGIN_REQUIRED)?;
-    let raw = tokio::time::timeout(Duration::from_secs(2), result)
-        .await
-        .map_err(|_| LOGIN_REQUIRED)?
-        .map_err(|_| LOGIN_REQUIRED)?;
-    if main.url().ok().as_ref() != Some(&document) {
-        return Err(LOGIN_REQUIRED.into());
-    }
-    serde_json::from_str::<String>(&raw)
-        .ok()
-        .filter(|token| {
-            !token.is_empty() && token.len() <= 8192 && token.bytes().all(|b| b.is_ascii_graphic())
-        })
-        .ok_or_else(|| LOGIN_REQUIRED.into())
-}
-
 fn append_model_text(raw: &str, output: &mut String) -> Result<bool, String> {
     let event: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| "Keepwork 模型响应格式无效。")?;

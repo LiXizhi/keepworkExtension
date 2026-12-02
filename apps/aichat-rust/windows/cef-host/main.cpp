@@ -32,6 +32,7 @@
 #include "folder_script.h"
 #include "pet_chat_state.h"
 #include "remote_voice_controller.h"
+#include "remote_voice_membership.h"
 #include "include/cef_jsdialog_handler.h"
 #include "maintenance_controller.h"
 #include "include/cef_v8.h"
@@ -216,6 +217,23 @@ class RendererApp final : public CefApp, public CefRenderProcessHandler {
   }
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
       CefProcessId source, CefRefPtr<CefProcessMessage> message) override {
+    if (message->GetName() == keepwork_cef::kVoiceLoginRequest) {
+      if (source != PID_BROWSER || !keepwork_cef::PetFrame(browser, frame)) return true;
+      const auto values = message->GetArgumentList();
+      if (values->GetSize() != 1 || values->GetType(0) != VTYPE_STRING) return true;
+      const auto context = frame->GetV8Context();
+      CefRefPtr<CefV8Value> login;
+      CefRefPtr<CefV8Exception> exception;
+      CefString token;
+      if (context && context->IsValid() && context->Eval(
+          keepwork_cef::kReadVoiceLogin, frame->GetURL(), 1, login, exception) &&
+          login && login->IsString()) token = login->GetStringValue();
+      const auto reply = CefProcessMessage::Create(keepwork_cef::kVoiceLoginReply);
+      reply->GetArgumentList()->SetString(0, values->GetString(0));
+      reply->GetArgumentList()->SetString(1, token);
+      frame->SendProcessMessage(PID_BROWSER, reply);
+      return true;
+    }
     if (message->GetName() != keepwork_cef::kPetConnect && message->GetName() != keepwork_cef::kPetCommand &&
         message->GetName() != keepwork_cef::kFolderPicked && message->GetName() != keepwork_cef::kPetApprovalRevealed) return false;
     if (source != PID_BROWSER || !keepwork_cef::PetFrame(browser, frame)) return true;
@@ -270,6 +288,11 @@ class Client final : public CefClient,
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
       CefProcessId source_process, CefRefPtr<CefProcessMessage> message) override {
     CEF_REQUIRE_UI_THREAD();
+    if (message->GetName() == keepwork_cef::kVoiceLoginReply) {
+      if (source_process == PID_RENDERER && browser->GetIdentifier() == main_id_ &&
+          keepwork_cef::PetFrame(browser, frame)) ReceiveVoiceLogin(message->GetArgumentList());
+      return true;
+    }
     if (message->GetName() == keepwork_cef::kPickFolder) {
       if (source_process != PID_RENDERER || browser->GetIdentifier() != main_id_ || !keepwork_cef::PetFrame(browser, frame)) return true;
       PickFolder(browser, frame, message); return true;
@@ -298,7 +321,8 @@ class Client final : public CefClient,
     browsers_.push_back(browser);
     if (browser->IsPopup()) return;
     main_id_ = browser->GetIdentifier();
-    remote_voice_.Initialize(options_.profile);
+    if (keepwork_cef::RemoteVoiceController::PlatformSupported()) PollVoiceLogin();
+    else remote_voice_.Initialize(options_.profile);
     window_frame_.EnableServiceLauncher(!options_.launcher.empty());
     window_frame_.EnableMaintenance(options_.maintenance && !options_.launcher.empty());
     window_frame_.Attach(browser->GetHost()->GetWindowHandle(),
@@ -380,7 +404,10 @@ class Client final : public CefClient,
     if (url == "about:blank" &&
         (startup_pending_ || browser->IsPopup() || !frame->IsMain())) return false;
     if (keepwork_cef::Navigation(Parse(url), browser->IsPopup(), frame->IsMain())) {
-      if (browser->GetIdentifier() == main_id_ && frame->IsMain()) ResetPet();
+      if (browser->GetIdentifier() == main_id_ && frame->IsMain()) {
+        ResetPet();
+        ResetVoiceMembership();
+      }
       return false;
     }
     if (frame->IsMain() && user_gesture && !is_redirect) OpenExternal(url);
@@ -398,7 +425,10 @@ class Client final : public CefClient,
   }
   void OnAddressChange(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, const CefString&) override {
     if (browser->GetIdentifier() != main_id_ || !frame->IsMain()) return;
-    if (!keepwork_cef::PetFrame(browser, frame)) ResetPet();
+    if (!keepwork_cef::PetFrame(browser, frame)) {
+      ResetPet();
+      ResetVoiceMembership();
+    }
     else if (!browser->IsLoading() && pet_binding_.document().empty()) ConnectPet(frame);
   }
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus
@@ -406,7 +436,10 @@ class Client final : public CefClient,
       , int, const CefString&
 #endif
       ) override {
-    if (browser->GetIdentifier() == main_id_) ResetPet();
+    if (browser->GetIdentifier() == main_id_) {
+      ResetPet();
+      ResetVoiceMembership();
+    }
   }
 
   bool DoClose(CefRefPtr<CefBrowser> browser) override {
@@ -424,6 +457,7 @@ class Client final : public CefClient,
           return candidate->GetIdentifier() == closing_id;
         }), browsers_.end());
     if (closing_id == main_id_) {
+      ResetVoiceMembership();
       remote_voice_.Shutdown();
       maintenance_.AcknowledgeClosed();
       maintenance_.Stop();
@@ -433,6 +467,7 @@ class Client final : public CefClient,
       window_frame_.Destroy();
       const auto popups = browsers_;
       for (const auto& popup : popups) popup->GetHost()->CloseBrowser(true);
+      main_id_ = -1;
     }
     if (browsers_.empty()) CefQuitMessageLoop();
   }
@@ -737,6 +772,87 @@ class Client final : public CefClient,
     // Host lifecycle notification only. Never toggle/replay a page mutation.
     SendPet({"capture-stop", keepwork_cef::PetToken(), pet_state_.snapshot().context, {}});
   }
+  void SetVoiceAccess(keepwork_cef::VoiceAccess access) {
+    using Access = keepwork_cef::VoiceAccess;
+    const auto previous = voice_access_;
+    voice_access_ = access;
+    if (previous == access) return;
+    if (access == Access::Granted) remote_voice_.Initialize(options_.profile);
+    else if (previous == Access::Granted) remote_voice_.Shutdown();
+  }
+
+  void CancelVoiceProfile() {
+    if (voice_profile_request_ && !voice_profile_->done()) voice_profile_request_->Cancel();
+    voice_profile_request_ = nullptr;
+    voice_profile_ = nullptr;
+  }
+
+  void ResetVoiceMembership() {
+    voice_login_challenge_.clear();
+    voice_token_.clear();
+    voice_refresh_at_ = 0;
+    CancelVoiceProfile();
+    SetVoiceAccess(keepwork_cef::VoiceAccess::Checking);
+  }
+
+  void PollVoiceLogin() {
+    const auto current = std::find_if(browsers_.begin(), browsers_.end(),
+      [this](const auto& browser) { return browser->GetIdentifier() == main_id_; });
+    if (current == browsers_.end()) return;
+    const auto& browser = *current;
+    const auto frame = browser->GetMainFrame();
+    if (!voice_login_challenge_.empty() || !keepwork_cef::PetFrame(browser, frame)) {
+      ResetVoiceMembership();
+    }
+    if (keepwork_cef::PetFrame(browser, frame)) {
+      voice_login_challenge_ = keepwork_cef::PetToken();
+      const auto request = CefProcessMessage::Create(keepwork_cef::kVoiceLoginRequest);
+      request->GetArgumentList()->SetString(0, voice_login_challenge_);
+      frame->SendProcessMessage(PID_RENDERER, request);
+    }
+    const CefRefPtr<Client> self(this);
+    CefPostDelayedTask(TID_UI, new keepwork_cef::VoiceMembershipTick(
+      [self] { self->PollVoiceLogin(); }), 3000);
+  }
+
+  void ReceiveVoiceLogin(const CefRefPtr<CefListValue>& values) {
+    using Access = keepwork_cef::VoiceAccess;
+    if (voice_login_challenge_.empty() || values->GetSize() != 2 ||
+        values->GetType(0) != VTYPE_STRING || values->GetType(1) != VTYPE_STRING ||
+        values->GetString(0).ToString() != voice_login_challenge_) return;
+    voice_login_challenge_.clear();
+    const auto token = values->GetString(1).ToString();
+    if (token.empty() || token.size() > 8192 ||
+        !std::all_of(token.begin(), token.end(), [](unsigned char c) { return c >= 0x21 && c <= 0x7e; })) {
+      ResetVoiceMembership();
+      SetVoiceAccess(Access::SignInRequired);
+      return;
+    }
+    if (token != voice_token_) {
+      ResetVoiceMembership();
+      voice_token_ = token;
+    }
+    const auto now = GetTickCount64();
+    if (voice_profile_request_) {
+      if (!voice_profile_->done() && now < voice_profile_deadline_) return;
+      // This response is used only after the renderer confirms the same login again.
+      const auto access = voice_profile_->done() ? voice_profile_->access() : Access::Unavailable;
+      CancelVoiceProfile();
+      SetVoiceAccess(access);
+      voice_refresh_at_ = now + (access == Access::Granted ? 30000 : 10000);
+      return;
+    }
+    if (now < voice_refresh_at_) return;
+    voice_profile_ = new keepwork_cef::VoiceProfileRequest();
+    voice_profile_request_ = voice_profile_->Start(token);
+    voice_profile_deadline_ = now + 5000;
+    if (!voice_profile_request_) {
+      CancelVoiceProfile();
+      SetVoiceAccess(Access::Unavailable);
+      voice_refresh_at_ = now + 10000;
+    }
+  }
+
   void PetTick() {
     pet_state_.Timeout(GetTickCount64());
     if (pet_deadline_ && GetTickCount64() >= pet_deadline_) pet_deadline_ = 0;
@@ -819,7 +935,18 @@ class Client final : public CefClient,
       case Command::check_updates:
         if (options_.maintenance && !options_.launcher.empty()) maintenance_.Check();
         break;
-      case Command::remote_voice: remote_voice_.Open(window_frame_.window(), [this] { window_frame_.Show(); }); break;
+      case Command::remote_voice: {
+        using Access = keepwork_cef::VoiceAccess;
+        if (keepwork_cef::RemoteVoiceController::PlatformSupported() && voice_access_ != Access::Granted) {
+          const auto message = voice_access_ == Access::SignInRequired ? L"请登录 Keepwork SVIP 账号后使用。" :
+            voice_access_ == Access::SvipRequired ? L"此功能仅限 Keepwork SVIP 会员使用。" :
+            L"暂时无法确认 SVIP 会员资格，请稍后重试。";
+          MessageBoxW(window_frame_.window(), message, kTitle, MB_OK | MB_ICONINFORMATION);
+          break;
+        }
+        remote_voice_.Open(window_frame_.window(), [this] { window_frame_.Show(); });
+        break;
+      }
       case Command::about: {
         const auto text = std::wstring(L"Keepwork\nWindows 兼容客户端 ") + keepwork_cef::kHostVersion
           + L"\nChromium / CEF " CEF_VERSION;
@@ -832,6 +959,13 @@ class Client final : public CefClient,
   keepwork_cef::MaintenanceController maintenance_;
   keepwork_cef::PetChatState pet_state_;
   keepwork_cef::RemoteVoiceController remote_voice_;
+  keepwork_cef::VoiceAccess voice_access_ = keepwork_cef::VoiceAccess::Checking;
+  std::string voice_login_challenge_;
+  std::string voice_token_;
+  CefRefPtr<CefURLRequest> voice_profile_request_;
+  CefRefPtr<keepwork_cef::VoiceProfileRequest> voice_profile_;
+  uint64_t voice_profile_deadline_ = 0;
+  uint64_t voice_refresh_at_ = 0;
   keepwork_cef::PetDocumentBinding pet_binding_;
   std::string pet_panel_owner_;
   uint64_t pet_deadline_ = 0;

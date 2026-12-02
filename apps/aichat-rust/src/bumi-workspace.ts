@@ -1,0 +1,295 @@
+import type { Snapshot, TeachAction } from "./bumi-control-types";
+
+export function button(id: string) { return document.getElementById(id) as HTMLButtonElement; }
+export const remoteActions = ["dance", "wave", "handshake", "cheer"] as const;
+
+export function syncRemoteMenu(id: string, selection: number | null, actions: TeachAction[] = []) {
+  const menu = document.getElementById(id)!;
+  menu.hidden = selection === null;
+  const custom = Array.from(menu.children).slice(remoteActions.length);
+  if (custom.length !== actions.length || actions.some((action, index) => custom[index].textContent !== action.name)) {
+    for (const item of custom) item.remove();
+    for (const action of actions) {
+      const item = document.createElement("li");
+      item.textContent = action.name;
+      menu.appendChild(item);
+    }
+  }
+  Array.from(menu.children).forEach((item, index) => item.setAttribute("aria-current", String(selection === index)));
+  const selected = selection === null ? undefined : menu.children[selection] as HTMLElement | undefined;
+  if (selected) {
+    if (selected.offsetTop < menu.scrollTop) menu.scrollTop = selected.offsetTop;
+    const bottom = selected.offsetTop + selected.offsetHeight;
+    if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+  }
+}
+
+export function playRemoteGreeting() {
+  const audio = document.getElementById("remote-greeting") as HTMLAudioElement;
+  if (audio.paused) void audio.play().catch(() => {});
+}
+
+export function stopRemoteGreeting() {
+  const audio = document.getElementById("remote-greeting") as HTMLAudioElement;
+  if (audio.paused !== false) return;
+  audio.pause();
+  audio.currentTime = 0;
+}
+
+export function bindVolume(volume: HTMLInputElement, setVolume: (percent: number) => void) {
+  volume.addEventListener("input", () => { text("volume-value", `${volume.value}%`); });
+  button("set-volume").addEventListener("click", () => setVolume(Number(volume.value)));
+}
+export function bindSpeech(speech: HTMLInputElement, onInput: () => void, speak: (value: string) => void) {
+  const submit = button("speak");
+  speech.addEventListener("input", onInput);
+  speech.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !submit.disabled) submit.click();
+  });
+  submit.addEventListener("click", () => speak(speech.value));
+}
+export function text(id: string, value: string) {
+  const element = document.getElementById(id)!;
+  if (element.textContent !== value) element.textContent = value;
+}
+
+// The native control window requires its exact URL, including an empty fragment.
+// Scroll within the document so that navigating never reloads a live connection.
+export function bindSectionShortcuts() {
+  const toolbar = document.getElementById("control-toolbar")!;
+  const sections = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-bumi-target]"), control => ({
+    control, target: document.getElementById(control.dataset.bumiTarget!)!,
+  }));
+  if (!sections.length) return;
+  function markVisibleSection() {
+    const edge = toolbar.getBoundingClientRect().bottom + 12;
+    let active = sections[0];
+    for (const section of sections) {
+      if (section.target.getBoundingClientRect().top <= edge) active = section;
+    }
+    if (window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) {
+      active = sections[sections.length - 1];
+    }
+    for (const section of sections) {
+      if (section === active) section.control.setAttribute("aria-current", "location");
+      else section.control.removeAttribute("aria-current");
+    }
+  }
+  function updateToolbarHeight() {
+    document.documentElement.style.setProperty("--toolbar-height", toolbar.offsetHeight + "px");
+    markVisibleSection();
+  }
+  for (const { control, target } of sections) {
+    control.addEventListener("click", () => {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
+      markVisibleSection();
+    });
+  }
+  if (typeof ResizeObserver === "function") new ResizeObserver(updateToolbarHeight).observe(toolbar);
+  else window.addEventListener("resize", updateToolbarHeight);
+  window.addEventListener("scroll", markVisibleSection, { passive: true });
+  updateToolbarHeight();
+}
+
+export function bindStickHorizontal(onChange: () => void) {
+  const fieldset = document.getElementById("stick-horizontal") as HTMLFieldSetElement;
+  const yaw = document.getElementById("stick-yaw") as HTMLInputElement;
+  const lateral = document.getElementById("stick-lateral") as HTMLInputElement;
+  const status = document.getElementById("stick-status")!;
+  let lateralSelected = false;
+
+  for (const input of [yaw, lateral]) {
+    input.addEventListener("change", () => {
+      if (!fieldset.disabled && input.checked) lateralSelected = input === lateral;
+      onChange();
+    });
+  }
+
+  return {
+    get lateral() { return lateralSelected; },
+    sync({ connected, supportsLateral, gaitSelected, locked }: {
+      connected: boolean; supportsLateral: boolean; gaitSelected: boolean; locked: boolean;
+    }) {
+      if (!connected || !supportsLateral) lateralSelected = false;
+      fieldset.disabled = !supportsLateral || locked;
+      yaw.checked = !lateralSelected;
+      lateral.checked = lateralSelected;
+      const hint = !connected ? "连接机器人并选择步态后可使用。"
+        : !supportsLateral ? "当前连接的左右操作仅支持转向。"
+        : !gaitSelected ? "选择步态后可切换。" : "";
+      if (status.textContent !== hint) status.textContent = hint;
+    },
+  };
+}
+
+export interface Device { id: string; name: string; rssi: number | null }
+
+let deviceList = "";
+function renderDevices(picker: HTMLSelectElement, devices: Device[]) {
+  const selected = picker.value;
+  const serialized = JSON.stringify(devices);
+  if (serialized !== deviceList) {
+    deviceList = serialized;
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = devices.length ? "请选择机器人…" : "未发现 Bumi 设备";
+    picker.replaceChildren(placeholder);
+    for (const device of devices) {
+      const option = document.createElement("option");
+      option.value = device.id;
+      option.textContent = `${device.name}${device.rssi === null ? "" : ` · ${device.rssi} dBm`}`;
+      picker.appendChild(option);
+    }
+  }
+  if (devices.some(device => device.id === selected)) picker.value = selected;
+  const device = devices.find(item => item.id === picker.value);
+  document.getElementById("device-id")!.textContent = device ? `设备 ID：${device.id}` : "";
+}
+
+export function renderConnectionPanel(picker: HTMLSelectElement, snapshot: Snapshot, {
+  pending, connecting, disconnecting, moving, teaching,
+}: {
+  pending: boolean; connecting: boolean; disconnecting: boolean;
+  moving: boolean; teaching: boolean;
+}) {
+  renderDevices(picker, snapshot.devices);
+  const device = snapshot.connected;
+  const connected = device !== null;
+  const unavailable = !snapshot.available;
+  const connectionState = document.getElementById("connection-state")!;
+  connectionState.dataset.state = connected ? "connected" : pending ? "working" : "offline";
+  const bluetoothLabel = connected ? teaching ? "示教录制中" : moving ? "移动控制中" : "已连接"
+    : pending ? "处理中" : "未连接";
+  text("connection-state", bluetoothLabel);
+  text("device-help", device ? `当前设备：${device.name || "Bumi"}` : "开启机器人并退出手机 App，可连接 Bumi 或 NTXB 设备。");
+  const showChoice = !connected && !pending && snapshot.devices.length > 1;
+  document.getElementById("device-choice")!.hidden = !showChoice;
+  picker.disabled = !showChoice || unavailable;
+  button("connect").disabled = pending || unavailable || (showChoice && !picker.value);
+  button("connect").hidden = connected;
+  button("cancel-connect").hidden = !connecting;
+  text("connect", pending && !connected ? "请稍候…" : showChoice ? "连接所选机器人" : "连接机器人");
+  button("rescan").hidden = !showChoice;
+  button("rescan").disabled = pending || unavailable;
+  button("disconnect").hidden = !connected;
+  button("disconnect").disabled = !connected || disconnecting;
+  text("battery", snapshot.battery === null ? "—" : `${snapshot.battery}%`);
+  const status = snapshot.status;
+  text("robot-status", status === null ? "—" : `${bleStatusLabels[status] ?? "状态码"}（${status}）`);
+}
+
+export function createTeachPanel(
+  name: HTMLInputElement,
+  onPlay: (action: TeachAction) => Promise<void>,
+  onDelete: (action: TeachAction) => Promise<void>,
+) {
+  let listKey = "";
+  return {
+    reset() { listKey = ""; },
+    render(snapshot: Snapshot, { pending, disconnecting, controlsBusy, motionFailed, namingTeach, teachRemaining, teachNote }: {
+      pending: boolean; disconnecting: boolean; controlsBusy: boolean; motionFailed: boolean;
+      namingTeach: boolean; teachRemaining: number; teachNote: string;
+    }) {
+      const supported = snapshot.teachVersion === 1;
+      document.getElementById("teach-panel")!.hidden = !supported;
+      if (!supported) return;
+      const connected = snapshot.connected !== null;
+      const teaching = snapshot.teachRecording === true;
+      const controlsLocked = pending || !connected || disconnecting;
+      const disabled = controlsBusy || motionFailed;
+      button("teach-start").hidden = teaching || namingTeach;
+      button("teach-start").disabled = disabled;
+      button("teach-stop").hidden = !teaching || namingTeach;
+      button("teach-stop").disabled = controlsLocked;
+      document.getElementById("teach-timer")!.hidden = !teaching;
+      text("teach-timer", teaching ? `录制中 · 剩余 ${teachRemaining} 秒` : "");
+      document.getElementById("teach-save-box")!.hidden = !connected || !namingTeach;
+      name.disabled = controlsLocked;
+      button("teach-save").disabled = controlsLocked || !name.value.trim();
+      button("teach-discard").disabled = pending || disconnecting;
+      button("teach-refresh").disabled = controlsBusy;
+      text("teach-status", teachNote);
+      const actions = snapshot.teachActions ?? [];
+      const key = JSON.stringify({ connected, disabled, actions });
+      if (listKey === key) return;
+      listKey = key;
+      renderTeachActions(document.getElementById("teach-list")!, actions, connected, disabled, onPlay, onDelete);
+    },
+  };
+}
+
+function renderTeachActions(
+  container: HTMLElement,
+  actions: TeachAction[],
+  connected: boolean,
+  disabled: boolean,
+  onPlay: (action: TeachAction) => Promise<void>,
+  onDelete: (action: TeachAction) => Promise<void>,
+) {
+  if (!actions.length) {
+    const empty = document.createElement("p");
+    empty.className = "teach-empty";
+    empty.textContent = connected
+      ? "暂无已加载的自定义动作。录制保存后或点“刷新动作库”查看。"
+      : "连接机器人后自动读取自定义动作。";
+    container.replaceChildren(empty);
+    return;
+  }
+  const items: HTMLElement[] = [];
+  for (const action of actions) {
+    const item = document.createElement("div");
+    item.className = "teach-item";
+    item.setAttribute("role", "listitem");
+    const info = document.createElement("div");
+    info.className = "teach-item-info";
+    const name = document.createElement("strong");
+    name.className = "teach-item-name";
+    name.textContent = action.name;
+    const metaParts = [`#${action.id}`];
+    if (action.duration) metaParts.push(`${action.duration} 秒`);
+    if (action.time) metaParts.push(action.time);
+    const meta = document.createElement("span");
+    meta.className = "teach-item-meta";
+    meta.textContent = metaParts.join(" · ");
+    info.append(name, meta);
+    const buttons = document.createElement("div");
+    buttons.className = "teach-item-actions";
+    const play = document.createElement("button");
+    play.type = "button";
+    play.className = "secondary";
+    play.textContent = "回放";
+    play.disabled = disabled;
+    play.dataset.teachPlay = String(action.id);
+    play.addEventListener("click", () => { void onPlay(action); });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "teach-delete";
+    remove.textContent = "删除";
+    remove.disabled = disabled;
+    remove.dataset.teachDelete = String(action.id);
+    remove.addEventListener("click", () => { void onDelete(action); });
+    buttons.append(play, remove);
+    item.append(info, buttons);
+    items.push(item);
+  }
+  container.replaceChildren(...items);
+}
+
+export const commandLabels: Record<string, string> = {
+  battery: "电量已更新", status: "状态已更新", dance: "跳舞指令已发送",
+  wave: "挥手指令已发送", handshake: "握手指令已发送", cheer: "欢呼指令已发送",
+  standUp: "一键起身指令已发送", standToFall: "一键收纳指令已发送，请在完成后扶稳机器人。",
+  walk: "行走模式指令已发送。",
+  run: "全身行走模式指令已发送。",
+  startTeach: "示教录制已开始，请手动引导 Bumi 手臂摆动。",
+  stopTeach: "示教录制已停止。",
+  saveTeach: "示教动作保存指令已发送。",
+  teachList: "示教动作库已刷新。",
+  volume: "音量指令已发送", speak: "说话指令已发送",
+};
+
+// BLE status labels used by NOETIX Run 3.2.2 for the gait and power states.
+export const bleStatusLabels: Record<number, string> = {
+  0: "未启动", 1: "准备", 2: "行走", 3: "全身行走", 26: "保护", 30: "失能",
+};

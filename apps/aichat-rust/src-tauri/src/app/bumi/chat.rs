@@ -134,6 +134,12 @@ pub(crate) async fn desktop_bumi_classroom(
     if !request.valid() {
         return Err("课堂任务参数无效。".into());
     }
+    if request.operation != Operation::Stop {
+        state.membership.refresh(window.app_handle(), &state).await.require()?;
+        if !state.launch_intents.lock().unwrap().current_document(&document, &origin) {
+            return Err("主聊天页面已切换。".into());
+        }
+    }
     let Some(bumi) = window.app_handle().get_webview_window(LABEL) else {
         return Ok(unavailable(
             "请在桌面「视图 → Bumi 机器人」中连接并允许主聊天使用本次连接。",
@@ -229,6 +235,7 @@ pub(crate) async fn bumi_chat_handoff(
     }
     match request {
         Handoff::Enable { connection } => {
+            state.membership.access().require()?;
             #[cfg(any(target_os = "macos", windows))]
             {
                 if !window.is_focused().unwrap_or(false) {
@@ -282,6 +289,7 @@ pub(crate) async fn bumi_chat_handoff(
                         window.app_handle(),
                         super::Request::Send {
                             command: super::Command::STOP,
+                            connection_id: None,
                             remote_capture_id: None,
                             voice_id: None,
                         },

@@ -13,6 +13,32 @@ Paracraft tools directly. Keepwork MCP supplies the authoring schemas, reads the
 interpret an empty desktop list as a missing web client. Do not switch clients unless the user requests opening a client or world.
 
 For reference pages use the exposed `paracraft_cli` skill action with a relative path. Read the selected engine wiki through the bound tool. A CLI session should obtain both from MCP even when its host has a local skill installation.
+For movement, block placement or lever activation, read `references/commands.md`
+with `paracraft_read_creation_skill({path:"references/commands.md"})` or the
+MCP skill action, then use the bound `paracraft_command_catalog` and
+`paracraft_run_command`. If the catalog is unavailable, read the selected
+engine's `paracraft-cmds.md`. These tasks do not require `run_npl_code`.
+
+When you need to find an existing Paracraft API, call `paracraft_api_catalog`
+with short task keywords. Use a returned ID to get CodeBlock syntax and examples.
+Use the existing CodeBlock workflow for CodeBlock APIs, `command_catalog` and
+`run_command` for slash commands, or `capability_catalog` and `capability_call`
+for structured capabilities. If search returns no relevant results, try a
+shorter synonym or the English name of the operation.
+
+For requests such as “让它陪我聊天”, “点击角色回答我的问题” or “做个数字人”,
+inspect the current world to identify the intended entity, its model and any
+existing CodeBlock. Read `references/codeblock-patterns.md` for the native
+click → player input → AI reply workflow. Discover names, coordinates and
+supported APIs from the selected client. Ask the player to choose only when
+the scene and request leave several plausible targets.
+
+For a structured capability, use the API entry's `name` as the ID in
+`capability_catalog({id})`. Check its argument schema, access, world context,
+`supported` and `ready`. AIChat binds the selected world for
+`capability_call({id,args})`. With the direct MCP `paracraft_cli`, provide the
+same client ID and include the catalog's `identity` as `expectedIdentity` and
+the entry's `access` as `expectedAccess` in the call parameters.
 
 ## Open Clients and Worlds
 “打开客户端”, “打开 Paracraft”, and requests to open Paracraft without specifying a version mean Web Paracraft. Use `open_client({})` (defaults to web); use
@@ -38,7 +64,13 @@ with `paracraft_`.
 
 ### 用体素设计 BMax
 
-make_voxel_model 从你提供的 boxes 生成新模型。按轮廓分体块，设计剪影、配色及正反面；细节可在同批次覆盖基础体块。每个 at、size 都是模型局部的整数体素。返回世界相对 filename 和实际 voxels。显示尺寸约为体素跨度乘 actor scale，8 个体素宽的物体在 scale=0.125 时约一格。需要静态道具时用 spawn_live_model。需要行为时直接将 filename 交给 create_scripted_actor：先 spawn_live_model 会在同一位置留下另一个全尺寸静态实体，遮挡真正的演员。模型看起来尺寸异常时，先比对 sample_actor 的实际 scale、模型包围盒和已有实体，再改动。
+make_voxel_model 从你提供的 boxes 生成新模型。按轮廓分体块，设计剪影、配色及正反面；细节可在同批次覆盖基础体块。每个 at、size 都是模型局部的整数体素。返回世界相对 filename 和实际 voxels。需要静态道具时用 spawn_live_model；需要可编辑 CodeBlock 驱动的电影演员时把 filename 直接交给 create_scripted_actor。先 spawn_live_model 会留下另外一个实体。模型看起来尺寸异常时，先比对实际比例、模型包围盒和已有实体，再改动。
+
+### 活动模型跟随主角
+
+1. 在所选客户端查询 `api_catalog({query:"跟随",kind:"capability"})`。按返回条目的 `name` 向 `capability_catalog` 查询创建与采样能力的参数、读写权限及当前可用状态。若客户端缺少目录或所需能力，说明具体缺项。
+2. 在可编辑的本地世界取已有 BMax 的路径，或用 `make_voxel_model` 生成一个。用 `capability_call` 调用查到的创建能力，传世界内的 `filename` 和主角附近空地的绝对方块坐标 `position`。保留回执中的 `entityId`。
+3. 对同一世界、同一实体调用查到的采样能力。传 `entityId` 取单帧，另传 `seconds`（1–10）可采一段轨迹。比较主角两次移动前后模型的位置、水平间距和绑定状态。两次都重新靠近并稳定后可确认跟随；主角静止时只能确认绑定。绑定在当前世界会话内有效。
 
 ### 写代码控制演员
 

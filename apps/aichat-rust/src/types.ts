@@ -210,6 +210,7 @@ declare global {
       hostCommands: string[];
       pageCommands?: string[];
       entryUrl?: string;
+      classroomToolbar?: boolean;
     };
   }
 }

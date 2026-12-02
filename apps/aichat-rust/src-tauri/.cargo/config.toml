@@ -1,0 +1,6 @@
+# Cap parallel compiler/linker instances: `tauri dev` and plain cargo calls on this
+# project otherwise use every core and can exhaust memory during C++/MSVC steps.
+# The MSVC incremental linker for the 40 MB app/test executables is the peak consumer,
+# so keep this low and never run two cargo commands at once.
+[build]
+jobs = 2

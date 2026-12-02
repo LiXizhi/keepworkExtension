@@ -1,0 +1,226 @@
+html { scroll-behavior: auto; }
+body { margin: 0; overflow: hidden; }
+.sim3d-wrap {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  border-radius: 12px;
+  box-shadow: none;
+}
+.sim3d-stage {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  aspect-ratio: auto;
+}
+.sim3d-workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.sim3d-workspace .sim3d-stage { min-width: 0; }
+#bumi-twin-status {
+  flex: none;
+  margin: 0;
+  padding: 5px 10px;
+  border-top: 1px solid #c1d3cb;
+  background: #f6faf7;
+  color: #17362b;
+  overflow-wrap: anywhere;
+  font: 13px/1.4 system-ui, sans-serif;
+}
+.sim3d-topbar { padding: 8px 10px; gap: 6px; }
+.sim3d-topbar button { padding: 5px 9px; }
+.sim3d-topbar button:disabled { opacity: 0.55; }
+.sim3d-topbar { flex-wrap: wrap; }
+.sim3d-tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.classroom-calibrating .mi-remote { display: none; }
+.classroom-calibrating .sim-canvas { cursor: crosshair; }
+.calibration-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+#classroom-calibration button, #classroom-calibrate { min-height: 44px; touch-action: manipulation; }
+#classroom-calibration.syncing h3,
+#classroom-calibration.syncing .calibration-steps,
+#classroom-calibration.syncing #classroom-calibration-camera,
+#classroom-calibration.syncing #classroom-calibration-save,
+#classroom-calibration.syncing .manual-help { display: none; }
+#classroom-calibration h3 { font-size: 14px; margin-bottom: 4px; }
+#classroom-calibration-save { background: #067a5a; color: white; }
+#classroom-calibration-status { min-height: 2.8em; }
+.sim3d-first-person .sim-canvas { cursor: crosshair; }
+.classroom-layout-editing .mi-remote { display: none; }
+.classroom-layout-editing .sim-canvas { touch-action: none; }
+.classroom-furniture-dragging .sim-canvas { cursor: grabbing; }
+.classroom-resize-handles {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+.classroom-resize-handles button {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  transform: translate(-50%, -50%);
+  border: 2px solid white;
+  border-radius: 50%;
+  background: #067a5a;
+  box-shadow: 0 1px 5px #15393488;
+  color: white;
+  font: 700 19px/1 system-ui, sans-serif;
+  cursor: ew-resize;
+  pointer-events: auto;
+  touch-action: none;
+}
+.classroom-resize-handles button[data-room-edge="rear"] { cursor: ns-resize; }
+.classroom-resize-handles button:hover,
+.classroom-resize-handles button:focus-visible { background: #09523f; }
+.classroom-layout {
+  flex: 0 0 clamp(154px, 33%, 238px);
+  box-sizing: border-box;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid #c1d3cb;
+  background: #f6faf7;
+  color: #17362b;
+  font: 13px/1.45 system-ui, sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.classroom-layout:not([hidden]) { display: flex; }
+.classroom-layout-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px;
+}
+.classroom-layout h2 { margin: 0 0 8px; font-size: 14px; }
+.classroom-settings {
+  margin-top: 8px;
+  border-top: 1px solid #dce7e1;
+}
+.classroom-settings summary {
+  padding: 8px 0 3px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.classroom-settings[open] summary { margin-bottom: 8px; }
+.classroom-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 8px;
+  margin-bottom: 6px;
+}
+.classroom-fields label { display: grid; gap: 2px; }
+.classroom-fields :is(input, select) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  border: 1px solid #b5c9be;
+  border-radius: 4px;
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+.classroom-fields input[type="number"] {
+  -webkit-user-select: text;
+  user-select: text;
+}
+.classroom-number-field { display: grid; gap: 2px; min-width: 0; }
+.classroom-number-input {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 22px;
+  min-width: 0;
+}
+.classroom-number-input input {
+  appearance: textfield;
+  -moz-appearance: textfield;
+  border-radius: 4px 0 0 4px;
+}
+.classroom-number-input input::-webkit-inner-spin-button,
+.classroom-number-input input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.classroom-number-grip {
+  display: grid;
+  place-items: center;
+  border: 1px solid #b5c9be;
+  border-left: 0;
+  border-radius: 0 4px 4px 0;
+  background: #e4f1e9;
+  font-size: 15px;
+  font-weight: 700;
+  cursor: ns-resize;
+  touch-action: none;
+}
+.classroom-number-grip:hover,
+.classroom-number-grip.is-dragging { background: #c7e3d4; }
+.classroom-layout-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.classroom-layout-actions button { flex: 1 0 auto; }
+.classroom-layout button {
+  min-height: 30px;
+  padding: 4px 7px;
+  border: 1px solid #8eaca0;
+  border-radius: 5px;
+  background: #e4f1e9;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+#classroom-layout-apply {
+  border-color: #067a5a;
+  background: #067a5a;
+  color: white;
+  font-weight: 600;
+}
+#classroom-layout-apply:hover { background: #09523f; }
+#classroom-layout-reset { background: transparent; }
+#classroom-layout-status {
+  margin: 0;
+  padding: 6px 10px;
+  background: #e4f1e9;
+}
+#classroom-layout-status:empty { padding: 0; }
+.mi-remote,
+.bumi-actions {
+  -webkit-user-select: none;
+  user-select: none;
+}
+.mi-subbtns { flex-wrap: wrap; }
+.bumi-actions {
+  position: absolute;
+  z-index: 6;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid #91afa2;
+  border-radius: 10px;
+  background: #f6fffa;
+  box-shadow: 0 4px 14px #112b2160;
+}
+.bumi-actions[hidden] { display: none; }
+.bumi-actions button {
+  padding: 5px 9px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: #17362b;
+  background: #e7f4ec;
+  font: 600 13px system-ui, sans-serif;
+  white-space: nowrap;
+}
+.bumi-actions button:hover,
+.bumi-actions button:focus { border-color: #367458; background: #c8ead7; }
+.bumi-actions.presented-at-chat-pet {
+  opacity: 0;
+  pointer-events: none;
+}

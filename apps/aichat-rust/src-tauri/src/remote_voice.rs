@@ -1,7 +1,7 @@
 //! Native ATVV dictation. Audio goes directly to Keepwork ASR; transcripts are
 //! delivered only to the current editor and are never persisted or sent to MCP.
 #[path = "remote_voice/asr.rs"]
-mod asr;
+pub(crate) mod asr;
 #[path = "remote_voice/atvv.rs"]
 mod atvv;
 #[path = "remote_voice/auto_start.rs"]
@@ -25,6 +25,8 @@ mod focus_highlight;
 mod native_input;
 #[path = "remote_voice/paired.rs"]
 mod paired;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) use paired::connected_xiaomi_remote_names;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[path = "remote_voice/power.rs"]
 mod power;
@@ -61,7 +63,21 @@ pub(crate) type RecordingTarget = Result<Option<RecordingFeedback>, String>;
 /// Bound at the physical key-down. A Bumi recording can only deliver a complete
 /// transcript to this capture, even if another window gains focus before release.
 pub(crate) type BumiDelivery = Arc<dyn Fn(Result<&str, &str>) -> Result<(), String> + Send + Sync>;
-type BumiTargetCallback = dyn Fn(Instant, &str) -> Option<BumiDelivery> + Send + Sync;
+pub(crate) enum VoiceTarget {
+    Desktop,
+    Bumi(BumiDelivery),
+    Blocked,
+}
+#[cfg(any(target_os = "macos", windows))]
+impl VoiceTarget {
+    fn bumi_delivery(&self) -> Option<BumiDelivery> {
+        match self {
+            Self::Bumi(deliver) => Some(Arc::clone(deliver)),
+            _ => None,
+        }
+    }
+}
+type BumiTargetCallback = dyn Fn(Instant, &str) -> VoiceTarget + Send + Sync;
 type RecordingFocusCallback = dyn Fn() -> RecordingTarget + Send + Sync;
 type ComposerFocusCallback = dyn Fn() -> RecordingFocus + Send + Sync;
 
@@ -113,6 +129,13 @@ pub struct VoiceSnapshot {
     pub pressed_keys: Vec<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct ToolbarStatus {
+    state: &'static str,
+    devices: Vec<VoiceDevice>,
+    error: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct DemoMode {
     active: bool,
@@ -127,11 +150,13 @@ impl DemoMode {
 
 struct Inner {
     generation: u64,
+    membership_allowed: bool,
     cancel: Option<watch::Sender<bool>>,
     native: Option<Arc<NativeInput>>,
     buttons: Buttons,
     snapshot: VoiceSnapshot,
     automatic: AutoPolicy,
+    toolbar_start: bool,
     session_config: Option<VoiceConfig>,
     resume_config: Option<VoiceConfig>,
     voice_pressed: bool,
@@ -182,10 +207,12 @@ impl RemoteVoice {
             key_activity_callback: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner {
                 generation: 0,
+                membership_allowed: true,
                 cancel: None,
                 native: None,
                 buttons: Buttons::new(),
                 automatic: AutoPolicy::default(),
+                toolbar_start: false,
                 session_config: None,
                 resume_config: None,
                 voice_pressed: false,
@@ -211,6 +238,28 @@ impl RemoteVoice {
         let inner = self.inner.lock().unwrap();
         Self::snapshot_locked(&inner)
     }
+    pub(crate) fn toolbar_status(&self) -> ToolbarStatus {
+        let inner = self.inner.lock().unwrap();
+        let snapshot = &inner.snapshot;
+        let state = match snapshot.state.as_str() {
+            _ if inner.native.as_deref().is_some_and(NativeInput::is_armed) => "connected",
+            "scanning" => "searching",
+            "connecting" | "preparing-microphone" => "connecting",
+            "reconnecting" | "sleeping" | "stopping" => "reconnecting",
+            "waiting-selection" if snapshot.running => "searching",
+            _ if Self::toolbar_has_choices(&inner) => "select",
+            _ => "idle",
+        };
+        ToolbarStatus {
+            state,
+            devices: if state == "select" { snapshot.devices.clone() } else { Vec::new() },
+            error: if state == "connected" { String::new() } else { snapshot.error.clone() },
+        }
+    }
+    pub(crate) fn should_show_setup(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !inner.toolbar_start && matches!(inner.snapshot.state.as_str(), "needs-permission" | "waiting-selection")
+    }
     pub(crate) fn pet_readiness(&self) -> String {
         let inner = self.inner.lock().unwrap();
         let voice = &inner.snapshot;
@@ -222,11 +271,11 @@ impl RemoteVoice {
     pub(crate) fn set_recording_focus(&self, callback: impl Fn() -> RecordingTarget + Send + Sync + 'static) {
         let _ = self.recording_focus.set(Box::new(callback));
     }
-    pub(crate) fn set_bumi_target(&self, callback: impl Fn(Instant, &str) -> Option<BumiDelivery> + Send + Sync + 'static) {
+    pub(crate) fn set_bumi_target(&self, callback: impl Fn(Instant, &str) -> VoiceTarget + Send + Sync + 'static) {
         let _ = self.bumi_target.set(Box::new(callback));
     }
-    fn bumi_target_at(&self, at: Instant, source: &str) -> Option<BumiDelivery> {
-        self.bumi_target.get().and_then(|callback| callback(at, source))
+    fn voice_target_at(&self, at: Instant, source: &str) -> VoiceTarget {
+        self.bumi_target.get().map_or(VoiceTarget::Desktop, |callback| callback(at, source))
     }
     pub(crate) fn set_composer_focus(&self, callback: impl Fn() -> RecordingFocus + Send + Sync + 'static) {
         let _ = self.composer_focus.set(Box::new(callback));
@@ -286,12 +335,39 @@ impl RemoteVoice {
         snapshot
     }
 
-    pub fn start(self: &Arc<Self>, mut config: VoiceConfig) -> Result<VoiceSnapshot, String> {
+    pub fn start(self: &Arc<Self>, config: VoiceConfig) -> Result<VoiceSnapshot, String> {
+        let mut inner = self.inner.lock().unwrap();
+        self.start_locked(&mut inner, config, false)?;
+        Ok(Self::snapshot_locked(&inner))
+    }
+
+    pub(crate) fn connect_from_toolbar(self: &Arc<Self>, id: Option<String>) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut config = inner.snapshot.config.clone();
+        if Self::toolbar_has_choices(&inner) {
+            let id = id.filter(|id| inner.snapshot.devices.iter().any(|device| device.id == *id))
+                .ok_or("请选择当前列表中的遥控器。")?;
+            config.device = id;
+        } else if id.is_some() {
+            return Err("遥控器列表已更新，请重新查找。".into());
+        }
+        self.start_locked(&mut inner, config, true)
+    }
+
+    fn toolbar_has_choices(inner: &Inner) -> bool {
+        !inner.snapshot.running && !inner.snapshot.devices.is_empty() &&
+            (matches!(inner.snapshot.state.as_str(), "waiting-selection" | "needs-permission") ||
+                (inner.toolbar_start && inner.snapshot.state == "error"))
+    }
+
+    fn start_locked(self: &Arc<Self>, inner: &mut Inner, mut config: VoiceConfig, toolbar: bool) -> Result<(), String> {
         config.device = config.device.trim().to_string();
         if config.device.len() > 256 || config.device.contains('\0') {
             return Err("蓝牙设备 ID 无效。".into());
         }
-        let mut inner = self.inner.lock().unwrap();
+        if !inner.membership_allowed {
+            return Err("此功能仅限 Keepwork SVIP 会员使用。".into());
+        }
         if !inner.snapshot.supported {
             return Err("遥控器语音输入目前支持 Windows 和 macOS。".into());
         }
@@ -301,12 +377,13 @@ impl RemoteVoice {
         if inner.automatic.shutdown { return Err("客户端正在退出。".into()); }
         if inner.automatic.asleep() { return Err("电脑休眠中，请在唤醒后启动。".into()); }
         inner.resume_config = None;
-        // Only a Start click from the verified local settings can request input consent.
+        inner.toolbar_start = toolbar;
+        // Both verified desktop entry points require an explicit start to request input consent.
         #[cfg(target_os = "macos")]
         if let Err(error) = NativeInput::request_permissions() {
             // Preserve the selected target. A matching automatic preference may
             // keep checking consent; a different unsaved target requires retry.
-            if config.auto_start && inner.snapshot.config.auto_start
+            if !toolbar && config.auto_start && inner.snapshot.config.auto_start
                 && inner.snapshot.config.device == config.device {
                 inner.automatic.explicit_start();
             } else {
@@ -315,15 +392,16 @@ impl RemoteVoice {
             inner.snapshot.state = "needs-permission".into();
             inner.snapshot.error = error;
             self.auto_events.send_replace(());
-            return Ok(Self::snapshot_locked(&inner));
+            return Ok(());
         }
         inner.automatic.explicit_start();
-        let result = self.launch_locked(&mut inner, config, true);
+        // The titlebar selection applies to this session. Preferences are edited in settings.
+        let result = self.launch_locked(inner, config, !toolbar, toolbar);
         if result.is_err() { inner.automatic.block(); }
         self.auto_events.send_replace(());
-        result.map(|()| Self::snapshot_locked(&inner))
+        result
     }
-    fn launch_locked(self: &Arc<Self>, inner: &mut Inner, config: VoiceConfig, save: bool) -> Result<(), String> {
+    fn launch_locked(self: &Arc<Self>, inner: &mut Inner, config: VoiceConfig, save: bool, toolbar_attempt: bool) -> Result<(), String> {
         let native = Arc::new(NativeInput::new()?);
         if save {
             atomic_json_write(&self.config_path, &config)?;
@@ -350,12 +428,12 @@ impl RemoteVoice {
         {
             let service = Arc::clone(self);
             tauri::async_runtime::spawn(async move {
-                let result = ble::run(&service, generation, config, receiver).await;
+                let result = ble::run(&service, generation, config, receiver, toolbar_attempt).await;
                 service.finish(generation, result.err());
             });
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let _ = (generation, receiver);
+        let _ = (generation, receiver, toolbar_attempt);
         Ok(())
     }
     pub(crate) fn update_key_activity(&self, generation: u64, voice_pressed: Option<bool>) {
@@ -410,6 +488,23 @@ impl RemoteVoice {
         self.publish_key_activity(activity);
         snapshot
     }
+    pub(crate) fn set_membership_allowed(&self, allowed: bool) {
+        let activity = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.membership_allowed == allowed {
+                return;
+            }
+            inner.membership_allowed = allowed;
+            inner.automatic.invalidate_probe();
+            self.auto_events.send_replace(());
+            if allowed || (inner.cancel.is_none() && inner.resume_config.is_none()) {
+                None
+            } else {
+                Self::stop_locked(&mut inner)
+            }
+        };
+        self.publish_key_activity(activity);
+    }
     fn stop_locked(inner: &mut Inner) -> Option<RemoteKeyActivity> {
         inner.resume_config = None;
         inner.snapshot.devices.clear();
@@ -449,6 +544,7 @@ impl RemoteVoice {
             atomic_json_write(&self.config_path, &config)?;
             inner.snapshot.config = config;
             let activity = if enabled {
+                if !inner.snapshot.running { inner.toolbar_start = false; }
                 inner.automatic.explicit_start();
                 if !inner.snapshot.running {
                     inner.snapshot.state = "waiting-paired".into();
@@ -474,6 +570,7 @@ impl RemoteVoice {
         if inner.snapshot.running { return Err("请先停止语音输入，再刷新遥控器。".into()); }
         if inner.automatic.shutdown { return Err("客户端正在退出。".into()); }
         if inner.automatic.asleep() { return Err("电脑休眠中，请在唤醒后刷新。".into()); }
+        inner.toolbar_start = false;
         inner.automatic.block();
         inner.resume_config = None;
         inner.generation += 1;
@@ -534,7 +631,7 @@ impl RemoteVoice {
     }
 
     fn take_resume(inner: &mut Inner) -> Option<VoiceConfig> {
-        if inner.snapshot.running || inner.automatic.asleep() || inner.automatic.shutdown { return None; }
+        if !inner.membership_allowed || inner.snapshot.running || inner.automatic.asleep() || inner.automatic.shutdown { return None; }
         inner.resume_config.take()
     }
 
@@ -565,13 +662,13 @@ impl RemoteVoice {
                         if inner.automatic.shutdown { return; }
                         if let Some(config) = Self::take_resume(&mut inner) {
                             // The previous generation is fully disarmed before a new one starts.
-                            if let Err(error) = service.launch_locked(&mut inner, config, false) {
+                            if let Err(error) = service.launch_locked(&mut inner, config, false, false) {
                                 inner.automatic.block();
                                 inner.snapshot.state = "error".into();
                                 inner.snapshot.error = error;
                             }
                         }
-                        inner.automatic.ticket(inner.snapshot.config.auto_start, inner.snapshot.running)
+                        inner.automatic.ticket(inner.membership_allowed && inner.snapshot.config.auto_start, inner.snapshot.running)
                             .map(|revision| (revision, inner.snapshot.config.clone()))
                     };
                     drop(service);
@@ -588,7 +685,7 @@ impl RemoteVoice {
                                 let request = {
                                     let focused = foreground();
                                     let mut inner = service.inner.lock().unwrap();
-                                    let enabled = inner.snapshot.config.auto_start;
+                                    let enabled = inner.membership_allowed && inner.snapshot.config.auto_start;
                                     let running = inner.snapshot.running;
                                     inner.automatic.request_bluetooth(revision, enabled, running, focused)
                                 };
@@ -615,7 +712,7 @@ impl RemoteVoice {
     }
     fn apply_auto_probe(self: &Arc<Self>, revision: u64, result: Result<paired::Probe, String>) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.automatic.accepts(revision, inner.snapshot.config.auto_start, inner.snapshot.running) { return false; }
+        if !inner.automatic.accepts(revision, inner.membership_allowed && inner.snapshot.config.auto_start, inner.snapshot.running) { return false; }
         match result {
             Ok(paired::Probe::Waiting) => {
                 inner.snapshot.state = "waiting-paired".into();
@@ -646,7 +743,7 @@ impl RemoteVoice {
                 let mut runtime_config = inner.snapshot.config.clone();
                 if runtime_config.device.is_empty() { runtime_config.device = device; }
                 inner.automatic.explicit_start();
-                if let Err(error) = self.launch_locked(&mut inner, runtime_config, false) {
+                if let Err(error) = self.launch_locked(&mut inner, runtime_config, false, false) {
                     inner.automatic.block();
                     inner.snapshot.state = "auto-error".into();
                     inner.snapshot.error = error;
@@ -665,7 +762,7 @@ impl RemoteVoice {
         Self::session_current(&inner, generation)
     }
     fn session_current(inner: &Inner, generation: u64) -> bool {
-        inner.generation == generation && inner.snapshot.running
+        inner.membership_allowed && inner.generation == generation && inner.snapshot.running
             && inner.cancel.as_ref().is_some_and(|c| !*c.borrow())
     }
     pub(crate) fn input_allowed(&self, generation: u64, at: Instant) -> bool {
@@ -692,11 +789,12 @@ impl RemoteVoice {
         }
     }
     fn arm(&self, generation: u64) -> Result<(), String> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         if inner.generation != generation || inner.cancel.as_ref().is_none_or(|c| *c.borrow()) {
             return Err("已停止。".into());
         }
         inner.native.as_ref().ok_or("系统输入未就绪。")?.start()?;
+        if inner.toolbar_start { inner.snapshot.devices.clear(); }
         // Button availability is optional; it cannot disable working dictation.
         let _ = inner.buttons.start();
         inner.buttons.set_demo_mode(self.demo_mode.borrow().active);
@@ -1515,6 +1613,21 @@ mod tests {
         std::fs::remove_dir_all(profile).unwrap();
     }
 
+    #[test]
+    fn membership_revocation_cancels_voice_and_rejects_old_pairing_probes() {
+        let (voice, cancelled, profile) = active_voice_before_sleep(true);
+        let voice = Arc::new(voice);
+        let revision = voice.inner.lock().unwrap().automatic.ticket(true, false).unwrap();
+        voice.set_membership_allowed(false);
+        assert!(*cancelled.borrow());
+        assert!(!voice.input_allowed(1, Instant::now()));
+        assert!(voice.start(VoiceConfig::default()).is_err());
+        voice.set_membership_allowed(true);
+        assert!(!voice.apply_auto_probe(revision, Ok(paired::Probe::NeedsPermission("stale"))));
+        assert!(!voice.input_allowed(1, Instant::now()));
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
     #[tokio::test]
     async fn disabling_automatic_start_cancels_an_existing_session_and_prevents_late_voice_actions() {
         let profile = auto_profile("off-cancels");
@@ -1537,5 +1650,80 @@ mod tests {
         assert_eq!(voice.snapshot().state, "stopped");
         drop(voice);
         std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    /// Real hardware only, e.g.
+    /// `KEEPWORK_LIVE_REMOTE=E8:55:40:EE:4D:D9 cargo test -j 2 --lib live_remote_session -- --ignored --nocapture`.
+    /// Each cycle waits for the remote to sleep, starts a session, and the tester presses
+    /// a key on the remote; the report lists start→ready and key-press→ready times.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[ignore = "live BLE: needs the paired Xiaomi remote and a key press"]
+    async fn live_remote_session_reaches_ready_across_reconnects_without_repairing() {
+        use std::sync::atomic::Ordering;
+        use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothLEDevice};
+        let Ok(address) = std::env::var("KEEPWORK_LIVE_REMOTE") else { return; };
+        let cycles: usize = std::env::var("KEEPWORK_LIVE_CYCLES").ok().and_then(|value| value.parse().ok()).unwrap_or(3);
+        let numeric = u64::from_str_radix(&address.replace(':', ""), 16).expect("bluetooth address");
+        let device = BluetoothLEDevice::FromBluetoothAddressAsync(numeric).unwrap().await.unwrap();
+        let os_connected = || device.ConnectionStatus().map(|status| status == BluetoothConnectionStatus::Connected).unwrap_or(false);
+        let profile = auto_profile("live-session");
+        let voice = Arc::new(RemoteVoice::new(&profile));
+        voice.set_membership_allowed(true);
+        let pause = std::time::Duration::from_millis(50);
+        let mut report = Vec::new();
+        for cycle in 1..=cycles {
+            // Let the remote drop its link so every cycle measures a wake-up reconnect.
+            let sleep_by = Instant::now();
+            while os_connected() && sleep_by.elapsed() < std::time::Duration::from_secs(90) { tokio::time::sleep(pause).await; }
+            // The second cycle exercises the stale-cache refresh against the real remote.
+            ble::SIMULATE_MISSING_ATVV.store(cycle == 2, Ordering::SeqCst);
+            let started = Instant::now();
+            let mut wake_at = os_connected().then_some(started);
+            voice.start(VoiceConfig { device: address.clone(), auto_start: false }).expect("explicit start");
+            eprintln!("[live] cycle {cycle}: session started; press a key on the remote");
+            let mut last = String::new();
+            let mut last_error = String::new();
+            let outcome = loop {
+                if wake_at.is_none() && os_connected() {
+                    wake_at = Some(Instant::now());
+                    eprintln!("[live] cycle {cycle} +{} ms: OS link connected (remote woke)", started.elapsed().as_millis());
+                }
+                let snapshot = voice.snapshot();
+                if snapshot.state != last {
+                    eprintln!("[live] cycle {cycle} +{} ms {}", started.elapsed().as_millis(), snapshot.state);
+                    last = snapshot.state.clone();
+                }
+                if snapshot.error != last_error {
+                    eprintln!("[live] cycle {cycle} +{} ms   error: {}", started.elapsed().as_millis(), snapshot.error);
+                    last_error = snapshot.error.clone();
+                }
+                if snapshot.state == "ready" { break Ok(()); }
+                if !snapshot.running { break Err(snapshot.error); }
+                if started.elapsed() > std::time::Duration::from_secs(120) { break Err("timeout waiting for the remote".into()); }
+                tokio::time::sleep(pause).await;
+            };
+            let elapsed = started.elapsed();
+            let since_wake = wake_at.map(|at| elapsed - at.duration_since(started));
+            let diagnostic = voice.snapshot().diagnostic;
+            let line = format!(
+                "[live] cycle {cycle} {} start->ready {} ms, key press->ready {} ms\n{diagnostic}",
+                if outcome.is_ok() { "ready" } else { "FAILED" },
+                elapsed.as_millis(),
+                since_wake.map_or("n/a".into(), |time| format!("{} ms", time.as_millis()))
+            );
+            eprintln!("{line}");
+            report.push(line);
+            voice.stop();
+            while voice.snapshot().running { tokio::time::sleep(pause).await; }
+            if let Err(error) = outcome {
+                drop(voice);
+                std::fs::remove_dir_all(&profile).unwrap();
+                panic!("cycle {cycle} failed: {error}");
+            }
+        }
+        drop(voice);
+        std::fs::remove_dir_all(profile).unwrap();
+        eprintln!("[live] report\n{}", report.join("\n"));
     }
 }

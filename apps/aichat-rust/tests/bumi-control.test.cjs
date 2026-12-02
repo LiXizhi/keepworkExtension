@@ -6,7 +6,19 @@ const path = require("node:path");
 const root = path.resolve(__dirname, "..");
 const read = relative => fs.readFileSync(path.join(root, relative), "utf8");
 
-test("Bumi IPC is limited to its bundled local control window", () => {
+test("a new Bumi connection selects the robot pet", () => {
+  const bluetooth = read("src-tauri/src/app/bumi/bluetooth.rs");
+  const connectArm = bluetooth.match(
+    /Request::Connect \{ id, attempt_id \} if self\.connection\.is_none\(\) => \{([\s\S]+?)\r?\n\s*\}\r?\n\s*Request::Scan/,
+  )?.[1];
+  assert.ok(connectArm, "the new-connection arm must exist");
+  assert.match(connectArm, /connect\([^;]*&mut lifetime\)\.await\?;[\s\S]*self\.connection = Some\(connection\);\s*crate::app::pet_host::set_pet_appearance\(app, "bumi"\);/);
+  // Scan, status, cancel, and disconnect can all return successful snapshots.
+  // Keep selection out of those arms and out of their shared response path.
+  assert.equal(bluetooth.match(/set_pet_appearance\(/g)?.length, 1);
+});
+
+test("Bumi IPC is limited to the bundled local robot and virtual classroom windows", () => {
   const capability = JSON.parse(read("src-tauri/capabilities/bumi-control.json"));
   assert.deepEqual(capability.windows, ["bumi-control"]);
   assert.equal(capability.local, true);
@@ -18,17 +30,37 @@ test("Bumi IPC is limited to its bundled local control window", () => {
   const permissions = read("src-tauri/permissions/desktop-commands.toml").split("[[permission]]");
   const own = permissions.find(part => part.includes('identifier = "allow-bumi-control"'));
   const main = permissions.find(part => part.includes('identifier = "allow-desktop-commands"'));
-  assert.ok(own && main);
-  for (const command of ["bumi_control", "bumi_remote_input"]) {
+  const simulator = permissions.find(part => part.includes('identifier = "allow-bumi-classroom"'));
+  assert.ok(own && main && simulator);
+  const simulatorCapability = JSON.parse(read("src-tauri/capabilities/bumi-classroom.json"));
+  assert.deepEqual(simulatorCapability.windows, ["bumi-classroom"]);
+  assert.equal(simulatorCapability.local, true);
+  assert.equal(Object.hasOwn(simulatorCapability, "remote"), false);
+  assert.deepEqual(simulatorCapability.permissions, ["allow-bumi-classroom"]);
+  const bridge = read("src/bridge.ts") + read("src-tauri/src/bridge.rs");
+  for (const command of ["bumi_control", "bumi_voice_input", "bumi_box_link", "bumi_box_camera", "bumi_chat_handoff"]) {
     assert.ok(own.includes(`"${command}"`));
     assert.equal(main.includes(`"${command}"`), false);
-    assert.equal((read("src/bridge.ts") + read("src-tauri/src/bridge.rs")).includes(command), false);
+    assert.equal(simulator.includes(`"${command}"`), false);
+    assert.equal(bridge.includes(command), false);
   }
+  for (const command of ["bumi_simulator_close", "bumi_simulator_locate", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_remote_input"]) {
+    assert.ok(simulator.includes(`"${command}"`));
+    assert.equal(main.includes(`"${command}"`), false);
+    assert.equal(bridge.includes(command), false);
+    assert.equal(own.includes(`"${command}"`), command === "bumi_remote_input");
+  }
+  assert.deepEqual(Array.from(simulator.matchAll(/"(bumi_\w+)"/g), m => m[1]).sort(),
+    ["bumi_remote_input", "bumi_simulator_close", "bumi_simulator_locate", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin"]);
 
   const host = read("src-tauri/src/app/bumi.rs");
   assert.match(host, /fn trusted_page\(label: &str, url: &Url\)/);
   assert.ok(host.includes("trusted_page(window.label(), &url)"));
   assert.match(host, /NewWindowResponse::Deny/);
+  const classroomHost = read("src-tauri/src/app/bumi/simulator.rs");
+  assert.match(classroomHost, /fn trusted_page\(label: &str, url: &Url\)/);
+  assert.match(classroomHost, /NewWindowResponse::Deny/);
+  assert.match(classroomHost, /WindowEvent::Destroyed/);
 });
 
 test("Bumi control is available from every desktop menu and packaged as a local page", () => {
@@ -36,11 +68,21 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   const hostMenu = read("src-tauri/src/app/host_menu.rs");
   assert.ok(menu.includes('"bumi-control",'));
   assert.ok(menu.includes('{ "id": "bumi-control", "label": "Bumi 机器人…" }'));
-  assert.ok(hostMenu.includes('"bumi-control" => super::bumi::open(app).await?'));
+  assert.ok(hostMenu.includes('"bumi-control" => super::bumi::open(app, connect_device).await?'));
   assert.ok(hostMenu.includes('MenuItem::with_id(app, "bumi-control"'));
   assert.ok(read("src/bridge.ts").includes('"bumi-control"'));
   assert.ok(read("src/menuChrome.js").includes('"bumi-control": "Bumi Robot…"'));
   assert.ok(read("vite.config.ts").includes('"bumi-control.html"'));
+
+  assert.match(menu, /\{ "id": "bumi-classroom", "label": "虚拟教室…" \},\s*\{ "id": "bumi-control",/);
+  assert.match(hostMenu, /"bumi-classroom" =>/);
+  const nativeView = hostMenu.match(/let view_sub\s*=\s*Submenu::with_items\([\s\S]+?\n    \)\?;/)?.[0];
+  assert.ok(nativeView, "the native View menu is defined");
+  assert.match(nativeView, /"bumi-classroom"[\s\S]+?\)\?,\s*&MenuItem::with_id\(\s*app,\s*"bumi-control"/);
+  assert.match(hostMenu, /&classroom,\s*&bumi,/);
+  assert.match(read("src/bridge.ts"), /"bumi-classroom"/);
+  assert.match(read("src/menuChrome.js"), /"bumi-classroom": "Virtual Classroom…"/);
+  assert.match(read("vite.config.ts"), /"bumi-classroom.html"/);
 
   const bluetooth = read("src-tauri/src/app/bumi/bluetooth.rs");
   assert.ok(bluetooth.includes('name.contains("bumi") || name.starts_with("ntxb")'));
@@ -48,10 +90,17 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   assert.ok(bluetooth.includes("sleep(Duration::from_secs(SCAN_WINDOW_SECONDS))"));
   const html = read("bumi-control.html");
   const renderer = read("src/bumi-control.ts");
+  const classroomPage = read("bumi-classroom.html");
   assert.match(html, /NTXB/);
   assert.match(html, /frame-src 'none'/);
+  assert.match(classroomPage, /frame-src 'self'/);
+  assert.match(classroomPage, /script-src 'self'/);
+  assert.match(classroomPage, /src="\/src\/bumi-simulator\.ts"/);
+  assert.match(read("src/bumi-simulator.ts"), /setAttribute\("sandbox", "allow-scripts"\)/);
+  assert.match(read("public/bumi-simulator.html"), /default-src 'none'/);
   assert.match(html, /script-src 'self'/);
   assert.match(html, /src="\/src\/bumi-control\.ts"/);
+  assert.match(html, /src="\/src\/bumi-box-link\.ts"/);
   assert.doesNotMatch(html, /<(?:script|link)\b[^>]*(?:src|href)="https?:\/\//);
   for (const action of ["dance", "wave", "handshake", "cheer"]) {
     assert.ok(html.includes(`data-command="${action}" disabled`));
@@ -83,16 +132,29 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   assert.match(portrait, /@media\s*\(prefers-reduced-motion:\s*no-preference\)/);
   assert.match(portrait, /id="still"/);
   assert.match(html, /id="voice-command"/);
+  assert.match(html, /id="voice-input"/);
+  assert.match(html, /没有遥控器时/);
+  assert.match(html, /不会自动移动/);
+  const voiceControl = read("src/bumi-voice-control.ts");
+  assert.match(renderer, /createBumiVoiceControl\(/);
+  assert.match(voiceControl, /createLocalBumiVoiceInput\(/);
+  assert.match(voiceControl, /command\.value = words\.slice\(0, 128\)\.join/);
+  assert.match(voiceControl, /window\.addEventListener\("pagehide", \(\) => input\.cancel\(\)\)/);
+  assert.match(renderer, /window\.addEventListener\("pagehide", \(\) => \{[^}]*void connection\.cancel\(\)/);
+  const voiceHost = read("src-tauri/src/app/bumi/voice_input.rs");
+  assert.match(voiceHost, /trusted_page\(window\.label\(\), &url\)/);
+  assert.match(voiceHost, /revoke_window/);
+  assert.doesNotMatch(voiceHost, /std::fs|tokio::fs|access_token|Authorization/);
   assert.match(html, /mi-remote-voice/);
   assert.match(html, /20 秒/);
   assert.doesNotMatch(html, /id="scan"/);
-  assert.match(renderer, /请等待约 20 秒/);
+  assert.match(read("src/bumi-connection.ts"), /请等待约 20 秒/);
   assert.ok(html.includes('id="speech-text"'));
   assert.match(html, /<section\b[^>]*aria-labelledby="speech-title"[^>]*\bhidden\b/);
   assert.ok(html.includes('id="listen-toggle"'));
   assert.ok(html.includes('id="message-log"'));
   assert.ok(html.includes('id="clear-messages"'));
-  assert.match(renderer, /messages\.length > 200/);
+  assert.match(read("src/bumi-bluetooth-log.ts"), /messages\.length > 200/);
   assert.doesNotMatch(renderer, /localStorage|writeFile|innerHTML/);
   assert.match(bluetooth, /Request::Listen \{ enabled \}/);
   assert.match(bluetooth, /app\.emit_to\(super::LABEL, "bumi:message"/);
@@ -112,7 +174,7 @@ test("Bumi window follows the desktop theme and disconnects with its owner", () 
   assert.match(host, /\.background_color\(theme\.background\(\)\)/);
   assert.match(host, /\.initialization_script\(&theme\.document_theme_script\(\)\)/);
   assert.match(host, /WindowEvent::Destroyed/);
-  assert.match(read("src-tauri/src/app/commands.rs"), /\["remote-voice", "updates", "bumi-control"\]/);
+  assert.match(read("src-tauri/src/app/commands.rs"), /for label in \[\s*"remote-voice",\s*"updates",\s*"bumi-control",\s*super::bumi::simulator::LABEL/);
   const css = read("src/bumi-control.css");
   assert.match(css, /:root\[data-theme="light"\]\s*\{\s*color-scheme:\s*light;\s*\}/);
   assert.match(css, /:root\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;/);

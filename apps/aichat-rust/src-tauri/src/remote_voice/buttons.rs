@@ -280,22 +280,26 @@ mod platform {
     #[link(name = "IOKit", kind = "framework")]
     #[link(name = "Foundation", kind = "framework")]
     extern "C" {
-        fn keepwork_remote_buttons_start(report: extern "C" fn(u32), changed: extern "C" fn()) -> i32;
+        fn keepwork_remote_buttons_start(
+            report: extern "C" fn(u32),
+            changed: extern "C" fn(),
+            owns_back: extern "C" fn() -> bool,
+        ) -> i32;
         fn keepwork_remote_buttons_stop();
         fn keepwork_remote_buttons_poll() -> bool;
         fn keepwork_remote_home_poll() -> bool;
         fn keepwork_remote_buttons_set_demo_mode(active: bool);
-        fn keepwork_remote_directions_released(menu_switch: bool) -> bool;
+        fn keepwork_remote_directions_released(menu_switch: bool, include_ok: bool, include_back: bool) -> bool;
         fn keepwork_remote_buttons_status(out: *mut Snapshot);
     }
     pub struct Listener;
 
-    pub(super) fn directions_released(_: &Listener, menu_switch: bool) -> bool {
-        unsafe { keepwork_remote_directions_released(menu_switch) }
+    pub(super) fn directions_released(_: &Listener, menu_switch: bool, include_ok: bool, include_back: bool) -> bool {
+        unsafe { keepwork_remote_directions_released(menu_switch, include_ok, include_back) }
     }
 
     pub fn start() -> Result<Listener, String> {
-        match unsafe { keepwork_remote_buttons_start(report_pressed_keys, report_source_change) } {
+        match unsafe { keepwork_remote_buttons_start(report_pressed_keys, report_source_change, owns_back) } {
             0 => Ok(Listener),
             1 => Err("另一个遥控器按键监听正在运行".into()),
             2 => Err(
@@ -324,6 +328,10 @@ mod platform {
 
     extern "C" fn report_pressed_keys(mask: u32) {
         super::record_activity(pressed_keys(mask));
+    }
+
+    extern "C" fn owns_back() -> bool {
+        super::directions::owns_background_remote()
     }
 
     fn pressed_keys(mask: u32) -> Vec<String> {
@@ -395,8 +403,8 @@ mod platform {
     pub fn start() -> Result<Listener, String> {
         Listener::start()
     }
-    pub(super) fn directions_released(listener: &Listener, menu_switch: bool) -> bool {
-        listener.directions_released(menu_switch)
+    pub(super) fn directions_released(listener: &Listener, menu_switch: bool, include_ok: bool, include_back: bool) -> bool {
+        listener.directions_released(menu_switch, include_ok, include_back)
     }
     pub fn poll_home(listener: &Listener) -> bool {
         listener.poll()

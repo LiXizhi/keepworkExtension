@@ -295,3 +295,42 @@ fn full_quit_without_a_candidate_does_not_launch_an_installer() {
     assert_eq!(f.manager.install_on_exit().unwrap(), DesktopInstallOutcome::Unavailable);
     assert!(!f.manager.desktop_install_busy.load(Ordering::Acquire));
 }
+
+#[test]
+fn automatic_install_skips_stale_or_failed_candidates_and_keeps_manual_retry_available() {
+    for (stale, failed) in [(false, false), (true, false), (false, true)] {
+        let fixture = fixture(true);
+        let manager = &fixture.manager;
+        if failed {
+            manager.record_install_failure("fixture rollback");
+            // Simulate a fresh successful check finding the same package after rollback.
+            let mut state = manager.desktop_state.lock().unwrap();
+            state.error = UpdateManager::cached_install_error(
+                &state.meta,
+                &manager.downloads_dir,
+                &manager.desktop_version,
+            );
+            assert_eq!(state.error, "fixture rollback");
+        }
+        manager.desktop_state.lock().unwrap().stale = stale;
+        let result = manager
+            .install_desktop(true, || true, |_| {
+                assert!(!stale && !failed);
+                Ok(())
+            })
+            .unwrap();
+        if stale || failed {
+            assert_eq!(result, DesktopInstallOutcome::Unavailable);
+            assert!(manager.snapshot(&mcp_snapshot(false)).desktop.can_apply);
+            assert_eq!(
+                manager
+                    .install_desktop_with_confirmation(|| true, |_| Ok(()))
+                    .unwrap(),
+                DesktopInstallOutcome::Launched
+            );
+        } else {
+            assert_eq!(result, DesktopInstallOutcome::Launched);
+            assert!(!manager.snapshot(&mcp_snapshot(false)).desktop.can_apply);
+        }
+    }
+}

@@ -30,6 +30,7 @@ static KeepworkVoiceTap *currentTap;
 extern CFTypeRef CGEventCopyIOHIDEvent(CGEventRef) __attribute__((weak_import));
 extern uint64_t IOHIDEventGetSenderID(CFTypeRef) __attribute__((weak_import));
 extern bool keepwork_remote_home_sender(uint64_t sender);
+extern bool keepwork_bumi_owns_remote(void) __attribute__((weak_import));
 extern bool keepwork_remote_dialogue_ok_edge(bool down) __attribute__((weak_import));
 
 bool keepwork_remote_event_from_selected_remote(CGEventRef event) {
@@ -79,6 +80,10 @@ static CGEventRef voiceKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e
     if (type == kCGEventKeyDown || type == kCGEventKeyUp) {
         int64_t key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if (key == 96 || (key == 115 && keepwork_remote_event_from_selected_remote(event))) return NULL;
+        // Arrows and OK can also arrive as ordinary keyboard shortcuts.
+        if ((key == 36 || key == 76 || (key >= 123 && key <= 126))
+            && keepwork_bumi_owns_remote && keepwork_bumi_owns_remote()
+            && keepwork_remote_event_from_selected_remote(event)) return NULL;
         if ((key == 36 || key == 76) && keepwork_remote_dialogue_ok_edge && keepwork_remote_event_from_selected_remote(event)
             && keepwork_remote_dialogue_ok_edge(type == kCGEventKeyDown)) return NULL;
     }

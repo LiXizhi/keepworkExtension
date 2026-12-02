@@ -1,11 +1,12 @@
 // Shared by the bundled fallback page and the Rust main-frame init script.
 // Keep this module dependency-free: the Rust bridge embeds this function too.
-export function mountDesktopMenus({ host, shadow, left, invoke, menus, nativeMenu = false }) {
+export function mountDesktopMenus({ host, shadow, left, invoke, menus, nativeMenu = false, onLanguage }) {
   const english = () => {
     const lang = document.documentElement.lang || (() => { try { return new URLSearchParams(window.location.search).get("locale") || new URLSearchParams(window.location.search).get("lang") || localStorage.getItem("aichat.language") || navigator.language; } catch { return ""; } })();
     return /^en(?:[-_]|$)/i.test(lang || "");
   };
   const labels = { file: "File", edit: "Edit", view: "View", help: "Help",
+    "bumi-classroom": "Virtual Classroom…",
     "bumi-control": "Bumi Robot…",
     "new-chat": "New chat", "open-folder": "Open folder…", reload: "Reload", "check-updates": "Check for updates…", "toggle-login": "Launch at login", quit: "Quit",
     undo: "Undo", redo: "Redo", cut: "Cut", copy: "Copy", paste: "Paste", "select-all": "Select all", "remote-voice": "Remote voice input…",
@@ -27,6 +28,7 @@ export function mountDesktopMenus({ host, shadow, left, invoke, menus, nativeMen
   };
   const updateChrome = () => {
     syncNativeMenu();
+    onLanguage?.(english());
     for (const button of buttons) button.textContent = translate(button.dataset.menuId, menus.find(menu => menu.id === button.dataset.menuId)?.label || "");
     const title = shadow.querySelector(".title");
     if (title) title.textContent = english() ? "KeepWork Second Brain" : "KeepWork 第二大脑";
@@ -153,7 +155,10 @@ export function mountDesktopMenus({ host, shadow, left, invoke, menus, nativeMen
   const activate = id => {
     // Native editing commands must see the input/selection that opened Edit.
     close(true);
-    void invoke("desktop_run_menu_command", { id }).catch(() => {});
+    const result = ["remote-voice", "bumi-control", "bumi-classroom"].includes(id)
+      ? invoke("desktop_run_menu_command", { id, showMembershipError: true })
+      : invoke("desktop_run_menu_command", { id });
+    void result.catch(() => {});
   };
 
   const checkedState = item => {

@@ -55,6 +55,7 @@ pub struct AppCore {
     pub(super) pet_approval_return: Mutex<Option<super::pet_approval::ReturnTicket>>,
     pub pet_audio: Arc<pet_audio::PetAudioRelay>,
     pub remote_voice: Arc<crate::remote_voice::RemoteVoice>,
+    pub(super) membership: super::membership::Membership,
     pub(super) remote_demo: super::remote_demo::Capture,
     pub pet_menu: pet_menu::Session,
     #[cfg(target_os = "macos")]
@@ -66,6 +67,9 @@ pub struct AppCore {
     pub zoom: Mutex<f64>,
     pub signed_in: AtomicBool,
     pub quitting: AtomicBool,
+    /// Hiding a focused pet lets the OS activate main. That one Focused event
+    /// belongs to the hide and must not restore the pet.
+    pub pet_hide_handoff: AtomicBool,
     /// Instance takeover exits must not also replace the application bundle.
     pub replacing_instance: AtomicBool,
     pub channels: Mutex<Vec<ChannelStatus>>,

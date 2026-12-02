@@ -4,8 +4,28 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const vm = require('node:vm');
 const { remoteVoice, auditLegacyCef } = require('../scripts/cef-remote-voice.cjs');
 const { packageCef, verifyEnvelope } = require('../scripts/cef-release.cjs');
+
+test('CEF remote voice reads only the trusted top-level Keepwork login for native verification', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../windows/cef-host/remote_voice_membership.h'), 'utf8');
+  const script = source.match(/kReadVoiceLogin\[\] = R"JS\(([\s\S]*?)\)JS";/)[1];
+  const readLogin = (entry, sdk, top = true) => {
+    const window = { keepwork: sdk };
+    window.top = top ? window : {};
+    return vm.runInNewContext(script, { window, location: new URL(entry), URL });
+  };
+  const entry = 'https://keepwork.com/chat';
+  const sdk = { token: 'fixture-login', baseURL: 'https://api.keepwork.com/core/v0', user: { vip: 0 } };
+  assert.equal(readLogin(entry, sdk), sdk.token);
+  assert.equal(readLogin(entry, sdk, false), null);
+  assert.equal(readLogin('https://keepwork.com/login', sdk), null);
+  assert.equal(readLogin('https://example.com/chat', sdk), null);
+  assert.equal(readLogin(entry, { ...sdk, baseURL: 'https://example.com/core/v0' }), null);
+  assert.equal(readLogin(entry, { ...sdk, token: 'x'.repeat(8193) }), null);
+  assert.equal(readLogin(entry, { user: { vip: true } }), null);
+});
 
 // Complete section-backed PE fixture, not a runnable Windows executable.
 function pe(major = 6, minor = 1, machine = 0x8664) {

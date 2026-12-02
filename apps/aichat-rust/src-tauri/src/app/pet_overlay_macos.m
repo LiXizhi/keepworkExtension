@@ -7,6 +7,11 @@
 #include <time.h>
 #include <stdint.h>
 
+void keepwork_show_pet_without_activation(void *window) {
+    NSWindow *pet = (__bridge NSWindow *)window;
+    [pet orderFrontRegardless];
+}
+
 bool keepwork_pet_is_presented(void *window) {
     NSWindow *pet = (__bridge NSWindow *)window;
     __block bool presented = false;

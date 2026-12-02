@@ -9,7 +9,7 @@ use super::pet_audio_host::stop_pet_audio;
 use super::pet_host::{ensure_pet_window, hide_pet_window};
 use super::platform::open_in_system_browser;
 use super::state::AppCore;
-use super::updates_window::{broadcast_update_status, open_updates_window};
+use super::updates_window::{broadcast_update_status, check_for_updates, open_updates_window};
 use crate::menu::{canonical_host_command, is_allowed_page_command};
 use crate::pet_menu;
 use crate::runtime::MCP_PORT;
@@ -27,12 +27,13 @@ use tauri::{
     AppHandle, Manager,
 };
 
-/// 退出桌面端：关闭原生终端、停止两个受管 Runtime 后退出进程
-/// （托盘「完全退出」与菜单「退出」共用）。
-fn quit_desktop(app: &AppHandle, core: &Arc<AppCore>) {
+/// 关闭桌面资源并退出。手动退出和更新交接共用此流程。
+pub(super) fn quit_desktop(app: &AppHandle, core: &AppCore) {
+    if core.quitting.swap(true, Ordering::Relaxed) {
+        return;
+    }
     core.remote_voice.shutdown();
     stop_pet_audio(app, core, None, "应用正在退出", false);
-    core.quitting.store(true, Ordering::Relaxed);
     core.terminals.close_all();
     core.mcp_supervisor.stop();
     core.local_model_supervisor.stop();
@@ -141,12 +142,16 @@ pub async fn execute_host_command(
     app: &AppHandle,
     core: &Arc<AppCore>,
     id: &str,
+    connect_device: bool,
 ) -> Result<(), String> {
     let id = canonical_host_command(id).unwrap_or(id);
     // 原生菜单/托盘也可能投递页面命令，这里统一转发给 AIChat 页面。
     if is_allowed_page_command(id) {
         broadcast_to_main(app, "menu-message", &json!({ "type": "command", "id": id }));
         return Ok(());
+    }
+    if matches!(id, "remote-voice" | "bumi-classroom" | "bumi-control") {
+        core.membership.refresh(app, core).await.require()?;
     }
     match id {
         "open-folder" => {
@@ -160,8 +165,9 @@ pub async fn execute_host_command(
         }
         "close-window" => dismiss_main_window(app, core, DismissAction::Close),
         "reload" => reload_main_window(app, core),
-        "remote-voice" => super::remote_voice_host::open_remote_voice_window(app),
-        "bumi-control" => super::bumi::open(app).await?,
+        "remote-voice" => super::remote_voice_host::open_remote_voice_window(app, connect_device)?,
+        "bumi-classroom" => super::bumi::simulator::open(app).await?,
+        "bumi-control" => super::bumi::open(app, connect_device).await?,
         "fullscreen" => {
             core.pet_approval_return.lock().unwrap().take();
             if let Some(win) = app.get_webview_window("main") {
@@ -180,13 +186,7 @@ pub async fn execute_host_command(
             if !next.pet_visible {
                 hide_pet_window(app, core);
             } else {
-                let main_visible = app
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(true);
-                if !main_visible {
-                    ensure_pet_window(app, core, true);
-                }
+                ensure_pet_window(app, core, true);
             }
         }
         "toggle-login" => {
@@ -213,11 +213,7 @@ pub async fn execute_host_command(
             let app_clone = app.clone();
             let core_clone = Arc::clone(core);
             tauri::async_runtime::spawn(async move {
-                let _ = core_clone
-                    .updates
-                    .check_all(&core_clone.mcp_supervisor)
-                    .await;
-                broadcast_update_status(&app_clone, &core_clone);
+                let _ = check_for_updates(&app_clone, &core_clone).await;
             });
         }
         "open-keepwork" => {
@@ -300,6 +296,7 @@ pub(super) fn setup_native_menu_and_tray(
         MenuItem::with_id(app, "help:check-updates", "检查更新…", true, None::<&str>)?;
     let remote_voice =
         MenuItem::with_id(app, "remote-voice", "遥控器语音输入…", true, None::<&str>)?;
+    let classroom = MenuItem::with_id(app, "bumi-classroom", "虚拟教室…", true, None::<&str>)?;
     let bumi = MenuItem::with_id(app, "bumi-control", "Bumi 机器人…", true, None::<&str>)?;
     let tray_version = MenuItem::with_id(
         app,
@@ -321,6 +318,7 @@ pub(super) fn setup_native_menu_and_tray(
             &new_chat,
             &open_settings,
             &remote_voice,
+            &classroom,
             &bumi,
             &sep4,
             &open_folder,
@@ -376,7 +374,7 @@ pub(super) fn setup_native_menu_and_tray(
             let app_clone = app_handle.clone();
             let core_clone = Arc::clone(&core_for_menu);
             tauri::async_runtime::spawn(async move {
-                if let Err(err) = execute_host_command(&app_clone, &core_clone, &id).await {
+                if let Err(err) = execute_host_command(&app_clone, &core_clone, &id, false).await {
                     if !err.starts_with("Unsupported menu command:") {
                         eprintln!("menu command {id} failed: {err}");
                         show_host_error(&app_clone, &err);
@@ -590,6 +588,13 @@ pub(super) fn setup_mac_native_menu(
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(
                 app,
+                "bumi-classroom",
+                mac_menu_text(language, "虚拟教室…"),
+                true,
+                None::<&str>,
+            )?,
+            &MenuItem::with_id(
+                app,
                 "bumi-control",
                 mac_menu_text(language, "Bumi 机器人…"),
                 true,
@@ -629,7 +634,7 @@ pub(super) fn setup_mac_native_menu(
     Ok(())
 }
 
-fn show_host_error(app: &AppHandle, message: &str) {
+pub(super) fn show_host_error(app: &AppHandle, message: &str) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     app.dialog()
         .message(message)

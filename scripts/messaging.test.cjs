@@ -25,18 +25,18 @@ const message = (id='1', conversation='dm', sender='sender') => ({type:'user_im_
 function fixture(t, channel = 'dingtalk') {
     const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'keepwork-messaging-test-'))); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
     const root=path.join(dir,'brain');fs.mkdirSync(path.join(root,'public'),{recursive:true});fs.writeFileSync(path.join(root,'public','lesson.md'),'课程学习计划：先读教材，再练习。');
-    const historyCalls=[]; const logins=[], exits=[], events=[], sent=[], cards=[], updates=[], pending=[]; let historyResponse={success:true,result:{conversationMessagesList:[],hasMore:false}}; let remoteRows=null, contextError=false, answerText='课程学习答案'; let conflict=false, idleSubscriptions=false, failure=false, active=0, max=0, connectionFailures=0, statusChecks=0, deferAbort=false, sendHook;
+    const historyCalls=[]; const logins=[], exits=[], events=[], sent=[], cards=[], updates=[], pending=[]; let historyResponse={success:true,result:{conversationMessagesList:[],hasMore:false}}; let remoteRows=null, contextError=false, answerText='课程学习答案'; let conflict=false, failure=false, active=0, max=0, connectionFailures=0, statusChecks=0, deferAbort=false, sendHook;
     class BeforeSubmission extends Error {}
     const serviceModule=load('messaging',{
         './messagingFeishu':{feishuContext:load('messagingFeishu').feishuContext,feishuConversation:async(_r,_p,target)=>{if(contextError)throw Error('history unavailable');return structuredClone(remoteRows || [target]);},feishuIdentity:async()=>({id:'corp:user',self:'owner'}),pollFeishu:async(_r,_p,_f,event)=>{events.push(event);return()=>{};},FeishuDelivery:class{async create(){cards.push('created');return 'test-card';}async send(...args){sent.push(args);}}},
         './aichatPresence':{latestAichatClient:()=>null,latestAichatBrainRoot:()=>root},
-        './messagingDingtalk':{hasLiveConsumers:load('messagingDingtalk').hasLiveConsumers,dingtalkConversation:async(_r,_p,target)=>{if(contextError)throw Error('history unavailable');return structuredClone(remoteRows || [target]);},loginDws:async(root,profile)=>{logins.push({root,profile});},dws:async(args)=>{if(args[0]==='chat'&&args[1]==='message'&&args[2]==='list-all'){historyCalls.push(args);return typeof historyResponse==='function'?historyResponse(args):historyResponse;}statusChecks++;if(connectionFailures-->0)throw Error('temporary connection reset');if(args[0]==='profile')return {currentProfile:'corp:user',profiles:[{corpId:'corp',userId:'user'}]};return {identity:{corp_id:'corp',user_id:'user',open_dingtalk_id:'owner'},bus:{live:{consumers:conflict?[{}]:[]}},subscriptions:idleSubscriptions?[{subscribe_id:'subId-fixture',event_key:'user_im_message_receive_at',status:'active'}]:[]};},listenDws:async(_r,_p,_c,event,exit)=>{events.push(event);exits.push(exit);return()=>{};},DingTalkDelivery:class{async create(){cards.push('created');return 'test-card';}async update(...args){updates.push(args);}async send(...args){sent.push(args);await sendHook?.();}}},
+        './messagingDingtalk':{dingtalkConversation:async(_r,_p,target)=>{if(contextError)throw Error('history unavailable');return structuredClone(remoteRows || [target]);},loginDws:async(root,profile)=>{logins.push({root,profile});},dws:async(args)=>{if(args[0]==='chat'&&args[1]==='message'&&args[2]==='list-all'){historyCalls.push(args);return typeof historyResponse==='function'?historyResponse(args):historyResponse;}statusChecks++;if(connectionFailures-->0)throw Error('temporary connection reset');if(args[0]==='profile')return {currentProfile:'corp:user',profiles:[{corpId:'corp',userId:'user'}]};return {identity:{corp_id:'corp',user_id:'user',open_dingtalk_id:'owner'},bus:{live:{consumers:conflict?[{}]:[]}}};},listenDws:async(_r,_p,_c,event,exit)=>{events.push(event);exits.push(exit);return()=>{};},DingTalkDelivery:class{async create(){cards.push('created');return 'test-card';}async update(...args){updates.push(args);}async send(...args){sent.push(args);await sendHook?.();}}},
         './messagingExecutor':{BeforeSubmission,messagingExecutorChoice:()=>({backend:'copilot',model:''}),restrictedCliAnswer:async()=>{throw new BeforeSubmission();},MessagingWorkers:class{answer(input,signal,_login,executeTool){active++;max=Math.max(max,active);return new Promise((resolve,reject)=>{const end=()=>{active--;failure?reject(Error('unknown')):resolve(answerText);};const fail=error=>{active--;reject(error);};pending.push({input,end,fail,executeTool});signal.addEventListener('abort',()=>{if(!deferAbort)fail(Error('cancelled'));},{once:true});});}close(){}}},
     });
     const createService=()=>{const instance=new serviceModule.MessagingService(path.join(dir,'state'),8089);instance.nicknameReader=async()=>({nickname:'',name:'Owner'});t.after(()=>instance.close());return instance;};
     const service=createService();
     const binding=service.configure({channel,root,profile:'corp:user',config:{...policy.defaultMessageConfig(),knowledge:['public']},prompt:policy.DEFAULT_PROMPT});
-    return {historyCalls,set historyResponse(v){historyResponse=v;},set remoteRows(v){remoteRows=v;},set contextError(v){contextError=v;},set answerText(v){answerText=v;},set deferAbort(v){deferAbort=v;},set sendHook(v){sendHook=v;},service,createService,binding,root,events,exits,logins,sent,pending,updates,cards,get statusChecks(){return statusChecks;},set connectionFailures(v){connectionFailures=v;},get max(){return max;},set conflict(v){conflict=v;},set idleSubscriptions(v){idleSubscriptions=v;},set failure(v){failure=v;}};
+    return {historyCalls,set historyResponse(v){historyResponse=v;},set remoteRows(v){remoteRows=v;},set contextError(v){contextError=v;},set answerText(v){answerText=v;},set deferAbort(v){deferAbort=v;},set sendHook(v){sendHook=v;},service,createService,binding,root,events,exits,logins,sent,pending,updates,cards,get statusChecks(){return statusChecks;},set connectionFailures(v){connectionFailures=v;},get max(){return max;},set conflict(v){conflict=v;},set failure(v){failure=v;}};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
@@ -115,11 +115,6 @@ test('parallelism and queue caps reject overflow',async t=>{
 });
 test('existing consumer is not stolen, and start failure is visible',async t=>{
     const f=fixture(t);f.conflict=true;await assert.rejects(f.service.start(f.binding.id),/已有个人消息桥/);assert.equal(f.events.length,0);assert.equal(f.service.view(f.binding.id).status,'reconnecting');
-});
-test('idle subscription rows are reused instead of blocking a new listener',async t=>{
-    const f=fixture(t);f.idleSubscriptions=true;await f.service.start(f.binding.id);
-    const view=f.service.view(f.binding.id);
-    assert.equal(view.status,'listening');assert.equal(view.error,'');assert.equal(f.events.length,1);
 });
 test('invalid manually edited rules pause reception; no prompt is run',async t=>{
     const f=fixture(t);await f.service.start(f.binding.id);fs.writeFileSync(path.join(f.root,policy.RULE_DIR,'config.json'),'{broken');f.events[0](message());await tick();assert.equal(f.pending.length,0);assert.equal(f.service.view(f.binding.id).status,'error');
@@ -1630,4 +1625,139 @@ test('manual refresh and live messages preserve identical IDs in different conve
  assert.deepEqual(rows.filter(m=>m.id==='shared-id').map(m=>m.conversation).sort(),['dm','other']);
  assert.deepEqual(rows.filter(m=>m.id==='self-shared').map(m=>m.conversation).sort(),['dm','other']);
  assert.equal(f.pending.length,0);assert.equal(f.sent.length,0);
+});
+
+test('explicit DingTalk connect clears stale remote IM subscriptions when no local consumer is running', async t => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keepwork-messaging-stale-')));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const root = path.join(dir, 'brain');
+    fs.mkdirSync(path.join(root, 'public'), { recursive: true });
+    let consumers = [];
+    let busEntry = { state: 'not_running', holder_pid: 0 };
+    let subscriptions = [
+        { subscribe_id: 'subId-group-all', event_key: 'user_im_message_receive_group_all', status: 'active' },
+        { subscribe_id: 'subId-o2o', event_key: 'user_im_message_receive_o2o_all', status: 'active' },
+        { subscribe_id: 'subId-at', event_key: 'user_im_message_receive_at', status: 'active' },
+        { subscribe_id: 'subId-cal', event_key: 'user_calendar_event_changed', status: 'active' },
+    ];
+    const stopped = [];
+    let listens = 0;
+    const serviceModule = load('messaging', {
+        './messagingFeishu': { feishuContext: load('messagingFeishu').feishuContext, feishuConversation: async () => [], feishuIdentity: async () => ({ id: 'corp:user', self: 'owner' }), pollFeishu: async () => () => {}, FeishuDelivery: class {} },
+        './aichatPresence': { latestAichatClient: () => null, latestAichatBrainRoot: () => root },
+        './messagingDingtalk': {
+            dingtalkConversation: async () => [],
+            loginDws: async () => {},
+            dws: async args => {
+                if (args[0] === 'event' && args[1] === 'status') {
+                    return {
+                        identity: { corp_id: 'corp', user_id: 'user', open_dingtalk_id: 'owner' },
+                        bus: consumers === null ? { entry: busEntry } : { entry: busEntry, live: { consumers } },
+                        subscriptions: structuredClone(subscriptions),
+                    };
+                }
+                if (args[0] === 'event' && args[1] === 'stop') {
+                    stopped.push(args);
+                    subscriptions = subscriptions.filter(s => s.subscribe_id !== args[2]);
+                    return { ok: true };
+                }
+                if (args[0] === 'profile') return { currentProfile: 'corp:user', profiles: [{ corpId: 'corp', userId: 'user' }] };
+                return { success: true, result: { conversationMessagesList: [], hasMore: false } };
+            },
+            listenDws: async () => { listens++; return () => {}; },
+            DingTalkDelivery: class {},
+        },
+        './messagingExecutor': { BeforeSubmission: class extends Error {}, messagingExecutorChoice: () => ({ backend: 'copilot', model: '' }), restrictedCliAnswer: async () => '', MessagingWorkers: class { close() {} } },
+    });
+    const service = new serviceModule.MessagingService(path.join(dir, 'state'), 8089);
+    t.after(() => service.close());
+    const binding = service.configure({ channel: 'dingtalk', root, profile: 'corp:user', config: policy.defaultMessageConfig(), prompt: policy.DEFAULT_PROMPT });
+
+    // Passive resume/reconnect does not delete remote subscriptions.
+    await assert.rejects(service.start(binding.id, { clearStaleSubscriptions: false }), /已有个人消息桥/);
+    assert.equal(stopped.length, 0);
+    assert.equal(listens, 0);
+
+    // Active local consumer is never displaced even on explicit connect.
+    consumers = [{ id: 'foreign' }];
+    await assert.rejects(service.start(binding.id), /已有个人消息桥/);
+    assert.equal(stopped.length, 0);
+    assert.equal(listens, 0);
+
+    // Running local bus without live consumer list is treated conservatively as occupied.
+    consumers = null;
+    busEntry = { state: 'running', holder_pid: 4242 };
+    await assert.rejects(service.start(binding.id), /已有个人消息桥/);
+    assert.equal(stopped.length, 0);
+
+    // With an orphan local bus (dead holder_pid), explicit connect clears only stale IM subscriptions and preserves calendar subscription.
+    busEntry = { state: 'orphan', holder_pid: 21168 };
+    await service.start(binding.id);
+    assert.deepEqual(stopped.map(args => args[2]), ['subId-group-all', 'subId-o2o', 'subId-at']);
+    assert.ok(stopped.every(args => args.includes('--profile') && args.includes('corp:user') && args.includes('--yes')));
+    assert.deepEqual(subscriptions.map(s => s.subscribe_id), ['subId-cal']);
+    assert.equal(service.view(binding.id).status, 'listening');
+    assert.equal(listens, 1);
+
+    // Unidentified or unsafe subscription IDs are never deleted and remain blocking.
+    service.stop(binding.id);
+    subscriptions = [{ subscribe_id: '--all', event_key: 'user_im_message_receive_at', status: 'active' }];
+    await assert.rejects(service.start(binding.id), /已有个人消息桥/);
+    assert.equal(stopped.length, 3);
+});
+
+test('explicit DingTalk connect converges across partial stop failure and transient listener startup failure in one click', async t => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keepwork-messaging-converge-')));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const root = path.join(dir, 'brain');
+    fs.mkdirSync(path.join(root, 'public'), { recursive: true });
+    let subscriptions = [
+        { subscribe_id: 'subId-1', event_key: 'user_im_message_receive_at', status: 'active' },
+        { subscribe_id: 'subId-2', event_key: 'user_im_message_receive_o2o_all', status: 'active' },
+    ];
+    let stopCalls = 0, listenAttempts = 0;
+    const serviceModule = load('messaging', {
+        './messagingFeishu': { feishuContext: load('messagingFeishu').feishuContext, feishuConversation: async () => [], feishuIdentity: async () => ({ id: 'corp:user', self: 'owner' }), pollFeishu: async () => () => {}, FeishuDelivery: class {} },
+        './aichatPresence': { latestAichatClient: () => null, latestAichatBrainRoot: () => root },
+        './messagingDingtalk': {
+            dingtalkConversation: async () => [],
+            loginDws: async () => {},
+            dws: async args => {
+                if (args[0] === 'event' && args[1] === 'status') {
+                    return {
+                        identity: { corp_id: 'corp', user_id: 'user', open_dingtalk_id: 'owner' },
+                        bus: { entry: { state: 'orphan', holder_pid: 9999 } },
+                        subscriptions: structuredClone(subscriptions),
+                    };
+                }
+                if (args[0] === 'event' && args[1] === 'stop') {
+                    stopCalls++;
+                    // Simulate transient stop failure on the second subscription in pass 1.
+                    if (stopCalls === 2) throw new Error('temporary dingtalk api timeout');
+                    subscriptions = subscriptions.filter(s => s.subscribe_id !== args[2]);
+                    return { ok: true };
+                }
+                return { success: true, result: { conversationMessagesList: [], hasMore: false } };
+            },
+            listenDws: async () => {
+                listenAttempts++;
+                if (listenAttempts === 1) {
+                    // Simulate a transient bus handshake exit that leaves a leaked subscription behind.
+                    subscriptions = [{ subscribe_id: 'subId-leaked', event_key: 'user_im_message_receive_at', status: 'active' }];
+                    throw new Error('DWS listener exited before ready');
+                }
+                return () => {};
+            },
+            DingTalkDelivery: class {},
+        },
+        './messagingExecutor': { BeforeSubmission: class extends Error {}, messagingExecutorChoice: () => ({ backend: 'copilot', model: '' }), restrictedCliAnswer: async () => '', MessagingWorkers: class { close() {} } },
+    });
+    const service = new serviceModule.MessagingService(path.join(dir, 'state'), 8089);
+    t.after(() => service.close());
+    const binding = service.configure({ channel: 'dingtalk', root, profile: 'corp:user', config: policy.defaultMessageConfig(), prompt: policy.DEFAULT_PROMPT });
+
+    await service.start(binding.id);
+    assert.equal(service.view(binding.id).status, 'listening');
+    assert.equal(listenAttempts, 2);
+    assert.equal(subscriptions.length, 0);
 });

@@ -265,6 +265,7 @@ fn core(profile: &Path, fixture: &Fixture) -> Result<Arc<AppCore>, String> {
         pet_approval_return: Mutex::new(None),
         pet_audio: Arc::new(crate::pet_audio::PetAudioRelay::default()),
         remote_voice: Arc::new(crate::remote_voice::RemoteVoice::new(profile)),
+        membership: Default::default(),
         remote_demo: Default::default(),
         pet_menu: crate::pet_menu::Session::default(),
         dev_server: Mutex::new(None),
@@ -273,6 +274,7 @@ fn core(profile: &Path, fixture: &Fixture) -> Result<Arc<AppCore>, String> {
         zoom: Mutex::new(1.0),
         signed_in: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
+        pet_hide_handoff: AtomicBool::new(false),
         #[cfg(target_os = "macos")]
         pet_home_overlay: Mutex::new(None),
         replacing_instance: AtomicBool::new(false),
@@ -526,13 +528,13 @@ fn check_temporary_pet_hide(app: &AppHandle, core: &AppCore) -> Result<(), Strin
 
     main_window::toggle_remote_home(app);
     let native = main.ns_window().map_err(|e| e.to_string())?;
+    // Returning to the chat restores a temporarily hidden pet as well.
     if !main.is_visible().map_err(|e| e.to_string())?
         || main.is_minimized().map_err(|e| e.to_string())?
-        || pet.is_visible().map_err(|e| e.to_string())?
+        || !pet.is_visible().map_err(|e| e.to_string())?
         || !unsafe { keepwork_startup_smoke_main_intact(native) }
-        || pet_host::route_remote_back(app)?
     {
-        return Err("Home from temporary hide failed to restore the retained main document".into());
+        return Err("Home from temporary hide failed to restore the chat with its pet".into());
     }
     main_window::toggle_remote_home(app);
     if main.is_visible().map_err(|e| e.to_string())?
@@ -641,7 +643,7 @@ async fn minimize_to_pet(app: &AppHandle, fixture: &FixtureState) -> Result<(), 
             .await?;
             let (presentation, main_visible, main_minimized, pet_visible) = state;
             let expected = if home_presses == 2 {
-                presentation == Presentation::Main && main_visible && !main_minimized && !pet_visible
+                presentation == Presentation::Main && main_visible && !main_minimized && pet_visible == enabled
             } else if enabled {
                 presentation == Presentation::Hidden && !main_visible && pet_visible
             } else {
@@ -705,7 +707,10 @@ async fn wait_for_restored_main(app: &AppHandle, require_focus: bool) -> Result<
                 unsafe { keepwork_startup_smoke_document_focused(native) }))
         }).await?;
         let (presentation, visible, minimized, pet, intact, focused) = state;
-        if presentation == Presentation::Main && visible && !minimized && !pet && intact && (!require_focus || focused) {
+        if presentation == Presentation::Main && visible && !minimized
+            && pet == app.state::<Arc<AppCore>>().settings().pet_visible
+            && intact && (!require_focus || focused)
+        {
             return Ok(());
         }
         if Instant::now() >= deadline { return Err(format!("Main restore timed out: {state:?}")); }
@@ -719,14 +724,9 @@ async fn dock_reopen(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
     remote_ui(app, |app, core| {
         core.update_settings(|s| s.pet_visible = true);
         pet_host::ensure_pet_window(app, core, true);
-        let snapshot = core.pet.set_expanded(true);
-        if pet_host::temporarily_hide_pet(app, core, &snapshot["context"], true).is_ok() {
-            return Err("A delayed pet show made the pet actionable over the restored chat".into());
-        }
+        core.pet.set_expanded(true);
         let main = app.get_webview_window("main").ok_or("Missing main window")?;
-        let pet = app.get_webview_window("pet").ok_or("Missing pet window")?;
-        if pet.is_visible().map_err(|e| e.to_string())?
-            || !main.is_visible().map_err(|e| e.to_string())?
+        if !main.is_visible().map_err(|e| e.to_string())?
             || main.is_minimized().map_err(|e| e.to_string())?
             || core.page_connection.lock().unwrap().presentation() != Presentation::Main
             || !core.settings().pet_visible
@@ -735,7 +735,8 @@ async fn dock_reopen(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
         }
         Ok(())
     }).await?;
-    println!("{}", json!({"case":"late-pet-show-after-main-restore"}));
+    wait_for_restored_main(app, false).await?;
+    println!("{}", json!({"case":"pet-remains-visible-after-main-restore"}));
 
     for (pet_enabled, temporary_hide) in [(true, true), (true, false), (false, false)] {
         remote_ui(app, move |_, core| {
@@ -840,7 +841,7 @@ async fn pet_approval(app: &AppHandle, fixture: &FixtureState) -> Result<(), Str
         let native = main.ns_window().map_err(|e| e.to_string())?;
         if !main.is_visible().map_err(|e| e.to_string())?
             || main.is_minimized().map_err(|e| e.to_string())?
-            || pet.is_visible().map_err(|e| e.to_string())?
+            || !pet.is_visible().map_err(|e| e.to_string())?
             || !core.settings().pet_visible
             || !unsafe { keepwork_startup_smoke_main_intact(native) }
             || !unsafe { keepwork_startup_smoke_document_focused(native) }
@@ -1026,9 +1027,6 @@ async fn check_home_windows(app: &AppHandle, enabled: bool, returning_to_main: b
             let pet_visible = pet.map(|w| w.is_visible()).transpose().map_err(|e| e.to_string())?.unwrap_or(false);
             let minimized = main.is_minimized().map_err(|e| e.to_string())?;
             let main_visible = main.is_visible().map_err(|e| e.to_string())? && !minimized;
-            if main_visible && pet_visible {
-                return Err("Home presented the standalone pet over the full chat window".into());
-            }
             if core.pet_home_overlay.lock().unwrap().is_some() {
                 return Err("Home treated its own chat window as an external overlay target".into());
             }
@@ -1038,7 +1036,7 @@ async fn check_home_windows(app: &AppHandle, enabled: bool, returning_to_main: b
             Ok((main_visible, minimized, pet_visible, core.settings().pet_visible))
         }).await?;
         let (main, minimized, pet, setting) = actual;
-        if main == returning_to_main && pet == (enabled && !returning_to_main)
+        if main == returning_to_main && pet == enabled
             && (returning_to_main || enabled || minimized) && setting == enabled {
             return Ok(());
         }
@@ -1080,7 +1078,7 @@ async fn zoomed_home(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
             }).await?;
             check_home_windows(app, enabled, returning_to_main).await?;
         }
-        println!("{}", json!({"case":"zoomed-main-home-exclusive","petEnabled":enabled}));
+        println!("{}", json!({"case":"zoomed-main-home-shared","petEnabled":enabled}));
     }
     remote_ui(app, |app, _| {
         app.get_webview_window("main").ok_or("Missing main window")?
@@ -1105,13 +1103,122 @@ async fn zoomed_home(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
         Ok(())
     }).await?;
     check_home_windows(app, true, true).await?;
-    println!("{}", json!({"case":"native-fullscreen-home-and-open-exclusive"}));
+    println!("{}", json!({"case":"native-fullscreen-home-and-open-shared"}));
     if fixture.entries.load(Ordering::Relaxed) != entries { return Err("Home reloaded the retained main document".into()); }
     println!("startup-smoke: OK (real zoomed Tauri main, remote Home dispatch)");
     Ok(())
 }
 
-async fn exercise(app: AppHandle, fixture: Arc<FixtureState>, home_overlay: bool) -> Result<(), String> {
+async fn wait_for_pet_focus(
+    app: &AppHandle,
+    main_focused: bool,
+    pet_visible: bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut settled = None;
+    loop {
+        let state = ui(app, |app, core| {
+            let main = app.get_webview_window("main").ok_or("Missing main window")?;
+            let target = app.get_webview_window("focus-target").ok_or("Missing focus target")?;
+            let pet = app.get_webview_window("pet");
+            let native = main.ns_window().map_err(|e| e.to_string())?;
+            if !main.is_visible().map_err(|e| e.to_string())?
+                || main.is_minimized().map_err(|e| e.to_string())?
+                || core.page_connection.lock().unwrap().presentation() != Presentation::Main
+                || !unsafe { keepwork_startup_smoke_main_intact(native) }
+            {
+                return Err("Focus switching disturbed the retained main window".into());
+            }
+            Ok((
+                main.is_focused().map_err(|e| e.to_string())?,
+                target.is_focused().map_err(|e| e.to_string())?,
+                pet.as_ref().map_or(Ok(false), |pet| pet.is_visible()).map_err(|e| e.to_string())?,
+                pet.as_ref().map_or(Ok(false), |pet| pet.is_focused()).map_err(|e| e.to_string())?,
+            ))
+        }).await?;
+        if state == (main_focused, !main_focused, pet_visible, false) {
+            // Check the settled state after the deferred focus handler has run.
+            if settled.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250) {
+                return Ok(());
+            }
+        } else {
+            settled = None;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Expected main focus={main_focused} and pet visibility={pet_visible}. \
+                 Observed {state:?} (main focus, target focus, pet visibility, pet focus)"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn exercise_pet_focus(app: &AppHandle) -> Result<(), String> {
+    ui(app, |app, _| {
+        let url = "about:blank".parse::<url::Url>().map_err(|e| e.to_string())?;
+        WebviewWindowBuilder::new(app, "focus-target", WebviewUrl::External(url))
+            .title("Isolated focus target")
+            .inner_size(360.0, 240.0)
+            .focused(false)
+            .visible(false)
+            .build()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }).await?;
+    wait_for_pet_focus(app, true, false).await?;
+    for enabled in [true, true, false] {
+        ui(app, move |app, core| {
+            core.update_settings(|settings| settings.pet_visible = enabled);
+            pet_host::sync_pet_visibility(app, core);
+            let target = app.get_webview_window("focus-target").ok_or("Missing focus target")?;
+            target.show().and_then(|_| target.set_focus()).map_err(|e| e.to_string())
+        }).await?;
+        wait_for_pet_focus(app, false, enabled).await?;
+        ui(app, |app, _| {
+            app.get_webview_window("main").ok_or("Missing main window")?
+                .set_focus().map_err(|e| e.to_string())
+        }).await?;
+        wait_for_pet_focus(app, true, enabled).await?;
+        println!("{}", json!({"case": "main-window-focus-pet", "petEnabled": enabled}));
+    }
+    // A remote Back hides the pet without clearing the preference. Switching
+    // away keeps it hidden; only a return to the chat shows it again.
+    ui(app, |app, core| {
+        core.update_settings(|settings| settings.pet_visible = true);
+        pet_host::sync_pet_visibility(app, core);
+        Ok(())
+    }).await?;
+    wait_for_pet_focus(app, true, true).await?;
+    for (main_focused, pet_visible) in [(false, false), (true, true), (false, false), (true, true)] {
+        if !main_focused {
+            ui(app, |app, core| {
+                let snapshot = core.pet.set_expanded(true);
+                pet_host::temporarily_hide_pet(app, core, &snapshot["context"], true)
+            }).await?;
+        }
+        ui(app, move |app, _| {
+            if main_focused {
+                app.get_webview_window("main").ok_or("Missing main window")?
+                    .set_focus().map_err(|e| e.to_string())
+            } else {
+                let target = app.get_webview_window("focus-target").ok_or("Missing focus target")?;
+                target.show().and_then(|_| target.set_focus()).map_err(|e| e.to_string())
+            }
+        }).await?;
+        wait_for_pet_focus(app, main_focused, pet_visible).await?;
+    }
+    println!("{}", json!({"case": "main-window-focus-restores-hidden-pet"}));
+    println!("startup-smoke: OK (real AppKit window focus + desktop pet)");
+    Ok(())
+}
+
+async fn exercise(
+    app: AppHandle,
+    fixture: Arc<FixtureState>,
+    home_overlay: bool,
+    pet_focus: bool,
+) -> Result<(), String> {
     wait_count(&fixture.statuses, 1, "private status IPC").await?;
     wait_count(&fixture.retries, 1, "coalesced private retry IPC").await?;
     wait_view(
@@ -1163,6 +1270,7 @@ async fn exercise(app: AppHandle, fixture: Arc<FixtureState>, home_overlay: bool
     wait_view(&app, "first-screen-marker-awaits-css", Phase::Connecting, false, None, 2).await?;
     wait_view(&app, "foreground-ready", Phase::Ready, true, Some(false), 8).await?;
 
+    if pet_focus { return exercise_pet_focus(&app).await; }
     if home_overlay { return zoomed_home(&app, &fixture).await; }
 
     let card_url = ui(&app, |app, core| {
@@ -1355,8 +1463,10 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
         let mut context = tauri::generate_context!(test = true);
         context.config_mut().build.dev_url = Some(fixture.origin.parse().unwrap());
         let home_overlay = std::env::args().any(|arg| arg == "--home-overlay");
+        let pet_focus = std::env::args().any(|arg| arg == "--pet-focus");
+        let foreground = home_overlay || pet_focus;
         let app = tauri::Builder::default()
-            .activate_ignoring_other_apps(home_overlay)
+            .activate_ignoring_other_apps(foreground)
             .enable_macos_default_menu(false)
             .manage(core)
             .manage(super::screenshot::ScreenshotAccess::default())
@@ -1375,8 +1485,8 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
             ])
             .setup(move |app| {
                 let handle = app.handle().clone();
-                handle.set_activation_policy(if home_overlay { tauri::ActivationPolicy::Regular } else { tauri::ActivationPolicy::Accessory })?;
-                if !home_overlay && !unsafe { keepwork_startup_smoke_passive_application() } {
+                handle.set_activation_policy(if foreground { tauri::ActivationPolicy::Regular } else { tauri::ActivationPolicy::Accessory })?;
+                if !foreground && !unsafe { keepwork_startup_smoke_passive_application() } {
                     return Err("Cannot suppress activation for isolated smoke".into());
                 }
                 let page_core = setup_core.clone();
@@ -1422,7 +1532,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                     .build()?;
                 super::pet_approval::observe_main(&main, Arc::clone(&setup_core));
                 main_window::observe_main_minimize(&main)?;
-                main.set_focusable(home_overlay)?;
+                main.set_focusable(foreground)?;
                 main.set_ignore_cursor_events(true)?;
                 let native = main.ns_window()?;
                 if !unsafe { keepwork_startup_smoke_capture_main(native) } {
@@ -1464,7 +1574,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                 main_window::sync_window_presentation(&handle, false);
                 let test_app = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let code = match exercise(test_app.clone(), state, home_overlay).await {
+                    let code = match exercise(test_app.clone(), state, home_overlay, pet_focus).await {
                         Ok(()) => 0,
                         Err(error) => {
                             eprintln!("startup-smoke: FAILED: {error}");

@@ -9,7 +9,7 @@ use super::pet_audio_host::notify_pet_audio_stopped;
 use super::pet_host::broadcast_pet_state;
 use super::platform::open_in_system_browser;
 use super::state::{resolve_profile_dir, AppCore};
-use super::updates_window::broadcast_update_status;
+use super::updates_window::{broadcast_update_status, check_for_updates};
 use super::{commands, main_window, native_startup, pet_audio_host, pet_host, updates_window};
 use crate::bridge::build_main_window_init_script_with_launch_capability;
 use crate::deployment::{resolve_local_aichat_source_dir, startup_deployment};
@@ -345,6 +345,7 @@ pub fn run() {
         pet_approval_return: Mutex::new(None),
         pet_audio: Arc::new(pet_audio::PetAudioRelay::default()),
         remote_voice: Arc::new(crate::remote_voice::RemoteVoice::new(&profile_dir)),
+        membership: Default::default(),
         remote_demo: Default::default(),
         pet_menu: pet_menu::Session::default(),
         dev_server: Mutex::new(initial_dev_srv),
@@ -353,6 +354,7 @@ pub fn run() {
         zoom: Mutex::new(1.0),
         signed_in: AtomicBool::new(true),
         quitting: AtomicBool::new(false),
+        pet_hide_handoff: AtomicBool::new(false),
         #[cfg(target_os = "macos")]
         pet_home_overlay: Mutex::new(None),
         replacing_instance: AtomicBool::new(false),
@@ -492,6 +494,7 @@ pub fn run() {
             });
             let voice_app = app_handle.clone();
             let voice_foreground_app = app_handle.clone();
+            core_for_setup.remote_voice.set_membership_allowed(false);
             core_for_setup.remote_voice.start_automatic(move || {
                 super::remote_voice_host::show_voice_setup_if_focused(&voice_app)
             }, move || {
@@ -579,6 +582,15 @@ pub fn run() {
                         notify_pet_audio_stopped(window.app_handle(), identity, "录音页面已重新加载", false);
                     }
                 }
+                if payload.event() == PageLoadEvent::Finished
+                    && crate::security::trusted_page(
+                        payload.url().as_str(), core_for_page_load.current_dev_url().as_deref(),
+                    )
+                {
+                    super::events::broadcast_to_main(
+                        window.app_handle(), "pet-appearance", &json!(core_for_page_load.pet.displayed_appearance()),
+                    );
+                }
                 if handle_main_page_load(
                     payload.event(),
                     &core_for_page_load.terminals,
@@ -614,6 +626,7 @@ pub fn run() {
                 error
             });
             let main_win = main_win?;
+            super::membership::monitor(app_handle.clone(), Arc::clone(&core_for_setup));
             #[cfg(windows)]
             install_main_accelerator_guard(&main_win);
             super::pet_approval::observe_main(&main_win, Arc::clone(&core_for_setup));
@@ -692,10 +705,8 @@ pub fn run() {
                 let core_upd = Arc::clone(&core_bg);
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(15)).await;
-                    let mut notified_desktop_version = String::new();
                     loop {
-                        let (snap, newly_staged) =
-                            core_upd.updates.check_all(&core_upd.mcp_supervisor).await;
+                        let (_, newly_staged) = check_for_updates(&app_upd, &core_upd).await;
                         if newly_staged {
                             use tauri_plugin_notification::NotificationExt;
                             let _ = app_upd
@@ -705,19 +716,6 @@ pub fn run() {
                                 .body("本地 MCP 服务新版本已下载完成，可在「检查更新」窗口或下次重启后生效。")
                                 .show();
                         }
-                        if snap.desktop.can_apply
-                            && snap.desktop.latest_version != notified_desktop_version
-                        {
-                            use tauri_plugin_notification::NotificationExt;
-                            let _ = app_upd
-                                .notification()
-                                .builder()
-                                .title("Keepwork 桌面应用更新已就绪")
-                                .body("新版本已下载并校验完成，完全退出时将自动安装，也可在「检查更新」中重启并更新。")
-                                .show();
-                            notified_desktop_version = snap.desktop.latest_version;
-                        }
-                        broadcast_update_status(&app_upd, &core_upd);
                         tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
                     }
                 });
@@ -749,9 +747,17 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             super::bumi::bumi_control,
+            super::bumi::simulator::bumi_simulator_close,
+            super::bumi::simulator::bumi_simulator_screenshot,
+            super::bumi::simulator::bumi_simulator_locate,
+            super::bumi::simulator::bumi_simulator_twin,
+            super::bumi::simulator_menu::bumi_simulator_menu,
+            super::bumi::box_link::bumi_box_link,
+            super::bumi::box_link::bumi_box_camera,
             super::bumi::chat::desktop_bumi_classroom,
             super::bumi::chat::bumi_chat_handoff,
             super::bumi::remote_input::bumi_remote_input,
+            super::bumi::voice_input::bumi_voice_input,
             super::browser_surface::desktop_browser_surface,
             super::screenshot::desktop_capture_screenshot,
             super::screenshot::desktop_get_screenshot_permission,
@@ -780,6 +786,9 @@ pub fn run() {
             commands::desktop_file,
             commands::desktop_terminal,
             commands::desktop_status,
+            commands::desktop_classroom_device_status,
+            commands::desktop_bumi_connection,
+            commands::desktop_remote_voice_connection,
             updates_window::desktop_check_updates,
             updates_window::desktop_install_update,
             commands::desktop_run_menu_command,
@@ -833,13 +842,19 @@ pub fn run() {
                         let finished = Arc::clone(&automatic_exit_finished);
                         let core = Arc::clone(&core_for_events);
                         let app = app.clone();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            if let Err(error) = core.updates.install_on_exit() {
-                                core.updates.record_install_failure(&error);
-                                eprintln!("自动更新未启动，保留下载包供下次重试：{error}");
-                            }
-                            finished.store(true, Ordering::Release);
-                            app.exit(0);
+                        #[cfg(any(target_os = "macos", windows))]
+                        let bumi = app.state::<Arc<super::bumi::Control>>().inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            #[cfg(any(target_os = "macos", windows))]
+                            bumi.shutdown().await;
+                            tauri::async_runtime::spawn_blocking(move || {
+                                if let Err(error) = core.updates.install_on_exit() {
+                                    core.updates.record_install_failure(&error);
+                                    eprintln!("自动更新未启动，保留下载包供下次重试：{error}");
+                                }
+                                finished.store(true, Ordering::Release);
+                                app.exit(0);
+                            });
                         });
                         return;
                     }

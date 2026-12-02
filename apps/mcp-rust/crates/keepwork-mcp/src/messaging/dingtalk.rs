@@ -184,7 +184,7 @@ async fn close_listener_child(child: &mut Child) {
     // Give DWS time to unregister its consumers and cancel its own subscriptions.
     // Only this Child handle may be force-reaped if graceful exit is unresponsive.
     if !matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await,
+        tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await,
         Ok(Ok(_))
     ) {
         let _ = child.start_kill();
@@ -342,6 +342,143 @@ pub(crate) async fn dingtalk_call_checked(
         .map_err(|error| MessageError::bad(error.message))
 }
 
+pub(crate) const DINGTALK_IM_EVENT_KEYS: &[&str] = &[
+    "user_im_message_receive_at",
+    "user_im_message_receive_o2o_all",
+    "user_im_message_receive_group_all",
+    "user_im_message_receive_group",
+];
+
+fn dingtalk_subscription_id_safe(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with('-')
+        && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+pub(crate) fn dingtalk_has_local_bus_conflict(status: &Value) -> bool {
+    if let Some(consumers) = status
+        .pointer("/bus/live/consumers")
+        .and_then(Value::as_array)
+    {
+        return !consumers.is_empty();
+    }
+    let state = status
+        .pointer("/bus/entry/state")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if state.eq_ignore_ascii_case("running") {
+        return true;
+    }
+    if !state.is_empty() {
+        // Explicit non-running states reported by DWS (e.g. "not_running", "orphan",
+        // "stopped") mean no live local bus is holding consumers, even when holder_pid
+        // still records the dead process ID.
+        return false;
+    }
+    let holder_pid = status
+        .pointer("/bus/entry/holder_pid")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    holder_pid > 0
+}
+
+fn dingtalk_subscription_is_blocking(row: &Value) -> bool {
+    if row
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.eq_ignore_ascii_case("deleted"))
+    {
+        return false;
+    }
+    match row
+        .get("event_key")
+        .or_else(|| row.get("eventKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(event_key) => {
+            DINGTALK_IM_EVENT_KEYS.contains(&event_key)
+                || event_key.starts_with("user_im_message_receive_")
+        }
+        None => true,
+    }
+}
+
+pub(crate) fn dingtalk_has_blocking_subscriptions(status: &Value) -> bool {
+    status["subscriptions"]
+        .as_array()
+        .map(|rows| rows.iter().any(dingtalk_subscription_is_blocking))
+        .unwrap_or(false)
+}
+
+pub(crate) fn dingtalk_stale_im_subscription_ids(status: &Value) -> Vec<String> {
+    let Some(rows) = status["subscriptions"].as_array() else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for row in rows {
+        if row
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.eq_ignore_ascii_case("deleted"))
+        {
+            continue;
+        }
+        let Some(event_key) = row
+            .get("event_key")
+            .or_else(|| row.get("eventKey"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if !DINGTALK_IM_EVENT_KEYS.contains(&event_key) {
+            continue;
+        }
+        let Some(sub_id) = row
+            .get("subscribe_id")
+            .or_else(|| row.get("subscribeId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if !dingtalk_subscription_id_safe(sub_id) || !seen.insert(sub_id.to_string()) {
+            continue;
+        }
+        ids.push(sub_id.to_string());
+        if ids.len() >= 32 {
+            break;
+        }
+    }
+    ids
+}
+
+pub(crate) async fn dingtalk_stop_subscription(
+    root: &str,
+    profile: &str,
+    subscribe_id: &str,
+) -> Result<Value, MessageError> {
+    if !dingtalk_subscription_id_safe(subscribe_id) {
+        return Err(MessageError::bad("Invalid DingTalk subscription ID"));
+    }
+    let args = vec![
+        "event".to_string(),
+        "stop".to_string(),
+        subscribe_id.to_string(),
+        "--profile".into(),
+        profile.to_string(),
+        "--yes".into(),
+        "-f".into(),
+        "json".into(),
+    ];
+    dingtalk_call_checked(root, &args).await
+}
+
 pub(crate) async fn dingtalk_status(root: &str, profile: &str) -> Result<Value, MessageError> {
     let args = vec![
         "event".to_string(),
@@ -352,21 +489,6 @@ pub(crate) async fn dingtalk_status(root: &str, profile: &str) -> Result<Value, 
         "json".into(),
     ];
     dingtalk_call_checked(root, &args).await
-}
-
-/// True when another process is consuming this identity right now.
-///
-/// `event status` reports `bus.live.consumers` only while a consumer runs.
-/// `subscriptions` is the account's durable registry: DWS keeps those rows
-/// between runs and `event consume` re-registers them, so they never conflict
-/// with a new listener. `bus.entry.state`/`holder_pid` are stale files from a
-/// previous run and must not be read as occupancy either.
-pub(crate) fn has_live_consumers(status: &Value) -> bool {
-    status
-        .pointer("/bus/live/consumers")
-        .and_then(Value::as_array)
-        .map(|rows| !rows.is_empty())
-        .unwrap_or(false)
 }
 
 pub(crate) fn dingtalk_identity_matches(value: &Value, profile: &str) -> bool {
@@ -784,9 +906,24 @@ pub(crate) async fn dingtalk_profiles(root: &str) -> Result<Value, MessageError>
         "-f".into(),
         "json".into(),
     ];
-    let result = dws_call(&args, root)
-        .await
-        .map_err(|error| MessageError::bad(error.message))?;
+    let mut attempt = 0u32;
+    let result = loop {
+        match dws_call(&args, root).await {
+            Ok(value) => break value,
+            Err(error) => {
+                let message_error = MessageError::bad(error.message);
+                if needs_repair_text(&message_error.message)
+                    || MessageError::needs_login(&message_error)
+                    || attempt >= 2
+                {
+                    return Err(message_error);
+                }
+                let delay_ms = 1000u64 << attempt;
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+        }
+    };
     let mut found: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let current = result["currentProfile"].as_str().unwrap_or("").to_string();

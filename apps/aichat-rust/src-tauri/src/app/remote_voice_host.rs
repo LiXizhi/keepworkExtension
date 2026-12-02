@@ -1,4 +1,5 @@
 //! Only the local settings window can start/stop native cloud dictation.
+use super::events::{device_connection_on_load, request_device_connection};
 use super::state::AppCore;
 use crate::remote_voice::{RecordingFocus, VoiceConfig, VoiceSnapshot};
 use std::sync::Arc;
@@ -377,7 +378,8 @@ fn verify(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
-pub(super) fn open_remote_voice_window(app: &AppHandle) {
+pub(super) fn open_remote_voice_window(app: &AppHandle, connect_device: bool) -> Result<(), String> {
+    super::membership::require(app)?;
     let theme = app.state::<Arc<AppCore>>().theme.current();
     if let Some(window) = app.get_webview_window("remote-voice") {
         let _ = window.set_theme(Some(theme.native()));
@@ -386,21 +388,27 @@ pub(super) fn open_remote_voice_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        return;
+        if connect_device {
+            request_device_connection(&window).map_err(|error| error.to_string())?;
+        }
+        return Ok(());
     }
-    let _ = build_voice_settings(app, true);
+    build_voice_settings(app, true, connect_device)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// First-use setup is only presented beside a focused main window. A hidden
 /// client or another foreground application keeps its focus.
 pub(super) fn show_voice_setup_if_focused(app: &AppHandle) -> bool {
+    if super::membership::require(app).is_err() { return false; }
     if app.get_webview_window("remote-voice").is_some() { return true; }
     if !app.get_webview_window("main").is_some_and(|w| w.is_focused().unwrap_or(false)) {
         return false;
     }
     let core = app.state::<Arc<AppCore>>();
-    if !["needs-permission", "waiting-selection"].contains(&core.remote_voice.snapshot().state.as_str()) { return false; }
-    build_voice_settings(app, false).is_ok()
+    if !core.remote_voice.should_show_setup() { return false; }
+    build_voice_settings(app, false, false).is_ok()
 }
 
 fn voice_settings_inner_size(app: &AppHandle) -> (f64, f64) {
@@ -435,7 +443,11 @@ fn voice_settings_inner_size(app: &AppHandle) -> (f64, f64) {
     (width, height)
 }
 
-fn build_voice_settings(app: &AppHandle, focus: bool) -> tauri::Result<WebviewWindow> {
+fn build_voice_settings(
+    app: &AppHandle,
+    focus: bool,
+    connect_device: bool,
+) -> tauri::Result<WebviewWindow> {
     let (width, height) = voice_settings_inner_size(app);
     let core = app.state::<Arc<AppCore>>();
     let theme = core.theme.current();
@@ -461,6 +473,7 @@ fn build_voice_settings(app: &AppHandle, focus: bool) -> tauri::Result<WebviewWi
         trusted
     })
     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+    .on_page_load(device_connection_on_load(connect_device, trusted_voice_settings))
     .build()?;
     #[cfg(windows)]
     super::remote_demo::prepare_window(&window);
@@ -478,6 +491,7 @@ pub(super) fn remote_voice_status(
     state: tauri::State<'_, Arc<AppCore>>,
 ) -> Result<VoiceSnapshot, String> {
     verify(&window)?;
+    state.membership.access().require()?;
     Ok(state.remote_voice.snapshot())
 }
 
@@ -489,6 +503,7 @@ pub(super) fn remote_voice_set_demo_mode(
 ) -> Result<bool, String> {
     verify(&window)?;
     if enabled {
+        state.membership.access().require()?;
         state.remote_demo.start(&window, &state, None)
     } else {
         state.remote_demo.stop(&state.remote_voice);
@@ -503,6 +518,7 @@ pub(super) fn remote_voice_enter_demo(
     feedback: tauri::ipc::Channel<super::remote_demo::KeyEdge>,
 ) -> Result<bool, String> {
     verify(&window)?;
+    state.membership.access().require()?;
     state.remote_demo.start(&window, &state, Some(feedback))
 }
 
@@ -513,6 +529,7 @@ pub(super) fn remote_voice_start(
     config: VoiceConfig,
 ) -> Result<VoiceSnapshot, String> {
     verify(&window)?;
+    state.membership.access().require()?;
     state.remote_voice.start(config)
 }
 #[tauri::command]
@@ -530,6 +547,7 @@ pub(super) fn remote_voice_refresh_devices(
     state: tauri::State<'_, Arc<AppCore>>,
 ) -> Result<VoiceSnapshot, String> {
     verify(&window)?;
+    state.membership.access().require()?;
     state.remote_voice.refresh_devices()
 }
 
@@ -540,6 +558,7 @@ pub(super) fn remote_voice_set_auto_start(
     enabled: bool,
 ) -> Result<VoiceSnapshot, String> {
     verify(&window)?;
+    if enabled { state.membership.access().require()?; }
     state.remote_voice.set_auto_start(enabled)
 }
 
@@ -552,6 +571,7 @@ pub(super) fn remote_voice_begin_input(
     state: tauri::State<'_, Arc<AppCore>>,
 ) -> Result<(), String> {
     verify(&window)?;
+    state.membership.access().require()?;
     state.remote_demo.stop(&state.remote_voice);
     super::main_window::show_main_window(&app, &state);
     if let Some(main) = app.get_webview_window("main") {

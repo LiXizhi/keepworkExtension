@@ -15,6 +15,7 @@ mountDesktopTitlebar({
   platform: bootstrap?.platform || (navigator.platform.toLowerCase().includes("mac") ? "darwin" : "win32"),
   iconDataUrl: bootstrap?.iconDataUrl || "",
   menus: bootstrap?.menus || DEFAULT_MENUS,
+  classroomToolbar: bootstrap?.classroomToolbar,
 });
 
 const reloadBtn = document.getElementById("reload");

@@ -28,6 +28,10 @@ palette and placement examples in [voxel-art.md](references/voxel-art.md).
 
 ## AIChat Text Composer and external CLI
 
+For slash commands (player movement, placing blocks, levers, time or weather),
+load [the CMD skill](references/commands.md) through `paracraft_cli` with
+`action:"skill"`. Discover syntax from the selected engine's `command_catalog`.
+
 For local development or debugging the active runtime, read [development checks](references/local-development.md).
 
 See [launching a client from AIChat](references/aichat-launch.md) for client selection and project IDs.
@@ -206,7 +210,9 @@ behavior, then compose and adapt modules rather than copy a fixed layout. Verify
 combinations, propagation, timing and reset with functional native blocks;
 a powered-state screenshot alone does not establish working behavior.
 
-For CodeBlock interactions, minigames, NPC behavior, dialogue, click/key input,
+For free-form conversations with an existing character (数字人、陪聊、回答问题),
+read [codeblock-patterns.md](references/codeblock-patterns.md) for actor binding, input and model replies.
+For other CodeBlock interactions, minigames, NPC behavior, dialogue, click/key input,
 cloning, scoring, timers or puzzles (代码方块、小游戏、角色行为与交互), read
 [code-blocks.md](references/code-blocks.md). Build the physical CodeBlock,
 MovieClip actor and activation chain, then verify behavior and reset. Use
@@ -215,7 +221,9 @@ and actor responsibilities from the requested gameplay; use
 [codeblock-lessons.md](references/codeblock-lessons.md) for the F1 tutorials and
 project 530 source map. The editable
 [codeblock-playground.lua](examples/codeblock-playground.lua) demonstrates a timed
-collection game and patrol/follow/idle NPC. Adapt it to the task; its geometry and
+collection game and patrol/follow/idle NPC. For a native LiveModel following the main
+player, use the [API discovery and verification example](references/aichat-web.md#活动模型跟随主角).
+Adapt the playground to the task; its geometry and
 rules are examples. Click handlers should submit requests to a movement/game
 worker: repeated native events can interrupt an earlier yielding handler.
 For this ready-made combination, inspect `template_info` with

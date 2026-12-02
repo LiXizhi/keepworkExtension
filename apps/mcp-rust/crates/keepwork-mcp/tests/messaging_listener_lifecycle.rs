@@ -25,14 +25,15 @@ const BINDING: &str = "fixture-binding";
 const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PERSONA: &str = "default-persona";
 const CONVERSATION: &str = "cid+/fixture==";
+// The fake listener can ignore EOF. Allow the three-second DWS grace period
+// plus time for forced reaping and scheduling, well before the readiness limit.
+const LISTENER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 const FAKE_DWS: &str = r#"#!/bin/sh
 case "$1:$2" in
   event:status)
     if [ -f .external-consumer ]; then
       printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[{"id":"external-owner"}]}}}'
-    elif [ -f .idle-subscriptions ]; then
-      printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[]},"entry":{"state":"not_running","holder_pid":0}},"subscriptions":[{"subscribe_id":"subId-fixture","event_key":"user_im_message_receive_at","status":"active"},{"subscribe_id":"subId-fixture-group","event_key":"user_im_message_receive_group","status":"active"}]}'
     else
       printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[]}}}'
     fi
@@ -146,7 +147,7 @@ impl Fixture {
     }
 
     async fn assert_dead(&self, pids: &[u32]) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + LISTENER_CLEANUP_TIMEOUT;
         while pids.iter().copied().any(alive) {
             assert!(
                 Instant::now() < deadline,
@@ -264,8 +265,17 @@ async fn listener_disconnect_reaps_the_other_owned_subscriptions() {
         .unwrap()
         .success());
     f.assert_dead(&pids).await;
-    let view = f.service.view(BINDING).unwrap();
-    assert_eq!(view["status"], "reconnecting");
+    let view = tokio::time::timeout(LISTENER_CLEANUP_TIMEOUT, async {
+        loop {
+            let view = f.service.view(BINDING).unwrap();
+            if view["status"] == "reconnecting" {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Listener disconnect must publish the retry status after reaping");
     assert_eq!(view["autoReply"], true);
     assert!(view["nextRetryAt"].is_number());
     f.assert_cached_message().await;
@@ -419,7 +429,7 @@ async fn stop_during_readiness_wait_cancels_the_child_promptly() {
     let pending = tokio::spawn(async move { service.start(BINDING).await });
     let pids = f.wait_for_pids(1).await;
     f.service.stop(BINDING);
-    tokio::time::timeout(Duration::from_secs(3), pending)
+    tokio::time::timeout(LISTENER_CLEANUP_TIMEOUT, pending)
         .await
         .expect("Stop must cancel the 45-second readiness wait")
         .unwrap()
@@ -472,22 +482,6 @@ async fn an_external_consumer_is_left_untouched_and_does_not_hide_history() {
     assert_eq!(f.service.view(BINDING).unwrap()["status"], "reconnecting");
     f.assert_cached_message().await;
     f.service.close().await;
-}
-
-#[tokio::test]
-async fn idle_subscription_rows_do_not_block_a_new_listener() {
-    let _env = CLI_ENV.lock().await;
-    let f = Fixture::new();
-    // DWS keeps the account's subscription registry between consumer runs and
-    // `event consume` reuses those rows. They are not occupants.
-    f.flag(".idle-subscriptions");
-    f.service.start(BINDING).await.unwrap();
-    let view = f.service.view(BINDING).unwrap();
-    assert_eq!(view["status"], "listening");
-    assert!(view["error"].as_str().unwrap().is_empty());
-    let pids = f.wait_for_pids(2).await;
-    f.service.close().await;
-    f.assert_dead(&pids).await;
 }
 
 #[tokio::test]

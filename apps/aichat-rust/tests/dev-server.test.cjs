@@ -217,6 +217,54 @@ test('a non-port startup failure cleans up its own server and preserves the orig
 });
 
 
+test('the real desktop Vite config never watches Rust build output that cargo rewrites', async t => {
+  const projectRoot = path.resolve(__dirname, '..'), port = await unusedPort();
+  const cacheDir = path.join(project(t), 'vite-cache');
+  const { createServer } = await import('vite');
+  let vite;
+  const owner = await ensureDevServer({ projectRoot, port, createServer: async options => {
+    vite = await createServer({ ...options, cacheDir, optimizeDeps: { noDiscovery: true, include: [], entries: [] } });
+    return vite;
+  } }); t.after(() => owner.close());
+  const ignored = vite.config.server.watch?.ignored ?? [];
+  assert.ok(ignored.some(glob => /src-tauri[\\/]+target/.test(glob)),
+    `cargo rewrites thousands of files in src-tauri/target; the watcher ignores ${JSON.stringify(ignored)}`);
+  // A panel must keep answering while cargo rewrites build output beside it.
+  const build = path.join(projectRoot, 'src-tauri', 'target');
+  if (!fs.existsSync(build)) t.skip('no Rust build output in this checkout');
+  // Wait until the watcher has finished its initial scan, so the noise below is
+  // observed by the real watcher rather than racing its startup.
+  const scanDeadline = Date.now() + 20000;
+  while (Date.now() < scanDeadline) {
+    if (Object.keys(vite.watcher.getWatched()).some(dir => /aichat-rust[\\/]src$/.test(dir))) break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.deepEqual(Object.keys(vite.watcher.getWatched()).filter(dir => /src-tauri[\\/]target/i.test(dir)), [],
+    'a watched src-tauri/target makes every panel request wait for cargo output');
+  const noise = fs.mkdtempSync(path.join(build, 'watch-noise-'));
+  t.after(() => fs.rmSync(noise, { recursive: true, force: true }));
+  let writing = true;
+  const writer = (async () => {
+    for (let index = 0; writing; index++) {
+      for (let chunk = 0; chunk < 200; chunk++) fs.writeFileSync(path.join(noise, `${index}-${chunk}.o`), 'x');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  })();
+  const slowest = await (async () => {
+    let worst = 0;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const started = Date.now();
+      assert.equal((await fetch(owner.url + '/remote-voice.html')).status, 200);
+      worst = Math.max(worst, Date.now() - started);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return worst;
+  })();
+  writing = false;
+  await writer;
+  assert.ok(slowest < 3000, `panel request took ${slowest} ms while build output changed`);
+});
+
 test('the real desktop Vite config loads and supports reuse on an isolated loopback port', async t => {
   const projectRoot = path.resolve(__dirname, '..'), port = await unusedPort();
   const cacheDir = path.join(project(t), 'vite-cache');

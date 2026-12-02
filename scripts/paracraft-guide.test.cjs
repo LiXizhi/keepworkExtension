@@ -11,6 +11,28 @@ const { createMcpServer } = require('../src/mcp/server.ts');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
 
+test('authoring HTTP serves linked pages, legacy commands and the default catalog', async () => {
+  const { tryHandleParacraft } = require('../src/core/paracraftClients.ts');
+  const pathname = '/paracraft/authoring';
+  for (const [query, expected] of [
+    ['', 'references/aichat-web.md'], ['?skill=cmd', 'references/commands.md'],
+    ['?path=references%2Fcodeblock-patterns.md', 'references/codeblock-patterns.md'],
+    ['?path=../SKILL.md', null], ['?path=references/missing.md', null],
+  ]) {
+    let response;
+    await tryHandleParacraft({ pathname, req: {url: pathname + query}, method: 'GET',
+      assertAuth: () => true, sendJson: (status, body) => { response = {status, body}; } });
+    if (expected) {
+      assert.equal(response.status, 200);
+      assert.equal(response.body.skill.path, expected);
+      assert.equal(response.body.skill.content, readCreationGuide(expected).content);
+    } else {
+      assert.ok(response.status >= 400);
+      assert.equal(response.body.skill, undefined);
+    }
+  }
+});
+
 test('all local skill links resolve and files fit transport limits', () => {
   const files = loadCreationGuide();
   assert.ok(files.has('SKILL.md') && files.has('examples/idle-wave.lua'));
@@ -138,6 +160,21 @@ test('a paired actor trace retains the reference position from each native sampl
   assert.ok(calls >= 2);
   assert.deepEqual(result.trace.at(-1).referencePosition, [calls+1,5,0]);
   assert.deepEqual(result.trace.at(-1).position, [calls,5,0]);
+});
+
+test('voxel creation rejects a changed world session before writing the model', async () => {
+  const { executeAuthoring } = require('../src/core/paracraftAuthoring.ts');
+  const identity = { clientId: 'desktop', worldPath: '/worlds/test/', sessionId: 1 };
+  const args = {
+    worldPath: identity.worldPath, expectedIdentity: { ...identity, sessionId: 0 },
+    filename: 'blocktemplates/bird.bmax', boxes: [{ at: [0,0,0], size: [1,1,1], color: '#ffc000' }],
+  };
+  const calls = [];
+  await assert.rejects(executeAuthoring('make_voxel_model', args, async action => {
+    calls.push(action);
+    return { identity };
+  }), /world session changed/);
+  assert.deepEqual(calls, ['world_files']);
 });
 
 test('the dev server reads skill edits on the next request', t => {

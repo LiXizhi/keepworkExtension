@@ -93,6 +93,7 @@ typedef struct {
     CFRunLoopRef runloop;
     void (*reportPressed)(uint32_t);
     void (*sourceChanged)(void);
+    bool (*ownsBack)(void);
 } ButtonContext;
 
 static pthread_mutex_t buttonsLifecycle = PTHREAD_MUTEX_INITIALIZER;
@@ -242,7 +243,8 @@ static void buttonEdge(ButtonContext *context, uint64_t registry, uint32_t page,
     } else if (down) {
         if (!edges->downMask) {
             edges->pressedAt = now;
-            edges->suppressTap = context->demoMode;
+            edges->suppressTap = context->demoMode
+                || (button == BackButton && context->ownsBack && context->ownsBack());
         }
         edges->downMask |= bit;
     } else if (edges->downMask & bit) {
@@ -537,7 +539,7 @@ static void *buttonsThread(void *raw) {
     }
 }
 
-int keepwork_remote_buttons_start(void (*reportPressed)(uint32_t), void (*sourceChanged)(void)) {
+int keepwork_remote_buttons_start(void (*reportPressed)(uint32_t), void (*sourceChanged)(void), bool (*ownsBack)(void)) {
     if (!listenAllowed()) return 2;
     pthread_mutex_lock(&buttonsLifecycle);
     if (activeButtons) { pthread_mutex_unlock(&buttonsLifecycle); return 1; }
@@ -548,6 +550,7 @@ int keepwork_remote_buttons_start(void (*reportPressed)(uint32_t), void (*source
     context->enabled = true;
     context->reportPressed = reportPressed;
     context->sourceChanged = sourceChanged;
+    context->ownsBack = ownsBack;
     context->snapshot.code = 2;
     if (pthread_create(&context->thread, NULL, buttonsThread, context) != 0) {
         freeContext(context); pthread_mutex_unlock(&buttonsLifecycle); return 3;
@@ -565,6 +568,7 @@ int keepwork_remote_buttons_start(void (*reportPressed)(uint32_t), void (*source
         context->detached = true;
         context->reportPressed = NULL;
         context->sourceChanged = NULL;
+        context->ownsBack = NULL;
         clearEdges(context);
         pthread_detach(context->thread);
         pthread_mutex_unlock(&context->mutex);
@@ -666,14 +670,17 @@ bool keepwork_remote_home_sender(uint64_t sender) {
     return false;
 }
 
-bool keepwork_remote_directions_released(bool menuSwitch) {
+bool keepwork_remote_directions_released(bool menuSwitch, bool includeOk, bool includeBack) {
     bool released = false;
     pthread_mutex_lock(&buttonsLifecycle);
     if (activeButtons) {
         pthread_mutex_lock(&activeButtons->mutex);
         released = activeButtons->ready && !activeButtons->blocked;
-        for (RemoteButton key = menuSwitch ? MenuButton : UpButton; key <= RightButton; key++) {
+        for (RemoteButton key = menuSwitch ? MenuButton : UpButton; key <= (includeOk ? OkButton : RightButton); key++) {
             if (activeButtons->edges[key].releaseMask || activeButtons->edges[key].downMask) released = false;
+        }
+        if (includeBack && (activeButtons->edges[BackButton].releaseMask || activeButtons->edges[BackButton].downMask)) {
+            released = false;
         }
         pthread_mutex_unlock(&activeButtons->mutex);
     }

@@ -11,7 +11,10 @@ const compileRenderer = name => ts.transpileModule(read("src/" + name + ".ts"), 
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const script = compileRenderer("bumi-control");
-const classroomModules = Object.fromEntries(["bumi-chat", "bumi-classroom-vision", "bumi-walk", "bumi-voice-commands"].map(name =>
+const classroomModules = Object.fromEntries([
+  "bumi-workspace", "bumi-chat", "bumi-classroom-vision", "bumi-route", "bumi-walk",
+  "bumi-voice-commands", "bumi-voice-input", "bumi-voice-control", "bumi-bluetooth-log", "bumi-connection",
+].map(name =>
   ["./" + name, new vm.Script("(function(exports){" + compileRenderer(name) + "\n})")]));
 const embodiedScript = new vm.Script("(function(exports){" + compileRenderer("bumi-embodied") + "\n})");
 const visionScript = new vm.Script("(function(exports){" + compileRenderer("bumi-vision") + "\n})");
@@ -42,6 +45,8 @@ class Control extends EventTarget {
     return child;
   }
   contains(node) { for (; node; node = node.parentElement) if (node === this) return true; return false; }
+  insertBefore(child) { return this.appendChild(child); }
+  remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this); }
   replaceChildren(...children) { this.children = children; }
   fire(type, properties = {}) {
     this.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), properties));
@@ -51,8 +56,8 @@ class Control extends EventTarget {
 
 async function renderer(t, {
   beforeMove = () => {}, beforeGuide = () => {}, beforeMode = () => {}, beforeListen = () => {}, legacy = false, initial = {},
-  scanDevices = null, beforeScan = () => {}, beforeConnect = () => {},
-  remote = false, robotStatus = 1, beforeCapture = () => {}, readBattery = () => 83,
+  scanDevices = null, beforeStatus = () => {}, beforeScan = () => {}, beforeConnect = () => {},
+  remote = false, robotStatus = 1, connectSnapshot, beforeCapture = () => {}, beforeCaptureStop = () => {}, readBattery = () => 83,
   readVoiceModeStatus = mode => mode === "walk" ? 2 : 3,
   readTeachList = actions => actions, classroom,
 } = {}) {
@@ -97,8 +102,11 @@ async function renderer(t, {
   const window = Object.assign(new Control(), { setTimeout, clearTimeout, setInterval, clearInterval, confirm: () => true });
   const classroomRequests = [];
   const previewLabels = [];
+  const previewLabelHistory = [];
   const capturedLabels = [];
   const snapshotPaint = { images: [], labels: [] };
+  const encodedFrameSizes = [];
+  let videoFramesRequested = 0;
   let media;
   if (classroom) {
     const storage = classroom.storage ?? new Map();
@@ -125,21 +133,23 @@ async function renderer(t, {
       drawImage(source) { snapshotPaint.images.push(source.src); snapshotPaint.labels.length = 0; },
       fillText(label) { snapshotPaint.labels.push(label); },
     });
-    let frame = 0;
     Object.assign(ids.get("vision-overlay"), { width: 320, height: 240,
       getContext: () => ({ ...context2d,
         clearRect() { previewLabels.length = 0; },
-        fillText(text) { previewLabels.push(text); },
+        fillText(text) { previewLabels.push(text); previewLabelHistory.push(text); },
       }),
     });
     Object.assign(ids.get("vision-video"), {
       videoWidth: 640, videoHeight: 480, readyState: 4, play: async () => {},
-      requestVideoFrameCallback(cb) { queueMicrotask(cb); return ++frame; }, cancelVideoFrameCallback() {},
+      requestVideoFrameCallback(cb) { queueMicrotask(cb); return ++videoFramesRequested; }, cancelVideoFrameCallback() {},
     });
     document.createElement = tag => {
       if (tag !== "canvas") return new Control();
       return Object.assign(new Control(), { getContext: () => context2d,
-        toDataURL: () => "data:image/jpeg;base64," + Buffer.from("jpeg" + frame).toString("base64") });
+        toDataURL() {
+          encodedFrameSizes.push([this.width, this.height]);
+          return "data:image/jpeg;base64," + Buffer.from("jpeg" + videoFramesRequested).toString("base64");
+        } });
     };
   }
   const robot = { id: "test-bumi", name: "Bumi", rssi: -50 };
@@ -175,22 +185,38 @@ async function renderer(t, {
   async function invoke(name, args) {
     if (name === "bumi_chat_handoff" && classroom?.handoff) return classroom.handoff(args.request);
     if (name === "bumi_remote_input") {
-      assert.ok(remote, "native remote capture requires an explicit user action");
+      assert.ok(remote, "native remote capture requires support from the host");
       if (args.enabled) {
         assert.ok(args.events);
         captures.push(args);
-        await beforeCapture();
+        await beforeCapture(args);
         return "Xiaomi RC003";
       }
       captureStops.push(args.captureId);
+      await beforeCaptureStop(args.captureId);
       return;
     }
     assert.equal(name, "bumi_control");
     const { request } = args;
     calls.push(request.operation === "connect" ? `connect:${request.id}` : request.operation);
+    if (request.operation === "status") await beforeStatus();
     if (classroom) {
       if (request.operation === "interpretWalk") return { ...snapshot, walkIntent: await classroom.interpret(request.text) };
       if (request.operation === "locateVision") {
+        if (request.inspection?.pulseDirections) {
+          classroomRequests.push(JSON.parse(JSON.stringify(request)));
+          return { ...snapshot, visionPose: await classroom.pulseDirections(request) };
+        }
+        if (request.inspection?.directionsOnly) {
+          classroomRequests.push(JSON.parse(JSON.stringify(request)));
+          const visionPose = { directions: await classroom.directions(request), timingMs: classroom.timingMs };
+          if (classroom.directionSteps !== undefined) visionPose.directionSteps = classroom.directionSteps;
+          return { ...snapshot, visionPose };
+        }
+        if (request.walkContinue) {
+          classroomRequests.push(JSON.parse(JSON.stringify(request)));
+          return { ...snapshot, visionPose: { walkContinue: await classroom.walkContinue(request), timingMs: classroom.timingMs } };
+        }
         if (request.walkPath) {
           classroomRequests.push(JSON.parse(JSON.stringify(request)));
           return { ...snapshot, visionPose: { walkPath: await classroom.walkPath(request) } };
@@ -224,6 +250,11 @@ async function renderer(t, {
       const found = snapshot.devices.find(device => device.id === request.id);
       if (!found) throw new Error(`unknown device ${request.id}`);
       snapshot.connected = { ...found };
+      if (snapshot.remoteAutoRoute) Object.assign(snapshot, {
+        connectionId: request.attemptId, moving: false, walkMode: false, locomotionMode: null,
+        gaitConfirmed: false, status: null,
+      });
+      Object.assign(snapshot, connectSnapshot);
     } else if (request.operation === "disconnect") {
       Object.assign(snapshot, { connected: null, walkMode: false, locomotionMode: null, teachRecording: false, teachActions: [], moving: false, status: null });
     } else if (request.operation === "listen") {
@@ -242,6 +273,7 @@ async function renderer(t, {
         await beforeMode(cmd.action);
         snapshot.walkMode = cmd.action === "walk";
         snapshot.locomotionMode = cmd.action;
+        if (snapshot.gaitConfirmed !== undefined) snapshot.gaitConfirmed = false;
         if (request.voiceId !== undefined) {
           assert.equal(snapshot.remoteVoiceContinue, true, "spoken gait selection requires host support");
           snapshot.status = await readVoiceModeStatus(cmd.action);
@@ -250,6 +282,7 @@ async function renderer(t, {
             snapshot.locomotionMode = null;
             throw new Error("机器人未确认所选步态。");
           }
+          if (snapshot.gaitConfirmed !== undefined) snapshot.gaitConfirmed = true;
         }
       }
       if (["dance", "wave", "handshake", "cheer", "standUp", "standToFall", "startTeach", "stopTeach", "saveTeach", "playTeach"].includes(cmd.action)) {
@@ -270,8 +303,13 @@ async function renderer(t, {
         storedTeachActions = storedTeachActions.filter(item => item.id !== cmd.id);
         snapshot.teachActions = (snapshot.teachActions || []).filter(item => item.id !== cmd.id);
       }
-      if (cmd.action === "battery") snapshot.battery = readBattery();
-      if (cmd.action === "status") snapshot.status = robotStatus;
+      if (cmd.action === "battery") snapshot.battery = await readBattery();
+      if (cmd.action === "status") {
+        snapshot.status = robotStatus;
+        if (snapshot.gaitConfirmed !== undefined) snapshot.gaitConfirmed =
+          (snapshot.locomotionMode === "walk" && robotStatus === 2) ||
+          (snapshot.locomotionMode === "run" && robotStatus === 3);
+      }
       if (cmd.action === "move") {
         if (!remote) assert.equal(Object.hasOwn(cmd, "vy"), false);
         movementRequests.push(JSON.parse(JSON.stringify(request)));
@@ -307,7 +345,7 @@ async function renderer(t, {
   vm.runInContext(script, context);
   await settle();
   const forward = document.querySelectorAll("[data-move]").find(control => control.dataset.move === "forward");
-  assert.equal(forward.disabled, true);
+  if (!snapshot.walkMode && !snapshot.locomotionMode) assert.equal(forward.disabled, true);
   async function chooseMode(mode) {
     const control = document.getElementById(mode + "-mode");
     assert.ok(control, mode + " mode button is present");
@@ -320,7 +358,7 @@ async function renderer(t, {
   return {
     document, window, actions, moves, calls, forward, chooseMode, monitorRequests, listeners, emit,
     captures, captureStops, commandRequests, guidanceRequests, movementRequests, connectionRequests, classroomRequests, robotSnapshot: snapshot,
-    previewLabels, capturedLabels, snapshotPaint,
+    previewLabels, previewLabelHistory, capturedLabels, snapshotPaint, encodedFrameSizes, videoFramesRequested: () => videoFramesRequested,
     stick(type, dx = 0, dy = 0, pointerId = 2) {
       // The user grabs the thumb off-center. Available drag radius is 100 px.
       document.getElementById("motion-stick").fire(type, {
@@ -382,6 +420,714 @@ test("an event registration failure is visible and a retry registers each listen
   assert.deepEqual(ui.monitorRequests, [true]);
   assert.equal(ui.listeners.size, 2);
   assert.equal(ui.document.getElementById("error").textContent, "");
+});
+
+function simulatorRenderer(t, {
+  remote = true, beforeCapture = () => {}, useExistingTimers = false,
+  screenshot = () => { throw new Error("Screen recording is unavailable in this fixture"); },
+  readTwin = () => ({ connected: false, deviceName: null, battery: null, status: null }),
+  localStorage,
+} = {}) {
+  if (!useExistingTimers) t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  const ids = new Map();
+  for (const [tag, id] of read("bumi-classroom.html").matchAll(/<[a-z][\w-]*\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
+    const control = new Control();
+    control.hidden = /\shidden\b/.test(tag);
+    ids.set(id, control);
+  }
+  const document = Object.assign(new Control(), {
+    documentElement: { dataset: { remoteSupported: String(remote) } },
+    hasFocus: () => true,
+    getElementById: id => ids.get(id),
+    createElement: () => new Control(),
+  });
+  const window = Object.assign(new Control(), { setTimeout, clearTimeout, setInterval, clearInterval, localStorage });
+  const captures = [];
+  const captureStops = [];
+  const simulatorMenus = [];
+  let closeRequests = 0;
+  async function invoke(name, args) {
+    if (name === "bumi_simulator_twin") {
+      assert.equal(args, undefined);
+      return readTwin();
+    }
+    if (name === "bumi_simulator_screenshot") return screenshot();
+    if (name === "bumi_simulator_close") {
+      closeRequests++;
+      window.fire("pagehide");
+      return;
+    }
+    if (name === "bumi_simulator_menu") {
+      simulatorMenus.push(args.selection);
+      return args.selection === "dance";
+    }
+    assert.equal(name, "bumi_remote_input", "the simulator cannot send robot commands");
+    assert.equal(remote, true, "native remote capture requires platform support");
+    if (args.enabled) {
+      assert.equal(args.simulation, true);
+      captures.push(args);
+      await beforeCapture(args);
+      return "Xiaomi RC003";
+    }
+    captureStops.push(args.captureId);
+  }
+  const context = vm.createContext({ exports: {}, document, window, Date, setTimeout, clearTimeout,
+    require(name) {
+      if (name === "./bumi-start-camera") {
+        return { captureStartPose() { throw new Error("No camera in the native input fixture"); } };
+      }
+      if (name === "./bumi-workspace") {
+        const exports = {};
+        classroomModules[name].runInContext(context)(exports);
+        return exports;
+      }
+      assert.equal(name, "@tauri-apps/api/core");
+      return { invoke, Channel: class {} };
+    },
+  });
+  vm.runInContext(compileRenderer("bumi-simulator"), context);
+  return {
+    document, window, captures, captureStops, simulatorMenus,
+    get closeRequests() { return closeRequests; },
+    async tick(ms) { t.mock.timers.tick(ms); await settle(); },
+  };
+}
+
+test("classroom layout storage is limited to the active sandbox with bounded messages", t => {
+  const key = "keepwork.bumi-classroom.layout.v1";
+  let saved = '{"studentCount":6}';
+  let available = true;
+  const ui = simulatorRenderer(t, { remote: false, localStorage: {
+    getItem(name) {
+      assert.equal(name, key);
+      return saved;
+    },
+    setItem(name, layout) {
+      assert.equal(name, key);
+      if (!available) throw new Error("storage unavailable");
+      saved = layout;
+    },
+  } });
+  const posted = [];
+  const frame = ui.document.getElementById("simulator-stage").children[0];
+  frame.contentWindow = { postMessage: message => posted.push({ ...message }) };
+  const message = (bumiSimulator, layout, source = frame.contentWindow, origin = "null") => {
+    ui.window.fire("message", { source, origin, data: { bumiSimulator, layout } });
+  };
+  const next = '{"studentCount":3}';
+  message("layout-request", null, {});
+  message("layout-request", null, frame.contentWindow, "https://keepwork.com");
+  message("layout-save", next);
+  assert.deepEqual(posted, []);
+  assert.equal(saved, '{"studentCount":6}');
+  message("layout-request");
+  assert.deepEqual(posted.splice(0), [{ bumiSimulator: "layout-load", layout: saved }]);
+
+  message("ready");
+  message("layout-request");
+  message("layout-save", next, {});
+  assert.deepEqual(posted, []);
+  message("layout-save", "x".repeat(8_193));
+  assert.deepEqual(posted.pop(), { bumiSimulator: "layout-save-result", saved: false });
+  assert.equal(saved, '{"studentCount":6}');
+  message("layout-save", next);
+  assert.deepEqual(posted.pop(), { bumiSimulator: "layout-save-result", saved: true });
+  assert.equal(saved, next);
+  available = false;
+  message("layout-save", '{"studentCount":0}');
+  assert.deepEqual(posted.pop(), { bumiSimulator: "layout-save-result", saved: false });
+  assert.equal(saved, next);
+});
+
+test("classroom twin reads are single-flight, pause while hidden and ignore replies after closing", async t => {
+  const pending = [];
+  const ui = simulatorRenderer(t, {
+    remote: false,
+    readTwin: () => new Promise(resolve => pending.push(resolve)),
+  });
+  const [frame] = ui.document.getElementById("simulator-stage").children;
+  const states = [];
+  frame.contentWindow = { postMessage(message) {
+    if (message.bumiSimulator === "twin-state") states.push(message.state);
+  } };
+  const ready = { origin: "null", data: { bumiSimulator: "ready" } };
+  ui.window.fire("message", { ...ready, source: {} });
+  await settle();
+  assert.equal(pending.length, 0);
+  ui.window.fire("message", { ...ready, source: frame.contentWindow });
+  await ui.tick(2_000);
+  assert.equal(pending.length, 1);
+  pending[0]({ connected: true, deviceName: "NTXB-A", battery: 80, status: 1 });
+  await settle();
+  assert.equal(states.at(-1).statusLabel, "准备");
+  await ui.tick(1_000);
+  assert.equal(pending.length, 2);
+  ui.document.hidden = true;
+  ui.document.fire("visibilitychange");
+  await ui.tick(3_000);
+  assert.equal(pending.length, 2);
+  ui.document.hidden = false;
+  ui.document.fire("visibilitychange");
+  await ui.tick(1_000);
+  assert.equal(pending.length, 2);
+  // The pending read belongs to the previous visible generation. Even if
+  // it resolves after the window returns, request a fresh snapshot.
+  const countAtResume = states.length;
+  pending[1]({ connected: true, deviceName: "NTXB-A", battery: 79, status: 26 });
+  await settle();
+  assert.equal(states.length, countAtResume);
+  assert.equal(pending.length, 3);
+  ui.window.fire("pagehide");
+  const countAtClose = states.length;
+  pending[2]({ connected: false });
+  await ui.tick(3_000);
+  assert.equal(states.length, countAtClose);
+  assert.equal(pending.length, 3);
+});
+
+test("the classroom distinguishes a missing native twin command from a telemetry failure", async t => {
+  let fail = "Command bumi_simulator_twin not found";
+  const ui = simulatorRenderer(t, {
+    remote: false,
+    readTwin() { throw fail; },
+  });
+  const [frame] = ui.document.getElementById("simulator-stage").children;
+  const states = [];
+  frame.contentWindow = { postMessage(message) {
+    if (message.bumiSimulator === "twin-state") states.push(message.state);
+  } };
+  ui.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
+  await settle();
+  assert.equal(states.at(-1).available, false);
+  assert.match(states.at(-1).error, /当前桌面版本未提供/);
+  fail = "机器人状态通知暂不可用。";
+  await ui.tick(3_000);
+  assert.equal(states.at(-1).available, false);
+  assert.equal(states.at(-1).error, fail);
+});
+
+test("paired RC003 turn keys cannot rotate the classroom separately from delivered BLE frames", async t => {
+  const ui = simulatorRenderer(t);
+  const [frame] = ui.document.getElementById("simulator-stage").children;
+  const states = [];
+  frame.contentWindow = { postMessage(message) {
+    if (message.bumiSimulator === "remote-state") states.push(message.motion);
+  } };
+  ui.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
+  await settle();
+  const remote = ui.captures[0].events;
+  for (const [key, motion] of [["left", "turnLeft"], ["right", "turnRight"]]) {
+    remote.onmessage({ keys: [key], motion, menuIndex: null, parallelRobot: true,
+      followsCommandPose: true, sampledAt: Date.now() });
+    remote.onmessage({ keys: [], motion: null, menuIndex: null, followsCommandPose: true, sampledAt: Date.now() });
+  }
+  assert.deepEqual(states, [null], "only the twin command pose can apply a physical turn");
+  remote.onmessage({ keys: ["left"], motion: "turnLeft", menuIndex: null, sampledAt: Date.now() });
+  assert.equal(states.at(-1), "turnLeft", "the standalone classroom can still turn left");
+});
+
+test("the virtual classroom routes RC003 edges to its own sandbox and releases on close", async t => {
+  const ui = simulatorRenderer(t);
+  const get = id => ui.document.getElementById(id);
+  const contextMenu = new Event("contextmenu", { cancelable: true });
+  ui.document.dispatchEvent(contextMenu);
+  assert.equal(contextMenu.defaultPrevented, true, "the classroom suppresses the browser menu");
+  await settle();
+  assert.equal(ui.captures.length, 0);
+  const stage = get("simulator-stage");
+  const frame = stage.children[0];
+  assert.equal(frame.sandbox, "allow-scripts");
+  const posted = [];
+  frame.contentWindow = { postMessage: message => posted.push(JSON.parse(JSON.stringify(message))) };
+  let focusCount = 0;
+  frame.focus = () => focusCount++;
+  const ready = { origin: "null", data: { bumiSimulator: "ready" } };
+  ui.window.fire("message", { ...ready, source: {} });
+  await settle();
+  assert.equal(ui.captures.length, 0);
+  assert.equal(focusCount, 0);
+  ui.window.fire("message", { ...ready, source: frame.contentWindow });
+  await settle();
+  assert.equal(focusCount, 1, "the classroom takes keyboard focus as soon as it is ready");
+  const [capture] = ui.captures;
+  assert.equal(capture.simulation, true);
+  assert.equal(capture.drive, undefined);
+  const sample = keys => capture.events.onmessage({ keys, sampledAt: Date.now() });
+  const directions = [
+    ["up", "ArrowUp"], ["down", "ArrowDown"], ["left", "ArrowLeft"], ["right", "ArrowRight"],
+  ];
+  for (const [key] of directions) {
+    sample([key]);
+    sample([key]);
+    sample([]);
+  }
+  sample(["ok"]);
+  sample(["ok"]);
+  sample([]);
+  sample(["menu"]);
+  sample(["menu"]);
+  assert.deepEqual(posted.filter(message => message.bumiSimulator !== "twin-state"), [
+    { bumiSimulator: "remote", enabled: true },
+    ...directions.flatMap(([, code]) => [
+      { bumiSimulator: "key", code, pressed: true },
+      { bumiSimulator: "key", code, pressed: false },
+    ]),
+    { bumiSimulator: "ok" },
+    { bumiSimulator: "menu" },
+  ]);
+  const menu = (selection, revision, source = frame.contentWindow) => ui.window.fire("message", {
+    origin: "null", source, data: { bumiSimulator: "pet-menu", selection, revision },
+  });
+  menu("dance", 1, {});
+  menu("unexpected", 1);
+  menu("dance", 1);
+  menu("wave", 2);
+  menu(null, 3);
+  await settle();
+  assert.deepEqual(ui.simulatorMenus, ["dance", "wave", null]);
+  assert.deepEqual(posted.slice(-3), [
+    { bumiSimulator: "pet-menu-result", revision: 1, presented: true },
+    { bumiSimulator: "pet-menu-result", revision: 2, presented: false },
+    { bumiSimulator: "pet-menu-result", revision: 3, presented: false },
+  ]);
+  await click(ui, "close-simulator");
+  sample(["left"]);
+  assert.deepEqual(posted.at(-1), { bumiSimulator: "remote", enabled: false });
+  assert.deepEqual(ui.captureStops, [capture.captureId]);
+  assert.equal(ui.closeRequests, 1);
+});
+
+test("start calibration suspends classroom RC003 input until the active sandbox exits calibration", async t => {
+  const screenshots = [];
+  const ui = simulatorRenderer(t, { screenshot: () => new Promise(resolve => screenshots.push(resolve)) });
+  const [frame] = ui.document.getElementById("simulator-stage").children;
+  const posted = [];
+  frame.contentWindow = { postMessage: message => posted.push({ ...message }) };
+  const message = (data, source = frame.contentWindow, origin = "null") =>
+    ui.window.fire("message", { origin, source, data });
+  const mode = active => ({ bumiSimulator: "calibration-active", active });
+  message({ bumiSimulator: "ready" });
+  await settle();
+  const [capture] = ui.captures;
+  assert.equal(capture.simulation, true);
+  message(mode(true), {});
+  message(mode(true), frame.contentWindow, "https://keepwork.com");
+  assert.deepEqual(ui.captureStops, []);
+  message({ bumiSimulator: "screenshot-request" });
+  await settle();
+  assert.equal(screenshots.length, 1);
+  message(mode(true));
+  await settle();
+  assert.deepEqual(ui.captureStops, [capture.captureId]);
+  posted.length = 0;
+  message({ bumiSimulator: "screenshot-request" });
+  pushKeys(capture, "up");
+  message({ bumiSimulator: "focus" });
+  ui.window.fire("focus");
+  await ui.tick(2_000);
+  assert.equal(ui.captures.length, 1);
+  assert.ok(posted.every(msg => !["key", "remote-state"].includes(msg.bumiSimulator)));
+  message(mode(false), {});
+  await ui.tick(2_000);
+  assert.equal(ui.captures.length, 1);
+  message(mode(false));
+  await ui.tick(1_000);
+  assert.equal(ui.captures.length, 2);
+  assert.notEqual(ui.captures[1].captureId, capture.captureId);
+  screenshots[0](Uint8Array.of(1).buffer);
+  await settle();
+  assert.equal(screenshots.length, 1, "calibration must not queue a screenshot of a camera preview");
+  assert.ok(!posted.some(msg => msg.bumiSimulator === "screenshot"), "discard pre-calibration requests even after calibration has closed");
+});
+
+test("classroom screenshots follow distinct remote presses and stay with the active sandbox", async t => {
+  const pending = [];
+  const ui = simulatorRenderer(t, {
+    screenshot: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+  });
+  const get = id => ui.document.getElementById(id);
+  const frame = get("simulator-stage").children[0];
+  const photos = [];
+  frame.contentWindow = { postMessage(message, origin, transfer) {
+    if (message.bumiSimulator !== "screenshot") return;
+    assert.equal(origin, "*");
+    assert.deepEqual(Array.from(transfer), [message.jpeg]);
+    photos.push([...new Uint8Array(message.jpeg)]);
+  } };
+  const message = (bumiSimulator, source = frame.contentWindow, origin = "null") => {
+    ui.window.fire("message", { origin, source, data: { bumiSimulator } });
+  };
+  message("screenshot-request");
+  message("ready");
+  message("screenshot-request", {});
+  message("screenshot-request", frame.contentWindow, "https://keepwork.com");
+  await settle();
+  assert.equal(pending.length, 0);
+
+  const [capture] = ui.captures;
+  const sample = (...keys) => capture.events.onmessage({ keys, sampledAt: Date.now() });
+  for (const key of ["up", "down", "left", "right", "ok", "menu"]) {
+    sample(key);
+    sample(key);
+    sample();
+  }
+  message("screenshot-request");
+  await settle();
+  assert.equal(pending.length, 1);
+  pending[0].resolve([1]); // Tauri postMessage fallback returns a byte array.
+  await settle();
+  assert.deepEqual(photos, [[1]]);
+  pending[1].reject("屏幕录制权限未开启");
+  await settle();
+  assert.equal(get("simulator-tv-status").hidden, false);
+  assert.match(get("simulator-tv-status").textContent, /屏幕录制权限未开启/);
+  assert.deepEqual(photos, [[1]]);
+  for (let i = 2; i < 6; i++) {
+    assert.equal(pending.length, i + 1);
+    pending[i].resolve(Uint8Array.of(i + 1).buffer);
+    await settle();
+  }
+  assert.equal(get("simulator-tv-status").hidden, true);
+  assert.equal(pending.length, 7);
+  await click(ui, "close-simulator");
+  pending[6].resolve(Uint8Array.of(7).buffer);
+  await settle();
+  assert.deepEqual(photos, [[1], [3], [4], [5], [6]]);
+  assert.equal(pending.length, 7);
+});
+
+test("switching between Bumi and the independent classroom returns RC003 to the focused window", async t => {
+  let finishRealRelease;
+  let realFocused = true;
+  const robot = await renderer(t, {
+    remote: true, initial: { remoteAutoRoute: true, locomotionMode: "walk", gaitConfirmed: true, status: 2 },
+    beforeCaptureStop() { return new Promise(resolve => { finishRealRelease = resolve; }); },
+  });
+  robot.document.hasFocus = () => realFocused;
+  const [real] = robot.captures;
+  realFocused = false;
+  robot.window.fire("blur");
+  await settle();
+  assert.deepEqual(robot.captureStops, [real.captureId]);
+
+  const classroom = simulatorRenderer(t, { useExistingTimers: true, beforeCapture() {
+    if (finishRealRelease) throw new Error("方向键监听尚未结束，请稍后重试。");
+  } });
+  const [frame] = classroom.document.getElementById("simulator-stage").children;
+  const posted = [];
+  frame.contentWindow = { postMessage: message => posted.push(JSON.parse(JSON.stringify(message))) };
+  classroom.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
+  pushKeys(real, "up");
+  await settle();
+  assert.deepEqual(robot.moves, []);
+  assert.deepEqual(posted.filter(message => message.bumiSimulator !== "twin-state"), []);
+  finishRealRelease();
+  finishRealRelease = undefined;
+  await classroom.tick(1_000);
+  const simulated = classroom.captures[1];
+  assert.equal(simulated.simulation, true);
+  pushKeys(simulated, "left");
+  assert.deepEqual(posted.at(-1), { bumiSimulator: "key", code: "ArrowLeft", pressed: true });
+  assert.equal(robot.document.getElementById("connection-state").textContent, "已连接");
+
+  await click(classroom, "close-simulator");
+  pushKeys(simulated, "right");
+  assert.deepEqual(posted.at(-1), { bumiSimulator: "remote", enabled: false });
+  realFocused = true;
+  robot.window.fire("focus");
+  await settle();
+  const resumed = robot.captures[1];
+  assert.equal(resumed.connectionId, real.connectionId);
+  assert.equal(resumed.simulation, undefined);
+  pushKeys(resumed);
+  pushKeys(resumed, "up");
+  await settle();
+  pushKeys(resumed);
+  await settle();
+  assert.deepEqual(robot.moves, [[80, 0, 0], [0, 0, 0]]);
+});
+
+test("one RC003 controls the foreground classroom and the connected Bumi in the background", async t => {
+  const robot = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: {
+      remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+      locomotionMode: "walk", gaitConfirmed: true, status: 2,
+    },
+  });
+  const [real] = robot.captures;
+  assert.equal(real.background, true);
+  assert.equal(real.nativeMotion, undefined, "an older host still gets renderer-driven movement");
+  robot.document.hasFocus = () => false;
+  robot.document.hidden = true;
+  robot.window.fire("blur");
+  robot.document.fire("visibilitychange");
+  robot.window.fire("bumi:console-hidden");
+
+  const classroom = simulatorRenderer(t, { useExistingTimers: true });
+  const [frame] = classroom.document.getElementById("simulator-stage").children;
+  const posted = [];
+  frame.contentWindow = { postMessage: message => posted.push(JSON.parse(JSON.stringify(message))) };
+  classroom.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
+  await settle();
+
+  function sampleRemote(key, motion = null, menuIndex = null) {
+    const keys = key ? [key] : [];
+    const sampledAt = Date.now();
+    real.events.onmessage({ keys, sampledAt, motion, menuIndex });
+    classroom.captures.at(-1).events.onmessage({ keys, sampledAt, motion, menuIndex, parallelRobot: true });
+  }
+  const states = () => posted.filter(message => message.bumiSimulator === "remote-state");
+  const [simulated] = classroom.captures;
+  assert.equal(simulated.simulation, true);
+  sampleRemote();
+  sampleRemote("up", "forward");
+  await settle();
+  assert.deepEqual(states().at(-1), { bumiSimulator: "remote-state", motion: "forward", menuIndex: null });
+  assert.deepEqual(robot.moves, [[80, 0, 0]]);
+  sampleRemote();
+  await settle();
+  assert.deepEqual(states().at(-1), { bumiSimulator: "remote-state", motion: null, menuIndex: null });
+  assert.deepEqual(robot.moves.at(-1), [0, 0, 0]);
+
+  classroom.document.hasFocus = () => false;
+  classroom.document.hidden = true;
+  classroom.document.fire("visibilitychange");
+  await settle();
+  assert.deepEqual(posted.at(-1), { bumiSimulator: "remote", enabled: false });
+  assert.deepEqual(classroom.captureStops, [simulated.captureId]);
+  sampleRemote("down", "backward");
+  await settle();
+  assert.deepEqual(robot.moves.at(-1), [-80, 0, 0]);
+  assert.equal(states().length, 3);
+  sampleRemote();
+  await settle();
+
+  classroom.document.hasFocus = () => true;
+  classroom.document.hidden = false;
+  classroom.window.fire("focus");
+  await settle();
+  assert.equal(classroom.captures.length, 2);
+  sampleRemote("menu", null, 0);
+  sampleRemote(undefined, null, 0);
+  await settle();
+  sampleRemote("down", null, 1);
+  sampleRemote(undefined, null, 1);
+  sampleRemote("menu");
+  sampleRemote();
+  await settle();
+  assert.deepEqual(states().slice(-3).map(({ motion, menuIndex, action }) => [motion, menuIndex, action]),
+    [[null, 0, "stop"], [null, 1, undefined], [null, null, "stop"]]);
+  sampleRemote("up", "forward");
+  await settle();
+  assert.deepEqual(states().at(-1), { bumiSimulator: "remote-state", motion: "forward", menuIndex: null });
+  assert.deepEqual(robot.moves.at(-1), [80, 0, 0]);
+  await click(classroom, "close-simulator");
+  assert.deepEqual(posted.at(-1), { bumiSimulator: "remote", enabled: false });
+  assert.deepEqual(robot.moves.at(-1), [80, 0, 0], "closing the classroom does not stop the held physical direction");
+  sampleRemote();
+  await settle();
+  assert.deepEqual(robot.moves, [
+    [80, 0, 0], [0, 0, 0], [-80, 0, 0], [0, 0, 0],
+    [0, 0, 0], [0, 0, 0], [80, 0, 0], [0, 0, 0],
+  ]);
+  assert.equal(states().length, 7);
+  assert.deepEqual(robot.captureStops, []);
+  assert.equal(robot.captures.length, 1);
+  assert.equal(robot.document.getElementById("connection-state").textContent, "已连接");
+  assert.ok(robot.movementRequests.filter(({ command }) => command.vx !== 0)
+    .every(request => request.remoteCaptureId === real.captureId));
+});
+
+test("native movement survives a hidden Bumi console delaying its RC003 samples while the classroom responds", async t => {
+  const robot = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: {
+      remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1, remoteNativeMotionVersion: 1,
+      locomotionMode: "walk", gaitConfirmed: true, status: 2,
+    },
+  });
+  const [real] = robot.captures;
+  robot.document.hasFocus = () => false;
+  robot.document.hidden = true;
+  robot.window.fire("blur");
+  robot.document.fire("visibilitychange");
+  robot.window.fire("bumi:console-hidden");
+
+  const classroom = simulatorRenderer(t, { useExistingTimers: true });
+  const [frame] = classroom.document.getElementById("simulator-stage").children;
+  const posted = [];
+  frame.contentWindow = { postMessage: message => posted.push(JSON.parse(JSON.stringify(message))) };
+  classroom.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
+  await settle();
+  const [simulated] = classroom.captures;
+  const states = () => posted.filter(message => message.bumiSimulator === "remote-state");
+  const listenToggle = robot.document.getElementById("listen-toggle");
+  const sampleClassroom = (keys, motion) =>
+    simulated.events.onmessage({ keys, motion, menuIndex: null, sampledAt: Date.now(), parallelRobot: true });
+
+  pushClassroomKeys(real);
+  pushClassroomKeys(real, ["up"], "forward");
+  sampleClassroom(["up"], "forward");
+  await settle();
+  assert.deepEqual(states().at(-1), { bumiSimulator: "remote-state", motion: "forward", menuIndex: null });
+  assert.deepEqual(robot.moves, [], "a native move must never be sent again over renderer IPC");
+  assert.equal(real.nativeMotion, true);
+  assert.equal(listenToggle.disabled, true, "the control console displays native movement");
+  real.events.onmessage({ keys: [], motion: null, menuIndex: null, nativeStopped: true, sampledAt: Date.now() - 750 });
+  await settle();
+  assert.deepEqual(robot.captureStops, []);
+  assert.equal(listenToggle.disabled, true, "an old stop sample cannot clear the current movement");
+
+  for (let i = 0; i < 6; i++) {
+    await robot.tick(100);
+    sampleClassroom(["up"], "forward");
+  }
+  assert.deepEqual(robot.captureStops, [], "the native session owns its watchdog while the console is delayed");
+  assert.deepEqual(classroom.captureStops, []);
+  sampleClassroom(["up", "menu"], null);
+  real.events.onmessage({ keys: ["up", "menu"], motion: null, menuIndex: null,
+    nativeStopped: true, menuStopped: true, sampledAt: Date.now() });
+  await settle();
+  assert.deepEqual(states().at(-1), { bumiSimulator: "remote-state", motion: null, menuIndex: null, action: "stop" });
+  assert.equal(listenToggle.disabled, false, "a fresh native stop clears the console movement");
+  assert.deepEqual(robot.moves, [], "a native stop acknowledgement must never enqueue a second zero");
+
+  real.events.onmessage({ keys: [], sampledAt: Date.now(), error: "遥控器已断开或来源发生变化。" });
+  await settle();
+  assert.deepEqual(robot.captureStops, [real.captureId]);
+  const restored = robot.captures.at(-1);
+  assert.notEqual(restored.captureId, real.captureId);
+  pushClassroomKeys(restored);
+  pushClassroomKeys(restored, ["up"], "forward");
+  await click(robot, "stop-move");
+  assert.ok(robot.captureStops.includes(restored.captureId), "the explicit stop still revokes native movement");
+  assert.ok(robot.moves.every(([vx, vyaw, vy]) => vx === 0 && vyaw === 0 && vy === 0));
+});
+
+test("a direction rejected after its own RC003 capture ends is handled as cancellation", async t => {
+  let rejectDirection;
+  const delayedDirection = new Promise((_, reject) => { rejectDirection = reject; });
+  const robot = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: {
+      remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+      locomotionMode: "walk", gaitConfirmed: true, status: 2,
+    },
+    beforeMove: count => count === 1 ? delayedDirection : undefined,
+  });
+  const [real] = robot.captures;
+  pushClassroomKeys(real);
+  pushClassroomKeys(real, ["up"], "forward");
+  await settle();
+  assert.deepEqual(robot.moves, [[80, 0, 0]]);
+  real.events.onmessage({ keys: [], sampledAt: Date.now(), error: "方向键监听已停止。" });
+  rejectDirection("遥控方向键已释放或遥控会话已结束。");
+  await settle();
+  assert.deepEqual(robot.captureStops, [real.captureId]);
+  assert.deepEqual(robot.moves, [[80, 0, 0], [0, 0, 0]]);
+  assert.equal(robot.document.getElementById("error").textContent, "");
+  assert.match(robot.document.getElementById("operation").textContent, /停止指令已发送/);
+});
+
+test("closing the virtual classroom while RC003 is starting suppresses late input", async t => {
+  let confirmCapture;
+  const ui = simulatorRenderer(t, {
+    beforeCapture() { return new Promise(resolve => { confirmCapture = resolve; }); },
+  });
+  const [frame] = ui.document.getElementById("simulator-stage").children;
+  const posted = [];
+  frame.contentWindow = { postMessage: message => posted.push(JSON.parse(JSON.stringify(message))) };
+  ui.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
+  await settle();
+  const [capture] = ui.captures;
+
+  ui.window.fire("pagehide");
+  confirmCapture();
+  await settle();
+  pushKeys(capture, "right");
+  await ui.tick(1_000);
+  assert.equal(ui.captures.length, 1);
+  assert.ok(ui.captureStops.length > 0 && ui.captureStops.every(id => id === capture.captureId));
+  assert.ok(posted.filter(message => message.bumiSimulator !== "twin-state")
+    .every(message => message.bumiSimulator === "remote" && message.enabled === false));
+});
+
+test("virtual classroom retries an unavailable RC003 and restores input after returning to the window", async t => {
+  let deviceReady = false;
+  let focused = true;
+  const ui = simulatorRenderer(t, {
+    beforeCapture() { if (!deviceReady) throw new Error("RC003 unavailable"); },
+  });
+  ui.document.hasFocus = () => focused;
+  const [frame] = ui.document.getElementById("simulator-stage").children;
+  const posted = [];
+  frame.contentWindow = { postMessage: message => posted.push(JSON.parse(JSON.stringify(message))) };
+  ui.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
+  await settle();
+  assert.deepEqual(posted.filter(message => message.bumiSimulator !== "twin-state"), []);
+  deviceReady = true;
+  await ui.tick(1_000);
+  const current = ui.captures[1];
+  assert.equal(current.simulation, true);
+  ui.window.dispatchEvent(new Event("blur"));
+  await ui.tick(0);
+  assert.deepEqual(ui.captureStops, [], "focusing the sandbox does not release the remote");
+  focused = false;
+  current.events.onmessage({ keys: [], sampledAt: Date.now(), error: "方向键监听已停止。" });
+  await settle();
+  assert.deepEqual(ui.captureStops, [current.captureId]);
+  await ui.tick(1_000);
+  assert.equal(ui.captures.length, 2, "the background classroom does not retry");
+  focused = true;
+  const focus = { origin: "null", data: { bumiSimulator: "focus" } };
+  ui.window.fire("message", { ...focus, source: {} });
+  await settle();
+  assert.equal(ui.captures.length, 2, "a different frame cannot restart input");
+  ui.window.fire("message", { ...focus, source: frame.contentWindow });
+  await settle();
+  pushKeys(ui.captures[2], "up");
+  pushKeys(ui.captures[2]);
+  assert.deepEqual(posted.filter(message => message.bumiSimulator !== "twin-state"), [
+    { bumiSimulator: "remote", enabled: true }, { bumiSimulator: "remote", enabled: false },
+    { bumiSimulator: "remote", enabled: true },
+    { bumiSimulator: "key", code: "ArrowUp", pressed: true },
+    { bumiSimulator: "key", code: "ArrowUp", pressed: false },
+  ]);
+  focused = false;
+  ui.window.dispatchEvent(new Event("blur"));
+  await ui.tick(0);
+  assert.deepEqual(ui.captureStops, [current.captureId, ui.captures[2].captureId]);
+});
+
+test("a classroom load without a ready message times out and can retry", async t => {
+  const ui = simulatorRenderer(t, { remote: false });
+  const get = id => ui.document.getElementById(id);
+  const stage = get("simulator-stage");
+  const retry = get("retry-simulator");
+  const status = get("simulator-status");
+  const [first] = stage.children;
+  first.contentWindow = {};
+  await ui.tick(30_000);
+  assert.equal(stage.children.length, 0);
+  assert.match(status.textContent, /课堂加载超时/);
+  assert.equal(retry.hidden, false);
+  retry.click();
+  const [second] = stage.children;
+  second.contentWindow = { postMessage() {} };
+  assert.notEqual(first, second);
+  const data = { bumiSimulator: "ready" };
+  ui.window.fire("message", { origin: "null", source: first.contentWindow, data });
+  assert.match(status.textContent, /正在加载/);
+  ui.window.fire("message", { origin: "null", source: second.contentWindow, data });
+  assert.match(status.textContent, /可使用屏幕遥控器/);
+  await ui.tick(30_000);
+  assert.equal(stage.children[0], second);
+  assert.equal(retry.hidden, true);
+  ui.window.fire("message", { origin: "null", source: second.contentWindow, data: { bumiSimulator: "close" } });
+  await settle();
+  assert.equal(ui.closeRequests, 1);
+  assert.deepEqual(ui.captures, []);
 });
 
 test("the monitor distinguishes a status query write from the robot's response", async t => {
@@ -560,13 +1306,18 @@ test("portrait stick travel controls speed and maps the screen axes to forward a
   }
 });
 
+function selectStickMode(ui, mode) {
+  const option = ui.document.getElementById(`stick-${mode}`);
+  option.checked = true;
+  option.fire("change");
+}
+
 test("lateral stick travel uses vy proportionally, preserves vx, and sends zero on release", async t => {
   const ui = await renderer(t, { remote: true });
   await ui.chooseMode("walk");
   const horizontal = ui.document.getElementById("stick-horizontal");
   assert.equal(horizontal.disabled, false);
-  horizontal.value = "lateral";
-  horizontal.fire("change");
+  selectStickMode(ui, "lateral");
   assert.deepEqual(ui.moves, []);
   for (const [dx, dy, expected] of [
     [-30, -40, [51, 0, 38]], [30, 40, [-51, 0, -38]],
@@ -575,6 +1326,9 @@ test("lateral stick travel uses vy proportionally, preserves vx, and sends zero 
     const start = ui.moves.length;
     ui.stick("pointerdown");
     assert.equal(horizontal.disabled, true);
+    selectStickMode(ui, "yaw");
+    assert.equal(ui.document.getElementById("stick-lateral").checked, true);
+    assert.equal(ui.document.getElementById("stick-yaw").checked, false);
     ui.stick("pointermove", dx, dy);
     await settle();
     ui.stick("pointerup");
@@ -582,8 +1336,7 @@ test("lateral stick travel uses vy proportionally, preserves vx, and sends zero 
     assert.deepEqual(ui.moves.slice(start), [expected, stopped]);
     assert.equal(horizontal.disabled, false);
   }
-  horizontal.value = "yaw";
-  horizontal.fire("change");
+  selectStickMode(ui, "yaw");
   ui.stick("pointerdown");
   ui.stick("pointermove", -30, -40);
   await settle();
@@ -596,10 +1349,8 @@ test("lateral stick travel uses vy proportionally, preserves vx, and sends zero 
 test("stick arrow keys follow the selected horizontal axis", async t => {
   const ui = await renderer(t, { remote: true });
   await ui.chooseMode("walk");
-  const horizontal = ui.document.getElementById("stick-horizontal");
   const stick = ui.document.getElementById("motion-stick");
-  horizontal.value = "lateral";
-  horizontal.fire("change");
+  selectStickMode(ui, "lateral");
   for (const [key, vector] of [["ArrowRight", [0, 0, -80]], ["ArrowUp", [80, 0, 0]]]) {
     stick.fire("keydown", { key });
     await settle();
@@ -623,15 +1374,13 @@ const lateralLabels = { ...yawLabels, left: "左移", right: "右移" };
 test("screen direction labels and their low-speed actions follow lateral mode and switching back to yaw", async t => {
   const ui = await renderer(t, { remote: true });
   await ui.chooseMode("walk");
-  const horizontal = ui.document.getElementById("stick-horizontal");
   assertDirectionLabels(ui, yawLabels);
   for (const [mode, labels, left, right] of [
     ["lateral", lateralLabels, [0, 0, 80], [0, 0, -80]],
     ["yaw", yawLabels, [0, 80, 0], [0, -80, 0]],
   ]) {
     const beforeChange = ui.moves.length;
-    horizontal.value = mode;
-    horizontal.fire("change");
+    selectStickMode(ui, mode);
     assertDirectionLabels(ui, labels);
     assert.equal(ui.moves.length, beforeChange);
     for (const [side, vector] of [["left", left], ["right", right]]) {
@@ -828,14 +1577,20 @@ test("disconnecting during a hold cancels subsequent nonzero writes", async t =>
   assert.deepEqual(ui.moves.filter(([vx, vyaw]) => vx || vyaw), [[80, 0]]);
 });
 
-test("one nearby robot connects from the single button without a device choice", async t => {
+test("the titlebar connection request waits for status and uses the existing single-robot flow", async t => {
+  let finishStatus;
+  const status = new Promise(resolve => { finishStatus = resolve; });
   const ui = await renderer(t, {
     initial: { connected: null, devices: [] },
+    beforeStatus: () => status,
     scanDevices: [{ id: "only-bumi", name: "Bumi", rssi: -40 }],
   });
   const choice = ui.document.getElementById("device-choice");
   assert.equal(choice.hidden, true);
-  ui.document.getElementById("connect").click();
+  ui.window.fire("aichat:device-connect");
+  await settle();
+  assert.deepEqual(ui.calls, ["status"]);
+  finishStatus();
   await settle();
   assert.equal(choice.hidden, true);
   assert.deepEqual(ui.calls.filter(call => call === "scan" || String(call).startsWith("connect:")), ["scan", "connect:only-bumi"]);
@@ -845,6 +1600,34 @@ test("one nearby robot connects from the single button without a device choice",
   assert.match(ui.document.getElementById("operation").textContent, /电量和状态已更新/);
   await ui.tick(80_000);
   assert.equal(ui.calls.filter(call => call === "scan").length, 1);
+});
+
+test("a toolbar connection starts RC003 in the hidden console", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: {
+    connected: null, connectionId: null, devices: [], remoteAutoRoute: true,
+    remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+  } });
+  ui.document.hidden = true;
+  ui.document.hasFocus = () => false;
+  assert.equal(ui.captures.length, 0);
+  Object.assign(ui.robotSnapshot, {
+    connected: { id: "toolbar-robot", name: "Bumi" }, connectionId: "toolbar-link",
+    walkMode: true, locomotionMode: "walk", gaitConfirmed: true, status: 2,
+  });
+  ui.window.fire("bumi:toolbar-connected", { detail: "toolbar-link" });
+  await settle();
+  assert.deepEqual(ui.calls, ["status", "status"]);
+  assert.equal(ui.captures.length, 1);
+  const [capture] = ui.captures;
+  assert.equal(capture.connectionId, "toolbar-link");
+  assert.equal(capture.background, true);
+  assert.equal(ui.document.getElementById("remote-shield").open, false);
+  pushClassroomKeys(capture);
+  pushClassroomKeys(capture, ["up"], "forward");
+  await settle();
+  pushClassroomKeys(capture);
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0]]);
 });
 
 test("a battery timeout preserves the last status and the next query can report zero percent", async t => {
@@ -1052,6 +1835,10 @@ function pushMenuSample(capture, strafe, ...keys) {
   capture.events.onmessage({ keys, strafe, sampledAt: Date.now() });
 }
 
+function pushClassroomKeys(capture, keys = [], motion = null, menuIndex = null, nativeStopped = false) {
+  capture.events.onmessage({ keys, motion, menuIndex, nativeStopped, sampledAt: Date.now() });
+}
+
 function pushVoice(capture, voiceCommand, { sampledAt = Date.now(), voiceId = (capture.lastVoiceId || 0) + 1 } = {}) {
   capture.lastVoiceId = Math.max(capture.lastVoiceId || 0, voiceId);
   capture.events.onmessage({ keys: [], sampledAt, voiceId, voiceCommand });
@@ -1070,6 +1857,520 @@ async function beginRemote(ui) {
   assert.equal(ui.captures.length, 1);
   return ui.captures[0];
 }
+
+test("classroom remote maps each native motion to its own signed axis and stops timed pulses", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: { remoteClassroomKeysVersion: 1, remoteMenuSwitch: true } });
+  const capture = await beginRemote(ui);
+  assert.equal(capture.classroomKeys, true);
+  assert.equal(capture.menuSwitch, false);
+  pushClassroomKeys(capture);
+  for (const [key, motion, axes] of [
+    ["left", "strafeLeft", [0, 0, 80]], ["right", "strafeRight", [0, 0, -80]],
+    ["left", "turnLeft", [0, 80, 0]], ["right", "turnRight", [0, -80, 0]],
+    ["up", "forward", [80, 0, 0]], ["down", "backward", [-80, 0, 0]],
+  ]) {
+    const from = ui.moves.length;
+    pushClassroomKeys(capture, [key]);
+    if (motion.startsWith("strafe")) {
+      pushClassroomKeys(capture);
+      assert.equal(ui.moves.length, from, "first tap sends no yaw frame");
+      pushClassroomKeys(capture, [key], motion);
+      pushClassroomKeys(capture, [], motion);
+      await settle();
+      assert.equal(ui.moves.length, from + 1, "the pulse continues after the second release");
+    } else {
+      pushClassroomKeys(capture, [key], motion);
+      await settle();
+    }
+    assert.equal(ui.movementRequests.at(-1).remoteCaptureId, capture.captureId);
+    pushClassroomKeys(capture);
+    await settle();
+    assert.deepEqual(ui.moves.slice(from), [axes, [0, 0, 0]]);
+  }
+});
+
+test("native side steps need no renderer writes and confirm release of the previous turn", async t => {
+  let finishTurn;
+  const turnBlocked = new Promise(resolve => { finishTurn = resolve; });
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: { remoteClassroomKeysVersion: 1, remoteNativeStrafe: true },
+    beforeMove: () => turnBlocked,
+  });
+  const capture = await beginRemote(ui);
+  assert.equal(capture.nativeStrafe, true);
+  pushClassroomKeys(capture);
+  pushClassroomKeys(capture, ["left"], "turnLeft");
+  await settle();
+  assert.deepEqual(ui.moves, [[0, 80, 0]]);
+
+  // Native can acknowledge zero before the earlier turn IPC result is rendered.
+  pushClassroomKeys(capture, [], null, null, true);
+  finishTurn();
+  await settle();
+  assert.deepEqual(ui.moves, [[0, 80, 0]], "no duplicate zero from the renderer");
+
+  for (const [key, side, note] of [
+    ["left", "strafeLeft", /向左侧移/], ["right", "strafeRight", /向右侧移/],
+  ]) {
+    pushClassroomKeys(capture, [key]);
+    pushClassroomKeys(capture);
+    pushClassroomKeys(capture, [key], side);
+    pushClassroomKeys(capture, [], side);
+    assert.match(ui.document.getElementById("remote-shield-status").textContent, note);
+    await ui.tick(100);
+    const strafeReport = key === "left" ? "左双击 · 侧移帧 6 条 · 首帧至零速 582 毫秒" :
+      "右双击已识别 · 侧移帧 0 条 · 行走步态尚未确认";
+    capture.events.onmessage({ keys: [], motion: null, menuIndex: null, nativeStopped: true, sampledAt: Date.now(), strafeReport });
+    pushClassroomKeys(capture);
+    const report = ui.document.getElementById("remote-strafe-report");
+    assert.equal(report.hidden, false);
+    assert.equal(report.textContent, strafeReport);
+  }
+  assert.deepEqual(ui.moves, [[0, 80, 0]], "the native executor owns every side-step frame");
+  assert.deepEqual(ui.captureStops, []);
+});
+
+test("classroom remote opens and dismisses the menu, dispatches all four actions and greets from OK", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: { remoteClassroomKeysVersion: 1 } });
+  const audio = ui.document.getElementById("remote-greeting");
+  let greetings = 0;
+  audio.paused = true;
+  audio.play = async () => { greetings += 1; };
+  const capture = await beginRemote(ui);
+  const menu = ui.document.getElementById("remote-shield-actions");
+  const press = (key, index = null) => {
+    capture.events.onmessage({ keys: [key], motion: null, menuIndex: index, menuStopped: key === "menu", sampledAt: Date.now() });
+    pushClassroomKeys(capture, [], null, index);
+  };
+  pushClassroomKeys(capture);
+  press("menu", 0);
+  assert.equal(menu.hidden, false);
+  assert.equal(menu.children.length, 4);
+  assert.equal(menu.children[0]["aria-current"], "true");
+  press("menu");
+  assert.equal(menu.hidden, true);
+  for (const [index, action] of ["dance", "wave", "handshake", "cheer"].entries()) {
+    press("menu", 0);
+    for (let next = 1; next <= index; next += 1) press("down", next);
+    assert.equal(menu.children[index]["aria-current"], "true");
+    const count = ui.actions.filter(item => item === action).length;
+    pushClassroomKeys(capture, ["ok"]);
+    pushClassroomKeys(capture, ["ok"]);
+    pushClassroomKeys(capture);
+    if (action === "handshake") {
+      await settle();
+      await ui.tick(360);
+      pushClassroomKeys(capture);
+      await ui.tick(340);
+    }
+    await settle();
+    assert.equal(ui.actions.filter(item => item === action).length, count + 1);
+    assert.equal(menu.hidden, true);
+  }
+  press("ok");
+  await settle();
+  assert.equal(greetings, 2);
+  assert.equal(ui.actions.filter(item => item === "wave").length, 2);
+  assert.deepEqual(ui.moves.filter(nonzero), []);
+  assert.deepEqual(ui.captureStops, []);
+});
+
+test("classroom remote diagnostics show OK and never send an action or movement", async t => {
+  const ui = await renderer(t, { remote: true, initial: { remoteClassroomKeysVersion: 1, connected: null, devices: [] } });
+  await click(ui, "remote-diagnose");
+  const capture = ui.captures[0];
+  pushClassroomKeys(capture);
+  pushClassroomKeys(capture, ["ok"]);
+  await settle();
+  assert.match(ui.document.getElementById("remote-status").textContent, /确认/);
+  assert.deepEqual(ui.actions, []);
+  assert.deepEqual(ui.moves, []);
+});
+
+test("connection actions appear immediately and remote OK plays the selected ID once", async t => {
+  const teachActions = [{ id: 1, name: "测试" }, { id: 2, name: "测试" }];
+  const connectSnapshot = { teachActions, walkMode: true, locomotionMode: "walk", gaitConfirmed: true, status: 2 };
+  const ui = await renderer(t, {
+    remote: true, scanDevices: [{ id: "robot", name: "Bumi", rssi: -50 }], connectSnapshot,
+    initial: { connected: null, connectionId: null, teachVersion: 1, remoteAutoRoute: true, remoteClassroomKeysVersion: 1 },
+  });
+  await click(ui, "connect");
+  assert.deepEqual(ui.document.getElementById("teach-list").children.map(item => item.children[1].children[0].dataset.teachPlay), ["1", "2"]);
+  assert.equal(ui.actions.includes("teachList"), false, "the native connection already loaded the library");
+  const [capture] = ui.captures;
+  pushClassroomKeys(capture);
+  capture.events.onmessage({ keys: ["menu"], motion: null, menuIndex: 0, menuStopped: true, menuTeachActions: teachActions, sampledAt: Date.now() });
+  pushClassroomKeys(capture, [], null, 0);
+  for (let index = 1; index <= 5; index++) {
+    pushClassroomKeys(capture, ["down"], null, index);
+    pushClassroomKeys(capture, [], null, index);
+  }
+  const menu = ui.document.getElementById("remote-action-menu");
+  assert.deepEqual(menu.children.slice(4).map(item => [item.textContent, item["aria-current"]]), [["测试", "false"], ["测试", "true"]]);
+  pushClassroomKeys(capture, ["ok"]);
+  pushClassroomKeys(capture, ["ok"]);
+  pushClassroomKeys(capture);
+  await settle();
+  assert.deepEqual(ui.commandRequests.filter(request => request.command.action === "playTeach"), [
+    { operation: "send", command: { action: "playTeach", id: 2 }, connectionId: capture.connectionId },
+  ]);
+  assert.equal(menu.hidden, true);
+  assert.deepEqual(ui.captureStops, []);
+
+  await click(ui, "disconnect");
+  connectSnapshot.teachActions = [{ id: 2, name: "新连接的动作" }];
+  await click(ui, "connect");
+  assert.equal(ui.document.getElementById("teach-list").children[0].children[0].children[0].textContent, "新连接的动作");
+  assert.notEqual(ui.captures.at(-1).connectionId, capture.connectionId);
+  pushClassroomKeys(capture, ["ok"]);
+  await settle();
+  assert.equal(ui.actions.filter(action => action === "playTeach").length, 1);
+});
+
+test("RC003 Menu stops active motion and a spoken step with the console hidden", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+    locomotionMode: "walk", gaitConfirmed: true, status: 2,
+  } });
+  const [capture] = ui.captures;
+  assert.equal(capture.background, true);
+  ui.document.hasFocus = () => false;
+  ui.document.hidden = true;
+  ui.window.fire("blur");
+  ui.document.fire("visibilitychange");
+  pushClassroomKeys(capture);
+
+  const menu = ui.document.getElementById("remote-action-menu");
+  pushClassroomKeys(capture, ["up"], "forward");
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0]]);
+  pushClassroomKeys(capture, ["up", "menu"]);
+  pushClassroomKeys(capture, ["up", "menu"]);
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0]]);
+  assert.equal(menu.hidden, true);
+  pushClassroomKeys(capture, ["up"]);
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0]], "held directions stay blocked until full release");
+  pushClassroomKeys(capture);
+
+  pushVoice(capture, "向前走一步");
+  await settle();
+  const [guide] = ui.guidanceRequests;
+  assert.equal(guide.direction, "forward");
+  pushClassroomKeys(capture, ["menu"], null, 0);
+  pushClassroomKeys(capture, [], null, 0);
+  await settle();
+  await ui.tick(400);
+  assert.deepEqual(ui.guidanceRequests, [guide, {
+    operation: "guide", captureId: capture.captureId, pressId: guide.pressId,
+  }]);
+  assert.equal(menu.hidden, false);
+  assert.equal(menu.children[0]["aria-current"], "true");
+  const writes = ui.moves.length;
+  pushClassroomKeys(capture, ["menu"]);
+  pushClassroomKeys(capture, ["menu"]);
+  pushClassroomKeys(capture);
+  await settle();
+  assert.equal(menu.hidden, true);
+  assert.deepEqual(ui.moves.slice(writes), [[0, 0, 0]]);
+  pushClassroomKeys(capture, ["up"], "forward");
+  await settle();
+  assert.deepEqual(ui.moves.at(-1), [80, 0, 0]);
+  assert.equal(ui.movementRequests.at(-1).remoteCaptureId, capture.captureId);
+  assert.deepEqual(ui.captureStops, []);
+});
+
+test("a connected RC003 keeps its native capture when the console hides or loses focus", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+    locomotionMode: "walk", gaitConfirmed: true, status: 2,
+  } });
+  const [capture] = ui.captures;
+  assert.equal(capture.background, true);
+  pushClassroomKeys(capture);
+  ui.document.hasFocus = () => false;
+  ui.document.hidden = true;
+  ui.window.fire("blur");
+  ui.document.fire("visibilitychange");
+  ui.window.fire("bumi:console-hidden");
+  assert.deepEqual(ui.captureStops, []);
+  assert.equal(ui.document.getElementById("remote-shield").open, false);
+
+  pushClassroomKeys(capture, ["up"], "forward");
+  await settle();
+  await ui.tick(100);
+  assert.deepEqual(ui.moves, [[80, 0, 0]], "background repeat does not rely on a renderer interval");
+  pushClassroomKeys(capture, ["up"], "forward");
+  await settle();
+  pushClassroomKeys(capture);
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [80, 0, 0], [0, 0, 0]]);
+  pushVoice(capture, "看看垃圾桶");
+  assert.match(ui.document.getElementById("voice-status").textContent, /打开控制台/);
+  pushVoice(capture, "挥手");
+  await settle();
+  assert.deepEqual(ui.actions.filter(action => action !== "move"), ["wave"]);
+  pushClassroomKeys(capture, ["back"]);
+  await settle();
+  assert.deepEqual(ui.moves.at(-1), [0, 0, 0]);
+  assert.ok(ui.captureStops.includes(capture.captureId));
+  pushVoice(capture, "跳舞");
+  await settle();
+  assert.deepEqual(ui.actions.filter(action => action !== "move"), ["wave"], "a revoked capture cannot deliver a late voice action");
+});
+
+test("a Bumi link without a confirmed default gait stays connected and can select it manually", async t => {
+  let finishConnect;
+  const robot = { id: "test-bumi", name: "Bumi", rssi: -50 };
+  const ui = await renderer(t, {
+    remote: true, initial: { connected: null, connectionId: null, devices: [], remoteAutoRoute: true },
+    scanDevices: [robot],
+    connectSnapshot: { status: 26 },
+    beforeConnect: () => new Promise(resolve => { finishConnect = resolve; }),
+  });
+  const shield = ui.document.getElementById("remote-shield");
+  assert.equal(ui.captures.length, 0);
+  await click(ui, "connect");
+  assert.equal(ui.captures.length, 0, "a pending connection cannot enable robot input");
+  finishConnect();
+  await settle();
+  assert.equal(ui.captures.length, 1);
+  const [capture] = ui.captures;
+  assert.equal(shield.open, false);
+  assert.equal(ui.document.getElementById("remote-toggle").hidden, true);
+  assert.equal(capture.connectionId, ui.robotSnapshot.connectionId);
+  assert.equal(capture.voiceCommands, true);
+  assert.equal(ui.forward.disabled, true);
+  assert.equal(ui.document.getElementById("walk-mode").disabled, false);
+  assert.match(ui.document.getElementById("gait-help").textContent, /手动选择步态/);
+  pushKeys(capture);
+  pushKeys(capture, "up");
+  pushKeys(capture);
+  assert.deepEqual(ui.moves, []);
+  pushVoice(capture, "进入行走模式");
+  await settle();
+  pushKeys(capture, "up");
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0]]);
+
+  const { connectionId } = ui.robotSnapshot;
+  ui.robotSnapshot.connected = null;
+  ui.robotSnapshot.connectionId = null;
+  ui.emit("bumi:disconnected", { id: robot.id, connectionId });
+  assert.equal(shield.open, false);
+  assert.deepEqual(ui.captureStops, [capture.captureId]);
+  pushKeys(capture);
+  pushKeys(capture, "up");
+  pushVoice(capture, "跳舞");
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0]]);
+  assert.equal(ui.actions.includes("dance"), false);
+
+  await click(ui, "connect");
+  finishConnect();
+  await settle();
+  const next = ui.captures[1];
+  assert.notEqual(next.connectionId, connectionId);
+  assert.notEqual(next.captureId, capture.captureId);
+  pushVoice(capture, "跳舞");
+  await settle();
+  assert.equal(ui.actions.includes("dance"), false);
+});
+
+test("Bumi connection enables RC003 in confirmed walk mode without waiting for battery telemetry", async t => {
+  let finishBattery;
+  const robot = { id: "test-bumi", name: "Bumi", rssi: -50 };
+  const ui = await renderer(t, {
+    remote: true, scanDevices: [robot],
+    initial: { connected: null, connectionId: null, devices: [], remoteAutoRoute: true },
+    connectSnapshot: { walkMode: true, locomotionMode: "walk", gaitConfirmed: true, status: 2 },
+    readBattery: () => new Promise(resolve => { finishBattery = resolve; }),
+  });
+  await click(ui, "connect");
+  const [capture] = ui.captures;
+  assert.equal(ui.captures.length, 1);
+  assert.equal(capture.connectionId, ui.robotSnapshot.connectionId);
+  assert.equal(ui.document.getElementById("remote-shield").open, false);
+  assert.equal(ui.document.getElementById("remote-toggle").hidden, true);
+  assert.deepEqual(ui.actions, []);
+  assert.equal(ui.forward.disabled, false);
+  assert.equal(ui.document.getElementById("walk-mode").textContent, "重发行走模式指令");
+  assert.match(ui.document.getElementById("operation").textContent, /已进入行走模式/);
+
+  // A direction already held while the capture starts must be released first.
+  pushKeys(capture, "up");
+  assert.deepEqual(ui.moves, []);
+  pushKeys(capture);
+
+  pushKeys(capture, "up");
+  await settle();
+  assert.equal(ui.movementRequests[0].remoteCaptureId, capture.captureId);
+  pushKeys(capture);
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0]]);
+
+  const queryBattery = ui.document.querySelectorAll("[data-query]").find(control => control.dataset.query === "battery");
+  queryBattery.click();
+  await settle();
+  assert.equal(ui.actions.at(-1), "battery");
+  finishBattery(83);
+  await settle();
+  assert.equal(ui.document.getElementById("battery").textContent, "83%");
+});
+
+test("Bumi with confirmed default walk and no RC003 reads only battery after connecting", async t => {
+  const ui = await renderer(t, {
+    initial: { connected: null, devices: [] },
+    scanDevices: [{ id: "screen-bumi", name: "Bumi", rssi: -50 }],
+    connectSnapshot: { walkMode: true, locomotionMode: "walk", gaitConfirmed: true, status: 2 },
+  });
+  await click(ui, "connect");
+  assert.deepEqual(ui.actions, ["battery"]);
+  assert.deepEqual(ui.moves, []);
+  assert.equal(ui.forward.disabled, false);
+  assert.equal(ui.document.getElementById("robot-status").textContent, "行走（2）");
+});
+
+test("RC003 becoming available on a live Bumi link enables controls automatically", async t => {
+  let deviceReady = false;
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2, initial: { remoteAutoRoute: true, gaitConfirmed: false },
+    beforeCapture() { if (!deviceReady) throw new Error("未找到可用的唯一 RC003 蓝牙遥控器。"); },
+  });
+  const shield = ui.document.getElementById("remote-shield");
+  assert.equal(shield.open, false);
+  assert.equal(ui.captures.length, 1);
+
+  await ui.chooseMode("walk");
+  deviceReady = true;
+  await ui.tick(1_000);
+  assert.equal(shield.open, false);
+  assert.equal(ui.captures.length, 2);
+  assert.equal(ui.captures[1].connectionId, ui.robotSnapshot.connectionId);
+  pushKeys(ui.captures[1]);
+  pushKeys(ui.captures[1], "up");
+  await settle();
+  pushKeys(ui.captures[1]);
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0]]);
+});
+
+test("reconnecting RC003 re-arms the confirmed gait and ignores the old capture", async t => {
+  let deviceReady = true;
+  const ui = await renderer(t, {
+    remote: true, initial: { remoteAutoRoute: true, walkMode: true, locomotionMode: "walk", gaitConfirmed: true, status: 2 },
+    beforeCapture() { if (!deviceReady) throw new Error("RC003 disconnected"); },
+  });
+  const [first] = ui.captures;
+  deviceReady = false;
+  first.events.onmessage({ keys: [], sampledAt: Date.now(), error: "RC003 disconnected", deviceUnavailable: true });
+  await settle();
+  assert.equal(ui.document.getElementById("remote-shield").open, false);
+  pushKeys(first);
+  pushKeys(first, "up");
+  assert.deepEqual(ui.moves, []);
+
+  deviceReady = true;
+  await ui.tick(1_000);
+  assert.equal(ui.document.getElementById("remote-shield").open, false);
+  const current = ui.captures.at(-1);
+  assert.notEqual(current.captureId, first.captureId);
+  pushKeys(current);
+  pushKeys(current, "down");
+  await settle();
+  pushKeys(current);
+  await settle();
+  assert.deepEqual(ui.moves, [[-80, 0, 0], [0, 0, 0]]);
+});
+
+test("connecting Bumi waits for the active key diagnostic to release its capture", async t => {
+  let finishDiagnostic;
+  const robot = { id: "test-bumi", name: "Bumi", rssi: -50 };
+  const ui = await renderer(t, {
+    remote: true, scanDevices: [robot], initial: { connected: null, connectionId: null, remoteAutoRoute: true },
+    beforeCaptureStop: () => new Promise(resolve => { finishDiagnostic = resolve; }),
+  });
+  await click(ui, "remote-diagnose");
+  assert.equal(ui.captures[0].drive, false);
+  await click(ui, "connect");
+  assert.deepEqual(ui.captureStops, [ui.captures[0].captureId]);
+  assert.equal(ui.captures.length, 1);
+  finishDiagnostic();
+  await settle();
+  assert.equal(ui.captures.length, 2);
+  assert.equal(ui.captures[1].drive, true);
+  assert.equal(ui.document.getElementById("remote-shield").open, false);
+});
+
+test("returning to the real panel re-arms RC003 on the same link after focus loss", async t => {
+  let focused = true;
+  const ui = await renderer(t, { remote: true, initial: { remoteAutoRoute: true, locomotionMode: "walk", status: 2 } });
+  ui.document.hasFocus = () => focused;
+  assert.equal(ui.captures.length, 1);
+  const [first] = ui.captures;
+  pushKeys(first);
+  pushKeys(first, "up");
+  await settle();
+  focused = false;
+  ui.window.dispatchEvent(new Event("blur"));
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0]]);
+  focused = true;
+  ui.window.dispatchEvent(new Event("focus"));
+  await settle();
+  assert.equal(ui.captures.length, 2);
+  pushKeys(first);
+  pushKeys(first, "up");
+  const current = ui.captures[1];
+  pushKeys(current);
+  pushKeys(current, "down");
+  await settle();
+  pushKeys(current);
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0], [-80, 0, 0], [0, 0, 0]]);
+  await click(ui, "disconnect");
+  assert.equal(ui.document.getElementById("connection-state").dataset.state, "offline");
+});
+
+test("the real panel keeps screen and RC003 motion ownership separate", async t => {
+  const ui = await renderer(t, {
+    remote: true, initial: { remoteAutoRoute: true, locomotionMode: "walk", gaitConfirmed: true, status: 2 },
+  });
+  const [remote] = ui.captures;
+  pushKeys(remote);
+  ui.press();
+  await settle();
+  pushKeys(remote, "down");
+  pushKeys(remote);
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0]]);
+  assert.equal(ui.movementRequests[0].remoteCaptureId, undefined);
+  ui.release();
+  await settle();
+  pushKeys(remote, "down");
+  await settle();
+  ui.release();
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0], [-80, 0, 0]]);
+  assert.equal(ui.movementRequests[2].remoteCaptureId, remote.captureId);
+  pushKeys(remote);
+  await settle();
+  assert.deepEqual(ui.moves.at(-1), [0, 0, 0]);
+});
+
+test("older hosts without a connection ID retain manually armed RC003 directions", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: { connectionId: undefined } });
+  assert.equal(ui.captures.length, 0);
+  const capture = await beginRemote(ui);
+  pushKeys(capture);
+  pushKeys(capture, "up");
+  await settle();
+  pushKeys(capture);
+  await settle();
+  assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0]]);
+});
 
 function assertRemotePaused(ui, reason) {
   const control = id => ui.document.getElementById("remote-shield" + id);
@@ -1125,6 +2426,483 @@ async function classroomRenderer(t, remote, classroom, capabilities = {}, pulseP
     steps: () => ui.classroomRequests.filter(r => r.operation === "classroomStep"),
   };
 }
+
+function selectRoute(ui) {
+  const field = ui.document.getElementById("class-route-plan");
+  assert.ok(!field.checked && !field.disabled);
+  assert.equal(ui.document.getElementById("class-route-plan-setting").hidden, false);
+  field.checked = true;
+  field.fire("change");
+}
+
+async function routeRenderer(t, classroom = {}, remote = false) {
+  const ui = await classroomRenderer(t, remote, classroom, { singleFrameDirectionsVersion: 1 });
+  selectRoute(ui);
+  return ui;
+}
+
+const executableRouteCapabilities = {
+  singleFrameDirectionsVersion: 1, singleFramePulseDirectionsVersion: 1,
+};
+
+function pulsePlan(...segments) {
+  return {
+    directions: [...segments.map(part => part.direction), "stop"],
+    directionSteps: [...segments.map(part => part.count), null],
+    pulseDirections: segments,
+  };
+}
+
+function straightRoute() {
+  return pulsePlan({ direction: "forward", count: 2 });
+}
+
+async function executableRouteRenderer(t, pulseDirections, capabilities = executableRouteCapabilities) {
+  const ui = await classroomRenderer(t, false, {
+    uncalibrated: true, pulseDirections, directions: () => ["forward", "stop"],
+  }, capabilities);
+  const button = ui.document.getElementById("class-route-walk");
+  const enabledByDefault = capabilities.singleFramePulseDirectionsVersion === 1;
+  assert.equal(ui.document.getElementById("class-route-plan").checked, enabledByDefault);
+  assert.equal(button.hidden, !enabledByDefault);
+  const input = ui.document.getElementById("voice-command");
+  input.value = "走到白色垃圾桶旁边";
+  input.fire("input");
+  for (const id of ["width", "height", "step", "left", "turn"]) ui.document.getElementById("class-" + id).value = "";
+  return ui;
+}
+
+test("single-photo execution takes one photo and issues every planned pulse once, without replanning", async t => {
+  const ui = await executableRouteRenderer(t, straightRoute);
+  assert.equal(ui.document.getElementById("voice-run").textContent, "预览走法");
+  assert.deepEqual(ui.classroomRequests, []);
+  const baseline = ui.videoFramesRequested();
+  await click(ui, "class-route-walk");
+  ui.document.getElementById("class-route-walk").click();
+  await ui.tick(3000);
+  assert.equal(ui.videoFramesRequested() - baseline, 1);
+  assert.equal(ui.scenes().length, 1);
+  const [request] = ui.scenes();
+  assert.deepEqual(request.inspection, { target: "白色垃圾桶", calibratedFloor: false, directionsOnly: true, pulseDirections: true });
+  assert.equal(request.singleFrameRoute, undefined);
+  assert.deepEqual(ui.steps().map(step => [step.action, step.sequence]), [["forward", 1], ["forward", 2]]);
+  const begins = ui.classroomRequests.filter(r => r.operation === "beginClassroom");
+  assert.equal(begins.length, 1);
+  assert.equal(begins[0].connectionId, "test-link");
+  assert.ok(ui.steps().every(s => s.taskId === begins[0].taskId));
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+});
+
+test("preview remains read-only when executable routes are supported", async t => {
+  const ui = await executableRouteRenderer(t, straightRoute);
+  await click(ui, "voice-run");
+  assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["locateVision"]);
+  assert.equal(ui.scenes()[0].inspection.directionsOnly, true);
+});
+
+test("a fresh local preview dispatches its displayed pulses with no second photo or plan", async t => {
+  const ui = await executableRouteRenderer(t, straightRoute);
+  const command = ui.document.getElementById("voice-command");
+  const original = command.value;
+  const baseline = ui.videoFramesRequested();
+  await click(ui, "voice-run");
+  assert.equal(command.value, original);
+  assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["locateVision"]);
+  const [preview] = ui.scenes();
+  assert.equal(preview.inspection.pulseDirections, true);
+  assert.match(ui.document.getElementById("voice-status").textContent, /直走.*2.*停下/);
+  assert.equal(ui.videoFramesRequested() - baseline, 1);
+  await click(ui, "class-route-walk");
+  await ui.tick(3000);
+  assert.equal(ui.scenes().length, 1);
+  assert.equal(ui.videoFramesRequested() - baseline, 1);
+  assert.deepEqual(ui.steps().map(s => s.action), ["forward", "forward"]);
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+});
+
+for (const change of ["timeout", "new target", "new connection", "manual movement", "camera restart", "stop"]) {
+  test(`single-photo walking obtains a new plan after ${change} invalidates the preview`, async t => {
+    let plans = 0;
+    const ui = await executableRouteRenderer(t, () => ++plans === 1
+      ? pulsePlan({ direction: "left", count: 1 })
+      : pulsePlan({ direction: "right", count: 1 }));
+    await click(ui, "voice-run");
+    assert.deepEqual(ui.steps(), []);
+    if (change === "timeout") await ui.tick(16_000);
+    if (change === "new target") {
+      const input = ui.document.getElementById("voice-command");
+      input.value = "走到讲台旁边";
+      input.fire("input");
+    }
+    if (change === "new connection") {
+      ui.robotSnapshot.connectionId = "another-connection";
+      await ui.chooseMode("walk");
+    }
+    if (change === "manual movement") {
+      ui.press();
+      await settle();
+      ui.release();
+      await settle();
+      assert.ok(ui.moves.some(axes => nonzero(axes)));
+    }
+    if (change === "camera restart") {
+      await click(ui, "vision-toggle");
+      await click(ui, "vision-toggle");
+    }
+    if (change === "stop") await click(ui, "stop-move");
+    await click(ui, "class-route-walk");
+    await ui.tick(1500);
+    assert.equal(ui.scenes().length, 2);
+    assert.deepEqual(ui.steps().map(s => s.action), ["right"]);
+  });
+}
+
+test("single-photo execution consumes the preview once", async t => {
+  let plans = 0;
+  const ui = await executableRouteRenderer(t, () => ++plans === 1
+    ? pulsePlan({ direction: "left", count: 1 })
+    : pulsePlan({ direction: "right", count: 1 }));
+  await click(ui, "voice-run");
+  await click(ui, "class-route-walk");
+  await ui.tick(1000);
+  await click(ui, "class-route-walk");
+  await ui.tick(1000);
+  assert.equal(ui.scenes().length, 2);
+  assert.deepEqual(ui.steps().map(s => s.action), ["left", "right"]);
+});
+
+test("single-photo signals preserve turn and step counts without measured angles or scale", async t => {
+  const ui = await executableRouteRenderer(t, () =>
+    pulsePlan({ direction: "right", count: 2 }, { direction: "forward", count: 2 }));
+  await click(ui, "class-route-walk");
+  await ui.tick(4000);
+  assert.deepEqual(ui.steps().map(s => s.action), ["right", "right", "forward", "forward"]);
+  assert.equal(ui.scenes().length, 1);
+  assert.equal(ui.scenes()[0].inspection.calibratedFloor, false);
+});
+
+for (const floor of ["saved", "partially calibrated"]) {
+  test(`a pulse-only host previews and walks from one raw photo on a ${floor} floor`, async t => {
+    const ui = await classroomRenderer(t, false, { pulseDirections: straightRoute }, {
+      singleFramePulseDirectionsVersion: 1, sceneVisionVersion: undefined,
+    });
+    if (floor === "partially calibrated") {
+      await click(ui, "vision-calibrate");
+      const overlay = ui.document.getElementById("vision-overlay");
+      overlay.getBoundingClientRect = () => ({ left: 0, top: 0, width: 320, height: 240 });
+      overlay.fire("click", { clientX: 14, clientY: 18 });
+      assert.match(ui.document.getElementById("vision-corner-hint").textContent, /2\/4/);
+    }
+    ui.document.getElementById("voice-command").value = "走到白色垃圾桶旁边";
+    await click(ui, "voice-run");
+    assert.deepEqual(ui.steps(), []);
+    await click(ui, "class-route-walk");
+    await ui.tick(1600);
+    assert.deepEqual(ui.encodedFrameSizes, [[640, 480]], "original camera dimensions, without the overhead floor projection");
+    assert.equal(ui.scenes().length, 1);
+    assert.equal(ui.scenes()[0].inspection.calibratedFloor, false);
+    assert.deepEqual(ui.steps().map(r => r.action), ["forward", "forward"]);
+  });
+}
+
+test("single-photo walking from an onboard camera uses robot-relative directions", async t => {
+  const ui = await renderer(t, {
+    robotStatus: 2,
+    initial: { ...executableRouteCapabilities, sceneVisionVersion: 1, searchViewVersion: 1, connectionId: "test-link" },
+    classroom: { uncalibrated: true, pulseDirections: () => pulsePlan({ direction: "left", count: 1 }, { direction: "forward", count: 1 }) },
+  });
+  const onFrame = await openForwardBoxCamera(ui);
+  ui.document.getElementById("voice-command").value = "走到白色垃圾桶旁边";
+  await click(ui, "class-route-walk");
+  onFrame("frame-1");
+  await settle();
+  await ui.tick(750);
+  await ui.tick(750);
+  const queries = ui.classroomRequests.filter(r => r.operation === "locateVision");
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0].searchView, "dominant");
+  assert.equal(queries[0].inspection.calibratedFloor, false);
+  assert.deepEqual(ui.classroomRequests.filter(r => r.operation === "classroomStep").map(r => r.action), ["left", "forward"]);
+});
+
+for (const version of [undefined, 2]) {
+  test(`single-photo execution requires the pulse contract with old or unknown version ${version}`, async t => {
+    const ui = await executableRouteRenderer(t, straightRoute, {
+      singleFrameDirectionsVersion: 1, singleFrameEstimatedStepVersion: 1,
+      singleFrameRouteVersion: 1, singleFramePulseDirectionsVersion: version,
+    });
+    const button = ui.document.getElementById("class-route-walk");
+    assert.ok(button.disabled || button.hidden);
+    button.fire("click");
+    await settle();
+    assert.deepEqual(ui.classroomRequests, []);
+    selectRoute(ui);
+    await click(ui, "voice-run");
+    assert.equal(ui.scenes()[0].inspection.directionsOnly, true);
+    assert.equal(ui.scenes()[0].inspection.pulseDirections, undefined);
+    assert.deepEqual(ui.steps(), []);
+  });
+}
+
+for (const invalid of [
+  { direction: "faceTarget", count: 1 }, { direction: "forward" },
+  { direction: "right", count: 0.5 }, { direction: "forward", count: 10 },
+]) {
+  test(`a malformed or over-budget single-photo suffix cancels the full route (${JSON.stringify(invalid)})`, async t => {
+    const ui = await executableRouteRenderer(t, () => pulsePlan({ direction: "forward", count: 1 }, invalid));
+    await click(ui, "class-route-walk");
+    await ui.tick(3000);
+    assert.equal(ui.scenes().length, 1);
+    assert.deepEqual(ui.steps(), []);
+  });
+}
+
+for (const response of [
+  { directions: ["faceTarget", "forward", "stop"], directionSteps: [null, 2, null] },
+  { directions: [], directionSteps: [], pulseDirections: [] },
+  { directions: ["stop"], directionSteps: [null], pulseDirections: [] },
+  { ...straightRoute(), directions: ["left", "stop"] },
+]) {
+  test(`display-only, unknown and stop-only single-photo results create no motor pulses (${response.directions})`, async t => {
+    const ui = await executableRouteRenderer(t, () => response);
+    await click(ui, "class-route-walk");
+    await ui.tick(2000);
+    assert.equal(ui.scenes().length, 1);
+    assert.deepEqual(ui.steps(), []);
+  });
+}
+
+test("stopping single-photo execution between pulses discards the remaining plan", async t => {
+  const ui = await executableRouteRenderer(t, straightRoute);
+  await click(ui, "class-route-walk");
+  assert.deepEqual(ui.steps().map(s => s.action), ["forward"]);
+  await click(ui, "classroom-stop");
+  await ui.tick(3000);
+  assert.deepEqual(ui.steps().map(s => s.action), ["forward"]);
+  assert.equal(ui.scenes().length, 1);
+  assert.ok(ui.classroomRequests.some(r => r.operation === "classroomStop"));
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+});
+
+test("a late single-photo execution reply cannot restart a stopped task", async t => {
+  let resolvePlan;
+  const ui = await executableRouteRenderer(t, () => new Promise(resolve => { resolvePlan = resolve; }));
+  await click(ui, "class-route-walk");
+  assert.equal(ui.scenes().length, 1);
+  await click(ui, "classroom-stop");
+  resolvePlan(straightRoute());
+  await settle();
+  await ui.tick(3000);
+  assert.deepEqual(ui.steps(), []);
+});
+
+test("single-photo execution abandons remaining pulses after a prolonged delay", async t => {
+  const ui = await executableRouteRenderer(t, straightRoute);
+  await click(ui, "class-route-walk");
+  assert.equal(ui.steps().length, 1);
+  t.mock.timers.setTime(Date.now() + 60_000);
+  await ui.tick(1000);
+  assert.equal(ui.steps().length, 1);
+  assert.equal(ui.scenes().length, 1);
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+});
+
+test("single-photo execution never starts from an expired initial photograph", async t => {
+  let finishPlan;
+  const ui = await executableRouteRenderer(t, () => new Promise(resolve => { finishPlan = resolve; }));
+  await click(ui, "class-route-walk");
+  await ui.tick(15_001);
+  finishPlan(straightRoute());
+  await settle();
+  assert.deepEqual(ui.steps(), []);
+  assert.equal(ui.scenes().length, 1);
+});
+
+test("a timely single-photo plan can finish all ten pulses without requesting a new picture", async t => {
+  const started = [];
+  let finishPlan;
+  const ui = await classroomRenderer(t, false, {
+    uncalibrated: true, pulseDirections: () => new Promise(resolve => { finishPlan = resolve; }),
+    step: () => {
+      started.push(Date.now());
+      return new Promise(resolve => setTimeout(resolve, 800)); // Standard native timed pulse.
+    },
+  }, { ...executableRouteCapabilities, classroomPulseVersion: 1 }, "standard");
+  ui.document.getElementById("voice-command").value = "走到白色垃圾桶旁边";
+  const captureTime = Date.now();
+  const baseline = ui.videoFramesRequested();
+  await click(ui, "class-route-walk");
+  await ui.tick(12_000);
+  finishPlan(pulsePlan({ direction: "forward", count: 10 }));
+  await settle();
+  assert.equal(started.length, 1);
+  await ui.tick(17_000);
+  assert.equal(started.length, 10);
+  assert.ok(started.at(-1) - captureTime > 15_000);
+  assert.equal(ui.scenes().length, 1);
+  assert.equal(ui.videoFramesRequested() - baseline, 1);
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+});
+
+test("single-frame directions work from an uncalibrated camera with no robot or gait selected", async t => {
+  const ui = await renderer(t, {
+    initial: { connected: null, visionVersion: 2, singleFrameDirectionsVersion: 1 },
+    classroom: { uncalibrated: true, directions: () => ["left", "forward", "stop"], timingMs: { headers: 330, body: 1980 } },
+  });
+  await click(ui, "vision-toggle");
+  selectRoute(ui);
+  ui.document.getElementById("voice-command").value = "走到白色垃圾桶旁边";
+  await click(ui, "voice-run");
+  assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["locateVision"]);
+  const [request] = ui.classroomRequests;
+  assert.deepEqual(request.inspection, { target: "白色垃圾桶", calibratedFloor: false, directionsOnly: true });
+  assert.match(request.imageDataUrl, /^data:image\/jpeg;base64,/);
+  assert.equal(ui.document.getElementById("voice-status").textContent, "左转 → 直走 → 停下");
+  assert.deepEqual(ui.actions, []);
+  assert.deepEqual(ui.guidanceRequests, []);
+});
+
+test("remote speech returns single-frame directions without moving a connected robot", async t => {
+  const ui = await routeRenderer(t, { directions: () => ["stop"] }, true);
+  await ui.say("走到垃圾桶旁边");
+  assert.equal(ui.scenes().length, 1);
+  assert.deepEqual(ui.scenes()[0].inspection, { target: "垃圾桶", calibratedFloor: true, directionsOnly: true });
+  assert.equal(ui.document.getElementById("voice-status").textContent, "停下");
+  assert.deepEqual(ui.steps(), []);
+  assert.ok(ui.moves.every(axes => !nonzero(axes)));
+  assert.deepEqual(ui.guidanceRequests, []);
+});
+
+test("single-frame directions use the photographed route's estimated steps independently of manual calibration", async t => {
+  const ui = await classroomRenderer(t, false, {
+    directions: () => ["left", "forward", "right", "forward", "stop"],
+    directionSteps: [6, 3, null, null, null],
+  }, { singleFrameDirectionsVersion: 1 });
+  const calibration = ui.document.getElementById("class-manual-calibration");
+  assert.equal(calibration.tagName, "DETAILS");
+  for (const [id, value] of [["class-step", "0.73"], ["class-turn", "58"]]) {
+    const input = ui.document.getElementById(id);
+    assert.ok(calibration.contains(input), id);
+    input.value = value;
+  }
+  selectRoute(ui);
+  assert.equal(calibration.hidden, true);
+  await ui.say("走到垃圾桶旁边");
+  assert.deepEqual(ui.scenes().map(({ imageDataUrl, ...query }) => query), [{
+    operation: "locateVision", inspection: { target: "垃圾桶", calibratedFloor: true, directionsOnly: true },
+  }]);
+  assert.equal(ui.document.getElementById("voice-status").textContent, "左转 → 直走约 3 步 → 右转 → 直走 → 停下");
+  assert.deepEqual(ui.steps(), []);
+});
+
+for (const [description, directionSteps] of [["invalid", [-4, 1.5, "2", null]], ["misaligned", [3]]]) {
+  test(`${description} forward-step estimates leave the directions readable`, async t => {
+    const ui = await routeRenderer(t, {
+      directions: () => ["forward", "forward", "forward", "stop"], directionSteps,
+    });
+    await ui.say("走到垃圾桶旁边");
+    assert.equal(ui.document.getElementById("voice-status").textContent, "直走 → 直走 → 直走 → 停下");
+    assert.deepEqual(ui.steps(), []);
+  });
+}
+
+test("single-frame directions use the onboard camera's forward perspective", async t => {
+  const ui = await renderer(t, {
+    initial: { singleFrameDirectionsVersion: 1, searchViewVersion: 1 },
+    classroom: { uncalibrated: true, directions: () => ["right", "forward", "stop"] },
+  });
+  const onFrame = await openForwardBoxCamera(ui);
+  selectRoute(ui);
+  ui.document.getElementById("voice-command").value = "走到垃圾桶旁边";
+  ui.document.getElementById("voice-run").click();
+  await settle();
+  onFrame("frame-1");
+  await settle();
+  const [request] = ui.classroomRequests;
+  assert.equal(request.searchView, "dominant");
+  assert.equal(request.inspection.calibratedFloor, false);
+  assert.equal(ui.document.getElementById("voice-status").textContent, "右转 → 直走 → 停下");
+  assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["locateVision"]);
+});
+
+test("unrecognized direction values cannot appear as extra model text after a valid turn", async t => {
+  const ui = await routeRenderer(t, { directions: () => ["left", "请检查桌沿和地面尺度"] });
+  await ui.say("走到垃圾桶旁边");
+  const note = ui.document.getElementById("voice-status").textContent;
+  assert.match(note, /路线/);
+  assert.doesNotMatch(note, /左转|桌沿/);
+  assert.deepEqual(ui.steps(), []);
+});
+
+test("a manual trial after an empty single-frame plan sends one pulse even with automatic continuation enabled", async t => {
+  const ui = await classroomRenderer(t, false, { directions: () => [] },
+    { singleFrameDirectionsVersion: 1, walkContinueVersion: 1, classroomPulseVersion: 1 });
+  selectRoute(ui);
+  await ui.say("走到垃圾桶旁边");
+  assert.equal(ui.document.getElementById("voice-status").textContent, "未识别到路线");
+  assert.deepEqual(ui.steps(), []);
+  assert.equal(ui.document.getElementById("class-walk-continue").checked, true);
+  const button = ui.document.getElementById("class-trial-step");
+  assert.ok(!button.disabled && !button.hidden);
+  button.click();
+  button.click();
+  await settle();
+  await ui.tick(2000);
+  assert.deepEqual(ui.steps().map(s => s.action), ["forward"]);
+  assert.equal(ui.scenes().length, 1);
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+});
+
+test("a local trial needs walk mode and can run with the camera off and no chat grant", async t => {
+  const ui = await renderer(t, {
+    initial: { sceneVisionVersion: 1, connectionId: "test-link" },
+    classroom: {},
+  });
+  const trial = ui.document.getElementById("class-trial-step");
+  assert.ok(trial.disabled);
+  trial.click();
+  await ui.chooseMode("walk");
+  await click(ui, "class-trial-step");
+  await ui.tick(700);
+  assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["beginClassroom", "classroomStep", "endClassroom"]);
+});
+
+for (const interrupt of ["stop", "camera change"]) {
+  test(`a late single-frame directions reply is discarded after ${interrupt}`, async t => {
+    let finish;
+    const ui = await routeRenderer(t, { directions: () => new Promise(resolve => { finish = resolve; }) });
+    await ui.say("走到垃圾桶旁边");
+    assert.equal(ui.scenes().length, 1);
+    if (interrupt === "stop") await ui.say("停下来");
+    else await click(ui, "vision-toggle");
+    finish(["left", "forward", "stop"]);
+    await settle();
+    assert.doesNotMatch(ui.document.getElementById("voice-status").textContent, /左转/);
+    assert.deepEqual(ui.steps(), []);
+  });
+}
+
+for (const capabilities of [{}, { singleFrameRouteVersion: 1 }, { singleFrameDirectionsVersion: 2 }, { singleFrameDirectionsVersion: 1 }]) {
+  test(`approach without opting into directions keeps using scene observations with ${JSON.stringify(capabilities)}`, async t => {
+    const ui = await classroomRenderer(t, false, { observe: () => classroomScene(0.2) }, capabilities);
+    assert.equal(ui.document.getElementById("class-route-plan-setting").hidden, capabilities.singleFrameDirectionsVersion !== 1);
+    await ui.say("走到垃圾桶旁边");
+    assert.deepEqual(ui.scenes().map(r => r.sceneTarget), ["垃圾桶"]);
+    assert.equal(ui.scenes()[0].inspection, undefined);
+    assert.deepEqual(ui.steps(), []);
+  });
+}
+
+test("selecting a single-frame route keeps following and greetings on fresh observations", async t => {
+  const ui = await routeRenderer(t, { observe: () => classroomScene(0.2) });
+  await ui.say("跟着穿粉色上衣的人");
+  assert.deepEqual(ui.scenes().map(r => r.sceneTarget), ["穿粉色上衣的人"]);
+  await click(ui, "classroom-stop");
+  await ui.say("走到穿粉色上衣的人旁边打招呼");
+  await ui.tick(300);
+  assert.ok(ui.scenes().slice(1).every(r => r.sceneTarget === "穿粉色上衣的人" && !r.inspection));
+  assert.deepEqual(ui.steps().map(r => r.action), ["wave", "greet"]);
+});
 
 for (const auto of [false, true]) {
   test(`a classroom walk uses the selected joint confidence for ${auto ? "automatic" : "calibrated"} navigation`, async t => {
@@ -1195,11 +2973,11 @@ for (const scenario of ["a raised threshold", "a blocked path", "the default thr
 
 // Model the native ticket/receipt transport; the camera, task controller and
 // renderer are the production modules, with video and BLE provided by fixtures.
-async function authorizedChat(t, observe, capabilities, pulseProfile, walkPath, interpret) {
+async function authorizedChat(t, vision, capabilities, pulseProfile, walkPath, interpret) {
   const tickets = new Map();
   const receipts = new Map();
   const local = [];
-  const ui = await classroomRenderer(t, false, { observe, walkPath, interpret, handoff(req) {
+  const ui = await classroomRenderer(t, false, { ...(typeof vision === "function" ? { observe: vision } : vision), walkPath, interpret, handoff(req) {
     local.push(req.operation);
     if (req.operation === "claim") return tickets.get(req.ticket);
     if (req.operation === "reply") receipts.get(req.ticket)(req.result);
@@ -1218,6 +2996,34 @@ async function authorizedChat(t, observe, capabilities, pulseProfile, walkPath, 
   }
   return { ...ui, chat, local };
 }
+test("stopping and restarting a single-frame route in chat discards the old result and never replays a task ID", async t => {
+  const replies = [];
+  const ui = await authorizedChat(t, { directions: () => new Promise(resolve => replies.push(resolve)) }, { singleFrameDirectionsVersion: 1 });
+  selectRoute(ui);
+  const first = { operation: "start", taskId: "route-old", command: "走到垃圾桶旁边" };
+  const second = { ...first, taskId: "route-new" };
+  const status = taskId => ui.chat({ operation: "status", taskId });
+  assert.equal((await ui.chat(first)).status, "running");
+  await settle();
+  assert.equal((await ui.chat({ operation: "stop", taskId: first.taskId })).status, "stopped");
+  assert.equal((await ui.chat(second)).status, "running");
+  await settle();
+  assert.equal(replies.length, 2);
+  replies[0](["stop"]);
+  await settle();
+  assert.equal((await status(first.taskId)).status, "stopped");
+  assert.equal((await status(second.taskId)).status, "running");
+  assert.deepEqual(ui.steps(), []);
+  replies[1](["left", "forward", "stop"]);
+  await settle();
+  const receipt = await status(second.taskId);
+  assert.equal(receipt.status, "completed");
+  assert.equal(receipt.message, "左转 → 直走 → 停下");
+  assert.equal((await ui.chat(first)).status, "stopped");
+  assert.equal((await ui.chat(second)).status, "completed");
+  assert.equal(ui.scenes().length, 2);
+  assert.deepEqual(ui.steps(), []);
+});
 test("main classroom camera handoff, inert ambiguity across focus change, explicit resumption and scoped receipts", async t => {
   let ambiguous = true;
   const ui = await authorizedChat(t, () => ambiguous
@@ -1450,6 +3256,8 @@ test("the same classroom panel follows the Xiaomi shield, accepts read-only spee
   const panel = get("classroom-panel"), field = get("voice-command");
   assert.equal(panel.parentElement, get("classroom-shield"));
   assert.ok(panel.contains(field) && panel.contains(get("vision-video")) && panel.contains(get("classroom-stop")));
+  assert.ok(get("manual-controls").contains(get("remote-toggle")));
+  assert.ok(get("manual-controls").contains(get("remote-diagnose")));
   await ui.say("看看垃圾桶");
   assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["locateVision"]);
   assert.equal(ui.classroomRequests[0].inspection.target, "垃圾桶");
@@ -1597,6 +3405,50 @@ for (const entry of ["text", "Xiaomi", "main chat"]) {
 const countedWalkCapabilities = { sceneWalkPathVersion: 1, classroomPulseVersion: 1 };
 function floorObservation(x, clear = true) {
   return { robot: { x, y: 0.5 }, headingPoint: { x: x + 0.05, y: 0.5 }, clear };
+}
+
+for (const [kind, label] of [["obstacle", "疑似障碍"], ["occluded", "看不清处"], [undefined, undefined]]) {
+  test(`a counted walk archives ${kind ?? "legacy"} stop evidence only on the submitted exposure`, async t => {
+    const evidence = kind ? { issueKind: kind, issuePoint: { x: 0.49, y: 0.51 } } : {};
+    const ui = await classroomRenderer(t, false, {
+      walkPath: () => ({ ...floorObservation(0.4, false), reason: "请核对右侧桌腿", ...evidence }),
+    }, countedWalkCapabilities);
+    await ui.say("前进两步");
+    assert.equal(ui.scenes().length, 1);
+    assert.deepEqual(ui.steps(), []);
+    assert.ok(ui.classroomRequests.some(r => r.operation === "classroomStop"));
+    assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+    assert.equal(ui.snapshotPaint.images.at(-1), ui.scenes()[0].imageDataUrl);
+    assert.equal(ui.document.getElementById("vision-snapshot").hidden, false);
+    assert.match(ui.document.getElementById("voice-status").textContent, /右侧桌腿/);
+    const issueLabels = ["疑似障碍", "看不清处"];
+    assert.deepEqual(ui.snapshotPaint.labels.filter(mark => issueLabels.includes(mark)), label ? [label] : []);
+    assert.ok(ui.previewLabelHistory.every(mark => !issueLabels.includes(mark)));
+  });
+}
+
+for (const [scenario, options, expected] of [
+  ["a calibrated floor without a measured step", {}, { width: 3.7, depth: 2.1 }],
+  ["a host without metric floor support", { legacy: true }, undefined],
+  ["an uncalibrated fixed camera", { uncalibrated: true }, undefined],
+  ["incomplete dimensions", { depth: "" }, undefined],
+  ["out-of-range dimensions", { depth: "1001" }, undefined],
+]) {
+  test(`counted walk sends applicable floor dimensions with ${scenario}`, async t => {
+    const ui = await classroomRenderer(t, false, {
+      uncalibrated: options.uncalibrated, walkPath: () => floorObservation(0.4, false),
+    }, { ...countedWalkCapabilities, automaticWalkClearanceVersion: 1,
+      ...(!options.legacy && { walkFloorScaleVersion: 1 }) });
+    ui.document.getElementById("class-width").value = "3.7";
+    ui.document.getElementById("class-height").value = options.depth ?? "2.1";
+    ui.document.getElementById("class-step").value = "";
+    await ui.say("前进两步");
+    const [request] = ui.scenes();
+    assert.equal(request?.walkPath.calibratedFloor, !options.uncalibrated);
+    assert.deepEqual(request.walkPath.floorSizeM, expected);
+    assert.equal(Object.hasOwn(request.walkPath, "stepM"), false);
+    assert.deepEqual(ui.steps(), []);
+  });
 }
 
 test("a 9.74-second uncertain classroom result identifies the failed check and retains only its submitted photo", async t => {
@@ -1936,6 +3788,26 @@ for (const setup of ["missing capability", "missing rear measurement", "camera o
   });
 }
 
+for (const direction of ["forward", "backward"]) {
+  test(`an unmeasured ${direction} counted walk checks visual clearance before each pulse`, async t => {
+    const command = direction === "forward" ? "向前走两步" : "向后走两步";
+    let frame = 0;
+    const walkPath = () => floorObservation(0.4 + frame++ * (direction === "forward" ? 0.05 : -0.05));
+    const ui = await classroomRenderer(t, false, { walkPath }, {
+      ...countedWalkCapabilities, automaticWalkClearanceVersion: 1,
+    });
+    for (const name of ["step", "backward", "left", "turn"]) ui.document.getElementById("class-" + name).value = "";
+    await ui.say(command);
+    assert.deepEqual(ui.steps().map(r => r.action), [direction]);
+    await ui.tick(700);
+    await ui.tick(700);
+    assert.deepEqual(ui.steps().map(r => r.action), [direction, direction]);
+    assert.equal(ui.scenes().length, 3);
+    assert.ok(ui.scenes().every(r => r.walkPath.direction === direction && !Object.hasOwn(r.walkPath, "stepM")));
+    assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+  });
+}
+
 for (const nativeOutcome of ["acknowledged", "uncertain write"]) {
   test(`a counted walk waits for the native stop acknowledgement and never retries a pulse: ${nativeOutcome}`, async t => {
     let finish, fail, frame = 0;
@@ -1971,14 +3843,54 @@ test("a vague stroll, a directionless number, and out-of-range or non-imperative
   assert.equal(ui.moves.filter(nonzero).length, 0);
 });
 
+test("averaging a series of pulses uses the selected direction and converts travel to meters", async t => {
+  const ui = await classroomRenderer(t, false, {}, { classroomPulseVersion: 1 });
+  const field = suffix => ui.document.getElementById("class-" + suffix);
+  const expected = { step: "0.2", backward: "", left: "", turn: "20" };
+  for (const [direction, count, total, mean] of [
+    ["step", 5, 75, 0.15], ["backward", 4, 44, 0.11],
+    ["left", 3, 93, 31], ["turn", 4, 90, 22.5],
+  ]) {
+    const select = field("estimate-direction");
+    select.value = direction;
+    select.fire("change");
+    field("estimate-count").value = String(count);
+    field("estimate-total").value = String(total);
+    field("estimate-apply").click();
+    assert.equal(Number(field(direction).value), mean, direction);
+    expected[direction] = field(direction).value;
+    for (const [other, value] of Object.entries(expected)) assert.equal(field(other).value, value, other);
+  }
+  assert.deepEqual(ui.steps(), []);
+  assert.deepEqual(ui.moves.filter(nonzero), []);
+});
+
+test("invalid pulse samples preserve the existing value and do not issue motion", async t => {
+  const ui = await classroomRenderer(t, false, {}, { classroomPulseVersion: 1 });
+  const field = suffix => ui.document.getElementById("class-" + suffix);
+  field("estimate-direction").value = "turn";
+  field("estimate-direction").fire("change");
+  for (const [count, total] of [["", "30"], ["0", "30"], ["1.5", "30"], ["2", ""], ["2", "-5"], ["2", "360"]]) {
+    field("estimate-count").value = count;
+    field("estimate-total").value = total;
+    field("estimate-apply").click();
+    assert.equal(field("turn").value, "20");
+    assert.ok(field("estimate-result").textContent);
+  }
+  assert.deepEqual(ui.steps(), []);
+  assert.deepEqual(ui.moves.filter(nonzero), []);
+});
+
 test("changing pulse profile invalidates dependent distance and turn measurements while preserving the room geometry", async t => {
   const ui = await classroomRenderer(t, false, {}, { classroomPulseVersion: 1 });
   const field = suffix => ui.document.getElementById("class-" + suffix);
   for (const id of ["step", "backward", "turn", "left"]) field(id).value = "11";
   const select = field("pulse-profile");
+  field("estimate-total").value = "200";
   select.value = "gentle";
   select.fire("change");
   for (const id of ["step", "backward", "turn", "left"]) assert.equal(field(id).value, "", id);
+  assert.equal(field("estimate-total").value, "");
   assert.deepEqual(["width", "height", "greeting"].map(key => field(key).value), ["2", "2", "0.8"]);
   assert.deepEqual(ui.steps(), []);
 });
@@ -1999,6 +3911,44 @@ test("losing a known classroom pulse capability removes profile controls and mea
   assert.equal(Object.hasOwn(ui.classroomRequests[0], "pulseProfile"), false);
   assert.deepEqual(ui.steps().map(step => step.action), ["forward"]);
   await ui.tick(700);
+});
+
+test("an empty calibration form lets the classroom turn left and learn its forward step from fresh frames", async t => {
+  const scene = (x, headingY, distanceM, approachDistanceM, turnDeg) => ({
+    ...classroomScene(x), headingPoint: { x: x + 0.06, y: headingY },
+    approach: { x: 0.4, y: 0.5 }, distanceM, approachDistanceM, turnDeg,
+    atGreeting: approachDistanceM === 0,
+  });
+  const frames = [
+    scene(0.2, 0.535, 1.8, 1, -30),
+    scene(0.2, 0.5, 1.8, 1, 0),
+    scene(0.3, 0.5, 1.3, 0.5, 0),
+    scene(0.4, 0.5, 0.8, 0, 0),
+  ];
+  const ui = await renderer(t, {
+    robotStatus: 2, initial: { sceneVisionVersion: 1, connectionId: "auto-link", visionVersion: 2 },
+    classroom: { uncalibrated: true, observe: () => frames.shift() },
+  });
+  for (const name of ["step", "backward", "left", "turn", "width", "height"]) {
+    assert.equal(ui.document.getElementById("class-" + name).value, "", name);
+  }
+  await click(ui, "vision-toggle");
+  await ui.chooseMode("walk");
+  ui.document.getElementById("voice-command").value = "走到垃圾桶旁边";
+  await click(ui, "voice-run");
+  const steps = () => ui.classroomRequests.filter(r => r.operation === "classroomStep").map(r => r.action);
+  assert.deepEqual(steps(), ["left"]);
+  await ui.tick(700);
+  assert.deepEqual(steps(), ["left", "forward"]);
+  await ui.tick(700);
+  assert.deepEqual(steps(), ["left", "forward", "forward"]);
+  await ui.tick(700);
+  const scenes = ui.classroomRequests.filter(r => r.operation === "locateVision");
+  assert.equal(new Set(scenes.map(r => r.imageDataUrl)).size, 4);
+  assert.deepEqual(scenes[0].sceneScale, { auto: true, calibratedFloor: false, greetingM: 0.8 });
+  assert.equal(scenes.at(-1).sceneScale.stepM, 0.5);
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+  assert.match(ui.document.getElementById("voice-status").textContent, /已停在垃圾桶旁/);
 });
 
 test("classroom navigation with measured pulses needs no floor dimensions or camera calibration", async t => {
@@ -2664,9 +4614,10 @@ test("a host without menu switching keeps remote left and right on yaw even with
   await ui.chooseMode("walk");
   const horizontal = ui.document.getElementById("stick-horizontal");
   assert.equal(horizontal.disabled, false);
-  horizontal.value = "lateral";
-  horizontal.fire("change");
+  selectStickMode(ui, "lateral");
   await click(ui, "remote-toggle");
+  assert.equal(horizontal.disabled, true);
+  assert.equal(ui.document.getElementById("stick-lateral").checked, true);
   const capture = ui.captures[0];
   assert.ok(!capture.menuSwitch);
   pushKeys(capture);
@@ -2813,14 +4764,14 @@ test("losing three-axis support clears lateral selection before the next gesture
   const ui = await renderer(t, { remote: true });
   await ui.chooseMode("walk");
   const horizontal = ui.document.getElementById("stick-horizontal");
-  horizontal.value = "lateral";
-  horizontal.fire("change");
+  selectStickMode(ui, "lateral");
   delete ui.robotSnapshot.remoteMotionVersion;
   const status = ui.document.querySelectorAll("[data-query]").find(button => button.dataset.query === "status");
   status.click();
   await settle();
   assert.equal(horizontal.disabled, true);
-  assert.equal(horizontal.value, "yaw");
+  assert.equal(ui.document.getElementById("stick-yaw").checked, true);
+  assert.equal(ui.document.getElementById("stick-lateral").checked, false);
   assertDirectionLabels(ui, yawLabels);
   ui.stick("pointerdown");
   ui.stick("pointermove", -50, 0);
@@ -2836,8 +4787,7 @@ test("the original three-axis host supports screen lateral motion but cannot arm
   assert.equal(ui.document.getElementById("remote-toggle").disabled, true);
   const horizontal = ui.document.getElementById("stick-horizontal");
   assert.equal(horizontal.disabled, false);
-  horizontal.value = "lateral";
-  horizontal.fire("change");
+  selectStickMode(ui, "lateral");
   ui.stick("pointerdown");
   ui.stick("pointermove", 50, 0);
   await settle();
@@ -3152,4 +5102,164 @@ test("teach recording auto-stops at 60 seconds and voice box supports teach comm
   doc.getElementById("voice-run").click();
   await settle();
   assert.deepEqual(ui.commandRequests.at(-1).command, { action: "playTeach", id: 2 });
+});
+
+test("after a forward step with the classroom camera open, AI inspects a fresh frame and continues until it says stop", async t => {
+  const replies = [
+    { continue: true, reason: "前方地面畅通" },
+    { continue: false, reason: "前方出现课桌" },
+  ];
+  const ui = await classroomRenderer(t, false, {
+    walkContinue: () => replies.shift(),
+  }, { walkContinueVersion: 1, classroomPulseVersion: 1 });
+  assert.equal(ui.document.getElementById("class-walk-continue-setting").hidden, false);
+  assert.equal(ui.document.getElementById("class-walk-continue").checked, true);
+
+  await ui.say("向前走一步");
+  assert.deepEqual(ui.steps().map(s => s.action), ["forward"]);
+  assert.equal(ui.scenes().length, 0, "the first step runs before the post-step frame check");
+
+  await ui.tick(700);
+  assert.equal(ui.scenes().length, 1);
+  assert.deepEqual(ui.scenes()[0].walkContinue, { calibratedFloor: true, stepM: 0.2 });
+  assert.equal(Object.hasOwn(ui.scenes()[0], "searchView"), false, "fixed classroom camera uses passive view");
+  assert.deepEqual(ui.steps().map(s => s.action), ["forward", "forward"]);
+
+  await ui.tick(700);
+  assert.equal(ui.scenes().length, 2);
+  assert.notEqual(ui.scenes()[0].imageDataUrl, ui.scenes()[1].imageDataUrl);
+  assert.deepEqual(ui.steps().map(s => s.action), ["forward", "forward"]);
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+  assert.match(ui.document.getElementById("voice-status").textContent, /已前进 2 步，AI 判断停止继续行走（前方出现课桌）/);
+});
+
+async function openForwardBoxCamera(ui) {
+  let onBoxFrame;
+  ui.window.__keepworkBoxCamera = {
+    current: () => ({ label: "xiaozhi-box" }),
+    open(onFrame) {
+      onBoxFrame = onFrame;
+      return Promise.resolve(() => {});
+    },
+  };
+  ui.window.__keepworkBoxCameraNotify({ label: "xiaozhi-box" });
+  await settle();
+  ui.document.getElementById("vision-device").value = "xiaozhi-box";
+  await click(ui, "vision-toggle");
+  onBoxFrame("frame-0");
+  await settle();
+  await ui.chooseMode("walk");
+  return onBoxFrame;
+}
+
+for (const supported of [true, false]) {
+  test(`counted walking with the box camera ${supported ? "tracks a forward ground reference" : "requires a fixed camera on an older host"}`, async t => {
+    let frames = 0;
+    const ui = await renderer(t, {
+      robotStatus: 2,
+      initial: { ...countedWalkCapabilities, sceneVisionVersion: 1, automaticWalkClearanceVersion: 1,
+        walkFloorScaleVersion: 1, ...(supported && { searchViewVersion: 1 }), connectionId: "test-link", visionVersion: 2 },
+      classroom: { uncalibrated: true, walkPath() {
+        const y = 0.6 + 0.04 * frames++;
+        return { robot: { x: 0.5, y }, headingPoint: { x: 0.5, y: y - 0.1 },
+          clear: frames === 1, reason: "下一步内有椅腿" };
+      } },
+    });
+    const onBoxFrame = await openForwardBoxCamera(ui);
+    ui.document.getElementById("voice-command").value = "向前走两步";
+    ui.document.getElementById("voice-run").click();
+    await settle();
+    onBoxFrame("frame-1");
+    await settle();
+    const scenes = () => ui.classroomRequests.filter(r => r.operation === "locateVision");
+    const steps = () => ui.classroomRequests.filter(r => r.operation === "classroomStep");
+    if (!supported) {
+      assert.deepEqual(scenes(), []);
+      assert.deepEqual(steps(), []);
+      assert.match(ui.document.getElementById("voice-status").textContent, /固定/);
+      return;
+    }
+    assert.equal(scenes().length, 1);
+    assert.equal(scenes()[0].searchView, "dominant");
+    assert.deepEqual(scenes()[0].walkPath, { direction: "forward", calibratedFloor: false });
+    assert.equal(ui.snapshotPaint.images.at(-1), scenes()[0].imageDataUrl);
+    assert.deepEqual(ui.snapshotPaint.labels, []);
+    assert.deepEqual(ui.previewLabels, []);
+    assert.deepEqual(steps().map(step => step.action), ["forward"]);
+    await ui.tick(700);
+    onBoxFrame("frame-2");
+    await settle();
+    assert.equal(scenes().length, 2);
+    assert.equal(scenes()[1].searchView, "dominant");
+    assert.deepEqual(scenes()[1].walkPath.priorAnchor, { x: 0.5, y: 0.6 });
+    assert.equal(steps().length, 1);
+    assert.match(ui.document.getElementById("voice-status").textContent, /下一步内有椅腿/);
+  });
+}
+
+test("after a forward step with the built-in forward box camera open, AI captures from the box camera using dominant view", async t => {
+  const replies = [
+    { continue: true, reason: "正前方空旷" },
+    { continue: false, reason: "前方靠近墙面" },
+  ];
+  const ui = await renderer(t, {
+    robotStatus: 2,
+    initial: { sceneVisionVersion: 1, walkContinueVersion: 1, searchViewVersion: 1, classroomPulseVersion: 1, connectionId: "test-link", visionVersion: 2 },
+    classroom: { uncalibrated: true, walkContinue: () => replies.shift() },
+  });
+  const onBoxFrame = await openForwardBoxCamera(ui);
+
+  ui.document.getElementById("voice-command").value = "前进";
+  ui.document.getElementById("voice-run").click();
+  await settle();
+  assert.deepEqual(ui.classroomRequests.filter(r => r.operation === "classroomStep").map(s => s.action), ["forward"]);
+
+  const settleFirst = ui.tick(700);
+  await settle();
+  onBoxFrame("frame-1");
+  await settleFirst;
+  await settle();
+  const visions1 = ui.classroomRequests.filter(r => r.operation === "locateVision");
+  assert.equal(visions1.length, 1);
+  assert.equal(visions1[0].searchView, "dominant", "built-in forward camera automatically uses dominant forward prompt");
+  assert.deepEqual(visions1[0].walkContinue, { calibratedFloor: false });
+  assert.deepEqual(ui.classroomRequests.filter(r => r.operation === "classroomStep").map(s => s.action), ["forward", "forward"]);
+
+  const settleSecond = ui.tick(700);
+  await settle();
+  onBoxFrame("frame-2");
+  await settleSecond;
+  await settle();
+  const visions2 = ui.classroomRequests.filter(r => r.operation === "locateVision");
+  assert.equal(visions2.length, 2);
+  assert.equal(visions2[1].searchView, "dominant");
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+  assert.match(ui.document.getElementById("voice-status").textContent, /已前进 2 步，AI 判断停止继续行走（前方靠近墙面）/);
+});
+
+test("walk-continue check respects its toggle, ignores non-forward steps, and stays hidden on legacy hosts", async t => {
+  const ui = await classroomRenderer(t, false, {
+    walkContinue: () => { throw new Error("should not call walkContinue"); },
+  }, { walkContinueVersion: 1, classroomPulseVersion: 1 });
+  // Non-forward steps do not invoke walkContinue even when enabled.
+  await ui.say("后退一步");
+  await ui.tick(700);
+  assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["beginClassroom", "classroomStep", "endClassroom"]);
+
+  // Unchecking the toggle restores single-step forward without vision calls.
+  ui.classroomRequests.length = 0;
+  const toggle = ui.document.getElementById("class-walk-continue");
+  toggle.checked = false;
+  toggle.fire("change");
+  await ui.say("向前走一步");
+  await ui.tick(700);
+  assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["beginClassroom", "classroomStep", "endClassroom"]);
+});
+
+test("legacy hosts without walkContinueVersion hide the walk-continue toggle and keep single-step behavior unchanged", async t => {
+  const legacyUi = await classroomRenderer(t, false, {}, { classroomPulseVersion: 1 });
+  assert.equal(legacyUi.document.getElementById("class-walk-continue-setting").hidden, true);
+  await legacyUi.say("向前走一步");
+  await legacyUi.tick(700);
+  assert.deepEqual(legacyUi.classroomRequests.map(r => r.operation), ["beginClassroom", "classroomStep", "endClassroom"]);
 });

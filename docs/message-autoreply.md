@@ -150,21 +150,25 @@ and remains stopped across restarts. A CLI login alone is not a saved messaging 
 
 The Rust runtime holds a stdin pipe for each DWS listener it starts. Parent exit closes
 that pipe, allowing DWS to clean up on EOF. Normal stop, partial startup failure and
-listener replacement close stdin first and allow two seconds for a clean exit; only
+listener replacement close stdin first and allow three seconds for a clean exit; only
 an unresponsive child still owned by its `Child` handle is force-reaped. Replacement
 waits for those children to exit. This does not stop the shared DWS bus or other
 applications' consumers, delete unknown subscriptions, or automatically adopt historical
 orphans without verified ownership. Client/server contracts and persisted messaging
 records are unchanged; recovery never replays model work or uncertain message sends.
 
-Transport failures and live listeners retain the enabled flag and retry every five minutes.
-Startup still attempts connection immediately. DingTalk checks `bus.live.consumers` before starting a consumer:
-a running consumer for the same identity is left untouched until it exits, which also handles
-the shutdown overlap when the previous daemon's consumer has not finished exiting. Durable
-subscription rows in `event status` and the `bus.entry` holder fields record past
-registrations; `event consume` reuses those rows, so an idle row or a stale entry never blocks
-a start. MCP never deletes subscriptions it did not create. Invalid credentials, missing CLI and invalid local rules need
-repair; automatic recovery does not launch an authorization flow.
+Transport failures and occupied listeners retain the enabled flag and retry every five minutes.
+Startup still attempts connection immediately. DingTalk checks status before starting a consumer:
+existing live local consumers (`bus.live.consumers`, or a running local bus with unknown live state)
+are always left untouched until the account is free, and passive background resume/reconnect never
+deletes remote subscriptions. When the user explicitly connects or starts DingTalk and no live local
+consumer is running (including `not_running` or `orphan` local bus states), MCP automatically clears
+stale remote IM subscriptions (`user_im_message_receive_*` with a valid `subscribe_id`) via
+`dws event stop <subscribe_id> --profile <profile> --yes -f json` across up to three convergence
+passes, re-verifies `dws event status`, and retries transient listener startup failures up to two
+additional times inside the same connect request; non-IM subscriptions and unidentified entries are
+never deleted. Invalid credentials, missing CLI and invalid local rules need repair; automatic
+recovery does not launch an authorization flow.
 
 This is not a distributed lock. The in-memory identity guard and message deduplication are
 local to one daemon. DWS reports remote subscriptions as well as local consumers, but the
@@ -177,7 +181,7 @@ binding, but previously enabled bindings on all of them will resume independentl
 Regression: `restart restores enabled disk bindings without AIChat and waits for an existing
 listener to exit` in `scripts/messaging.test.cjs` failed on the original recovery classifier
 (`error` instead of `reconnecting`), then passed after the fix. It uses temporary disk state
-and isolated CLI fixtures, covering restart, live-consumer release, no job replay and explicit Stop;
+and isolated CLI fixtures, covering restart, occupancy release, no job replay and explicit Stop;
 it is not a live multi-computer acceptance test.
 
 HTTP capability: `/health.messagingApi = "messaging-v1"`. Management routes require an allowed
@@ -249,7 +253,9 @@ DingTalk and Feishu replies follow the bound persona's executor and always run i
 
 Persona Connect uses `POST /agents/personas/:id/channel-connect` with the verified local brain root. It reuses that persona's persisted binding, otherwise selects the current DWS profile and binds it, preserving existing rules. It starts the listener idempotently and returns real listening status. Empty public knowledge selections are permitted and expose no brain files. Saved enabled bindings resume on daemon restart. Messaging state changes notify persona SSE clients. The UI uses AI repair only on connection failure; unsupported daemon versions require an update, never another CLI install.
 
-Enabled listeners automatically recover from initial transient connection failures and disconnects every five minutes, with no retry-count limit. Status is `reconnecting`, includes `nextRetryAt`, and does not invoke AI. Explicit stop cancels retries. Invalid rules, unavailable CLI and invalid authorization require repair; a live consumer for the same identity is checked again at the same interval. Recovery only recreates subscriptions; it never replays model jobs or delivery attempts.
+AIChat owns the DingTalk installer used by second-brain onboarding and the persona console. Onboarding passes the verified executable path to the personal account setup assistant. The persona console retries `channel-connect` after installation. Both MCP runtimes search the user's `.local/bin` on each call, so a running daemon can find the new executable and return `needs-login` for an empty profile list.
+
+Enabled listeners automatically recover from initial transient connection failures and disconnects every five minutes, with no retry-count limit. Status is `reconnecting`, includes `nextRetryAt`, and does not invoke AI. Explicit stop cancels retries. Invalid rules, unavailable CLI and invalid authorization require repair; competing listeners are checked again at the same interval. Recovery only recreates subscriptions; it never replays model jobs or delivery attempts.
 
 Known login failures return `needs-login` from persona channel-connect. Explicit `POST /agents/personas/:id/channel-login` runs native `dws auth login` (existing binding profile if present), deduplicates concurrent requests, discards CLI output, waits for completion and reconnects. Background recovery never repeatedly launches browser authorization. The UI handles authorization without an LLM and offers AI diagnosis only after programmatic recovery fails. New devices and revoked credentials can still require DingTalk approval.
 

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ipc: http://ipc.localhost tauri://localhost; frame-src 'self'; media-src 'self' mediastream: blob:; base-uri 'none'">
+  <title>虚拟教室</title>
+  <link rel="stylesheet" href="/src/typography.css">
+  <link rel="stylesheet" href="/src/bumi-classroom.css">
+  <link rel="stylesheet" href="/src/bumi-start-camera.css">
+</head>
+<body>
+  <main aria-label="虚拟教室">
+    <div id="simulator-stage"></div>
+    <footer>
+      <button type="button" id="sync-simulator" title="用固定摄像头同步 Bumi 的位置和朝向" disabled>同步</button>
+      <details id="sync-options">
+        <summary aria-label="同步设置">设置</summary>
+        <button type="button" id="sync-setup" disabled>重新标定相机地面</button>
+      </details>
+      <p id="simulator-status" role="status"></p>
+      <p id="simulator-tv-status" role="status" hidden></p>
+      <button type="button" id="retry-simulator" hidden>重试加载</button>
+      <button type="button" id="close-simulator">关闭教室</button>
+      <p id="sync-status" role="status" hidden></p>
+    </footer>
+  </main>
+  <script type="module" src="/src/bumi-simulator.ts"></script>
+</body>
+</html>

@@ -600,14 +600,19 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     }
     $("panel").hidden = !expanded || !!callPhase();
     if ($("panel").hidden) $("panel").classList.remove("remote-voice-open");
-    const pet = state.preferences?.appearance === "dragon" ? {} : state.pet || {};
-    if ($("art").textContent !== "") $("art").textContent = "";
-    const image = pet.imageData || pet.sheetUrl;
+    const appearance = state.preferences?.appearance || "follow";
+    const bumi = appearance === "bumi";
+    const pet = state.pet || {};
+    const art = $("art");
+    if (art.dataset.appearance !== appearance) art.dataset.appearance = appearance;
+    if (art.textContent !== "") art.textContent = "";
+    const image = appearance === "dragon" || bumi ? "" : pet.imageData || pet.sheetUrl;
     setArtStyle("backgroundImage", image ? `url(${JSON.stringify(image)})` : "");
     setArtStyle("backgroundSize", image ? pet.bgSize || "400% 400%" : "");
-    setArtStyle("backgroundPosition", image ? pet.bgPos || "0% 0%" : "");
+    setArtStyle("backgroundPosition", image || bumi ? pet.bgPos || "0% 0%" : "");
     document.body.style.setProperty("--pet-pixels", `${state.petPixels || 112}px`);
-    $("pet").title = `${pet.name || "宠物"}${localError ? ` · ${localError}` : ""} · 单击聊天 · 双击打开桌面 · 右键设置 · 拖动移动`;
+    const petName = bumi ? "Bumi 机器人" : appearance === "dragon" ? "抱抱龙" : pet.name || "宠物";
+    $("pet").title = `${petName}${localError ? ` · ${localError}` : ""} · 单击聊天 · 双击打开桌面 · 右键设置 · 拖动移动`;
 
     const title = state.target === "persona" ? state.title || "我的分身" : `会话 · ${state.title || "AIChat"}`;
     $("target-title").textContent = title;

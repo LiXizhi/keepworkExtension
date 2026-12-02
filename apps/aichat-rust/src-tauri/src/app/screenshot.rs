@@ -196,7 +196,7 @@ pub(super) struct Shot {
     pub jpeg: Vec<u8>,
 }
 impl Shot {
-    fn response(self) -> Result<Value, String> {
+    fn validate(&self) -> Result<(), String> {
         if self.width == 0
             || self.height == 0
             || self.jpeg.len() > MAX_JPEG
@@ -205,6 +205,11 @@ impl Shot {
         {
             return Err("主屏幕截图无效或超过 3 MiB。".into());
         }
+        Ok(())
+    }
+
+    fn response(self) -> Result<Value, String> {
+        self.validate()?;
         let info = json!({"action":"screenshot","inputSent":false,"width":self.width,"height":self.height,
             "capturedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "warning":"Unmasked primary desktop. Coordinates use this image pixel grid."});
@@ -212,6 +217,12 @@ impl Shot {
             json!({"content":[{"type":"text","text":info.to_string()},{"type":"image","mimeType":"image/jpeg","data":base64::engine::general_purpose::STANDARD.encode(self.jpeg)}]}),
         )
     }
+}
+
+pub(super) fn capture_primary_jpeg() -> Result<Vec<u8>, String> {
+    let shot = capture()?;
+    shot.validate()?;
+    Ok(shot.jpeg)
 }
 
 #[tauri::command]

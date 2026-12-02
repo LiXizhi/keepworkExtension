@@ -2,18 +2,21 @@
 //! paired HID remotes often stop advertising while the OS owns their keyboard.
 use super::gestures::{Edge, Press, RecordGesture, Release};
 use super::atvv::{Action, Caps, Ptt, CHUNK_SAMPLES, AUDIO, CONTROL, GET_CAPS, SERVICE, TX};
-use super::{asr, cancelled, RecordingFeedback, RecordingFocus, RecordingPhase, RecordingTarget, RemoteVoice, VoiceConfig, VoiceDevice};
+use super::buttons::directions::bumi_robot_is_connected;
+use super::{asr, cancelled, RecordingFeedback, RecordingFocus, RecordingPhase, RecordingTarget, RemoteVoice, VoiceConfig, VoiceDevice, VoiceTarget};
 use btleplug::api::{
     Central, CentralEvent, CentralState, Characteristic, Manager as _, Peripheral as _,
-    RetrievePeripheralsOptions, ScanFilter, WriteType,
+    RetrievePeripheralsOptions, ScanFilter, Service, ValueNotification, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
-use futures_util::{future::pending, StreamExt};
+use futures_util::{future::pending, Stream, StreamExt};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
+#[cfg_attr(target_os = "windows", allow(unused_imports))]
 use uuid::Uuid;
 
 #[path = "ble_startup.rs"]
@@ -21,9 +24,46 @@ mod startup;
 use startup::{NotificationInbox, TimedNotification};
 #[path = "ble_gatt.rs"]
 mod gatt;
+#[path = "ble_wake.rs"]
+mod wake;
 
 pub(super) const BLUETOOTH_OFF: &str = "没有已开启的 BLE 蓝牙适配器，请开启系统蓝牙后重试。";
 pub(super) const NO_ADAPTER: &str = "没有可用的 BLE 蓝牙适配器，请开启蓝牙后重试。";
+/// A paired remote that drops every link before its first exchange completes usually
+/// holds a stale pairing; re-pairing it is the only remedy. After a few such links the
+/// guidance names it, after a few more the pairing is removed so pairing mode can
+/// establish a fresh one — the same thing the user would otherwise do in Settings.
+const STALE_PAIRING: &str = "遥控器每次连接后立刻断开，无法建立语音通道。请靠近电脑；若仍如此，将自动清除失效的配对并重新配对。";
+const STALE_PAIRING_CLEARED: &str = "已清除失效的遥控器配对信息。请同时长按遥控器「主页 + 菜单」直到指示灯快闪，正在自动重新配对。";
+const STALE_PAIRING_HINT: u32 = 4;
+const STALE_PAIRING_REPAIR: u32 = 6;
+
+#[derive(Debug, PartialEq, Eq)]
+enum StalePairing {
+    No,
+    Hint,
+    Repair,
+}
+fn stale_pairing(short_links: u32, repair_done: bool) -> StalePairing {
+    if short_links >= STALE_PAIRING_REPAIR && !repair_done {
+        StalePairing::Repair
+    } else if short_links >= STALE_PAIRING_HINT {
+        StalePairing::Hint
+    } else {
+        StalePairing::No
+    }
+}
+
+/// Removes a pairing that no longer sustains a link. Only Windows pairs from here.
+async fn unpair_stale(id: &PeripheralId) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    { super::paired::unpair(wake::address(id)).await }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = id;
+        Err(String::new())
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Failure {
@@ -144,12 +184,17 @@ async fn choose(peripherals: Vec<Peripheral>, cancel: &watch::Receiver<bool>) ->
 }
 
 async fn known_peripherals(adapter: &Adapter, cancel: &watch::Receiver<bool>) -> Result<Vec<Peripheral>, Failure> {
+    #[allow(unused_mut)]
     let mut remotes = operation(cancel, adapter.retrieve_peripherals(RetrievePeripheralsOptions {
         identifiers: None, services: Some(vec![SERVICE]),
     }), 10).await?;
+    // Windows retrieval never carries advertised names, so a keyboard-service lookup
+    // cannot be recognised as a remote there and only delays discovery.
+    #[cfg(not(target_os = "windows"))]
     let keyboards = operation(cancel, adapter.retrieve_peripherals(RetrievePeripheralsOptions {
         identifiers: None, services: Some(vec![Uuid::from_u128(0x0000181200001000800000805f9b34fb)]),
     }), 10).await?;
+    #[cfg(not(target_os = "windows"))]
     for peripheral in keyboards {
         if let Some(properties) = operation(cancel, peripheral.properties(), 5).await? {
             if properties.local_name.as_deref().is_some_and(remote_name) { remotes.push(peripheral); }
@@ -158,19 +203,45 @@ async fn known_peripherals(adapter: &Adapter, cancel: &watch::Receiver<bool>) ->
     Ok(unique(remotes))
 }
 
+/// An awake remote advertises within a few hundred milliseconds. The scan ends shortly
+/// after the first match so a second remote is still reported, without holding every
+/// connection for the full window.
+const SCAN_LIMIT: Duration = Duration::from_secs(8);
+const SCAN_SETTLE: Duration = Duration::from_secs(2);
+const SCAN_POLL: Duration = Duration::from_millis(250);
+
+fn scan_settled(first_match: Option<Instant>, now: Instant) -> bool {
+    first_match.is_some_and(|first| now.saturating_duration_since(first) >= SCAN_SETTLE)
+}
+
+async fn matching_peripherals(adapter: &Adapter, requested: Option<&PeripheralId>, cancel: &watch::Receiver<bool>) -> Result<Vec<Peripheral>, Failure> {
+    let mut candidates = vec![];
+    for peripheral in operation(cancel, adapter.peripherals(), 5).await? {
+        if let Some(id) = requested {
+            if &peripheral.id() == id { candidates.push(peripheral); }
+        } else if let Some(properties) = operation(cancel, peripheral.properties(), 5).await? {
+            if properties.services.contains(&SERVICE) || properties.local_name.as_deref().is_some_and(remote_name) { candidates.push(peripheral); }
+        }
+    }
+    Ok(candidates)
+}
+
 async fn scan(adapter: &Adapter, requested: Option<&PeripheralId>, cancel: &watch::Receiver<bool>) -> Result<Vec<Peripheral>, Failure> {
     let scanning = async {
         operation(cancel, adapter.start_scan(ScanFilter::default()), 10).await?;
-        let mut stop = cancel.clone();
-        tokio::select! { biased; _=cancelled(&mut stop)=>return Err(Failure::permanent("已停止。")), _=sleep(Duration::from_secs(8))=>{} }
-        let mut candidates = vec![];
-        for peripheral in operation(cancel, adapter.peripherals(), 5).await? {
-            if let Some(id) = requested {
-                if &peripheral.id() == id { candidates.push(peripheral); }
-            } else if let Some(properties) = operation(cancel, peripheral.properties(), 5).await? {
-                if properties.services.contains(&SERVICE) || properties.local_name.as_deref().is_some_and(remote_name) { candidates.push(peripheral); }
+        let deadline = Instant::now() + SCAN_LIMIT;
+        let mut first_match = None;
+        let candidates = loop {
+            let found = matching_peripherals(adapter, requested, cancel).await?;
+            if !found.is_empty() {
+                first_match.get_or_insert_with(Instant::now);
+                if scan_settled(first_match, Instant::now()) { break found; }
             }
-        }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break matching_peripherals(adapter, requested, cancel).await?; }
+            let mut stop = cancel.clone();
+            tokio::select! { biased; _=cancelled(&mut stop)=>return Err(Failure::permanent("已停止。")), _=sleep(remaining.min(SCAN_POLL))=>{} }
+        };
         Ok(candidates)
     }.await;
     let _ = timeout(Duration::from_secs(2), adapter.stop_scan()).await;
@@ -364,11 +435,46 @@ async fn with_idle_buttons<T>(
     }
 }
 
+/// A failed attempt to a sleeping remote costs about two seconds, so the backoff stays
+/// short; on Windows the OS link watch below ends it as soon as a key wakes the remote.
+const RECONNECT_DELAY_CAP: u64 = 4;
+fn next_delay(delay: u64) -> u64 {
+    (delay * 2).min(RECONNECT_DELAY_CAP)
+}
+
+/// Live-test hook: the next connection behaves as if its first discovery missed ATVV,
+/// so the Windows GATT cache refresh runs against the real remote.
+#[cfg(test)]
+pub(super) static SIMULATE_MISSING_ATVV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Wall-clock cost of one connection attempt, published with the GATT diagnostic.
+#[derive(Default)]
+pub(super) struct ConnectTimings {
+    pub discover: Duration,
+    pub connect: Duration,
+    pub services: Duration,
+    pub refresh: Option<Duration>,
+    pub paired: Option<Duration>,
+    pub negotiate: Duration,
+}
+impl ConnectTimings {
+    fn line(&self) -> String {
+        let ms = |value: Duration| value.as_millis();
+        let refresh = self.refresh.map_or(String::new(), |value| format!("，刷新服务缓存 {} 毫秒", ms(value)));
+        let paired = self.paired.map_or(String::new(), |value| format!("，配对检查 {} 毫秒", ms(value)));
+        format!(
+            "连接耗时：查找 {} 毫秒，蓝牙连接 {} 毫秒，服务发现 {} 毫秒{refresh}{paired}，能力协商 {} 毫秒",
+            ms(self.discover), ms(self.connect), ms(self.services), ms(self.negotiate)
+        )
+    }
+}
+
 pub(super) async fn run(
     service: &RemoteVoice,
     generation: u64,
     config: VoiceConfig,
     cancel: watch::Receiver<bool>,
+    toolbar_attempt: bool,
 ) -> Result<(), String> {
     let requested = if config.device.is_empty() {
         None
@@ -376,16 +482,23 @@ pub(super) async fn run(
         Some(requested_id(&config.device).map_err(|error| error.message)?)
     };
     let mut delay = 2;
+    let mut initial_retries = toolbar_attempt.then_some(1);
     // Partial discovery can be a transient OS cache failure. Retry once, keeping
     // the exact identity even if another remote becomes available meanwhile.
     let mut retry_target = None;
+    let mut timings = ConnectTimings::default();
+    let mut unpair_attempted = false;
+    let mut wake = wake::ConnectionWatch::new(requested.as_ref().map(wake::address)).await;
     while service.current(generation) {
         service.update(generation, "scanning", "", None);
         let attempt = async {
             let adapter = with_idle_buttons(service, generation, powered_adapter(&cancel)).await?;
+            let discovered = Instant::now();
             let peripheral =
                 with_idle_buttons(service, generation, discover(&adapter, requested.as_ref().or(retry_target.as_ref()), &cancel))
                     .await?;
+            timings.discover = discovered.elapsed();
+            if wake.is_none() { wake = wake::ConnectionWatch::new(Some(wake::address(&peripheral.id()))).await; }
             service.update(
                 generation,
                 "connecting",
@@ -393,10 +506,15 @@ pub(super) async fn run(
                 Some(peripheral.id().to_string()),
             );
             #[cfg(target_os = "windows")]
-            ensure_windows_paired(service, generation, &peripheral, &cancel).await?;
-            let mut result = connection(service, generation, &adapter, &peripheral, &cancel).await;
+            {
+                let paired = Instant::now();
+                ensure_windows_paired(service, generation, &peripheral, &cancel).await?;
+                timings.paired = Some(paired.elapsed());
+            }
+            let mut result = connection(service, generation, &adapter, &peripheral, &cancel, &mut initial_retries, &mut timings, &mut unpair_attempted).await;
             if let Err(error) = &mut result {
                 recover_missing_atvv(error, peripheral.id(), &mut retry_target);
+                eprintln!("[remote-voice] {} | {}", error.message, timings.line());
             }
             service.dialogue.exit("disconnected");
             service.disarm(generation);
@@ -424,15 +542,29 @@ pub(super) async fn run(
                 return Ok(());
             }
             Err(error) if !error.retry => return Err(error.message),
-            Err(error) => service.update(generation, "reconnecting", &error.message, None),
+            Err(error) => {
+                if let Some(retries) = &mut initial_retries {
+                    if *retries == 0 { return Err(error.message); }
+                    *retries -= 1;
+                }
+                service.update(generation, "reconnecting", &error.message, None);
+            }
         }
+        // Wait out the backoff, unless the OS connects the remote first.
         let mut stop = cancel.clone();
-        tokio::select! {
-            biased;
-            _ = cancelled(&mut stop) => break,
-            _ = with_idle_buttons(service, generation, sleep(Duration::from_secs(delay))) => {}
+        let backoff = with_idle_buttons(service, generation, sleep(Duration::from_secs(delay)));
+        tokio::pin!(backoff);
+        let mut stopped = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancelled(&mut stop) => { stopped = true; break; }
+                _ = wake::wait_connected(&mut wake) => break,
+                _ = &mut backoff => break,
+            }
         }
-        delay = (delay * 2).min(30);
+        if stopped { break; }
+        delay = next_delay(delay);
     }
     Ok(())
 }
@@ -628,14 +760,20 @@ fn cancel_utterance(ptt: &mut Ptt, recognition: &mut Option<Recognition>) {
     ptt.cancel_current();
 }
 fn handle_record_control(
-    data: &[u8], now: Instant, dialogue: &std::sync::Arc<super::dialogue::Dialogue>, bumi: bool,
+    data: &[u8], now: Instant, dialogue: &std::sync::Arc<super::dialogue::Dialogue>, target: &VoiceTarget,
     gesture: &mut RecordGesture, ptt: &mut Ptt, recognition: &mut Option<Recognition>,
 ) -> Result<Vec<Action>, String> {
-    if bumi {
-        // Keep the remote microphone for Bumi even if a desktop call is open.
-        // Two short robot commands must never become a phone double-tap.
-        *gesture = RecordGesture::default();
-        return ptt.control(data);
+    match target {
+        VoiceTarget::Desktop => {}
+        VoiceTarget::Blocked => {
+            *gesture = RecordGesture::default();
+            return ptt.discard_buffered_control(data);
+        }
+        VoiceTarget::Bumi(_) => {
+            // Two short robot commands must never become a desktop double-tap.
+            *gesture = RecordGesture::default();
+            return ptt.control(data);
+        }
     }
     // Firmware can report a press twice (request + stream start),
     // or release before the first audio frame arrives.
@@ -662,19 +800,94 @@ fn handle_record_control(
     ptt.control(data)
 }
 
+/// Windows ATVV channel operations live in a WinRT session on the system GATT cache.
+#[cfg(target_os = "windows")]
+#[path = "ble_session.rs"]
+mod session;
+
+/// Runs a `Failure`-returning Bluetooth operation with the shared stop and timeout policy.
+async fn within<T>(
+    cancel: &watch::Receiver<bool>,
+    seconds: u64,
+    work: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    let mut stop = cancel.clone();
+    tokio::select! {
+        biased;
+        _=cancelled(&mut stop)=>Err(Failure::permanent("已停止。")),
+        result=timeout(Duration::from_secs(seconds),work)=>result.unwrap_or_else(|_|Err(Failure::temporary("蓝牙操作超时，请检查设备配对、权限和连接状态。"))),
+    }
+}
+
+/// The ATVV channel operations used by the session loop. On Windows the channel is
+/// owned by a WinRT session that reads the system GATT cache and survives link loss;
+/// elsewhere btleplug owns a connection that is rebuilt after every disconnect.
+enum Transport<'a> {
+    Ble(&'a Peripheral),
+    #[cfg(target_os = "windows")]
+    Windows(&'a session::Session),
+}
+impl Transport<'_> {
+    /// Windows keeps the session while the remote drops its link between key presses.
+    fn keeps_session_across_link_loss(&self) -> bool {
+        match self {
+            Self::Ble(_) => false,
+            #[cfg(target_os = "windows")]
+            Self::Windows(_) => true,
+        }
+    }
+    async fn subscribe(&self, characteristic: &Characteristic, cancel: &watch::Receiver<bool>) -> Result<(), Failure> {
+        match self {
+            Self::Ble(peripheral) => operation(cancel, peripheral.subscribe(characteristic), 5).await,
+            #[cfg(target_os = "windows")]
+            Self::Windows(session) => within(cancel, 5, session.subscribe(characteristic.uuid)).await,
+        }
+    }
+    async fn is_connected(&self, cancel: &watch::Receiver<bool>) -> Result<bool, Failure> {
+        match self {
+            Self::Ble(peripheral) => operation(cancel, peripheral.is_connected(), 3).await,
+            #[cfg(target_os = "windows")]
+            Self::Windows(session) => Ok(session.link_connected()),
+        }
+    }
+    async fn notifications(&self, cancel: &watch::Receiver<bool>) -> Result<Pin<Box<dyn Stream<Item = ValueNotification> + Send>>, Failure> {
+        match self {
+            Self::Ble(peripheral) => operation(cancel, peripheral.notifications(), 5).await,
+            #[cfg(target_os = "windows")]
+            Self::Windows(session) => Ok(session.notifications()),
+        }
+    }
+    /// Waits until the OS connects the remote. Only the Windows session knows about
+    /// links it does not own; elsewhere this returns at once.
+    async fn wait_for_link(&self, cancel: watch::Receiver<bool>) -> Result<(), Failure> {
+        match self {
+            Self::Ble(_) => Ok(()),
+            #[cfg(target_os = "windows")]
+            Self::Windows(session) => {
+                let mut stop = cancel;
+                tokio::select! {
+                    biased;
+                    _=cancelled(&mut stop)=>Err(Failure::permanent("已停止。")),
+                    _=session.wait_connected()=>Ok(()),
+                }
+            }
+        }
+    }
+}
+
 async fn write(
-    peripheral: &Peripheral,
+    transport: &Transport<'_>,
     tx: &Characteristic,
     data: &[u8],
     cancel: &watch::Receiver<bool>,
 ) -> Result<(), Failure> {
-    operation(
-        cancel,
-        peripheral.write(tx, data, WriteType::WithResponse),
-        5,
-    )
-    .await
+    match transport {
+        Transport::Ble(peripheral) => operation(cancel, peripheral.write(tx, data, WriteType::WithResponse), 5).await,
+        #[cfg(target_os = "windows")]
+        Transport::Windows(session) => within(cancel, 5, session.write(tx.uuid, data)).await,
+    }
 }
+
 fn missing_atvv(empty: bool, previously_validated: bool) -> Failure {
     if empty || previously_validated {
         Failure::temporary("系统尚未恢复遥控器的语音服务，将重新连接。")
@@ -733,65 +946,142 @@ async fn connection(
     adapter: &Adapter,
     peripheral: &Peripheral,
     cancel: &watch::Receiver<bool>,
+    initial_retries: &mut Option<u8>,
+    timings: &mut ConnectTimings,
+    unpair_attempted: &mut bool,
 ) -> Result<(), Failure> {
     let mut events = with_idle_buttons(service, generation, operation(cancel, adapter.events(), 5)).await?;
-    if !with_idle_buttons(service, generation, operation(cancel, peripheral.is_connected(), 5)).await? {
-        with_idle_buttons(service, generation, operation(cancel, peripheral.connect(), 15)).await?;
-    }
-    with_idle_buttons(service, generation, operation(cancel, peripheral.discover_services(), 15)).await?;
+    let device_id = peripheral.id();
+    let voice_source = device_id.to_string();
     // A newly resumed radio can publish its characteristics in stages. Remember only
     // the last successfully negotiated device across reconnects and service restarts.
     static LAST_VALIDATED: std::sync::Mutex<Option<PeripheralId>> = std::sync::Mutex::new(None);
-    let device_id = peripheral.id();
-    let voice_source = device_id.to_string();
-    let chars = peripheral.characteristics();
-    service.set_diagnostic(generation, gatt::report(&device_id.to_string(), &peripheral.services(), &chars));
+    fn report(timings: &ConnectTimings, device: &str, services: &BTreeSet<Service>, chars: &BTreeSet<Characteristic>, note: Option<&str>) -> String {
+        let note = note.map_or_else(String::new, |note| format!("\n{note}"));
+        format!("{}\n{note}{}", gatt::report(device, services, chars), timings.line())
+    }
+    #[cfg(not(target_os = "windows"))]
+    let (services, chars, note) = {
+        let connected = Instant::now();
+        if !with_idle_buttons(service, generation, operation(cancel, peripheral.is_connected(), 5)).await? {
+            with_idle_buttons(service, generation, operation(cancel, peripheral.connect(), 15)).await?;
+        }
+        timings.connect = connected.elapsed();
+        let discovered = Instant::now();
+        with_idle_buttons(service, generation, operation(cancel, peripheral.discover_services(), 15)).await?;
+        timings.services = discovered.elapsed();
+        (peripheral.services(), peripheral.characteristics(), None)
+    };
+    #[cfg(target_os = "windows")]
+    let (windows_session, services, chars, note) = {
+        let opened = with_idle_buttons(service, generation, session::open(wake::address(&device_id))).await?;
+        timings.connect = opened.open;
+        timings.services = opened.discovery;
+        timings.refresh = opened.refresh;
+        (opened.session, opened.services, opened.chars, opened.note)
+    };
+    service.set_diagnostic(generation, report(timings, &device_id.to_string(), &services, &chars, note.as_deref()));
     let gatt::Channels { tx, control, audio } = gatt::channels(&chars).ok_or_else(|| {
-            let known = LAST_VALIDATED.lock().unwrap().as_ref() == Some(&device_id);
-            missing_atvv(chars.is_empty(), known)
-        })?;
-    let stream = operation(cancel, peripheral.notifications(), 5).await?;
-    let mut notifications = NotificationInbox::new(stream);
-    let setup = async {
-        // Register both channels without waiting for the first subscription's
-        // acknowledgement. The reader is already listening to both.
-        tokio::try_join!(
-            operation(cancel, peripheral.subscribe(&control), 5),
-            operation(cancel, peripheral.subscribe(&audio), 5),
-        )?;
-        write(peripheral, &tx, GET_CAPS, cancel).await
-    };
-    let setup_mode = *service.demo_mode.borrow();
-    let mut startup_target = None;
-    let mut bumi_press = None;
-    let mut startup_press_bound = false;
-    let mut stop = cancel.clone();
-    let negotiation = tokio::select! {
-        biased;
-        _ = cancelled(&mut stop) => return Ok(()),
-        result = with_idle_buttons(service, generation, startup::negotiate(&mut notifications, setup, |at| {
-            if setup_mode.active || *service.demo_mode.borrow() != setup_mode { return; }
-            service.update(generation, "preparing-microphone", "", None);
-            startup_press_bound = true;
-            bumi_press = service.bumi_target_at(at, &voice_source);
-            if bumi_press.is_none() && !service.dialogue.active() {
-                startup_target = Some(service.prepare_recording_focus(generation));
+        let known = LAST_VALIDATED.lock().unwrap().as_ref() == Some(&device_id);
+        missing_atvv(chars.is_empty(), known)
+    })?;
+    #[cfg(not(target_os = "windows"))]
+    let transport = Transport::Ble(peripheral);
+    #[cfg(target_os = "windows")]
+    let transport = Transport::Windows(windows_session.as_ref().expect("complete ATVV channels open a session"));
+
+    // Subscribe and negotiate. A Windows remote may bring its link up only briefly per
+    // key press, so wait for such a window and repeat the handshake at the next one.
+    let mut short_links = 0u32;
+    let negotiated = loop {
+        if transport.keeps_session_across_link_loss() && !transport.is_connected(cancel).await? {
+            service.update(generation, "reconnecting", "正在等待遥控器唤醒，按任意键即可连接。", None);
+            with_idle_buttons(service, generation, transport.wait_for_link(cancel.clone())).await?;
+        }
+        let stream = with_idle_buttons(service, generation, transport.notifications(cancel)).await?;
+        let mut notifications = NotificationInbox::new(stream);
+        let setup = async {
+            // Register both channels without waiting for the first subscription's
+            // acknowledgement. The reader is already listening to both.
+            tokio::try_join!(
+                transport.subscribe(&control, cancel),
+                transport.subscribe(&audio, cancel),
+            )?;
+            write(&transport, &tx, GET_CAPS, cancel).await
+        };
+        let setup_mode = *service.demo_mode.borrow();
+        let mut startup_target = None;
+        let mut voice_target = VoiceTarget::Desktop;
+        let mut startup_press_bound = false;
+        let mut stop = cancel.clone();
+        let negotiated = Instant::now();
+        let negotiation = tokio::select! {
+            biased;
+            _ = cancelled(&mut stop) => return Ok(()),
+            result = with_idle_buttons(service, generation, startup::negotiate(&mut notifications, setup, |at| {
+                if setup_mode.active || *service.demo_mode.borrow() != setup_mode { return; }
+                startup_press_bound = true;
+                voice_target = service.voice_target_at(at, &voice_source);
+                if !matches!(voice_target, VoiceTarget::Blocked) {
+                    service.update(generation, "preparing-microphone", "", None);
+                }
+                if matches!(voice_target, VoiceTarget::Desktop) && !service.dialogue.active() {
+                    startup_target = Some(service.prepare_recording_focus(generation));
+                }
+            })) => result,
+        };
+        match negotiation {
+            Ok((caps, backlog)) => {
+                timings.negotiate = negotiated.elapsed();
+                break (caps, backlog, notifications, startup_target, voice_target, startup_press_bound, setup_mode);
             }
-        })) => result,
-    };
-    let (caps, mut backlog) = match negotiation {
-        Ok(ready) => ready,
-        Err(error) => {
-            if let Some(Ok(Some(owner))) = &startup_target { (owner.notify)(RecordingPhase::NoAudio); }
-            return Err(error);
+            Err(error) => {
+                if let Some(Ok(Some(owner))) = &startup_target { (owner.notify)(RecordingPhase::NoAudio); }
+                if error.retry && transport.keeps_session_across_link_loss() {
+                    // The link dropped mid-handshake; the next key press brings it back.
+                    timings.negotiate = negotiated.elapsed();
+                    // A link that never survives its first exchange points at a stale
+                    // pairing rather than at a sleeping remote; say so after a few tries.
+                    short_links = if negotiated.elapsed() < Duration::from_millis(600) { short_links + 1 } else { 0 };
+                    if stale_pairing(short_links, *unpair_attempted) == StalePairing::Repair {
+                        // The pairing itself is unusable: every link dies before its first
+                        // exchange. Remove it once; the next attempts pair again from
+                        // pairing mode through the regular ensure-paired path.
+                        *unpair_attempted = true;
+                        let message = match unpair_stale(&device_id).await {
+                            Ok(()) => STALE_PAIRING_CLEARED.to_owned(),
+                            Err(reason) if reason.is_empty() => STALE_PAIRING.to_owned(),
+                            Err(reason) => format!("{STALE_PAIRING}（{reason}）"),
+                        };
+                        eprintln!("[remote-voice] stale pairing removed: {message}");
+                        return Err(Failure::temporary(&message));
+                    }
+                    let message = match stale_pairing(short_links, *unpair_attempted) {
+                        StalePairing::No => error.message.clone(),
+                        _ => STALE_PAIRING.to_owned(),
+                    };
+                    eprintln!("[remote-voice] handshake failed after {} ms (link {}): {}", negotiated.elapsed().as_millis(),
+                        transport.is_connected(cancel).await.unwrap_or(false), message);
+                    service.update(generation, "reconnecting", &message, None);
+                    if transport.is_connected(cancel).await? { with_idle_buttons(service, generation, sleep(Duration::from_millis(300))).await; }
+                    continue;
+                }
+                timings.negotiate = negotiated.elapsed();
+                return Err(error);
+            }
         }
     };
-    *LAST_VALIDATED.lock().unwrap() = Some(device_id);
+    let (caps, mut backlog, mut notifications, mut startup_target, mut voice_target, mut startup_press_bound, setup_mode) = negotiated;
+    *LAST_VALIDATED.lock().unwrap() = Some(device_id.clone());
     if let Err(message) = service.arm(generation) {
         if let Some(Ok(Some(owner))) = &startup_target { (owner.notify)(RecordingPhase::NoAudio); }
         return Err(Failure::permanent(&message));
     }
+    // A usable connection retains the normal background reconnection policy.
+    *initial_retries = None;
     if startup_target.is_none() { service.update(generation, "ready", "", None); }
+    service.set_diagnostic(generation, report(timings, &device_id.to_string(), &services, &chars, note.as_deref()));
+    eprintln!("[remote-voice] ready | {}", timings.line());
     let mut ptt = Ptt::new(caps);
     let mut gesture = RecordGesture::default();
     let mut recognition: Option<Recognition> = None;
@@ -805,6 +1095,12 @@ async fn connection(
     let mut key_changes = super::buttons::activity_changes();
     let mut voice_pressed = false;
     let mut demo_press = false;
+    // OS link transitions of the remote (Windows); never fires elsewhere.
+    let mut link: Option<watch::Receiver<bool>> = match &transport {
+        #[cfg(target_os = "windows")]
+        Transport::Windows(session) => Some(session.receiver()),
+        _ => None,
+    };
     loop {
         let latest_mode = *demo_changes.borrow_and_update();
         if latest_mode != demo_mode {
@@ -841,6 +1137,25 @@ async fn connection(
                 None=>return Err(Failure::temporary("蓝牙状态连接已结束。")),
                 _=>{},
             },
+            _=wake::link_changed(&mut link)=>{
+                if link.as_mut().is_some_and(|link| *link.borrow_and_update()) {
+                    // The remote came back: Windows restores descriptors only for bonded
+                    // devices, so rewrite them, then resume without a new negotiation.
+                    let restored = transport.subscribe(&control, cancel).await.is_ok() && transport.subscribe(&audio, cancel).await.is_ok();
+                    if restored {
+                        service.update(generation, if startup_target.is_some() { "preparing-microphone" } else { "ready" }, "", None);
+                    } else {
+                        service.update(generation, "reconnecting", "遥控器已唤醒，正在恢复语音通道；请松开后重新按住语音键。", None);
+                    }
+                } else {
+                    cancel_utterance(&mut ptt, &mut recognition);
+                    if let Some(Ok(Some(owner))) = &startup_target { (owner.notify)(RecordingPhase::NoAudio); }
+                    startup_target.take();
+                    gesture = RecordGesture::default();
+                    service.update(generation, "reconnecting", "遥控器蓝牙已断开，按任意键唤醒后自动恢复；上一段录音不会重发。", None);
+                }
+                continue;
+            },
             result=async {
                 if let Some(job) = recognition.as_mut().filter(|job| job.result.is_none()) { job.work.as_mut().await }
                 else { pending().await }
@@ -868,7 +1183,7 @@ async fn connection(
                         (owner.notify)(RecordingPhase::NoAudio);
                     }
                     let close = ptt.abort();
-                    write(peripheral, &tx, &close, cancel).await?;
+                    write(&transport, &tx, &close, cancel).await?;
                     return Err(Failure::temporary(reason));
                 }
                 if ptt.expired() {
@@ -882,7 +1197,7 @@ async fn connection(
                     }
                 }
                 health_ticks+=1;
-                if health_ticks%20==0 && !operation(cancel,peripheral.is_connected(),3).await? { return Err(Failure::temporary("遥控器连接已断开。")); }
+                if health_ticks%20==0 && !transport.keeps_session_across_link_loss() && !transport.is_connected(cancel).await? { return Err(Failure::temporary("遥控器连接已断开。")); }
             },
             received = async {
                 if let Some(item) = backlog.pop() { Ok(item) } else { notifications.next().await }
@@ -898,7 +1213,12 @@ async fn connection(
                     if let Some(pressed) = edge {
                         if pressed && !voice_pressed {
                             if !std::mem::take(&mut startup_press_bound) {
-                                bumi_press = if discard_demo { None } else { service.bumi_target_at(at, &voice_source) };
+                                startup_target.take();
+                                voice_target = if discard_demo { VoiceTarget::Desktop } else { service.voice_target_at(at, &voice_source) };
+                            }
+                            if matches!(voice_target, VoiceTarget::Blocked) {
+                                cancel_utterance(&mut ptt, &mut recognition);
+                                service.update(generation, "input-blocked", "请在前台 Bumi 窗口开启遥控，再按住语音键。", None);
                             }
                         }
                         voice_pressed = pressed;
@@ -911,7 +1231,7 @@ async fn connection(
                     if discard_demo || cleared_at.is_some_and(|cutoff| at <= cutoff) {
                         ptt.discard_buffered_control(&notification.value)
                     } else {
-                        handle_record_control(&notification.value, at, &service.dialogue, bumi_press.is_some(),
+                        handle_record_control(&notification.value, at, &service.dialogue, &voice_target,
                             &mut gesture, &mut ptt, &mut recognition)
                     }
                 } else if notification.uuid==AUDIO { ptt.audio(&notification.value).map(|_|vec![]) } else { Ok(vec![]) };
@@ -934,7 +1254,7 @@ async fn connection(
                         continue;
                     }
                     Err(message)=>{
-                        let close=ptt.abort(); write(peripheral,&tx,&close,cancel).await?;
+                        let close=ptt.abort(); write(&transport, &tx,&close,cancel).await?;
                         // MIC_CLOSE invalidates Notify on firmware 2671.
                         // End this attempt so only freshly subscribed audio
                         // can enter the next physical PTT session.
@@ -958,14 +1278,14 @@ async fn connection(
                     match action {
                         Action::AcknowledgePress(data) => {
                             notifications.drain_available(&mut backlog)?;
-                            if !backlog.mic_open_obsolete() { write(peripheral, &tx, &data, cancel).await?; }
+                            if !backlog.mic_open_obsolete() { write(&transport, &tx, &data, cancel).await?; }
                         }
                         Action::OpenMic(data)=>{
                             // MIC_OPEN is the earliest accepted key-down indication. Signal the pet
                             // before waiting for its GATT response or the first audio packet.
                             service.update(generation, "preparing-microphone", "", None);
                             let mut job = Recognition::start(
-                                bumi_press.clone(),
+                                voice_target.bumi_delivery(),
                                 || startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation)),
                                 cancel.clone(), speech.clone());
                             notifications.drain_available(&mut backlog)?;
@@ -975,7 +1295,7 @@ async fn connection(
                             }
                             // Poll both immediately. The WebSocket handshake must not delay MIC_OPEN,
                             // and the GATT write acknowledgement must not delay the handshake.
-                            let mic = write(peripheral, &tx, &data, cancel);
+                            let mic = write(&transport, &tx, &data, cancel);
                             tokio::pin!(mic);
                             tokio::select! {
                                 result = job.work.as_mut() => {
@@ -995,7 +1315,7 @@ async fn connection(
                                     recognition = None;
                                 }
                                 let job = recognition.get_or_insert_with(|| Recognition::start(
-                                    bumi_press.clone(),
+                                    voice_target.bumi_delivery(),
                                     || startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation)),
                                     cancel.clone(), speech.clone()));
                                 job.stream_started = true;
@@ -1036,8 +1356,14 @@ async fn connection(
                 service.update(generation, "ready", "", None);
                 continue;
             }
-            if !operation(cancel, peripheral.is_connected(), 5).await? {
+            if !transport.is_connected(cancel).await? {
                 return Err(Failure::temporary("识别结束前蓝牙已断开，本段结果已丢弃。"));
+            }
+            // A desktop utterance already in progress can finish after the
+            // Bumi window takes focus. Do not prepare or edit that window.
+            if job.bumi.is_none() && bumi_robot_is_connected() {
+                service.update(generation, "ready", "", None);
+                continue;
             }
             let pending_text = match &result {
                 Ok(text) | Err(RecognitionError::Partial(text, _)) => !text.is_empty(),
@@ -1060,7 +1386,7 @@ async fn connection(
                 service.clear(generation);
                 continue;
             }
-            if !service.input_allowed(generation, started) {
+            if !service.input_allowed(generation, started) || (job.bumi.is_none() && bumi_robot_is_connected()) {
                 service.update(generation, "ready", "", None);
                 continue;
             }
@@ -1274,6 +1600,56 @@ mod tests {
         assert!(bluetooth_error(btleplug::Error::NotConnected).retry);
         assert!(remote_name("Xiaomi Bluetooth Remote 2 Pro"));
         assert!(!remote_name("普通键盘"));
+    }
+
+    #[test]
+    fn reconnect_backoff_stays_short_and_scan_ends_soon_after_the_first_remote() {
+        // A sleeping remote fails within seconds; waiting half a minute between
+        // attempts was what made a key press take so long to reconnect.
+        let mut delay = 2;
+        let mut delays = Vec::new();
+        for _ in 0..6 {
+            delays.push(delay);
+            delay = next_delay(delay);
+        }
+        assert_eq!(delays, [2, 4, 4, 4, 4, 4]);
+        assert!(delays.iter().sum::<u64>() < 30, "five retries no longer exceed one old backoff slot");
+
+        let now = Instant::now();
+        assert!(!scan_settled(None, now), "no advertisement keeps the full window");
+        assert!(!scan_settled(Some(now), now));
+        assert!(!scan_settled(Some(now), now + SCAN_SETTLE - Duration::from_millis(1)));
+        assert!(scan_settled(Some(now), now + SCAN_SETTLE), "a second remote still gets the settle window");
+        assert!(scan_settled(Some(now - SCAN_LIMIT), now));
+    }
+
+    #[test]
+    fn stale_pairing_is_named_after_a_few_dead_links_and_removed_only_once() {
+        for links in 0..STALE_PAIRING_HINT {
+            assert_eq!(stale_pairing(links, false), StalePairing::No, "{links} short links are still a sleeping remote");
+        }
+        assert_eq!(stale_pairing(STALE_PAIRING_HINT, false), StalePairing::Hint);
+        assert_eq!(stale_pairing(STALE_PAIRING_REPAIR - 1, false), StalePairing::Hint);
+        assert_eq!(stale_pairing(STALE_PAIRING_REPAIR, false), StalePairing::Repair, "a confirmed dead bond is removed for the user");
+        assert_eq!(stale_pairing(STALE_PAIRING_REPAIR + 5, false), StalePairing::Repair);
+        assert_eq!(stale_pairing(STALE_PAIRING_REPAIR, true), StalePairing::Hint, "never thrash pair and unpair");
+        assert!(STALE_PAIRING_CLEARED.contains("主页 + 菜单") && STALE_PAIRING.contains("自动清除"));
+    }
+
+    #[test]
+    fn timing_line_reports_each_measured_phase_and_hides_unknown_ones() {
+        let mut timings = ConnectTimings::default();
+        assert_eq!(timings.line(), "连接耗时：查找 0 毫秒，蓝牙连接 0 毫秒，服务发现 0 毫秒，能力协商 0 毫秒");
+        timings.discover = Duration::from_millis(1200);
+        timings.connect = Duration::from_millis(50);
+        timings.services = Duration::from_millis(2_500);
+        timings.refresh = Some(Duration::from_millis(900));
+        timings.paired = Some(Duration::from_millis(60));
+        timings.negotiate = Duration::from_millis(300);
+        assert_eq!(
+            timings.line(),
+            "连接耗时：查找 1200 毫秒，蓝牙连接 50 毫秒，服务发现 2500 毫秒，刷新服务缓存 900 毫秒，配对检查 60 毫秒，能力协商 300 毫秒"
+        );
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+use super::events::{device_connection_on_load, request_device_connection};
 use super::main_window::run_on_window_thread;
 use super::state::AppCore;
 use serde::{Deserialize, Serialize};
@@ -8,17 +9,25 @@ use url::Url;
 
 #[cfg(any(target_os = "macos", windows))]
 mod bluetooth;
+pub(super) mod box_link;
+pub(super) mod chat;
 #[cfg(any(target_os = "macos", windows))]
 mod classroom;
 #[cfg(any(target_os = "macos", windows))]
 mod guided;
-pub(super) mod remote_input;
+mod model;
 #[cfg(any(target_os = "macos", windows, test))]
 mod protocol;
-mod model;
+pub(super) mod remote_input;
+pub(super) mod simulator;
+pub(super) mod simulator_menu;
+#[cfg(any(target_os = "macos", windows))]
+mod twin;
+#[cfg(any(target_os = "macos", windows))]
+mod command_pose;
 mod vision;
+pub(super) mod voice_input;
 mod walk_intent;
-pub(super) mod chat;
 
 const LABEL: &str = "bumi-control";
 const PAGE: &str = "bumi-control.html";
@@ -28,9 +37,14 @@ const UNSUPPORTED: &str = "Bumi 蓝牙控制需要 macOS 或 Windows 桌面版�
 #[derive(Default)]
 pub(super) struct Control {
     window: Mutex<Option<watch::Sender<()>>>,
+    simulator: Mutex<Option<simulator::Session>>,
+    box_link: Mutex<box_link::Link>,
     chat: Mutex<chat::Bridge>,
+    voice_input: Mutex<voice_input::Sessions>,
     #[cfg(any(target_os = "macos", windows))]
     bluetooth: tokio::sync::Mutex<bluetooth::Bluetooth>,
+    #[cfg(any(target_os = "macos", windows))]
+    twin: Mutex<Option<twin::Source>>,
     #[cfg(any(target_os = "macos", windows))]
     attempts: Mutex<ConnectionAttempts>,
     #[cfg(any(target_os = "macos", windows))]
@@ -44,7 +58,15 @@ pub(super) struct Control {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum ClassroomAction {
-    Forward, Backward, Left, Right, Handshake, Wave, Greet, AskDoorOrLectern, AskWhich,
+    Forward,
+    Backward,
+    Left,
+    Right,
+    Handshake,
+    Wave,
+    Greet,
+    AskDoorOrLectern,
+    AskWhich,
 }
 
 #[derive(Deserialize)]
@@ -74,19 +96,38 @@ pub(super) enum Request {
         attempt_id: String,
     },
     Disconnect,
-    Listen { enabled: bool },
+    Listen {
+        enabled: bool,
+    },
     LocateVision(vision::LocateInput),
     InterpretWalk(walk_intent::Input),
     #[serde(rename_all = "camelCase")]
-    BeginClassroom { task_id: String, connection_id: String, capture_id: Option<u64>, voice_id: Option<u64>, pulse_profile: Option<ClassroomPulseProfile> },
+    BeginClassroom {
+        task_id: String,
+        connection_id: String,
+        capture_id: Option<u64>,
+        voice_id: Option<u64>,
+        pulse_profile: Option<ClassroomPulseProfile>,
+    },
     #[serde(rename_all = "camelCase")]
-    ClassroomStep { task_id: String, sequence: u32, action: ClassroomAction },
+    ClassroomStep {
+        task_id: String,
+        sequence: u32,
+        action: ClassroomAction,
+    },
     #[serde(rename_all = "camelCase")]
-    ClassroomStop { task_id: String, sequence: u32 },
+    ClassroomStop {
+        task_id: String,
+        sequence: u32,
+    },
     #[serde(rename_all = "camelCase")]
-    EndClassroom { task_id: String },
+    EndClassroom {
+        task_id: String,
+    },
     Send {
         command: Command,
+        #[serde(rename = "connectionId", default)]
+        connection_id: Option<String>,
         #[serde(rename = "remoteCaptureId", default)]
         remote_capture_id: Option<u64>,
         #[serde(rename = "voiceId", default)]
@@ -108,11 +149,20 @@ impl Request {
     fn remote_voice_action(&self) -> Result<Option<(u64, u64)>, &'static str> {
         match self {
             Self::Send {
-                command: Command::Dance | Command::Wave | Command::Handshake | Command::Cheer | Command::Walk | Command::Run,
+                command:
+                    Command::Dance
+                    | Command::Wave
+                    | Command::Handshake
+                    | Command::Cheer
+                    | Command::Walk
+                    | Command::Run,
                 remote_capture_id: Some(id),
                 voice_id: Some(voice_id),
+                ..
             } => Ok(Some((*id, *voice_id))),
-            Self::Send { voice_id: Some(_), .. } => Err("Bumi 语音指令与遥控会话不匹配。"),
+            Self::Send {
+                voice_id: Some(_), ..
+            } => Err("Bumi 语音指令与遥控会话不匹配。"),
             _ => Ok(None),
         }
     }
@@ -194,8 +244,12 @@ pub(super) enum Command {
         #[serde(default)]
         vy: i8,
     },
-    Speak { text: String },
-    Volume { percent: u8 },
+    Speak {
+        text: String,
+    },
+    Volume {
+        percent: u8,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -216,10 +270,27 @@ impl RemoteDirection {
             _ => None,
         }
     }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn motion(self) -> crate::remote_voice::buttons::directions::Motion {
+        use crate::remote_voice::buttons::directions::Motion;
+        match self {
+            Self::Up => Motion::Forward,
+            Self::Down => Motion::Backward,
+            Self::Left { strafe: false } => Motion::TurnLeft,
+            Self::Right { strafe: false } => Motion::TurnRight,
+            Self::Left { strafe: true } => Motion::StrafeLeft,
+            Self::Right { strafe: true } => Motion::StrafeRight,
+        }
+    }
 }
 
 impl Command {
-    const STOP: Self = Self::Move { vx: 0, vyaw: 0, vy: 0 };
+    const STOP: Self = Self::Move {
+        vx: 0,
+        vyaw: 0,
+        vy: 0,
+    };
     /// Maximum magnitude of a single remote direction key.
     const REMOTE_AXIS_MAX: i8 = 80;
 
@@ -234,13 +305,25 @@ impl Command {
         let max = Self::REMOTE_AXIS_MAX;
         use RemoteDirection::*;
         match self {
-            Self::Move { vx: 0, vyaw: 0, vy: 0 } => Ok(None),
+            Self::Move {
+                vx: 0,
+                vyaw: 0,
+                vy: 0,
+            } => Ok(None),
             Self::Move { vx, vyaw: 0, vy: 0 } if (1..=max).contains(vx) => Ok(Some(Up)),
             Self::Move { vx, vyaw: 0, vy: 0 } if (-max..=-1).contains(vx) => Ok(Some(Down)),
-            Self::Move { vx: 0, vyaw, vy: 0 } if (1..=max).contains(vyaw) => Ok(Some(Left { strafe: false })),
-            Self::Move { vx: 0, vyaw, vy: 0 } if (-max..=-1).contains(vyaw) => Ok(Some(Right { strafe: false })),
-            Self::Move { vx: 0, vyaw: 0, vy } if (1..=max).contains(vy) => Ok(Some(Left { strafe: true })),
-            Self::Move { vx: 0, vyaw: 0, vy } if (-max..=-1).contains(vy) => Ok(Some(Right { strafe: true })),
+            Self::Move { vx: 0, vyaw, vy: 0 } if (1..=max).contains(vyaw) => {
+                Ok(Some(Left { strafe: false }))
+            }
+            Self::Move { vx: 0, vyaw, vy: 0 } if (-max..=-1).contains(vyaw) => {
+                Ok(Some(Right { strafe: false }))
+            }
+            Self::Move { vx: 0, vyaw: 0, vy } if (1..=max).contains(vy) => {
+                Ok(Some(Left { strafe: true }))
+            }
+            Self::Move { vx: 0, vyaw: 0, vy } if (-max..=-1).contains(vy) => {
+                Ok(Some(Right { strafe: true }))
+            }
             _ => Err("方向键仅支持单轴前后移动、转向或平移（幅度 1–80）。"),
         }
     }
@@ -260,13 +343,26 @@ struct Device {
     rssi: Option<i16>,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "camelCase")]
+pub(super) enum ToolbarRequest {
+    Scan,
+    Connect { id: String },
+}
+
+#[derive(Serialize)]
+pub(super) struct ToolbarConnection {
+    devices: Vec<Device>,
+    connected: Option<Device>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct TeachAction {
-    pub(super) id: u8,
-    pub(super) name: String,
-    pub(super) duration: Option<u8>,
-    pub(super) time: Option<String>,
+pub(crate) struct TeachAction {
+    pub(crate) id: u8,
+    pub(crate) name: String,
+    pub(crate) duration: Option<u8>,
+    pub(crate) time: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -278,7 +374,17 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_motion_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    remote_auto_route: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     remote_menu_switch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_classroom_keys_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_native_strafe: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_native_motion_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_background_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_voice_command_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -298,7 +404,23 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     scene_walk_path_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    automatic_walk_clearance_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    walk_floor_scale_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     scene_inspection_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_view_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    walk_continue_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    single_frame_route_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    single_frame_estimated_step_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    single_frame_directions_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    single_frame_pulse_directions_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scene_spoken_choice: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -317,6 +439,8 @@ pub(super) struct Snapshot {
     moving: bool,
     walk_mode: bool,
     locomotion_mode: Option<LocomotionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gait_confirmed: Option<bool>,
     teach_recording: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     teach_actions: Option<Vec<TeachAction>>,
@@ -325,12 +449,20 @@ pub(super) struct Snapshot {
 
 #[cfg(any(target_os = "macos", windows))]
 impl Snapshot {
-    fn model_result(vision_pose: Option<vision::VisionPose>, walk_intent: Option<walk_intent::WalkIntent>) -> Self {
+    fn model_result(
+        vision_pose: Option<vision::VisionPose>,
+        walk_intent: Option<walk_intent::WalkIntent>,
+    ) -> Self {
         Self {
             available: true,
             guided_motion_version: Some(1),
             remote_motion_version: Some(2),
+            remote_auto_route: Some(true),
             remote_menu_switch: Some(true),
+            remote_classroom_keys_version: Some(1),
+            remote_native_strafe: Some(true),
+            remote_native_motion_version: Some(1),
+            remote_background_version: Some(1),
             remote_voice_command_version: Some(1),
             remote_voice_gestures: Some(true),
             remote_voice_continue: Some(true),
@@ -339,7 +471,15 @@ impl Snapshot {
             scene_vision_version: Some(1),
             scene_confidence_version: Some(1),
             scene_walk_path_version: Some(1),
+            automatic_walk_clearance_version: Some(1),
+            walk_floor_scale_version: Some(1),
             scene_inspection_version: Some(1),
+            search_view_version: Some(1),
+            walk_continue_version: Some(1),
+            single_frame_route_version: Some(1),
+            single_frame_estimated_step_version: Some(1),
+            single_frame_directions_version: Some(1),
+            single_frame_pulse_directions_version: Some(1),
             scene_spoken_choice: Some(true),
             classroom_pulse_version: Some(1),
             teach_version: Some(1),
@@ -354,6 +494,7 @@ impl Snapshot {
             moving: false,
             walk_mode: false,
             locomotion_mode: None,
+            gait_confirmed: None,
             teach_recording: false,
             teach_actions: None,
             listening: false,
@@ -362,9 +503,11 @@ impl Snapshot {
 }
 
 fn trusted_page(label: &str, url: &Url) -> bool {
-    if label != LABEL
-        || url.path() != "/bumi-control.html"
-        || url.query().is_some()
+    label == LABEL && url.path() == "/bumi-control.html" && local_page(url)
+}
+
+fn local_page(url: &Url) -> bool {
+    if url.query().is_some()
         || url.fragment().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -380,62 +523,185 @@ fn trusted_page(label: &str, url: &Url) -> bool {
         && url.port() == Some(1430))
 }
 
-pub(super) async fn open(app: &AppHandle) -> Result<(), String> {
+pub(super) async fn open(app: &AppHandle, connect_device: bool) -> Result<(), String> {
+    open_window(app, true, connect_device).await.map(|_| ())
+}
+
+pub(super) async fn toolbar_connection(
+    app: &AppHandle,
+    request: ToolbarRequest,
+) -> Result<ToolbarConnection, String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let (window, lifetime) = open_window(app, false, false).await?;
+        let control = app.state::<Arc<Control>>();
+        let request = match request {
+            ToolbarRequest::Scan => Request::Scan { attempt_id: None },
+            ToolbarRequest::Connect { id } => Request::Connect {
+                id,
+                attempt_id: None,
+            },
+        };
+        let mut bluetooth = control.bluetooth.lock().await;
+        super::membership::require(app)?;
+        let snapshot = bluetooth
+            .request(app, request, lifetime.clone(), lifetime, None, || Ok(()))
+            .await?;
+        drop(bluetooth);
+        if let Some(id) = &snapshot.connection_id {
+            // The local control renderer owns the existing RC003 input pipeline.
+            // Its initial status also reads the link if the document is still loading.
+            let _ = window.eval(format!(
+                "window.dispatchEvent(new CustomEvent('bumi:toolbar-connected', {{ detail: {} }}))",
+                serde_json::json!(id)
+            ));
+        }
+        Ok(ToolbarConnection {
+            devices: snapshot.devices,
+            connected: snapshot.connected,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, request);
+        Err(UNSUPPORTED.into())
+    }
+}
+
+async fn open_window(
+    app: &AppHandle,
+    visible: bool,
+    connect_device: bool,
+) -> Result<(WebviewWindow, watch::Receiver<()>), String> {
     let handle = app.clone();
     let (done, result) = oneshot::channel();
     run_on_window_thread(app, move || {
-        let _ = done.send(open_on_window_thread(&handle).map_err(|error| error.to_string()));
+        let result = super::membership::require(&handle).and_then(|()| {
+            if handle
+                .state::<Arc<AppCore>>()
+                .quitting
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err("Keepwork 正在退出。".into());
+            }
+            let window = open_on_window_thread(&handle, visible, connect_device)
+                .map_err(|error| error.to_string())?;
+            let control = handle.state::<Arc<Control>>();
+            let lifetime = control
+                .window
+                .lock()
+                .unwrap()
+                .as_ref()
+                .ok_or("Bumi 控制会话已关闭。")?
+                .subscribe();
+            Ok((window, lifetime))
+        });
+        let _ = done.send(result);
     })
     .map_err(|error| error.to_string())?;
     result.await.map_err(|error| error.to_string())?
 }
 
-fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
+fn open_on_window_thread(
+    app: &AppHandle,
+    visible: bool,
+    connect_device: bool,
+) -> tauri::Result<WebviewWindow> {
+    let control = app.state::<Arc<Control>>().inner().clone();
     if let Some(window) = app.get_webview_window(LABEL) {
-        window.unminimize()?;
-        window.show()?;
-        return window.set_focus();
+        if visible {
+            window.unminimize()?;
+            window.show()?;
+            window.set_focus()?;
+        }
+        if connect_device {
+            request_device_connection(&window)?;
+        }
+        return Ok(window);
     }
 
-    let control = app.state::<Arc<Control>>().inner().clone();
     let (lifetime, closed) = watch::channel(());
     *control.window.lock().unwrap() = Some(lifetime);
-    #[cfg(any(target_os = "macos", windows))]
     let navigation_owner = (Arc::clone(&control), closed.clone());
     let theme = app.state::<Arc<AppCore>>().theme.current();
+    // Tauri's overflow check already accounts for the title bar on Windows.
+    let title_bar_margin = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PAGE.into()))
         .title("Bumi 机器人")
-        .inner_size(680.0, 660.0)
+        .visible(visible)
+        .focused(visible)
+        .inner_size(1062.0, 932.0)
         .min_inner_size(450.0, 440.0)
+        .prevent_overflow_with_margin(tauri::LogicalSize::new(0.0, title_bar_margin))
         .theme(Some(theme.native()))
         .background_color(theme.background())
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         .initialization_script(&theme.document_theme_script())
         .on_navigation(move |url| {
             let allowed = trusted_page(LABEL, url);
+            if allowed {
+                let window = navigation_owner.0.window.lock().unwrap();
+                if window
+                    .as_ref()
+                    .is_some_and(|current| current.subscribe().same_channel(&navigation_owner.1))
+                {
+                    navigation_owner.0.box_link.lock().unwrap().reset();
+                }
+            }
             #[cfg(any(target_os = "macos", windows))]
             if allowed {
                 // A reloaded document no longer owns its predecessor's IPC channel.
                 *navigation_owner.0.chat.lock().unwrap() = Default::default();
+                navigation_owner
+                    .0
+                    .voice_input
+                    .lock()
+                    .unwrap()
+                    .revoke_window(&navigation_owner.1);
                 classroom::end_window(&navigation_owner.0, &navigation_owner.1);
-                navigation_owner.0.remote.lock().unwrap().revoke_window(&navigation_owner.1);
+                navigation_owner
+                    .0
+                    .remote
+                    .lock()
+                    .unwrap()
+                    .revoke_window(&navigation_owner.1);
             }
             allowed
         })
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .on_page_load(device_connection_on_load(connect_device, trusted_page))
         .build();
     match window {
         Ok(window) => {
+            #[cfg(any(target_os = "macos", windows))]
+            let event_window = window.clone();
             window.on_window_event(move |event| {
+                #[cfg(any(target_os = "macos", windows))]
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let quitting = event_window
+                        .app_handle()
+                        .state::<Arc<AppCore>>()
+                        .quitting
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if !quitting
+                        && crate::remote_voice::buttons::directions::owns_live_bumi_link(&closed)
+                        && event_window.hide().is_ok()
+                    {
+                        api.prevent_close();
+                        let _ = event_window
+                            .eval("window.dispatchEvent(new Event('bumi:console-hidden'))");
+                    }
+                }
                 #[cfg(any(target_os = "macos", windows))]
                 if matches!(event, WindowEvent::Focused(false)) {
                     classroom::end_window(&control, &closed);
-                    control.remote.lock().unwrap().revoke_window(&closed);
+                    control.remote.lock().unwrap().revoke_foreground(&closed);
                 }
                 if matches!(event, WindowEvent::Destroyed) {
                     control.close(&closed);
                 }
             });
-            Ok(())
+            Ok(window)
         }
         Err(error) => {
             control.close(&closed);
@@ -445,6 +711,17 @@ fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
 }
 
 impl Control {
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) async fn shutdown(&self) {
+        let owner = self.window.lock().unwrap().take();
+        if let Some(owner) = owner {
+            let lifetime = owner.subscribe();
+            self.remote.lock().unwrap().revoke_window(&lifetime);
+            drop(owner);
+            self.bluetooth.lock().await.close(&lifetime).await;
+        }
+    }
+
     fn close(self: &Arc<Self>, closed: &watch::Receiver<()>) {
         let mut window = self.window.lock().unwrap();
         if window
@@ -452,7 +729,9 @@ impl Control {
             .is_some_and(|current| current.subscribe().same_channel(closed))
         {
             window.take();
+            self.box_link.lock().unwrap().reset();
             *self.chat.lock().unwrap() = Default::default();
+            self.voice_input.lock().unwrap().revoke_window(closed);
             #[cfg(any(target_os = "macos", windows))]
             {
                 *self.classroom.lock().unwrap() = classroom::Sessions::default();
@@ -483,10 +762,30 @@ pub(super) async fn bumi_control(
     {
         return Err("只能在 Bumi 控制窗口操作机器人。".into());
     }
+    if !matches!(
+        &request,
+        Request::CancelConnection { .. }
+            | Request::Disconnect
+            | Request::Listen { enabled: false }
+            | Request::ClassroomStop { .. }
+            | Request::EndClassroom { .. }
+            | Request::Send {
+                command: Command::Move {
+                    vx: 0,
+                    vyaw: 0,
+                    vy: 0
+                } | Command::StopTeach,
+                ..
+            }
+    ) {
+        super::membership::require(window.app_handle())?;
+    }
     #[cfg(any(target_os = "macos", windows))]
     {
         let attempt_id = match &request {
-            Request::Scan { attempt_id } | Request::Connect { attempt_id, .. } => attempt_id.as_deref(),
+            Request::Scan { attempt_id } | Request::Connect { attempt_id, .. } => {
+                attempt_id.as_deref()
+            }
             Request::CancelConnection { attempt_id } => Some(attempt_id.as_str()),
             _ => None,
         };
@@ -495,7 +794,10 @@ pub(super) async fn bumi_control(
         }
         let lifetime = {
             let window_owner = control.window.lock().unwrap();
-            let lifetime = window_owner.as_ref().ok_or("Bumi 控制窗口已关闭。")?.subscribe();
+            let lifetime = window_owner
+                .as_ref()
+                .ok_or("Bumi 控制窗口已关闭。")?
+                .subscribe();
             if let Request::CancelConnection { attempt_id } = &request {
                 control.attempts.lock().unwrap().cancel(attempt_id);
             }
@@ -510,37 +812,110 @@ pub(super) async fn bumi_control(
                 let intent = walk_intent::interpret(window.app_handle(), input, lifetime).await?;
                 return Ok(Snapshot::model_result(None, Some(intent)));
             }
-            Request::BeginClassroom { task_id, connection_id, capture_id, voice_id, pulse_profile } =>
-                return classroom::begin(&window, &control, task_id, connection_id, capture_id, voice_id, pulse_profile, &lifetime),
-            Request::ClassroomStep { task_id, sequence, action } =>
-                return classroom::step(&window, control.inner(), lifetime, task_id, sequence, action).await,
-            Request::ClassroomStop { task_id, sequence } =>
-                return classroom::stop(&window, &control, lifetime, &task_id, sequence).await,
+            Request::BeginClassroom {
+                task_id,
+                connection_id,
+                capture_id,
+                voice_id,
+                pulse_profile,
+            } => {
+                return classroom::begin(
+                    &window,
+                    &control,
+                    task_id,
+                    connection_id,
+                    capture_id,
+                    voice_id,
+                    pulse_profile,
+                    &lifetime,
+                )
+            }
+            Request::ClassroomStep {
+                task_id,
+                sequence,
+                action,
+            } => {
+                return classroom::step(
+                    &window,
+                    control.inner(),
+                    lifetime,
+                    task_id,
+                    sequence,
+                    action,
+                )
+                .await
+            }
+            Request::ClassroomStop { task_id, sequence } => {
+                return classroom::stop(&window, &control, lifetime, &task_id, sequence).await
+            }
             Request::EndClassroom { task_id } => {
                 classroom::end(&control, Some(&task_id));
                 return Ok(control.bluetooth.lock().await.snapshot());
             }
-            Request::Disconnect | Request::Guide { direction: Some(_), .. } => classroom::end(&control, None),
-            Request::Send { ref command, .. } if !matches!(command,
-                Command::Battery | Command::Status | Command::TeachList | Command::Volume { .. } | Command::Speak { .. }
-            ) => classroom::end(&control, None),
+            Request::Disconnect
+            | Request::Guide {
+                direction: Some(_), ..
+            } => classroom::end(&control, None),
+            Request::Send { ref command, .. }
+                if !matches!(
+                    command,
+                    Command::Battery
+                        | Command::Status
+                        | Command::TeachList
+                        | Command::Volume { .. }
+                        | Command::Speak { .. }
+                ) =>
+            {
+                classroom::end(&control, None)
+            }
             _ => {}
         }
-        if let Request::Guide { capture_id, press_id, direction, voice_id } = request {
-            return guided::request(&window, control.inner(), lifetime, capture_id, press_id, direction, voice_id).await;
+        if let Request::Guide {
+            capture_id,
+            press_id,
+            direction,
+            voice_id,
+        } = request
+        {
+            return guided::request(
+                &window,
+                control.inner(),
+                lifetime,
+                capture_id,
+                press_id,
+                direction,
+                voice_id,
+            )
+            .await;
         }
         let mut bluetooth = match &request {
-            Request::CancelConnection { .. } => control.bluetooth.lock().await,
+            Request::Status | Request::CancelConnection { .. } => control.bluetooth.lock().await,
+            // A remote refresh can overlap the stop from a native key edge.
+            // Check the capture again after the serialized stop completes.
+            Request::Send {
+                command: Command::Move { .. },
+                remote_capture_id: Some(_),
+                ..
+            } => control.bluetooth.lock().await,
             Request::Send { command, .. }
                 if command.motion_active() == Some(false)
                     || matches!(command, Command::StopTeach) =>
             {
                 control.bluetooth.lock().await
             }
-            _ => control.bluetooth.try_lock().map_err(|_| "蓝牙操作正在进行，请稍后重试。")?,
+            _ => control
+                .bluetooth
+                .try_lock()
+                .map_err(|_| "蓝牙操作正在进行，请稍后重试。")?,
         };
         let operation_lifetime = match &request {
-            Request::Scan { attempt_id: Some(id) } | Request::Connect { attempt_id: Some(id), .. } => {
+            Request::Scan {
+                attempt_id: Some(id),
+            }
+            | Request::Connect {
+                attempt_id: Some(id),
+                ..
+            } => {
                 let mut attempts = control.attempts.lock().unwrap();
                 if lifetime.has_changed().is_err() {
                     return Err("Bumi 控制窗口已关闭。".into());
@@ -554,18 +929,29 @@ pub(super) async fn bumi_control(
             .map(|(id, turn)| remote_input::claim_voice(&window, &control, id, turn))
             .transpose()?;
         let direction = match &request {
-            Request::Send { command, remote_capture_id: Some(id), .. } if voice_action.is_none() => {
-                command.remote_direction()?.map(|key| (*id, key))
-            }
+            Request::Send {
+                command,
+                remote_capture_id: Some(id),
+                ..
+            } if voice_action.is_none() => command.remote_direction()?.map(|key| (*id, key)),
             _ => None,
         };
         let verify = || match (direction, voice_action) {
             (Some((id, key)), _) => remote_input::verify_direction(&window, &control, id, key),
-            (_, Some((id, voice_id))) => remote_input::verify_guided_voice(&window, &control, id, voice_id, false),
+            (_, Some((id, voice_id))) => {
+                remote_input::verify_guided_voice(&window, &control, id, voice_id, false)
+            }
             _ => Ok(()),
         };
         bluetooth
-            .request(window.app_handle(), request, lifetime, operation_lifetime, voice_session, verify)
+            .request(
+                window.app_handle(),
+                request,
+                lifetime,
+                operation_lifetime,
+                voice_session,
+                verify,
+            )
             .await
     }
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -576,7 +962,12 @@ pub(super) async fn bumi_control(
                 available: false,
                 guided_motion_version: None,
                 remote_motion_version: None,
+                remote_auto_route: None,
                 remote_menu_switch: None,
+                remote_classroom_keys_version: None,
+                remote_native_strafe: None,
+                remote_native_motion_version: None,
+                remote_background_version: None,
                 remote_voice_command_version: None,
                 remote_voice_gestures: None,
                 remote_voice_continue: None,
@@ -585,7 +976,15 @@ pub(super) async fn bumi_control(
                 scene_vision_version: None,
                 scene_confidence_version: None,
                 scene_walk_path_version: None,
+                automatic_walk_clearance_version: None,
+                walk_floor_scale_version: None,
                 scene_inspection_version: None,
+                search_view_version: None,
+                walk_continue_version: None,
+                single_frame_route_version: None,
+                single_frame_estimated_step_version: None,
+                single_frame_directions_version: None,
+                single_frame_pulse_directions_version: None,
                 scene_spoken_choice: None,
                 classroom_pulse_version: None,
                 teach_version: None,
@@ -600,6 +999,7 @@ pub(super) async fn bumi_control(
                 moving: false,
                 walk_mode: false,
                 locomotion_mode: None,
+                gait_confirmed: None,
                 teach_recording: false,
                 teach_actions: None,
                 listening: false,
@@ -617,14 +1017,32 @@ mod tests {
     fn spoken_postures_and_gaits_require_a_capture_and_exclude_other_commands() {
         let request = |command, remote_capture_id| Request::Send {
             command,
+            connection_id: None,
             remote_capture_id,
             voice_id: Some(2),
         };
-        for command in [Command::Dance, Command::Wave, Command::Handshake, Command::Cheer, Command::Walk, Command::Run] {
-            assert!(request(command.clone(), None).remote_voice_action().is_err());
-            assert_eq!(request(command, Some(7)).remote_voice_action(), Ok(Some((7, 2))));
+        for command in [
+            Command::Dance,
+            Command::Wave,
+            Command::Handshake,
+            Command::Cheer,
+            Command::Walk,
+            Command::Run,
+        ] {
+            assert!(request(command.clone(), None)
+                .remote_voice_action()
+                .is_err());
+            assert_eq!(
+                request(command, Some(7)).remote_voice_action(),
+                Ok(Some((7, 2)))
+            );
         }
-        for other in [Command::StandUp, Command::StandToFall, Command::StartTeach, Command::STOP] {
+        for other in [
+            Command::StandUp,
+            Command::StandToFall,
+            Command::StartTeach,
+            Command::STOP,
+        ] {
             assert!(request(other, Some(7)).remote_voice_action().is_err());
         }
     }
@@ -652,8 +1070,14 @@ mod tests {
         for (input, id) in [
             (r#"{"operation":"scan"}"#, None),
             (r#"{"operation":"connect","id":"robot"}"#, None),
-            (r#"{"operation":"scan","attemptId":"attempt"}"#, Some("attempt")),
-            (r#"{"operation":"connect","id":"robot","attemptId":"attempt"}"#, Some("attempt")),
+            (
+                r#"{"operation":"scan","attemptId":"attempt"}"#,
+                Some("attempt"),
+            ),
+            (
+                r#"{"operation":"connect","id":"robot","attemptId":"attempt"}"#,
+                Some("attempt"),
+            ),
         ] {
             match serde_json::from_str::<Request>(input).unwrap() {
                 Request::Scan { attempt_id } | Request::Connect { attempt_id, .. } => {
@@ -672,6 +1096,7 @@ mod tests {
         for url in [
             "http://tauri.localhost:8080/bumi-control.html",
             "https://keepwork.com/bumi-control.html",
+            "tauri://localhost/bumi-simulator.html",
             "http://localhost:1430/bumi-control.html",
             "http://127.0.0.1:1431/bumi-control.html",
             "tauri://user@localhost/bumi-control.html",

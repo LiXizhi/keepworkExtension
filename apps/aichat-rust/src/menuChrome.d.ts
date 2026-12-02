@@ -5,4 +5,5 @@ export function mountDesktopMenus(options: {
   invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
   menus: Array<{ id: string; label: string }>;
   nativeMenu?: boolean;
+  onLanguage?: (english: boolean) => void;
 }): { close(): void };

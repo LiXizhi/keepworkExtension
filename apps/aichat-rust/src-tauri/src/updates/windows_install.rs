@@ -97,14 +97,24 @@ pub(super) fn read_failure(package: &Path) -> Option<String> {
 }
 
 #[cfg(windows)]
-pub(super) fn launch(package: &Path, relaunch: bool, profile: &Path) -> Result<(), String> {
+pub(super) fn launch(
+    package: &Path,
+    relaunch: impl FnOnce() -> bool,
+    profile: &Path,
+) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    if !package
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err("Windows 自动更新需要 EXE 安装包".into());
+    }
     let executable = dunce::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| format!("无法确定当前安装目录：{e}"))?;
     validate_install(&executable)?;
     let parent = crate::installer_stop::current_parent_identity()?;
-    let args = parameters(&executable, &parent, relaunch, profile)?;
+    let args = parameters(&executable, &parent, relaunch(), profile)?;
     let file: Vec<u16> = package.as_os_str().encode_wide().chain(Some(0)).collect();
     let args: Vec<u16> = args.encode_utf16().chain(Some(0)).collect();
     let verb: Vec<u16> = "open\0".encode_utf16().collect();

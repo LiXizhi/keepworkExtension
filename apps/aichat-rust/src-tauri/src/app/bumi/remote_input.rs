@@ -1,6 +1,8 @@
-use super::{trusted_page, Control};
 #[cfg(any(target_os = "macos", windows))]
-use super::RemoteDirection;
+use super::simulator_menu::present_robot_menu;
+#[cfg(any(target_os = "macos", windows))]
+use super::{bluetooth::RemoteWrite, RemoteDirection};
+use super::{trusted_page, Control};
 use serde::Serialize;
 use std::sync::Arc;
 #[cfg(any(target_os = "macos", windows))]
@@ -8,7 +10,12 @@ use tauri::{ipc::Channel, AppHandle, Manager};
 use tauri::{ipc::JavaScriptChannelId, Webview, WebviewWindow};
 
 #[cfg(any(target_os = "macos", windows))]
-use crate::remote_voice::buttons::directions::DirectionReader;
+use crate::remote_voice::buttons::directions::{
+    active_bumi_connection, live_bumi_link, owns_background_remote, BumiConnection, BumiLink,
+    DirectionReader, Directions, Motion, StrafePulse,
+};
+#[cfg(any(target_os = "macos", windows))]
+use crate::remote_voice::{BumiDelivery, VoiceTarget};
 #[cfg(any(target_os = "macos", windows))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(any(target_os = "macos", windows))]
@@ -20,9 +27,31 @@ pub(crate) struct DirectionEvent {
     keys: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     strafe: Option<bool>,
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    motion: Option<Option<Motion>>,
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    menu_index: Option<Option<usize>>,
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    menu_teach_actions: Option<Vec<super::TeachAction>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    parallel_robot: bool,
+    /// A paired classroom consumes successful GATT writes via its read-only twin.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    follows_command_pose: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    native_stopped: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    menu_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strafe_report: Option<String>,
     sampled_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_unavailable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     voice_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -33,6 +62,120 @@ pub(crate) struct DirectionEvent {
 
 #[cfg(any(target_os = "macos", windows))]
 const STALE: Duration = Duration::from_millis(500);
+
+#[cfg(any(target_os = "macos", windows))]
+const MOTION_REFRESH: Duration = Duration::from_millis(100);
+
+#[cfg(any(target_os = "macos", windows))]
+struct NativeMotion {
+    direction: Motion,
+    pulse: Option<StrafePulse>,
+    revision: u64,
+    next_write: Option<Instant>,
+    wrote: bool,
+    first_write: Option<Instant>,
+    frames: u32,
+    blocked: Option<&'static str>,
+    zero_written: Option<Instant>,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl NativeMotion {
+    fn new(direction: Motion, pulse: Option<StrafePulse>, revision: u64, now: Instant) -> Self {
+        Self {
+            direction,
+            pulse,
+            revision,
+            next_write: Some(now),
+            wrote: false,
+            first_write: None,
+            frames: 0,
+            blocked: None,
+            zero_written: None,
+        }
+    }
+
+    fn written(&mut self, now: Instant) {
+        self.wrote = true;
+        if self.pulse.is_some() {
+            self.first_write.get_or_insert(now);
+            self.frames += 1;
+        }
+    }
+
+    fn busy(&mut self, now: Instant, native_motion: bool) {
+        if self.pulse.is_some() && (self.wrote || !native_motion) {
+            // No write was submitted. Recheck this same live pulse and its
+            // owner after brief contention instead of dropping a whole refresh.
+            self.next_write = Some(now + Duration::from_millis(10));
+        } else if !self.wrote && native_motion {
+            self.next_write = None;
+        }
+        self.blocked = Some("蓝牙正在处理其他操作");
+    }
+
+    fn strafe_report(&self) -> Option<String> {
+        let pulse = self.pulse?;
+        let side = if pulse.motion == Motion::StrafeLeft {
+            "左"
+        } else {
+            "右"
+        };
+        let Some(first) = self.first_write else {
+            return Some(format!(
+                "{side}双击已识别 · 侧移帧 0 条 · {}",
+                self.blocked.unwrap_or("点动结束前未写出侧移指令")
+            ));
+        };
+        let stop = match self.zero_written {
+            Some(zero) => format!("首帧至零速 {} 毫秒", zero.duration_since(first).as_millis()),
+            None => "本次点动未确认零速写入".into(),
+        };
+        Some(format!("{side}双击 · 侧移帧 {} 条 · {stop}", self.frames))
+    }
+
+    fn matches(&self, state: &Directions, now: Instant) -> bool {
+        if let Some(pulse) = self.pulse {
+            state.strafe_pulse(now) == Some(pulse)
+        } else {
+            state.revision == self.revision && state.motion_at(now) == Some(self.direction)
+        }
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        if !self.next_write.is_some_and(|at| now >= at) {
+            return false;
+        }
+        self.next_write = Some(now + MOTION_REFRESH);
+        true
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[derive(Default)]
+struct MotionDelivery {
+    direction: Option<Motion>,
+    strafe: Option<StrafePulse>,
+    issued: bool,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl MotionDelivery {
+    fn end_if_changed(
+        &mut self,
+        direction: Option<Motion>,
+        strafe: Option<StrafePulse>,
+    ) -> (bool, bool) {
+        if (self.direction, self.strafe) == (direction, strafe) {
+            return (false, false);
+        }
+        self.strafe = None;
+        (
+            self.direction.take().is_some(),
+            std::mem::take(&mut self.issued),
+        )
+    }
+}
 
 #[cfg(any(target_os = "macos", windows, test))]
 #[derive(Default)]
@@ -84,6 +227,11 @@ impl VoiceTurn {
 struct Capture {
     id: u64,
     drive: bool,
+    classroom_keys: bool,
+    native_strafe: bool,
+    native_motion: bool,
+    background: bool,
+    link: Option<BumiLink>,
     voice_channel: Option<Channel<DirectionEvent>>,
     voice_turn: VoiceTurn,
     armed_at: Instant,
@@ -92,19 +240,44 @@ struct Capture {
     reader: Option<Arc<DirectionReader>>,
     last_sample: Instant,
     delivered_revision: u64,
-    issued_motion: bool,
+    motion: MotionDelivery,
 }
 
 #[cfg(any(target_os = "macos", windows))]
 #[derive(Default)]
 pub(super) struct Sessions {
     active: Option<Capture>,
+    simulator: Option<Capture>,
 }
 
 #[cfg(any(target_os = "macos", windows))]
 impl Sessions {
+    fn slot(&mut self, simulation: bool) -> &mut Option<Capture> {
+        if simulation {
+            &mut self.simulator
+        } else {
+            &mut self.active
+        }
+    }
+
+    fn simulator_listening(&self) -> bool {
+        self.simulator
+            .as_ref()
+            .is_some_and(|capture| capture.reader.is_some() && !*capture.cancel.borrow())
+    }
+
+    pub(super) fn revoke_foreground(&mut self, lifetime: &watch::Receiver<()>) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|capture| !capture.background)
+        {
+            self.revoke_window(lifetime);
+        }
+    }
+
     pub(super) fn revoke_window(&mut self, lifetime: &watch::Receiver<()>) {
-        if let Some(capture) = &self.active {
+        for capture in [&self.active, &self.simulator].into_iter().flatten() {
             if capture.window.same_channel(lifetime) {
                 capture.cancel.send_replace(true);
             }
@@ -113,8 +286,19 @@ impl Sessions {
 }
 
 #[cfg(any(target_os = "macos", windows))]
+async fn wait_for_release(mut stopped: watch::Receiver<bool>) {
+    // The sender drops when the capture slot has been released.
+    while stopped.changed().await.is_ok() {}
+}
+
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn current_capture(core: &Control) -> Option<u64> {
-    core.remote.lock().unwrap().active.as_ref().map(|capture| capture.id)
+    core.remote
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .map(|capture| capture.id)
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -123,9 +307,18 @@ fn focused(window: &WebviewWindow) -> bool {
 }
 
 #[cfg(any(target_os = "macos", windows))]
+fn running(window: &WebviewWindow) -> bool {
+    !window
+        .app_handle()
+        .state::<Arc<super::AppCore>>()
+        .quitting
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(any(target_os = "macos", windows))]
 impl Capture {
     fn voice_live(&self) -> bool {
-        self.drive
+        self.link.as_ref().is_some_and(BumiLink::is_live)
             && self.voice_channel.is_some()
             && !*self.cancel.borrow()
             && self.window.has_changed().is_ok()
@@ -136,11 +329,36 @@ impl Capture {
 /// A direction reader already enforces a single, connected RC003 and detects a
 /// changed HID source. Retain its exact capture, not a window label, across ASR.
 #[cfg(any(target_os = "macos", windows))]
-pub(in super::super) fn bind_voice(
+pub(in super::super) fn bind_voice(app: &AppHandle, pressed: Instant, source: &str) -> VoiceTarget {
+    if let Some(link) = live_bumi_link() {
+        let control = app.state::<Arc<Control>>();
+        let background = control
+            .remote
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_some_and(|capture| capture.background);
+        if background {
+            return bind_capture_voice(app, &link, pressed, source)
+                .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi);
+        }
+    }
+    match active_bumi_connection() {
+        Some(BumiConnection::Bluetooth(link)) => bind_capture_voice(app, &link, pressed, source)
+            .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi),
+        Some(BumiConnection::Simulator) => VoiceTarget::Blocked,
+        None => VoiceTarget::Desktop,
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn bind_capture_voice(
     app: &AppHandle,
+    link: &BumiLink,
     pressed: Instant,
     source: &str,
-) -> Option<crate::remote_voice::BumiDelivery> {
+) -> Option<BumiDelivery> {
     let core = app.state::<Arc<Control>>().inner().clone();
     if !core
         .remote
@@ -153,13 +371,22 @@ pub(in super::super) fn bind_voice(
         return None;
     }
     let window = app.get_webview_window(super::LABEL)?;
-    if !focused(&window) {
+    if !running(&window) {
         return None;
     }
+    let foreground = focused(&window);
     let (owner, revision) = {
         let mut sessions = core.remote.lock().unwrap();
         let capture = sessions.active.as_mut()?;
-        if !capture.voice_live() || pressed < capture.armed_at || capture.reader.is_none() {
+        if !capture.voice_live()
+            || capture
+                .link
+                .as_ref()
+                .is_none_or(|armed| armed.id != link.id)
+            || pressed < capture.armed_at
+            || capture.reader.is_none()
+            || (!foreground && !capture.background)
+        {
             return None;
         }
         (capture.cancel.subscribe(), capture.voice_turn.begin()?)
@@ -170,19 +397,22 @@ pub(in super::super) fn bind_voice(
     let _ = source;
     Some(Arc::new(move |outcome| {
         const EXPIRED: &str = "本次 Bumi 遥控已结束或已有新的录音，请重新按住语音键。";
-        if !focused(&window)
+        if !running(&window)
             || !window
                 .url()
                 .is_ok_and(|url| trusted_page(window.label(), &url))
         {
             return Err(EXPIRED.into());
         }
+        let foreground = focused(&window);
         let mut sessions = core.remote.lock().unwrap();
         let capture = sessions
             .active
             .as_mut()
             .filter(|capture| {
-                capture.voice_live() && capture.cancel.subscribe().same_channel(&owner)
+                (foreground || capture.background)
+                    && capture.voice_live()
+                    && capture.cancel.subscribe().same_channel(&owner)
             })
             .ok_or(EXPIRED)?;
         // STOP must still reach the controller while a direction is held.
@@ -223,17 +453,21 @@ fn with_idle_voice<T>(
     action: impl FnOnce(&mut Capture) -> Result<T, String>,
 ) -> Result<T, String> {
     const BLOCKED: &str = "请松开方向键，并确认 Bumi 窗口仍在遥控。";
-    if !focused(window) {
+    if !running(window) {
         return Err(BLOCKED.into());
     }
+    let foreground = focused(window);
     let mut sessions = control.remote.lock().unwrap();
     let capture = sessions
         .active
         .as_mut()
-        .filter(|c| c.id == id && c.voice_live())
+        .filter(|c| c.id == id && c.voice_live() && (foreground || c.background))
         .ok_or(BLOCKED)?;
     let state = capture.reader.as_ref().ok_or(BLOCKED)?.state()?;
-    if !state.keys.is_empty() || state.revision != capture.delivered_revision {
+    if !state.keys.is_empty()
+        || state.revision != capture.delivered_revision
+        || (capture.classroom_keys && state.motion_at(Instant::now()).is_some())
+    {
         return Err(BLOCKED.into());
     }
     action(capture)
@@ -306,20 +540,45 @@ pub(super) fn verify_direction(
     id: u64,
     direction: RemoteDirection,
 ) -> Result<(), String> {
-    if focused(window) {
+    if running(window) {
+        let foreground = focused(window);
         let mut session = control.remote.lock().unwrap();
         if let Some(capture) = &mut session.active {
             if capture.drive
+                && !capture.native_motion
+                && (foreground || capture.background)
                 && capture.id == id
+                && capture.link.as_ref().is_some_and(BumiLink::is_live)
                 && !*capture.cancel.borrow()
                 && capture.last_sample.elapsed() < STALE
             {
                 if let Some(reader) = &capture.reader {
                     let state = reader.state()?;
-                    if state.revision == capture.delivered_revision
-                        && direction.key_for_mode(state.strafe).is_some_and(|key| state.permits(key))
-                    {
-                        capture.issued_motion = true;
+                    let permitted = if capture.classroom_keys {
+                        let motion = direction.motion();
+                        let now = Instant::now();
+                        match motion {
+                            Motion::StrafeLeft | Motion::StrafeRight => {
+                                !capture.native_strafe
+                                    && capture.motion.strafe.is_some_and(|pulse| {
+                                        pulse.motion == motion
+                                            && state.strafe_pulse(now) == Some(pulse)
+                                    })
+                            }
+                            _ => {
+                                state.revision == capture.delivered_revision
+                                    && capture.motion.direction == Some(motion)
+                                    && state.motion_at(now) == Some(motion)
+                            }
+                        }
+                    } else {
+                        state.revision == capture.delivered_revision
+                            && direction
+                                .key_for_mode(state.strafe)
+                                .is_some_and(|key| state.permits(key))
+                    };
+                    if permitted {
+                        capture.motion.issued = true;
                         return Ok(());
                     }
                 }
@@ -337,8 +596,17 @@ fn event(keys: Vec<String>, age: Duration, error: Option<String>) -> DirectionEv
     DirectionEvent {
         keys,
         strafe: None,
+        motion: None,
+        menu_index: None,
+        menu_teach_actions: None,
+        parallel_robot: false,
+        follows_command_pose: false,
+        native_stopped: false,
+        menu_stopped: false,
+        strafe_report: None,
         sampled_at: epoch.saturating_sub(age).as_millis() as u64,
         error,
+        device_unavailable: None,
         voice_command: None,
         voice_error: None,
         voice_id: None,
@@ -356,12 +624,20 @@ pub(crate) async fn bumi_remote_input(
     drive: Option<bool>,
     voice_commands: Option<bool>,
     menu_switch: Option<bool>,
+    classroom_keys: Option<bool>,
+    native_strafe: Option<bool>,
+    native_motion: Option<bool>,
+    background: Option<bool>,
+    connection_id: Option<String>,
+    simulation: Option<bool>,
 ) -> Result<String, String> {
-    if !window
-        .url()
-        .is_ok_and(|url| trusted_page(window.label(), &url))
-    {
-        return Err("只能在 Bumi 控制窗口读取遥控方向键。".into());
+    let url = window.url().map_err(|error| error.to_string())?;
+    let classroom_window = super::simulator::trusted_page(window.label(), &url);
+    if !classroom_window && !trusted_page(window.label(), &url) {
+        return Err("只能在虚拟教室或 Bumi 控制窗口读取遥控方向键。".into());
+    }
+    if enabled {
+        super::super::membership::require(window.app_handle())?;
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -374,39 +650,110 @@ pub(crate) async fn bumi_remote_input(
             drive,
             voice_commands,
             menu_switch,
+            classroom_keys,
+            native_strafe,
+            native_motion,
+            background,
+            connection_id,
+            simulation,
         );
         Err(super::UNSUPPORTED.into())
     }
     #[cfg(any(target_os = "macos", windows))]
     {
         let core = control.inner().clone();
-        if !enabled {
-            let session = core.remote.lock().unwrap();
-            if let Some(capture) = session
-                .active
+        let lifetime = if classroom_window {
+            let owner = core.simulator.lock().unwrap();
+            owner
                 .as_ref()
-                .filter(|capture| capture.id == capture_id)
-            {
-                capture.cancel.send_replace(true);
+                .ok_or("虚拟教室窗口已关闭。")?
+                .lifetime
+                .subscribe()
+        } else {
+            let owner = core.window.lock().unwrap();
+            owner.as_ref().ok_or("Bumi 控制窗口已关闭。")?.subscribe()
+        };
+        if !enabled {
+            let stopped = {
+                let mut session = core.remote.lock().unwrap();
+                session
+                    .slot(classroom_window)
+                    .as_ref()
+                    .filter(|c| c.id == capture_id && c.window.same_channel(&lifetime))
+                    .map(|capture| {
+                        capture.cancel.send_replace(true);
+                        capture.cancel.subscribe()
+                    })
+            };
+            if let Some(stopped) = stopped {
+                wait_for_release(stopped).await;
             }
             return Ok(String::new());
         }
         let channel = events.ok_or("缺少遥控按键接收通道。")?.channel_on(webview);
-        if !focused(&window) {
-            return Err("请先激活 Bumi 控制窗口。".into());
-        }
         let (cancel, mut cancelled) = watch::channel(false);
-        let lifetime = {
-            let owner = core.window.lock().unwrap();
-            let lifetime = owner.as_ref().ok_or("Bumi 控制窗口已关闭。")?.subscribe();
+        let drive = drive.unwrap_or(false);
+        let simulation = simulation.unwrap_or(false);
+        let menu_switch = menu_switch.unwrap_or(false);
+        let classroom_keys = classroom_keys.unwrap_or(false);
+        let native_strafe = native_strafe.unwrap_or(false);
+        if native_strafe && (!drive || !classroom_keys || simulation) {
+            return Err("侧移点动需要真机遥控会话。".into());
+        }
+        let background = background.unwrap_or(false);
+        if background && (classroom_window || !drive || !classroom_keys) {
+            return Err("只有已连接的 Bumi 可以在后台遥控。".into());
+        }
+        let native_motion = native_motion.unwrap_or(false);
+        if native_motion && !background {
+            return Err("原生方向键控制需要真机后台遥控会话。".into());
+        }
+        if !running(&window) || (!background && !focused(&window)) {
+            return Err("请先激活遥控窗口。".into());
+        }
+        if simulation != classroom_window {
+            return Err("遥控模式与当前窗口不符。".into());
+        }
+        if simulation
+            && (drive
+                || menu_switch
+                || classroom_keys
+                || voice_commands == Some(true)
+                || connection_id.is_some())
+        {
+            return Err("虚拟教室仅接收方向键、确认键和菜单键。".into());
+        }
+        if classroom_keys && menu_switch {
+            return Err("请只选择一种遥控器按键模式。".into());
+        }
+        let link = {
+            let link = if drive {
+                match live_bumi_link() {
+                    Some(link)
+                        if link.window.same_channel(&lifetime)
+                            && connection_id.as_ref().is_none_or(|id| *id == link.id) =>
+                    {
+                        Some(link)
+                    }
+                    _ => return Err("Bumi 蓝牙连接已改变，请重新开启遥控。".into()),
+                }
+            } else {
+                None
+            };
             let mut session = core.remote.lock().unwrap();
-            if session.active.is_some() {
+            let slot = session.slot(simulation);
+            if slot.is_some() {
                 return Err("方向键监听尚未结束，请稍后重试。".into());
             }
-            session.active = Some(Capture {
+            *slot = Some(Capture {
                 id: capture_id,
-                drive: drive.unwrap_or(false),
-                voice_channel: if drive == Some(true) && voice_commands == Some(true) {
+                drive,
+                classroom_keys,
+                native_strafe,
+                native_motion,
+                background,
+                link: link.clone(),
+                voice_channel: if drive && voice_commands == Some(true) {
                     Some(channel.clone())
                 } else {
                     None
@@ -418,115 +765,302 @@ pub(crate) async fn bumi_remote_input(
                 reader: None,
                 last_sample: Instant::now(),
                 delivered_revision: 0,
-                issued_motion: false,
+                motion: MotionDelivery::default(),
             });
-            lifetime
+            link
         };
-        core.guide.lock().unwrap().arm(capture_id);
-        super::classroom::end_window(&core, &lifetime);
-        let menu_switch = menu_switch.unwrap_or(false);
-        let setup = DirectionReader::open(menu_switch).and_then(|(reader, edges)| {
-            if *cancelled.borrow() || !focused(&window) || lifetime.has_changed().is_err() {
+        if !simulation {
+            core.guide.lock().unwrap().arm(capture_id);
+            super::classroom::end_window(&core, &lifetime);
+        }
+        let normalized_keys = classroom_keys || simulation;
+        let setup = DirectionReader::open(
+            menu_switch,
+            simulation,
+            normalized_keys,
+            background,
+            link.clone(),
+        )
+        .and_then(|(reader, edges, state)| {
+            if *cancelled.borrow()
+                || !running(&window)
+                || (!background && !focused(&window))
+                || lifetime.has_changed().is_err()
+            {
                 return Err("Bumi 窗口已失去焦点。".into());
+            }
+            if link.as_ref().is_some_and(|link| !link.is_live()) {
+                return Err("机器人蓝牙连接已断开。".into());
             }
             let mut initial = event(Vec::new(), Duration::ZERO, None);
             initial.strafe = menu_switch.then_some(false);
-            channel
-                .send(initial)
-                .map_err(|e| e.to_string())?;
-            Ok((Arc::new(reader), edges))
+            initial.motion = normalized_keys.then_some(None);
+            initial.menu_index = normalized_keys.then_some(state.menu_index());
+            initial.parallel_robot = simulation && owns_background_remote();
+            initial.follows_command_pose = initial.parallel_robot;
+            channel.send(initial).map_err(|e| e.to_string())?;
+            Ok((Arc::new(reader), edges, state))
         });
-        let (reader, mut edges) = match setup {
+        let (reader, mut edges, mut state) = match setup {
             Ok(result) => result,
             Err(error) => {
-                core.remote.lock().unwrap().active.take();
+                core.remote.lock().unwrap().slot(simulation).take();
                 return Err(error);
             }
         };
-        core.remote.lock().unwrap().active.as_mut().unwrap().reader = Some(Arc::clone(&reader));
+        core.remote
+            .lock()
+            .unwrap()
+            .slot(simulation)
+            .as_mut()
+            .unwrap()
+            .reader = Some(Arc::clone(&reader));
         let device = reader.device.clone();
         tauri::async_runtime::spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_millis(100));
+            let mut timer = tokio::time::interval(MOTION_REFRESH);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last = Instant::now();
-            let mut keys = Vec::new();
-            let mut strafe = false;
-            let mut delivered_revision = 0;
+            let mut native: Option<NativeMotion> = None;
+            let mut published_menu = None;
+            let mut published_teach_actions: Option<Arc<[super::TeachAction]>> = None;
+            let mut device_unavailable = false;
             let reason = loop {
                 let mut age = Duration::ZERO;
                 let mut must_stop = false;
+                let mut menu_press = false;
+                let deadline = state
+                    .next_motion_deadline(last)
+                    .into_iter()
+                    .chain(native.as_ref().and_then(|drive| drive.next_write))
+                    .min();
                 tokio::select! {
                     biased;
                     _ = cancelled.changed() => break "方向键监听已停止。",
                     edge = edges.recv() => match edge {
-                        Ok((at, state)) => {
+                        Ok((at, next)) => {
                             age = at.elapsed();
-                            delivered_revision = state.revision;
+                            if drive && classroom_keys {
+                                let menu_held = |state: &Directions| state.keys.iter().any(|key| key == "menu");
+                                menu_press = menu_held(&next) && !menu_held(&state);
+                            }
+                            state = next;
                             must_stop = state.keys.first().is_none_or(|key| !state.permits(key));
-                            strafe = state.strafe;
-                            keys = state.keys;
-                            if !keys.is_empty() {
+                            if !simulation && !state.keys.is_empty() {
                                 super::classroom::end_window(&core, &lifetime);
                             }
                         }
                         Err(_) => break "遥控按键状态不同步，请重新启用。",
                     },
+                    _ = async {
+                        if let Some(deadline) = deadline {
+                            tokio::time::sleep_until(deadline.into()).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
                     _ = timer.tick() => {}
                 }
                 if last.elapsed() >= STALE || age >= STALE {
                     break "遥控输入已超时，请重新启用。";
                 }
-                if !focused(&window) || lifetime.has_changed().is_err() {
-                    break "Bumi 控制窗口已失去焦点。";
+                if !running(&window)
+                    || (!background && !focused(&window))
+                    || lifetime.has_changed().is_err()
+                {
+                    break "遥控窗口已失去焦点。";
                 }
-                if reader.state().is_err() {
+                if link.as_ref().is_some_and(|link| !link.is_live()) {
+                    break "机器人蓝牙连接已断开。";
+                }
+                let Ok(live_state) = reader.state() else {
+                    device_unavailable = true;
                     break "遥控器已断开或来源发生变化。";
-                }
+                };
                 last = Instant::now();
-                let stop_previous =
-                    core.remote
-                        .lock()
-                        .unwrap()
-                        .active
-                        .as_mut()
-                        .is_some_and(|capture| {
-                            capture.last_sample = last;
-                            capture.delivered_revision = delivered_revision;
-                            must_stop && std::mem::take(&mut capture.issued_motion)
-                        });
-                let mut sample = event(keys.clone(), age, None);
-                sample.strafe = menu_switch.then_some(strafe);
-                if channel.send(sample).is_err() {
+                let motion = state.motion_at(last);
+                let pulse = state.strafe_pulse(last);
+                let mut motion_ended = false;
+                let stop_previous = core
+                    .remote
+                    .lock()
+                    .unwrap()
+                    .slot(simulation)
+                    .as_mut()
+                    .is_some_and(|capture| {
+                        capture.last_sample = last;
+                        capture.delivered_revision = state.revision;
+                        if menu_press {
+                            capture.voice_turn.state = VoiceState::Rejected;
+                        }
+                        if classroom_keys {
+                            let (ended, must_stop) = capture.motion.end_if_changed(motion, pulse);
+                            motion_ended = ended;
+                            return must_stop;
+                        }
+                        must_stop && std::mem::take(&mut capture.motion.issued)
+                    });
+                // Complete the stop before enabling the next movement.
+                let menu_link = link.as_ref().filter(|_| menu_press);
+                let mut menu_stopped = false;
+                if stop_previous || menu_link.is_some() {
+                    if menu_press {
+                        core.guide.lock().unwrap().interrupt(capture_id);
+                    }
+                    let mut bluetooth = core.bluetooth.lock().await;
+                    let stopped = if let Some(link) = menu_link {
+                        bluetooth
+                            .stop_for_menu(&lifetime, link, window.app_handle())
+                            .await
+                    } else {
+                        bluetooth
+                            .stop_remote_with_monitor(
+                                &lifetime,
+                                capture_id,
+                                Some(window.app_handle()),
+                            )
+                            .await
+                    };
+                    match stopped {
+                        Ok(true) => {
+                            menu_stopped = menu_press;
+                            if let Some(drive) = &mut native {
+                                drive.zero_written = Some(Instant::now());
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(_) => break "遥控停止指令未确认，请现场确认机器人已停稳。",
+                    }
+                }
+                if last.elapsed() >= STALE {
+                    break "遥控输入已超时，请重新启用。";
+                }
+                let native_direction =
+                    motion.filter(|_| native_motion || (native_strafe && pulse.is_some()));
+                // Side steps keep their pulse across the second key release. Other
+                // directions must still match the exact key revision at write time.
+                let mut strafe_report = None;
+                if native.as_ref().map(|drive| (drive.direction, drive.pulse))
+                    != native_direction.map(|direction| (direction, pulse))
+                    || native.as_ref().is_some_and(|drive| {
+                        drive.pulse.is_none() && drive.revision != state.revision
+                    })
+                {
+                    strafe_report = native.as_ref().and_then(NativeMotion::strafe_report);
+                    native = native_direction
+                        .map(|direction| NativeMotion::new(direction, pulse, state.revision, last));
+                }
+                if let (Some(drive), Some(link)) = (&mut native, &link) {
+                    if drive.due(last) && drive.matches(&live_state, last) {
+                        if let Ok(mut bluetooth) = core.bluetooth.try_lock() {
+                            let now = Instant::now();
+                            if !*cancelled.borrow()
+                                && (background || focused(&window))
+                                && running(&window)
+                                && reader.state().is_ok_and(|state| drive.matches(&state, now))
+                            {
+                                match bluetooth
+                                    .write_remote_motion(
+                                        window.app_handle(),
+                                        &lifetime,
+                                        link,
+                                        capture_id,
+                                        drive.direction,
+                                        drive.wrote,
+                                    )
+                                    .await
+                                {
+                                    Ok(RemoteWrite::Sent) => {
+                                        drive.written(Instant::now());
+                                        if let Some(capture) =
+                                            core.remote.lock().unwrap().active.as_mut()
+                                        {
+                                            capture.motion.issued = true;
+                                        }
+                                    }
+                                    Ok(RemoteWrite::Blocked(reason)) => {
+                                        drive.blocked = Some(reason);
+                                        drive.next_write = None;
+                                        if std::mem::take(&mut drive.wrote) {
+                                            match bluetooth.stop_remote_with_monitor(
+                                                &lifetime, capture_id, Some(window.app_handle()),
+                                            ).await {
+                                                Ok(true) => drive.zero_written = Some(Instant::now()),
+                                                Ok(false) => {}
+                                                Err(_) => break "遥控停止指令未确认，请现场确认机器人已停稳。",
+                                            }
+                                            motion_ended = true;
+                                        }
+                                    }
+                                    Err(_) => break "遥控移动未确认，请现场确认机器人已停稳。",
+                                }
+                            }
+                        } else {
+                            drive.busy(Instant::now(), native_motion);
+                        }
+                    }
+                }
+                if classroom_keys {
+                    if let Some(capture) = core.remote.lock().unwrap().slot(simulation).as_mut() {
+                        capture.motion.direction = motion;
+                        capture.motion.strafe = pulse;
+                    }
+                }
+                let mut sample = event(state.keys.clone(), age, None);
+                sample.strafe = menu_switch.then_some(state.strafe);
+                sample.strafe_report = strafe_report;
+                let reported_motion = if native_direction.is_some() {
+                    motion.filter(|_| native.as_ref().is_some_and(|drive| drive.wrote))
+                } else {
+                    motion
+                };
+                sample.motion = normalized_keys.then_some(reported_motion);
+                let menu_index = state.menu_index();
+                sample.menu_index = normalized_keys.then_some(menu_index);
+                let teach_actions = state.menu_teach_actions();
+                sample.menu_teach_actions = teach_actions
+                    .filter(|actions| published_teach_actions.as_ref().is_none_or(|last| !Arc::ptr_eq(last, actions)))
+                    .map(|actions| actions.to_vec());
+                published_teach_actions = teach_actions.cloned();
+                sample.parallel_robot = simulation && owns_background_remote();
+                sample.follows_command_pose = sample.parallel_robot;
+                sample.native_stopped = (native_motion || native_strafe) && motion_ended;
+                sample.menu_stopped = menu_stopped;
+                if channel.send(sample).is_err() && !native_motion {
                     break "方向键接收通道已断开。";
                 }
-                // Complete the release before delivering a newer press. Raw
-                // events continue to queue; lag or a slow stop disarms the session.
-                if stop_previous
-                    && core
-                        .bluetooth
-                        .lock()
-                        .await
-                        .stop_remote_if_moving(&lifetime, capture_id)
-                        .await
-                        .is_err()
-                {
-                    break "遥控停止指令未确认，请现场确认机器人已停稳。";
+                if drive && classroom_keys && !*cancelled.borrow() {
+                    let selection =
+                        menu_index.filter(|_| !core.remote.lock().unwrap().simulator_listening());
+                    if selection != published_menu {
+                        published_menu = selection;
+                        present_robot_menu(window.app_handle(), selection, teach_actions.cloned());
+                    }
                 }
             };
             // Revoke before waiting for a slow GATT write. Any queued move
             // must pass the capture check again after acquiring the BLE lock.
-            if let Some(capture) = core.remote.lock().unwrap().active.as_ref() {
+            if let Some(capture) = core.remote.lock().unwrap().slot(simulation).as_ref() {
                 capture.cancel.send_replace(true);
             }
-            let _ = channel.send(event(Vec::new(), Duration::ZERO, Some(reason.into())));
-            super::classroom::end_window(&core, &lifetime);
-            let _ = core
-                .bluetooth
-                .lock()
-                .await
-                .stop_remote_if_moving(&lifetime, capture_id)
-                .await;
-            core.remote.lock().unwrap().active.take();
+            if published_menu.is_some() {
+                present_robot_menu(window.app_handle(), None, None);
+            }
+            let mut final_sample = event(Vec::new(), Duration::ZERO, Some(reason.into()));
+            final_sample.device_unavailable = device_unavailable.then_some(true);
+            let _ = channel.send(final_sample);
+            if !simulation {
+                super::classroom::end_window(&core, &lifetime);
+            }
+            if drive {
+                let _ = core
+                    .bluetooth
+                    .lock()
+                    .await
+                    .stop_remote_with_monitor(&lifetime, capture_id, Some(window.app_handle()))
+                    .await;
+            }
+            drop(reader);
+            core.remote.lock().unwrap().slot(simulation).take();
         });
         Ok(device)
     }
@@ -535,6 +1069,222 @@ pub(crate) async fn bumi_remote_input(
 #[cfg(test)]
 mod tests {
     use super::VoiceTurn;
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn classroom_and_robot_release_only_their_own_capture() {
+        use super::{watch, Capture, Instant, Sessions};
+
+        fn capture(window: watch::Receiver<()>, drive: bool) -> (Capture, watch::Receiver<bool>) {
+            let (cancel, cancelled) = watch::channel(false);
+            (
+                Capture {
+                    id: 1,
+                    drive,
+                    classroom_keys: true,
+                    native_strafe: drive,
+                    native_motion: drive,
+                    background: drive,
+                    link: None,
+                    voice_channel: None,
+                    voice_turn: VoiceTurn::default(),
+                    armed_at: Instant::now(),
+                    window,
+                    cancel,
+                    reader: None,
+                    last_sample: Instant::now(),
+                    delivered_revision: 0,
+                    motion: Default::default(),
+                },
+                cancelled,
+            )
+        }
+        let (_robot, robot) = watch::channel(());
+        let (_classroom, classroom) = watch::channel(());
+        let (active, robot_cancelled) = capture(robot.clone(), true);
+        let (simulator, classroom_cancelled) = capture(classroom.clone(), false);
+        let mut sessions = Sessions {
+            active: Some(active),
+            simulator: Some(simulator),
+        };
+        sessions.revoke_foreground(&robot);
+        assert!(!*robot_cancelled.borrow());
+        sessions.revoke_window(&classroom);
+        assert!(*classroom_cancelled.borrow());
+        assert!(!*robot_cancelled.borrow());
+        drop(sessions.slot(true).take());
+        assert!(classroom_cancelled.has_changed().is_err());
+        assert!(sessions.slot(false).is_some());
+        sessions.revoke_window(&robot);
+        assert!(*robot_cancelled.borrow());
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn both_rapid_double_releases_keep_the_original_pulse_until_its_zero_frame() {
+        use super::{Directions, Duration, Instant, MotionDelivery, NativeMotion};
+        use crate::app::bumi::{bluetooth::remote_motion_command, protocol::frame, Command};
+
+        for (key, lateral) in [("left", 0x50), ("right", 0xb0)] {
+            let mut state = Directions::for_capture(false, false, true, false);
+            let key = [key.to_owned()];
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+
+            state.update_at(&key, at(0));
+            state.update_at(&[], at(60));
+            assert_eq!(state.motion_at(at(140)), None);
+            state.update_at(&key, at(140));
+            let pulse = state.strafe_pulse(at(140)).unwrap();
+            let pressed_revision = state.revision;
+            state.update_at(&[], at(145));
+            assert_ne!(state.revision, pressed_revision);
+            assert_eq!(state.strafe_pulse(at(145)), Some(pulse));
+
+            let mut drive =
+                NativeMotion::new(pulse.motion, Some(pulse), pressed_revision, pulse.started);
+            let mut delivery = MotionDelivery {
+                direction: Some(pulse.motion),
+                strafe: Some(pulse),
+                issued: false,
+            };
+            let mut writes = Vec::new();
+            for ms in (155..1340).step_by(10) {
+                assert_eq!(
+                    delivery.end_if_changed(state.motion_at(at(ms)), state.strafe_pulse(at(ms))),
+                    (false, false)
+                );
+                if drive.due(at(ms)) && drive.matches(&state, at(ms)) {
+                    writes.push(frame(remote_motion_command(pulse.motion)).unwrap());
+                    delivery.issued = true;
+                }
+            }
+            assert_eq!(state.next_motion_deadline(at(1339)), Some(at(1340)));
+            let (ended, must_stop) =
+                delivery.end_if_changed(state.motion_at(at(1340)), state.strafe_pulse(at(1340)));
+            assert!(ended && must_stop);
+            if must_stop {
+                writes.push(frame(Command::STOP).unwrap());
+            }
+            assert!(!drive.matches(&state, at(1340)));
+            assert_eq!(delivery.end_if_changed(None, None), (false, false));
+            let mut expected = vec![vec![0x55, 0xaa, 8, 0x13, 0, 0, lateral, 8]; 12];
+            expected.push(vec![0x55, 0xaa, 8, 0x13, 0, 0, 0, 8]);
+            assert_eq!(writes, expected);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn side_step_contention_counts_only_real_writes_and_keeps_the_stop_deadline() {
+        use super::{Directions, Duration, Instant, NativeMotion};
+        for (key, side) in [("left", "左"), ("right", "右")] {
+            let mut state = Directions::for_capture(false, false, true, true);
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            state.update_at(&[key.into()], at(0));
+            state.update_at(&[], at(80));
+            state.update_at(&[key.into()], at(160));
+            let pulse = state.strafe_pulse(at(160)).unwrap();
+            state.update_at(&[], at(210));
+            let mut drive = NativeMotion::new(pulse.motion, Some(pulse), state.revision, at(160));
+            drive.busy(at(160), true);
+            assert!(!drive.due(at(260)));
+            assert_eq!(
+                drive.strafe_report().unwrap(),
+                format!("{side}双击已识别 · 侧移帧 0 条 · 蓝牙正在处理其他操作")
+            );
+
+            let mut drive = NativeMotion::new(pulse.motion, Some(pulse), state.revision, at(160));
+            assert!(drive.due(at(160)));
+            drive.written(at(170));
+            assert!(drive.due(at(260)));
+            drive.busy(at(260), true);
+            assert!(!drive.due(at(269)));
+            assert!(drive.due(at(270)) && drive.matches(&state, at(270)));
+            drive.written(at(275));
+            for ms in (370..1360).step_by(100) {
+                assert!(drive.due(at(ms)) && drive.matches(&state, at(ms)));
+                drive.written(at(ms + 5));
+            }
+            assert!(!drive.matches(&state, at(1360)));
+            assert!(drive.strafe_report().unwrap().contains("未确认零速"));
+            drive.zero_written = Some(at(1370));
+            assert_eq!(
+                drive.strafe_report().unwrap(),
+                format!("{side}双击 · 侧移帧 12 条 · 首帧至零速 1200 毫秒")
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_new_same_side_double_press_cannot_refresh_the_previous_pulse() {
+        use super::{Directions, Duration, Instant, NativeMotion};
+        let mut state = Directions::for_capture(false, false, true, false);
+        let left = ["left".into()];
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (down, up) in [(0, 40), (100, 120)] {
+            state.update_at(&left, at(down));
+            state.update_at(&[], at(up));
+        }
+        let pulse = state.strafe_pulse(at(120)).unwrap();
+        let previous = NativeMotion::new(pulse.motion, Some(pulse), state.revision, pulse.started);
+        for (down, up) in [(200, 240), (300, 320)] {
+            state.update_at(&left, at(down));
+            state.update_at(&[], at(up));
+        }
+        assert!(state.strafe_pulse(at(330)).is_some());
+        assert!(!previous.matches(&state, at(330)));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn native_direction_refresh_and_stop_require_no_renderer_sample() {
+        use super::{Directions, Duration, Instant, MotionDelivery, NativeMotion};
+        use crate::app::bumi::{bluetooth::remote_motion_command, protocol::frame, Command};
+
+        for (key, expected) in [
+            ("up", [0x50, 0, 0]),
+            ("down", [0xb0, 0, 0]),
+            ("left", [0, 0x50, 0]),
+            ("right", [0, 0xb0, 0]),
+        ] {
+            let mut state = Directions::for_capture(false, false, true, true);
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let keys = [key.to_owned()];
+            state.update_at(&keys, at(0));
+            let direction = state.motion_at(at(210)).unwrap();
+            let mut drive = NativeMotion::new(direction, None, state.revision, at(210));
+            for ms in [210, 310] {
+                assert!(drive.due(at(ms)) && drive.matches(&state, at(ms)));
+                assert_eq!(
+                    &frame(remote_motion_command(drive.direction)).unwrap()[4..7],
+                    &expected
+                );
+            }
+
+            state.update_at(&[], at(320));
+            let mut delivery = MotionDelivery {
+                direction: Some(direction),
+                issued: true,
+                ..Default::default()
+            };
+            assert!(!drive.matches(&state, at(320)));
+            assert_eq!(
+                delivery.end_if_changed(state.motion_at(at(320)), None),
+                (true, true)
+            );
+            assert_eq!(&frame(Command::STOP).unwrap()[4..7], &[0, 0, 0]);
+            state.update_at(&keys, at(330));
+            assert!(
+                !drive.matches(&state, at(600)),
+                "a second press has a different revision"
+            );
+        }
+    }
 
     #[test]
     fn only_the_current_complete_voice_turn_can_authorize_one_dance() {

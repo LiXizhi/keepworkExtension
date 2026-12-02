@@ -180,7 +180,14 @@ async function refresh() {
   }
   window.setTimeout(() => void refresh(), 300);
 }
-void refresh();
+const initialStatus = refresh();
+window.addEventListener("aichat:device-connect", () => {
+  void initialStatus.then(() => {
+    if (!snapshot?.supported || snapshot.running || demoMode || pending) return;
+    if (picker.disabled) void action("remote_voice_refresh_devices");
+    else picker.focus();
+  });
+});
 
 interface KeyGuide { title: string; desc: string; tone?: "pairing" | "primary" }
 const keyGuides: Record<string, KeyGuide> = {

@@ -21,7 +21,7 @@ test('Bridge installUpdate never selects or applies an MCP update in any readine
     'no ready desktop update returns the current snapshot without redirecting to MCP actions');
   for (const name of ['desktop_install_update', 'updates_window_apply_desktop']) {
     const desktop = command(name);
-    assert.match(desktop, /if install_desktop_from_ui\(&app, &state\)\? == DesktopInstallOutcome::Launched\s*\{\s*state\.quitting\.store\(true, Ordering::Relaxed\);[\s\S]*?app\.exit\(0\)/);
+    assert.match(desktop, /if install_desktop_from_ui\(&app, &state\)\? == DesktopInstallOutcome::Launched\s*\{\s*quit_desktop\(&app, &state\);/);
   }
   for (const desktopReady of [false, true]) for (const mcpReady of [false, true]) {
     let mcpApplications = 0;
@@ -44,7 +44,22 @@ test('the explicit MCP update entry retains its native confirmation and sender b
 });
 
 
-test('automatic replacement is limited to an explicit full quit and preserves close-to-pet', () => {
+test('scheduled and manual checks launch verified desktop updates before restarting', () => {
+  const startup = fs.readFileSync(path.join(app, 'src-tauri/src/app/startup.rs'), 'utf8');
+  const menu = fs.readFileSync(path.join(app, 'src-tauri/src/app/host_menu.rs'), 'utf8');
+  assert.match(startup, /check_for_updates\(&app_upd, &core_upd\)\.await/);
+  assert.match(menu, /check_for_updates\(&app_clone, &core_clone\)\.await/);
+  assert.match(command('desktop_check_updates'), /check_for_updates\(&app, &state\)\.await/);
+  assert.match(command('updates_window_check'), /check_for_updates\(&app, &state\)\.await/);
+  const background = command('check_for_updates');
+  assert.match(background, /spawn_blocking\(move \|\|/);
+  assert.match(background, /match core\.updates\.install_automatically\(is_quitting\)/);
+  assert.match(background, /Ok\(DesktopInstallOutcome::Launched\) if !is_quitting\(\) => \{[\s\S]*?quit_desktop\(&app, &core\);/);
+  assert.doesNotMatch(background, /blocking_show|apply_staged_update/);
+  assert.match(menu, /fn quit_desktop[\s\S]*?app\.exit\(0\)/);
+});
+
+test('explicit full quit preserves its separate install handoff and close-to-pet', () => {
   const startup = fs.readFileSync(path.join(app, 'src-tauri/src/app/startup.rs'), 'utf8');
   assert.match(startup, /ExitRequested \{ code: Some\(0\), api, \.\. \}/);
   assert.match(startup, /core_for_events\.quitting\.load\(Ordering::Relaxed\)/);
