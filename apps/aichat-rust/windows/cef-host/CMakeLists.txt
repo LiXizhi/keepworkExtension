@@ -36,6 +36,17 @@ add_executable(cef-pet-artwork-test pet_artwork_test.cpp)
 target_compile_features(cef-pet-artwork-test PRIVATE cxx_std_17)
 add_test(NAME cef-pet-artwork COMMAND cef-pet-artwork-test)
 
+if(MSVC)
+  set(KEEPWORK_PORTABLE_TESTS
+    cef-navigation-test cef-window-geometry-test cef-menu-tracking-test
+    cef-tray-lifecycle-test cef-chrome-theme-test cef-pet-geometry-test
+    cef-popup-layout-test cef-pet-chat-state-test cef-pet-input-policy-test
+    cef-pet-artwork-test)
+  foreach(target IN LISTS KEEPWORK_PORTABLE_TESTS)
+    target_compile_options(${target} PRIVATE /utf-8)
+  endforeach()
+endif()
+
 # Generate the same embedded compatibility script for portable byte-identity
 # tests and the Windows host. Each raw literal stays below MSVC's token limit.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/onboarding_colors.js")

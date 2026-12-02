@@ -95,7 +95,11 @@ test('Windows install and uninstall stop the desktop supervisor before cleaning 
 
 test('installer extracts its helper once and reports a failed first extraction in Chinese', () => {
   const source = fs.readFileSync(hooks, 'utf8');
-  const prepare = source.match(/!macro KEEPWORK_PREPARE_INSTALLER_HELPER\b([\s\S]*?)!macroend/);
+  const prepare = source.match(/^!macro KEEPWORK_PREPARE_INSTALLER_HELPER\b([\s\S]*?)^!macroend/m);
+  const failure = source.match(/^Function \.onInstFailed\b([\s\S]*?)^FunctionEnd/m);
+  assert.ok(failure);
+  assert.match(failure[1], /Var \/GLOBAL KeepworkInstallerHelperReady[\s\S]*?StrCpy \$KeepworkInstallerHelperReady/,
+    'declare and initialize the shared preparation state even when no helper macro is expanded');
   const run = source.match(/!macro KEEPWORK_RUN_INSTALLER_HELPER\b([\s\S]*?)!macroend/);
   assert.ok(prepare, 'helper extraction must have its own guarded preparation step');
   assert.ok(run);
