@@ -385,7 +385,7 @@ mod platform {
         GetForegroundWindow, GetGUIThreadInfo, GetMessageW, PeekMessageW, PostThreadMessageW,
         SetWindowsHookExW, UnhookWindowsHookEx, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE,
         GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, HWND_MESSAGE, KBDLLHOOKSTRUCT,
-        LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_QUIT,
+        LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_QUIT,
     };
 
     static RESERVED: AtomicBool = AtomicBool::new(false);
@@ -408,53 +408,48 @@ mod platform {
     unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && lparam != 0 {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-            #[cfg(feature = "tv-probe")]
-            if kb.vkCode == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_OEM_3 as u32 {
-                println!(
-                    "TV HOOK ENTRY code={code} wparam=0x{wparam:x} flags=0x{:x} stamp={} scan=0x{:x} guard={} thread={}",
-                    kb.flags,
-                    kb.time,
-                    kb.scanCode,
-                    MENU_GUARD.load(Ordering::Acquire),
-                    GetCurrentThreadId(),
-                );
-            }
             if RESERVED.load(Ordering::Acquire) && kb.vkCode == VK_F5 as u32 {
                 return 1;
+            }
+            let tv_scan = super::super::home_windows::is_tv_scan_code(
+                kb.scanCode,
+                kb.flags & LLKHF_EXTENDED != 0,
+            );
+            #[cfg(feature = "tv-probe")]
+            if !tv_scan
+                && kb.vkCode == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_OEM_3 as u32
+            {
+                eprintln!("TV HOOK OEM_3 scan=0x{:x} flags=0x{:x}", kb.scanCode, kb.flags);
             }
             if MENU_GUARD.load(Ordering::Acquire)
                 && kb.vkCode < 256
                 && kb.flags & LLKHF_INJECTED == 0
-                && (super::super::home_windows::is_suppressed_remote_vk(kb.vkCode as u16)
+                && (tv_scan
+                    || super::super::home_windows::is_suppressed_remote_vk(kb.vkCode as u16)
                     || (kb.vkCode == VK_RETURN as u32
                         && super::super::buttons::directions::owns_background_remote()))
             {
                 let vk = kb.vkCode as u16;
-                if vk == VK_BROWSER_BACK && super::super::home_windows::has_unique_remote() {
+                if !tv_scan
+                    && vk == VK_BROWSER_BACK
+                    && super::super::home_windows::has_unique_remote()
+                {
                     return 1;
                 }
-                #[cfg(feature = "tv-probe")]
-                let started = std::time::Instant::now();
-                let suppress = if kb.flags & LLKHF_UP != 0 {
+                let release = kb.flags & LLKHF_UP != 0;
+                let suppress = if tv_scan {
+                    super::super::home_windows::should_suppress_tv_edge(kb.time, release)
+                } else if release {
                     super::super::home_windows::take_key_keyup_suppression(vk)
                 } else {
-                    super::super::home_windows::should_suppress_key_keydown(
-                        vk,
-                        kb.time,
-                        kb.scanCode,
-                    )
+                    super::super::home_windows::should_suppress_key_keydown(vk)
                 };
                 #[cfg(feature = "tv-probe")]
-                if vk == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_OEM_3 {
-                    println!(
-                        "TV HOOK wparam=0x{wparam:x} flags=0x{:x} stamp={} scan=0x{:x} unique={} suppress={} elapsed_us={} thread={}",
-                        kb.flags,
+                if tv_scan {
+                    eprintln!(
+                        "TV HOOK vk=0x{vk:x} release={release} stamp={} unique={} suppress={suppress}",
                         kb.time,
-                        kb.scanCode,
                         super::super::home_windows::has_unique_remote(),
-                        suppress,
-                        started.elapsed().as_micros(),
-                        GetCurrentThreadId(),
                     );
                 }
                 if suppress {
@@ -522,22 +517,15 @@ mod platform {
                 }
                 let _ = sender.send(Ok(GetCurrentThreadId()));
                 #[cfg(feature = "tv-probe")]
-                println!(
-                    "TV HOOK READY handle={} module={} thread={}",
-                    hook as usize,
-                    GetModuleHandleW(null()) as usize,
-                    GetCurrentThreadId(),
-                );
+                eprintln!("TV HOOK READY");
                 while !cancel_thread.load(Ordering::Acquire) {
                     let result = GetMessageW(&mut message, null_mut(), 0, 0);
-                    #[cfg(feature = "tv-probe")]
-                    println!("TV HOOK MESSAGE result={result} message=0x{:x}", message.message);
                     if result <= 0 {
                         break;
                     }
                 }
                 #[cfg(feature = "tv-probe")]
-                println!("TV HOOK EXIT thread={}", GetCurrentThreadId());
+                eprintln!("TV HOOK EXIT");
                 RESERVED.store(false, Ordering::Release);
                 MENU_GUARD.store(false, Ordering::Release);
                 UnhookWindowsHookEx(hook);
@@ -936,6 +924,21 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+
+    #[cfg(all(windows, feature = "tv-probe"))]
+    #[test]
+    #[ignore = "requires a Windows desktop with a physical RC003"]
+    fn live_tv_key_probe() {
+        let listener = super::super::home_windows::HomeListener::start().unwrap();
+        let input = NativeInput::new().unwrap();
+        input.enable_remote_buttons().unwrap();
+        let status = listener.status();
+        eprintln!("TV SOURCE ready={} {}", status.ready, status.error);
+        eprintln!("按遥控器 TV 键和普通键盘反引号键，探针将在 20 秒后退出。");
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        drop(input);
+        drop(listener);
+    }
 
     struct FakeBackend<'a> {
         enabled: &'a AtomicBool,

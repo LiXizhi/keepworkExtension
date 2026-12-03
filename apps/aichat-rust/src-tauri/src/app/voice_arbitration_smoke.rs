@@ -1,7 +1,11 @@
 //! Real Windows WebView2 checks for the shared remote/pet microphone owner.
 //! The fixture has no BLE, HID, physical microphone or cloud ASR connection.
 
-use super::{main_window, pet_audio_host, pet_host, state::AppCore};
+use super::{
+    main_window, pet_audio_host,
+    pet_host::{self, PetBackDisposition},
+    state::AppCore,
+};
 use crate::{
     files::NativeFiles,
     launch_intents::LaunchIntents,
@@ -531,11 +535,11 @@ async fn check_temporary_pet_back(app: &AppHandle) -> Result<(), String> {
             return Err("Presentation synchronization restored a temporary hide".into());
         }
         let first = Instant::now();
-        if !pet_host::route_remote_back(app, first)?
-            || !pet_host::route_remote_back(
+        if pet_host::route_remote_back(app, first)? != PetBackDisposition::PendingDouble
+            || pet_host::route_remote_back(
                 app,
                 first + super::state::PetVisibility::DOUBLE_BACK + Duration::from_millis(1),
-            )?
+            )? != PetBackDisposition::PendingDouble
         {
             return Err("A hidden pet did not consume its expired single Back".into());
         }
@@ -548,8 +552,9 @@ async fn check_temporary_pet_back(app: &AppHandle) -> Result<(), String> {
     tokio::time::sleep(super::state::PetVisibility::DOUBLE_BACK + Duration::from_millis(50)).await;
     let second = Instant::now();
     ui(app, move |app, core| {
-        if !pet_host::route_remote_back(app, second)?
-            || !pet_host::route_remote_back(app, second + Duration::from_millis(100))?
+        if pet_host::route_remote_back(app, second)? != PetBackDisposition::PendingDouble
+            || pet_host::route_remote_back(app, second + Duration::from_millis(100))?
+                != PetBackDisposition::Handled
         {
             return Err("Double Back did not reveal the temporarily hidden pet".into());
         }
@@ -572,8 +577,9 @@ async fn check_temporary_pet_back(app: &AppHandle) -> Result<(), String> {
 
     let third = Instant::now();
     ui(app, move |app, _| {
-        if !pet_host::route_remote_back(app, third)?
-            || !pet_host::route_remote_back(app, third + Duration::from_millis(100))?
+        if pet_host::route_remote_back(app, third)? != PetBackDisposition::PendingDouble
+            || pet_host::route_remote_back(app, third + Duration::from_millis(100))?
+                != PetBackDisposition::Handled
         {
             return Err("Double Back did not temporarily hide the revealed pet".into());
         }
@@ -585,8 +591,9 @@ async fn check_temporary_pet_back(app: &AppHandle) -> Result<(), String> {
     ui(app, |app, core| {
         pet_host::hide_pet_window(app, core);
         let disabled = Instant::now();
-        if pet_host::route_remote_back(app, disabled)?
+        if pet_host::route_remote_back(app, disabled)? != PetBackDisposition::Unhandled
             || pet_host::route_remote_back(app, disabled + Duration::from_millis(100))?
+                != PetBackDisposition::Unhandled
             || app
                 .get_webview_window("pet")
                 .ok_or("Missing pet")?
@@ -1448,10 +1455,12 @@ async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
 
     let hidden = ui(app, |app, core| {
         let first = Instant::now();
-        if !pet_host::route_remote_back(app, first)? {
+        if pet_host::route_remote_back(app, first)? != PetBackDisposition::PendingDouble {
             return Err("The first collapsed Back escaped the pet".into());
         }
-        if !pet_host::route_remote_back(app, first + Duration::from_millis(100))? {
+        if pet_host::route_remote_back(app, first + Duration::from_millis(100))?
+            != PetBackDisposition::Handled
+        {
             return Err("The second collapsed Back escaped the pet".into());
         }
         Ok(json!({
@@ -1485,10 +1494,12 @@ async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let first = Instant::now();
     let revealed = ui(app, move |app, core| {
-        if !pet_host::route_remote_back(app, first)? {
+        if pet_host::route_remote_back(app, first)? != PetBackDisposition::PendingDouble {
             return Err("The first hidden Back escaped to another editor".into());
         }
-        if !pet_host::route_remote_back(app, first + Duration::from_millis(100))? {
+        if pet_host::route_remote_back(app, first + Duration::from_millis(100))?
+            != PetBackDisposition::Handled
+        {
             return Err("The second hidden Back escaped to another editor".into());
         }
         let main = app.get_webview_window("main").ok_or("Missing main")?;

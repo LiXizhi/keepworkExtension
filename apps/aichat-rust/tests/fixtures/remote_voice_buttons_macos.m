@@ -335,6 +335,8 @@ static void status_reports_home_availability_separately(void) {
     applySources(&context, &collection, 1);
     keepwork_remote_buttons_status(&status);
     assert(status.ready && !status.homeReady);
+    assert(keepwork_remote_tv_sender(collection.registry));
+    assert(!keepwork_remote_home_sender(collection.registry));
     homeTap(&context, 1, 1);
     assert(!pollHomeAt(&context, 32));
 
@@ -360,6 +362,7 @@ static void status_reports_home_availability_separately(void) {
     keepwork_remote_buttons_status(&status);
     assert(!status.ready && !status.homeReady);
     assert(!keepwork_remote_home_sender(collections[0].registry));
+    assert(!keepwork_remote_tv_sender(collections[0].registry));
     activeButtons = NULL;
     finish(&context);
 }

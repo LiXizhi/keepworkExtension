@@ -2,10 +2,13 @@
 use super::events::{device_connection_on_load, request_device_connection};
 use super::state::AppCore;
 use crate::remote_voice::{
-    recording_window_changed, recording_window_current, RecordingFocus, RecordingWindow,
+    recording_window_changed, recording_window_current, BackRoute, RecordingFocus, RecordingWindow,
     VoiceConfig, VoiceSnapshot,
 };
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 const PREPARE_COMPOSER: &str = include_str!("remote_voice_composer.js");
@@ -590,15 +593,52 @@ fn delivery_document_owned(view: &tauri::webview::PlatformWebview) -> bool {
     }
 }
 
-/// Called on the remote worker after the pet declines Back. A positive result
-/// consumes this press. Only an untouched target may fall through to native AX.
+pub(super) fn route_back(
+    app: &AppHandle,
+    pressed: Instant,
+    is_current: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<BackRoute, String> {
+    use super::pet_host::{route_remote_back, PetBackDisposition};
+
+    let handle = app.clone();
+    let check = is_current.clone();
+    let (done, result) = std::sync::mpsc::sync_channel(1);
+    // Serialize window actions with Home and discard expired or disconnected input.
+    super::main_window::run_on_window_thread(app, move || {
+        let routed = if pressed.elapsed() < Duration::from_secs(1) && check() {
+            route_remote_back(&handle, pressed)
+        } else {
+            Ok(PetBackDisposition::Handled)
+        };
+        let _ = done.send(routed);
+    })
+    .map_err(|e| e.to_string())?;
+    let pet = result
+        .recv_timeout(Duration::from_secs(1))
+        .map_err(|e| e.to_string())??;
+    if pet == PetBackDisposition::Handled {
+        return Ok(BackRoute::Pet);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if clear_main_composer(app, pressed, is_current)? {
+        return Ok(BackRoute::MainComposer);
+    }
+    // Keep a pending visibility gesture from clearing an unrelated app.
+    Ok(if pet == PetBackDisposition::PendingDouble {
+        BackRoute::Pet
+    } else {
+        BackRoute::Native
+    })
+}
+
+/// Called on the remote worker. A positive result consumes the press.
 #[cfg(any(target_os = "macos", windows))]
 pub(super) fn clear_main_composer(
     app: &AppHandle,
-    pressed: std::time::Instant,
+    pressed: Instant,
     is_current: impl FnOnce() -> bool + Send + 'static,
 ) -> Result<bool, String> {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
     const SCRIPT: &str = include_str!("remote_voice_clear_composer.js");
     const STALE: &str = "输入目标已改变。";
     const BLOCKED: &str = "无法清空当前聊天输入框。";

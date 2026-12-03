@@ -64,6 +64,7 @@ static uint64_t fixtureSender;
 #define CGEventCopyIOHIDEvent fixtureCopyHID
 #define IOHIDEventGetSenderID fixtureSenderID
 bool keepwork_remote_home_sender(uint64_t sender) { return sender == 42; }
+bool keepwork_remote_tv_sender(uint64_t sender) { return sender == 42; }
 #define NSPasteboard FixturePasteboard
 #define NSWorkspace FixtureWorkspace
 #define AXUIElementCopyParameterizedAttributeValue fixtureParameterized
@@ -301,6 +302,27 @@ static void home_does_not_type_into_the_foreground_app(void) {
 }
 
 static bool hasNarration;
+static void tv_does_not_type_into_the_foreground_app(void) {
+    KeepworkVoiceTap tap = {0};
+    const CGKeyCode keys[] = {kVK_ANSI_Grave, kVK_ISO_Section};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        for (int down = 0; down <= 1; down++) {
+            CGEventType type = down ? kCGEventKeyDown : kCGEventKeyUp;
+            CGEventRef event = fixtureCreateKeyboardEvent(NULL, keys[i], down);
+            atomic_store(&tap.enabled, true);
+            fixtureSender = 0;
+            assert(voiceKey(NULL, type, event, &tap) == event);
+            fixtureSender = 7;
+            assert(voiceKey(NULL, type, event, &tap) == event);
+            fixtureSender = 42;
+            assert(voiceKey(NULL, type, event, &tap) == NULL);
+            atomic_store(&tap.enabled, false);
+            assert(voiceKey(NULL, type, event, &tap) == event);
+            CFRelease(event);
+        }
+    }
+}
+
 static int narrationKeys;
 static bool pauseChatNarration(void) {
     if (hasNarration) narrationKeys++;
@@ -414,6 +436,7 @@ static void fixturePostToPid(pid_t pid, CGEventRef event) {
 int main(void) {
     @autoreleasepool {
         home_does_not_type_into_the_foreground_app();
+        tv_does_not_type_into_the_foreground_app();
         main_narration_ok_only_owns_verified_remote_down_and_up();
         remote_ok_routes_only_the_active_dialogue_without_an_extra_enter();
         background_bumi_consumes_only_the_paired_remotes_motion_keys();

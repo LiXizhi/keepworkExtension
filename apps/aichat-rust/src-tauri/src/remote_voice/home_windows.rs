@@ -33,6 +33,7 @@ const KEY_HOLD_BUDGET_MS: u64 = 10_000;
 const KEY_RELEASE_GRACE_MS: u64 = 250;
 const RAW_KEY_WAIT_MS: u64 = 24;
 const VK_TABLE_LEN: usize = 256;
+const TV_SCAN_CODE: u32 = 0x29;
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 static UNIQUE_REMOTE: AtomicBool = AtomicBool::new(false);
@@ -40,8 +41,7 @@ static RAW_INPUT_SIGNAL: OnceLock<usize> = OnceLock::new();
 static KEY_HELD: [AtomicBool; VK_TABLE_LEN] = [const { AtomicBool::new(false) }; VK_TABLE_LEN];
 static KEY_SUPPRESS_UNTIL_MS: [AtomicU64; VK_TABLE_LEN] =
     [const { AtomicU64::new(0) }; VK_TABLE_LEN];
-static KEY_RAW_STAMP: [AtomicU64; VK_TABLE_LEN] = [const { AtomicU64::new(0) }; VK_TABLE_LEN];
-static KEY_RAW_SCAN: [AtomicU32; VK_TABLE_LEN] = [const { AtomicU32::new(0) }; VK_TABLE_LEN];
+static RAW_TV_STAMP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(test)]
 static RAW_KEY_WAIT_TEST: Mutex<Option<mpsc::SyncSender<()>>> = Mutex::new(None);
 #[cfg(test)]
@@ -62,7 +62,6 @@ pub(super) fn is_suppressed_remote_vk(vk: u16) -> bool {
     matches!(
         vk,
         VK_APPS
-            | VK_OEM_3
             | VK_HOME
             | VK_ESCAPE
             | VK_LEFT
@@ -77,7 +76,21 @@ pub(super) fn is_suppressed_remote_vk(vk: u16) -> bool {
 }
 
 fn is_observed_remote_vk(vk: u16) -> bool {
-    is_suppressed_remote_vk(vk) || vk == VK_RETURN
+    is_suppressed_remote_vk(vk) || matches!(vk, VK_OEM_3 | VK_RETURN)
+}
+
+pub(super) fn is_tv_scan_code(scan: u32, extended: bool) -> bool {
+    scan == TV_SCAN_CODE && !extended
+}
+
+fn remote_key(vk: u16, scan: u32, extended: bool) -> u16 {
+    if is_tv_scan_code(scan, extended) {
+        VK_OEM_3
+    } else if vk == VK_OEM_3 {
+        0 // An unrelated scan code can produce the same VK in another layout.
+    } else {
+        vk
+    }
 }
 
 fn pressed_remote_keys(held: impl Fn(u16) -> bool) -> Vec<String> {
@@ -114,46 +127,41 @@ fn raw_input_signal() -> Option<HANDLE> {
     (signal != 0).then_some(signal as HANDLE)
 }
 
-unsafe fn record_remote_key(vk: u16, release: bool, stamp: u32, scan: u32) {
-    let idx = vk as usize;
-    if idx >= VK_TABLE_LEN || !is_observed_remote_vk(vk) {
+fn record_remote_key(vk: u16, release: bool, stamp: u32) {
+    if !is_observed_remote_vk(vk) {
         return;
     }
-    note_remote_key_at(vk, release, monotonic_ms());
-    KEY_RAW_SCAN[idx].store(scan, Ordering::Release);
-    KEY_RAW_STAMP[idx].store(u64::from(stamp) + 1, Ordering::Release);
+    if vk != VK_OEM_3 {
+        note_remote_key_at(vk, release, monotonic_ms());
+        return;
+    }
+    RAW_TV_STAMP[usize::from(release)].store(u64::from(stamp) + 1, Ordering::Release);
     #[cfg(feature = "tv-probe")]
-    if vk == VK_OEM_3 {
-        println!(
-            "TV RAW release={release} stamp={stamp} scan=0x{scan:x} thread={}",
-            GetCurrentThreadId()
-        );
-    }
+    eprintln!("TV RAW release={release} stamp={stamp}");
     if let Some(signal) = raw_input_signal() {
-        SetEvent(signal);
+        unsafe { SetEvent(signal) };
     }
 }
 
-fn raw_key_matches(vk: u16, stamp: u32, scan: u32) -> bool {
-    let idx = vk as usize;
-    UNIQUE_REMOTE.load(Ordering::Acquire)
-        && idx < VK_TABLE_LEN
-        && KEY_RAW_STAMP[idx].load(Ordering::Acquire) == u64::from(stamp) + 1
-        && KEY_RAW_SCAN[idx].load(Ordering::Acquire) == scan
+fn take_tv_edge(stamp: u32, release: bool) -> bool {
+    RAW_TV_STAMP[usize::from(release)]
+        .compare_exchange(u64::from(stamp) + 1, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
 }
 
-fn wait_for_remote_key_at(vk: u16, stamp: u32, scan: u32, deadline: Instant) -> bool {
+fn wait_for_tv_edge(stamp: u32, release: bool, deadline: Instant) -> bool {
     let Some(signal) = raw_input_signal() else {
         return false;
     };
     loop {
-        if raw_key_matches(vk, stamp, scan) {
+        if !has_unique_remote() {
+            return false;
+        }
+        if take_tv_edge(stamp, release) {
             return true;
         }
         let now = Instant::now();
         if now >= deadline {
-            #[cfg(feature = "tv-probe")]
-            println!("TV WAIT TIMEOUT vk={vk} stamp={stamp} scan=0x{scan:x}");
             return false;
         }
         #[cfg(test)]
@@ -163,7 +171,7 @@ fn wait_for_remote_key_at(vk: u16, stamp: u32, scan: u32, deadline: Instant) -> 
         unsafe {
             ResetEvent(signal);
         }
-        if raw_key_matches(vk, stamp, scan) {
+        if has_unique_remote() && take_tv_edge(stamp, release) {
             return true;
         }
         let remaining = deadline.saturating_duration_since(now);
@@ -208,11 +216,12 @@ fn note_remote_menu_at(release: bool, now_ms: u64) {
 
 pub(super) fn clear_menu_suppression() {
     UNIQUE_REMOTE.store(false, Ordering::Release);
+    for stamp in &RAW_TV_STAMP {
+        stamp.store(0, Ordering::Release);
+    }
     for idx in 0..VK_TABLE_LEN {
         KEY_HELD[idx].store(false, Ordering::Release);
         KEY_SUPPRESS_UNTIL_MS[idx].store(0, Ordering::Release);
-        KEY_RAW_STAMP[idx].store(0, Ordering::Release);
-        KEY_RAW_SCAN[idx].store(0, Ordering::Release);
     }
 }
 
@@ -243,17 +252,18 @@ fn take_menu_keyup_at(now_ms: u64) -> bool {
     take_key_keyup_at(VK_APPS, now_ms)
 }
 
-pub(super) fn should_suppress_key_keydown(vk: u16, stamp: u32, scan: u32) -> bool {
-    // The hook can run before WM_INPUT. Wait briefly for the matching device event
-    // so the first TV make cannot become a backquote before it is identified.
-    if vk == VK_OEM_3 && has_unique_remote() && !suppress_key_keydown_at(vk, monotonic_ms()) {
-        wait_for_remote_key_at(
-            vk,
+pub(super) fn should_suppress_tv_edge(stamp: u32, release: bool) -> bool {
+    // Verify this exact edge even when the remote key is held. A regular
+    // keyboard shares the scan code and may be pressed or released in between.
+    has_unique_remote()
+        && wait_for_tv_edge(
             stamp,
-            scan,
+            release,
             Instant::now() + Duration::from_millis(RAW_KEY_WAIT_MS),
-        );
-    }
+        )
+}
+
+pub(super) fn should_suppress_key_keydown(vk: u16) -> bool {
     suppress_key_keydown_at(vk, monotonic_ms())
 }
 
@@ -263,7 +273,7 @@ pub(super) fn take_key_keyup_suppression(vk: u16) -> bool {
 
 #[cfg(test)]
 pub(super) fn should_suppress_menu_keydown() -> bool {
-    should_suppress_key_keydown(VK_APPS, 0, 0)
+    should_suppress_key_keydown(VK_APPS)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -750,13 +760,17 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
     }
     let key = input.data.keyboard;
     let release = key.Flags & RI_KEY_BREAK as u16 != 0;
-    record_remote_key(
+    #[cfg(feature = "tv-probe")]
+    if key.VKey == VK_OEM_3 && u32::from(key.MakeCode) != TV_SCAN_CODE {
+        eprintln!("TV RAW OEM_3 scan=0x{:x} flags=0x{:x}", key.MakeCode, key.Flags);
+    }
+    let vk = remote_key(
         key.VKey,
-        release,
-        GetMessageTime() as u32,
         u32::from(key.MakeCode),
+        key.Flags & (RI_KEY_E0 | RI_KEY_E1) as u16 != 0,
     );
-    let _ = presses.edge(header.hDevice as usize, key.VKey, release, Instant::now());
+    record_remote_key(vk, release, GetMessageTime() as u32);
+    let _ = presses.edge(header.hDevice as usize, vk, release, Instant::now());
 }
 
 unsafe extern "system" fn observe(
@@ -1315,56 +1329,47 @@ mod tests {
 
         assert!(!suppress_key_keydown_at(VK_OEM_3, 100));
         assert!(!take_key_keyup_at(VK_OEM_3, 100));
-        assert!(is_suppressed_remote_vk(VK_OEM_3));
         assert!(is_observed_remote_vk(VK_OEM_3));
-
-        // Only Raw Input from the selected remote arms the matching hook suppression.
-        // An ordinary keyboard's Backquote has no held/suppression state.
-        note_remote_key_at(VK_OEM_3, false, 1_000);
-        assert!(suppress_key_keydown_at(VK_OEM_3, 1_050));
-        assert!(!suppress_key_keydown_at(VK_APPS, 1_050));
-        note_remote_key_at(VK_OEM_3, true, 1_080);
-        assert!(!suppress_key_keydown_at(VK_OEM_3, 1_090));
-        assert!(take_key_keyup_at(VK_OEM_3, 1_090));
-        assert!(!take_key_keyup_at(VK_OEM_3, 1_100));
-        assert!(!take_key_keyup_at(
-            VK_OEM_3,
-            1_080 + KEY_RELEASE_GRACE_MS + 1
-        ));
+        assert!(!is_suppressed_remote_vk(VK_OEM_3));
     }
 
     #[test]
-    fn tv_first_keydown_is_suppressed_before_its_raw_input_callback() {
+    fn tv_hook_can_wait_for_later_raw_down_and_up_edges() {
         let _guard = suppression_test();
         UNIQUE_REMOTE.store(true, Ordering::Release);
-        for stamp in 100..164 {
+        for (stamp, release) in [(100, false), (110, true)] {
             let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
             *RAW_KEY_WAIT_TEST.lock().unwrap() = Some(ready_sender);
             let raw = thread::spawn(move || {
                 ready_receiver.recv_timeout(Duration::from_secs(1)).unwrap();
-                unsafe { record_remote_key(VK_OEM_3, false, stamp, 0x29) };
+                record_remote_key(VK_OEM_3, release, stamp);
             });
-            let suppressed = should_suppress_key_keydown(VK_OEM_3, stamp, 0x29);
-            let released = take_key_keyup_at(VK_OEM_3, monotonic_ms());
+            let suppressed =
+                wait_for_tv_edge(stamp, release, Instant::now() + Duration::from_secs(1));
             raw.join().unwrap();
-            assert_eq!((suppressed, released), (true, true));
+            assert!(suppressed);
         }
     }
 
     #[test]
-    fn tv_wait_requires_the_same_remote_event_and_ignores_an_ordinary_backquote() {
+    fn tv_uses_physical_scan_and_cannot_reuse_a_different_or_consumed_edge() {
         let _guard = suppression_test();
-        assert!(!should_suppress_key_keydown(VK_OEM_3, 100, 0x29));
-        assert!(!wait_for_remote_key_at(VK_OEM_3, 100, 0x29, Instant::now()));
+        assert_eq!(remote_key(0xdf, 0x29, false), VK_OEM_3);
+        assert_eq!(remote_key(VK_OEM_3, 0x2b, false), 0);
+        assert!(!is_tv_scan_code(0x29, true));
+        assert!(!should_suppress_tv_edge(100, false));
         UNIQUE_REMOTE.store(true, Ordering::Release);
-        unsafe {
-            record_remote_key(VK_OEM_3, false, 100, 0x29);
-            assert!(raw_key_matches(VK_OEM_3, 100, 0x29));
-            assert!(!raw_key_matches(VK_OEM_3, 101, 0x29));
-            assert!(!raw_key_matches(VK_OEM_3, 100, 0x2b));
-            record_remote_key(VK_OEM_3, true, 110, 0x29);
-        }
-        assert!(!wait_for_remote_key_at(VK_OEM_3, 100, 0x29, Instant::now()));
+        record_remote_key(VK_OEM_3, false, 100);
+        record_remote_key(VK_OEM_3, true, 110);
+        assert!(!wait_for_tv_edge(101, false, Instant::now()));
+        assert!(!wait_for_tv_edge(100, true, Instant::now()));
+        assert!(should_suppress_tv_edge(100, false));
+        assert!(should_suppress_tv_edge(110, true));
+        assert!(!wait_for_tv_edge(100, false, Instant::now()));
+        record_remote_key(VK_OEM_3, false, 120);
+        clear_menu_suppression();
+        UNIQUE_REMOTE.store(true, Ordering::Release);
+        assert!(!wait_for_tv_edge(120, false, Instant::now()));
     }
 
     #[test]
@@ -1374,16 +1379,15 @@ mod tests {
         let mut presses = RemotePresses::default();
         presses.select(unique(11), false, false);
         UNIQUE_REMOTE.store(true, Ordering::Release);
-        for key in [
-            VK_OEM_3, VK_HOME, VK_APPS, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN,
-        ] {
+        presses.edge(11, VK_OEM_3, false, now);
+        presses.edge(11, VK_OEM_3, true, now + Duration::from_millis(50));
+        for key in [VK_HOME, VK_APPS, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN] {
             assert!(is_suppressed_remote_vk(key));
-            unsafe { record_remote_key(key, false, 100, u32::from(key)) };
-            assert!(raw_key_matches(key, 100, u32::from(key)));
+            record_remote_key(key, false, 100);
             assert!(suppress_key_keydown_at(key, monotonic_ms()));
             let _ = presses.edge(11, key, false, now);
             let _ = presses.edge(11, key, true, now + Duration::from_millis(50));
-            unsafe { record_remote_key(key, true, 110, u32::from(key)) };
+            record_remote_key(key, true, 110);
             assert!(take_key_keyup_at(key, monotonic_ms()));
         }
         let after_releases = now + Duration::from_millis(100);
@@ -1391,12 +1395,11 @@ mod tests {
         assert!(presses.poll(RemoteButton::Home, after_releases));
         assert!(is_observed_remote_vk(VK_RETURN));
         assert!(!is_suppressed_remote_vk(VK_RETURN));
-        unsafe { record_remote_key(VK_RETURN, false, 200, 0x1c) };
-        assert!(raw_key_matches(VK_RETURN, 200, 0x1c));
+        record_remote_key(VK_RETURN, false, 200);
         // The hook only applies this state to a background robot session.
         // Desktop OK/Enter remains native; the robot must not type into its UI.
         assert!(suppress_key_keydown_at(VK_RETURN, monotonic_ms()));
-        assert!(should_suppress_key_keydown(VK_RETURN, 200, 0x1c));
+        assert!(should_suppress_key_keydown(VK_RETURN));
         assert!(take_key_keyup_at(VK_RETURN, monotonic_ms()));
     }
 

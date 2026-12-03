@@ -450,28 +450,11 @@ pub fn run() {
             crate::remote_voice::home_windows::install();
             let back_app = app_handle.clone();
             core_for_setup.remote_voice.set_back_route(move |generation| {
-                use crate::remote_voice::BackRoute;
-                let handle = back_app.clone();
                 let pressed = std::time::Instant::now();
-                let (done, result) = std::sync::mpsc::sync_channel(1);
-                // Decide the Back target on the same UI queue as Home. Discard
-                // expired or disconnected input without clearing another app.
-                main_window::run_on_window_thread(&back_app, move || {
-                    let active = pressed.elapsed() < Duration::from_secs(1)
-                        && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed);
-                    let routed = if active { super::pet_host::route_remote_back(&handle, pressed) } else { Ok(true) };
-                    let _ = done.send(routed);
-                }).map_err(|e| e.to_string())?;
-                let pet_handled = result.recv_timeout(Duration::from_secs(1)).map_err(|e| e.to_string())??;
-                if pet_handled { return Ok(BackRoute::Pet); }
-                #[cfg(any(target_os = "macos", windows))]
-                {
-                    let voice = back_app.state::<Arc<AppCore>>().remote_voice.clone();
-                    if super::remote_voice_host::clear_main_composer(&back_app, pressed, move || voice.input_allowed(generation, pressed))? {
-                        return Ok(BackRoute::MainComposer);
-                    }
-                }
-                Ok(BackRoute::Native)
+                let voice = back_app.state::<Arc<AppCore>>().remote_voice.clone();
+                super::remote_voice_host::route_back(&back_app, pressed, move || {
+                    voice.input_allowed(generation, pressed)
+                })
             });
             let home_app = app_handle.clone();
             core_for_setup.remote_voice.set_home_pressed(move |generation| {

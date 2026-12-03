@@ -634,16 +634,16 @@ void keepwork_remote_buttons_set_demo_mode(bool active) {
 
 // A CGEvent may name the HID event service below the selected IOHIDDevice.
 // Check the actual IOService ancestry; VID/PID and time proximity do not
-// identify the source of a particular Home keystroke.
-bool keepwork_remote_home_sender(uint64_t sender) {
+// identify the source of a particular keystroke.
+static bool selectedRemoteSender(uint64_t sender, bool requireHome) {
     uint64_t registries[BUTTON_SOURCE_LIMIT];
     size_t count = 0;
     if (!sender || pthread_mutex_trylock(&buttonsLifecycle) != 0) return false;
     ButtonContext *context = activeButtons;
     if (context && pthread_mutex_trylock(&context->mutex) == 0) {
-        if (context->ready && !context->edges[HomeButton].releaseMask) {
+        if (context->ready && (!requireHome || !context->edges[HomeButton].releaseMask)) {
             for (size_t i = 0; i < context->sourceCount; i++) {
-                if (context->sources[i].hasHome) registries[count++] = context->sources[i].registry;
+                if (!requireHome || context->sources[i].hasHome) registries[count++] = context->sources[i].registry;
             }
         }
         pthread_mutex_unlock(&context->mutex);
@@ -668,6 +668,14 @@ bool keepwork_remote_home_sender(uint64_t sender) {
         entry = parent;
     }
     return false;
+}
+
+bool keepwork_remote_home_sender(uint64_t sender) {
+    return selectedRemoteSender(sender, true);
+}
+
+bool keepwork_remote_tv_sender(uint64_t sender) {
+    return selectedRemoteSender(sender, false);
 }
 
 bool keepwork_remote_directions_released(bool menuSwitch, bool includeOk, bool includeBack) {

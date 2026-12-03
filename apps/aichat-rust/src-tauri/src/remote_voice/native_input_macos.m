@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import "chromium_ax_macos.h"
 #include <pthread.h>
 #include <stdatomic.h>
@@ -30,16 +31,21 @@ static KeepworkVoiceTap *currentTap;
 extern CFTypeRef CGEventCopyIOHIDEvent(CGEventRef) __attribute__((weak_import));
 extern uint64_t IOHIDEventGetSenderID(CFTypeRef) __attribute__((weak_import));
 extern bool keepwork_remote_home_sender(uint64_t sender);
+extern bool keepwork_remote_tv_sender(uint64_t sender);
 extern bool keepwork_bumi_owns_remote(void) __attribute__((weak_import));
 extern bool keepwork_remote_dialogue_ok_edge(bool down) __attribute__((weak_import));
 
-bool keepwork_remote_event_from_selected_remote(CGEventRef event) {
-    if (!event || !CGEventCopyIOHIDEvent || !IOHIDEventGetSenderID) return false;
+static uint64_t eventHIDSender(CGEventRef event) {
+    if (!event || !CGEventCopyIOHIDEvent || !IOHIDEventGetSenderID) return 0;
     CFTypeRef hid = CGEventCopyIOHIDEvent(event);
-    if (!hid) return false;
+    if (!hid) return 0;
     uint64_t sender = IOHIDEventGetSenderID(hid);
     CFRelease(hid);
-    return sender && keepwork_remote_home_sender(sender);
+    return sender;
+}
+
+bool keepwork_remote_event_from_selected_remote(CGEventRef event) {
+    return keepwork_remote_home_sender(eventHIDSender(event));
 }
 
 // The global tap has first refusal for a visible pet or an active voice call.
@@ -80,6 +86,10 @@ static CGEventRef voiceKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e
     if (type == kCGEventKeyDown || type == kCGEventKeyUp) {
         int64_t key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if (key == 96 || (key == 115 && keepwork_remote_event_from_selected_remote(event))) return NULL;
+        // RC003 TV sends keyboard usage 0x35. Match its ANSI/ISO key code
+        // before the input source can turn it into a character or start composition.
+        if ((key == kVK_ANSI_Grave || key == kVK_ISO_Section)
+            && keepwork_remote_tv_sender(eventHIDSender(event))) return NULL;
         // Arrows and OK can also arrive as ordinary keyboard shortcuts.
         if ((key == 36 || key == 76 || (key >= 123 && key <= 126))
             && keepwork_bumi_owns_remote && keepwork_bumi_owns_remote()

@@ -70,8 +70,7 @@ impl PetVisibility {
         self.back.lock().unwrap().take();
     }
 
-    /// The physical key timestamp precedes any renderer draft or panel IPC.
-    /// A collapsed single Back therefore stays native until its pair expires.
+    /// Track the gesture using physical press times, before renderer edits.
     pub fn route_back(&self, pressed: Instant, pet_enabled: bool, collapsed: bool) -> PetBackRoute {
         if !pet_enabled {
             self.back.lock().unwrap().take();

@@ -50,6 +50,7 @@ pub fn show_main_window(app: &AppHandle, core: &AppCore) {
     core.pet_camera_view.lock().unwrap().take();
     core.pet_approval_return.lock().unwrap().take();
     core.page_connection.lock().unwrap().set_foreground(true);
+    core.pet_visibility.present();
     super::remote_phone_view::sync(app);
     sync_window_presentation(app, true);
 }
@@ -190,8 +191,9 @@ fn observe_main_focus(main: &WebviewWindow) {
                     // A native restore can bypass show_main_window.
                     show_main_window(app, &core);
                 } else {
-                    // Returning to the chat explicitly ends a temporary hide.
-                    super::pet_host::ensure_pet_window(app, &core, true);
+                    // Restore a temporarily hidden pet while keeping chat focused.
+                    core.pet_visibility.present();
+                    super::pet_host::sync_pet_visibility(app, &core);
                 }
             });
         });

@@ -1,6 +1,6 @@
 [package]
 name = "aichat-rust"
-version = "0.2.420"
+version = "0.2.423"
 description = "KeepWork 第二大脑 (AIChat Desktop) — Rust + Tauri 2 native desktop application"
 authors = ["Keepwork"]
 edition = "2021"
@@ -15,6 +15,7 @@ doctest = false
 default = []
 custom-protocol = ["tauri/custom-protocol"]
 dev-bins = []
+tv-probe = []
 
 [[bin]]
 # macOS uses the executable name for the Dock label during unbundled development.

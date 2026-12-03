@@ -59,6 +59,7 @@ static void __attribute__((unused)) onlyEditorKeys(pid_t pid, CGEventRef event) 
 #undef AXUIElementCopyAttributeValue
 #undef CGEventPostToPid
 bool keepwork_remote_home_sender(uint64_t sender) { return false; }
+bool keepwork_remote_tv_sender(uint64_t sender) { return false; }
 bool keepwork_remote_dialogue_ok_edge(bool down) { return false; }
 
 static BOOL waitFor(NSTimeInterval seconds, BOOL (^condition)(void)) {

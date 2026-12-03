@@ -340,12 +340,19 @@ fn pet_back_context_matches(snapshot: &Value, context: &Value) -> bool {
         && snapshot["exitPrompt"].is_null()
 }
 
-/// Route a physical Back to the actual pet editor (which may have an unsynced
-/// local draft). Once routed, never repeat it as a system-wide delete.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PetBackDisposition {
+    Unhandled,
+    PendingDouble,
+    Handled,
+}
+
+/// Route Back to the pet editor or its visibility gesture. The first press of
+/// a visibility gesture can still clear a focused main composer.
 pub(super) fn route_remote_back(
     app: &AppHandle,
     pressed: std::time::Instant,
-) -> Result<bool, String> {
+) -> Result<PetBackDisposition, String> {
     let core = app.state::<Arc<AppCore>>();
     let enabled = core.settings().pet_visible;
     let snapshot = core.pet.snapshot();
@@ -359,12 +366,18 @@ pub(super) fn route_remote_back(
             .map_err(|e| e.to_string())?
             .unwrap_or(false);
     match core.pet_visibility.route_back(pressed, enabled, collapsed) {
-        PetBackRoute::Unhandled => route_pet_button(app, "aichat:remote-back"),
-        PetBackRoute::WaitForDouble => Ok(true),
+        PetBackRoute::Unhandled => route_pet_button(app, "aichat:remote-back").map(|handled| {
+            if handled {
+                PetBackDisposition::Handled
+            } else {
+                PetBackDisposition::Unhandled
+            }
+        }),
+        PetBackRoute::WaitForDouble => Ok(PetBackDisposition::PendingDouble),
         PetBackRoute::Hide => {
             let context = snapshot["context"].clone();
             temporarily_hide_pet(app, &core, &context, false)?;
-            Ok(true)
+            Ok(PetBackDisposition::Handled)
         }
         PetBackRoute::Reveal => {
             ensure_pet_window_on_ui(
@@ -374,7 +387,7 @@ pub(super) fn route_remote_back(
                 #[cfg(all(feature = "dev-bins", windows))]
                 None,
             );
-            Ok(true)
+            Ok(PetBackDisposition::Handled)
         }
     }
 }
