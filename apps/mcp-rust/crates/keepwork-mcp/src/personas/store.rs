@@ -31,6 +31,7 @@ pub(crate) struct RunSpec {
 }
 
 pub(crate) struct ModelRequest {
+    pub(crate) brain_root: Option<PathBuf>,
     pub(crate) system: String,
     pub(crate) history: Vec<(String, String)>,
     pub(crate) text: String,
@@ -887,7 +888,7 @@ impl PersonaStore {
     /// text-only `call_model`; with one, each model turn may request tool
     /// calls, which run in-process and feed back as `role: "tool"` messages
     /// until the model answers in plain text or the round budget runs out.
-    async fn run_with_tools(
+    pub(super) async fn run_with_tools(
         &self,
         client: AichatClient,
         prepared: ModelRequest,
@@ -928,6 +929,7 @@ impl PersonaStore {
         let session = format!("persona:{}:{}", spec.key, spec.request_id);
         let mut requested: u32 = 0;
         let mut returned: u32 = 0;
+        let mut previous_searches = Vec::new();
         for _round in 0..local_tools::MAX_TOOL_ROUNDS {
             if *cancel.borrow() {
                 return (Err("已取消".into()), requested, returned);
@@ -964,6 +966,7 @@ impl PersonaStore {
                 }))
                 .collect::<Vec<_>>());
             messages.push(assistant);
+            let mut searches = Vec::new();
             for call in &turn.tool_calls {
                 if *cancel.borrow() {
                     return (Err("已取消".into()), requested, returned);
@@ -971,20 +974,53 @@ impl PersonaStore {
                 requested += 1;
                 let args: Value =
                     serde_json::from_str(call.arguments.trim()).unwrap_or_else(|_| json!({}));
-                let output = env.execute(&call.name, &args, &session).await;
+                let output = env
+                    .execute(&call.name, &args, &session, prepared.brain_root.as_ref())
+                    .await;
                 returned += 1;
+                if call.name == "grep_files" {
+                    searches.push((args, output.clone()));
+                }
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "content": output,
                 }));
             }
+            if searches.len() == turn.tool_calls.len() && searches == previous_searches {
+                break;
+            }
+            previous_searches = if searches.len() == turn.tool_calls.len() {
+                searches
+            } else {
+                Vec::new()
+            };
         }
-        (
-            Err("工具调用轮次已达上限，请缩小任务范围后重试。".into()),
-            requested,
-            returned,
+        // The final tool results still need a model turn. Preserve the full
+        // transcript, but do not advertise or execute any further tools.
+        messages[0]["content"] = json!(format!(
+            "{}\n工具检索已结束。请直接回答用户最初的问题，仅使用已有资料和工具结果。引用查到的来源和日期；资料不足时说明缺少什么。不要请求更多工具或声称未执行的操作已经完成。",
+            prepared.system
+        ));
+        self.update_output(spec, "");
+        let mut output = |text: &str| self.update_output(spec, text);
+        let answer = call_model_turn(
+            client,
+            prepared.model,
+            messages,
+            None,
+            cancel,
+            Some(&mut output),
         )
+        .await
+        .and_then(|turn| {
+            if turn.tool_stop || !turn.tool_calls.is_empty() || turn.content.trim().is_empty() {
+                Err("检索已结束，但模型没有根据已有资料生成回答。".into())
+            } else {
+                Ok(turn.content)
+            }
+        });
+        (answer, requested, returned)
     }
 
     /// Node gates the channel digest on the question text only
@@ -1061,6 +1097,9 @@ impl PersonaStore {
         let mut system = format!(
             "{IDENTITY_RULES}\n当前分身 ID：{persona_id}\n{tool_rules}\n{prompt}\n较早对话摘要：\n{summary}\n同账号其他分身：{peers}"
         );
+        if self.tools_env.get().is_some() && !root.is_empty() {
+            system.push_str("\n需要从第二大脑查资料时，先用 grep_files 搜索相关主题或专有名词，相对路径以本轮绑定的大脑为起点。对于 Wiki 的近期更新，优先查 _wiki/log.md 的日期和主题，再到 _wiki 内核对相关页面；请区分文档更新日期和产品发布日期。");
+        }
         if !knowledge.is_empty() {
             system.push_str("\n# AGENTS.md\n");
             system.push_str(&knowledge);
@@ -1070,6 +1109,7 @@ impl PersonaStore {
             system.push_str(digest);
         }
         Some(ModelRequest {
+            brain_root: (!root.is_empty()).then(|| PathBuf::from(root)),
             system,
             history,
             text: spec.text.clone(),

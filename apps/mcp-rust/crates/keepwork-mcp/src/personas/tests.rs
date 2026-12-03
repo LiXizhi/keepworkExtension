@@ -3,6 +3,61 @@
 use super::*;
 use super::{model::*, naming::*, store::*, util::*, view::*};
 
+#[tokio::test]
+async fn brain_search_answers_after_repeated_search_or_last_tool_round() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let brain = dir.join("team");
+    std::fs::create_dir_all(brain.join("_wiki")).unwrap();
+    std::fs::write(brain.join("_wiki/log.md"), "帕拉卡更新 fixture").unwrap();
+    let store = PersonaStore::open(dir.join("personas"));
+    store.attach_tools(Arc::new(LocalToolEnv {
+        port: 8089,
+        root: dir.join("other"),
+        started_at: String::new(),
+        require_auth: false,
+        shell: Arc::new(crate::shell::ShellRunner::default()),
+    }));
+    let spec = RunSpec {
+        key: "fixture".into(),
+        owner: "owner".into(),
+        id: "agent".into(),
+        request_id: "request".into(),
+        text: "想知道最近帕拉卡更新了哪些内容".into(),
+        context_mode: "conversation".into(),
+    };
+    let client: AichatClient = serde_json::from_value(json!({
+        "url":"", "token":"fixture", "baseURL":"", "seenAt":0
+    }))
+    .unwrap();
+    for (model, expected) in [("repeat", 2), ("distinct", local_tools::MAX_TOOL_ROUNDS)] {
+        let prepared = ModelRequest {
+            brain_root: Some(brain.clone()),
+            system: "system".into(),
+            history: vec![],
+            text: spec.text.clone(),
+            model: model.into(),
+        };
+        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+        let (answer, requested, returned) = MODEL_FIXTURE.scope(|payload| {
+            let transcript = payload["messages"].as_array().unwrap();
+            let count = transcript.iter().filter(|m| m["role"] == "tool").count();
+            if payload.get("localTools").is_some() {
+                assert!(count < local_tools::MAX_TOOL_ROUNDS);
+                let pattern = if payload["model"] == "repeat" {"帕拉卡".into()} else {format!("帕拉卡|round{count}")};
+                return json!({"choices":[{"message":{"tool_calls":[{
+                    "id":format!("call-{count}"), "function":{"name":"grep_files",
+                    "arguments":json!({"pattern":pattern,"path":"_wiki/log.md"}).to_string()}
+                }]}}]});
+            }
+            assert!(transcript.last().unwrap()["content"].as_str().unwrap().contains("帕拉卡更新 fixture"));
+            json!({"result":"根据 _wiki/log.md，帕拉卡更新 fixture。"})
+        }, store.run_with_tools(client.clone(), prepared, &spec, &mut cancel)).await;
+        assert!(answer.unwrap().contains("_wiki/log.md"));
+        assert_eq!((requested, returned), (expected as u32, expected as u32));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn streamed_output_never_becomes_history_or_a_success_receipt_until_finished() {
     let dir = std::env::temp_dir().join(format!("kp-persona-output-{}", uuid::Uuid::new_v4()));

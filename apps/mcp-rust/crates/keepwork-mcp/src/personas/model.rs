@@ -4,6 +4,11 @@
 use super::*;
 use super::{naming::*, store::*};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static MODEL_FIXTURE: fn(&Value) -> Value;
+}
+
 /// Prompt/model pair for messaging auto answers (`personaLookup` equivalent).
 pub(crate) struct ModelReply {
     pub(crate) name: String,
@@ -44,6 +49,7 @@ pub(crate) async fn keepwork_answer(
     model: String,
 ) -> Result<String, String> {
     let prepared = ModelRequest {
+        brain_root: None,
         system,
         history,
         text,
@@ -102,6 +108,10 @@ async fn post_model(
     let url = keepwork_chat_url(&client.base_url)?;
     let token = client.token;
     let payload = model_payload(model, messages, tools);
+    #[cfg(test)]
+    if let Ok(body) = MODEL_FIXTURE.try_with(|reply| reply(&payload)) {
+        return Ok(("application/json".into(), body.to_string()));
+    }
     let payload = payload.to_string();
     let request = async move {
         let http = reqwest::Client::builder()

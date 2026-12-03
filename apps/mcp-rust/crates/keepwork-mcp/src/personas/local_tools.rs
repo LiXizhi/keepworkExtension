@@ -53,7 +53,7 @@ impl LocalToolEnv {
                 "type": "function",
                 "function": {
                     "name": "grep_files",
-                    "description": "在工作区内按正则搜索文件内容（只读）。pattern 为正则，path 省略时搜索工作区根目录。",
+                    "description": "按正则搜索本地文件内容（只读）。省略 path 时搜索当前分身绑定的第二大脑；未绑定时搜索工作区。相对路径以该目录为起点。",
                     "parameters": {
                         "$schema": "http://json-schema.org/draft-07/schema#",
                         "type": "object",
@@ -104,7 +104,13 @@ impl LocalToolEnv {
 
     /// Executes one tool call and returns the text the model should see.
     /// Failures come back as text so the model can react within the loop.
-    pub(crate) async fn execute(&self, name: &str, args: &Value, session: &str) -> String {
+    pub(crate) async fn execute(
+        &self,
+        name: &str,
+        args: &Value,
+        session: &str,
+        brain_root: Option<&PathBuf>,
+    ) -> String {
         let allowed = matches!(
             name,
             "run_terminal" | "grep_files" | "web_search" | "fetch_url"
@@ -119,7 +125,11 @@ impl LocalToolEnv {
         }
         let ctx = ToolContext {
             port: self.port,
-            root: &self.root,
+            root: if name == "grep_files" {
+                brain_root.unwrap_or(&self.root)
+            } else {
+                &self.root
+            },
             started_at: &self.started_at,
             require_auth: self.require_auth,
             session,
@@ -205,6 +215,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grep_uses_run_brain_for_default_and_relative_searches() {
+        let base = std::env::temp_dir().join(format!("persona-grep-{}", uuid::Uuid::new_v4()));
+        let workspace = base.join("workspace");
+        let brain = base.join("brain");
+        for (dir, marker) in [(&workspace, "workspace"), (&brain, "brain")] {
+            std::fs::create_dir_all(dir.join("notes")).unwrap();
+            std::fs::write(dir.join("notes/test.md"), format!("marker:{marker}")).unwrap();
+        }
+        let env = LocalToolEnv {
+            port: 8089,
+            root: workspace,
+            started_at: String::new(),
+            require_auth: false,
+            shell: Arc::new(ShellRunner::default()),
+        };
+        for args in [
+            json!({"pattern":"marker:"}),
+            json!({"pattern":"marker:", "path":"notes"}),
+        ] {
+            let result = env.execute("grep_files", &args, "s", Some(&brain)).await;
+            assert!(result.contains("marker:brain"), "{result}");
+            assert!(!result.contains("marker:workspace"), "{result}");
+            let fallback = env.execute("grep_files", &args, "s", None).await;
+            assert!(fallback.contains("marker:workspace"), "{fallback}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
     async fn execute_blocks_disallowed_tools() {
         let env = LocalToolEnv {
             port: 8089,
@@ -213,7 +252,7 @@ mod tests {
             require_auth: false,
             shell: Arc::new(ShellRunner::default()),
         };
-        let text = env.execute("mcp_status", &json!({}), "s").await;
+        let text = env.execute("mcp_status", &json!({}), "s", None).await;
         assert!(text.contains("mcp_status"));
     }
 
@@ -227,7 +266,7 @@ mod tests {
             shell: Arc::new(ShellRunner::default()),
         };
         let text = env
-            .execute("run_terminal", &json!({"command": "ls"}), "s")
+            .execute("run_terminal", &json!({"command": "ls"}), "s", None)
             .await;
         assert!(text.contains("dws"));
     }
