@@ -242,10 +242,12 @@ impl RemoteVoice {
         let inner = self.inner.lock().unwrap();
         let snapshot = &inner.snapshot;
         let state = match snapshot.state.as_str() {
-            _ if inner.native.as_deref().is_some_and(NativeInput::is_armed) => "connected",
+            // Input guards stay armed across a Windows link loss so a key can wake
+            // the remote. Only a live session phase may report a connected toolbar.
             "scanning" => "searching",
             "connecting" | "preparing-microphone" => "connecting",
             "reconnecting" | "sleeping" | "stopping" => "reconnecting",
+            _ if snapshot.running && inner.native.as_deref().is_some_and(NativeInput::is_armed) => "connected",
             "waiting-selection" if snapshot.running => "searching",
             _ if Self::toolbar_has_choices(&inner) => "select",
             _ => "idle",
@@ -1419,6 +1421,39 @@ mod tests {
             inner.cancel = Some(cancel);
         }
         (voice, stopped, profile)
+    }
+
+    #[test]
+    fn toolbar_never_reports_a_disconnected_or_stopping_session_as_connected() {
+        let (voice, _stopped, profile) = active_voice_before_sleep(true);
+        let native = Arc::new(NativeInput::new().unwrap());
+        native.enable_remote_buttons().unwrap();
+        native.start().unwrap();
+        voice.inner.lock().unwrap().native = Some(native);
+        voice.update(1, "ready", "", None);
+        assert_eq!(voice.toolbar_status().state, "connected");
+
+        // Windows retains the input guards while the BLE link is down so a
+        // button press can wake the remote. Input readiness is not link health.
+        voice.update(1, "reconnecting", "遥控器蓝牙已断开。", None);
+        assert!(voice.inner.lock().unwrap().native.as_deref().is_some_and(NativeInput::is_armed));
+        assert_eq!(voice.toolbar_status().state, "reconnecting");
+        assert_eq!(voice.snapshot().state, "reconnecting");
+
+        voice.update(1, "ready", "", None);
+        assert_eq!(voice.toolbar_status().state, "connected");
+        voice.power_changed(true);
+        assert_eq!(voice.toolbar_status().state, "reconnecting");
+        voice.power_changed(false);
+        assert_eq!(voice.toolbar_status().state, "reconnecting");
+
+        voice.stop();
+        assert_eq!(voice.toolbar_status().state, "reconnecting");
+        voice.finish(1, None);
+        assert_eq!(voice.toolbar_status().state, "idle");
+        assert_eq!(voice.snapshot().state, "stopped");
+        drop(voice);
+        std::fs::remove_dir_all(profile).unwrap();
     }
 
     #[test]

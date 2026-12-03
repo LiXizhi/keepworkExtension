@@ -337,15 +337,16 @@ for (const implementation of ["typescript", "rust-init-script"]) {
     };
   }
 
-  test(`${implementation}: an OS-connected remote can start voice input directly from the popover`, async () => {
+  test(`${implementation}: an idle remote can start voice input despite a stale OS connection report`, async () => {
     let finishStart;
     const start = new Promise(resolve => { finishStart = resolve; });
     const { bar, trigger, status, connect, detail, refresh, connectionCalls, menuCalls } =
       await openRemotePopover(true, () => start);
+    assert.equal(trigger.dataset.state, "disconnected");
     assert.equal(connect.textContent, "连接遥控器");
     assert.equal(connect.hidden, false);
-    assert.equal(bar.element(".classroom-device-action").hidden, false);
-    assert.equal(bar.element(".classroom-device-settings").hidden, true);
+    assert.equal(bar.element(".classroom-device-action").hidden, true);
+    assert.equal(bar.element(".classroom-device-settings").hidden, false);
     bar.fire(connect, "click");
     assert.ok(connect.hidden || connect.disabled);
     assert.match(detail.textContent, /搜索|查找|连接|扫描/);
@@ -377,6 +378,48 @@ for (const implementation of ["typescript", "rust-init-script"]) {
     await flush();
     assert.deepEqual(menuCalls(), [{ id: "remote-voice" }]);
     assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  });
+
+  test(`${implementation}: live remote disconnection overrides a stale OS connection report`, async () => {
+    const { bar, trigger, status, detail, refresh, menuCalls } =
+      await openRemotePopover(true, () => assert.fail("a disconnected session must not connect without a click"));
+    status.remoteVoice = { state: "connected", devices: [], error: "" };
+    await refresh();
+    assert.equal(trigger.dataset.state, "connected");
+    const panel = bar.element(".classroom-device-action");
+    assert.equal(panel.hidden, false);
+    bar.fire(panel, "click");
+    await flush();
+    assert.deepEqual(menuCalls(), [{ id: "remote-voice" }]);
+
+    status.remoteVoice = { state: "reconnecting", devices: [], error: "遥控器蓝牙已断开。" };
+    bar.fire(trigger, "click");
+    await flush();
+    assert.equal(trigger.dataset.state, "disconnected");
+    assert.equal(trigger.title, "小米语音遥控器：未连接");
+    assert.equal(detail.textContent, "正在恢复遥控器连接…");
+    assert.equal(bar.element(".classroom-device-action").hidden, true);
+    assert.equal(bar.element(".classroom-device-status-names").textContent, "");
+    assert.equal(bar.element(".classroom-device-action-error").textContent, "遥控器蓝牙已断开。");
+
+    status.remoteVoice = { state: "idle", devices: [], error: "" };
+    await refresh();
+    assert.equal(trigger.dataset.state, "disconnected");
+    assert.equal(detail.textContent, "蓝牙未连接");
+    const settings = bar.element(".classroom-device-settings");
+    assert.equal(settings.hidden, false);
+    bar.fire(settings, "click");
+    await flush();
+    assert.deepEqual(menuCalls(), [{ id: "remote-voice" }, { id: "remote-voice" }]);
+
+    status.remoteVoice = { state: "connected", devices: [], error: "" };
+    await refresh();
+    bar.fire(trigger, "click");
+    await flush();
+    assert.equal(trigger.dataset.state, "connected");
+    assert.equal(detail.textContent, "遥控器已就绪");
+    assert.equal(bar.element(".classroom-device-status-names").textContent, "Xiaomi RC003");
+    bar.fire(bar.window, "pagehide");
   });
 
   test(`${implementation}: remote discovery presents a choice and shows failures without a panel`, async () => {

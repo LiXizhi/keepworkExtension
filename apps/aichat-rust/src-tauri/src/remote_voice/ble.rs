@@ -6,8 +6,10 @@ use super::buttons::directions::bumi_robot_is_connected;
 use super::{asr, cancelled, RecordingFeedback, RecordingFocus, RecordingPhase, RecordingTarget, RemoteVoice, VoiceConfig, VoiceDevice, VoiceTarget};
 use btleplug::api::{
     Central, CentralEvent, CentralState, Characteristic, Manager as _, Peripheral as _,
-    RetrievePeripheralsOptions, ScanFilter, Service, ValueNotification, WriteType,
+    RetrievePeripheralsOptions, ScanFilter, Service, ValueNotification,
 };
+#[cfg(not(target_os = "windows"))]
+use btleplug::api::WriteType;
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures_util::{future::pending, Stream, StreamExt};
 use std::collections::BTreeSet;
@@ -520,6 +522,9 @@ pub(super) async fn run(
             service.disarm(generation);
             // No audio request survives this attempt. Release this client's
             // GATT subscriptions, never OS pairing or another app's connection.
+            // The custom Windows session releases its own subscriptions before
+            // closing. btleplug releases its independently owned device below.
+            #[cfg(not(target_os = "windows"))]
             for ch in peripheral
                 .characteristics()
                 .iter()
@@ -823,14 +828,16 @@ async fn within<T>(
 /// owned by a WinRT session that reads the system GATT cache and survives link loss;
 /// elsewhere btleplug owns a connection that is rebuilt after every disconnect.
 enum Transport<'a> {
+    #[cfg(not(target_os = "windows"))]
     Ble(&'a Peripheral),
     #[cfg(target_os = "windows")]
-    Windows(&'a session::Session),
+    Windows(&'a mut session::Session),
 }
 impl Transport<'_> {
     /// Windows keeps the session while the remote drops its link between key presses.
     fn keeps_session_across_link_loss(&self) -> bool {
         match self {
+            #[cfg(not(target_os = "windows"))]
             Self::Ble(_) => false,
             #[cfg(target_os = "windows")]
             Self::Windows(_) => true,
@@ -838,20 +845,36 @@ impl Transport<'_> {
     }
     async fn subscribe(&self, characteristic: &Characteristic, cancel: &watch::Receiver<bool>) -> Result<(), Failure> {
         match self {
+            #[cfg(not(target_os = "windows"))]
             Self::Ble(peripheral) => operation(cancel, peripheral.subscribe(characteristic), 5).await,
             #[cfg(target_os = "windows")]
             Self::Windows(session) => within(cancel, 5, session.subscribe(characteristic.uuid)).await,
         }
     }
-    async fn is_connected(&self, cancel: &watch::Receiver<bool>) -> Result<bool, Failure> {
+    async fn disconnect(&mut self) {
         match self {
+            #[cfg(not(target_os = "windows"))]
+            Self::Ble(peripheral) => {
+                let _ = timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+            }
+            #[cfg(target_os = "windows")]
+            Self::Windows(session) => {
+                let _ = timeout(Duration::from_secs(3), session.disconnect()).await;
+                session.close();
+            }
+        }
+    }
+    async fn is_connected(&self, #[cfg_attr(target_os = "windows", allow(unused))] cancel: &watch::Receiver<bool>) -> Result<bool, Failure> {
+        match self {
+            #[cfg(not(target_os = "windows"))]
             Self::Ble(peripheral) => operation(cancel, peripheral.is_connected(), 3).await,
             #[cfg(target_os = "windows")]
             Self::Windows(session) => Ok(session.link_connected()),
         }
     }
-    async fn notifications(&self, cancel: &watch::Receiver<bool>) -> Result<Pin<Box<dyn Stream<Item = ValueNotification> + Send>>, Failure> {
+    async fn notifications(&self, #[cfg_attr(target_os = "windows", allow(unused))] cancel: &watch::Receiver<bool>) -> Result<Pin<Box<dyn Stream<Item = ValueNotification> + Send>>, Failure> {
         match self {
+            #[cfg(not(target_os = "windows"))]
             Self::Ble(peripheral) => operation(cancel, peripheral.notifications(), 5).await,
             #[cfg(target_os = "windows")]
             Self::Windows(session) => Ok(session.notifications()),
@@ -861,6 +884,7 @@ impl Transport<'_> {
     /// links it does not own; elsewhere this returns at once.
     async fn wait_for_link(&self, cancel: watch::Receiver<bool>) -> Result<(), Failure> {
         match self {
+            #[cfg(not(target_os = "windows"))]
             Self::Ble(_) => Ok(()),
             #[cfg(target_os = "windows")]
             Self::Windows(session) => {
@@ -882,6 +906,7 @@ async fn write(
     cancel: &watch::Receiver<bool>,
 ) -> Result<(), Failure> {
     match transport {
+        #[cfg(not(target_os = "windows"))]
         Transport::Ble(peripheral) => operation(cancel, peripheral.write(tx, data, WriteType::WithResponse), 5).await,
         #[cfg(target_os = "windows")]
         Transport::Windows(session) => within(cancel, 5, session.write(tx.uuid, data)).await,
@@ -973,7 +998,7 @@ async fn connection(
         (peripheral.services(), peripheral.characteristics(), None)
     };
     #[cfg(target_os = "windows")]
-    let (windows_session, services, chars, note) = {
+    let (mut windows_session, services, chars, note) = {
         let opened = with_idle_buttons(service, generation, session::open(wake::address(&device_id))).await?;
         timings.connect = opened.open;
         timings.services = opened.discovery;
@@ -986,10 +1011,11 @@ async fn connection(
         missing_atvv(chars.is_empty(), known)
     })?;
     #[cfg(not(target_os = "windows"))]
-    let transport = Transport::Ble(peripheral);
+    let mut transport = Transport::Ble(peripheral);
     #[cfg(target_os = "windows")]
-    let transport = Transport::Windows(windows_session.as_ref().expect("complete ATVV channels open a session"));
+    let mut transport = Transport::Windows(windows_session.as_mut().expect("complete ATVV channels open a session"));
 
+    let result = async {
     // Subscribe and negotiate. A Windows remote may bring its link up only briefly per
     // key press, so wait for such a window and repeat the handshake at the next one.
     let mut short_links = 0u32;
@@ -1099,6 +1125,7 @@ async fn connection(
     let mut link: Option<watch::Receiver<bool>> = match &transport {
         #[cfg(target_os = "windows")]
         Transport::Windows(session) => Some(session.receiver()),
+        #[cfg(not(target_os = "windows"))]
         _ => None,
     };
     loop {
@@ -1415,6 +1442,9 @@ async fn connection(
             }
         }
     }
+    }.await;
+    transport.disconnect().await;
+    result
 }
 
 #[cfg(test)]

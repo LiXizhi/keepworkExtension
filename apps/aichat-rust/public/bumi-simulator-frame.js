@@ -32,11 +32,24 @@
   });
   let simulator;
   let footsteps;
+  const cloudLayoutReplies = new Map();
+  function finishCloudSave(requestId, localSaved) {
+    const pending = cloudLayoutReplies.get(requestId);
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    cloudLayoutReplies.delete(requestId);
+    notify("cloud-layout-result", { requestId, ...pending.reply, localSaved });
+  }
   try {
     simulator = window.mountClassroomSimulator(mount, "english", dismissRemoteMenu, playGreeting, {
       savedLayout,
-      onLayoutChange: (layout, calibrationId) => notify("layout-save", { layout: JSON.stringify(layout), calibrationId }),
-      onCalibrationChange: (active, saved, syncId, error) => notify("calibration-active", { active, saved, syncId, error }),
+      onLayoutChange: (layout, calibrationId, cloudRequestId) => notify("layout-save", {
+        layout: JSON.stringify(layout), calibrationId, cloudRequestId,
+      }),
+      onEditingChange: active => notify("layout-editing", { active }),
+      onCalibrationChange: (active, saved, syncId, error) => notify("calibration-active", {
+        active, saved, syncId, error, baselineSaved: saved && Boolean(simulator?.layoutState.layout.twinBaseline),
+      }),
       onCameraRequest: request => notify("camera-request", request),
       onCameraCancel: requestId => notify("camera-cancel", { requestId }),
       onFootstep: () => footsteps?.play(),
@@ -170,17 +183,30 @@
       }
     } else if (message?.bumiSimulator === "layout-save-result") {
       simulator.setLayoutSaveResult(message.saved === true, message.calibrationId);
+      finishCloudSave(message.cloudRequestId, message.saved === true);
     } else if (message?.bumiSimulator === "camera-result") {
       simulator.cameraResult(message);
     } else if (message?.bumiSimulator === "sync-start") {
       const room = simulator.beginSync(message.syncId);
-      notify("sync-ready", { syncId: message.syncId, room });
+      notify("sync-ready", { syncId: message.syncId, ...simulator.layoutState, room });
     } else if (message?.bumiSimulator === "sync-apply") {
-      simulator.applySync(message.syncId, message.pose);
+      simulator.applySync(message.syncId, message.pose, message.twinBaseline);
     } else if (message?.bumiSimulator === "calibration-cancel") {
       simulator.cancelCalibration(message.syncId);
     } else if (simulator.editingLayout || simulator.calibrating) {
+      if (message?.bumiSimulator === "cloud-layout-load") {
+        notify("cloud-layout-result", { requestId: message.requestId, ok: false, error: '请先完成当前布置或校准。' });
+      }
       return;
+    } else if (message?.bumiSimulator === "cloud-layout-load") {
+      const requestId = message.requestId;
+      const result = simulator.applyCloudLayout(message.layout, requestId);
+      if (result.ok && Number.isSafeInteger(requestId) && requestId > 0 && !cloudLayoutReplies.has(requestId)) {
+        const timer = window.setTimeout(() => finishCloudSave(requestId, false), 4000);
+        cloudLayoutReplies.set(requestId, { reply: result, timer });
+      } else {
+        notify("cloud-layout-result", { requestId, ...result, ...(result.ok && { localSaved: false }) });
+      }
     } else if (message?.bumiSimulator === "remote-state" && remote) {
       applyRemoteState(message);
     } else if (message?.bumiSimulator === "key" && remote && arrowOffsets.has(message.code)) {
@@ -200,6 +226,7 @@
 
   function handleKey(event) {
     if (!event.isTrusted) return;
+    const typing = event.target instanceof Element && event.target.closest("input,textarea,select,[contenteditable]");
     if (simulator.calibrating) {
       if (event.type === "keydown" && event.key === "Escape") {
         event.preventDefault();
@@ -213,6 +240,13 @@
         event.preventDefault();
         event.stopImmediatePropagation();
       }
+      return;
+    }
+    if (event.type === "keydown" && event.code === "KeyB" && !typing &&
+        !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      notify("baseline-request");
       return;
     }
     if (remote && (arrowOffsets.has(event.code) || event.key === "Enter")) {
@@ -240,9 +274,12 @@
   document.addEventListener("visibilitychange", () => { if (document.hidden) simulator?.stopInput(); });
   window.addEventListener("pagehide", () => {
     greeting.pause();
+    for (const { timer } of cloudLayoutReplies.values()) window.clearTimeout(timer);
+    cloudLayoutReplies.clear();
     simulator.dispose();
     footsteps?.dispose();
     simulator = undefined;
   }, { once: true });
   notify("ready");
+  notify("layout-state", simulator.layoutState);
 })();

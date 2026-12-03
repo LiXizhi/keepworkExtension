@@ -4,6 +4,7 @@ description = "Allows the trusted Keepwork main, pet and updates windows to use 
 commands.allow = [
   "desktop_browser_surface",
   "desktop_bumi_classroom",
+  "bumi_classroom_layout_result",
   "desktop_page_connection_status",
   "desktop_retry_page_connection",
   "desktop_page_connection_attempt",
@@ -71,4 +72,4 @@ commands.allow = ["bumi_control", "bumi_remote_input", "bumi_voice_input", "bumi
 [[permission]]
 identifier = "allow-bumi-classroom"
 description = "Allows the bundled virtual classroom to handle simulator inputs, capture the TV image and close its window."
-commands.allow = ["bumi_simulator_close", "bumi_simulator_locate", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_remote_input"]
+commands.allow = ["bumi_simulator_close", "bumi_simulator_layout", "bumi_simulator_locate", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_remote_input"]

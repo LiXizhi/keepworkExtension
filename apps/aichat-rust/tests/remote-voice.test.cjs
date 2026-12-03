@@ -157,10 +157,11 @@ test("remote pairing guide highlights Home + Menu consistently across SVG, hotsp
   assert.match(script, /home:\s*\{[^}]*菜单键（三条横线图标）[^}]*tone:\s*"pairing"/);
   assert.match(script, /menu:\s*\{[^}]*主页键（小房子图标）[^}]*tone:\s*"pairing"/);
   assert.doesNotMatch(script, /tv:\s*\{[^}]*(?:配对|tone:\s*"pairing")/);
+  assert.match(script, /tv:\s*\{[^}]*Windows[^}]*临时隐藏桌宠[^}]*tone:\s*"primary"/);
+  assert.match(script, /menu:\s*\{[^}]*小布米[^}]*tone:\s*"pairing"/);
   assert.doesNotMatch(script, /与 TV 同时长按/);
 
   assert.match(css, /\.hotspot-home:hover[\s\S]*\.hotspot-menu:hover[\s\S]*border-color:\s*var\(--alert\)/);
-  assert.doesNotMatch(css, /\.hotspot-tv:(?:hover|focus-visible)|\.hotspot-tv\.is-active/);
 });
 
 test("remote-voice and updates windows follow desktop theme instead of OS dark mode", () => {

@@ -29,13 +29,16 @@
 !macroend
 
 Function .onInstFailed
+  Var /GLOBAL KeepworkInstallerHelperReady
+  StrCpy $KeepworkInstallerHelperReady ""
   !insertmacro KEEPWORK_RECORD_UPDATE_RESULT "failed"
 FunctionEnd
 
 ; A new installer/uninstaller process owns its own variables and $PLUGINSDIR.
 ; Never overwrite the helper after it has run: its image (or an antivirus scan)
 ; may still hold the file even after nsExec reports that the process exited.
-Var KeepworkInstallerHelperReady
+; Declare the variable once in .onInstFailed; an unused helper macro or function
+; is a warning under /WX when a build expands only post-install hooks.
 !macro KEEPWORK_PREPARE_INSTALLER_HELPER
   InitPluginsDir
   ${If} $KeepworkInstallerHelperReady != "1"

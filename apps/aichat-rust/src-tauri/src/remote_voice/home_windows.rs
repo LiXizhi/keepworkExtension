@@ -1,4 +1,4 @@
-//! Observe RC003 Home and Menu on Tao's existing Raw Input target (or a private
+//! Observe RC003 Home, TV and Menu on Tao's existing Raw Input target (or a private
 //! message-only Raw Input window in the standalone companion). Windows permits
 //! only one registered raw keyboard target per process. Always chain Tao's handler.
 use super::buttons::{record_activity, ButtonStatus};
@@ -17,8 +17,8 @@ use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_APPS, VK_BROWSER_BACK, VK_DOWN, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-    VK_RIGHT, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    GetAsyncKeyState, VK_APPS, VK_BROWSER_BACK, VK_DOWN, VK_ESCAPE, VK_HOME, VK_LEFT, VK_OEM_3,
+    VK_RETURN, VK_RIGHT, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows_sys::Win32::UI::Input::*;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -52,6 +52,7 @@ pub(super) fn is_suppressed_remote_vk(vk: u16) -> bool {
     matches!(
         vk,
         VK_APPS
+            | VK_OEM_3
             | VK_HOME
             | VK_ESCAPE
             | VK_LEFT
@@ -75,7 +76,7 @@ fn pressed_remote_keys(held: impl Fn(u16) -> bool) -> Vec<String> {
         keys.push("back".into());
     }
     for (vk, key) in [
-        (VK_HOME, "home"), (VK_APPS, "menu"),
+        (VK_HOME, "home"), (VK_APPS, "menu"), (VK_OEM_3, "tv"),
         (VK_UP, "up"), (VK_DOWN, "down"), (VK_LEFT, "left"), (VK_RIGHT, "right"),
         (VK_RETURN, "ok"),
     ] {
@@ -333,14 +334,18 @@ impl RemotePresses {
         if !self.has_handle(device) {
             return false;
         }
-        let capture_owns_menu = is_observed_remote_vk(key) && self.visual_edge(key, release);
-        self.tap_edge(key, release, now, capture_owns_menu)
+        if is_observed_remote_vk(key) {
+            self.visual_edge(key, release);
+        }
+        self.tap_edge(key, release, now)
     }
 
-    fn tap_edge(&mut self, key: u16, release: bool, now: Instant, capture_owns_menu: bool) -> bool {
+    fn tap_edge(&mut self, key: u16, release: bool, now: Instant) -> bool {
         let (button, slot) = match key {
             VK_HOME => (RemoteButton::Home, &mut self.home),
-            VK_APPS => (RemoteButton::Clear, &mut self.clear),
+            // Windows translates the RC003 TV key (HID usage 0x35) to VK_OEM_3.
+            // Menu remains reserved for Bumi and Home+Menu pairing.
+            VK_OEM_3 => (RemoteButton::Clear, &mut self.clear),
             _ => return false,
         };
         if slot.await_release {
@@ -363,9 +368,7 @@ impl RemotePresses {
             }
         } else if slot.down.is_none() {
             slot.down = Some(now);
-            // Latch ownership on the make edge. Closing Bumi while Menu is
-            // held must not deliver the break to dictation as a Clear tap.
-            slot.discard = self.demo_mode || (key == VK_APPS && capture_owns_menu);
+            slot.discard = self.demo_mode;
         }
         button == RemoteButton::Clear
     }
@@ -431,12 +434,12 @@ impl RemotePresses {
                 supported: true,
                 ready: !self.clear.await_release,
                 home_ready: !self.home.await_release,
-                clear_key: "菜单键".into(),
+                clear_key: "TV 键".into(),
                 device: label.clone(),
                 error: if self.clear.await_release {
-                    "启动时菜单键尚未释放，请先松开菜单键，再重新短按。".into()
+                    "启动时 TV 键尚未释放，请先松开 TV 键，再重新短按。".into()
                 } else if self.expired_clear {
-                    "清空按键等待过久，已丢弃这次操作；请确认光标后重新短按菜单键。".into()
+                    "清空按键等待过久，已丢弃这次操作；请确认光标后重新短按 TV 键。".into()
                 } else {
                     String::new()
                 },
@@ -445,18 +448,18 @@ impl RemotePresses {
                 supported: true,
                 ready: false,
                 home_ready: false,
-                clear_key: "菜单键".into(),
+                clear_key: "TV 键".into(),
                 device: String::new(),
-                error: "未找到唯一的 RC003 蓝牙键盘，菜单清空键暂不可用；可说“清除提示词”。"
+                error: "未找到唯一的 RC003 蓝牙键盘，TV 清空键暂不可用；可说“清除提示词”。"
                     .into(),
             },
             SourceChoice::Ambiguous => ButtonStatus {
                 supported: true,
                 ready: false,
                 home_ready: false,
-                clear_key: "菜单键".into(),
+                clear_key: "TV 键".into(),
                 device: String::new(),
-                error: "发现多个遥控器键盘来源，已停用菜单清空键；请只连接一只遥控器，或说“清除提示词”。"
+                error: "发现多个遥控器键盘来源，已停用 TV 清空键；请只连接一只遥控器，或说“清除提示词”。"
                     .into(),
             },
         }
@@ -600,7 +603,7 @@ fn discover_source() -> SourceChoice {
 
 fn refresh_source(presses: &mut RemotePresses) {
     let home_held = unsafe { GetAsyncKeyState(VK_HOME.into()) < 0 };
-    let clear_held = unsafe { GetAsyncKeyState(VK_APPS.into()) < 0 };
+    let clear_held = unsafe { GetAsyncKeyState(VK_OEM_3.into()) < 0 };
     if presses.select(discover_source(), home_held, clear_held) {
         clear_menu_suppression();
     }
@@ -861,7 +864,7 @@ impl HomeListener {
                 supported: true,
                 ready: false,
                 home_ready: false,
-                clear_key: "菜单键".into(),
+                clear_key: "TV 键".into(),
                 device: String::new(),
                 error: "遥控器按键状态不可用".into(),
             })
@@ -912,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn only_distinct_short_home_and_menu_presses_on_the_selected_remote_fire() {
+    fn only_distinct_short_home_and_tv_presses_on_the_selected_remote_fire() {
         let now = Instant::now();
         let mut presses = RemotePresses::default();
         presses.select(unique(11), true, true);
@@ -924,15 +927,20 @@ mod tests {
         assert!(presses.status().home_ready);
         assert!(!presses.status().ready);
 
-        presses.edge(11, VK_APPS, false, now); // held during activation
-        presses.edge(11, VK_APPS, true, now);
+        presses.edge(11, VK_OEM_3, false, now); // held during activation
+        presses.edge(11, VK_OEM_3, true, now);
         assert!(presses.status().ready);
+
+        // Menu belongs to Bumi and pairing, including on the selected remote.
+        presses.edge(11, VK_APPS, false, now);
+        presses.edge(11, VK_APPS, true, now);
+        assert!(!presses.poll(RemoteButton::Clear, now));
 
         // Other keyboards and unrelated keys never queue actions.
         presses.edge(12, VK_HOME, false, now);
         presses.edge(12, VK_HOME, true, now);
-        presses.edge(12, VK_APPS, false, now);
-        presses.edge(12, VK_APPS, true, now);
+        presses.edge(12, VK_OEM_3, false, now);
+        presses.edge(12, VK_OEM_3, true, now);
         presses.edge(11, 0xf1, false, now);
         presses.edge(11, 0xf1, true, now);
         assert!(!presses.poll(RemoteButton::Home, now));
@@ -949,37 +957,37 @@ mod tests {
         assert!(!presses.poll(RemoteButton::Home, now));
 
         for _ in 0..2 {
-            presses.edge(11, VK_APPS, false, now);
-            presses.edge(11, VK_APPS, false, now);
-            presses.edge(11, VK_APPS, true, now);
+            presses.edge(11, VK_OEM_3, false, now);
+            presses.edge(11, VK_OEM_3, false, now);
+            presses.edge(11, VK_OEM_3, true, now);
         }
         assert!(presses.poll(RemoteButton::Clear, now));
         assert!(presses.poll(RemoteButton::Clear, now));
         assert!(!presses.poll(RemoteButton::Clear, now));
 
         // Long holds (>= 1s) and expired taps (>= 1s) do not fire.
-        presses.edge(11, VK_APPS, false, now);
-        presses.edge(11, VK_APPS, true, now + SHORT_PRESS);
+        presses.edge(11, VK_OEM_3, false, now);
+        presses.edge(11, VK_OEM_3, true, now + SHORT_PRESS);
         assert!(!presses.poll(RemoteButton::Clear, now + SHORT_PRESS));
 
-        presses.edge(11, VK_APPS, false, now);
-        presses.edge(11, VK_APPS, true, now);
+        presses.edge(11, VK_OEM_3, false, now);
+        presses.edge(11, VK_OEM_3, true, now);
         assert!(!presses.poll(RemoteButton::Clear, now + SHORT_PRESS));
         assert!(presses.status().error.contains("等待过久"));
 
-        presses.edge(11, VK_APPS, false, now + SHORT_PRESS);
-        presses.edge(11, VK_APPS, true, now + SHORT_PRESS + Duration::from_millis(50));
+        presses.edge(11, VK_OEM_3, false, now + SHORT_PRESS);
+        presses.edge(11, VK_OEM_3, true, now + SHORT_PRESS + Duration::from_millis(50));
         assert!(presses.poll(
             RemoteButton::Clear,
             now + SHORT_PRESS + Duration::from_millis(60)
         ));
         assert_eq!(presses.status().error, "");
 
-        presses.edge(11, VK_APPS, false, now);
-        presses.edge(11, VK_APPS, true, now);
+        presses.edge(11, VK_OEM_3, false, now);
+        presses.edge(11, VK_OEM_3, true, now);
         presses.select(SourceChoice::None, false, false);
         presses.select(unique(13), false, false);
-        presses.edge(13, VK_APPS, true, now);
+        presses.edge(13, VK_OEM_3, true, now);
         assert!(!presses.poll(RemoteButton::Clear, now));
     }
 
@@ -989,8 +997,8 @@ mod tests {
         let mut presses = RemotePresses::default();
         presses.select(unique(21), false, false);
 
-        presses.edge(21, VK_APPS, false, now);
-        presses.edge(21, VK_APPS, true, now + Duration::from_millis(40));
+        presses.edge(21, VK_OEM_3, false, now);
+        presses.edge(21, VK_OEM_3, true, now + Duration::from_millis(40));
         presses.edge(21, VK_HOME, false, now + Duration::from_millis(50));
         presses.edge(21, VK_HOME, true, now + Duration::from_millis(90));
 
@@ -1091,7 +1099,7 @@ mod tests {
     fn pressed_visual_keys_release_independently() {
         let held = [VK_HOME, VK_LEFT, VK_RETURN, VK_VOLUME_UP];
         assert_eq!(pressed_remote_keys(|vk| held.contains(&vk)), ["home", "left", "ok", "volume"]);
-        for (code, key) in [(VK_UP, "up"), (VK_DOWN, "down"), (VK_LEFT, "left"), (VK_RIGHT, "right"), (VK_RETURN, "ok")] {
+        for (code, key) in [(VK_APPS, "menu"), (VK_OEM_3, "tv"), (VK_UP, "up"), (VK_DOWN, "down"), (VK_LEFT, "left"), (VK_RIGHT, "right"), (VK_RETURN, "ok")] {
             assert_eq!(pressed_remote_keys(|vk| vk == code), [key]);
         }
         assert!(pressed_remote_keys(|_| false).is_empty());
@@ -1100,20 +1108,55 @@ mod tests {
     }
 
     #[test]
-    fn bumi_menu_capture_consumes_clear_even_if_released_after_capture_closes() {
+    fn menu_never_queues_clear_while_tv_and_home_remain_independent() {
         let now = Instant::now();
         let mut presses = RemotePresses::default();
         presses.select(unique(11), false, false);
-        presses.tap_edge(VK_APPS, false, now, true);
-        presses.tap_edge(VK_APPS, false, now, false);
-        presses.tap_edge(VK_APPS, true, now, false);
+        presses.edge(11, VK_APPS, false, now);
+        presses.edge(11, VK_APPS, false, now);
+        presses.edge(11, VK_APPS, true, now);
         assert!(!presses.poll(RemoteButton::Clear, now));
-        presses.tap_edge(VK_APPS, false, now, false);
-        presses.tap_edge(VK_APPS, true, now, false);
+        presses.edge(11, VK_OEM_3, false, now);
+        presses.edge(11, VK_OEM_3, true, now);
         assert!(presses.poll(RemoteButton::Clear, now));
-        presses.tap_edge(VK_HOME, false, now, true);
-        presses.tap_edge(VK_HOME, true, now, true);
+        presses.edge(11, VK_HOME, false, now);
+        presses.edge(11, VK_HOME, true, now);
         assert!(presses.poll(RemoteButton::Home, now));
+    }
+
+    #[test]
+    fn tv_startup_release_does_not_block_home_and_tv_suppression_is_device_scoped() {
+        let now = Instant::now();
+        let mut presses = RemotePresses::default();
+        presses.select(unique(11), false, true);
+        assert!(presses.status().home_ready);
+        assert!(!presses.status().ready);
+        assert!(presses.status().error.contains("TV 键"));
+
+        // Home still works while the initial TV hold is being discarded.
+        presses.edge(11, VK_HOME, false, now);
+        presses.edge(11, VK_HOME, true, now);
+        assert!(presses.poll(RemoteButton::Home, now));
+        presses.edge(11, VK_OEM_3, true, now);
+        assert!(!presses.poll(RemoteButton::Clear, now));
+        assert!(presses.status().ready);
+
+        clear_menu_suppression();
+        assert!(!suppress_key_keydown_at(VK_OEM_3, 100));
+        assert!(!take_key_keyup_at(VK_OEM_3, 100));
+        assert!(is_suppressed_remote_vk(VK_OEM_3));
+        assert!(is_observed_remote_vk(VK_OEM_3));
+
+        // Only Raw Input from the selected remote arms the matching hook suppression.
+        // An ordinary keyboard's Backquote has no held/suppression state.
+        note_remote_key_at(VK_OEM_3, false, 1_000);
+        assert!(suppress_key_keydown_at(VK_OEM_3, 1_050));
+        assert!(!suppress_key_keydown_at(VK_APPS, 1_050));
+        note_remote_key_at(VK_OEM_3, true, 1_080);
+        assert!(!suppress_key_keydown_at(VK_OEM_3, 1_090));
+        assert!(take_key_keyup_at(VK_OEM_3, 1_090));
+        assert!(!take_key_keyup_at(VK_OEM_3, 1_100));
+        assert!(!take_key_keyup_at(VK_OEM_3, 1_080 + KEY_RELEASE_GRACE_MS + 1));
     }
 
     #[test]
@@ -1128,12 +1171,12 @@ mod tests {
         presses.edge(11, VK_HOME, false, now);
         presses.edge(11, VK_HOME, true, now);
         assert!(!presses.poll(RemoteButton::Home, now));
-        presses.edge(11, VK_APPS, false, now);
+        presses.edge(11, VK_OEM_3, false, now);
         presses.set_demo_mode(false);
-        presses.edge(11, VK_APPS, true, now);
+        presses.edge(11, VK_OEM_3, true, now);
         assert!(!presses.poll(RemoteButton::Clear, now));
-        presses.edge(11, VK_APPS, false, now);
-        presses.edge(11, VK_APPS, true, now);
+        presses.edge(11, VK_OEM_3, false, now);
+        presses.edge(11, VK_OEM_3, true, now);
         assert!(presses.poll(RemoteButton::Clear, now));
     }
 }

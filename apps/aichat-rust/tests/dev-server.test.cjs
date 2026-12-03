@@ -9,6 +9,7 @@ const { IDENTITY_PATH, IDENTITY_PROTOCOL, probeDevServer, ensureDevServer } = re
 function project(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tauri-vite-project-'));
   fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><title>isolated Vite reuse fixture</title>');
+  // The last cleanup hook runs first, so callers can release Vite before this.
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return fs.realpathSync(root);
 }
@@ -25,10 +26,21 @@ async function unusedPort() {
   const port = await listen(server); await close(server); return port;
 }
 
+function emptyFixtureOptions(options) {
+  // These fixtures contain only HTML. Vite 5's unused scanner can write its
+  // cache after close(), so do not start pre-bundling for an empty fixture.
+  // The real desktop cases below retain the production optimizer settings.
+  return { ...options, optimizeDeps: { noDiscovery: true, include: [], entries: [] } };
+}
+async function createEmptyFixtureServer(options) {
+  const { createServer } = await import('vite');
+  return createServer(emptyFixtureOptions(options));
+}
+
 test('a fresh real Vite server is loopback-only and repeated startup reuses it without taking ownership', async t => {
   const projectRoot = project(t), port = await unusedPort();
   assert.equal((await probeDevServer({ projectRoot, port })).state, 'absent');
-  const first = await ensureDevServer({ projectRoot, port }); t.after(() => first.close());
+  const first = await ensureDevServer({ projectRoot, port, createServer: createEmptyFixtureServer }); t.after(() => first.close());
   assert.equal(first.reused, false);
   assert.equal(first.url, `http://127.0.0.1:${port}`);
   const identity = await (await fetch(first.url + IDENTITY_PATH)).json();
@@ -48,7 +60,8 @@ test('directory aliases identify the same project and a different checkout is re
   const projectRoot = project(t), otherRoot = project(t), port = await unusedPort();
   const alias = path.join(otherRoot, 'project-link');
   fs.symlinkSync(projectRoot, alias, process.platform === 'win32' ? 'junction' : 'dir');
-  const owner = await ensureDevServer({ projectRoot, port }); t.after(() => owner.close());
+  const owner = await ensureDevServer({ projectRoot, port, createServer: createEmptyFixtureServer });
+  t.after(() => owner.close());
   const reused = await ensureDevServer({ projectRoot: alias, port });
   assert.equal(reused.reused, true); await reused.close();
   await assert.rejects(ensureDevServer({ projectRoot: otherRoot, port }), /port|1430|占用|project|checkout/i);
@@ -144,7 +157,7 @@ test('two concurrent real Vite starts converge on one owner after both observe a
   const { createServer } = await import('vite');
   let waiting = 0, release;
   const barrier = new Promise(resolve => { release = resolve; });
-  const startTogether = async options => { if (++waiting === 2) release(); await barrier; return createServer(options); };
+  const startTogether = async options => { if (++waiting === 2) release(); await barrier; return createServer(emptyFixtureOptions(options)); };
   const outcomes = await Promise.all([
     ensureDevServer({ projectRoot, port, createServer: startTogether }),
     ensureDevServer({ projectRoot, port, createServer: startTogether }),
@@ -173,7 +186,7 @@ test('real Vite binds loopback and its identity rejects remote Host, Origin and 
   const projectRoot = project(t), port = await unusedPort();
   const { createServer } = await import('vite');
   let vite;
-  const owner = await ensureDevServer({ projectRoot, port, createServer: async options => { vite = await createServer(options); return vite; } });
+  const owner = await ensureDevServer({ projectRoot, port, createServer: async options => { vite = await createServer(emptyFixtureOptions(options)); return vite; } });
   t.after(() => owner.close());
   assert.equal(vite.httpServer.address().address, '127.0.0.1');
   assert.equal(vite.httpServer.address().port, port);
@@ -270,12 +283,17 @@ test('the real desktop Vite config loads and supports reuse on an isolated loopb
   const cacheDir = path.join(project(t), 'vite-cache');
   const { createServer } = await import('vite');
   const owner = await ensureDevServer({ projectRoot, port, createServer: options => createServer({
-    ...options, cacheDir, optimizeDeps: { noDiscovery: true, include: [], entries: [] },
+    ...options, cacheDir,
   }) }); t.after(() => owner.close());
   assert.equal(owner.reused, false);
   const identity = await (await fetch(owner.url + IDENTITY_PATH)).json();
   assert.equal(identity.projectRoot, fs.realpathSync(projectRoot));
-  assert.equal((await fetch(owner.url + '/')).status, 200);
+  assert.equal((await fetch(owner.url + '/bumi-control.html')).status, 200);
+  const panel = await (await fetch(owner.url + '/src/bumi-control.ts')).text();
+  const imports = [...panel.matchAll(/from\s+["']([^"']*tauri[^"']*)["']/g)].map(match => match[1]);
+  assert.ok(imports.some(id => id.includes('@tauri-apps_api_core')), panel.slice(0, 1000));
+  assert.ok(imports.some(id => id.includes('@tauri-apps_api_event')), panel.slice(0, 1000));
+  for (const id of imports) assert.equal((await fetch(new URL(id, owner.url))).status, 200, id);
   const reused = await ensureDevServer({ projectRoot, port });
   assert.equal(reused.reused, true);
   await reused.close();

@@ -434,8 +434,8 @@ pub(super) fn record(keys: &[String]) -> bool {
     if ACTIVE.lock().unwrap().record(keys, Instant::now()) {
         return true;
     }
-    // Windows Menu is also the desktop Clear key. Reserve it from make to
-    // break while the robot or the simulator owns the controls.
+    // Windows TV is the desktop Clear key. Menu stays dedicated to Bumi and
+    // pairing; reserve it from make to break for an active robot or simulator.
     #[cfg(windows)]
     return bumi_robot_is_connected();
     #[cfg(not(windows))]
@@ -462,6 +462,14 @@ pub(crate) fn owns_background_remote() -> bool {
 #[no_mangle]
 extern "C" fn keepwork_bumi_owns_remote() -> bool {
     owns_background_remote()
+}
+
+// Home gates direction capture; a pending TV release only gates desktop Clear.
+fn controls_ready(status: &super::ButtonStatus) -> bool {
+    !status.device.is_empty()
+        && status.home_ready
+        && ((status.ready && status.error.is_empty())
+            || status.error.starts_with("启动时 TV 键尚未释放"))
 }
 
 pub(crate) struct DirectionReader {
@@ -500,7 +508,7 @@ impl DirectionReader {
         // release and retry instead of replaying a key held at registration.
         ACTIVE.lock().unwrap().attach(&feed, simulation)?;
         let status = platform::status(&listener);
-        if !status.ready || status.device.is_empty() {
+        if !controls_ready(&status) {
             return Err(
                 "未找到可用的唯一 RC003 蓝牙遥控器。请检查配对和输入监控权限，然后重试。".into(),
             );
@@ -541,7 +549,7 @@ impl DirectionReader {
     pub(crate) fn state(&self) -> Result<Directions, String> {
         let status = platform::status(&self.listener);
         let state = self.feed.state.lock().unwrap().clone();
-        if state.revoked || !status.ready || status.device != self.device {
+        if state.revoked || status.device != self.device || !controls_ready(&status) {
             return Err("遥控器已断开或按键来源已变化，请重新启用。".into());
         }
         Ok(state)
@@ -554,6 +562,29 @@ mod tests {
 
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn direction_capture_waits_for_home_but_not_a_startup_tv_hold() {
+        let status = |home_ready, ready, error: &str| super::super::ButtonStatus {
+            supported: true,
+            ready,
+            home_ready,
+            clear_key: "TV 键".into(),
+            device: "RC003".into(),
+            error: error.into(),
+        };
+        assert!(controls_ready(&status(true, true, "")));
+        assert!(controls_ready(&status(true, false, "启动时 TV 键尚未释放")));
+        assert!(!controls_ready(&status(false, true, "")));
+        assert!(!controls_ready(&status(false, false, "启动时 TV 键尚未释放")));
+        assert!(!controls_ready(&status(true, false, "遥控器按键状态不可用")));
+        assert!(!controls_ready(&status(true, false, "未找到唯一的 RC003 蓝牙键盘")));
+        assert!(!controls_ready(&status(true, true, "清空按键等待过久")));
+        assert!(!controls_ready(&super::super::ButtonStatus {
+            device: String::new(),
+            ..status(true, true, "")
+        }));
     }
 
     #[test]

@@ -240,7 +240,7 @@ test('Windows protocol registration and ownership-preserving uninstall hooks com
   fs.writeFileSync(script, `Unicode true
 RequestExecutionLevel user
 Name "Keepwork launch hook fixture"
-OutFile "${path.join(temp, 'Setup.exe')}"
+OutFile "${path.join(temp, 'Keepwork-launch-hooks-fixture.exe')}"
 InstallDir "$TEMP\\Keepwork launch 中文"
 !include "LogicLib.nsh"
 !define MAINBINARYNAME "Keepwork"
@@ -263,5 +263,5 @@ SectionEnd
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.ok(fs.statSync(path.join(temp, 'Setup.exe')).size > 0);
+  assert.ok(fs.statSync(path.join(temp, 'Keepwork-launch-hooks-fixture.exe')).size > 0);
 });

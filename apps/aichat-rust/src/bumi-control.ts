@@ -1,11 +1,11 @@
-import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteKey, RemoteMotion, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
+import type { Gesture, Motion, PostureAction, RemoteKey, RemoteMotion, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
 import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createTeachPanel, playRemoteGreeting, remoteActions, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision } from "./bumi-vision";
 import { createEmbodiedController, defaultSceneConfidence, parseEmbodiedTask, usableMotionFrame, type CountedWalk, type EmbodiedTask, type EmbodiedDirection } from "./bumi-embodied";
 import { createChatHandoff, reportChat, isLiveChat, type ChatTask } from "./bumi-chat";
-import { executeCountedWalk, executeForwardContinueWalk, verifyWalkIntent } from "./bumi-walk";
+import { confirmedGait, executeCountedWalk, executeForwardContinueWalk, requestedMode, verifyWalkIntent } from "./bumi-walk";
 import { bindRouteControls, classroomSettleMs, createRoutePreviewCache, executeSingleFrameRoute, planDirections, supportsRouteWalk } from "./bumi-route";
 import { createPulseSettings, inspectClassroom, observeClassroom, readCalibration, type ClassroomFrameSource } from "./bumi-classroom-vision";
 import { createBumiVoiceControl } from "./bumi-voice-control";
@@ -123,7 +123,7 @@ const bluetoothLog = bindBluetoothLog(() => snapshot.listening, active => {
 });
 const connection = createBumiConnection({
   pageId: connectionPageId, picker, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote,
-  confirmedWalk: () => confirmedGait("walk"),
+  confirmedWalk: () => confirmedGait(snapshot,  "walk"),
   remoteDriving: () => remote?.drive === true,
   isLost: id => id === lostConnectionId,
   onConnected() {
@@ -284,7 +284,7 @@ async function classroomAction(action: EmbodiedDirection | "handshake" | "wave" 
   currentClassroom(run);
   if (next.connectionId !== run.link || next.moving) throw new Error("未能确认原机器人已停止移动。");
   acceptSnapshot(next);
-  if (run.session && !requestedMode()) run.session.gaitReady = false;
+  if (run.session && !requestedMode(snapshot)) run.session.gaitReady = false;
   render();
   if (pulse) {
     await new Promise<void>(resolve => window.setTimeout(resolve, classroomSettleMs));
@@ -325,8 +325,8 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
   const pulseDirections = (routeWalk || directionsOnly) && supportsRouteWalk(snapshot);
   if (directionsOnly && !pulseDirections && snapshot.singleFrameDirectionsVersion !== 1) { declined("当前桌面不支持单图指路。"); return; }
   if (!directionsOnly && !routeWalk && snapshot.sceneVisionVersion !== 1) { declined("当前桌面宿主没有课堂目标跟随能力。"); return; }
-  if (!directionsOnly && (!snapshot.connectionId || !snapshot.connected || requestedMode() !== "walk")) {
-    declined("请连接 Bumi，进入行走模式并等它站稳。"); return;
+  if (!directionsOnly && (!snapshot.connectionId || !snapshot.connected || !confirmedGait(snapshot, "walk"))) {
+    declined("BLE 连接后，还需机器人确认行走步态。请让它在平坦地面站稳，再重试。"); return;
   }
   if (classroom || classroomClosing || (session ? remote !== session : remote && !remote.automatic) ||
       pending || moving() || motionBusy || stopQueued || motionFailed || teaching() || disconnecting ||
@@ -412,7 +412,7 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
     if (typeof task === "object" && "target" in task) {
       if (routeWalk) {
         const currentRouteRun = () => {
-          if (!supportsRouteWalk(snapshot) || requestedMode() !== "walk") throw new Error("当前连接的单图行走已中断。");
+          if (!supportsRouteWalk(snapshot) || !confirmedGait(snapshot, "walk")) throw new Error("当前连接的单图行走已中断。");
           return currentClassroom(run);
         };
         const note = await executeSingleFrameRoute(currentRouteRun, task.target,
@@ -461,8 +461,11 @@ function acceptSnapshot(next: Snapshot) {
   if (next.connectionId && next.connectionId === lostConnectionId) return;
   if (next.connectionId !== snapshot.connectionId || next.moving || !supportsRouteWalk(next)) routePreview.clear();
   snapshot = next;
+  // An explicit false revokes confirmation immediately. Older hosts omit the field
+  // and retain their legacy walk-mode fallback until a status query proves otherwise.
+  if (next.gaitConfirmed === false) snapshot.gaitConfirmed = false;
   if (remote?.drive && remote.ready && remote.connectionId === next.connectionId &&
-      !remote.gaitReady && confirmedGait(requestedMode())) {
+      !remote.gaitReady && confirmedGait(snapshot, requestedMode(snapshot))) {
     remote.gaitReady = true;
     if (remote.held !== "") remote.blocked = true;
   }
@@ -476,13 +479,6 @@ function moving() { return snapshot.moving || !!remote?.nativeMoving || !isZero(
 function supportsAutomaticRemote() {
   return snapshot.remoteAutoRoute === true && snapshot.remoteMotionVersion === 2 &&
     (!snapshot.connected || !!snapshot.connectionId);
-}
-function requestedMode(): LocomotionMode | null {
-  if (snapshot.locomotionMode === undefined) return snapshot.walkMode ? "walk" : null;
-  return snapshot.locomotionMode === "walk" || snapshot.locomotionMode === "run" ? snapshot.locomotionMode : null;
-}
-function confirmedGait(mode: LocomotionMode | null) {
-  return mode !== null && requestedMode() === mode && snapshot.gaitConfirmed !== false && snapshot.status === (mode === "walk" ? 2 : 3);
 }
 function remoteGaitHint() {
   if (remote?.automatic) {
@@ -530,16 +526,18 @@ function render() {
   for (const control of queryButtons) control.disabled = controlsBusy;
   for (const control of actionButtons) control.disabled = controlsBusy || motionFailed;
   teachPanel.render(snapshot, { pending, disconnecting, controlsBusy, motionFailed, namingTeach, teachRemaining, teachNote });
-  const mode = requestedMode();
-  text("gait-help", connected && !mode
-    ? "尚未进入行走模式。请让机器人在平坦、空旷的地面站稳，再手动选择步态。"
-    : "请让机器人在平坦、空旷的地面站稳。全身行走时，手臂会随步伐摆动。");
+  const mode = requestedMode(snapshot);
+  const gaitReady = confirmedGait(snapshot, mode);
+  text("gait-help", !connected ? "按随机说明书或厂商说明开机，放在平坦地面并退出手机 App，再连接机器人。"
+    : !mode ? "BLE 已连接，实体机器人尚未确认站稳。请在平坦地面站稳后手动选择步态。"
+      : !gaitReady ? `已发送${mode === "walk" ? "行走" : "全身行走"}模式指令，正在等待机器人确认对应步态和状态码。移动控制保持锁定。`
+        : `③ 已确认${mode === "walk" ? "行走" : "全身行走"}步态，可以移动。点动前请确认机器人在平坦地面站稳。`);
   const trialStep = button("class-trial-step");
   const exclusiveRemote = !!remote && !remote.automatic;
   trialStep.hidden = snapshot.sceneVisionVersion !== 1 || exclusiveRemote;
-  trialStep.disabled = trialStep.hidden || mode !== "walk" || !snapshot.connectionId || unavailable ||
+  trialStep.disabled = trialStep.hidden || !gaitReady || mode !== "walk" || !snapshot.connectionId || unavailable ||
     controlsBusy || motionFailed || motionBusy || stopQueued;
-  routeControls.sync(routeWalkSupported, !exclusiveRemote, controlsBusy || mode !== "walk" || !snapshot.connectionId ||
+  routeControls.sync(routeWalkSupported, !exclusiveRemote, controlsBusy || !gaitReady || mode !== "walk" || !snapshot.connectionId ||
     unavailable || motionFailed || motionBusy || stopQueued);
   const legacyHost = snapshot.locomotionMode === undefined;
   button("run-mode").hidden = legacyHost;
@@ -548,11 +546,11 @@ function render() {
   button("run-mode").disabled = legacyHost || modeDisabled;
   text("walk-mode", mode === "walk" ? "重发行走模式指令" : "进入行走模式");
   text("run-mode", mode === "run" ? "重发全身行走模式指令" : "进入全身行走模式");
-  const motionDisabled = classroomBusy || exclusiveRemote || !!motionRemote || !connected || unavailable || !mode ||
+  const motionDisabled = classroomBusy || exclusiveRemote || !!motionRemote || !connected || unavailable || !gaitReady ||
     disconnecting || motionFailed || teachBusy || (pending && !motionBusy);
   stick.disabled = motionDisabled || (isMoving && !grip && !stickKey);
   const supportsLateral = snapshot.remoteMotionVersion === 1 || snapshot.remoteMotionVersion === 2;
-  stickHorizontal.sync({ connected, supportsLateral, gaitSelected: mode !== null,
+  stickHorizontal.sync({ connected, supportsLateral, gaitSelected: gaitReady,
     locked: motionDisabled || isMoving || motionBusy || stopQueued });
   for (const control of moveButtons) {
     control.disabled = motionDisabled || !!grip || !!stickKey;
@@ -612,6 +610,11 @@ async function pumpMotion(refresh = false) {
   if (motionRemote && Date.now() - motionRemote.lastSample > REMOTE_TIMEOUT_MS) {
     endRemote("遥控器输入超时，已请求停止。");
     return;
+  }
+  // A lost gait acknowledgement revokes motion; still serialize a zero write.
+  if (!stopQueued && !isZero(desiredMotion) && !confirmedGait(snapshot, requestedMode(snapshot))) {
+    stopQueued = true;
+    desiredMotion = zeroMotion();
   }
   const next = stopQueued ? zeroMotion() : { ...desiredMotion };
   const source = isZero(next) ? undefined : motionRemote;
@@ -676,7 +679,11 @@ async function pumpMotion(refresh = false) {
 
 function setMotion(next: Motion, force = false, source?: RemoteSession) {
   if (!snapshot.connected || (!force && sameMotion(next, desiredMotion))) return;
-  if (!isZero(next) && (disconnecting || motionFailed || !requestedMode() || (pending && !motionBusy))) return;
+  if (!isZero(next) && !confirmedGait(snapshot, requestedMode(snapshot))) {
+    voiceNote("步态尚未确认，移动控制保持锁定。请等窗口确认后再试。");
+    return;
+  }
+  if (!isZero(next) && (disconnecting || motionFailed || (pending && !motionBusy))) return;
   const starting = isZero(desiredMotion);
   if (isZero(next)) {
     window.clearInterval(refreshTimer);
@@ -873,7 +880,7 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
   }
   if (walkCommand) { void startClassroom(walkCommand, session, voiceId); return; }
   if (step) {
-    if (!background && snapshot.classroomPulseVersion === 1 && requestedMode() === "walk" && step !== "strafeLeft" && step !== "strafeRight") {
+    if (!background && snapshot.classroomPulseVersion === 1 && requestedMode(snapshot) === "walk" && step !== "strafeLeft" && step !== "strafeRight") {
       void startClassroom(step, session, voiceId);
       return;
     }
@@ -911,7 +918,7 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
       commandLabels[posture]).then(() => {
       if (remote !== session) return;
       if (session.lastVoiceId === voiceId) {
-        if (gait && !error) session.gaitReady = confirmedGait(gait);
+        if (gait && !error) session.gaitReady = confirmedGait(snapshot, gait);
         if (error) feedback(error);
         else if (!gait) feedback(`${operation} 可继续按住语音键说下一句。`);
         else if (session.gaitReady) feedback(`已确认${gait === "walk" ? "行走" : "全身行走"}模式，可以说“向前走一步”。`);
@@ -1171,7 +1178,7 @@ async function startRemote(drive: boolean, automatic = false) {
   if (remote) { closeRemote(); return; }
   if (pending || disconnecting || moving()) return;
   if (drive && (!snapshot.connected || snapshot.remoteMotionVersion !== 2 ||
-      (!requestedMode() && snapshot.remoteAutoRoute !== true))) return;
+      (!requestedMode(snapshot) && snapshot.remoteAutoRoute !== true))) return;
   const classroomKeys = snapshot.remoteClassroomKeysVersion === 1;
   const background = drive && supportsBackgroundRemote();
   const session: RemoteSession = {
@@ -1183,7 +1190,7 @@ async function startRemote(drive: boolean, automatic = false) {
     blocked: true, connectionId: snapshot.connectionId, lastVoiceId: 0,
   };
   remote = session;
-  remoteNote = drive && requestedMode() && !automatic
+  remoteNote = drive && requestedMode(snapshot) && !automatic
     ? "正在确认机器人当前步态…" : "正在识别已配对的小米遥控器…";
   render();
   try {
@@ -1192,11 +1199,11 @@ async function startRemote(drive: boolean, automatic = false) {
     if (drive) {
       await watchRobotDisconnect();
       if (remote !== session) return;
-      if (!automatic && requestedMode()) {
+      if (!automatic && requestedMode(snapshot)) {
         await request({ operation: "send", command: { action: "status" } });
         if (remote !== session) return;
       }
-      session.gaitReady = confirmedGait(requestedMode()) && (automatic || !error);
+      session.gaitReady = confirmedGait(snapshot, requestedMode(snapshot)) && (automatic || !error);
       if (!snapshot.connected || snapshot.connectionId !== session.connectionId ||
           (!session.gaitReady && snapshot.remoteAutoRoute !== true)) {
         endRemote("机器人尚未确认所选步态。请让它站稳并进入行走模式后重试。");
@@ -1347,7 +1354,7 @@ async function request(request: Request, success = "", activity = "") {
     if (request.operation === "listen" && request.enabled) await bluetoothLog.register();
     acceptSnapshot(await invoke<Snapshot>("bumi_control", { request }));
     if (remote?.drive && remote.ready && (!snapshot.connected || remote.connectionId !== snapshot.connectionId ||
-        (remote.gaitReady && !confirmedGait(requestedMode())))) {
+        (remote.gaitReady && !confirmedGait(snapshot, requestedMode(snapshot))))) {
       endRemote("连接或步态已改变。请确认机器人状态后重新开启遥控。");
     }
     if (request.operation === "status") {
@@ -1458,7 +1465,7 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
       (session && remote !== session)) return;
   await request({ operation: "send", command: { action: "status" } });
   if (!session || remote !== session) return;
-  session.gaitReady = !error && confirmedGait(gait);
+  session.gaitReady = !error && confirmedGait(snapshot, gait);
   if (session.gaitReady) remoteNote = "步态已确认。按住方向键移动，松开即停。";
   render();
 }
@@ -1627,8 +1634,8 @@ function jog(direction: string) {
     voiceNote("请先连接机器人。");
     return;
   }
-  if (!requestedMode()) {
-    voiceNote("请先说“行走”或“全身行走”，并确认机器人已经站稳。");
+  if (!confirmedGait(snapshot, requestedMode(snapshot))) {
+    voiceNote("BLE 已连接后，还需选择步态并等窗口确认。请确认机器人在平坦地面站稳。");
     return;
   }
   if (classroom || classroomClosing || pending || motionBusy || motionFailed || teaching() || grip || stickKey || moving()) {
@@ -1781,7 +1788,7 @@ function runVoiceCommand(raw: string) {
   }
   const direction = ({ 前进: "forward", 后退: "backward", 左转: "left", 右转: "right" } as Record<string, EmbodiedDirection>)[phrase];
   if (direction) {
-    if (snapshot.classroomPulseVersion === 1 && requestedMode() === "walk") void startClassroom(direction);
+    if (snapshot.classroomPulseVersion === 1 && confirmedGait(snapshot, "walk")) void startClassroom(direction);
     else jog(direction);
     return;
   }

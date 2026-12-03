@@ -1,6 +1,5 @@
 //! Account authorization for the desktop classroom and its two device tools.
 use super::state::AppCore;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
@@ -45,26 +44,18 @@ pub(in crate::app) fn require(app: &AppHandle) -> Result<(), String> {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Profile {
     vip: serde_json::Value,
-    vip_deadline: Option<String>,
 }
 
 impl Profile {
-    fn access(&self, now: DateTime<Utc>) -> Access {
-        if self.vip != true && self.vip.as_u64() != Some(1) {
-            return Access::SvipRequired;
-        }
-        match self
-            .vip_deadline
-            .as_deref()
-            .map(DateTime::parse_from_rfc3339)
-        {
-            None => Access::Granted,
-            Some(Ok(deadline)) if now < deadline => Access::Granted,
-            Some(Ok(_)) => Access::SvipRequired,
-            Some(Err(_)) => Access::Unavailable,
+    fn access(&self) -> Access {
+        // The profile service computes vip from the active roles. Its separately
+        // queried vipDeadline can describe a historical role and must not veto it.
+        if self.vip == true || self.vip.as_u64() == Some(1) {
+            Access::Granted
+        } else {
+            Access::SvipRequired
         }
     }
 }
@@ -78,7 +69,7 @@ struct CheckedProfile {
 impl CheckedProfile {
     fn access(&self) -> Access {
         match &self.profile {
-            Ok(profile) => profile.access(Utc::now()),
+            Ok(profile) => profile.access(),
             Err(access) => *access,
         }
     }
@@ -293,9 +284,6 @@ mod tests {
 
     #[test]
     fn only_active_svip_passes_the_keepwork_profile_check() {
-        let now = DateTime::parse_from_rfc3339("2026-11-30T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
         for (profile, expected) in [
             (r#"{"vip":0,"commonVip":0}"#, Access::SvipRequired),
             (r#"{"vip":0,"commonVip":1}"#, Access::SvipRequired),
@@ -306,16 +294,15 @@ mod tests {
             ),
             (
                 r#"{"vip":1,"vipDeadline":"2026-11-30T00:00:00Z"}"#,
-                Access::SvipRequired,
+                Access::Granted,
             ),
             (r#"{"vip":"true"}"#, Access::SvipRequired),
-            (r#"{"vip":1,"vipDeadline":"invalid"}"#, Access::Unavailable),
+            (r#"{"vip":1,"vipDeadline":"invalid"}"#, Access::Granted),
         ] {
             assert_eq!(
-                serde_json::from_str::<Profile>(profile)
-                    .unwrap()
-                    .access(now),
-                expected
+                serde_json::from_str::<Profile>(profile).unwrap().access(),
+                expected,
+                "profile: {profile}"
             );
         }
         assert!(serde_json::from_str::<Profile>(r#"{"commonVip":1}"#).is_err());

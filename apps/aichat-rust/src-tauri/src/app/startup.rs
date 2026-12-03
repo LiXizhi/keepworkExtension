@@ -752,6 +752,8 @@ pub fn run() {
             super::bumi::simulator::bumi_simulator_locate,
             super::bumi::simulator::bumi_simulator_twin,
             super::bumi::simulator_menu::bumi_simulator_menu,
+            super::bumi::simulator_layout::bumi_simulator_layout,
+            super::bumi::simulator_layout::bumi_classroom_layout_result,
             super::bumi::box_link::bumi_box_link,
             super::bumi::box_link::bumi_box_camera,
             super::bumi::chat::desktop_bumi_classroom,

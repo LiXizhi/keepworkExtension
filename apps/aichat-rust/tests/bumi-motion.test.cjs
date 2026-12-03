@@ -47,7 +47,10 @@ class Control extends EventTarget {
   contains(node) { for (; node; node = node.parentElement) if (node === this) return true; return false; }
   insertBefore(child) { return this.appendChild(child); }
   remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this); }
-  replaceChildren(...children) { this.children = children; }
+  replaceChildren(...children) { this.children = []; this.append(...children); }
+  get options() { return this.children; }
+  get selectedOptions() { return this.children.filter(child => child.value === this.value); }
+  add(option) { this.appendChild(option); }
   fire(type, properties = {}) {
     this.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), properties));
   }
@@ -57,7 +60,7 @@ class Control extends EventTarget {
 async function renderer(t, {
   beforeMove = () => {}, beforeGuide = () => {}, beforeMode = () => {}, beforeListen = () => {}, legacy = false, initial = {},
   scanDevices = null, beforeStatus = () => {}, beforeScan = () => {}, beforeConnect = () => {},
-  remote = false, robotStatus = 1, connectSnapshot, beforeCapture = () => {}, beforeCaptureStop = () => {}, readBattery = () => 83,
+  remote = false, robotStatus = null, connectSnapshot, beforeCapture = () => {}, beforeCaptureStop = () => {}, readBattery = () => 83,
   readVoiceModeStatus = mode => mode === "walk" ? 2 : 3,
   readTeachList = actions => actions, classroom,
 } = {}) {
@@ -305,7 +308,8 @@ async function renderer(t, {
       }
       if (cmd.action === "battery") snapshot.battery = await readBattery();
       if (cmd.action === "status") {
-        snapshot.status = robotStatus;
+        // The simulated robot acknowledges the selected gait unless a test pins a reply.
+        snapshot.status = robotStatus ?? (legacy ? 1 : snapshot.locomotionMode === "run" ? 3 : 2);
         if (snapshot.gaitConfirmed !== undefined) snapshot.gaitConfirmed =
           (snapshot.locomotionMode === "walk" && robotStatus === 2) ||
           (snapshot.locomotionMode === "run" && robotStatus === 3);
@@ -323,6 +327,14 @@ async function renderer(t, {
       }
     }
     const result = { ...snapshot };
+    // Older hosts could acknowledge the known walk transition with Ready(1).
+    // An explicit failure marker always revokes that legacy fallback.
+    if (snapshot.gaitConfirmed === undefined) result.gaitConfirmed =
+        (snapshot.locomotionMode === "walk" && [1, 2].includes(snapshot.status)) ||
+        (snapshot.locomotionMode === "run" && snapshot.status === 3);
+    else result.gaitConfirmed = snapshot.gaitConfirmed &&
+        ((snapshot.locomotionMode === "walk" && [1, 2].includes(snapshot.status)) ||
+        (snapshot.locomotionMode === "run" && snapshot.status === 3));
     if (legacy) {
       delete result.locomotionMode;
     }
@@ -346,14 +358,17 @@ async function renderer(t, {
   await settle();
   const forward = document.querySelectorAll("[data-move]").find(control => control.dataset.move === "forward");
   if (!snapshot.walkMode && !snapshot.locomotionMode) assert.equal(forward.disabled, true);
-  async function chooseMode(mode) {
+  async function chooseMode(mode, expectReady = true) {
     const control = document.getElementById(mode + "-mode");
     assert.ok(control, mode + " mode button is present");
     assert.equal(control.hidden, false);
     assert.equal(control.disabled, false);
     control.click();
     await settle();
-    assert.equal(forward.disabled, false);
+    // A gait command and the robot's telemetry acknowledgement are separate steps.
+    document.querySelectorAll("[data-query]").find(control => control.dataset.query === "status").click();
+    await settle();
+    assert.equal(forward.disabled, !expectReady);
   }
   return {
     document, window, actions, moves, calls, forward, chooseMode, monitorRequests, listeners, emit,
@@ -374,7 +389,7 @@ async function renderer(t, {
 test("opening a connected robot shows its name and replaces the discovery instructions", async t => {
   const connected = { id: "classroom", name: "NTXB-01", rssi: -50 };
   const ui = await renderer(t, { initial: { connected } });
-  assert.equal(ui.document.getElementById("device-help").textContent, "当前设备：NTXB-01");
+  assert.match(ui.document.getElementById("device-help").textContent, /BLE 已连接：NTXB-01/);
   assert.equal(ui.document.getElementById("operation").textContent, "已读取机器人连接状态。");
 });
 
@@ -396,9 +411,12 @@ test("the native monitor starts after both window event subscriptions are ready"
 
 for (const [status, label] of [[0, "未启动（0）"], [2, "行走（2）"], [87, "状态码（87）"]]) {
   test(`the last queried BLE status preserves code ${status} when a gait is requested`, async t => {
-    const ui = await renderer(t, { initial: { status } });
-    await ui.chooseMode("walk");
+    const ui = await renderer(t, { initial: { status }, robotStatus: status });
+    // A walk write alone keeps the previous telemetry; no automatic status query.
+    ui.document.getElementById("walk-mode").click();
+    await settle();
     assert.equal(ui.document.getElementById("robot-status").textContent, label);
+    assert.equal(ui.forward.disabled, status !== 2);
   });
 }
 
@@ -472,6 +490,9 @@ function simulatorRenderer(t, {
     captureStops.push(args.captureId);
   }
   const context = vm.createContext({ exports: {}, document, window, Date, setTimeout, clearTimeout,
+    Option: class {
+      constructor(text, value) { this.textContent = text; this.value = value; }
+    },
     require(name) {
       if (name === "./bumi-start-camera") {
         return { captureStartPose() { throw new Error("No camera in the native input fixture"); } };
@@ -828,7 +849,7 @@ test("switching between Bumi and the independent classroom returns RC003 to the 
   assert.equal(simulated.simulation, true);
   pushKeys(simulated, "left");
   assert.deepEqual(posted.at(-1), { bumiSimulator: "key", code: "ArrowLeft", pressed: true });
-  assert.equal(robot.document.getElementById("connection-state").textContent, "已连接");
+  assert.equal(robot.document.getElementById("connection-state").textContent, "BLE 已连接");
 
   await click(classroom, "close-simulator");
   pushKeys(simulated, "right");
@@ -934,7 +955,7 @@ test("one RC003 controls the foreground classroom and the connected Bumi in the 
   assert.equal(states().length, 7);
   assert.deepEqual(robot.captureStops, []);
   assert.equal(robot.captures.length, 1);
-  assert.equal(robot.document.getElementById("connection-state").textContent, "已连接");
+  assert.equal(robot.document.getElementById("connection-state").textContent, "BLE 已连接");
   assert.ok(robot.movementRequests.filter(({ command }) => command.vx !== 0)
     .every(request => request.remoteCaptureId === real.captureId));
 });
@@ -1159,6 +1180,29 @@ test("the monitor distinguishes a status query write from the robot's response",
   assert.match(counts.textContent, /发送 0 条.*接收 0 条/);
 });
 
+test("BLE connection and a gait write cannot enable motion before the robot confirms its gait", async t => {
+  const ui = await renderer(t, {
+    initial: { sceneVisionVersion: 1, connectionId: "test-link", gaitConfirmed: false, status: 1 }, robotStatus: 1,
+  });
+  ui.document.getElementById("walk-mode").click();
+  await settle();
+  assert.equal(ui.forward.disabled, true);
+  assert.equal(ui.document.getElementById("motion-stick").disabled, true);
+  assert.equal(ui.document.getElementById("class-trial-step").disabled, true);
+  assert.match(ui.document.getElementById("gait-help").textContent, /等待机器人确认/);
+  ui.press();
+  ui.stick("pointerdown");
+  ui.stick("pointermove", 0, -80);
+  ui.document.getElementById("class-trial-step").fire("click");
+  ui.document.getElementById("voice-command").value = "向前走一步";
+  ui.document.getElementById("voice-run").fire("click");
+  await ui.tick(1000);
+  assert.deepEqual(ui.moves, []);
+  assert.equal(ui.actions.includes("move"), false);
+  assert.match(ui.document.getElementById("voice-status").textContent, /确认行走步态/);
+  assert.match(ui.document.getElementById("gait-help").textContent, /移动控制保持锁定/);
+});
+
 test("requesting or re-requesting walk mode never moves the robot on its own", async t => {
   const ui = await renderer(t);
   await ui.chooseMode("walk");
@@ -1174,7 +1218,7 @@ test("mode switches never initiate movement and other actions clear the selected
   await ui.chooseMode("walk");
   await ui.chooseMode("run");
   await ui.tick(1000);
-  assert.deepEqual(ui.actions, ["walk", "run"]);
+  assert.deepEqual(ui.actions, ["walk", "status", "run", "status"]);
   const wave = ui.document.querySelectorAll("[data-command]").find(button => button.dataset.command === "wave");
   for (const mode of ["walk", "run"]) {
     await ui.chooseMode(mode);
@@ -1186,7 +1230,7 @@ test("mode switches never initiate movement and other actions clear the selected
     assert.equal(ui.moves.length, 0);
   }
   await ui.chooseMode("walk");
-  assert.deepEqual(ui.actions, ["walk", "run", "walk", "wave", "run", "wave", "walk"]);
+  assert.deepEqual(ui.actions, ["walk", "status", "run", "status", "walk", "status", "wave", "run", "status", "wave", "walk", "status"]);
 });
 
 test("a pending or failed switch to run blocks motion until a new mode is selected", async t => {
@@ -1199,14 +1243,14 @@ test("a pending or failed switch to run blocks motion until a new mode is select
   ui.press();
   ui.document.getElementById("walk-mode").click();
   await ui.tick(1000);
-  assert.deepEqual(ui.actions, ["walk", "run"]);
+  assert.deepEqual(ui.actions, ["walk", "status", "run"]);
   rejectWrite(new Error("run mode write failed"));
   await settle();
   assert.match(ui.document.getElementById("error").textContent, /run mode write failed/);
   assert.equal(ui.forward.disabled, true);
   ui.press();
   await ui.tick(1000);
-  assert.deepEqual(ui.actions, ["walk", "run"]);
+  assert.deepEqual(ui.actions, ["walk", "status", "run"]);
   await ui.chooseMode("walk");
   assert.deepEqual(ui.moves, []);
 });
@@ -1226,7 +1270,7 @@ test("NTXB exposes full-body walking through the existing run IPC command", asyn
   const ui = await renderer(t, { initial: { connected: { id: "bumi", name: "NTXB001", rssi: -42 } } });
   assert.match(ui.document.getElementById("run-mode").textContent, /全身行走/);
   await ui.chooseMode("run");
-  assert.deepEqual(ui.actions, ["run"]);
+  assert.deepEqual(ui.actions, ["run", "status"]);
   assert.deepEqual(ui.moves, []);
 });
 
@@ -1250,7 +1294,7 @@ for (const mode of ["walk", "run"]) {
       assert.equal(control.disabled, true);
       control.click();
     }
-    assert.deepEqual(ui.actions, [mode, "move"]);
+    assert.deepEqual(ui.actions, [mode, "status", "move"]);
     await ui.tick(99);
     assert.deepEqual(ui.moves, [[80, 0]]);
     await ui.tick(1);
@@ -1581,7 +1625,7 @@ test("the titlebar connection request waits for status and uses the existing sin
   let finishStatus;
   const status = new Promise(resolve => { finishStatus = resolve; });
   const ui = await renderer(t, {
-    initial: { connected: null, devices: [] },
+    initial: { connected: null, devices: [] }, robotStatus: 1,
     beforeStatus: () => status,
     scanDevices: [{ id: "only-bumi", name: "Bumi", rssi: -40 }],
   });
@@ -3371,10 +3415,10 @@ test("the text command for one step issues exactly one native pulse, and a hands
   input.value = "握个手";
   await click(ui, "voice-run");
   await ui.tick(699);
-  assert.deepEqual(ui.actions, ["walk", "move"]);
+  assert.deepEqual(ui.actions, ["walk", "status", "move"]);
   assert.deepEqual(ui.moves, [[0, 0]]);
   await ui.tick(1);
-  assert.deepEqual(ui.actions, ["walk", "move", "status", "handshake"]);
+  assert.deepEqual(ui.actions, ["walk", "status", "move", "status", "handshake"]);
   assert.equal(ui.classroomRequests.length, 3);
 });
 
@@ -4020,7 +4064,7 @@ test("older hosts keep ordinary gestures available and receive no classroom IPC 
   input.value = "握个手";
   await click(ui, "voice-run");
   await ui.tick(700);
-  assert.deepEqual(ui.actions, ["walk", "move", "status", "handshake"]);
+  assert.deepEqual(ui.actions, ["walk", "status", "move", "status", "handshake"]);
 });
 
 for (const outcome of ["settled", "stop", "blur", "disconnect", "failed step"]) {
@@ -4036,7 +4080,7 @@ for (const outcome of ["settled", "stop", "blur", "disconnect", "failed step"]) 
     await say("往前走一步");
     await say("握个手");
     await ui.tick(1000);
-    assert.deepEqual(ui.actions, ["walk"]);
+    assert.deepEqual(ui.actions, ["walk", "status"]);
     if (outcome === "stop") await say("停下来");
     if (outcome === "blur") ui.window.fire("blur");
     if (outcome === "disconnect") ui.emit("bumi:disconnected", { connectionId: "step-link", id: "test-bumi" });
@@ -4275,8 +4319,8 @@ for (const [phrase, action] of spokenPostures) {
     await settle();
     assert.deepEqual(ui.guidanceRequests, []);
     assert.deepEqual(ui.moves.filter(nonzero), []);
-    const preparation = action === "handshake" ? ["move", "status"] : [];
-    assert.deepEqual(ui.actions, ["walk", "status", ...preparation, action], "a step never implicitly restores the gait");
+    const preparation = action === "handshake" ? ["status", "move"] : [];
+    assert.deepEqual(ui.actions, ["walk", "status", ...preparation, "status", action], "a step never implicitly restores the gait");
 
     pushVoice(capture, "握手");
     await settle();
@@ -4353,7 +4397,7 @@ test("an older voice host never receives unsupported spoken gait changes", async
   await settle();
   pushVoice(capture, "进入行走模式");
   await settle();
-  assert.deepEqual(ui.actions, ["walk", "status", "wave"]);
+  assert.deepEqual(ui.actions, ["walk", "status", "status", "wave"]);
   assert.match(ui.document.getElementById("voice-status").textContent, /步态|行走模式/);
   assert.deepEqual(ui.captureStops, []);
 });
@@ -4562,8 +4606,8 @@ test("remote diagnostics display the direction and menu keys without connecting 
 });
 
 test("remote driving queries the robot's actual walking state before enabling any movement", async t => {
-  const ui = await renderer(t, { remote: true, robotStatus: 1 });
-  await ui.chooseMode("walk");
+  const ui = await renderer(t, { remote: true, robotStatus: 1, initial: { gaitConfirmed: false } });
+  await ui.chooseMode("walk", false);
   await click(ui, "remote-toggle");
   assert.ok(ui.actions.includes("status"));
   if (ui.captures.length) {
