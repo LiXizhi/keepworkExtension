@@ -64,7 +64,7 @@ test('Home and Back/TV are independent device-scoped controls and the HID reader
 
 test('clearing drops the owned ASR future before mutating the current input', () => {
   const source = read('src-tauri/src/remote_voice/ble.rs');
-  const ble = source.split('\n#[cfg(test)]\nmod tests {')[0];
+  const ble = source.split(/\r?\n#\[cfg\(test\)\]\r?\nmod tests \{/)[0];
   assert.notEqual(ble, source, 'only exclude the final test module, not earlier test helpers');
   const start = ble.indexOf('fn cancel_utterance(');
   const end = ble.indexOf('\nfn handle_record_control(', start);
