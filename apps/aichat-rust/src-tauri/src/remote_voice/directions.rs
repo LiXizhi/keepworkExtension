@@ -1,7 +1,6 @@
 //! RC003 movement controls have their own bounded queue. A capture can claim
 //! the Menu button for Bumi while dictation keeps receiving its other keys.
-use super::{platform, shared_listener};
-use crate::app::TeachAction;
+use super::{platform, shared_listener, TeachAction};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
