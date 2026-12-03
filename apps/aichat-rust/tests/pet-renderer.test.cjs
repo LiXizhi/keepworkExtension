@@ -1626,6 +1626,17 @@ test("remote focus can open the current native conversation before its snapshot 
   assert.equal(pet.element("remote-voice-preview").textContent, "语音文字");
 });
 
+test("Windows remote input survives WebView occlusion until the native pet hides", async () => {
+  const current = snapshot({ ready: true, draft: "草稿", hitRegionsEpoch: 3 });
+  const pet = await renderer(current);
+  assert.equal(remoteVoiceFocus(pet, { press: 1, snapshot: current, background: true }), true);
+  pet.setHidden(true);
+  pet.publish({ expanded: false, hitRegionsEpoch: 2 });
+  assert.equal(remoteEdit(pet, 1, "clear"), true);
+  pet.windowEvent("aichat:pet-hidden");
+  assert.equal(remoteEdit(pet, 1, "clear"), false);
+});
+
 test("partial remote dictation previews replace one another without entering the pet draft", async () => {
   const pet = await renderer(snapshot({ ready: true, expanded: false, draft: "已有的草稿" }));
   const preview = pet.element("remote-voice-preview");

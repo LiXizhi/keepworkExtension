@@ -564,29 +564,27 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
     {
         return Err("桌宠输入框当前不可编辑，请先完成当前操作再录音。".into());
     }
-    // The full-screen overlay can focus its DOM editor without activating AIChat.
-    #[cfg(target_os = "macos")]
-    let activate_window = core.pet_home_overlay.lock().unwrap().is_none();
-    #[cfg(not(target_os = "macos"))]
-    let activate_window = true;
-    if activate_window {
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-            SetForegroundWindow(pet.hwnd().map_err(|_| UNAVAILABLE)?.0);
+    // Windows dictation writes through the pet DOM, so it needs no native activation.
+    // Activating the transparent desktop-sized window can cover the foreground app.
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        let activate_window = core.pet_home_overlay.lock().unwrap().is_none();
+        #[cfg(not(target_os = "macos"))]
+        let activate_window = true;
+        if activate_window {
+            pet.set_focus().map_err(|_| UNAVAILABLE)?;
+            app.get_webview("pet")
+                .ok_or(UNAVAILABLE)?
+                .set_focus()
+                .map_err(|_| UNAVAILABLE)?;
         }
-        #[cfg(not(windows))]
-        pet.set_focus().map_err(|_| UNAVAILABLE)?;
-        app.get_webview("pet")
-            .ok_or(UNAVAILABLE)?
-            .set_focus()
-            .map_err(|_| UNAVAILABLE)?;
     }
     let expanded = core.pet.set_expanded(true);
     let (reply, focused) = tokio::sync::oneshot::channel();
     let reply = std::sync::Mutex::new(Some(reply));
     let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
-    let focus_detail = json!({"press": press, "snapshot": expanded});
+    let focus_detail = json!({"press": press, "snapshot": expanded, "background": cfg!(windows)});
     cancel_pet_speech(app, &core);
     pet.eval_with_callback(
         format!("window === window.top && location.href === {preview_url} && !window.dispatchEvent(new CustomEvent('aichat:remote-voice-focus', {{detail:{focus_detail}, cancelable:true}}))"),

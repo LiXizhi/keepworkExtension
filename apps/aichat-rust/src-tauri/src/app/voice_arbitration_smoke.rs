@@ -678,8 +678,10 @@ async fn expect_pet_draft(app: &AppHandle, expected: &str, label: &str) -> Resul
 async fn expect_pet(app: &AppHandle, expected: &str, label: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
-        let actual = evaluate(app, "pet", "({draft:document.getElementById('draft').value,focused:document.activeElement===document.getElementById('draft'),panel:document.getElementById('panel').hidden})").await?;
-        if actual["draft"] == expected && actual["focused"] == true && actual["panel"] == false {
+        let actual = evaluate(app, "pet", "({draft:document.getElementById('draft').value,panel:document.getElementById('panel').hidden})").await?;
+        // The focus acknowledgement is checked at press start; the background
+        // WebView can relinquish DOM focus while dictation still owns its draft.
+        if actual["draft"] == expected && actual["panel"] == false {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -981,8 +983,13 @@ async fn exercise_pet_dictation(app: &AppHandle) -> Result<(), String> {
 type MainAcknowledgementGate = Arc<Mutex<Option<Arc<AcknowledgementGate>>>>;
 
 async fn exercise_remote_pet(app: &AppHandle) -> Result<(), String> {
+    let before = window_state(app).await?;
     let mut press = bind(app, true, "hidden-main-pet-owner").await?;
     press.confirm().await?;
+    let after = window_state(app).await?;
+    if before["petFocused"] == false && after["petFocused"] == true {
+        return Err(format!("Remote voice activated the pet window: {after}"));
+    }
     deliver(
         app,
         &mut press,
@@ -1007,6 +1014,10 @@ async fn exercise_remote_pet(app: &AppHandle) -> Result<(), String> {
     )
     .await?;
     drop(press);
+    let after = window_state(app).await?;
+    if before["petFocused"] == false && after["petFocused"] == true {
+        return Err(format!("Remote voice delivery activated the pet window: {after}"));
+    }
     if media(app).await?["requests"] != 0 {
         return Err("Synthetic remote press unexpectedly opened pet media".into());
     }
@@ -1089,6 +1100,7 @@ async fn exercise(
         press.confirm().await?;
         present(&app, true).await?;
         deliver(&app, &mut press, "迟到的结果", false, "discard-stale-pet-result").await?;
+        expect_pet_draft(&app, "桌宠隐藏窗口输入；同次按键", "stale-result-keeps-pet-draft").await?;
         println!("voice-arbitration-smoke: OK (real WebView2 remote pet editor)");
         return Ok(());
     }

@@ -567,6 +567,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   function render(raw: Record<string, unknown> | null): void {
     let next = (raw || {}) as PetSnapshot;
     if (!next || next.version !== 1) return;
+    if (activeRemotePress && next.hitRegionsEpoch !== undefined &&
+        next.hitRegionsEpoch < (state.hitRegionsEpoch ?? 0)) return;
     const staleDrag = pointer && typeof next.dragId === "number" && next.dragId !== pointer.dragId;
     if (staleDrag) {
       // The native thread may have queued a last snapshot before this press.
@@ -904,6 +906,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   const preview = $("remote-voice-preview");
   let lastRemotePress = 0;
   let activeRemotePress = 0;
+  let backgroundRemotePress = false;
   let pressPhase = "";
   const deviceCues: Record<string, [string, string]> = {
     "waiting-paired": ["link", "正在等待遥控器唤醒…"],
@@ -987,7 +990,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     });
   }
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden && activeRemotePress) finishRemotePress();
+    if (document.hidden && activeRemotePress && !backgroundRemotePress) finishRemotePress();
     syncReadiness();
   });
 
@@ -999,7 +1002,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     }
   });
   window.addEventListener("aichat:remote-voice-focus", (event) => {
-    const detail = (event as CustomEvent<number | { press: number; snapshot: PetSnapshot & Record<string, unknown> }>).detail;
+    const detail = (event as CustomEvent<number | { press: number; snapshot: PetSnapshot & Record<string, unknown>; background?: boolean }>).detail;
     const snapshot = typeof detail === "object" ? detail?.snapshot : undefined;
     const target = snapshot ?? state;
     if (!target.version || target.exitPrompt || target.permission || target.richDraft || target.dictating ||
@@ -1016,6 +1019,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (contextChanged) render(snapshot);
     if (id !== undefined) {
       lastRemotePress = activeRemotePress = id;
+      backgroundRemotePress = typeof detail === "object" && detail?.background === true;
       preview.textContent = "";
       preview.hidden = true;
       pressPhase = "preparing-microphone";
@@ -1040,7 +1044,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   window.addEventListener("aichat:remote-voice-edit", (event) => {
     const detail = (event as CustomEvent<{ press: number; context: string; action: string; text: string }>).detail;
     if (!activeRemotePress || detail?.press !== activeRemotePress || detail.context !== state.context ||
-        document.hidden || panel.hidden || draftEl.disabled || state.permission || state.exitPrompt ||
+        (document.hidden && !backgroundRemotePress) || panel.hidden || draftEl.disabled || state.permission || state.exitPrompt ||
         state.remoteDialogue?.state || state.richDraft || state.dictating) return;
     if (detail.action === "submit") {
       const send = $<HTMLButtonElement>("send");
@@ -1093,6 +1097,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   });
   function finishRemotePress(): void {
     activeRemotePress = 0;
+    backgroundRemotePress = false;
     pressPhase = "";
     paintVoiceIndicator();
     preview.hidden = true;
@@ -1274,8 +1279,12 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     else unlock();
   };
   $("phone-error").onclick = () => { void api.action("open"); };
-  window.addEventListener("aichat:pet-hidden", dismissPresentation);
-  window.addEventListener("pagehide", dismissPresentation);
+  const petHidden = () => {
+    if (activeRemotePress) finishRemotePress();
+    dismissPresentation();
+  };
+  window.addEventListener("aichat:pet-hidden", petHidden);
+  window.addEventListener("pagehide", petHidden);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) dismissPresentation();
     else paintBubble();
