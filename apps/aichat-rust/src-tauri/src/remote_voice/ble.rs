@@ -490,7 +490,7 @@ pub(super) async fn run(
     let mut retry_target = None;
     let mut timings = ConnectTimings::default();
     let mut unpair_attempted = false;
-    let mut wake = wake::ConnectionWatch::new(requested.as_ref().map(wake::address)).await;
+    let mut wake = wake::ConnectionWatch::new(requested.as_ref()).await;
     while service.current(generation) {
         service.update(generation, "scanning", "", None);
         let attempt = async {
@@ -500,7 +500,7 @@ pub(super) async fn run(
                 with_idle_buttons(service, generation, discover(&adapter, requested.as_ref().or(retry_target.as_ref()), &cancel))
                     .await?;
             timings.discover = discovered.elapsed();
-            if wake.is_none() { wake = wake::ConnectionWatch::new(Some(wake::address(&peripheral.id()))).await; }
+            if wake.is_none() { wake = wake::ConnectionWatch::new(Some(&peripheral.id())).await; }
             service.update(
                 generation,
                 "connecting",
@@ -995,7 +995,7 @@ async fn connection(
         let discovered = Instant::now();
         with_idle_buttons(service, generation, operation(cancel, peripheral.discover_services(), 15)).await?;
         timings.services = discovered.elapsed();
-        (peripheral.services(), peripheral.characteristics(), None)
+        (peripheral.services(), peripheral.characteristics(), None::<String>)
     };
     #[cfg(target_os = "windows")]
     let (mut windows_session, services, chars, note) = {
