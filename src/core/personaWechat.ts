@@ -91,12 +91,36 @@ export async function withWechatTab<T>(work:(p:Page)=>Promise<T>, profileId?:str
     } finally { await browser.close(); } // CDP attachments disconnect; Chrome stays running.
 }
 
+// Only the interactive Windows desktop can approve unlinking another owner's persona.
+function confirmLocalUnbind(personaId:string):Promise<boolean>{
+    const script = [
+        "$ErrorActionPreference='Stop'",
+        "$name=[Console]::In.ReadToEnd()",
+        "$dialog=New-Object -ComObject WScript.Shell",
+        "$answer=$dialog.Popup(('当前分身 '+$name+' 请求解除这台电脑的微信绑定。原分身将停止读取微信。是否解除？'),90,'Keepwork · 解除本机微信绑定',292)",
+        "if($answer -eq 6){exit 0}else{exit 1}",
+    ].join(';');
+    const command=Buffer.from(script,'utf16le').toString('base64');
+    const shell=path.join(process.env.SystemRoot || 'C:/Windows','System32/WindowsPowerShell/v1.0/powershell.exe');
+    return new Promise((resolve,reject)=>{
+        const proc=spawn(shell,['-NoProfile','-NonInteractive','-EncodedCommand',command],{
+            windowsHide:true,timeout:100_000,stdio:['pipe','ignore','ignore'],
+        });
+        proc.once('error',reject);
+        proc.stdin.on('error',reject);
+        proc.once('close',status=>resolve(status===0));
+        proc.stdin.end(personaId);
+    });
+}
+
 export class PersonaWechat {
     private binding?:Binding;
     private busy=false;
     private file:string;
     private pairing:string;
-    constructor(home:string, private change:(owner:string)=>void, private withTab=withWechatTab) {
+    private awaitingLocalApproval=false;
+    constructor(home:string, private change:(owner:string)=>void, private withTab=withWechatTab,
+        private approveUnbind:((personaId:string)=>Promise<boolean>)|undefined=process.platform==='win32' ? confirmLocalUnbind : undefined) {
         this.file=path.join(home,'wechat-binding.json');
         this.pairing=path.join(home,'wechat-pairing.txt');
         if(fs.existsSync(this.file)) this.binding=JSON.parse(fs.readFileSync(this.file,'utf8'));
@@ -111,7 +135,7 @@ export class PersonaWechat {
     }
     view(owner:string,id:string) {
         const b=this.binding;
-        if(!b || b.owner!==owner || b.id!==id) return {enabled:false,status:b?'本机微信已绑定其他分身':'未绑定',qrConnectVersion:1,conversationViewVersion:1,manualCheckVersion:1,machine:os.hostname()};
+        if(!b || b.owner!==owner || b.id!==id) return {enabled:false,status:b?'本机微信已绑定其他分身':'未绑定',localUnbindVersion:b && this.approveUnbind ? 1 : undefined,qrConnectVersion:1,conversationViewVersion:1,manualCheckVersion:1,machine:os.hostname()};
         const {owner:_,id:__,profileId:___,...state}=b;
         return {...state,qrConnectVersion:1,conversationViewVersion:1,manualCheckVersion:1,machine:os.hostname()};
     }
@@ -170,6 +194,20 @@ export class PersonaWechat {
     }
     async request(owner:string,id:string,action:string,code?:string,conversation?:string) {
         if(this.busy)throw Error('微信正在读取，请稍后再试');
+        if(action==='request-local-unbind'){
+            const binding=this.binding;
+            if(!this.approveUnbind || !binding || (binding.owner===owner && binding.id===id))throw Error('当前绑定无法通过本机确认解除，请刷新状态');
+            if(this.awaitingLocalApproval)throw Error('本机已有解绑确认窗口，请先处理');
+            this.awaitingLocalApproval=true;
+            try{
+                if(!await this.approveUnbind(id))throw Error('本机未确认解绑，原绑定已保留');
+                if(this.binding!==binding || this.busy)throw Error('微信正在使用或绑定已变化，请刷新后重试');
+                this.remove(binding.owner,binding.id);
+                this.change(binding.owner);
+                if(owner!==binding.owner)this.change(owner);
+                return this.view(owner,id);
+            }finally{this.awaitingLocalApproval=false;}
+        }
         // A fresh QR pairs a new browser profile. Access to the existing signed-in profile still requires local pairing.
         const fresh=!this.binding && action==='connect';
         if(!this.binding && ['start','check','qr'].includes(action)){

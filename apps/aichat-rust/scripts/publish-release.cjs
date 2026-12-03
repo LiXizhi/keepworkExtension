@@ -13,6 +13,11 @@ const INSTALLERS = [
   { label: 'macOS Universal（DMG）', suffix: 'universal.dmg' },
 ];
 const UPDATE_TARGETS = ['win32-x64', 'win32-arm64', 'darwin-universal'];
+function updateTargets(platform) {
+  if (platform === 'windows') return UPDATE_TARGETS.filter(target => target.startsWith('win32-'));
+  if (platform === 'all') return UPDATE_TARGETS;
+  throw Error('Use platform all or windows');
+}
 const updateKey = target => `keepwork/aichat-rust/${target}/latest-client.json`;
 const cdnUrl = key => `https://cdn.keepwork.com/${key}`;
 
@@ -55,9 +60,9 @@ function compareVersions(a, b) {
   return 0;
 }
 
-function collectUpdateFeeds(entries, version, publishedAt, previousByTarget = {}, feedDirectory) {
+function collectUpdateFeeds(entries, version, publishedAt, previousByTarget = {}, feedDirectory, platform = 'all') {
   qiniu.normalizeVersion(version);
-  return UPDATE_TARGETS.map(target => {
+  return updateTargets(platform).map(target => {
     const windows = target.startsWith('win32-');
     const suffix = windows ? `${target.slice(6)}-setup.exe` : 'universal.dmg';
     const pkg = entries.find(entry => entry.name === `Keepwork_${version}_${suffix}`);
@@ -115,16 +120,20 @@ function collectUpdateFeeds(entries, version, publishedAt, previousByTarget = {}
   });
 }
 
-function updateReleaseBody(body, entries) {
+function updateReleaseBody(body, entries, platform = 'all') {
   body ??= '';
+  const start = body.indexOf(START);
+  const end = body.indexOf(END);
+  const priorMacRows = platform === 'windows' && start >= 0 && end > start
+    ? body.slice(start, end).split(/\r?\n/).filter(line => line.startsWith('| macOS Universal（DMG） |'))
+    : [];
   const block = [
     START, '### CDN 下载', '',
     '| 平台 | CDN 下载地址 |', '| --- | --- |',
     ...entries.map(entry => `| ${entry.label} | [${entry.url}](${entry.url}) |`),
+    ...priorMacRows,
     '', END,
   ].join('\n');
-  const start = body.indexOf(START);
-  const end = body.indexOf(END);
   if (start === -1 && end === -1) return `${block}\n\n${body}`;
   if (start === -1 || end < start || body.indexOf(START, start + START.length) !== -1
     || body.indexOf(END, end + END.length) !== -1) {
@@ -134,8 +143,15 @@ function updateReleaseBody(body, entries) {
 }
 
 async function publishRelease(entries, config, {
-  transport = qiniu, fetchImpl = fetch, github, publishedAt = new Date().toISOString(), feedDirectory,
+  transport = qiniu, fetchImpl = fetch, github, publishedAt = new Date().toISOString(), feedDirectory, platform = 'all',
 } = {}) {
+  const targets = updateTargets(platform);
+  if (platform === 'windows') {
+    const expected = targets.map(target => `Keepwork_${entries[0]?.version}_${target.slice(6)}-setup.exe`);
+    if (entries.length !== expected.length || !expected.every(name => entries.some(entry => entry.name === name))) {
+      throw Error('Windows publication requires exactly the two Windows installers');
+    }
+  }
   const missing = [];
   // Check every versioned object before making the first CDN change. A retry
   // may reuse identical objects, but cannot replace this version with new bytes.
@@ -159,7 +175,7 @@ async function publishRelease(entries, config, {
     }
   }
   const previousByTarget = {};
-  for (const target of UPDATE_TARGETS) {
+  for (const target of targets) {
     const response = await fetchImpl(`${cdnUrl(updateKey(target))}?kp_update_preflight=${Date.now()}`, {
       headers: { 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(30_000),
     });
@@ -169,7 +185,7 @@ async function publishRelease(entries, config, {
       if (response.status !== 404) throw new Error(`Desktop feed preflight HTTP ${response.status}: ${target}`);
     }
   }
-  const feeds = collectUpdateFeeds(entries, entries[0].version, publishedAt, previousByTarget, feedDirectory);
+  const feeds = collectUpdateFeeds(entries, entries[0].version, publishedAt, previousByTarget, feedDirectory, platform);
   // Enforce immutability at storage as well as at the CDN: a cached 404 must
   // never permit overwriting an existing version with different installer bytes.
   for (const entry of missing) await transport.uploadEntry({ ...config, insertOnly: true }, entry);
@@ -182,7 +198,7 @@ async function publishRelease(entries, config, {
   await transport.refreshUrls(config, feeds.map(feed => feed.url));
   await transport.verifyEntriesWithRetry(feeds, 20, 30_000, false);
   const body = await github.readBody();
-  await github.writeBody(updateReleaseBody(body, entries));
+  await github.writeBody(updateReleaseBody(body, entries, platform));
   return feeds;
 }
 

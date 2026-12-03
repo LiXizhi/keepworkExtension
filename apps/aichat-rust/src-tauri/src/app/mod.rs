@@ -42,4 +42,3 @@ pub use updates_window::open_updates_window;
 #[cfg(all(feature = "dev-bins", windows))]
 pub use voice_arbitration_smoke::run_voice_arbitration_smoke;
 mod bumi;
-pub(crate) use bumi::TeachAction;

@@ -2,6 +2,15 @@
 use serde::Serialize;
 use std::sync::{Arc, Mutex, Weak};
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TeachAction {
+    pub(crate) id: u8,
+    pub(crate) name: String,
+    pub(crate) duration: Option<u8>,
+    pub(crate) time: Option<String>,
+}
+
 #[cfg(any(target_os = "macos", windows))]
 #[path = "directions.rs"]
 pub(crate) mod directions;

@@ -35,8 +35,14 @@ mod platform {
     impl ConnectionWatch {
         /// `None` when the address is unknown or the system cannot open the device;
         /// callers then fall back to the timed backoff alone.
-        pub(in crate::remote_voice::ble) async fn new(address: Option<u64>) -> Option<Self> {
-            let device = BluetoothLEDevice::FromBluetoothAddressAsync(address?)
+        pub(in crate::remote_voice::ble) async fn new(
+            id: Option<&btleplug::platform::PeripheralId>,
+        ) -> Option<Self> {
+            Self::from_address(super::address(id?)).await
+        }
+
+        pub(in crate::remote_voice::ble) async fn from_address(address: u64) -> Option<Self> {
+            let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
                 .ok()?
                 .await
                 .ok()?;
@@ -117,7 +123,7 @@ mod platform {
     pub(in crate::remote_voice::ble) struct ConnectionWatch;
 
     impl ConnectionWatch {
-        pub(in crate::remote_voice::ble) async fn new(_address: Option<u64>) -> Option<Self> {
+        pub(in crate::remote_voice::ble) async fn new(_id: Option<&btleplug::platform::PeripheralId>) -> Option<Self> {
             None
         }
         pub(in crate::remote_voice::ble) async fn wait_connected(&self) {

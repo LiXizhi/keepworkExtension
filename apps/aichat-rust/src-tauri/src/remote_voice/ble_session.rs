@@ -180,7 +180,7 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
         .map_err(plain)?
         .await
         .map_err(plain)?;
-    let link = ConnectionWatch::new(Some(address))
+    let link = ConnectionWatch::from_address(address)
         .await
         .ok_or_else(|| Failure::temporary("无法监听遥控器连接状态，请稍后重试。"))?;
     let open = started.elapsed();

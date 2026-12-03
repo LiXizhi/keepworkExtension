@@ -1,6 +1,7 @@
 use super::events::{device_connection_on_load, request_device_connection};
 use super::main_window::run_on_window_thread;
 use super::state::AppCore;
+use crate::remote_voice::buttons::TeachAction;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -356,15 +357,6 @@ pub(super) enum ToolbarRequest {
 pub(super) struct ToolbarConnection {
     devices: Vec<Device>,
     connected: Option<Device>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct TeachAction {
-    pub(crate) id: u8,
-    pub(crate) name: String,
-    pub(crate) duration: Option<u8>,
-    pub(crate) time: Option<String>,
 }
 
 #[derive(Serialize)]

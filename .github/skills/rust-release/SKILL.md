@@ -21,6 +21,7 @@ metadata:
 **所有正式发布的 macOS DMG 必须使用帕拉卡 Developer ID 签名、通过 Apple 公证并装订验证票据。** 此要求适用于 `all`、`modern` 和含 macOS 的仅桌面发布。按[本机签名与公证](#macos-universal-dmg-本机签名与公证)验证最终 DMG 后，再上传桌面安装包、更新 feed 或公开 Release。
 
 `all` 和 `modern` 模式中，除非用户明确限定“只发桌面”，不能省略 `Rust MCP daemon` 构建 Action 和现代独立 MCP CDN 发布。
+用户明确要求本次仅发布 Windows 时，桌面和 MCP 的 `publish-local.cjs` 预检及发布均传 `--platform windows`。继续校验固定提交的完整 CI 下载回执；安装包、校验和、GitHub 附件、CDN 归档和 feed 仅发布对应的 Windows x64 与 ARM64 目标。该模式不接收 macOS 回执。选择 Win7/Win8 时照常执行独立生产签名发布。后续含 macOS 的桌面发布仍须按下文提供签名公证回执。
 GitHub Actions 负责构建和保存 artifacts；**此设备经 `http://127.0.0.1:7890` 下载，再由此设备直连七牛上传**。
 不再调用远端上传七牛的 Action，也不在代理不可用时回退到 GitHub 上传。
 用户只要求修改 Skill、流程、总结或解释时，完成相应改动，不触发实际构建、发布或推送。

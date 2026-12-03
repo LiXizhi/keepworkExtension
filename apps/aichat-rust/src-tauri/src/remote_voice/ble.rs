@@ -569,7 +569,7 @@ pub(super) async fn run(
     let mut retry_target = None;
     let mut timings = ConnectTimings::default();
     let mut unpair_attempted = false;
-    let mut wake = wake::ConnectionWatch::new(requested.as_ref().map(wake::address)).await;
+    let mut wake = wake::ConnectionWatch::new(requested.as_ref()).await;
     while service.current(generation) {
         service.update(generation, "scanning", "", None);
         let attempt = async {
@@ -587,7 +587,7 @@ pub(super) async fn run(
             .await?;
             timings.discover = discovered.elapsed();
             if wake.is_none() {
-                wake = wake::ConnectionWatch::new(Some(wake::address(&peripheral.id()))).await;
+                wake = wake::ConnectionWatch::new(Some(&peripheral.id())).await;
             }
             service.update(
                 generation,
@@ -1259,7 +1259,7 @@ async fn connection(
         )
         .await?;
         timings.services = discovered.elapsed();
-        (peripheral.services(), peripheral.characteristics(), None)
+        (peripheral.services(), peripheral.characteristics(), None::<String>)
     };
     #[cfg(target_os = "windows")]
     let (mut windows_session, services, chars, note) = {
