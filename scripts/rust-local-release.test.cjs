@@ -391,7 +391,18 @@ function desktopPublication(t, options = {}) {
     if (args[0] === 'api') return commit;
     if (args[1] === 'view') return JSON.stringify({ isDraft, body });
     githubWrites.push(args);
-    if (args[1] === 'upload') {
+    if (args[1] === 'upload' && options.windows) {
+      assert.ok(!args.some(arg => arg.endsWith('.dmg')));
+      const sums = args.find(arg => path.basename(arg) === `SHA256SUMS-Windows-${version}.txt`);
+      const rows = fs.readFileSync(sums, 'utf8').trim().split('\n');
+      assert.equal(rows.length, 4);
+      for (const row of rows) {
+        const [, hash, name] = row.match(/^([0-9a-f]{64})  (.+)$/);
+        const asset = args.find(arg => path.basename(arg) === name);
+        assert.match(name, /(?:-setup\.exe|-x64\.json|-arm64\.json)$/);
+        assert.equal(digest(fs.readFileSync(asset)), hash);
+      }
+    } else if (args[1] === 'upload') {
       const attachment = args.find(arg => path.basename(arg) === dmgName);
       const sums = args.find(arg => path.basename(arg) === `SHA256SUMS-${version}.txt`);
       assert.deepEqual(fs.readFileSync(attachment), signedDmg);
@@ -432,6 +443,7 @@ function desktopPublication(t, options = {}) {
           ...settings, transport, publishedAt: '2026-01-01T00:00:00.000Z',
           async fetchImpl(url) {
             const parsed = new URL(url);
+            if (options.windows) assert.doesNotMatch(parsed.pathname, /darwin|\.dmg/);
             const bytes = remote.get(parsed.origin + parsed.pathname);
             return bytes ? new Response(bytes) : new Response('', { status: 404 });
           },
@@ -439,7 +451,8 @@ function desktopPublication(t, options = {}) {
       },
     },
   };
-  const request = { ...f.signedRequest, publish: true };
+  const request = options.windows ? { ...f.request, platform: 'windows', publish: true }
+    : { ...f.signedRequest, publish: true };
   return {
     ...f, uploads, githubWrites, publish: () => publishLocal(request, dependencies),
     verifyOriginal() {
@@ -469,6 +482,15 @@ test('real desktop publication preserves downloaded evidence and permits an iden
       'a successful retry does not replace any installer');
     assert.equal(f.uploads.filter(name => name.endsWith('latest-client.json')).length, 6);
   });
+});
+
+test('Windows desktop publication verifies both installers and only promotes Windows feeds and assets', async t => {
+  const f = desktopPublication(t, { windows: true, ciFeeds: true });
+  await f.publish();
+  assert.deepEqual(f.uploads.sort(), [`Keepwork_${version}_x64-setup.exe`, `Keepwork_${version}_arm64-setup.exe`,
+    'win32-arm64/latest-client.json', 'win32-x64/latest-client.json'].sort());
+  f.verifyOriginal();
+  await assert.rejects(publishLocal({ ...f.signedRequest, platform: 'windows' }), /macOS receipt/);
 });
 
 test('an interrupted real desktop feed upload preserves evidence and permits the same publication to resume', async t => {
@@ -533,6 +555,13 @@ test('all four MCP targets must pass acceptance before the first upload or feed 
   const firstWrite = f.events.findIndex(event => event.startsWith('publish:'));
   for (const target of targets) assert.ok(f.events.indexOf(`verify:${target}`) < firstWrite);
   assert.deepEqual(f.events.filter(event => event.startsWith('publish:')), targets.map(target => `publish:${target}`));
+});
+
+test('Windows MCP publication checks both targets before promoting only their channels', async t => {
+  const f = mcpFixture(t);
+  await publishLocal({ ...f.request, platform: 'windows' }, { env: credentials, mcpPublisher: f.publisher });
+  assert.deepEqual(f.events, ['collect:windows-x64', 'verify:windows-x64', 'collect:windows-arm64',
+    'verify:windows-arm64', 'publish:windows-x64', 'publish:windows-arm64']);
 });
 
 test('a rejected final MCP target prevents every platform upload', async t => {

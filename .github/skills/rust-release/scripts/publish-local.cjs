@@ -15,7 +15,7 @@ function githubCommand(exec, env, args) {
   return exec('gh', args, { encoding: 'utf8', env: githubEnvironment(env), stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-function ensureDesktopRelease({ tag, version, repository, commit }, { exec = execFileSync, env = process.env } = {}) {
+function ensureDesktopRelease({ tag, version, repository, commit, platform = 'all' }, { exec = execFileSync, env = process.env } = {}) {
   tag = desktop.resolveReleaseTag(version, tag);
   const gh = args => githubCommand(exec, env, args);
   // Resolve annotated as well as lightweight tags, without trusting targetCommitish.
@@ -28,7 +28,7 @@ function ensureDesktopRelease({ tag, version, repository, commit }, { exec = exe
     if (!/HTTP 404|release not found/i.test(String(error.stderr || ''))) throw error;
     if (tag.startsWith('aichat-rust-v')) throw Error('Historical tags may only rerun an existing GitHub release.');
     gh(['release', 'create', tag, '--repo', repository, '--verify-tag', '--draft',
-      '--title', `KeepWork 第二大脑 ${version}（Windows / macOS）`, '--generate-notes']);
+      '--title', `KeepWork 第二大脑 ${version}（${platform === 'windows' ? 'Windows' : 'Windows / macOS'}）`, '--generate-notes']);
     return { isDraft: true };
   }
 }
@@ -92,7 +92,17 @@ function useSignedDmg(plan, { directory, macosReceipt, version, commit, tag, ver
   return { entries, assets: [...assets, sums] };
 }
 
-async function publishLocal({ product, artifacts, version, commit, tag, macosReceipt, acceptance = 'required', publish = false }, {
+function windowsDesktop(plan, version, staging) {
+  const entries = plan.entries.filter(entry => entry.name.endsWith('-setup.exe'));
+  const files = new Set([...entries.map(entry => entry.name),
+    ...['x64', 'arm64'].map(arch => `release-manifest-${version}-${arch}.json`)]);
+  const assets = plan.assets.filter(file => files.has(path.basename(file)));
+  const sums = path.join(staging, `SHA256SUMS-Windows-${version}.txt`);
+  fs.writeFileSync(sums, assets.map(file => `${sha256(file)}  ${path.basename(file)}`).join('\n') + '\n');
+  return { entries, assets: [...assets, sums] };
+}
+
+async function publishLocal({ product, artifacts, version, commit, tag, macosReceipt, platform = 'all', acceptance = 'required', publish = false }, {
   exec = execFileSync, env = process.env, desktopPublisher = desktop, mcpPublisher = mcp, verifyMacDmg = macos.verifyMacDmg,
 } = {}) {
   if (env.GITHUB_ACTIONS === 'true') throw Error('Run this publisher on the local device, outside GitHub Actions');
@@ -100,16 +110,19 @@ async function publishLocal({ product, artifacts, version, commit, tag, macosRec
   if (!artifacts) throw Error('Require --artifacts from a completed local download');
   if (typeof publish !== 'boolean') throw Error('Publish must be explicitly true or false');
   if (!['required', 'deferred'].includes(acceptance)) throw Error('Use --acceptance required or deferred');
+  if (!['windows', 'all'].includes(platform)) throw Error('Use --platform windows or all');
+  if (platform === 'windows' && macosReceipt !== undefined) throw Error('Windows-only publication cannot consume a macOS receipt');
   const directory = path.resolve(artifacts);
   const receipt = verifyReceipt(directory, { product, commit });
   let plan;
   if (product === 'desktop') {
     tag = desktop.resolveReleaseTag(version, tag);
     plan = desktopBundle(path.join(directory, ARTIFACTS.desktop[0]), version, commit, desktopPublisher);
-    if (publish && !macosReceipt) throw Error('Desktop publication requires --macos-receipt for the signed and stapled DMG');
+    if (publish && platform === 'all' && !macosReceipt) throw Error('Desktop publication requires --macos-receipt for the signed and stapled DMG');
   } else {
     if (tag !== undefined || macosReceipt !== undefined) throw Error('MCP publication does not use a desktop release tag or macOS receipt');
-    const targets = ['windows-x64', 'windows-arm64', 'macos-arm64', 'macos-x64'];
+    const targets = ['windows-x64', 'windows-arm64'];
+    if (platform === 'all') targets.push('macos-arm64', 'macos-x64');
     plan = [];
     // Verify every target and its original portable report before the first mutation.
     for (const target of targets) {
@@ -122,17 +135,19 @@ async function publishLocal({ product, artifacts, version, commit, tag, macosRec
       plan.push({ release, reportFile });
     }
   }
-  const staging = macosReceipt ? fs.mkdtempSync(path.join(os.tmpdir(), 'keepwork-signed-dmg-')) : undefined;
+  const staging = product === 'desktop' && (macosReceipt || platform === 'windows')
+    ? fs.mkdtempSync(path.join(os.tmpdir(), 'keepwork-desktop-release-')) : undefined;
   try {
-    if (staging) plan = useSignedDmg(plan, { directory, macosReceipt, version, commit, tag, verifyMacDmg, staging });
+    if (macosReceipt) plan = useSignedDmg(plan, { directory, macosReceipt, version, commit, tag, verifyMacDmg, staging });
+    if (product === 'desktop' && platform === 'windows') plan = windowsDesktop(plan, version, staging);
     if (!publish) return { product, version, commit, runId: receipt.runId, publication: 'dry-run; no upload or feed promotion' };
-    return await publishPlan({ product, version, commit, tag, plan, receipt, acceptance }, { exec, env, desktopPublisher, mcpPublisher });
+    return await publishPlan({ product, version, commit, tag, plan, receipt, acceptance, platform }, { exec, env, desktopPublisher, mcpPublisher });
   } finally {
     if (staging) fs.rmSync(staging, { recursive: true, force: true });
   }
 }
 
-async function publishPlan({ product, version, commit, tag, plan, receipt, acceptance }, { exec, env, desktopPublisher, mcpPublisher }) {
+async function publishPlan({ product, version, commit, tag, plan, receipt, acceptance, platform }, { exec, env, desktopPublisher, mcpPublisher }) {
   const directEnv = directEnvironment(env);
   const config = {
     accessKey: qiniu.required(env.KP_QINIU_ACCESS_KEY, 'KP_QINIU_ACCESS_KEY'),
@@ -153,7 +168,7 @@ async function publishPlan({ product, version, commit, tag, plan, receipt, accep
     Object.assign(process.env, directEnv);
     const gh = args => githubCommand(exec, directEnv, args);
     if (product === 'desktop') {
-      const release = ensureDesktopRelease({ tag, version, repository: receipt.repository, commit }, { exec, env: directEnv });
+      const release = ensureDesktopRelease({ tag, version, repository: receipt.repository, commit, platform }, { exec, env: directEnv });
       const github = {
         async readBody() { return JSON.parse(gh(['release', 'view', tag, '--repo', receipt.repository, '--json', 'body'])).body; },
         async writeBody(body) {
@@ -165,7 +180,7 @@ async function publishPlan({ product, version, commit, tag, plan, receipt, accep
       // Download receipts cover the entire original tree, including CI's dry-run
       // feeds. Keep newly generated manifests outside that immutable evidence.
       const feeds = await desktopPublisher.publishRelease(plan.entries, config, {
-        github, feedDirectory: path.join(lock, 'update-feeds'),
+        github, platform, feedDirectory: path.join(lock, 'update-feeds'),
       });
       // Preserve the old ordering: verified CDN bytes precede any attachment replacement.
       gh(['release', 'upload', tag, '--repo', receipt.repository, ...plan.assets, '--clobber']);
@@ -189,7 +204,7 @@ async function publishPlan({ product, version, commit, tag, plan, receipt, accep
 
 if (require.main === module) {
   (async () => {
-    const args = readArgs(process.argv.slice(2), ['product', 'artifacts', 'version', 'commit', 'tag', 'macos-receipt', 'acceptance', 'publish']);
+    const args = readArgs(process.argv.slice(2), ['product', 'artifacts', 'version', 'commit', 'tag', 'macos-receipt', 'platform', 'acceptance', 'publish']);
     if (args.publish !== undefined && args.publish !== 'true') throw Error('Use --publish true only for actual local publication');
     const result = await publishLocal({ ...args, macosReceipt: args['macos-receipt'], publish: args.publish === 'true' });
     console.log(JSON.stringify(result, null, 2));
