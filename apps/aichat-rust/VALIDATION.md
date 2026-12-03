@@ -1,5 +1,34 @@
 # `apps/aichat-rust` 验证与冒烟测试清单
 
+## 2026-12-03 主窗口与桌宠同时可见时的桌宠听写（0.2.420）
+
+- 修复协商式 `petDictationAudioVersion: 1` 的窗口互斥：可见桌宠和有效主接收文档即可开始、继续采集，主窗口显示、隐藏或再次显示不再拒绝或中断采集，也不会为开始听写主动弹出主窗口。旧网页在主页面的采集及实体遥控器继续保留原有窗口和输入目标规则。
+- 保留租约、账号/context/target 和主文档绑定，以及主文档确认后 `activate`、激活前 PCM 丢弃、顺序 ACK、超时、停止、导航和隐藏清理。Windows 焦点交接要求主窗口实际可见，避免隐藏后的过期焦点状态影响后续桌宠交互。
+- Windows 真实 WebView2 使用冻结隔离副本、实际构建的 `pet.html` 和真实 `#pet` / `#collapse` / `#dictation` DOM 操作，以 `getUserMedia` / `AudioContext` 模拟设备和合成 PCM 验证，不打开物理麦克风。`--pet-only` 最终退出码 0，覆盖主窗口可见时开始听写、识别结果回填草稿、点击停止、重试、主窗口显示/隐藏切换、隐藏后无 PCM、恢复后草稿保留、临时隐藏/双击 Back、偏好关闭期间 Back 不恢复及最后再次展开；两次采集的媒体轨道均停止、AudioContext 均关闭。生产源与隔离副本一致，副本仅另有临时诊断输出。
+- `--pet-visibility-only` 单独通过。测试夹具修正了真实双击前等待旧 Back 配对过期、从稳定的聊天显示状态开始下一组操作，以及每次收起后都允许真实展开点击；未放松生产状态守卫。退出时偶见 WebView2 `Chrome_WidgetWin_0` 注销类错误 1412，进程退出码为 0。
+- 组合 Node 回归：164 通过、14 个 macOS-only 跳过、0 失败。AIChat 只读 `desktop_pet_audio.test.mjs` 使用 Edge 11/11 通过，覆盖识别回填、取消、重试、文档隔离和激活前音频丢弃。定向 Rust `negotiated_pet_capture_keeps_a_visible_main_composer_available` 1/1 通过。前端构建、`pnpm typecheck`、夹具语法和 scoped `git diff --check` 通过。
+- 更广泛的遥控器完整 smoke 未在本轮完成，不记为通过。工作区存在并行 Bumi 和窗口修改，原生验证采用冻结副本；未覆盖这些并行修改。四个桌面版本文件保留并行同步的 **0.2.420**，未安装、发布或替换现有应用。
+- 未验证物理麦克风、Windows 真实系统麦克风权限和真实云端 ASR；合成 PCM 与页面模拟识别只验证宿主采集、IPC、草稿投影和清理链路。
+
+## 2026-12-03 视频语音盒子 PCM 音频与 H.264/MJPEG 视频（0.2.417 起）
+
+- 参考更新后的 bumi GUI demo，对比后仅同步盒子媒体链路。保留 Bumi 窗口、membership、配对码、loopback、权限、UDP/局域网扫描、多设备、Wi-Fi、自动查找和课堂功能；课堂 `openBoxCamera()` 仍使用原 JPEG/MJPEG 命令格式，不携带新媒体选项。
+- 音频使用 16 kHz、16-bit、单声道 PCM 双向传输。收音结束后生成 WAV，支持 HTML `<audio>` 电脑试听、受限原生命令保存及盒子回放；实时麦克风通过有界队列发送 PCM。音量仅在收到目标设备的目标值回读后确认。移除 CPAL 本地扬声器链路，没有引入 GTCRN、sherpa-onnx 或 demo 的 Opus smoke 协议。
+- 新媒体面板优先 WebCodecs H.264，失败回退 MJPEG 并保留失败原因。原生 H.264 读取处理 TCP 合并、chunk extension、trailers 和正常 EOF。媒体与课堂使用独立 stream owner，音频/视频 generation 隔离迟到结果，断线、重连和卸载清理旧会话。
+- 前端定向测试 `node --test tests/bumi-box-media.test.cjs tests/bumi-box-link.test.cjs`：27/27 通过。覆盖 PCM/WAV、试听/保存/回放、实时麦克风、音量回读、H.264/MJPEG、配对/扫描/多设备、课堂兼容、断线与迟到回调。
+- Rust 定向测试 `cargo test --manifest-path apps/aichat-rust/src-tauri/Cargo.toml --lib bumi::box_link --offline`：33 通过、0 失败、2 忽略。忽略项为需要真实端口或当前局域网的测试。`pnpm --dir apps/aichat-rust typecheck` 和 `pnpm --dir apps/aichat-rust build` 通过。此前完整 Node 回归有 33 项失败，涉及非本任务的行数限制、Python 2、缺失 `pwsh`、remote/pet 既有断言及 cargo 超时，不能据此宣称全量回归通过。
+- 使用隔离浏览器页面加载真实生产 HTML/CSS/TypeScript，以模拟 Tauri 命令和模拟盒子实际输入地址/配对码并点击操作。验证了错误配对码拒绝及改正后连接、H.264 WebCodecs 预览、配置失败后的 MJPEG 回退及原因提示、收音完成、HTML 试听、WAV 保存（模拟原生命令收到 32,046 字节）、盒子 PCM 回放、两秒试音发送 32,000 个样本、停止、断线后关闭预览并移除课堂盒子摄像头、重连后恢复。课堂摄像头实际选择、启停成功，调用日志为 `classroom-legacy`，没有 `streamId` 或媒体 options。H.264 fixture 为 1,885 字节。
+- 浏览器环境没有实体盒子，未验证真实硬件的音视频时序、扬声器播放、录音质量及真实网络丢包。实时麦克风的权限和 PCM 发送由自动化测试覆盖；浏览器合成音频路径不等同于真实麦克风验收。本轮没有发布或替换安装版。
+- 本任务修改时四个版本文件为 **0.2.417**；验证期间另一个并行任务将它们继续更新为 **0.2.418**，本次保留其后续版本及无关工作区修改。
+
+## 2026-12-03 配对提示不再依赖指示灯（0.2.414）
+
+- 用户反馈：RC003 遥控器没有硬件指示灯，「直到指示灯快闪」这类提示无法执行。生产代码中残留 4 处：失效配对清除后的引导、手工配对超时、`NeedsPairingMode` 状态，以及系统配对失败回退文案。
+- 修复：4 处文案统一改为「同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式」；配对流程本身未改，仍由 `ensure_paired` / `UnpairAsync` 自动完成，用户无需观察任何硬件提示。README 的 0.2.406 说明同步。按键图解与设置页正文自始未提指示灯，保持不变。
+- 回归：`tests/remote-voice.test.cjs` 新增断言，设置页 HTML 不得出现「指示灯」或「闪」；`ble.rs` 的失效配对测试新增断言，提示文案不含「指示灯」且包含「3～5 秒」。
+- 已执行：`node --test tests/remote-voice.test.cjs` 8/8 通过；`remote-voice-selection` / `autostart` / `native-input` 共 34 项、27 通过 7 跳过；`cargo test --lib remote_voice` 166 通过 / 2 忽略；真实浏览器布局用例（`KEEPWORK_CEF_BROWSER_TESTS=1`）2/2 通过。四处桌面版本同步 **0.2.414**。
+- 未验证：真实 RC003 的重新配对与就绪过程仍需实机确认；本轮为文案与提示修正，未改动蓝牙传输逻辑。
+
 ## 2026-12-02 Windows 遥控器连接速度与稳定性（0.2.406）
 
 - 实机复现（E8:55:40:EE:4D:D9，旧实现）：`KEEPWORK_LIVE_REMOTE=... cargo test -j 2 --lib live_remote_session -- --ignored --nocapture`。会话启动后遥控器在 +3.1 秒唤醒，随后 6 次重连尝试（退避 2/4/8/16/30/30 秒）全部失败，120 秒内未就绪。最后一次尝试的诊断：缓存列出 9 个服务（含 ATVV），但**特征为 0**——btleplug 用 `BluetoothCacheMode::Uncached` 逐服务发现特征，而这只遥控器每次按键后链路只维持不到 1 秒（WinRT 轮询 40 秒：Connected 0.1–2 秒，随后 Disconnected），Uncached 返回 Unreachable 被当作「无特征」，于是无限循环「系统尚未恢复遥控器的语音服务」。同一时刻 WinRT 直接读缓存只需 30 毫秒即可得到 ATVV 的 3 个特征。

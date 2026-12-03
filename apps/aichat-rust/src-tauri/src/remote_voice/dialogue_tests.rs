@@ -39,11 +39,17 @@ async fn remote_dialogue_buttons_and_late_start_acknowledgments_stay_with_their_
     );
     assert!(!dialogue.active());
     #[cfg(target_os = "macos")]
-    assert!(!keepwork_remote_dialogue_ok_edge(true), "a hidden pet leaves this press with the OS");
+    assert!(
+        !keepwork_remote_dialogue_ok_edge(true),
+        "a hidden pet leaves this press with the OS"
+    );
     dialogue.enter();
     #[cfg(target_os = "macos")]
     {
-        assert!(!keepwork_remote_dialogue_ok_edge(true), "held native Return cannot become a new dialogue press");
+        assert!(
+            !keepwork_remote_dialogue_ok_edge(true),
+            "held native Return cannot become a new dialogue press"
+        );
         assert!(!keepwork_remote_dialogue_ok_edge(false));
         assert!(!take_ok());
     }
@@ -61,7 +67,10 @@ async fn remote_dialogue_buttons_and_late_start_acknowledgments_stay_with_their_
     }
     dialogue.record("ok");
     let (label, action, id, reason, answer) = received.recv().await.unwrap();
-    assert_eq!((label, action.as_str(), id.as_str(), reason.as_str()), ("pet", "record", first.as_str(), "ok"));
+    assert_eq!(
+        (label, action.as_str(), id.as_str(), reason.as_str()),
+        ("pet", "record", first.as_str(), "ok")
+    );
     answer.send(true).unwrap(); // Speaking page paused and kept listening.
     assert!(dialogue.active());
     assert!(dialogue.exit("back"));

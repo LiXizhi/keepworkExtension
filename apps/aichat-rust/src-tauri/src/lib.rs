@@ -20,14 +20,14 @@ pub mod pet;
 pub mod pet_audio;
 pub mod pet_canvas;
 pub mod pet_menu;
-pub mod runtime;
 pub mod remote_voice;
+pub mod runtime;
 pub mod security;
 pub mod terminal;
 pub mod theme;
 pub mod tray_channels;
-pub mod updates;
 mod update_network;
+pub mod updates;
 
 #[cfg(test)]
 mod clipboard_acl_tests;
@@ -43,3 +43,5 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(all(feature = "dev-bins", target_os = "macos"))]
 pub use app::run_startup_smoke;
+#[cfg(all(feature = "dev-bins", windows))]
+pub use app::run_voice_arbitration_smoke;

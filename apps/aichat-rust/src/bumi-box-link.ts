@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { setupBumiBoxMedia } from "./bumi-box-media";
 
 interface Device {
   ip: string;
@@ -7,6 +8,11 @@ interface Device {
   name?: string | null;
   firmware?: string | null;
   camera?: boolean;
+  h264?: boolean;
+  width?: number | null;
+  height?: number | null;
+  cameraStreaming?: boolean | null;
+  volume?: number | null;
 }
 
 interface BoxCameraChoice {
@@ -95,7 +101,6 @@ export function setupBumiBoxLink() {
   const state = field("state");
   const status = field("status");
   const details = field("details");
-
   let busy: "loading" | "scan" | "wifi" | "connect" | "disconnect" | null = "loading";
   let device: Device | null = null;
   // Boxes listed by the last search, and the one picked from that list.
@@ -105,6 +110,8 @@ export function setupBumiBoxLink() {
   let interval: number | undefined;
   let polling = false;
   let boxCamera: BoxCameraChoice | null = null;
+  let media: ReturnType<typeof setupBumiBoxMedia> | null = null;
+  let destroyed = false;
   const host = window as Window & {
     __keepworkBoxCamera?: { current: () => BoxCameraChoice | null; open: typeof openBoxCamera };
     __keepworkBoxCameraNotify?: (camera: BoxCameraChoice | null) => void;
@@ -132,6 +139,18 @@ export function setupBumiBoxLink() {
       ? [device.name, `${device.ip}:${device.port}`, device.firmware && `固件 ${device.firmware}`].filter(Boolean).join(" · ")
       : "";
     publishCamera();
+    if (!device) {
+      media?.disconnect();
+    } else if (media) {
+      media.update(device);
+    } else {
+      media = setupBumiBoxMedia(device);
+    }
+  }
+
+  function clearAudio() {
+    // The native monitor owns the firmware stop command during link shutdown.
+    media?.disconnect(true);
   }
 
   function stopPolling() {
@@ -147,11 +166,14 @@ export function setupBumiBoxLink() {
       polling = true;
       try {
         const snapshot = await boxLink<Status>({ operation: "status" });
+        if (destroyed) return;
         if (current === generation && !snapshot.connected) {
           stopPolling();
           device = null;
+          clearAudio();
           update(snapshot.disconnectReason || "盒子连接已断开。");
         } else if (current === generation) {
+          device = snapshot.connected ?? null;
           update();
         }
       } catch {
@@ -176,6 +198,7 @@ export function setupBumiBoxLink() {
     let message = "";
     try {
       const found = await boxLink<Device | Device[]>({ operation: "connect", ip: address || undefined, key: key.value, expectedId, lan: true });
+      if (destroyed) { void boxLink({ operation: "disconnect" }).catch(() => {}); return; }
       if (current !== generation) return;
       if (Array.isArray(found)) {
         // Several boxes are on the network; the user has to say which one.
@@ -314,6 +337,7 @@ export function setupBumiBoxLink() {
       await boxLink<null>({ operation: "disconnect" });
       stopPolling();
       device = null;
+      clearAudio();
       key.value = "";
       message = cancelling ? "已取消。" : "已断开盒子。";
     } catch (cause) {
@@ -329,6 +353,7 @@ export function setupBumiBoxLink() {
 
   update();
   void boxLink<Status>({ operation: "status" }).then(snapshot => {
+    if (destroyed) return;
     busy = null;
     device = snapshot.connected ?? null;
     if (device) {
@@ -346,9 +371,20 @@ export function setupBumiBoxLink() {
       update(snapshot.disconnectReason ?? "");
     }
   }).catch(cause => {
+    if (destroyed) return;
     busy = null;
     update(String(cause));
   });
+
+  window.addEventListener("pagehide", () => {
+    destroyed = true;
+    ++generation;
+    stopPolling();
+    media?.destroy();
+    device = null;
+    boxCamera = null;
+    host.__keepworkBoxCameraNotify?.(null);
+  }, { once: true });
 }
 
 setupBumiBoxLink();

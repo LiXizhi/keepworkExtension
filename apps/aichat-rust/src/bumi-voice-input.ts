@@ -18,6 +18,7 @@ interface VoiceDependencies {
   onPhase(phase: VoicePhase, message: string): void;
   onPreview(text: string): void;
   onResult(text: string): void;
+  captureMessage?: string;
 }
 interface ActiveCapture {
   id: string;
@@ -178,7 +179,7 @@ export function createBumiVoiceInput(deps: VoiceDependencies) {
       await deps.start(owned.id, events);
       if (current !== owned) return;
       owned.started = true;
-      deps.onPhase("recording", "正在听写，说完请点“结束并识别”。");
+      deps.onPhase("recording", deps.captureMessage || "正在听写，说完请点“结束并识别”。");
     } catch (cause) {
       if (current === owned) {
         void cancelNative(owned);

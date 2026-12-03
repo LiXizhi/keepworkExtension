@@ -1134,9 +1134,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     event.preventDefault();
     backPresses = backPresses.then(async () => {
       if (!current()) return;
-      if (panel.hidden) {
-        await action("hide-temporarily", {}, () => current() && panel.hidden);
-      } else if (!draftEl.disabled) {
+      if (!panel.hidden && !draftEl.disabled) {
         if (draftEl.value !== "") {
           draftEl.value = "";
           await syncDraftEdit();

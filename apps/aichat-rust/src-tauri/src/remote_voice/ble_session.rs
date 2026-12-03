@@ -16,8 +16,9 @@ use windows::Devices::Bluetooth::{
     BluetoothCacheMode, BluetoothLEDevice,
     GenericAttributeProfile::{
         GattCharacteristic, GattCharacteristicProperties,
-        GattClientCharacteristicConfigurationDescriptorValue as Descriptor, GattCommunicationStatus,
-        GattDeviceService, GattSession, GattValueChangedEventArgs, GattWriteOption,
+        GattClientCharacteristicConfigurationDescriptorValue as Descriptor,
+        GattCommunicationStatus, GattDeviceService, GattSession, GattValueChangedEventArgs,
+        GattWriteOption,
     },
 };
 use windows::Foundation::TypedEventHandler;
@@ -52,53 +53,111 @@ fn communication(status: GattCommunicationStatus, what: &str) -> Result<(), Fail
     if status == GattCommunicationStatus::Success {
         Ok(())
     } else if status == GattCommunicationStatus::AccessDenied {
-        Err(Failure::permanent(&format!("系统拒绝访问遥控器{what}，请检查蓝牙权限。")))
+        Err(Failure::permanent(&format!(
+            "系统拒绝访问遥控器{what}，请检查蓝牙权限。"
+        )))
     } else {
-        Err(Failure::temporary(&format!("遥控器{what}暂不可用（{}），按键唤醒遥控器后将重试。", status_name(status))))
+        Err(Failure::temporary(&format!(
+            "遥控器{what}暂不可用（{}），按键唤醒遥控器后将重试。",
+            status_name(status)
+        )))
     }
 }
 fn bytes(buffer: &IBuffer) -> Vec<u8> {
-    let Ok(reader) = DataReader::FromBuffer(buffer) else { return Vec::new(); };
-    let Ok(len) = reader.UnconsumedBufferLength() else { return Vec::new(); };
+    let Ok(reader) = DataReader::FromBuffer(buffer) else {
+        return Vec::new();
+    };
+    let Ok(len) = reader.UnconsumedBufferLength() else {
+        return Vec::new();
+    };
     let mut data = vec![0u8; len as usize];
-    reader.ReadBytes(&mut data).map(|_| data).unwrap_or_default()
+    reader
+        .ReadBytes(&mut data)
+        .map(|_| data)
+        .unwrap_or_default()
 }
 fn properties(props: GattCharacteristicProperties) -> CharPropFlags {
     use GattCharacteristicProperties as P;
     let mut flags = CharPropFlags::default();
     for (bit, flag) in [
-        (P::Broadcast, CharPropFlags::BROADCAST), (P::Read, CharPropFlags::READ), (P::Write, CharPropFlags::WRITE),
-        (P::WriteWithoutResponse, CharPropFlags::WRITE_WITHOUT_RESPONSE), (P::Notify, CharPropFlags::NOTIFY),
-        (P::Indicate, CharPropFlags::INDICATE), (P::AuthenticatedSignedWrites, CharPropFlags::AUTHENTICATED_SIGNED_WRITES),
+        (P::Broadcast, CharPropFlags::BROADCAST),
+        (P::Read, CharPropFlags::READ),
+        (P::Write, CharPropFlags::WRITE),
+        (
+            P::WriteWithoutResponse,
+            CharPropFlags::WRITE_WITHOUT_RESPONSE,
+        ),
+        (P::Notify, CharPropFlags::NOTIFY),
+        (P::Indicate, CharPropFlags::INDICATE),
+        (
+            P::AuthenticatedSignedWrites,
+            CharPropFlags::AUTHENTICATED_SIGNED_WRITES,
+        ),
     ] {
-        if props & bit != P::None { flags |= flag; }
+        if props & bit != P::None {
+            flags |= flag;
+        }
     }
     flags
 }
 
-async fn services(device: &BluetoothLEDevice, mode: BluetoothCacheMode) -> Result<Vec<GattDeviceService>, Failure> {
-    let result = device.GetGattServicesWithCacheModeAsync(mode).map_err(plain)?.await.map_err(plain)?;
+async fn services(
+    device: &BluetoothLEDevice,
+    mode: BluetoothCacheMode,
+) -> Result<Vec<GattDeviceService>, Failure> {
+    let result = device
+        .GetGattServicesWithCacheModeAsync(mode)
+        .map_err(plain)?
+        .await
+        .map_err(plain)?;
     communication(result.Status().map_err(plain)?, "蓝牙服务")?;
-    result.Services().map(|list| list.into_iter().collect()).map_err(plain)
+    result
+        .Services()
+        .map(|list| list.into_iter().collect())
+        .map_err(plain)
 }
-async fn characteristics(service: &GattDeviceService, mode: BluetoothCacheMode) -> Result<Vec<GattCharacteristic>, Failure> {
-    let result = service.GetCharacteristicsWithCacheModeAsync(mode).map_err(plain)?.await.map_err(plain)?;
+async fn characteristics(
+    service: &GattDeviceService,
+    mode: BluetoothCacheMode,
+) -> Result<Vec<GattCharacteristic>, Failure> {
+    let result = service
+        .GetCharacteristicsWithCacheModeAsync(mode)
+        .map_err(plain)?
+        .await
+        .map_err(plain)?;
     communication(result.Status().map_err(plain)?, "语音服务")?;
-    result.Characteristics().map(|list| list.into_iter().collect()).map_err(plain)
+    result
+        .Characteristics()
+        .map(|list| list.into_iter().collect())
+        .map_err(plain)
 }
 fn with_uuid<'a>(list: &'a [GattCharacteristic], id: Uuid) -> Option<&'a GattCharacteristic> {
-    list.iter().find(|item| item.Uuid().map(|guid| uuid(guid) == id).unwrap_or(false))
+    list.iter()
+        .find(|item| item.Uuid().map(|guid| uuid(guid) == id).unwrap_or(false))
 }
 fn atvv(services: &[GattDeviceService]) -> Option<GattDeviceService> {
-    services.iter().find(|service| service.Uuid().map(|guid| uuid(guid) == SERVICE).unwrap_or(false)).cloned()
+    services
+        .iter()
+        .find(|service| {
+            service
+                .Uuid()
+                .map(|guid| uuid(guid) == SERVICE)
+                .unwrap_or(false)
+        })
+        .cloned()
 }
 fn metadata(list: &[GattCharacteristic], service: Uuid) -> BTreeSet<Characteristic> {
-    list.iter().map(|item| Characteristic {
-        uuid: item.Uuid().map(uuid).unwrap_or_default(),
-        service_uuid: service,
-        properties: item.CharacteristicProperties().map(properties).unwrap_or_default(),
-        descriptors: BTreeSet::new(),
-    }).collect()
+    list.iter()
+        .map(|item| Characteristic {
+            uuid: item.Uuid().map(uuid).unwrap_or_default(),
+            service_uuid: service,
+            properties: item
+                .CharacteristicProperties()
+                .map(properties)
+                .unwrap_or_default(),
+            descriptors: BTreeSet::new(),
+        })
+        .collect()
 }
 
 pub(in crate::remote_voice::ble) struct Opened {
@@ -117,14 +176,20 @@ pub(in crate::remote_voice::ble) struct Opened {
 /// that read needs the link, so it runs only when the cache lacks ATVV.
 pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, Failure> {
     let started = Instant::now();
-    let device = BluetoothLEDevice::FromBluetoothAddressAsync(address).map_err(plain)?.await.map_err(plain)?;
-    let link = ConnectionWatch::new(Some(address)).await
+    let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
+        .map_err(plain)?
+        .await
+        .map_err(plain)?;
+    let link = ConnectionWatch::new(Some(address))
+        .await
         .ok_or_else(|| Failure::temporary("无法监听遥控器连接状态，请稍后重试。"))?;
     let open = started.elapsed();
     let discovering = Instant::now();
     let mut cached = services(&device, BluetoothCacheMode::Cached).await?;
     let mut channels = match atvv(&cached) {
-        Some(service) => characteristics(&service, BluetoothCacheMode::Cached).await.ok(),
+        Some(service) => characteristics(&service, BluetoothCacheMode::Cached)
+            .await
+            .ok(),
         None => None,
     };
     #[cfg(test)]
@@ -132,9 +197,20 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
     #[cfg(not(test))]
     let simulate = false;
     let (mut refresh, mut note) = (None, None);
-    if simulate || channels.as_ref().map_or(true, |list| [TX, CONTROL, AUDIO].iter().any(|id| with_uuid(list, *id).is_none())) {
+    if simulate
+        || channels.as_ref().map_or(true, |list| {
+            [TX, CONTROL, AUDIO]
+                .iter()
+                .any(|id| with_uuid(list, *id).is_none())
+        })
+    {
         let started = Instant::now();
-        match tokio::time::timeout(Duration::from_secs(5), services(&device, BluetoothCacheMode::Uncached)).await {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            services(&device, BluetoothCacheMode::Uncached),
+        )
+        .await
+        {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => note = Some(format!("刷新服务缓存未完成：{}", error.message)),
             Err(_) => note = Some("刷新服务缓存超时，遥控器可能处于休眠。".into()),
@@ -142,7 +218,9 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
         refresh = Some(started.elapsed());
         cached = services(&device, BluetoothCacheMode::Cached).await?;
         channels = match atvv(&cached) {
-            Some(service) => characteristics(&service, BluetoothCacheMode::Cached).await.ok(),
+            Some(service) => characteristics(&service, BluetoothCacheMode::Cached)
+                .await
+                .ok(),
             None => None,
         };
     }
@@ -153,30 +231,67 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
         chars.extend(metadata(list, SERVICE));
     }
     // The remaining services only enrich the copyable diagnostic report.
-    for other in cached.iter().filter(|other| other.Uuid().map(|guid| uuid(guid) != SERVICE).unwrap_or(true)) {
-        let Ok(id) = other.Uuid() else { continue; };
+    for other in cached.iter().filter(|other| {
+        other
+            .Uuid()
+            .map(|guid| uuid(guid) != SERVICE)
+            .unwrap_or(true)
+    }) {
+        let Ok(id) = other.Uuid() else {
+            continue;
+        };
         let id = uuid(id);
-        if id == HID { continue; }
+        if id == HID {
+            continue;
+        }
         if let Ok(list) = characteristics(other, BluetoothCacheMode::Cached).await {
             chars.extend(metadata(&list, id));
         }
     }
-    let services = cached.iter()
+    let services = cached
+        .iter()
         .filter_map(|item| item.Uuid().ok().map(uuid))
-        .map(|uuid| Service { uuid, primary: true, characteristics: BTreeSet::new() })
+        .map(|uuid| Service {
+            uuid,
+            primary: true,
+            characteristics: BTreeSet::new(),
+        })
         .collect();
     let session = match (service, channels) {
-        (Some(service), Some(list)) => match (with_uuid(&list, TX).cloned(), with_uuid(&list, CONTROL).cloned(), with_uuid(&list, AUDIO).cloned()) {
+        (Some(service), Some(list)) => match (
+            with_uuid(&list, TX).cloned(),
+            with_uuid(&list, CONTROL).cloned(),
+            with_uuid(&list, AUDIO).cloned(),
+        ) {
             (Some(tx), Some(control), Some(audio)) => {
                 let (notifications, _) = broadcast::channel(1024);
                 let gatt_session = service.Session().ok();
-                Some(Session { device, service, gatt_session, tx: Some(tx), control: Some(control), audio: Some(audio), handlers: Mutex::new(Vec::new()), notifications, link: Some(link), closed: false })
+                Some(Session {
+                    device,
+                    service,
+                    gatt_session,
+                    tx: Some(tx),
+                    control: Some(control),
+                    audio: Some(audio),
+                    handlers: Mutex::new(Vec::new()),
+                    notifications,
+                    link: Some(link),
+                    closed: false,
+                })
             }
             _ => None,
         },
         _ => None,
     };
-    Ok(Opened { session, services, chars, open, discovery, refresh, note })
+    Ok(Opened {
+        session,
+        services,
+        chars,
+        open,
+        discovery,
+        refresh,
+        note,
+    })
 }
 
 trait NotificationChannel {
@@ -185,7 +300,9 @@ trait NotificationChannel {
 }
 
 trait DisconnectResources {
-    type Channel<'a>: NotificationChannel where Self: 'a;
+    type Channel<'a>: NotificationChannel
+    where
+        Self: 'a;
     fn channel(&self, id: Uuid) -> Option<Self::Channel<'_>>;
     fn is_closed(&self) -> bool;
     fn mark_closed(&mut self);
@@ -203,15 +320,30 @@ struct NativeChannel<'a> {
 }
 impl NotificationChannel for NativeChannel<'_> {
     async fn stop_notifications(&mut self) -> Result<(), Failure> {
-        if self.target.CharacteristicProperties().map(properties).is_ok_and(|props| props.intersects(CharPropFlags::NOTIFY | CharPropFlags::INDICATE)) {
-            let status = self.target.WriteClientCharacteristicConfigurationDescriptorAsync(Descriptor::None).map_err(plain)?.await.map_err(plain)?;
+        if self
+            .target
+            .CharacteristicProperties()
+            .map(properties)
+            .is_ok_and(|props| props.intersects(CharPropFlags::NOTIFY | CharPropFlags::INDICATE))
+        {
+            let status = self
+                .target
+                .WriteClientCharacteristicConfigurationDescriptorAsync(Descriptor::None)
+                .map_err(plain)?
+                .await
+                .map_err(plain)?;
             communication(status, "停止语音通知")?;
         }
         Ok(())
     }
     fn detach(&mut self) {
-        let Ok(mut handlers) = self.handlers.lock() else { return; };
-        if let Some(index) = handlers.iter().position(|(uuid, _)| *uuid == id(self.target)) {
+        let Ok(mut handlers) = self.handlers.lock() else {
+            return;
+        };
+        if let Some(index) = handlers
+            .iter()
+            .position(|(uuid, _)| *uuid == id(self.target))
+        {
             let (_, token) = handlers.remove(index);
             let _ = self.target.RemoveValueChanged(token);
         }
@@ -239,10 +371,13 @@ impl Session {
         self.link.as_ref().is_some_and(ConnectionWatch::connected)
     }
     pub(in crate::remote_voice::ble) fn receiver(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.link.as_ref().map(ConnectionWatch::receiver).unwrap_or_else(|| {
-            let (_, receiver) = watch::channel(false);
-            receiver
-        })
+        self.link
+            .as_ref()
+            .map(ConnectionWatch::receiver)
+            .unwrap_or_else(|| {
+                let (_, receiver) = watch::channel(false);
+                receiver
+            })
     }
     /// Resolves once the OS reports the remote connected. A disconnect keeps waiting.
     pub(in crate::remote_voice::ble) async fn wait_connected(&self) {
@@ -250,7 +385,10 @@ impl Session {
     }
     fn channel(&self, id: Uuid) -> Option<NativeChannel<'_>> {
         let target = self.characteristic_ref(id)?;
-        Some(NativeChannel { target, handlers: &self.handlers })
+        Some(NativeChannel {
+            target,
+            handlers: &self.handlers,
+        })
     }
     fn characteristic(&self, id: Uuid) -> Option<GattCharacteristic> {
         self.characteristic_ref(id).cloned()
@@ -278,43 +416,68 @@ impl Session {
         }
     }
     fn detach(&self, id: Uuid) {
-        if let Some(mut channel) = self.channel(id) { channel.detach(); }
+        if let Some(mut channel) = self.channel(id) {
+            channel.detach();
+        }
     }
-    pub(in crate::remote_voice::ble) fn notifications(&self) -> Pin<Box<dyn Stream<Item = ValueNotification> + Send>> {
+    pub(in crate::remote_voice::ble) fn notifications(
+        &self,
+    ) -> Pin<Box<dyn Stream<Item = ValueNotification> + Send>> {
         let receiver = self.notifications.subscribe();
-        Box::pin(futures_util::stream::unfold(receiver, |mut receiver| async move {
-            receiver.recv().await.ok().map(|value| (value, receiver))
-        }))
+        Box::pin(futures_util::stream::unfold(
+            receiver,
+            |mut receiver| async move { receiver.recv().await.ok().map(|value| (value, receiver)) },
+        ))
     }
     /// Enables notifications. The value handler is registered once per characteristic;
     /// the descriptor is rewritten on every call because the remote drops its link
     /// between key presses and Windows re-applies descriptors only for bonded devices.
     pub(in crate::remote_voice::ble) async fn subscribe(&self, id: Uuid) -> Result<(), Failure> {
-        let target = self.characteristic(id).ok_or_else(|| Failure::permanent("遥控器不提供所需的语音通道。"))?;
+        let target = self
+            .characteristic(id)
+            .ok_or_else(|| Failure::permanent("遥控器不提供所需的语音通道。"))?;
         let properties = target.CharacteristicProperties().map_err(plain)?;
-        let config = if properties & GattCharacteristicProperties::Indicate != GattCharacteristicProperties::None {
+        let config = if properties & GattCharacteristicProperties::Indicate
+            != GattCharacteristicProperties::None
+        {
             Descriptor::Indicate
-        } else if properties & GattCharacteristicProperties::Notify != GattCharacteristicProperties::None {
+        } else if properties & GattCharacteristicProperties::Notify
+            != GattCharacteristicProperties::None
+        {
             Descriptor::Notify
         } else {
             return Err(Failure::permanent("遥控器语音通道不支持通知。"));
         };
         {
-            let mut handlers = self.handlers.lock().map_err(|_| Failure::permanent("语音通道状态不可用。"))?;
+            let mut handlers = self
+                .handlers
+                .lock()
+                .map_err(|_| Failure::permanent("语音通道状态不可用。"))?;
             if !handlers.iter().any(|(uuid, _)| *uuid == id) {
                 let sender = self.notifications.clone();
-                let handler = TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(move |_, args| {
-                    if let Some(args) = args.as_ref() {
-                        if let Ok(value) = args.CharacteristicValue() {
-                            let _ = sender.send(ValueNotification { uuid: id, service_uuid: SERVICE, value: bytes(&value) });
-                        }
-                    }
-                    Ok(())
-                });
+                let handler =
+                    TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(
+                        move |_, args| {
+                            if let Some(args) = args.as_ref() {
+                                if let Ok(value) = args.CharacteristicValue() {
+                                    let _ = sender.send(ValueNotification {
+                                        uuid: id,
+                                        service_uuid: SERVICE,
+                                        value: bytes(&value),
+                                    });
+                                }
+                            }
+                            Ok(())
+                        },
+                    );
                 handlers.push((id, target.ValueChanged(&handler).map_err(plain)?));
             }
         }
-        let status = target.WriteClientCharacteristicConfigurationDescriptorAsync(config).map_err(plain)?.await.map_err(plain)?;
+        let status = target
+            .WriteClientCharacteristicConfigurationDescriptorAsync(config)
+            .map_err(plain)?
+            .await
+            .map_err(plain)?;
         communication(status, "语音通知通道")
     }
     pub(in crate::remote_voice::ble) async fn disconnect(&mut self) {
@@ -323,14 +486,22 @@ impl Session {
     pub(in crate::remote_voice::ble) fn close(&mut self) {
         close_resources(self);
     }
-    pub(in crate::remote_voice::ble) async fn write(&self, id: Uuid, data: &[u8]) -> Result<(), Failure> {
-        let target = self.characteristic(id).ok_or_else(|| Failure::permanent("遥控器不提供所需的语音通道。"))?;
+    pub(in crate::remote_voice::ble) async fn write(
+        &self,
+        id: Uuid,
+        data: &[u8],
+    ) -> Result<(), Failure> {
+        let target = self
+            .characteristic(id)
+            .ok_or_else(|| Failure::permanent("遥控器不提供所需的语音通道。"))?;
         // The buffer is not Send; release it before suspending on the write.
         let operation = {
             let writer = DataWriter::new().map_err(plain)?;
             writer.WriteBytes(data).map_err(plain)?;
             let buffer = writer.DetachBuffer().map_err(plain)?;
-            target.WriteValueWithOptionAsync(&buffer, GattWriteOption::WriteWithResponse).map_err(plain)?
+            target
+                .WriteValueWithOptionAsync(&buffer, GattWriteOption::WriteWithResponse)
+                .map_err(plain)?
         };
         let status = operation.await.map_err(plain)?;
         communication(status, "语音控制通道")
@@ -352,7 +523,9 @@ impl DisconnectResources for Session {
         Session::detach(self, id);
     }
     fn close_watch(&mut self) {
-        if let Some(link) = &mut self.link { link.close(); }
+        if let Some(link) = &mut self.link {
+            link.close();
+        }
         self.link.take();
     }
     fn close_gatt_session(&mut self) {
@@ -371,14 +544,18 @@ impl DisconnectResources for Session {
 }
 
 async fn disconnect_resources<R: DisconnectResources>(resources: &mut R) {
-    if resources.is_closed() { return; }
+    if resources.is_closed() {
+        return;
+    }
     for id in [CONTROL, AUDIO] {
         let notifications = resources.channel(id).map(|mut channel| async move {
             let result = channel.stop_notifications().await;
             channel.detach();
             result
         });
-        let Some(notifications) = notifications else { continue; };
+        let Some(notifications) = notifications else {
+            continue;
+        };
         match tokio::time::timeout(Duration::from_secs(1), notifications).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => eprintln!("[remote-voice] stop notifications: {}", error.message),
@@ -389,13 +566,19 @@ async fn disconnect_resources<R: DisconnectResources>(resources: &mut R) {
 }
 
 fn close_resources<R: DisconnectResources>(resources: &mut R) {
-    if resources.is_closed() { return; }
+    if resources.is_closed() {
+        return;
+    }
     resources.mark_closed();
-    for id in [TX, CONTROL, AUDIO] { resources.detach(id); }
+    for id in [TX, CONTROL, AUDIO] {
+        resources.detach(id);
+    }
     resources.close_watch();
     resources.close_gatt_session();
     // A timed-out CCCD write may still own a cloned characteristic.
-    for id in [TX, CONTROL, AUDIO] { resources.close_characteristic(id); }
+    for id in [TX, CONTROL, AUDIO] {
+        resources.close_characteristic(id);
+    }
     resources.close_service_and_device();
 }
 

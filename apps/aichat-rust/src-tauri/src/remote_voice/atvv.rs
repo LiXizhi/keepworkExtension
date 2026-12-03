@@ -162,7 +162,9 @@ impl AudioBuffer {
         Ok(())
     }
     fn take_chunk(&mut self) -> Option<Vec<i16>> {
-        if self.samples.len() < CHUNK_SAMPLES { return None; }
+        if self.samples.len() < CHUNK_SAMPLES {
+            return None;
+        }
         Some(self.samples.drain(..CHUNK_SAMPLES).collect())
     }
     pub fn finish(self) -> Result<Vec<i16>, String> {
@@ -242,7 +244,11 @@ impl Ptt {
                     return Ok(vec![]);
                 }
                 let Some((capture, _)) = self.capture.take() else {
-                    return Ok(if was_opening { vec![Action::State("no-audio")] } else { vec![] });
+                    return Ok(if was_opening {
+                        vec![Action::State("no-audio")]
+                    } else {
+                        vec![]
+                    });
                 };
                 let (total, audible) = (capture.total, capture.audible);
                 let samples = capture.finish()?;
@@ -281,7 +287,8 @@ impl Ptt {
     }
     pub fn preparation_timed_out(&self) -> bool {
         let deadline = Duration::from_secs(5);
-        self.open_pending.is_some_and(|started| started.elapsed() >= deadline)
+        self.open_pending
+            .is_some_and(|started| started.elapsed() >= deadline)
             || self.capture.as_ref().is_some_and(|(audio, started)| {
                 audio.total < CHUNK_SAMPLES && started.elapsed() >= deadline
             })
@@ -293,9 +300,9 @@ impl Ptt {
         Some(capture.samples)
     }
     pub fn expired(&self) -> bool {
-        self.capture
-            .as_ref()
-            .is_some_and(|(buffer, started)| buffer.limit_exceeded || started.elapsed() >= Duration::from_secs(MAX_PRESS_SECONDS))
+        self.capture.as_ref().is_some_and(|(buffer, started)| {
+            buffer.limit_exceeded || started.elapsed() >= Duration::from_secs(MAX_PRESS_SECONDS)
+        })
     }
     /// Cancel this utterance without MIC_CLOSE (which breaks Notify on some
     /// firmware). If PTT is held, ignore its tail until the physical release.
@@ -309,7 +316,9 @@ impl Ptt {
     /// A press still held at Clear remains discarded until physical release.
     pub fn discard_buffered_control(&mut self, data: &[u8]) -> Result<Vec<Action>, String> {
         match data {
-            [0x08 | 0x10, ..] | [0x04 | 0x11, _, 2, _, ..] if data.len() <= 256 => Ok(self.discard_press(data)),
+            [0x08 | 0x10, ..] | [0x04 | 0x11, _, 2, _, ..] if data.len() <= 256 => {
+                Ok(self.discard_press(data))
+            }
             [0x00 | 0x13, ..] => self.control(data),
             _ => Ok(vec![]),
         }
@@ -321,7 +330,9 @@ impl Ptt {
         self.discarding = true;
         if matches!(control.first(), Some(0x08 | 0x10)) {
             vec![Action::AcknowledgePress(self.caps.mic_open())]
-        } else { Vec::new() }
+        } else {
+            Vec::new()
+        }
     }
     pub fn abort(&mut self) -> Vec<u8> {
         self.capture = None;
@@ -443,7 +454,10 @@ mod tests {
             assert!(matches!(p.control(&[8]).unwrap()[..], [Action::OpenMic(_)]));
             p.control(&[4, 0, 2, 2]).unwrap();
             p.audio(&[0x77; 1200]).unwrap();
-            assert!(matches!(p.control(&[0]).unwrap()[..], [Action::Recognize { .. }]));
+            assert!(matches!(
+                p.control(&[0]).unwrap()[..],
+                [Action::Recognize { .. }]
+            ));
         }
     }
 
@@ -478,22 +492,33 @@ mod tests {
         let mut p = Ptt::new(caps(0x100, 1));
         // A remote can acknowledge MIC_OPEN with a stop before stream_start.
         assert!(matches!(p.control(&[8]).unwrap()[..], [Action::OpenMic(_)]));
-        assert!(matches!(p.control(&[0]).unwrap()[..], [Action::State("no-audio")]));
+        assert!(matches!(
+            p.control(&[0]).unwrap()[..],
+            [Action::State("no-audio")]
+        ));
         assert!(p.control(&[0]).unwrap().is_empty());
         for (bytes, state) in [
             (vec![], "no-audio"),
             (vec![0x77; 799], "audio-too-short"),
             (vec![0; 800], "silent-audio"),
         ] {
-            assert!(matches!(p.control(&[4, 0, 2, 1]).unwrap()[..], [Action::State("recording")]));
+            assert!(matches!(
+                p.control(&[4, 0, 2, 1]).unwrap()[..],
+                [Action::State("recording")]
+            ));
             p.audio(&bytes).unwrap();
-            assert!(matches!(p.control(&[0]).unwrap()[..], [Action::State(actual)] if actual == state));
+            assert!(
+                matches!(p.control(&[0]).unwrap()[..], [Action::State(actual)] if actual == state)
+            );
             assert!(!p.busy);
             assert!(p.control(&[0]).unwrap().is_empty());
         }
         p.control(&[4, 0, 2, 2]).unwrap();
         p.audio(&[0x77; 800]).unwrap();
-        assert!(matches!(p.control(&[0]).unwrap()[..], [Action::Recognize { .. }]));
+        assert!(matches!(
+            p.control(&[0]).unwrap()[..],
+            [Action::Recognize { .. }]
+        ));
     }
     #[test]
     fn live_pcm_flushes_every_eighty_ms_including_silence_and_one_residual_tail() {
@@ -508,18 +533,25 @@ mod tests {
         assert_eq!(speech.len(), CHUNK_SAMPLES);
         assert!(speech.iter().any(|sample| *sample != 0));
         assert!(p.take_chunk().is_none());
-        let Action::Recognize { samples } = p.control(&[0]).unwrap().pop().unwrap() else { panic!("missing tail") };
+        let Action::Recognize { samples } = p.control(&[0]).unwrap().pop().unwrap() else {
+            panic!("missing tail")
+        };
         assert_eq!(samples.len(), 2);
         assert!(p.control(&[0]).unwrap().is_empty());
     }
     #[test]
     fn a_drained_chunk_from_a_short_or_silent_capture_cannot_trigger_delivery() {
-        for (pcm_bytes, state) in [(vec![0x77; 650], "audio-too-short"), (vec![0; 1500], "silent-audio")] {
+        for (pcm_bytes, state) in [
+            (vec![0x77; 650], "audio-too-short"),
+            (vec![0; 1500], "silent-audio"),
+        ] {
             let mut p = Ptt::new(caps(0x100, 1));
             p.control(&[4, 0, 2, 1]).unwrap();
             p.audio(&pcm_bytes).unwrap();
             assert!(p.take_chunk().is_some());
-            assert!(matches!(p.control(&[0]).unwrap()[0], Action::State(actual) if actual == state));
+            assert!(
+                matches!(p.control(&[0]).unwrap()[0], Action::State(actual) if actual == state)
+            );
         }
     }
 
@@ -535,7 +567,10 @@ mod tests {
         p.audio(&[0x77; 120]).unwrap();
         assert!(p.control(&[4, 0, 2, 2]).unwrap().is_empty());
         assert!(p.control(&[0]).unwrap().is_empty());
-        assert!(matches!(p.control(&[4, 0, 2, 3]).unwrap()[0], Action::State("recording")));
+        assert!(matches!(
+            p.control(&[4, 0, 2, 3]).unwrap()[0],
+            Action::State("recording")
+        ));
     }
     #[test]
     fn aborted_or_truncated_recordings_never_create_cloud_work() {
@@ -626,22 +661,35 @@ mod tests {
         p.audio(&[0x77; 8193]).unwrap(); // There is no buffer to accept the tail.
         assert!(p.control(&[0]).unwrap().is_empty());
         assert!(p.control(&[0]).unwrap().is_empty());
-        assert!(matches!(p.control(&[4, 0, 2, 2]).unwrap()[0], Action::State("recording")));
+        assert!(matches!(
+            p.control(&[4, 0, 2, 2]).unwrap()[0],
+            Action::State("recording")
+        ));
         p.audio(&[0x77; 1200]).unwrap();
-        assert!(matches!(p.control(&[0]).unwrap()[0], Action::Recognize { .. }));
+        assert!(matches!(
+            p.control(&[0]).unwrap()[0],
+            Action::Recognize { .. }
+        ));
     }
 
     #[test]
     fn clear_while_mic_open_is_pending_ignores_the_delayed_session_until_release() {
         let mut p = Ptt::new(caps(0x100, 120));
-        assert!(matches!(&p.control(&[8]).unwrap()[0], Action::OpenMic(bytes) if bytes == &[12, 0]));
+        assert!(
+            matches!(&p.control(&[8]).unwrap()[0], Action::OpenMic(bytes) if bytes == &[12, 0])
+        );
         p.cancel_current();
         assert!(p.control(&[8]).unwrap().is_empty());
         assert!(p.control(&[0x11, 0, 2, 1]).unwrap().is_empty());
         p.audio(&[0x77; 1200]).unwrap();
         assert!(p.control(&[0x13]).unwrap().is_empty());
-        assert!(matches!(&p.control(&[8]).unwrap()[0], Action::OpenMic(bytes) if bytes == &[12, 0]));
-        assert!(matches!(p.control(&[4, 0, 2, 2]).unwrap()[0], Action::State("recording")));
+        assert!(
+            matches!(&p.control(&[8]).unwrap()[0], Action::OpenMic(bytes) if bytes == &[12, 0])
+        );
+        assert!(matches!(
+            p.control(&[4, 0, 2, 2]).unwrap()[0],
+            Action::State("recording")
+        ));
     }
 
     #[test]
@@ -649,29 +697,47 @@ mod tests {
         let mut p = Ptt::new(caps(0x100, 120));
         p.control(&[4, 0, 2, 1]).unwrap();
         p.audio(&[0x77; 1200]).unwrap();
-        assert!(matches!(p.control(&[0]).unwrap()[0], Action::Recognize { .. }));
+        assert!(matches!(
+            p.control(&[0]).unwrap()[0],
+            Action::Recognize { .. }
+        ));
         assert!(p.busy);
         p.cancel_current();
         assert!(!p.busy);
-        assert!(matches!(p.control(&[4, 0, 2, 2]).unwrap()[0], Action::State("recording")));
+        assert!(matches!(
+            p.control(&[4, 0, 2, 2]).unwrap()[0],
+            Action::State("recording")
+        ));
         p.audio(&[0x77; 1200]).unwrap();
-        assert!(matches!(p.control(&[0]).unwrap()[0], Action::Recognize { .. }));
+        assert!(matches!(
+            p.control(&[0]).unwrap()[0],
+            Action::Recognize { .. }
+        ));
         let mut idle = Ptt::new(caps(0x100, 120));
         idle.cancel_current();
-        assert!(matches!(idle.control(&[4, 0, 2, 1]).unwrap()[0], Action::State("recording")));
+        assert!(matches!(
+            idle.control(&[4, 0, 2, 1]).unwrap()[0],
+            Action::State("recording")
+        ));
     }
 
     #[test]
     fn clear_keeps_an_already_discarded_busy_ptt_blocked_until_its_release() {
         let mut p = Ptt::new(caps(0x100, 120));
         p.busy = true;
-        assert!(matches!(p.control(&[4, 0, 2, 2]).unwrap()[0], Action::State("busy")));
+        assert!(matches!(
+            p.control(&[4, 0, 2, 2]).unwrap()[0],
+            Action::State("busy")
+        ));
         p.cancel_current();
         assert!(!p.busy);
         assert!(p.control(&[8]).unwrap().is_empty());
         assert!(p.control(&[4, 0, 2, 2]).unwrap().is_empty());
         p.audio(&[0x77; 1200]).unwrap();
         assert!(p.control(&[0]).unwrap().is_empty());
-        assert!(matches!(p.control(&[4, 0, 2, 3]).unwrap()[0], Action::State("recording")));
+        assert!(matches!(
+            p.control(&[4, 0, 2, 3]).unwrap()[0],
+            Action::State("recording")
+        ));
     }
 }

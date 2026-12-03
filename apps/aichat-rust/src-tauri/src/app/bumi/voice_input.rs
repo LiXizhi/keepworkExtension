@@ -75,11 +75,7 @@ impl Sessions {
     }
 
     fn finish(&mut self, id: &str, cancel: bool) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.id == id)
-        {
+        if self.active.as_ref().is_some_and(|active| active.id == id) {
             if cancel {
                 if let Some(active) = self.active.take() {
                     active.cancel.send_replace(true);
@@ -98,11 +94,7 @@ impl Sessions {
     }
 
     fn complete(&mut self, id: &str) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.id == id)
-        {
+        if self.active.as_ref().is_some_and(|active| active.id == id) {
             self.active.take();
         }
     }
@@ -208,7 +200,9 @@ async fn recognize(
     let previews = events.clone();
     let speech = SpeechConnection::default();
     let recognition = speech.transcribe(audio, cancelled, move |text| {
-        let _ = previews.send(Event::Preview { text: text.to_owned() });
+        let _ = previews.send(Event::Preview {
+            text: text.to_owned(),
+        });
     });
     tokio::pin!(recognition);
     let result = tokio::select! {

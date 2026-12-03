@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' mediastream: blob:; connect-src 'self' ipc: http://ipc.localhost tauri://localhost; frame-src 'none'; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' mediastream: blob:; connect-src 'self' ipc: http://ipc.localhost tauri://localhost; frame-src 'none'; object-src 'none'; base-uri 'none'">
   <title>Bumi 机器人</title>
   <link rel="stylesheet" href="/src/typography.css">
   <link rel="stylesheet" href="/src/bumi-control.css">
@@ -359,6 +359,55 @@
         </form>
         <p id="box-link-details" class="hint" hidden></p>
         <p id="box-link-status" class="operation" role="status"></p>
+        <section class="box-media" aria-labelledby="box-media-title">
+          <div class="movement-heading">
+            <h3 id="box-media-title">画面与声音</h3>
+            <span id="box-media-codec" class="hint"></span>
+          </div>
+          <div id="box-media-stage" class="vision-stage" hidden>
+            <img id="box-media-mjpeg" alt="视频语音盒子的实时画面" hidden>
+            <canvas id="box-media-canvas" role="img" aria-label="视频语音盒子的 H.264 实时画面" hidden></canvas>
+          </div>
+          <div class="connection-actions box-media-preview-controls">
+            <button id="box-media-camera" class="secondary" type="button" disabled>开启预览</button>
+            <span id="box-media-camera-status" class="operation" role="status"></span>
+          </div>
+          <div class="box-audio-section">
+            <h4>盒子收音</h4>
+            <p class="movement-note">最长 5 分钟。保存为 16 kHz 单声道 WAV，开头静音和音量按 demo 处理。</p>
+            <div class="connection-actions">
+              <button id="box-media-record" class="primary" type="button" aria-pressed="false" disabled>开始收音</button>
+              <span id="box-media-record-time" class="hint"></span>
+            </div>
+            <audio id="box-media-preview" controls preload="metadata" hidden></audio>
+            <div class="connection-actions">
+              <button id="box-media-listen" class="secondary" type="button" disabled>电脑试听</button>
+              <button id="box-media-save" class="secondary" type="button" disabled>保存 WAV</button>
+              <button id="box-media-play" class="secondary" type="button" disabled>盒子播放</button>
+            </div>
+          </div>
+          <div class="box-audio-section">
+            <h4>电脑麦克风</h4>
+            <p class="movement-note">将电脑麦克风声音发送到盒子播放。每次开始需允许使用电脑麦克风，可随时停止。</p>
+            <div class="connection-actions">
+              <button id="box-media-live" class="secondary" type="button" aria-pressed="false" disabled>开始实时麦克风</button>
+              <button id="box-media-stop" class="secondary" type="button" disabled>停止音频</button>
+            </div>
+          </div>
+          <div class="box-audio-section">
+            <h4>盒子试音</h4>
+            <p class="movement-note">在盒子上播放约 2 秒提示音，可用下方滑块调节盒子音量。</p>
+            <div class="connection-actions">
+              <button id="box-media-test" class="primary" type="button" disabled>盒子试音</button>
+            </div>
+          </div>
+          <div class="box-audio-section">
+            <label for="box-media-volume">盒子音量 <output id="box-media-volume-value" for="box-media-volume">—</output></label>
+            <input id="box-media-volume" type="range" min="0" max="100" step="1" value="50" aria-label="视频语音盒子音量" disabled>
+            <p class="movement-note">拖动滑块设置盒子音量，等待盒子回读确认；机器人音量单独设置。</p>
+          </div>
+          <p id="box-media-status" class="operation" role="status">连接盒子后可预览画面、收音和播放声音。</p>
+        </section>
       </section>
       <section class="panel volume-panel" aria-labelledby="volume-title">
         <div class="volume-heading">

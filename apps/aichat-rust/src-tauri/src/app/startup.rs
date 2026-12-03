@@ -341,6 +341,7 @@ pub fn run() {
         local_model_supervisor,
         updates,
         pet: Arc::new(PetController::new(pet_prefs_path)),
+        pet_visibility: Default::default(),
         pet_camera_view: Mutex::new(None),
         pet_approval_return: Mutex::new(None),
         pet_audio: Arc::new(pet_audio::PetAudioRelay::default()),
@@ -458,7 +459,7 @@ pub fn run() {
                 main_window::run_on_window_thread(&back_app, move || {
                     let active = pressed.elapsed() < Duration::from_secs(1)
                         && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed);
-                    let routed = if active { super::pet_host::route_remote_back(&handle) } else { Ok(true) };
+                    let routed = if active { super::pet_host::route_remote_back(&handle, pressed) } else { Ok(true) };
                     let _ = done.send(routed);
                 }).map_err(|e| e.to_string())?;
                 let pet_handled = result.recv_timeout(Duration::from_secs(1)).map_err(|e| e.to_string())??;
@@ -485,12 +486,12 @@ pub fn run() {
                 });
             });
             let composer_app = app_handle.clone();
-            core_for_setup.remote_voice.set_composer_focus(move || {
-                super::remote_voice_host::prepare_main_composer(&composer_app)
+            core_for_setup.remote_voice.set_composer_focus(move |window_revision| {
+                super::remote_voice_host::prepare_main_composer(&composer_app, window_revision)
             });
             let delivery_app = app_handle.clone();
-            core_for_setup.remote_voice.set_composer_delivery(move |generation, text| {
-                super::remote_voice_host::deliver_main_composer(&delivery_app, generation, text)
+            core_for_setup.remote_voice.set_composer_delivery(move |generation, window_revision, text| {
+                super::remote_voice_host::deliver_main_composer(&delivery_app, generation, window_revision, text)
             });
             let voice_app = app_handle.clone();
             let voice_foreground_app = app_handle.clone();
@@ -670,6 +671,7 @@ pub fn run() {
             let core_for_close = Arc::clone(&core_for_setup);
             main_win.on_window_event(move |event| {
                 if matches!(event, WindowEvent::Destroyed) {
+                    core_for_close.remote_voice.sync_main_window_visible(false);
                     #[cfg(windows)]
                     crate::browser_surface_windows::reset_all();
                     if let Some(identity) = core_for_close.pet_audio.reset_page() {
@@ -756,6 +758,9 @@ pub fn run() {
             super::bumi::simulator_layout::bumi_classroom_layout_result,
             super::bumi::box_link::bumi_box_link,
             super::bumi::box_link::bumi_box_camera,
+            super::bumi::box_link::audio::bumi_box_audio,
+            super::bumi::box_link::audio::bumi_box_read_aloud,
+            super::bumi::box_link::audio::bumi_box_save_recording,
             super::bumi::chat::desktop_bumi_classroom,
             super::bumi::chat::bumi_chat_handoff,
             super::bumi::remote_input::bumi_remote_input,

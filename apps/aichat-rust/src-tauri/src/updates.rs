@@ -1,9 +1,9 @@
 use crate::files::atomic_json_write;
-use crate::update_network::describe_request_error;
 use crate::runtime::{
     current_runtime_arch, current_runtime_platform, is_valid_hex, is_version_newer, parse_semver,
     sha256_hex, RuntimeStatusSnapshot, RuntimeSupervisor,
 };
+use crate::update_network::describe_request_error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -1413,9 +1413,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let ready_before_mcp_finished = tokio::time::timeout(Duration::from_secs(3), desktop_handoff)
-            .await
-            .is_ok_and(|ready| ready.is_ok());
+        let ready_before_mcp_finished =
+            tokio::time::timeout(Duration::from_secs(3), desktop_handoff)
+                .await
+                .is_ok_and(|ready| ready.is_ok());
         assert!(!checking.is_finished());
         release.send(()).unwrap();
         let (snap, _) = checking.await.unwrap();

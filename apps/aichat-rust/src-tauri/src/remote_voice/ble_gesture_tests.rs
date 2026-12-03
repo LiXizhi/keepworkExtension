@@ -121,16 +121,30 @@ async fn remote_dialogue_atvv_taps_discard_ready_cloud_results_and_mode_controls
     assert_eq!(&*routed.lock().unwrap(), &["interrupt", "enter", "record"]);
     remote.target = VoiceTarget::Bumi(Arc::new(|_| Ok(())));
     for (at, stream) in [(450, 4), (570, 5)] {
-        assert!(matches!(remote.packet(at, &[8]).as_slice(), [Action::OpenMic(_)]));
-        assert!(matches!(remote.packet(at + 10, &[4, 0, 2, stream]).as_slice(), [Action::State("recording")]));
+        assert!(matches!(
+            remote.packet(at, &[8]).as_slice(),
+            [Action::OpenMic(_)]
+        ));
+        assert!(matches!(
+            remote.packet(at + 10, &[4, 0, 2, stream]).as_slice(),
+            [Action::State("recording")]
+        ));
         remote.ptt.audio(&[0x77; 1200]).unwrap();
-        assert!(matches!(remote.packet(at + 60, &[0]).as_slice(), [Action::Recognize { .. }]));
-        assert!(!remote.gesture.defer_result(remote.now + Duration::from_millis(at + 61)));
+        assert!(matches!(
+            remote.packet(at + 60, &[0]).as_slice(),
+            [Action::Recognize { .. }]
+        ));
+        assert!(!remote
+            .gesture
+            .defer_result(remote.now + Duration::from_millis(at + 61)));
         remote.ptt.busy = false; // Simulate completion before the next physical press.
     }
     assert_eq!(&*routed.lock().unwrap(), &["interrupt", "enter", "record"]);
     remote.target = VoiceTarget::Blocked;
-    assert!(matches!(remote.packet(650, &[8]).as_slice(), [Action::AcknowledgePress(_)]));
+    assert!(matches!(
+        remote.packet(650, &[8]).as_slice(),
+        [Action::AcknowledgePress(_)]
+    ));
     assert!(remote.packet(660, &[4, 0, 2, 6]).is_empty());
     remote.ptt.audio(&[0x77; 1200]).unwrap();
     assert!(remote.ptt.take_chunk().is_none());

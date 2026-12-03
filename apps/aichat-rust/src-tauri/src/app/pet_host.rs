@@ -1,16 +1,18 @@
 //! Native pet window, pointer tracking and pet command orchestration.
 
 use super::events::broadcast_to_main;
-use super::main_window::show_main_window;
+use super::main_window::{main_window_voice_visible, show_main_window};
 use super::pet_audio_host::{
     notify_pet_audio_stopped, send_pet_audio_to_main, stop_pet_audio, watch_pet_audio,
 };
 use super::platform::open_in_system_browser;
 use super::sender::{verify_main_sender, verify_pet_sender};
-use super::state::AppCore;
+use super::state::{AppCore, PetBackRoute};
 use crate::pet::{PetController, WorkArea};
+use crate::remote_voice::{
+    recording_window_changed, RecordingFeedback, RecordingPhase, RecordingTarget, RecordingWindow,
+};
 use crate::{pet, pet_audio, pet_canvas, pet_menu};
-use crate::remote_voice::{RecordingFeedback, RecordingPhase, RecordingTarget};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -45,7 +47,11 @@ pub(super) fn set_pet_appearance(app: &AppHandle, appearance: &str) {
 
 pub(super) fn broadcast_pet_appearance(app: &AppHandle, snapshot: &Value) {
     let _ = app.emit("aichat-desktop:pet-state", snapshot);
-    broadcast_to_main(app, "pet-appearance", &snapshot["preferences"]["appearance"]);
+    broadcast_to_main(
+        app,
+        "pet-appearance",
+        &snapshot["preferences"]["appearance"],
+    );
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -316,11 +322,15 @@ fn start_pet_pointer_tracker(app: &AppHandle, window: &WebviewWindow, pet: &Arc<
 pub(super) fn pet_is_active(pet: &WebviewWindow) -> tauri::Result<bool> {
     #[cfg(target_os = "macos")]
     {
-        extern "C" { fn keepwork_pet_is_presented(window: *mut std::ffi::c_void) -> bool; }
+        extern "C" {
+            fn keepwork_pet_is_presented(window: *mut std::ffi::c_void) -> bool;
+        }
         Ok(unsafe { keepwork_pet_is_presented(pet.ns_window()?) })
     }
     #[cfg(not(target_os = "macos"))]
-    { Ok(pet.is_visible()? && !pet.is_minimized()?) }
+    {
+        Ok(pet.is_visible()? && !pet.is_minimized()?)
+    }
 }
 
 fn pet_back_context_matches(snapshot: &Value, context: &Value) -> bool {
@@ -332,23 +342,69 @@ fn pet_back_context_matches(snapshot: &Value, context: &Value) -> bool {
 
 /// Route a physical Back to the actual pet editor (which may have an unsynced
 /// local draft). Once routed, never repeat it as a system-wide delete.
-pub(super) fn route_remote_back(app: &AppHandle) -> Result<bool, String> {
-    route_pet_button(app, "aichat:remote-back")
+pub(super) fn route_remote_back(
+    app: &AppHandle,
+    pressed: std::time::Instant,
+) -> Result<bool, String> {
+    let core = app.state::<Arc<AppCore>>();
+    let enabled = core.settings().pet_visible;
+    let snapshot = core.pet.snapshot();
+    let collapsed = enabled
+        && !core.pet_visibility.temporarily_hidden()
+        && !snapshot["expanded"].as_bool().unwrap_or(false)
+        && app
+            .get_webview_window("pet")
+            .map(|pet| pet_is_active(&pet))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+    match core.pet_visibility.route_back(pressed, enabled, collapsed) {
+        PetBackRoute::Unhandled => route_pet_button(app, "aichat:remote-back"),
+        PetBackRoute::WaitForDouble => Ok(true),
+        PetBackRoute::Hide => {
+            let context = snapshot["context"].clone();
+            temporarily_hide_pet(app, &core, &context, false)?;
+            Ok(true)
+        }
+        PetBackRoute::Reveal => {
+            ensure_pet_window_on_ui(
+                app,
+                &core,
+                PetPresentation::NonActivating,
+                #[cfg(all(feature = "dev-bins", windows))]
+                None,
+            );
+            Ok(true)
+        }
+    }
 }
 
 fn route_pet_button(app: &AppHandle, event: &'static str) -> Result<bool, String> {
     let core = app.state::<Arc<AppCore>>();
-    let Some(pet) = app.get_webview_window("pet") else { return Ok(false) };
+    let Some(pet) = app.get_webview_window("pet") else {
+        return Ok(false);
+    };
     if !pet_is_active(&pet).map_err(|e| e.to_string())? {
         return Ok(false);
     }
-    let Some(url) = super::sender::loaded_page_url(&pet)? else { return Ok(true); };
-    crate::security::assert_sender(pet.label(), "pet", true, url.as_str(), core.current_dev_url().as_deref())?;
+    let Some(url) = super::sender::loaded_page_url(&pet)? else {
+        return Ok(true);
+    };
+    crate::security::assert_sender(
+        pet.label(),
+        "pet",
+        true,
+        url.as_str(),
+        core.current_dev_url().as_deref(),
+    )?;
     let snapshot = core.pet.snapshot();
     if snapshot["permission"].is_null() && snapshot["exitPrompt"].is_null() {
         #[cfg(target_os = "macos")]
         if event == "aichat:remote-ok"
-            && !matches!(snapshot["petSpeech"]["state"].as_str(), Some("waiting" | "speaking" | "paused"))
+            && !matches!(
+                snapshot["petSpeech"]["state"].as_str(),
+                Some("waiting" | "speaking" | "paused")
+            )
             && route_main_narration_ok(app, &snapshot)
         {
             return Ok(true);
@@ -363,9 +419,15 @@ fn route_pet_button(app: &AppHandle, event: &'static str) -> Result<bool, String
 
 #[cfg(target_os = "macos")]
 fn route_main_narration_ok(app: &AppHandle, snapshot: &Value) -> bool {
-    let Some(token) = snapshot["remoteNarrationToken"].as_str() else { return false; };
-    let Some(main) = app.get_webview_window("main") else { return false; };
-    if verify_main_sender(&main, &app.state::<Arc<AppCore>>()).is_err() { return false; }
+    let Some(token) = snapshot["remoteNarrationToken"].as_str() else {
+        return false;
+    };
+    let Some(main) = app.get_webview_window("main") else {
+        return false;
+    };
+    if verify_main_sender(&main, &app.state::<Arc<AppCore>>()).is_err() {
+        return false;
+    }
     let detail = json!({ "token": token });
     main.eval(format!("if (window === window.top) window.dispatchEvent(new CustomEvent('aichat:remote-narration-ok', {{detail:{detail}}}))")).is_ok()
 }
@@ -378,12 +440,20 @@ pub(super) fn watch_main_narration_ok(window: &WebviewWindow) -> tauri::Result<(
     extern "C" fn deliver() -> bool {
         HOST.get().is_some_and(|app| {
             let core = app.state::<Arc<AppCore>>();
-            !core.remote_voice.dialogue.active() && route_main_narration_ok(app, &core.pet.snapshot())
+            !core.remote_voice.dialogue.active()
+                && route_main_narration_ok(app, &core.pet.snapshot())
         })
     }
-    extern "C" { fn keepwork_watch_main_narration_ok(window: *mut std::ffi::c_void, handler: extern "C" fn() -> bool); }
+    extern "C" {
+        fn keepwork_watch_main_narration_ok(
+            window: *mut std::ffi::c_void,
+            handler: extern "C" fn() -> bool,
+        );
+    }
     let _ = HOST.get_or_init(|| window.app_handle().clone());
-    unsafe { keepwork_watch_main_narration_ok(window.ns_window()?, deliver); }
+    unsafe {
+        keepwork_watch_main_narration_ok(window.ns_window()?, deliver);
+    }
     Ok(())
 }
 
@@ -401,37 +471,62 @@ fn watch_pet_ok(window: &WebviewWindow) {
     let pet = window.clone();
     let _ = window.run_on_main_thread(move || {
         if let Ok(native) = pet.ns_window() {
-            extern "C" { fn keepwork_pet_watch_ok(window: *mut std::ffi::c_void, action: extern "C" fn(u64)); }
-            unsafe { keepwork_pet_watch_ok(native, deliver); }
+            extern "C" {
+                fn keepwork_pet_watch_ok(window: *mut std::ffi::c_void, action: extern "C" fn(u64));
+            }
+            unsafe {
+                keepwork_pet_watch_ok(native, deliver);
+            }
         }
     });
 }
 
 /// The physical remote requests focus once, at the start of the utterance.
 /// Other applications keep the ordinary current-focus dictation behavior.
-pub(super) fn focus_pet_for_remote_voice(
-    app: &AppHandle,
-) -> RecordingTarget {
+pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
     static NEXT_PRESS: AtomicU64 = AtomicU64::new(1);
     const UNAVAILABLE: &str = "无法聚焦桌宠输入框，请打开桌宠聊天后重新录音。";
-    let Some(pet) = app.get_webview_window("pet") else { return Ok(None); };
+    let Some(pet) = app.get_webview_window("pet") else {
+        return Ok(None);
+    };
     if !pet_is_active(&pet).map_err(|_| UNAVAILABLE)? {
         return Ok(None);
     }
 
     let core = app.state::<Arc<AppCore>>();
-    let pet_url = super::sender::loaded_page_url(&pet).ok().flatten().ok_or(UNAVAILABLE)?;
-    let local_pet_page = pet_url.path() == "/pet.html" && match (pet_url.scheme(), pet_url.host_str()) {
-        ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost")) => true,
-        ("http", Some("127.0.0.1")) => cfg!(debug_assertions) && pet_url.port() == Some(1430),
-        _ => false,
-    };
+    if main_window_voice_visible(app) {
+        // Close the small gap between a native show/minimize and its watch event.
+        core.remote_voice.sync_main_window_visible(true);
+        return Err("主窗口已显示，请重新按住语音键使用对话输入框。".into());
+    }
+    let pet_url = super::sender::loaded_page_url(&pet)
+        .ok()
+        .flatten()
+        .ok_or(UNAVAILABLE)?;
+    let local_pet_page = pet_url.path() == "/pet.html"
+        && match (pet_url.scheme(), pet_url.host_str()) {
+            ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost")) => true,
+            ("http", Some("127.0.0.1")) => cfg!(debug_assertions) && pet_url.port() == Some(1430),
+            _ => false,
+        };
     let preview_url = json!(pet_url.as_str());
-    if !local_pet_page { return Err(UNAVAILABLE.into()); }
-    crate::security::assert_sender(pet.label(), "pet", true, pet_url.as_str(), core.current_dev_url().as_deref()).map_err(|_| UNAVAILABLE)?;
+    if !local_pet_page {
+        return Err(UNAVAILABLE.into());
+    }
+    crate::security::assert_sender(
+        pet.label(),
+        "pet",
+        true,
+        pet_url.as_str(),
+        core.current_dev_url().as_deref(),
+    )
+    .map_err(|_| UNAVAILABLE)?;
     let snap = core.pet.snapshot();
-    if !snap["exitPrompt"].is_null() || !snap["permission"].is_null()
-        || snap["richDraft"] == true || snap["dictating"] == true {
+    if !snap["exitPrompt"].is_null()
+        || !snap["permission"].is_null()
+        || snap["richDraft"] == true
+        || snap["dictating"] == true
+    {
         return Err("桌宠输入框当前不可编辑，请先完成当前操作再录音。".into());
     }
     // The full-screen overlay can focus its DOM editor without activating AIChat.
@@ -447,10 +542,14 @@ pub(super) fn focus_pet_for_remote_voice(
         }
         #[cfg(not(windows))]
         pet.set_focus().map_err(|_| UNAVAILABLE)?;
-        app.get_webview("pet").ok_or(UNAVAILABLE)?.set_focus().map_err(|_| UNAVAILABLE)?;
+        app.get_webview("pet")
+            .ok_or(UNAVAILABLE)?
+            .set_focus()
+            .map_err(|_| UNAVAILABLE)?;
     }
     let expanded = core.pet.set_expanded(true);
-    pet.emit_to("pet", "aichat-desktop:pet-state", &expanded).map_err(|_| UNAVAILABLE)?;
+    pet.emit_to("pet", "aichat-desktop:pet-state", &expanded)
+        .map_err(|_| UNAVAILABLE)?;
     let (reply, focused) = tokio::sync::oneshot::channel();
     let reply = std::sync::Mutex::new(Some(reply));
     let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
@@ -468,11 +567,13 @@ pub(super) fn focus_pet_for_remote_voice(
     let context = snap["context"].clone();
     Ok(Some(RecordingFeedback {
         focus: Some(focused),
+        window_revision: None,
         pet_delivery: Some(Box::new(move |action, text| {
             if !pet_is_active(&target).map_err(|_| UNAVAILABLE)? {
                 return Err(UNAVAILABLE.into());
             }
-            let detail = json!({"press": press, "context": context, "action": action, "text": text});
+            let detail =
+                json!({"press": press, "context": context, "action": action, "text": text});
             let (ack, result) = tokio::sync::oneshot::channel();
             let ack = std::sync::Mutex::new(Some(ack));
             target.eval_with_callback(format!(
@@ -486,7 +587,8 @@ pub(super) fn focus_pet_for_remote_voice(
             let event = match phase {
                 RecordingPhase::Preview(text) => {
                     // Only the original local pet page can receive the ephemeral caption.
-                    let detail = json!({"press": press, "text": crate::remote_voice::preview_tail(&text)});
+                    let detail =
+                        json!({"press": press, "text": crate::remote_voice::preview_tail(&text)});
                     let _ = pet.eval(format!("if (window === window.top && location.href === {preview_url}) window.dispatchEvent(new CustomEvent('aichat:remote-voice-preview', {{detail:{detail}}}));"));
                     return;
                 }
@@ -495,7 +597,9 @@ pub(super) fn focus_pet_for_remote_voice(
                 RecordingPhase::NoAudio => "aichat:remote-voice-no-audio",
                 RecordingPhase::End => "aichat:remote-voice-end",
             };
-            let _ = pet.eval(format!("window.dispatchEvent(new CustomEvent('{event}', {{detail:{press}}}))"));
+            let _ = pet.eval(format!(
+                "window.dispatchEvent(new CustomEvent('{event}', {{detail:{press}}}))"
+            ));
         }),
     }))
 }
@@ -510,14 +614,29 @@ pub fn ensure_pet_window(app: &AppHandle, core: &Arc<AppCore>, show_now: bool) {
         if show_now && !core.settings().pet_visible {
             return;
         }
-        let presentation = if show_now { PetPresentation::Standalone } else { PetPresentation::Hidden };
-        ensure_pet_window_on_ui(&handle, &core, presentation);
+        if show_now {
+            core.pet_visibility.present();
+        }
+        let presentation = if show_now {
+            PetPresentation::Standalone
+        } else {
+            PetPresentation::Hidden
+        };
+        ensure_pet_window_on_ui(
+            &handle,
+            &core,
+            presentation,
+            #[cfg(all(feature = "dev-bins", windows))]
+            None,
+        );
     });
 }
 
 pub(super) fn sync_pet_visibility(app: &AppHandle, core: &Arc<AppCore>) {
     if !core.settings().pet_visible {
-        if let Some(pet) = app.get_webview_window("pet")
+        core.pet_visibility.present();
+        if let Some(pet) = app
+            .get_webview_window("pet")
             .filter(|pet| pet.is_visible().unwrap_or(false))
         {
             if let Err(error) = dismiss_pet_view(&pet) {
@@ -526,8 +645,20 @@ pub(super) fn sync_pet_visibility(app: &AppHandle, core: &Arc<AppCore>) {
         }
         return;
     }
-    if !app.get_webview_window("pet").is_some_and(|pet| pet.is_visible().unwrap_or(false)) {
-        ensure_pet_window_on_ui(app, core, PetPresentation::NonActivating);
+    if core.pet_visibility.temporarily_hidden() {
+        return;
+    }
+    if !app
+        .get_webview_window("pet")
+        .is_some_and(|pet| pet.is_visible().unwrap_or(false))
+    {
+        ensure_pet_window_on_ui(
+            app,
+            core,
+            PetPresentation::NonActivating,
+            #[cfg(all(feature = "dev-bins", windows))]
+            None,
+        );
     }
 }
 
@@ -546,16 +677,26 @@ fn set_pet_pointer_passthrough(window: &WebviewWindow, passthrough: bool) -> tau
     unsafe {
         let styles = GetWindowLongW(hwnd, GWL_EXSTYLE);
         let mask = (WS_EX_TRANSPARENT | WS_EX_LAYERED) as i32;
-        let next = if passthrough { styles | mask } else { styles & !mask };
+        let next = if passthrough {
+            styles | mask
+        } else {
+            styles & !mask
+        };
         if next != styles {
             SetLastError(0);
             if SetWindowLongW(hwnd, GWL_EXSTYLE, next) == 0 && GetLastError() != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
             if SetWindowPos(
-                hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
                 SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-            ) == 0 {
+            ) == 0
+            {
                 return Err(std::io::Error::last_os_error().into());
             }
         }
@@ -580,9 +721,15 @@ fn present_pet_window(window: &WebviewWindow, activate: bool) -> tauri::Result<(
             if activate {
                 ShowWindow(hwnd, SW_SHOW);
             } else if SetWindowPos(
-                hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-            ) == 0 {
+            ) == 0
+            {
                 return Err(std::io::Error::last_os_error().into());
             }
         }
@@ -592,7 +739,9 @@ fn present_pet_window(window: &WebviewWindow, activate: bool) -> tauri::Result<(
     {
         #[cfg(target_os = "macos")]
         if !activate {
-            extern "C" { fn keepwork_show_pet_without_activation(window: *mut std::ffi::c_void); }
+            extern "C" {
+                fn keepwork_show_pet_without_activation(window: *mut std::ffi::c_void);
+            }
             unsafe { keepwork_show_pet_without_activation(window.ns_window()?) };
             return Ok(());
         }
@@ -601,18 +750,34 @@ fn present_pet_window(window: &WebviewWindow, activate: bool) -> tauri::Result<(
     }
 }
 
-enum PetPresentation {
+pub(super) enum PetPresentation {
     Hidden,
     Standalone,
+    #[cfg_attr(all(feature = "dev-bins", windows), allow(dead_code))]
     NonActivating,
 }
 
-fn ensure_pet_window_on_ui(app: &AppHandle, core: &Arc<AppCore>, presentation: PetPresentation) {
-    if let Some(window) = app.get_webview_window("pet").or_else(|| create_pet_window(app, core)) {
+pub(super) fn ensure_pet_window_on_ui(
+    app: &AppHandle,
+    core: &Arc<AppCore>,
+    presentation: PetPresentation,
+    #[cfg(all(feature = "dev-bins", windows))] smoke_data_directory: Option<std::path::PathBuf>,
+) {
+    if let Some(window) = app.get_webview_window("pet").or_else(|| {
+        create_pet_window(
+            app,
+            core,
+            #[cfg(all(feature = "dev-bins", windows))]
+            smoke_data_directory,
+        )
+    }) {
         if !matches!(presentation, PetPresentation::Hidden) {
+            core.pet_visibility.present();
             #[cfg(target_os = "macos")]
             super::pet_home_overlay::finish(&window, core);
-            if let Err(error) = present_pet_window(&window, matches!(presentation, PetPresentation::Standalone)) {
+            if let Err(error) =
+                present_pet_window(&window, matches!(presentation, PetPresentation::Standalone))
+            {
                 eprintln!("[desktop] Cannot show desktop pet: {error}");
             }
             #[cfg(target_os = "macos")]
@@ -624,11 +789,29 @@ fn ensure_pet_window_on_ui(app: &AppHandle, core: &Arc<AppCore>, presentation: P
     }
 }
 
-fn create_pet_window(app: &AppHandle, core: &Arc<AppCore>) -> Option<WebviewWindow> {
+fn create_pet_window(
+    app: &AppHandle,
+    core: &Arc<AppCore>,
+    #[cfg(all(feature = "dev-bins", windows))] smoke_data_directory: Option<std::path::PathBuf>,
+) -> Option<WebviewWindow> {
     let area = initial_pet_work_area(app, &core.pet);
     core.pet.set_work_area(area);
 
-    if let Ok(builder) = WebviewWindowBuilder::new(app, "pet", WebviewUrl::App("pet.html".into()))
+    let builder = WebviewWindowBuilder::new(app, "pet", WebviewUrl::App("pet.html".into()));
+    #[cfg(all(feature = "dev-bins", windows))]
+    let builder = if let Some(directory) = smoke_data_directory {
+        builder
+            .incognito(true)
+            .data_directory(directory)
+            .initialization_script_for_all_frames(format!(
+                "{}\n{}",
+                include_str!("voice_arbitration_smoke_pet.js"),
+                super::main_window::HOME_TEXT_GUARD
+            ))
+    } else {
+        builder
+    };
+    if let Ok(builder) = builder
         .title("桌面宠物")
         .initialization_script(super::main_window::HOME_TEXT_GUARD)
         .position(area.x as f64, area.y as f64)
@@ -695,16 +878,14 @@ pub(super) fn desktop_publish_pet_state(
     let dictation_audio = incoming["petDictationAudioVersion"].as_u64() == Some(pet_audio::VERSION);
     let persona_audio = incoming["target"].as_str() == Some("persona")
         && incoming["petVoiceAudioVersion"].as_u64() == Some(pet_audio::VERSION);
-    let supports_audio = incoming["ready"].as_bool() == Some(true) && (dictation_audio || persona_audio);
+    let supports_audio =
+        incoming["ready"].as_bool() == Some(true) && (dictation_audio || persona_audio);
     let previous_phone = state_mgr.pet.active_phone_id();
     let snapshot = state_mgr.pet.update_raw_state(incoming);
     if previous_phone != state_mgr.pet.active_phone_id() {
         super::remote_phone_view::sync(&app);
     }
-    let context = snapshot["context"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    let context = snapshot["context"].as_str().unwrap_or("").to_string();
     if let Some(identity) =
         state_mgr
             .pet_audio
@@ -741,17 +922,65 @@ pub(super) fn desktop_pet_result(
 }
 
 /// Browser-owned capture needs a visible permission UI on Windows as well as
-/// macOS. Negotiated pet capture owns its own microphone and keeps main hidden.
+/// macOS. Negotiated pet capture owns its microphone in the visible pet and
+/// leaves the main page's presentation unchanged.
 async fn prepare_legacy_media_owner<F: std::future::Future<Output = Result<(), String>>>(
     snapshot: &Value,
     name: &str,
     pet_capture: bool,
+    window: Option<tokio::sync::watch::Receiver<crate::remote_voice::MainWindowVoiceState>>,
     prepare: impl FnOnce() -> F,
-) -> Result<(), String> {
+) -> Result<Option<RecordingWindow>, String> {
     if !pet_capture && pet::starts_media_capture(snapshot, name) {
+        // Older pages capture in main. Once it is visible, its composer owns
+        // microphone input instead of starting a second pet capture.
+        if window
+            .as_ref()
+            .is_some_and(|window| window.borrow().visible)
+        {
+            return Err("主窗口已显示，请使用对话输入框的语音输入".into());
+        }
         prepare().await?;
+        // This legacy page captures in main, so the preparation itself reveals
+        // main. A later hide must invalidate the page's pending getUserMedia.
+        let Some(window) = window else {
+            return Ok(None);
+        };
+        let owner = RecordingWindow::from_receiver(window);
+        if !owner.visible() {
+            return Err("录音页面已隐藏，请重新使用桌宠语音输入。".into());
+        }
+        return Ok(Some(owner));
     }
-    Ok(())
+    Ok(None)
+}
+
+async fn wait_for_pet_command(
+    pet: &PetController,
+    request_id: &str,
+    receiver: tokio::sync::oneshot::Receiver<Result<Value, String>>,
+    mut window: Option<RecordingWindow>,
+) -> Result<Value, String> {
+    if !window.as_ref().is_none_or(RecordingWindow::current) {
+        let error = "录音页面已隐藏，请重新使用桌宠语音输入。".to_string();
+        pet.resolve_command(&json!({"requestId": request_id, "ok": false, "error": error}));
+        return Err(error);
+    }
+    let result = tokio::select! {
+        biased;
+        _ = recording_window_changed(&mut window) => {
+            let error = "录音页面已隐藏，请重新使用桌宠语音输入。".to_string();
+            pet.resolve_command(&json!({"requestId": request_id, "ok": false, "error": error}));
+            Err(error)
+        }
+        result = pet.wait_for_command(request_id, receiver, Duration::from_secs(15)) => result,
+    };
+    if !window.as_ref().is_none_or(RecordingWindow::current) {
+        let error = "录音页面已隐藏，请重新使用桌宠语音输入。".to_string();
+        pet.resolve_command(&json!({"requestId": request_id, "ok": false, "error": error}));
+        return Err(error);
+    }
+    result
 }
 
 async fn request_pet_command(
@@ -761,7 +990,10 @@ async fn request_pet_command(
     args: &Value,
 ) -> Result<Value, String> {
     let (mut command, receiver) = core.pet.begin_command(name, args)?;
-    if matches!(name, "stop" | "dictation" | "call" | "record-start" | "voice-start" | "toggle-target") {
+    if matches!(
+        name,
+        "stop" | "dictation" | "call" | "record-start" | "voice-start" | "toggle-target"
+    ) {
         cancel_pet_speech(app, core);
     }
     let request_id = command["requestId"]
@@ -783,8 +1015,13 @@ async fn request_pet_command(
     }
     // An explicit hangup must never prepare a microphone, even if the call
     // ended between the renderer snapshot and command dispatch.
-    let media_action = if name == "call" && args["stopOnly"] == true { "voice-stop" } else { name };
-    let pet_capture = pet::uses_pet_audio(&snapshot, media_action) && core.pet_audio.supported(context);
+    let media_action = if name == "call" && args["stopOnly"] == true {
+        "voice-stop"
+    } else {
+        name
+    };
+    let pet_capture =
+        pet::uses_pet_audio(&snapshot, media_action) && core.pet_audio.supported(context);
     let capture_id = if pet_capture {
         let (id, replaced) = match core.pet_audio.issue(context, &request_id) {
             Ok(capture) => capture,
@@ -804,27 +1041,63 @@ async fn request_pet_command(
         None
     };
     // Browser-owned capture needs the retained document visible for its permission UI.
-    if let Err(error) = prepare_legacy_media_owner(&snapshot, media_action, pet_capture, || async {
-        let handle = app.clone();
-        let (done, visible) = tokio::sync::oneshot::channel();
-        super::main_window::run_on_window_thread(app, move || {
-            let core = handle.state::<Arc<AppCore>>();
-            show_main_window(&handle, &core);
-            let presented = handle.get_webview_window("main").is_some_and(|main| {
-                main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(true)
-            });
-            let _ = done.send(presented);
-        }).map_err(|e| e.to_string())?;
-        if visible.await.unwrap_or(false) {
-            Ok(())
-        } else {
-            Err("无法显示录音页面，请打开 AIChat 主窗口后重试。".into())
+    let mut prepare_window = core.remote_voice.subscribe_main_window();
+    let cancel_prepare = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::clone(&cancel_prepare);
+    let prepared = prepare_legacy_media_owner(
+        &snapshot,
+        media_action,
+        pet_capture,
+        Some(prepare_window.clone()),
+        || async {
+            let handle = app.clone();
+            let (done, mut visible) = tokio::sync::oneshot::channel();
+            super::main_window::run_on_window_thread(app, move || {
+                let core = handle.state::<Arc<AppCore>>();
+                if cancelled.load(Ordering::Relaxed) {
+                    let _ = done.send(false);
+                    return;
+                }
+                if main_window_voice_visible(&handle) {
+                    super::main_window::sync_main_window_voice_state(&handle, &core);
+                    let _ = done.send(true);
+                    return;
+                }
+                show_main_window(&handle, &core);
+                let presented = main_window_voice_visible(&handle);
+                let _ = done.send(presented);
+            })
+            .map_err(|e| e.to_string())?;
+            let presented = tokio::select! {
+                biased;
+                presented = &mut visible => presented.unwrap_or(false),
+                changed = prepare_window.changed() => {
+                    if changed.is_err() || !prepare_window.borrow_and_update().visible {
+                        return Err("录音页面已隐藏，请重新使用桌宠语音输入。".into());
+                    }
+                    // show_main_window publishes this state synchronously. Keep
+                    // waiting for its native presentation acknowledgement.
+                    visible.await.unwrap_or(false)
+                }
+            };
+            if presented {
+                Ok(())
+            } else {
+                Err("无法显示录音页面，请打开 AIChat 主窗口后重试。".into())
+            }
+        },
+    )
+    .await;
+    let prepared = match prepared {
+        Ok(window) => window,
+        Err(error) => {
+            // A queued native presentation must not outlive this cancelled command.
+            cancel_prepare.store(true, Ordering::Relaxed);
+            core.pet
+                .resolve_command(&json!({ "requestId": request_id, "ok": false, "error": error }));
+            return Err(error);
         }
-    }).await {
-        core.pet
-            .resolve_command(&json!({ "requestId": request_id, "ok": false, "error": error }));
-        return Err(error);
-    }
+    };
     if let Some(id) = capture_id.as_deref() {
         let delivered = core
             .pet_audio
@@ -845,9 +1118,13 @@ async fn request_pet_command(
         let dispatch = app.run_on_main_thread(move || {
             let core = handle.state::<Arc<AppCore>>();
             let id = command["requestId"].as_str().unwrap_or_default();
-            let visible = handle.get_webview_window("pet").is_some_and(|w| w.is_visible().unwrap_or(false));
+            let visible = handle
+                .get_webview_window("pet")
+                .is_some_and(|w| w.is_visible().unwrap_or(false));
             if !visible || !core.pet.owns_speech_request(id) {
-                core.pet.resolve_command(&json!({"requestId": id, "ok": false, "error": "桌宠状态已改变，草稿已保留。"}));
+                core.pet.resolve_command(
+                    &json!({"requestId": id, "ok": false, "error": "桌宠状态已改变，草稿已保留。"}),
+                );
                 return;
             }
             core.pet.set_expanded(false);
@@ -855,7 +1132,9 @@ async fn request_pet_command(
             broadcast_to_main(&handle, "pet-command", &command);
         });
         if let Err(error) = dispatch {
-            core.pet.resolve_command(&json!({"requestId": request_id, "ok": false, "error": error.to_string()}));
+            core.pet.resolve_command(
+                &json!({"requestId": request_id, "ok": false, "error": error.to_string()}),
+            );
         }
     } else {
         if name == "send" {
@@ -864,10 +1143,7 @@ async fn request_pet_command(
         }
         broadcast_to_main(app, "pet-command", &command);
     }
-    let result = core
-        .pet
-        .wait_for_command(&request_id, receiver, Duration::from_secs(15))
-        .await;
+    let result = wait_for_pet_command(&core.pet, &request_id, receiver, prepared).await;
     if result.is_err() {
         if let Some(id) = capture_id.as_deref() {
             stop_pet_audio(app, core, Some(id), "语音输入未能启动", false);
@@ -876,14 +1152,21 @@ async fn request_pet_command(
     if name == "send" {
         // If acceptance was lost, the page might already be playing speech.
         // Stop only that send's audio, leaving the chat mutation alone.
-        if result.as_ref().ok().and_then(|ack| ack["requestId"].as_str()) != Some(request_id.as_str()) {
+        if result
+            .as_ref()
+            .ok()
+            .and_then(|ack| ack["requestId"].as_str())
+            != Some(request_id.as_str())
+        {
             if let Some(cancel) = core.pet.take_speech_cancellation(Some(&request_id)) {
                 broadcast_to_main(app, "pet-command", &cancel);
             }
         }
         return result.map(|ack| {
             let mut snapshot = core.pet.snapshot();
-            if ack["requestId"].as_str() == Some(request_id.as_str()) && snapshot["context"] == command["context"] {
+            if ack["requestId"].as_str() == Some(request_id.as_str())
+                && snapshot["context"] == command["context"]
+            {
                 snapshot["sentRequestId"] = json!(request_id);
             }
             snapshot
@@ -910,16 +1193,12 @@ pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     watch_pet_ok(window);
     let app = window.app_handle();
-    // Hiding the focused window makes the OS activate another one. When that
-    // is main, its Focused event belongs to this hide and must not undo it.
-    if held_focus && app
-        .get_webview_window("main")
-        .is_some_and(|main| main.is_focused().unwrap_or(false))
-    {
-        app.state::<Arc<AppCore>>()
-            .pet_hide_handoff
-            .store(true, Ordering::Relaxed);
-    }
+    // Windows may report stale pet focus after ShowWindow. Only a visible main
+    // window can consume the corresponding asynchronous Focused handoff.
+    app.state::<Arc<AppCore>>().pet_hide_handoff.store(
+        held_focus && main_window_voice_visible(&app),
+        Ordering::Relaxed,
+    );
     #[cfg(target_os = "macos")]
     super::pet_home_overlay::finish(window, &app.state::<Arc<AppCore>>());
     super::remote_phone_view::sync(app);
@@ -929,6 +1208,7 @@ pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
 }
 
 pub(super) fn hide_pet_window(app: &AppHandle, core: &AppCore) {
+    core.pet_visibility.present();
     core.update_settings(|settings| settings.pet_visible = false);
     if let Some(window) = app.get_webview_window("pet") {
         let _ = dismiss_pet_view(&window);
@@ -951,14 +1231,16 @@ pub(super) fn temporarily_hide_pet(
     {
         return Err("桌宠状态已改变。".into());
     }
-    dismiss_pet_view(&window).map_err(|e| e.to_string())?;
+    core.pet_visibility.hide_temporarily();
+    if let Err(error) = dismiss_pet_view(&window) {
+        core.pet_visibility.present();
+        return Err(error.to_string());
+    }
     finish_pet_hide(app, core);
     Ok(())
 }
 
-pub(super) fn finish_pet_hide(app: &AppHandle, core: &AppCore) {
-    stop_pet_audio(app, core, None, "宠物已隐藏", false);
-    core.pet.cancel_exit_prompt();
+pub(super) fn stop_legacy_media_on_main_hidden(app: &AppHandle, core: &AppCore) {
     broadcast_to_main(
         app,
         "pet-command",
@@ -967,6 +1249,12 @@ pub(super) fn finish_pet_hide(app: &AppHandle, core: &AppCore) {
             "context": core.pet.snapshot()["context"], "action": "hide"
         }),
     );
+}
+
+pub(super) fn finish_pet_hide(app: &AppHandle, core: &AppCore) {
+    stop_pet_audio(app, core, None, "宠物已隐藏", false);
+    core.pet.cancel_exit_prompt();
+    stop_legacy_media_on_main_hidden(app, core);
     broadcast_pet_state(app, core);
 }
 
@@ -1033,8 +1321,10 @@ pub(super) async fn desktop_pet_action(
         "hangup" => {
             let snapshot = state.pet.snapshot();
             let id = args["dialogueId"].as_str().ok_or("缺少通话标识。")?;
-            if args["context"] == snapshot["context"] && snapshot["remoteDialogue"]["id"] == id
-                && state.remote_voice.dialogue.exit_matching(Some(id), "pet") {
+            if args["context"] == snapshot["context"]
+                && snapshot["remoteDialogue"]["id"] == id
+                && state.remote_voice.dialogue.exit_matching(Some(id), "pet")
+            {
                 super::remote_phone_view::sync(&app);
             }
             Ok(state.pet.snapshot())
@@ -1077,8 +1367,14 @@ pub(super) async fn desktop_pet_action(
             let (done, result) = tokio::sync::oneshot::channel();
             super::main_window::run_on_window_thread(&app, move || {
                 let core = handle.state::<Arc<AppCore>>();
-                let _ = done.send(temporarily_hide_pet(&handle, &core, &args["context"], expected_expanded));
-            }).map_err(|e| e.to_string())?;
+                let _ = done.send(temporarily_hide_pet(
+                    &handle,
+                    &core,
+                    &args["context"],
+                    expected_expanded,
+                ));
+            })
+            .map_err(|e| e.to_string())?;
             result.await.map_err(|e| e.to_string())??;
             Ok(state.pet.snapshot())
         }
@@ -1162,15 +1458,19 @@ pub(super) async fn desktop_pet_action(
             Ok(snap)
         }
         "input" | "send" | "stop" | "dictation" | "call" | "mute" | "voice-start"
-        | "voice-stop" | "record-start" | "record-stop" | "toggle-target"
-        | "pause-speech" | "resume-speech" | "cancel-speech" => {
+        | "voice-stop" | "record-start" | "record-stop" | "toggle-target" | "pause-speech"
+        | "resume-speech" | "cancel-speech" => {
             if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
                 if text.chars().count() > crate::pet::MAX_PET_INPUT_CHARS {
                     return Err("输入内容过长，请在桌面主窗口中编辑".to_string());
                 }
             }
             let result = request_pet_command(&app, &state, &name, &args).await?;
-            if name == "send" { Ok(result) } else { Ok(state.pet.snapshot()) }
+            if name == "send" {
+                Ok(result)
+            } else {
+                Ok(state.pet.snapshot())
+            }
         }
         _ => Ok(state.pet.snapshot()),
     }
@@ -1178,7 +1478,16 @@ pub(super) async fn desktop_pet_action(
 
 #[cfg(test)]
 mod pet_drag_host_tests {
+    use crate::remote_voice::{MainWindowVoiceState, RecordingWindow};
     use serde_json::json;
+
+    fn command_controller() -> crate::pet::PetController {
+        let controller = crate::pet::PetController::new(
+            std::env::temp_dir().join(format!("aichat-pet-mic-{}.json", uuid::Uuid::new_v4())),
+        );
+        controller.update_raw_state(json!({ "context": "alice", "ready": true }));
+        controller
+    }
 
     #[tokio::test]
     async fn legacy_microphone_starts_prepare_the_owner_on_all_platforms() {
@@ -1193,14 +1502,33 @@ mod pet_drag_host_tests {
             snapshot["petVoiceAudioVersion"] = version;
             for action in ["dictation", "call", "voice-start", "record-start"] {
                 let mut prepared = 0;
-                super::prepare_legacy_media_owner(&snapshot, action, false, || {
+                super::prepare_legacy_media_owner(&snapshot, action, false, None, || {
                     prepared += 1;
                     std::future::ready(Ok(()))
                 })
-                .await.unwrap();
+                .await
+                .unwrap();
                 assert_eq!(prepared, 1, "{action}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn negotiated_pet_capture_keeps_a_visible_main_composer_available() {
+        let ready = json!({
+            "ready": true, "canCall": true, "compactVoice": true,
+            "classroomRecording": { "enabled": false }
+        });
+        let (_window, changes) = tokio::sync::watch::channel(MainWindowVoiceState {
+            visible: true,
+            revision: 7,
+        });
+        let owner =
+            super::prepare_legacy_media_owner(&ready, "dictation", true, Some(changes), || async {
+                panic!("negotiated pet capture must not prepare main")
+            })
+            .await;
+        assert!(owner.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1211,7 +1539,9 @@ mod pet_drag_host_tests {
         });
         let must_stay_hidden = || async { panic!("main must stay hidden") };
         for action in ["dictation", "call", "voice-start", "record-start"] {
-            super::prepare_legacy_media_owner(&ready, action, true, must_stay_hidden).await.unwrap();
+            super::prepare_legacy_media_owner(&ready, action, true, None, must_stay_hidden)
+                .await
+                .unwrap();
             for (key, value) in [
                 ("ready", json!(false)),
                 ("dictating", json!(true)),
@@ -1219,8 +1549,15 @@ mod pet_drag_host_tests {
             ] {
                 let mut unavailable = ready.clone();
                 unavailable[key] = value;
-                super::prepare_legacy_media_owner(&unavailable, action, false, must_stay_hidden)
-                    .await.unwrap();
+                super::prepare_legacy_media_owner(
+                    &unavailable,
+                    action,
+                    false,
+                    None,
+                    must_stay_hidden,
+                )
+                .await
+                .unwrap();
             }
         }
         for action in [
@@ -1232,32 +1569,157 @@ mod pet_drag_host_tests {
             "record-stop",
             "toggle-target",
         ] {
-            super::prepare_legacy_media_owner(&ready, action, false, must_stay_hidden).await.unwrap();
+            super::prepare_legacy_media_owner(&ready, action, false, None, must_stay_hidden)
+                .await
+                .unwrap();
         }
         super::prepare_legacy_media_owner(
             &json!({ "ready": true }),
             "call",
             false,
+            None,
             must_stay_hidden,
         )
-        .await.unwrap();
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn failed_owner_preparation_returns_the_error_without_retry() {
         let mut attempts = 0;
-        let error = super::prepare_legacy_media_owner(
+        let result = super::prepare_legacy_media_owner(
             &json!({ "ready": true }),
             "dictation",
             false,
+            None,
             || {
                 attempts += 1;
                 std::future::ready(Err("Cannot reveal the microphone permission UI".to_string()))
             },
         )
-        .await.unwrap_err();
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("failed presentation must not start capture"),
+        };
         assert_eq!(attempts, 1);
         assert_eq!(error, "Cannot reveal the microphone permission UI");
+    }
+
+    #[tokio::test]
+    async fn legacy_capture_binds_to_the_presentation_created_by_preparation() {
+        let ready = json!({
+            "ready": true, "canCall": true, "compactVoice": true,
+            "classroomRecording": { "enabled": false }
+        });
+        let (window, changes) = tokio::sync::watch::channel(MainWindowVoiceState::default());
+        let owner = super::prepare_legacy_media_owner(
+            &ready,
+            "dictation",
+            false,
+            Some(changes),
+            || async {
+                window
+                    .send(MainWindowVoiceState {
+                        visible: true,
+                        revision: 1,
+                    })
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .await
+        .unwrap()
+        .expect("legacy capture must retain its exact visible presentation");
+        assert!(owner.visible() && owner.current());
+        window
+            .send(MainWindowVoiceState {
+                visible: false,
+                revision: 2,
+            })
+            .unwrap();
+        assert!(!owner.current());
+        // A later visible window is a new presentation, not the old capture owner.
+        window
+            .send(MainWindowVoiceState {
+                visible: true,
+                revision: 3,
+            })
+            .unwrap();
+        assert!(!owner.current());
+    }
+
+    #[tokio::test]
+    async fn legacy_capture_never_steals_an_already_visible_main_composer() {
+        let ready = json!({
+            "ready": true, "canCall": true, "compactVoice": true,
+            "classroomRecording": { "enabled": false }
+        });
+        let (_window, changes) = tokio::sync::watch::channel(MainWindowVoiceState {
+            visible: true,
+            revision: 7,
+        });
+        let result = super::prepare_legacy_media_owner(
+            &ready,
+            "dictation",
+            false,
+            Some(changes),
+            || async { panic!("must not start a second capture in main") },
+        )
+        .await;
+        assert!(matches!(result, Err(error) if error.contains("对话输入框")));
+    }
+
+    #[tokio::test]
+    async fn legacy_command_cancels_on_hide_and_ignores_its_late_acknowledgement() {
+        let controller = command_controller();
+        let (command, receiver) = controller
+            .begin_command("dictation", &json!({ "context": "alice" }))
+            .unwrap();
+        let request_id = command["requestId"].as_str().unwrap().to_string();
+        let (window, changes) = tokio::sync::watch::channel(MainWindowVoiceState {
+            visible: true,
+            revision: 4,
+        });
+        let owner = Some(RecordingWindow::from_receiver(changes));
+        let wait = super::wait_for_pet_command(&controller, &request_id, receiver, owner);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        window
+            .send(MainWindowVoiceState {
+                visible: false,
+                revision: 5,
+            })
+            .unwrap();
+        assert!(wait.await.unwrap_err().contains("录音页面已隐藏"));
+        assert!(!controller.resolve_command(&json!({
+            "requestId": request_id, "ok": true, "data": { "late": true }
+        })));
+    }
+
+    #[tokio::test]
+    async fn legacy_command_accepts_only_the_current_presentations_ack() {
+        let controller = command_controller();
+        let (command, receiver) = controller
+            .begin_command("dictation", &json!({ "context": "alice" }))
+            .unwrap();
+        let request_id = command["requestId"].as_str().unwrap().to_string();
+        let (_window, changes) = tokio::sync::watch::channel(MainWindowVoiceState {
+            visible: true,
+            revision: 6,
+        });
+        controller.resolve_command(&json!({
+            "requestId": request_id, "ok": true, "data": { "started": true }
+        }));
+        let ack = super::wait_for_pet_command(
+            &controller,
+            &request_id,
+            receiver,
+            Some(RecordingWindow::from_receiver(changes)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, json!({ "started": true }));
     }
 
     #[test]

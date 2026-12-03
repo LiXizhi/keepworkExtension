@@ -18,7 +18,7 @@ use tauri::{ipc::Channel, Manager, WebviewWindow};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpStream, UdpSocket},
-    sync::watch,
+    sync::{mpsc, watch},
     time::{timeout, timeout_at, Instant},
 };
 use tokio_tungstenite::{
@@ -27,6 +27,8 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 
+pub(in crate::app) mod audio;
+mod h264;
 mod network;
 #[cfg(test)]
 mod tests;
@@ -52,6 +54,35 @@ pub(in crate::app) struct Device {
     /// True when `/api/info` says this box can serve a camera stream.
     #[serde(default)]
     camera: bool,
+    /// H.264 is optional. Clients without a decoder keep using MJPEG.
+    #[serde(default)]
+    h264: bool,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    camera_streaming: Option<bool>,
+    #[serde(default)]
+    volume: Option<u8>,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Self {
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: HTTP_PORT,
+            id: None,
+            name: None,
+            firmware: None,
+            camera: false,
+            h264: false,
+            width: None,
+            height: None,
+            camera_streaming: None,
+            volume: None,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -82,17 +113,37 @@ fn last_device() -> Option<Remembered> {
 #[derive(Default)]
 pub(super) struct Link {
     operation: Option<watch::Sender<()>>,
+    // Request cancellation is independent from the lifetime of an established socket.
+    connection: Option<watch::Sender<()>>,
     connected: Option<Device>,
     /// Pairing key for this connection. It stays in memory so the camera
     /// request can send `X-Box-Key`, and reset clears it with the link.
     key: String,
     camera_stream: Option<watch::Sender<()>>,
+    camera_owner: Option<String>,
+    socket: Option<mpsc::Sender<Message>>,
+    audio: audio::Session,
     disconnect_reason: Option<&'static str>,
 }
 
 impl Link {
     pub(super) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    fn disconnect(&mut self) {
+        // Keep only the old monitor's audio and cancellation identity until it
+        // has sent the stop frame. A new connection can start independently.
+        let audio = std::mem::take(&mut self.audio);
+        let connection = self.connection.take();
+        if let Some(connection) = &connection {
+            connection.send_replace(());
+        }
+        self.reset();
+        self.audio = audio;
+        self.connection = connection;
+        self.audio
+            .fail_read_aloud("盒子连接已断开，机器人朗读已停止。");
     }
 
     fn begin(&mut self) -> Result<watch::Receiver<()>, String> {
@@ -111,19 +162,45 @@ impl Link {
             .is_some_and(|operation| operation.subscribe().same_channel(cancelled))
     }
 
-    fn stop_camera(&mut self) {
-        self.camera_stream = None;
+    fn owns_connection(&self, cancelled: &watch::Receiver<()>) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| connection.subscribe().same_channel(cancelled))
     }
 
-    fn begin_camera(&mut self) -> Result<(Ipv4Addr, String, watch::Receiver<()>), String> {
+    fn stop_camera(&mut self, owner: Option<&str>) {
+        // The existing classroom stop call has no options. A stream-specific
+        // stop must not cancel a newer classroom or media request.
+        let owner = owner.unwrap_or("classroom");
+        if self.camera_owner.as_deref() == Some(owner) {
+            self.camera_stream = None;
+        }
+    }
+
+    fn begin_camera(
+        &mut self,
+        prefer_h264: bool,
+        width: u16,
+        owner: &str,
+    ) -> Result<(Ipv4Addr, String, watch::Receiver<()>, bool, u16), String> {
         let device = self.connected.as_ref().ok_or("请先连接视频语音盒子。")?;
         if !device.camera {
             return Err("这个盒子的摄像头还不可用。".into());
         }
+        if ![320, 480, 640, 960, 1280].contains(&width) {
+            return Err("视频宽度仅支持 320、480、640、960 或 1280。".into());
+        }
         self.camera_stream = None;
+        self.camera_owner = Some(owner.to_string());
         let (stream, cancelled) = watch::channel(());
         self.camera_stream = Some(stream);
-        Ok((device.ip, self.key.clone(), cancelled))
+        Ok((
+            device.ip,
+            self.key.clone(),
+            cancelled,
+            prefer_h264 && device.h264,
+            width,
+        ))
     }
 
     fn owns_camera(&self, cancelled: &watch::Receiver<()>) -> bool {
@@ -201,7 +278,7 @@ pub(in crate::app) async fn bumi_box_link(
                 })
             }
             Request::Disconnect => {
-                link.reset();
+                link.disconnect();
                 return Ok(Reply::Disconnected);
             }
             _ => link.begin()?,
@@ -259,10 +336,16 @@ pub(in crate::app) async fn bumi_box_link(
                     }
                     link.connected = Some(device.clone());
                     link.key = key.to_string();
+                    let (outgoing, incoming) = mpsc::channel(64);
+                    let outgoing_owner = outgoing.clone();
+                    link.socket = Some(outgoing);
+                    link.connection = link.operation.clone();
                     tauri::async_runtime::spawn(monitor(
                         Arc::clone(control.inner()),
                         socket,
+                        incoming,
                         cancelled,
+                        outgoing_owner,
                     ));
                     return Ok(Reply::Connected(device));
                 }
@@ -346,6 +429,11 @@ fn merge(heard: Device, read: Device) -> Device {
         name: read.name.clone().or(heard.name),
         firmware: read.firmware.clone().or(heard.firmware),
         camera: read.camera || heard.camera,
+        h264: read.h264 || heard.h264,
+        width: read.width.or(heard.width),
+        height: read.height.or(heard.height),
+        camera_streaming: read.camera_streaming.or(heard.camera_streaming),
+        volume: read.volume.or(heard.volume),
         ..read
     }
 }
@@ -512,6 +600,11 @@ fn parse_beacon(
         name: beacon.name,
         firmware: beacon.fw,
         camera: false,
+        h264: false,
+        width: None,
+        height: None,
+        camera_streaming: None,
+        volume: None,
     })
 }
 
@@ -623,6 +716,10 @@ fn parse_info(ip: Ipv4Addr, bytes: &[u8]) -> Option<Device> {
         caps: Vec<String>,
         #[serde(default)]
         camera: Option<bool>,
+        width: Option<u32>,
+        height: Option<u32>,
+        camera_streaming: Option<bool>,
+        volume: Option<u8>,
     }
     let info: Info = serde_json::from_slice(bytes).ok()?;
     if info.name.trim().is_empty() || info.fw.trim().is_empty() || info.caps.is_empty() {
@@ -638,6 +735,11 @@ fn parse_info(ip: Ipv4Addr, bytes: &[u8]) -> Option<Device> {
         name: Some(info.name),
         firmware: Some(info.fw),
         camera,
+        h264: info.caps.iter().any(|cap| cap == "h264"),
+        width: info.width,
+        height: info.height,
+        camera_streaming: info.camera_streaming,
+        volume: info.volume.filter(|volume| *volume <= 100),
     })
 }
 
@@ -840,25 +942,94 @@ async fn hello<S: AsyncRead + AsyncWrite + Unpin>(
     Err("盒子在确认连接前已断开。".into())
 }
 
-async fn monitor(
+fn owns_socket(control: &Arc<Control>, owner: &mpsc::Sender<Message>) -> bool {
+    control
+        .box_link
+        .lock()
+        .unwrap()
+        .socket
+        .as_ref()
+        .is_some_and(|socket| socket.same_channel(owner))
+}
+
+async fn monitor<S: AsyncRead + AsyncWrite + Unpin>(
     control: Arc<Control>,
-    mut socket: WebSocketStream<TcpStream>,
+    mut socket: WebSocketStream<S>,
+    mut outgoing: mpsc::Receiver<Message>,
     mut cancelled: watch::Receiver<()>,
+    outgoing_owner: mpsc::Sender<Message>,
 ) {
-    loop {
-        tokio::select! {
-            _ = cancelled.changed() => {
-                let _ = timeout(Duration::from_millis(300), socket.close(None)).await;
-                return;
-            },
+    // A stop control frame goes out before the socket is closed, including when
+    // the window has already revoked its audio channel.
+    let closing = loop {
+        let message = tokio::select! {
+            biased;
+            _ = cancelled.changed() => break true,
             message = socket.next() => match message {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                _ => {}
+                Some(Ok(Message::Text(text))) => {
+                    if owns_socket(&control, &outgoing_owner) {
+                        if let Ok(message) = serde_json::from_str::<Value>(&text) {
+                            audio::received(&control, message);
+                        }
+                    }
+                    continue;
+                }
+                Some(Ok(Message::Binary(bytes))) => {
+                    if owns_socket(&control, &outgoing_owner) {
+                        audio::received_bytes(&control, &bytes);
+                    }
+                    continue;
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break false,
+                _ => continue,
+            },
+            message = outgoing.recv() => match message {
+                Some(message) => message,
+                None => break true,
+            },
+        };
+        if socket.send(message).await.is_err() {
+            break false;
+        }
+    };
+    if closing {
+        let (op, owned_connection) = {
+            let mut link = control.box_link.lock().unwrap();
+            link.audio
+                .fail_read_aloud("盒子连接已断开，机器人朗读已停止。");
+            // Connection identity survives `disconnect` clearing the socket. An
+            // old monitor may clean up its retained session, never a new one.
+            let owned_audio = link.owns_audio(&cancelled);
+            let op = owned_audio
+                .then(|| audio::stop_operation(link.audio.phase))
+                .flatten();
+            let owned_connection = link.owns_connection(&cancelled);
+            if owned_connection {
+                link.connection = None;
+            }
+            if owned_audio {
+                link.audio.cancel(None);
+            }
+            (op, owned_connection)
+        };
+        if owned_connection {
+            if let Some(op) = op {
+                let _ = timeout(
+                    Duration::from_millis(80),
+                    socket.send(Message::Text(json!({"t": "audio", "op": op}).to_string())),
+                )
+                .await;
             }
         }
+        let _ = timeout(Duration::from_millis(300), socket.close(None)).await;
     }
-    let mut link = control.box_link.lock().unwrap();
-    if link.owns(&cancelled) {
+    // Socket identity remains valid across connect attempts and explicit disconnects.
+    let current = owns_socket(&control, &outgoing_owner);
+    drop(outgoing_owner);
+    if current {
+        let mut link = control.box_link.lock().unwrap();
+        link.audio
+            .fail_read_aloud("盒子连接已断开，机器人朗读已停止。");
         link.reset();
         link.disconnect_reason = Some("盒子连接已断开。请检查网络后重新连接。");
     }
@@ -869,7 +1040,19 @@ pub(in crate::app) struct CameraMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     jpeg: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::app) struct CameraOptions {
+    #[serde(default)]
+    prefer_h264: bool,
+    width: Option<u16>,
+    /// The classroom omits this field and keeps its legacy stop semantics.
+    stream_id: Option<String>,
 }
 
 #[tauri::command]
@@ -878,7 +1061,8 @@ pub(in crate::app) async fn bumi_box_camera(
     control: tauri::State<'_, Arc<Control>>,
     enabled: bool,
     frames: Channel<CameraMessage>,
-) -> Result<(), String> {
+    options: Option<CameraOptions>,
+) -> Result<&'static str, String> {
     if !window
         .url()
         .is_ok_and(|url| trusted_page(window.label(), &url))
@@ -886,21 +1070,40 @@ pub(in crate::app) async fn bumi_box_camera(
         return Err("只能在 Bumi 控制窗口使用盒子摄像头。".into());
     }
     if !enabled {
-        control.box_link.lock().unwrap().stop_camera();
-        return Ok(());
+        let owner = options
+            .and_then(|options| options.stream_id)
+            .filter(|owner| !owner.is_empty() && owner.len() <= 64);
+        control
+            .box_link
+            .lock()
+            .unwrap()
+            .stop_camera(owner.as_deref());
+        return Ok("stopped");
     }
     super::super::membership::require(window.app_handle())?;
-    let (ip, key, mut cancelled) = control.box_link.lock().unwrap().begin_camera()?;
+    let options = options.unwrap_or_default();
+    let owner = match options.stream_id.as_deref() {
+        Some(owner) if owner.is_empty() || owner.len() > 64 => {
+            return Err("摄像头流标识无效。".into())
+        }
+        Some(owner) => owner,
+        None => "classroom",
+    };
+    let (ip, key, mut cancelled, h264, width) = control.box_link.lock().unwrap().begin_camera(
+        options.prefer_h264,
+        options.width.unwrap_or(640),
+        owner,
+    )?;
     let opened = tokio::select! {
         _ = cancelled.changed() => Err(CANCELLED.into()),
-        response = open_camera(ip, &key) => response,
+        response = open_camera(ip, &key, h264, width) => response,
     };
     let response = match opened {
         Ok(response) => response,
         Err(error) => {
             let mut link = control.box_link.lock().unwrap();
             if link.owns_camera(&cancelled) {
-                link.stop_camera();
+                link.stop_camera(Some(owner));
             }
             return Err(error);
         }
@@ -908,13 +1111,34 @@ pub(in crate::app) async fn bumi_box_camera(
     if !control.box_link.lock().unwrap().owns_camera(&cancelled) {
         return Err(CANCELLED.into());
     }
-    tauri::async_runtime::spawn(read_camera(response, frames, cancelled));
-    Ok(())
+    match response {
+        CameraResponse::H264(stream) => {
+            tauri::async_runtime::spawn(read_h264(stream, frames, cancelled));
+            Ok("h264")
+        }
+        CameraResponse::Mjpeg(response) => {
+            tauri::async_runtime::spawn(read_camera(response, frames, cancelled));
+            Ok("mjpeg")
+        }
+    }
 }
 
-async fn open_camera(ip: Ipv4Addr, key: &str) -> Result<reqwest::Response, String> {
+enum CameraResponse {
+    H264(h264::Stream),
+    Mjpeg(reqwest::Response),
+}
+
+async fn open_camera(
+    ip: Ipv4Addr,
+    key: &str,
+    h264: bool,
+    width: u16,
+) -> Result<CameraResponse, String> {
+    if h264 {
+        return h264::open(ip, key).await.map(CameraResponse::H264);
+    }
     let client = info_client(Duration::from_secs(3))?;
-    let url = format!("http://{ip}:{HTTP_PORT}/api/stream.mjpg?w=640&fps=10");
+    let url = format!("http://{ip}:{HTTP_PORT}/api/stream.mjpg?w={width}&fps=15");
     let mut request = client.get(url);
     if !key.is_empty() {
         request = request.header("X-Box-Key", key);
@@ -925,9 +1149,54 @@ async fn open_camera(ip: Ipv4Addr, key: &str) -> Result<reqwest::Response, Strin
         .and_then(Result::ok)
         .ok_or_else(|| format!("无法打开盒子摄像头 {ip}:{HTTP_PORT}。"))?;
     match response.status().as_u16() {
-        200 => Ok(response),
+        200 => Ok(CameraResponse::Mjpeg(response)),
         401 | 403 => Err("盒子需要正确的配对码。".into()),
         status => Err(format!("盒子摄像头返回 HTTP {status}。")),
+    }
+}
+
+async fn read_h264(
+    mut stream: h264::Stream,
+    frames: Channel<CameraMessage>,
+    mut cancelled: watch::Receiver<()>,
+) {
+    let mut ended = Some("盒子摄像头已断开。".to_string());
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return,
+            next = timeout(Duration::from_secs(8), stream.next()) => next,
+        };
+        match next {
+            Ok(Ok(Some(data))) => {
+                if frames
+                    .send(CameraMessage {
+                        jpeg: None,
+                        data: Some(data),
+                        ended: None,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                ended = Some(error);
+                break;
+            }
+            Err(_) => {
+                ended = Some("盒子摄像头没有继续返回画面。".into());
+                break;
+            }
+        }
+    }
+    if let Some(ended) = ended {
+        let _ = frames.send(CameraMessage {
+            jpeg: None,
+            data: None,
+            ended: Some(ended),
+        });
     }
 }
 
@@ -1002,6 +1271,7 @@ async fn read_camera(
             if frames
                 .send(CameraMessage {
                     jpeg: Some(STANDARD.encode(jpeg)),
+                    data: None,
                     ended: None,
                 })
                 .is_err()
@@ -1013,6 +1283,7 @@ async fn read_camera(
     if let Some(reason) = remote_closed {
         let _ = frames.send(CameraMessage {
             jpeg: None,
+            data: None,
             ended: Some(reason.into()),
         });
     }

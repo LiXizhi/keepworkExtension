@@ -50,6 +50,7 @@ pub(super) fn start() -> RecordingFeedback {
     RecordingFeedback {
         pet_delivery: None,
         focus: None,
+        window_revision: None,
         notify: Box::new(move |phase| match phase {
             RecordingPhase::Recording => platform::recording(id),
             RecordingPhase::Preview(text) => platform::preview(id, super::preview_tail(&text)),

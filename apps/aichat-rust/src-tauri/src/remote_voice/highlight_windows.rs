@@ -392,7 +392,10 @@ unsafe fn focused_target(
     ]
     .contains(&role)
     {
-        probe_report(ACTIVE.load(Ordering::Acquire), &format!("focused_target: rejected role {role:?}"));
+        probe_report(
+            ACTIVE.load(Ordering::Acquire),
+            &format!("focused_target: rejected role {role:?}"),
+        );
         return None;
     }
     let value = el
@@ -436,7 +439,10 @@ unsafe fn focused_target(
         .map(|b| b.as_bool())
         .unwrap_or(false);
     if readonly && !caret && field.is_none() {
-        probe_report(ACTIVE.load(Ordering::Acquire), &format!("focused_target: rejected readonly, trace={text_trace}"));
+        probe_report(
+            ACTIVE.load(Ordering::Acquire),
+            &format!("focused_target: rejected readonly, trace={text_trace}"),
+        );
         return None;
     }
     let bounds = text_caret
@@ -668,7 +674,12 @@ unsafe fn bounding_rectangles(array: *const SAFEARRAY, out: &mut Vec<Bounds>) ->
                 let right = left + got[2] as i32;
                 let bottom = top + got[3] as i32;
                 if right > left && bottom > top {
-                    out.push(Bounds { left, top, right, bottom });
+                    out.push(Bounds {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    });
                 }
             }
         }
@@ -704,7 +715,11 @@ unsafe fn selection_caret(el: &IUIAutomationElement) -> Option<Bounds> {
     // caret so the dots anchor right at the cursor.
     let last = *out.last()?;
     let width = last.right.saturating_sub(last.left);
-    let caret_left = if width <= 4 { last.left } else { last.right.saturating_sub(2) };
+    let caret_left = if width <= 4 {
+        last.left
+    } else {
+        last.right.saturating_sub(2)
+    };
     Some(Bounds {
         left: caret_left,
         top: last.top,
@@ -1446,7 +1461,10 @@ mod tests {
                 observed: Instant::now(),
             })
         };
-        assert_eq!(next_target(0, a.clone(), frame(1, Some(target.clone()))), None);
+        assert_eq!(
+            next_target(0, a.clone(), frame(1, Some(target.clone()))),
+            None
+        );
         assert_eq!(next_target(2, a.clone(), None), None);
         assert_eq!(next_target(2, a.clone(), frame(1, None)), None);
         assert_eq!(
@@ -1532,7 +1550,10 @@ mod tests {
             right: 642,
             bottom: 718,
         };
-        assert_eq!(cue_bounds(Cue::Outline, Some(caret), |_| None, || None), None);
+        assert_eq!(
+            cue_bounds(Cue::Outline, Some(caret), |_| None, || None),
+            None
+        );
         let field = Bounds {
             left: 100,
             top: 200,

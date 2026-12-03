@@ -7,9 +7,12 @@ const ts = require("typescript");
 
 const read = name => fs.readFileSync(path.join(__dirname, "..", name), "utf8");
 const html = read("bumi-control.html");
-const script = ts.transpileModule(read("src/bumi-box-link.ts"), {
+const script = [
+  "src/bumi-box-media.ts",
+  "src/bumi-box-link.ts",
+].map(name => `// ${name}\n(() => {\n${ts.transpileModule(read(name), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText;
+}).outputText}\n})();`).join("\n");
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 class Control extends EventTarget {
@@ -21,36 +24,59 @@ class Control extends EventTarget {
   append(...children) { this.children.push(...children); }
   appendChild(child) { this.children.push(child); return child; }
   focus() {}
+  setAttribute(name, value) { this[name] = String(value); }
+  removeAttribute(name) { delete this[name]; }
+  pause() { this.paused = true; }
+  play() { this.paused = false; this.fire("play"); return Promise.resolve(); }
+  getContext() { return { drawImage() {} }; }
   fire(type) { this.dispatchEvent(new Event(type, { cancelable: true })); }
 }
 
-function loadRenderer(respond) {
+function loadRenderer(respond, audio = async () => null) {
   const fields = new Map();
-  for (const [tag, id] of html.matchAll(/<[^>]+\bid="(box-link-[^"]+)"[^>]*>/g)) {
+  for (const [tag, id] of html.matchAll(/<[^>]+\bid="(box-(?:link|media)-[^"]+)"[^>]*>/g)) {
     fields.set(id, Object.assign(new Control(), {
       hidden: /\shidden\b/.test(tag), disabled: /\sdisabled\b/.test(tag),
     }));
   }
   const calls = [];
+  const audioCalls = [];
   const cameraCalls = [];
   const pendingPolls = new Map();
   let pollId = 0;
+  const pendingTimers = new Map();
+  let timerId = 0;
   const window = Object.assign(new Control(), {
     setInterval(callback) { pendingPolls.set(++pollId, callback); return pollId; },
     clearInterval(id) { pendingPolls.delete(id); },
+    setTimeout(callback) { pendingTimers.set(++timerId, callback); return timerId; },
+    clearTimeout(id) { pendingTimers.delete(id); },
   });
   const document = Object.assign(new Control(), {
     getElementById: id => fields.get(id), createElement: () => new Control(),
   });
+  fields.get("box-media-preview").paused = true;
   class Channel {}
+  const exports = {};
   vm.runInNewContext(script, {
-    exports: {}, document, window,
+    exports, document, window,
+    URL: { createObjectURL: () => "blob:test-recording", revokeObjectURL() {} },
+    Blob, Uint8Array, TextDecoder, atob, console,
+    crypto: require("node:crypto").webcrypto,
     require(name) {
+      if (name === "./bumi-box-media") return exports;
+      if (name === "./bumi-voice-input") return {
+        createBumiVoiceInput: () => ({ active: () => false, cancel() {}, async start() {} }),
+      };
       assert.equal(name, "@tauri-apps/api/core");
       return { Channel, async invoke(command, args) {
         if (command === "bumi_box_camera") {
-          cameraCalls.push({ enabled: args.enabled, frames: args.frames });
-          return null;
+          cameraCalls.push({ enabled: args.enabled, frames: args.frames, options: args.options });
+          return "mjpeg";
+        }
+        if (command === "bumi_box_audio") {
+          audioCalls.push({ request: JSON.parse(JSON.stringify(args.request)), events: args.events });
+          return await audio(args.request, args.events);
         }
         assert.equal(command, "bumi_box_link");
         const call = JSON.parse(JSON.stringify(args.request));
@@ -60,10 +86,18 @@ function loadRenderer(respond) {
     },
   });
   const field = id => fields.get("box-link-" + id);
+  const mediaField = id => fields.get("box-media-" + id);
   return {
-    calls, cameraCalls, field, boxCamera: () => window.__keepworkBoxCamera,
-    async fire(id, event) { field(id).fire(event); await settle(); },
+    calls, audioCalls, cameraCalls, field, mediaField, boxCamera: () => window.__keepworkBoxCamera,
+    emitAudio(event, session = 0) { audioCalls[session].events.onmessage(event); },
+    async fire(id, event, media = false) { (media ? mediaField : field)(id).fire(event); await settle(); },
     async poll() { for (const callback of pendingPolls.values()) callback(); await settle(); },
+    async advanceTimers() {
+      const callbacks = [...pendingTimers.values()];
+      pendingTimers.clear();
+      for (const callback of callbacks) callback();
+      await settle();
+    },
   };
 }
 
@@ -384,6 +418,7 @@ test("a connected xiaozhi box camera is offered under its device name and can be
     reason => seen.push(reason),
   );
   assert.equal(ui.cameraCalls.at(-1).enabled, true);
+  assert.equal(ui.cameraCalls.at(-1).options, undefined);
   const frames = ui.cameraCalls.at(-1).frames;
   frames.onmessage({ jpeg: "frame" });
   frames.onmessage({ ended: "盒子摄像头已断开。" });
@@ -391,10 +426,129 @@ test("a connected xiaozhi box camera is offered under its device name and can be
   stop();
   await settle();
   assert.equal(ui.cameraCalls.at(-1).enabled, false);
+  assert.equal(ui.cameraCalls.at(-1).options, undefined);
   frames.onmessage({ jpeg: "late" });
   assert.deepEqual(seen, ["frame", "盒子摄像头已断开。"]);
 
   await ui.fire("disconnect", "click");
+  assert.equal(ui.boxCamera().current(), null);
+});
+
+test("box test audio can stop and its volume waits for the requested readback", async () => {
+  const ui = loadRenderer(({ operation }) => {
+    if (operation === "status") return { connected: { ...routerBox, volume: 55 } };
+    if (operation === "disconnect") return null;
+    assert.fail(`Unexpected operation ${operation}`);
+  }, async request => {
+    if (request.operation === "volume") await settle();
+    return null;
+  });
+  await settle();
+  assert.equal(ui.audioCalls[0].request.operation, "start");
+  assert.equal(ui.mediaField("volume").value, "55");
+  assert.equal(ui.mediaField("volume-value").textContent, "55%");
+  assert.equal(ui.mediaField("test").disabled, false);
+  assert.equal(ui.mediaField("stop").disabled, true);
+
+  await ui.fire("test", "click", true);
+  const play = ui.audioCalls.find(call => call.request.operation === "play");
+  assert.equal(play.request.live, false);
+  assert.equal(play.request.samples.length, 32_000);
+  assert.ok(play.request.samples.some(sample => sample !== 0));
+  assert.match(html, /id="box-media-test"[^>]*>盒子试音<\/button>/);
+  assert.match(html, /id="box-media-play"[^>]*>盒子播放<\/button>/);
+  assert.match(html, /将电脑麦克风声音发送到盒子播放/);
+  assert.match(read("src/bumi-box-media.ts"), /盒子正在播放电脑麦克风音频/);
+  // The native command reports playback through its audio event channel.
+  ui.emitAudio({ type: "state", phase: "playing", message: "盒子正在播放…" });
+  assert.equal(ui.mediaField("stop").disabled, false);
+  assert.equal(ui.mediaField("test").disabled, true);
+  await ui.fire("stop", "click", true);
+  assert.equal(ui.audioCalls.at(-1).request.operation, "stop");
+  ui.emitAudio({ type: "state", phase: "idle", message: "音频操作已停止。" });
+  assert.equal(ui.mediaField("test").disabled, false);
+  assert.match(ui.mediaField("status").textContent, /已停止/);
+
+  ui.mediaField("volume").value = "28";
+  await ui.fire("volume", "input", true);
+  assert.equal(ui.mediaField("volume-value").textContent, "28%");
+  await ui.fire("volume", "change", true);
+  const request = ui.audioCalls.at(-1).request;
+  assert.deepEqual(request, { operation: "volume", percent: 28 });
+  assert.equal(ui.mediaField("volume").disabled, true);
+  ui.emitAudio({ type: "volume", percent: 55 });
+  assert.equal(ui.mediaField("volume").value, "28");
+  assert.equal(ui.mediaField("volume").disabled, true);
+  assert.doesNotMatch(ui.mediaField("status").textContent, /已设置为/);
+  ui.emitAudio({ type: "volume", percent: 28 });
+  await settle();
+  assert.match(ui.mediaField("status").textContent, /已设置为 28%/);
+  assert.equal(ui.mediaField("volume").disabled, false);
+  assert.equal(ui.mediaField("volume-value").textContent, "28%");
+  assert.equal(ui.audioCalls.some(call => call.request.command?.action === "volume"), false);
+
+  ui.emitAudio({ type: "state", phase: "playing" });
+  await ui.fire("disconnect", "click");
+  ui.emitAudio({ type: "state", phase: "playing" });
+  assert.equal(ui.mediaField("status").textContent, "");
+  assert.equal(ui.mediaField("test").disabled, true);
+  assert.equal(ui.mediaField("volume").disabled, true);
+});
+
+test("box volume failures remain visible, restore confirmed values and can be retried", async () => {
+  let failure = "等待盒子确认音量超时。";
+  const ui = loadRenderer(({ operation }) => {
+    if (operation === "status") return { connected: routerBox };
+    assert.fail(`Unexpected operation ${operation}`);
+  }, async request => {
+    if (request.operation === "volume" && failure) throw failure;
+  });
+  await settle();
+  ui.mediaField("volume").value = "50";
+  await ui.fire("volume", "change", true);
+  assert.match(ui.mediaField("status").textContent, /超时/);
+  assert.equal(ui.mediaField("volume").disabled, false);
+  failure = "";
+  ui.mediaField("volume").value = "32";
+  await ui.fire("volume", "change", true);
+  assert.equal(ui.mediaField("volume").disabled, true);
+  await ui.advanceTimers();
+  assert.match(ui.mediaField("status").textContent, /未收到盒子音量确认/);
+  assert.equal(ui.mediaField("volume").disabled, false);
+  ui.emitAudio({ type: "volume", percent: 32 });
+  assert.doesNotMatch(ui.mediaField("status").textContent, /已设置为/);
+
+  ui.mediaField("volume").value = "32";
+  await ui.fire("volume", "change", true);
+  ui.emitAudio({ type: "volume", percent: 32 });
+  assert.match(ui.mediaField("status").textContent, /已设置为 32%/);
+  assert.equal(ui.mediaField("volume").disabled, false);
+});
+
+test("box audio and camera preview use independent controls and disconnect together", async () => {
+  const ui = loadRenderer(({ operation }) => {
+    if (operation === "status") return { connected: { ...routerBox, camera: true, volume: 40 } };
+    if (operation === "disconnect") return null;
+    assert.fail(`Unexpected operation ${operation}`);
+  });
+  await settle();
+  await ui.fire("camera", "click", true);
+  assert.equal(ui.cameraCalls.at(-1).enabled, true);
+  ui.cameraCalls.at(-1).frames.onmessage({ jpeg: "preview" });
+  assert.equal(ui.mediaField("stage").hidden, false);
+  assert.equal(ui.mediaField("mjpeg").src, "data:image/jpeg;base64,preview");
+  await ui.fire("test", "click", true);
+  ui.emitAudio({ type: "state", phase: "playing" });
+  assert.equal(ui.mediaField("camera").disabled, false);
+  assert.equal(ui.mediaField("codec").textContent, "MJPEG");
+  assert.equal(ui.mediaField("stage").hidden, false);
+  await ui.fire("camera", "click", true);
+  assert.equal(ui.cameraCalls.at(-1).enabled, false);
+  assert.equal(ui.mediaField("stage").hidden, true);
+  await ui.fire("stop", "click", true);
+  await ui.fire("disconnect", "click");
+  assert.equal(ui.mediaField("camera").disabled, true);
+  assert.equal(ui.mediaField("volume").disabled, true);
   assert.equal(ui.boxCamera().current(), null);
 });
 

@@ -24,7 +24,10 @@ pub(super) fn accept_launch_action(app: &AppHandle, core: &AppCore, action: Laun
     }
 }
 
-pub(super) fn trusted_main_document_origin(window: &WebviewWindow, core: &AppCore) -> Result<String, String> {
+pub(super) fn trusted_main_document_origin(
+    window: &WebviewWindow,
+    core: &AppCore,
+) -> Result<String, String> {
     verify_main_sender(window, core)?;
     let url = window.url().map_err(|_| "Cannot verify launch document")?;
     if core.page_connection.lock().unwrap().is_shell(&url)

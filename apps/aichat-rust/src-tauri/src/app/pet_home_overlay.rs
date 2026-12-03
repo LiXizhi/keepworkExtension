@@ -37,8 +37,11 @@ pub(super) fn finish(pet: &WebviewWindow, core: &AppCore) {
 }
 
 fn dismiss(pet: &WebviewWindow, core: &AppCore) {
+    core.pet_visibility.hide_temporarily();
     if pet_host::dismiss_pet_view(pet).is_ok() {
         pet_host::finish_pet_hide(pet.app_handle(), core);
+    } else {
+        core.pet_visibility.present();
     }
 }
 
@@ -55,12 +58,7 @@ pub(super) fn handle_home(app: &AppHandle, core: &Arc<AppCore>, main: &WebviewWi
     }
     let mut area = WorkArea::default();
     if !unsafe {
-        keepwork_pet_overlay_target(
-            &mut area.x,
-            &mut area.y,
-            &mut area.width,
-            &mut area.height,
-        )
+        keepwork_pet_overlay_target(&mut area.x, &mut area.y, &mut area.width, &mut area.height)
     } {
         return false;
     }

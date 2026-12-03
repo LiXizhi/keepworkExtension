@@ -198,7 +198,9 @@ pub(in crate::app) async fn bumi_simulator_locate(
     image_data_url: String,
 ) -> Result<super::vision::Inspection, String> {
     let foreground = || {
-        window.url().is_ok_and(|url| trusted_page(window.label(), &url))
+        window
+            .url()
+            .is_ok_and(|url| trusted_page(window.label(), &url))
             && window.is_focused().unwrap_or(false)
             && window.is_visible().unwrap_or(false)
     };
@@ -207,9 +209,16 @@ pub(in crate::app) async fn bumi_simulator_locate(
     }
     super::super::membership::require(window.app_handle())?;
     let control = window.state::<Arc<Control>>();
-    let lifetime = control.simulator.lock().unwrap().as_ref()
-        .map(|session| session.lifetime.subscribe()).ok_or("虚拟教室已关闭。")?;
-    let marks = super::vision::locate_classroom_robot(window.app_handle(), &image_data_url, lifetime).await?;
+    let lifetime = control
+        .simulator
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|session| session.lifetime.subscribe())
+        .ok_or("虚拟教室已关闭。")?;
+    let marks =
+        super::vision::locate_classroom_robot(window.app_handle(), &image_data_url, lifetime)
+            .await?;
     if !foreground() {
         return Err("教室已失去焦点，请重新同步。".into());
     }
@@ -226,7 +235,8 @@ pub(in crate::app) async fn bumi_simulator_screenshot(
             .url()
             .is_ok_and(|url| trusted_page(window.label(), &url))
     };
-    if !trusted() || !window.is_focused().unwrap_or(false) || !window.is_visible().unwrap_or(false) {
+    if !trusted() || !window.is_focused().unwrap_or(false) || !window.is_visible().unwrap_or(false)
+    {
         return Err("只能在前台的虚拟教室截取电视画面。".into());
     }
     super::super::membership::require(window.app_handle())?;

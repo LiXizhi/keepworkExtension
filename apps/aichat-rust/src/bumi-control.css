@@ -141,6 +141,7 @@ select {
   background: var(--surface);
 }
 .box-link-panel label input::placeholder { color: var(--text-muted); font-size: 12px; }
+.box-link-panel label input[type="range"] { padding: 0; border: 0; background: transparent; }
 .wifi-results { display: grid; gap: 6px; font-size: 13px; font-weight: 600; }
 .wifi-list {
   list-style: none;
@@ -158,6 +159,19 @@ select {
 .wifi-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wifi-meta { color: var(--text-muted); white-space: nowrap; }
 .wifi-list li.box .wifi-name { color: var(--primary); font-weight: 600; }
+.box-media { display: grid; gap: 10px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.box-media h3 { font-size: var(--desktop-text-section); }
+.box-media h4 { margin: 0; font-size: 13px; }
+.box-media .vision-stage { margin-top: 0; }
+#box-media-stage img { width: 100%; height: 100%; object-fit: contain; }
+.box-media-preview-controls { align-items: center; }
+.box-media-preview-controls .operation { margin: 0; }
+.box-audio-section { display: grid; gap: 7px; padding-top: 10px; border-top: 1px solid var(--border); }
+.box-audio-section .connection-actions { align-items: center; }
+.box-audio-section audio { width: 100%; min-height: 38px; }
+.box-audio-section label { display: flex; justify-content: space-between; }
+.box-audio-section output { font-variant-numeric: tabular-nums; }
+#box-media-record-time { font-variant-numeric: tabular-nums; }
 .operation, .error { font-size: 12px; margin-top: 8px; overflow-wrap: anywhere; }
 .operation { color: var(--text-muted); }
 .error { color: var(--error); border-inline-start: 3px solid; padding-inline-start: 8px; font-weight: 600; }

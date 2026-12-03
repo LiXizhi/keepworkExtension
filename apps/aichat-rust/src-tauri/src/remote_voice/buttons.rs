@@ -89,10 +89,10 @@ mod feedback {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
-pub(super) use feedback::{changes as activity_changes, record as record_activity};
 #[cfg(windows)]
 pub(super) use directions::source_changed;
+#[cfg(any(target_os = "macos", windows))]
+pub(super) use feedback::{changes as activity_changes, record as record_activity};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,7 +146,10 @@ pub(crate) mod demo_keys {
     pub(crate) fn subscribe(callback: Arc<Callback>) -> Result<Subscription, String> {
         let listener = shared_listener()?;
         *SUBSCRIBER.lock().unwrap() = Some(Arc::downgrade(&callback));
-        Ok(Subscription { _listener: listener, _callback: callback })
+        Ok(Subscription {
+            _listener: listener,
+            _callback: callback,
+        })
     }
 
     pub(super) fn notify(keys: &[String]) {
@@ -157,16 +160,22 @@ pub(crate) mod demo_keys {
     }
 }
 
+#[derive(Default)]
+struct ButtonErrors {
+    listener: String,
+    guard: String,
+}
+
 pub struct Buttons {
     listener: Mutex<Option<Arc<platform::Listener>>>,
-    last_error: Mutex<String>,
+    errors: Mutex<ButtonErrors>,
 }
 
 impl Buttons {
     pub fn new() -> Self {
         Self {
             listener: Mutex::new(None),
-            last_error: Mutex::new(String::new()),
+            errors: Mutex::new(ButtonErrors::default()),
         }
     }
 
@@ -181,13 +190,19 @@ impl Buttons {
                 platform::set_demo_mode(&active, true);
                 platform::set_demo_mode(&active, false);
                 *listener = Some(active);
-                self.last_error.lock().unwrap().clear();
+                self.errors.lock().unwrap().listener.clear();
                 Ok(())
             }
             Err(error) => {
-                *self.last_error.lock().unwrap() = error.clone();
+                self.errors.lock().unwrap().listener = error.clone();
                 Err(error)
             }
+        }
+    }
+
+    pub fn set_guard_error(&self, error: Option<&str>) {
+        if let Ok(mut errors) = self.errors.lock() {
+            errors.guard = error.unwrap_or_default().to_owned();
         }
     }
 
@@ -198,7 +213,7 @@ impl Buttons {
                 #[cfg(any(target_os = "macos", windows))]
                 feedback::reset();
             }
-            self.last_error.lock().unwrap().clear();
+            *self.errors.lock().unwrap() = ButtonErrors::default();
         }
     }
 
@@ -233,29 +248,52 @@ impl Buttons {
     }
 
     pub fn status(&self) -> ButtonStatus {
-        if let Some(listener) = self.listener.lock().unwrap().as_ref() {
+        let (listener_error, guard_error, startup_failed) = self
+            .errors
+            .lock()
+            .map(|errors| {
+                (
+                    errors.listener.clone(),
+                    errors.guard.clone(),
+                    !errors.listener.is_empty() || !errors.guard.is_empty(),
+                )
+            })
+            .unwrap_or_default();
+        let mut status = if let Some(listener) = self.listener.lock().unwrap().as_ref() {
             platform::status(listener)
         } else {
-            let last_error = self
-                .last_error
-                .lock()
-                .map(|value| value.clone())
-                .unwrap_or_default();
             ButtonStatus {
                 supported: cfg!(any(target_os = "macos", windows)),
                 ready: false,
                 home_ready: false,
                 clear_key: default_clear_key(),
                 device: String::new(),
-                error: if !last_error.is_empty() {
-                    last_error
+                error: if !listener_error.is_empty() {
+                    listener_error
                 } else if cfg!(any(target_os = "macos", windows)) {
                     String::new()
                 } else {
                     "当前平台未接管遥控器清空键，可说“清除提示词”；OK 键保持系统原生回车。".into()
                 },
             }
+        };
+        if !guard_error.is_empty() {
+            status.ready = false;
+            if !status.error.is_empty() {
+                status.error.push('；');
+            }
+            status.error.push_str(&guard_error);
         }
+        if startup_failed {
+            status.ready = false;
+            if !status.error.is_empty() {
+                status.error.push('；');
+            }
+            status
+                .error
+                .push_str("TV 清空键保护未启用，语音输入仍可尝试使用。");
+        }
+        status
     }
 }
 
@@ -289,21 +327,33 @@ mod platform {
         fn keepwork_remote_buttons_poll() -> bool;
         fn keepwork_remote_home_poll() -> bool;
         fn keepwork_remote_buttons_set_demo_mode(active: bool);
-        fn keepwork_remote_directions_released(menu_switch: bool, include_ok: bool, include_back: bool) -> bool;
+        fn keepwork_remote_directions_released(
+            menu_switch: bool,
+            include_ok: bool,
+            include_back: bool,
+        ) -> bool;
         fn keepwork_remote_buttons_status(out: *mut Snapshot);
     }
     pub struct Listener;
 
-    pub(super) fn directions_released(_: &Listener, menu_switch: bool, include_ok: bool, include_back: bool) -> bool {
+    pub(super) fn directions_released(
+        _: &Listener,
+        menu_switch: bool,
+        include_ok: bool,
+        include_back: bool,
+    ) -> bool {
         unsafe { keepwork_remote_directions_released(menu_switch, include_ok, include_back) }
     }
 
     pub fn start() -> Result<Listener, String> {
-        match unsafe { keepwork_remote_buttons_start(report_pressed_keys, report_source_change, owns_back) } {
+        match unsafe {
+            keepwork_remote_buttons_start(report_pressed_keys, report_source_change, owns_back)
+        } {
             0 => Ok(Listener),
             1 => Err("另一个遥控器按键监听正在运行".into()),
             2 => Err(
-                "请在系统设置 → 隐私与安全性 → 输入监控中允许 Keepwork，授权后重新开启按键监听".into(),
+                "请在系统设置 → 隐私与安全性 → 输入监控中允许 Keepwork，授权后重新开启按键监听"
+                    .into(),
             ),
             _ => Err("无法启动设备限定的遥控器按键监听，请检查系统输入权限后重试".into()),
         }
@@ -337,9 +387,15 @@ mod platform {
     fn pressed_keys(mask: u32) -> Vec<String> {
         // Bit order follows RemoteButton in buttons_macos.m.
         [
-            (1 << 0, "back"), (1 << 1, "home"), (1 << 2, "menu"),
-            (1 << 3, "up"), (1 << 4, "down"), (1 << 5, "left"),
-            (1 << 6, "right"), (1 << 7, "ok"), (0b111 << 8, "volume"),
+            (1 << 0, "back"),
+            (1 << 1, "home"),
+            (1 << 2, "menu"),
+            (1 << 3, "up"),
+            (1 << 4, "down"),
+            (1 << 5, "left"),
+            (1 << 6, "right"),
+            (1 << 7, "ok"),
+            (0b111 << 8, "volume"),
             (1 << 11, "power"),
         ]
         .into_iter()
@@ -403,7 +459,12 @@ mod platform {
     pub fn start() -> Result<Listener, String> {
         Listener::start()
     }
-    pub(super) fn directions_released(listener: &Listener, menu_switch: bool, include_ok: bool, include_back: bool) -> bool {
+    pub(super) fn directions_released(
+        listener: &Listener,
+        menu_switch: bool,
+        include_ok: bool,
+        include_back: bool,
+    ) -> bool {
         listener.directions_released(menu_switch, include_ok, include_back)
     }
     pub fn poll_home(listener: &Listener) -> bool {
@@ -459,6 +520,28 @@ mod tests {
         assert!(!buttons.poll_clear());
         assert!(!buttons.poll_home());
     }
+    #[test]
+    fn startup_errors_survive_status_refreshes_until_stop() {
+        let buttons = Buttons::new();
+        let initial = buttons.status();
+        buttons.set_guard_error(Some("keyboard hook fixture error"));
+        for _ in 0..2 {
+            let status = buttons.status();
+            assert!(!status.ready);
+            assert!(status.error.contains("keyboard hook fixture error"));
+            assert!(status.error.contains("语音输入仍可尝试使用"));
+            assert_eq!(status.device, initial.device);
+        }
+        buttons.set_guard_error(None);
+        assert!(!buttons
+            .status()
+            .error
+            .contains("keyboard hook fixture error"));
+        buttons.set_guard_error(Some("retry failed"));
+        buttons.stop();
+        assert!(!buttons.status().error.contains("retry failed"));
+    }
+
     #[test]
     fn unsupported_platform_never_installs_a_keyboard_hook() {
         #[cfg(not(any(target_os = "macos", windows)))]

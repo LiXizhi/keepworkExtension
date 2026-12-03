@@ -1,6 +1,6 @@
 //! Read-only pairing evidence. This probe never scans, connects or starts input.
-use serde::Deserialize;
 use super::VoiceDevice;
+use serde::Deserialize;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -117,9 +117,13 @@ pub(super) fn select_paired(
     candidates: Vec<PairedRemote>,
     config_device: &str,
 ) -> Result<Option<String>, String> {
-    let explicit = if config_device.trim().is_empty() { None } else {
-        Some(canonical_identifier(config_device)
-            .ok_or("遥控器设备 ID 格式无效，请检查蓝牙地址或 CoreBluetooth UUID。")?)
+    let explicit = if config_device.trim().is_empty() {
+        None
+    } else {
+        Some(
+            canonical_identifier(config_device)
+                .ok_or("遥控器设备 ID 格式无效，请检查蓝牙地址或 CoreBluetooth UUID。")?,
+        )
     };
     let mut unique = eligible(candidates)?;
     if let Some(explicit) = explicit {
@@ -140,7 +144,11 @@ pub(super) fn select_paired(
     if unique.len() > 1 {
         // Several remotes may stay paired while only one is awake. Only a
         // connected peripheral can be retrieved, so it is the unambiguous target.
-        let mut connected: Vec<_> = unique.iter().filter(|candidate| candidate.connected).cloned().collect();
+        let mut connected: Vec<_> = unique
+            .iter()
+            .filter(|candidate| candidate.connected)
+            .cloned()
+            .collect();
         match connected.len() {
             0 => return Err(MULTIPLE_IDLE.into()),
             1 => unique = vec![connected.pop().unwrap()],
@@ -158,18 +166,24 @@ pub(super) const MULTIPLE_IDLE: &str = "发现多只已配对遥控器，按一�
 const MULTIPLE_CONNECTED: &str = "发现多只已连接的遥控器，请选择要使用的设备。";
 
 fn device_choices(candidates: Vec<PairedRemote>) -> Result<Vec<VoiceDevice>, String> {
-    Ok(eligible(candidates)?.into_iter().filter_map(|candidate| {
-        Some(VoiceDevice {
-            id: candidate.identifier?,
-            name: candidate.name.chars().take(120).collect(),
-            connected: candidate.connected,
+    Ok(eligible(candidates)?
+        .into_iter()
+        .filter_map(|candidate| {
+            Some(VoiceDevice {
+                id: candidate.identifier?,
+                name: candidate.name.chars().take(120).collect(),
+                connected: candidate.connected,
+            })
         })
-    }).collect())
+        .collect())
 }
 
 /// Address-only macOS pairing evidence keeps polling until a remote wakes.
 /// Real connection identifiers can be offered without guessing a target.
-fn select_or_wait(candidates: Vec<PairedRemote>, config_device: &str) -> Result<Result<Option<String>, Probe>, String> {
+fn select_or_wait(
+    candidates: Vec<PairedRemote>,
+    config_device: &str,
+) -> Result<Result<Option<String>, Probe>, String> {
     match select_paired(candidates.clone(), config_device) {
         Err(message) if message == MULTIPLE_IDLE || message == MULTIPLE_CONNECTED => {
             let devices = device_choices(candidates)?;
@@ -221,12 +235,20 @@ pub(super) async fn paired_remote(config_device: &str) -> Result<Probe, String> 
             Ok(inventory) => inventory,
             Err(error) => return error.probe(),
         };
-        let probe = probe_macos(inventory.candidates, config_device, inventory.bluetooth_allowed,
-            inventory.bluetooth_not_determined, super::ble::saved_remote(config_device.trim()),
-            super::native_input::missing_permission).await?;
+        let probe = probe_macos(
+            inventory.candidates,
+            config_device,
+            inventory.bluetooth_allowed,
+            inventory.bluetooth_not_determined,
+            super::ble::saved_remote(config_device.trim()),
+            super::native_input::missing_permission,
+        )
+        .await?;
         // macOS pairing/HID addresses cannot be used as CoreBluetooth UUIDs.
         // Read already connected BLE identities only after Bluetooth consent.
-        if matches!(&probe, Probe::NeedsSelection(devices) if devices.is_empty()) && inventory.bluetooth_allowed {
+        if matches!(&probe, Probe::NeedsSelection(devices) if devices.is_empty())
+            && inventory.bluetooth_allowed
+        {
             return super::ble::known_devices().await.map(Probe::NeedsSelection);
         }
         Ok(probe)
@@ -263,7 +285,10 @@ pub(crate) async fn connected_xiaomi_remote_names() -> Option<Vec<String>> {
 
 #[cfg(target_os = "macos")]
 async fn probe_macos(
-    candidates: Vec<PairedRemote>, config_device: &str, bluetooth_allowed: bool, bluetooth_not_determined: bool,
+    candidates: Vec<PairedRemote>,
+    config_device: &str,
+    bluetooth_allowed: bool,
+    bluetooth_not_determined: bool,
     saved_remote: impl std::future::Future<Output = Result<Probe, String>>,
     input_permission: impl FnOnce() -> Option<&'static str>,
 ) -> Result<Probe, String> {
@@ -279,7 +304,13 @@ async fn probe_macos(
             };
         }
     }
-    admit_macos(candidates, config_device, bluetooth_allowed, bluetooth_not_determined, input_permission)
+    admit_macos(
+        candidates,
+        config_device,
+        bluetooth_allowed,
+        bluetooth_not_determined,
+        input_permission,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -290,13 +321,20 @@ fn admit_macos(
     bluetooth_not_determined: bool,
     input_permission: impl FnOnce() -> Option<&'static str>,
 ) -> Result<Probe, String> {
-    let selection = select_or_wait(candidates, if bluetooth_allowed { config_device } else { "" })?;
+    let selection = select_or_wait(
+        candidates,
+        if bluetooth_allowed { config_device } else { "" },
+    )?;
     if matches!(&selection, Ok(None)) {
         return Ok(Probe::Waiting);
     }
-    if let Err(Probe::Retry(_)) = &selection { return Ok(selection.unwrap_err()); }
+    if let Err(Probe::Retry(_)) = &selection {
+        return Ok(selection.unwrap_err());
+    }
     if !bluetooth_allowed {
-        if bluetooth_not_determined { return Ok(Probe::NeedsBluetoothPermission); }
+        if bluetooth_not_determined {
+            return Ok(Probe::NeedsBluetoothPermission);
+        }
         return Ok(Probe::NeedsPermission("已检测到小米遥控器。请点「启动语音输入」，按系统提示依次授权。若曾拒绝蓝牙访问，请到系统设置 → 隐私与安全性 → 蓝牙中授权。通过编辑器或终端启动时，系统可能显示该应用的名称。"));
     }
     match selection {
@@ -307,7 +345,10 @@ fn admit_macos(
 }
 
 #[cfg(target_os = "macos")]
-fn input_admission(device: String, input_permission: impl FnOnce() -> Option<&'static str>) -> Probe {
+fn input_admission(
+    device: String,
+    input_permission: impl FnOnce() -> Option<&'static str>,
+) -> Probe {
     match input_permission() {
         Some(reason) => Probe::NeedsPermission(reason),
         None => Probe::Available(device),
@@ -345,12 +386,15 @@ mod platform {
         run_inventory_worker(&WORKER, || {
             let raw = unsafe { keepwork_paired_remotes_json() };
             if raw.is_null() {
-                return Err(InventoryError::Temporary("暂时无法读取系统配对记录，将自动重试。".into()));
+                return Err(InventoryError::Temporary(
+                    "暂时无法读取系统配对记录，将自动重试。".into(),
+                ));
             }
             let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
             let result = if bytes.len() <= 131_072 {
-                serde_json::from_slice::<Inventory>(bytes)
-                    .map_err(|_| InventoryError::Blocked("系统配对记录格式不可用，请手动开启语音输入。".into()))
+                serde_json::from_slice::<Inventory>(bytes).map_err(|_| {
+                    InventoryError::Blocked("系统配对记录格式不可用，请手动开启语音输入。".into())
+                })
             } else {
                 Err("系统配对记录过长，请手动开启语音输入。".into())
             };
@@ -376,9 +420,9 @@ mod platform {
     ) -> Result<T, InventoryError> {
         // Cancelling a waiter cannot interrupt an IOBluetooth call. Keep the permit
         // inside the native worker and let later probes retry until the OS returns.
-        let permit = worker.try_acquire().map_err(|_| {
-            InventoryError::Temporary("系统配对查询尚未完成，将自动重试。".into())
-        })?;
+        let permit = worker
+            .try_acquire()
+            .map_err(|_| InventoryError::Temporary("系统配对查询尚未完成，将自动重试。".into()))?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             read()
@@ -404,10 +448,14 @@ mod platform {
             ready.await.unwrap();
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
-            let retry = run_inventory_worker::<()>(&WORKER, || panic!("spawned a second worker")).await;
+            let retry =
+                run_inventory_worker::<()>(&WORKER, || panic!("spawned a second worker")).await;
             assert!(matches!(retry, Err(InventoryError::Temporary(_))));
             finish.send(()).unwrap();
-            let permit = tokio::time::timeout(std::time::Duration::from_secs(2), WORKER.acquire()).await.unwrap().unwrap();
+            let permit = tokio::time::timeout(std::time::Duration::from_secs(2), WORKER.acquire())
+                .await
+                .unwrap()
+                .unwrap();
             drop(permit);
             assert_eq!(run_inventory_worker(&WORKER, || Ok(23)).await.unwrap(), 23);
         }
@@ -442,7 +490,8 @@ mod platform {
         Bluetooth::BluetoothLEDevice,
         Enumeration::{
             DeviceInformation, DeviceInformationCustomPairing, DevicePairingKinds,
-            DevicePairingRequestedEventArgs, DevicePairingResultStatus, DeviceUnpairingResultStatus,
+            DevicePairingRequestedEventArgs, DevicePairingResultStatus,
+            DeviceUnpairingResultStatus,
         },
     };
     use windows::Foundation::{IPropertyValue, TypedEventHandler};
@@ -538,7 +587,7 @@ mod platform {
         if error.code().0 as u32 == 0x80070005 || error.code().0 as u32 == 0x80070522 {
             "系统拒绝蓝牙配对，请检查 Keepwork 蓝牙权限后重试。".into()
         } else {
-            "蓝牙配对暂时不可用，请按住遥控器「主页 + 菜单」至快闪后重试。".into()
+            "蓝牙配对暂时不可用，请同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式后重试。".into()
         }
     }
 
@@ -611,7 +660,8 @@ mod platform {
             .Status()
             .map_err(pair_error)?;
         match status {
-            DeviceUnpairingResultStatus::Unpaired | DeviceUnpairingResultStatus::AlreadyUnpaired => Ok(()),
+            DeviceUnpairingResultStatus::Unpaired
+            | DeviceUnpairingResultStatus::AlreadyUnpaired => Ok(()),
             DeviceUnpairingResultStatus::AccessDenied => {
                 Err("系统拒绝清除遥控器配对信息，请在系统蓝牙设置中删除该设备。".into())
             }
@@ -634,7 +684,10 @@ mod tests {
     #[test]
     fn inventory_io_retries_but_policy_or_data_errors_require_user_action() {
         let reason = String::from("native inventory unavailable");
-        assert_eq!(InventoryError::Temporary(reason.clone()).probe(), Ok(Probe::Retry(reason.clone())));
+        assert_eq!(
+            InventoryError::Temporary(reason.clone()).probe(),
+            Ok(Probe::Retry(reason.clone()))
+        );
         assert_eq!(InventoryError::Blocked(reason.clone()).probe(), Err(reason));
     }
 
@@ -663,7 +716,14 @@ mod tests {
             Probe::Waiting
         );
         assert_eq!(
-            admit_macos(vec![device.clone(), remote(None, Some("hid:two"))], "", false, true, skip).unwrap(),
+            admit_macos(
+                vec![device.clone(), remote(None, Some("hid:two"))],
+                "",
+                false,
+                true,
+                skip
+            )
+            .unwrap(),
             Probe::Retry(MULTIPLE_IDLE.into())
         );
         assert!(matches!(
@@ -675,11 +735,21 @@ mod tests {
             Probe::NeedsBluetoothPermission
         );
         assert_eq!(
-            admit_macos(vec![device.clone()], "12345678-1234-5678-1234-567812345678", false, true, skip).unwrap(),
+            admit_macos(
+                vec![device.clone()],
+                "12345678-1234-5678-1234-567812345678",
+                false,
+                true,
+                skip
+            )
+            .unwrap(),
             Probe::NeedsBluetoothPermission
         );
         assert_eq!(
-            admit_macos(vec![device.clone()], "", true, false, || Some("Input Monitoring")).unwrap(),
+            admit_macos(vec![device.clone()], "", true, false, || Some(
+                "Input Monitoring"
+            ))
+            .unwrap(),
             Probe::NeedsPermission("Input Monitoring")
         );
         assert_eq!(
@@ -694,11 +764,38 @@ mod tests {
         let inventory = vec![remote(None, Some("hid:one"))];
         let no_lookup = || async { panic!("an unspecified target cannot retrieve a UUID") };
         let no_input = || panic!("undecided Bluetooth must precede input preflight");
-        assert_eq!(probe_macos(inventory.clone(), "", false, true, no_lookup(), no_input).await.unwrap(), Probe::NeedsBluetoothPermission);
-        assert!(matches!(probe_macos(inventory.clone(), "", false, false, no_lookup(), no_input).await.unwrap(), Probe::NeedsPermission(_)));
-        assert_eq!(probe_macos(inventory.clone(), "", true, false, no_lookup(), || Some("Input Monitoring")).await.unwrap(), Probe::NeedsPermission("Input Monitoring"));
-        assert_eq!(probe_macos(inventory, "", true, false, no_lookup(), || None).await.unwrap(), Probe::Available(String::new()));
-        assert_eq!(probe_macos(vec![], "", false, true, no_lookup(), no_input).await.unwrap(), Probe::Waiting);
+        assert_eq!(
+            probe_macos(inventory.clone(), "", false, true, no_lookup(), no_input)
+                .await
+                .unwrap(),
+            Probe::NeedsBluetoothPermission
+        );
+        assert!(matches!(
+            probe_macos(inventory.clone(), "", false, false, no_lookup(), no_input)
+                .await
+                .unwrap(),
+            Probe::NeedsPermission(_)
+        ));
+        assert_eq!(
+            probe_macos(inventory.clone(), "", true, false, no_lookup(), || Some(
+                "Input Monitoring"
+            ))
+            .await
+            .unwrap(),
+            Probe::NeedsPermission("Input Monitoring")
+        );
+        assert_eq!(
+            probe_macos(inventory, "", true, false, no_lookup(), || None)
+                .await
+                .unwrap(),
+            Probe::Available(String::new())
+        );
+        assert_eq!(
+            probe_macos(vec![], "", false, true, no_lookup(), no_input)
+                .await
+                .unwrap(),
+            Probe::Waiting
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -706,11 +803,68 @@ mod tests {
     async fn explicit_uuid_uses_authorized_system_retrieval_instead_of_mac_pairing_guesses() {
         let uuid = "12345678-1234-5678-1234-567812345678";
         let mac_only = vec![remote(None, Some("mac:AA:BB:CC:DD:EE:FF"))];
-        assert_eq!(probe_macos(mac_only.clone(), uuid, true, false, async { Ok(Probe::Available(uuid.into())) }, || None).await.unwrap(), Probe::Available(uuid.into()));
-        assert_eq!(probe_macos(mac_only.clone(), uuid, true, false, async { Ok(Probe::Waiting) }, || panic!("no target, no input preflight")).await.unwrap(), Probe::Waiting);
-        assert_eq!(probe_macos(mac_only.clone(), uuid, true, false, async { Ok(Probe::Retry("not known yet".into())) }, || None).await.unwrap(), Probe::Retry("not known yet".into()));
-        assert_eq!(probe_macos(mac_only.clone(), uuid, false, true, async { panic!("unauthorized retrieval") }, || None).await.unwrap(), Probe::NeedsBluetoothPermission);
-        assert!(probe_macos(mac_only, "AA:BB:CC:DD:EE:FF", true, false, async { panic!("MAC cannot retrieve a UUID") }, || None).await.is_err());
+        assert_eq!(
+            probe_macos(
+                mac_only.clone(),
+                uuid,
+                true,
+                false,
+                async { Ok(Probe::Available(uuid.into())) },
+                || None
+            )
+            .await
+            .unwrap(),
+            Probe::Available(uuid.into())
+        );
+        assert_eq!(
+            probe_macos(
+                mac_only.clone(),
+                uuid,
+                true,
+                false,
+                async { Ok(Probe::Waiting) },
+                || panic!("no target, no input preflight")
+            )
+            .await
+            .unwrap(),
+            Probe::Waiting
+        );
+        assert_eq!(
+            probe_macos(
+                mac_only.clone(),
+                uuid,
+                true,
+                false,
+                async { Ok(Probe::Retry("not known yet".into())) },
+                || None
+            )
+            .await
+            .unwrap(),
+            Probe::Retry("not known yet".into())
+        );
+        assert_eq!(
+            probe_macos(
+                mac_only.clone(),
+                uuid,
+                false,
+                true,
+                async { panic!("unauthorized retrieval") },
+                || None
+            )
+            .await
+            .unwrap(),
+            Probe::NeedsBluetoothPermission
+        );
+        assert!(probe_macos(
+            mac_only,
+            "AA:BB:CC:DD:EE:FF",
+            true,
+            false,
+            async { panic!("MAC cannot retrieve a UUID") },
+            || None
+        )
+        .await
+        .is_err());
     }
 
     #[test]
@@ -786,20 +940,37 @@ mod tests {
         awake_paired.connected = true;
         let idle = remote(None, Some("mac:E8:55:40:E1:39:03"));
         assert_eq!(
-            select_paired(vec![awake_paired.clone(), idle.clone(), awake_hid.clone()], "").unwrap(),
+            select_paired(
+                vec![awake_paired.clone(), idle.clone(), awake_hid.clone()],
+                ""
+            )
+            .unwrap(),
             Some(String::new())
         );
         let mut awake_mac = remote(Some("AA:BB:CC:DD:EE:01"), None);
         awake_mac.connected = true;
         assert_eq!(
-            select_paired(vec![remote(Some("AA:BB:CC:DD:EE:02"), None), awake_mac.clone()], "").unwrap(),
+            select_paired(
+                vec![remote(Some("AA:BB:CC:DD:EE:02"), None), awake_mac.clone()],
+                ""
+            )
+            .unwrap(),
             Some("AA:BB:CC:DD:EE:01".into())
         );
         let mut second = remote(Some("AA:BB:CC:DD:EE:02"), None);
         second.connected = true;
-        assert!(select_paired(vec![awake_mac, second], "").unwrap_err().contains("已连接"));
+        assert!(select_paired(vec![awake_mac, second], "")
+            .unwrap_err()
+            .contains("已连接"));
         // Idle remotes keep the monitor polling until one key press wakes a target.
-        assert_eq!(select_paired(vec![idle.clone(), remote(None, Some("mac:AA:BB:CC:DD:EE:02"))], "").unwrap_err(), MULTIPLE_IDLE);
+        assert_eq!(
+            select_paired(
+                vec![idle.clone(), remote(None, Some("mac:AA:BB:CC:DD:EE:02"))],
+                ""
+            )
+            .unwrap_err(),
+            MULTIPLE_IDLE
+        );
         assert_eq!(
             select_or_wait(vec![idle, remote(None, Some("mac:AA:BB:CC:DD:EE:02"))], "").unwrap(),
             Err(Probe::Retry(MULTIPLE_IDLE.into()))
@@ -811,7 +982,10 @@ mod tests {
         let mut awake = remote(None, Some("mac:E8:55:40:EE:4D:D9"));
         awake.connected = true;
         let idle = remote(None, Some("mac:E8:55:40:E1:39:03"));
-        assert_eq!(admit_macos(vec![awake, idle], "", true, false, || None).unwrap(), Probe::Available(String::new()));
+        assert_eq!(
+            admit_macos(vec![awake, idle], "", true, false, || None).unwrap(),
+            Probe::Available(String::new())
+        );
     }
     #[test]
     fn explicit_id_selects_only_a_verified_pair_and_never_another_remote() {
@@ -837,23 +1011,47 @@ mod tests {
         second.connected = true;
         let candidates = vec![first.clone(), first, second];
         let selection = select_or_wait(candidates.clone(), "").unwrap().unwrap_err();
-        let Probe::NeedsSelection(devices) = selection else { panic!("ambiguous devices were not offered"); };
-        assert_eq!(devices.len(), 2, "several services from one remote are one choice");
-        assert_eq!(devices[0].name, devices[1].name, "names do not identify a physical remote");
+        let Probe::NeedsSelection(devices) = selection else {
+            panic!("ambiguous devices were not offered");
+        };
+        assert_eq!(
+            devices.len(),
+            2,
+            "several services from one remote are one choice"
+        );
+        assert_eq!(
+            devices[0].name, devices[1].name,
+            "names do not identify a physical remote"
+        );
         assert_eq!(devices[0].id, "AA:BB:CC:DD:EE:01");
         assert_eq!(devices[1].id, "AA:BB:CC:DD:EE:02");
-        assert_eq!(select_or_wait(candidates.clone(), &devices[1].id).unwrap(), Ok(Some(devices[1].id.clone())));
-        assert_eq!(select_or_wait(candidates, "AA:BB:CC:DD:EE:03").unwrap(), Ok(None));
+        assert_eq!(
+            select_or_wait(candidates.clone(), &devices[1].id).unwrap(),
+            Ok(Some(devices[1].id.clone()))
+        );
+        assert_eq!(
+            select_or_wait(candidates, "AA:BB:CC:DD:EE:03").unwrap(),
+            Ok(None)
+        );
     }
     #[test]
-    fn idle_devices_offer_only_verifiable_connection_ids_and_hardware_addresses_are_never_guessed() {
-        let candidates = vec![remote(Some("AA:BB:CC:DD:EE:01"), None), remote(Some("AA:BB:CC:DD:EE:02"), None)];
-        assert!(matches!(select_or_wait(candidates, "").unwrap(), Err(Probe::NeedsSelection(devices)) if devices.len() == 2));
+    fn idle_devices_offer_only_verifiable_connection_ids_and_hardware_addresses_are_never_guessed()
+    {
+        let candidates = vec![
+            remote(Some("AA:BB:CC:DD:EE:01"), None),
+            remote(Some("AA:BB:CC:DD:EE:02"), None),
+        ];
+        assert!(
+            matches!(select_or_wait(candidates, "").unwrap(), Err(Probe::NeedsSelection(devices)) if devices.len() == 2)
+        );
         let mut first = remote(None, Some("mac:AA:BB:CC:DD:EE:01"));
         first.connected = true;
         let mut second = remote(None, Some("mac:AA:BB:CC:DD:EE:02"));
         second.connected = true;
-        assert_eq!(select_or_wait(vec![first, second], "").unwrap(), Err(Probe::NeedsSelection(vec![])));
+        assert_eq!(
+            select_or_wait(vec![first, second], "").unwrap(),
+            Err(Probe::NeedsSelection(vec![]))
+        );
     }
     #[test]
     fn mac_address_evidence_does_not_verify_an_unrelated_corebluetooth_uuid() {

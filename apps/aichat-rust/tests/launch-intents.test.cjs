@@ -110,6 +110,26 @@ for (const implementation of ['injected', 'typescript']) {
     await assert.rejects(bridge.bumiClassroom({ operation: 'observe' }), /no longer active/);
   });
 
+  test(`${implementation} box read-aloud belongs to the current trusted document`, async () => {
+    const fixture = implementation === 'injected'
+      ? renderer('rust', 'darwin', false, false, { crypto, entryUrl })
+      : typescriptBridge();
+    const bridge = fixture.window.aichatDesktop;
+    assert.equal(bridge.capabilities.bumiBoxReadAloudVersion, 1);
+    await bridge.bumiBoxReadAloud({ operation: 'status', sessionId: documentId });
+    assert.deepEqual(JSON.parse(JSON.stringify(fixture.calls.at(-1))), {
+      command: 'bumi_box_read_aloud', args: {
+        document: documentId, token: 'fixture-launch-token',
+        request: { operation: 'status', sessionId: documentId },
+      },
+    });
+    if (implementation === 'injected') fixture.fire(fixture.window, 'pagehide');
+    else fixture.pagehide();
+    const before = fixture.calls.length;
+    await assert.rejects(bridge.bumiBoxReadAloud({ operation: 'stop', sessionId: documentId }), /no longer active/);
+    assert.equal(fixture.calls.length, before);
+  });
+
   test(`${implementation} screenshot bridge binds the action and settings to the active document`, async () => {
     const fixture = implementation === 'injected'
       ? renderer('rust', 'darwin', false, false, { crypto, entryUrl })

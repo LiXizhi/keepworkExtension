@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Isolated voice arbitration fixture</title></head>
+<body style="margin:24px;background:white">
+<label for="chatInput">AIChat</label><textarea id="chatInput" style="width:480px;height:160px"></textarea>
+<button id="other" type="button">Other application focus fixture</button>
+<pre id="report"></pre>
+<script>
+(() => {
+  const report = { ready: false, events: [], commands: [], audio: 0, acknowledgements: 0, hide: 0, inserts: 0, errors: [] };
+  window.__VOICE_SMOKE__ = report;
+  window.__AICHAT_PET_AUDIO_DOCUMENT__ = crypto.randomUUID();
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  addEventListener('error', event => report.errors.push(String(event.message)));
+  addEventListener('unhandledrejection', event => report.errors.push(String(event.reason)));
+  const context = 'windows-voice-fixture';
+  let dictating = false;
+  let receivedAudio = 0;
+  let draft = '';
+  chatInput.addEventListener('input', event => {
+    if (event.isTrusted) report.inserts++;
+  });
+  const publish = () => {
+    report.dictating = dictating;
+    return invoke('desktop_publish_pet_state', {
+      state: { ready: true, context, target: 'session', petDictationAudioVersion: 1, dictating, draft },
+      document: window.__AICHAT_PET_AUDIO_DOCUMENT__
+    });
+  };
+  const recognize = async text => {
+    draft = text;
+    await publish();
+    report.transcript = draft;
+  };
+  addEventListener('__aichat_desktop_event__', ({ detail }) => {
+    report.events.push(detail.event);
+    if (detail.event === 'pet-audio') {
+      const audio = detail.payload;
+      (report.audioEvents ||= []).push({ type: audio.type, id: audio.id, seq: audio.seq,
+        document: window.__AICHAT_PET_AUDIO_DOCUMENT__, at: performance.now() });
+      if (audio.type === 'audio') {
+        report.audio++;
+        invoke('desktop_pet_audio', {
+          op: 'ack', id: audio.id, seq: audio.seq,
+          document: window.__AICHAT_PET_AUDIO_DOCUMENT__
+        }).then(async () => {
+          report.acknowledgements++;
+          if (++receivedAudio === 1) {
+            await recognize('主窗口可见时的桌宠语音识别');
+          }
+        }).catch(error => report.errors.push(String(error)));
+      }
+      if (audio.type === 'error' || audio.type === 'stopped') {
+        dictating = false;
+        (report.stopPublishes ||= []).push({ at: performance.now(), state: 'started' });
+        publish().then(() => {
+          report.stopPublishes.at(-1).state = 'acknowledged';
+        }).catch(error => report.errors.push(String(error)));
+      }
+      return;
+    }
+    if (detail.event !== 'pet-command') return;
+    const command = detail.payload;
+    report.commands.push(command.action);
+    if (command.action === 'hide') { report.hide++; return; }
+    if (command.action === 'input') {
+      (async () => {
+        let ok = false, error = '';
+        try {
+          draft = command.text;
+          await publish();
+          ok = true;
+        } catch (failure) {
+          error = String(failure);
+          report.errors.push(error);
+        }
+        await invoke('desktop_pet_result', { result: { requestId: command.requestId, ok, error } })
+          .catch(failure => report.errors.push(String(failure)));
+      })();
+      return;
+    }
+    if (command.action !== 'dictation' || !command.petAudio) return;
+    (async () => {
+      const options = { id: command.petAudio.id, document: window.__AICHAT_PET_AUDIO_DOCUMENT__ };
+      dictating = true;
+      await publish();
+      const audioCall = { id: options.id, op: 'start', result: 'pending' };
+      (report.audioCalls ||= []).push(audioCall);
+      try {
+        audioCall.result = await invoke('desktop_pet_audio', { ...options, op: 'start' });
+        audioCall.op = 'activate';
+        audioCall.result = 'pending';
+        audioCall.result = await invoke('desktop_pet_audio', { ...options, op: 'activate' });
+        audioCall.op = 'result';
+        audioCall.result = await invoke('desktop_pet_result', { result: { requestId: command.requestId, ok: true, data: {} } });
+      } catch (error) {
+        audioCall.result = String(error);
+        report.errors.push(String(error));
+        await invoke('desktop_pet_result', { result: { requestId: command.requestId, ok: false, error: String(error) } });
+      }
+    })();
+  });
+  report.ready = true;
+  publish().catch(error => report.errors.push(String(error)));
+})();
+</script></body></html>

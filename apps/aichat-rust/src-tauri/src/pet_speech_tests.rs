@@ -10,7 +10,14 @@ fn remote_phone_owner_and_captions_follow_only_the_current_call() {
     for phase in ["starting", "listening", "speaking", "thinking", "paused"] {
         state["remoteDialogue"]["state"] = json!(phase);
         let snap = pet.update_raw_state(state.clone());
-        assert_eq!(snap["remoteDialogue"]["caption"]["text"].as_str().unwrap().chars().count(), 512);
+        assert_eq!(
+            snap["remoteDialogue"]["caption"]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            512
+        );
         assert_eq!(pet.active_phone_id().as_deref(), Some(id.as_str()));
     }
     for version in [Value::Null, json!(2)] {
@@ -21,7 +28,9 @@ fn remote_phone_owner_and_captions_follow_only_the_current_call() {
     }
     state["remotePhoneCaptionVersion"] = json!(1);
     state["remoteDialogue"]["caption"]["role"] = json!("tool");
-    assert!(pet.update_raw_state(state.clone())["remoteDialogue"].get("caption").is_none());
+    assert!(pet.update_raw_state(state.clone())["remoteDialogue"]
+        .get("caption")
+        .is_none());
     state["remoteDialogue"]["state"] = json!("stopping");
     pet.update_raw_state(state.clone());
     assert!(pet.active_phone_id().is_none());
@@ -41,11 +50,20 @@ fn manual_phone_captions_require_a_negotiated_active_call_and_valid_speaker() {
         "phoneCaption": {"role": "user", "text": "讲".repeat(600)}, "draft": "keep"
     });
     let snapshot = pet.update_raw_state(raw.clone());
-    assert_eq!(snapshot["phoneCaption"]["text"].as_str().unwrap().chars().count(), 512);
+    assert_eq!(
+        snapshot["phoneCaption"]["text"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        512
+    );
     for (field, unsupported) in [
-        ("phoneState", Value::Null), ("remotePhoneCaptionVersion", json!(2)),
-        ("remotePhoneVersion", json!(2)), ("remoteDialogue", json!({"state":"starting"})),
-        ("phoneCaption", json!({"role": "tool", "text": "hi"}))
+        ("phoneState", Value::Null),
+        ("remotePhoneCaptionVersion", json!(2)),
+        ("remotePhoneVersion", json!(2)),
+        ("remoteDialogue", json!({"state":"starting"})),
+        ("phoneCaption", json!({"role": "tool", "text": "hi"})),
     ] {
         let mut legacy = raw.clone();
         legacy[field] = unsupported;
@@ -112,7 +130,12 @@ fn shared_phone_snapshots_only_expose_status_and_never_request_a_pet_microphone(
     for version in [Value::Null, json!(2), json!("1")] {
         page["remotePhoneVersion"] = version;
         let snapshot = pet.update_raw_state(page.clone());
-        for field in ["remotePhoneVersion", "phoneState", "phoneError", "remoteDialogue"] {
+        for field in [
+            "remotePhoneVersion",
+            "phoneState",
+            "phoneError",
+            "remoteDialogue",
+        ] {
             assert!(snapshot[field].is_null(), "{field}");
         }
     }
@@ -121,15 +144,24 @@ fn shared_phone_snapshots_only_expose_status_and_never_request_a_pet_microphone(
         page["phoneState"] = json!(state);
         page["remoteDialogue"]["state"] = json!(state);
         let snapshot = pet.update_raw_state(page.clone());
-        assert_eq!(snapshot["remoteDialogue"], json!({ "id": id, "state": state }));
+        assert_eq!(
+            snapshot["remoteDialogue"],
+            json!({ "id": id, "state": state })
+        );
         assert_eq!(snapshot["phoneState"], state);
-        assert_eq!(snapshot["phoneError"].as_str().unwrap().chars().count(), 300);
+        assert_eq!(
+            snapshot["phoneError"].as_str().unwrap().chars().count(),
+            300
+        );
         assert_eq!(snapshot["draft"], "keep");
         assert!(!uses_pet_audio(&snapshot, "dialogue-start"));
         assert!(!starts_media_capture(&snapshot, "dialogue-start"));
     }
     page["phoneState"] = json!("future");
-    for invalid in [json!({ "id": "broken", "state": "listening" }), json!({ "id": id, "state": "future" })] {
+    for invalid in [
+        json!({ "id": "broken", "state": "listening" }),
+        json!({ "id": id, "state": "future" }),
+    ] {
         page["remoteDialogue"] = invalid;
         let snapshot = pet.update_raw_state(page.clone());
         assert!(snapshot["remoteDialogue"].is_null());
@@ -155,13 +187,18 @@ fn streaming_speech_snapshots_require_negotiation_and_only_carry_bounded_prose()
         raw["petSpeech"]["state"] = json!(state);
         let snapshot = pet.update_raw_state(raw.clone());
         assert_eq!(snapshot["petStreamingSpeechVersion"], 1);
-        assert_eq!(snapshot["petSpeech"], json!({
-            "requestId": "turn", "state": state, "text": "界".repeat(8000)
-        }));
+        assert_eq!(
+            snapshot["petSpeech"],
+            json!({
+                "requestId": "turn", "state": state, "text": "界".repeat(8000)
+            })
+        );
     }
     for (field, value) in [
-        ("requestId", json!("")), ("requestId", json!("x".repeat(129))),
-        ("state", json!("future-or-malformed")), ("state", json!(123)),
+        ("requestId", json!("")),
+        ("requestId", json!("x".repeat(129))),
+        ("state", json!("future-or-malformed")),
+        ("state", json!(123)),
     ] {
         let mut invalid = raw.clone();
         invalid["petSpeech"][field] = value;
@@ -191,20 +228,35 @@ fn streaming_speech_controls_only_address_the_latest_native_pet_send() {
     });
     pet.update_raw_state(page.clone());
     let args = |id: &Value| json!({ "context": "alice", "speechRequestId": id });
-    assert!(pet.begin_command("pause-speech", &args(&json!("unowned"))).is_err());
+    assert!(pet
+        .begin_command("pause-speech", &args(&json!("unowned")))
+        .is_err());
 
-    let (first, _rx) = pet.begin_command("send", &json!({ "context": "alice" })).unwrap();
-    let (second, _rx) = pet.begin_command("send", &json!({ "context": "alice" })).unwrap();
+    let (first, _rx) = pet
+        .begin_command("send", &json!({ "context": "alice" }))
+        .unwrap();
+    let (second, _rx) = pet
+        .begin_command("send", &json!({ "context": "alice" }))
+        .unwrap();
     let current = &second["requestId"];
     for action in ["pause-speech", "resume-speech", "cancel-speech"] {
-        assert!(pet.begin_command(action, &args(&first["requestId"])).is_err());
-        assert!(pet.begin_command(action, &json!({ "context": "bob", "speechRequestId": current })).is_err());
+        assert!(pet
+            .begin_command(action, &args(&first["requestId"]))
+            .is_err());
+        assert!(pet
+            .begin_command(
+                action,
+                &json!({ "context": "bob", "speechRequestId": current })
+            )
+            .is_err());
         let (control, _rx) = pet.begin_command(action, &args(current)).unwrap();
         assert_eq!(control["action"], action);
         assert_eq!(control["speechRequestId"], *current);
         assert_ne!(control["requestId"], *current);
     }
-    assert!(pet.take_speech_cancellation(first["requestId"].as_str()).is_none());
+    assert!(pet
+        .take_speech_cancellation(first["requestId"].as_str())
+        .is_none());
     let hidden = pet.take_speech_cancellation(None).unwrap();
     assert_eq!(hidden["action"], "cancel-speech");
     assert_eq!(hidden["context"], "alice");
@@ -213,12 +265,18 @@ fn streaming_speech_controls_only_address_the_latest_native_pet_send() {
     assert!(pet.take_speech_cancellation(None).is_none());
     assert!(pet.begin_command("resume-speech", &args(current)).is_err());
 
-    for next in [json!({ "context": "bob", "ready": true }),
-                 json!({ "context": "alice", "ready": true, "petReplyPresentationVersion": 1 })] {
+    for next in [
+        json!({ "context": "bob", "ready": true }),
+        json!({ "context": "alice", "ready": true, "petReplyPresentationVersion": 1 }),
+    ] {
         pet.update_raw_state(page.clone());
-        let (send, _rx) = pet.begin_command("send", &json!({ "context": "alice" })).unwrap();
+        let (send, _rx) = pet
+            .begin_command("send", &json!({ "context": "alice" }))
+            .unwrap();
         pet.update_raw_state(next);
         assert!(pet.take_speech_cancellation(None).is_none());
-        assert!(pet.begin_command("cancel-speech", &args(&send["requestId"])).is_err());
+        assert!(pet
+            .begin_command("cancel-speech", &args(&send["requestId"]))
+            .is_err());
     }
 }

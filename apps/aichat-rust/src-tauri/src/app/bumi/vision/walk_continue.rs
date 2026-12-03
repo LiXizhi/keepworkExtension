@@ -86,7 +86,9 @@ pub(super) fn parse_reply(raw: &str) -> Result<WalkContinue, String> {
         });
     let proceed = wants && confidence >= MIN_CONTINUE_CONFIDENCE;
     let reason = if wants && !proceed {
-        Some(format!("AI 对继续行走的把握不足（置信度 {confidence:.2}）。"))
+        Some(format!(
+            "AI 对继续行走的把握不足（置信度 {confidence:.2}）。"
+        ))
     } else {
         reason
     };
@@ -120,7 +122,9 @@ mod tests {
         }));
         assert!(passive.validate().is_ok());
         let text = build_prompt(&passive);
-        assert!(text.contains("固定摄像头") && text.contains("0.12米") && text.contains("continue"));
+        assert!(
+            text.contains("固定摄像头") && text.contains("0.12米") && text.contains("continue")
+        );
         assert!(!text.contains("主导视角摄像头"));
 
         let calibrated = input(serde_json::json!({ "walkContinue": {"calibratedFloor": true} }));
@@ -156,9 +160,14 @@ mod tests {
     #[test]
     fn only_a_confident_explicit_continue_allows_another_step() {
         let parse = |value: serde_json::Value| parse_reply(&value.to_string());
-        let ok = parse(serde_json::json!({"continue": true, "confidence": 0.9, "reason": "前方空地"})).unwrap();
+        let ok =
+            parse(serde_json::json!({"continue": true, "confidence": 0.9, "reason": "前方空地"}))
+                .unwrap();
         assert!(ok.proceed && ok.reason.as_deref() == Some("前方空地"));
-        let fenced = parse_reply("```json\n{\"continue\":false,\"confidence\":0.95,\"reason\":\"前方有椅子\"}\n```").unwrap();
+        let fenced = parse_reply(
+            "```json\n{\"continue\":false,\"confidence\":0.95,\"reason\":\"前方有椅子\"}\n```",
+        )
+        .unwrap();
         assert!(!fenced.proceed && fenced.reason.unwrap().contains("椅子"));
         let unsure = parse(serde_json::json!({"continue": true, "confidence": 0.6})).unwrap();
         assert!(!unsure.proceed && unsure.reason.unwrap().contains("把握不足"));

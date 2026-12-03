@@ -276,12 +276,19 @@ fn overwrite_rejects_missing_digest_wrong_size_and_a_different_downloaded_file()
         if mutation == "substituted-file" {
             let other = f.root.join("downloads/other.dmg");
             fs::write(&other, b"verified fixture installer").unwrap();
-            assert!(f.manager.launch_desktop_installer(&other).unwrap_err().contains("候选"));
+            assert!(f
+                .manager
+                .launch_desktop_installer(&other)
+                .unwrap_err()
+                .contains("候选"));
         } else {
             {
                 let mut state = f.manager.desktop_state.lock().unwrap();
-                if mutation == "missing-digest" { state.meta.sha256.clear(); }
-                else { state.meta.size += 1; }
+                if mutation == "missing-digest" {
+                    state.meta.sha256.clear();
+                } else {
+                    state.meta.size += 1;
+                }
             }
             assert!(f.manager.install_on_exit().unwrap_err().contains("完整性"));
             assert!(!f.manager.desktop_install_busy.load(Ordering::Acquire));
@@ -292,7 +299,10 @@ fn overwrite_rejects_missing_digest_wrong_size_and_a_different_downloaded_file()
 #[test]
 fn full_quit_without_a_candidate_does_not_launch_an_installer() {
     let f = fixture(false);
-    assert_eq!(f.manager.install_on_exit().unwrap(), DesktopInstallOutcome::Unavailable);
+    assert_eq!(
+        f.manager.install_on_exit().unwrap(),
+        DesktopInstallOutcome::Unavailable
+    );
     assert!(!f.manager.desktop_install_busy.load(Ordering::Acquire));
 }
 
@@ -314,10 +324,14 @@ fn automatic_install_skips_stale_or_failed_candidates_and_keeps_manual_retry_ava
         }
         manager.desktop_state.lock().unwrap().stale = stale;
         let result = manager
-            .install_desktop(true, || true, |_| {
-                assert!(!stale && !failed);
-                Ok(())
-            })
+            .install_desktop(
+                true,
+                || true,
+                |_| {
+                    assert!(!stale && !failed);
+                    Ok(())
+                },
+            )
             .unwrap();
         if stale || failed {
             assert_eq!(result, DesktopInstallOutcome::Unavailable);

@@ -26,7 +26,7 @@ test("Desktop Pet visibility is independent of Client presentation and focus", (
     lifecycle.indexOf("#[cfg(target_os = \"macos\")]\nextern \"C\"", lifecycle.indexOf("fn observe_main_focus(")),
   );
   assert.doesNotMatch(focus, /dismiss_pet_view/);
-  assert.match(focus, /sync_pet_visibility/);
+  assert.match(focus, /ensure_pet_window\(app, &core, true\)/);
 
   const presentation = lifecycle.slice(
     lifecycle.indexOf("fn sync_window_presentation("),
@@ -58,11 +58,11 @@ test("A remote Back hide outlives leaving the chat and is undone by returning to
   // Leaving main must not bring the pet back; only a Focused(true) may.
   assert.match(focus, /if !focused \{\s*\/\/ A temporary hide must outlive a switch to another window\.\s*return;\s*\}/);
   assert.doesNotMatch(focus, /else if wants_foreground/);
-  // The preference survives a temporary hide, so the same settings-driven
-  // sync that presents the pet after Home restores it on a return to the chat.
+  // Returning to the chat explicitly ends a temporary hide. Ordinary
+  // presentation synchronization must leave a temporarily hidden pet alone.
   assert.match(
     focus,
-    /wants_foreground\(\) \{\s*\/\/ A native restore can bypass show_main_window\.\s*show_main_window\(app, &core\);\s*\} else \{\s*\/\/ A remote Back hides the pet without clearing the\s*\/\/ preference; returning to the chat shows it again\.\s*super::pet_host::sync_pet_visibility\(app, &core\);\s*\}/,
+    /wants_foreground\(\) \{\s*\/\/ A native restore can bypass show_main_window\.\s*show_main_window\(app, &core\);\s*\} else \{\s*\/\/ Returning to the chat explicitly ends a temporary hide\.\s*super::pet_host::ensure_pet_window\(app, &core, true\);\s*\}/,
   );
 
   // Hiding a focused pet makes the OS activate main. That one focus event
@@ -73,10 +73,39 @@ test("A remote Back hide outlives leaving the chat and is undone by returning to
   assert.match(dismiss, /let held_focus = window\.is_focused\(\)\.unwrap_or\(false\);/);
   assert.match(
     dismiss,
-    /held_focus && app\s*\.get_webview_window\("main"\)\s*\.is_some_and\(\|main\| main\.is_focused\(\)\.unwrap_or\(false\)\)\s*\{\s*app\.state::<Arc<AppCore>>\(\)\s*\.pet_hide_handoff\s*\.store\(true, Ordering::Relaxed\);/,
+    /if held_focus\s*\{\s*app\.state::<Arc<AppCore>>\(\)\s*\.pet_hide_handoff\s*\.store\(true, Ordering::Relaxed\);/,
   );
   assert.doesNotMatch(dismiss, /update_settings|pet_visible/);
 
   const state = read("src-tauri/src/app/state.rs");
   assert.match(state, /pub pet_hide_handoff: AtomicBool/);
+});
+
+test("Double Back hides and reveals a collapsed pet without changing its saved preference", () => {
+  const host = read("src-tauri/src/app/pet_host.rs");
+  const sync = host.slice(host.indexOf("fn sync_pet_visibility("), host.indexOf("// Windows visibility", host.indexOf("fn sync_pet_visibility(")));
+  assert.match(sync, /pet_visibility\.temporarily_hidden\(\)\s*\{\s*return;/);
+  assert.match(sync, /!core\.settings\(\)\.pet_visible\s*\{\s*core\.pet_visibility\.present\(\);/);
+
+  const temporary = host.slice(host.indexOf("fn temporarily_hide_pet("), host.indexOf("fn stop_legacy_media_on_main_hidden("));
+  assert.match(temporary, /core\.pet_visibility\.hide_temporarily\(\);/);
+  assert.doesNotMatch(temporary, /update_settings|pet_visible\s*=/);
+
+  const route = host.slice(host.indexOf("fn route_remote_back("), host.indexOf("fn route_pet_button("));
+  assert.match(route, /let enabled = core\.settings\(\)\.pet_visible;/);
+  assert.match(route, /route_back\(pressed, enabled, collapsed\)/);
+  assert.match(route, /let collapsed = enabled\s*&& !core\.pet_visibility\.temporarily_hidden\(\)\s*&& !snapshot\["expanded"\]\.as_bool\(\)\.unwrap_or\(false\)\s*&& app\s*\.get_webview_window\("pet"\)\s*\.map\(\|pet\| pet_is_active\(&pet\)\)/);
+  assert.match(route, /PetBackRoute::Unhandled => route_pet_button\(app, "aichat:remote-back"\)/);
+  assert.match(route, /PetBackRoute::WaitForDouble => Ok\(true\)/);
+  assert.match(route, /PetBackRoute::Hide => \{\s*let context = snapshot\["context"\]\.clone\(\);\s*temporarily_hide_pet\(app, &core, &context, false\)\?;/);
+  assert.match(route, /PetBackRoute::Reveal => \{[\s\S]*PetPresentation::NonActivating/);
+
+  const state = read("src-tauri/src/app/state.rs");
+  assert.match(state, /DOUBLE_BACK: Duration = Duration::from_millis\(400\)/);
+  assert.match(state, /pub enum PetBackRoute \{\s*Unhandled,\s*WaitForDouble,\s*Hide,\s*Reveal,/);
+  assert.match(state, /if !pet_enabled\s*\{\s*self\.back\.lock\(\)\.unwrap\(\)\.take\(\);\s*return PetBackRoute::Unhandled;/);
+  assert.doesNotMatch(state, /reveal_after_hide|hide_pending/);
+
+  const startup = read("src-tauri/src/app/startup.rs");
+  assert.match(startup, /route_remote_back\(&handle, pressed\)/);
 });

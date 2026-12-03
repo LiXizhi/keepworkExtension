@@ -22,6 +22,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +39,71 @@ pub struct DesktopStatus {
     pub page_connection: page_connection::ConnectionSnapshot,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PetBackRoute {
+    Unhandled,
+    WaitForDouble,
+    Hide,
+    Reveal,
+}
+
+#[derive(Default)]
+pub struct PetVisibility {
+    temporarily_hidden: AtomicBool,
+    back: Mutex<Option<Instant>>,
+}
+
+impl PetVisibility {
+    pub(super) const DOUBLE_BACK: Duration = Duration::from_millis(400);
+
+    pub fn temporarily_hidden(&self) -> bool {
+        self.temporarily_hidden.load(Ordering::Relaxed)
+    }
+
+    pub fn hide_temporarily(&self) {
+        self.back.lock().unwrap().take();
+        self.temporarily_hidden.store(true, Ordering::Relaxed);
+    }
+
+    pub fn present(&self) {
+        self.temporarily_hidden.store(false, Ordering::Relaxed);
+        self.back.lock().unwrap().take();
+    }
+
+    /// The physical key timestamp precedes any renderer draft or panel IPC.
+    /// A collapsed single Back therefore stays native until its pair expires.
+    pub fn route_back(&self, pressed: Instant, pet_enabled: bool, collapsed: bool) -> PetBackRoute {
+        if !pet_enabled {
+            self.back.lock().unwrap().take();
+            return PetBackRoute::Unhandled;
+        }
+        let mut back = self.back.lock().unwrap();
+        if self.temporarily_hidden() {
+            let second = back
+                .take()
+                .is_some_and(|previous| pressed.duration_since(previous) <= Self::DOUBLE_BACK);
+            if second {
+                return PetBackRoute::Reveal;
+            }
+            *back = Some(pressed);
+            return PetBackRoute::WaitForDouble;
+        }
+        if !collapsed {
+            back.take();
+            return PetBackRoute::Unhandled;
+        }
+        let second = back
+            .take()
+            .is_some_and(|previous| pressed.duration_since(previous) <= Self::DOUBLE_BACK);
+        if second {
+            PetBackRoute::Hide
+        } else {
+            *back = Some(pressed);
+            PetBackRoute::WaitForDouble
+        }
+    }
+}
+
 pub struct AppCore {
     pub profile_dir: PathBuf,
     pub settings_path: PathBuf,
@@ -51,6 +117,7 @@ pub struct AppCore {
     pub local_model_supervisor: Arc<RuntimeSupervisor>,
     pub updates: Arc<UpdateManager>,
     pub pet: Arc<PetController>,
+    pub pet_visibility: PetVisibility,
     pub(super) pet_camera_view: Mutex<Option<(String, uuid::Uuid)>>,
     pub(super) pet_approval_return: Mutex<Option<super::pet_approval::ReturnTicket>>,
     pub pet_audio: Arc<pet_audio::PetAudioRelay>,
@@ -123,6 +190,135 @@ impl AppCore {
             updates,
             page_connection: self.page_connection.lock().unwrap().snapshot(&entry_url),
         }
+    }
+}
+
+#[cfg(test)]
+mod pet_visibility_tests {
+    use super::*;
+
+    #[test]
+    fn double_back_hides_then_double_back_reveals() {
+        let visibility = PetVisibility::default();
+        let first = Instant::now();
+        assert_eq!(
+            visibility.route_back(first, true, true),
+            PetBackRoute::WaitForDouble
+        );
+        assert_eq!(
+            visibility.route_back(first + Duration::from_millis(100), true, true),
+            PetBackRoute::Hide
+        );
+        visibility.hide_temporarily();
+        assert!(visibility.temporarily_hidden());
+
+        let reveal = first + Duration::from_secs(1);
+        assert_eq!(
+            visibility.route_back(reveal, true, false),
+            PetBackRoute::WaitForDouble
+        );
+        assert_eq!(
+            visibility.route_back(reveal + Duration::from_millis(100), true, false),
+            PetBackRoute::Reveal
+        );
+        visibility.present();
+        assert!(!visibility.temporarily_hidden());
+
+        // A successful reveal never leaves a timestamp for another pair.
+        assert_eq!(
+            visibility.route_back(reveal + Duration::from_millis(200), true, true),
+            PetBackRoute::WaitForDouble
+        );
+    }
+
+    #[test]
+    fn expired_visible_backs_never_hide() {
+        let visibility = PetVisibility::default();
+        let first = Instant::now();
+        assert_eq!(
+            visibility.route_back(first, true, true),
+            PetBackRoute::WaitForDouble
+        );
+        assert_eq!(
+            visibility.route_back(
+                first + PetVisibility::DOUBLE_BACK + Duration::from_millis(1),
+                true,
+                true,
+            ),
+            PetBackRoute::WaitForDouble
+        );
+        assert!(!visibility.temporarily_hidden());
+    }
+
+    #[test]
+    fn clearing_or_collapsing_a_visible_pet_does_not_start_a_double_back() {
+        let visibility = PetVisibility::default();
+        let first = Instant::now();
+        assert_eq!(
+            visibility.route_back(first, true, false),
+            PetBackRoute::Unhandled
+        );
+        assert_eq!(
+            visibility.route_back(first + Duration::from_millis(100), true, true),
+            PetBackRoute::WaitForDouble
+        );
+
+        // Opening the panel before the second Back also clears the old pair.
+        assert_eq!(
+            visibility.route_back(first + Duration::from_millis(150), true, false),
+            PetBackRoute::Unhandled
+        );
+        assert_eq!(
+            visibility.route_back(first + Duration::from_millis(200), true, true),
+            PetBackRoute::WaitForDouble
+        );
+    }
+
+    #[test]
+    fn hidden_single_backs_never_reveal() {
+        let visibility = PetVisibility::default();
+        let first = Instant::now();
+        visibility.hide_temporarily();
+        assert_eq!(
+            visibility.route_back(first, true, false),
+            PetBackRoute::WaitForDouble
+        );
+        assert_eq!(
+            visibility.route_back(
+                first + PetVisibility::DOUBLE_BACK + Duration::from_millis(1),
+                true,
+                false,
+            ),
+            PetBackRoute::WaitForDouble
+        );
+        assert!(visibility.temporarily_hidden());
+    }
+
+    #[test]
+    fn double_back_never_overrides_the_saved_preference() {
+        let visibility = PetVisibility::default();
+        let pressed = Instant::now();
+        visibility.hide_temporarily();
+        assert_eq!(
+            visibility.route_back(pressed, false, false),
+            PetBackRoute::Unhandled
+        );
+        assert_eq!(
+            visibility.route_back(pressed + Duration::from_millis(10), false, false),
+            PetBackRoute::Unhandled
+        );
+        assert!(visibility.temporarily_hidden());
+
+        // Re-enabling the saved preference explicitly presents the pet.
+        visibility.present();
+        assert_eq!(
+            visibility.route_back(pressed, true, true),
+            PetBackRoute::WaitForDouble
+        );
+        assert_eq!(
+            visibility.route_back(pressed + Duration::from_millis(100), true, true),
+            PetBackRoute::Hide
+        );
     }
 }
 

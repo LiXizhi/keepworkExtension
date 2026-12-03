@@ -202,7 +202,8 @@ struct WalkFloorSize {
 
 const UNMEASURED_WALK_CLEARANCE_M: f64 = 0.8;
 
-const WALK_CORRIDOR: &str = "只检查下一步，从机器人当前落脚处沿指定方向，到本步所需距离为止，留足整个机身宽度和落脚余量。\
+const WALK_CORRIDOR: &str =
+    "只检查下一步，从机器人当前落脚处沿指定方向，到本步所需距离为止，留足整个机身宽度和落脚余量。\
     按地面透视和桌椅腿的接地点判断横向位置和远近，同时检查桌沿等悬空部件在机身高度内是否伸入。\
     侧方或终点以外的桌椅，若没有侵入或遮住这段通路，不影响本步。\
     通路内有障碍、台阶、落差，或所需区域被遮挡、超出画面、宽度看不清时停止。";
@@ -260,8 +261,11 @@ impl LocateInput {
     fn request_timeout(&self) -> Duration {
         // Allow time to receive a late result and report why the robot stayed
         // stopped. The camera loop separately checks scene age before moving.
-        if self.scene_target.is_some() || self.walk_path.is_some() || self.walk_continue.is_some()
-            || self.single_frame_route.is_some() || self.inspection.as_ref().is_some_and(|q| q.pulse_directions)
+        if self.scene_target.is_some()
+            || self.walk_path.is_some()
+            || self.walk_continue.is_some()
+            || self.single_frame_route.is_some()
+            || self.inspection.as_ref().is_some_and(|q| q.pulse_directions)
         {
             MOTION_OBSERVATION_TIMEOUT
         } else {
@@ -288,7 +292,11 @@ impl LocateInput {
         if self.scene_target.is_some() != self.scene_scale.is_some() {
             return Err("连续场景观察需要目标描述和场景尺度参数。".into());
         }
-        if self.inspection.as_ref().is_some_and(|q| q.pulse_directions && !q.directions_only) {
+        if self
+            .inspection
+            .as_ref()
+            .is_some_and(|q| q.pulse_directions && !q.directions_only)
+        {
             return Err("单图点动需要同时请求走法。".into());
         }
         if self.inspection.is_some()
@@ -301,8 +309,11 @@ impl LocateInput {
         }
         if let Some(walk) = &self.walk_path {
             if let Some(size) = &walk.floor_size_m {
-                if !walk.calibrated_floor || self.is_dominant()
-                    || ![size.width, size.depth].into_iter().all(|m| m > 0.0 && m <= 1000.0)
+                if !walk.calibrated_floor
+                    || self.is_dominant()
+                    || ![size.width, size.depth]
+                        .into_iter()
+                        .all(|m| m > 0.0 && m <= 1000.0)
                 {
                     return Err("场地宽深需要有效的固定机位地面标定，单位为米。".into());
                 }
@@ -323,9 +334,14 @@ impl LocateInput {
             }
         }
         if let Some(query) = &self.single_frame_route {
-            if self.is_dominant() || self.walk_path.is_some() || self.walk_continue.is_some()
-                || self.inspection.is_some() || self.scene_target.is_some() || self.target_name.is_some()
-                || self.goal_name.is_some() || self.goal_cell.is_some()
+            if self.is_dominant()
+                || self.walk_path.is_some()
+                || self.walk_continue.is_some()
+                || self.inspection.is_some()
+                || self.scene_target.is_some()
+                || self.target_name.is_some()
+                || self.goal_name.is_some()
+                || self.goal_cell.is_some()
             {
                 return Err("单图路线仅支持固定机位，须单独请求。".into());
             }
@@ -493,7 +509,11 @@ fn dominant_prompt(input: &LocateInput) -> Option<String> {
 }
 
 fn build_prompt(input: &LocateInput) -> String {
-    if let Some(query) = input.inspection.as_ref().filter(|query| query.directions_only) {
+    if let Some(query) = input
+        .inspection
+        .as_ref()
+        .filter(|query| query.directions_only)
+    {
         return directions::prompt(query, input.is_dominant());
     }
     if let Some(query) = &input.single_frame_route {
@@ -548,7 +568,8 @@ fn build_prompt(input: &LocateInput) -> String {
             };
             let step_hint = match scale.step_m {
                 Some(step) => format!("机器人一次低速点动约前进{step}米。"),
-                None => "机器人身高约0.95米，根据可见地面尺度估算距离，尺度不可靠时用 uncertain。".into(),
+                None => "机器人身高约0.95米，根据可见地面尺度估算距离，尺度不可靠时用 uncertain。"
+                    .into(),
             };
             let rear_hint = rear_clearance_hint(scale.backward_m);
             return format!(
@@ -834,9 +855,9 @@ fn parse_scene_reply_view(
     let mut scene: SceneObservation =
         serde_json::from_str(object).map_err(|_| "视觉模型返回的场景观察格式无效。")?;
     scene.rear_clear &= rear_calibrated
-        || scene.rear_clearance_m.is_some_and(|metres| {
-            (UNMEASURED_WALK_CLEARANCE_M..=100.0).contains(&metres)
-        });
+        || scene
+            .rear_clearance_m
+            .is_some_and(|metres| (UNMEASURED_WALK_CLEARANCE_M..=100.0).contains(&metres));
     scene.distance_m = scene
         .distance_m
         .filter(|value| value.is_finite() && (0.0..=100.0).contains(value));
@@ -934,7 +955,9 @@ fn confident_marker(result: &serde_json::Value, key: &str) -> Option<FloorPoint>
 
 fn inspection_markers_in(result: &serde_json::Value, require_robot_count: bool) -> Inspection {
     let robot_allowed = !require_robot_count || result["robotCount"].as_u64() == Some(1);
-    let robot = robot_allowed.then(|| confident_marker(result, "robot")).flatten();
+    let robot = robot_allowed
+        .then(|| confident_marker(result, "robot"))
+        .flatten();
     let target_count = result["targetCount"].as_u64();
     let target = (target_count == Some(1))
         .then(|| confident_marker(result, "target"))
@@ -980,14 +1003,22 @@ fn parse_walk_path_reply(raw: &str) -> Result<VisionPose, String> {
 }
 
 #[cfg(test)]
-fn parse_walk_path_view(raw: &str, dominant: bool, needs_distance: bool) -> Result<VisionPose, String> {
-    parse_walk_path(raw, dominant, &WalkPathQuery {
-        direction: WalkDirection::Forward,
-        calibrated_floor: false,
-        floor_size_m: None,
-        step_m: (!needs_distance).then_some(0.15),
-        prior_anchor: None,
-    })
+fn parse_walk_path_view(
+    raw: &str,
+    dominant: bool,
+    needs_distance: bool,
+) -> Result<VisionPose, String> {
+    parse_walk_path(
+        raw,
+        dominant,
+        &WalkPathQuery {
+            direction: WalkDirection::Forward,
+            calibrated_floor: false,
+            floor_size_m: None,
+            step_m: (!needs_distance).then_some(0.15),
+            prior_anchor: None,
+        },
+    )
 }
 
 async fn request_frame_markers(
@@ -1180,10 +1211,12 @@ mod tests {
             let input: LocateInput = serde_json::from_value(serde_json::json!({
                 "imageDataUrl": FRAME, "searchView":view,
                 "walkPath":{"direction":"forward","calibratedFloor":false}
-            })).unwrap();
+            }))
+            .unwrap();
             input.validate().unwrap();
             let prompt = build_prompt(&input);
-            for concept in ["下一步", "接地点", "终点以外", "悬空", "遮挡", "0.8米"] {
+            for concept in ["下一步", "接地点", "终点以外", "悬空", "遮挡", "0.8米"]
+            {
                 assert!(prompt.contains(concept), "{view} omitted {concept}");
             }
         }
@@ -1224,7 +1257,10 @@ mod tests {
             "reason":"椅腿在右侧，通路内有约1.3米可见空地"
         });
         let parse = |data: &serde_json::Value| {
-            parse_walk_path_view(&data.to_string(), false, true).unwrap().walk_path.unwrap()
+            parse_walk_path_view(&data.to_string(), false, true)
+                .unwrap()
+                .walk_path
+                .unwrap()
         };
         assert!(parse(&result).clear);
         let mut obstacle = result.clone();
@@ -1683,8 +1719,11 @@ mod tests {
         for (metres, expected) in [(None, false), (Some(0.79), false), (Some(0.8), true)] {
             let mut frame = ready.clone();
             frame["rearClearanceM"] = serde_json::json!(metres);
-            let scene = parse_scene_reply(&frame.to_string(), false, true, default_scene_confidence())
-                .unwrap().scene.unwrap();
+            let scene =
+                parse_scene_reply(&frame.to_string(), false, true, default_scene_confidence())
+                    .unwrap()
+                    .scene
+                    .unwrap();
             assert_eq!(scene.rear_clear, expected);
         }
 

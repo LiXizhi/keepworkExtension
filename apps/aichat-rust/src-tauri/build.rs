@@ -10,10 +10,19 @@ mod macos_resources;
 mod windows_manifest;
 
 fn main() {
-    let manifest = std::path::PathBuf::from(
+    let manifest_dir = std::path::PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
-    )
-    .join("windows-app-manifest.xml");
+    );
+    let frontend_dist = manifest_dir.join("../dist");
+    // Standalone smoke binaries embed production pages without the Tauri CLI.
+    // Rebuild their generated context after the separate frontend build.
+    for entry in std::fs::read_dir(&frontend_dist).expect("Read frontend dist") {
+        let path = entry.expect("Read frontend dist entry").path();
+        if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    let manifest = manifest_dir.join("windows-app-manifest.xml");
     let mut attributes = tauri_build::Attributes::new();
     if let Some(args) = windows_manifest::linker_args(
         &std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(),

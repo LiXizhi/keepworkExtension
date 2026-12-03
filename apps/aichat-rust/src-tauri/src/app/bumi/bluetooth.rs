@@ -141,7 +141,9 @@ impl Bluetooth {
                     && lifetime.has_changed().is_ok()
                 {
                     // Some firmware does not return a teach list. The usual controls remain available.
-                    let _ = connection.send(Command::TeachList, &mut lifetime, None, None).await;
+                    let _ = connection
+                        .send(Command::TeachList, &mut lifetime, None, None)
+                        .await;
                 }
                 if owner.has_changed().is_err() || lifetime.has_changed().is_err() {
                     self.connection = Some(connection);
@@ -160,8 +162,11 @@ impl Bluetooth {
                     teach_actions: connection.teach_actions.subscribe(),
                 };
                 set_bumi_link(link.clone());
-                *app.state::<Arc<Control>>().twin.lock().unwrap() =
-                    Some(twin::Source { link, readings, drive: Arc::clone(&connection.drive_estimate) });
+                *app.state::<Arc<Control>>().twin.lock().unwrap() = Some(twin::Source {
+                    link,
+                    readings,
+                    drive: Arc::clone(&connection.drive_estimate),
+                });
                 self.connection = Some(connection);
                 crate::app::pet_host::set_pet_appearance(app, "bumi");
             }
@@ -195,7 +200,11 @@ impl Bluetooth {
                     }
                     if let Command::PlayTeach { id } = &command {
                         if connection.moving
-                            || !connection.teach_actions.borrow().iter().any(|action| action.id == *id)
+                            || !connection
+                                .teach_actions
+                                .borrow()
+                                .iter()
+                                .any(|action| action.id == *id)
                         {
                             return Err("请等机器人停稳，并确认该动作仍在动作库中。".into());
                         }
@@ -1199,7 +1208,10 @@ impl Connection {
         if self.link_lost.load(Ordering::Acquire) {
             return Err("Bumi 蓝牙连接已中断，指令执行结果未知。".into());
         }
-        self.drive_estimate.lock().unwrap().written(frame, Instant::now());
+        self.drive_estimate
+            .lock()
+            .unwrap()
+            .written(frame, Instant::now());
         if let Some(app) = monitor {
             let mut description = protocol::describe_write(frame);
             if let [_, _, _, 0x13, vx, yaw, vy, _] = frame {

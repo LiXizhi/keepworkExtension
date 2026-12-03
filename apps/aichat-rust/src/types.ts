@@ -12,6 +12,7 @@ export interface DesktopCapabilities {
   readonly petApprovalReturnVersion?: 1;
   readonly desktopScreenshotVersion?: 1;
   readonly bumiClassroomVersion?: 1;
+  readonly bumiBoxReadAloudVersion?: 1;
   readonly bumiCountedWalkVersion?: 1;
   readonly bumiWalkIntentVersion?: 1;
   readonly petApprovalRevealVersion?: 1;
@@ -41,6 +42,16 @@ export interface BumiClassroomResult {
   message?: string;
   imageDataUrl?: string;
   capturedAt?: number;
+}
+
+export type BumiBoxReadAloudRequest =
+  | { operation: "status"; sessionId: string }
+  | { operation: "play"; sessionId: string; samples: number[] }
+  | { operation: "stop"; sessionId: string };
+
+export interface BumiBoxReadAloudResult {
+  status: "ready" | "completed" | "stopped" | "failed" | "unavailable";
+  message: string;
 }
 
 export interface LaunchIntent {
@@ -153,6 +164,7 @@ export interface AIChatDesktopBridge {
   reportStartupSignIn(signedIn: boolean): Promise<boolean>;
   closeRemoteDialogue?(id: string): Promise<boolean>;
   bumiClassroom?(request: BumiClassroomRequest): Promise<BumiClassroomResult>;
+  bumiBoxReadAloud?(request: BumiBoxReadAloudRequest): Promise<BumiBoxReadAloudResult>;
   captureScreenshot?(): Promise<DesktopScreenshot>;
   getScreenshotPermission?(): Promise<ScreenshotPermission>;
   setScreenshotPermission?(enabled: boolean): Promise<ScreenshotPermission>;

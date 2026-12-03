@@ -212,6 +212,7 @@ fn a_box_heard_and_read_is_one_device_and_the_remembered_box_wins() {
         name: None,
         firmware: None,
         camera: false,
+        ..Device::default()
     };
     let mut page = box_at([10, 0, 0, 2], None);
     page.name = Some("xiaozhi-box".into());
@@ -461,6 +462,149 @@ async fn box_websocket_waits_for_hello_ok_and_reports_auth_rejection() {
         .contains("配对码"));
 }
 
+#[tokio::test]
+async fn monitor_sends_the_audio_stop_matching_the_disconnected_phase() {
+    for (phase, expected) in [
+        (audio::Phase::Capturing, "pcm_stop"),
+        (audio::Phase::Stopping, "pcm_stop"),
+        (audio::Phase::Playing, "pcm_play_stop"),
+        (audio::Phase::Live, "pcm_play_stop"),
+    ] {
+        let (client, server) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let control = Arc::new(Control::default());
+        let (stop, cancelled) = watch::channel(());
+        let (sender, receiver) = mpsc::channel(8);
+        {
+            let mut link = control.box_link.lock().unwrap();
+            link.operation = Some(stop);
+            link.connection = link.operation.clone();
+            link.connected = Some(Device::default());
+            link.audio.operation = link.operation.clone();
+            link.audio.phase = phase;
+            link.socket = Some(sender.clone());
+            link.disconnect();
+            assert_eq!(link.audio.phase, phase);
+        }
+        let worker = Arc::clone(&control);
+        let running = tokio::spawn(async move {
+            monitor(worker, client, receiver, cancelled, sender).await;
+        });
+        let message = timeout(Duration::from_secs(1), server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&message.into_text().unwrap()).unwrap(),
+            json!({"t":"audio","op":expected})
+        );
+        timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(control.box_link.lock().unwrap().audio.operation.is_none());
+    }
+}
+
+#[tokio::test]
+async fn an_old_monitor_cannot_cancel_a_new_audio_session_or_connection() {
+    let (client, server) = tokio::io::duplex(4096);
+    let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let control = Arc::new(Control::default());
+    let (stop, mut cancelled) = watch::channel(());
+    let (sender, receiver) = mpsc::channel(8);
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.operation = Some(stop);
+        link.connection = link.operation.clone();
+        link.connected = Some(Device::default());
+        link.socket = Some(sender.clone());
+        link.disconnect();
+    }
+    let worker = Arc::clone(&control);
+    let monitor_cancelled = cancelled.clone();
+    let running = tokio::spawn(async move {
+        monitor(worker, client, receiver, monitor_cancelled, sender).await;
+    });
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.begin().unwrap();
+        link.connected = Some(Device {
+            ip: "192.168.1.50".parse().unwrap(),
+            name: Some("New box".into()),
+            ..Device::default()
+        });
+        let (new_sender, _new_receiver) = mpsc::channel(8);
+        link.socket = Some(new_sender);
+        link.audio.phase = audio::Phase::Capturing;
+    }
+    cancelled.mark_unchanged();
+    server.close(None).await.unwrap();
+    timeout(Duration::from_secs(1), running)
+        .await
+        .unwrap()
+        .unwrap();
+    let link = control.box_link.lock().unwrap();
+    assert_eq!(
+        link.connected.as_ref().unwrap().name.as_deref(),
+        Some("New box")
+    );
+    assert_eq!(link.audio.phase, audio::Phase::Capturing);
+    assert!(link.socket.is_some());
+}
+
+#[tokio::test]
+async fn an_old_monitor_stop_request_cannot_cancel_the_new_connection() {
+    let (client, server) = tokio::io::duplex(4096);
+    let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let control = Arc::new(Control::default());
+    let (stop, mut cancelled) = watch::channel(());
+    let (sender, receiver) = mpsc::channel(8);
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.operation = Some(stop);
+        link.connection = link.operation.clone();
+        link.audio.operation = link.operation.clone();
+        link.audio.phase = audio::Phase::Capturing;
+        link.socket = Some(sender.clone());
+        link.disconnect();
+    }
+    let worker = Arc::clone(&control);
+    let monitor_cancelled = cancelled.clone();
+    let running = tokio::spawn(async move {
+        monitor(worker, client, receiver, monitor_cancelled, sender).await;
+    });
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.begin().unwrap();
+        link.connected = Some(Device {
+            name: Some("New box".into()),
+            ..Device::default()
+        });
+        let (new_sender, _new_receiver) = mpsc::channel(8);
+        link.socket = Some(new_sender);
+        link.audio.operation = link.operation.clone();
+        link.audio.phase = audio::Phase::Playing;
+    }
+    cancelled.mark_unchanged();
+    drop(server);
+    timeout(Duration::from_secs(1), running)
+        .await
+        .unwrap()
+        .unwrap();
+    let link = control.box_link.lock().unwrap();
+    assert_eq!(
+        link.connected.as_ref().unwrap().name.as_deref(),
+        Some("New box")
+    );
+    assert_eq!(link.audio.phase, audio::Phase::Playing);
+    assert!(link.socket.is_some());
+}
+
 #[test]
 fn mjpeg_payload_yields_each_complete_jpeg_and_drops_an_oversized_partial() {
     let jpeg = [0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9];
@@ -478,7 +622,10 @@ fn mjpeg_payload_yields_each_complete_jpeg_and_drops_an_oversized_partial() {
 #[test]
 fn camera_stream_requires_the_connected_box_camera() {
     let mut link = Link::default();
-    assert!(link.begin_camera().unwrap_err().contains("请先连接"));
+    assert!(link
+        .begin_camera(true, 640, "classroom")
+        .unwrap_err()
+        .contains("请先连接"));
     link.connected = Some(Device {
         ip: BOX_HOTSPOT,
         port: HTTP_PORT,
@@ -486,15 +633,34 @@ fn camera_stream_requires_the_connected_box_camera() {
         name: Some("xiaozhi-box".into()),
         firmware: Some("2.2.3".into()),
         camera: false,
+        ..Device::default()
     });
     link.key = "secret".into();
-    assert!(link.begin_camera().unwrap_err().contains("不可用"));
+    assert!(link
+        .begin_camera(true, 640, "classroom")
+        .unwrap_err()
+        .contains("不可用"));
     link.connected.as_mut().unwrap().camera = true;
-    let (ip, key, cancelled) = link.begin_camera().unwrap();
+    let (ip, key, cancelled, h264, width) = link.begin_camera(true, 640, "classroom").unwrap();
     assert_eq!(ip, BOX_HOTSPOT);
     assert_eq!(key, "secret");
+    assert!(!h264);
+    assert_eq!(width, 640);
     assert!(link.owns_camera(&cancelled));
-    link.stop_camera();
+    link.stop_camera(Some("classroom"));
     assert!(!link.owns_camera(&cancelled));
     assert_eq!(link.key, "secret");
+
+    let media = link.begin_camera(true, 640, "media-1").unwrap();
+    assert!(link.owns_camera(&media.2));
+    link.stop_camera(Some("media-1"));
+    let media = link.begin_camera(false, 640, "media-2").unwrap();
+    link.stop_camera(None);
+    assert!(link.owns_camera(&media.2));
+    link.begin_camera(false, 640, "classroom").unwrap();
+    link.stop_camera(Some("media-2"));
+    let classroom = link.camera_stream.as_ref().unwrap().subscribe();
+    assert!(link.owns_camera(&classroom));
+    link.stop_camera(None);
+    assert!(!link.owns_camera(&classroom));
 }

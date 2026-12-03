@@ -135,7 +135,11 @@ impl Fixture {
                         server.entries.fetch_add(1, Ordering::Relaxed);
                         (200, "text/html", PAGE.to_string())
                     }
-                    "/pet.html" => (200, "text/html", "<!doctype html><title>Isolated pet</title>".into()),
+                    "/pet.html" => (
+                        200,
+                        "text/html",
+                        "<!doctype html><title>Isolated pet</title>".into(),
+                    ),
                     "/recovery" => (200, "text/html", SHELL.to_string()),
                     "/gate" => {
                         server.gates.fetch_add(1, Ordering::Relaxed);
@@ -261,6 +265,7 @@ fn core(profile: &Path, fixture: &Fixture) -> Result<Arc<AppCore>, String> {
             None,
         )),
         pet: Arc::new(PetController::new(profile.join("pet.json"))),
+        pet_visibility: Default::default(),
         pet_camera_view: Mutex::new(None),
         pet_approval_return: Mutex::new(None),
         pet_audio: Arc::new(crate::pet_audio::PetAudioRelay::default()),
@@ -332,7 +337,9 @@ async fn snapshot(app: &AppHandle) -> Result<ViewState, String> {
         if app.windows().len() != 1 || app.webview_windows().len() != 1 {
             return Err("Startup must use exactly one main window and one WebView".into());
         }
-        let main = app.get_webview_window("main").ok_or("Missing main window")?;
+        let main = app
+            .get_webview_window("main")
+            .ok_or("Missing main window")?;
         let visible = main.is_visible().map_err(|e| e.to_string())?;
         let native = main.ns_window().map_err(|e| e.to_string())?;
         if !unsafe { keepwork_startup_smoke_main_intact(native) } {
@@ -375,7 +382,8 @@ async fn wait_view(
                 "Unready document exposed without the overlay during {label}: {actual:?}"
             ));
         }
-        if actual.phase == phase && actual.main == main
+        if actual.phase == phase
+            && actual.main == main
             && overlay.map_or(true, |expected| actual.overlay == expected)
         {
             println!(
@@ -407,7 +415,10 @@ async fn loading_stays_hidden(
             ));
         }
         if Instant::now() >= until {
-            println!("{}", json!({"case":label,"phase":"Connecting","mainVisible":false,"loadingObserved":true}));
+            println!(
+                "{}",
+                json!({"case":label,"phase":"Connecting","mainVisible":false,"loadingObserved":true})
+            );
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -420,14 +431,17 @@ async fn recovery_failure(app: &AppHandle) -> Result<(), String> {
         let url = target.parse().map_err(|e: url::ParseError| e.to_string())?;
         {
             let mut connection = core.page_connection.lock().unwrap();
-            let generation = connection.attempt(&url).ok_or("Missing pending recovery attempt")?;
+            let generation = connection
+                .attempt(&url)
+                .ok_or("Missing pending recovery attempt")?;
             if !connection.fail(generation, "Controlled native recovery fixture") {
                 return Err("Cannot enter controlled recovery failure".into());
             }
         }
         main_window::sync_window_presentation(app, false);
         Ok(())
-    }).await
+    })
+    .await
 }
 
 async fn wait_count(counter: &AtomicUsize, expected: usize, label: &str) -> Result<(), String> {
@@ -493,11 +507,13 @@ async fn reload(
 // Begin with a visible pet and the main window in the background. Finish in
 // the same state so the caller can verify normal restore and the page request count.
 fn check_temporary_pet_hide(app: &AppHandle, core: &AppCore) -> Result<(), String> {
-    let main = app.get_webview_window("main").ok_or("Missing main window")?;
+    let main = app
+        .get_webview_window("main")
+        .ok_or("Missing main window")?;
     let pet = app.get_webview_window("pet").ok_or("Missing pet")?;
     let context = core.pet.snapshot()["context"].clone();
 
-    if !pet_host::route_remote_back(app)? {
+    if !pet_host::route_remote_back(app, Instant::now())? {
         return Err("A visible pet did not consume Back".into());
     }
     core.pet.set_expanded(true);
@@ -514,10 +530,19 @@ fn check_temporary_pet_hide(app: &AppHandle, core: &AppCore) -> Result<(), Strin
         return Err("Stale pet context was allowed to hide the window".into());
     }
 
-    pet_host::temporarily_hide_pet(app, core, &context, false)?;
-    if pet_host::route_remote_back(app)? {
-        return Err("A temporarily hidden pet consumed Back".into());
+    let visible_back = Instant::now();
+    if !pet_host::route_remote_back(app, visible_back)?
+        || !pet_host::route_remote_back(app, visible_back + Duration::from_millis(100))?
+        || pet.is_visible().map_err(|e| e.to_string())?
+        || !core.pet_visibility.temporarily_hidden()
+    {
+        return Err("Double Back did not hide the collapsed visible pet".into());
     }
+    let first_hidden_back = Instant::now();
+    if pet_host::route_remote_back(app, first_hidden_back)? {
+        return Err("A temporarily hidden pet consumed its first Back".into());
+    }
+    pet_host::sync_pet_visibility(app, &app.state::<Arc<AppCore>>());
     if pet.is_visible().map_err(|e| e.to_string())?
         || main.is_visible().map_err(|e| e.to_string())?
         || core.page_connection.lock().unwrap().presentation() != Presentation::Hidden
@@ -525,6 +550,26 @@ fn check_temporary_pet_hide(app: &AppHandle, core: &AppCore) -> Result<(), Strin
     {
         return Err("Temporary hide changed the main presentation or saved pet preference".into());
     }
+    if pet_host::route_remote_back(
+        app,
+        first_hidden_back + super::state::PetVisibility::DOUBLE_BACK + Duration::from_millis(1),
+    )? || pet.is_visible().map_err(|e| e.to_string())?
+    {
+        return Err("A delayed single Back revealed the pet".into());
+    }
+    let second_hidden_back = Instant::now();
+    if pet_host::route_remote_back(app, second_hidden_back)?
+        || pet.is_visible().map_err(|e| e.to_string())?
+    {
+        return Err("The first Back of a new double-click revealed the pet".into());
+    }
+    if !pet_host::route_remote_back(app, second_hidden_back + Duration::from_millis(100))?
+        || !pet.is_visible().map_err(|e| e.to_string())?
+        || !core.settings().pet_visible
+    {
+        return Err("Double Back did not reveal the enabled pet".into());
+    }
+    pet_host::temporarily_hide_pet(app, core, &context, false)?;
 
     main_window::toggle_remote_home(app);
     let native = main.ns_window().map_err(|e| e.to_string())?;
@@ -562,38 +607,71 @@ async fn exercise_pet_phone_start(app: &AppHandle) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let (attached, listening) = ui(app, |app, core| {
-                let main = app.get_webview_window("main").ok_or("Missing phone owner")?;
+                let main = app
+                    .get_webview_window("main")
+                    .ok_or("Missing phone owner")?;
                 let native = main.ns_window().map_err(|e| e.to_string())?;
                 if main.is_visible().map_err(|e| e.to_string())? {
                     return Err("Pet phone opened the full window".into());
                 }
-                Ok((!unsafe { keepwork_startup_smoke_main_intact(native) },
-                    core.pet.snapshot()["remoteDialogue"]["state"] == "listening"))
-            }).await?;
-            if attached == expected_attached && listening { break; }
-            if Instant::now() >= deadline { return Err(format!("Pet phone view did not reach attached={expected_attached}")); }
+                Ok((
+                    !unsafe { keepwork_startup_smoke_main_intact(native) },
+                    core.pet.snapshot()["remoteDialogue"]["state"] == "listening",
+                ))
+            })
+            .await?;
+            if attached == expected_attached && listening {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Pet phone view did not reach attached={expected_attached}"
+                ));
+            }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
     println!("{}", json!({ "case": "pet-gesture-retains-main-phone" }));
     // A one-shot camera can use the hidden main origin independently of a phone call.
-    let main = app.get_webview_window("main").ok_or("Missing camera owner")?;
-    let token = app.state::<Arc<AppCore>>().launch_intents.lock().unwrap().capability().to_owned();
+    let main = app
+        .get_webview_window("main")
+        .ok_or("Missing camera owner")?;
+    let token = app
+        .state::<Arc<AppCore>>()
+        .launch_intents
+        .lock()
+        .unwrap()
+        .capability()
+        .to_owned();
     let document = uuid::Uuid::new_v4().to_string();
     for active in [true, false] {
         if !super::remote_phone_view::desktop_present_pet_camera(
-            app.clone(), main.clone(), document.clone(), token.clone(), active,
-        ).await? {
+            app.clone(),
+            main.clone(),
+            document.clone(),
+            token.clone(),
+            active,
+        )
+        .await?
+        {
             return Err("Pet camera window presentation failed".into());
         }
         ui(app, move |app, _| {
-            let main = app.get_webview_window("main").ok_or("Missing camera window")?;
-            if main.is_visible().map_err(|e| e.to_string())? ||
-                unsafe { keepwork_startup_smoke_main_intact(main.ns_window().map_err(|e| e.to_string())?) } == active {
-                return Err(format!("Incorrect pet camera presentation for active={active}"));
+            let main = app
+                .get_webview_window("main")
+                .ok_or("Missing camera window")?;
+            if main.is_visible().map_err(|e| e.to_string())?
+                || unsafe {
+                    keepwork_startup_smoke_main_intact(main.ns_window().map_err(|e| e.to_string())?)
+                } == active
+            {
+                return Err(format!(
+                    "Incorrect pet camera presentation for active={active}"
+                ));
             }
             Ok(())
-        }).await?;
+        })
+        .await?;
     }
     println!("{}", json!({ "case": "pet-camera-retains-main-document" }));
     Ok(())
@@ -604,8 +682,13 @@ async fn minimize_to_pet(app: &AppHandle, fixture: &FixtureState) -> Result<(), 
     // Start with the native control to cover creation and reuse of the pet.
     // Remote Home then switches each direction, including tightly spaced presses.
     for (enabled, home_presses) in [
-        (true, 0), (false, 0), (true, 0),
-        (true, 1), (false, 1), (true, 2), (false, 2),
+        (true, 0),
+        (false, 0),
+        (true, 0),
+        (true, 1),
+        (false, 1),
+        (true, 2),
+        (false, 2),
     ] {
         ui(app, move |_, core| {
             core.update_settings(|s| s.pet_visible = enabled);
@@ -643,7 +726,10 @@ async fn minimize_to_pet(app: &AppHandle, fixture: &FixtureState) -> Result<(), 
             .await?;
             let (presentation, main_visible, main_minimized, pet_visible) = state;
             let expected = if home_presses == 2 {
-                presentation == Presentation::Main && main_visible && !main_minimized && pet_visible == enabled
+                presentation == Presentation::Main
+                    && main_visible
+                    && !main_minimized
+                    && pet_visible == enabled
             } else if enabled {
                 presentation == Presentation::Hidden && !main_visible && pet_visible
             } else {
@@ -696,24 +782,34 @@ async fn wait_for_restored_main(app: &AppHandle, require_focus: bool) -> Result<
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let state = ui(app, |app, core| {
-            let main = app.get_webview_window("main").ok_or("Missing restored window")?;
+            let main = app
+                .get_webview_window("main")
+                .ok_or("Missing restored window")?;
             let pet = app.get_webview_window("pet").ok_or("Missing pet window")?;
             let native = main.ns_window().map_err(|e| e.to_string())?;
-            Ok((core.page_connection.lock().unwrap().presentation(),
+            Ok((
+                core.page_connection.lock().unwrap().presentation(),
                 main.is_visible().map_err(|e| e.to_string())?,
                 main.is_minimized().map_err(|e| e.to_string())?,
                 pet.is_visible().map_err(|e| e.to_string())?,
                 unsafe { keepwork_startup_smoke_main_intact(native) },
-                unsafe { keepwork_startup_smoke_document_focused(native) }))
-        }).await?;
+                unsafe { keepwork_startup_smoke_document_focused(native) },
+            ))
+        })
+        .await?;
         let (presentation, visible, minimized, pet, intact, focused) = state;
-        if presentation == Presentation::Main && visible && !minimized
+        if presentation == Presentation::Main
+            && visible
+            && !minimized
             && pet == app.state::<Arc<AppCore>>().settings().pet_visible
-            && intact && (!require_focus || focused)
+            && intact
+            && (!require_focus || focused)
         {
             return Ok(());
         }
-        if Instant::now() >= deadline { return Err(format!("Main restore timed out: {state:?}")); }
+        if Instant::now() >= deadline {
+            return Err(format!("Main restore timed out: {state:?}"));
+        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 }
@@ -725,36 +821,53 @@ async fn dock_reopen(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
         core.update_settings(|s| s.pet_visible = true);
         pet_host::ensure_pet_window(app, core, true);
         core.pet.set_expanded(true);
-        let main = app.get_webview_window("main").ok_or("Missing main window")?;
+        let main = app
+            .get_webview_window("main")
+            .ok_or("Missing main window")?;
         if !main.is_visible().map_err(|e| e.to_string())?
             || main.is_minimized().map_err(|e| e.to_string())?
             || core.page_connection.lock().unwrap().presentation() != Presentation::Main
             || !core.settings().pet_visible
         {
-            return Err("A delayed pet show changed the visible main window or saved preference".into());
+            return Err(
+                "A delayed pet show changed the visible main window or saved preference".into(),
+            );
         }
         Ok(())
-    }).await?;
+    })
+    .await?;
     wait_for_restored_main(app, false).await?;
-    println!("{}", json!({"case":"pet-remains-visible-after-main-restore"}));
+    println!(
+        "{}",
+        json!({"case":"pet-remains-visible-after-main-restore"})
+    );
 
     for (pet_enabled, temporary_hide) in [(true, true), (true, false), (false, false)] {
         remote_ui(app, move |_, core| {
             core.update_settings(|s| s.pet_visible = pet_enabled);
             Ok(())
-        }).await?;
+        })
+        .await?;
         native_action(app, 3).await?;
         if pet_enabled {
             // Wait until native minimization actually switched to pet mode.
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if ui(app, |app, _| {
-                    let main = app.get_webview_window("main").ok_or("Missing main window")?;
+                    let main = app
+                        .get_webview_window("main")
+                        .ok_or("Missing main window")?;
                     let pet = app.get_webview_window("pet").ok_or("Missing pet window")?;
                     Ok(!main.is_visible().map_err(|e| e.to_string())?
                         && pet_host::pet_is_active(&pet).map_err(|e| e.to_string())?)
-                }).await? { break; }
-                if Instant::now() >= deadline { return Err("The pet never became clickable".into()); }
+                })
+                .await?
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("The pet never became clickable".into());
+                }
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
         }
@@ -762,7 +875,8 @@ async fn dock_reopen(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
             remote_ui(app, |app, core| {
                 let snapshot = core.pet.set_expanded(true);
                 pet_host::temporarily_hide_pet(app, core, &snapshot["context"], true)
-            }).await?;
+            })
+            .await?;
         }
         for repeat in [false, true] {
             let expected_event = fixture.dock_reopens.load(Ordering::Relaxed) + 1;
@@ -772,12 +886,15 @@ async fn dock_reopen(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let dispatched = ui(app, move |app, _| {
-                    let main = app.get_webview_window("main").ok_or("Missing main window")?;
+                    let main = app
+                        .get_webview_window("main")
+                        .ok_or("Missing main window")?;
                     if !repeat && !pet_enabled && !main.is_minimized().map_err(|e| e.to_string())? {
                         return Ok(false);
                     }
                     Ok(unsafe { keepwork_startup_smoke_dock_reopen(has_visible_windows) })
-                }).await?;
+                })
+                .await?;
                 if dispatched {
                     break;
                 }
@@ -789,13 +906,18 @@ async fn dock_reopen(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
             wait_count(&fixture.dock_reopens, expected_event, "Dock reopen event").await?;
             wait_for_restored_main(app, true).await?;
             if app.state::<Arc<AppCore>>().settings().pet_visible != pet_enabled {
-                return Err(format!("Dock reopen changed the pet setting: pet={pet_enabled}"));
+                return Err(format!(
+                    "Dock reopen changed the pet setting: pet={pet_enabled}"
+                ));
             }
         }
         if fixture.entries.load(Ordering::Relaxed) != entries {
             return Err("Dock reopen reloaded the active document".into());
         }
-        println!("{}", json!({"case":"dock-reopen","petEnabled":pet_enabled,"temporarilyHidden":temporary_hide,"repeatVerified":true}));
+        println!(
+            "{}",
+            json!({"case":"dock-reopen","petEnabled":pet_enabled,"temporarilyHidden":temporary_hide,"repeatVerified":true})
+        );
     }
     Ok(())
 }
@@ -834,9 +956,16 @@ async fn pet_approval(app: &AppHandle, fixture: &FixtureState) -> Result<(), Str
                 .then(shown => {{ if (shown && dialog.open) fetch('/approval-presented'); }});
         }})()"#, token = json!(token), document = json!(DOCUMENT))).map_err(|e| e.to_string())
     }).await?;
-    wait_count(&fixture.approval_presented, 1, "pending pet approval reveal").await?;
+    wait_count(
+        &fixture.approval_presented,
+        1,
+        "pending pet approval reveal",
+    )
+    .await?;
     remote_ui(app, |app, core| {
-        let main = app.get_webview_window("main").ok_or("Missing main window")?;
+        let main = app
+            .get_webview_window("main")
+            .ok_or("Missing main window")?;
         let pet = app.get_webview_window("pet").ok_or("Missing pet window")?;
         let native = main.ns_window().map_err(|e| e.to_string())?;
         if !main.is_visible().map_err(|e| e.to_string())?
@@ -851,13 +980,18 @@ async fn pet_approval(app: &AppHandle, fixture: &FixtureState) -> Result<(), Str
         if super::pet_approval::return_to_pet(app, &main, core, "other-document")? {
             return Err("Another document consumed the screenshot return".into());
         }
-        main.eval("document.querySelector('dialog[open] button').click()").map_err(|e| e.to_string())
-    }).await?;
+        main.eval("document.querySelector('dialog[open] button').click()")
+            .map_err(|e| e.to_string())
+    })
+    .await?;
     wait_count(&fixture.approval_returned, 1, "owned screenshot return").await?;
     remote_ui(app, |app, core| {
-        let main = app.get_webview_window("main").ok_or("Missing main window")?;
+        let main = app
+            .get_webview_window("main")
+            .ok_or("Missing main window")?;
         let pet = app.get_webview_window("pet").ok_or("Missing pet window")?;
-        if main.is_visible().map_err(|e| e.to_string())? || !pet.is_visible().map_err(|e| e.to_string())?
+        if main.is_visible().map_err(|e| e.to_string())?
+            || !pet.is_visible().map_err(|e| e.to_string())?
             || super::pet_approval::return_to_pet(app, &main, core, DOCUMENT)?
         {
             return Err("Screenshot did not return to pet mode exactly once".into());
@@ -866,11 +1000,14 @@ async fn pet_approval(app: &AppHandle, fixture: &FixtureState) -> Result<(), Str
             return Err("Second screenshot did not acquire a temporary presentation".into());
         }
         main_window::show_main_window(app, core);
-        if super::pet_approval::return_to_pet(app, &main, core, DOCUMENT)? || !main.is_visible().map_err(|e| e.to_string())? {
+        if super::pet_approval::return_to_pet(app, &main, core, DOCUMENT)?
+            || !main.is_visible().map_err(|e| e.to_string())?
+        {
             return Err("Stale screenshot return overrode an explicit main-window reopen".into());
         }
         Ok(())
-    }).await?;
+    })
+    .await?;
     if fixture.entries.load(Ordering::Relaxed) != entries {
         return Err("Approval presentation reloaded the document".into());
     }
@@ -881,10 +1018,16 @@ async fn pet_approval(app: &AppHandle, fixture: &FixtureState) -> Result<(), Str
 // Each probe is installed into a fresh, private WKWebView document. The positive
 // path cancels the permission settings dialog and never requests any pixels.
 async fn check_screenshot_bridge(
-    app: &AppHandle, fixture: &FixtureState, authorized: bool,
+    app: &AppHandle,
+    fixture: &FixtureState,
+    authorized: bool,
 ) -> Result<(), String> {
     let prior = fixture.screenshot_checks.load(Ordering::Relaxed);
-    let label = if authorized { "native-screenshot-cancel-with-main-hidden" } else { "native-screenshot-rejects-foreign-credential" };
+    let label = if authorized {
+        "native-screenshot-cancel-with-main-hidden"
+    } else {
+        "native-screenshot-rejects-foreign-credential"
+    };
     remote_ui(app, move |app, core| {
         let main = app.get_webview_window("main").ok_or("Missing main window")?;
         let (token, check) = if authorized {
@@ -922,19 +1065,27 @@ async fn check_screenshot_bridge(
 
 async fn check_direct_main_composer(app: &AppHandle) -> Result<(), String> {
     use crate::remote_voice::ComposerDelivery;
-    let main = app.get_webview_window("main").ok_or("Missing main window")?;
+    let main = app
+        .get_webview_window("main")
+        .ok_or("Missing main window")?;
     ui(app, |app, core| {
         super::host_menu::setup_mac_native_menu(app, core, "zh-CN").map_err(|e| e.to_string())
-    }).await?;
+    })
+    .await?;
     let evaluate = |script: String| {
         let (send, receive) = tokio::sync::oneshot::channel();
         let send = Mutex::new(Some(send));
         let scheduled = main.eval_with_callback(script, move |value| {
-            if let Some(send) = send.lock().unwrap().take() { let _ = send.send(value); }
+            if let Some(send) = send.lock().unwrap().take() {
+                let _ = send.send(value);
+            }
         });
         async move {
             scheduled.map_err(|e| e.to_string())?;
-            let value = tokio::time::timeout(Duration::from_secs(2), receive).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            let value = tokio::time::timeout(Duration::from_secs(2), receive)
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             serde_json::from_str::<Value>(&value).map_err(|e| e.to_string())
         }
     };
@@ -959,47 +1110,74 @@ async fn check_direct_main_composer(app: &AppHandle) -> Result<(), String> {
             voiceMainToolbar.focus();return document.hasFocus()&&document.activeElement===voiceMainToolbar;
         }})()"#)).await? != json!(true) { return Err(format!("Could not prepare direct main {kind} fixture")); }
         for round in 0..3 {
-            let text = if round == 1 { "第二行\n\n  缩进与😀".to_owned() } else { format!("同一对话第{round}段😀") };
-            let reply = super::remote_voice_host::deliver_main_composer_smoke(app, &text)?.ok_or("Main direct delivery unexpectedly unavailable")?;
-            let delivery = tokio::time::timeout(Duration::from_secs(1), reply).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            let text = if round == 1 {
+                "第二行\n\n  缩进与😀".to_owned()
+            } else {
+                format!("同一对话第{round}段😀")
+            };
+            let reply = super::remote_voice_host::deliver_main_composer_smoke(app, &text)?
+                .ok_or("Main direct delivery unexpectedly unavailable")?;
+            let delivery = tokio::time::timeout(Duration::from_secs(1), reply)
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             let delivery = match delivery {
                 Ok(delivery) => delivery,
                 Err(error) => {
                     let metadata = evaluate("({active:document.activeElement?.id,focused:document.hasFocus(),valueLength:chatInput.value.length,modelLength:voiceMain.model.length,events:voiceMain.events})".to_owned()).await?;
-                    return Err(format!("Direct main {kind} rejected round={round}: {error}; {metadata}"));
+                    return Err(format!(
+                        "Direct main {kind} rejected round={round}: {error}; {metadata}"
+                    ));
                 }
             };
             let expected = json!(text);
             let inserted = evaluate(format!("document.activeElement===chatInput && chatInput.value==={expected} && voiceMain.model==={expected} && voiceMain.events.at(-1)?.[0]===true && voiceMain.events.at(-1)?.[1].startsWith('insert')")).await? == json!(true);
             if delivery != ComposerDelivery::Inserted || !inserted {
                 let metadata = evaluate("({active:document.activeElement?.id,focused:document.hasFocus(),valueLength:chatInput.value.length,modelLength:voiceMain.model.length,events:voiceMain.events})".to_owned()).await?;
-                return Err(format!("Direct main {kind} delivery failed round={round}: {delivery:?}, {metadata}"));
+                return Err(format!(
+                    "Direct main {kind} delivery failed round={round}: {delivery:?}, {metadata}"
+                ));
             }
-            let cleared = super::remote_voice_host::clear_main_composer(app, Instant::now(), || true)?;
+            let cleared =
+                super::remote_voice_host::clear_main_composer(app, Instant::now(), || true)?;
             let empty = evaluate("document.activeElement===chatInput && !chatInput.value.trim() && voiceMain.model===chatInput.value && voiceMain.events.at(-1)?.[0]===true && voiceMain.events.at(-1)?.[1].startsWith('delete')".to_owned()).await? == json!(true);
             let modifier_state = unsafe { keepwork_startup_smoke_voice_modifier_state() };
-            println!("{}", json!({"case":"main-direct-positive-ack","kind":kind,"round":round,
-                "accepted":delivery==ComposerDelivery::Inserted,"modelMatches":inserted,"cleared":cleared,"modelEmpty":empty,"modifierState":modifier_state}));
-            if !cleared || !empty || modifier_state != 0 { return Err(format!("Direct main {kind} clear/state regression")); }
+            println!(
+                "{}",
+                json!({"case":"main-direct-positive-ack","kind":kind,"round":round,
+                "accepted":delivery==ComposerDelivery::Inserted,"modelMatches":inserted,"cleared":cleared,"modelEmpty":empty,"modifierState":modifier_state})
+            );
+            if !cleared || !empty || modifier_state != 0 {
+                return Err(format!("Direct main {kind} clear/state regression"));
+            }
         }
     }
-    if evaluate("document.getElementById('voiceMainFixture').remove();true".to_owned()).await? != json!(true) {
+    if evaluate("document.getElementById('voiceMainFixture').remove();true".to_owned()).await?
+        != json!(true)
+    {
         return Err("Could not clean up the direct main fixture".into());
     }
     Ok(())
 }
 
 async fn check_focused_composer_back(app: &AppHandle) -> Result<(), String> {
-    let main = app.get_webview_window("main").ok_or("Missing main window")?;
+    let main = app
+        .get_webview_window("main")
+        .ok_or("Missing main window")?;
     let evaluate = |script: &'static str| {
         let (reply, result) = tokio::sync::oneshot::channel();
         let reply = Mutex::new(Some(reply));
         let scheduled = main.eval_with_callback(script, move |value| {
-            if let Some(reply) = reply.lock().unwrap().take() { let _ = reply.send(value == "true"); }
+            if let Some(reply) = reply.lock().unwrap().take() {
+                let _ = reply.send(value == "true");
+            }
         });
         async move {
             scheduled.map_err(|e| e.to_string())?;
-            tokio::time::timeout(Duration::from_secs(2), result).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+            tokio::time::timeout(Duration::from_secs(2), result)
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
         }
     };
     if !evaluate(r#"(() => {
@@ -1018,26 +1196,49 @@ async fn check_focused_composer_back(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-async fn check_home_windows(app: &AppHandle, enabled: bool, returning_to_main: bool) -> Result<(), String> {
+async fn check_home_windows(
+    app: &AppHandle,
+    enabled: bool,
+    returning_to_main: bool,
+) -> Result<(), String> {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         let actual = ui(app, |app, core| {
-            let main = app.get_webview_window("main").ok_or("Missing main window")?;
+            let main = app
+                .get_webview_window("main")
+                .ok_or("Missing main window")?;
             let pet = app.get_webview_window("pet");
-            let pet_visible = pet.map(|w| w.is_visible()).transpose().map_err(|e| e.to_string())?.unwrap_or(false);
+            let pet_visible = pet
+                .map(|w| w.is_visible())
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(false);
             let minimized = main.is_minimized().map_err(|e| e.to_string())?;
             let main_visible = main.is_visible().map_err(|e| e.to_string())? && !minimized;
             if core.pet_home_overlay.lock().unwrap().is_some() {
-                return Err("Home treated its own chat window as an external overlay target".into());
+                return Err(
+                    "Home treated its own chat window as an external overlay target".into(),
+                );
             }
-            if !unsafe { keepwork_startup_smoke_main_intact(main.ns_window().map_err(|e| e.to_string())?) } {
+            if !unsafe {
+                keepwork_startup_smoke_main_intact(main.ns_window().map_err(|e| e.to_string())?)
+            } {
                 return Err("Home replaced the chat document".into());
             }
-            Ok((main_visible, minimized, pet_visible, core.settings().pet_visible))
-        }).await?;
+            Ok((
+                main_visible,
+                minimized,
+                pet_visible,
+                core.settings().pet_visible,
+            ))
+        })
+        .await?;
         let (main, minimized, pet, setting) = actual;
-        if main == returning_to_main && pet == enabled
-            && (returning_to_main || enabled || minimized) && setting == enabled {
+        if main == returning_to_main
+            && pet == enabled
+            && (returning_to_main || enabled || minimized)
+            && setting == enabled
+        {
             return Ok(());
         }
         if Instant::now() >= until {
@@ -1051,17 +1252,29 @@ async fn check_home_windows(app: &AppHandle, enabled: bool, returning_to_main: b
 async fn zoomed_home(app: &AppHandle, fixture: &FixtureState) -> Result<(), String> {
     let entries = fixture.entries.load(Ordering::Relaxed);
     remote_ui(app, |app, _| {
-        let main = app.get_webview_window("main").ok_or("Missing main window")?;
+        let main = app
+            .get_webview_window("main")
+            .ok_or("Missing main window")?;
         main.maximize().map_err(|e| e.to_string())?;
         main.set_focus().map_err(|e| e.to_string())
-    }).await?;
+    })
+    .await?;
     let until = Instant::now() + Duration::from_secs(4);
     loop {
         if ui(app, |app, _| {
-            let main = app.get_webview_window("main").ok_or("Missing main window")?;
-            Ok(main.is_focused().map_err(|e| e.to_string())? && main.is_maximized().map_err(|e| e.to_string())?)
-        }).await? { break; }
-        if Instant::now() >= until { return Err("The isolated zoomed main could not take focus".into()); }
+            let main = app
+                .get_webview_window("main")
+                .ok_or("Missing main window")?;
+            Ok(main.is_focused().map_err(|e| e.to_string())?
+                && main.is_maximized().map_err(|e| e.to_string())?)
+        })
+        .await?
+        {
+            break;
+        }
+        if Instant::now() >= until {
+            return Err("The isolated zoomed main could not take focus".into());
+        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     check_direct_main_composer(app).await?;
@@ -1070,41 +1283,65 @@ async fn zoomed_home(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
         remote_ui(app, move |_, core| {
             core.update_settings(|s| s.pet_visible = enabled);
             Ok(())
-        }).await?;
+        })
+        .await?;
         for returning_to_main in [false, true] {
             remote_ui(app, |app, _| {
                 main_window::toggle_remote_home(app);
                 Ok(())
-            }).await?;
+            })
+            .await?;
             check_home_windows(app, enabled, returning_to_main).await?;
         }
-        println!("{}", json!({"case":"zoomed-main-home-shared","petEnabled":enabled}));
+        println!(
+            "{}",
+            json!({"case":"zoomed-main-home-shared","petEnabled":enabled})
+        );
     }
     remote_ui(app, |app, _| {
-        app.get_webview_window("main").ok_or("Missing main window")?
-            .set_fullscreen(true).map_err(|e| e.to_string())
-    }).await?;
+        app.get_webview_window("main")
+            .ok_or("Missing main window")?
+            .set_fullscreen(true)
+            .map_err(|e| e.to_string())
+    })
+    .await?;
     let until = Instant::now() + Duration::from_secs(6);
     loop {
         if ui(app, |app, _| {
-            let main = app.get_webview_window("main").ok_or("Missing main window")?;
-            Ok(main.is_fullscreen().map_err(|e| e.to_string())? && main.is_focused().map_err(|e| e.to_string())?)
-        }).await? { break; }
-        if Instant::now() >= until { return Err("Cannot enter native full-screen chat".into()); }
+            let main = app
+                .get_webview_window("main")
+                .ok_or("Missing main window")?;
+            Ok(main.is_fullscreen().map_err(|e| e.to_string())?
+                && main.is_focused().map_err(|e| e.to_string())?)
+        })
+        .await?
+        {
+            break;
+        }
+        if Instant::now() >= until {
+            return Err("Cannot enter native full-screen chat".into());
+        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     remote_ui(app, |app, _| {
         main_window::toggle_remote_home(app);
         Ok(())
-    }).await?;
+    })
+    .await?;
     check_home_windows(app, true, false).await?;
     remote_ui(app, |app, core| {
         main_window::show_main_window(app, core);
         Ok(())
-    }).await?;
+    })
+    .await?;
     check_home_windows(app, true, true).await?;
-    println!("{}", json!({"case":"native-fullscreen-home-and-open-shared"}));
-    if fixture.entries.load(Ordering::Relaxed) != entries { return Err("Home reloaded the retained main document".into()); }
+    println!(
+        "{}",
+        json!({"case":"native-fullscreen-home-and-open-shared"})
+    );
+    if fixture.entries.load(Ordering::Relaxed) != entries {
+        return Err("Home reloaded the retained main document".into());
+    }
     println!("startup-smoke: OK (real zoomed Tauri main, remote Home dispatch)");
     Ok(())
 }
@@ -1118,8 +1355,12 @@ async fn wait_for_pet_focus(
     let mut settled = None;
     loop {
         let state = ui(app, |app, core| {
-            let main = app.get_webview_window("main").ok_or("Missing main window")?;
-            let target = app.get_webview_window("focus-target").ok_or("Missing focus target")?;
+            let main = app
+                .get_webview_window("main")
+                .ok_or("Missing main window")?;
+            let target = app
+                .get_webview_window("focus-target")
+                .ok_or("Missing focus target")?;
             let pet = app.get_webview_window("pet");
             let native = main.ns_window().map_err(|e| e.to_string())?;
             if !main.is_visible().map_err(|e| e.to_string())?
@@ -1132,10 +1373,15 @@ async fn wait_for_pet_focus(
             Ok((
                 main.is_focused().map_err(|e| e.to_string())?,
                 target.is_focused().map_err(|e| e.to_string())?,
-                pet.as_ref().map_or(Ok(false), |pet| pet.is_visible()).map_err(|e| e.to_string())?,
-                pet.as_ref().map_or(Ok(false), |pet| pet.is_focused()).map_err(|e| e.to_string())?,
+                pet.as_ref()
+                    .map_or(Ok(false), |pet| pet.is_visible())
+                    .map_err(|e| e.to_string())?,
+                pet.as_ref()
+                    .map_or(Ok(false), |pet| pet.is_focused())
+                    .map_err(|e| e.to_string())?,
             ))
-        }).await?;
+        })
+        .await?;
         if state == (main_focused, !main_focused, pet_visible, false) {
             // Check the settled state after the deferred focus handler has run.
             if settled.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250) {
@@ -1156,7 +1402,9 @@ async fn wait_for_pet_focus(
 
 async fn exercise_pet_focus(app: &AppHandle) -> Result<(), String> {
     ui(app, |app, _| {
-        let url = "about:blank".parse::<url::Url>().map_err(|e| e.to_string())?;
+        let url = "about:blank"
+            .parse::<url::Url>()
+            .map_err(|e| e.to_string())?;
         WebviewWindowBuilder::new(app, "focus-target", WebviewUrl::External(url))
             .title("Isolated focus target")
             .inner_size(360.0, 240.0)
@@ -1165,22 +1413,35 @@ async fn exercise_pet_focus(app: &AppHandle) -> Result<(), String> {
             .build()
             .map(|_| ())
             .map_err(|e| e.to_string())
-    }).await?;
+    })
+    .await?;
     wait_for_pet_focus(app, true, false).await?;
     for enabled in [true, true, false] {
         ui(app, move |app, core| {
             core.update_settings(|settings| settings.pet_visible = enabled);
             pet_host::sync_pet_visibility(app, core);
-            let target = app.get_webview_window("focus-target").ok_or("Missing focus target")?;
-            target.show().and_then(|_| target.set_focus()).map_err(|e| e.to_string())
-        }).await?;
+            let target = app
+                .get_webview_window("focus-target")
+                .ok_or("Missing focus target")?;
+            target
+                .show()
+                .and_then(|_| target.set_focus())
+                .map_err(|e| e.to_string())
+        })
+        .await?;
         wait_for_pet_focus(app, false, enabled).await?;
         ui(app, |app, _| {
-            app.get_webview_window("main").ok_or("Missing main window")?
-                .set_focus().map_err(|e| e.to_string())
-        }).await?;
+            app.get_webview_window("main")
+                .ok_or("Missing main window")?
+                .set_focus()
+                .map_err(|e| e.to_string())
+        })
+        .await?;
         wait_for_pet_focus(app, true, enabled).await?;
-        println!("{}", json!({"case": "main-window-focus-pet", "petEnabled": enabled}));
+        println!(
+            "{}",
+            json!({"case": "main-window-focus-pet", "petEnabled": enabled})
+        );
     }
     // A remote Back hides the pet without clearing the preference. Switching
     // away keeps it hidden; only a return to the chat shows it again.
@@ -1188,27 +1449,41 @@ async fn exercise_pet_focus(app: &AppHandle) -> Result<(), String> {
         core.update_settings(|settings| settings.pet_visible = true);
         pet_host::sync_pet_visibility(app, core);
         Ok(())
-    }).await?;
+    })
+    .await?;
     wait_for_pet_focus(app, true, true).await?;
-    for (main_focused, pet_visible) in [(false, false), (true, true), (false, false), (true, true)] {
+    for (main_focused, pet_visible) in [(false, false), (true, true), (false, false), (true, true)]
+    {
         if !main_focused {
             ui(app, |app, core| {
                 let snapshot = core.pet.set_expanded(true);
                 pet_host::temporarily_hide_pet(app, core, &snapshot["context"], true)
-            }).await?;
+            })
+            .await?;
         }
         ui(app, move |app, _| {
             if main_focused {
-                app.get_webview_window("main").ok_or("Missing main window")?
-                    .set_focus().map_err(|e| e.to_string())
+                app.get_webview_window("main")
+                    .ok_or("Missing main window")?
+                    .set_focus()
+                    .map_err(|e| e.to_string())
             } else {
-                let target = app.get_webview_window("focus-target").ok_or("Missing focus target")?;
-                target.show().and_then(|_| target.set_focus()).map_err(|e| e.to_string())
+                let target = app
+                    .get_webview_window("focus-target")
+                    .ok_or("Missing focus target")?;
+                target
+                    .show()
+                    .and_then(|_| target.set_focus())
+                    .map_err(|e| e.to_string())
             }
-        }).await?;
+        })
+        .await?;
         wait_for_pet_focus(app, main_focused, pet_visible).await?;
     }
-    println!("{}", json!({"case": "main-window-focus-restores-hidden-pet"}));
+    println!(
+        "{}",
+        json!({"case": "main-window-focus-restores-hidden-pet"})
+    );
     println!("startup-smoke: OK (real AppKit window focus + desktop pet)");
     Ok(())
 }
@@ -1256,28 +1531,55 @@ async fn exercise(
     loading_stays_hidden(&app, &fixture, "foreground-loading-shell-hidden").await?;
     let styles = fixture.styles_started.load(Ordering::Relaxed);
     fixture.ready.store(true, Ordering::Relaxed);
-    wait_count(&fixture.styles_started, styles + 1, "critical first-screen stylesheet request").await?;
+    wait_count(
+        &fixture.styles_started,
+        styles + 1,
+        "critical first-screen stylesheet request",
+    )
+    .await?;
     ui(&app, move |app, _| {
-        let main = app.get_webview_window("main").ok_or("Missing main window")?;
+        let main = app
+            .get_webview_window("main")
+            .ok_or("Missing main window")?;
         if main.is_visible().map_err(|e| e.to_string())? {
             return Err("The first-screen marker exposed an unstyled workspace".into());
         }
         Ok(())
-    }).await?;
+    })
+    .await?;
     if fixture.styles_finished.load(Ordering::Relaxed) != styles {
-        return Err("The delayed stylesheet finished before pending-style visibility was observed".into());
+        return Err(
+            "The delayed stylesheet finished before pending-style visibility was observed".into(),
+        );
     }
-    wait_view(&app, "first-screen-marker-awaits-css", Phase::Connecting, false, None, 2).await?;
+    wait_view(
+        &app,
+        "first-screen-marker-awaits-css",
+        Phase::Connecting,
+        false,
+        None,
+        2,
+    )
+    .await?;
     wait_view(&app, "foreground-ready", Phase::Ready, true, Some(false), 8).await?;
 
-    if pet_focus { return exercise_pet_focus(&app).await; }
-    if home_overlay { return zoomed_home(&app, &fixture).await; }
+    if pet_focus {
+        return exercise_pet_focus(&app).await;
+    }
+    if home_overlay {
+        return zoomed_home(&app, &fixture).await;
+    }
 
     let card_url = ui(&app, |app, core| {
-        let main = app.get_webview_window("main").ok_or("Missing main window")?;
-        let entry = main_window::current_entry_url(core).parse::<url::Url>().map_err(|e| e.to_string())?;
+        let main = app
+            .get_webview_window("main")
+            .ok_or("Missing main window")?;
+        let entry = main_window::current_entry_url(core)
+            .parse::<url::Url>()
+            .map_err(|e| e.to_string())?;
         let card = entry.join(STUDENT_CARD).map_err(|e| e.to_string())?;
-        main.eval(format!(r#"(() => {{
+        main.eval(format!(
+            r#"(() => {{
             const frame = document.createElement('iframe');
             document.body.append(frame);
             const card = frame.contentDocument.createElement('a');
@@ -1286,15 +1588,26 @@ async fn exercise(
             card.rel = 'noopener';
             frame.contentDocument.body.append(card);
             card.click();
-        }})()"#, json!(card.as_str()))).map_err(|e| e.to_string())?;
+        }})()"#,
+            json!(card.as_str())
+        ))
+        .map_err(|e| e.to_string())?;
         Ok(card.to_string())
-    }).await?;
+    })
+    .await?;
     wait_count(&fixture.popup_callbacks, 1, "student card popup").await?;
     if fixture.external_popups.lock().unwrap().as_slice() != [card_url] {
         return Err("The student card did not reach the system-browser opener exactly once with its lesson intact".into());
     }
-    wait_view(&app, "student-card-retains-chat", Phase::Ready, true, Some(false), 2).await?;
-
+    wait_view(
+        &app,
+        "student-card-retains-chat",
+        Phase::Ready,
+        true,
+        Some(false),
+        2,
+    )
+    .await?;
 
     reload(&app, &fixture, false).await?;
     wait_view(
@@ -1315,7 +1628,15 @@ async fn exercise(
         Ok(())
     })
     .await?;
-    wait_view(&app, "background-ready-wake", Phase::Ready, true, Some(false), 8).await?;
+    wait_view(
+        &app,
+        "background-ready-wake",
+        Phase::Ready,
+        true,
+        Some(false),
+        8,
+    )
+    .await?;
 
     for (action, label) in [(0, "native-close"), (1, "native-escape")] {
         reload(&app, &fixture, true).await?;
@@ -1394,10 +1715,26 @@ async fn exercise(
     let entries = fixture.entries.load(Ordering::Relaxed);
     native_action(&app, 2).await?;
     wait_count(&fixture.entries, entries + 1, "native retry navigation").await?;
-    wait_view(&app, "native-retry-pending", Phase::Connecting, false, None, 8).await?;
+    wait_view(
+        &app,
+        "native-retry-pending",
+        Phase::Connecting,
+        false,
+        None,
+        8,
+    )
+    .await?;
     loading_stays_hidden(&app, &fixture, "native-retry-loading-shell-hidden").await?;
     fixture.ready.store(true, Ordering::Relaxed);
-    wait_view(&app, "native-retry-ready", Phase::Ready, true, Some(false), 8).await?;
+    wait_view(
+        &app,
+        "native-retry-ready",
+        Phase::Ready,
+        true,
+        Some(false),
+        8,
+    )
+    .await?;
     minimize_to_pet(&app, &fixture).await?;
     dock_reopen(&app, &fixture).await?;
     pet_approval(&app, &fixture).await?;
@@ -1485,7 +1822,11 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
             ])
             .setup(move |app| {
                 let handle = app.handle().clone();
-                handle.set_activation_policy(if foreground { tauri::ActivationPolicy::Regular } else { tauri::ActivationPolicy::Accessory })?;
+                handle.set_activation_policy(if foreground {
+                    tauri::ActivationPolicy::Regular
+                } else {
+                    tauri::ActivationPolicy::Accessory
+                })?;
                 if !foreground && !unsafe { keepwork_startup_smoke_passive_application() } {
                     return Err("Cannot suppress activation for isolated smoke".into());
                 }
@@ -1495,41 +1836,50 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                 let popup_entry = allowed_entry.clone();
                 let popup_state = state.clone();
                 let card = url::Url::parse(&allowed_entry)?.join(STUDENT_CARD)?;
-                let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(shell.parse()?))
-                    .title("Isolated native startup smoke")
-                    .inner_size(640.0, 480.0)
-                    .visible(false)
-                    .focused(false)
-                    .incognito(true)
-                    .data_directory(profile.join("webview"))
-                    .background_throttling(
-                        tauri::utils::config::BackgroundThrottlingPolicy::Disabled,
-                    )
-                    .initialization_script(&script)
-                    .on_navigation(move |url| {
-                        url.as_str() == allowed_shell || url.as_str() == allowed_entry || *url == card || url.as_str() == "about:blank"
-                    })
-                    .on_new_window(move |url, _| {
-                        use tauri::webview::NewWindowResponse;
-                        let result = super::startup::handle_new_window(&url, Some(&popup_entry), |raw| {
-                            let valid = crate::security::external_url(raw).ok_or("Invalid external URL")?;
-                            popup_state.external_popups.lock().unwrap().push(valid);
-                            Ok(())
-                        });
-                        if !matches!(result, NewWindowResponse::Deny) {
-                            popup_state.unexpected.fetch_add(1, Ordering::Relaxed);
-                        }
-                        popup_state.popup_callbacks.fetch_add(1, Ordering::Relaxed);
-                        NewWindowResponse::Deny
-                    })
-                    .on_page_load(move |_, payload| {
-                        main_window::handle_main_page_load(
-                            payload.event(),
-                            &page_core.terminals,
-                            &page_core.pet,
-                        );
-                    })
-                    .build()?;
+                let main =
+                    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(shell.parse()?))
+                        .title("Isolated native startup smoke")
+                        .inner_size(640.0, 480.0)
+                        .visible(false)
+                        .focused(false)
+                        .incognito(true)
+                        .data_directory(profile.join("webview"))
+                        .background_throttling(
+                            tauri::utils::config::BackgroundThrottlingPolicy::Disabled,
+                        )
+                        .initialization_script(&script)
+                        .on_navigation(move |url| {
+                            url.as_str() == allowed_shell
+                                || url.as_str() == allowed_entry
+                                || *url == card
+                                || url.as_str() == "about:blank"
+                        })
+                        .on_new_window(move |url, _| {
+                            use tauri::webview::NewWindowResponse;
+                            let result = super::startup::handle_new_window(
+                                &url,
+                                Some(&popup_entry),
+                                |raw| {
+                                    let valid = crate::security::external_url(raw)
+                                        .ok_or("Invalid external URL")?;
+                                    popup_state.external_popups.lock().unwrap().push(valid);
+                                    Ok(())
+                                },
+                            );
+                            if !matches!(result, NewWindowResponse::Deny) {
+                                popup_state.unexpected.fetch_add(1, Ordering::Relaxed);
+                            }
+                            popup_state.popup_callbacks.fetch_add(1, Ordering::Relaxed);
+                            NewWindowResponse::Deny
+                        })
+                        .on_page_load(move |_, payload| {
+                            main_window::handle_main_page_load(
+                                payload.event(),
+                                &page_core.terminals,
+                                &page_core.pet,
+                            );
+                        })
+                        .build()?;
                 super::pet_approval::observe_main(&main, Arc::clone(&setup_core));
                 main_window::observe_main_minimize(&main)?;
                 main.set_focusable(foreground)?;
@@ -1540,14 +1890,18 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                 }
                 let callback_app = handle.clone();
                 let callback_core = setup_core.clone();
-                native_startup::install(&handle, tauri::Theme::Light, move |action| match action {
-                    native_startup::Action::Retry => {
-                        main_window::reload_main_window(&callback_app, &callback_core)
-                    }
-                    native_startup::Action::Hide => {
-                        main_window::hide_main_window(&callback_app, &callback_core)
-                    }
-                })?;
+                native_startup::install(
+                    &handle,
+                    tauri::Theme::Light,
+                    move |action| match action {
+                        native_startup::Action::Retry => {
+                            main_window::reload_main_window(&callback_app, &callback_core)
+                        }
+                        native_startup::Action::Hide => {
+                            main_window::hide_main_window(&callback_app, &callback_core)
+                        }
+                    },
+                )?;
                 let close_app = handle.clone();
                 let close_core = setup_core.clone();
                 main.on_window_event(move |event| {
@@ -1574,13 +1928,14 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                 main_window::sync_window_presentation(&handle, false);
                 let test_app = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let code = match exercise(test_app.clone(), state, home_overlay, pet_focus).await {
-                        Ok(()) => 0,
-                        Err(error) => {
-                            eprintln!("startup-smoke: FAILED: {error}");
-                            1
-                        }
-                    };
+                    let code =
+                        match exercise(test_app.clone(), state, home_overlay, pet_focus).await {
+                            Ok(()) => 0,
+                            Err(error) => {
+                                eprintln!("startup-smoke: FAILED: {error}");
+                                1
+                            }
+                        };
                     setup_exit.store(code, Ordering::Relaxed);
                     test_app
                         .state::<Arc<AppCore>>()
@@ -1603,7 +1958,9 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
         Ok(if code == 0 { returned } else { code })
     })();
     done.store(true, Ordering::Relaxed);
-    unsafe { keepwork_startup_smoke_restore_application(); }
+    unsafe {
+        keepwork_startup_smoke_restore_application();
+    }
     match result {
         Ok(code) => code,
         Err(error) => {

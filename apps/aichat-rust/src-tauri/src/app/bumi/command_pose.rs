@@ -105,7 +105,10 @@ mod tests {
             emit(pose);
         }
         let mut reconnected = DriveEstimate::default();
-        reconnected.written(&frame(remote_motion_command(Motion::TurnLeft)).unwrap(), now);
+        reconnected.written(
+            &frame(remote_motion_command(Motion::TurnLeft)).unwrap(),
+            now,
+        );
         emit(reconnected.sample(now + Duration::from_millis(250)));
     }
 

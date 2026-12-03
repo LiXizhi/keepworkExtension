@@ -131,6 +131,8 @@ test("voice settings explain cloud processing and expose only native device cont
   assert.match(html, /remote-control\.png/);
   assert.match(html, /蓝牙配对模式/);
   assert.match(html, /同时长按主页键（小房子图标）\+ 菜单键（三条横线图标）3～5 秒/);
+  // RC003 has no indicator light: never tell the user to watch for one.
+  assert.doesNotMatch(html, /指示灯|闪/);
   assert.doesNotMatch(html, /≡ 和 TV|菜单键和 TV 键/);
   assert.ok(fs.existsSync(path.join(appRoot, "src/assets/remote-control.png")));
 });

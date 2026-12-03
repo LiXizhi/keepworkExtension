@@ -13,14 +13,26 @@ pub(super) struct AutoPolicy {
 
 impl AutoPolicy {
     pub fn ticket(&self, enabled: bool, running: bool) -> Option<u64> {
-        (enabled && !running && !self.asleep() && !self.suppressed && !self.blocked && !self.shutdown)
+        (enabled
+            && !running
+            && !self.asleep()
+            && !self.suppressed
+            && !self.blocked
+            && !self.shutdown)
             .then_some(self.revision)
     }
     pub fn accepts(&self, ticket: u64, enabled: bool, running: bool) -> bool {
         self.ticket(enabled, running) == Some(ticket)
     }
-    pub fn request_bluetooth(&mut self, ticket: u64, enabled: bool, running: bool, foreground: bool) -> bool {
-        if !foreground || self.bluetooth_prompt_requested || !self.accepts(ticket, enabled, running) {
+    pub fn request_bluetooth(
+        &mut self,
+        ticket: u64,
+        enabled: bool,
+        running: bool,
+        foreground: bool,
+    ) -> bool {
+        if !foreground || self.bluetooth_prompt_requested || !self.accepts(ticket, enabled, running)
+        {
             return false;
         }
         self.bluetooth_prompt_requested = true;
@@ -33,7 +45,9 @@ impl AutoPolicy {
         self.revision = self.revision.wrapping_add(1);
     }
     pub fn power_changed(&mut self, sleeping: bool) -> bool {
-        if self.shutdown || self.sleeping == Some(sleeping) { return false; }
+        if self.shutdown || self.sleeping == Some(sleeping) {
+            return false;
+        }
         self.sleeping = Some(sleeping);
         self.revision = self.revision.wrapping_add(1);
         true
@@ -89,7 +103,9 @@ mod tests {
                 0 => policy.pause(),
                 1 => policy.block(),
                 2 => policy.close(),
-                3 => { policy.power_changed(true); },
+                3 => {
+                    policy.power_changed(true);
+                }
                 _ => policy.explicit_start(),
             }
             assert!(!policy.request_bluetooth(ticket, true, false, true));

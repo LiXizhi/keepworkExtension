@@ -45,7 +45,9 @@ pub extern "C" fn keepwork_remote_dialogue_ok_edge(down: bool) -> bool {
         OK_PRESSED.store(true, Ordering::Release);
         true
     } else {
-        extern "C" { fn keepwork_pet_queue_ok(device_epoch: u64) -> bool; }
+        extern "C" {
+            fn keepwork_pet_queue_ok(device_epoch: u64) -> bool;
+        }
         unsafe { keepwork_pet_queue_ok(DEVICE_EPOCH.load(Ordering::Acquire)) }
     };
     OK_EDGE.store(if consumed { CONSUMED } else { NATIVE }, Ordering::Release);
@@ -53,8 +55,11 @@ pub extern "C" fn keepwork_remote_dialogue_ok_edge(down: bool) -> bool {
 }
 #[cfg(target_os = "macos")]
 pub(crate) fn pet_ok_current(device_epoch: u64) -> bool {
-    extern "C" { fn keepwork_voice_input_modifiers() -> bool; }
-    DEVICE_EPOCH.load(Ordering::Acquire) == device_epoch && !CONTROLS.load(Ordering::Acquire)
+    extern "C" {
+        fn keepwork_voice_input_modifiers() -> bool;
+    }
+    DEVICE_EPOCH.load(Ordering::Acquire) == device_epoch
+        && !CONTROLS.load(Ordering::Acquire)
         && !DEMO_MODE.load(Ordering::Acquire)
         && !unsafe { keepwork_voice_input_modifiers() }
 }

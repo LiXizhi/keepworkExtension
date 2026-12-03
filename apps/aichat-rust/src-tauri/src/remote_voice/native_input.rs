@@ -47,7 +47,11 @@ pub(crate) fn clear_current(
     if !enabled.load(Ordering::Acquire) {
         return Ok(Delivery::Cancelled);
     }
-    Ok(if backend.clear()? { Delivery::Cleared } else { Delivery::NotEditable })
+    Ok(if backend.clear()? {
+        Delivery::Cleared
+    } else {
+        Delivery::NotEditable
+    })
 }
 
 pub(crate) fn deliver_current(
@@ -404,6 +408,17 @@ mod platform {
     unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && lparam != 0 {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            #[cfg(feature = "tv-probe")]
+            if kb.vkCode == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_OEM_3 as u32 {
+                println!(
+                    "TV HOOK ENTRY code={code} wparam=0x{wparam:x} flags=0x{:x} stamp={} scan=0x{:x} guard={} thread={}",
+                    kb.flags,
+                    kb.time,
+                    kb.scanCode,
+                    MENU_GUARD.load(Ordering::Acquire),
+                    GetCurrentThreadId(),
+                );
+            }
             if RESERVED.load(Ordering::Acquire) && kb.vkCode == VK_F5 as u32 {
                 return 1;
             }
@@ -418,11 +433,30 @@ mod platform {
                 if vk == VK_BROWSER_BACK && super::super::home_windows::has_unique_remote() {
                     return 1;
                 }
+                #[cfg(feature = "tv-probe")]
+                let started = std::time::Instant::now();
                 let suppress = if kb.flags & LLKHF_UP != 0 {
                     super::super::home_windows::take_key_keyup_suppression(vk)
                 } else {
-                    super::super::home_windows::should_suppress_key_keydown(vk)
+                    super::super::home_windows::should_suppress_key_keydown(
+                        vk,
+                        kb.time,
+                        kb.scanCode,
+                    )
                 };
+                #[cfg(feature = "tv-probe")]
+                if vk == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_OEM_3 {
+                    println!(
+                        "TV HOOK wparam=0x{wparam:x} flags=0x{:x} stamp={} scan=0x{:x} unique={} suppress={} elapsed_us={} thread={}",
+                        kb.flags,
+                        kb.time,
+                        kb.scanCode,
+                        super::super::home_windows::has_unique_remote(),
+                        suppress,
+                        started.elapsed().as_micros(),
+                        GetCurrentThreadId(),
+                    );
+                }
                 if suppress {
                     return 1;
                 }
@@ -487,9 +521,23 @@ mod platform {
                     RESERVED.store(true, Ordering::Release);
                 }
                 let _ = sender.send(Ok(GetCurrentThreadId()));
-                while !cancel_thread.load(Ordering::Acquire)
-                    && GetMessageW(&mut message, null_mut(), 0, 0) > 0
-                {}
+                #[cfg(feature = "tv-probe")]
+                println!(
+                    "TV HOOK READY handle={} module={} thread={}",
+                    hook as usize,
+                    GetModuleHandleW(null()) as usize,
+                    GetCurrentThreadId(),
+                );
+                while !cancel_thread.load(Ordering::Acquire) {
+                    let result = GetMessageW(&mut message, null_mut(), 0, 0);
+                    #[cfg(feature = "tv-probe")]
+                    println!("TV HOOK MESSAGE result={result} message=0x{:x}", message.message);
+                    if result <= 0 {
+                        break;
+                    }
+                }
+                #[cfg(feature = "tv-probe")]
+                println!("TV HOOK EXIT thread={}", GetCurrentThreadId());
                 RESERVED.store(false, Ordering::Release);
                 MENU_GUARD.store(false, Ordering::Release);
                 UnhookWindowsHookEx(hook);
@@ -658,16 +706,40 @@ mod platform {
             Ok(())
         }
         pub fn clear(&self) -> Result<bool, String> {
-            if !editable_focus() { return Ok(false); }
-            if self.modifiers_down() { return Err("请先松开修饰键，再清空输入框。".into()); }
+            if !editable_focus() {
+                return Ok(false);
+            }
+            if self.modifiers_down() {
+                return Err("请先松开修饰键，再清空输入框。".into());
+            }
             let keys = [
-                keyboard_event(VK_CONTROL, false), keyboard_event(b'A' as u16, false),
-                keyboard_event(b'A' as u16, true), keyboard_event(VK_CONTROL, true),
-                keyboard_event(VK_BACK, false), keyboard_event(VK_BACK, true),
+                keyboard_event(VK_CONTROL, false),
+                keyboard_event(b'A' as u16, false),
+                keyboard_event(b'A' as u16, true),
+                keyboard_event(VK_CONTROL, true),
+                keyboard_event(VK_BACK, false),
+                keyboard_event(VK_BACK, true),
             ];
-            if unsafe { SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<INPUT>() as i32) } != keys.len() as u32 {
-                let releases = [keyboard_event(b'A' as u16, true), keyboard_event(VK_CONTROL, true), keyboard_event(VK_BACK, true)];
-                unsafe { SendInput(releases.len() as u32, releases.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
+            if unsafe {
+                SendInput(
+                    keys.len() as u32,
+                    keys.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                )
+            } != keys.len() as u32
+            {
+                let releases = [
+                    keyboard_event(b'A' as u16, true),
+                    keyboard_event(VK_CONTROL, true),
+                    keyboard_event(VK_BACK, true),
+                ];
+                unsafe {
+                    SendInput(
+                        releases.len() as u32,
+                        releases.as_ptr(),
+                        std::mem::size_of::<INPUT>() as i32,
+                    );
+                }
                 return Err("系统未完整接收清空按键，结果未知；不会自动重试".into());
             }
             Ok(true)
@@ -742,8 +814,7 @@ mod platform {
             };
             let focus_class = window_class_name(info.hwndFocus);
             let fg_class = window_class_name(foreground);
-            let is_chromium =
-                focus_class.starts_with("Chrome_") || fg_class.starts_with("Chrome_");
+            let is_chromium = focus_class.starts_with("Chrome_") || fg_class.starts_with("Chrome_");
             let is_richedit = focus_class.to_ascii_lowercase().contains("richedit");
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
                 return false;
@@ -947,13 +1018,19 @@ mod tests {
         }
         fn submit(&self) -> Result<(), String> {
             self.submit_attempts.set(self.submit_attempts.get() + 1);
-            self.submitted_to.borrow_mut().push(self.current_focus.get());
-            if self.submit_error { return Err("uncertain native submit".into()); }
+            self.submitted_to
+                .borrow_mut()
+                .push(self.current_focus.get());
+            if self.submit_error {
+                return Err("uncertain native submit".into());
+            }
             Ok(())
         }
         fn clear(&self) -> Result<bool, String> {
             self.clear_attempts.set(self.clear_attempts.get() + 1);
-            if self.clear_error { return Err("uncertain native clear".into()); }
+            if self.clear_error {
+                return Err("uncertain native clear".into());
+            }
             Ok(self.editable.get())
         }
     }
@@ -1075,6 +1152,8 @@ mod tests {
 
     #[test]
     fn a_stopped_native_instance_has_no_system_side_effects() {
+        #[cfg(windows)]
+        let _guard = super::super::home_windows::suppression_test();
         #[cfg(any(target_os = "macos", windows))]
         {
             let input = NativeInput::new().unwrap();
@@ -1092,14 +1171,30 @@ mod tests {
     }
 
     #[test]
-    fn exact_send_command_with_only_allowed_terminal_punctuation_submits_once_without_copy_or_paste() {
-        for command in ["发送提示词", " 发送提示词 \n", "\u{3000}发送提示词。\u{3000}",
-            "发送提示词．", "发送提示词.", "发送提示词！", "发送提示词!", "发送提示词？", "发送提示词?",
-            "发送提示词？！", "发送提示词...", "发送提示词 。 \n"] {
+    fn exact_send_command_with_only_allowed_terminal_punctuation_submits_once_without_copy_or_paste(
+    ) {
+        for command in [
+            "发送提示词",
+            " 发送提示词 \n",
+            "\u{3000}发送提示词。\u{3000}",
+            "发送提示词．",
+            "发送提示词.",
+            "发送提示词！",
+            "发送提示词!",
+            "发送提示词？",
+            "发送提示词?",
+            "发送提示词？！",
+            "发送提示词...",
+            "发送提示词 。 \n",
+        ] {
             let enabled = AtomicBool::new(true);
             let backend = FakeBackend::new(&enabled);
             backend.current_focus.set(3);
-            assert_eq!(deliver_current(&enabled, &backend, command).unwrap(), Delivery::Submitted, "{command:?}");
+            assert_eq!(
+                deliver_current(&enabled, &backend, command).unwrap(),
+                Delivery::Submitted,
+                "{command:?}"
+            );
             assert!(backend.clipboard.borrow().is_empty());
             assert_eq!(backend.paste_attempts.get(), 0);
             assert_eq!(backend.submit_attempts.get(), 1);
@@ -1112,20 +1207,42 @@ mod tests {
         for text in ["发送提示词。", "清除提示词"] {
             let enabled = AtomicBool::new(true);
             let backend = FakeBackend::new(&enabled);
-            assert_eq!(deliver_transcript(&enabled, &backend, text, false).unwrap(), Delivery::Pasted);
+            assert_eq!(
+                deliver_transcript(&enabled, &backend, text, false).unwrap(),
+                Delivery::Pasted
+            );
             assert_eq!(backend.paste_attempts.get(), 1);
             assert_eq!(&*backend.clipboard.borrow(), &[text]);
         }
     }
 
     #[test]
-    fn embedded_command_quotes_internal_spaces_and_nonterminal_punctuation_remain_plain_dictation() {
-        for text in ["不要发送提示词", "请把发送提示词写下来", "发送提示词以后再修改", "发送 提示词",
-            "。发送提示词", "“发送提示词”", "\"发送提示词\"", "发送提示词…", "发送提示词，",
-            "发送提示词,", "发送提示词；", "发送提示词;", "发送提示词：", "发送提示词:", "发送提示词\n再修改"] {
+    fn embedded_command_quotes_internal_spaces_and_nonterminal_punctuation_remain_plain_dictation()
+    {
+        for text in [
+            "不要发送提示词",
+            "请把发送提示词写下来",
+            "发送提示词以后再修改",
+            "发送 提示词",
+            "。发送提示词",
+            "“发送提示词”",
+            "\"发送提示词\"",
+            "发送提示词…",
+            "发送提示词，",
+            "发送提示词,",
+            "发送提示词；",
+            "发送提示词;",
+            "发送提示词：",
+            "发送提示词:",
+            "发送提示词\n再修改",
+        ] {
             let enabled = AtomicBool::new(true);
             let backend = FakeBackend::new(&enabled);
-            assert_eq!(deliver_current(&enabled, &backend, text).unwrap(), Delivery::Pasted, "{text:?}");
+            assert_eq!(
+                deliver_current(&enabled, &backend, text).unwrap(),
+                Delivery::Pasted,
+                "{text:?}"
+            );
             assert_eq!(&*backend.clipboard.borrow(), &[text]);
             assert_eq!(backend.paste_attempts.get(), 1);
             assert_eq!(backend.submit_attempts.get(), 0);
@@ -1136,7 +1253,10 @@ mod tests {
     fn stopped_invalid_or_modifier_held_commands_never_touch_clipboard_or_submit() {
         let enabled = AtomicBool::new(false);
         let backend = FakeBackend::new(&enabled);
-        assert_eq!(deliver_current(&enabled, &backend, "发送提示词").unwrap(), Delivery::Cancelled);
+        assert_eq!(
+            deliver_current(&enabled, &backend, "发送提示词").unwrap(),
+            Delivery::Cancelled
+        );
         backend.assert_no_side_effects();
         for text in ["发送提示词\0".to_string(), "发送提示词".repeat(20_000)] {
             let enabled = AtomicBool::new(true);
@@ -1148,7 +1268,10 @@ mod tests {
             let enabled = AtomicBool::new(true);
             let backend = FakeBackend::new(&enabled);
             *backend.modifiers.borrow_mut() = checks;
-            assert_eq!(deliver_current(&enabled, &backend, "发送提示词").unwrap(), Delivery::ModifiersHeld);
+            assert_eq!(
+                deliver_current(&enabled, &backend, "发送提示词").unwrap(),
+                Delivery::ModifiersHeld
+            );
             backend.assert_no_side_effects();
         }
     }
@@ -1159,7 +1282,10 @@ mod tests {
             let enabled = AtomicBool::new(true);
             let mut backend = FakeBackend::new(&enabled);
             backend.stop_on_check = Some(check);
-            assert_eq!(deliver_current(&enabled, &backend, "发送提示词").unwrap(), Delivery::Cancelled);
+            assert_eq!(
+                deliver_current(&enabled, &backend, "发送提示词").unwrap(),
+                Delivery::Cancelled
+            );
             backend.assert_no_side_effects();
         }
     }
@@ -1178,19 +1304,36 @@ mod tests {
 
     #[test]
     fn clear_command_only_clears_the_current_editable_input_without_clipboard_or_return() {
-        for text in ["清除提示词", " 清除提示词。 ", "清除提示词？！", "\u{3000}清除提示词\n"] {
+        for text in [
+            "清除提示词",
+            " 清除提示词。 ",
+            "清除提示词？！",
+            "\u{3000}清除提示词\n",
+        ] {
             let enabled = AtomicBool::new(true);
             let backend = FakeBackend::new(&enabled);
-            assert_eq!(deliver_current(&enabled, &backend, text).unwrap(), Delivery::Cleared);
+            assert_eq!(
+                deliver_current(&enabled, &backend, text).unwrap(),
+                Delivery::Cleared
+            );
             assert_eq!(backend.clear_attempts.get(), 1);
             assert!(backend.clipboard.borrow().is_empty());
             assert_eq!(backend.submit_attempts.get(), 0);
             assert_eq!(backend.paste_attempts.get(), 0);
         }
-        for text in ["不要清除提示词", "“清除提示词”", "清除 提示词", "清除提示词，", "清除提示词后重写"] {
+        for text in [
+            "不要清除提示词",
+            "“清除提示词”",
+            "清除 提示词",
+            "清除提示词，",
+            "清除提示词后重写",
+        ] {
             let enabled = AtomicBool::new(true);
             let backend = FakeBackend::new(&enabled);
-            assert_eq!(deliver_current(&enabled, &backend, text).unwrap(), Delivery::Pasted);
+            assert_eq!(
+                deliver_current(&enabled, &backend, text).unwrap(),
+                Delivery::Pasted
+            );
             assert_eq!(backend.clear_attempts.get(), 0);
         }
     }
@@ -1199,14 +1342,23 @@ mod tests {
     fn clear_respects_stop_modifiers_editability_and_never_retries_uncertain_deletion() {
         let enabled = AtomicBool::new(false);
         let backend = FakeBackend::new(&enabled);
-        assert_eq!(clear_current(&enabled, &backend).unwrap(), Delivery::Cancelled);
+        assert_eq!(
+            clear_current(&enabled, &backend).unwrap(),
+            Delivery::Cancelled
+        );
         backend.assert_no_side_effects();
         enabled.store(true, Ordering::Release);
         *backend.modifiers.borrow_mut() = VecDeque::from([true]);
-        assert_eq!(clear_current(&enabled, &backend).unwrap(), Delivery::ModifiersHeld);
+        assert_eq!(
+            clear_current(&enabled, &backend).unwrap(),
+            Delivery::ModifiersHeld
+        );
         backend.assert_no_side_effects();
         backend.editable.set(false);
-        assert_eq!(clear_current(&enabled, &backend).unwrap(), Delivery::NotEditable);
+        assert_eq!(
+            clear_current(&enabled, &backend).unwrap(),
+            Delivery::NotEditable
+        );
         assert_eq!(backend.clear_attempts.get(), 1);
         assert!(backend.clipboard.borrow().is_empty());
         assert_eq!(backend.submit_attempts.get(), 0);
@@ -1220,33 +1372,68 @@ mod tests {
         assert_eq!(failure.paste_attempts.get(), 0);
     }
 
-    async fn final_asr_text_fixture(partial: &'static str, final_text: &'static str, text_in_done: bool) -> String {
+    async fn final_asr_text_fixture(
+        partial: &'static str,
+        final_text: &'static str,
+        text_in_done: bool,
+    ) -> String {
         use futures_util::{SinkExt, StreamExt};
         use tokio::net::TcpListener;
         use tokio::sync::watch;
         use tokio_tungstenite::tungstenite::Message;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("ws://{}/speech?asr_format=pcm&asr_rate=16000", listener.local_addr().unwrap());
+        let endpoint = format!(
+            "ws://{}/speech?asr_format=pcm&asr_rate=16000",
+            listener.local_addr().unwrap()
+        );
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            socket.send(Message::Text(r#"{"type":"ready"}"#.into())).await.unwrap();
+            socket
+                .send(Message::Text(r#"{"type":"ready"}"#.into()))
+                .await
+                .unwrap();
             while let Some(message) = socket.next().await {
                 if let Message::Text(text) = message.unwrap() {
-                    assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["type"], "asr_end");
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&text).unwrap()["type"],
+                        "asr_end"
+                    );
                     break;
                 }
             }
-            socket.send(Message::Text(serde_json::json!({"type":"asr", "event":"result", "text":partial}).to_string())).await.unwrap();
+            socket
+                .send(Message::Text(
+                    serde_json::json!({"type":"asr", "event":"result", "text":partial}).to_string(),
+                ))
+                .await
+                .unwrap();
             if text_in_done {
-                socket.send(Message::Text(serde_json::json!({"type":"asr", "event":"done", "text":final_text}).to_string())).await.unwrap();
+                socket
+                    .send(Message::Text(
+                        serde_json::json!({"type":"asr", "event":"done", "text":final_text})
+                            .to_string(),
+                    ))
+                    .await
+                    .unwrap();
             } else {
-                socket.send(Message::Text(serde_json::json!({"type":"asr", "event":"result", "text":final_text}).to_string())).await.unwrap();
-                socket.send(Message::Text(r#"{"type":"asr","event":"done"}"#.into())).await.unwrap();
+                socket
+                    .send(Message::Text(
+                        serde_json::json!({"type":"asr", "event":"result", "text":final_text})
+                            .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                socket
+                    .send(Message::Text(r#"{"type":"asr","event":"done"}"#.into()))
+                    .await
+                    .unwrap();
             }
         });
         let (_owner, cancel) = watch::channel(false);
-        let text = super::super::asr::transcribe_fixture(&[16, -16], cancel, &endpoint).await.unwrap();
+        let text = super::super::asr::transcribe_fixture(&[16, -16], cancel, &endpoint)
+            .await
+            .unwrap();
         peer.await.unwrap();
         text
     }
@@ -1257,7 +1444,10 @@ mod tests {
         assert_eq!(text, "请把发送提示词写下来");
         let enabled = AtomicBool::new(true);
         let backend = FakeBackend::new(&enabled);
-        assert_eq!(deliver_current(&enabled, &backend, &text).unwrap(), Delivery::Pasted);
+        assert_eq!(
+            deliver_current(&enabled, &backend, &text).unwrap(),
+            Delivery::Pasted
+        );
         assert_eq!(&*backend.clipboard.borrow(), &[text]);
         assert_eq!(backend.paste_attempts.get(), 1);
         assert_eq!(backend.submit_attempts.get(), 0);
@@ -1268,7 +1458,10 @@ mod tests {
         let text = final_asr_text_fixture("请先等一下", "发送提示词！", true).await;
         let enabled = AtomicBool::new(true);
         let backend = FakeBackend::new(&enabled);
-        assert_eq!(deliver_current(&enabled, &backend, &text).unwrap(), Delivery::Submitted);
+        assert_eq!(
+            deliver_current(&enabled, &backend, &text).unwrap(),
+            Delivery::Submitted
+        );
         assert!(backend.clipboard.borrow().is_empty());
         assert_eq!(backend.paste_attempts.get(), 0);
         assert_eq!(backend.submit_attempts.get(), 1);
@@ -1278,8 +1471,14 @@ mod tests {
     fn two_independent_completed_commands_are_not_text_deduplicated() {
         let enabled = AtomicBool::new(true);
         let backend = FakeBackend::new(&enabled);
-        assert_eq!(deliver_current(&enabled, &backend, "发送提示词").unwrap(), Delivery::Submitted);
-        assert_eq!(deliver_current(&enabled, &backend, "发送提示词").unwrap(), Delivery::Submitted);
+        assert_eq!(
+            deliver_current(&enabled, &backend, "发送提示词").unwrap(),
+            Delivery::Submitted
+        );
+        assert_eq!(
+            deliver_current(&enabled, &backend, "发送提示词").unwrap(),
+            Delivery::Submitted
+        );
         assert_eq!(backend.submit_attempts.get(), 2);
         assert!(backend.clipboard.borrow().is_empty());
         assert_eq!(backend.paste_attempts.get(), 0);

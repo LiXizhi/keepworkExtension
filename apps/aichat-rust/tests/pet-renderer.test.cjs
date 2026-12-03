@@ -980,7 +980,7 @@ function remoteBack(pet, context = "persona:alice") {
   pet.windowEvent("aichat:remote-back", { detail: { context } });
 }
 
-test("remote Back clears all visible text, collapses the empty composer, then temporarily hides the pet", async () => {
+test("remote Back clears all visible text and collapses the empty composer", async () => {
   const pet = await renderer(snapshot({ ready: true, draft: "  " }));
   for (let i = 0; i < 3; i++) remoteBack(pet);
   await settle();
@@ -989,7 +989,6 @@ test("remote Back clears all visible text, collapses the empty composer, then te
   assert.deepEqual(pet.calls, [
     { name: "input", args: { text: "", context: "persona:alice" } },
     { name: "expand", args: { expanded: false, context: "persona:alice" } },
-    { name: "hide-temporarily", args: { context: "persona:alice" } },
   ]);
 });
 
@@ -1009,7 +1008,7 @@ test("remote Back counts a locally edited draft while offline and preserves a co
   remoteBack(collapsed);
   await settle();
   assert.equal(collapsed.element("draft").value, "保留草稿");
-  assert.deepEqual(collapsed.calls.map(call => call.name), ["hide-temporarily"]);
+  assert.deepEqual(collapsed.calls, []);
 });
 
 test("remote Back clears a pending edit immediately and sends its empty value after the earlier edit", async () => {
@@ -1064,7 +1063,7 @@ test("a queued Back press expires while a slow clear is in flight", async () => 
   assert.deepEqual(pet.calls.map(call => call.name), ["input"]);
 });
 
-test("a delayed temporary-hide action cannot hide the composer after it reopens", async () => {
+test("remote Back leaves a collapsed pet visible while another action is pending", async () => {
   const pet = await renderer(snapshot({ ready: true, expanded: false, canCall: true }));
   let acknowledge;
   pet.handle(() => new Promise(resolve => { acknowledge = resolve; }));

@@ -256,7 +256,8 @@ mod tests {
     fn bumi_appearance_survives_chat_updates_and_reload_until_changed() {
         use crate::pet::PetController;
 
-        let path = std::env::temp_dir().join(format!("pet-appearance-{}.json", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("pet-appearance-{}.json", uuid::Uuid::new_v4()));
         let pet = PetController::new(path.clone());
         let selected = pet.set_appearance("bumi");
         assert_eq!(selected["preferences"]["appearance"], "bumi");
@@ -264,7 +265,10 @@ mod tests {
         assert_eq!(updated["preferences"]["appearance"], "bumi");
         let reloaded = PetController::new(path.clone());
         assert_eq!(reloaded.preferences().appearance, "bumi");
-        assert_eq!(reloaded.set_appearance("follow")["preferences"]["appearance"], "follow");
+        assert_eq!(
+            reloaded.set_appearance("follow")["preferences"]["appearance"],
+            "follow"
+        );
         std::fs::remove_file(path).unwrap();
     }
 
@@ -274,7 +278,11 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!("pet-size-{}.json", uuid::Uuid::new_v4()));
         let pet = PetController::new(path.clone());
-        let area = WorkArea { width: 1920, height: 1440, ..Default::default() };
+        let area = WorkArea {
+            width: 1920,
+            height: 1440,
+            ..Default::default()
+        };
         pet.set_work_area(area);
         assert_eq!(pet.snapshot()["petPixels"], 112);
         assert_eq!(pet.set_appearance("bumi")["petPixels"], 224);
@@ -297,7 +305,10 @@ mod tests {
         assert_eq!(dragged.left, Some(area.width - 896 - 8));
         assert_eq!(dragged.top, Some(area.height - 896 - 24));
         // Small screens reserve space for the pet's chat panel at every scale.
-        pet.set_work_area(WorkArea { height: 600, ..area });
+        pet.set_work_area(WorkArea {
+            height: 600,
+            ..area
+        });
         assert_eq!(pet.snapshot()["petPixels"], 300);
         assert_eq!(pet.set_scale(0.5)["petPixels"], 112);
         let reloaded = PetController::new(path.clone());

@@ -181,7 +181,10 @@ impl ClassroomKeys {
             Some("ok" | "back") => self.menu_index = None,
             Some("up") => self.menu_index = self.menu_index.map(|index| index.saturating_sub(1)),
             Some("down") => {
-                let last = 3 + self.teach_actions.as_ref().map_or(0, |actions| actions.len());
+                let last = 3 + self
+                    .teach_actions
+                    .as_ref()
+                    .map_or(0, |actions| actions.len());
                 self.menu_index = self.menu_index.map(|index| (index + 1).min(last));
             }
             _ => {}
@@ -378,9 +381,15 @@ impl Feeds {
         for feed in self.live() {
             let mut state = feed.state.lock().unwrap();
             if simulator.is_none() && keys == ["menu"] && state.keys.is_empty() {
-                if let Some(classroom) = state.classroom.as_mut().filter(|keys| keys.menu_index.is_none()) {
+                if let Some(classroom) = state
+                    .classroom
+                    .as_mut()
+                    .filter(|keys| keys.menu_index.is_none())
+                {
                     // Keep indices stable until the menu closes, even if the library is refreshed.
-                    classroom.teach_actions = feed.link.as_ref()
+                    classroom.teach_actions = feed
+                        .link
+                        .as_ref()
                         .filter(|link| link.is_live())
                         .and_then(|link| {
                             let actions = link.teach_actions.borrow();
@@ -577,9 +586,21 @@ mod tests {
         assert!(controls_ready(&status(true, true, "")));
         assert!(controls_ready(&status(true, false, "启动时 TV 键尚未释放")));
         assert!(!controls_ready(&status(false, true, "")));
-        assert!(!controls_ready(&status(false, false, "启动时 TV 键尚未释放")));
-        assert!(!controls_ready(&status(true, false, "遥控器按键状态不可用")));
-        assert!(!controls_ready(&status(true, false, "未找到唯一的 RC003 蓝牙键盘")));
+        assert!(!controls_ready(&status(
+            false,
+            false,
+            "启动时 TV 键尚未释放"
+        )));
+        assert!(!controls_ready(&status(
+            true,
+            false,
+            "遥控器按键状态不可用"
+        )));
+        assert!(!controls_ready(&status(
+            true,
+            false,
+            "未找到唯一的 RC003 蓝牙键盘"
+        )));
         assert!(!controls_ready(&status(true, true, "清空按键等待过久")));
         assert!(!controls_ready(&super::super::ButtonStatus {
             device: String::new(),
@@ -654,14 +675,24 @@ mod tests {
     fn robot_menu_keeps_its_library_until_closed_and_shares_builtin_indices_with_the_simulator() {
         let (_window, owner) = watch::channel(());
         let (_disconnect, disconnected) = watch::channel(());
-        let action = |id| TeachAction { id, name: "测试".into(), duration: None, time: None };
-        let (library, teach_actions) = watch::channel::<Arc<[TeachAction]>>(Arc::from([action(1), action(2)]));
+        let action = |id| TeachAction {
+            id,
+            name: "测试".into(),
+            duration: None,
+            time: None,
+        };
+        let (library, teach_actions) =
+            watch::channel::<Arc<[TeachAction]>>(Arc::from([action(1), action(2)]));
         let robot = Arc::new(Feed {
             state: Mutex::new(Directions::for_capture(false, false, true, true)),
             sender: broadcast::channel(32).0,
             link: Some(BumiLink {
-                id: "robot".into(), device_name: "Bumi".into(), window: owner, disconnected,
-                lost: Default::default(), teach_actions,
+                id: "robot".into(),
+                device_name: "Bumi".into(),
+                window: owner,
+                disconnected,
+                lost: Default::default(),
+                teach_actions,
             }),
         });
         let simulator = Arc::new(Feed {
@@ -669,7 +700,10 @@ mod tests {
             sender: broadcast::channel(32).0,
             link: None,
         });
-        let mut feeds = Feeds { robot: Weak::new(), simulator: Weak::new() };
+        let mut feeds = Feeds {
+            robot: Weak::new(),
+            simulator: Weak::new(),
+        };
         feeds.attach(&robot, false).unwrap();
         let press = |feeds: &Feeds, key| {
             feeds.record(&keys(&[key]), Instant::now());
@@ -688,7 +722,10 @@ mod tests {
         assert!(feeds.attach(&simulator, true).is_err());
         press(&feeds, "back");
         press(&feeds, "menu");
-        assert_eq!(robot.state.lock().unwrap().menu_teach_actions().unwrap()[0].id, 9);
+        assert_eq!(
+            robot.state.lock().unwrap().menu_teach_actions().unwrap()[0].id,
+            9
+        );
         press(&feeds, "back");
         feeds.attach(&simulator, true).unwrap();
         press(&feeds, "menu");

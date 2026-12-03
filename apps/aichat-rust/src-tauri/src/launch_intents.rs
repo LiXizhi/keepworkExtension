@@ -130,7 +130,9 @@ impl LaunchIntents {
     }
 
     pub(crate) fn current_document(&self, document: &str, origin: &str) -> bool {
-        self.document.as_ref().is_some_and(|(id, scope)| id == document && scope == origin)
+        self.document
+            .as_ref()
+            .is_some_and(|(id, scope)| id == document && scope == origin)
     }
 
     pub(crate) fn bind_document(&mut self, document: &str, origin: &str) -> Result<(), String> {

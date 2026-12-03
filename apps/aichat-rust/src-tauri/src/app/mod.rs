@@ -12,14 +12,14 @@ mod membership;
 mod native_startup;
 mod pet_approval;
 mod pet_audio_host;
-mod pet_host;
 #[cfg(target_os = "macos")]
 mod pet_home_overlay;
+mod pet_host;
 mod platform;
 mod remote_demo;
-mod remote_voice_host;
 mod remote_dialogue;
 mod remote_phone_view;
+mod remote_voice_host;
 mod screenshot;
 mod sender;
 mod startup;
@@ -27,6 +27,8 @@ mod startup;
 mod startup_smoke;
 mod state;
 mod updates_window;
+#[cfg(all(feature = "dev-bins", windows))]
+mod voice_arbitration_smoke;
 
 pub use host_menu::execute_host_command;
 pub use main_window::show_main_window;
@@ -37,5 +39,7 @@ pub use startup::run;
 pub use startup_smoke::run_startup_smoke;
 pub use state::{resolve_profile_dir, AppCore, DesktopStatus};
 pub use updates_window::open_updates_window;
+#[cfg(all(feature = "dev-bins", windows))]
+pub use voice_arbitration_smoke::run_voice_arbitration_smoke;
 mod bumi;
 pub(crate) use bumi::TeachAction;

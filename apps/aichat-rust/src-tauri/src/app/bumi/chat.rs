@@ -111,6 +111,7 @@ pub(crate) fn invalidate_main(app: &tauri::AppHandle) {
         };
         enabled
     };
+    super::box_link::audio::invalidate_read_aloud(&control);
     if enabled {
         let _ = app.emit_to(LABEL, "bumi:classroom-revoked", ());
     }
@@ -135,8 +136,17 @@ pub(crate) async fn desktop_bumi_classroom(
         return Err("课堂任务参数无效。".into());
     }
     if request.operation != Operation::Stop {
-        state.membership.refresh(window.app_handle(), &state).await.require()?;
-        if !state.launch_intents.lock().unwrap().current_document(&document, &origin) {
+        state
+            .membership
+            .refresh(window.app_handle(), &state)
+            .await
+            .require()?;
+        if !state
+            .launch_intents
+            .lock()
+            .unwrap()
+            .current_document(&document, &origin)
+        {
             return Err("主聊天页面已切换。".into());
         }
     }

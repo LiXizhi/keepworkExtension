@@ -1,7 +1,6 @@
 //! Main document lifecycle, connection recovery and local source navigation.
 
 use super::native_startup;
-use super::pet_audio_host::stop_pet_audio;
 use super::sender::verify_main_sender;
 use super::state::{AppCore, DesktopStatus};
 use crate::dev_server::DevServer;
@@ -31,10 +30,25 @@ pub(super) fn handle_main_page_load(
     true
 }
 
+pub(super) fn main_window_voice_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|main| {
+        main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(true)
+    })
+}
+
+pub(super) fn sync_main_window_voice_state(app: &AppHandle, core: &AppCore) -> bool {
+    let visible = main_window_voice_visible(app);
+    let changed = visible != core.remote_voice.main_window_visible();
+    core.remote_voice.sync_main_window_visible(visible);
+    if !visible && changed {
+        super::pet_host::stop_legacy_media_on_main_hidden(app, core);
+    }
+    visible
+}
+
 pub fn show_main_window(app: &AppHandle, core: &AppCore) {
     core.pet_camera_view.lock().unwrap().take();
     core.pet_approval_return.lock().unwrap().take();
-    stop_pet_audio(app, core, None, "已打开主窗口，语音输入已停止", false);
     core.page_connection.lock().unwrap().set_foreground(true);
     super::remote_phone_view::sync(app);
     sync_window_presentation(app, true);
@@ -73,6 +87,7 @@ pub(super) fn dismiss_main_window(app: &AppHandle, core: &Arc<AppCore>, action: 
     }
     let show_pet = core.settings().pet_visible;
     if !show_pet {
+        sync_main_window_voice_state(app, core);
         match action {
             DismissAction::Minimize => return, // Already minimized by the OS.
             DismissAction::RemoteHome => {
@@ -131,6 +146,8 @@ pub(super) fn toggle_remote_home(app: &AppHandle) {
 
 fn main_did_minimize(app: &AppHandle) {
     let core = app.state::<Arc<AppCore>>();
+    // Native minimization can bypass the remote Home presentation intent.
+    sync_main_window_voice_state(app, &core);
     if core.page_connection.lock().unwrap().presentation() != Presentation::Hidden {
         dismiss_main_window(app, &core, DismissAction::Minimize);
     }
@@ -139,6 +156,11 @@ fn main_did_minimize(app: &AppHandle) {
 fn observe_main_focus(main: &WebviewWindow) {
     let window = main.clone();
     main.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Resized(_)) {
+            let app = window.app_handle();
+            let core = app.state::<Arc<AppCore>>();
+            sync_main_window_voice_state(app, &core);
+        }
         let tauri::WindowEvent::Focused(focused) = *event else {
             return;
         };
@@ -168,9 +190,8 @@ fn observe_main_focus(main: &WebviewWindow) {
                     // A native restore can bypass show_main_window.
                     show_main_window(app, &core);
                 } else {
-                    // A remote Back hides the pet without clearing the
-                    // preference; returning to the chat shows it again.
-                    super::pet_host::sync_pet_visibility(app, &core);
+                    // Returning to the chat explicitly ends a temporary hide.
+                    super::pet_host::ensure_pet_window(app, &core, true);
                 }
             });
         });
@@ -290,6 +311,7 @@ pub(super) fn sync_window_presentation(app: &AppHandle, focus: bool) {
     let _ = run_on_window_thread(app, move || {
         let core = handle.state::<Arc<AppCore>>();
         if core.quitting.load(Ordering::Relaxed) {
+            sync_main_window_voice_state(&handle, &core);
             return;
         }
         let (foreground, presentation, failed) = {
@@ -369,6 +391,7 @@ pub(super) fn sync_window_presentation(app: &AppHandle, focus: bool) {
                 }
             }
         }
+        sync_main_window_voice_state(&handle, &core);
         super::pet_host::sync_pet_visibility(&handle, &core);
     });
 }

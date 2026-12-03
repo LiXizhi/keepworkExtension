@@ -14,18 +14,18 @@ pub(super) mod chat;
 #[cfg(any(target_os = "macos", windows))]
 mod classroom;
 #[cfg(any(target_os = "macos", windows))]
+mod command_pose;
+#[cfg(any(target_os = "macos", windows))]
 mod guided;
 mod model;
 #[cfg(any(target_os = "macos", windows, test))]
 mod protocol;
 pub(super) mod remote_input;
 pub(super) mod simulator;
-pub(super) mod simulator_menu;
 pub(super) mod simulator_layout;
+pub(super) mod simulator_menu;
 #[cfg(any(target_os = "macos", windows))]
 mod twin;
-#[cfg(any(target_os = "macos", windows))]
-mod command_pose;
 mod vision;
 pub(super) mod voice_input;
 mod walk_intent;

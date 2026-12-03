@@ -7,7 +7,9 @@ use tokio::sync::watch;
 #[cfg(target_os = "windows")]
 pub(super) fn address(id: &btleplug::platform::PeripheralId) -> u64 {
     let bytes: [u8; 6] = btleplug::api::BDAddr::from(id.clone()).into_inner();
-    u64::from_be_bytes([0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
+    u64::from_be_bytes([
+        0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+    ])
 }
 
 #[cfg(target_os = "windows")]
@@ -34,16 +36,25 @@ mod platform {
         /// `None` when the address is unknown or the system cannot open the device;
         /// callers then fall back to the timed backoff alone.
         pub(in crate::remote_voice::ble) async fn new(address: Option<u64>) -> Option<Self> {
-            let device = BluetoothLEDevice::FromBluetoothAddressAsync(address?).ok()?.await.ok()?;
+            let device = BluetoothLEDevice::FromBluetoothAddressAsync(address?)
+                .ok()?
+                .await
+                .ok()?;
             let (sender, connected) = watch::channel(is_connected(&device));
-            let handler = TypedEventHandler::<BluetoothLEDevice, IInspectable>::new(move |device, _| {
-                if let Some(device) = device.as_ref() {
-                    sender.send_replace(is_connected(device));
-                }
-                Ok(())
-            });
+            let handler =
+                TypedEventHandler::<BluetoothLEDevice, IInspectable>::new(move |device, _| {
+                    if let Some(device) = device.as_ref() {
+                        sender.send_replace(is_connected(device));
+                    }
+                    Ok(())
+                });
             let token = device.ConnectionStatusChanged(&handler).ok()?;
-            Some(Self { device, token, connected, closed: false })
+            Some(Self {
+                device,
+                token,
+                connected,
+                closed: false,
+            })
         }
 
         pub(in crate::remote_voice::ble) fn connected(&self) -> bool {
@@ -69,7 +80,9 @@ mod platform {
 
     impl ConnectionWatch {
         pub(in crate::remote_voice::ble) fn close(&mut self) {
-            if self.closed { return; }
+            if self.closed {
+                return;
+            }
             self.closed = true;
             let _ = self.device.RemoveConnectionStatusChanged(self.token);
             // Release this independent device reference as well as the GATT session.
@@ -87,7 +100,11 @@ mod platform {
     mod tests {
         #[test]
         fn requested_identity_maps_to_the_windows_bluetooth_address() {
-            let id = btleplug::platform::PeripheralId::from("E8:55:40:EE:4D:D9".parse::<btleplug::api::BDAddr>().unwrap());
+            let id = btleplug::platform::PeripheralId::from(
+                "E8:55:40:EE:4D:D9"
+                    .parse::<btleplug::api::BDAddr>()
+                    .unwrap(),
+            );
             assert_eq!(super::super::address(&id), 0xE8_55_40_EE_4D_D9);
         }
     }

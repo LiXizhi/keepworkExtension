@@ -1018,7 +1018,11 @@ pub(crate) async fn bumi_remote_input(
                 sample.menu_index = normalized_keys.then_some(menu_index);
                 let teach_actions = state.menu_teach_actions();
                 sample.menu_teach_actions = teach_actions
-                    .filter(|actions| published_teach_actions.as_ref().is_none_or(|last| !Arc::ptr_eq(last, actions)))
+                    .filter(|actions| {
+                        published_teach_actions
+                            .as_ref()
+                            .is_none_or(|last| !Arc::ptr_eq(last, actions))
+                    })
                     .map(|actions| actions.to_vec());
                 published_teach_actions = teach_actions.cloned();
                 sample.parallel_robot = simulation && owns_background_remote();

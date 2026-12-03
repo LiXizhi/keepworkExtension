@@ -84,7 +84,10 @@ impl DisconnectResources for TestResources {
     type Channel<'a> = TestChannel<'a>;
 
     fn channel(&self, id: Uuid) -> Option<Self::Channel<'_>> {
-        [TX, CONTROL, AUDIO].contains(&id).then(|| TestChannel { id, handlers: &self.handlers })
+        [TX, CONTROL, AUDIO].contains(&id).then(|| TestChannel {
+            id,
+            handlers: &self.handlers,
+        })
     }
 
     fn is_closed(&self) -> bool {
@@ -157,11 +160,26 @@ async fn normal_stop_disables_notifications_then_releases_every_reference_once()
     let mut resources = TestResources::new();
     resources.disconnect().await;
     assert_closed(&resources);
-    assert_eq!(events(), [
-        "stop-control", "detach-control", "stop-audio", "detach-audio", "detach-tx",
-        "detach-control", "detach-audio", "close-watch", "maintain-false", "close-gatt-session",
-        "close-tx", "close-control", "close-audio", "close-service", "close-device",
-    ]);
+    assert_eq!(
+        events(),
+        [
+            "stop-control",
+            "detach-control",
+            "stop-audio",
+            "detach-audio",
+            "detach-tx",
+            "detach-control",
+            "detach-audio",
+            "close-watch",
+            "maintain-false",
+            "close-gatt-session",
+            "close-tx",
+            "close-control",
+            "close-audio",
+            "close-service",
+            "close-device",
+        ]
+    );
     resources.disconnect().await;
     resources.close();
     drop(resources);
@@ -174,9 +192,23 @@ async fn failed_notification_writes_still_release_every_reference() {
     let mut resources = TestResources::new();
     resources.disconnect().await;
     assert_closed(&resources);
-    assert_eq!(events().iter().filter(|event| event.starts_with("stop-")).count(), 2);
-    assert!(events().windows(2).any(|events| events == ["close-gatt-session", "close-tx"]));
-    assert_eq!(events().iter().filter(|event| event.starts_with("close-")).count(), 7);
+    assert_eq!(
+        events()
+            .iter()
+            .filter(|event| event.starts_with("stop-"))
+            .count(),
+        2
+    );
+    assert!(events()
+        .windows(2)
+        .any(|events| events == ["close-gatt-session", "close-tx"]));
+    assert_eq!(
+        events()
+            .iter()
+            .filter(|event| event.starts_with("close-"))
+            .count(),
+        7
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -186,14 +218,30 @@ async fn stuck_notification_writes_time_out_before_references_are_released() {
     {
         let disconnect = resources.disconnect();
         tokio::pin!(disconnect);
-        assert!(tokio::time::timeout(Duration::from_millis(999), &mut disconnect).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(999), &mut disconnect)
+                .await
+                .is_err()
+        );
         assert!(!events().iter().any(|event| event.starts_with("close-")));
         assert_eq!(events(), ["stop-control"]);
         disconnect.as_mut().await;
     }
     assert_closed(&resources);
-    assert_eq!(events().iter().filter(|event| event.starts_with("stop-")).count(), 2);
-    assert_eq!(events().iter().filter(|event| event.starts_with("close-")).count(), 7);
+    assert_eq!(
+        events()
+            .iter()
+            .filter(|event| event.starts_with("stop-"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        events()
+            .iter()
+            .filter(|event| event.starts_with("close-"))
+            .count(),
+        7
+    );
 }
 
 #[test]
@@ -202,8 +250,20 @@ fn dropping_resources_before_disconnect_still_releases_every_reference_once() {
     let mut resources = TestResources::new();
     resources.close();
     drop(resources);
-    assert_eq!(events(), [
-        "detach-tx", "detach-control", "detach-audio", "close-watch", "maintain-false",
-        "close-gatt-session", "close-tx", "close-control", "close-audio", "close-service", "close-device",
-    ]);
+    assert_eq!(
+        events(),
+        [
+            "detach-tx",
+            "detach-control",
+            "detach-audio",
+            "close-watch",
+            "maintain-false",
+            "close-gatt-session",
+            "close-tx",
+            "close-control",
+            "close-audio",
+            "close-service",
+            "close-device",
+        ]
+    );
 }

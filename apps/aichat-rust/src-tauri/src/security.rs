@@ -460,7 +460,10 @@ mod tests {
             "http://127.0.0.1:18432/tools/AIChat/AIChat.html?chat=new",
             dev
         ));
-        assert!(allowed_in_app_popup("http://127.0.0.1:18432/sso?code=1", dev));
+        assert!(allowed_in_app_popup(
+            "http://127.0.0.1:18432/sso?code=1",
+            dev
+        ));
     }
 
     #[test]

@@ -14,13 +14,13 @@ use uuid::Uuid;
 
 #[path = "pet_preferences.rs"]
 mod preferences;
-pub use preferences::{compute_pet_pixels, normalize_scale, PetPreferences, ALLOWED_SCALES};
 use preferences::pet_pixels_for;
+pub use preferences::{compute_pet_pixels, normalize_scale, PetPreferences, ALLOWED_SCALES};
 
 pub const MAX_PET_INPUT_CHARS: usize = 32_000;
 pub const MAX_PET_IMAGE_DATA_BYTES: usize = 8 * 1024 * 1024;
 /// Classify clicks that start microphone capture. Legacy main-page capture on
-/// macOS needs a visible page; negotiated pet capture keeps the main page hidden.
+/// macOS needs a visible page; negotiated pet capture leaves main's presentation unchanged.
 pub fn starts_media_capture(snapshot: &Value, action: &str) -> bool {
     if snapshot["ready"].as_bool() != Some(true) {
         return false;
@@ -237,7 +237,12 @@ pub fn place_dragged_pet(
 ) -> Option<(WorkArea, i32, i32)> {
     let monitor = monitor_at(monitors, cursor_x, cursor_y)?;
     Some(place_pet_on_monitor(
-        monitor, cursor_x, cursor_y, grab_x, grab_y, compute_pet_pixels(scale, monitor),
+        monitor,
+        cursor_x,
+        cursor_y,
+        grab_x,
+        grab_y,
+        compute_pet_pixels(scale, monitor),
     ))
 }
 
@@ -296,11 +301,20 @@ fn supports_streaming_speech(raw: &Value) -> bool {
 }
 
 fn pet_speech(raw: &Value) -> Option<Value> {
-    if !supports_streaming_speech(raw) { return None; }
+    if !supports_streaming_speech(raw) {
+        return None;
+    }
     let speech = &raw["petSpeech"];
-    let id = speech["requestId"].as_str().filter(|s| !s.is_empty() && s.len() <= 128)?;
+    let id = speech["requestId"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)?;
     let state = speech["state"].as_str()?;
-    if !matches!(state, "waiting" | "speaking" | "paused" | "ended" | "unavailable") { return None; }
+    if !matches!(
+        state,
+        "waiting" | "speaking" | "paused" | "ended" | "unavailable"
+    ) {
+        return None;
+    }
     let mut result = json!({ "requestId": id, "state": state });
     if let Some(text) = speech["text"].as_str() {
         result["text"] = json!(truncate_str(text, 8000));
@@ -385,7 +399,9 @@ pub fn sanitize_pet_state(
         })
         .unwrap_or_default();
 
-    let presentation_version = raw["petReplyPresentationVersion"].as_u64().filter(|v| *v == 1);
+    let presentation_version = raw["petReplyPresentationVersion"]
+        .as_u64()
+        .filter(|v| *v == 1);
     let reply = raw.get("reply").and_then(|r| {
         if r.is_null() {
             return None;
@@ -425,7 +441,10 @@ pub fn sanitize_pet_state(
             "text": text, "thinking": thinking, "immediate": immediate, "options": options,
         });
         if presentation_version.is_some() {
-            if let Some(id) = r["requestId"].as_str().filter(|s| !s.is_empty() && s.len() <= 128) {
+            if let Some(id) = r["requestId"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+            {
                 reply["requestId"] = json!(id);
                 if let Some(spoken) = r["speechText"].as_str() {
                     reply["speechText"] = json!(truncate_str(spoken, 8000));
@@ -515,8 +534,15 @@ pub fn sanitize_pet_state(
 }
 
 fn phone_state<'a>(raw: &Value, phase: &'a Value) -> Option<&'a str> {
-    if raw["remotePhoneVersion"] != 1 { return None; }
-    phase.as_str().filter(|s| matches!(*s, "starting" | "listening" | "thinking" | "speaking" | "paused" | "stopping"))
+    if raw["remotePhoneVersion"] != 1 {
+        return None;
+    }
+    phase.as_str().filter(|s| {
+        matches!(
+            *s,
+            "starting" | "listening" | "thinking" | "speaking" | "paused" | "stopping"
+        )
+    })
 }
 
 fn dialogue_state(raw: &Value) -> Option<Value> {
@@ -532,8 +558,12 @@ fn dialogue_state(raw: &Value) -> Option<Value> {
 }
 
 fn phone_caption(raw: &Value, caption: &Value) -> Option<Value> {
-    if raw["remotePhoneCaptionVersion"] != 1 { return None; }
-    let role @ ("user" | "assistant") = caption["role"].as_str()? else { return None };
+    if raw["remotePhoneCaptionVersion"] != 1 {
+        return None;
+    }
+    let role @ ("user" | "assistant") = caption["role"].as_str()? else {
+        return None;
+    };
     let text = caption["text"].as_str()?.trim();
     (!text.is_empty()).then(|| json!({ "role": role, "text": truncate_str(text, 512) }))
 }
@@ -844,7 +874,9 @@ impl PetController {
         let page = self.page_state.lock().ok()?;
         let dialogue = &page.raw["remoteDialogue"];
         let phase = phone_state(&page.raw, &dialogue["state"])?;
-        if phase == "stopping" { return None; }
+        if phase == "stopping" {
+            return None;
+        }
         dialogue["id"].as_str().map(str::to_owned)
     }
 
@@ -876,14 +908,18 @@ impl PetController {
     }
 
     pub fn owns_speech_request(&self, id: &str) -> bool {
-        self.page_state.lock().is_ok_and(|page| page.speech_request.as_deref() == Some(id))
+        self.page_state
+            .lock()
+            .is_ok_and(|page| page.speech_request.as_deref() == Some(id))
     }
 
     /// Lifecycle events can arrive while the pet webview is suspended. Address
     /// the retained chat page directly, with the actual native send identity.
     pub fn take_speech_cancellation(&self, expected_id: Option<&str>) -> Option<Value> {
         let mut page = self.page_state.lock().ok()?;
-        if expected_id.is_some() && expected_id != page.speech_request.as_deref() { return None; }
+        if expected_id.is_some() && expected_id != page.speech_request.as_deref() {
+            return None;
+        }
         let id = page.speech_request.take()?;
         Some(json!({
             "version": 1, "requestId": Uuid::new_v4().to_string(), "action": "cancel-speech",
@@ -904,7 +940,8 @@ impl PetController {
             return Err("会话已改变，请打开 AIChat 检查。".to_string());
         }
         if matches!(action, "pause-speech" | "resume-speech" | "cancel-speech")
-            && (!supports_streaming_speech(&page.raw) || page.speech_request.is_none()
+            && (!supports_streaming_speech(&page.raw)
+                || page.speech_request.is_none()
                 || args["speechRequestId"].as_str() != page.speech_request.as_deref())
         {
             return Err("这条回复的朗读已结束。".to_string());
@@ -914,7 +951,10 @@ impl PetController {
             .get("ready")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-            && !matches!(action, "exit-info" | "toggle-target" | "hide" | "cancel-speech")
+            && !matches!(
+                action,
+                "exit-info" | "toggle-target" | "hide" | "cancel-speech"
+            )
         {
             return Err("请先在 AIChat 中连接本机服务和第二大脑，草稿已保留。".to_string());
         }
@@ -1063,8 +1103,11 @@ impl PetController {
         let previous = self.work_area();
         let monitor = monitor_at_preferred(monitors, cursor_x, cursor_y, Some(previous))?;
         if let Ok(mut prefs) = self.prefs.lock() {
-            let pixels =
-                pet_pixels_for(self.effective_appearance(&prefs.appearance), prefs.scale, monitor);
+            let pixels = pet_pixels_for(
+                self.effective_appearance(&prefs.appearance),
+                prefs.scale,
+                monitor,
+            );
             let (_, left, top) =
                 place_pet_on_monitor(monitor, cursor_x, cursor_y, grab_x, grab_y, pixels);
             if previous != monitor || prefs.left != Some(left) || prefs.top != Some(top) {
@@ -1102,14 +1145,13 @@ impl PetController {
             let dy = cursor_y - start_y;
             if let Ok(mut prefs) = self.prefs.lock() {
                 let area = self.work_area();
-                let px =
-                    pet_pixels_for(self.effective_appearance(&prefs.appearance), prefs.scale, area);
-                let (l, t) = clamp_pet_position(
-                    Some(start_left + dx),
-                    Some(start_top + dy),
-                    px,
+                let px = pet_pixels_for(
+                    self.effective_appearance(&prefs.appearance),
+                    prefs.scale,
                     area,
                 );
+                let (l, t) =
+                    clamp_pet_position(Some(start_left + dx), Some(start_top + dy), px, area);
                 prefs.left = Some(l);
                 prefs.top = Some(t);
             }
@@ -1325,7 +1367,10 @@ mod tests {
             assert_eq!(pet.snapshot()["petPixels"], 224);
             assert_eq!(pet.preferences().appearance, appearance);
             assert_eq!(fs::read(&pet.prefs_path).unwrap(), saved);
-            assert_eq!(PetController::new(pet.prefs_path.clone()).displayed_appearance(), appearance);
+            assert_eq!(
+                PetController::new(pet.prefs_path.clone()).displayed_appearance(),
+                appearance
+            );
 
             assert!(!pet.start_bumi_simulator(2));
             assert!(!pet.stop_bumi_simulator(Some(1)));
@@ -1337,7 +1382,10 @@ mod tests {
         }
 
         assert!(pet.start_bumi_simulator(3));
-        assert_eq!(pet.set_appearance("dragon")["preferences"]["appearance"], "bumi");
+        assert_eq!(
+            pet.set_appearance("dragon")["preferences"]["appearance"],
+            "bumi"
+        );
         assert_eq!(pet.set_scale(0.5)["petPixels"], 112);
         assert!(pet.stop_bumi_simulator(None));
         assert_eq!(pet.snapshot()["preferences"]["appearance"], "dragon");

@@ -220,7 +220,9 @@ pub(super) async fn desktop_classroom_device_status(
             "bumiConnected": bumi_name.is_some(),
             "bumiName": bumi_name,
         });
-        if verify_device_connect_sender(&window, &state, token.as_deref().unwrap_or_default()).is_ok() {
+        if verify_device_connect_sender(&window, &state, token.as_deref().unwrap_or_default())
+            .is_ok()
+        {
             status["remoteVoice"] = json!(state.remote_voice.toolbar_status());
         }
         Ok(status)
@@ -253,7 +255,11 @@ pub(super) async fn desktop_remote_voice_connection(
 ) -> Result<crate::remote_voice::ToolbarStatus, String> {
     verify_main_sender(&window, &state)?;
     verify_device_connect_sender(&window, &state, &token)?;
-    state.membership.refresh(window.app_handle(), &state).await.require()?;
+    state
+        .membership
+        .refresh(window.app_handle(), &state)
+        .await
+        .require()?;
     // The main document can navigate while membership is being checked.
     verify_main_sender(&window, &state)?;
     verify_device_connect_sender(&window, &state, &token)?;

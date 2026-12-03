@@ -167,10 +167,7 @@ mod tests {
             ("menu", "null"),
         ] {
             state.update_at(&[key.into()], Instant::now());
-            let script = menu_script(
-                robot_selection(state.menu_index(), &[]),
-                "robot",
-            );
+            let script = menu_script(robot_selection(state.menu_index(), &[]), "robot");
             assert!(script.contains(&format!("payload: {selection}, source: \"robot\"")));
             state.update_at(&[], Instant::now());
         }

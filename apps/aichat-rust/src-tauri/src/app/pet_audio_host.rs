@@ -66,6 +66,16 @@ pub(super) fn stop_pet_audio(
     }
 }
 
+async fn wait_pet_audio_ready(
+    ready: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    timeout: Duration,
+) -> Result<Result<(), String>, &'static str> {
+    tokio::time::timeout(timeout, ready)
+        .await
+        .map_err(|_| "timeout")
+        .map(|result| result.unwrap_or_else(|_| Err("录音请求已结束，请重新点击语音输入".into())))
+}
+
 pub(super) fn watch_pet_audio(app: AppHandle, relay: Arc<pet_audio::PetAudioRelay>, id: String) {
     tauri::async_runtime::spawn(async move {
         while relay.is_current(&id) {
@@ -76,7 +86,12 @@ pub(super) fn watch_pet_audio(app: AppHandle, relay: Arc<pet_audio::PetAudioRela
                 == Some(true);
             if !pet_visible || app.get_webview_window("main").is_none() {
                 if let Some(identity) = relay.stop(Some(&id)) {
-                    notify_pet_audio_stopped(&app, identity, "录音窗口已关闭或隐藏", false);
+                    notify_pet_audio_stopped(
+                        &app,
+                        identity,
+                        "宠物或录音接收窗口已关闭、隐藏",
+                        false,
+                    );
                 }
                 break;
             }
@@ -136,14 +151,13 @@ pub(super) async fn desktop_pet_audio(
                 stop_pet_audio(&app, &state, Some(&id), "宠物录音窗口不可用，请重试", true);
                 return Err(error);
             }
-            let outcome = tokio::time::timeout(pet_audio::START_TIMEOUT, ready).await;
-            match outcome {
-                Ok(Ok(Ok(()))) => Ok(pet_audio::descriptor()),
-                Ok(Ok(Err(error))) if error == "语音输入已停止" => {
+            match wait_pet_audio_ready(ready, pet_audio::START_TIMEOUT).await {
+                Ok(Ok(())) => Ok(pet_audio::descriptor()),
+                Ok(Err(error)) if error == "语音输入已停止" => {
                     Ok(json!({ "cancelled": true }))
                 }
-                Ok(Ok(Err(error))) => Err(error),
-                _ => {
+                Ok(Err(error)) => Err(error),
+                Err(_) => {
                     let error = "麦克风准备超时，请重新点击语音输入并完成系统授权";
                     stop_pet_audio(&app, &state, Some(&id), error, true);
                     Err(error.to_string())
@@ -156,13 +170,13 @@ pub(super) async fn desktop_pet_audio(
                 stop_pet_audio(&app, &state, Some(&id), "宠物录音窗口不可用，请重试", true);
                 return Err("宠物录音窗口不可用，请重试".to_string());
             }
-            match tokio::time::timeout(Duration::from_secs(5), active).await {
-                Ok(Ok(Ok(()))) => Ok(json!({ "active": true })),
-                Ok(Ok(Err(error))) if error == "语音输入已停止" => {
+            match wait_pet_audio_ready(active, Duration::from_secs(5)).await {
+                Ok(Ok(())) => Ok(json!({ "active": true })),
+                Ok(Err(error)) if error == "语音输入已停止" => {
                     Ok(json!({ "cancelled": true }))
                 }
-                Ok(Ok(Err(error))) => Err(error),
-                _ => {
+                Ok(Err(error)) => Err(error),
+                Err(_) => {
                     stop_pet_audio(&app, &state, Some(&id), "音频采集激活超时，请重试", true);
                     Err("音频采集激活超时，请重试".to_string())
                 }

@@ -9,8 +9,8 @@ use std::time::Duration;
 use tokio::net::{lookup_host, TcpStream};
 use tokio::time::{sleep, Instant};
 use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest, handshake::client::Response, protocol::WebSocketConfig,
-    Error, Result,
+    client::IntoClientRequest, handshake::client::Response, protocol::WebSocketConfig, Error,
+    Result,
 };
 
 const CONNECTION_DELAY: Duration = Duration::from_millis(250);
@@ -21,10 +21,23 @@ pub(super) async fn websocket(
 ) -> Result<(super::Socket, Response)> {
     let request = endpoint.into_client_request()?;
     let host = request.uri().host().ok_or_else(|| {
-        Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "Missing speech host"))
+        Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Missing speech host",
+        ))
     })?;
-    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
-    let port = request.uri().port_u16().unwrap_or(if request.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let port = request
+        .uri()
+        .port_u16()
+        .unwrap_or(if request.uri().scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        });
     let addresses = lookup_host((host, port)).await?.collect();
     let socket = connect_addresses(addresses, |address| TcpStream::connect(address)).await?;
     socket.set_nodelay(true)?;
@@ -35,12 +48,15 @@ pub(super) async fn websocket(
 
 fn interleave(addresses: Vec<SocketAddr>) -> VecDeque<SocketAddr> {
     let ipv6_first = addresses.first().is_some_and(SocketAddr::is_ipv6);
-    let (mut preferred, mut alternate): (VecDeque<_>, VecDeque<_>) = addresses.into_iter()
+    let (mut preferred, mut alternate): (VecDeque<_>, VecDeque<_>) = addresses
+        .into_iter()
         .partition(|address| address.is_ipv6() == ipv6_first);
     let mut ordered = VecDeque::new();
     while let Some(address) = preferred.pop_front() {
         ordered.push_back(address);
-        if let Some(address) = alternate.pop_front() { ordered.push_back(address); }
+        if let Some(address) = alternate.pop_front() {
+            ordered.push_back(address);
+        }
     }
     ordered.extend(alternate);
     ordered
@@ -52,9 +68,9 @@ where
     C: Future<Output = io::Result<T>>,
 {
     let mut addresses = interleave(addresses);
-    let first = addresses.pop_front().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "No speech server addresses")
-    })?;
+    let first = addresses
+        .pop_front()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No speech server addresses"))?;
     let mut attempts = FuturesUnordered::new();
     attempts.push(connect(first));
     let next = sleep(CONNECTION_DELAY);

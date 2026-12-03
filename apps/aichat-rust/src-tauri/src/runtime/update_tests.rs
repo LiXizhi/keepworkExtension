@@ -293,7 +293,10 @@ async fn superseded_pending_cannot_mask_feed_version_or_offer_an_update() {
             } else {
                 ("503 Service Unavailable", Vec::new())
             };
-            let header = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
             socket.write_all(header.as_bytes()).await.unwrap();
             socket.write_all(&body).await.unwrap();
         });
@@ -329,7 +332,11 @@ async fn superseded_pending_cannot_mask_feed_version_or_offer_an_update() {
         assert_eq!(card.stale, online_version.is_none());
         assert_eq!(
             card.state,
-            if online_version.is_some() { "up-to-date" } else { "error" }
+            if online_version.is_some() {
+                "up-to-date"
+            } else {
+                "error"
+            }
         );
         assert!(!card.can_apply);
         assert!(!newly_staged);
@@ -358,7 +365,10 @@ fn eligible_pending_is_shown_separately_and_survives_a_newer_external_peer() {
         feed_url: default_mcp_feed_url(true),
     };
     write_bundle(&config.bundled_dir, &fixture_manifest("0.2.100"));
-    write_bundle(&config.store_dir.join("pending"), &fixture_manifest("0.2.102"));
+    write_bundle(
+        &config.store_dir.join("pending"),
+        &fixture_manifest("0.2.102"),
+    );
     let record = ActiveRuntimeRecord {
         pending: Some("pending".into()),
         latest_version: Some("0.2.103".into()),
@@ -389,7 +399,10 @@ fn eligible_pending_is_shown_separately_and_survives_a_newer_external_peer() {
         assert_eq!(card.pending_version.as_deref(), Some("0.2.102"));
         assert!(!card.can_apply);
     }
-    assert_eq!(RuntimeSupervisor::load_active_record(&root.join("store")), record);
+    assert_eq!(
+        RuntimeSupervisor::load_active_record(&root.join("store")),
+        record
+    );
     drop(supervisor);
     fs::remove_dir_all(root).unwrap();
 }
@@ -828,7 +841,10 @@ fn native_health_fixture() {
             // fixed sleep races the parent's scheduling on busy native runners.
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             while !Path::new(&ready).is_file() {
-                assert!(std::time::Instant::now() < deadline, "competing listener did not become ready");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "competing listener did not become ready"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -934,27 +950,48 @@ async fn unhealthy_candidate_is_terminated_within_the_native_start_budget() {
     };
     let bundle = root.join("bundle");
     fs::create_dir_all(bundle.join("bin")).unwrap();
-    let entry = if cfg!(windows) { "bin/keepwork-mcp.exe" } else { "bin/keepwork-mcp" };
+    let entry = if cfg!(windows) {
+        "bin/keepwork-mcp.exe"
+    } else {
+        "bin/keepwork-mcp"
+    };
     fs::copy(std::env::current_exe().unwrap(), bundle.join(entry)).unwrap();
-    fs::write(bundle.join("runtime.json"), json!({
-        "product":RUST_MCP_PRODUCT,"engine":"rust","platform":mcp_feed_platform(),
-        "arch":current_runtime_arch(),"version":"0.4.0","commit":"a".repeat(40),"entry":entry,
-        "args":["--exact","runtime::update_tests::native_health_fixture","--nocapture"],
-        "env":{"KP_UPDATE_FIXTURE_PORT":port.to_string(),"KP_UPDATE_FIXTURE_SLEEP":"1"}
-    }).to_string()).unwrap();
+    fs::write(
+        bundle.join("runtime.json"),
+        json!({
+            "product":RUST_MCP_PRODUCT,"engine":"rust","platform":mcp_feed_platform(),
+            "arch":current_runtime_arch(),"version":"0.4.0","commit":"a".repeat(40),"entry":entry,
+            "args":["--exact","runtime::update_tests::native_health_fixture","--nocapture"],
+            "env":{"KP_UPDATE_FIXTURE_PORT":port.to_string(),"KP_UPDATE_FIXTURE_SLEEP":"1"}
+        })
+        .to_string(),
+    )
+    .unwrap();
     let supervisor = RuntimeSupervisor::new(RuntimeConfig {
-        id:"mcp".into(),products:vec![RUST_MCP_PRODUCT.into()],port,health_path:"/health".into(),
-        updates_enabled:false,bundled_dir:bundle.clone(),store_dir:root.join("store"),feed_url:String::new(),
+        id: "mcp".into(),
+        products: vec![RUST_MCP_PRODUCT.into()],
+        port,
+        health_path: "/health".into(),
+        updates_enabled: false,
+        bundled_dir: bundle.clone(),
+        store_dir: root.join("store"),
+        feed_url: String::new(),
     });
     let manifest = supervisor.selected_runtime(&bundle).unwrap();
     // Vacancy checking has its own five-second budget before the candidate
     // starts. Even Windows connection refusals must not stretch verification
     // into the old forty independent HTTP timeouts.
     let result = tokio::time::timeout(
-        Duration::from_secs(25), supervisor.spawn_and_verify(&bundle, &manifest)
-    ).await.expect("candidate verification must remain bounded");
+        Duration::from_secs(25),
+        supervisor.spawn_and_verify(&bundle, &manifest),
+    )
+    .await
+    .expect("candidate verification must remain bounded");
     assert!(matches!(result, Err(RuntimeStartError::CandidateFailed(_))));
-    assert!(supervisor.child.lock().unwrap().is_none(), "the unverified child must be reaped");
+    assert!(
+        supervisor.child.lock().unwrap().is_none(),
+        "the unverified child must be reaped"
+    );
     drop(supervisor);
     fs::remove_dir_all(root).unwrap();
 }
@@ -1204,25 +1241,38 @@ async fn takeover_recheck_does_not_spawn_while_the_original_listener_remains_liv
 }
 
 #[tokio::test]
-async fn takeover_boundary_stop_reports_a_live_listener_without_spawning_after_a_test_child_is_stopped() {
+async fn takeover_boundary_stop_reports_a_live_listener_without_spawning_after_a_test_child_is_stopped(
+) {
     let root = root();
     write_bundle(&root.join("bundle"), &fixture_manifest("0.4.0"));
     // The only killable PID in this test is a child created for this test.
     // Its TCP listener deliberately lives in our parent-side fixture instead.
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "runtime::update_tests::native_health_fixture", "--nocapture"])
+        .args([
+            "--exact",
+            "runtime::update_tests::native_health_fixture",
+            "--nocapture",
+        ])
         .env("KP_UPDATE_FIXTURE_PORT", "0")
         .env("KP_UPDATE_FIXTURE_SLEEP", "1")
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().unwrap();
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     let pid = child.id();
     let mut current = older_desktop_peer();
     current["pid"] = json!(pid);
     let (port, server) = serve_attached_peer(current).await;
     let supervisor = RuntimeSupervisor::new(RuntimeConfig {
-        id:"mcp".into(), products:vec![RUST_MCP_PRODUCT.into()], port,
-        health_path:"/health".into(), updates_enabled:false, bundled_dir:root.join("bundle"),
-        store_dir:root.join("store"), feed_url:String::new(),
+        id: "mcp".into(),
+        products: vec![RUST_MCP_PRODUCT.into()],
+        port,
+        health_path: "/health".into(),
+        updates_enabled: false,
+        bundled_dir: root.join("bundle"),
+        store_dir: root.join("store"),
+        feed_url: String::new(),
     });
     let status = supervisor.ensure_started(true).await;
     let stopped = child.try_wait().unwrap().is_some();
@@ -1233,7 +1283,10 @@ async fn takeover_boundary_stop_reports_a_live_listener_without_spawning_after_a
     let live = supervisor.probe_health().await;
     server.abort();
     let _ = server.await;
-    assert!(stopped, "the fixture child must actually reach the guarded stop path");
+    assert!(
+        stopped,
+        "the fixture child must actually reach the guarded stop path"
+    );
     assert_eq!(status.state, "running");
     assert_eq!(status.owner, "desktop");
     assert_eq!(status.pid, pid);
@@ -1323,7 +1376,8 @@ async fn unhealthy_http_listener_prevents_spawn_when_its_tcp_port_remains_occupi
 }
 
 #[tokio::test]
-async fn takeover_boundary_candidate_failure_preserves_foreign_listener_and_pending_without_spawning_rollback() {
+async fn takeover_boundary_candidate_failure_preserves_foreign_listener_and_pending_without_spawning_rollback(
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let root = root();
     let port = {
@@ -1340,7 +1394,11 @@ async fn takeover_boundary_candidate_failure_preserves_foreign_listener_and_pend
     ] {
         let directory = root.join("store").join(name);
         fs::create_dir_all(directory.join("bin")).unwrap();
-        let entry = if cfg!(windows) { "bin/keepwork-mcp.exe" } else { "bin/keepwork-mcp" };
+        let entry = if cfg!(windows) {
+            "bin/keepwork-mcp.exe"
+        } else {
+            "bin/keepwork-mcp"
+        };
         install_fixture_executable(&directory.join(entry));
         let mut env = json!({
             "KP_UPDATE_FIXTURE_PORT":port.to_string(), "KP_UPDATE_FIXTURE_VERSION":version,
@@ -1363,43 +1421,67 @@ async fn takeover_boundary_candidate_failure_preserves_foreign_listener_and_pend
         // determines when it is safe to install the competing listener.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !signal.is_file() {
-            assert!(std::time::Instant::now() < deadline, "candidate must start before the foreign listener appears");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "candidate must start before the foreign listener appears"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
         fs::write(listener_ready, b"ready").unwrap();
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
             let length = socket.read(&mut request).await.unwrap_or(0);
-            if length == 0 { continue; }
+            if length == 0 {
+                continue;
+            }
             let body = json!({
                 "name":"keepwork-mcp", "pid":std::process::id(), "hostKind":"local-helper",
                 "runtimeEngine":"rust", "runtimeVersion":"0.9.0", "runtimeCommit":"f".repeat(40)
-            }).to_string();
+            })
+            .to_string();
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
             );
             let _ = socket.write_all(response.as_bytes()).await;
         }
     });
     let record = ActiveRuntimeRecord {
-        current:Some("current".into()), pending:Some("candidate".into()), ..Default::default()
+        current: Some("current".into()),
+        pending: Some("candidate".into()),
+        ..Default::default()
     };
     atomic_json_write(&root.join("store/active.json"), &record).unwrap();
     let supervisor = RuntimeSupervisor::new(RuntimeConfig {
-        id:"mcp".into(), products:vec![RUST_MCP_PRODUCT.into()], port,
-        health_path:"/health".into(), updates_enabled:false, bundled_dir:root.join("bundle"),
-        store_dir:root.join("store"), feed_url:String::new(),
+        id: "mcp".into(),
+        products: vec![RUST_MCP_PRODUCT.into()],
+        port,
+        health_path: "/health".into(),
+        updates_enabled: false,
+        bundled_dir: root.join("bundle"),
+        store_dir: root.join("store"),
+        feed_url: String::new(),
     });
     let status = supervisor.ensure_started(true).await;
     let live = supervisor.probe_health().await;
     server.abort();
     let server_result = server.await;
-    assert!(server_result.is_err_and(|error| error.is_cancelled()),
-        "competing listener task must remain running until cleanup");
-    assert!(candidate_started.is_file(), "the candidate must be launched before the competing listener: {status:?}");
-    assert!(!rollback_started.exists(), "rollback must not launch over a foreign listener");
+    assert!(
+        server_result.is_err_and(|error| error.is_cancelled()),
+        "competing listener task must remain running until cleanup"
+    );
+    assert!(
+        candidate_started.is_file(),
+        "the candidate must be launched before the competing listener: {status:?}"
+    );
+    assert!(
+        !rollback_started.exists(),
+        "rollback must not launch over a foreign listener"
+    );
     assert_eq!(status.state, "attached", "{}", status.error);
     assert_eq!(status.owner, "local-helper");
     assert_eq!(status.pid, std::process::id());
@@ -1409,8 +1491,11 @@ async fn takeover_boundary_candidate_failure_preserves_foreign_listener_and_pend
     assert!(!status.update_error.is_empty());
     assert!(supervisor.child.lock().unwrap().is_none());
     assert_eq!(supervisor.rust_start_failures.load(Ordering::Relaxed), 0);
-    assert_eq!(RuntimeSupervisor::load_active_record(&root.join("store")), record,
-        "uncertain activation must preserve the pending candidate and verified current identity");
+    assert_eq!(
+        RuntimeSupervisor::load_active_record(&root.join("store")),
+        record,
+        "uncertain activation must preserve the pending candidate and verified current identity"
+    );
     assert_eq!(live.unwrap().host_kind, "local-helper");
     drop(supervisor);
     fs::remove_dir_all(root).unwrap();

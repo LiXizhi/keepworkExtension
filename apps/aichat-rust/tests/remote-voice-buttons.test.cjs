@@ -56,7 +56,10 @@ test('Home and Back/TV are independent device-scoped controls and the HID reader
   assert.match(fallback, /pub fn poll_clear\(_:\s*&Listener\) -> bool\s*\{\s*false\s*\}/);
   const input = read('src-tauri/src/remote_voice/native_input.rs');
   assert.match(input, /home_windows::take_key_keyup_suppression\(vk\)/);
-  assert.match(input, /home_windows::should_suppress_key_keydown\(vk\)/);
+  assert.match(input, /home_windows::should_suppress_key_keydown\(\s*vk,\s*kb\.time,\s*kb\.scanCode,?\s*\)/);
+  assert.match(windows, /KEY_RAW_STAMP\[idx\]\.load\(Ordering::Acquire\) == u64::from\(stamp\) \+ 1/);
+  assert.match(windows, /if vk == VK_OEM_3 && has_unique_remote\(\)[\s\S]*?wait_for_remote_key_at\(\s*vk,\s*stamp,\s*scan,/);
+  assert.match(windows, /record_remote_key\(\s*key\.VKey,\s*release,\s*GetMessageTime\(\) as u32,\s*u32::from\(key\.MakeCode\),?\s*\)/);
   assert.ok(source.includes('清除提示词'));
   assert.ok(input.includes('is_command(text, "清除提示词")'));
   assert.doesNotMatch(source, /可说“清空输入”/);
@@ -64,7 +67,7 @@ test('Home and Back/TV are independent device-scoped controls and the HID reader
 
 test('clearing drops the owned ASR future before mutating the current input', () => {
   const source = read('src-tauri/src/remote_voice/ble.rs');
-  const ble = source.split('\n#[cfg(test)]\nmod tests {')[0];
+  const ble = source.replace(/\r\n/g, '\n').split('\n#[cfg(test)]\nmod tests {')[0];
   assert.notEqual(ble, source, 'only exclude the final test module, not earlier test helpers');
   const start = ble.indexOf('fn cancel_utterance(');
   const end = ble.indexOf('\nfn handle_record_control(', start);

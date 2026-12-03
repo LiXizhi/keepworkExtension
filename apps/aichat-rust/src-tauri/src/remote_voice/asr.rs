@@ -193,13 +193,10 @@ async fn connect_ready(endpoint: &str, deadlines: Deadlines) -> Result<Connected
         max_frame_size: Some(65536),
         ..Default::default()
     };
-    let (mut socket, _) = timeout(
-        deadlines.connect,
-        connect::websocket(endpoint, config),
-    )
-    .await
-    .map_err(|_| "连接云端语音服务超时，请检查网络后重试。".to_string())?
-    .map_err(|_| "无法连接 Keepwork 云端语音服务，请检查网络后重试。".to_string())?;
+    let (mut socket, _) = timeout(deadlines.connect, connect::websocket(endpoint, config))
+        .await
+        .map_err(|_| "连接云端语音服务超时，请检查网络后重试。".to_string())?
+        .map_err(|_| "无法连接 Keepwork 云端语音服务，请检查网络后重试。".to_string())?;
     let opened = Instant::now();
     let ready = async {
         for _ in 0..MAX_MESSAGES {
