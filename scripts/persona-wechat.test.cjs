@@ -9,6 +9,95 @@ require.extensions['.ts'] = (mod,file) => mod._compile(ts.transpileModule(fs.rea
 }).outputText,file);
 const {chromium}=require('playwright-core');
 const {firstScreen,PersonaWechat}=require('../src/core/personaWechat.ts');
+
+function localUnbindFixture(t, confirm, withTab = async () => assert.fail('unexpected WeChat tab access')) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wechat-unbind-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'wechat-binding.json');
+    const binding = {
+        owner: 'alice', id: 'original', enabled: true, next: 0, status: '已连接',
+        account: 'private-account', rows: [{ name: 'private-conversation' }],
+    };
+    fs.writeFileSync(file, JSON.stringify(binding));
+    const changes = [];
+    const service = new PersonaWechat(dir, owner => changes.push(owner), withTab, confirm);
+    return { service, file, binding, changes };
+}
+
+test('local unbind can be retried after denial or a dialog failure; only approval clears the binding', async t => {
+    const prompts = [];
+    let decision = false;
+    const { service, file, binding, changes } = localUnbindFixture(t, async personaId => {
+        prompts.push(personaId);
+        if (decision instanceof Error) throw decision;
+        return decision;
+    });
+    const request = () => service.request('bob', 'second', 'request-local-unbind');
+    const unchanged = () => {
+        assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), binding);
+        assert.deepEqual(changes, []);
+        const other = service.view('bob', 'second');
+        assert.equal(other.rows, undefined);
+        assert.equal(other.account, undefined);
+    };
+    await assert.rejects(service.request('alice', 'original', 'request-local-unbind'));
+    assert.deepEqual(prompts, []);
+    await assert.rejects(request());
+    unchanged();
+    decision = new Error('fixture dialog unavailable');
+    await assert.rejects(request());
+    unchanged();
+    decision = true;
+    assert.equal((await request()).status, '未绑定');
+    assert.deepEqual(prompts, ['second', 'second', 'second']);
+    assert.equal(fs.existsSync(file), false);
+    assert.deepEqual(changes.sort(), ['alice', 'bob']);
+    await assert.rejects(request());
+    assert.equal(prompts.length, 3);
+});
+
+test('an in-flight read blocks local unbind; approval lets another persona bind with its own profile', async t => {
+    let prompts = 0;
+    let release;
+    let reading = true;
+    const profiles = [];
+    const { service, binding, file } = localUnbindFixture(t, async () => { prompts++; return true; }, async (_work, profile) => {
+        profiles.push(profile);
+        if (reading) await new Promise(resolve => { release = resolve; });
+        return 'data:image/png;base64,fixture';
+    });
+    const read = service.request('alice', 'original', 'login-status');
+    try {
+        await assert.rejects(service.request('alice', 'second', 'request-local-unbind'));
+        assert.equal(prompts, 0);
+        assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), binding);
+    } finally { reading = false; release(); await read; }
+    await service.request('alice', 'second', 'request-local-unbind');
+    assert.equal(prompts, 1);
+    await service.request('alice', 'second', 'connect');
+    assert.ok(profiles[1]);
+    assert.notEqual(profiles[1], profiles[0]);
+    assert.deepEqual(service.view('alice', 'second').rows, []);
+    assert.equal(service.view('alice', 'original').account, undefined);
+});
+
+test('duplicate dialogs cannot overlap and approval becomes stale if the original persona was removed', async t => {
+    let answer;
+    let prompts = 0;
+    const { service, changes } = localUnbindFixture(t, async () => {
+        prompts++;
+        return new Promise(resolve => { answer = resolve; });
+    });
+    const pending = service.request('bob', 'second', 'request-local-unbind');
+    // Persona deletion is separate from the WeChat action queue.
+    try {
+        await assert.rejects(service.request('bob', 'second', 'request-local-unbind'));
+        assert.equal(prompts, 1);
+        service.remove('alice', 'original');
+    } finally { answer(true); }
+    await assert.rejects(pending);
+    assert.deepEqual(changes, []);
+});
 test('hourly preview selection, isolation, restart and stop',async t=>{
     const browser=await chromium.launch({channel:'chrome',headless:true});
     t.after(()=>browser.close());
