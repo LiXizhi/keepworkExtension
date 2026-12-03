@@ -74,9 +74,9 @@ pub(super) async fn desktop_pick_folder(
     let path_buf = file_path
         .into_path()
         .map_err(|e| format!("Invalid folder path: {e}"))?;
-    let grant = state.files.grant(&path_buf)?;
-    broadcast_to_main(&app, "folder-selected", &json!(grant));
-    Ok(Some(grant))
+    // The caller owns this selection. Only the native Open Folder menu
+    // broadcasts a selection to the active workspace.
+    state.files.grant(&path_buf).map(Some)
 }
 
 #[tauri::command]
