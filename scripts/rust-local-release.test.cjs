@@ -490,7 +490,7 @@ test('Windows desktop publication verifies both installers and only promotes Win
   assert.deepEqual(f.uploads.sort(), [`Keepwork_${version}_x64-setup.exe`, `Keepwork_${version}_arm64-setup.exe`,
     'win32-arm64/latest-client.json', 'win32-x64/latest-client.json'].sort());
   f.verifyOriginal();
-  await assert.rejects(publishLocal({ ...f.signedRequest, platform: 'windows' }), /macOS receipt/);
+  await assert.rejects(publishLocal({ ...f.signedRequest, platform: 'windows' }, { env: {} }), /macOS receipt/);
 });
 
 test('an interrupted real desktop feed upload preserves evidence and permits the same publication to resume', async t => {
