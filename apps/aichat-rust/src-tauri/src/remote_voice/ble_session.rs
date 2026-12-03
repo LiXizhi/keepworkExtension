@@ -118,7 +118,7 @@ pub(in crate::remote_voice::ble) struct Opened {
 pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, Failure> {
     let started = Instant::now();
     let device = BluetoothLEDevice::FromBluetoothAddressAsync(address).map_err(plain)?.await.map_err(plain)?;
-    let link = ConnectionWatch::new(Some(address)).await
+    let link = ConnectionWatch::from_address(address).await
         .ok_or_else(|| Failure::temporary("无法监听遥控器连接状态，请稍后重试。"))?;
     let open = started.elapsed();
     let discovering = Instant::now();
