@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "aichat-rust"
-version = "0.2.416"
+version = "0.2.417"
 dependencies = [
  "base64 0.22.1",
  "btleplug",
