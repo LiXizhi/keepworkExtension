@@ -265,7 +265,7 @@ fn grep_with_walker(
     seen.insert(real_key(search_path));
 
     fn walk(
-        dir: &Path,
+        target: &Path,
         root: &Path,
         regex: &regex::Regex,
         glob_regex: Option<&regex::Regex>,
@@ -276,20 +276,23 @@ fn grep_with_walker(
         if hits.len() >= max_matches {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        let paths: Box<dyn Iterator<Item = PathBuf>> = if target.is_file() {
+            Box::new(std::iter::once(target.to_path_buf()))
+        } else if let Ok(entries) = std::fs::read_dir(target) {
+            Box::new(entries.flatten().map(|entry| entry.path()))
+        } else {
             return;
         };
-        for entry in entries.flatten() {
+        for abs in paths {
             if hits.len() >= max_matches {
                 return;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let abs: PathBuf = entry.path();
+            let name = abs.file_name().unwrap_or_default().to_string_lossy();
             let Ok(meta) = std::fs::metadata(&abs) else {
                 continue;
             };
             if meta.is_dir() {
-                if SKIP_DIRS.contains(&name.as_str()) {
+                if SKIP_DIRS.contains(&name.as_ref()) {
                     continue;
                 }
                 let key = real_key(&abs);
@@ -404,6 +407,21 @@ mod tests {
         assert_eq!(result.hits[0].file, "a.txt");
         assert_eq!(result.hits[0].line, 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn walker_searches_only_the_requested_file() {
+        let root = std::env::temp_dir().join(format!("kp-grep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("_wiki")).unwrap();
+        let log = root.join("_wiki/log.md");
+        std::fs::write(&log, "目录\n帕拉卡更新\n").unwrap();
+        std::fs::write(root.join("_wiki/other.md"), "帕拉卡").unwrap();
+        let result = grep_with_walker("帕拉卡", &log, None, 50, &root);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].file, "_wiki/log.md");
+        assert_eq!(result.hits[0].line, 2);
+        assert_eq!(result.hits[0].text, "帕拉卡更新");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
