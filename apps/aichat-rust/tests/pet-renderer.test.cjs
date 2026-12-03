@@ -1614,6 +1614,18 @@ test("a collapsed pet has no recording or call toolbar even when both features a
   assert.deepEqual(pet.calls, []);
 });
 
+test("remote focus can open the current native conversation before its snapshot arrives", async () => {
+  const old = snapshot({ context: "persona:previous", expanded: false, hitRegionsEpoch: 4 });
+  const current = snapshot({ ready: true, draft: "当前草稿", hitRegionsEpoch: 5 });
+  const pet = await renderer(old);
+  assert.equal(remoteVoiceFocus(pet, { press: 1, snapshot: current }), true);
+  assert.equal(pet.focusedId(), "draft");
+  assert.equal(pet.element("draft").value, "当前草稿");
+  assert.equal(remoteVoiceFocus(pet, { press: 2, snapshot: old }), false);
+  pet.windowEvent("aichat:remote-voice-preview", { detail: { press: 1, text: "语音文字" } });
+  assert.equal(pet.element("remote-voice-preview").textContent, "语音文字");
+});
+
 test("partial remote dictation previews replace one another without entering the pet draft", async () => {
   const pet = await renderer(snapshot({ ready: true, expanded: false, draft: "已有的草稿" }));
   const preview = pet.element("remote-voice-preview");
@@ -1622,7 +1634,22 @@ test("partial remote dictation previews replace one another without entering the
   const show = (press, text) => phase("preview", { press, text });
   show(30, "延迟回调");
   assert.equal(preview.hidden, true);
-  assert.equal(remoteVoiceFocus(pet, 31), true);
+  const panel = pet.element("panel");
+  let panelHidden = panel.hidden;
+  assert.equal(panelHidden, true);
+  Object.defineProperty(panel, "hidden", {
+    get: () => panelHidden,
+    set(hidden) {
+      if (!hidden) assert.equal(panel.classList.contains("remote-voice-open"), true);
+      panelHidden = hidden;
+    },
+  });
+  assert.equal(remoteVoiceFocus(pet, {
+    press: 31, snapshot: snapshot({ ready: true, expanded: true, draft: "已有的草稿" }),
+  }), true);
+  assert.equal(pet.element("panel").classList.contains("remote-voice-open"), true);
+  assert.equal(pet.element("panel").hidden, false);
+  assert.equal(pet.focusedId(), "draft");
   phase("recording", 31);
   draft.selectionStart = 1;
   draft.selectionEnd = 3;

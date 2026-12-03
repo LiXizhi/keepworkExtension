@@ -189,6 +189,12 @@ pub(in crate::app) async fn bumi_box_read_aloud(
     }
     match request {
         ReadAloudRequest::Status { .. } => {
+            if let Err(error) = super::connect_for_read_aloud(control.inner()).await {
+                return Ok(read_aloud_reply("unavailable", error));
+            }
+            if !state.launch_intents.lock().unwrap().current_document(&document, &origin) {
+                return Err("主聊天页面已切换。".into());
+            }
             let link = control.box_link.lock().unwrap();
             if link.connected.is_none() || link.socket.is_none() {
                 return Ok(read_aloud_reply(
@@ -210,52 +216,60 @@ pub(in crate::app) async fn bumi_box_read_aloud(
             Ok(read_aloud_reply("stopped", "朗读已停止。"))
         }
         ReadAloudRequest::Play { samples, .. } => {
-            let pcm = pcm_bytes(samples, MAX_PLAYING / 2)?;
-            let (receipt, mut cancelled, socket) = {
-                let mut link = control.box_link.lock().unwrap();
-                if link.connected.is_none() || link.socket.is_none() {
-                    return Ok(read_aloud_reply(
-                        "unavailable",
-                        link.disconnect_reason
-                            .unwrap_or("请先在 Bumi 控制窗口连接视频语音盒子。"),
-                    ));
-                }
-                if link.audio.stopped_read_aloud.contains(&session_id) {
-                    return Ok(read_aloud_reply("stopped", "朗读已停止。"));
-                }
-                if link.audio.phase != Phase::Idle || link.audio.read_aloud.is_some() {
-                    return Ok(read_aloud_reply(
-                        "unavailable",
-                        "请先结束当前盒子音频操作。",
-                    ));
-                }
-                link.audio
-                    .send(&link.socket, operation_message("pcm_play_start", json!({})))?;
-                let (stop, cancelled) = watch::channel(());
-                let (completed, receipt) = oneshot::channel();
-                link.audio.operation = Some(stop);
-                link.audio.live_frames = 0;
-                link.audio.read_aloud = Some(ReadAloudPlayback {
-                    id: session_id,
-                    completed,
-                    failed: false,
-                    input_sent: false,
-                });
-                link.audio
-                    .state(Phase::Playing, Some("机器人正在朗读…".into()));
-                (receipt, cancelled, link.socket.clone())
-            };
-            let worker = Arc::clone(control.inner());
-            tauri::async_runtime::spawn(async move {
-                let outcome = play_file(&worker, &socket, pcm, &mut cancelled).await;
-                drop(socket);
-                if let Err(error) = outcome {
-                    stop_after_error(&worker, Some(&cancelled), error);
-                }
-            });
-            receipt.await.map_err(|_| "机器人朗读通道已关闭。".into())
+            play_read_aloud(control.inner(), session_id, samples).await
         }
     }
+}
+
+async fn play_read_aloud(
+    control: &Arc<Control>,
+    session_id: uuid::Uuid,
+    samples: Vec<i16>,
+) -> Result<ReadAloudReply, String> {
+    let pcm = pcm_bytes(samples, MAX_PLAYING / 2)?;
+    let (receipt, mut cancelled, socket) = {
+        let mut link = control.box_link.lock().unwrap();
+        if link.connected.is_none() || link.socket.is_none() {
+            return Ok(read_aloud_reply(
+                "unavailable",
+                link.disconnect_reason
+                    .unwrap_or("请先在 Bumi 控制窗口连接视频语音盒子。"),
+            ));
+        }
+        if link.audio.stopped_read_aloud.contains(&session_id) {
+            return Ok(read_aloud_reply("stopped", "朗读已停止。"));
+        }
+        if link.audio.phase != Phase::Idle || link.audio.read_aloud.is_some() {
+            return Ok(read_aloud_reply(
+                "unavailable",
+                "请先结束当前盒子音频操作。",
+            ));
+        }
+        link.audio
+            .send(&link.socket, operation_message("pcm_play_start", json!({})))?;
+        let (stop, cancelled) = watch::channel(());
+        let (completed, receipt) = oneshot::channel();
+        link.audio.operation = Some(stop);
+        link.audio.live_frames = 0;
+        link.audio.read_aloud = Some(ReadAloudPlayback {
+            id: session_id,
+            completed,
+            failed: false,
+            input_sent: false,
+        });
+        link.audio
+            .state(Phase::Playing, Some("机器人正在朗读…".into()));
+        (receipt, cancelled, link.socket.clone())
+    };
+    let worker = Arc::clone(control);
+    tauri::async_runtime::spawn(async move {
+        let outcome = play_file(&worker, &socket, pcm, &mut cancelled).await;
+        drop(socket);
+        if let Err(error) = outcome {
+            stop_after_error(&worker, Some(&cancelled), error);
+        }
+    });
+    receipt.await.map_err(|_| "机器人朗读通道已关闭。".into())
 }
 
 fn stop_read_aloud(control: &Arc<Control>, id: Option<uuid::Uuid>) {
@@ -334,6 +348,17 @@ impl Session {
 }
 
 impl super::Link {
+    pub(super) fn stop_console_audio(&mut self) {
+        self.audio.events = Channel::new(|_| Ok(()));
+        if self.audio.read_aloud.is_some() {
+            return;
+        }
+        if let Some(op) = stop_operation(self.audio.phase) {
+            let _ = self.audio.send(&self.socket, operation_message(op, json!({})));
+        }
+        self.audio.cancel(None);
+    }
+
     pub(super) fn owns_audio(&self, cancelled: &watch::Receiver<()>) -> bool {
         self.audio
             .operation
@@ -827,6 +852,9 @@ pub(in crate::app) async fn bumi_box_audio(
         }
         Request::Stop => {
             let mut link = control.box_link.lock().unwrap();
+            if link.audio.read_aloud.is_some() {
+                return Ok(());
+            }
             let op = stop_operation(link.audio.phase);
             link.audio.cancel(Some("音频操作已停止。".into()));
             if let Some(op) = op {
@@ -1312,9 +1340,35 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a physical box and a 16 kHz mono s16le speech fixture"]
+    async fn physical_box_reads_without_opening_the_console() {
+        let control = Arc::new(Control::default());
+        let pcm = std::fs::read(std::env::var_os("KEEPWORK_BOX_TEST_PCM").unwrap()).unwrap();
+        assert!(pcm.len() % 2 == 0);
+        let samples = pcm
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        assert!(control.window.lock().unwrap().is_none());
+        super::super::connect_for_read_aloud(&control).await.unwrap();
+        let reply = play_read_aloud(&control, uuid::Uuid::new_v4(), samples).await.unwrap();
+        control.box_link.lock().unwrap().disconnect();
+        assert_eq!(reply.status, "completed", "{}", reply.message);
+    }
+
+    #[tokio::test]
     async fn read_aloud_waits_for_the_final_box_receipt_before_completing() {
         let (sender, mut receive) = mpsc::channel(64);
         let (control, mut cancelled, receipt, _id) = reading_control();
+        {
+            let mut link = control.box_link.lock().unwrap();
+            link.connected = Some(super::super::Device::default());
+            link.socket = Some(sender.clone());
+            link.detach_console();
+            assert!(link.connected.is_some());
+            assert!(link.socket.is_some());
+            assert!(link.audio.read_aloud.is_some());
+        }
         let worker = Arc::clone(&control);
         let playing = tokio::spawn(async move {
             play_file(&worker, &Some(sender), vec![0; 640], &mut cancelled).await

@@ -651,8 +651,9 @@ impl RemoteVoice {
         }
         // A physical press binds exactly one owner. The main window has priority
         // while visible, including when another application currently has focus.
-        if self.main_window_visible() {
-            let revision = self.main_window.borrow().revision;
+        let window = self.main_window_voice_state();
+        if window.visible {
+            let revision = window.revision;
             let ready = self.prepare_composer(Some(revision))?;
             let mut feedback = focus_highlight::start();
             feedback.focus = ready;
@@ -666,7 +667,7 @@ impl RemoteVoice {
             .map_or(Ok(None), |callback| callback())?;
         let mut target = pet.unwrap_or_else(focus_highlight::start);
         if target.pet_delivery.is_some() {
-            target.window_revision = Some(self.main_window_voice_state().revision);
+            target.window_revision = Some(window.revision);
         }
         Ok(Some(target))
     }
@@ -2412,6 +2413,28 @@ mod tests {
             .deliver_recognition(1, Some(&owner), "late", true)
             .await;
         assert_eq!(edits.lock().unwrap().len(), 5);
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn pet_focus_cannot_rebind_after_main_is_shown_and_hidden() {
+        let (voice, _stop, profile) = active_voice_before_sleep(true);
+        let voice = Arc::new(voice);
+        let window = Arc::downgrade(&voice);
+        voice.set_recording_focus(move || {
+            let voice = window.upgrade().unwrap();
+            voice.sync_main_window_visible(true);
+            voice.sync_main_window_visible(false);
+            Ok(Some(RecordingFeedback {
+                pet_delivery: Some(Box::new(|_, _| unreachable!())),
+                focus: None,
+                window_revision: None,
+                notify: Box::new(|_| {}),
+            }))
+        });
+        let owner = voice.prepare_recording_focus(1).unwrap().unwrap();
+        assert!(!voice.input_target_current(1, Some(&owner)));
+        assert!(voice.recording_window(Some(&owner)).is_none());
         std::fs::remove_dir_all(profile).unwrap();
     }
 

@@ -93,6 +93,8 @@ pub(in crate::app) struct Remembered {
     id: Option<String>,
     #[serde(default)]
     requires_key: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_connect_disabled: bool,
 }
 
 fn history_path() -> Option<PathBuf> {
@@ -113,6 +115,8 @@ fn last_device() -> Option<Remembered> {
 #[derive(Default)]
 pub(super) struct Link {
     operation: Option<watch::Sender<()>>,
+    background_connect: bool,
+    auto_connect_disabled: bool,
     // Request cancellation is independent from the lifetime of an established socket.
     connection: Option<watch::Sender<()>>,
     connected: Option<Device>,
@@ -127,11 +131,22 @@ pub(super) struct Link {
 }
 
 impl Link {
+    pub(super) fn detach_console(&mut self) {
+        if !self.background_connect {
+            self.operation = None;
+        }
+        if self.camera_owner.as_deref() != Some("classroom") {
+            self.camera_stream = None;
+            self.camera_owner = None;
+        }
+        self.stop_console_audio();
+    }
+
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
 
-    fn disconnect(&mut self) {
+    pub(super) fn disconnect(&mut self) {
         // Keep only the old monitor's audio and cancellation identity until it
         // has sent the stop frame. A new connection can start independently.
         let audio = std::mem::take(&mut self.audio);
@@ -279,7 +294,15 @@ pub(in crate::app) async fn bumi_box_link(
             }
             Request::Disconnect => {
                 link.disconnect();
+                link.auto_connect_disabled = true;
+                if let (Some(path), Some(mut last)) = (history_path(), last_device()) {
+                    last.auto_connect_disabled = true;
+                    let _ = crate::files::atomic_json_write(&path, &last);
+                }
                 return Ok(Reply::Disconnected);
+            }
+            Request::Connect { .. } if link.connected.is_some() => {
+                return Ok(Reply::Connected(link.connected.clone().unwrap()));
             }
             _ => link.begin()?,
         }
@@ -330,23 +353,13 @@ pub(in crate::app) async fn bumi_box_link(
                         ip: device.ip,
                         id: device.id.clone(),
                         requires_key: !key.is_empty(),
+                        auto_connect_disabled: false,
                     };
                     if let Some(path) = history_path() {
                         let _ = crate::files::atomic_json_write(&path, &last);
                     }
-                    link.connected = Some(device.clone());
-                    link.key = key.to_string();
-                    let (outgoing, incoming) = mpsc::channel(64);
-                    let outgoing_owner = outgoing.clone();
-                    link.socket = Some(outgoing);
-                    link.connection = link.operation.clone();
-                    tauri::async_runtime::spawn(monitor(
-                        Arc::clone(control.inner()),
-                        socket,
-                        incoming,
-                        cancelled,
-                        outgoing_owner,
-                    ));
+                    link.auto_connect_disabled = false;
+                    attach(control.inner(), &mut link, device.clone(), socket, key, cancelled);
                     return Ok(Reply::Connected(device));
                 }
                 // Several boxes are on the network and the user has to choose one.
@@ -362,6 +375,57 @@ pub(in crate::app) async fn bumi_box_link(
         result
     } else {
         Err(CANCELLED.into())
+    }
+}
+
+fn attach(
+    control: &Arc<Control>,
+    link: &mut Link,
+    device: Device,
+    socket: WebSocketStream<TcpStream>,
+    key: String,
+    cancelled: watch::Receiver<()>,
+) {
+    let (outgoing, incoming) = mpsc::channel(64);
+    link.connected = Some(device);
+    link.key = key;
+    link.socket = Some(outgoing.clone());
+    link.connection = link.operation.take();
+    link.background_connect = false;
+    tauri::async_runtime::spawn(monitor(Arc::clone(control), socket, incoming, cancelled, outgoing));
+}
+
+async fn connect_for_read_aloud(control: &Arc<Control>) -> Result<(), String> {
+    let (last, mut cancelled) = {
+        let mut link = control.box_link.lock().unwrap();
+        if link.connected.is_some() && link.socket.is_some() {
+            return Ok(());
+        }
+        let last = last_device()
+            .filter(|last| !last.requires_key && !last.auto_connect_disabled && !link.auto_connect_disabled)
+            .ok_or("请先在 Bumi 控制窗口连接视频语音盒子。配对码仅在本次连接中保留。")?;
+        let cancelled = link.begin()?;
+        link.background_connect = true;
+        (last, cancelled)
+    };
+    let result = tokio::select! {
+        _ = cancelled.changed() => Err(CANCELLED.into()),
+        result = connect(last.ip, "", last.id.as_deref()) => result.map_err(|failure| failure.message),
+    };
+    let mut link = control.box_link.lock().unwrap();
+    if !link.owns(&cancelled) {
+        return Err(CANCELLED.into());
+    }
+    match result {
+        Ok((device, socket)) => {
+            attach(control, &mut link, device, socket, String::new(), cancelled);
+            Ok(())
+        }
+        Err(error) => {
+            link.operation = None;
+            link.background_connect = false;
+            Err(error)
+        }
     }
 }
 
@@ -995,8 +1059,6 @@ async fn monitor<S: AsyncRead + AsyncWrite + Unpin>(
     if closing {
         let (op, owned_connection) = {
             let mut link = control.box_link.lock().unwrap();
-            link.audio
-                .fail_read_aloud("盒子连接已断开，机器人朗读已停止。");
             // Connection identity survives `disconnect` clearing the socket. An
             // old monitor may clean up its retained session, never a new one.
             let owned_audio = link.owns_audio(&cancelled);
@@ -1024,10 +1086,8 @@ async fn monitor<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = timeout(Duration::from_millis(300), socket.close(None)).await;
     }
     // Socket identity remains valid across connect attempts and explicit disconnects.
-    let current = owns_socket(&control, &outgoing_owner);
-    drop(outgoing_owner);
-    if current {
-        let mut link = control.box_link.lock().unwrap();
+    let mut link = control.box_link.lock().unwrap();
+    if link.socket.as_ref().is_some_and(|socket| socket.same_channel(&outgoing_owner)) {
         link.audio
             .fail_read_aloud("盒子连接已断开，机器人朗读已停止。");
         link.reset();

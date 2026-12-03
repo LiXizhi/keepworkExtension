@@ -47,12 +47,16 @@ pub(super) fn sync_main_window_voice_state(app: &AppHandle, core: &AppCore) -> b
 }
 
 pub fn show_main_window(app: &AppHandle, core: &AppCore) {
+    present_main_window(app, core, false);
+}
+
+fn present_main_window(app: &AppHandle, core: &AppCore, remote_home: bool) {
     core.pet_camera_view.lock().unwrap().take();
     core.pet_approval_return.lock().unwrap().take();
     core.page_connection.lock().unwrap().set_foreground(true);
     core.pet_visibility.present();
     super::remote_phone_view::sync(app);
-    sync_window_presentation(app, true);
+    sync_window_presentation_inner(app, true, remote_home);
 }
 
 #[cfg(target_os = "macos")]
@@ -138,10 +142,18 @@ pub(super) fn toggle_remote_home(app: &AppHandle) {
             return;
         }
     }
-    if main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(false) {
+    let visible = main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(false);
+    // Native visibility can lag a queued presentation change on Windows.
+    #[cfg(windows)]
+    let visible = if core.settings().pet_visible {
+        core.page_connection.lock().unwrap().wants_foreground()
+    } else {
+        visible
+    };
+    if visible {
         dismiss_main_window(app, &core, DismissAction::RemoteHome);
     } else {
-        show_main_window(app, &core);
+        present_main_window(app, &core, true);
     }
 }
 
@@ -270,7 +282,8 @@ pub(super) fn observe_main_minimize(main: &WebviewWindow) -> Result<(), String> 
         tauri::async_runtime::spawn(async move {
             let app = window.app_handle().clone();
             let _ = app.run_on_main_thread(move || {
-                if window.is_minimized().unwrap_or(false) {
+                // A hidden main window can retain its minimized state.
+                if window.is_visible().unwrap_or(false) && window.is_minimized().unwrap_or(false) {
                     main_did_minimize(window.app_handle());
                 }
             });
@@ -306,9 +319,46 @@ pub(super) fn run_on_window_thread<F: FnOnce() + Send + 'static>(
     app.run_on_main_thread(action)
 }
 
+fn focus_presented_main(window: &WebviewWindow, remote_home: bool) -> bool {
+    #[cfg(windows)]
+    if remote_home {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetForegroundWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW,
+        };
+        if let Ok(hwnd) = window.hwnd() {
+            // WM_INPUT reaches the background process, but Windows may keep
+            // keyboard focus with the current foreground app. Raise the chat
+            // independently so a remote Home press still shows it.
+            return unsafe {
+                if SetForegroundWindow(hwnd.0) != 0 {
+                    true
+                } else {
+                    SetWindowPos(
+                        hwnd.0,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                    false
+                }
+            };
+        }
+    }
+    let _ = remote_home;
+    window.set_focus().is_ok()
+}
+
 /// Always read the latest visibility intent on the UI thread. Ready, timeout,
 /// single-instance wake and close may have been queued in a different order.
 pub(super) fn sync_window_presentation(app: &AppHandle, focus: bool) {
+    sync_window_presentation_inner(app, focus, false);
+}
+
+fn sync_window_presentation_inner(app: &AppHandle, focus: bool, remote_home: bool) {
     let handle = app.clone();
     let _ = run_on_window_thread(app, move || {
         let core = handle.state::<Arc<AppCore>>();
@@ -364,7 +414,7 @@ pub(super) fn sync_window_presentation(app: &AppHandle, focus: bool) {
                     }
                     let _ = window.show();
                     if focus || !was_visible {
-                        let _ = window.set_focus();
+                        focus_presented_main(&window, remote_home);
                     }
                 }
             }
@@ -382,12 +432,12 @@ pub(super) fn sync_window_presentation(app: &AppHandle, focus: bool) {
                     if focus || !was_visible {
                         let _ = window.unminimize();
                     }
-                    if window.show().is_ok() {
-                        if focus || !was_visible {
-                            let _ = window.set_focus();
-                            if let Some(webview) = handle.get_webview("main") {
-                                let _ = webview.set_focus();
-                            }
+                    if window.show().is_ok()
+                        && (focus || !was_visible)
+                        && focus_presented_main(&window, remote_home)
+                    {
+                        if let Some(webview) = handle.get_webview("main") {
+                            let _ = webview.set_focus();
                         }
                     }
                 }

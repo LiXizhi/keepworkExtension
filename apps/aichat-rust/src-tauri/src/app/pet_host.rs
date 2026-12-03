@@ -496,7 +496,29 @@ fn watch_pet_ok(window: &WebviewWindow) {
 
 /// The physical remote requests focus once, at the start of the utterance.
 /// Other applications keep the ordinary current-focus dictation behavior.
+#[cfg(not(windows))]
 pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
+    focus_pet_for_remote_voice_on_window_thread(app)
+}
+
+#[cfg(windows)]
+pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
+    let handle = app.clone();
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let timeout = std::time::Duration::from_secs(1);
+    let pressed = std::time::Instant::now();
+    super::main_window::run_on_window_thread(app, move || {
+        if pressed.elapsed() < timeout {
+            let _ = send.send(focus_pet_for_remote_voice_on_window_thread(&handle));
+        }
+    })
+    .map_err(|_| "无法打开桌宠输入框。")?;
+    receive
+        .recv_timeout(timeout)
+        .map_err(|_| "无法打开桌宠输入框。")?
+}
+
+fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarget {
     static NEXT_PRESS: AtomicU64 = AtomicU64::new(1);
     const UNAVAILABLE: &str = "无法聚焦桌宠输入框，请打开桌宠聊天后重新录音。";
     let Some(pet) = app.get_webview_window("pet") else {
@@ -561,14 +583,13 @@ pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
             .map_err(|_| UNAVAILABLE)?;
     }
     let expanded = core.pet.set_expanded(true);
-    pet.emit_to("pet", "aichat-desktop:pet-state", &expanded)
-        .map_err(|_| UNAVAILABLE)?;
     let (reply, focused) = tokio::sync::oneshot::channel();
     let reply = std::sync::Mutex::new(Some(reply));
     let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
+    let focus_detail = json!({"press": press, "snapshot": expanded});
     cancel_pet_speech(app, &core);
     pet.eval_with_callback(
-        format!("window === window.top && location.href === {preview_url} && !window.dispatchEvent(new CustomEvent('aichat:remote-voice-focus', {{detail:{press}, cancelable:true}}))"),
+        format!("window === window.top && location.href === {preview_url} && !window.dispatchEvent(new CustomEvent('aichat:remote-voice-focus', {{detail:{focus_detail}, cancelable:true}}))"),
         move |result| {
             if let Some(reply) = reply.lock().unwrap().take() {
                 let _ = reply.send(result == "true");

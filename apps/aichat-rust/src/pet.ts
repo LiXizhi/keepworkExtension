@@ -999,10 +999,22 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     }
   });
   window.addEventListener("aichat:remote-voice-focus", (event) => {
-    if (callPhase() || !state.version || state.exitPrompt || state.permission || draftEl.disabled) return;
-    const id = (event as CustomEvent<number>).detail;
+    const detail = (event as CustomEvent<number | { press: number; snapshot: PetSnapshot & Record<string, unknown> }>).detail;
+    const snapshot = typeof detail === "object" ? detail?.snapshot : undefined;
+    const target = snapshot ?? state;
+    if (!target.version || target.exitPrompt || target.permission || target.richDraft || target.dictating ||
+        callPhase(target) || (!snapshot && draftEl.disabled)) return;
+    if (snapshot && (snapshot.hitRegionsEpoch ?? 0) < (state.hitRegionsEpoch ?? 0)) return;
+    const id = typeof detail === "object" ? detail?.press : detail;
+    if (id !== undefined && (!Number.isSafeInteger(id) || id <= lastRemotePress)) return;
+    if (shownReply || waiting) dismissPresentation();
+    optimisticCollapse = false;
+    // Apply the non-animated style before the native snapshot reveals the panel.
+    panel.classList.add("remote-voice-open");
+    // A press can arrive before the renderer receives the current conversation.
+    const contextChanged = snapshot && snapshot.context !== state.context;
+    if (contextChanged) render(snapshot);
     if (id !== undefined) {
-      if (!Number.isSafeInteger(id) || id <= lastRemotePress) return;
       lastRemotePress = activeRemotePress = id;
       preview.textContent = "";
       preview.hidden = true;
@@ -1013,15 +1025,16 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       paintVoiceIndicator();
       panel.classList.add("remote-recording");
     }
-    if (shownReply || waiting) dismissPresentation();
-    optimisticCollapse = false;
     expanded = true;
-    panel.classList.add("remote-voice-open");
-    panel.hidden = false;
-    $("compact-status").hidden = true;
-    positionLayers();
-    scheduleHitRegions();
-    draftEl.focus();
+    if (snapshot) {
+      if (!contextChanged) render(snapshot);
+    } else {
+      panel.hidden = false;
+      $("compact-status").hidden = true;
+      positionLayers();
+      scheduleHitRegions();
+    }
+    draftEl.focus({ preventScroll: true });
     if (document.activeElement === draftEl) event.preventDefault();
   });
   window.addEventListener("aichat:remote-voice-edit", (event) => {

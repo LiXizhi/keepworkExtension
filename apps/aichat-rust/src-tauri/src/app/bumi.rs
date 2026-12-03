@@ -639,7 +639,7 @@ fn open_on_window_thread(
                     .as_ref()
                     .is_some_and(|current| current.subscribe().same_channel(&navigation_owner.1))
                 {
-                    navigation_owner.0.box_link.lock().unwrap().reset();
+                    navigation_owner.0.box_link.lock().unwrap().detach_console();
                 }
             }
             #[cfg(any(target_os = "macos", windows))]
@@ -707,6 +707,7 @@ fn open_on_window_thread(
 impl Control {
     #[cfg(any(target_os = "macos", windows))]
     pub(super) async fn shutdown(&self) {
+        self.box_link.lock().unwrap().disconnect();
         let owner = self.window.lock().unwrap().take();
         if let Some(owner) = owner {
             let lifetime = owner.subscribe();
@@ -723,7 +724,7 @@ impl Control {
             .is_some_and(|current| current.subscribe().same_channel(closed))
         {
             window.take();
-            self.box_link.lock().unwrap().reset();
+            self.box_link.lock().unwrap().detach_console();
             *self.chat.lock().unwrap() = Default::default();
             self.voice_input.lock().unwrap().revoke_window(closed);
             #[cfg(any(target_os = "macos", windows))]

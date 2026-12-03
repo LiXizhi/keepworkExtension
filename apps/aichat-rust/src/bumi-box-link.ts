@@ -53,7 +53,7 @@ interface Network {
 }
 
 interface Status {
-  last?: { ip: string; id?: string | null; requiresKey?: boolean } | null;
+  last?: { ip: string; id?: string | null; requiresKey?: boolean; autoConnectDisabled?: boolean } | null;
   connected?: Device | null;
   disconnectReason?: string | null;
 }
@@ -362,7 +362,9 @@ export function setupBumiBoxLink() {
       update();
     } else if (snapshot.last) {
       ip.value = snapshot.last.ip;
-      if (snapshot.last.requiresKey) {
+      if (snapshot.last.autoConnectDisabled) {
+        update();
+      } else if (snapshot.last.requiresKey) {
         update("请输入上次连接的盒子配对码。");
       } else {
         void connect(snapshot.last.id ?? undefined);

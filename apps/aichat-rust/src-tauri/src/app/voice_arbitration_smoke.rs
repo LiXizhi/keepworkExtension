@@ -617,7 +617,11 @@ async fn check_temporary_pet_back(app: &AppHandle) -> Result<(), String> {
 }
 
 async fn bind(app: &AppHandle, pet: bool, label: &str) -> Result<windows_smoke::Press, String> {
-    let press = ui(app, |_, core| windows_smoke::bind(&core.remote_voice)).await?;
+    // Match the BLE entry point, which binds the press off the window thread.
+    let voice = app.state::<Arc<AppCore>>().remote_voice.clone();
+    let press = tokio::task::spawn_blocking(move || windows_smoke::bind(&voice))
+        .await
+        .map_err(|error| error.to_string())??;
     if press.is_pet() != pet {
         return Err(format!(
             "{label}: wrong owner (pet={}, expected {pet}); window={}",
@@ -976,6 +980,39 @@ async fn exercise_pet_dictation(app: &AppHandle) -> Result<(), String> {
 
 type MainAcknowledgementGate = Arc<Mutex<Option<Arc<AcknowledgementGate>>>>;
 
+async fn exercise_remote_pet(app: &AppHandle) -> Result<(), String> {
+    let mut press = bind(app, true, "hidden-main-pet-owner").await?;
+    press.confirm().await?;
+    deliver(
+        app,
+        &mut press,
+        "桌宠隐藏窗口输入",
+        true,
+        "hidden-pet-edit-ack",
+    )
+    .await?;
+    expect_pet(app, "桌宠隐藏窗口输入", "hidden-pet-dom-value").await?;
+    deliver(
+        app,
+        &mut press,
+        "；同次按键",
+        true,
+        "same-press-pet-repeat",
+    )
+    .await?;
+    expect_pet(
+        app,
+        "桌宠隐藏窗口输入；同次按键",
+        "same-press-pet-repeat-value",
+    )
+    .await?;
+    drop(press);
+    if media(app).await?["requests"] != 0 {
+        return Err("Synthetic remote press unexpectedly opened pet media".into());
+    }
+    Ok(())
+}
+
 async fn exercise(
     app: AppHandle,
     main_acknowledgement: MainAcknowledgementGate,
@@ -1045,6 +1082,16 @@ async fn exercise(
         "real bundled pet ready",
     )
     .await?;
+    if std::env::args().any(|arg| arg == "--remote-pet-only") {
+        present(&app, false).await?;
+        exercise_remote_pet(&app).await?;
+        let mut press = bind(&app, true, "pet-owner-before-main-restore").await?;
+        press.confirm().await?;
+        present(&app, true).await?;
+        deliver(&app, &mut press, "迟到的结果", false, "discard-stale-pet-result").await?;
+        println!("voice-arbitration-smoke: OK (real WebView2 remote pet editor)");
+        return Ok(());
+    }
     if pet_visibility_only {
         check_webview_double_back(&app).await?;
         println!(
@@ -1189,35 +1236,7 @@ async fn exercise(
 
         present(&app, false).await?;
         check_temporary_pet_back(&app).await?;
-        let mut press = bind(&app, true, "hidden-main-pet-owner").await?;
-        press.confirm().await?;
-        deliver(
-            &app,
-            &mut press,
-            "桌宠隐藏窗口输入",
-            true,
-            "hidden-pet-edit-ack",
-        )
-        .await?;
-        expect_pet(&app, "桌宠隐藏窗口输入", "hidden-pet-dom-value").await?;
-        deliver(
-            &app,
-            &mut press,
-            "；同次按键",
-            true,
-            "same-press-pet-repeat",
-        )
-        .await?;
-        expect_pet(
-            &app,
-            "桌宠隐藏窗口输入；同次按键",
-            "same-press-pet-repeat-value",
-        )
-        .await?;
-        drop(press);
-        if media(&app).await?["requests"] != 0 {
-            return Err("Synthetic remote press unexpectedly opened pet media".into());
-        }
+        exercise_remote_pet(&app).await?;
 
         let mut press = bind(&app, true, "hidden-to-visible-stale-owner").await?;
         press.confirm().await?;
