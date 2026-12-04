@@ -4,8 +4,8 @@
 //! the Node daemon writes. Runs call only the signed-in owner's Keepwork model.
 //! The host attaches the `messaging-v1` service at startup: persona views carry
 //! channel bindings, unanswered inboxes feed the reply digest and the upsert
-//! busy guard blocks brain swaps mid-task. Native CLI sessions and WeChat stay
-//! out of scope.
+//! busy guard blocks brain swaps mid-task. Windows WeChat uses a separate,
+//! process-local window grant for commands explicitly submitted by the owner.
 
 mod circle_channels;
 mod circle_model;
@@ -19,6 +19,9 @@ mod store;
 mod tests;
 mod util;
 mod view;
+mod wechat;
+mod wechat_command;
+mod wechat_native;
 
 pub(crate) use circles::Circles;
 pub use http::handle;

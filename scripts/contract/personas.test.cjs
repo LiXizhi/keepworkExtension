@@ -68,6 +68,31 @@ test('personas api lists, runs without login, and persists', async () => {
   assert.equal(created.json.owner, undefined);
   assert.equal(created.json.wechatStatus, '未绑定');
 
+  const wechat = await persona('GET', '/default-persona/wechat');
+  assert.equal(wechat.status, 200);
+  assert.equal(wechat.json.status, '未绑定');
+  assert.equal(wechat.json.windowsSendMode, undefined);
+  assert.equal(wechat.json.qrConnectVersion, undefined);
+
+  // These operations cannot open a picker or send a real message. An explicit
+  // command must finish at the window boundary, even without a model login.
+  const invalidGrant = await persona('POST', '/default-persona/wechat', {
+    action: 'check-windows', sendGrantVersion: 1, sendMode: 'session',
+  });
+  assert.ok(invalidGrant.status >= 400);
+  const direct = { requestId:'wx-unbound', ownerComposer:true, sendGrantVersion:1, text:'/微信 Fixture：test' };
+  assert.equal((await persona('POST', '/default-persona/messages', direct)).status, 200);
+  let wechatJob;
+  for (let i = 0; i < 60; i++) {
+    wechatJob = (await persona('GET', '/default-persona')).json.job;
+    if (wechatJob.state === 'error') break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.equal(wechatJob.state, 'error');
+  assert.match(wechatJob.error, /微信/);
+  assert.equal((await persona('POST', '/default-persona/messages', direct)).json.job.state, 'error');
+  assert.equal((await persona('POST', '/default-persona/clear', {})).status, 200);
+
   const listed = await persona('GET', '');
   assert.equal(listed.status, 200);
   assert.equal(listed.json.agents.length, 1);

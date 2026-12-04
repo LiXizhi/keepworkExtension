@@ -81,6 +81,17 @@ impl Fixture {
         fs::create_dir_all(crate_dir.join("src")).unwrap();
         fs::create_dir_all(repo.join("src/mcp")).unwrap();
         fs::write(repo.join("src/mcp/dashboardCli.ts"), SHARED_DASHBOARD).unwrap();
+        fs::create_dir_all(repo.join("src/core")).unwrap();
+        fs::write(
+            repo.join("src/core/wechatWindowScript.ts"),
+            "export const wechatWindowScript = String.raw`main\r\n${wechatWindowSend}`;",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/core/wechatWindowSend.ts"),
+            "export const wechatWindowSend = String.raw`send fixture`;",
+        )
+        .unwrap();
         fs::write(
             workspace.join("Cargo.toml"),
             "[workspace]\nmembers = [\"crates/keepwork-mcp\"]\nresolver = \"2\"\n",
@@ -139,11 +150,14 @@ impl Fixture {
         let destination = repo.join("apps/mcp-rust");
         fs::create_dir_all(destination.join("crates/keepwork-mcp/src")).unwrap();
         fs::create_dir_all(repo.join("src/mcp")).unwrap();
-        fs::copy(
-            source.join("../../src/mcp/dashboardCli.ts"),
-            repo.join("src/mcp/dashboardCli.ts"),
-        )
-        .unwrap();
+        fs::create_dir_all(repo.join("src/core")).unwrap();
+        for relative in [
+            "src/mcp/dashboardCli.ts",
+            "src/core/wechatWindowScript.ts",
+            "src/core/wechatWindowSend.ts",
+        ] {
+            fs::copy(source.join("../..").join(relative), repo.join(relative)).unwrap();
+        }
         for relative in [
             "Cargo.toml",
             "Cargo.lock",
@@ -257,6 +271,10 @@ fn a_relocated_build_script_uses_only_the_runtime_cargo_source_and_git() {
     let baseline = fixture.metadata("baseline-a");
     let same = fixture.run(&binary, &b, "same-b", true);
     assert!(same.status.success());
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("outputs/same-b/wechat-window.ps1")).unwrap(),
+        "main\nsend fixture"
+    );
     let same_info = fixture.metadata("same-b");
     if same_info["sourceHash"] != baseline["sourceHash"] {
         errors.push(

@@ -4,30 +4,30 @@ use std::process::Command;
 #[path = "src/build_timestamp.rs"]
 mod build_timestamp;
 
-// The account panel is shared with the Node daemon. Keep these exports static:
+// The dashboard and native window scripts are shared with Node. Keep their exports static:
 // this deliberately rejects JavaScript evaluation, interpolation and escaped
 // ordinary templates rather than silently shipping a different Rust UI.
-fn dashboard_literal<'a>(source: &'a str, name: &str) -> &'a str {
+fn shared_literal<'a>(source: &'a str, name: &str) -> &'a str {
     let declaration = format!("export const {name} = ");
     let (_, value) = source
         .split_once(&declaration)
-        .unwrap_or_else(|| panic!("Missing shared dashboard export {name}"));
+        .unwrap_or_else(|| panic!("Missing shared export {name}"));
     let (value, raw) = if let Some(value) = value.strip_prefix("String.raw`") {
         (value, true)
     } else {
         (
-            value.strip_prefix('`').unwrap_or_else(|| {
-                panic!("Shared dashboard export {name} must be a static template")
-            }),
+            value
+                .strip_prefix('`')
+                .unwrap_or_else(|| panic!("Shared export {name} must be a static template")),
             false,
         )
     };
     let (literal, remainder) = value
         .split_once('`')
-        .unwrap_or_else(|| panic!("Unterminated shared dashboard export {name}"));
+        .unwrap_or_else(|| panic!("Unterminated shared export {name}"));
     assert!(
         remainder.starts_with(';') && !literal.contains("${") && (raw || !literal.contains('\\')),
-        "Shared dashboard export {name} contains an unsupported template expression or escape"
+        "Shared export {name} contains an unsupported template expression or escape"
     );
     literal
 }
@@ -95,11 +95,32 @@ fn main() {
     ] {
         std::fs::write(
             Path::new(&std::env::var("OUT_DIR").unwrap()).join(filename),
-            dashboard_literal(&shared_source, name),
+            shared_literal(&shared_source, name),
         )
         .expect("write shared CLI dashboard asset");
     }
     entries.push(("shared/src/mcp/dashboardCli.ts".into(), shared_cli));
+    let read_wechat = |name: &str| {
+        let relative = format!("src/core/{name}.ts");
+        let path = crate_dir.join("../../../..").join(&relative);
+        let text = std::fs::read_to_string(&path).expect("read shared WeChat script");
+        ((format!("shared/{relative}"), path), text)
+    };
+    let (main_entry, main_source) = read_wechat("wechatWindowScript");
+    let (send_entry, send_source) = read_wechat("wechatWindowSend");
+    // Resolve only this existing, static import. Reject every other interpolation.
+    let script_source = main_source.replacen(
+        "${wechatWindowSend}",
+        shared_literal(&send_source, "wechatWindowSend"),
+        1,
+    );
+    let script = shared_literal(&script_source, "wechatWindowScript").replace("\r\n", "\n");
+    std::fs::write(
+        Path::new(&std::env::var("OUT_DIR").unwrap()).join("wechat-window.ps1"),
+        script,
+    )
+    .expect("write shared WeChat script");
+    entries.extend([main_entry, send_entry]);
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = Sha256::new();
     println!("cargo:rerun-if-changed=src");

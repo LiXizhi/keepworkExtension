@@ -40,6 +40,7 @@ pub(crate) struct ModelRequest {
 
 pub struct PersonaStore {
     pub(crate) dir: PathBuf,
+    pub(super) wechat: wechat::PersonaWechat,
     pub(crate) inner: Mutex<Inner>,
     /// Attached by the host once both stores exist. Unit tests build the store
     /// bare; every consumer treats this as optional and projects Node-empty
@@ -62,6 +63,7 @@ impl PersonaStore {
             );
         }
         let store = Arc::new(Self {
+            wechat: wechat::PersonaWechat::new(&dir),
             dir,
             inner: Mutex::new(Inner {
                 rows: HashMap::new(),
@@ -96,6 +98,10 @@ impl PersonaStore {
         self.inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn contains_persona(&self, owner: &str, id: &str) -> bool {
+        self.lock().rows.contains_key(&file_key(owner, id))
     }
 
     pub(crate) fn load(&self) {
@@ -507,6 +513,7 @@ impl PersonaStore {
         if inner.rows.remove(&key).is_none() {
             return Err(PersonaError::bad("分身不存在"));
         }
+        self.wechat.remove(owner, id);
         if let Some(tx) = inner.cancels.remove(&key) {
             let _ = tx.send(true);
         }
@@ -693,8 +700,9 @@ impl PersonaStore {
         };
         let store = Arc::clone(self);
         let presence = Arc::clone(presence);
+        let direct = wechat_command::from_composer(input);
         tokio::spawn(async move {
-            store.run(presence, spec, cancel).await;
+            store.run(presence, spec, cancel, direct).await;
         });
         self.notify(owner);
         Ok(view)
@@ -825,26 +833,38 @@ impl PersonaStore {
         due
     }
 
-    pub(crate) async fn run(
+    async fn run(
         self: Arc<Self>,
         presence: Arc<PresenceState>,
         spec: RunSpec,
         mut cancel: tokio::sync::watch::Receiver<bool>,
+        direct: Option<wechat_command::SendCommand>,
     ) {
         if *cancel.borrow() {
             self.finish(&spec, Err("已取消".into()), true, 0, 0);
             self.notify(&spec.owner);
             return;
         }
-        let digest = self
-            .messaging_digest(&spec.owner, &spec.id, &spec.text)
-            .await;
+        let digest = if direct.is_some() {
+            String::new()
+        } else {
+            self.messaging_digest(&spec.owner, &spec.id, &spec.text)
+                .await
+        };
         let Some(prepared) = self.begin_run(&spec, &digest) else {
             return;
         };
         self.notify(&spec.owner);
         let (outcome, requested, returned) = if *cancel.borrow() {
             (Err("已取消".into()), 0, 0)
+        } else if let Some(command) = direct {
+            let sent = tokio::select! {
+                biased;
+                _ = cancel.changed() => Err("微信发送已中止，请查看会话后再决定是否重发".into()),
+                result = self.wechat.send(&spec.owner, &spec.id, &command.recipient, &command.text, command.session_aware) =>
+                    result.map_err(|e| e.message),
+            };
+            (sent, 1, 1)
         } else {
             match presence.owner_client(&spec.owner) {
                 Some(client) if !client.token.is_empty() => {
@@ -1097,6 +1117,11 @@ impl PersonaStore {
         let mut system = format!(
             "{IDENTITY_RULES}\n当前分身 ID：{persona_id}\n{tool_rules}\n{prompt}\n较早对话摘要：\n{summary}\n同账号其他分身：{peers}"
         );
+        if (spec.text.contains("微信") || spec.text.to_ascii_lowercase().contains("wechat"))
+            && self.wechat.view(&spec.owner, &spec.id)["windowsConnectVersion"] == 1
+        {
+            system.push_str("\n主人可在微信面板连接 Windows 微信并在分身输入框提交「/微信 会话全名：正文」。发送权限和回执由本机助手核对。不能代主人通过终端、自动任务或模型工具发送微信。");
+        }
         if self.tools_env.get().is_some() && !root.is_empty() {
             system.push_str("\n需要从第二大脑查资料时，先用 grep_files 搜索相关主题或专有名词，相对路径以本轮绑定的大脑为起点。对于 Wiki 的近期更新，优先查 _wiki/log.md 的日期和主题，再到 _wiki 内核对相关页面；请区分文档更新日期和产品发布日期。");
         }
@@ -1187,10 +1212,15 @@ impl PersonaStore {
     /// through `agent_root_try`, which falls back to binding ownership
     /// fields when the store is already entered on this thread.
     pub(crate) fn decorate(&self, owner: &str, view: &mut Value) {
-        let Some(service) = self.messaging_service() else {
+        let Some(id) = view["id"].as_str().map(str::to_string) else {
             return;
         };
-        let Some(id) = view["id"].as_str().map(str::to_string) else {
+        let state = self.wechat.view(owner, &id);
+        view["wechatStatus"] = state["status"].clone();
+        if state["connectionMode"] == "windows" && state["windowsSendGrantVersion"] == 1 {
+            view["windowsSendGrantVersion"] = json!(1);
+        }
+        let Some(service) = self.messaging_service() else {
             return;
         };
         view["channels"] = json!(service.agent_bindings(owner, &id));

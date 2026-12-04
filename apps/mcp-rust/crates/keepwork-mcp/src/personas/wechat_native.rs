@@ -1,0 +1,189 @@
+//! Transport for the same Windows picker, UI Automation checks and send receipt as the Node helper.
+use super::PersonaError;
+use serde_json::Value;
+
+pub(super) fn available() -> bool {
+    #[cfg(windows)]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(windows::probe)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub(super) async fn request(input: Value) -> Result<Value, PersonaError> {
+    #[cfg(windows)]
+    if available() {
+        return windows::request(input).await;
+    }
+    #[cfg(not(windows))]
+    let _ = input;
+    Err(PersonaError::unsupported(
+        "本机未提供可用的 Windows PowerShell 5.1 和微信窗口组件",
+    ))
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use serde_json::json;
+    use std::io;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/wechat-window.ps1"));
+    const BOOTSTRAP: &str = concat!(
+        "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);",
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);",
+        "$packet=[Console]::In.ReadToEnd()|ConvertFrom-Json;",
+        "& ([ScriptBlock]::Create($packet.script)) $packet.request"
+    );
+    const PROBE: &str = r#"
+$ErrorActionPreference='Stop'
+try {
+    if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion -lt [version]'5.1' -or
+        $ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage' -or ![Environment]::UserInteractive) { exit 1 }
+    Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
+    $null=Get-Command Get-AuthenticodeSignature -ErrorAction Stop
+    Add-Type -AssemblyName System.Windows.Forms, UIAutomationClient, UIAutomationTypes
+    exit 0
+} catch { exit 1 }
+"#;
+    const UNKNOWN_SEND: &str = "无法确认微信发送结果，请先查看会话，避免重复发送";
+    const WINDOW_FAILED: &str = "无法访问本机微信窗口，请打开微信主窗口并重试";
+    const MAX_OUTPUT: u64 = 256 * 1024;
+
+    fn command(script: &str) -> std::process::Command {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let mut command = std::process::Command::new(
+            root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        );
+        command
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW, dialogs manage their own visible HWND.
+            .stderr(Stdio::null());
+        command
+    }
+
+    pub(super) fn probe() -> bool {
+        let Ok(mut child) = command(PROBE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(25)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+    }
+
+    async fn exchange(packet: Vec<u8>) -> io::Result<Vec<u8>> {
+        let mut command = tokio::process::Command::from(command(BOOTSTRAP));
+        let mut child = command
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let write = async move {
+            stdin.write_all(&packet).await?;
+            stdin.shutdown().await
+        };
+        let read = async move {
+            let mut bytes = Vec::new();
+            stdout.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).await?;
+            if bytes.len() > MAX_OUTPUT as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WeChat response too large",
+                ));
+            }
+            Ok(bytes)
+        };
+        let (_, bytes, status) = tokio::try_join!(write, read, child.wait())?;
+        if !status.success() {
+            return Err(io::Error::other("WeChat window helper exited"));
+        }
+        Ok(bytes)
+    }
+
+    pub(super) async fn request(input: Value) -> Result<Value, PersonaError> {
+        let action = input["action"].as_str().unwrap_or("");
+        let seconds = match action {
+            "select" => 125,
+            "read" => 18,
+            "send" => 150,
+            _ => return Err(PersonaError::bad("未知的微信窗口操作")),
+        };
+        let failure = if action == "send" {
+            UNKNOWN_SEND
+        } else {
+            WINDOW_FAILED
+        };
+        let packet = serde_json::to_vec(&json!({"script":SCRIPT,"request":input}))
+            .map_err(|_| PersonaError::bad(failure))?;
+        let bytes = tokio::time::timeout(Duration::from_secs(seconds), exchange(packet))
+            .await
+            .map_err(|_| {
+                PersonaError::bad(if action == "select" {
+                    "本机微信窗口授权超时，请重新点击连接"
+                } else {
+                    failure
+                })
+            })?
+            .map_err(|_| PersonaError::bad(failure))?;
+        let mut response: Value =
+            serde_json::from_slice(&bytes).map_err(|_| PersonaError::bad(failure))?;
+        if response["ok"] != true {
+            return Err(PersonaError::bad(
+                response["error"].as_str().unwrap_or(failure),
+            ));
+        }
+        // The binding owner validates the grant, read snapshot or exact send receipt.
+        response
+            .get_mut("value")
+            .filter(|v| v.is_object())
+            .map(Value::take)
+            .ok_or_else(|| PersonaError::bad(failure))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn system_helper_reads_only_a_valid_window() {
+            if !super::super::available() {
+                return;
+            }
+            // A nonexistent process cannot own a WeChat window. This needs no real grant or GUI.
+            let value = request(json!({
+                "action": "read", "window": {"pid": i32::MAX, "hwnd": "1", "started": "1"}
+            }))
+            .await
+            .unwrap();
+            assert_eq!(value["expired"], true);
+            assert!(value["rows"].is_null());
+        }
+    }
+}

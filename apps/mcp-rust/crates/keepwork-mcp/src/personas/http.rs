@@ -76,11 +76,7 @@ pub(crate) async fn handle_inner(
         }
         ("GET", Some(id), Some("wechat")) => {
             store.read(&owner, id, i64::MAX)?;
-            Ok(ok_json(&json!({
-                "enabled": false,
-                "status": "未绑定",
-                "machine": gethostname::gethostname().to_string_lossy(),
-            })))
+            Ok(ok_json(&store.wechat.view(&owner, id)))
         }
         ("GET", Some(id), Some("messaging-options")) => {
             store.read(&owner, id, i64::MAX)?;
@@ -281,7 +277,14 @@ async fn post_action_inner(
             messaging.stop(binding);
             Ok(json!({ "ok": true }))
         }
-        "wechat" => Err(PersonaError::unsupported("本机 Rust 服务尚未托管微信")),
+        "wechat" => {
+            let result = store
+                .wechat
+                .request(owner, id, input, || store.contains_persona(owner, id))
+                .await?;
+            store.notify(owner);
+            Ok(result)
+        }
         "sales" => Err(PersonaError::unsupported("本机 Rust 服务尚未提供自主销售")),
         _ => Err(PersonaError::unknown_op()),
     }

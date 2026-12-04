@@ -181,6 +181,9 @@ test('runtime validation requires the supported capability contract rather than 
 });
 
 function writeRustSources(f) {
+  for (const stem of ['wechatWindowScript', 'wechatWindowSend']) {
+    f.write(path.resolve(f.rustRoot, '../../src/core', stem + '.ts'), 'shared WeChat fixture\n');
+  }
   f.write(path.resolve(f.rustRoot, '../../src/mcp/dashboardCli.ts'), 'export const dashboardCliHtml = `fixture UI`;\n');
   f.write(path.join(f.rustRoot, 'Cargo.toml'), '[workspace]\nmembers = ["crates/keepwork-mcp"]\n');
   f.write(path.join(f.rustRoot, 'Cargo.lock'), 'version = 4\n');
@@ -205,6 +208,9 @@ test('source fingerprints detect uncommitted Rust changes and ignore generated t
   const withModule = sourceFingerprint(f.rustRoot);
   f.write(path.resolve(f.rustRoot, '../../src/mcp/dashboardCli.ts'), 'export const dashboardCliHtml = `updated shared UI`;\n');
   assert.notEqual(sourceFingerprint(f.rustRoot), withModule, 'shared dashboard changes require rebuilding the Rust binary');
+  const withDashboard = sourceFingerprint(f.rustRoot);
+  f.write(path.resolve(f.rustRoot, '../../src/core/wechatWindowSend.ts'), 'updated send script\n');
+  assert.notEqual(sourceFingerprint(f.rustRoot), withDashboard, 'shared WeChat changes require rebuilding the Rust binary');
 });
 
 function treeBytes(directory) {
