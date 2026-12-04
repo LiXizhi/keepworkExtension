@@ -737,13 +737,28 @@ test("BLE notifications update the classroom readout and the rendered Bumi", {
   assert.deepEqual(errors, []);
 });
 
-test("touch dragging Bumi follows the finger and turns along each ground-path segment", browserOptions, async t => {
-  const { page, errors, openClassroom } = await prepareClassroom(t, { hasTouch: true });
+test("touch dragging Bumi follows the finger and turns gradually along the ground path", browserOptions,
+  t => checkBumiDrag(t, "touch"));
+test("mouse dragging Bumi follows the cursor and turns gradually along the ground path", browserOptions,
+  t => checkBumiDrag(t, "mouse"));
+
+async function checkBumiDrag(t, pointerType) {
+  const hasTouch = pointerType === "touch";
+  const { page, errors, openClassroom } = await prepareClassroom(t, { hasTouch });
   const frame = await openClassroom();
-  const cdp = await page.context().newCDPSession(page);
+  const cdp = hasTouch ? await page.context().newCDPSession(page) : null;
   const closeTo = (actual, expected, tolerance = 0.015) => {
     assert.ok(Math.abs(actual - expected) < tolerance, `expected ${actual} within ${tolerance} of ${expected}`);
   };
+  const angleDifference = (a, b) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
+  const waitForHeading = yaw => frame.waitForFunction(expected => {
+    const difference = window.classroom.scene.getObjectByName("bumi").rotation.y - expected;
+    return Math.abs(Math.atan2(Math.sin(difference), Math.cos(difference))) < 1e-8;
+  }, yaw, { timeout: 8000 });
+  const readCamera = () => frame.evaluate(() => {
+    const { camera } = window.classroom;
+    return [...camera.position.toArray(), ...camera.quaternion.toArray()];
+  });
   const readPose = () => frame.evaluate(async () => {
     await new Promise(requestAnimationFrame);
     const robot = window.classroom.scene.getObjectByName("bumi");
@@ -758,27 +773,33 @@ test("touch dragging Bumi follows the finger and turns along each ground-path se
   });
   assert.equal((await readPose()).touchAction, "none");
 
-  async function dragBumi(destination, { release = "end", bend = 0, allowBlocked = false } = {}) {
+  async function dragBumi(destination, { release = "end", bend = 0, allowBlocked = false, reverse = false } = {}) {
     const points = await frame.evaluate(async destination => {
       // Reset and entity-sync commands update the model on the next rendered frame.
       await new Promise(requestAnimationFrame);
       const { scene, camera, canvas } = window.classroom;
       const robot = scene.getObjectByName("bumi");
-      const chest = robot.localToWorld(new THREE.Vector3(0, 0.75, 0.07));
       const raycaster = new THREE.Raycaster();
-      raycaster.setFromCamera(chest.clone().project(camera), camera);
-      const ground = raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
       const rect = canvas.getBoundingClientRect();
       const screen = point => {
         const projected = point.clone().project(camera);
         return { x: rect.left + (projected.x + 1) * rect.width / 2,
           y: rect.top + (1 - projected.y) * rect.height / 2 };
       };
+      const grab = [0.72, 0.88, 0.55].map(height => robot.localToWorld(new THREE.Vector3(0, height, 0)))
+        .find(point => {
+          const { x, y } = screen(point);
+          if (document.elementFromPoint(x, y) !== canvas) return false;
+          raycaster.setFromCamera(point.clone().project(camera), camera);
+          return raycaster.intersectObject(robot, true).some(({ object }) => object.isMesh &&
+            object.visible && !object.material.transparent);
+        });
+      if (!grab) throw new Error("No visible grab point on Bumi");
+      const ground = raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
       return {
-        from: screen(chest),
+        from: screen(grab),
         to: screen(new THREE.Vector3(destination[0] + ground.x - robot.position.x, 0,
           destination[1] + ground.z - robot.position.z)),
-        offsetX: robot.position.x - ground.x, offsetZ: robot.position.z - ground.z,
       };
     }, destination);
     const frameBox = await (await frame.frameElement()).boundingBox();
@@ -786,84 +807,139 @@ test("touch dragging Bumi follows the finger and turns along each ground-path se
     const from = { x: frameBox.x + points.from.x, y: frameBox.y + points.from.y };
     const to = { x: frameBox.x + points.to.x, y: frameBox.y + points.to.y };
     const before = await readPose();
-    const sequence = await frame.evaluate(() => window.bumiTouchSequence);
     const touch = (x, y) => [{ x, y, id: 0, radiusX: 8, radiusY: 8, force: 1 }];
-    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: touch(from.x, from.y) });
+    if (hasTouch) {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: touch(from.x, from.y) });
+    } else {
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+    }
     await frame.locator(".classroom-bumi-dragging").waitFor({ timeout: 3000 });
     assert.deepEqual(await readPose(), before, "grabbing a body part must preserve its pointer offset");
+    const { sequence, offset } = await frame.evaluate(() => ({
+      sequence: window.bumiPointerSequence, offset: window.bumiGrabOffset,
+    }));
+    const heldCamera = await readCamera();
     let previous = before;
-    for (let step = 1; step <= 8; step++) {
-      const amount = step / 8;
+    let expectedYaw = before.yaw;
+    let beforeReversal;
+    let reversedPosition;
+    for (let step = 1; step <= (reverse ? 9 : 8); step++) {
+      const amount = step === 9 ? 7 / 8 : step / 8;
+      if (step === 9) {
+        await waitForHeading(expectedYaw);
+        beforeReversal = await readPose();
+        await frame.evaluate(() => { window.bumiDragFrames = []; });
+      }
       const arc = Math.sin(amount * Math.PI) * bend;
       const x = from.x + (to.x - from.x) * amount - (to.y - from.y) * arc / 160;
       const y = from.y + (to.y - from.y) * amount + (to.x - from.x) * arc / 160;
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: touch(x, y) });
-      await frame.waitForFunction(expected => window.draggedBumiTouch?.sequence === expected, sequence + step, { timeout: 3000 });
-      const ground = await frame.evaluate(() => window.draggedBumiTouch.ground);
+      if (hasTouch) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: touch(x, y) });
+      else await page.mouse.move(x, y);
+      await frame.waitForFunction(expected => window.bumiPointerGround?.sequence === expected, sequence + step, { timeout: 3000 });
+      const ground = await frame.evaluate(() => window.bumiPointerGround.point);
       const pose = await readPose();
       const dx = pose.x - previous.x, dz = pose.z - previous.z;
       if (!allowBlocked || Math.hypot(dx, dz) > 1e-5) {
-        closeTo(pose.x, ground[0] + points.offsetX);
-        closeTo(pose.z, ground[1] + points.offsetZ);
+        closeTo(pose.x, ground[0] + offset[0]);
+        closeTo(pose.z, ground[1] + offset[1]);
       }
       if (Math.hypot(dx, dz) > 1e-5) {
-        const expectedYaw = Math.atan2(dx, dz);
-        closeTo(Math.atan2(Math.sin(pose.yaw - expectedYaw), Math.cos(pose.yaw - expectedYaw)), 0, 1e-8);
+        expectedYaw = Math.atan2(dx, dz);
         // Each shoe has a deliberate 0.04-radian outward stance around the body's heading.
-        closeTo(pose.front.x, Math.sin(expectedYaw), 0.05);
-        closeTo(pose.front.z, Math.cos(expectedYaw), 0.05);
         assert.ok(pose.front.x * Math.sin(pose.yaw) + pose.front.z * Math.cos(pose.yaw) > 0.999,
           "the rendered shoes must agree with the model heading at every movement");
       }
+      if (step === 9) reversedPosition = [ground[0] + offset[0], ground[1] + offset[1]];
       previous = pose;
     }
+    assert.deepEqual(await readCamera(), heldCamera, "the camera must stay steady during a robot drag");
     const released = await readPose();
     if (release === "lost") {
       await frame.evaluate(() => {
         const { canvas } = window.classroom;
-        canvas.releasePointerCapture(window.draggedBumiTouch.pointerId);
+        canvas.releasePointerCapture(window.bumiPointerGround.pointerId);
       });
     }
-    await cdp.send("Input.dispatchTouchEvent", { type: release === "cancel" ? "touchCancel" : "touchEnd", touchPoints: [] });
+    if (hasTouch) {
+      await cdp.send("Input.dispatchTouchEvent", { type: release === "cancel" ? "touchCancel" : "touchEnd", touchPoints: [] });
+    } else await page.mouse.up();
     await frame.locator(".classroom-bumi-dragging").waitFor({ state: "detached", timeout: 3000 });
     if (release === "lost") {
-      const events = await frame.evaluate(() => window.bumiTouchEvents.slice(-8));
+      const events = await frame.evaluate(() => window.bumiPointerEvents.slice(-8));
       assert.equal(events.find(event => event.type === "lostpointercapture")?.dragging, false);
-      assert.deepEqual(await readPose(), released, "the finger must stop moving Bumi after pointer capture is lost");
     }
-    await frame.waitForTimeout(100);
+    if (release === "end") await waitForHeading(expectedYaw);
+    else await frame.waitForTimeout(150);
     const after = await readPose();
-    return { before, after };
+    closeTo(after.x, released.x, 1e-8);
+    closeTo(after.z, released.z, 1e-8);
+    if (reverse) {
+      const { frames, yawAtRelease } = await frame.evaluate(() => {
+        const frames = window.bumiDragFrames;
+        window.bumiDragFrames = null;
+        return { frames, yawAtRelease: window.bumiPointerEvents.findLast(event => event.type === "pointerup")?.yaw };
+      });
+      const firstMove = frames.findIndex(({ x, z }) => Math.hypot(x - beforeReversal.x, z - beforeReversal.z) > 1e-5);
+      assert.ok(firstMove !== -1, "the reversal must translate Bumi");
+      closeTo(frames[firstMove].x, reversedPosition[0]);
+      closeTo(frames[firstMove].z, reversedPosition[1]);
+      assert.ok(angleDifference(beforeReversal.yaw, expectedYaw) > 3, "the drag must reverse direction sharply");
+      const maximumFrameTurn = 2 * Math.PI * 0.033 + 1e-8;
+      let lastYaw = beforeReversal.yaw;
+      for (const { yaw } of frames.slice(firstMove)) {
+        assert.ok(angleDifference(yaw, lastYaw) <= maximumFrameTurn, "turn speed must stay bounded across frames");
+        assert.ok(angleDifference(yaw, expectedYaw) <= angleDifference(lastYaw, expectedYaw) + 1e-8,
+          "Bumi must turn along the shortest arc");
+        lastYaw = yaw;
+      }
+      assert.ok(angleDifference(yawAtRelease, expectedYaw) > 0.2, "the heading must still be turning at release");
+      closeTo(angleDifference(after.yaw, expectedYaw), 0, 1e-8);
+    }
+    return { before, after, heldCamera };
   }
 
-  await frame.evaluate(() => {
+  await frame.evaluate(pointerType => {
     const canvas = window.classroom.canvas;
     const raycaster = new THREE.Raycaster();
     const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-    window.bumiTouchSequence = 0;
-    window.bumiTouchEvents = [];
+    window.bumiPointerSequence = 0;
+    window.bumiPointerEvents = [];
+    window.observeClassroomRender = () => {
+      const robot = window.classroom.scene.getObjectByName("bumi");
+      window.bumiDragFrames?.push({ x: robot.position.x, z: robot.position.z, yaw: robot.rotation.y });
+    };
+    function projectPointer(event) {
+      const rect = canvas.getBoundingClientRect();
+      raycaster.setFromCamera(new THREE.Vector2((event.clientX - rect.left) / rect.width * 2 - 1,
+        -(event.clientY - rect.top) / rect.height * 2 + 1), window.classroom.camera);
+      return raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+    }
+    document.addEventListener("pointerdown", event => {
+      if (event.pointerType !== pointerType || event.target !== canvas) return;
+      const point = projectPointer(event);
+      const { position } = window.classroom.scene.getObjectByName("bumi");
+      window.bumiGrabOffset = point && [position.x - point.x, position.z - point.z];
+    }, true);
     for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel", "gotpointercapture", "lostpointercapture"]) {
       canvas.addEventListener(type, event => {
-        if (event.pointerType !== "touch") return;
+        if (event.pointerType !== pointerType) return;
         const robot = window.classroom.scene.getObjectByName("bumi");
-        window.bumiTouchEvents.push({ type, id: event.pointerId, primary: event.isPrimary, button: event.button,
+        window.bumiPointerEvents.push({ type, id: event.pointerId, primary: event.isPrimary, button: event.button,
           x: event.clientX, y: event.clientY, robot: robot.position.toArray(), yaw: robot.rotation.y,
           dragging: document.querySelector(".classroom-bumi-dragging") !== null });
         if (type !== "pointermove") {
-          window.draggedBumiTouch = null;
+          window.bumiPointerGround = null;
           return;
         }
-        const rect = canvas.getBoundingClientRect();
-        raycaster.setFromCamera(new THREE.Vector2((event.clientX - rect.left) / rect.width * 2 - 1,
-          -(event.clientY - rect.top) / rect.height * 2 + 1), window.classroom.camera);
-        const point = raycaster.ray.intersectPlane(plane, new THREE.Vector3());
-        window.draggedBumiTouch = {
-          pointerId: event.pointerId, sequence: ++window.bumiTouchSequence,
-          ground: point && [point.x, point.z],
+        const point = projectPointer(event);
+        window.bumiPointerGround = {
+          pointerId: event.pointerId, sequence: ++window.bumiPointerSequence,
+          point: point && [point.x, point.z],
         };
       });
     }
-  });
+  }, pointerType);
 
   for (const [destination, bend] of [[[0.85, 2.85], 70], [[-0.45, 2.85], -50]]) {
     const { after } = await dragBumi(destination, { bend });
@@ -873,13 +949,17 @@ test("touch dragging Bumi follows the finger and turns along each ground-path se
 
   const ended = await readPose();
   await frame.waitForTimeout(220);
-  assert.deepEqual(await readPose(), ended, "touch release must not leave click navigation running");
-  for (const [release, x] of [["cancel", 0.7], ["lost", 0.95]]) {
+  assert.deepEqual(await readPose(), ended, "releasing the pointer must not leave click navigation running");
+  await dragBumi([0.4, 2.75], { reverse: true });
+  const interruptions = hasTouch ? [["cancel", 0.7], ["lost", 0.95]] : [["lost", 0.7]];
+  for (const [release, x] of interruptions) {
     const { after } = await dragBumi([x, 2.9], { release });
     closeTo(after.x, x);
     closeTo(after.z, 2.9);
     await frame.waitForTimeout(150);
-    assert.deepEqual(await readPose(), after, `${release} must end following without starting navigation`);
+    const settled = await readPose();
+    closeTo(settled.x, after.x, 1e-8);
+    closeTo(settled.z, after.z, 1e-8);
   }
   await frame.locator('[data-rc-pose="reset"]').click();
 
@@ -888,13 +968,13 @@ test("touch dragging Bumi follows the finger and turns along each ground-path se
   assert.ok(Math.hypot(blocked.after.x - desk[0], blocked.after.z - desk[2]) > 0.3,
     "a dragged robot must not enter a desk");
 
-  // Use the clear central aisle to check that a ground touch still navigates.
+  // Use the clear central aisle to check that pressing the floor still navigates.
   await frame.locator('[data-rc-pose="reset"]').click();
   await frame.waitForFunction(() => {
     const robot = window.classroom.scene.getObjectByName("bumi");
     return Math.abs(robot.position.x) < 1e-8 && Math.abs(robot.position.z - 2.15) < 1e-8;
   }, undefined, { timeout: 5000 });
-  const clicked = await frame.evaluate(() => {
+  const floorPoint = () => frame.evaluate(() => {
     const { camera, canvas } = window.classroom;
     const point = new THREE.Vector3(0, 0, 1.4).project(camera);
     const rect = canvas.getBoundingClientRect();
@@ -902,7 +982,9 @@ test("touch dragging Bumi follows the finger and turns along each ground-path se
       y: rect.top + (1 - point.y) * rect.height / 2 };
   });
   const frameBox = await (await frame.frameElement()).boundingBox();
-  await page.touchscreen.tap(frameBox.x + clicked.x, frameBox.y + clicked.y);
+  const clicked = await floorPoint();
+  if (hasTouch) await page.touchscreen.tap(frameBox.x + clicked.x, frameBox.y + clicked.y);
+  else await page.mouse.click(frameBox.x + clicked.x, frameBox.y + clicked.y);
   await frame.waitForFunction(() => {
     const robot = window.classroom.scene.getObjectByName("bumi");
     return Math.hypot(robot.position.x, robot.position.z - 1.4) < 0.16;
@@ -917,8 +999,37 @@ test("touch dragging Bumi follows the finger and turns along each ground-path se
   await dragClassroomFurniture(page, frame, "seat", 1, [0.12, 0.65, 0.16], [-4.3, 0.3]);
   assert.ok(Math.abs((await readClassroomScene(frame)).furniture[0].seat[0] + 4.3) < 0.03);
   await frame.locator("#classroom-layout-toggle").click();
+  if (!hasTouch) {
+    await frame.locator('[data-rc-pose="reset"]').click();
+    const beforeFollow = await readCamera();
+    await frame.locator('[data-sim-cam="follow"]').click();
+    await frame.waitForFunction(before => {
+      const { scene, camera } = window.classroom;
+      const robot = scene.getObjectByName("bumi");
+      const target = robot.position.clone().setY(0.75).project(camera);
+      return camera.position.distanceTo(new THREE.Vector3().fromArray(before)) > 1 &&
+        Math.hypot(target.x, target.y) < 0.015;
+    }, beforeFollow);
+    const { before, after, heldCamera } = await dragBumi([0.55, 2.55]);
+    assert.ok(Math.hypot(after.x - before.x, after.z - before.z) > 0.25,
+      "Bumi must move while the follow camera is held steady");
+    assert.notDeepEqual(await readCamera(), heldCamera, "the follow camera must resume after release");
+
+    await frame.locator('[data-sim-cam="overview"]').click();
+    await frame.locator('[data-rc-pose="reset"]').click();
+    const beforeRobot = await readPose();
+    const ground = await floorPoint();
+    const x = frameBox.x + ground.x, y = frameBox.y + ground.y;
+    const beforeOrbit = await readCamera();
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 35, y, { steps: 4 });
+    await page.mouse.up();
+    assert.notDeepEqual(await readCamera(), beforeOrbit, "dragging the floor must still orbit the camera");
+    assert.deepEqual(await readPose(), beforeRobot, "orbiting the camera must leave Bumi in place");
+  }
   assert.deepEqual(errors, []);
-});
+}
 
 async function dragClassroomFurniture(page, frame, kind, index, fromOffset, destination, cancel = false) {
   const [from, to] = await frame.evaluate(({ kind, index, fromOffset, destination }) => {

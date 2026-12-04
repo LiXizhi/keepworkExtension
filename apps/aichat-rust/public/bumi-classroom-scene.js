@@ -15,6 +15,7 @@
   const bumiBackwardSpeed = 0.32;
   const bumiSideSpeed = 0.36;
   const bumiTurnSpeed = 1.65;
+  const dragTurnSpeed = 2 * Math.PI;
   const driveStartTime = 0.16;
   const driveStopTime = 0.10;
   const turnStartTime = 0.13;
@@ -542,6 +543,7 @@
     let direction = null;
     let remoteMotion = null;
     let robotDrag = null;
+    let dragTargetYaw = null;
     let pendingTurn = null;
     let pulse = null;
     let flashTimer;
@@ -563,7 +565,8 @@
     }
 
     function pressDirection(dir, source) {
-      if (remoteMotion || held.has(source) || !actions.hidden || !layoutPanel.hidden || !calibrationPanel.hidden) return false;
+      if (robotDrag || remoteMotion || held.has(source) || !actions.hidden || !layoutPanel.hidden || !calibrationPanel.hidden) return false;
+      dragTargetYaw = null;
       held.set(source, dir);
       state.targetX = state.targetZ = null;
       flashRemote();
@@ -628,7 +631,8 @@
         remoteMotion = null;
         return;
       }
-      if (!Object.prototype.hasOwnProperty.call(remoteMotionVectors, motion) || !actions.hidden || !layoutPanel.hidden || !calibrationPanel.hidden) return;
+      if (robotDrag || !Object.prototype.hasOwnProperty.call(remoteMotionVectors, motion) || !actions.hidden || !layoutPanel.hidden || !calibrationPanel.hidden) return;
+      dragTargetYaw = null;
       if (!remoteMotion) {
         held.clear();
         clearPendingTurn();
@@ -2201,9 +2205,11 @@
       }
 
       function startRobotDrag(event) {
+        if (camMode === 'first-person') return;
         aimRay(event);
-        if (!robotAtPointer() || !raycaster.ray.intersectPlane(ground, groundHit)) return;
+        if (!robotAtPointer()) return;
         const point = raycaster.ray.intersectPlane(ground, groundHit);
+        if (!point) return;
         stopInput();
         if (state.pose) startPose('');
         robotDrag = {
@@ -2230,7 +2236,7 @@
           const distance = Math.hypot(dx, dz);
           if (distance > 1e-5) {
             // Bumi's face and toes point along local +Z, so yaw follows (dx, dz).
-            state.ry = Math.atan2(dx, dz);
+            dragTargetYaw = Math.atan2(dx, dz);
           }
           state.rx = x;
           state.rz = z;
@@ -2247,10 +2253,10 @@
         if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
         stageEl.classList.remove('classroom-bumi-dragging');
         if (controls) controls.enabled = camMode !== 'first-person';
-        stopInput();
       };
       cancelRobotDrag = () => {
         finishRobotDrag();
+        dragTargetYaw = null;
         downPt = null;
       };
 
@@ -2573,7 +2579,7 @@
           downPt = null;
           return;
         }
-        if (e.pointerType === 'touch') startRobotDrag(e);
+        if (e.pointerType === 'mouse' || e.pointerType === 'touch') startRobotDrag(e);
         if (robotDrag) return;
         downPt = { x: e.clientX, y: e.clientY, id: e.pointerId };
       }, true);
@@ -2615,14 +2621,14 @@
         }
       });
       const cancelPointer = e => {
-        if (robotDrag?.pointerId === e.pointerId) finishRobotDrag();
+        if (robotDrag?.pointerId === e.pointerId) cancelRobotDrag();
         if (drag?.pointerId === e.pointerId) finishDrag();
         if (downPt?.id === e.pointerId) downPt = null;
       };
       canvas.addEventListener('pointercancel', cancelPointer);
       canvas.addEventListener('lostpointercapture', cancelPointer);
       function cancelDrag() {
-        finishRobotDrag();
+        cancelRobotDrag();
         finishDrag();
         finishNumberDrag(true);
       }
@@ -2776,6 +2782,7 @@
         const turn = pose.yaw - previous.yaw;
         if (![dx, dz, turn, state.ry + turn].every(Number.isFinite)) { driveBlocked = true; return; }
         if (!dx && !dz && !turn) return;
+        dragTargetYaw = null;
         if (held.size || direction || pulse || remoteMotion || pendingTurn ||
             forwardSpeed || sideSpeed || turnSpeed || state.targetX !== null) stopInput();
         if (state.pose) startPose('');
@@ -2909,6 +2916,17 @@
         const dt = Math.min(0.10, Math.max(0, (now - prevTime) * 0.001));
         prevTime = now;
         const sec = now * 0.001;
+
+        if (dragTargetYaw !== null) {
+          const angle = dragTargetYaw - state.ry;
+          const remaining = Math.atan2(Math.sin(angle), Math.cos(angle));
+          // Limit visible turn steps even when a frame arrives late.
+          const maxTurn = dragTurnSpeed * Math.min(dt, 0.033);
+          const step = T.MathUtils.clamp(remaining, -maxTurn, maxTurn);
+          state.ry += step;
+          if (step !== 0) state.resetMotion = true;
+          if (step === remaining) dragTargetYaw = null;
+        }
 
         const command = { forward: 0, side: 0, turn: 0 };
         if (remoteMotion) command[remoteMotion[0]] = remoteMotion[1];
@@ -3054,7 +3072,7 @@
           const forwardZ = Math.cos(state.ry);
           firstPersonCamera.position.set(state.rx + forwardX * 0.16, 0.875, state.rz + forwardZ * 0.16);
           firstPersonCamera.lookAt(state.rx + forwardX, 0.73, state.rz + forwardZ);
-        } else if (camMode === 'follow') {
+        } else if (camMode === 'follow' && !robotDrag) {
           const desiredPos = new T.Vector3(
             state.rx - Math.sin(state.ry) * 2.4,
             1.85,
@@ -3064,7 +3082,7 @@
           if (controls) controls.target.lerp(new T.Vector3(state.rx, 0.75, state.rz), 0.12);
           else camera.lookAt(state.rx, 0.75, state.rz);
         }
-        if (activeCamera === camera) controls?.update();
+        if (activeCamera === camera && !robotDrag) controls?.update();
         positionRoomHandles();
         positionActions();
 
