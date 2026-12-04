@@ -85,13 +85,12 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   assert.match(read("vite.config.ts"), /"bumi-classroom.html"/);
 
   const bluetooth = read("src-tauri/src/app/bumi/bluetooth.rs");
-  assert.ok(bluetooth.includes('name.contains("bumi") || name.starts_with("ntxb")'));
   assert.ok(bluetooth.includes("const SCAN_WINDOW_SECONDS: u64 = 20;"));
   assert.ok(bluetooth.includes("sleep(Duration::from_secs(SCAN_WINDOW_SECONDS))"));
   const html = read("bumi-control.html");
   const renderer = read("src/bumi-control.ts");
   const classroomPage = read("bumi-classroom.html");
-  assert.match(html, /NTXB/);
+  assert.match(html, /名称以 NTX 开头/);
   assert.match(html, /frame-src 'none'/);
   assert.match(classroomPage, /frame-src 'self'/);
   assert.match(classroomPage, /script-src 'self'/);

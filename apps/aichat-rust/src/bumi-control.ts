@@ -1,4 +1,4 @@
-import type { Gesture, Motion, PostureAction, RemoteKey, RemoteMotion, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
+import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteKey, RemoteMotion, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
 import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createTeachPanel, playRemoteGreeting, remoteActions, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -1344,8 +1344,9 @@ button("remote-diagnose").addEventListener("click", () => {
 });
 button("remote-toggle").addEventListener("click", () => void startRemote(true));
 
-async function request(request: Request, success = "", activity = "") {
+async function request(request: Request, success = "", activity = "", confirmingGait?: LocomotionMode) {
   if (pending || (disconnecting && request.operation !== "disconnect")) return;
+  const link = snapshot.connectionId;
   pending = true;
   error = "";
   operation = activity || (request.operation === "disconnect" ? "正在断开连接…" : "正在与 Bumi 通信…");
@@ -1353,6 +1354,13 @@ async function request(request: Request, success = "", activity = "") {
   try {
     if (request.operation === "listen" && request.enabled) await bluetoothLog.register();
     acceptSnapshot(await invoke<Snapshot>("bumi_control", { request }));
+    if (confirmingGait && link && snapshot.connectionId === link && requestedMode(snapshot) === confirmingGait &&
+        snapshot.gaitConfirmed === false && snapshot.status === 1) {
+      // Some firmware reports Ready while the requested gait is taking effect.
+      await new Promise<void>(resolve => window.setTimeout(resolve, 200));
+      if (leaving || disconnecting || snapshot.connectionId !== link || requestedMode(snapshot) !== confirmingGait) return;
+      acceptSnapshot(await invoke<Snapshot>("bumi_control", { request }));
+    }
     if (remote?.drive && remote.ready && (!snapshot.connected || remote.connectionId !== snapshot.connectionId ||
         (remote.gaitReady && !confirmedGait(snapshot, requestedMode(snapshot))))) {
       endRemote("连接或步态已改变。请确认机器人状态后重新开启遥控。");
@@ -1461,9 +1469,9 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
   if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
   await request({ operation: "send", command: { action } }, commandLabels[action]);
   if (!gait) return !error;
-  if (!gait || snapshot.remoteAutoRoute !== true || error || !snapshot.connected || snapshot.connectionId !== link ||
+  if (snapshot.remoteAutoRoute !== true || error || !snapshot.connected || snapshot.connectionId !== link ||
       (session && remote !== session)) return;
-  await request({ operation: "send", command: { action: "status" } });
+  await request({ operation: "send", command: { action: "status" } }, "", "正在确认所选步态…", gait);
   if (!session || remote !== session) return;
   session.gaitReady = !error && confirmedGait(snapshot, gait);
   if (session.gaitReady) remoteNote = "步态已确认。按住方向键移动，松开即停。";

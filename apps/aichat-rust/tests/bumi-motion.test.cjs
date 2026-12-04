@@ -309,10 +309,11 @@ async function renderer(t, {
       if (cmd.action === "battery") snapshot.battery = await readBattery();
       if (cmd.action === "status") {
         // The simulated robot acknowledges the selected gait unless a test pins a reply.
-        snapshot.status = robotStatus ?? (legacy ? 1 : snapshot.locomotionMode === "run" ? 3 : 2);
+        const reply = typeof robotStatus === "function" ? robotStatus() : robotStatus;
+        snapshot.status = reply ?? (legacy ? 1 : snapshot.locomotionMode === "run" ? 3 : 2);
         if (snapshot.gaitConfirmed !== undefined) snapshot.gaitConfirmed =
-          (snapshot.locomotionMode === "walk" && robotStatus === 2) ||
-          (snapshot.locomotionMode === "run" && robotStatus === 3);
+          (snapshot.locomotionMode === "walk" && reply === 2) ||
+          (snapshot.locomotionMode === "run" && reply === 3);
       }
       if (cmd.action === "move") {
         if (!remote) assert.equal(Object.hasOwn(cmd, "vy"), false);
@@ -1202,6 +1203,25 @@ test("BLE connection and a gait write cannot enable motion before the robot conf
   assert.match(ui.document.getElementById("voice-status").textContent, /确认行走步态/);
   assert.match(ui.document.getElementById("gait-help").textContent, /移动控制保持锁定/);
 });
+
+for (const [mode, nextStatus, ready] of [["walk", 2, true], ["run", 3, true], ["walk", 1, false]]) {
+  test(`a ${mode} switch rechecks Ready once and gates movement after status ${nextStatus}`, async t => {
+    const replies = [1, nextStatus];
+    const ui = await renderer(t, {
+      initial: { connectionId: "test-link", remoteAutoRoute: true, gaitConfirmed: false, status: 1 },
+      robotStatus: () => replies.shift(),
+    });
+    ui.document.getElementById(mode + "-mode").click();
+    await settle();
+    assert.deepEqual(ui.actions, [mode, "status"]);
+    assert.equal(ui.forward.disabled, true);
+    await ui.tick(200);
+    await ui.tick(1000);
+    assert.deepEqual(ui.actions, [mode, "status", "status"]);
+    assert.equal(ui.forward.disabled, !ready);
+    assert.deepEqual(ui.moves, []);
+  });
+}
 
 test("requesting or re-requesting walk mode never moves the robot on its own", async t => {
   const ui = await renderer(t);

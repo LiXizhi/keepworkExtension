@@ -7,7 +7,7 @@ use btleplug::api::{
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures_util::{future::Shared, FutureExt, Stream, StreamExt};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -625,8 +625,24 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn supported_name(name: &str) -> bool {
-    let name = name.trim().to_ascii_lowercase();
-    name.contains("bumi") || name.starts_with("ntxb")
+    name.trim()
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("NTX"))
+}
+
+fn remember_scan_name(name: &mut Option<String>, advertised: Option<&str>, local: Option<&str>) {
+    if let Some(candidate) = [advertised, local]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|candidate| supported_name(candidate))
+        .max_by_key(|candidate| candidate.len())
+    {
+        // Retain earlier matching names if a later packet omits or shortens the name.
+        if name.as_ref().is_none_or(|current| candidate.len() > current.len()) {
+            *name = Some(candidate.to_owned());
+        }
+    }
 }
 
 async fn scan(
@@ -654,7 +670,7 @@ async fn scan_once(
             .map_err(ble_error)?;
         let deadline = sleep(Duration::from_secs(SCAN_WINDOW_SECONDS));
         tokio::pin!(deadline);
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeMap::<PeripheralId, Option<String>>::new();
         loop {
             let event = tokio::select! {
                 biased;
@@ -668,7 +684,16 @@ async fn scan_once(
                     | CentralEvent::RssiUpdate { id, .. }
                     | CentralEvent::ServicesAdvertisement { id, .. },
                 ) => {
-                    seen.insert(id);
+                    let name = seen.entry(id.clone()).or_default();
+                    if let Ok(peripheral) = adapter.peripheral(&id).await {
+                        if let Ok(Some(properties)) = peripheral.properties().await {
+                            remember_scan_name(
+                                name,
+                                properties.advertisement_name.as_deref(),
+                                properties.local_name.as_deref(),
+                            );
+                        }
+                    }
                 }
                 Some(CentralEvent::StateUpdate(CentralState::PoweredOff)) => {
                     return Err("系统蓝牙已关闭。".into())
@@ -681,7 +706,7 @@ async fn scan_once(
     })
     .await;
     let stopped = timeout(Duration::from_secs(2), adapter.stop_scan()).await;
-    let seen = discovered?;
+    let mut seen = discovered?;
     stopped
         .map_err(|_| "停止蓝牙扫描超时。")?
         .map_err(ble_error)?;
@@ -710,50 +735,46 @@ async fn scan_once(
         Err(error) if error == CLOSED || error == PERMISSION => return Err(error),
         Err(error) => (BTreeSet::new(), Some(error)),
     };
+    for id in &system_connected {
+        seen.entry(id.clone()).or_default();
+    }
 
     during(lifetime, 5, async {
         let mut devices = Vec::new();
-        for id in seen.union(&system_connected) {
-            let Ok(peripheral) = adapter.peripheral(id).await else {
+        for (id, mut name) in seen {
+            let Ok(peripheral) = adapter.peripheral(&id).await else {
                 continue;
             };
-            let Ok(Some(properties)) = peripheral.properties().await else {
-                continue;
-            };
-            let name = properties
-                .advertisement_name
-                .as_deref()
-                .filter(|name| !name.trim().is_empty())
-                .or(properties.local_name.as_deref());
+            let properties = peripheral.properties().await.ok().flatten();
+            if let Some(properties) = &properties {
+                remember_scan_name(
+                    &mut name,
+                    properties.advertisement_name.as_deref(),
+                    properties.local_name.as_deref(),
+                );
+            }
             // WinRT service retrieval can return a peripheral with no cached
             // advertisement. Use the OS name only for a live service match.
             #[cfg(windows)]
-            let system_name = if name.is_none_or(|name| name.trim().is_empty())
-                && system_connected.contains(id)
-            {
+            if name.is_none() && system_connected.contains(&id) {
                 use windows::Devices::Bluetooth::BluetoothLEDevice;
                 let query =
                     BluetoothLEDevice::FromBluetoothAddressAsync(peripheral.address().into());
                 if let Ok(query) = query {
-                    query
+                    let system_name = query
                         .await
                         .ok()
                         .and_then(|device| device.Name().ok())
-                        .map(|name| name.to_string())
-                } else {
-                    None
+                        .map(|name| name.to_string());
+                    remember_scan_name(&mut name, system_name.as_deref(), None);
                 }
-            } else {
-                None
-            };
-            #[cfg(windows)]
-            let name = system_name.as_deref().or(name);
-            if let Some(name) = name.filter(|name| supported_name(name)) {
+            }
+            if let Some(name) = name {
                 devices.push((
                     Device {
                         id: id.to_string(),
                         name: name.trim().chars().take(64).collect(),
-                        rssi: properties.rssi,
+                        rssi: properties.and_then(|properties| properties.rssi),
                     },
                     peripheral,
                     adapter.clone(),
@@ -1722,17 +1743,43 @@ mod tests {
     }
 
     #[test]
-    fn discovers_bumi_product_and_firmware_names_only() {
+    fn matches_the_ntx_prefix_case_insensitively() {
         for name in [
-            "Bumi_Pro",
-            "my-bumi-robot",
+            "NTX",
+            "ntxa12",
             "NTXB12CBM2656CB01A0039",
-            "ntxb01",
+            "  NtXb01  ",
         ] {
             assert!(supported_name(name), "{name}");
         }
-        for name in ["NTXA12", "H260116000200429", "Boomy_Pro", ""] {
+        for name in ["Bumi_Pro", "my-NTX-robot", "NT", "小布米", ""] {
             assert!(!supported_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn scan_combines_names_by_id_and_retains_either_matching_name() {
+        use super::{remember_scan_name, BTreeMap};
+
+        let mut seen = BTreeMap::new();
+        remember_scan_name(seen.entry("first").or_default(), Some("NTX"), Some("Robot"));
+        assert_eq!(seen["first"].as_deref(), Some("NTX"));
+        remember_scan_name(
+            seen.entry("first").or_default(),
+            Some("Robot"),
+            Some("NTXB01"),
+        );
+        remember_scan_name(seen.entry("first").or_default(), Some("NTX"), None);
+        remember_scan_name(seen.entry("first").or_default(), Some("Other"), None);
+        assert_eq!(seen["first"].as_deref(), Some("NTXB01"));
+        assert_eq!(seen.len(), 1);
+
+        remember_scan_name(
+            seen.entry("second").or_default(),
+            Some("NTX"),
+            Some("NTXB01"),
+        );
+        assert_eq!(seen["second"].as_deref(), Some("NTXB01"));
+        assert_eq!(seen.len(), 2);
     }
 }
