@@ -785,7 +785,14 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
         key.Flags & (RI_KEY_E0 | RI_KEY_E1) as u16 != 0,
     );
     record_remote_key(vk, release, GetMessageTime() as u32);
+    let before = presses.pending.len();
     let _ = presses.edge(header.hDevice as usize, vk, release, Instant::now());
+    if vk == VK_HOME {
+        crate::remote_voice::trace_home(
+            "raw-home",
+            format_args!("release={release} queued={}", presses.pending.len() > before),
+        );
+    }
 }
 
 unsafe extern "system" fn observe(

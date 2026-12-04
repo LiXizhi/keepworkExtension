@@ -36,10 +36,36 @@ pub(super) fn main_window_voice_visible(app: &AppHandle) -> bool {
     })
 }
 
+#[cfg(windows)]
+pub(super) fn main_window_is_foreground(main: &WebviewWindow) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    main.hwnd()
+        .is_ok_and(|hwnd| unsafe { GetForegroundWindow() == hwnd.0 })
+}
+
+#[cfg(not(windows))]
+pub(super) fn main_window_is_foreground(main: &WebviewWindow) -> bool {
+    main.is_focused().unwrap_or(false)
+}
+
+pub(super) fn main_window_voice_foreground(app: &AppHandle) -> bool {
+    main_window_voice_visible(app)
+        && app
+            .get_webview_window("main")
+            .is_some_and(|main| main_window_is_foreground(&main))
+}
+
 pub(super) fn sync_main_window_voice_state(app: &AppHandle, core: &AppCore) -> bool {
+    let focused = app
+        .get_webview_window("main")
+        .is_some_and(|main| main_window_is_foreground(&main));
+    sync_main_window_voice_state_focused(app, core, focused)
+}
+
+fn sync_main_window_voice_state_focused(app: &AppHandle, core: &AppCore, focused: bool) -> bool {
     let visible = main_window_voice_visible(app);
     let changed = visible != core.remote_voice.main_window_visible();
-    core.remote_voice.sync_main_window_visible(visible);
+    core.remote_voice.sync_main_window_state(visible, focused && core.pet.snapshot()["iframePetInput"] != true);
     if !visible && changed {
         super::pet_host::stop_legacy_media_on_main_hidden(app, core);
     }
@@ -53,6 +79,9 @@ pub fn show_main_window(app: &AppHandle, core: &AppCore) {
 fn present_main_window(app: &AppHandle, core: &AppCore, remote_home: bool) {
     core.pet_camera_view.lock().unwrap().take();
     core.pet_approval_return.lock().unwrap().take();
+    #[cfg(target_os = "macos")]
+    core.remote_home_return_to_main
+        .store(false, Ordering::Relaxed);
     core.page_connection.lock().unwrap().set_foreground(true);
     core.pet_visibility.present();
     super::remote_phone_view::sync(app);
@@ -127,10 +156,6 @@ pub(super) fn toggle_remote_home(app: &AppHandle) {
         return;
     };
     #[cfg(target_os = "macos")]
-    if super::pet_home_overlay::handle_home(app, &core, &main) {
-        return;
-    }
-    #[cfg(target_os = "macos")]
     {
         // AppKit's flags can lag a remote minimize. If a separate close made
         // the window hidden in the meantime, Home starts a new foreground intent.
@@ -143,6 +168,17 @@ pub(super) fn toggle_remote_home(app: &AppHandle) {
         }
     }
     let visible = main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(false);
+    // Hiding or minimizing chat can bring a fullscreen or maximized app forward.
+    // Complete the chat toggle before routing Home to the external app's pet overlay.
+    #[cfg(target_os = "macos")]
+    if core.remote_home_return_to_main.swap(false, Ordering::Relaxed) && !visible {
+        present_main_window(app, &core, true);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if super::pet_home_overlay::handle_home(app, &core, &main) {
+        return;
+    }
     // Native visibility can lag a queued presentation change on Windows.
     #[cfg(windows)]
     let visible = if core.settings().pet_visible {
@@ -150,7 +186,11 @@ pub(super) fn toggle_remote_home(app: &AppHandle) {
     } else {
         visible
     };
+    crate::remote_voice::trace_home("toggle", format_args!("to_main={}", !visible));
     if visible {
+        #[cfg(target_os = "macos")]
+        core.remote_home_return_to_main
+            .store(true, Ordering::Relaxed);
         dismiss_main_window(app, &core, DismissAction::RemoteHome);
     } else {
         present_main_window(app, &core, true);
@@ -166,7 +206,59 @@ fn main_did_minimize(app: &AppHandle) {
     }
 }
 
+#[cfg(windows)]
+fn observe_main_activation_windows(main: &WebviewWindow) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, WA_INACTIVE, WM_ACTIVATE, WM_NCDESTROY,
+    };
+
+    const SUBCLASS_ID: usize = 0x4b574647;
+
+    unsafe extern "system" fn proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        ref_data: usize,
+    ) -> LRESULT {
+        let result = DefSubclassProc(hwnd, message, wparam, lparam);
+        match message {
+            WM_ACTIVATE => {
+                if ref_data != 0 {
+                    let app = &*(ref_data as *const AppHandle);
+                    let active = (wparam & 0xffff) != WA_INACTIVE as usize
+                        && GetForegroundWindow() == hwnd;
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let core = app.state::<Arc<AppCore>>();
+                        sync_main_window_voice_state_focused(app, &core, active);
+                    }));
+                }
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS_ID);
+                if ref_data != 0 {
+                    drop(Box::from_raw(ref_data as *mut AppHandle));
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    if let Ok(hwnd) = main.hwnd() {
+        let context = Box::into_raw(Box::new(main.app_handle().clone())) as usize;
+        if unsafe { SetWindowSubclass(hwnd.0, Some(proc), SUBCLASS_ID, context) } == 0 {
+            unsafe { drop(Box::from_raw(context as *mut AppHandle)) };
+        }
+    }
+}
+
 fn observe_main_focus(main: &WebviewWindow) {
+    #[cfg(windows)]
+    observe_main_activation_windows(main);
     let window = main.clone();
     main.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Resized(_)) {
@@ -177,12 +269,19 @@ fn observe_main_focus(main: &WebviewWindow) {
         let tauri::WindowEvent::Focused(focused) = *event else {
             return;
         };
+        let app = window.app_handle();
+        let core = app.state::<Arc<AppCore>>();
+        #[cfg(windows)]
+        sync_main_window_voice_state(app, &core);
+        #[cfg(not(windows))]
+        sync_main_window_voice_state_focused(app, &core, focused);
         let window = window.clone();
         tauri::async_runtime::spawn(async move {
             let app = window.app_handle().clone();
             let _ = run_on_window_thread(&app, move || {
                 let app = window.app_handle();
                 let core = app.state::<Arc<AppCore>>();
+                sync_main_window_voice_state(app, &core);
                 // Hiding a focused pet lets the OS activate main. That focus
                 // belongs to the hide, not to a return to the chat.
                 if focused && core.pet_hide_handoff.swap(false, Ordering::Relaxed) {
@@ -322,21 +421,57 @@ pub(super) fn run_on_window_thread<F: FnOnce() + Send + 'static>(
 fn focus_presented_main(window: &WebviewWindow, remote_home: bool) -> bool {
     #[cfg(windows)]
     if remote_home {
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetForegroundWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+            SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SWP_SHOWWINDOW,
         };
         if let Ok(hwnd) = window.hwnd() {
-            // WM_INPUT reaches the background process, but Windows may keep
-            // keyboard focus with the current foreground app. Raise the chat
-            // independently so a remote Home press still shows it.
+            // WM_INPUT reaches the background process without transferring
+            // Windows foreground rights. Attach briefly to the foreground
+            // thread (no synthetic keystrokes) so Home reliably restores and
+            // focuses chat; fall back to surfacing above non-topmost apps
+            // when UIPI blocks attachment.
             return unsafe {
                 if SetForegroundWindow(hwnd.0) != 0 {
+                    return true;
+                }
+                let fg = GetForegroundWindow();
+                let fg_tid = if !fg.is_null() {
+                    GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                } else {
+                    0
+                };
+                let cur_tid = GetCurrentThreadId();
+                let attached = fg_tid != 0
+                    && fg_tid != cur_tid
+                    && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                BringWindowToTop(hwnd.0);
+                let focused =
+                    SetForegroundWindow(hwnd.0) != 0 || GetForegroundWindow() == hwnd.0;
+                if focused {
+                    SetActiveWindow(hwnd.0);
+                }
+                if attached {
+                    AttachThreadInput(cur_tid, fg_tid, 0);
+                }
+                if focused {
                     true
                 } else {
                     SetWindowPos(
                         hwnd.0,
-                        HWND_TOP,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                    SetWindowPos(
+                        hwnd.0,
+                        HWND_NOTOPMOST,
                         0,
                         0,
                         0,
@@ -442,6 +577,15 @@ fn sync_window_presentation_inner(app: &AppHandle, focus: bool, remote_home: boo
                     }
                 }
             }
+        }
+        if remote_home {
+            let main = handle.get_webview_window("main");
+            let visible = main.as_ref().is_some_and(|window| window.is_visible().unwrap_or(false));
+            let focused = main.as_ref().is_some_and(main_window_is_foreground);
+            crate::remote_voice::trace_home(
+                "presentation",
+                format_args!("target={presentation:?} visible={visible} focused={focused}"),
+            );
         }
         sync_main_window_voice_state(&handle, &core);
         super::pet_host::sync_pet_visibility(&handle, &core);

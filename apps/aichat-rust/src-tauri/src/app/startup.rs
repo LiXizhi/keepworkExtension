@@ -358,6 +358,8 @@ pub fn run() {
         pet_hide_handoff: AtomicBool::new(false),
         #[cfg(target_os = "macos")]
         pet_home_overlay: Mutex::new(None),
+        #[cfg(target_os = "macos")]
+        remote_home_return_to_main: AtomicBool::new(false),
         replacing_instance: AtomicBool::new(false),
         channels: Mutex::new(channel_states(&Value::Null)),
         lock: Mutex::new(None),
@@ -439,7 +441,17 @@ pub fn run() {
                 });
             }
             let key_activity_app = app_handle.clone();
-            core_for_setup.remote_voice.set_key_activity_callback(move |activity| {
+            core_for_setup.remote_voice.set_key_activity_callback(move |activity, non_back_press| {
+                if let Some((generation, pressed)) = non_back_press {
+                    let handle = key_activity_app.clone();
+                    let _ = main_window::run_on_window_thread(&key_activity_app, move || {
+                        if pressed.elapsed() < Duration::from_secs(1)
+                            && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed)
+                        {
+                            super::pet_host::restore_pet_on_remote_key(&handle);
+                        }
+                    });
+                }
                 let _ = key_activity_app.emit_to(
                     "remote-voice",
                     "aichat-desktop:remote-voice-keys",
@@ -464,7 +476,8 @@ pub fn run() {
                     let _ = main_window::run_on_window_thread(&ok_app, move || {
                         if pressed.elapsed() < Duration::from_secs(1)
                             && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed)
-                            && !main_window::main_window_voice_visible(&handle)
+                            && (!main_window::main_window_voice_foreground(&handle)
+                                || handle.state::<Arc<AppCore>>().pet.snapshot()["iframePetInput"] == true)
                         {
                             let _ = super::pet_host::route_pet_button(&handle, "aichat:remote-ok");
                         }
@@ -476,9 +489,10 @@ pub fn run() {
                 let handle = home_app.clone();
                 let pressed = std::time::Instant::now();
                 let _ = main_window::run_on_window_thread(&home_app, move || {
-                    if pressed.elapsed() < Duration::from_secs(1)
-                        && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed)
-                    {
+                    let fresh = pressed.elapsed() < Duration::from_secs(1);
+                    let allowed = handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed);
+                    crate::remote_voice::trace_home("window-thread", format_args!("fresh={fresh} allowed={allowed}"));
+                    if fresh && allowed {
                         main_window::toggle_remote_home(&handle);
                     }
                 });
@@ -497,8 +511,7 @@ pub fn run() {
             core_for_setup.remote_voice.start_automatic(move || {
                 super::remote_voice_host::show_voice_setup_if_focused(&voice_app)
             }, move || {
-                voice_foreground_app.get_webview_window("main")
-                    .is_some_and(|window| window.is_focused().unwrap_or(false))
+                main_window::main_window_voice_foreground(&voice_foreground_app)
             });
 
             // Configure main window navigation guard, close-to-tray, and initialization script
@@ -669,7 +682,7 @@ pub fn run() {
             let core_for_close = Arc::clone(&core_for_setup);
             main_win.on_window_event(move |event| {
                 if matches!(event, WindowEvent::Destroyed) {
-                    core_for_close.remote_voice.sync_main_window_visible(false);
+                    core_for_close.remote_voice.sync_main_window_state(false, false);
                     #[cfg(windows)]
                     crate::browser_surface_windows::reset_all();
                     if let Some(identity) = core_for_close.pet_audio.reset_page() {

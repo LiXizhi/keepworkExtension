@@ -404,11 +404,11 @@ async fn window_state(app: &AppHandle) -> Result<Value, String> {
         let pet = app.get_webview_window("pet").ok_or("Missing pet")?;
         Ok(
             json!({ "visible":main_window::main_window_voice_visible(app),
-            "focused":main.is_focused().map_err(|e| e.to_string())?,
+            "focused":main_window::main_window_is_foreground(&main),
             "minimized":main.is_minimized().map_err(|e| e.to_string())?,
             "petVisible":pet.is_visible().map_err(|e| e.to_string())?,
             "petFocused":pet.is_focused().map_err(|e| e.to_string())?,
-            "owner":{"visible":owner.visible,"revision":owner.revision} }),
+            "owner":{"visible":owner.visible,"foreground":owner.foreground,"revision":owner.revision} }),
         )
     })
     .await
@@ -1066,6 +1066,19 @@ async fn exercise(
     })
     .await?;
     present(&app, true).await?;
+    for (visible, label) in [
+        (false, "home-to-pet"),
+        (true, "home-to-main"),
+        (false, "home-to-pet-repeat"),
+        (true, "home-to-main-repeat"),
+    ] {
+        ui(&app, |app, _| {
+            main_window::toggle_remote_home(app);
+            Ok(())
+        })
+        .await?;
+        wait_window(&app, visible, label).await?;
+    }
     evaluate(
         &app,
         "pet",
@@ -1093,6 +1106,18 @@ async fn exercise(
         "real bundled pet ready",
     )
     .await?;
+    if std::env::args().any(|arg| arg == "--iframe-pet-input") {
+        present(&app, true).await?;
+        evaluate(&app, "main", "window.__VOICE_SMOKE__.openTool(); true").await?;
+        wait_value(&app, "window.__VOICE_SMOKE__.toolReady", json!(true), "iframe published").await?;
+        let mut press = bind(&app, true, "foreground-iframe-pet-owner").await?;
+        press.confirm().await?;
+        deliver(&app, &mut press, "Hello", true, "iframe-pet-edit").await?;
+        expect_pet(&app, "Hello", "iframe-pet-panel-and-draft").await?;
+        wait_value(&app, "chatInput.value", json!(""), "iframe shared editor untouched").await?;
+        println!("voice-arbitration-smoke: OK (foreground iframe remote pet editor)");
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--remote-pet-only") {
         present(&app, false).await?;
         exercise_remote_pet(&app).await?;
@@ -1126,10 +1151,32 @@ async fn exercise(
         })
         .await?;
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if window_state(&app).await?["focused"] != false {
-            return Err("Visible-main case must start unfocused".into());
+        let state = window_state(&app).await?;
+        if state["focused"] != false
+            || state["visible"] != true
+            || state["owner"]["foreground"] != false
+        {
+            return Err(format!("Expected visible background main window: {state}"));
         }
-        let mut press = bind(&app, false, "visible-unfocused-main-owner").await?;
+        let mut press = bind(&app, true, "visible-background-main-routes-to-pet").await?;
+        press.confirm().await?;
+        deliver(&app, &mut press, "Pet mode transcript", true, "background-pet-delivery").await?;
+        expect_pet(&app, "Pet mode transcript", "background-pet-composer").await?;
+        wait_value(&app, "chatInput.value", json!(""), "background-main-draft").await?;
+        let after_pet = window_state(&app).await?;
+        if after_pet["focused"] != false || after_pet["visible"] != true {
+            return Err(format!(
+                "Pet voice delivery unexpectedly activated the background main window: {after_pet}"
+            ));
+        }
+        drop(press);
+        let _ = evaluate(&app, "pet", "(() => { const draft = document.getElementById('draft'); draft.value = ''; draft.dispatchEvent(new Event('input', {bubbles:true})); })()").await?;
+        present(&app, true).await?;
+        let fg_state = window_state(&app).await?;
+        if fg_state["focused"] != true || fg_state["owner"]["foreground"] != true {
+            return Err(format!("Expected foreground main window after returning: {fg_state}"));
+        }
+        let mut press = bind(&app, false, "return-to-foreground-main").await?;
         press.confirm().await?;
         deliver(
             &app,
@@ -1146,10 +1193,10 @@ async fn exercise(
         deliver(&app, &mut press, "；第二次", true, "repeat-main-delivery").await?;
         expect_main(&app, "主窗口显示😀；第二次", "repeat-main-preserved").await?;
         drop(press);
-        let mut press = bind(&app, false, "focus-change-keeps-main-owner").await?;
+        let mut press = bind(&app, false, "focus-change-invalidates-main-owner").await?;
         press.confirm().await?;
         ui(&app, |app, _| {
-            app.get_webview_window("voice-smoke-focus")
+            app.get_window("voice-smoke-focus")
                 .ok_or("Missing focus window")?
                 .set_focus()
                 .map_err(|e| e.to_string())
@@ -1168,6 +1215,7 @@ async fn exercise(
             return Err("Focus-only change unexpectedly edited the main composer".into());
         }
         drop(press);
+        present(&app, true).await?;
         let mut press = bind(&app, false, "main-ack-waiting").await?;
         press.confirm().await?;
         let (gate, acknowledged) = AcknowledgementGate::new();

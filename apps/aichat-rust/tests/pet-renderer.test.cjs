@@ -397,6 +397,25 @@ test("pet send collapses and starts waiting before its command acknowledgement",
   assert.equal(pet.calls.filter(call => call.name === "send").length, 1);
 });
 
+test("iframe handoff sends the draft once and shows the prompt with its matching reply", async () => {
+  const pet = await renderer(petTurn({ expanded: false, draft: "Explain this slide" }));
+  pet.handle(() => petTurn({ expanded: false, draft: "", sentRequestId: "pet-turn-1" }));
+  const detail = petTurn({ expanded: false, draft: "Explain this slide" });
+  pet.windowEvent("aichat:iframe-pet-send", { detail });
+  pet.windowEvent("aichat:iframe-pet-send", { detail });
+  await settle();
+  assert.deepEqual(pet.calls.filter(call => call.name === "send"), [{
+    name: "send",
+    args: { context: "session:fixture", iframeHandoff: true, text: "Explain this slide" },
+  }]);
+  assert.equal(pet.element("handoff-prompt").textContent, "你：Explain this slide");
+  assert.equal(pet.element("thinking").hidden, false);
+  pet.publish(finalPetReply("This slide introduces the lesson.", { speechText: "" }));
+  assert.equal(pet.element("thinking").hidden, true);
+  assert.equal(pet.element("handoff-prompt").hidden, false);
+  assert.equal(pet.element("reply").textContent, "This slide introduces the lesson.");
+});
+
 test("pet reply narrates matched final prose once, pauses and resumes on click, and dismisses at speech end", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const speech = speechBrowser();

@@ -190,6 +190,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     gitSetup: true,
     floatingPet: true,
     petReplyPresentationVersion: 1,
+    iframePetSendVersion: 1,
     petStreamingSpeechVersion: 1,
     ...(bootstrap.platform === "darwin" ? {{ remoteNarrationPauseVersion: 1 }} : {{}}),
     petDictationAudioVersion: 1,
@@ -250,7 +251,7 @@ pub fn build_main_window_init_script_with_launch_capability(
         classroomLayoutResult: (result) => invoke("bumi_classroom_layout_result", {{ result: result || {{}} }}),
       }} : {{}}),
       closeRemoteDialogue: (id) => invoke("remote_voice_dialogue_closed", {{ id }}),
-      publishPetState: (state) => invoke("desktop_publish_pet_state", {{ state: state || {{}}, document: petAudioDocument }}),
+      publishPetState: (state, options) => invoke("desktop_publish_pet_state", {{ state: state || {{}}, document: petAudioDocument, handoff: options?.handoff === true }}),
       petResult: (result) => invoke("desktop_pet_result", {{ result: result || {{}} }}),
       petAudio: (op, id, seq) => invoke("desktop_pet_audio", {{ op: String(op || ""), id: String(id || ""), ...(seq == null ? {{}} : {{ seq }}), document: petAudioDocument }}),
       onPetAudio: (cb) => {{

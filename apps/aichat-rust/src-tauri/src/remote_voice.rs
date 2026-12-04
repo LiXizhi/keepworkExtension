@@ -69,6 +69,7 @@ pub(crate) struct RecordingFeedback {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MainWindowVoiceState {
     pub(crate) visible: bool,
+    pub(crate) foreground: bool,
     pub(crate) revision: u64,
 }
 
@@ -384,8 +385,34 @@ pub struct RemoteVoice {
     ok_pressed: std::sync::OnceLock<Box<dyn Fn(u64, Instant) + Send + Sync>>,
     home_pressed: std::sync::OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
     back_route: std::sync::OnceLock<Box<dyn Fn(u64) -> Result<BackRoute, String> + Send + Sync>>,
-    key_activity_callback: std::sync::OnceLock<Box<dyn Fn(RemoteKeyActivity) + Send + Sync>>,
+    key_activity_callback: std::sync::OnceLock<Box<dyn Fn(RemoteKeyActivity, Option<(u64, Instant)>) + Send + Sync>>,
 }
+/// Opt-in diagnostics for the device-scoped Home path.
+pub(crate) fn trace_home(stage: &str, detail: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("KEEPWORK_REMOTE_HOME_TRACE")) else {
+        return;
+    };
+    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = log.write_all(format!("{stage} {detail}\n").as_bytes());
+    }
+}
+
+fn is_pet_back_key(key: &str) -> bool {
+    if cfg!(windows) {
+        matches!(key, "back" | "tv")
+    } else {
+        key == "back"
+    }
+}
+
+fn has_non_back_key_press(previous: &[String], current: &[String]) -> bool {
+    current
+        .iter()
+        .any(|key| !is_pet_back_key(key) && !previous.contains(key))
+}
+
 impl RemoteVoice {
     pub fn new(profile: &Path) -> Self {
         let config_path = profile.join("remote-voice/config.json");
@@ -544,12 +571,14 @@ impl RemoteVoice {
 
     /// Called on the window thread. The initial value is hidden until the native
     /// window is actually visible, so startup can never route speech to a stale intent.
-    pub(crate) fn sync_main_window_visible(&self, visible: bool) {
+    pub(crate) fn sync_main_window_state(&self, visible: bool, focused: bool) {
+        let foreground = visible && focused;
         self.main_window.send_if_modified(|state| {
-            if state.visible == visible {
+            if state.visible == visible && state.foreground == foreground {
                 return false;
             }
             state.visible = visible;
+            state.foreground = foreground;
             state.revision = state.revision.wrapping_add(1);
             true
         });
@@ -565,11 +594,11 @@ impl RemoteVoice {
     }
     fn main_window_voice_current(&self, revision: u64) -> bool {
         let state = *self.main_window.borrow();
-        state.visible && state.revision == revision
+        state.foreground && state.revision == revision
     }
     pub(crate) fn main_window_recording_window(&self, revision: u64) -> Option<RecordingWindow> {
         let expected = self.main_window_voice_state();
-        (expected.visible && expected.revision == revision)
+        (expected.foreground && expected.revision == revision)
             .then(|| RecordingWindow::from_receiver(self.main_window.subscribe()))
     }
     pub(crate) fn recording_window(
@@ -581,7 +610,7 @@ impl RemoteVoice {
             return self.main_window_recording_window(target.window_revision?);
         }
         let expected = self.main_window_voice_state();
-        (!expected.visible && target.window_revision == Some(expected.revision))
+        (!expected.foreground && target.window_revision == Some(expected.revision))
             .then(|| RecordingWindow::from_receiver(self.main_window.subscribe()))
     }
     fn input_target_current(&self, generation: u64, owner: Option<&RecordingFeedback>) -> bool {
@@ -591,7 +620,7 @@ impl RemoteVoice {
         let state = *self.main_window.borrow();
         self.input_allowed(generation, Instant::now())
             && if target.pet_delivery.is_some() {
-                !state.visible && target.window_revision == Some(state.revision)
+                !state.foreground && target.window_revision == Some(state.revision)
             } else {
                 target
                     .window_revision
@@ -627,7 +656,7 @@ impl RemoteVoice {
     }
     pub(crate) fn set_key_activity_callback(
         &self,
-        callback: impl Fn(RemoteKeyActivity) + Send + Sync + 'static,
+        callback: impl Fn(RemoteKeyActivity, Option<(u64, Instant)>) + Send + Sync + 'static,
     ) {
         let _ = self.key_activity_callback.set(Box::new(callback));
     }
@@ -657,10 +686,9 @@ impl RemoteVoice {
         if !self.input_allowed(generation, Instant::now()) {
             return Err("语音输入已停止。".into());
         }
-        // A physical press binds exactly one owner. The main window has priority
-        // while visible, including when another application currently has focus.
+        // Bind the press to the foreground chat or to the pet.
         let window = self.main_window_voice_state();
-        if window.visible {
+        if window.foreground {
             let revision = window.revision;
             let ready = self.prepare_composer(Some(revision))?;
             let mut feedback = focus_highlight::start();
@@ -833,15 +861,22 @@ impl RemoteVoice {
                 }
                 pressed_keys.sort();
                 if pressed_keys != inner.key_activity.pressed_keys {
+                    let non_back_press = has_non_back_key_press(
+                        &inner.key_activity.pressed_keys,
+                        &pressed_keys,
+                    );
                     inner.key_activity.revision += 1;
                     inner.key_activity.pressed_keys = pressed_keys;
-                    updates.push(inner.key_activity.clone());
+                    updates.push((inner.key_activity.clone(), non_back_press));
                 }
             }
             updates
         };
-        for activity in updates {
-            self.publish_key_activity(Some(activity));
+        for (activity, non_back_press) in updates {
+            self.publish_key_activity(
+                Some(activity),
+                non_back_press.then(|| (generation, Instant::now())),
+            );
         }
     }
     fn clear_key_activity(inner: &mut Inner) -> Option<RemoteKeyActivity> {
@@ -853,9 +888,13 @@ impl RemoteVoice {
         inner.key_activity.pressed_keys.clear();
         Some(inner.key_activity.clone())
     }
-    fn publish_key_activity(&self, activity: Option<RemoteKeyActivity>) {
+    fn publish_key_activity(
+        &self,
+        activity: Option<RemoteKeyActivity>,
+        non_back_press: Option<(u64, Instant)>,
+    ) {
         if let (Some(callback), Some(activity)) = (self.key_activity_callback.get(), activity) {
-            callback(activity);
+            callback(activity, non_back_press);
         }
     }
     pub fn stop(&self) -> VoiceSnapshot {
@@ -866,7 +905,7 @@ impl RemoteVoice {
             self.auto_events.send_replace(());
             (Self::snapshot_locked(&inner), activity)
         };
-        self.publish_key_activity(activity);
+        self.publish_key_activity(activity, None);
         snapshot
     }
     pub(crate) fn set_membership_allowed(&self, allowed: bool) {
@@ -884,7 +923,7 @@ impl RemoteVoice {
                 Self::stop_locked(&mut inner)
             }
         };
-        self.publish_key_activity(activity);
+        self.publish_key_activity(activity, None);
     }
     fn stop_locked(inner: &mut Inner) -> Option<RemoteKeyActivity> {
         inner.resume_config = None;
@@ -914,7 +953,7 @@ impl RemoteVoice {
             self.auto_events.send_replace(());
             activity
         };
-        self.publish_key_activity(activity);
+        self.publish_key_activity(activity, None);
     }
     pub fn set_auto_start(&self, enabled: bool) -> Result<VoiceSnapshot, String> {
         let (snapshot, activity) = {
@@ -943,7 +982,7 @@ impl RemoteVoice {
             self.auto_events.send_replace(());
             (Self::snapshot_locked(&inner), activity)
         };
-        self.publish_key_activity(activity);
+        self.publish_key_activity(activity, None);
         Ok(snapshot)
     }
 
@@ -1490,6 +1529,7 @@ impl RemoteVoice {
                 && inner.buttons.poll_home()
         };
         if pressed {
+            trace_home("dispatched", format_args!("generation={generation}"));
             if let Some(callback) = self.home_pressed.get() {
                 callback(generation);
             }
@@ -1621,7 +1661,7 @@ impl RemoteVoice {
             }
             activity
         };
-        self.publish_key_activity(activity);
+        self.publish_key_activity(activity, None);
     }
 }
 impl Drop for RemoteVoice {

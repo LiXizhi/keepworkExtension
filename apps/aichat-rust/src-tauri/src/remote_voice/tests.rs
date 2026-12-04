@@ -54,7 +54,11 @@ fn key_activity_deduplicates_edges_and_stale_generations_cannot_change_the_guide
     let voice = RemoteVoice::new(Path::new("unused-voice-fixture"));
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    voice.set_key_activity_callback(move |activity| sink.lock().unwrap().push(activity));
+    voice.set_key_activity_callback(move |activity, non_back_press| {
+        sink.lock()
+            .unwrap()
+            .push((activity, non_back_press.map(|(generation, _)| generation)))
+    });
     let (cancel, _receiver) = watch::channel(false);
     {
         let mut inner = voice.inner.lock().unwrap();
@@ -71,10 +75,36 @@ fn key_activity_deduplicates_edges_and_stale_generations_cannot_change_the_guide
     assert!(voice.snapshot().pressed_keys.is_empty());
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].revision, 1);
-    assert_eq!(events[0].pressed_keys, ["voice"]);
-    assert_eq!(events[1].revision, 2);
-    assert!(events[1].pressed_keys.is_empty());
+    assert_eq!(events[0].0.revision, 1);
+    assert_eq!(events[0].0.pressed_keys, ["voice"]);
+    assert_eq!(events[0].1, Some(3));
+    assert_eq!(events[1].0.revision, 2);
+    assert!(events[1].0.pressed_keys.is_empty());
+    assert_eq!(events[1].1, None);
+}
+
+#[test]
+fn non_back_key_detection_keeps_back_hidden_and_wakes_on_any_other_key() {
+    let keys = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert!(!has_non_back_key_press(&keys(&[]), &keys(&["back"])));
+    assert!(!has_non_back_key_press(&keys(&["back"]), &keys(&[])));
+    assert!(!has_non_back_key_press(&keys(&["up"]), &keys(&["up"])));
+    assert!(!has_non_back_key_press(&keys(&["up"]), &keys(&[])));
+    if cfg!(windows) {
+        assert!(!has_non_back_key_press(&keys(&[]), &keys(&["tv"])));
+        assert!(!has_non_back_key_press(&keys(&["tv"]), &keys(&[])));
+        assert!(has_non_back_key_press(&keys(&["tv"]), &keys(&["tv", "ok"])));
+    }
+    for key in ["up", "down", "left", "right", "ok", "home", "menu", "volume", "voice"] {
+        assert!(
+            has_non_back_key_press(&keys(&[]), &keys(&[key])),
+            "expected {key} press to restore a hidden pet"
+        );
+        assert!(
+            has_non_back_key_press(&keys(&["back"]), &keys(&["back", key])),
+            "expected {key} pressed alongside back to restore a hidden pet"
+        );
+    }
 }
 
 #[tokio::test]
@@ -607,7 +637,7 @@ fn wake_invalidates_stale_inventory_and_transient_probe_errors_stay_retryable() 
 async fn main_composer_acknowledges_literal_text_without_native_paste_or_holding_voice_lock() {
     let (voice, _stop, profile) = active_voice_before_sleep(true);
     let voice = Arc::new(voice);
-    voice.sync_main_window_visible(true);
+    voice.sync_main_window_state(true, true);
     let weak = Arc::downgrade(&voice);
     let owner = voice.prepare_recording_focus(1).unwrap().unwrap();
     assert_eq!(owner.window_revision, Some(1));
@@ -800,8 +830,8 @@ fn pet_focus_cannot_rebind_after_main_is_shown_and_hidden() {
     let window = Arc::downgrade(&voice);
     voice.set_recording_focus(move || {
         let voice = window.upgrade().unwrap();
-        voice.sync_main_window_visible(true);
-        voice.sync_main_window_visible(false);
+        voice.sync_main_window_state(true, true);
+        voice.sync_main_window_state(false, false);
         Ok(Some(RecordingFeedback {
             pet_delivery: Some(Box::new(|_, _| unreachable!())),
             focus: None,
@@ -816,7 +846,7 @@ fn pet_focus_cannot_rebind_after_main_is_shown_and_hidden() {
 }
 
 #[test]
-fn each_press_rebinds_the_visible_main_window_or_pet_and_duplicate_state_keeps_owner() {
+fn each_press_rebinds_after_switching_away_from_and_back_to_visible_main() {
     let (voice, _stop, profile) = active_voice_before_sleep(true);
     let targets = Arc::new(Mutex::new(Vec::new()));
     let recorded = targets.clone();
@@ -840,12 +870,19 @@ fn each_press_rebinds_the_visible_main_window_or_pet_and_duplicate_state_keeps_o
             notify: Box::new(|_| {}),
         }))
     });
-    for visible in [true, true, false, false, true, false] {
-        voice.sync_main_window_visible(visible);
+    for (visible, focused) in [
+        (true, true),
+        (true, true),
+        (true, false),
+        (true, false),
+        (true, true),
+        (false, false),
+    ] {
+        voice.sync_main_window_state(visible, focused);
         let state = voice.main_window_voice_state();
         let owner = voice.prepare_recording_focus(1).unwrap().unwrap();
         assert_eq!(owner.window_revision, Some(state.revision));
-        assert_eq!(owner.pet_delivery.is_some(), !visible);
+        assert_eq!(owner.pet_delivery.is_some(), !focused);
         assert!(voice.input_target_current(1, Some(&owner)));
     }
     assert_eq!(
@@ -872,7 +909,7 @@ async fn assert_window_switch_cancels_late_edit_acknowledgements(visible: bool) 
         let voice = Arc::new(voice);
         let edits = Arc::new(Mutex::new(Vec::new()));
         let pending = Arc::new(Mutex::new(None));
-        voice.sync_main_window_visible(visible);
+        voice.sync_main_window_state(visible, visible);
         voice.update(1, "ready", "", None);
         let revision = voice.main_window_voice_state().revision;
         let slot = pending.clone();
@@ -926,7 +963,7 @@ async fn assert_window_switch_cancels_late_edit_acknowledgements(visible: bool) 
         }
         assert_eq!(edits.lock().unwrap().as_slice(), ["late transcript"]);
         assert!(voice.input_allowed(1, Instant::now()));
-        voice.sync_main_window_visible(!visible);
+        voice.sync_main_window_state(!visible, !visible);
         match pending.lock().unwrap().take().unwrap() {
             PendingEdit::Main(ready) if visible => {
                 ready.send(Ok(ComposerDelivery::Inserted)).unwrap()
@@ -963,7 +1000,7 @@ async fn assert_window_switch_cancels_late_edit_acknowledgements(visible: bool) 
             }
             assert!(result.as_mut().await);
         }
-        voice.sync_main_window_visible(visible);
+        voice.sync_main_window_state(visible, visible);
         assert!(
             !voice
                 .deliver_recognition(1, Some(&owner), "late fresh transcript", true)
@@ -984,19 +1021,114 @@ enum PendingEdit {
 }
 
 #[tokio::test]
-async fn main_window_visibility_does_not_depend_on_focus_and_duplicate_state_does_not_invalidate_a_press(
-) {
+async fn losing_focus_while_visible_invalidates_main_owner_and_duplicate_state_keeps_owner() {
     let (voice, _stop, profile) = active_voice_before_sleep(true);
-    voice.sync_main_window_visible(true);
+    voice.sync_main_window_state(true, true);
     let revision = voice.main_window_voice_state().revision;
     let owner = voice.prepare_recording_focus(1).unwrap().unwrap();
-    // Native focus notifications do not alter visibility or microphone ownership.
-    voice.sync_main_window_visible(true);
+    // Duplicate foreground notifications do not bump revision or invalidate the press.
+    voice.sync_main_window_state(true, true);
     assert_eq!(voice.main_window_voice_state().revision, revision);
     assert!(voice.input_target_current(1, Some(&owner)));
-    voice.sync_main_window_visible(false);
+    // Switching to another app while main remains visible invalidates the main owner.
+    voice.sync_main_window_state(true, false);
+    assert!(voice.main_window_visible());
+    assert!(!voice.main_window_voice_state().foreground);
     assert!(!voice.input_target_current(1, Some(&owner)));
     assert!(!voice.composer_delivery_allowed(1, Some(revision)));
+    drop(voice);
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[tokio::test]
+async fn switching_from_keepwork_to_other_app_routes_remote_voice_delivery_to_pet() {
+    let (voice, _stop, profile) = active_voice_before_sleep(true);
+    let voice = Arc::new(voice);
+    let main_focus_calls = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let main_edits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let pet_edits = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+
+    let focus_log = main_focus_calls.clone();
+    voice.set_composer_focus(move |revision| {
+        focus_log.lock().unwrap().push(revision);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let _ = send.send(true);
+        Ok(Some(receive))
+    });
+    let main_log = main_edits.clone();
+    voice.set_composer_delivery(move |_, _, text| {
+        main_log.lock().unwrap().push(text.to_string());
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let _ = send.send(Ok(ComposerDelivery::Inserted));
+        Ok(Some(receive))
+    });
+    let pet_log = pet_edits.clone();
+    voice.set_recording_focus(move || {
+        let pet_log = pet_log.clone();
+        Ok(Some(RecordingFeedback {
+            pet_delivery: Some(Box::new(move |action, text| {
+                pet_log
+                    .lock()
+                    .unwrap()
+                    .push((action.to_string(), text.to_string()));
+                let (send, receive) = tokio::sync::oneshot::channel();
+                let _ = send.send(true);
+                Ok(receive)
+            })),
+            focus: None,
+            window_revision: None,
+            notify: Box::new(|_| {}),
+        }))
+    });
+
+    // 1. Keepwork app in foreground -> routes to Keepwork main composer.
+    voice.sync_main_window_state(true, true);
+    let owner_main = voice.prepare_recording_focus(1).unwrap().unwrap();
+    assert!(owner_main.pet_delivery.is_none());
+    assert!(
+        voice
+            .deliver_recognition(1, Some(&owner_main), "在主窗口说话", true)
+            .await
+    );
+    assert_eq!(main_edits.lock().unwrap().as_slice(), ["在主窗口说话"]);
+    assert!(pet_edits.lock().unwrap().is_empty());
+
+    // 2. Switch from Keepwork app to another app (main still visible, not focused) -> routes to pet mode.
+    voice.sync_main_window_state(true, false);
+    let focus_count_before = main_focus_calls.lock().unwrap().len();
+    let owner_pet = voice.prepare_recording_focus(1).unwrap().unwrap();
+    assert!(owner_pet.pet_delivery.is_some());
+    assert_eq!(
+        main_focus_calls.lock().unwrap().len(),
+        focus_count_before,
+        "switching to another app must not focus the background Keepwork main composer"
+    );
+    assert!(
+        voice
+            .deliver_recognition(1, Some(&owner_pet), "切到其他应用后说的话", true)
+            .await
+    );
+    assert_eq!(main_edits.lock().unwrap().as_slice(), ["在主窗口说话"]);
+    assert_eq!(
+        pet_edits.lock().unwrap().as_slice(),
+        [("insert".to_string(), "切到其他应用后说的话".to_string())]
+    );
+
+    // 3. Switch back to Keepwork app -> routes back to Keepwork main composer.
+    voice.sync_main_window_state(true, true);
+    let owner_return = voice.prepare_recording_focus(1).unwrap().unwrap();
+    assert!(owner_return.pet_delivery.is_none());
+    assert!(
+        voice
+            .deliver_recognition(1, Some(&owner_return), "回到主窗口", true)
+            .await
+    );
+    assert_eq!(
+        main_edits.lock().unwrap().as_slice(),
+        ["在主窗口说话", "回到主窗口"]
+    );
+    assert_eq!(pet_edits.lock().unwrap().len(), 1);
+
     drop(voice);
     std::fs::remove_dir_all(profile).unwrap();
 }

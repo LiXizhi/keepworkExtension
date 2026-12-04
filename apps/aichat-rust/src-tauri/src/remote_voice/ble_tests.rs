@@ -461,7 +461,7 @@ async fn presentation_switch_cancels_focus_and_final_composer_waits_in_both_dire
     use tokio::sync::oneshot;
     let voice = Arc::new(RemoteVoice::new(&profile));
     for visible in [true, false] {
-        voice.sync_main_window_visible(visible);
+        voice.sync_main_window_state(visible, visible);
         let (ready, focus) = oneshot::channel();
         let mut owner = RecordingFeedback {
             pet_delivery: (!visible).then(|| {
@@ -493,7 +493,7 @@ async fn presentation_switch_cancels_focus_and_final_composer_waits_in_both_dire
         });
         tokio::pin!(work);
         assert!(futures_util::poll!(&mut work).is_pending());
-        voice.sync_main_window_visible(!visible);
+        voice.sync_main_window_state(!visible, !visible);
         assert!(matches!(work.await, Err(RecognitionError::Focus(_))));
         assert_eq!(audio_forwarded.load(Ordering::SeqCst), 0);
         assert!(
@@ -501,13 +501,13 @@ async fn presentation_switch_cancels_focus_and_final_composer_waits_in_both_dire
             "late focus acknowledgement must lose its receiver"
         );
 
-        voice.sync_main_window_visible(visible);
+        voice.sync_main_window_state(visible, visible);
         owner.window_revision = Some(voice.main_window_voice_state().revision);
         let (accepted, ack) = oneshot::channel();
         let checked = confirm_composer(Ok(Some(ack)), voice.recording_window(Some(&owner)));
         tokio::pin!(checked);
         assert!(futures_util::poll!(&mut checked).is_pending());
-        voice.sync_main_window_visible(!visible);
+        voice.sync_main_window_state(!visible, !visible);
         assert!(matches!(checked.await, Err(RecognitionError::Focus(_))));
         assert!(
             accepted.send(true).is_err(),

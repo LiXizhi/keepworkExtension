@@ -475,7 +475,7 @@ pub fn sanitize_pet_state(
         }))
     });
 
-    json!({
+    let mut snapshot = json!({
         "version": 1,
         "context": raw.get("context").and_then(|v| v.as_str()).map(|s| truncate_str(s, 120)).unwrap_or_else(|| "default".to_string()),
         "expanded": expanded,
@@ -530,7 +530,9 @@ pub fn sanitize_pet_state(
         "classroomRecording": classroom_recording,
         "exitPrompt": exit_prompt,
         "permission": permission_prompt,
-    })
+    });
+    snapshot["iframePetInput"] = Value::Bool(raw["iframePetInput"].as_bool().unwrap_or(false));
+    snapshot
 }
 
 fn phone_state<'a>(raw: &Value, phase: &'a Value) -> Option<&'a str> {

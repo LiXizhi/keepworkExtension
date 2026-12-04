@@ -67,6 +67,15 @@ test('Home and Back/TV are independent device-scoped controls and the HID reader
   assert.doesNotMatch(source, /可说“清空输入”/);
 });
 
+test('GATT wake recovery continues polling the Home queue during both subscriptions', () => {
+  const ble = read('src-tauri/src/remote_voice/ble.rs');
+  const idle = ble.slice(ble.indexOf('async fn with_idle_buttons'), ble.indexOf('const RECONNECT_DELAY_CAP'));
+  assert.match(idle, /key_changes\.changed\(\)\s*=>\s*service\.dispatch_idle_buttons\(generation\)/);
+  assert.match(idle, /tick\.tick\(\)\s*=>\s*service\.dispatch_idle_buttons\(generation\)/);
+  const wake = ble.slice(ble.indexOf('_=wake::link_changed(&mut link)=>{'));
+  assert.match(wake, /let restored = with_idle_buttons\(service, generation, async \{\s*transport\.subscribe\(&control, cancel\)\.await\.is_ok\(\)\s*&& transport\.subscribe\(&audio, cancel\)\.await\.is_ok\(\)\s*\}\)\.await;/);
+});
+
 test('clearing drops the owned ASR future before mutating the current input', () => {
   const ble = read('src-tauri/src/remote_voice/ble.rs');
   const start = ble.indexOf('fn cancel_utterance(');
@@ -113,4 +122,36 @@ test('physical Record distinguishes completed double taps, held dictation and di
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
+});
+
+test('remote Home round-trip returns from pet mode to main window on both macOS and Windows', () => {
+  const main = read('src-tauri/src/app/main_window.rs');
+  const toggle = main.slice(
+    main.indexOf('pub(super) fn toggle_remote_home('),
+    main.indexOf('fn main_did_minimize(', main.indexOf('pub(super) fn toggle_remote_home(')),
+  );
+  const queueMinimize = toggle.indexOf('queue_restore_after_remote_minimize');
+  const returnCheck = toggle.indexOf('remote_home_return_to_main.swap(false, Ordering::Relaxed) && !visible');
+  const overlayCheck = toggle.indexOf('pet_home_overlay::handle_home');
+  assert.ok(queueMinimize >= 0 && returnCheck > queueMinimize && overlayCheck > returnCheck,
+    'macOS Home must check pending minimize and chat round-trip return before external fullscreen pet overlay');
+  assert.match(toggle, /remote_home_return_to_main\s*\.store\(true, Ordering::Relaxed\)/);
+
+  const present = main.slice(
+    main.indexOf('fn present_main_window('),
+    main.indexOf('pub(super) fn hide_main_window('),
+  );
+  assert.match(present, /remote_home_return_to_main\s*\.store\(false, Ordering::Relaxed\)/);
+
+  const focus = main.slice(
+    main.indexOf('fn focus_presented_main('),
+    main.indexOf('pub(super) fn sync_window_presentation('),
+  );
+  assert.match(focus, /AttachThreadInput\(cur_tid, fg_tid, 1\)/);
+  assert.match(focus, /AttachThreadInput\(cur_tid, fg_tid, 0\)/);
+  assert.match(focus, /BringWindowToTop\(hwnd\.0\)/);
+  assert.match(focus, /SetForegroundWindow\(hwnd\.0\)/);
+  assert.match(focus, /SetActiveWindow\(hwnd\.0\)/);
+  assert.match(focus, /HWND_TOPMOST[\s\S]*HWND_NOTOPMOST/);
+  assert.doesNotMatch(focus, /SendInput/);
 });

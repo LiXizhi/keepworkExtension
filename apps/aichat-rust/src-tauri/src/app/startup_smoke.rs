@@ -286,6 +286,8 @@ fn core(profile: &Path, fixture: &Fixture) -> Result<Arc<AppCore>, String> {
         pet_hide_handoff: AtomicBool::new(false),
         #[cfg(target_os = "macos")]
         pet_home_overlay: Mutex::new(None),
+        #[cfg(target_os = "macos")]
+        remote_home_return_to_main: AtomicBool::new(false),
         replacing_instance: AtomicBool::new(false),
         channels: Mutex::new(crate::tray_channels::channel_states(&Value::Null)),
         lock: Mutex::new(None),
@@ -565,6 +567,11 @@ fn check_temporary_pet_hide(app: &AppHandle, core: &AppCore) -> Result<(), Strin
         || !core.settings().pet_visible
     {
         return Err("Double Back did not reveal the enabled pet".into());
+    }
+    pet_host::temporarily_hide_pet(app, core, &context, false)?;
+    pet_host::restore_pet_on_remote_key(app);
+    if !pet.is_visible().map_err(|e| e.to_string())? || !core.settings().pet_visible {
+        return Err("A non-Back key did not reveal the enabled pet".into());
     }
     pet_host::temporarily_hide_pet(app, core, &context, false)?;
 
@@ -1349,15 +1356,15 @@ async fn zoomed_home(app: &AppHandle, fixture: &FixtureState) -> Result<(), Stri
     })
     .await?;
     check_home_windows(app, true, false).await?;
-    remote_ui(app, |app, core| {
-        main_window::show_main_window(app, core);
+    remote_ui(app, |app, _| {
+        main_window::toggle_remote_home(app);
         Ok(())
     })
     .await?;
     check_home_windows(app, true, true).await?;
     println!(
         "{}",
-        json!({"case":"native-fullscreen-home-and-open-shared"})
+        json!({"case":"native-fullscreen-home-round-trip"})
     );
     if fixture.entries.load(Ordering::Relaxed) != entries {
         return Err("Home reloaded the retained main document".into());

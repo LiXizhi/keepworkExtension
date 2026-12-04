@@ -60,11 +60,17 @@ fn composer_owner(view: &tauri::webview::PlatformWebview) -> ComposerOwner {
         if GetGUIThreadInfo(0, &mut info) == 0 {
             return ComposerOwner::Blocked;
         }
-        if info.hwndActive != root
-            || info.flags
-                & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE)
-                != 0
+        if info.flags
+            & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE)
+            != 0
         {
+            return ComposerOwner::Other;
+        }
+        // WebView2 hosts its input HWND in a child thread/process whose per-thread
+        // hwndActive need not equal `root`; verify root ancestry of `hwndFocus`.
+        let focus_in_root =
+            !info.hwndFocus.is_null() && GetAncestor(info.hwndFocus, GA_ROOT) == root;
+        if !focus_in_root && info.hwndActive != root {
             return ComposerOwner::Other;
         }
         if info.hwndFocus.is_null() || info.hwndFocus == root || info.hwndFocus == parent.0 {
@@ -113,7 +119,7 @@ fn prepare_main_composer_current(
             Ok(None)
         };
     };
-    if !main.is_focused().unwrap_or(false) {
+    if !super::main_window::main_window_is_foreground(&main) {
         return if bound_to_main {
             Ok(Some(closed_focus_ack()))
         } else {
@@ -146,7 +152,7 @@ fn prepare_main_composer_current(
                     // Only recheck ownership; never activate a window or issue a second focus repair.
                     for _ in 0..6 {
                         if send.is_closed() || !recording_window_current(&window) { return; }
-                        if !document.is_focused().unwrap_or(false) { let _ = send.send(true); return; }
+                        if !super::main_window::main_window_is_foreground(&document) { let _ = send.send(!bound_to_main); return; }
                         let (reply, state) = tokio::sync::oneshot::channel();
                         let reply = std::sync::Mutex::new(Some(reply));
                         let script = format!("document.hasFocus() ? ({PREPARE_COMPOSER}) : null");
@@ -202,87 +208,11 @@ pub(super) fn prepare_main_composer(app: &AppHandle, window_revision: u64) -> Re
         return prepare_main_composer_current(app, false, None);
     }
     let voice = app.state::<Arc<AppCore>>().remote_voice.clone();
-    let mut window = voice.main_window_recording_window(window_revision);
-    let current = move || voice.composer_delivery_allowed(0, Some(window_revision));
-    if !current() {
-        return Err("主窗口已隐藏，请重新按住语音键。".into());
+    let window = voice.main_window_recording_window(window_revision);
+    if window.is_none() {
+        return Ok(Some(closed_focus_ack()));
     }
-    let (ready, restore) = tokio::sync::oneshot::channel();
-    let handle = app.clone();
-    let restore_current = current.clone();
-    super::main_window::run_on_window_thread(app, move || {
-        if !restore_current() {
-            let _ = ready.send(false);
-            return;
-        }
-        let main = handle.get_webview_window("main");
-        let restored = main.as_ref().is_some_and(|main| {
-            let _ = main.unminimize();
-            main.show().is_ok()
-                && main.set_focus().is_ok()
-                && handle
-                    .get_webview("main")
-                    .is_some_and(|view| view.set_focus().is_ok())
-        });
-        if restored {
-            // Publish synchronously even when the OS coalesces its resize callback.
-            let core = handle.state::<Arc<AppCore>>();
-            super::main_window::sync_main_window_voice_state(&handle, &core);
-        }
-        let _ = ready.send(restored);
-    })
-    .map_err(|_| "无法恢复 AIChat 主窗口。".to_owned())?;
-    let (focused, receive) = tokio::sync::oneshot::channel();
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let restored = tokio::select! {
-            biased;
-            _ = recording_window_changed(&mut window) => false,
-            restored = restore => restored == Ok(true),
-        };
-        if !restored || !current() {
-            let _ = focused.send(false);
-            return;
-        }
-        // WebView2 focus propagation is asynchronous. Never steal another
-        // application's focus again after this press has been invalidated.
-        for _ in 0..20 {
-            if !current() {
-                let _ = focused.send(false);
-                return;
-            }
-            let Some(main) = app.get_webview_window("main") else {
-                let _ = focused.send(false);
-                return;
-            };
-            if main.is_focused().unwrap_or(false) {
-                let result = prepare_main_composer_current(&app, true, window.clone());
-                let accepted = match result {
-                    Ok(Some(ack)) => {
-                        tokio::select! {
-                            biased;
-                            _ = recording_window_changed(&mut window) => false,
-                            result = tokio::time::timeout(std::time::Duration::from_secs(1), ack) => matches!(result, Ok(Ok(true))),
-                        }
-                    }
-                    Ok(None) => false,
-                    Err(_) => false,
-                };
-                let _ = focused.send(accepted && recording_window_current(&window));
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = recording_window_changed(&mut window) => {
-                    let _ = focused.send(false);
-                    return;
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {},
-            }
-        }
-        let _ = focused.send(false);
-    });
-    Ok(Some(receive))
+    prepare_main_composer_current(app, true, window)
 }
 
 /// The main chat owns its DOM and can acknowledge an ordinary text edit. Other
@@ -371,7 +301,7 @@ async fn evaluate_composer_delivery(
             if !callback_current()
                 || !recording_window_current(&callback_window)
                 || started.elapsed() >= Duration::from_secs(1)
-                || !target.is_focused().unwrap_or(false)
+                || !super::main_window::main_window_is_foreground(&target)
                 || delivery_modifiers_down()
                 || !delivery_document_owned(&view)
             {
@@ -428,7 +358,7 @@ fn deliver_main_composer_current(
     let Some(main) = app.get_webview_window("main") else {
         return Ok(None);
     };
-    if !main.is_focused().unwrap_or(false) {
+    if !super::main_window::main_window_is_foreground(&main) {
         return Ok(None);
     }
     let Some(url) = super::sender::loaded_page_url(&main)? else {
@@ -471,7 +401,7 @@ fn deliver_main_composer_current(
     main.with_webview(move |view| {
         if !current()
             || !recording_window_current(&window)
-            || !document.is_focused().unwrap_or(false)
+            || !super::main_window::main_window_is_foreground(&document)
             || delivery_modifiers_down()
         {
             let _ = send.send(Err(UNKNOWN.to_owned()));
@@ -658,7 +588,7 @@ pub(super) fn clear_main_composer(
     let Some(main) = app.get_webview_window("main") else {
         return Ok(false);
     };
-    if !main.is_focused().map_err(|e| e.to_string())? {
+    if !super::main_window::main_window_is_foreground(&main) {
         return Ok(false);
     }
     let Some(url) = super::sender::loaded_page_url(&main)? else {
@@ -699,7 +629,7 @@ pub(super) fn clear_main_composer(
     .map_err(|e| e.to_string())?;
     match reply.recv_timeout(remaining()?).map_err(|_| STALE)? {
         1 => Ok(true),
-        0 if main.is_focused().unwrap_or(false) => Ok(false),
+        0 if super::main_window::main_window_is_foreground(&main) => Ok(false),
         _ => Err(BLOCKED.into()),
     }
 }
@@ -765,10 +695,7 @@ pub(super) fn show_voice_setup_if_focused(app: &AppHandle) -> bool {
     if app.get_webview_window("remote-voice").is_some() {
         return true;
     }
-    if !app
-        .get_webview_window("main")
-        .is_some_and(|w| w.is_focused().unwrap_or(false))
-    {
+    if !super::main_window::main_window_voice_foreground(app) {
         return false;
     }
     let core = app.state::<Arc<AppCore>>();

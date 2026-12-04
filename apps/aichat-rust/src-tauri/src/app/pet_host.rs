@@ -380,16 +380,27 @@ pub(super) fn route_remote_back(
             Ok(PetBackDisposition::Handled)
         }
         PetBackRoute::Reveal => {
-            ensure_pet_window_on_ui(
-                app,
-                &core,
-                PetPresentation::NonActivating,
-                #[cfg(all(feature = "dev-bins", windows))]
-                None,
-            );
+            restore_pet_on_remote_key(app);
             Ok(PetBackDisposition::Handled)
         }
     }
+}
+
+pub(super) fn restore_pet_on_remote_key(app: &AppHandle) {
+    let core = app.state::<Arc<AppCore>>();
+    if !core.pet_visibility.temporarily_hidden()
+        || !core.settings().pet_visible
+        || core.quitting.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    ensure_pet_window_on_ui(
+        app,
+        &core,
+        PetPresentation::NonActivating,
+        #[cfg(all(feature = "dev-bins", windows))]
+        None,
+    );
 }
 
 pub(super) fn route_pet_button(app: &AppHandle, event: &'static str) -> Result<bool, String> {
@@ -529,9 +540,8 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
     }
 
     let core = app.state::<Arc<AppCore>>();
-    if main_window_voice_visible(app) {
-        // Close the small gap between a native show/minimize and its watch event.
-        core.remote_voice.sync_main_window_visible(true);
+    if super::main_window::main_window_voice_foreground(app) && core.pet.snapshot()["iframePetInput"] != true {
+        super::main_window::sync_main_window_voice_state(app, &core);
         return Err("主窗口已显示，请重新按住语音键使用对话输入框。".into());
     }
     let pet_url = super::sender::loaded_page_url(&pet)
@@ -908,16 +918,28 @@ pub(super) fn desktop_publish_pet_state(
     state_mgr: tauri::State<'_, Arc<AppCore>>,
     state: Option<Value>,
     document: Option<String>,
+    handoff: Option<bool>,
 ) -> Result<bool, String> {
     verify_main_sender(&window, &state_mgr)?;
     let incoming = state.unwrap_or_else(|| json!({}));
+    if handoff == Some(true)
+        && incoming["draft"].as_str().is_none_or(|draft| {
+            draft.trim().is_empty() || draft.chars().count() > crate::pet::MAX_PET_INPUT_CHARS
+        })
+    {
+        return Err("消息为空或超过桌宠输入长度限制。".into());
+    }
     let dictation_audio = incoming["petDictationAudioVersion"].as_u64() == Some(pet_audio::VERSION);
     let persona_audio = incoming["target"].as_str() == Some("persona")
         && incoming["petVoiceAudioVersion"].as_u64() == Some(pet_audio::VERSION);
     let supports_audio =
         incoming["ready"].as_bool() == Some(true) && (dictation_audio || persona_audio);
     let previous_phone = state_mgr.pet.active_phone_id();
+    let previous_pet_input = state_mgr.pet.snapshot()["iframePetInput"] == true;
     let snapshot = state_mgr.pet.update_raw_state(incoming);
+    if previous_pet_input != (snapshot["iframePetInput"] == true) {
+        super::main_window::sync_main_window_voice_state(&app, &state_mgr);
+    }
     if previous_phone != state_mgr.pet.active_phone_id() {
         super::remote_phone_view::sync(&app);
     }
@@ -929,7 +951,35 @@ pub(super) fn desktop_publish_pet_state(
     {
         notify_pet_audio_stopped(&app, identity, "录音上下文已改变", false);
     }
-    broadcast_pet_state(&app, &state_mgr);
+    if handoff == Some(true) {
+        if !state_mgr.settings().pet_visible {
+            return Err("请先启用桌面宠物，然后重新发送。".into());
+        }
+        let pet = app
+            .get_webview_window("pet")
+            .ok_or("桌面宠物尚未就绪，请重试。")?;
+        if snapshot["ready"] != true
+            || snapshot["busy"] == true
+            || snapshot["richDraft"] == true
+            || snapshot["dictating"] == true
+            || snapshot["draft"]
+                .as_str()
+                .is_none_or(|draft| draft.trim().is_empty())
+        {
+            return Err("桌面宠物当前无法接收这条消息。".into());
+        }
+        ensure_pet_window_on_ui(
+            &app,
+            &state_mgr,
+            PetPresentation::Standalone,
+            #[cfg(all(feature = "dev-bins", windows))]
+            None,
+        );
+        pet.eval(format!("window.dispatchEvent(new CustomEvent('aichat:iframe-pet-send', {{detail:{snapshot}}}));"))
+            .map_err(|error| error.to_string())?;
+    } else {
+        broadcast_pet_state(&app, &state_mgr);
+    }
     Ok(true)
 }
 
@@ -1501,6 +1551,40 @@ pub(super) async fn desktop_pet_action(
                     return Err("输入内容过长，请在桌面主窗口中编辑".to_string());
                 }
             }
+            if name == "send" && args["iframeHandoff"] == true {
+                let snapshot = state.pet.snapshot();
+                if !pet_back_context_matches(&snapshot, &args["context"])
+                    || args["text"] != snapshot["draft"]
+                    || snapshot["ready"] != true
+                    || snapshot["busy"] == true
+                    || snapshot["richDraft"] == true
+                    || snapshot["dictating"] == true
+                {
+                    return Err("桌宠对话已切换，请重新发送。".into());
+                }
+                let handle = app.clone();
+                let (done, result) = tokio::sync::oneshot::channel();
+                super::main_window::run_on_window_thread(&app, move || {
+                    let transition = || -> Result<(), String> {
+                        let main = handle
+                            .get_webview_window("main")
+                            .ok_or("AIChat 主窗口已关闭。")?;
+                        let pet = handle
+                            .get_webview_window("pet")
+                            .ok_or("桌面宠物尚未就绪。")?;
+                        if !pet.is_visible().map_err(|error| error.to_string())? {
+                            return Err("桌面宠物尚未显示，草稿已保留。".into());
+                        }
+                        main.hide().map_err(|error| error.to_string())?;
+                        let core = handle.state::<Arc<AppCore>>();
+                        super::main_window::hide_main_window(&handle, &core);
+                        Ok(())
+                    };
+                    let _ = done.send(transition());
+                })
+                .map_err(|error| error.to_string())?;
+                result.await.map_err(|error| error.to_string())??;
+            }
             let result = request_pet_command(&app, &state, &name, &args).await?;
             if name == "send" {
                 Ok(result)
@@ -1557,6 +1641,7 @@ mod pet_drag_host_tests {
         });
         let (_window, changes) = tokio::sync::watch::channel(MainWindowVoiceState {
             visible: true,
+            foreground: true,
             revision: 7,
         });
         let owner =
@@ -1658,6 +1743,7 @@ mod pet_drag_host_tests {
                 window
                     .send(MainWindowVoiceState {
                         visible: true,
+                        foreground: true,
                         revision: 1,
                     })
                     .unwrap();
@@ -1671,6 +1757,7 @@ mod pet_drag_host_tests {
         window
             .send(MainWindowVoiceState {
                 visible: false,
+                foreground: false,
                 revision: 2,
             })
             .unwrap();
@@ -1679,6 +1766,7 @@ mod pet_drag_host_tests {
         window
             .send(MainWindowVoiceState {
                 visible: true,
+                foreground: true,
                 revision: 3,
             })
             .unwrap();
@@ -1693,6 +1781,7 @@ mod pet_drag_host_tests {
         });
         let (_window, changes) = tokio::sync::watch::channel(MainWindowVoiceState {
             visible: true,
+            foreground: true,
             revision: 7,
         });
         let result = super::prepare_legacy_media_owner(
@@ -1715,6 +1804,7 @@ mod pet_drag_host_tests {
         let request_id = command["requestId"].as_str().unwrap().to_string();
         let (window, changes) = tokio::sync::watch::channel(MainWindowVoiceState {
             visible: true,
+            foreground: true,
             revision: 4,
         });
         let owner = Some(RecordingWindow::from_receiver(changes));
@@ -1724,6 +1814,7 @@ mod pet_drag_host_tests {
         window
             .send(MainWindowVoiceState {
                 visible: false,
+                foreground: false,
                 revision: 5,
             })
             .unwrap();
@@ -1742,6 +1833,7 @@ mod pet_drag_host_tests {
         let request_id = command["requestId"].as_str().unwrap().to_string();
         let (_window, changes) = tokio::sync::watch::channel(MainWindowVoiceState {
             visible: true,
+            foreground: true,
             revision: 6,
         });
         controller.resolve_command(&json!({

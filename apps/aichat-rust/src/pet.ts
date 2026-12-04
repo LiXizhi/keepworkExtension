@@ -172,6 +172,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   const recentReplies = new Set<string>();
   let pinnedReply = false;
   let textExpired = false;
+  let handoffPrompt = "";
   let paused = false;
   let narration: ReturnType<typeof startPetNarration> = null;
   let presentationTimer = 0;
@@ -361,6 +362,9 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       !(collapsedError || thinking || textVisible);
     $("bubble").classList.toggle("thinking", thinking);
     $("thinking").hidden = !thinking;
+    const prompt = $("handoff-prompt");
+    prompt.hidden = !handoffPrompt || !(thinking || textVisible);
+    prompt.textContent = prompt.hidden ? "" : `你：${handoffPrompt}`;
     const reply = $("reply");
     reply.hidden = !textVisible;
     const canControl = speech && !["ended", "unavailable"].includes(speech.state);
@@ -408,6 +412,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   function dismissPresentation(): void {
     stopPresentation();
     pinnedReply = true;
+    handoffPrompt = "";
     optimisticCollapse = false;
     shownReply = null;
     textExpired = true;
@@ -591,6 +596,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       pinnedReply = false;
       previousReply = "";
       previousReplyBusy = false;
+      handoffPrompt = "";
       recentReplies.clear();
       optimisticCollapse = false;
       edits = 0;
@@ -1193,10 +1199,23 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     }
   });
 
+  window.addEventListener("aichat:iframe-pet-send", event => {
+    const snapshot = (event as CustomEvent<PetSnapshot>).detail;
+    if (!snapshot?.context || snapshot.context !== state.context || !snapshot.draft?.trim() ||
+        waiting || state.busy || state.permission || state.exitPrompt || callPhase() || edits || unsynced) return;
+    render(snapshot as unknown as Record<string, unknown>);
+    if (!state.ready || state.busy || state.dictating || state.richDraft || state.draft !== snapshot.draft) return;
+    handoffPrompt = snapshot.draft;
+    void action("send", { iframeHandoff: true, text: snapshot.draft });
+  });
+
   $("send").onclick = async () => {
     if ($<HTMLButtonElement>("send").disabled) return;
     const name = state.busy ? "stop" : "send";
-    if (name === "send") remoteVoiceDraft = undefined;
+    if (name === "send") {
+      remoteVoiceDraft = undefined;
+      handoffPrompt = "";
+    }
     const context = state.context;
     if (edits || unsynced) await queue;
     if (context !== state.context || !state.ready) return;

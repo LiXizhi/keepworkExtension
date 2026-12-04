@@ -1481,7 +1481,12 @@ async fn connection(
                 if link.as_mut().is_some_and(|link| *link.borrow_and_update()) {
                     // The remote came back: Windows restores descriptors only for bonded
                     // devices, so rewrite them, then resume without a new negotiation.
-                    let restored = transport.subscribe(&control, cancel).await.is_ok() && transport.subscribe(&audio, cancel).await.is_ok();
+                    // The key that woke the remote can expire while GATT restores
+                    // its subscriptions. Keep processing Home and Clear while waiting.
+                    let restored = with_idle_buttons(service, generation, async {
+                        transport.subscribe(&control, cancel).await.is_ok()
+                            && transport.subscribe(&audio, cancel).await.is_ok()
+                    }).await;
                     if restored {
                         service.update(generation, if startup_target.is_some() { "preparing-microphone" } else { "ready" }, "", None);
                     } else {

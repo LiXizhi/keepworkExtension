@@ -81,7 +81,7 @@ test("A remote Back hide outlives leaving the chat and is undone by returning to
   assert.match(state, /pub pet_hide_handoff: AtomicBool/);
 });
 
-test("Double Back hides and reveals a collapsed pet without changing its saved preference", () => {
+test("Double Back toggles a collapsed pet and other remote keys restore it without changing its saved preference", () => {
   const host = read("src-tauri/src/app/pet_host.rs");
   const sync = host.slice(host.indexOf("fn sync_pet_visibility("), host.indexOf("// Windows visibility", host.indexOf("fn sync_pet_visibility(")));
   assert.match(sync, /pet_visibility\.temporarily_hidden\(\)\s*\{\s*return;/);
@@ -98,13 +98,21 @@ test("Double Back hides and reveals a collapsed pet without changing its saved p
   assert.match(route, /PetBackRoute::Unhandled => route_pet_button\(app, "aichat:remote-back"\)/);
   assert.match(route, /PetBackRoute::WaitForDouble => Ok\(PetBackDisposition::PendingDouble\)/);
   assert.match(route, /PetBackRoute::Hide => \{\s*let context = snapshot\["context"\]\.clone\(\);\s*temporarily_hide_pet\(app, &core, &context, false\)\?;/);
-  assert.match(route, /PetBackRoute::Reveal => \{[\s\S]*PetPresentation::NonActivating/);
+  assert.match(route, /PetBackRoute::Reveal => \{\s*restore_pet_on_remote_key\(app\);/);
+  assert.match(route, /pub\(super\) fn restore_pet_on_remote_key\(app: &AppHandle\)[\s\S]*!core\.pet_visibility\.temporarily_hidden\(\)[\s\S]*!core\.settings\(\)\.pet_visible[\s\S]*PetPresentation::NonActivating/);
 
   const state = read("src-tauri/src/app/state.rs");
   assert.match(state, /DOUBLE_BACK: Duration = Duration::from_millis\(400\)/);
   assert.match(state, /pub enum PetBackRoute \{\s*Unhandled,\s*WaitForDouble,\s*Hide,\s*Reveal,/);
   assert.match(state, /if !pet_enabled\s*\{\s*self\.back\.lock\(\)\.unwrap\(\)\.take\(\);\s*return PetBackRoute::Unhandled;/);
   assert.doesNotMatch(state, /reveal_after_hide|hide_pending/);
+
+  const remoteVoice = read("src-tauri/src/remote_voice.rs");
+  assert.match(remoteVoice, /fn is_pet_back_key\(key: &str\) -> bool[\s\S]*cfg!\(windows\)[\s\S]*matches!\(key, "back" \| "tv"\)/);
+  assert.match(remoteVoice, /has_non_back_key_press\(\s*&inner\.key_activity\.pressed_keys,\s*&pressed_keys,?\s*\)/);
+
+  const startup = read("src-tauri/src/app/startup.rs");
+  assert.match(startup, /set_key_activity_callback\(move \|activity, non_back_press\|[\s\S]*restore_pet_on_remote_key\(&handle\)/);
 
   const voice = read("src-tauri/src/app/remote_voice_host.rs");
   const routing = voice.slice(voice.indexOf("pub(super) fn route_back("), voice.indexOf("pub(super) fn clear_main_composer("));

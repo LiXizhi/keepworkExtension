@@ -126,6 +126,8 @@ pub struct AppCore {
     pub pet_menu: pet_menu::Session,
     #[cfg(target_os = "macos")]
     pub pet_home_overlay: Mutex<Option<crate::pet::WorkArea>>,
+    #[cfg(target_os = "macos")]
+    pub remote_home_return_to_main: AtomicBool,
     pub dev_server: Mutex<Option<DevServer>>,
     pub entry_url: Mutex<String>,
     pub local_source_enabled: AtomicBool,

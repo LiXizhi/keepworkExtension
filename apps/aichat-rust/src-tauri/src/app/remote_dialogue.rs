@@ -5,6 +5,26 @@ use serde_json::json;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
+fn select_presentation(
+    allow_background: bool,
+    main_foreground: bool,
+    pet_active: bool,
+    pet_blocked: bool,
+) -> Option<&'static str> {
+    if !allow_background && main_foreground {
+        Some("main")
+    } else if pet_active {
+        if !allow_background && pet_blocked {
+            return None;
+        }
+        Some("pet")
+    } else if allow_background {
+        Some("main")
+    } else {
+        None
+    }
+}
+
 pub(super) fn surface(app: &AppHandle, allow_background: bool) -> Option<Surface> {
     let core = app.state::<Arc<AppCore>>();
     let main = app.get_webview_window("main")?;
@@ -13,19 +33,16 @@ pub(super) fn surface(app: &AppHandle, allow_background: bool) -> Option<Surface
         super::pet_host::pet_is_active(pet).unwrap_or(false)
             && verify_pet_sender(pet, &core).is_ok()
     });
-    let presentation = if pet.is_some() {
+    let pet_blocked = pet.is_some() && {
         let snapshot = core.pet.snapshot();
-        if !allow_background
-            && (!snapshot["permission"].is_null() || !snapshot["exitPrompt"].is_null())
-        {
-            return None;
-        }
-        "pet"
-    } else if allow_background || main.is_focused().unwrap_or(false) {
-        "main"
-    } else {
-        return None;
+        !snapshot["permission"].is_null() || !snapshot["exitPrompt"].is_null()
     };
+    let presentation = select_presentation(
+        allow_background,
+        super::main_window::main_window_voice_foreground(app),
+        pet.is_some(),
+        pet_blocked,
+    )?;
     let page_url = main.url().ok()?;
     Some(Surface {
         // Presentation can change while talking. The main document owns the
@@ -95,4 +112,24 @@ pub(super) fn remote_voice_dialogue_closed(
         super::remote_phone_view::sync(window.app_handle());
     }
     Ok(closed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_presentation;
+
+    #[test]
+    fn switching_away_from_keepwork_routes_dialogue_to_pet_instead_of_main() {
+        // Keepwork in foreground -> main dialogue.
+        assert_eq!(select_presentation(false, true, true, false), Some("main"));
+        // Switched to another app (main still visible, not foreground) -> pet dialogue.
+        assert_eq!(select_presentation(false, false, true, false), Some("pet"));
+        // Switched to another app while pet has an active permission/exit modal -> blocked.
+        assert_eq!(select_presentation(false, false, true, true), None);
+        // Switched to another app with pet disabled -> do not hijack main.
+        assert_eq!(select_presentation(false, false, false, false), None);
+        // Background interrupt keeps existing fallback behavior.
+        assert_eq!(select_presentation(true, true, true, true), Some("pet"));
+        assert_eq!(select_presentation(true, false, false, false), Some("main"));
+    }
 }
