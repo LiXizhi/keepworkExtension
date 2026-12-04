@@ -1613,4 +1613,5 @@ pub(super) async fn cancelled(cancel: &mut watch::Receiver<bool>) {
 }
 
 #[cfg(test)]
+#[path = "remote_voice/tests.rs"]
 mod tests;
