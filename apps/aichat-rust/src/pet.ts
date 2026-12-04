@@ -1054,6 +1054,12 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       positionLayers();
       scheduleHitRegions();
     }
+    if (panel.hidden || draftEl.disabled) return;
+    // Windows delivers edits directly to this press's draft, even when another control has focus.
+    if (id !== undefined && backgroundRemotePress) {
+      event.preventDefault();
+      return;
+    }
     if (document.activeElement !== draftEl) draftEl.focus({ preventScroll: true });
     if (document.activeElement === draftEl) event.preventDefault();
   });

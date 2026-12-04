@@ -1303,17 +1303,20 @@ test("remote OK sends a completed voice draft once without reopening the focused
 });
 
 test("a visible background pet applies dictation to its draft selection and handles clear and submit", async () => {
-  const pet = await renderer(snapshot({ ready: true, draft: "one two three" }));
+  const initial = snapshot({ ready: true, draft: "one two three" });
+  const pet = await renderer(initial);
   const draft = pet.element("draft");
   draft.setRangeText = function (text, start, end, mode) {
     assert.equal(mode, "end");
     this.value = this.value.slice(0, start) + text + this.value.slice(end);
     this.selectionStart = this.selectionEnd = start + text.length;
   };
-  assert.equal(remoteVoiceFocus(pet, 11), true);
   pet.element("open").focus();
   draft.selectionStart = 4;
   draft.selectionEnd = 7;
+  assert.equal(remoteVoiceFocus(pet, { press: 11, snapshot: initial, background: true }), true);
+  assert.equal(pet.focusedId(), "open");
+  assert.deepEqual([draft.selectionStart, draft.selectionEnd], [4, 7]);
   assert.equal(remoteEdit(pet, 11, "insert", "二"), true);
   await settle();
   assert.equal(draft.value, "one 二 three");
@@ -1738,8 +1741,11 @@ test("remote focus can open the current native conversation before its snapshot 
 
 test("Windows remote input survives WebView occlusion until the native pet hides", async () => {
   const current = snapshot({ ready: true, draft: "草稿", hitRegionsEpoch: 3 });
-  const pet = await renderer(current);
+  const pet = await renderer({ ...current, expanded: false });
+  pet.element("pet").focus();
   assert.equal(remoteVoiceFocus(pet, { press: 1, snapshot: current, background: true }), true);
+  assert.equal(pet.element("panel").hidden, false);
+  assert.equal(pet.focusedId(), "pet");
   pet.setHidden(true);
   pet.publish({ expanded: false, hitRegionsEpoch: 2 });
   assert.equal(remoteEdit(pet, 1, "clear"), true);

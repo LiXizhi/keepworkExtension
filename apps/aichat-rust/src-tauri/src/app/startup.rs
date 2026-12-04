@@ -640,7 +640,7 @@ pub fn run() {
             let main_win = main_win?;
             super::membership::monitor(app_handle.clone(), Arc::clone(&core_for_setup));
             #[cfg(windows)]
-            install_main_accelerator_guard(&main_win);
+            install_remote_accelerator_guard(&main_win);
             super::pet_approval::observe_main(&main_win, Arc::clone(&core_for_setup));
             #[cfg(target_os = "macos")]
             super::pet_host::watch_main_narration_ok(&main_win)?;
@@ -906,26 +906,28 @@ fn finish_tauri_run(result: tauri::Result<()>) {
 }
 
 #[cfg(windows)]
-fn install_main_accelerator_guard(window: &tauri::WebviewWindow) {
+pub(super) fn install_remote_accelerator_guard(window: &tauri::WebviewWindow) {
     use webview2_com::AcceleratorKeyPressedEventHandler;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         VK_APPS, VK_BROWSER_BACK, VK_BROWSER_REFRESH, VK_F5,
     };
 
-    let _ = window.with_webview(|view| unsafe {
+    // Refresh is handled per WebView2 controller. Only the main window also owns Back and Menu.
+    let main = window.label() == "main";
+    let _ = window.with_webview(move |view| unsafe {
         let controller = view.controller();
         let mut token = 0;
         let _ = controller.add_AcceleratorKeyPressed(
-            &AcceleratorKeyPressedEventHandler::create(Box::new(|_, args| {
+            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else {
                     return Ok(());
                 };
                 let mut vk = 0u32;
                 args.VirtualKey(&mut vk)?;
-                if matches!(
-                    vk as u16,
-                    VK_F5 | VK_BROWSER_REFRESH | VK_BROWSER_BACK | VK_APPS
-                ) {
+                let key = vk as u16;
+                if matches!(key, VK_F5 | VK_BROWSER_REFRESH)
+                    || (main && matches!(key, VK_BROWSER_BACK | VK_APPS))
+                {
                     args.SetHandled(true)?;
                 }
                 Ok(())

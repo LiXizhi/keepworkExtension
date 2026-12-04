@@ -505,7 +505,7 @@ fn watch_pet_ok(window: &WebviewWindow) {
     });
 }
 
-/// The physical remote requests focus once, at the start of the utterance.
+/// Bind the pet editor once, at the start of the utterance.
 /// Other applications keep the ordinary current-focus dictation behavior.
 #[cfg(not(windows))]
 pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
@@ -873,6 +873,8 @@ fn create_pet_window(
         .focused(false)
         .build()
     {
+        #[cfg(windows)]
+        super::startup::install_remote_accelerator_guard(&builder);
         if pet_canvas::sync_pet_canvas(&builder, area).is_ok() {
             core.pet.note_canvas(area);
         }

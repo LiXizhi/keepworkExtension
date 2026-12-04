@@ -982,6 +982,118 @@ async fn exercise_pet_dictation(app: &AppHandle) -> Result<(), String> {
 
 type MainAcknowledgementGate = Arc<Mutex<Option<Arc<AcknowledgementGate>>>>;
 
+/// Send the key only to the named fixture window's focused WebView2 child. Native
+/// accelerator handling runs before a renderer can observe DOM key events.
+async fn post_webview_key(app: &AppHandle, label: &'static str, key: u16) -> Result<(), String> {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX},
+        WindowsAndMessaging::{
+            GetAncestor, GetGUIThreadInfo, PostMessageW, GA_ROOT, GUITHREADINFO, WM_KEYDOWN,
+            WM_KEYUP,
+        },
+    };
+    ui(app, move |app, _| {
+        let window = app.get_webview_window(label).ok_or("Missing fixture WebView")?;
+        let root = window.hwnd().map_err(|e| e.to_string())?.0;
+        unsafe {
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(0, &mut info) == 0
+                || info.hwndFocus.is_null()
+                || info.hwndFocus == root
+                || GetAncestor(info.hwndFocus, GA_ROOT) != root
+            {
+                return Err(format!("The fixture {label} WebView does not own keyboard focus"));
+            }
+            let scan = MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC_EX);
+            let bits = 1 | ((scan & 0xff) << 16) | if scan >> 8 == 0xe0 { 1 << 24 } else { 0 };
+            for (message, flags) in [(WM_KEYDOWN, bits), (WM_KEYUP, bits | 0xc000_0000)] {
+                if PostMessageW(info.hwndFocus, message, key as usize, flags as isize) == 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn check_pet_refresh_keys(
+    app: &AppHandle,
+    tool_view: &str,
+    before: Value,
+) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_BROWSER_REFRESH, VK_DELETE, VK_F5, VK_SHIFT};
+    const EDITOR_STATE: &str = r#"(() => {
+        const draft = document.getElementById('draft');
+        return {
+            page: performance.timeOrigin, text: draft?.value,
+            selection: [draft?.selectionStart, draft?.selectionEnd],
+            focused: document.activeElement === draft
+        };
+    })()"#;
+    present(app, false).await?;
+    // A user may already be editing the pet. Give only the fixture controller
+    // native focus before exercising the browser accelerators on its editor.
+    ui(app, |app, _| {
+        app.get_webview_window("pet")
+            .ok_or("Missing pet")?
+            .set_focus()
+            .map_err(|e| e.to_string())?;
+        app.get_webview("pet")
+            .ok_or("Missing pet WebView")?
+            .set_focus()
+            .map_err(|e| e.to_string())
+    })
+    .await?;
+    evaluate(app, "pet", r#"(() => {
+        const draft = document.getElementById('draft');
+        draft.focus();
+        draft.setSelectionRange(1, 4);
+        window.fixtureKeyCount = 0;
+        addEventListener('keyup', e => { if (e.isTrusted && e.key === 'Shift') window.fixtureKeyCount++; });
+    })()"#).await?;
+    let initial = evaluate(app, "pet", EDITOR_STATE).await?;
+    if initial["text"] != "Hello" || initial["selection"] != json!([1, 4]) || initial["focused"] != true {
+        return Err(format!("Initial pet draft/selection unavailable: {initial}"));
+    }
+    let mut press = bind(app, true, "hidden-iframe-pet-with-manually-focused-draft").await?;
+    press.confirm().await?;
+    for (index, key) in [VK_F5, VK_BROWSER_REFRESH].into_iter().enumerate() {
+        post_webview_key(app, "pet", key).await?;
+        post_webview_key(app, "pet", VK_SHIFT).await?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let current = evaluate(app, "pet", EDITOR_STATE).await?;
+            if current != initial {
+                return Err(format!(
+                    "Pet editor changed on virtual key {key:#x}: {initial} -> {current}"
+                ));
+            }
+            if evaluate(app, "pet", "window.fixtureKeyCount").await? == index + 1 {
+                println!("{}", json!({"case":"pet-refresh-key","key":key,"editor":current}));
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("The control key did not reach the pet WebView: {current}"));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+    deliver(app, &mut press, "语音", true, "refresh-keys-pet-edit").await?;
+    expect_pet(app, "H语音o", "refresh-keys-preserve-pet-selection").await?;
+    drop(press);
+    post_webview_key(app, "pet", VK_DELETE).await?;
+    expect_pet(app, "H语音", "manual editing after remote input").await?;
+    wait_value(app, "window.__VOICE_SMOKE__.commands.filter(command => command === 'send').length", json!(0), "voice input remained unsent").await?;
+    evaluate(app, "pet", "document.getElementById('send').click(); true").await?;
+    wait_value(app, "window.__VOICE_SMOKE__.sent", json!(["H语音"]), "single submitted pet draft").await?;
+    wait_value(app, tool_view, before, "original tool document, scroll and input retained").await?;
+    Ok(())
+}
+
 async fn exercise_remote_pet(app: &AppHandle) -> Result<(), String> {
     let before = window_state(app).await?;
     let mut press = bind(app, true, "hidden-main-pet-owner").await?;
@@ -1110,12 +1222,40 @@ async fn exercise(
         present(&app, true).await?;
         evaluate(&app, "main", "window.__VOICE_SMOKE__.openTool(); true").await?;
         wait_value(&app, "window.__VOICE_SMOKE__.toolReady", json!(true), "iframe published").await?;
+        let tool_view = "window.__VOICE_SMOKE__?.toolView?.()";
+        let before = main_value(&app, tool_view).await?;
+        if before["mounted"] != true
+            || !before["scrollY"].as_f64().is_some_and(|offset| offset > 0.0)
+            || before["answer"] != "Unsaved worksheet answer"
+        {
+            return Err(format!("Iframe fixture is not ready: {before}"));
+        }
+        evaluate(&app, "pet", "window.focusBeforeRemote = document.activeElement; true").await?;
         let mut press = bind(&app, true, "foreground-iframe-pet-owner").await?;
         press.confirm().await?;
+        if evaluate(&app, "pet", "document.activeElement === window.focusBeforeRemote").await? != true {
+            return Err("Background microphone press moved the pet's DOM focus".into());
+        }
+        wait_value(
+            &app, tool_view, before.clone(), "iframe and main documents during microphone focus",
+        ).await?;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_BROWSER_REFRESH, VK_F5, VK_SHIFT};
+        for (index, key) in [VK_F5, VK_BROWSER_REFRESH].into_iter().enumerate() {
+            post_webview_key(&app, "main", key).await?;
+            post_webview_key(&app, "main", VK_SHIFT).await?;
+            wait_value(&app, "window.__VOICE_SMOKE__?.toolShiftKeys", json!(index + 1), "trusted key reached the same iframe").await?;
+            wait_value(&app, tool_view, before.clone(), "foreground iframe retained after refresh key").await?;
+        }
         deliver(&app, &mut press, "Hello", true, "iframe-pet-edit").await?;
         expect_pet(&app, "Hello", "iframe-pet-panel-and-draft").await?;
         wait_value(&app, "chatInput.value", json!(""), "iframe shared editor untouched").await?;
-        println!("voice-arbitration-smoke: OK (foreground iframe remote pet editor)");
+        let after = wait_value(
+            &app, tool_view, before, "iframe and main documents after dictation",
+        ).await?;
+        println!("{}", json!({"case":"iframe-state-after-pet-focus","view":after}));
+        drop(press);
+        check_pet_refresh_keys(&app, tool_view, after).await?;
+        println!("voice-arbitration-smoke: OK (iframe and pet drafts retained across WebView2 refresh keys)");
         return Ok(());
     }
     if std::env::args().any(|arg| arg == "--remote-pet-only") {
@@ -1709,6 +1849,7 @@ pub fn run_voice_arbitration_smoke(
                         })
                         .build()
                         .map_err(|e| e.to_string())?;
+                super::startup::install_remote_accelerator_guard(&main);
                 main_window::observe_main_minimize(&main)?;
                 let close_app = handle.clone();
                 let close_core = Arc::clone(&setup_core);

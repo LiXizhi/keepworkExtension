@@ -61,6 +61,12 @@
     if (detail.event !== 'pet-command') return;
     const command = detail.payload;
     report.commands.push(command.action);
+    if (command.action === 'send') {
+      (report.sent ||= []).push(draft);
+      invoke('desktop_pet_result', { result: { requestId: command.requestId, ok: true } })
+        .catch(error => report.errors.push(String(error)));
+      return;
+    }
     if (command.action === 'hide') { report.hide++; return; }
     if (command.action === 'input') {
       (async () => {
@@ -99,9 +105,30 @@
       }
     })();
   });
-  report.openTool = () => {
-    document.body.prepend(document.createElement('iframe'));
-    publish().then(() => { report.toolReady = true; });
+  report.openTool = async () => {
+    const tool = document.createElement('iframe');
+    tool.srcdoc = '<input aria-label="Worksheet answer"><div style="height:1500px"></div>';
+    const loaded = new Promise(resolve => tool.addEventListener('load', resolve, { once: true }));
+    document.body.prepend(tool);
+    await loaded;
+    const field = tool.contentDocument.querySelector('input');
+    field.value = 'Unsaved worksheet answer';
+    field.focus();
+    tool.contentWindow.scrollTo(0, 160);
+    tool.contentWindow.worksheetDocument = crypto.randomUUID();
+    report.toolShiftKeys = 0;
+    tool.contentWindow.addEventListener('keyup', event => {
+      if (event.isTrusted && event.key === 'Shift') report.toolShiftKeys++;
+    });
+    report.toolView = () => ({
+      mainDocument: window.__AICHAT_PET_AUDIO_DOCUMENT__,
+      mounted: tool.isConnected && document.querySelector('iframe') === tool,
+      toolDocument: tool.contentWindow?.worksheetDocument,
+      answer: tool.contentDocument?.querySelector('input')?.value,
+      scrollY: tool.contentWindow?.scrollY,
+    });
+    await publish();
+    report.toolReady = true;
   };
   report.ready = true;
   publish().catch(error => report.errors.push(String(error)));
