@@ -132,6 +132,7 @@ try {
         let seconds = match action {
             "select" => 125,
             "read" => 18,
+            "read-chat" => 25,
             "send" => 150,
             _ => return Err(PersonaError::bad("未知的微信窗口操作")),
         };

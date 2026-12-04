@@ -1,0 +1,86 @@
+# Synthetic UI Automation tree. The fixture has no user32 input or application window.
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+class FixtureUia {
+    static [datetime] $now
+    static [bool] Compare([object]$left,[object]$right) { return $left.id -ceq $right.id }
+}
+class WxWindow {
+    static [bool] IsIconic([IntPtr]$handle) { return $false }
+}
+function New-Row($title) {
+    [pscustomobject]@{Current=@{Name=$title;IsOffscreen=$false;ProcessId=12;
+        AutomationId='session_item_'+$title;BoundingRectangle=[Windows.Rect]::new(1,3,180,50)}}
+}
+function New-Bubble($id,$text) {
+    $item=[pscustomobject]@{id=$id;Current=@{Name=$text;ProcessId=12;IsOffscreen=$false;ClassName='mmui::ChatTextItemView';
+        AutomationId='message.chat_bubble_item_view';BoundingRectangle=[Windows.Rect]::new(280,75,100,24)}}
+    $item | Add-Member ScriptMethod GetRuntimeId { @($this.id) }
+    return $item
+}
+function Property-Is($property,$value) { return $value }
+function Find-SendElement($root,$property,$id,$processId) {
+    if ($processId -ne 12 -or $id -ne 'chat_message_list') { throw 'unexpected access' }
+    if ($case -ne 'no-list') { return $list }
+}
+function Resolve-Grant($grant) { $script:lookups++; return [IntPtr]3 }
+function Find-SessionList($root) { return $sessions }
+function Get-SendRoot($grant) {
+    $script:reads++
+    if ($case -eq 'changed-title' -and $script:reads -eq 3) { $script:title='Unrelated' }
+    return $root
+}
+function Test-RecipientTitle($root,$processId,$name) { return $script:title -ceq $name }
+function Enter-SendWindow($grant,$allowListFocus) {}
+function Open-SendRecipient($grant,$name) {
+    if ($name -cne '叶定邦') { throw 'unexpected exact selection' }
+    $script:switches++; $script:title=$name
+    if ($case -ne 'stale-rows') { $script:rows=$targetRows }
+}
+function Start-Sleep($Milliseconds) { [FixtureUia]::now=[FixtureUia]::now.AddSeconds(1) }
+
+# NATIVE_TEST_FUNCTIONS
+
+$root=[pscustomobject]@{id='window'}
+$list=[pscustomobject]@{id='list';Current=@{ClassName='mmui::RecyclerListView';ControlType=[Windows.Automation.ControlType]::List;
+    BoundingRectangle=[Windows.Rect]::new(250,50,450,370)}}
+$list | Add-Member ScriptMethod FindAll { param($scope,$condition)
+    if ($scope -ne 'Children' -or $condition -ne [Windows.Automation.ControlType]::ListItem) { throw 'unexpected transcript query' }
+    return $script:rows
+}
+$sessions=[pscustomobject]@{id='sessions';Current=@{ProcessId=12;BoundingRectangle=[Windows.Rect]::new(0,0,200,500)}}
+$sessions | Add-Member ScriptMethod FindAll { param($scope,$condition); return $script:names }
+$targetRows=@((New-Bubble 21 '第一条'),(New-Bubble 22 '第二条'))
+$hidden=New-Bubble 23 'off-screen'; $hidden.Current.IsOffscreen=$true
+$clipped=New-Bubble 24 'clipped'; $clipped.Current.BoundingRectangle=[Windows.Rect]::new(280,390,100,70)
+$stranger=New-Bubble 25 'wrong PID'; $stranger.Current.ProcessId=13
+$nonText=New-Bubble 26 'quote metadata'; $nonText.Current.ClassName='mmui::ChatQuoteItemView'
+$targetRows+=@($hidden,$clipped,$stranger,$nonText)
+$out=foreach ($case in 'exact','suffix','ambiguous','duplicate-exact','exact-preferred','one-letter','stale-rows','changed-title',
+        'no-list','empty','long','no-grant','string-grant','bool-grant','forged-grant','wrong-id') {
+    $script:reads=0; $script:lookups=0; $script:switches=0
+    [FixtureUia]::now=[DateTime]::UtcNow
+    $script:names=@((New-Row '叶定邦'),(New-Row 'Other'))
+    $script:title='叶定邦'; $script:rows=$targetRows
+    $packet=@{recipient='叶定邦';window=@{pid=12;chatReadVersion=1}}
+    switch ($case) {
+        'suffix' { $packet.recipient='定邦'; $script:title='Other'; $script:rows=@(New-Bubble 99 'Unrelated private text') }
+        'ambiguous' { $packet.recipient='定邦'; $script:names+=New-Row '刘定邦' }
+        'duplicate-exact' { $script:names+=New-Row '叶定邦' }
+        'exact-preferred' { $script:names+=New-Row '小叶定邦' }
+        'one-letter' { $packet.recipient='邦' }
+        'stale-rows' { $script:title='Other'; $script:rows=@(New-Bubble 99 'Unrelated private text') }
+        'no-grant' { $packet.window.Remove('chatReadVersion') }
+        'string-grant' { $packet.window.chatReadVersion='1' }
+        'bool-grant' { $packet.window.chatReadVersion=$true }
+        'forged-grant' { $packet.window.Remove('chatReadVersion'); $packet.chatReadVersion=1 }
+        'empty' { $script:rows=@() }
+        'long' { $script:rows=@(New-Bubble 30 ('x'*18000)) }
+        'wrong-id' { $packet.recipient='定邦'; $script:names[0].Current.AutomationId='session_item_Other' }
+    }
+    try { $result=Read-ChatWindow $packet; $errorText=$null }
+    catch { $errorText=$_.Exception.Message; $result=$null }
+    if ($case -eq 'long' -and $result) { $result.messages[0].text=$result.messages[0].text.Length }
+    @{case=$case;value=$result;error=$errorText;switches=$script:switches;lookups=$script:lookups}
+}
+ConvertTo-Json -InputObject @($out) -Depth 6 -Compress

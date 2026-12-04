@@ -1,4 +1,5 @@
 import { PersonaWechat, wechatSendCommand } from './personaWechat';
+import { wechatIntent, WechatTurn } from './personaWechatIntent';
 import { createMcpAgentRuntime, keepworkRuntimeRequest } from './aichatRuntime';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -211,7 +212,7 @@ export class Personas {
     }
     private view(p:Persona){const {owner,messages,requests,summary,cliApprovalGrant,sales,...rest}=p;
         const wechat=this.wechat.view(p.owner,p.id);
-        return {...rest,wechatVersion:1,wechatStatus:wechat.status,windowsSendGrantVersion:wechat.connectionMode==='windows' ? wechat.windowsSendGrantVersion : undefined,salesRuntimeVersion:1,salesDisconnectVersion:1,sales:agentJobView(sales),taskContextVersion:1,peerMessagingVersion:1,groupWorkActive:this.messaging.isAgentBusy?.(p.owner,p.id)||false,messagingVersion:1,roleWriteVersion:1,writePolicy:roleAgent(p)?'role-prompt':'owner-approval',nicknameSync:this.messaging.nicknameStatus?.(p.owner)||{pending:false,warnings:[]},
+        return {...rest,wechatVersion:1,wechatStatus:wechat.status,windowsSendGrantVersion:wechat.connectionMode==='windows' ? wechat.windowsSendGrantVersion : undefined,windowsChatReadVersion:wechat.connectionMode==='windows' ? wechat.windowsChatReadVersion : undefined,windowsChatReadGranted:wechat.windowsChatReadGranted,salesRuntimeVersion:1,salesDisconnectVersion:1,sales:agentJobView(sales),taskContextVersion:1,peerMessagingVersion:1,groupWorkActive:this.messaging.isAgentBusy?.(p.owner,p.id)||false,messagingVersion:1,roleWriteVersion:1,writePolicy:roleAgent(p)?'role-prompt':'owner-approval',nicknameSync:this.messaging.nicknameStatus?.(p.owner)||{pending:false,warnings:[]},
         cliApproval:{scope:this.approvalScope(p)},
         ...(p.job?{job:{...p.job,execution:messages.find(m=>m.id===p.job!.id+'-answer')?.execution,pending:(p.job.pending||[]).map(request=>({...request,personaApprovalScopes:request.decisionCapabilities?.autoApproval===true?['session','always']:[]}))}}:{}),
         unread:messages.filter(m=>m.role==='assistant'&&m.time>p.readAt).length,channels:this.messaging.agentBindings(p.owner,p.id)};}
@@ -304,10 +305,10 @@ export class Personas {
         p.preference=latestAichatClient(owner)?.defaultExecutor||p.preference;
         this.save(p);const controller=new AbortController();this.aborts.set(this.key(owner,id),controller);
         const sendGrantVersion=input.sendGrantVersion===1 ? 1 : undefined;
-        void this.run(p,text,controller.signal,input.ownerComposer===true,sendGrantVersion).finally(()=>{controller.abort();if(this.aborts.get(this.key(owner,id))===controller)this.aborts.delete(this.key(owner,id));});
+        void this.run(p,text,controller.signal,input.ownerComposer===true,sendGrantVersion,input.chatReadVersion===1).finally(()=>{controller.abort();if(this.aborts.get(this.key(owner,id))===controller)this.aborts.delete(this.key(owner,id));});
         return this.view(p);
     }
-    private async run(p:Persona,text:string,signal:AbortSignal,ownerComposer:boolean,sendGrantVersion?:number){
+    private async run(p:Persona,text:string,signal:AbortSignal,ownerComposer:boolean,sendGrantVersion?:number,chatReadVersion=false){
         const runOwner=this.key(p.owner,p.id),agentJob=this.agentJobs.cycleFor(p,p.job?.id);
         const decisionId=agentJob?.state.decision?.id;
         const job=p.job!;this.groupSearches.delete(this.key(p.owner,p.id));this.contactSearches.delete(this.key(p.owner,p.id));job.state='running';this.save(p);
@@ -367,10 +368,26 @@ export class Personas {
         };
         let execution:Message['execution'];
         try {
-            const direct=ownerComposer && !agentJob && wechatSendCommand(text);
-            if(direct){
+            const manual=ownerComposer && !agentJob;
+            const intent=manual && (sendGrantVersion===1 || chatReadVersion) ? wechatIntent(text) : undefined;
+            const direct=manual && wechatSendCommand(text);
+            const wechat=typeof intent==='object' && (intent.action==='send' || chatReadVersion)
+                ? new WechatTurn(intent,this.wechat,p.owner,p.id,signal,sendGrantVersion) : undefined;
+            if(wechat && backend!=='keepwork'){
+                submitted=true;
+                answer=await wechat.receipt();
+            } else if(typeof intent==='object' && intent.action==='read' && !chatReadVersion){
+                submitted=true;
+                answer='请更新分身页面，然后在微信面板重新选择窗口并授权读取指定会话的可见消息。';
+            } else if(!wechat && typeof intent==='string'){
+                submitted=true;
+                answer=intent;
+            } else if(!wechat && direct){
                 submitted=true;
                 answer=await this.wechat.send(p.owner,p.id,direct.recipient,direct.body,signal,sendGrantVersion);
+            } else if(manual && text.trimStart().startsWith("/微信")){
+                submitted=true;
+                answer="请输入 /微信 联系人：消息正文";
             }
             if(!submitted&&!agentJob&&backend!=='keepwork'&&!collaborate&&!/(群|group|nickname)/i.test(text)){
                 let session:any;
@@ -412,12 +429,12 @@ export class Personas {
                 job.worker=true;
                 execution={source:'keepwork-runtime',requested:0,returned:0};
                 const started=new Set<string>(),returned=new Set<string>();
-                const runtime=this.runtimeFactory(latestAichatClient(p.owner),(name,args,toolSignal)=>this.ownerTool(p,name,args,toolSignal),{
-                    workspaceFiles:this.sessions.workspaceFiles,roleScopedWrites:autonomous,
+                const runtime=this.runtimeFactory(latestAichatClient(p.owner),(name,args,toolSignal)=>wechat?wechat.invoke(name,args):this.ownerTool(p,name,args,toolSignal),{
+                    workspaceFiles:wechat?undefined:this.sessions.workspaceFiles,roleScopedWrites:autonomous,
                     approve:(name,args,toolSignal)=>this.ownerApproval(p,{tool:name,...args},toolSignal),
                     emit:event=>{
                         if(event.type==='output'){
-                            if(event.runId===job.id)output(String(event.text||''));
+                            if(!wechat && event.runId===job.id)output(String(event.text||''));
                             return;
                         }
                         if(event.type==='model-response'){
@@ -435,8 +452,22 @@ export class Personas {
                     },
                     persist:snapshot=>{ job.runtime ||= {version:1,runs:{}};job.runtime.runs[snapshot.id]={id:snapshot.id,parentId:snapshot.parentId,member:snapshot.member,depth:snapshot.depth,children:snapshot.children,state:snapshot.state};this.save(p); },
                 });
-                if(!agentJob&&p.root&&this.sessions.workspaceFiles)runtime.registerWorkspaces(runOwner,p.id,{username:'_persona',token:'',primaryId:p.id,spaces:[{id:p.id,type:'local',root:p.root,aliases:[p.id,'.brain']}]});
-                try { answer=await runtime.answer({id:job.id,prompt:prompt+'\n'+(agentJob?agentJob.instructions+'\n'+agentJobSkillContext(p.root,p.prompt):knowledge),question:text,history,root:agentJob?'':p.root,owner:runOwner,workspaceId:!agentJob&&p.root&&this.sessions.workspaceFiles?p.id:undefined,model:backend==='keepwork'?model:'keepwork-pro',tools:agentJob?[...agentJob.tools,...ownerTools.slice(0,2)]:autonomous?roleTools:ownerTools},signal); }
+                if(!wechat&&!agentJob&&p.root&&this.sessions.workspaceFiles)runtime.registerWorkspaces(runOwner,p.id,{username:'_persona',token:'',primaryId:p.id,spaces:[{id:p.id,type:'local',root:p.root,aliases:[p.id,'.brain']}]});
+                try {
+                    if(wechat) {
+                        try {
+                            await runtime.answer({id:job.id,prompt:'只通过本轮提供的微信工具处理主人的当前请求。收件人和消息原文须与主人当轮填写的内容一致。',question:text,
+                                history:[],owner:runOwner,model,tools:[wechat.tool()]},signal);
+                        } catch(error) {
+                            // The model's follow-up can fail after the native call.
+                            // Preserve its original receipt, including an uncertain outcome.
+                            if(!wechat.invoked)throw error;
+                        }
+                        answer=await wechat.receipt();
+                    } else {
+                        answer=await runtime.answer({id:job.id,prompt:prompt+'\n'+(agentJob?agentJob.instructions+'\n'+agentJobSkillContext(p.root,p.prompt):knowledge),question:text,history,root:agentJob?'':p.root,owner:runOwner,workspaceId:!agentJob&&p.root&&this.sessions.workspaceFiles?p.id:undefined,model:backend==='keepwork'?model:'keepwork-pro',tools:agentJob?[...agentJob.tools,...ownerTools.slice(0,2)]:autonomous?roleTools:ownerTools},signal);
+                    }
+                }
                 finally { runtime.close(); }
             }
             if(signal.aborted)throw Error('已取消');if(!answer.trim())throw Error('执行器未返回答案');

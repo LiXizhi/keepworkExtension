@@ -15,8 +15,8 @@ pub(super) fn from_composer(input: &Value) -> Option<SendCommand> {
     static COMMANDS: OnceLock<[Regex; 3]> = OnceLock::new();
     let patterns = COMMANDS.get_or_init(|| {
         [
-            r"^/微信\s+(.{1,100}?)[：:]\s*([\s\S]+)$",
-            r"^(?:给|向)\s*微信(?:上(?:的)?)?\s*(.{1,100}?)\s*(?:发送|发)(?:一条消息|一条|条消息|条|个消息|个|消息)?[：:\s]*([\s\S]+)$",
+            r"^/微信[ \t]*([^：:\r\n]{1,100}?)[：:]\s*([\s\S]+)$",
+            r"^(?:给|向)\s*微信(?:上(?:的)?)?(?:联系人|好友)?\s*(.{1,100}?)\s*(?:发送|发)(?:一条消息|一条|条消息|条|个消息|个|消息)?[：:\s]*([\s\S]+)$",
             r"(?i)^send\s+(.{1,100}?)\s+(?:on|via)\s+wechat\s*:\s*([\s\S]+)$",
         ].map(|pattern| Regex::new(pattern).expect("static WeChat command"))
     });
@@ -47,6 +47,7 @@ mod tests {
     #[test]
     fn accepts_only_explicit_composer_commands_and_exact_contract_version() {
         for text in [
+            "/微信测试联系人:第一行\n第二行",
             "/微信 测试联系人：第一行\n第二行",
             "帮我给微信 测试联系人 发一条消息：第一行\n第二行",
             "Send 测试联系人 via WeChat: 第一行\n第二行",

@@ -22,6 +22,7 @@ mod view;
 mod wechat;
 mod wechat_command;
 mod wechat_native;
+mod wechat_tools;
 
 pub(crate) use circles::Circles;
 pub use http::handle;

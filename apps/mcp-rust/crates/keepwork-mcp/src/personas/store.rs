@@ -700,7 +700,7 @@ impl PersonaStore {
         };
         let store = Arc::clone(self);
         let presence = Arc::clone(presence);
-        let direct = wechat_command::from_composer(input);
+        let direct = wechat_tools::Task::from_input(input);
         tokio::spawn(async move {
             store.run(presence, spec, cancel, direct).await;
         });
@@ -838,7 +838,7 @@ impl PersonaStore {
         presence: Arc<PresenceState>,
         spec: RunSpec,
         mut cancel: tokio::sync::watch::Receiver<bool>,
-        direct: Option<wechat_command::SendCommand>,
+        direct: Option<wechat_tools::Task>,
     ) {
         if *cancel.borrow() {
             self.finish(&spec, Err("已取消".into()), true, 0, 0);
@@ -857,7 +857,9 @@ impl PersonaStore {
         self.notify(&spec.owner);
         let (outcome, requested, returned) = if *cancel.borrow() {
             (Err("已取消".into()), 0, 0)
-        } else if let Some(command) = direct {
+        } else if let Some(wechat_tools::Task::Usage) = direct {
+            (Ok("请输入 /微信 联系人：消息正文".into()), 0, 0)
+        } else if let Some(wechat_tools::Task::Command(command)) = direct {
             let sent = tokio::select! {
                 biased;
                 _ = cancel.changed() => Err("微信发送已中止，请查看会话后再决定是否重发".into()),
@@ -865,6 +867,17 @@ impl PersonaStore {
                     result.map_err(|e| e.message),
             };
             (sent, 1, 1)
+        } else if let Some(wechat_tools::Task::Model(turn)) = direct {
+            turn.run(
+                &self.wechat,
+                &spec,
+                presence
+                    .owner_client(&spec.owner)
+                    .filter(|client| !client.token.is_empty()),
+                prepared.model,
+                &mut cancel,
+            )
+            .await
         } else {
             match presence.owner_client(&spec.owner) {
                 Some(client) if !client.token.is_empty() => {
@@ -1120,7 +1133,7 @@ impl PersonaStore {
         if (spec.text.contains("微信") || spec.text.to_ascii_lowercase().contains("wechat"))
             && self.wechat.view(&spec.owner, &spec.id)["windowsConnectVersion"] == 1
         {
-            system.push_str("\n主人可在微信面板连接 Windows 微信并在分身输入框提交「/微信 会话全名：正文」。发送权限和回执由本机助手核对。不能代主人通过终端、自动任务或模型工具发送微信。");
+            system.push_str("\n主人可以在分身聊天框明确要求向微信联系人发送原文，或读取指定会话的可见文字。需要在微信面板选择已登录的窗口并授权。只按本轮实际提供的微信能力和回执回答；不要用终端代替微信工具。");
         }
         if self.tools_env.get().is_some() && !root.is_empty() {
             system.push_str("\n需要从第二大脑查资料时，先用 grep_files 搜索相关主题或专有名词，相对路径以本轮绑定的大脑为起点。对于 Wiki 的近期更新，优先查 _wiki/log.md 的日期和主题，再到 _wiki 内核对相关页面；请区分文档更新日期和产品发布日期。");
@@ -1217,6 +1230,9 @@ impl PersonaStore {
         };
         let state = self.wechat.view(owner, &id);
         view["wechatStatus"] = state["status"].clone();
+        if state["windowsChatReadVersion"] == 1 {
+            view["windowsChatReadVersion"] = json!(1);
+        }
         if state["connectionMode"] == "windows" && state["windowsSendGrantVersion"] == 1 {
             view["windowsSendGrantVersion"] = json!(1);
         }

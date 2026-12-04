@@ -9,7 +9,7 @@ const ts=require('typescript');
 function moduleFor(mocks) {
     // Persona orchestration tests run independently of the interactive Windows desktop.
     const dependencies = {'./wechatWindow': {windowsWechat:null}, ...mocks};
-    const core = new Set(['./personaWechat','./personaMessaging','./agentRolePolicy','./personaSales',
+    const core = new Set(['./personaWechat','./personaWechatIntent','./personaMessaging','./agentRolePolicy','./personaSales',
         './agentJobs','./agentJobProtocol','./personaCredentials']);
     function load(id) {
         const file = path.resolve(__dirname, '../src/core', id + '.ts');
@@ -485,6 +485,71 @@ test('scheduled and quoted WeChat commands never dispatch; uncertain owner sends
     f.service.submit('owner','first',direct);
     assert.equal(sends, 1);
     assert.equal(f.pending.length, 2);
+});
+
+test('natural WeChat commands expose one grounded tool, execute once and display its native receipt', async t=>{
+    const f=fixture(t), attempted=[];
+    const request={requestId:'natural',text:'发消息给微信联系人sz-测试说 第二大脑可以用微信了',ownerComposer:true,sendGrantVersion:1};
+    const args={recipient:'sz-测试',text:'第二大脑可以用微信了'};
+    f.service.wechat.send=async (owner,id,recipient,text,signal,version)=>{
+        attempted.push({owner,id,recipient,text,version});signal.throwIfAborted();return 'verified local receipt';
+    };
+    f.service.submit('owner','first',request);
+    const worker=f.pending.at(-1);
+    assert.deepEqual(worker.input.tools.map(t=>t.function.name),['wechat_send_message']);
+    assert.deepEqual(worker.input.history,[]);
+    await Promise.all([worker.executeTool('wechat_send_message',args),worker.executeTool('wechat_send_message',args)]);
+    worker.reject(Error('provider follow-up unavailable'));
+    await tick();
+    f.service.submit('owner','first',request);
+    assert.deepEqual(attempted,[{owner:'owner',id:'first',...args,version:1}]);
+    assert.equal(f.service.read('owner','first').messages.at(-1).text,'verified local receipt');
+
+    f.service.submit('owner','first',{...request,requestId:'wrong'});
+    const wrong=f.pending.at(-1);
+    await assert.rejects(wrong.executeTool('wechat_send_message',{...args,text:'invented'}),/原文/);
+    wrong.resolve('sent');await tick();
+    assert.equal(attempted.length,1);
+    assert.equal(f.service.read('owner','first').job.state,'error');
+});
+
+test('natural reads display actual bubbles with the verified full name and exclude background and voice', async t=>{
+    const f=fixture(t),reads=[];
+    f.service.wechat.readChat=async(owner,id,name)=>{
+        reads.push([owner,id,name]);
+        return {verified:true,recipient:'sz-测试',messages:[{text:'fixture bubble'},{sender:'我',text:'fixture outgoing'}]};
+    };
+    const input={text:'看一下微信联系人测试给我回复的消息',ownerComposer:true,chatReadVersion:1};
+    f.service.submit('owner','first',{...input,requestId:'read-chat'});
+    const call=f.pending.at(-1);
+    assert.deepEqual(call.input.tools.map(t=>t.function.name),['wechat_read_chat']);
+    await call.executeTool('wechat_read_chat',{recipient:'测试'});
+    call.resolve('invented sender and text');await tick();
+    const answer=f.service.read('owner','first').messages.at(-1).text;
+    assert.match(answer,/sz-测试/);assert.match(answer,/发送方未知：fixture bubble/);
+    assert.match(answer,/我：fixture outgoing/);assert.doesNotMatch(answer,/invented/);
+    for(const [i,opts] of [{ownerComposer:false},{chatReadVersion:undefined}].entries()){
+        f.service.submit('owner','first',{...input,...opts,requestId:'no-read-'+i});
+        const ordinary=f.pending.at(-1);
+        assert.ok(!ordinary.input.tools.some(t=>t.function.name.startsWith('wechat_')));
+        ordinary.resolve('normal');await tick();
+    }
+    assert.deepEqual(reads,[['owner','first','测试']]);
+});
+
+test('native CLI handles the same literal send and read locally and asks for missing fields',async t=>{
+    const f=fixture(t,'codex'),sent=[];
+    f.service.wechat.send=async (_owner,_id,name,text)=>{sent.push([name,text]);return 'fixture sent';};
+    f.service.wechat.readChat=async()=>({recipient:'测试',messages:[],verified:true});
+    const issue=async (id,text)=>{
+        f.service.submit('owner','first',{requestId:id,text,ownerComposer:true,chatReadVersion:1,sendGrantVersion:1});
+        await tick();return f.service.read('owner','first').messages.at(-1).text;
+    };
+    assert.equal(await issue('literal','发消息给微信联系人sz-测试说 第二大脑可以用微信了'),'fixture sent');
+    assert.match(await issue('read','查看微信联系人测试的最近消息'),/没有可读取/);
+    for(const [i,text] of ['发消息给微信联系人测试','发消息给微信联系人测试说','给微信 他 发消息 你好'].entries())
+        assert.match(await issue('missing'+i,text),/全名和消息原文/);
+    assert.deepEqual(sent,[['sz-测试','第二大脑可以用微信了']]);assert.equal(f.calls.length,0);
 });
 
 test('sales: job_knowledge, ActionNode citedKnowledgeIds guard, and transient poll backoff', async t=>{

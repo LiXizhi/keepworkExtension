@@ -221,6 +221,54 @@ function sessionGrantFixture(t) {
     return {...f, offers, modes, connect, send};
 }
 
+test('Windows sending resolves a unique full ASCII-case match and refuses duplicates', async t=>{
+    const f=windowsFixture(t),targets=[];
+    f.adapter.send=async(_window,recipient)=>{
+        targets.push(recipient);
+        if(!['SZ-测试','Éva'].includes(recipient))throw Error('no exact native target');
+        return 'verified';
+    };
+    f.adapter.result={status:'已连接',rows:[{...sampleRows[0],name:'SZ-测试'}, {...sampleRows[0],name:'Éva'}]};
+    await f.request('connect-windows');
+    const send=name=>f.service.send('alice','agent',name,'fixture',new AbortController().signal);
+    await send('sz-测试');
+    await assert.rejects(send('测试'),/no exact native target/);
+    await assert.rejects(send('éva'),/no exact native target/);
+    assert.deepEqual(targets,['SZ-测试','测试','éva']);
+    for(const duplicate of ['sz-测试','SZ-测试']){
+        f.adapter.result={status:'已连接',rows:[{...sampleRows[0],name:'SZ-测试'},{...sampleRows[0],name:duplicate}]};
+        await f.request('check-windows');
+        await assert.rejects(send('SZ-测试'),/多个同名会话/);
+    }
+    assert.equal(targets.length,3);
+});
+
+test('read-chat requires separate native consent and the original persona and window', async t=>{
+    const f=windowsFixture(t);
+    const offers=[],calls=[];
+    f.adapter.chatReadVersion=1;
+    f.adapter.select=async(_id,_send,read)=>{offers.push(read);return {...firstWindow,chatReadVersion:1};};
+    f.adapter.readChat=async(window,name,signal)=>{
+        signal.throwIfAborted();calls.push([window.started,name]);
+        return {verified:true,recipient:'测试',messages:[{text:'可见气泡'}]};
+    };
+    const connect=version=>f.service.request('alice','agent','connect-windows',undefined,undefined,false,undefined,version);
+    const read=(owner,id)=>f.service.readChat(owner,id,'测试',new AbortController().signal);
+    for(const version of [undefined,'1',2]){
+        assert.notEqual((await connect(version)).windowsChatReadGranted,true);
+        await assert.rejects(read('alice','agent'),/授权|允许/);
+    }
+    assert.equal((await connect(1)).windowsChatReadGranted,true);
+    assert.deepEqual(offers,[false,false,false,true]);
+    await assert.rejects(read('bob','agent'));await assert.rejects(read('alice','different'));
+    const result=await read('alice','agent');assert.equal(result.messages[0].text,'可见气泡');
+    assert.deepEqual(calls,[['1','测试']]);
+    f.adapter.readChat=async(_win,_name,signal)=>new Promise((_r,reject)=>signal.addEventListener('abort',()=>reject(Error('cancelled'))));
+    const reading=read('alice','agent');
+    assert.equal((await f.request('unbind')).status,'未绑定');
+    await assert.rejects(reading);await assert.rejects(read('alice','agent'));
+});
+
 test('desktop send mode defaults to confirmation without an exact negotiated picker version', async t => {
     const f = sessionGrantFixture(t);
     assert.equal(f.service.view('alice','agent').windowsSendGrantVersion, 1);
@@ -369,6 +417,39 @@ test('native picker receipts carry a session grant only after explicit negotiati
     assert.deepEqual(offers, [undefined,undefined,undefined,true,true,true]);
 });
 
+test('native chat receipts require an offered and granted read permission and a matching conversation',
+    {skip:process.platform !== 'win32'}, async t => {
+    const {windowsWechat} = require('../src/core/wechatWindow.ts');
+    let response = {...firstWindow,chatReadVersion:1};
+    const seen = [];
+    t.mock.method(require('node:child_process'),'execFile', (_exe,_args,_options,callback) => ({
+        stdin:{on() {},end(input) {
+            seen.push(JSON.parse(input).request);
+            callback(null,JSON.stringify({ok:true,value:response}));
+        }},
+    }));
+    for (const offer of [false,1,'true']) {
+        assert.equal((await windowsWechat.select('fixture',false,offer)).chatReadVersion,undefined);
+        assert.equal(seen.at(-1).offerChatRead,undefined);
+    }
+    response = {...firstWindow,chatReadVersion:'1'};
+    assert.equal((await windowsWechat.select('fixture',false,true)).chatReadVersion,undefined);
+    response = {...firstWindow,chatReadVersion:1};
+    const grant = await windowsWechat.select('fixture',false,true);
+    assert.equal(grant.chatReadVersion,1);
+    assert.equal(seen.at(-1).offerChatRead,true);
+    const before = seen.length;
+    await assert.rejects(windowsWechat.readChat(firstWindow,'定邦'),/勾选/);
+    assert.equal(seen.length,before);
+    const good = {verified:true,recipient:'叶定邦',messages:[{text:'收到'}]};
+    for (response of [{...good,verified:false},{...good,recipient:'无关联系人'}, {...good,messages:[{text:1}]}]) {
+        await assert.rejects(windowsWechat.readChat(grant,'定邦'),/无法确认/);
+    }
+    response = good;
+    assert.deepEqual(await windowsWechat.readChat(grant,'定邦'),good);
+    assert.deepEqual(seen.at(-1),{action:'read-chat',window:grant,recipient:'定邦'});
+});
+
 test('Qt send clicks only the verified button once and requires a new matching message',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowSend} = require('../src/core/wechatWindowSend.ts');
@@ -427,6 +508,50 @@ test('Qt send clicks only the verified button once and requires a new matching m
         assert.equal(row.clicks, 1, name);
         assert.equal(row.attempts, 1, name);
     }
+});
+
+test('native chat read requires separate consent and returns only stable visible text from a single matching chat',
+    {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
+    const functions = ['Read-Row','Get-ChatRecipient','Find-ChatTranscript','Get-ChatBubbles','Read-ChatWindow'];
+    const selected = functions.map(name => {
+        const match = wechatWindowScript.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'));
+        assert.ok(match, name);
+        return match[0];
+    }).join('\n').replaceAll('[Windows.Automation.Automation]::Compare', '[FixtureUia]::Compare')
+        .replaceAll('[DateTime]::UtcNow','[FixtureUia]::now');
+    const fixture = fs.readFileSync(path.join(__dirname,'fixtures/wechat-qt-read-chat.ps1'),'utf8');
+    const bootstrap = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);' +
+        '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+    const shell = path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const {execFileSync} = require('node:child_process');
+    const output = execFileSync(shell,['-NoProfile','-NonInteractive','-STA','-Command',bootstrap],
+        {input:fixture.replace('# NATIVE_TEST_FUNCTIONS', () => selected), encoding:'utf8',timeout:15000,windowsHide:true});
+    const cases = Object.fromEntries(JSON.parse(output).map(row => [row.case,row]));
+    for (const name of ['exact','suffix','exact-preferred']) {
+        assert.deepEqual(cases[name].value, {verified:true,recipient:'叶定邦',truncated:false,messages:[{text:'第一条'},{text:'第二条'}]},
+            JSON.stringify(cases[name]));
+    }
+    assert.doesNotMatch(output, /Unrelated private text|off-screen|wrong PID|quote metadata/);
+    assert.equal(cases.suffix.switches,1);
+    assert.equal(cases.exact.switches,0);
+    for (const name of ['no-grant','string-grant','bool-grant','forged-grant']) {
+        assert.equal(cases[name].error, 'chat-permission');
+        assert.equal(cases[name].lookups, 0);
+    }
+    for (const name of ['ambiguous','duplicate-exact']) {
+        assert.equal(cases[name].error,'chat-ambiguous');
+        assert.equal(cases[name].switches,0);
+    }
+    for (const name of ['one-letter','wrong-id']) assert.equal(cases[name].error,'chat-target');
+    for (const name of ['stale-rows','changed-title']) {
+        assert.equal(cases[name].error,'chat-changed');
+        assert.equal(cases[name].value,null);
+    }
+    assert.equal(cases['no-list'].error,'chat-list');
+    assert.deepEqual(cases.empty.value.messages,[]);
+    assert.deepEqual(cases.long.value.messages,[{text:12000}]);
+    assert.equal(cases.long.value.truncated,true);
 });
 
 test('unavailable desktop support does not advertise a connection or fall back to the web', async t => {
@@ -547,6 +672,10 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
     }
     if ($scenario -like 'grant-*') {
         $option=$form.Controls['AllowSessionSend']
+        $chat=$form.Controls['AllowChatRead']
+        $script:hasChat=$null -ne $chat
+        $script:initialChat=$script:hasChat -and $chat.Checked
+        if ($chat -and $scenario -in 'grant-session','grant-chat') { $chat.Checked=$true }
         $script:hasOption=$null -ne $option
         $script:initiallyChecked=$script:hasOption -and $option.Checked
         if ($scenario -eq 'grant-session') { $option.Checked=$true }
@@ -555,10 +684,11 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
     return [Windows.Forms.DialogResult]::Cancel
 }
 ${hiddenPicker}
-$cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','grant-legacy','grant-default','grant-session','grant-invalid') {
+$cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','grant-legacy','grant-default','grant-session','grant-invalid','grant-chat') {
     $request=@{action='select';persona='fixture'}
     if ($scenario -in 'grant-default','grant-session') { $request.offerSessionSend=$true }
-    if ($scenario -eq 'grant-invalid') { $request.offerSessionSend='true'; $request.sendMode='session' }
+    if ($scenario -in 'grant-default','grant-session','grant-chat') { $request.offerChatRead=$true }
+    if ($scenario -eq 'grant-invalid') { $request.offerSessionSend='true'; $request.sendMode='session'; $request.offerChatRead='true'; $request.chatReadVersion=1 }
     $script:scans=0; $script:activations=0
     $script:canApprove=$false
     [WxWindow]::foregroundRequests=0
@@ -569,7 +699,8 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','grant
       activations=$script:activations; foregroundRequests=[WxWindow]::foregroundRequests;
       waitingText=$script:waitingText; waitingForWindow=$script:waitingForWindow; available=$script:available;
       needsSelection=$script:needsSelection; canApprove=$script:canApprove; hasOption=$script:hasOption;
-      initiallyChecked=$script:initiallyChecked; sendMode=$packet.value.sendMode}
+      initiallyChecked=$script:initiallyChecked; sendMode=$packet.value.sendMode; hasChat=$script:hasChat; initialChat=$script:initialChat;
+      chatVersion=$packet.value.chatReadVersion}
 }
 ConvertTo-Json -InputObject @($cases) -Compress
 `;
@@ -603,9 +734,12 @@ ConvertTo-Json -InputObject @($cases) -Compress
     assert.match(missing.error, /任务栏|系统托盘/);
     const selections = result.slice(5);
     for (const row of selections) assert.ok(row.ok, JSON.stringify(row));
-    assert.deepEqual(selections.map(row => row.hasOption), [false,true,true,false]);
+    assert.deepEqual(selections.map(row => row.hasOption), [false,true,true,false,false]);
     assert.ok(selections.every(row => !row.initiallyChecked));
-    assert.deepEqual(selections.map(row => row.sendMode), [null,'confirm','session',null]);
+    assert.deepEqual(selections.map(row => row.sendMode), [null,'confirm','session',null,null]);
+    assert.deepEqual(selections.map(row => row.hasChat), [false,true,true,false,true]);
+    assert.ok(selections.every(row => !row.initialChat));
+    assert.deepEqual(selections.map(row => row.chatVersion), [null,null,1,null,1]);
     for (const [index, response] of result.entries()) {
         assert.equal(response.ok, index >= 5, response.error);
         assert.equal(response.taskbar, true);

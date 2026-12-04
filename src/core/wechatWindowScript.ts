@@ -126,7 +126,7 @@ function Get-Candidates {
         }
     }
 }
-function Select-Grant($persona, $offerSessionSend) {
+function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
     $form = New-Object Windows.Forms.Form -Property @{
         Text='Keepwork · 连接本机微信窗口'; Width=520; Height=280; StartPosition='CenterScreen'
         TopMost=$true; ShowInTaskbar=$true; MaximizeBox=$false; MinimizeBox=$false; FormBorderStyle='FixedDialog'
@@ -156,6 +156,19 @@ function Select-Grant($persona, $offerSessionSend) {
                 $allow.Text=if ($sendOption.Checked) { '授权读取和发送' } else { '同意读取' }
             })
             $form.Controls.AddRange(@($sendOption,$details))
+        }
+        if ([object]::Equals($offerChatRead,$true)) {
+            $top=$allow.Top
+            $chatOption=New-Object Windows.Forms.CheckBox -Property @{
+                Name='AllowChatRead';Left=20;Top=$top;Width=457;Height=25
+                Text='允许读取指定会话的可见消息';Checked=$false;UseMnemonic=$false
+            }
+            $chatDetails=New-Object Windows.Forms.Label -Property @{
+                Left=40;Top=($top+26);Width=437;Height=42;UseMnemonic=$false
+                Text='你指定会话后，助手可打开该会话，将窗口中可见的文字消息交给当前分身模型处理。此授权随本次窗口连接失效。'
+            }
+            $form.Height+=76; $allow.Top+=76; $cancel.Top+=76
+            $form.Controls.AddRange(@($chatOption,$chatDetails))
         }
         $form.CancelButton=$cancel; $form.AcceptButton=$cancel
         $scanTimer.add_Tick({
@@ -204,6 +217,7 @@ function Select-Grant($persona, $offerSessionSend) {
         if ([object]::Equals($offerSessionSend,$true)) {
             $grant.sendMode=if ($sendOption.Checked) { 'session' } else { 'confirm' }
         }
+        if ([object]::Equals($offerChatRead,$true) -and $chatOption.Checked) { $grant.chatReadVersion=1 }
         return $grant
     } finally { $scanTimer.Dispose(); $timer.Dispose(); $form.Dispose() }
 }
@@ -296,10 +310,128 @@ function Read-Window($grant) {
     if (!($pinned | Where-Object preview)) { $result.notice='本次读取到会话名称，微信窗口没有提供可单独识别的预览文本。' }
     return $result
 }
+function Get-ChatRecipient($root,$processId,[string]$recipient) {
+    $exact=@(); $suffix=@()
+    $allowSuffix=[Globalization.StringInfo]::ParseCombiningCharacters($recipient).Length -ge 2
+    $sessions=Find-SessionList $root
+    if ($sessions -and $sessions.Current.ProcessId -eq $processId) {
+        $ae=[Windows.Automation.AutomationElement]
+        $rows=$sessions.FindAll('Descendants',(Property-Is $ae::ControlTypeProperty ([Windows.Automation.ControlType]::ListItem)))
+        $area=$sessions.Current.BoundingRectangle
+        foreach ($row in $rows) {
+            $current=$row.Current
+            if ($current.IsOffscreen -or $current.ProcessId -ne $processId -or $current.BoundingRectangle.IsEmpty -or
+                !$area.IntersectsWith($current.BoundingRectangle)) { continue }
+            $name=(Read-Row $row).name
+            if (!$name) { continue }
+            if ([string]::Equals($name,$recipient,[StringComparison]::Ordinal)) { $exact+= @{name=$name;row=$row} }
+            elseif ($allowSuffix -and $name.EndsWith($recipient,[StringComparison]::Ordinal)) { $suffix+= @{name=$name;row=$row} }
+        }
+    }
+    if ($exact.Count -gt 1) { throw 'chat-ambiguous' }
+    if (Test-RecipientTitle $root $processId $recipient) { return $recipient }
+    $options=if ($exact.Count) { ,$exact } else { ,$suffix }
+    if ($options.Count -gt 1) { throw 'chat-ambiguous' }
+    if ($options.Count -ne 1) { throw 'chat-target' }
+    $candidate=$options[0]; $name=$candidate.name
+    if (![string]::Equals((Read-Row $candidate.row).name,$name,[StringComparison]::Ordinal) -or
+        ![string]::Equals($candidate.row.Current.AutomationId,'session_item_'+$name,[StringComparison]::Ordinal)) { throw 'chat-target' }
+    return $name
+}
+function Find-ChatTranscript($root,$processId) {
+    $list=Find-SendElement $root ([Windows.Automation.AutomationElement]::AutomationIdProperty) 'chat_message_list' $processId
+    if ($list -and $list.Current.ControlType -eq [Windows.Automation.ControlType]::List -and
+        $list.Current.ClassName -ceq 'mmui::RecyclerListView' -and !$list.Current.BoundingRectangle.IsEmpty) { return $list }
+}
+function Get-ChatBubbles($list,$processId) {
+    $area=$list.Current.BoundingRectangle
+    $items=$list.FindAll('Children',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)))
+    foreach ($item in $items) {
+        $row=$item.Current
+        if ($row.ProcessId -ne $processId -or $row.IsOffscreen -or $row.ClassName -cne 'mmui::ChatTextItemView' -or
+            $row.AutomationId -cnotmatch '(?:^|\.)chat_bubble_item_view$') { continue }
+        $rect=$row.BoundingRectangle
+        if ($rect.IsEmpty -or $rect.Height -le 0 -or $rect.Width -le 0 -or $rect.Top -lt $area.Top-1 -or
+            $rect.Bottom -gt $area.Bottom+1 -or $rect.Left -lt $area.Left-1 -or $rect.Right -gt $area.Right+1) { continue }
+        $id=$item.GetRuntimeId() -join '.'
+        if (!$id) { throw 'chat-changed' }
+        # Do not access the previous conversation's text when collecting IDs before a switch.
+        @{id=$id; element=$item}
+    }
+}
+function Read-ChatWindow($packet) {
+    $grant=$packet.window; $recipient=$packet.recipient
+    # ConvertFrom-Json can materialize a JSON integer as Int32 or Int64.
+    if (!([object]::Equals($grant.chatReadVersion,1) -or [object]::Equals($grant.chatReadVersion,[long]1))) { throw 'chat-permission' }
+    if ($recipient -isnot [string] -or [string]::IsNullOrWhiteSpace($recipient) -or $recipient.Length -gt 200 -or
+        $recipient -match '[\p{Cc}\p{Zl}\p{Zp}\u202A-\u202E\u2066-\u2069]') { throw 'chat-name' }
+    $handle=Resolve-Grant $grant
+    if (!$handle) { throw 'gone' }
+    if ([WxWindow]::IsIconic($handle)) {
+        try { Enter-SendWindow $grant $true } catch { throw 'chat-foreground' }
+    }
+    try { $root=Get-SendRoot $grant } catch { throw 'chat-foreground' }
+    $name=Get-ChatRecipient $root $grant.pid $recipient
+    $oldIds=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if (!(Test-RecipientTitle $root $grant.pid $name)) {
+        $oldList=Find-ChatTranscript $root $grant.pid
+        if ($oldList) {
+            foreach ($bubble in (Get-ChatBubbles $oldList $grant.pid)) { [void]$oldIds.Add($bubble.id) }
+        }
+        try { Enter-SendWindow $grant $true } catch { throw 'chat-foreground' }
+        if (![string]::Equals((Get-ChatRecipient (Get-SendRoot $grant) $grant.pid $recipient),$name,[StringComparison]::Ordinal)) { throw 'chat-changed' }
+        try { Open-SendRecipient $grant $name } catch { throw 'chat-target' }
+    }
+    $deadline=[DateTime]::UtcNow.AddSeconds(3)
+    $previous=$null; $previousList=$null
+    do {
+        $root=Get-SendRoot $grant
+        if (!(Test-RecipientTitle $root $grant.pid $name)) { throw 'chat-changed' }
+        $list=Find-ChatTranscript $root $grant.pid
+        if (!$list) { throw 'chat-list' }
+        $rows=@(Get-ChatBubbles $list $grant.pid)
+        $messages=@(); $ids=@(); $length=0; $truncated=$false; $stale=$false
+        # Bound the result to the last visible text rows without changing the scroll position.
+        for ($i=$rows.Count-1; $i -ge 0; $i--) {
+            if ($oldIds.Contains($rows[$i].id)) { $stale=$true; break }
+            $text=$rows[$i].element.Current.Name
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            if ($messages.Count -ge 40) { $truncated=$true; break }
+            if ($length+$text.Length -gt 12000) {
+                $truncated=$true
+                if ($messages.Count) { break }
+                $end=12000
+                if ([char]::IsHighSurrogate($text[$end-1])) { $end-- }
+                $text=$text.Substring(0,$end)
+            }
+            # This provider exposes the text, but does not identify its sender.
+            $messages=@(@{text=$text}) + $messages; $ids=@($rows[$i].id) + $ids; $length+=$text.Length
+        }
+        $root=Get-SendRoot $grant
+        if (!(Test-RecipientTitle $root $grant.pid $name)) { throw 'chat-changed' }
+        $checked=Find-ChatTranscript $root $grant.pid
+        if (!$checked -or ![Windows.Automation.Automation]::Compare($list,$checked)) { throw 'chat-changed' }
+        $result=@{verified=$true;recipient=$name;messages=$messages;truncated=$truncated}
+        if (!$stale) {
+            $signature=ConvertTo-Json -InputObject @($ids,$messages) -Depth 5 -Compress
+            if ($previousList -and [Windows.Automation.Automation]::Compare($list,$previousList) -and
+                [string]::Equals($previous,$signature,[StringComparison]::Ordinal)) {
+                if (![string]::Equals((Get-ChatRecipient $root $grant.pid $recipient),$name,[StringComparison]::Ordinal) -or
+                    !(Test-RecipientTitle $root $grant.pid $name)) { throw 'chat-changed' }
+                if (!(Resolve-Grant $grant)) { throw 'gone' }
+                return $result
+            }
+            $previous=$signature; $previousList=$list
+        } else { $previous=$null; $previousList=$null }
+        Start-Sleep -Milliseconds 130
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'chat-changed'
+}
 ${wechatWindowSend}
 try {
-    if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend }
+    if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead }
     elseif ($request.action -eq 'read') { $value=Read-Window $request.window }
+    elseif ($request.action -eq 'read-chat') { $value=Read-ChatWindow $request }
     elseif ($request.action -eq 'send') { $value=Send-WindowMessage $request }
     else { throw 'unknown' }
     @{ok=$true;value=$value} | ConvertTo-Json -Depth 5 -Compress
@@ -310,10 +442,20 @@ try {
         'timeout' { '等待本机微信窗口授权超时，请重新点击连接' }
         'hidden' { '无法在当前桌面显示授权窗口，请在微信所在的桌面启动本机助手后重试' }
         'gone' { '微信窗口已关闭或更换，请重新选择窗口' }
+        'chat-permission' { '请重新连接 Windows 微信并勾选「允许读取指定会话的可见消息」' }
+        'chat-name' { '请输入微信会话的完整名称，或至少两个字符的唯一名称后缀' }
+        'chat-ambiguous' { '当前可见的多个微信会话符合此名称，请核对完整名称后重试' }
+        'chat-target' { '无法精确确认指定会话，请在已授权的微信主窗口打开该会话并使用完整名称重试' }
+        'chat-foreground' { '请还原并切到已授权的微信主窗口，再读取指定会话' }
+        'chat-changed' { '微信的聊天标题或消息列表已变化，本次没有返回聊天文字。请打开目标会话后重试' }
+        'chat-list' { '微信窗口未提供可确认的聊天消息列表，请在已授权窗口中打开目标会话后重试' }
         'send-denied' { '已取消本条微信消息的发送' }
         'send-timeout' { '本条微信消息的本机确认已超时，未发送' }
         'send-invalid' { '收件人或正文无效，未发送' }
-        'send-target' { '请在已授权的微信主窗口打开指定联系人的单聊，再发起发送；当前聊天目标无法精确确认，未发送' }
+        'send-target' {
+            if ($request.action -eq 'read-chat') { '请在已授权的微信主窗口重新打开指定会话' }
+            else { '请在已授权的微信主窗口打开指定联系人的单聊，再发起发送；当前聊天目标无法精确确认，未发送' }
+        }
         'send-editor' { '微信未提供可安全填写及回读的聊天输入框，未发送' }
         'send-draft' { '微信输入框有不同的草稿，已保留，未发送' }
         'send-button' { '微信未提供可核对的发送按钮，未发送' }

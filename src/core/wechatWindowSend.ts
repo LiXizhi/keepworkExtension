@@ -61,7 +61,7 @@ function Get-SendRoot($grant) {
     return $root
 }
 
-function Enter-SendWindow($grant) {
+function Enter-SendWindow($grant, [bool]$allowListFocus=$false) {
     $handle=Resolve-Grant $grant
     if (!$handle) { throw 'gone' }
     if (![WxWindow]::IsWindowVisible($handle)) { throw 'send-foreground' }
@@ -70,7 +70,7 @@ function Enter-SendWindow($grant) {
     [void][WxWindow]::ShowWindowAsync($handle,$showCommand)
     [void][WxWindow]::SetForegroundWindow($handle)
     $until=[DateTime]::UtcNow.AddSeconds(2)
-    if ($grant.sendMode -is [string] -and $grant.sendMode -ceq 'session' -and [WxWindow]::GetForegroundWindow() -ne $handle) {
+    if (($allowListFocus -or ($grant.sendMode -is [string] -and $grant.sendMode -ceq 'session')) -and [WxWindow]::GetForegroundWindow() -ne $handle) {
         # No foreground confirmation form exists in this mode. Ask the verified window's own UIA provider for focus.
         try {
             $root=[Windows.Automation.AutomationElement]::FromHandle($handle)

@@ -22,8 +22,8 @@ test('WeChat routes pass explicit desktop actions and retain the existing QR con
         read: () => ({id:'agent'}),
         wechat: {
             view: () => ({status:'未绑定', windowsConnectVersion:1}),
-            request: (owner, id, action, code, conversation, includeQr, sendGrantVersion) => {
-                actions.push({id, action, includeQr, sendGrantVersion});
+            request: (owner, id, action, code, conversation, includeQr, sendGrantVersion, chatReadVersion) => {
+                actions.push({id, action, includeQr, sendGrantVersion, chatReadVersion});
                 return {status:'fixture'};
             },
         },
@@ -40,12 +40,15 @@ test('WeChat routes pass explicit desktop actions and retain the existing QR con
     const payloads = [{action:'connect-windows'}, {action:'check-windows'}, {action:'confirm'},
         {action:'login-status', includeQr:true}, {action:'unbind'}, {action:'revoke-windows-send'},
         {action:'connect-windows',sendGrantVersion:1}, {action:'connect-windows',sendGrantVersion:'1',sendMode:'session'},
-        {action:'connect-windows',window:{sendMode:'session'}}, {action:'check-windows',sendGrantVersion:1,sendMode:'session'}];
+        {action:'connect-windows',window:{sendMode:'session'}}, {action:'check-windows',sendGrantVersion:1,sendMode:'session'},
+        {action:'connect-windows',chatReadVersion:1},{action:'connect-windows',chatReadVersion:'1',window:{chatReadVersion:1}},
+        {action:'check-windows',chatReadVersion:1}];
     for (const payload of payloads) {
         const response = await send(payload);
         assert.equal(response.status, 200, payload.action);
         const sendGrantVersion = payload.action === 'connect-windows' && payload.sendGrantVersion === 1 ? 1 : undefined;
-        assert.deepEqual(actions.at(-1), {id:'agent',action:payload.action,includeQr:payload.includeQr === true,sendGrantVersion});
+        const chatReadVersion = payload.action === 'connect-windows' && payload.chatReadVersion === 1 ? 1 : undefined;
+        assert.deepEqual(actions.at(-1), {id:'agent',action:payload.action,includeQr:payload.includeQr === true,sendGrantVersion,chatReadVersion});
     }
     const unknown = await send({action:'future-windows-action'});
     assert.equal(unknown.status, 400);

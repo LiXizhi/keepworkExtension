@@ -22,10 +22,12 @@ struct Window {
     started: String,
     #[serde(rename = "sendMode", default)]
     send_mode: Option<String>,
+    #[serde(rename = "chatReadVersion", skip_serializing_if = "Option::is_none")]
+    chat_read_version: Option<u8>,
 }
 
 impl Window {
-    fn from_selection(value: Value, offered: bool) -> Result<Self, PersonaError> {
+    fn from_selection(value: Value, offered: bool, offer_read: bool) -> Result<Self, PersonaError> {
         let invalid = || PersonaError::bad("微信窗口已变化，请重新选择");
         let mut window: Self = serde_json::from_value(value).map_err(|_| invalid())?;
         let positive = |value: &str| {
@@ -39,6 +41,7 @@ impl Window {
         if !offered || window.send_mode.as_deref() != Some("session") {
             window.confirm();
         }
+        window.chat_read_version = window.chat_read_version.filter(|v| offer_read && *v == 1);
         Ok(window)
     }
 
@@ -226,6 +229,7 @@ impl PersonaWechat {
         }
         view["windowsConnectVersion"] = json!(1);
         view["windowsSendGrantVersion"] = json!(1);
+        view["windowsChatReadVersion"] = json!(1);
         if let Some(binding) = &state.binding {
             let snapshot = &binding.snapshot;
             view["connectionMode"] = json!("windows");
@@ -234,6 +238,9 @@ impl PersonaWechat {
                 view["windowsNotice"] = json!(notice);
             }
             if !snapshot.expired {
+                if binding.window.chat_read_version == Some(1) {
+                    view["windowsChatReadGranted"] = json!(true);
+                }
                 view["windowsSendMode"] = json!(binding.window.send_mode);
                 if snapshot.status == "已连接" {
                     view["windowsSendVersion"] = json!(1);
@@ -330,13 +337,14 @@ impl PersonaWechat {
         }
         let mut window = if select {
             let offered = input["sendGrantVersion"].as_u64() == Some(1);
+            let offer_read = input["chatReadVersion"].as_u64() == Some(1);
             let result = op
                 .call(
-                    json!({"action":"select","persona":id,"offerSessionSend":offered}),
+                    json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read}),
                     CHANGED,
                 )
                 .await?;
-            Window::from_selection(result, offered)?
+            Window::from_selection(result, offered, offer_read)?
         } else {
             current_window.expect("checked above")
         };
@@ -354,6 +362,7 @@ impl PersonaWechat {
             });
         if snapshot.expired {
             window.confirm();
+            window.chat_read_version = None;
         }
         let mut state = self.lock();
         if state
@@ -375,6 +384,82 @@ impl PersonaWechat {
         Ok(self.view_locked(&mut state, owner, id))
     }
 
+    fn connected_window<'a>(
+        &self,
+        state: &'a mut State,
+        owner: &str,
+        id: &str,
+    ) -> Result<&'a Binding, PersonaError> {
+        self.ensure_native(state)?;
+        state.check_idle()?;
+        let binding = state
+            .binding
+            .as_ref()
+            .ok_or_else(|| PersonaError::bad("请在该分身的微信面板连接账号"))?;
+        if !binding.belongs_to(owner, id) {
+            return Err(PersonaError::bad(OTHER));
+        }
+        if binding.snapshot.status != "已连接" || binding.snapshot.expired {
+            return Err(PersonaError::bad("请先在微信面板确认已连接所选窗口"));
+        }
+        Ok(binding)
+    }
+
+    pub(super) async fn read_chat(
+        &self,
+        owner: &str,
+        id: &str,
+        recipient: &str,
+    ) -> Result<String, PersonaError> {
+        if recipient.trim().is_empty() || recipient.encode_utf16().count() > 100 {
+            return Err(PersonaError::bad("请提供要读取的微信联系人名称"));
+        }
+        let (mut op, window) = {
+            let mut state = self.lock();
+            let binding = self.connected_window(&mut state, owner, id)?;
+            if binding.window.chat_read_version != Some(1) {
+                return Err(PersonaError::bad(
+                    "请重新选择微信窗口并勾选「允许读取指定会话的可见消息」",
+                ));
+            }
+            let window = binding.window.clone();
+            (self.begin(&mut state, owner, id, false), window)
+        };
+        let result = op
+            .call(
+                json!({"action":"read-chat","window":window,"recipient":recipient}),
+                CHANGED,
+            )
+            .await?;
+        let invalid = || PersonaError::bad("未能核对指定微信会话的消息，请重新检查授权窗口");
+        let name = result["recipient"].as_str().ok_or_else(invalid)?;
+        let matches =
+            name == recipient || (recipient.chars().count() >= 2 && name.ends_with(recipient));
+        if !matches || result["verified"] != true {
+            return Err(invalid());
+        }
+        let messages = result["messages"].as_array().ok_or_else(invalid)?;
+        if messages.is_empty() {
+            return Ok(format!("微信「{name}」中未读到可见的文字消息。"));
+        }
+        let mut lines = vec![format!("微信「{name}」当前可见的文字消息（按界面顺序）：")];
+        for message in messages {
+            let text = message["text"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(invalid)?;
+            let sender = message["sender"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("发送方未标明");
+            lines.push(format!("{sender}：{text}"));
+        }
+        if result["truncated"] == true {
+            lines.push("（仅显示部分可见消息）".into());
+        }
+        Ok(lines.join("\n"))
+    }
+
     pub(crate) async fn send(
         &self,
         owner: &str,
@@ -390,21 +475,25 @@ impl PersonaWechat {
         {
             return Err(PersonaError::bad("请提供完整的微信会话名称和有效消息正文"));
         }
-        let (mut op, mut window) = {
+        let (mut op, mut window, recipient) = {
             let mut state = self.lock();
-            self.ensure_native(&mut state)?;
-            state.check_idle()?;
-            let binding = state
-                .binding
-                .as_ref()
-                .filter(|b| b.belongs_to(owner, id))
-                .ok_or_else(|| PersonaError::bad("请在该分身的微信面板连接账号"))?;
-            if binding.snapshot.status != "已连接" || binding.snapshot.expired {
-                return Err(PersonaError::bad("请先在微信面板确认已连接所选窗口"));
+            let binding = self.connected_window(&mut state, owner, id)?;
+            let mut names = binding
+                .snapshot
+                .rows
+                .iter()
+                .flatten()
+                .map(|r| r.name.as_str())
+                .filter(|name| name.eq_ignore_ascii_case(recipient));
+            let recipient = names.next().unwrap_or(recipient).to_owned();
+            if names.next().is_some() {
+                return Err(PersonaError::bad(
+                    "当前微信列表有多个同名会话，无法唯一确定收件人",
+                ));
             }
             let window = binding.window.clone();
             let direct = send_grant_version && window.send_mode.as_deref() == Some("session");
-            (self.begin(&mut state, owner, id, direct), window)
+            (self.begin(&mut state, owner, id, direct), window, recipient)
         };
         if !send_grant_version {
             window.confirm();
@@ -416,7 +505,7 @@ impl PersonaWechat {
             )
             .await?;
         if receipt["verified"] != true
-            || receipt["recipient"].as_str() != Some(recipient)
+            || receipt["recipient"].as_str() != Some(recipient.as_str())
             || receipt["text"].as_str() != Some(text)
         {
             return Err(PersonaError::bad(UNKNOWN_SEND));
