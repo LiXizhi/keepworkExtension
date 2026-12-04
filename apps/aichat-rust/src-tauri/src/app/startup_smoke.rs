@@ -36,52 +36,9 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 const STUDENT_CARD: &str = "tools/OfficialLearningTools/BumiLessons-H5/student.html?print=1#l01";
 
-const PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Isolated startup fixture</title>
-<div id="startup-progress" role="progressbar">Loading fixture packages</div>
-<div id="app"><div class="loading" aria-busy="true">Loading workspace…</div></div><script>
-const poll = setInterval(async () => {
-  try {
-    const response = await fetch('/gate', { cache: 'no-store' });
-    if (!(await response.json()).ready) return;
-    document.getElementById('app').innerHTML = '<main class="app-shell"><button id="workspace-action">Isolated workspace is ready</button></main>';
-    document.documentElement.dataset.workbenchReady = 'true';
-    document.getElementById('startup-progress').remove();
-    // The content/marker are complete before this stylesheet is requested. The
-    // desktop must still wait for the critical first-screen style to finish.
-    const stylesheet = document.createElement('link');
-    stylesheet.rel = 'stylesheet';
-    stylesheet.href = '/screen.css';
-    document.head.appendChild(stylesheet);
-    clearInterval(poll);
-  } catch (_) {}
-}, 50);
-addEventListener('aichat:remote-phone', ({ detail }) => {
-  if (detail.action === 'enter' && detail.surface === 'pet') {
-    detail.status = 'active';
-    detail.liveVersion = 1;
-    const publish = state => window.__TAURI_INTERNALS__.invoke('desktop_publish_pet_state', {state:{
-      remotePhoneVersion:1, remoteDialogue:{id:detail.id, state}
-    }});
-    // Once listening, WebKit must still be able to acquire a fresh microphone.
-    publish('starting').then(() => publish('listening'));
-  }
-});
-addEventListener('pagehide', () => clearInterval(poll), { once: true });
-</script>"#;
+const PAGE: &str = include_str!("startup_smoke_page.html");
 
-const SHELL: &str = r#"<!doctype html><meta charset="utf-8"><title>Internal recovery fixture</title>
-<script>
-const connection = window.__AICHAT_PAGE_CONNECTION__;
-connection.status().then(async status => {
-  await fetch('/status-confirmed', { cache: 'no-store' });
-  // The initial native attempt is already reserved. This exercises the real
-  // shell retry IPC and its deduplication without adding a second navigation.
-  if (status.pageConnection.phase === 'connecting') {
-    await connection.retry(false);
-    await fetch('/retry-confirmed', { cache: 'no-store' });
-  }
-}).catch(() => fetch('/ipc-failed'));
-</script>"#;
+const SHELL: &str = include_str!("startup_smoke_recovery.html");
 
 #[derive(Default)]
 struct FixtureState {

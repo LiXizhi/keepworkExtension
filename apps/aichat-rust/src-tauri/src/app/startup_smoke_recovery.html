@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>Internal recovery fixture</title>
+<script>
+const connection = window.__AICHAT_PAGE_CONNECTION__;
+connection.status().then(async status => {
+  await fetch('/status-confirmed', { cache: 'no-store' });
+  // The initial native attempt is already reserved. This exercises the real
+  // shell retry IPC and its deduplication without adding a second navigation.
+  if (status.pageConnection.phase === 'connecting') {
+    await connection.retry(false);
+    await fetch('/retry-confirmed', { cache: 'no-store' });
+  }
+}).catch(() => fetch('/ipc-failed'));
+</script>
