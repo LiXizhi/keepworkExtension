@@ -6,7 +6,28 @@ const path=require('node:path');
 const Module=require('node:module');
 const {createHash, randomUUID}=require('node:crypto');
 const ts=require('typescript');
-function moduleFor(mocks){const file=path.resolve(__dirname,'../src/core/personas.ts'),m=new Module(file,module);m.filename=file;m.paths=module.paths;m.require=id=>{if(Object.hasOwn(mocks,id))return mocks[id];if(['./personaWechat','./personaMessaging','./agentRolePolicy','./personaSales','./agentJobs','./agentJobProtocol','./personaCredentials'].includes(id)){const f=path.resolve(__dirname,'../src/core',id.slice(2)+'.ts'),c=new Module(f,module);c.filename=f;c.paths=module.paths;c.require=m.require;c._compile(ts.transpileModule(fs.readFileSync(f,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,f);return c.exports;}return require(id);};m._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,file);return m.exports;}
+function moduleFor(mocks) {
+    // Persona orchestration tests run independently of the interactive Windows desktop.
+    const dependencies = {'./wechatWindow': {windowsWechat:null}, ...mocks};
+    const core = new Set(['./personaWechat','./personaMessaging','./agentRolePolicy','./personaSales',
+        './agentJobs','./agentJobProtocol','./personaCredentials']);
+    function load(id) {
+        const file = path.resolve(__dirname, '../src/core', id + '.ts');
+        const loaded = new Module(file, module);
+        loaded.filename = file;
+        loaded.paths = module.paths;
+        loaded.require = name => {
+            if (Object.hasOwn(dependencies, name)) return dependencies[name];
+            return core.has(name) ? load(name) : require(name);
+        };
+        const {outputText} = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+            compilerOptions: {module:ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2022},
+        });
+        loaded._compile(outputText, file);
+        return loaded.exports;
+    }
+    return load('./personas');
+}
 function isolatedVault() {
     const credentials = new Map();
     return {
@@ -413,7 +434,7 @@ test('sales: only one worker starts and an interrupted round never replays after
     }finally{restarted.close();}
 });
 
-test('explicit WeChat composer message uses the owned browser once without starting a model',async t=>{
+test('explicit WeChat composer message uses the owned service once without starting a model',async t=>{
     const f=fixture(t,'codex'),sent=[];
     f.service.wechat.send=async(owner,id,name,body)=>{sent.push([owner,id,name,body]);return 'verified bubble';};
     const input={requestId:'wechat-example',text:'给微信 File Transfer 发个hello world.',ownerComposer:true};
@@ -424,6 +445,46 @@ test('explicit WeChat composer message uses the owned browser once without start
     assert.equal(f.service.read('owner','first').messages.at(-1).text,'verified bubble');
     assert.equal(f.calls.length,0);
     assert.equal(f.pending.length,0);
+});
+
+test('each explicit WeChat composer send supplies its own optional grant contract version', async t => {
+    const f = fixture(t), versions = [];
+    f.service.wechat.send = async (_owner,_id,_name,_text,_signal,version) => { versions.push(version); return 'fixture'; };
+    for (const [index,version] of [1,undefined,'1',2].entries()) {
+        f.service.submit('owner','first',{requestId:'grant-'+index,ownerComposer:true,text:'/微信 Fixture：hello',
+            ...(version !== undefined && {sendGrantVersion:version}),windowsSendMode:'session'});
+        await tick();
+    }
+    assert.deepEqual(versions, [1,undefined,undefined,undefined]);
+});
+
+test('scheduled and quoted WeChat commands never dispatch; uncertain owner sends are never replayed', async t => {
+    const f = fixture(t);
+    const text = '/微信 Fixture contact：literal';
+    let sends = 0;
+    f.service.wechat.view = () => ({connectionMode:'windows',status:'已连接',windowsSendVersion:1,
+        windowsSendGrantVersion:1,windowsSendMode:'session'});
+    f.service.wechat.send = async () => { sends++; throw Error('无法确认微信发送结果，请先查看会话'); };
+    f.service.schedule('owner','first',{id:'daily',title:'daily',prompt:text,time:'09:00',timezone:'UTC',enabled:true});
+    f.service.tick(f.service.read('owner','first').schedules[0].next);
+    assert.equal(f.pending.length, 1);
+    assert.match(f.pending[0].input.prompt, /逐条确认/);
+    f.pending[0].resolve('fixture response');
+    await tick();
+    f.service.submit('owner','first',{requestId:'quote',ownerComposer:true,text:'请解释这句话：' + text});
+    assert.equal(f.pending.length, 2);
+    f.pending[1].resolve('fixture explanation');
+    await tick();
+    assert.equal(sends, 0);
+    const direct = {requestId:'direct',ownerComposer:true,text};
+    f.service.submit('owner','first',direct);
+    await tick();
+    const job = f.service.read('owner','first').job;
+    assert.equal(job.state, 'error');
+    assert.match(job.error, /无法确认/);
+    f.service.submit('owner','first',direct);
+    assert.equal(sends, 1);
+    assert.equal(f.pending.length, 2);
 });
 
 test('sales: job_knowledge, ActionNode citedKnowledgeIds guard, and transient poll backoff', async t=>{

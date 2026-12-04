@@ -33,8 +33,9 @@ export async function handlePersonaHttp(req:http.IncomingMessage,res:http.Server
         personas.read(owner,id);
         if(action==='wechat'){
             if(req.method==='GET'){send(200,personas.wechat.view(owner,id));return;}
-            if(req.method==='POST' && ['connect','start','stop','unbind','request-local-unbind','qr','confirm','check','login-status','conversation'].includes(input.action)){
-                send(200,await personas.wechat.request(owner,id,input.action,input.code,input.conversation));return;
+            if(req.method==='POST' && ['connect','connect-windows','check-windows','revoke-windows-send','start','stop','unbind','request-local-unbind','qr','confirm','check','login-status','conversation'].includes(input.action)){
+                const pickerVersion=input.action==='connect-windows' && input.sendGrantVersion===1 ? 1 : undefined;
+                send(200,await personas.wechat.request(owner,id,input.action,input.code,input.conversation,input.includeQr===true,pickerVersion));return;
             }
             send(400,{error:'Unknown WeChat operation'});return;
         }

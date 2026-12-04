@@ -1,0 +1,71 @@
+import { execFile } from 'node:child_process';
+import * as path from 'node:path';
+import { wechatWindowScript } from './wechatWindowScript';
+
+/** A local window grant expires if the client closes or replaces its main window. */
+export type WechatWindowIdentity = { hwnd: string; pid: number; started: string; sendMode?: 'confirm' | 'session' };
+type WindowPreview = { name: string; preview: string; time: string; pinned: boolean };
+export type WechatWindowSnapshot = { status: string; notice?: string; expired?: boolean; rows?: WindowPreview[] };
+export interface WechatWindowAdapter {
+    readonly sendGrantVersion?: 1;
+    select(persona: string, offerSessionSend?: boolean): Promise<WechatWindowIdentity>;
+    read(window: WechatWindowIdentity): Promise<WechatWindowSnapshot>;
+    send?(window: WechatWindowIdentity, recipient: string, text: string, signal: AbortSignal): Promise<string>;
+}
+
+type WindowRequest = {action:'select';persona:string;offerSessionSend?:true} | {action:'read';window:WechatWindowIdentity} |
+    {action:'send';window:WechatWindowIdentity;recipient:string;text:string};
+const unknownSend = '无法确认微信发送结果，请先查看会话，避免重复发送';
+
+function run(request: WindowRequest, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
+    const exe = path.join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    // The bootstrap and script are shipped with the daemon. Request fields are JSON data only.
+    const bootstrap = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);' +
+        '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);' +
+        '$packet=[Console]::In.ReadToEnd()|ConvertFrom-Json;' +
+        '& ([ScriptBlock]::Create($packet.script)) $packet.request';
+    return new Promise((resolve, reject) => {
+        const child = execFile(exe, ['-NoProfile', '-NonInteractive', '-STA', '-Command', bootstrap],
+            { windowsHide: true, signal, timeout: {select:125_000, read:18_000, send:150_000}[request.action], maxBuffer: 256 * 1024, encoding: 'utf8' },
+            (error, stdout) => {
+                if (error) {
+                    let reason = '无法访问本机微信窗口，请打开微信主窗口并重试';
+                    if (request.action === 'send') reason = unknownSend;
+                    else if (request.action === 'select' && error.killed) reason = '本机微信窗口授权超时，请重新点击连接';
+                    reject(Error(reason));
+                    return;
+                }
+                let result;
+                try { result = JSON.parse(stdout); }
+                catch { reject(Error(request.action === 'send' ? unknownSend : '微信窗口检查未返回结果')); return; }
+                if (result?.ok === true) { resolve(result.value); return; }
+                const detail = result?.ok === false && typeof result.error === 'string' && result.error;
+                reject(Error(detail || (request.action === 'send' ? unknownSend : '微信窗口检查失败')));
+            });
+        child.stdin?.on('error', () => {}); // Early process termination is reported by execFile.
+        child.stdin?.end(JSON.stringify({ script: wechatWindowScript, request }), 'utf8');
+    });
+}
+
+export const windowsWechat: WechatWindowAdapter | undefined = process.platform === 'win32' ? {
+    sendGrantVersion: 1,
+    async select(persona, offerSessionSend = false) {
+        const offered = offerSessionSend === true;
+        const id = await run({ action: 'select', persona, ...(offered ? {offerSessionSend:true} : {}) }) as WechatWindowIdentity;
+        if (!id || !Number.isInteger(id.pid) || id.pid <= 0 || !/^\d{1,20}$/.test(id.hwnd) || !/^\d{1,20}$/.test(id.started))
+            throw Error('微信窗口已变化，请重新选择');
+        const grant: WechatWindowIdentity = {hwnd:id.hwnd, pid:id.pid, started:id.started};
+        if (offered) grant.sendMode = id.sendMode === 'session' ? 'session' : 'confirm';
+        return grant;
+    },
+    async read(window) {
+        return await run({ action: 'read', window }) as WechatWindowSnapshot;
+    },
+    async send(window, recipient, text, signal) {
+        const receipt = await run({action:'send', window, recipient, text}, signal) as
+            {verified?:boolean; recipient?:string; text?:string} | undefined;
+        if (receipt?.verified !== true || receipt.recipient !== recipient || receipt.text !== text) throw Error(unknownSend);
+        return '微信「' + recipient + '」中已核实本次发出的消息：' + text;
+    },
+} : undefined;

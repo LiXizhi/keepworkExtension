@@ -98,6 +98,129 @@ test('duplicate dialogs cannot overlap and approval becomes stale if the origina
     await assert.rejects(pending);
     assert.deepEqual(changes, []);
 });
+
+async function qrLoginFixture(t) {
+    const browser = await chromium.launch({channel:'chrome',headless:true});
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wechat-login-'));
+    t.after(() => fs.rmSync(home, {recursive:true,force:true}));
+    const service = new PersonaWechat(home, () => {}, work => work(page));
+    const request = (action, includeQr) => service.request('alice', 'agent', action, undefined, undefined, includeQr);
+    let loginPageVisits = 0;
+    await page.route('**/*', route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== 'https://wx.qq.com' || url.pathname !== '/') return route.abort();
+        loginPageVisits++;
+        return route.fulfill({contentType:'text/html', body:
+            '<div class="login_box"><div class="qrcode"><img class="img" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'200\' height=\'200\'%3E%3C/svg%3E"></div></div>'});
+    });
+    const initial = await request('connect');
+    assert.equal(initial.status, '等待扫码');
+    assert.match(initial.qr, /^data:image\/png;base64,/);
+    assert.equal(initial.enabled, false);
+    return { page, request, initial, visits: () => loginPageVisits };
+}
+
+test('scanned QR and redirect pages preserve the login attempt until the account appears', async t => {
+    const { page, request, initial, visits } = await qrLoginFixture(t);
+    const initialVisits = visits();
+    assert.equal((await request('login-status', true)).qr, initial.qr);
+    await page.setContent('<div class="login_box"><div class="avatar">已扫描</div><p>请在手机上点击确认登录</p></div>');
+    for (const action of ['login-status', 'confirm']) {
+        const state = await request(action);
+        assert.match(state.status, /确认|登录中|已扫码/);
+        assert.equal(state.account, undefined);
+        assert.equal(state.qr, undefined);
+        assert.equal(state.enabled, false);
+    }
+
+    // A contact nickname can appear during render before the signed-in account does.
+    await page.setContent('<div class="chat_list scroll-content"><div class="chat_item"><span class="nickname">Contact</span></div></div>');
+    const transitioning = await request('login-status');
+    assert.notEqual(transitioning.status, '已连接');
+    assert.equal(transitioning.account, undefined);
+
+    await page.setContent('<div class="header"><div class="nickname"><span ng-bind-html="account.NickName">Alice</span></div></div>'+
+        '<div class="chat_list scroll-content" style="height:100px"><div class="chat_item"><span class="nickname">Contact</span></div></div>');
+    for (const action of ['login-status', 'confirm']) {
+        const state = await request(action);
+        assert.equal(state.status, '已连接');
+        assert.equal(state.account, 'Alice');
+        assert.equal(state.enabled, false);
+    }
+    assert.equal(visits(), initialVisits, 'status checks must preserve the QR session');
+
+    await page.locator('.header .nickname span').evaluate(el => { el.textContent = 'Mallory'; });
+    await assert.rejects(request('confirm'), /账号.*不一致/);
+});
+
+test('WeChat HTML and XML login refusals after scanning are actionable and let the user obtain a new QR', async t => {
+    const { page, request, visits } = await qrLoginFixture(t);
+    const callback = 'https://wx.qq.com/cgi-bin/mmwebwx-bin/webwxnewloginpage';
+    const fixtures = [
+        {contentType:'text/html; charset=utf-8',body:'<div class="msg">暂不支持使用网页版微信，请使用微信客户端登录。</div>'},
+        {contentType:'application/xml; charset=utf-8',body:'<error><ret>1203</ret><message>当前帐号暂时无法登录网页版微信。</message></error>'},
+    ];
+    for (const fixture of fixtures) {
+        await page.route(callback, route => route.fulfill(fixture), {times:1});
+        await page.goto(callback);
+        for (const action of ['confirm', 'login-status']) {
+            const state = await request(action);
+            assert.match(state.status, /不支持.*网页版.*客户端/);
+            assert.doesNotMatch(state.status, /locator|Timeout|Call log|<error>/i);
+            assert.equal(state.account, undefined);
+            assert.equal(state.qr, undefined);
+            assert.equal(state.last, undefined);
+            assert.equal(state.enabled, false);
+        }
+        const previousVisits = visits();
+        const fresh = await request('qr');
+        assert.equal(visits(), previousVisits + 1);
+        assert.equal(fresh.status, '等待扫码');
+        assert.match(fresh.qr, /^data:image\/png;base64,/);
+    }
+});
+
+test('a confirmed account is connected before its conversation list is ready', async t => {
+    const { page, request } = await qrLoginFixture(t);
+    await page.setContent('<div class="header"><div class="nickname"><span class="display_name">Alice</span></div></div>');
+    for (const action of ['confirm', 'login-status']) {
+        const state = await request(action);
+        assert.equal(state.status, '已连接');
+        assert.equal(state.account, 'Alice');
+        assert.equal(state.qr, undefined);
+        assert.equal(state.last, undefined);
+        assert.deepEqual(state.rows, []);
+        assert.equal(state.enabled, false);
+    }
+    await page.locator('body').evaluate(body => {
+        body.insertAdjacentHTML('beforeend', '<div class="chat_list scroll-content" style="height:100px"><div class="chat_item"><span class="nickname">Contact</span></div></div>');
+    });
+    const preview = await request('check');
+    assert.equal(preview.status, '已连接');
+    assert.ok(preview.last > 0);
+    assert.deepEqual(preview.rows.map(row => row.name), ['Contact']);
+});
+
+test('an expired QR overlay takes precedence over its still-visible QR image', async t => {
+    const { page, request, visits } = await qrLoginFixture(t);
+    const before = visits();
+    await page.locator('.qrcode').evaluate(el => {
+        el.insertAdjacentHTML('beforeend', '<div class="refresh_qrcode_mask"><p>二维码已失效，点击刷新</p></div>');
+    });
+    for (const action of ['confirm', 'login-status']) {
+        const expired = await request(action, true);
+        assert.match(expired.status, /二维码.*过期|二维码.*失效/);
+        assert.equal(expired.qr, undefined);
+        assert.equal(expired.account, undefined);
+    }
+    assert.equal(visits(), before);
+    const fresh = await request('qr');
+    assert.equal(fresh.status, '等待扫码');
+    assert.match(fresh.qr, /^data:image\/png;base64,/);
+});
+
 test('hourly preview selection, isolation, restart and stop',async t=>{
     const browser=await chromium.launch({channel:'chrome',headless:true});
     t.after(()=>browser.close());

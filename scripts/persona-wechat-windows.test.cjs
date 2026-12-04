@@ -1,0 +1,616 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const ts = require('typescript');
+
+require.extensions['.ts'] = (mod, file) => mod._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    compilerOptions: {module:ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2022, esModuleInterop:true},
+}).outputText, file);
+const {PersonaWechat} = require('../src/core/personaWechat.ts');
+
+const firstWindow = {hwnd:'2033', pid:1234, started:'1'};
+const replacementWindow = {hwnd:'2033', pid:1234, started:'2'};
+const sampleRows = [{name:'Fixture contact', preview:'Fixture preview', time:'12:30', pinned:false}];
+
+function windowsFixture(t, previousBinding) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wechat-windows-'));
+    t.after(() => fs.rmSync(home, {recursive:true, force:true}));
+    const file = path.join(home, 'wechat-binding.json');
+    if (previousBinding) fs.writeFileSync(file, JSON.stringify(previousBinding));
+    const prompts = [], reads = [];
+    let webAccess = 0;
+    const adapter = {
+        window:firstWindow,
+        consent:true,
+        result:{status:'已连接', rows:sampleRows},
+        async select(persona) {
+            prompts.push(persona);
+            if (!this.consent) throw Error('已取消授权');
+            return this.window;
+        },
+        async read(selected) {
+            reads.push(selected);
+            if (selected.started !== this.window.started) return {status:'微信窗口已关闭，请重新选择', expired:true};
+            if (this.result instanceof Error) throw this.result;
+            return this.result;
+        },
+    };
+    const start = (windows = adapter) => new PersonaWechat(home, () => {}, async () => {
+        webAccess++;
+        assert.fail('a desktop binding must not open a browser');
+    }, undefined, windows);
+    const service = start();
+    const request = action => service.request('alice', 'agent', action);
+    return {home, file, start, service, request, adapter, prompts, reads, webAccess:() => webAccess};
+}
+
+test('declining desktop consent preserves a pending web QR; acceptance binds only the selected window', async t => {
+    const web = {owner:'alice', id:'agent', enabled:false, next:0, status:'等待扫码', rows:[], profileId:'a'.repeat(32)};
+    const f = windowsFixture(t, web);
+    assert.equal(f.service.view('alice','agent').windowsConnectVersion, 1);
+    f.adapter.consent = false;
+    await assert.rejects(f.request('connect-windows'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.file,'utf8')), web);
+    assert.equal(f.reads.length, 0);
+    f.adapter.consent = true;
+    const result = await f.request('connect-windows');
+    assert.equal(result.connectionMode, 'windows');
+    assert.equal(result.status, '已连接');
+    assert.equal(result.enabled, false);
+    assert.equal(result.qr, undefined);
+    assert.deepEqual(f.reads, [firstWindow]);
+    assert.equal(f.prompts.length, 2);
+    assert.equal(f.webAccess(), 0);
+    const legacy = fs.existsSync(f.file) && JSON.parse(fs.readFileSync(f.file,'utf8'));
+    assert.ok(!legacy || legacy.owner !== 'alice' || legacy.id !== 'agent',
+        'older helpers must not mistake a desktop connection for a permitted browser profile');
+
+    for (const [owner, id] of [['bob','agent'], ['alice','other']]) {
+        const other = f.service.view(owner, id);
+        assert.equal(other.status, '本机微信已绑定其他分身');
+        assert.equal(other.rows, undefined);
+        assert.equal(other.account, undefined);
+        assert.notEqual(other.windowsConnectVersion, 1);
+        for (const action of ['connect-windows','check-windows','unbind'])
+            await assert.rejects(f.service.request(owner, id, action));
+    }
+    assert.equal(f.prompts.length, 2);
+    assert.equal(f.reads.length, 1);
+});
+
+test('a verified web account or enabled web monitor cannot be replaced by a window selection', async t => {
+    for (const state of [{status:'已连接', account:'Web fixture', enabled:false}, {status:'等待扫码', enabled:true}]) {
+        const web = {owner:'alice', id:'agent', rows:[], next:0, ...state};
+        const f = windowsFixture(t, web);
+        assert.notEqual(f.service.view('alice','agent').windowsConnectVersion, 1);
+        await assert.rejects(f.request('connect-windows'));
+        assert.deepEqual(JSON.parse(fs.readFileSync(f.file,'utf8')), web);
+        assert.equal(f.prompts.length, 0);
+        assert.equal(f.reads.length, 0);
+    }
+});
+
+test('a pending local window choice cannot prompt twice or bind another persona', async t => {
+    const f = windowsFixture(t);
+    let approve;
+    const choice = new Promise(resolve => { approve = resolve; });
+    f.adapter.select = persona => {
+        f.prompts.push(persona);
+        return choice;
+    };
+    const requests = Promise.allSettled([f.request('connect-windows'), f.request('connect-windows'),
+        f.service.request('bob','other','connect-windows')]);
+    assert.equal(f.reads.length, 0);
+    approve(firstWindow);
+    assert.deepEqual((await requests).map(result => result.status), ['fulfilled','rejected','rejected']);
+    assert.equal(f.prompts.length, 1);
+    assert.equal(f.service.view('alice','agent').status, '已连接');
+    assert.equal(f.service.view('bob','other').status, '本机微信已绑定其他分身');
+});
+
+test('a selected login screen stays unverified; read errors and replaced windows do not claim a connection', async t => {
+    const f = windowsFixture(t);
+    f.adapter.result = {status:'等待在 Windows 微信登录'};
+    const pending = await f.request('connect-windows');
+    assert.notEqual(pending.status, '已连接');
+    assert.equal(pending.enabled, false);
+    f.adapter.result = {status:'已连接', rows:sampleRows};
+    const verified = await f.request('check-windows');
+    assert.equal(verified.status, '已连接');
+    assert.equal(f.prompts.length, 1);
+    f.adapter.result = Error('窗口暂时不可用');
+    await f.request('check-windows').catch(() => {});
+    assert.notEqual(f.service.view('alice','agent').status, '已连接');
+    f.adapter.result = {status:'已连接', rows:sampleRows};
+    f.adapter.window = replacementWindow;
+    const unavailable = await f.request('check-windows').catch(() => f.service.view('alice','agent'));
+    assert.notEqual(unavailable.status, '已连接');
+    assert.ok(f.reads.every(w => w.started === firstWindow.started));
+    const afterExpiry = f.reads.length;
+    f.adapter.window = firstWindow; // Even a reused identity must not revive a revoked grant.
+    const revoked = await f.request('check-windows').catch(() => f.service.view('alice','agent'));
+    assert.notEqual(revoked.status, '已连接');
+    assert.equal(f.reads.length, afterExpiry);
+    f.adapter.window = replacementWindow;
+    const reselected = await f.request('connect-windows');
+    assert.equal(reselected.status, '已连接');
+    assert.deepEqual(f.reads.at(-1), replacementWindow);
+    assert.equal(f.prompts.length, 2);
+});
+
+test('a read-only desktop adapter is never used by the scheduler, web login checks or sending; restart needs a new selection', async t => {
+    const f = windowsFixture(t);
+    assert.equal((await f.request('connect-windows')).windowsSendVersion, undefined);
+    const reads = f.reads.length;
+    f.service.tick(Infinity);
+    for (const action of ['login-status','start','poll','conversation']) {
+        await f.request(action).catch(() => {});
+    }
+    await assert.rejects(f.service.send('alice','agent','Fixture contact','do not send',new AbortController().signal));
+    assert.equal(f.reads.length, reads);
+    assert.equal(f.webAccess(), 0);
+
+    const restarted = f.start();
+    assert.notEqual(restarted.view('alice','agent').status, '已连接');
+    assert.deepEqual(restarted.view('alice','agent').rows || [], []);
+    await restarted.request('alice','agent','check-windows').catch(() => {});
+    assert.equal(f.reads.length, reads);
+    assert.equal(f.prompts.length, 1);
+    const current = await restarted.request('alice','agent','connect-windows');
+    assert.equal(current.status, '已连接');
+    const beforeUnbind = f.reads.length;
+    const unbound = await restarted.request('alice','agent','unbind');
+    assert.equal(unbound.status, '未绑定');
+    assert.equal(f.reads.length, beforeUnbind);
+    assert.equal(f.webAccess(), 0);
+});
+
+test('only a connected owner can start one native send with the exact grant and abort signal', async t => {
+    const f = windowsFixture(t);
+    const attempts = [];
+    let complete;
+    f.adapter.send = (window, recipient, text, signal) => new Promise((resolve, reject) => {
+        attempts.push({window, recipient, text, signal});
+        complete = resolve;
+        signal.addEventListener('abort', () => reject(Error('发送结果未知')), {once:true});
+    });
+    const controller = new AbortController();
+    const send = (owner = 'alice', id = 'agent', signal = controller.signal) =>
+        f.service.send(owner, id, 'Fixture contact', 'message\nline 2', signal);
+    assert.equal(f.service.view('alice','agent').windowsSendVersion, undefined);
+    assert.equal((await f.request('connect-windows')).windowsSendVersion, 1);
+    assert.equal(f.service.view('bob','agent').windowsSendVersion, undefined);
+    await assert.rejects(send('bob'));
+    await assert.rejects(send('alice','other'));
+    await assert.rejects(send('alice','agent',AbortSignal.abort()));
+    assert.equal(attempts.length, 0);
+    const pending = send();
+    await assert.rejects(send(), /稍后/);
+    await assert.rejects(f.request('check-windows'), /稍后/);
+    controller.abort();
+    await assert.rejects(pending, /未知/);
+    assert.deepEqual(attempts, [{window:firstWindow, recipient:'Fixture contact', text:'message\nline 2', signal:controller.signal}]);
+    const next = send('alice','agent', new AbortController().signal);
+    assert.equal(attempts.length, 2);
+    complete('verified outgoing message');
+    assert.equal(await next, 'verified outgoing message');
+
+    f.adapter.result = {status:'请重新选择窗口', expired:true};
+    assert.equal((await f.request('check-windows')).windowsSendVersion, undefined);
+    await assert.rejects(send('alice','agent',new AbortController().signal));
+    assert.equal(attempts.length, 2);
+    assert.equal(f.webAccess(), 0);
+});
+
+function sessionGrantFixture(t) {
+    const f = windowsFixture(t);
+    const offers = [], modes = [];
+    f.adapter.sendGrantVersion = 1;
+    f.adapter.select = async (_persona, offered) => {
+        offers.push(offered);
+        return {...f.adapter.window, sendMode:'session'};
+    };
+    f.adapter.send = async (window, recipient, text) => {
+        modes.push(window.sendMode || 'confirm');
+        return 'fixture receipt for ' + recipient + ' ' + text;
+    };
+    const connect = version => f.service.request('alice','agent','connect-windows',undefined,undefined,false,version);
+    const send = (text, owner = 'alice', id = 'agent') => f.service.send(owner,id,'Fixture contact',text,new AbortController().signal,1);
+    return {...f, offers, modes, connect, send};
+}
+
+test('desktop send mode defaults to confirmation without an exact negotiated picker version', async t => {
+    const f = sessionGrantFixture(t);
+    assert.equal(f.service.view('alice','agent').windowsSendGrantVersion, 1);
+    // Even a session field returned by the selection adapter is ineffective on these legacy requests.
+    for (const version of [undefined,'1',true,2]) {
+        const view = await f.connect(version);
+        assert.equal(f.offers.at(-1), false);
+        assert.equal(view.windowsSendMode, 'confirm');
+        await f.send('hello');
+        assert.equal(f.modes.at(-1), 'confirm');
+    }
+    delete f.adapter.sendGrantVersion;
+    const old = await f.connect(1);
+    assert.notEqual(old.windowsSendGrantVersion, 1);
+    assert.equal(f.offers.at(-1), false);
+    await f.send('legacy adapter');
+    assert.equal(f.modes.at(-1), 'confirm');
+});
+
+test('session sending is limited to the chosen owner and window and ends on revoke, expiry or restart', async t => {
+    const f = sessionGrantFixture(t);
+    assert.equal((await f.connect(1)).windowsSendMode, 'session');
+    assert.deepEqual(f.offers, [true]);
+    await f.send('one');
+    await f.send('two');
+    for (const version of [undefined,'1',2]) {
+        await f.service.send('alice','agent','Fixture contact','legacy composer',new AbortController().signal,version);
+        assert.equal(f.modes.at(-1), 'confirm');
+    }
+    assert.equal(f.service.view('alice','agent').windowsSendMode, 'session');
+    for (const [owner,id] of [['bob','agent'],['alice','other']]) {
+        assert.equal(f.service.view(owner,id).windowsSendMode, undefined);
+        await assert.rejects(f.send('do not send',owner,id));
+        await assert.rejects(f.service.request(owner,id,'revoke-windows-send'));
+    }
+    f.service.tick(Infinity);
+    await assert.rejects(f.request('poll'));
+    assert.deepEqual(f.modes, ['session','session','confirm','confirm','confirm']);
+    assert.equal((await f.request('revoke-windows-send')).windowsSendMode, 'confirm');
+    f.adapter.result = {status:'已连接',rows:sampleRows,sendMode:'session',windowsSendMode:'session'};
+    assert.equal((await f.request('check-windows')).windowsSendMode, 'confirm');
+    await f.send('three');
+    assert.equal(f.modes.at(-1), 'confirm');
+
+    await f.connect(1);
+    f.adapter.window = replacementWindow;
+    const expired = await f.request('check-windows');
+    assert.notEqual(expired.windowsSendMode, 'session');
+    await assert.rejects(f.send('expired'));
+    const restarted = f.start();
+    assert.notEqual(restarted.view('alice','agent').windowsSendMode, 'session');
+    await assert.rejects(restarted.send('alice','agent','Fixture contact','not authorized',new AbortController().signal));
+    assert.deepEqual(f.modes, ['session','session','confirm','confirm','confirm','confirm']);
+});
+
+test('revocation aborts an ongoing session send and a late window check or selection cannot restore it', async t => {
+    const f = sessionGrantFixture(t);
+    await f.connect(1);
+    let sends = 0;
+    f.adapter.send = (_window, _recipient, _text, signal) => new Promise((_, reject) => {
+        sends++;
+        signal.addEventListener('abort', () => reject(Error('发送结果未知')), {once:true});
+    });
+    const pending = f.send('in flight');
+    await f.request('revoke-windows-send');
+    await assert.rejects(pending, /未知/);
+    assert.equal(sends, 1);
+    for (const action of ['check-windows','connect-windows']) {
+        const read = f.adapter.read;
+        await f.connect(1);
+        let started, finish;
+        const entered = new Promise(resolve => { started = resolve; });
+        f.adapter.read = () => new Promise(resolve => { finish = resolve; started(); });
+        const checking = action === 'check-windows' ? f.request(action) : f.connect(1);
+        await entered;
+        await f.request('revoke-windows-send');
+        finish({status:'已连接',rows:sampleRows});
+        await checking.catch(() => {});
+        assert.equal(f.service.view('alice','agent').windowsSendMode, 'confirm');
+        f.adapter.read = read;
+    }
+    assert.equal(sends, 1);
+});
+
+test('native send accepts only a matching verified receipt and never retries an uncertain dispatch',
+    {skip:process.platform !== 'win32'}, async t => {
+    const {windowsWechat} = require('../src/core/wechatWindow.ts');
+    const controller = new AbortController();
+    const recipient = 'Fixture contact', text = "line one\n'quoted' line two";
+    const verified = {verified:true, recipient, text};
+    let reply, failure;
+    const requests = [];
+    t.mock.method(require('node:child_process'), 'execFile', (_exe, args, options, callback) => ({
+        stdin:{
+            on() {},
+            end(input) {
+                const {request} = JSON.parse(input);
+                requests.push(request);
+                assert.deepEqual(request, {action:'send',window:firstWindow,recipient,text});
+                assert.equal(options.signal, controller.signal);
+                assert.ok(options.timeout >= 110000 && options.timeout <= 150000);
+                assert.ok(!args.some(arg => arg.includes(text)));
+                callback(failure, reply);
+            },
+        },
+    }));
+    const send = () => windowsWechat.send(firstWindow, recipient, text, controller.signal);
+    reply = JSON.stringify({ok:false, error:'已取消本条发送'});
+    await assert.rejects(send(), /取消/);
+    for (const value of [undefined, 'legacy success', {...verified, verified:false}, {...verified, recipient:'Other'}, {...verified,text:'different'}]) {
+        reply = JSON.stringify({ok:true,value});
+        await assert.rejects(send(), /无法确认.*查看会话/);
+    }
+    reply = 'incomplete';
+    await assert.rejects(send(), /无法确认.*查看会话/);
+    failure = Object.assign(Error('child deadline'), {killed:true});
+    await assert.rejects(send(), /无法确认.*查看会话/);
+    failure = undefined;
+    reply = JSON.stringify({ok:true,value:verified});
+    assert.ok((await send()).includes(text));
+    controller.abort();
+    await assert.rejects(send(), {name:'AbortError'});
+    assert.equal(requests.length, 9);
+});
+
+test('native picker receipts carry a session grant only after explicit negotiation and exact native opt-in',
+    {skip:process.platform !== 'win32'}, async t => {
+    const {windowsWechat} = require('../src/core/wechatWindow.ts');
+    const offers = [];
+    let returnedMode = 'session';
+    t.mock.method(require('node:child_process'), 'execFile', (_exe, _args, _options, callback) => ({
+        stdin:{on() {},end(input) {
+            const {request} = JSON.parse(input);
+            offers.push(request.offerSessionSend);
+            callback(null, JSON.stringify({ok:true,value:{...firstWindow,sendMode:returnedMode}}));
+        }},
+    }));
+    assert.equal(windowsWechat.sendGrantVersion, 1);
+    for (const [offer, expected] of [[undefined,undefined],['true',undefined],[1,undefined],[true,'session']]) {
+        assert.equal((await windowsWechat.select('fixture',offer)).sendMode, expected);
+    }
+    returnedMode = 'SESSION';
+    assert.equal((await windowsWechat.select('fixture',true)).sendMode, 'confirm');
+    returnedMode = undefined;
+    assert.equal((await windowsWechat.select('fixture',true)).sendMode, 'confirm');
+    assert.deepEqual(offers, [undefined,undefined,undefined,true,true,true]);
+});
+
+test('Qt send clicks only the verified button once and requires a new matching message',
+    {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowSend} = require('../src/core/wechatWindowSend.ts');
+    // Keep the actual recipient, draft, hit-test and receipt checks. Replace the OS lookup and clock.
+    const names = ['Test-RecipientTitle','Get-MessageEvidence','Click-SendElement','Send-WindowMessage'];
+    const selected = names.map(name => {
+        const definition = wechatWindowSend.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'));
+        assert.ok(definition, name);
+        return definition[0];
+    }).join('\n')
+        .replaceAll('[Windows.Automation.AutomationElement]::FromPoint', '[FixtureUia]::FromPoint')
+        .replaceAll('[Windows.Automation.TreeWalker]::RawViewWalker', '[FixtureUia]::walker')
+        .replaceAll('[Windows.Automation.Automation]::Compare', '[FixtureUia]::Compare')
+        .replaceAll('[DateTime]::UtcNow', '[FixtureUia]::now');
+    const fixture = fs.readFileSync(path.join(__dirname, 'fixtures/wechat-qt-send.ps1'), 'utf8');
+    const bootstrap = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);' +
+        '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+    const shell = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const {execFileSync} = require('node:child_process');
+    const rows = JSON.parse(execFileSync(shell, ['-NoProfile','-NonInteractive','-STA','-Command',bootstrap],
+        {input:fixture.replace('# NATIVE_TEST_FUNCTIONS', () => selected), encoding:'utf8', timeout:15000, windowsHide:true}));
+    const cases = Object.fromEntries(rows.map(row => [row.name,row]));
+    for (const row of rows) {
+        assert.equal(row.confirmations, row.name.startsWith('session-') ? 0 : 1, row.name);
+        assert.equal(row.invokes, 0, row.name);
+    }
+    for (const name of ['button','same-draft','explicit-confirm','invalid-mode','forged-packet']) {
+        const row = cases[name];
+        assert.equal(row.verified, true, row.error || name);
+        assert.equal(row.recipient, 'Fixture contact');
+        assert.equal(row.text, 'same literal');
+        assert.equal(row.messages, 2, 'the matching original alone cannot confirm dispatch');
+        assert.equal(row.clicks, 1);
+        assert.equal(row.attempts, 1);
+        assert.equal(row.writes, name === 'same-draft' ? 0 : 1);
+    }
+    const twice = cases['session-double'];
+    assert.equal(twice.verified, true, twice.error);
+    assert.equal(twice.clicks, 2);
+    assert.equal(twice.messages, 3);
+    for (const [name, error] of Object.entries({'wrong-draft':'send-draft',overlay:'send-hit',
+        'session-overlay':'send-hit','nested-action':'send-hit','wrong-title':'send-target',
+        'replaced-button':'send-review','win32-blocked':'send-hit'})) {
+        const row = cases[name];
+        assert.equal(row.verified, false, name);
+        assert.equal(row.error, error, name);
+        assert.equal(row.clicks, 0, name);
+        assert.equal(row.attempts, name === 'win32-blocked' ? 1 : 0, name);
+    }
+    assert.equal(cases['wrong-draft'].draft, 'same literal ');
+    assert.equal(cases['wrong-draft'].writes, 0);
+    for (const name of ['unknown-after-down','no-new-message','recycled-id']) {
+        const row = cases[name];
+        assert.equal(row.verified, false, name);
+        assert.equal(row.error, 'send-unverified', name);
+        assert.equal(row.clicks, 1, name);
+        assert.equal(row.attempts, 1, name);
+    }
+});
+
+test('unavailable desktop support does not advertise a connection or fall back to the web', async t => {
+    const f = windowsFixture(t);
+    const unsupported = f.start(null);
+    assert.notEqual(unsupported.view('alice','agent').windowsConnectVersion, 1);
+    await assert.rejects(unsupported.request('alice','agent','connect-windows'));
+    assert.equal(unsupported.view('alice','agent').status, '未绑定');
+    assert.equal(f.webAccess(), 0);
+});
+
+test('native Windows helper rejects a nonexistent window before accessing UI Automation', {skip:process.platform !== 'win32'}, async () => {
+    const {windowsWechat} = require('../src/core/wechatWindow.ts');
+    // A null handle on this Node process never belongs to WeChat.
+    const result = await windowsWechat.read({hwnd:'0', pid:process.pid, started:'0'});
+    assert.match(result.status, /窗口已关闭或更换/);
+    assert.equal(result.expired, true);
+    assert.equal(result.rows, undefined);
+});
+
+test('a native picker deadline is reported separately from cancellation and permits a fresh attempt',
+    {skip:process.platform !== 'win32'}, async t => {
+    const {windowsWechat} = require('../src/core/wechatWindow.ts');
+    const f = windowsFixture(t);
+    const service = f.start(windowsWechat);
+    const actions = [];
+    let attempts = 0;
+    t.mock.method(require('node:child_process'), 'execFile', (_exe, _args, options, callback) => ({
+        stdin: {
+            on() {},
+            end(input) {
+                const {request} = JSON.parse(input);
+                actions.push(request.action);
+                if (request.action === 'select') {
+                    attempts++;
+                    assert.ok(options.timeout > 0);
+                    if (attempts === 1) {
+                        callback(Object.assign(Error('child deadline'), {killed:true, signal:'SIGTERM'}), '');
+                        return;
+                    }
+                    if (attempts === 2) {
+                        callback(null, JSON.stringify({ok:false, error:'已取消本机微信窗口授权'}));
+                        return;
+                    }
+                    callback(null, JSON.stringify({ok:true, value:firstWindow}));
+                    return;
+                }
+                assert.equal(request.action, 'read');
+                callback(null, JSON.stringify({ok:true, value:{status:'已连接', rows:[]}}));
+            },
+        },
+    }));
+    const connect = () => service.request('alice','agent','connect-windows');
+    await assert.rejects(connect(), /超时/);
+    assert.equal(service.view('alice','agent').status, '未绑定');
+    await assert.rejects(connect(), /取消/);
+    assert.equal(service.view('alice','agent').status, '未绑定');
+    assert.deepEqual(actions, ['select','select']);
+    assert.equal((await connect()).status, '已连接');
+    assert.deepEqual(actions, ['select','select','select','read']);
+});
+
+test('the Windows picker reveals itself, waits for WeChat without refocusing, and reports cancellation or timeout',
+    {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
+    const picker = wechatWindowScript.match(/^function Select-Grant\(.*?^\}/ms)?.[0];
+    assert.ok(picker?.includes('$form.ShowDialog()'));
+    const hiddenPicker = picker.replace('$form.ShowDialog()', '(Invoke-FixtureDialog $form $timer $scanTimer)');
+    assert.doesNotMatch(hiddenPicker, /\.Show(?:Dialog)?\s*\(/i);
+    const dispatch = wechatWindowScript.slice(wechatWindowScript.lastIndexOf('\ntry {'));
+    // Run the shipped WinForms handlers against a synthetic Win32 boundary. No user window,
+    // candidate enumeration or chat control is accessible in this test.
+    const probe = `
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Windows.Forms
+class WxWindow {
+    static [int]$shows
+    static [int]$foregroundRequests
+    static [bool]$blocked
+    static [bool]$flashed
+    static [bool] ShowWindow([IntPtr]$handle,[int]$cmd) { [WxWindow]::shows++; return $false }
+    static [bool] IsWindowVisible([IntPtr]$handle) { return ![WxWindow]::blocked -and [WxWindow]::shows -ge 2 }
+    static [bool] SetForegroundWindow([IntPtr]$handle) { [WxWindow]::foregroundRequests++; return $false }
+    static [bool] FlashWindow([IntPtr]$handle,[bool]$invert) { [WxWindow]::flashed=$true; return $true }
+}
+function Get-Candidates {
+    $script:scans++
+    if (!([WxWindow]::IsWindowVisible([IntPtr]::Zero))) { throw 'premature candidate scan' }
+    if ($scenario -eq 'missing') { return }
+    if ($scenario -eq 'late') {
+        if ($script:scans -lt 3) { return }
+        @{pid=2; hwnd='1'}
+    }
+    @{pid=1; hwnd='0'}
+}
+function Resolve-Grant($grant) { return $grant.pid -eq 1 -and $grant.hwnd -eq '0' }
+function Invoke-FixtureDialog($form,$timer,$scanTimer) {
+    $script:taskbar=$form.ShowInTaskbar
+    $script:defaultButton=[string]$form.AcceptButton.DialogResult
+    $form | Add-Member -MemberType ScriptMethod -Name Activate -Value { $script:activations++ } -Force
+    $onTick=$timer.GetType().GetMethod('OnTick',[Reflection.BindingFlags]'Instance,NonPublic')
+    $fixtureAllow=$form.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.DialogResult -eq 'OK' }
+    $fixtureCombo=$form.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
+    $fixtureLabel=$form.Controls | Where-Object { $_ -is [Windows.Forms.Label] } | Select-Object -First 1
+    $onTick.Invoke($scanTimer,@([EventArgs]::Empty))
+    if ($scenario -in 'late','missing') {
+        $script:waitingText=$fixtureLabel.Text
+        $script:waitingForWindow=(!$form.IsDisposed -and $scanTimer.Enabled -and !$fixtureAllow.Enabled)
+        for ($i=0; $i -lt 2 -and $scanTimer.Enabled; $i++) {
+            $onTick.Invoke($scanTimer,@([EventArgs]::Empty))
+        }
+        $script:available=$fixtureCombo.Items.Count
+        $script:needsSelection=(!$fixtureAllow.Enabled -and $fixtureCombo.SelectedIndex -lt 0)
+        if ($fixtureCombo.Items.Count -gt 1) { $fixtureCombo.SelectedIndex=1; $script:canApprove=$fixtureAllow.Enabled }
+    }
+    if ($scenario -in 'timeout','missing') {
+        $onTick.Invoke($timer,@([EventArgs]::Empty))
+    }
+    if ($scenario -like 'grant-*') {
+        $option=$form.Controls['AllowSessionSend']
+        $script:hasOption=$null -ne $option
+        $script:initiallyChecked=$script:hasOption -and $option.Checked
+        if ($scenario -eq 'grant-session') { $option.Checked=$true }
+        return [Windows.Forms.DialogResult]::OK
+    }
+    return [Windows.Forms.DialogResult]::Cancel
+}
+${hiddenPicker}
+$cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','grant-legacy','grant-default','grant-session','grant-invalid') {
+    $request=@{action='select';persona='fixture'}
+    if ($scenario -in 'grant-default','grant-session') { $request.offerSessionSend=$true }
+    if ($scenario -eq 'grant-invalid') { $request.offerSessionSend='true'; $request.sendMode='session' }
+    $script:scans=0; $script:activations=0
+    $script:canApprove=$false
+    [WxWindow]::foregroundRequests=0
+    [WxWindow]::shows=0; [WxWindow]::flashed=$false; [WxWindow]::blocked=$scenario -eq 'hidden'
+    $packet=& { ${dispatch} } | ConvertFrom-Json
+    @{ok=$packet.ok; error=$packet.error; taskbar=$script:taskbar; defaultButton=$script:defaultButton;
+      scans=$script:scans; flashed=[WxWindow]::flashed; shows=[WxWindow]::shows;
+      activations=$script:activations; foregroundRequests=[WxWindow]::foregroundRequests;
+      waitingText=$script:waitingText; waitingForWindow=$script:waitingForWindow; available=$script:available;
+      needsSelection=$script:needsSelection; canApprove=$script:canApprove; hasOption=$script:hasOption;
+      initiallyChecked=$script:initiallyChecked; sendMode=$packet.value.sendMode}
+}
+ConvertTo-Json -InputObject @($cases) -Compress
+`;
+    const bootstrap = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);' +
+        '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+    const shell = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const {execFileSync} = require('node:child_process');
+    const result = JSON.parse(execFileSync(shell, ['-NoProfile','-NonInteractive','-STA','-Command',bootstrap],
+        {input:probe, encoding:'utf8', timeout:15000, windowsHide:true}));
+    assert.match(result[0].error, /取消/);
+    assert.match(result[1].error, /超时/);
+    assert.match(result[2].error, /桌面.*授权窗口|授权窗口.*桌面/);
+    const late = result[3];
+    assert.equal(late.waitingForWindow, true, 'an empty first scan must leave the picker open and retryable');
+    assert.match(late.waitingText, /微信/);
+    assert.match(late.waitingText, /打开|显示|还原/);
+    assert.equal(late.scans, 3);
+    assert.equal(late.available, 2);
+    assert.equal(late.needsSelection, true);
+    assert.equal(late.canApprove, true);
+    assert.match(late.error, /取消/);
+    assert.equal(late.activations, 1);
+    assert.equal(late.foregroundRequests, 1);
+    assert.equal(late.shows, result[0].shows);
+    const missing = result[4];
+    assert.equal(missing.waitingForWindow, true);
+    assert.equal(missing.scans, 3);
+    assert.equal(missing.available, 0);
+    assert.equal(missing.canApprove, false);
+    assert.match(missing.error, /微信.*超时/);
+    assert.match(missing.error, /任务栏|系统托盘/);
+    const selections = result.slice(5);
+    for (const row of selections) assert.ok(row.ok, JSON.stringify(row));
+    assert.deepEqual(selections.map(row => row.hasOption), [false,true,true,false]);
+    assert.ok(selections.every(row => !row.initiallyChecked));
+    assert.deepEqual(selections.map(row => row.sendMode), [null,'confirm','session',null]);
+    for (const [index, response] of result.entries()) {
+        assert.equal(response.ok, index >= 5, response.error);
+        assert.equal(response.taskbar, true);
+        assert.equal(response.defaultButton, 'Cancel');
+        assert.equal(response.scans > 0, index !== 2);
+        assert.equal(response.flashed, index !== 2);
+    }
+});

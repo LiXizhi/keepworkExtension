@@ -15,3 +15,39 @@ test('legacy HTTP payloads remain accepted; unsupported features have additive c
  const ordinary=await send('/agent/messages',{requestId:'next',text:'still works'});assert.equal(ordinary.status,200);await ordinary.json();assert.equal(calls.length,2);
  const list=await fetch(url,{headers});assert.equal(list.status,200);assert.ok(Array.isArray((await list.json()).agents));
 });
+
+test('WeChat routes pass explicit desktop actions and retain the existing QR contract', async t => {
+    const actions = [];
+    const personas = {
+        read: () => ({id:'agent'}),
+        wechat: {
+            view: () => ({status:'未绑定', windowsConnectVersion:1}),
+            request: (owner, id, action, code, conversation, includeQr, sendGrantVersion) => {
+                actions.push({id, action, includeQr, sendGrantVersion});
+                return {status:'fixture'};
+            },
+        },
+    };
+    const server = http.createServer((req, res) =>
+        void handlePersonaHttp(req, res, new URL(req.url, 'http://localhost'), personas, {}));
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    const url = `http://127.0.0.1:${server.address().port}/agents/personas/agent/wechat`;
+    const headers = {Origin:'https://keepwork.com', 'X-Agent-Owner':'a'.repeat(48), 'Content-Type':'application/json'};
+    const info = await fetch(url, {headers});
+    assert.equal((await info.json()).windowsConnectVersion, 1);
+    const send = payload => fetch(url, {headers, method:'POST', body:JSON.stringify(payload)});
+    const payloads = [{action:'connect-windows'}, {action:'check-windows'}, {action:'confirm'},
+        {action:'login-status', includeQr:true}, {action:'unbind'}, {action:'revoke-windows-send'},
+        {action:'connect-windows',sendGrantVersion:1}, {action:'connect-windows',sendGrantVersion:'1',sendMode:'session'},
+        {action:'connect-windows',window:{sendMode:'session'}}, {action:'check-windows',sendGrantVersion:1,sendMode:'session'}];
+    for (const payload of payloads) {
+        const response = await send(payload);
+        assert.equal(response.status, 200, payload.action);
+        const sendGrantVersion = payload.action === 'connect-windows' && payload.sendGrantVersion === 1 ? 1 : undefined;
+        assert.deepEqual(actions.at(-1), {id:'agent',action:payload.action,includeQr:payload.includeQr === true,sendGrantVersion});
+    }
+    const unknown = await send({action:'future-windows-action'});
+    assert.equal(unknown.status, 400);
+    assert.equal(actions.length, payloads.length);
+});

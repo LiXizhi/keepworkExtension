@@ -1,5 +1,21 @@
 # Long-lived AIChat Agents
 
+### Connecting WeChat on Windows
+
+For an account that WeChat declines to sign in on the web, open the chat list in the signed-in Windows WeChat client. In the persona's WeChat panel, choose **连接 Windows 版微信**, select its main window and confirm in the local picker. **检查 Windows 微信** reads the visible conversation list on demand. Keep the list at the top for pinned previews or the first five visible conversations. The panel reports when the client cannot expose a preview through Windows accessibility.
+
+While the page shows the elapsed connection time, use **Alt+Tab** or the taskbar to find **Keepwork · 连接本机微信窗口**. Connecting or manually checking restores the selected window if minimized. You can retry after cancellation or timeout. If the page loses the reply, choose **重新检查** to retrieve the current binding.
+
+If the picker is empty, open WeChat from the taskbar or system tray and show its chat list. The picker searches again every 1.5 seconds until it finds a window or the request times out.
+
+The window grant belongs to the requesting persona for the lifetime of the local helper. After disconnecting, restarting the helper, or replacing the window, select the window again. Hourly monitoring uses the web connection.
+
+If the connected helper advertises `windowsSendVersion: 1`, enter `/微信 会话全名：正文` in that persona's chat. By default, review the recipient and message in the Windows prompt and choose **发送一次** for each message. The helper checks the open conversation or locates the exact visible entry in WeChat's conversation list. An existing draft that exactly matches the requested text can be sent as written. A different draft stays untouched. The helper reports whether a new matching message appeared and the editor cleared. If the result is uncertain, inspect the conversation before submitting another message.
+
+The native window picker offers an optional send grant when both client and helper support `windowsSendGrantVersion: 1`. The client includes `sendGrantVersion: 1` in `connect-windows` to request the choice. Only the user can grant it, by checking the option and confirming in the local picker. The default selection and older clients use per-message confirmation. The connected panel reads `windowsSendMode` from the helper. In `confirm` mode the native prompt appears for each message. In `session` mode the current persona can send the owner's explicitly addressed messages through the selected window for this connection. Choose **撤回直接发送授权** to call `revoke-windows-send` and restore per-message confirmation while keeping the window connected. Disconnecting, closing or replacing the selected window, or restarting the helper ends this grant. Selecting a window again starts with the default setting.
+
+Direct sending applies to a message the owner manually submits in the persona composer. When the persona snapshot advertises this capability, the composer includes `sendGrantVersion: 1` on `/messages`. Voice, desktop-pet and legacy requests retain per-message confirmation. An outbox retry reuses the original request ID and negotiation fields across client and helper updates.
+
 Circles supports independent organizations. The legacy `.aichat/circles/organization.json` remains `default`; additional organizations use `organization.<stable-id>.json` in the same directory. The service uses request-local organization selection, independent revisions, preview tickets and owner/brain/organization state. Incoming messages project only into their bound organization; assignments aggregate all organizations while role context remains group-specific. Background refresh enumerates all organizations; unassigned X- groups import only into the default organization. Cross-organization duplicate group bindings are rejected. The frontend and daemon must both be updated for organization creation.
 
 `src/core/personas.ts` owns local identity bindings, one durable transcript per Agent, bounded context, idempotent tasks and a daemon-owned daily scheduler. `src/mcp/personaHttp.ts` is mounted under the existing authenticated, Origin-checked `/agents` namespace. Native CLI sessions use a separate hashed internal owner so they never appear in ordinary AIChat session listings.

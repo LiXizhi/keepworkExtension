@@ -3,10 +3,14 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { Browser, chromium, Page } from 'playwright-core';
+import { Browser, chromium, errors, Page } from 'playwright-core';
+import { windowsWechat, WechatWindowAdapter, WechatWindowIdentity, WechatWindowSnapshot } from './wechatWindow';
 
 const HOUR = 60 * 60_000;
 const hosts = new Set(['wx.qq.com', 'wx2.qq.com', 'web.wechat.com', 'web2.wechat.com']);
+const accountSelector = '.header .nickname .display_name, .header .nickname [ng-bind-html="account.NickName" i]';
+const qrSelector = '.qrcode img.img';
+type LoginPage = { status: string; name?: string; qr?: string };
 type Preview = { name: string; preview: string; time: string; pinned: boolean };
 type Binding = { owner: string; id: string; enabled: boolean; next: number; last?: number;
     profileId?: string; account?: string; status: string; rows: Preview[] };
@@ -49,6 +53,45 @@ export async function firstScreen(page: Page, openName?:string, send=false): Pro
 
 const root = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(),'.local','share'),'WechatWebGroups');
 
+async function readLoginPage(page:Page, includeQr:boolean):Promise<LoginPage> {
+    // Keep observing the same page through the phone confirmation and the provider redirect.
+    const state = await page.waitForFunction(({accountSelector,qrSelector,includeQr}) => {
+        const visible = (el:Element) => {
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+        };
+        const find = (selector:string) => Array.from(document.querySelectorAll<HTMLElement>(selector)).find(visible);
+        if (location.pathname === '/cgi-bin/mmwebwx-bin/webwxnewloginpage') {
+            const ret = document.querySelector('error > ret')?.textContent?.trim();
+            const notice = find('.msg')?.innerText.trim();
+            if (ret === '1203' || (notice && /不支持.{0,8}网页版微信|暂.{0,4}无法.{0,8}网页版微信|web wechat.{0,30}(?:unavailable|not supported)/i.test(notice)))
+                return {status:'微信暂不支持此账号登录网页版，请使用微信客户端'};
+            if ((ret && ret !== '0') || (notice && /拒绝|失败|限制|异常|无法|暂不支持|禁止|denied|failed|blocked/i.test(notice)))
+                return {status:'微信未允许本次网页登录，请查看手机提示后重试'};
+        }
+        const name = find(accountSelector)?.innerText.trim();
+        if (name) return {status:'已连接',name};
+        const qrPanel = find('.qrcode');
+        if (qrPanel && /二维码.{0,8}(?:失效|过期)|QR code.{0,16}expired/i.test(qrPanel.innerText))
+            return {status:'二维码已过期'};
+        if (find('.login_box .avatar')) return {status:'等待手机确认'};
+        const img = find(qrSelector) as HTMLImageElement | undefined;
+        if (qrPanel && (!includeQr || (img && img.naturalWidth > 100))) return {status:'等待扫码'};
+        return false;
+    }, {accountSelector,qrSelector,includeQr}, {timeout:includeQr ? 8000 : 2000}).then(handle => handle.jsonValue()).catch(error => {
+        if (error instanceof errors.TimeoutError) return {status:'正在登录'};
+        throw error;
+    });
+    if (!state || state.status !== '等待扫码' || !includeQr) return state || {status:'正在登录'};
+    try {
+        const png = await page.locator(qrSelector).filter({visible:true}).first().screenshot({timeout:2000});
+        return {...state,qr:'data:image/png;base64,' + png.toString('base64')};
+    } catch (error) {
+        // Scanning can remove the image between observation and capture.
+        if (error instanceof errors.TimeoutError) return readLoginPage(page,false);
+        throw error;
+    }
+}
 
 async function attach(profile:string): Promise<Browser | undefined> {
     try {
@@ -115,29 +158,48 @@ function confirmLocalUnbind(personaId:string):Promise<boolean>{
 
 export class PersonaWechat {
     private binding?:Binding;
+    // A native window grant belongs to this process and never becomes a browser login.
+    private desktop?:{owner:string;id:string;window:WechatWindowIdentity;state:WechatWindowSnapshot;checked:number};
+    private checkingWindow?:{owner:string;id:string};
+    private sessionSend?:AbortController;
     private busy=false;
     private file:string;
     private pairing:string;
     private awaitingLocalApproval=false;
     constructor(home:string, private change:(owner:string)=>void, private withTab=withWechatTab,
-        private approveUnbind:((personaId:string)=>Promise<boolean>)|undefined=process.platform==='win32' ? confirmLocalUnbind : undefined) {
+        private approveUnbind:((personaId:string)=>Promise<boolean>)|undefined=process.platform==='win32' ? confirmLocalUnbind : undefined,
+        private windows:WechatWindowAdapter|null|undefined=windowsWechat) {
         this.file=path.join(home,'wechat-binding.json');
         this.pairing=path.join(home,'wechat-pairing.txt');
         if(fs.existsSync(this.file)) this.binding=JSON.parse(fs.readFileSync(this.file,'utf8'));
     }
     trayStatus() {
+        if(this.desktop)return this.desktop.state.status==='已连接' ? 'verified' : 'attention';
         const binding = this.binding;
         if (!binding) return 'unbound';
-        if (binding.status === '等待扫码') return 'qr';
+        if (['等待扫码','等待手机确认','正在登录'].includes(binding.status)) return 'qr';
         if (binding.status === '已连接') return binding.enabled ? 'monitoring' : 'verified';
         if (binding.status === '已绑定' || binding.status === '未绑定') return 'idle';
         return 'attention';
     }
     view(owner:string,id:string) {
         const b=this.binding;
-        if(!b || b.owner!==owner || b.id!==id) return {enabled:false,status:b?'本机微信已绑定其他分身':'未绑定',localUnbindVersion:b && this.approveUnbind ? 1 : undefined,qrConnectVersion:1,conversationViewVersion:1,manualCheckVersion:1,machine:os.hostname()};
+        const binding=this.desktop ?? b;
+        const web={qrConnectVersion:1,conversationViewVersion:1,manualCheckVersion:1,machine:os.hostname()};
+        if(binding && (binding.owner!==owner || binding.id!==id))
+            return {...web,enabled:false,status:'本机微信已绑定其他分身',localUnbindVersion:this.approveUnbind ? 1 : undefined};
+        const windowsConnectVersion=this.windows && !b?.account && !b?.enabled ? 1 : undefined;
+        const windowsSendGrantVersion=windowsConnectVersion && this.windows?.send && this.windows.sendGrantVersion===1 ? 1 : undefined;
+        if(this.desktop){
+            const {state,checked,window}=this.desktop;
+            return {machine:web.machine,enabled:false,connectionMode:'windows',windowsConnectVersion,windowsSendGrantVersion,
+                windowsSendMode:windowsSendGrantVersion && !state.expired ? window.sendMode ?? 'confirm' : undefined,
+                windowsSendVersion:this.windows?.send && state.status==='已连接' && !state.expired ? 1 : undefined,
+                status:state.status,rows:state.status==='已连接' ? state.rows : undefined,windowsNotice:state.notice,last:state.rows ? checked : undefined};
+        }
+        if(!b)return {...web,windowsConnectVersion,windowsSendGrantVersion,enabled:false,status:'未绑定'};
         const {owner:_,id:__,profileId:___,...state}=b;
-        return {...state,qrConnectVersion:1,conversationViewVersion:1,manualCheckVersion:1,machine:os.hostname()};
+        return {...web,...state,windowsConnectVersion,windowsSendGrantVersion};
     }
     private save() {
         if(!this.binding)return;
@@ -146,6 +208,11 @@ export class PersonaWechat {
         this.change(this.binding.owner);
     }
     remove(owner:string,id:string) {
+        if(this.checkingWindow?.owner===owner && this.checkingWindow.id===id)this.checkingWindow=undefined;
+        if(this.desktop?.owner===owner && this.desktop.id===id){
+            this.desktop=undefined;
+            this.sessionSend?.abort();
+        }
         if(this.binding?.owner!==owner || this.binding.id!==id)return;
         fs.rmSync(this.file,{force:true});
         this.binding=undefined;
@@ -154,14 +221,33 @@ export class PersonaWechat {
         if(this.binding?.enabled && this.binding.next<=now && !this.busy)
             void this.request(this.binding.owner,this.binding.id,'poll').catch(()=>{});
     }
-    async send(owner:string,id:string,recipient:string,text:string,signal:AbortSignal){
+    async send(owner:string,id:string,recipient:string,text:string,signal:AbortSignal,sendGrantVersion?:number){
+        signal.throwIfAborted();
+        const desktop=this.desktop;
+        if(desktop){
+            if(desktop.owner!==owner || desktop.id!==id)throw Error('请在该分身的微信面板连接账号');
+            if(!this.windows?.send)throw Error('当前本机助手仅支持手动读取 Windows 微信窗口');
+            if(desktop.state.expired || desktop.state.status!=='已连接')throw Error('请先在微信面板确认已连接所选窗口');
+            if(!recipient.trim() || !text.trim())throw Error('请提供完整的微信会话名称和消息正文');
+            if(this.busy)throw Error('微信正在处理其他请求，请稍后重试');
+            // Old clients promise a confirmation for every message, even if another tab granted session sends.
+            const window=desktop.window.sendMode==='session' && sendGrantVersion!==1
+                ? {...desktop.window,sendMode:'confirm' as const} : desktop.window;
+            const sessionSend=window.sendMode==='session' ? new AbortController() : undefined;
+            this.sessionSend=sessionSend;
+            this.busy=true;
+            try{
+                const sendSignal=sessionSend ? AbortSignal.any([signal,sessionSend.signal]) : signal;
+                return await this.windows.send(window,recipient,text,sendSignal);
+            }finally{this.sessionSend=undefined;this.busy=false;}
+        }
         const b=this.binding;
         if(!b || b.owner!==owner || b.id!==id || !b.account)throw Error('请在该分身的微信面板连接账号');
         if(this.busy)throw Error('微信正在处理其他请求，请稍后重试');
         this.busy=true;
         try{
             return await this.withTab(async page=>{
-                const account=page.locator('.header .nickname .display_name:visible');
+                const account=page.locator(accountSelector).filter({visible:true}).first();
                 if((await account.textContent({timeout:4000}).catch(()=>''))?.trim()!==b.account)throw Error('微信登录已失效或账号已切换，请检查微信面板');
                 signal.throwIfAborted();
                 await firstScreen(page,recipient,true);
@@ -192,21 +278,72 @@ export class PersonaWechat {
             },b.profileId);
         }finally{this.busy=false;}
     }
-    async request(owner:string,id:string,action:string,code?:string,conversation?:string) {
+    private async windowsRequest(owner:string,id:string,select:boolean,sendGrantVersion?:number) {
+        const adapter=this.windows;
+        const current=this.desktop;
+        if(!adapter || this.view(owner,id).windowsConnectVersion!==1 || (!select && !current))
+            throw Error('当前分身不能访问此 Windows 微信窗口');
+        if(!select && current?.state.expired)return this.view(owner,id);
+        const operation={owner,id};
+        this.checkingWindow=operation;
+        this.busy=true;
+        try{
+            let window:WechatWindowIdentity;
+            if(select){
+                const offerSessionSend=sendGrantVersion===1 && adapter.sendGrantVersion===1 && !!adapter.send;
+                window=await adapter.select(id,offerSessionSend);
+                if(!offerSessionSend && window.sendMode==='session')window={...window,sendMode:'confirm'};
+            }else window=current!.window;
+            if(this.checkingWindow!==operation)throw Error('分身已更改，请重新连接');
+            let state:WechatWindowSnapshot;
+            try{state=await adapter.read(window);}
+            catch{state={status:'暂时无法读取所选 Windows 微信窗口，请打开微信主窗口后重新检查'};}
+            if(this.checkingWindow!==operation)throw Error('分身已更改，请重新连接');
+            if(this.binding){
+                // Only an unverified, disabled QR binding can have reached the native picker.
+                fs.rmSync(this.file,{force:true});
+                this.binding=undefined;
+            }
+            if(state.expired && window.sendMode==='session')window={...window,sendMode:'confirm'};
+            this.desktop={owner,id,window,state,checked:Date.now()};
+            this.change(owner);
+            return this.view(owner,id);
+        }finally{this.busy=false;this.checkingWindow=undefined;}
+    }
+    async request(owner:string,id:string,action:string,code?:string,conversation?:string,includeQr=false,sendGrantVersion?:number) {
+        if(action==='revoke-windows-send'){
+            const desktop=this.desktop;
+            if(!desktop || desktop.id!==id || desktop.owner!==owner || this.windows?.sendGrantVersion!==1)
+                throw Error('当前分身没有可管理的 Windows 微信发送授权');
+            // A read or re-selection already in progress cannot restore a withdrawn grant.
+            this.checkingWindow=undefined;
+            this.desktop={...desktop,window:{...desktop.window,sendMode:'confirm'}};
+            this.sessionSend?.abort();
+            this.change(owner);
+            return this.view(owner,id);
+        }
         if(this.busy)throw Error('微信正在读取，请稍后再试');
         if(action==='request-local-unbind'){
-            const binding=this.binding;
+            const binding=this.desktop ?? this.binding;
             if(!this.approveUnbind || !binding || (binding.owner===owner && binding.id===id))throw Error('当前绑定无法通过本机确认解除，请刷新状态');
             if(this.awaitingLocalApproval)throw Error('本机已有解绑确认窗口，请先处理');
             this.awaitingLocalApproval=true;
             try{
                 if(!await this.approveUnbind(id))throw Error('本机未确认解绑，原绑定已保留');
-                if(this.binding!==binding || this.busy)throw Error('微信正在使用或绑定已变化，请刷新后重试');
+                if((this.desktop ?? this.binding)!==binding || this.busy)throw Error('微信正在使用或绑定已变化，请刷新后重试');
                 this.remove(binding.owner,binding.id);
                 this.change(binding.owner);
                 if(owner!==binding.owner)this.change(owner);
                 return this.view(owner,id);
             }finally{this.awaitingLocalApproval=false;}
+        }
+        if(action==='connect-windows' || action==='check-windows')return this.windowsRequest(owner,id,action==='connect-windows',sendGrantVersion);
+        if(this.desktop){
+            if(this.desktop.owner!==owner || this.desktop.id!==id)throw Error('当前分身未绑定本机微信');
+            if(action==='unbind'){
+                this.remove(owner,id);this.change(owner);
+            }else if(action!=='login-status' && action!=='stop')throw Error('Windows 微信窗口仅支持手动检查和断开连接');
+            return this.view(owner,id);
         }
         // A fresh QR pairs a new browser profile. Access to the existing signed-in profile still requires local pairing.
         const fresh=!this.binding && action==='connect';
@@ -224,6 +361,7 @@ export class PersonaWechat {
         if(action==='unbind' && !b.enabled){this.remove(owner,id);this.change(owner);return this.view(owner,id);}
         if(action==='stop'){b.enabled=false;this.save();return this.view(owner,id);}
         if(action==='start' && b.enabled)return this.view(owner,id);
+        const previous=JSON.stringify(b);
         if(action==='start')b.enabled=true;
         else if(!['qr','poll','confirm','check','login-status','conversation'].includes(action) || (action==='poll' && !b.enabled))throw Error('微信操作不可用');
         const scheduled=action==='poll' || action==='start';
@@ -233,25 +371,19 @@ export class PersonaWechat {
         this.busy=true;
         try {
             const qr=await this.withTab(async page=>{
-                const account=page.locator('.header .nickname .display_name:visible');
+                const account=page.locator(accountSelector).filter({visible:true}).first();
                 // An expired session may show a kick-off notice instead of the QR panel.
                 if(action==='qr' && !(await account.count())) {
                     await page.goto('https://wx.qq.com/',{waitUntil:'domcontentloaded',timeout:15000});
                 }
-                await account.or(page.locator('.qrcode:visible')).first().waitFor({timeout:10000});
-                if(!await account.count()){
-                    b.status='等待扫码';
-                    if(action==='qr' || action==='check'){
-                        if(action==='check')await page.reload({waitUntil:'domcontentloaded',timeout:15000});
-                        const img=page.locator('.qrcode img.img:visible').first();
-                        await page.waitForFunction(()=>Array.from(document.querySelectorAll<HTMLImageElement>('.qrcode img.img')).some(i=>i.offsetWidth && i.naturalWidth>100),undefined,{timeout:8000});
-                        return 'data:image/png;base64,'+(await img.screenshot({timeout:3000})).toString('base64');
-                    }
-                    return;
+                const login=await readLoginPage(page,action==='qr' || action==='check' || (action==='login-status' && includeQr));
+                if(!login.name){b.status=login.status;return login.qr;}
+                const name=login.name;
+                if(b.account && b.account!==name)throw Error('微信账号与绑定账号不一致');
+                const verifying=action==='login-status' || action==='confirm';
+                if(action==='qr' || (verifying && !await page.locator('.chat_list.scroll-content:visible').count())){
+                    b.status='已连接';b.account=name;return;
                 }
-                const name=(await account.innerText()).trim();
-                if(!name || (b.account && b.account!==name))throw Error('微信账号与绑定账号不一致');
-                if(action==='qr'){b.status='已连接';b.account=name;return;}
                 if(action==='conversation' && conversation){
                     await firstScreen(page,conversation);
                     const title=page.locator('.box_hd .title_name:visible');
@@ -273,12 +405,20 @@ export class PersonaWechat {
                 b.rows=rows;b.account=name;b.last=Date.now();b.status='已连接';
             },b.profileId);
             if(fresh){
-                if(!qr && !b.account)throw Error('未取得微信登录二维码，请重试');
+                if(!qr && !b.account)throw Error(['正在登录','等待扫码'].includes(b.status) ? '未取得微信登录二维码，请重试' : b.status);
                 this.binding=b;
             }
             if(scheduled)b.next=Date.now()+HOUR;
             return {...this.view(owner,id),qr,conversation:opened};
-        } catch(error){if(scheduled)b.next=Date.now()+HOUR;if(action!=='conversation')b.status=(error as Error).message.split('\n')[0].slice(0,180);throw error;}
-        finally {this.busy=false;if(this.binding===b)this.save();}
+        } catch(error){
+            if(scheduled)b.next=Date.now()+HOUR;
+            if(error instanceof errors.TimeoutError || (error as Error).message.startsWith('page.goto:'))
+                error=Error('微信网页暂时未响应，请稍后重新检查');
+            if(action!=='conversation')b.status=(error as Error).message.split('\n')[0].slice(0,180);
+            throw error;
+        } finally {
+            this.busy=false;
+            if(this.binding===b && (fresh || JSON.stringify(b)!==previous))this.save();
+        }
     }
 }

@@ -1,0 +1,329 @@
+import { wechatWindowSend } from './wechatWindowSend';
+
+// Embedded so all three Node daemon packages ship the same Windows helper.
+export const wechatWindowScript = String.raw`
+param($request)
+$ErrorActionPreference = 'Stop'
+# A daemon launched from pwsh can inherit the PowerShell 7 module search path.
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+Add-Type -AssemblyName System.Windows.Forms, UIAutomationClient, UIAutomationTypes
+Add-Type @'
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class WxWindow {
+  [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
+  delegate bool EnumProc(IntPtr h, IntPtr data);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr data);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, int flags);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int max);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPhysicalPoint(Point p);
+  [DllImport("user32.dll")] static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] static extern bool PhysicalToLogicalPointForPerMonitorDPI(IntPtr h, ref Point p);
+  [DllImport("user32.dll")] static extern bool PhysicalToLogicalPoint(IntPtr h, ref Point p);
+  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref Point p);
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect r);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint message,IntPtr buttons,IntPtr coords,uint flags,uint timeout,out UIntPtr result);
+  [DllImport("user32.dll")] public static extern bool FlashWindow(IntPtr h, bool invert);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  public static string ClassName(IntPtr h) {
+    var text = new StringBuilder(256); GetClassName(h, text, text.Capacity); return text.ToString();
+  }
+  public static bool OwnsMainHandle(IntPtr h, int pid) {
+    int actual; GetWindowThreadProcessId(h, out actual);
+    return h != IntPtr.Zero && actual == pid && GetAncestor(h, 2) == h && GetWindow(h, 4) == IntPtr.Zero;
+  }
+  static bool HitMatches(IntPtr main, int pid, Point physical, IntPtr hit) {
+    int actual;
+    return hit != IntPtr.Zero && GetForegroundWindow() == main && OwnsMainHandle(main, pid) &&
+      IsWindowEnabled(main) && GetAncestor(hit, 2) == main && WindowFromPhysicalPoint(physical) == hit &&
+      GetWindowThreadProcessId(hit, out actual) != 0 && actual == pid && IsWindowEnabled(hit);
+  }
+  static bool MouseMessage(IntPtr h,uint msg,int buttons,IntPtr coords) {
+    UIntPtr result;
+    return SendMessageTimeout(h,msg,new IntPtr(buttons),coords,0x23,1200,out result) != IntPtr.Zero;
+  }
+  // -1: no button press; 0: dispatch outcome unknown; 1: down and up delivered once to the same HWND.
+  public static int ClickVerifiedClient(IntPtr main,int pid,int physicalX,int physicalY) {
+    Point screen = new Point { X=physicalX, Y=physicalY };
+    IntPtr hit=WindowFromPhysicalPoint(screen), previousDpi=IntPtr.Zero;
+    bool pressed=false;
+    try {
+      if (!HitMatches(main,pid,screen,hit)) return -1;
+      Point client=screen;
+      try {
+        previousDpi=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hit));
+        if (previousDpi == IntPtr.Zero || !PhysicalToLogicalPointForPerMonitorDPI(hit,ref client)) return -1;
+      } catch (EntryPointNotFoundException) {
+        if (!PhysicalToLogicalPoint(hit,ref client)) return -1;
+      }
+      Rect bounds;
+      if (!ScreenToClient(hit,ref client) || !GetClientRect(hit,out bounds) ||
+          client.X < 0 || client.Y < 0 || client.X >= bounds.Right || client.Y >= bounds.Bottom ||
+          client.X > 32767 || client.Y > 32767) return -1;
+      IntPtr coords=new IntPtr((client.Y << 16) | client.X);
+      if (!MouseMessage(hit,0x0200,0,coords) || !HitMatches(main,pid,screen,hit)) return -1;
+      pressed=true;
+      if (!MouseMessage(hit,0x0201,1,coords)) return 0;
+      if (!HitMatches(main,pid,screen,hit)) { MouseMessage(hit,0x001F,0,IntPtr.Zero); return 0; }
+      return MouseMessage(hit,0x0202,0,coords) ? 1 : 0;
+    } catch { return pressed ? 0 : -1; }
+    finally { if (previousDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(previousDpi); }
+  }
+  public static IntPtr[] VisibleHandles(int pid) {
+    var windows = new List<IntPtr>();
+    EnumWindows((h, unused) => { if (IsWindowVisible(h) && OwnsMainHandle(h, pid)) windows.Add(h); return true; }, IntPtr.Zero);
+    return windows.ToArray();
+  }
+}
+'@
+[void][WxWindow]::SetProcessDPIAware()
+$validSignatures = @{}
+function Is-Official($proc) {
+    if (!$proc -or $proc.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { return $false }
+    $exe = $proc.Path
+    if (!$exe -or [IO.Path]::GetFileName($exe) -notin 'Weixin.exe','WeChat.exe') { return $false }
+    if (!$validSignatures.ContainsKey($exe)) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $exe
+        $publisher = if ($signature.SignerCertificate) { $signature.SignerCertificate.GetNameInfo('SimpleName', $false) }
+        $validSignatures[$exe] = $signature.Status -eq 'Valid' -and $publisher -in @(
+            'Tencent Technology (Shenzhen) Company Limited', 'Tencent Technology (Shenzhen) Co., Ltd.',
+            'Shenzhen Tencent Computer Systems Company Limited', '腾讯科技（深圳）有限公司', '深圳市腾讯计算机系统有限公司'
+        )
+    }
+    return $validSignatures[$exe]
+}
+function Get-Identity($proc, [IntPtr]$handle) {
+    return @{pid=$proc.Id; started=[string]$proc.StartTime.ToUniversalTime().Ticks; hwnd=[string]$handle.ToInt64()}
+}
+function Resolve-Grant($grant) {
+    if (!$grant -or [string]$grant.hwnd -notmatch '^\d{1,19}$') { return }
+    $proc = Get-Process -Id ([int]$grant.pid) -ErrorAction SilentlyContinue
+    if (!(Is-Official $proc) -or [string]$proc.StartTime.ToUniversalTime().Ticks -ne $grant.started) { return }
+    $handle = [IntPtr]([long]$grant.hwnd)
+    if ([WxWindow]::OwnsMainHandle($handle, $proc.Id)) { return $handle }
+}
+function Get-Candidates {
+    foreach ($proc in @(Get-Process -Name Weixin,WeChat -ErrorAction SilentlyContinue)) {
+        foreach ($handle in [WxWindow]::VisibleHandles($proc.Id)) {
+            $className = [WxWindow]::ClassName($handle)
+            if ($className -notin 'WeChatMainWndForPC','WeChatLoginWndForPC','mmui::MainWindow','mmui::LoginWindow') {
+                if ($className -notmatch '^Qt\d+QWindow' -or $handle -ne $proc.MainWindowHandle) { continue }
+            }
+            if (Is-Official $proc) { Get-Identity $proc $handle }
+        }
+    }
+}
+function Select-Grant($persona, $offerSessionSend) {
+    $form = New-Object Windows.Forms.Form -Property @{
+        Text='Keepwork · 连接本机微信窗口'; Width=520; Height=280; StartPosition='CenterScreen'
+        TopMost=$true; ShowInTaskbar=$true; MaximizeBox=$false; MinimizeBox=$false; FormBorderStyle='FixedDialog'
+    }
+    $timer = New-Object Windows.Forms.Timer -Property @{Interval=110000}
+    $scanTimer = New-Object Windows.Forms.Timer -Property @{Interval=100}
+    $selection = @{choices=@(); failure=$null; shown=$false}
+    try {
+        $label = New-Object Windows.Forms.Label -Property @{Left=18;Top=18;Width=469;Height=88;UseMnemonic=$false}
+        $label.Text = '正在查找本机微信窗口并验证应用签名…'
+        $box = New-Object Windows.Forms.ComboBox -Property @{Left=20;Top=108;Width=457;DropDownStyle='DropDownList'}
+        $allow = New-Object Windows.Forms.Button -Property @{Left=258;Top=164;Width=105;Height=34;Text='同意读取';DialogResult='OK';Enabled=$false}
+        $cancel = New-Object Windows.Forms.Button -Property @{Left=372;Top=164;Width=105;Height=34;Text='取消';DialogResult='Cancel'}
+        $box.add_SelectedIndexChanged({$allow.Enabled = $box.SelectedIndex -ge 0})
+        $form.Controls.AddRange(@($label,$box,$allow,$cancel))
+        if ([object]::Equals($offerSessionSend,$true)) {
+            $form.Height=345; $allow.Top=226; $cancel.Top=226
+            $sendOption=New-Object Windows.Forms.CheckBox -Property @{
+                Name='AllowSessionSend';Left=20;Top=146;Width=457;Height=26
+                Text='本次连接免逐条确认';Checked=$false;UseMnemonic=$false
+            }
+            $details=New-Object Windows.Forms.Label -Property @{
+                Left=40;Top=175;Width=437;Height=45;UseMnemonic=$false
+                Text='勾选后，分身可按你输入的收件人和正文直接发微信消息。断开连接、微信窗口关闭或助手重启后失效。'
+            }
+            $sendOption.add_CheckedChanged({
+                $allow.Text=if ($sendOption.Checked) { '授权读取和发送' } else { '同意读取' }
+            })
+            $form.Controls.AddRange(@($sendOption,$details))
+        }
+        $form.CancelButton=$cancel; $form.AcceptButton=$cancel
+        $scanTimer.add_Tick({
+            $scanTimer.Stop()
+            try {
+                # windowsHide can apply SW_HIDE to the first top-level window despite ShowDialog.
+                # Explicitly show this HWND once the modal message loop has started.
+                if (!$selection.shown) {
+                    $handle = $form.Handle
+                    [void][WxWindow]::ShowWindow($handle,5)
+                    if (![WxWindow]::IsWindowVisible($handle)) { [void][WxWindow]::ShowWindow($handle,5) }
+                    if (![WxWindow]::IsWindowVisible($handle)) { throw 'hidden' }
+                    $form.Activate()
+                    if (![WxWindow]::SetForegroundWindow($handle)) { [void][WxWindow]::FlashWindow($handle,$true) }
+                    $form.Refresh()
+                    $selection.shown=$true
+                }
+                $selection.choices = @(Get-Candidates)
+                if (!$selection.choices.Count) {
+                    $label.Text = '正在等待可选择的官方微信主窗口。请从任务栏或系统托盘打开微信，切到聊天列表。这里会自动重新查找。'
+                    $scanTimer.Interval=1500
+                    $scanTimer.Start()
+                    return
+                }
+                foreach ($choice in $selection.choices) {
+                    [void]$box.Items.Add(('微信  ·  进程 {0}  ·  窗口 {1}' -f $choice.pid,$choice.hwnd))
+                }
+                if ($selection.choices.Count -eq 1) { $box.SelectedIndex=0 }
+                $label.Text = '分身「' + $persona + '」申请在连接或手动检查时读取所选微信主窗口中可见的会话名称、摘要和时间。最小化的窗口会还原。断开连接、微信窗口关闭或助手重启后授权失效。请选择要授权的窗口。'
+            } catch {
+                $selection.failure = $_.Exception.Message
+                $form.Close()
+            }
+        })
+        $timer.add_Tick({$form.Tag='timeout'; $form.Close()})
+        $scanTimer.Start(); $timer.Start()
+        $response = $form.ShowDialog()
+        if ($selection.failure) { throw $selection.failure }
+        if ($form.Tag -eq 'timeout') {
+            if (!$selection.choices.Count) { throw 'no-window' }
+            throw 'timeout'
+        }
+        if ($response -ne 'OK' -or $box.SelectedIndex -lt 0) { throw 'denied' }
+        $grant = $selection.choices[$box.SelectedIndex]
+        if (!(Resolve-Grant $grant)) { throw 'gone' }
+        if ([object]::Equals($offerSessionSend,$true)) {
+            $grant.sendMode=if ($sendOption.Checked) { 'session' } else { 'confirm' }
+        }
+        return $grant
+    } finally { $scanTimer.Dispose(); $timer.Dispose(); $form.Dispose() }
+}
+function Property-Is($property, $value) {
+    return [Windows.Automation.PropertyCondition]::new($property,$value)
+}
+function Find-SessionList($root) {
+    $ae = [Windows.Automation.AutomationElement]
+    foreach ($id in 'session_list','SessionList','SessionListView') {
+        $list = $root.FindFirst('Descendants',(Property-Is $ae::AutomationIdProperty $id))
+        if ($list -and !$list.Current.IsOffscreen) { return $list }
+    }
+    foreach ($className in 'mmui::ChatSessionList','mmui::SessionListView') {
+        $list = $root.FindFirst('Descendants',(Property-Is $ae::ClassNameProperty $className))
+        if ($list -and !$list.Current.IsOffscreen) { return $list }
+    }
+    foreach ($name in '会话','会话列表','聊天','Chats','Conversations') {
+        $condition = [Windows.Automation.AndCondition]::new(
+            (Property-Is $ae::ControlTypeProperty ([Windows.Automation.ControlType]::List)),
+            (Property-Is $ae::NameProperty $name))
+        $list = $root.FindFirst('Descendants',$condition)
+        if ($list -and !$list.Current.IsOffscreen) { return $list }
+    }
+}
+function Read-Row($item) {
+    # The row's accessible label belongs to the session list, never to the chat transcript.
+    $name=''; $preview=''; $time=''; $pinned=$false
+    foreach ($line in ([string]$item.Current.Name -split '\r?\n')) {
+        $line=$line.Trim()
+        if (!$line) { continue }
+        if ($line -match '^(?:置顶(?:聊天)?|Pinned(?: chat)?)$') { $pinned=$true; continue }
+        if (!$name) { $name=$line; continue }
+        if (!$time -and $line -match '^(?:\d{1,2}:\d{2}|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,4}[-/.月]\d{1,2}(?:[-/.]\d{1,2}|日)?)(?:\s+\d{1,2}:\d{2})?$') {
+            $time=$line; continue
+        }
+        if (!$preview) { $preview=$line }
+    }
+    if (!$name) { return }
+    return @{name=$name.Substring(0,[Math]::Min(200,$name.Length));preview=$preview.Substring(0,[Math]::Min(500,$preview.Length));time=$time;pinned=$pinned}
+}
+function Read-Window($grant) {
+    $handle=Resolve-Grant $grant
+    if (!$handle) { return @{status='微信窗口已关闭或更换，请重新选择窗口';expired=$true} }
+    if ([WxWindow]::IsIconic($handle)) {
+        [void][WxWindow]::ShowWindowAsync($handle,9) # SW_RESTORE, only after consent.
+        for ($i=0; $i -lt 15 -and [WxWindow]::IsIconic($handle); $i++) { Start-Sleep -Milliseconds 100 }
+    }
+    if (![WxWindow]::IsWindowVisible($handle) -or [WxWindow]::IsIconic($handle)) { return @{status='请先打开并还原已授权的微信主窗口'} }
+    # Qt may populate its accessibility tree shortly after the picker closes or the window is restored.
+    $readyBy=[DateTime]::UtcNow.AddSeconds(3)
+    do {
+        if (!(Resolve-Grant $grant)) { return @{status='微信窗口已关闭或更换，请重新选择窗口';expired=$true} }
+        $root=[Windows.Automation.AutomationElement]::FromHandle($handle)
+        if (!$root -or $root.Current.ProcessId -ne $grant.pid) { return @{status='微信窗口暂时不可读取'} }
+        if ($root.Current.ClassName -in 'WeChatLoginWndForPC','mmui::LoginWindow' -or [WxWindow]::ClassName($handle) -eq 'WeChatLoginWndForPC') {
+            return @{status='请在本机微信客户端登录，再重新选择主窗口';expired=$true}
+        }
+        $list=Find-SessionList $root
+        if ($list) { break }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $readyBy)
+    if (!$list -or $list.Current.ProcessId -ne $grant.pid) {
+        return @{status='未能读取会话列表，请在微信主窗口打开聊天页；当前版本可能未提供无障碍会话信息'}
+    }
+    $scroll=$null
+    if ($list.TryGetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern,[ref]$scroll) -and $scroll.Current.VerticalScrollPercent -gt 0.1) {
+        return @{status='已连接';notice='请将本机微信会话列表滚动到顶部后再检查，本次没有读取摘要。'}
+    }
+    $area=$list.Current.BoundingRectangle
+    $ui=[Windows.Automation.AutomationElement]
+    $candidate=[Windows.Automation.OrCondition]::new([Windows.Automation.Condition[]]@(
+        (Property-Is $ui::ControlTypeProperty ([Windows.Automation.ControlType]::ListItem)),
+        (Property-Is $ui::ClassNameProperty 'mmui::ChatSessionItem'),
+        (Property-Is $ui::ClassNameProperty 'mmui::ChatSessionItemView')
+    ))
+    $items=$list.FindAll('Descendants',$candidate)
+    $rows=@()
+    foreach ($item in $items) {
+        if ($item.Current.IsOffscreen -or $item.Current.ProcessId -ne $grant.pid) { continue }
+        $bounds=$item.Current.BoundingRectangle
+        if ($bounds.Height -le 0 -or $bounds.Width -le 0 -or $bounds.Top -lt ($area.Top-1) -or $bounds.Bottom -gt ($area.Bottom+1) -or $bounds.Right -le $area.Left -or $bounds.Left -ge $area.Right) { continue }
+        $row=Read-Row $item
+        if ($row) { $rows+= $row }
+    }
+    if (!(Resolve-Grant $grant)) { return @{status='微信窗口已关闭或更换，请重新选择窗口';expired=$true} }
+    if (!$rows.Count) { return @{status='已连接';notice='已识别微信会话列表，当前没有可读取的可见会话条目。'} }
+    $pinned=@($rows | Where-Object pinned)
+    if (!$pinned.Count) { $pinned=@($rows | Select-Object -First 5) }
+    $result=@{status='已连接';rows=$pinned}
+    if (!($pinned | Where-Object preview)) { $result.notice='本次读取到会话名称，微信窗口没有提供可单独识别的预览文本。' }
+    return $result
+}
+${wechatWindowSend}
+try {
+    if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend }
+    elseif ($request.action -eq 'read') { $value=Read-Window $request.window }
+    elseif ($request.action -eq 'send') { $value=Send-WindowMessage $request }
+    else { throw 'unknown' }
+    @{ok=$true;value=$value} | ConvertTo-Json -Depth 5 -Compress
+} catch {
+    $message=switch ($_.Exception.Message) {
+        'no-window' { '等待微信主窗口超时，请从任务栏或系统托盘打开微信聊天列表后重新连接' }
+        'denied' { '已取消本机微信窗口授权' }
+        'timeout' { '等待本机微信窗口授权超时，请重新点击连接' }
+        'hidden' { '无法在当前桌面显示授权窗口，请在微信所在的桌面启动本机助手后重试' }
+        'gone' { '微信窗口已关闭或更换，请重新选择窗口' }
+        'send-denied' { '已取消本条微信消息的发送' }
+        'send-timeout' { '本条微信消息的本机确认已超时，未发送' }
+        'send-invalid' { '收件人或正文无效，未发送' }
+        'send-target' { '请在已授权的微信主窗口打开指定联系人的单聊，再发起发送；当前聊天目标无法精确确认，未发送' }
+        'send-editor' { '微信未提供可安全填写及回读的聊天输入框，未发送' }
+        'send-draft' { '微信输入框有不同的草稿，已保留，未发送' }
+        'send-button' { '微信未提供可核对的发送按钮，未发送' }
+        'send-hit' { '微信窗口或目标控件未在前台完整显示，请移开遮挡并核对聊天窗口。未点击发送' }
+        'send-foreground' { 'Windows 未将已授权的微信窗口切到前台。请打开微信主窗口：下次发起发送时，保持它在前台或点击任务栏中闪动的微信图标。本次未点击发送。' }
+        'send-transcript' { '微信未提供可核对回执的消息列表，未发送' }
+        'send-review' { '微信目标或草稿发生变化，未点击发送，请检查微信输入框' }
+        'send-unverified' { '已尝试发送一次，微信未能确认结果。请在该联系人聊天中核对后再决定是否重发' }
+        default { 'Windows 未能读取该微信窗口，请在本机显示微信主窗口后重试' }
+    }
+    @{ok=$false;error=$message} | ConvertTo-Json -Compress
+}
+`;
