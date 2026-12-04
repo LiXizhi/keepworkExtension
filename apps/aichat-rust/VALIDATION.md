@@ -1,5 +1,14 @@
 # `apps/aichat-rust` 验证与冒烟测试清单
 
+## 2026-12-04 Windows 中 Bumi 经典蓝牙已连接但 BLE 未发现（0.2.449）
+
+- 回归入口：`node --test tests/bumi-control.test.cjs`（5 项通过）。 Rust 定向测试 `cargo test --manifest-path src-tauri/Cargo.toml --lib --offline --locked app::bumi::bluetooth` 通过 13 项，跳过 2 项实机测试。验证 Windows 用当前连接的 NTX BLE 记录补充扫描，仍在连接时校验控制 GATT 的写入和通知特征。经典蓝牙记录只用于空扫描的诊断。
+- Windows 实机的经典蓝牙记录显示 NTX 已连接。BLE 扫描 45 秒未收到该设备的广播，直接查询控制 GATT 服务返回 `Unreachable`。同一隔离 Rust 测试使用修改前的扫描代码得到空设备列表，导致回归失败；使用当前扫描代码约 41 秒后返回区分经典蓝牙和 BLE 的提示。可在上述硬件状态下运行 `cargo test --manifest-path src-tauri/Cargo.toml --lib live_bumi_classic_only_reports_missing_control_link -- --ignored` 复查。BLE 控制和电量回包仍需在机器人恢复 BLE 后实测。
+- Windows 对照复查：macOS 文档记录该机的 NTX 广播名称、广播服务 6E400001 及实际控制服务 061E8F00。Windows 正常 BLE 扫描及独立 WinRT 主动扫描都能收到其他设备，现场 `live_bumi_first_connection` 返回 0 台机器人。用 Bumi 在 Windows 记录中的公共地址打开 WinRT 设备，缓存包含相同的 061E8F00 服务，但实时服务查询和保持连接后的特征发现均返回 `Unreachable`。未能订阅通知或查询电量，无法确定是机器人未广播还是 Windows 没有收到其广播。
+- Bumi 确认开机并断开 Mac 和手机后，WinRT 收到同一公共地址的可连接广播（6E400001）和扫描响应中的完整 NTX 名称。隔离测试使用产品的 Rust 扫描和 GATT 代码，也发现了该设备（约 -76 dBm），随后连接返回 `Not connected`；独立 WinRT 直连同样无法读取实时 GATT。未写入运动命令，未收到电量回包。
+- Windows 事件 BTHUSB 6 报告只能使用一个活动的蓝牙适配器。拔掉 USB 适配器后，Windows 只枚举到内置 Realtek；产品扫描仍发现 Bumi，但 GATT 初始化超时。经授权重启同一蓝牙无线电后结果相同。独立 WinRT 测试能短暂进入活动 GATT 会话，但在发现特征或写入通知配置时会话断开。
+- 仅启用 USB 适配器时，Windows 确认内置 Realtek 已禁用、Generic Bluetooth Adapter 已启用。产品扫描发现同一台 Bumi（约 -68 dBm），首次 GATT 初始化返回 `Not connected`。独立 WinRT 实测能重新发现控制服务及两个特征，并成功订阅通知。连续三次查询电量的无响应写入均由 Windows 接受，BLE 会话仍显示已连接，但三个各 8 秒的等待窗口内均未收到电量通知。 再试产品 GATT 路径时连接、订阅和写入均成功，等待电量回包超时。
+
 ## 2026-12-03 主窗口与桌宠同时可见时的桌宠听写（0.2.420）
 
 - 修复协商式 `petDictationAudioVersion: 1` 的窗口互斥：可见桌宠和有效主接收文档即可开始、继续采集，主窗口显示、隐藏或再次显示不再拒绝或中断采集，也不会为开始听写主动弹出主窗口。旧网页在主页面的采集及实体遥控器继续保留原有窗口和输入目标规则。

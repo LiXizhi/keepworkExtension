@@ -178,3 +178,19 @@ test("Bumi window follows the desktop theme and disconnects with its owner", () 
   assert.match(css, /:root\[data-theme="light"\]\s*\{\s*color-scheme:\s*light;\s*\}/);
   assert.match(css, /:root\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;/);
 });
+
+test("Windows recovers connected Bumi BLE records without a cached service and diagnoses Classic Bluetooth without BLE", () => {
+  const bluetooth = read("src-tauri/src/app/bumi/bluetooth.rs");
+  const discovery = read("src-tauri/src/app/bumi/bluetooth_windows.rs");
+  const scan = bluetooth.slice(bluetooth.indexOf("async fn scan("), bluetooth.indexOf("async fn scan_once("));
+  const windowsRecovery = bluetooth.match(/#\[cfg\(windows\)\]\s*async fn recover_connected[\s\S]*?(?=#\[cfg)/)?.[0];
+
+  assert.match(windowsRecovery, /windows_discovery::connected_robots\(\)\.await\?/);
+  assert.match(windowsRecovery, /add_peripheral\(&id\)[\s\S]*remember_scan_name\(seen.entry\(id\)/);
+  assert.doesNotMatch(windowsRecovery, /retrieve_peripherals|classic_robot_connected/);
+  assert.match(discovery, /BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus\(BluetoothConnectionStatus::Connected\)/);
+  assert.match(discovery, /CLASSIC_ONLY: &str = "Windows 显示 Bumi 的经典蓝牙已连接，但未发现机器人控制所需的低功耗蓝牙/);
+  assert.match(discovery, /BluetoothDevice::GetDeviceSelectorFromConnectionStatus\(BluetoothConnectionStatus::Connected\)/);
+  assert.match(scan, /if devices.is_empty\(\) \{\s*match during\(lifetime, 3, windows_discovery::classic_robot_connected\(\)\)\.await \{\s*Ok\(true\) => return Err\(windows_discovery::CLASSIC_ONLY.into\(\)\)/);
+  assert.match(bluetooth, /async fn open_gatt[\s\S]*?characteristic.service_uuid == SERVICE && characteristic.uuid == WRITE[\s\S]*?characteristic.uuid == NOTIFY/);
+});

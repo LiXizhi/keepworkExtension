@@ -3,11 +3,11 @@ use super::{twin, Command, Control, Device, LocomotionMode, Request, Snapshot, T
 use crate::remote_voice::buttons::directions::{set_bumi_link, BumiLink, Motion};
 use btleplug::api::{
     Central, CentralEvent, CentralState, CharPropFlags, Characteristic, Manager as _,
-    Peripheral as _, RetrievePeripheralsOptions, ScanFilter, ValueNotification, WriteType,
+    Peripheral as _, ScanFilter, ValueNotification, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures_util::{future::Shared, FutureExt, Stream, StreamExt};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager as _};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
+
+#[cfg(windows)]
+#[path = "bluetooth_windows.rs"]
+mod windows_discovery;
 
 type Adapters = Shared<futures_util::future::BoxFuture<'static, Result<Vec<Adapter>, String>>>;
 
@@ -649,11 +653,19 @@ async fn scan(
     adapter: Adapter,
     lifetime: &mut watch::Receiver<()>,
 ) -> Result<Vec<(Device, Peripheral, Adapter)>, String> {
-    let devices = scan_once(&adapter, lifetime).await?;
+    let mut devices = scan_once(&adapter, lifetime).await?;
     // The first window can miss all advertisements while a previous system
     // connection is dropping. Retry discovery only, before choosing a robot.
     if devices.is_empty() {
-        return scan_once(&adapter, lifetime).await;
+        devices = scan_once(&adapter, lifetime).await?;
+    }
+    #[cfg(windows)]
+    if devices.is_empty() {
+        match during(lifetime, 3, windows_discovery::classic_robot_connected()).await {
+            Ok(true) => return Err(windows_discovery::CLASSIC_ONLY.into()),
+            Err(error) if error == CLOSED || error == PERMISSION => return Err(error),
+            _ => {}
+        }
     }
     Ok(devices)
 }
@@ -711,33 +723,13 @@ async fn scan_once(
         .map_err(|_| "停止蓝牙扫描超时。")?
         .map_err(ble_error)?;
 
-    // A robot connected to this computer can stop advertising. Merge the
-    // system's live service matches with this scan before offering a choice.
-    let lookup = adapter.retrieve_peripherals(RetrievePeripheralsOptions {
-        identifiers: None,
-        services: Some(vec![SERVICE]),
-    });
-    let lookup = during(lifetime, 8, async {
-        match lookup.await {
-            Err(btleplug::Error::NotSupported(_)) => Ok(Vec::new()),
-            result => map_error(result),
-        }
-    })
-    .await;
-    let (system_connected, lookup_error) = match lookup {
-        Ok(connected) => (
-            connected
-                .iter()
-                .map(Peripheral::id)
-                .collect::<BTreeSet<_>>(),
-            None,
-        ),
+    // A robot connected to this computer can stop advertising. Merge live
+    // BLE records by ID before offering a choice.
+    let lookup_error = match during(lifetime, 8, recover_connected(&mut seen, adapter)).await {
+        Ok(()) => None,
         Err(error) if error == CLOSED || error == PERMISSION => return Err(error),
-        Err(error) => (BTreeSet::new(), Some(error)),
+        Err(error) => Some(error),
     };
-    for id in &system_connected {
-        seen.entry(id.clone()).or_default();
-    }
 
     during(lifetime, 5, async {
         let mut devices = Vec::new();
@@ -752,22 +744,6 @@ async fn scan_once(
                     properties.advertisement_name.as_deref(),
                     properties.local_name.as_deref(),
                 );
-            }
-            // WinRT service retrieval can return a peripheral with no cached
-            // advertisement. Use the OS name only for a live service match.
-            #[cfg(windows)]
-            if name.is_none() && system_connected.contains(&id) {
-                use windows::Devices::Bluetooth::BluetoothLEDevice;
-                let query =
-                    BluetoothLEDevice::FromBluetoothAddressAsync(peripheral.address().into());
-                if let Ok(query) = query {
-                    let system_name = query
-                        .await
-                        .ok()
-                        .and_then(|device| device.Name().ok())
-                        .map(|name| name.to_string());
-                    remember_scan_name(&mut name, system_name.as_deref(), None);
-                }
             }
             if let Some(name) = name {
                 devices.push((
@@ -796,6 +772,43 @@ async fn scan_once(
         Ok(devices)
     })
     .await
+}
+
+#[cfg(windows)]
+async fn recover_connected(
+    seen: &mut BTreeMap<PeripheralId, Option<String>>,
+    adapter: &Adapter,
+) -> Result<(), String> {
+    // WinRT can know the name and live link before its GATT service cache
+    // is populated. Connect still verifies the control service and both characteristics.
+    for (id, name) in windows_discovery::connected_robots().await? {
+        adapter.add_peripheral(&id).await.map_err(ble_error)?;
+        remember_scan_name(seen.entry(id).or_default(), Some(&name), None);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn recover_connected(
+    seen: &mut BTreeMap<PeripheralId, Option<String>>,
+    adapter: &Adapter,
+) -> Result<(), String> {
+    let lookup = adapter
+        .retrieve_peripherals(btleplug::api::RetrievePeripheralsOptions {
+            identifiers: None,
+            services: Some(vec![SERVICE]),
+        })
+        .await;
+    match lookup {
+        Ok(devices) => {
+            for peripheral in devices {
+                seen.entry(peripheral.id()).or_default();
+            }
+            Ok(())
+        }
+        Err(btleplug::Error::NotSupported(_)) => Ok(()),
+        Err(error) => Err(ble_error(error)),
+    }
 }
 
 type Notifications = std::pin::Pin<Box<dyn Stream<Item = ValueNotification> + Send>>;
@@ -1800,6 +1813,93 @@ mod tests {
             "First connection to {} confirmed by {reading:?}",
             device.name
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a Bumi connected to Windows over classic Bluetooth with BLE unavailable"]
+    async fn live_bumi_classic_only_reports_missing_control_link() {
+        use super::*;
+
+        let (_owner, mut lifetime) = watch::channel(());
+        let mut bluetooth = Bluetooth::default();
+        let adapter = bluetooth.adapter(&mut lifetime).await.unwrap();
+        match scan(adapter, &mut lifetime).await {
+            Err(error) => assert_eq!(error, windows_discovery::CLASSIC_ONLY),
+            Ok(devices) => panic!("expected classic-only error, got {} BLE devices", devices.len()),
+        }
+    }
+
+    /// Diagnose Windows notification delivery without moving the robot: report
+    /// the CCCD value btleplug wrote, then compare replies to `Status` (0x22)
+    /// with btleplug's subscription and with an explicit Notify CCCD.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires exactly one nearby Bumi robot and Windows BLE access; sends Status only"]
+    async fn live_bumi_windows_cccd_probe() {
+        use super::*;
+        use windows_discovery::{ControlLink, Subscription};
+
+        let (_owner, mut lifetime) = watch::channel(());
+        let mut bluetooth = Bluetooth::default();
+        let adapter = bluetooth.adapter(&mut lifetime).await.unwrap();
+        let devices = scan(adapter, &mut lifetime).await.unwrap();
+        assert_eq!(devices.len(), 1, "expected exactly one Bumi");
+        let (device, peripheral, _) = devices.into_iter().next().unwrap();
+        println!("probe: device {} ({})", device.name, device.id);
+        let address: u64 = peripheral.address().into();
+        // btleplug only scans here. The WinRT link owns the GATT session so the
+        // probe controls exactly which CCCD value Bumi sees.
+        drop(peripheral);
+
+        async fn window(winrt: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) -> usize {
+            let mut count = 0;
+            let deadline = sleep(Duration::from_secs(4));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    Some(value) = winrt.recv() => {
+                        count += 1;
+                        println!("probe:   rx {}", hex(&value));
+                    }
+                }
+            }
+            count
+        }
+
+        let mut link = ControlLink::open(address, SERVICE, NOTIFY).await.unwrap();
+        let result: Result<(), String> = async {
+            let (notify, indicate) = link.properties()?;
+            println!("probe: 061e8f01 properties notify={notify} indicate={indicate}");
+            println!("probe: initial CCCD = {:?}", link.read_cccd().await);
+            let (sink, mut winrt) = tokio::sync::mpsc::unbounded_channel();
+            link.on_value(move |value| {
+                let _ = sink.send(value);
+            })?;
+            let status = protocol::frame(Command::Status)?;
+            for subscription in [Subscription::Indicate, Subscription::Notify] {
+                if (subscription == Subscription::Indicate && !indicate)
+                    || (subscription == Subscription::Notify && !notify)
+                {
+                    println!("probe: [{subscription:?}] not offered, skipped");
+                    continue;
+                }
+                let written = link.write_cccd(Some(subscription)).await;
+                println!(
+                    "probe: [{subscription:?}] CCCD write {written:?}, read back {:?}",
+                    link.read_cccd().await
+                );
+                link.write_without_response(WRITE, &status).await?;
+                let count = window(&mut winrt).await;
+                println!("probe: [{subscription:?}] Status replies = {count}");
+            }
+            let _ = link.write_cccd(None).await;
+            Ok(())
+        }
+        .await;
+        drop(link);
+        result.unwrap();
     }
 
     #[test]
