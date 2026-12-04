@@ -15,10 +15,28 @@ pub struct BrainFolderInfo {
 
 pub fn default_brain_folder(
     files: &NativeFiles,
-    documents_dir: &Path,
+    documents: &Path,
     prepare: bool,
 ) -> Result<BrainFolderInfo, String> {
-    let target = documents_dir.join("MyBrain");
+    brain_folder(files, documents, prepare, false)
+}
+
+pub fn desktop_brain_folder(
+    files: &NativeFiles,
+    desktop: &Path,
+    prepare: bool,
+) -> Result<BrainFolderInfo, String> {
+    brain_folder(files, desktop, prepare, true)
+}
+
+fn brain_folder(
+    files: &NativeFiles,
+    parent: &Path,
+    prepare: bool,
+    desktop: bool,
+) -> Result<BrainFolderInfo, String> {
+    let name = if desktop { "SecondBrain" } else { "MyBrain" };
+    let target = parent.join(name);
     let target_str = target.to_string_lossy().into_owned();
     if !prepare {
         let exists = fs::symlink_metadata(&target)
@@ -31,7 +49,7 @@ pub fn default_brain_folder(
         return Ok(BrainFolderInfo {
             id: existing_grant.as_ref().map(|g| g.id.clone()),
             path: target_str,
-            name: "MyBrain".to_string(),
+            name: name.to_string(),
             exists,
             granted: existing_grant.is_some(),
         });
@@ -40,14 +58,18 @@ pub fn default_brain_folder(
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
             if is_symlink_or_junction(&target) || !meta.is_dir() {
-                return Err("MyBrain 已被其他文件或链接占用，请选择其他文件夹".to_string());
+                return Err(format!("{name} 已被其他文件或链接占用，请选择其他文件夹"));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(&target)
-                .map_err(|err| format!("Failed to create MyBrain folder: {err}"))?;
+            let result = if desktop {
+                fs::create_dir(&target)
+            } else {
+                fs::create_dir_all(&target)
+            };
+            result.map_err(|err| format!("Failed to create {name} folder: {err}"))?;
         }
-        Err(e) => return Err(format!("Failed to inspect MyBrain folder: {e}")),
+        Err(e) => return Err(format!("Failed to inspect {name} folder: {e}")),
     }
 
     let grant = files.grant(&target)?;
@@ -91,5 +113,24 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn desktop_preview_and_preparation_use_the_fixed_second_brain_child() {
+        let root =
+            std::env::temp_dir().join(format!("aichat-rust-desktop-brain-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let parent = root.canonicalize().unwrap();
+        let files = NativeFiles::new(parent.join("grants.json"));
+        let preview = desktop_brain_folder(&files, &parent, false).unwrap();
+        assert_eq!(preview.path, parent.join("SecondBrain").to_string_lossy());
+        assert!(!preview.granted && !parent.join("SecondBrain").exists());
+        let prepared = desktop_brain_folder(&files, &parent, true).unwrap();
+        assert!(prepared.granted && parent.join("SecondBrain").is_dir());
+        assert_eq!(
+            desktop_brain_folder(&files, &parent, true).unwrap().id,
+            prepared.id
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

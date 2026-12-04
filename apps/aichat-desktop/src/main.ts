@@ -586,8 +586,13 @@ function setupBridge() {
     if (method === 'installGit') return installGit();
     if (method === 'pickFolder') return chooseFolder();
     if (method === 'defaultBrainFolder') {
-      if (typeof args.prepare !== 'boolean') throw new Error('Invalid folder request');
-      return defaultBrainFolder(files, app.getPath('documents'), args.prepare);
+      if (typeof args.prepare !== 'boolean' || (args.location !== undefined && args.location !== 'desktop')) {
+        throw new Error('Invalid folder request');
+      }
+      const desktop = args.location === 'desktop';
+      const parent = app.getPath(desktop ? 'desktop' : 'documents');
+      if (desktop && parent === app.getPath('home')) throw new Error('Desktop folder is unavailable');
+      return defaultBrainFolder(files, parent, args.prepare, desktop);
     }
     if (method === 'revokeFolder') { clearTerminals(); return files.revoke(args.rootId); }
     if (method === 'status') return { ...updatePayload(), mcp: runtime.state, shell: updateState };

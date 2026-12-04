@@ -6,6 +6,7 @@ export interface DesktopCapabilities {
   readonly files: true;
   readonly terminal: true;
   readonly defaultBrainFolder: true;
+  readonly desktopBrainFolderVersion?: 1;
   readonly gitSetup: true;
   readonly floatingPet: true;
   readonly petCameraPresentationVersion?: 1;
@@ -181,7 +182,7 @@ export interface AIChatDesktopBridge {
   roots(): Promise<RootGrant[]>;
   pickFolder(): Promise<RootGrant | null>;
   saveMarkdownExport?(fileName: string, base64url: string): Promise<boolean>;
-  defaultBrainFolder(prepare?: boolean): Promise<BrainFolderResult>;
+  defaultBrainFolder(prepare?: boolean, location?: "desktop"): Promise<BrainFolderResult>;
   revokeFolder(rootId: string): Promise<boolean>;
   file(op: string, args?: Record<string, unknown>): Promise<unknown>;
   terminal(op: string, args?: Record<string, unknown>): Promise<unknown>;

@@ -84,6 +84,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     markdownExportVersion: 1,
     terminal: true,
     defaultBrainFolder: true,
+    desktopBrainFolderVersion: 1,
     gitSetup: true,
     floatingPet: true,
     petReplyPresentationVersion: 1,
@@ -236,9 +237,10 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     saveMarkdownExport(fileName: string, data: string): Promise<boolean> {
       return invoke("desktop_save_markdown_export", { fileName, data });
     },
-    defaultBrainFolder(prepare = false): Promise<BrainFolderResult> {
+    defaultBrainFolder(prepare = false, location?: "desktop"): Promise<BrainFolderResult> {
       return invoke<BrainFolderResult>("desktop_default_brain_folder", {
         prepare: !!prepare,
+        ...(location === undefined ? {} : { location }),
       });
     },
     revokeFolder(rootId: string): Promise<boolean> {

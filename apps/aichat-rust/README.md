@@ -53,7 +53,7 @@ CEF 首版以云端聊天与登录窗口为范围，尚未移植桌面 Bridge、
   - 固定工作区画布尺寸（`DESKTOP-PET-CLICK-STABILITY-001`），支持 `0.5×`–`4×` 缩放、抱抱龙、Bumi 机器人和跟随 AIChat 的宠物外观、快捷回复、语音听写/通话、完全退出分身/通道确认气泡（`#exit-bubble`）以及主屏截图权限审批气泡（`#permission-bubble`，连接 `~/.keepwork-mcp/pet-permission-bridge.json`，点击后先隐藏窗口再返回授权结果以确保气泡不入镜）。
 - **本地文件夹授权、工作区文件读写与直连 PTY 终端**：
   - `src-tauri/src/files.rs`：管理 `folder-grants.json`、路径边界校验、软链接/目录联接安全规则与文件大小上限（PPT/PPTX 500 MiB、PDF 100 MiB、通用 1024 MiB）。
-  - `src-tauri/src/brain_folder.rs`：管理 `<Documents>/MyBrain` 默认第二大脑文件夹预览与初始化授权。
+  - `src-tauri/src/brain_folder.rs`：预览和授权 `<Desktop>/SecondBrain`，保留旧版 `<Documents>/MyBrain` 请求。
   - `src-tauri/src/terminal.rs`：基于原生 PTY（Unix `libc::openpty` / Windows Shell）提供 `desktop:<id>` 会话、游标增量输出、窗口尺寸同步与中断控制。
 
 ### Bumi 机器人蓝牙控制

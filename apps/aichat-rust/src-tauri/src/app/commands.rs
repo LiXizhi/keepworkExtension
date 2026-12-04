@@ -5,7 +5,7 @@ use super::host_menu::execute_host_command;
 use super::platform::{open_in_system_browser, reveal_path_in_os};
 use super::sender::verify_main_sender;
 use super::state::{AppCore, DesktopStatus};
-use crate::brain_folder::{default_brain_folder, BrainFolderInfo};
+use crate::brain_folder::{default_brain_folder, desktop_brain_folder, BrainFolderInfo};
 use crate::deployment::resolve_local_aichat_source_dir;
 use crate::files::{FolderGrant, NativeFiles};
 use crate::git_setup::{check_git, install_git, GitInstallResult, GitStatus};
@@ -84,12 +84,24 @@ pub(super) fn desktop_default_brain_folder(
     window: WebviewWindow,
     state: tauri::State<'_, Arc<AppCore>>,
     prepare: bool,
+    location: Option<String>,
 ) -> Result<BrainFolderInfo, String> {
     verify_main_sender(&window, &state)?;
-    let docs = dirs::document_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| state.profile_dir.clone());
-    default_brain_folder(&state.files, &docs, prepare)
+    match location.as_deref() {
+        None => {
+            let documents = dirs::document_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| state.profile_dir.clone());
+            default_brain_folder(&state.files, &documents, prepare)
+        }
+        Some("desktop") => {
+            let desktop = dirs::desktop_dir()
+                .filter(|path| Some(path.as_path()) != dirs::home_dir().as_deref())
+                .ok_or("Desktop folder is unavailable")?;
+            desktop_brain_folder(&state.files, &desktop, prepare)
+        }
+        _ => Err("Invalid folder request".to_string()),
+    }
 }
 
 #[tauri::command]

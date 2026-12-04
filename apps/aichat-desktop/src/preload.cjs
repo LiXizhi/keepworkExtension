@@ -105,7 +105,7 @@ if (process.isMainFrame) {
     } catch { /* Untrusted/offline documents never receive native chrome controls. */ }
   }, { once: true });
   contextBridge.exposeInMainWorld('aichatDesktop', Object.freeze({
-    version: 1, capabilities: Object.freeze({ files: true, terminal: true, defaultBrainFolder: true, gitSetup: true, floatingPet: true, launchIntents: true, startupSignIn: true }),
+    version: 1, capabilities: Object.freeze({ files: true, terminal: true, defaultBrainFolder: true, desktopBrainFolderVersion: 1, gitSetup: true, floatingPet: true, launchIntents: true, startupSignIn: true }),
     reportStartupSignIn: signedIn => call('startupSignIn', { signedIn }),
     publishPetState: state => call('petState', state),
     petResult: result => call('petResult', result),
@@ -123,7 +123,7 @@ if (process.isMainFrame) {
     },
     checkGit: () => call('checkGit'), installGit: () => call('installGit'),
     roots: () => call('roots'), pickFolder: () => call('pickFolder'),
-    defaultBrainFolder: prepare => call('defaultBrainFolder', { prepare: prepare === true }),
+    defaultBrainFolder: (prepare, location) => call('defaultBrainFolder', { prepare: prepare === true, ...(location === undefined ? {} : { location }) }),
     revokeFolder: rootId => call('revokeFolder', { rootId }),
     file: (op, args) => call('file', { ...args, op }),
     terminal: (op, args) => call('terminal', { ...args, op }),
