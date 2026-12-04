@@ -1,0 +1,585 @@
+use super::*;
+
+#[test]
+fn bumi_rejects_another_connected_atvv_even_if_a_voice_device_was_explicitly_selected() {
+    assert!(!same_voice_source_only(&"RC001-uuid", []));
+    assert!(!same_voice_source_only(&"RC001-uuid", ["RC003-uuid"]));
+    assert!(!same_voice_source_only(
+        &"RC001-uuid",
+        ["RC001-uuid", "RC003-uuid"]
+    ));
+    assert!(same_voice_source_only(
+        &"RC003-uuid",
+        ["RC003-uuid", "RC003-uuid"]
+    ));
+}
+
+#[test]
+fn bumi_press_never_focuses_an_editor_or_turns_partial_audio_into_a_command() {
+    let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = delivered.clone();
+    let target: super::super::BumiDelivery = std::sync::Arc::new(move |outcome| {
+        if let Ok(text) = outcome {
+            received.lock().unwrap().push(text.to_owned());
+        }
+        Ok(())
+    });
+    let (_cancel, receiver) = watch::channel(false);
+    let service = RemoteVoice::new(std::path::Path::new("unused-recognition-test"));
+    let job = Recognition::start(
+        &service,
+        Some(target),
+        || panic!("a Bumi recording must not prepare chat, pet, or system input"),
+        receiver,
+        std::sync::Arc::new(asr::SpeechConnection::default()),
+    );
+    let bound = job.bumi.as_ref().unwrap();
+    for partial in ["跳舞", "走到讲台", "停止"] {
+        let result = Err(RecognitionError::Partial(partial.into(), "断线".into()));
+        assert_eq!(deliver_bumi_result(bound, result).0, "cloud-error");
+    }
+    assert_eq!(
+        deliver_bumi_result(bound, Ok("跳舞".repeat(161))).0,
+        "input-blocked"
+    );
+    assert_eq!(
+        deliver_bumi_result(bound, Ok("跳舞\0停止".into())).0,
+        "input-blocked"
+    );
+    assert_eq!(deliver_bumi_result(bound, Ok(" 跳舞。 ".into())).0, "ready");
+    assert_eq!(deliver_bumi_result(bound, Ok("走到讲台".into())).0, "ready");
+    assert_eq!(&delivered.lock().unwrap()[..], &["跳舞。", "走到讲台"]);
+}
+use std::sync::Arc;
+fn released_job(
+    target: RecordingTarget,
+    work: impl Future<Output = Result<String, String>> + Send + 'static,
+) -> Recognition {
+    let mut job = Recognition::with_transcriber(target, move |_, _| Box::pin(work));
+    job.release();
+    job
+}
+
+#[tokio::test]
+async fn key_down_opens_one_stream_which_receives_all_pcm_and_finishes_only_on_release() {
+    use std::sync::Mutex;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ui = events.clone();
+    let target = RecordingFeedback {
+        pet_delivery: None,
+        focus: None,
+        window_revision: None,
+        notify: Box::new(move |phase| {
+            ui.lock().unwrap().push(match phase {
+                RecordingPhase::Recording => "record".into(),
+                RecordingPhase::NoAudio => "no-audio".into(),
+                RecordingPhase::Preview(text) => text,
+                RecordingPhase::Transcribing => "waiting".into(),
+                RecordingPhase::End => "end".into(),
+            });
+        }),
+    };
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let received = captured.clone();
+    let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opened = connected.clone();
+    let mut job = Recognition::with_transcriber(Ok(Some(target)), move |mut audio, mut preview| {
+        Box::pin(async move {
+            opened.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut first = true;
+            while let Some(chunk) = audio.recv().await {
+                received.lock().unwrap().extend(chunk);
+                if first {
+                    preview("早期假设");
+                    first = false;
+                }
+            }
+            Ok("完整结果".into())
+        })
+    });
+    assert!(futures_util::poll!(&mut job.work).is_pending());
+    assert!(connected.load(std::sync::atomic::Ordering::Relaxed));
+    job.stream_started = true;
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "a stream start alone contains no audio"
+    );
+    let mut ptt = Ptt::new(Caps {
+        version: 0x100,
+        frame_size: 1,
+    });
+    ptt.control(&[4, 0, 2, 1]).unwrap();
+    for i in 0..800 {
+        ptt.audio(&vec![if i == 0 { 0 } else { 0x77 }; CHUNK_SAMPLES / 2])
+            .unwrap();
+        job.enqueue(ptt.take_chunk().unwrap());
+        assert!(futures_util::poll!(&mut job.work).is_pending());
+        if i == 0 {
+            assert_eq!(&*events.lock().unwrap(), &["record", "早期假设"]);
+        }
+    }
+    ptt.audio(&[0x77; 2]).unwrap();
+    let Action::Recognize { samples } = ptt.control(&[0]).unwrap().pop().unwrap() else {
+        panic!("invalid release")
+    };
+    job.enqueue(samples);
+    job.release();
+    assert_eq!(job.work.as_mut().await.unwrap(), "完整结果");
+    let pcm = captured.lock().unwrap();
+    assert_eq!(pcm.len(), 800 * CHUNK_SAMPLES + 4);
+    assert_eq!(&pcm[..CHUNK_SAMPLES], vec![0; CHUNK_SAMPLES]);
+    assert_eq!(pcm.last(), Some(&i16::MAX));
+    drop(job);
+    assert_eq!(
+        &*events.lock().unwrap(),
+        &["record", "早期假设", "waiting", "end"]
+    );
+}
+
+#[tokio::test]
+async fn pending_capacity_closes_only_the_contiguous_prefix_for_literal_completion() {
+    let mut job = Recognition::with_transcriber(Ok(None), |mut pcm, _| {
+        Box::pin(async move {
+            let mut count = 0;
+            while pcm.recv().await.is_some() {
+                count += 1;
+            }
+            assert_eq!(count, MAX_PENDING_CHUNKS);
+            Ok("发送提示词".into())
+        })
+    });
+    for _ in 0..MAX_PENDING_CHUNKS + 2 {
+        job.enqueue(vec![100]);
+    }
+    job.release();
+    job.result = Some(job.work.as_mut().await);
+    assert!(matches!(job.finish(),Err(RecognitionError::Partial(text,_)) if text=="发送提示词"));
+}
+
+#[test]
+fn unavailable_adapters_retry_across_sleep_but_confirmed_denial_stops() {
+    assert!(bluetooth_error(btleplug::Error::NoAdapterAvailable).retry);
+    assert!(bluetooth_error(btleplug::Error::TimedOut(Duration::from_secs(5))).retry);
+    let localized_denial = btleplug::Error::Other("HRESULT(0x80070005): 拒绝访问".into());
+    assert!(!bluetooth_error(localized_denial).retry);
+    assert!(missing_atvv(true, false).retry);
+    assert!(missing_atvv(false, true).retry);
+    assert!(!missing_atvv(false, false).retry);
+    for absent in [false, true] {
+        assert!(radio_unavailable(absent, false).retry);
+        assert!(!radio_unavailable(absent, true).retry);
+    }
+}
+
+#[test]
+fn incomplete_first_discovery_retries_once_and_pins_the_same_remote() {
+    #[cfg(target_os = "macos")]
+    let identity = "12345678-1234-5678-1234-567812345678";
+    #[cfg(windows)]
+    let identity = "E8:55:40:EE:4D:D9";
+    let device = requested_id(identity).unwrap();
+    let mut target = None;
+    let mut first = missing_atvv(false, false);
+    recover_missing_atvv(&mut first, device.clone(), &mut target);
+    assert!(first.retry);
+    assert_eq!(target.as_ref(), Some(&device));
+    let mut second = missing_atvv(false, false);
+    recover_missing_atvv(&mut second, device.clone(), &mut target);
+    assert!(!second.retry);
+    assert!(second.message.contains("蓝牙服务诊断"));
+    assert!(!second.message.contains("设备不提供"));
+    // Permission/cancellation errors cannot be converted into connection retries.
+    for mut error in [
+        bluetooth_error(btleplug::Error::PermissionDenied),
+        Failure::permanent("已停止。"),
+    ] {
+        let mut target = None;
+        recover_missing_atvv(&mut error, device.clone(), &mut target);
+        assert!(!error.retry);
+        assert!(target.is_none());
+    }
+    for empty in [false, true] {
+        let mut error = missing_atvv(empty, true);
+        recover_missing_atvv(&mut error, device.clone(), &mut target);
+        assert!(
+            error.retry,
+            "previously validated devices retain sleep recovery"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn saved_uuid_requires_exact_identity_and_remote_evidence_without_a_connection() {
+    let requested = requested_id("12345678-1234-5678-1234-567812345678").unwrap();
+    let other = requested_id("12345678-1234-5678-1234-567812345679").unwrap();
+    assert!(saved_remote_matches(
+        &requested,
+        &requested,
+        Some("小米蓝牙语音遥控器"),
+        &[]
+    ));
+    assert!(saved_remote_matches(
+        &requested,
+        &requested,
+        None,
+        &[SERVICE]
+    ));
+    for name in [
+        None,
+        Some("Xiaomi"),
+        Some("Bluetooth Remote"),
+        Some("Xiaomi Keyboard"),
+        Some("Xiaomi Headphones"),
+    ] {
+        assert!(!saved_remote_matches(&requested, &requested, name, &[]));
+    }
+    assert!(!saved_remote_matches(
+        &requested,
+        &other,
+        Some("RC003"),
+        &[SERVICE]
+    ));
+    assert!(requested_id("AA:BB:CC:DD:EE:FF").is_err());
+}
+
+#[test]
+fn invalid_identifiers_and_permission_errors_are_bounded() {
+    assert!(requested_id("invalid").is_err());
+    assert!(!bluetooth_error(btleplug::Error::PermissionDenied).retry);
+    assert!(bluetooth_error(btleplug::Error::NotConnected).retry);
+    assert!(remote_name("Xiaomi Bluetooth Remote 2 Pro"));
+    assert!(!remote_name("普通键盘"));
+}
+
+#[test]
+fn reconnect_backoff_stays_short_and_scan_ends_soon_after_the_first_remote() {
+    // A sleeping remote fails within seconds; waiting half a minute between
+    // attempts was what made a key press take so long to reconnect.
+    let mut delay = 2;
+    let mut delays = Vec::new();
+    for _ in 0..6 {
+        delays.push(delay);
+        delay = next_delay(delay);
+    }
+    assert_eq!(delays, [2, 4, 4, 4, 4, 4]);
+    assert!(
+        delays.iter().sum::<u64>() < 30,
+        "five retries no longer exceed one old backoff slot"
+    );
+
+    let now = Instant::now();
+    assert!(
+        !scan_settled(None, now),
+        "no advertisement keeps the full window"
+    );
+    assert!(!scan_settled(Some(now), now));
+    assert!(!scan_settled(
+        Some(now),
+        now + SCAN_SETTLE - Duration::from_millis(1)
+    ));
+    assert!(
+        scan_settled(Some(now), now + SCAN_SETTLE),
+        "a second remote still gets the settle window"
+    );
+    assert!(scan_settled(Some(now - SCAN_LIMIT), now));
+}
+
+#[test]
+fn stale_pairing_is_named_after_a_few_dead_links_and_removed_only_once() {
+    for links in 0..STALE_PAIRING_HINT {
+        assert_eq!(
+            stale_pairing(links, false),
+            StalePairing::No,
+            "{links} short links are still a sleeping remote"
+        );
+    }
+    assert_eq!(stale_pairing(STALE_PAIRING_HINT, false), StalePairing::Hint);
+    assert_eq!(
+        stale_pairing(STALE_PAIRING_REPAIR - 1, false),
+        StalePairing::Hint
+    );
+    assert_eq!(
+        stale_pairing(STALE_PAIRING_REPAIR, false),
+        StalePairing::Repair,
+        "a confirmed dead bond is removed for the user"
+    );
+    assert_eq!(
+        stale_pairing(STALE_PAIRING_REPAIR + 5, false),
+        StalePairing::Repair
+    );
+    assert_eq!(
+        stale_pairing(STALE_PAIRING_REPAIR, true),
+        StalePairing::Hint,
+        "never thrash pair and unpair"
+    );
+    assert!(STALE_PAIRING_CLEARED.contains("主页 + 菜单") && STALE_PAIRING.contains("自动清除"));
+    // The remote has no indicator light, so no pairing message may ask for one.
+    assert!(!STALE_PAIRING_CLEARED.contains("指示灯") && !STALE_PAIRING.contains("指示灯"));
+    assert!(STALE_PAIRING_CLEARED.contains("3～5 秒"));
+}
+
+#[test]
+fn timing_line_reports_each_measured_phase_and_hides_unknown_ones() {
+    let mut timings = ConnectTimings::default();
+    assert_eq!(
+        timings.line(),
+        "连接耗时：查找 0 毫秒，蓝牙连接 0 毫秒，服务发现 0 毫秒，能力协商 0 毫秒"
+    );
+    timings.discover = Duration::from_millis(1200);
+    timings.connect = Duration::from_millis(50);
+    timings.services = Duration::from_millis(2_500);
+    timings.refresh = Some(Duration::from_millis(900));
+    timings.paired = Some(Duration::from_millis(60));
+    timings.negotiate = Duration::from_millis(300);
+    assert_eq!(
+        timings.line(),
+        "连接耗时：查找 1200 毫秒，蓝牙连接 50 毫秒，服务发现 2500 毫秒，刷新服务缓存 900 毫秒，配对检查 60 毫秒，能力协商 300 毫秒"
+    );
+}
+
+#[tokio::test]
+async fn early_recognition_failure_ends_pet_feedback_before_release() {
+    for (focus_allowed, expected) in [(false, "input-blocked"), (true, "cloud-error")] {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let (ack, focus) = tokio::sync::oneshot::channel();
+        ack.send(focus_allowed).unwrap();
+        let target = RecordingFeedback {
+            pet_delivery: None,
+            focus: Some(focus),
+            window_revision: None,
+            notify: Box::new(move |phase| observed.lock().unwrap().push(phase)),
+        };
+        let mut job = Recognition::with_transcriber(Ok(Some(target)), |_, _| {
+            Box::pin(async { Err("ASR unavailable".into()) })
+        });
+        let result = job.work.as_mut().await;
+        job.set_result(result);
+        assert!(!job.released);
+        for phase in ["preparing-microphone", "transcribing", "no-audio"] {
+            let (state, reason) = job.live_status(phase);
+            assert_eq!(state, expected);
+            assert!(!reason.is_empty());
+        }
+        assert!(!job.enqueue(vec![0; CHUNK_SAMPLES]));
+        job.release();
+        assert!(matches!(
+            &events.lock().unwrap()[..],
+            [RecordingPhase::Preview(_), RecordingPhase::End]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn pet_handshake_is_immediate_but_pcm_waits_for_its_own_focus() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (send_focus, focus) = tokio::sync::oneshot::channel();
+    let (send, pcm) = tokio::sync::mpsc::channel(2);
+    send.send(vec![9]).await.unwrap();
+    drop(send); // Even a fast release before focus returns can complete normally.
+    let opened = Arc::new(AtomicBool::new(false));
+    let observed = opened.clone();
+    let work = recognize_for_focus(Ok(Some(focus)), pcm, None, move |mut gated| {
+        Box::pin(async move {
+            observed.store(true, Ordering::SeqCst);
+            assert_eq!(gated.recv().await, Some(vec![9]));
+            assert_eq!(gated.recv().await, None);
+            Ok("发送提示词".into())
+        })
+    });
+    tokio::pin!(work);
+    assert!(futures_util::poll!(&mut work).is_pending());
+    assert!(opened.load(Ordering::SeqCst));
+    send_focus.send(true).unwrap();
+    assert_eq!(work.await.unwrap(), "发送提示词");
+}
+
+#[tokio::test(start_paused = true)]
+async fn delivery_requires_a_positive_foreground_composer_ack_but_external_paste_is_immediate() {
+    use tokio::sync::oneshot;
+    assert_eq!(confirm_composer(Ok(None), None).await, Ok(()));
+    let (sender, receiver) = oneshot::channel();
+    let checked = confirm_composer(Ok(Some(receiver)), None);
+    tokio::pin!(checked);
+    assert!(futures_util::poll!(&mut checked).is_pending());
+    sender.send(true).unwrap();
+    assert_eq!(checked.await, Ok(()));
+    let (refused, receiver) = oneshot::channel();
+    refused.send(false).unwrap();
+    assert!(matches!(
+        confirm_composer(Ok(Some(receiver)), None).await,
+        Err(RecognitionError::Focus(_))
+    ));
+    let (_silent, receiver) = oneshot::channel();
+    assert!(matches!(
+        confirm_composer(Ok(Some(receiver)), None).await,
+        Err(RecognitionError::Focus(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_pet_focus_blocks_cloud_work_and_keeps_cloud_errors_distinct() {
+    use tokio::sync::oneshot;
+    let (refused, negative) = oneshot::channel();
+    refused.send(false).unwrap();
+    let (closed, unavailable) = oneshot::channel();
+    drop(closed);
+    let (silent, unanswered) = oneshot::channel();
+    for focus in [
+        Ok(Some(negative)),
+        Ok(Some(unavailable)),
+        Ok(Some(unanswered)),
+        Err("桌宠未就绪".into()),
+    ] {
+        let (send, pcm) = tokio::sync::mpsc::channel(2);
+        send.send(vec![3]).await.unwrap();
+        drop(send);
+        let result = recognize_for_focus(focus, pcm, None, |mut gated| Box::pin(async move {
+            let received = gated.recv().await;
+            panic!("focus refusal must drop the handshake before sending audio or EOF: {received:?}")
+        })).await;
+        assert!(matches!(result, Err(RecognitionError::Focus(_))));
+    }
+    assert!(
+        silent.send(true).is_err(),
+        "a timed-out acknowledgement cannot deliver"
+    );
+    let (_send, pcm) = tokio::sync::mpsc::channel(1);
+    let result = recognize_for_focus(Ok(None), pcm, None, |_| {
+        Box::pin(async { Err("network".into()) })
+    })
+    .await;
+    assert_eq!(result, Err(RecognitionError::Cloud("network".into())));
+}
+
+#[tokio::test]
+async fn presentation_switch_cancels_focus_and_final_composer_waits_in_both_directions() {
+    let profile =
+        std::env::temp_dir().join(format!("keepwork-voice-window-{}", uuid::Uuid::new_v4()));
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+    let voice = Arc::new(RemoteVoice::new(&profile));
+    for visible in [true, false] {
+        voice.sync_main_window_visible(visible);
+        let (ready, focus) = oneshot::channel();
+        let mut owner = RecordingFeedback {
+            pet_delivery: (!visible).then(|| {
+                Box::new(
+                    |_: &str, _: &str| -> Result<tokio::sync::oneshot::Receiver<bool>, String> {
+                        unreachable!()
+                    },
+                ) as Box<crate::remote_voice::PetDelivery>
+            }),
+            focus: Some(focus),
+            window_revision: Some(voice.main_window_voice_state().revision),
+            notify: Box::new(|_| {}),
+        };
+        let window = voice.recording_window(Some(&owner));
+        let (send, pcm) = tokio::sync::mpsc::channel(2);
+        send.send(vec![42]).await.unwrap();
+        drop(send);
+        let audio_forwarded = Arc::new(AtomicUsize::new(0));
+        let forwarded = audio_forwarded.clone();
+        let work = recognize_for_focus(Ok(owner.focus.take()), pcm, window, move |mut audio| {
+            Box::pin(async move {
+                // The connection may be prepared in parallel, but no PCM may
+                // cross the focus gate after this window revision is revoked.
+                while let Some(chunk) = audio.recv().await {
+                    forwarded.fetch_add(chunk.len(), Ordering::SeqCst);
+                }
+                Ok("late transcript".into())
+            })
+        });
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+        voice.sync_main_window_visible(!visible);
+        assert!(matches!(work.await, Err(RecognitionError::Focus(_))));
+        assert_eq!(audio_forwarded.load(Ordering::SeqCst), 0);
+        assert!(
+            ready.send(true).is_err(),
+            "late focus acknowledgement must lose its receiver"
+        );
+
+        voice.sync_main_window_visible(visible);
+        owner.window_revision = Some(voice.main_window_voice_state().revision);
+        let (accepted, ack) = oneshot::channel();
+        let checked = confirm_composer(Ok(Some(ack)), voice.recording_window(Some(&owner)));
+        tokio::pin!(checked);
+        assert!(futures_util::poll!(&mut checked).is_pending());
+        voice.sync_main_window_visible(!visible);
+        assert!(matches!(checked.await, Err(RecognitionError::Focus(_))));
+        assert!(
+            accepted.send(true).is_err(),
+            "late edit acknowledgement must lose its receiver"
+        );
+    }
+    drop(voice);
+    // RemoteVoice reads its optional configuration without creating a profile.
+    assert!(!profile.exists());
+}
+
+#[test]
+fn clear_drops_a_pending_recognition_so_late_text_and_voice_send_cannot_complete() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    for text in ["late private transcript", "发送提示词。"] {
+        let mut ptt = Ptt::new(Caps {
+            version: 0x100,
+            frame_size: 120,
+        });
+        ptt.busy = true;
+        let completed = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&completed);
+        let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
+        let mut recognition = Some(released_job(Ok(None), async move {
+            let result = receiver.await.map_err(|_| "cancelled".to_owned())?;
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(result)
+        }));
+        let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(matches!(
+            recognition
+                .as_mut()
+                .unwrap()
+                .work
+                .as_mut()
+                .poll(&mut context),
+            Poll::Pending
+        ));
+        cancel_utterance(&mut ptt, &mut recognition);
+        assert!(recognition.is_none());
+        assert!(!ptt.busy);
+        assert!(
+            sender.send(text.to_string()).is_err(),
+            "the revoked utterance must have no receiver"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn clear_wins_over_an_already_ready_result_without_poisoning_the_next_utterance() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for text in ["already ready transcript", "发送提示词"] {
+        let mut ptt = Ptt::new(Caps {
+            version: 0x100,
+            frame_size: 120,
+        });
+        ptt.busy = true;
+        let completed = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&completed);
+        let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
+        let mut recognition = Some(released_job(Ok(None), async move {
+            let result = receiver.await.map_err(|_| "cancelled".to_owned())?;
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(result)
+        }));
+        sender.send(text.to_string()).unwrap();
+        cancel_utterance(&mut ptt, &mut recognition);
+        assert!(recognition.is_none());
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        let next = released_job(Ok(None), async { Ok("fresh next utterance".into()) });
+        assert_eq!(next.work.await.unwrap(), "fresh next utterance");
+    }
+}

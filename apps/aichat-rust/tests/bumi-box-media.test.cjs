@@ -133,7 +133,7 @@ function load(options = {}) {
 
 test("recording becomes a valid WAV for HTML preview, save, and box-only PCM playback", async () => {
   const ui = load();
-  await ui.emit({ type: "recording", wav: wav().toBase64(), seconds: 0.0015 });
+  await ui.emit({ type: "recording", wav: Buffer.from(wav()).toString("base64"), seconds: 0.0015 });
   assert.equal(ui.field("preview").src, "blob:recording");
   assert.equal(ui.field("listen").disabled, false);
   assert.match(ui.field("status").textContent, /盒子上回放/);
@@ -151,7 +151,7 @@ test("recording becomes a valid WAV for HTML preview, save, and box-only PCM pla
 
   const invalid = wav();
   invalid[22] = 2;
-  await ui.emit({ type: "recording", wav: invalid.toBase64(), seconds: 1 });
+  await ui.emit({ type: "recording", wav: Buffer.from(invalid).toString("base64"), seconds: 1 });
   assert.equal(ui.field("play").disabled, true);
   assert.match(ui.field("status").textContent, /16 kHz 单声道 WAV/);
   ui.media.destroy();
@@ -256,7 +256,7 @@ test("disconnect cancels live audio, blocks stale events, and a new session can 
   await ui.emit({ type: "state", phase: "capturing" });
   const oldChannel = ui.channels[0];
   ui.media.disconnect();
-  oldChannel.onmessage({ type: "recording", wav: wav().toBase64(), seconds: 1 });
+  oldChannel.onmessage({ type: "recording", wav: Buffer.from(wav()).toString("base64"), seconds: 1 });
   assert.equal(ui.field("listen").disabled, true);
   assert.equal(ui.field("camera").disabled, true);
   ui.media.update({ camera: false, h264: false, volume: 60 });
@@ -317,7 +317,7 @@ test("cancelled saving and early native audio errors leave visible, actionable s
   const ui = load({ save: false, audio: request => {
     if (request.operation === "play") throw new Error("盒子音频通道不可用");
   } });
-  await ui.emit({ type: "recording", wav: wav().toBase64(), seconds: 1 });
+  await ui.emit({ type: "recording", wav: Buffer.from(wav()).toString("base64"), seconds: 1 });
   await ui.click("save");
   assert.equal(ui.field("status").textContent, "已取消保存。");
   await ui.click("play");
