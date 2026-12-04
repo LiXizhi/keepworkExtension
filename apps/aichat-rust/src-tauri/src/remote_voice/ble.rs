@@ -18,6 +18,7 @@ use futures_util::{future::pending, Stream, StreamExt};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
@@ -969,6 +970,28 @@ fn cancel_utterance(ptt: &mut Ptt, recognition: &mut Option<Recognition>) {
     *recognition = None;
     ptt.cancel_current();
 }
+
+// Desktop focus changes invalidate editor and pet ownership. A robot press has
+// its own capture lifetime and checks the same live owner again at delivery.
+fn follows_desktop_focus(target: &VoiceTarget, job: Option<&Recognition>) -> bool {
+    match job {
+        Some(job) => job.bumi.is_none(),
+        None => matches!(target, VoiceTarget::Desktop),
+    }
+}
+
+async fn desktop_owner_changed(
+    changes: &mut watch::Receiver<super::MainWindowVoiceState>,
+    follows_desktop: impl Fn() -> bool,
+) -> Result<(), watch::error::RecvError> {
+    loop {
+        changes.changed().await?;
+        if follows_desktop() {
+            return Ok(());
+        }
+    }
+}
+
 fn handle_record_control(
     data: &[u8],
     now: Instant,
@@ -1298,7 +1321,6 @@ async fn connection(
     );
 
     let mut main_window_changes = service.main_window.subscribe();
-    let mut main_window_state = *main_window_changes.borrow_and_update();
     let result = async {
     // Subscribe and negotiate. A Windows remote may bring its link up only briefly per
     // key press, so wait for such a window and repeat the handshake at the next one.
@@ -1325,12 +1347,13 @@ async fn connection(
         let setup_mode = *service.demo_mode.borrow();
         let mut stop = cancel.clone();
         let negotiated = Instant::now();
+        // negotiate can receive the first physical press before GET_CAPS finishes.
+        let follows_desktop = AtomicBool::new(true);
         let negotiation = tokio::select! {
             biased;
             _ = cancelled(&mut stop) => return Ok(()),
-            changed = main_window_changes.changed() => {
+            changed = desktop_owner_changed(&mut main_window_changes, || follows_desktop.load(Ordering::Relaxed)) => {
                 if changed.is_err() { return Ok(()); }
-                main_window_state = *main_window_changes.borrow_and_update();
                 startup_target.take();
                 startup_press_bound = false;
                 voice_target = VoiceTarget::Desktop;
@@ -1341,6 +1364,7 @@ async fn connection(
                 if setup_mode.active || *service.demo_mode.borrow() != setup_mode { return; }
                 startup_press_bound = true;
                 voice_target = service.voice_target_at(at, &voice_source);
+                follows_desktop.store(follows_desktop_focus(&voice_target, None), Ordering::Relaxed);
                 if !matches!(voice_target, VoiceTarget::Blocked) {
                     service.update(generation, "preparing-microphone", "", None);
                 }
@@ -1452,14 +1476,14 @@ async fn connection(
             service.clear(generation);
         }
         let mut stop = cancel.clone();
+        let follows_desktop = follows_desktop_focus(&voice_target, recognition.as_ref());
         tokio::select! {
             biased;
             _=cancelled(&mut stop)=>return Ok(()),
             _=demo_changes.changed()=>continue,
             _=key_changes.changed()=>continue,
-            changed=main_window_changes.changed()=>{
+            changed=desktop_owner_changed(&mut main_window_changes, || follows_desktop)=>{
                 if changed.is_err() { return Ok(()); }
-                main_window_state = *main_window_changes.borrow_and_update();
                 // A single physical press may have been prepared during GATT
                 // negotiation. Invalidate its target and binding as well as
                 // the active recognition; the next press must arbitrate again.

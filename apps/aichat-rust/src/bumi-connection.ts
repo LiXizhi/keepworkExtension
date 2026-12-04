@@ -6,6 +6,7 @@ export const connectionHint = "每轮搜索约 20 秒，未发现设备会再搜
 const CONNECT_RETRY_MS = 20_000;
 const MAX_CONNECT_RETRIES = 3;
 const STATUS_RETRY_MS = 1_000;
+const MAX_STATUS_RETRIES = 3;
 
 interface ConnectionAttempt { id: string; retryTimer?: number }
 interface ConnectionOptions {
@@ -35,6 +36,7 @@ export function createBumiConnection(options: ConnectionOptions) {
     confirmedWalk, remoteDriving, isLost, onConnected, state } = options;
   let nextAttempt = 0;
   let connectionAttempt: ConnectionAttempt | null = null;
+  let toolbarConnectionId: string | undefined;
 
   async function readConnectedRobot() {
     if (!state.snapshot.connected || state.disconnecting) return;
@@ -167,14 +169,23 @@ export function createBumiConnection(options: ConnectionOptions) {
     void tryConnection("");
   }
 
-  async function syncToolbarConnection(id: string) {
-    if (state.leaving || state.disconnecting || id === state.snapshot.connectionId || isLost(id)) return;
+  async function syncToolbarConnection(id: string, retries = MAX_STATUS_RETRIES) {
+    if (state.leaving || state.disconnecting || toolbarConnectionId !== id || id === state.snapshot.connectionId || isLost(id)) return;
+    if (retries < MAX_STATUS_RETRIES && state.snapshot.connected) return;
     if (state.pending) {
-      window.setTimeout(() => void syncToolbarConnection(id), STATUS_RETRY_MS);
+      window.setTimeout(() => void syncToolbarConnection(id, retries), STATUS_RETRY_MS);
       return;
     }
     await request({ operation: "status" });
-    if (state.snapshot.connectionId !== id) return;
+    if (toolbarConnectionId !== id || state.leaving || state.disconnecting || isLost(id)) return;
+    if (state.snapshot.connectionId !== id) {
+      // A failed BLE status probe leaves the previous snapshot in place.
+      // Retry the read for this notification before arming either input path.
+      if (!state.snapshot.connected && state.error.startsWith("蓝牙操作超时，") && retries > 0) {
+        window.setTimeout(() => void syncToolbarConnection(id, retries - 1), STATUS_RETRY_MS);
+      }
+      return;
+    }
     await onConnected();
     render();
     await tryAutomaticRemote();
@@ -218,6 +229,7 @@ export function createBumiConnection(options: ConnectionOptions) {
     const initialStatus = request({ operation: "status" }).then(tryAutomaticRemote);
     window.addEventListener("bumi:toolbar-connected", event => {
       const id = (event as CustomEvent<string>).detail;
+      toolbarConnectionId = id;
       void initialStatus.then(() => syncToolbarConnection(id));
     });
     window.addEventListener("aichat:device-connect", () => {

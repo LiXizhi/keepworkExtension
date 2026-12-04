@@ -1694,6 +1694,63 @@ test("a toolbar connection starts RC003 in the hidden console", async t => {
   assert.deepEqual(ui.moves, [[80, 0, 0], [0, 0, 0]]);
 });
 
+test("a hidden console recovers its RC003 capture after a transient toolbar status read failure", async t => {
+  let reads = 0;
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: {
+    connected: null, connectionId: null, devices: [], remoteAutoRoute: true,
+    remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1, remoteNativeMotionVersion: 1,
+  }, beforeStatus() { if (++reads === 2) throw "蓝牙操作超时，请检查机器人和系统蓝牙状态。"; } });
+  ui.document.hidden = true;
+  ui.document.hasFocus = () => false;
+  Object.assign(ui.robotSnapshot, {
+    connected: { id: "robot", name: "Bumi" }, connectionId: "toolbar-link",
+    walkMode: true, locomotionMode: "walk", gaitConfirmed: true, status: 2,
+  });
+  ui.window.fire("bumi:toolbar-connected", { detail: "toolbar-link" });
+  await settle();
+  assert.equal(ui.captures.length, 0);
+  await ui.tick(1_000);
+  assert.deepEqual(ui.calls, ["status", "status", "status"]);
+  assert.equal(ui.captures.length, 1);
+  const [capture] = ui.captures;
+  assert.equal(capture.connectionId, "toolbar-link");
+  assert.equal(capture.nativeMotion, true);
+  assert.equal(capture.voiceCommands, true);
+  pushClassroomKeys(capture);
+  pushClassroomKeys(capture, ["up"], "forward");
+  await settle();
+  assert.equal(ui.document.getElementById("listen-toggle").disabled, true);
+  pushClassroomKeys(capture, [], null, null, true);
+  await settle();
+  assert.equal(ui.document.getElementById("listen-toggle").disabled, false);
+  assert.deepEqual(ui.moves, [], "renderer never duplicates native movement");
+  pushVoice(capture, "向前走一步");
+  await settle();
+  const [step] = ui.guidanceRequests;
+  assert.equal(step.direction, "forward");
+  assert.equal(step.captureId, capture.captureId);
+  assert.equal(step.voiceId, capture.lastVoiceId);
+});
+
+test("toolbar status recovery drops a superseded link and does not retry permission failures", async t => {
+  let reads = 0;
+  const ui = await renderer(t, { remote: true, initial: {
+    connected: null, connectionId: null, remoteAutoRoute: true,
+    remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+  }, beforeStatus() {
+    reads++;
+    if (reads === 2) throw "蓝牙操作超时，请检查机器人和系统蓝牙状态。";
+    if (reads === 3) throw "蓝牙权限未开启。请在系统设置中允许 Keepwork 使用蓝牙，然后重试。";
+  } });
+  ui.window.fire("bumi:toolbar-connected", { detail: "old-link" });
+  await settle();
+  ui.window.fire("bumi:toolbar-connected", { detail: "new-link" });
+  await settle();
+  await ui.tick(1_000);
+  assert.equal(reads, 3);
+  assert.deepEqual(ui.captures, []);
+});
+
 test("a battery timeout preserves the last status and the next query can report zero percent", async t => {
   let ready = false;
   const ui = await renderer(t, {
@@ -2241,6 +2298,67 @@ test("a Bumi link without a confirmed default gait stays connected and can selec
   pushVoice(capture, "跳舞");
   await settle();
   assert.equal(ui.actions.includes("dance"), false);
+});
+
+test("a screen gait selection can recover a stale automatic RC003 capture before using the stick", async t => {
+  let releaseCapture;
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1, remoteNativeMotionVersion: 1,
+    gaitConfirmed: false, status: 1,
+  }, beforeCaptureStop: () => new Promise(resolve => { releaseCapture = resolve; }) });
+  const [old] = ui.captures;
+  pushClassroomKeys(old);
+  await ui.tick(750);
+  const walk = ui.document.getElementById("walk-mode");
+  assert.match(ui.document.getElementById("gait-help").textContent, /当前没有已确认的步态。最近收到的状态码为 1/);
+  assert.equal(walk.disabled, false);
+  assert.equal(ui.forward.disabled, true);
+  walk.click();
+  await settle();
+  assert.deepEqual(ui.captureStops, [old.captureId]);
+  assert.deepEqual(ui.actions, []);
+  releaseCapture();
+  await settle();
+  assert.deepEqual(ui.actions, ["walk", "status"]);
+  assert.equal(ui.forward.disabled, false);
+  ui.stick("pointerdown", 0, 0);
+  ui.stick("pointermove", 0, -100);
+  await settle();
+  ui.stick("pointerup", 0, -100);
+  await settle();
+  assert.deepEqual(ui.moves, [[127, 0, 0], [0, 0, 0]]);
+  await ui.tick(1_000);
+  const fresh = ui.captures.at(-1);
+  assert.notEqual(fresh.captureId, old.captureId);
+  pushClassroomKeys(old, ["up"], "forward");
+  assert.equal(ui.document.getElementById("listen-toggle").disabled, false);
+  pushClassroomKeys(fresh);
+  pushClassroomKeys(fresh, ["up"], "forward");
+  assert.equal(ui.document.getElementById("listen-toggle").disabled, true);
+  pushClassroomKeys(fresh, [], null, null, true);
+  assert.equal(ui.document.getElementById("listen-toggle").disabled, false);
+});
+
+test("a held physical direction blocks a screen gait change and an unsuccessful change explains the locked stick", async t => {
+  const ui = await renderer(t, { remote: true, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1, remoteNativeMotionVersion: 1,
+    gaitConfirmed: false, status: 26,
+  }, beforeMode() { throw "蓝牙操作超时"; } });
+  const [capture] = ui.captures;
+  pushClassroomKeys(capture);
+  pushClassroomKeys(capture, ["up"]);
+  const run = ui.document.getElementById("run-mode");
+  assert.equal(run.disabled, true);
+  run.click();
+  assert.deepEqual(ui.actions, []);
+  pushClassroomKeys(capture);
+  assert.equal(run.disabled, false);
+  run.click();
+  await settle();
+  assert.deepEqual(ui.actions, ["run"]);
+  assert.deepEqual(ui.captureStops, []);
+  assert.match(ui.document.getElementById("gait-help").textContent, /步态指令失败。蓝牙操作超时.*状态码为 26.*移动控制保持锁定/);
+  assert.equal(ui.forward.disabled, true);
 });
 
 test("Bumi connection enables RC003 in confirmed walk mode without waiting for battery telemetry", async t => {

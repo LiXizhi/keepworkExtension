@@ -40,6 +40,7 @@ let snapshot: Snapshot = { available: true, devices: [], connected: null, batter
 let pending = false;
 let motionBusy = false;
 let motionFailed = false;
+let gaitError = "";
 let disconnecting = false;
 const connectionPageId = Math.random().toString(36).slice(2);
 let stopQueued = false;
@@ -72,7 +73,7 @@ const REMOTE_RETRY_MS = 1_000;
 let remote: RemoteSession | null = null;
 let remotePaused = false;
 let automaticRemoteTimer: number | undefined;
-let remoteRelease = Promise.resolve<unknown>(undefined);
+let remoteRelease = Promise.resolve(true);
 let leaving = false;
 let nextCapture = Date.now();
 let remoteNote = "可先检查按键，诊断期间不会发送运动指令。";
@@ -459,6 +460,8 @@ const pulseSettings = createPulseSettings();
 function acceptSnapshot(next: Snapshot) {
   // A completed GATT request can arrive after its disconnect notification.
   if (next.connectionId && next.connectionId === lostConnectionId) return;
+  if (next.connectionId !== snapshot.connectionId || next.connected?.id !== snapshot.connected?.id ||
+      confirmedGait(next, requestedMode(next))) gaitError = "";
   if (next.connectionId !== snapshot.connectionId || next.moving || !supportsRouteWalk(next)) routePreview.clear();
   snapshot = next;
   // An explicit false revokes confirmation immediately. Older hosts omit the field
@@ -528,9 +531,11 @@ function render() {
   teachPanel.render(snapshot, { pending, disconnecting, controlsBusy, motionFailed, namingTeach, teachRemaining, teachNote });
   const mode = requestedMode(snapshot);
   const gaitReady = confirmedGait(snapshot, mode);
+  const lastStatus = snapshot.status == null ? "尚未收到状态码。" : `最近收到的状态码为 ${snapshot.status}。`;
   text("gait-help", !connected ? "按随机说明书或厂商说明开机，放在平坦地面并退出手机 App，再连接机器人。"
-    : !mode ? "BLE 已连接，实体机器人尚未确认站稳。请在平坦地面站稳后手动选择步态。"
-      : !gaitReady ? `已发送${mode === "walk" ? "行走" : "全身行走"}模式指令，正在等待机器人确认对应步态和状态码。移动控制保持锁定。`
+    : gaitError ? `${gaitError} ${lastStatus}${gaitReady ? "" : "移动控制保持锁定。"}`
+    : !mode ? `BLE 已连接，当前没有已确认的步态。${lastStatus} 确认机器人站稳后，可手动选择步态。`
+      : !gaitReady ? `已发送${mode === "walk" ? "行走" : "全身行走"}模式指令，正在等待机器人确认。${lastStatus}移动控制保持锁定。`
         : `③ 已确认${mode === "walk" ? "行走" : "全身行走"}步态，可以移动。点动前请确认机器人在平坦地面站稳。`);
   const trialStep = button("class-trial-step");
   const exclusiveRemote = !!remote && !remote.automatic;
@@ -727,7 +732,7 @@ function endRemote(note: string, dismiss = false) {
   window.clearInterval(session.watchdog);
   session.releaseWakeLock?.();
   if (motionRemote === session) stopInput();
-  remoteRelease = invoke("bumi_remote_input", { enabled: false, captureId: session.id }).catch(() => {});
+  remoteRelease = invoke("bumi_remote_input", { enabled: false, captureId: session.id }).then(() => true, () => false);
   render();
   if (session.automatic || !session.drive) void remoteRelease.then(tryAutomaticRemote);
   return remoteRelease;
@@ -1457,21 +1462,39 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
   if (pending || disconnecting || moving() || motionFailed || teaching() || namingTeach || !snapshot.connected) return;
   if (action === "run" && snapshot.locomotionMode === undefined) return;
   const gait = action === "walk" || action === "run" ? action : null;
-  const session = fromRemote ?? (remote?.automatic && remote.ready && remote.held === "" && gait ? remote : null);
+  const session = fromRemote ?? (gait && remote?.automatic && remote.held === "" && !remote.blocked && drivingHere(remote) ? remote : null);
   const link = snapshot.connectionId;
+  if (gait) gaitError = "";
   if (session) {
     if (!drivingHere(session) || (session.held !== "" && !(fromRemote && session.held === "ok")) || session.blocked) return;
     session.gaitReady = false;
+  } else if (remote?.automatic && gait) {
+    if (remote.held) return;
+    // A delayed WebView sample cannot authorize a remote command. Release its
+    // native owner before handling the operator's independent screen action.
+    pending = true;
+    const released = await endRemote("正在切换步态，等待遥控会话释放。", true);
+    pending = false;
+    if (!released || leaving || disconnecting || !snapshot.connected || snapshot.connectionId !== link) {
+      if (!released) gaitError = "未能确认原遥控会话已释放，本次未发送步态指令。";
+      render();
+      return;
+    }
   } else if (remote) endRemote("步态或姿态已切换，请重新开启遥控。");
   vision.resetTracking();
   // A failed write can leave the robot's gait unknown. Require a fresh selection.
   snapshot.walkMode = false;
   if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
-  await request({ operation: "send", command: { action } }, commandLabels[action]);
+  await request({ operation: "send", command: { action }, ...(gait && link ? { connectionId: link } : {}) }, commandLabels[action]);
   if (!gait) return !error;
+  if (error && snapshot.connectionId === link) { gaitError = `步态指令失败。${error}`; render(); }
   if (snapshot.remoteAutoRoute !== true || error || !snapshot.connected || snapshot.connectionId !== link ||
       (session && remote !== session)) return;
-  await request({ operation: "send", command: { action: "status" } }, "", "正在确认所选步态…", gait);
+  await request({ operation: "send", command: { action: "status" }, ...(link ? { connectionId: link } : {}) }, "", "正在确认所选步态…", gait);
+  if (snapshot.connectionId === link && !confirmedGait(snapshot, gait)) {
+    gaitError = error ? `未能读取步态确认。${error}` : "已发送步态指令，机器人尚未回报所选步态。";
+    render();
+  }
   if (!session || remote !== session) return;
   session.gaitReady = !error && confirmedGait(snapshot, gait);
   if (session.gaitReady) remoteNote = "步态已确认。按住方向键移动，松开即停。";

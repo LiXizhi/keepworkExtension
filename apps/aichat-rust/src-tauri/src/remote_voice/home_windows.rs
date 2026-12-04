@@ -302,19 +302,21 @@ enum SourceChoice {
 }
 
 impl SourceChoice {
-    fn matches_voice_source(&self, source: &str) -> bool {
+    fn bluetooth_address(&self) -> Option<String> {
         let Self::Unique { physical, .. } = self else {
-            return false;
-        };
-        let Some(expected) = super::paired::canonical_mac(source) else {
-            return false;
+            return None;
         };
         physical
             .rsplit('_')
             .next()
             .and_then(super::paired::canonical_mac)
-            .as_ref()
-            == Some(&expected)
+    }
+
+    fn matches_voice_source(&self, source: &str) -> bool {
+        let Some(expected) = super::paired::canonical_mac(source) else {
+            return false;
+        };
+        self.bluetooth_address() == Some(expected)
     }
 }
 
@@ -348,6 +350,7 @@ fn classify_candidates(candidates: Vec<RemoteCandidate>) -> SourceChoice {
         }
         handles.push(candidate.handle);
     }
+    handles.sort_unstable();
     SourceChoice::Unique {
         handles,
         physical: first.physical.clone(),
@@ -391,6 +394,16 @@ struct RemotePresses {
     pending: VecDeque<(RemoteButton, Instant)>,
     demo_mode: bool,
     visual_held: HashSet<u16>,
+    raw_held: HashSet<(usize, u16)>,
+    menu_startup: MenuStartup,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum MenuStartup {
+    #[default]
+    Unknown,
+    AwaitRelease,
+    Released,
 }
 
 impl RemotePresses {
@@ -431,12 +444,57 @@ impl RemotePresses {
             pending: VecDeque::new(),
             demo_mode: self.demo_mode,
             visual_held: HashSet::new(),
+            raw_held: HashSet::new(),
+            menu_startup: MenuStartup::Unknown,
         };
         clear_lost
     }
 
     fn has_handle(&self, device: usize) -> bool {
         matches!(&self.choice, SourceChoice::Unique { handles, .. } if handles.contains(&device))
+    }
+
+    fn raw_key_held(&self, key: u16) -> bool {
+        self.raw_held.iter().any(|&(_, vk)| vk == key)
+    }
+
+    fn directions_released(
+        &mut self,
+        menu_switch: bool,
+        include_ok: bool,
+        include_back: bool,
+        system_held: impl Fn(u16) -> bool,
+    ) -> bool {
+        let SourceChoice::Unique { handles, .. } = &self.choice else {
+            return false;
+        };
+        // Multiple keyboard collections must share a physical Bluetooth address.
+        if handles.len() != 1 && self.choice.bluetooth_address().is_none() {
+            return false;
+        }
+        if menu_switch && self.raw_key_held(VK_APPS) {
+            return false;
+        }
+        if menu_switch && self.menu_startup == MenuStartup::Unknown && system_held(VK_APPS) {
+            // The desktop Menu flag can stay down after a filtered key-up. Allow
+            // fresh directions and voice, but never act on an unknown Menu make.
+            self.menu_startup = MenuStartup::AwaitRelease;
+        }
+        [
+            VK_UP,
+            VK_DOWN,
+            VK_LEFT,
+            VK_RIGHT,
+            VK_RETURN,
+            VK_BROWSER_BACK,
+            VK_ESCAPE,
+        ]
+        .into_iter()
+        .all(|key| {
+            (!include_ok && key == VK_RETURN)
+                || (!include_back && matches!(key, VK_BROWSER_BACK | VK_ESCAPE))
+                || (!self.raw_key_held(key) && !system_held(key))
+        })
     }
 
     fn visual_edge(&mut self, key: u16, release: bool) -> bool {
@@ -449,8 +507,32 @@ impl RemotePresses {
     }
 
     fn edge(&mut self, device: usize, key: u16, release: bool, now: Instant) -> bool {
-        if !self.has_handle(device) {
+        if !self.has_handle(device) || !is_observed_remote_vk(key) {
             return false;
+        }
+        // Mirrored reports describe one physical press. Stop on the first break,
+        // and ignore further makes until all contributing handles have released.
+        if release {
+            self.raw_held.remove(&(device, key));
+        } else {
+            let already_down = self.raw_key_held(key);
+            self.raw_held.insert((device, key));
+            if already_down {
+                return false;
+            }
+        }
+        if key == VK_APPS {
+            if release && !self.raw_key_held(key) {
+                self.menu_startup = MenuStartup::Released;
+            }
+            if self.menu_startup == MenuStartup::AwaitRelease {
+                // An actual make may be an autorepeat from a Menu hold predating
+                // capture. End any motion and wait for release before rearming.
+                if !release {
+                    super::buttons::source_changed();
+                }
+                return false;
+            }
         }
         if key == VK_RETURN {
             if release {
@@ -461,9 +543,7 @@ impl RemotePresses {
                 self.ok_down = !self.demo_mode;
             }
         }
-        if is_observed_remote_vk(key) {
-            self.visual_edge(key, release);
-        }
+        self.visual_edge(key, release);
         self.tap_edge(key, release, now)
     }
 
@@ -984,14 +1064,13 @@ impl HomeListener {
     ) -> bool {
         // Windows can report an autorepeat as an ordinary make. Use global
         // key state only as a veto at arming, never as a source of movement.
-        MONITOR.lock().is_ok_and(|monitor| {
-            matches!(&monitor.presses.choice, SourceChoice::Unique { handles, .. } if handles.len() == 1)
-                && [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_APPS, VK_RETURN, VK_BROWSER_BACK, VK_ESCAPE].into_iter().all(|key| {
-                    (!menu_switch && key == VK_APPS) ||
-                        (!include_ok && key == VK_RETURN) ||
-                        (!include_back && matches!(key, VK_BROWSER_BACK | VK_ESCAPE)) ||
-                        (!monitor.presses.visual_held.contains(&key) && unsafe { GetAsyncKeyState(key.into()) >= 0 })
-                })
+        MONITOR.lock().is_ok_and(|mut monitor| {
+            monitor.presses.directions_released(
+                menu_switch,
+                include_ok,
+                include_back,
+                |key| unsafe { GetAsyncKeyState(key.into()) < 0 },
+            )
         })
     }
 
@@ -1242,6 +1321,134 @@ mod tests {
             },
         ]);
         assert_eq!(two_remotes, SourceChoice::Ambiguous);
+    }
+
+    #[test]
+    fn bumi_arms_one_rc003_across_keyboard_handles_and_stops_on_first_break() {
+        use super::super::buttons::directions::{Directions, Motion};
+
+        let now = Instant::now();
+        let physical = "hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&012717_pid&32b8_rev&00a4_e85540e13e8a";
+        let source = |ids: &[usize], physical: &str| {
+            classify_candidates(
+                ids.iter()
+                    .map(|&handle| RemoteCandidate {
+                        handle,
+                        physical: physical.into(),
+                        label: "RC003".into(),
+                    })
+                    .collect(),
+            )
+        };
+        let mut presses = RemotePresses::default();
+        let released =
+            |presses: &mut RemotePresses| presses.directions_released(true, true, true, |_| false);
+        let mut drive = Directions::for_capture(false, false, true, true);
+        let mut motion = |presses: &RemotePresses| {
+            drive.update_at(
+                &pressed_remote_keys(|vk| presses.visual_held.contains(&vk)),
+                now,
+            );
+            drive.motion_at(now)
+        };
+        presses.select(source(&[2, 1], physical), false, false);
+        assert!(released(&mut presses));
+        assert!(!presses.directions_released(true, true, true, |vk| vk == VK_RETURN));
+        assert!(presses.choice.matches_voice_source("E8:55:40:E1:3E:8A"));
+        presses.edge(3, VK_UP, false, now);
+        assert_eq!(motion(&presses), None);
+        presses.edge(2, VK_UP, false, now);
+        assert_eq!(motion(&presses), Some(Motion::Forward));
+        presses.edge(1, VK_UP, false, now);
+        presses.select(source(&[1, 2], physical), false, false);
+        assert_eq!(motion(&presses), Some(Motion::Forward));
+        presses.edge(2, VK_UP, true, now);
+        assert_eq!(motion(&presses), None);
+        presses.edge(1, VK_UP, false, now); // trailing repeat from the other collection
+        assert_eq!(motion(&presses), None);
+        assert!(!released(&mut presses));
+        presses.edge(1, VK_UP, true, now);
+        assert!(released(&mut presses));
+        presses.edge(1, VK_DOWN, false, now);
+        assert_eq!(motion(&presses), Some(Motion::Backward));
+        presses.edge(1, VK_DOWN, true, now);
+        assert_eq!(motion(&presses), None);
+
+        presses.select(source(&[1, 2], "hid#vid_2717&pid_32b8"), false, false);
+        assert!(!released(&mut presses));
+        presses.select(SourceChoice::Ambiguous, false, false);
+        assert!(!released(&mut presses));
+        presses.select(SourceChoice::None, false, false);
+        assert!(!released(&mut presses));
+    }
+
+    #[test]
+    fn global_menu_down_allows_fresh_directions_and_voice_but_waits_for_device_menu_release() {
+        let now = Instant::now();
+        let mut presses = RemotePresses::default();
+        presses.select(unique(11), false, false);
+        let arm = |presses: &mut RemotePresses| {
+            presses.directions_released(true, true, true, |key| key == VK_APPS)
+        };
+        assert!(arm(&mut presses));
+        assert!(presses.choice.matches_voice_source("00:00:00:00:00:0B"));
+        presses.edge(11, VK_UP, false, now);
+        assert!(presses.visual_held.contains(&VK_UP));
+        presses.edge(11, VK_UP, true, now);
+        assert!(presses.visual_held.is_empty());
+
+        presses.edge(11, VK_APPS, false, now);
+        presses.edge(11, VK_APPS, false, now);
+        assert!(presses.visual_held.is_empty());
+        assert!(!arm(&mut presses));
+        presses.edge(12, VK_APPS, true, now);
+        assert!(!arm(&mut presses));
+        presses.edge(11, VK_APPS, true, now);
+        assert!(arm(&mut presses));
+        presses.edge(11, VK_APPS, false, now);
+        assert!(presses.visual_held.contains(&VK_APPS));
+        assert!(!arm(&mut presses));
+        presses.edge(11, VK_APPS, true, now);
+        assert!(arm(&mut presses));
+    }
+
+    #[tokio::test]
+    #[ignore = "live Windows HID: requires a paired RC003 with all controls released"]
+    async fn live_bumi_direction_reader_arms_and_matches_paired_voice_source() {
+        use super::super::buttons::directions::DirectionReader;
+        use super::super::paired::{paired_remote, Probe};
+
+        // Use the physical robot capture's button policy with no robot transport.
+        let listener = super::super::buttons::Buttons::new();
+        listener.start().expect("opening real HID listener");
+        {
+            let monitor = MONITOR.lock().unwrap();
+            if let SourceChoice::Unique { handles, .. } = &monitor.presses.choice {
+                eprintln!(
+                    "[live] keyboard handles={} raw Menu held={} Windows Menu held={}",
+                    handles.len(),
+                    monitor.presses.raw_key_held(VK_APPS),
+                    unsafe { GetAsyncKeyState(VK_APPS.into()) < 0 },
+                );
+            }
+        }
+        let (reader, _edges, _initial) = DirectionReader::open(false, false, true, true, None)
+            .expect("opening Windows Bumi direction reader");
+        reader.state().expect("checking armed direction reader");
+        eprintln!("[live] RC003 direction reader armed and current");
+        let probe = tokio::time::timeout(Duration::from_secs(10), paired_remote(""))
+            .await
+            .expect("timed out reading paired voice source")
+            .expect("paired voice source");
+        let Probe::Available(source) = probe else {
+            panic!("Windows did not select a unique paired voice source");
+        };
+        assert!(
+            reader.matches_voice_source(&source),
+            "HID and paired voice source differ"
+        );
+        eprintln!("[live] RC003 HID and paired voice addresses match");
+        drop(listener);
     }
 
     #[test]

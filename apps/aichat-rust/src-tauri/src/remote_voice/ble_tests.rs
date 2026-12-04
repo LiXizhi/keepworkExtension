@@ -51,6 +51,46 @@ fn bumi_press_never_focuses_an_editor_or_turns_partial_audio_into_a_command() {
     assert_eq!(&delivered.lock().unwrap()[..], &["跳舞。", "走到讲台"]);
 }
 use std::sync::Arc;
+
+#[tokio::test]
+async fn a_bumi_press_keeps_its_owner_through_desktop_focus_changes() {
+    let (sender, mut changes) = watch::channel(super::super::MainWindowVoiceState::default());
+    let robot = VoiceTarget::Bumi(Arc::new(|_| Ok(())));
+    let follows_desktop = AtomicBool::new(true);
+    {
+        // Windows can activate the chat window after key-down while GET_CAPS is pending.
+        let changed =
+            desktop_owner_changed(&mut changes, || follows_desktop.load(Ordering::Relaxed));
+        tokio::pin!(changed);
+        assert!(futures_util::poll!(&mut changed).is_pending());
+        follows_desktop.store(follows_desktop_focus(&robot, None), Ordering::Relaxed);
+        sender.send_modify(|state| state.foreground = true);
+        assert!(futures_util::poll!(&mut changed).is_pending());
+    }
+
+    // A later physical press must not change which owner the active ASR job uses.
+    let mut job = released_job(Ok(None), pending());
+    job.bumi = robot.bumi_delivery();
+    sender.send_modify(|state| state.foreground = false);
+    {
+        let changed = desktop_owner_changed(&mut changes, || {
+            follows_desktop_focus(&VoiceTarget::Desktop, Some(&job))
+        });
+        tokio::pin!(changed);
+        assert!(futures_util::poll!(&mut changed).is_pending());
+    }
+    job.bumi = None;
+    sender.send_modify(|state| state.foreground = true);
+    let changed = desktop_owner_changed(&mut changes, || follows_desktop_focus(&robot, Some(&job)));
+    tokio::pin!(changed);
+    assert!(matches!(
+        futures_util::poll!(&mut changed),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    assert!(follows_desktop_focus(&VoiceTarget::Desktop, None));
+    assert!(!follows_desktop_focus(&VoiceTarget::Blocked, None));
+}
+
 fn released_job(
     target: RecordingTarget,
     work: impl Future<Output = Result<String, String>> + Send + 'static,

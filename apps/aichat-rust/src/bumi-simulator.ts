@@ -512,7 +512,6 @@ function loadFrame() {
 async function startRemote() {
   const session: Capture = { id: ++nextId, held: new Set(), latest: Date.now(), ready: false };
   capture = session;
-  status.textContent = "正在读取已配对的小米 RC003 遥控器…";
   const events = new Channel<Sample>();
   events.onmessage = sample => {
     if (capture !== session) return;
@@ -572,7 +571,8 @@ async function startRemote() {
   } catch (cause) {
     if (capture === session) {
       capture = undefined;
-      status.textContent = `等待小米遥控器。${String(cause)} ${keyboardHelp}`;
+      const note = `等待小米遥控器。${String(cause)} ${keyboardHelp}`;
+      if (status.textContent !== note) status.textContent = note;
       scheduleRemote();
     }
   }

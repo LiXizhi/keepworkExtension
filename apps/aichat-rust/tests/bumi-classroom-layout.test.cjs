@@ -47,6 +47,10 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
           if (window.twinUnavailable) throw new Error("command unavailable");
           return window.twinSnapshot ?? { connected: false, deviceName: null, battery: null, status: null };
         }
+        if (command === "bumi_remote_input" && window.openRemote) {
+          if (args.enabled) return window.openRemote();
+          return;
+        }
         if (command !== "bumi_simulator_close") throw new Error("Unexpected native call: " + command);
         location.assign("/closed");
       }
@@ -164,6 +168,38 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
 
   return { page, errors, openClassroom };
 }
+
+test("classroom viewport stays stable while the Xiaomi remote retries", browserOptions, async t => {
+  const { page, openClassroom } = await prepareClassroom(t);
+  await page.setViewportSize({ width: 640, height: 520 });
+  await page.addInitScript(() => {
+    if (window !== top) return;
+    let attempts = 0;
+    window.openRemote = () => {
+      if (++attempts <= 2) throw new Error("Remote unavailable. Turn on the paired remote and try again.");
+      return new Promise(resolve => { window.connectRemote = () => resolve("RC003"); });
+    };
+    document.addEventListener("DOMContentLoaded", () => {
+      document.documentElement.dataset.remoteSupported = "true";
+      const status = document.querySelector("#simulator-status");
+      window.waitingChanges = [];
+      const observer = new MutationObserver(() => window.waitingChanges.push(status.textContent));
+      const start = new MutationObserver(() => {
+        if (!status.textContent.includes("Remote unavailable")) return;
+        start.disconnect();
+        window.waitingHeight = document.querySelector("iframe").clientHeight;
+        observer.observe(status, { childList: true });
+      });
+      start.observe(status, { childList: true });
+    });
+  });
+  await openClassroom("/bumi-classroom.html");
+  await page.waitForFunction(() => typeof window.connectRemote === "function");
+  assert.deepEqual(await page.evaluate(() => window.waitingChanges), []);
+  assert.equal(await page.locator("iframe").evaluate(frame => frame.clientHeight), await page.evaluate(() => window.waitingHeight));
+  await page.evaluate(() => window.connectRemote());
+  await page.waitForFunction(() => document.querySelector("#simulator-status").textContent.startsWith("RC003"));
+});
 
 function readClassroomScene(frame) {
   return frame.evaluate(async () => {

@@ -378,7 +378,8 @@ mod platform {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-        VK_BACK, VK_BROWSER_BACK, VK_CONTROL, VK_F5, VK_RETURN,
+        VK_APPS, VK_BACK, VK_BROWSER_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT,
+        VK_RETURN, VK_RIGHT, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DestroyWindow, GetAncestor, GetClassNameW,
@@ -391,6 +392,29 @@ mod platform {
     static RESERVED: AtomicBool = AtomicBool::new(false);
     static MENU_GUARD: AtomicBool = AtomicBool::new(false);
     static CLAIMED: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        // Only the Bumi control keys below use these slots. Starting a new hook
+        // thread starts with no known presses, even after a device reconnect.
+        static SUPPRESSED_MAKES: std::cell::RefCell<[Option<bool>; 256]> =
+            const { std::cell::RefCell::new([None; 256]) };
+    }
+
+    fn paired_control_edge(
+        suppressed_make: &mut Option<bool>,
+        release: bool,
+        source_matches: bool,
+        down_in_windows: bool,
+    ) -> bool {
+        if release {
+            return suppressed_make.take() == Some(true) && source_matches && !down_in_windows;
+        }
+        // Raw Input can identify the remote only after this hook has forwarded
+        // the first make. Its repeat or break cannot retroactively claim it.
+        let suppress = source_matches && !down_in_windows && *suppressed_make != Some(false);
+        *suppressed_make = Some(suppress);
+        suppress
+    }
 
     fn keyboard_event(vk: u16, up: bool) -> INPUT {
         INPUT {
@@ -430,19 +454,38 @@ mod platform {
                         && super::super::buttons::directions::owns_background_remote()))
             {
                 let vk = kb.vkCode as u16;
-                if !tv_scan
-                    && vk == VK_BROWSER_BACK
-                    && super::super::home_windows::has_unique_remote()
-                {
-                    return 1;
-                }
                 let release = kb.flags & LLKHF_UP != 0;
                 let suppress = if tv_scan {
                     super::super::home_windows::should_suppress_tv_edge(kb.time, release)
+                } else if vk == VK_BROWSER_BACK && super::super::home_windows::has_unique_remote() {
+                    true
                 } else if release {
                     super::super::home_windows::take_key_keyup_suppression(vk)
                 } else {
                     super::super::home_windows::should_suppress_key_keydown(vk)
+                };
+                let bumi_control = matches!(
+                    vk,
+                    VK_APPS
+                        | VK_UP
+                        | VK_DOWN
+                        | VK_LEFT
+                        | VK_RIGHT
+                        | VK_RETURN
+                        | VK_ESCAPE
+                        | VK_BROWSER_BACK
+                );
+                let suppress = if !tv_scan && bumi_control {
+                    SUPPRESSED_MAKES.with_borrow_mut(|keys| {
+                        paired_control_edge(
+                            &mut keys[vk as usize],
+                            release,
+                            suppress,
+                            GetAsyncKeyState(i32::from(vk)) < 0,
+                        )
+                    })
+                } else {
+                    suppress
                 };
                 #[cfg(feature = "tv-probe")]
                 if tv_scan {
@@ -458,6 +501,37 @@ mod platform {
             }
         }
         CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+
+    #[cfg(test)]
+    mod control_edge_tests {
+        use super::paired_control_edge;
+
+        #[test]
+        fn late_raw_menu_make_cannot_strand_the_key_down_in_windows() {
+            let mut owned = None;
+            // The hook runs first, then Raw Input identifies this as RC003 Menu.
+            assert!(!paired_control_edge(&mut owned, false, false, false));
+            assert!(!paired_control_edge(&mut owned, false, true, true));
+            assert!(!paired_control_edge(&mut owned, true, true, true));
+            assert!(owned.is_none());
+            // An already held key also gets its break when the hook starts late.
+            assert!(!paired_control_edge(&mut owned, true, true, true));
+        }
+
+        #[test]
+        fn a_matched_remote_press_suppresses_both_edges_and_fails_open_on_source_loss() {
+            let mut owned = None;
+            assert!(paired_control_edge(&mut owned, false, true, false));
+            assert!(paired_control_edge(&mut owned, false, true, false));
+            assert!(paired_control_edge(&mut owned, true, true, false));
+            assert!(!paired_control_edge(&mut owned, true, true, false));
+            assert!(paired_control_edge(&mut owned, false, true, false));
+            assert!(!paired_control_edge(&mut owned, false, false, false));
+            assert!(!paired_control_edge(&mut owned, true, true, false));
+            assert!(paired_control_edge(&mut owned, false, true, false));
+            assert!(!paired_control_edge(&mut owned, true, false, false));
+        }
     }
 
     struct Hook {

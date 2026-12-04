@@ -1032,12 +1032,56 @@ fn confirm_gait(
     result
 }
 
+fn retry_gait_status(
+    read: &Result<(), String>,
+    status: Option<i8>,
+    after_mode_write: bool,
+) -> bool {
+    match read {
+        Ok(()) => after_mode_write && status == Some(1),
+        Err(reason) => reason != CLOSED && reason != PERMISSION,
+    }
+}
+
 impl Connection {
+    async fn read_gait_status(
+        &mut self,
+        lifetime: &mut watch::Receiver<()>,
+        monitor: Option<&AppHandle>,
+        after_mode_write: bool,
+        verify_turn: impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let lost = Arc::clone(&self.link_lost);
+        let verify = || {
+            if lost.load(Ordering::Acquire) {
+                return Err("机器人蓝牙连接已断开。".into());
+            }
+            verify_turn()
+        };
+        verify()?;
+        let mut read = self.send(Command::Status, lifetime, monitor, None).await;
+        if retry_gait_status(&read, self.status, after_mode_write) {
+            verify()?;
+            // Only repeat the read. A mode write can reach the robot before its
+            // transition is visible; a fresh Ready reply is not gait confirmation.
+            during(lifetime, 1, async {
+                sleep(Duration::from_millis(200)).await;
+                Ok(())
+            })
+            .await?;
+            verify()?;
+            read = self.send(Command::Status, lifetime, monitor, None).await;
+        }
+        read?;
+        verify()
+    }
+
     async fn select_default_walk(
         &mut self,
         lifetime: &mut watch::Receiver<()>,
     ) -> Result<(), String> {
-        self.send(Command::Status, lifetime, None, None).await?;
+        self.read_gait_status(lifetime, None, false, || Ok(()))
+            .await?;
         ensure_ready_for_posture(self.status)?;
         if self.status == Some(2) {
             // This is a fresh reply on the current connection. Keep its
@@ -1048,12 +1092,7 @@ impl Connection {
             return Ok(());
         }
         self.send(Command::Walk, lifetime, None, None).await?;
-        let mut status = self.send(Command::Status, lifetime, None, None).await;
-        if status.is_err() || self.status == Some(1) {
-            // Some firmware briefly reports Ready while it switches gait.
-            sleep(Duration::from_millis(200)).await;
-            status = self.send(Command::Status, lifetime, None, None).await;
-        }
+        let status = self.read_gait_status(lifetime, None, true, || Ok(())).await;
         confirm_gait(&mut self.locomotion_mode, &mut self.gait_confirmed, status)
     }
 
@@ -1073,7 +1112,8 @@ impl Connection {
             self.voice_posture_owner.as_ref(),
             &session,
         )? {
-            self.send(Command::Status, lifetime, monitor, None).await?;
+            self.read_gait_status(lifetime, monitor, false, &verify_turn)
+                .await?;
             ensure_ready_for_posture(self.status)?;
         }
         // A new recording, a held key or a focus change during the status query
@@ -1084,12 +1124,10 @@ impl Connection {
         self.voice_posture_owner = Some(session);
         self.send(command, lifetime, monitor, None).await?;
         if gait {
-            let status = self.send(Command::Status, lifetime, monitor, None).await;
-            confirm_gait(
-                &mut self.locomotion_mode,
-                &mut self.gait_confirmed,
-                status.and_then(|()| verify_turn()),
-            )?;
+            let status = self
+                .read_gait_status(lifetime, monitor, true, &verify_turn)
+                .await;
+            confirm_gait(&mut self.locomotion_mode, &mut self.gait_confirmed, status)?;
         }
         Ok(())
     }
@@ -1415,6 +1453,28 @@ mod tests {
             Ok(true)
         );
         assert!(needs_voice_status(true, false, true, None, &session).is_err());
+    }
+
+    #[test]
+    fn gait_status_rechecks_transitions_and_failed_reads_without_confirming_cached_status() {
+        use super::{confirm_gait, retry_gait_status, CLOSED, PERMISSION, TIMED_OUT};
+
+        // A timeout can leave an old Walk status visible in the snapshot.
+        assert!(retry_gait_status(&Err(TIMED_OUT.into()), Some(2), false));
+        assert!(!retry_gait_status(&Ok(()), Some(1), false));
+        assert!(retry_gait_status(&Ok(()), Some(1), true));
+        for code in [0, 2, 3, 26, 30, -1] {
+            assert!(!retry_gait_status(&Ok(()), Some(code), true));
+        }
+        assert!(!retry_gait_status(&Ok(()), None, true));
+        for error in [CLOSED, PERMISSION] {
+            assert!(!retry_gait_status(&Err(error.into()), Some(1), true));
+        }
+        let mut mode = Some(LocomotionMode::Walk);
+        let mut confirmed = false;
+        assert!(confirm_gait(&mut mode, &mut confirmed, Err(TIMED_OUT.into())).is_err());
+        assert_eq!(mode, None);
+        assert!(!confirmed);
     }
 
     #[test]
