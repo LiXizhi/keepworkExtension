@@ -452,7 +452,20 @@ fn deliver_main_composer_current(
     let request = serde_json::json!({"id":id,"page":url.as_str(),"expires":expires,"text":text});
     let verify = serde_json::json!({"id":id,"page":url.as_str(),"expires":expires});
     let script = format!("({INSERT})({request})");
-    let verify_script = format!("({VERIFY})({verify})");
+    let verify_script = format!(
+        "(() => {{
+            const request = {verify};
+            const result = ({VERIFY})(request);
+            if (result === 1) {{
+                const record = window.__keepworkComposerDeliveryV1.get(request.id);
+                if (!record.notified) {{
+                    record.notified = true;
+                    record.editor.dispatchEvent(new Event('aichat:remote-composer-input'));
+                }}
+            }}
+            return result;
+        }})()"
+    );
     let (send, receive) = tokio::sync::oneshot::channel();
     let document = main.clone();
     main.with_webview(move |view| {

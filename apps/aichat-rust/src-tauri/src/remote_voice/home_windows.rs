@@ -385,6 +385,8 @@ struct RemotePresses {
     choice: SourceChoice,
     home: KeyEdge,
     clear: KeyEdge,
+    ok_down: bool,
+    ok_released: Option<Instant>,
     expired_clear: bool,
     pending: VecDeque<(RemoteButton, Instant)>,
     demo_mode: bool,
@@ -423,6 +425,8 @@ impl RemotePresses {
                 down: None,
                 discard: false,
             },
+            ok_down: false,
+            ok_released: None,
             expired_clear: false,
             pending: VecDeque::new(),
             demo_mode: self.demo_mode,
@@ -447,6 +451,15 @@ impl RemotePresses {
     fn edge(&mut self, device: usize, key: u16, release: bool, now: Instant) -> bool {
         if !self.has_handle(device) {
             return false;
+        }
+        if key == VK_RETURN {
+            if release {
+                if std::mem::take(&mut self.ok_down) && !self.demo_mode {
+                    self.ok_released = Some(now);
+                }
+            } else if !self.visual_held.contains(&key) {
+                self.ok_down = !self.demo_mode;
+            }
         }
         if is_observed_remote_vk(key) {
             self.visual_edge(key, release);
@@ -538,6 +551,8 @@ impl RemotePresses {
     fn set_demo_mode(&mut self, active: bool) {
         if self.demo_mode != active {
             self.demo_mode = active;
+            self.ok_down = false;
+            self.ok_released = None;
             self.pending.clear();
             self.expired_clear = false;
             self.home.discard = true;
@@ -938,6 +953,10 @@ impl HomeListener {
             .is_ok_and(|mut monitor| monitor.presses.poll(RemoteButton::Home, Instant::now()))
     }
 
+    pub(super) fn take_ok(&self) -> Option<Instant> {
+        MONITOR.lock().ok()?.presses.ok_released.take()
+    }
+
     pub(super) fn poll_clear(&self) -> bool {
         MONITOR
             .lock()
@@ -1242,6 +1261,37 @@ mod tests {
         note_remote_menu_at(false, 3_000);
         note_remote_menu_at(true, 3_050);
         assert!(!take_menu_keyup_at(3_050 + KEY_RELEASE_GRACE_MS + 1));
+    }
+
+    #[test]
+    fn selected_remote_ok_reports_one_release_and_discards_stale_or_demo_presses() {
+        let now = Instant::now();
+        let mut presses = RemotePresses::default();
+        presses.select(unique(1), false, false);
+        presses.edge(2, VK_RETURN, false, now);
+        presses.edge(2, VK_RETURN, true, now);
+        presses.edge(1, VK_RETURN, true, now);
+        assert_eq!(presses.ok_released.take(), None);
+
+        presses.edge(1, VK_RETURN, false, now);
+        presses.edge(1, VK_RETURN, false, now);
+        assert_eq!(presses.ok_released.take(), None);
+        presses.edge(1, VK_RETURN, true, now);
+        assert_eq!(presses.ok_released.take(), Some(now));
+        presses.edge(1, VK_RETURN, true, now);
+        assert_eq!(presses.ok_released.take(), None);
+
+        presses.set_demo_mode(true);
+        presses.edge(1, VK_RETURN, false, now);
+        presses.set_demo_mode(false);
+        presses.edge(1, VK_RETURN, false, now);
+        presses.edge(1, VK_RETURN, true, now);
+        assert_eq!(presses.ok_released.take(), None);
+
+        presses.edge(1, VK_RETURN, false, now);
+        presses.select(unique(2), false, false);
+        presses.edge(2, VK_RETURN, true, now);
+        assert_eq!(presses.ok_released.take(), None);
     }
 
     #[test]

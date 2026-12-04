@@ -400,6 +400,7 @@ test("pet send collapses and starts waiting before its command acknowledgement",
 test("pet reply narrates matched final prose once, pauses and resumes on click, and dismisses at speech end", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const speech = speechBrowser();
+  speech.browser.getSelection = () => ({ toString: () => "Selected text" });
   const pet = await renderer(petTurn({ reply: { text: "An older answer" } }), { speech });
   await beginPetTurn(pet);
   pet.publish({ busy: true, reply: { text: "Partial response", requestId: "pet-turn-1" } });
@@ -425,6 +426,41 @@ test("pet reply narrates matched final prose once, pauses and resumes on click, 
   pet.publish(final);
   assert.equal(pet.element("bubble").hidden, true, "an identical later snapshot cannot resurrect a finished reply");
   assert.equal(speech.utterances.length, 1);
+});
+
+test("main chat thinking clears on streamed prose and the bubble expires after settlement", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const speech = speechBrowser();
+  const pet = await renderer(petTurn({ expanded: false, draft: "" }), { speech });
+  pet.publish({ busy: true, reply: { thinking: true, text: "Thinking" } });
+  assert.equal(pet.element("thinking").hidden, false);
+  const reply = { thinking: false, text: "Answer" };
+  pet.publish({ reply });
+  assert.equal(pet.element("thinking").hidden, true);
+  assert.equal(pet.element("reply").textContent, "Answer");
+  t.mock.timers.tick(30_000);
+  assert.equal(pet.element("bubble").hidden, false);
+  pet.publish({ busy: false, reply });
+  assert.equal(pet.element("thinking").hidden, true);
+  assert.equal(pet.element("bubble").hidden, false);
+  t.mock.timers.tick(15_000);
+  assert.equal(pet.element("bubble").hidden, true);
+  assert.equal(speech.utterances.length, 0);
+});
+
+test("thinking clears when a main chat stops or repeats a recently displayed reply", async () => {
+  const pet = await renderer(petTurn({ expanded: false, draft: "" }));
+  const reply = { thinking: false, text: "Previous answer" };
+  const thinking = { thinking: true, text: "Thinking" };
+  pet.publish({ busy: false, reply });
+  pet.publish({ busy: true, reply: thinking });
+  assert.equal(pet.element("thinking").hidden, false);
+  pet.publish({ busy: false, reply });
+  assert.equal(pet.element("thinking").hidden, true);
+  pet.publish({ busy: true, reply: thinking });
+  assert.equal(pet.element("thinking").hidden, false);
+  pet.publish({ busy: false, reply: thinking });
+  assert.equal(pet.element("bubble").hidden, true);
 });
 
 test("pet reply expiry clears the bubble even when the answer offers quick replies", async t => {
@@ -494,21 +530,23 @@ test("pet reply from a legacy page uses the sent turn's busy transition before s
   speech.finish();
 });
 
-test("pet reply keeps thinking while busy, bounds an idle wait and still speaks a late tagged result", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-  const speech = speechBrowser();
-  const pet = await renderer(petTurn(), { speech });
-  await beginPetTurn(pet);
-  t.mock.timers.tick(180_001);
-  assert.equal(pet.element("thinking").hidden, false, "the page is still actively generating");
-  pet.publish({ busy: false, reply: null });
-  assert.equal(pet.element("thinking").hidden, true);
-  pet.publish(finalPetReply("A late result"));
-  await settle();
-  assert.equal(pet.element("reply").hidden, false);
-  assert.deepEqual(speech.utterances.map(u => u.text), ["A late result"]);
-  speech.finish();
-});
+for (const elapsed of [0, 180_001]) {
+  test(`pet thinking clears on idle after ${elapsed} ms and still accepts a late tagged reply`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const speech = speechBrowser();
+    const pet = await renderer(petTurn(), { speech });
+    await beginPetTurn(pet);
+    t.mock.timers.tick(elapsed);
+    assert.equal(pet.element("thinking").hidden, false, "the page is still actively generating");
+    pet.publish({ busy: false, reply: null });
+    assert.equal(pet.element("thinking").hidden, true);
+    pet.publish(finalPetReply("A late result"));
+    await settle();
+    assert.equal(pet.element("reply").hidden, false);
+    assert.deepEqual(speech.utterances.map(u => u.text), ["A late result"]);
+    speech.finish();
+  });
+}
 
 test("pet reply shows untagged coalesced or external answers silently without reviving expired text", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
@@ -1213,6 +1251,38 @@ test("physical remote OK submits a ready text draft and leaves a recording alone
   assert.deepEqual(recording.calls, []);
 });
 
+test("remote OK sends a completed voice draft once without reopening the focused composer", async () => {
+  const initial = snapshot({ ready: true, expanded: true, draft: "existing" });
+  const pet = await renderer(initial);
+  const draft = pet.element("draft");
+  draft.focus();
+  draft.selectionStart = 0;
+  draft.selectionEnd = draft.value.length;
+  draft.setRangeText = function (text, start, end) {
+    this.value = this.value.slice(0, start) + text + this.value.slice(end);
+  };
+  const ok = () => pet.windowEvent("aichat:remote-ok", {
+    detail: { context: initial.context, voiceDraftOnly: true },
+  });
+  ok();
+  assert.equal(remoteVoiceFocus(pet, { press: 31, snapshot: initial, background: true }), true);
+  assert.equal(pet.element("panel").classList.contains("remote-voice-open"), false);
+  assert.equal(pet.focusedId(), "draft");
+  assert.deepEqual([draft.selectionStart, draft.selectionEnd], [0, 8]);
+  assert.equal(remoteEdit(pet, 31, "insert", "voice transcript"), true);
+  ok();
+  assert.equal(pet.calls.some(call => call.name === "send"), false);
+  pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
+  pet.element("open").focus();
+  ok();
+  ok();
+  await settle();
+  assert.deepEqual(pet.calls.filter(call => ["input", "send"].includes(call.name)), [
+    { name: "input", args: { context: initial.context, text: "voice transcript" } },
+    { name: "send", args: { context: initial.context } },
+  ]);
+});
+
 test("a visible background pet applies dictation to its draft selection and handles clear and submit", async () => {
   const pet = await renderer(snapshot({ ready: true, draft: "one two three" }));
   const draft = pet.element("draft");
@@ -1242,6 +1312,27 @@ test("a visible background pet applies dictation to its draft selection and hand
   await settle();
   assert.deepEqual(pet.calls.slice(-2).map(call => call.name), ["input", "send"]);
   assert.equal(pet.calls.at(-2).args.text, "ready");
+});
+
+test("the pet narrates the reply to a Xiaomi remote voice submission", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const speech = speechBrowser();
+  const pet = await renderer(petTurn(), { speech });
+  pet.handle(name => {
+    assert.equal(name, "send");
+    return petTurn({ expanded: false, draft: "", sentRequestId: "pet-turn-1" });
+  });
+  assert.equal(remoteVoiceFocus(pet, 11), true);
+  assert.equal(remoteEdit(pet, 11, "submit", "", "session:fixture"), true);
+  pet.windowEvent("aichat:remote-voice-end", { detail: 11 });
+  await settle();
+  assert.equal(pet.calls.filter(call => call.name === "send").length, 1);
+  pet.publish({ expanded: false, busy: true, draft: "", reply: { thinking: true } });
+  assert.equal(speech.utterances.length, 0);
+  pet.publish(finalPetReply("Remote reply"));
+  await settle();
+  assert.deepEqual(speech.utterances.map(utterance => utterance.text), ["Remote reply"]);
+  speech.finish();
 });
 
 test("stale, hidden, or wrong-context remote edits preserve an existing pet draft", async () => {

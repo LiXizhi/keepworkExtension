@@ -226,6 +226,11 @@ impl Buttons {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn take_ok(&self) -> Option<std::time::Instant> {
+        self.listener.lock().ok()?.as_ref()?.take_ok()
+    }
+
     pub fn poll_clear(&self) -> bool {
         self.listener
             .lock()

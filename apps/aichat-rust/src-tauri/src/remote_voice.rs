@@ -380,6 +380,8 @@ pub struct RemoteVoice {
     bumi_target: std::sync::OnceLock<Box<BumiTargetCallback>>,
     composer_focus: std::sync::OnceLock<Box<ComposerFocusCallback>>,
     composer_delivery: std::sync::OnceLock<Box<ComposerDeliveryCallback>>,
+    #[cfg(windows)]
+    ok_pressed: std::sync::OnceLock<Box<dyn Fn(u64, Instant) + Send + Sync>>,
     home_pressed: std::sync::OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
     back_route: std::sync::OnceLock<Box<dyn Fn(u64) -> Result<BackRoute, String> + Send + Sync>>,
     key_activity_callback: std::sync::OnceLock<Box<dyn Fn(RemoteKeyActivity) + Send + Sync>>,
@@ -424,6 +426,8 @@ impl RemoteVoice {
             composer_focus: std::sync::OnceLock::new(),
             composer_delivery: std::sync::OnceLock::new(),
             dialogue: Arc::new(dialogue::Dialogue::default()),
+            #[cfg(windows)]
+            ok_pressed: std::sync::OnceLock::new(),
             home_pressed: std::sync::OnceLock::new(),
             back_route: std::sync::OnceLock::new(),
             key_activity_callback: std::sync::OnceLock::new(),
@@ -607,6 +611,10 @@ impl RemoteVoice {
         callback: impl Fn(u64, Option<u64>, &str) -> ComposerDeliveryRequest + Send + Sync + 'static,
     ) {
         let _ = self.composer_delivery.set(Box::new(callback));
+    }
+    #[cfg(windows)]
+    pub(crate) fn set_ok_pressed(&self, callback: impl Fn(u64, Instant) + Send + Sync + 'static) {
+        let _ = self.ok_pressed.set(Box::new(callback));
     }
     pub(crate) fn set_home_pressed(&self, callback: impl Fn(u64) + Send + Sync + 'static) {
         let _ = self.home_pressed.set(Box::new(callback));
@@ -1455,6 +1463,26 @@ impl RemoteVoice {
     }
     fn dispatch_home(&self, generation: u64) {
         self.update_key_activity(generation, None);
+        #[cfg(windows)]
+        {
+            let ok_at = {
+                let inner = self.inner.lock().unwrap();
+                if Self::session_current(&inner, generation) {
+                    inner.buttons.take_ok()
+                } else {
+                    None
+                }
+            };
+            if let Some(at) = ok_at {
+                if self.input_allowed(generation, at)
+                    && !buttons::directions::owns_background_remote()
+                {
+                    if let Some(callback) = self.ok_pressed.get() {
+                        callback(generation, at);
+                    }
+                }
+            }
+        }
         let pressed = {
             let inner = self.inner.lock().unwrap();
             Self::session_current(&inner, generation)

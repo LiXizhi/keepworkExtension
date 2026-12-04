@@ -392,7 +392,7 @@ pub(super) fn route_remote_back(
     }
 }
 
-fn route_pet_button(app: &AppHandle, event: &'static str) -> Result<bool, String> {
+pub(super) fn route_pet_button(app: &AppHandle, event: &'static str) -> Result<bool, String> {
     let core = app.state::<Arc<AppCore>>();
     let Some(pet) = app.get_webview_window("pet") else {
         return Ok(false);
@@ -422,7 +422,7 @@ fn route_pet_button(app: &AppHandle, event: &'static str) -> Result<bool, String
         {
             return Ok(true);
         }
-        let detail = json!({"context": snapshot["context"]});
+        let detail = json!({"context": snapshot["context"], "voiceDraftOnly": cfg!(windows)});
         let page = json!(url.as_str());
         pet.eval(format!("if (window === window.top && location.href === {page}) window.dispatchEvent(new CustomEvent('{event}', {{detail:{detail},cancelable:true}}))"))
             .map_err(|e| e.to_string())?;
@@ -580,7 +580,12 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
                 .map_err(|_| UNAVAILABLE)?;
         }
     }
-    let expanded = core.pet.set_expanded(true);
+    let context = snap["context"].clone();
+    let expanded = if snap["expanded"] == true {
+        snap
+    } else {
+        core.pet.set_expanded(true)
+    };
     let (reply, focused) = tokio::sync::oneshot::channel();
     let reply = std::sync::Mutex::new(Some(reply));
     let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
@@ -596,7 +601,6 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
     ).map_err(|_| UNAVAILABLE)?;
     let target = pet.clone();
     let target_url = preview_url.clone();
-    let context = snap["context"].clone();
     Ok(Some(RecordingFeedback {
         focus: Some(focused),
         window_revision: None,

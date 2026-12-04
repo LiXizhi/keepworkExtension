@@ -456,6 +456,21 @@ pub fn run() {
                     voice.input_allowed(generation, pressed)
                 })
             });
+            #[cfg(windows)]
+            {
+                let ok_app = app_handle.clone();
+                core_for_setup.remote_voice.set_ok_pressed(move |generation, pressed| {
+                    let handle = ok_app.clone();
+                    let _ = main_window::run_on_window_thread(&ok_app, move || {
+                        if pressed.elapsed() < Duration::from_secs(1)
+                            && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed)
+                            && !main_window::main_window_voice_visible(&handle)
+                        {
+                            let _ = super::pet_host::route_pet_button(&handle, "aichat:remote-ok");
+                        }
+                    });
+                });
+            }
             let home_app = app_handle.clone();
             core_for_setup.remote_voice.set_home_pressed(move |generation| {
                 let handle = home_app.clone();

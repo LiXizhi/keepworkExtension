@@ -120,7 +120,7 @@
   const ordinaryInputs = () => trustedInputs.length > 0 && trustedInputs.every(type => ordinaryTypes.has(type));
   const observed = event => { if (event.target === editor && event.isTrusted) trustedInputs.push(event.inputType || ''); };
   editor.addEventListener('input', observed, true);
-  const record = { check: () => current() && ordinaryInputs() && readDom() === expected && readModel() === expected, done: false };
+  const record = { editor, check: () => current() && ordinaryInputs() && readDom() === expected && readModel() === expected, done: false };
   while (operations.size >= 16) operations.delete(operations.keys().next().value);
   operations.set(request.id, record);
   setTimeout(() => { if (operations.get(request.id) === record) operations.delete(request.id); }, 1200);
