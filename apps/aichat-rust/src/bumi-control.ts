@@ -1,5 +1,5 @@
 import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteKey, RemoteMotion, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
-import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createTeachPanel, playRemoteGreeting, remoteActions, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
+import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, remoteClassroomHelp, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision } from "./bumi-vision";
@@ -67,7 +67,6 @@ const remoteMotions: Record<RemoteMotion, Motion> = {
   strafeRight: { vx: 0, vyaw: 0, vy: -DIGITAL_AXIS },
 };
 const remoteKeys: Record<RemoteKey, string> = { up: "上", down: "下", left: "左", right: "右", menu: "菜单", ok: "确认", back: "返回" };
-const remoteClassroomHelp = "上、下键控制前后，左右单击或长按转向，双击侧移。菜单键选择动作，确认键执行。";
 const REMOTE_TIMEOUT_MS = 500;
 const REMOTE_RETRY_MS = 1_000;
 let remote: RemoteSession | null = null;
@@ -607,7 +606,7 @@ function render() {
   text("error", error || (unavailable ? "Bumi 蓝牙控制目前支持 macOS 和 Windows 桌面版。" : ""));
   vision.refreshTarget();
   voiceInput.render();
-  syncRemoteShield(remoteStatus);
+  renderRemoteShield(remoteStatus, remote, remotePaused, Boolean(classroom));
 }
 
 async function pumpMotion(refresh = false) {
@@ -1263,40 +1262,7 @@ async function startRemote(drive: boolean, automatic = false) {
   }
 }
 
-const remoteShield = document.getElementById("remote-shield") as HTMLDialogElement;
-const classroomPanel = document.getElementById("classroom-panel")!;
-let panelInShield = false;
-function syncRemoteShield(status: string) {
-  const visible = (remote?.drive === true && !remote.automatic) || remotePaused;
-  const active = visible && remote?.drive === true && remote.ready;
-  // Keep the classroom stop beside a running task, inside the remote modal,
-  // and for camera-only work when the main movement stop is disabled.
-  button("classroom-stop").hidden = !active && !classroom && !button("stop-move").disabled;
-  if (panelInShield !== active) {
-    panelInShield = active;
-    const destination = document.getElementById(active ? "classroom-shield" : "classroom-home")!;
-    destination.appendChild(classroomPanel);
-    // Older WebViews pause an attached video when its parent is reinserted.
-    const video = document.getElementById("vision-video") as HTMLVideoElement;
-    if (video?.srcObject) void video.play().catch(() => {});
-  }
-  text("remote-shield-title", remotePaused ? "遥控已暂停" : "小米遥控器控制 Bumi");
-  text("remote-shield-close", remotePaused ? "返回控制面板" : "关闭遥控");
-  text("remote-shield-help", remote?.ready && !remote.gaitReady
-    ? "保持此窗口在前台。按住语音键说指令，松开后执行。"
-    : remote?.classroomKeys ? remoteClassroomHelp : "保持此窗口在前台。按住方向键移动或转向，松开即请求停止。");
-  syncRemoteMenu("remote-shield-actions", active ? remote?.menuIndex ?? null : null,
-    active ? remote?.menuTeachActions : undefined);
-  document.getElementById("remote-shield-help")!.hidden = remotePaused;
-  document.getElementById("remote-shield-voice")!.hidden = remotePaused;
-  text("remote-shield-status", status);
-  if (visible && !remoteShield.open) {
-    remoteShield.showModal();
-    remoteShield.focus();
-  } else if (!visible && remoteShield.open) {
-    remoteShield.close();
-  }
-}
+const { dialog: remoteShield, render: renderRemoteShield } = createRemoteShield();
 function swallowRemoteKeys(event: KeyboardEvent) {
   // Native RC003 OK also arrives as Enter in the webview. Use the
   // source-checked channel for robot actions, so Enter cannot activate a focused control.
