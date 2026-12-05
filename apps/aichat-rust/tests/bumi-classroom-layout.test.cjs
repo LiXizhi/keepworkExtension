@@ -51,6 +51,9 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
           if (args.enabled) return window.openRemote();
           return;
         }
+        if (command === "bumi_simulator_layout" && args.request?.operation === "list") {
+          return { schemaVersion: 1, revision: 0, layouts: [] };
+        }
         if (command !== "bumi_simulator_close") throw new Error("Unexpected native call: " + command);
         location.assign("/closed");
       }
@@ -71,17 +74,7 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
     if (!name.startsWith("bumi-")) return route.abort();
     return route.fulfill({ contentType, body: await readFile(path.join(app, "public", name)) });
   });
-  // An offline run may provide the exact CDN files. The production page still
-  // checks their SHA-384 hashes and requires a scripts-only iframe.
-  const cdnAssets = process.env.KEEPWORK_CLASSROOM_ASSET_DIR;
-  if (cdnAssets) await page.route("https://cdn.keepwork.com/**", async route => {
-    const name = path.basename(new URL(route.request().url()).pathname);
-    return route.fulfill({
-      contentType: types[path.extname(name)],
-      headers: { "access-control-allow-origin": "*" },
-      body: await readFile(path.join(cdnAssets, name)),
-    });
-  });
+  await page.route("https://**/*", route => route.abort());
   await page.addInitScript(() => {
     if (window === top) {
       window.petMenuSelections = [];
@@ -93,7 +86,7 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
         } else if (location.pathname === "/" && state === "layout-save") {
           event.source.postMessage({ bumiSimulator: "layout-save-result", saved: true }, "*");
         }
-        if (["ready", "unavailable", "no-webgl"].includes(state)) window.simulatorStatus = state;
+        if (["ready", "missing-assets", "unavailable", "no-webgl"].includes(state)) window.simulatorStatus = state;
         if (state === "screenshot-request") window.screenshotRequests++;
         if (state === "pet-menu") {
           window.petMenu = event.data;
@@ -260,6 +253,7 @@ test("classroom start calibration previews only the virtual pose and restores th
   const stored = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), storageKey);
   const original = await pose();
   const before = await stored();
+  const callsBefore = await page.evaluate(() => window.classroomCalls.length);
   await open();
   await step("front");
   await step("turn-left");
@@ -295,7 +289,7 @@ test("classroom start calibration previews only the virtual pose and restores th
   assert.ok(Math.abs(saved.initialPose.x - confirmed.x) < 0.001);
   assert.ok(Math.abs(saved.initialPose.z - confirmed.z) < 0.001);
   assert.ok(Math.abs(Math.sin((saved.initialPose.yaw - confirmed.yaw) / 2)) < 0.001);
-  const calls = await page.evaluate(() => window.classroomCalls);
+  const calls = await page.evaluate(index => window.classroomCalls.slice(index), callsBefore);
   assert.ok(calls.every(cmd => ["bumi_simulator_twin", "bumi_simulator_menu"].includes(cmd)),
     `calibration issued a native command: ${calls}`);
 

@@ -281,7 +281,6 @@ function resetCloudLayouts() {
   cloudLoadReplies.clear();
   presentCloudIndex({ schemaVersion: 1, revision: 0, layouts: [] });
   cloudName.value = "";
-  cloudStatus.textContent = "正在连接云布局服务…";
   updateCloudControls();
 }
 
@@ -494,6 +493,7 @@ async function close() {
 function loadFailed(note: string) {
   removeFrame();
   status.textContent = note;
+  cloudStatus.textContent = "教室未加载，暂时无法使用云布局。";
   retry.hidden = false;
   retry.focus();
 }
@@ -501,11 +501,12 @@ function loadFailed(note: string) {
 function loadFrame() {
   retry.hidden = true;
   status.textContent = "正在加载课堂示例…";
+  cloudStatus.textContent = "教室正在加载，完成后会读取云布局。";
   frame = document.createElement("iframe");
   frame.title = "小布米课堂仿真";
   frame.setAttribute("sandbox", "allow-scripts");
   frame.src = "./bumi-simulator.html";
-  loadTimer = window.setTimeout(() => loadFailed("课堂加载超时，请检查网络后重试。"), loadTimeout);
+  loadTimer = window.setTimeout(() => loadFailed("课堂加载超时，请重试加载。"), loadTimeout);
   stage.append(frame);
 }
 
@@ -909,8 +910,11 @@ window.addEventListener("message", event => {
     case "no-webgl":
       loadFailed("当前窗口无法启用 WebGL，课堂动作不可用。");
       break;
+    case "missing-assets":
+      loadFailed("无法加载本地课堂资源，请重试加载。");
+      break;
     case "unavailable":
-      loadFailed("课堂资源加载失败，请检查网络后重试。");
+      loadFailed("课堂场景初始化失败，请重试加载。");
       break;
   }
 });
