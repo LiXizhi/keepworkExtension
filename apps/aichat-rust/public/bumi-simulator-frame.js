@@ -15,9 +15,15 @@
   let menuRevision = 0;
   let screenshotRevision = 0;
   let displayedScreenshot = 0;
-  if (!document.getElementById("classroom-style")?.sheet ||
-      !window.THREE?.OrbitControls || typeof window.mountClassroomSimulator !== "function") {
-    notify("unavailable");
+  const missing = [];
+  // Check a course style that actually applied. A failed stylesheet can still have a sheet object.
+  if (!getComputedStyle(document.documentElement).getPropertyValue("--brand").trim()) missing.push("bumi-course.css");
+  if (!window.THREE) missing.push("bumi-three-r128.min.js");
+  else if (!window.THREE.OrbitControls) missing.push("bumi-orbit-controls-r128.js");
+  if (typeof window.mountClassroomSimulator !== "function") missing.push("bumi-classroom-scene.js");
+  if (missing.length) {
+    console.error("Classroom assets failed to load:", missing.join(", "));
+    notify("missing-assets");
     return;
   }
   // The sandbox has an opaque origin. Its desktop parent owns localStorage.
@@ -67,7 +73,8 @@
       notify("no-webgl");
       return;
     }
-  } catch {
+  } catch (error) {
+    console.error("Classroom initialization failed:", error);
     notify("unavailable");
     return;
   }

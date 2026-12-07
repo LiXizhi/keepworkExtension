@@ -12,7 +12,7 @@ const storageKey = "keepwork.bumi-classroom.layout.v1";
 const indexPath = "bumi/classroom-layouts/index.json";
 const browserOptions = { skip: process.env.KEEPWORK_CLASSROOM_BROWSER_TESTS !== "1", timeout: 120_000 };
 
-async function prepare(t, { legacyHost = false } = {}) {
+async function prepare(t, { legacyHost = false, failCourseStyleOnce = false } = {}) {
   const { chromium } = require("playwright-core");
   const ts = require("typescript");
   const browser = await chromium.launch({
@@ -22,12 +22,18 @@ async function prepare(t, { legacyHost = false } = {}) {
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1100, height: 760 } });
   const errors = [];
+  const remoteRequests = [];
+  let missingCourseStyle = failCourseStyleOnce;
   page.on("pageerror", error => errors.push(error.stack || error.message));
   page.on("console", message => { if (message.type() === "error") console.error("Cloud classroom console:", message.text()); });
   page.on("requestfailed", request => console.error("Cloud classroom request failed:", request.url(), request.failure()));
   const types = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".mp3": "audio/mpeg" };
   await page.route(origin + "/**", async route => {
     const name = new URL(route.request().url()).pathname.slice(1);
+    if (name === "bumi-course.css" && missingCourseStyle) {
+      missingCourseStyle = false;
+      return route.fulfill({ status: 404, body: "Missing course stylesheet" });
+    }
     if (name === "tauri-core.js" && legacyHost) return route.fulfill({ contentType: "text/javascript", body: `
       export class Channel {}
       window.aichatDesktop = { version: 1, capabilities: {} };
@@ -144,11 +150,9 @@ async function prepare(t, { legacyHost = false } = {}) {
     try { return route.fulfill({ contentType: types[path.extname(name)], body: await readFile(path.join(app, "public", name)) }); }
     catch { return route.fulfill({ status: 404, body: "Missing classroom fixture" }); }
   });
-  const assets = process.env.KEEPWORK_CLASSROOM_ASSET_DIR;
-  if (assets) await page.route("https://cdn.keepwork.com/**", async route => {
-    const name = path.basename(new URL(route.request().url()).pathname);
-    return route.fulfill({ contentType: types[path.extname(name)],
-      headers: { "access-control-allow-origin": "*" }, body: await readFile(path.join(assets, name)) });
+  await page.route("https://**/*", route => {
+    remoteRequests.push(route.request().url());
+    return route.abort();
   });
   await page.addInitScript(() => {
     const original = Storage.prototype.setItem;
@@ -174,16 +178,27 @@ async function prepare(t, { legacyHost = false } = {}) {
       } });
     } });
   });
-  await page.goto(origin + "/bumi-classroom.html");
-  await page.waitForFunction(() => document.querySelector("iframe")?.src.endsWith("/bumi-simulator.html"));
-  const frame = page.frames().find(item => item.url().endsWith("/bumi-simulator.html"));
-  assert.ok(frame);
-  await frame.waitForFunction(() => Boolean(window.classroom));
   const openCloudPanel = async () => {
     if (!await page.locator("#cloud-layouts").evaluate(panel => panel.open)) {
       await page.getByText("云布局", { exact: true }).click();
     }
   };
+  await page.goto(origin + "/bumi-classroom.html");
+  if (failCourseStyleOnce) {
+    const retry = page.getByRole("button", { name: "重试加载" });
+    await retry.waitFor();
+    await openCloudPanel();
+    assert.equal(await page.locator("#simulator-status").textContent(), "无法加载本地课堂资源，请重试加载。");
+    assert.equal(await page.locator("#cloud-layout-status").textContent(), "教室未加载，暂时无法使用云布局。");
+    assert.equal(await page.locator("#cloud-layout-refresh").isDisabled(), true);
+    assert.deepEqual(await page.evaluate(() => cloudFixture.calls), []);
+    await retry.click();
+  }
+  await page.waitForFunction(() => document.querySelector("iframe")?.src.endsWith("/bumi-simulator.html"));
+  const frame = page.frames().find(item => item.url().endsWith("/bumi-simulator.html"));
+  assert.ok(frame);
+  await frame.waitForFunction(() => Boolean(window.classroom));
+  assert.deepEqual(remoteRequests, []);
   if (legacyHost) {
     await page.waitForFunction(() => document.querySelector("#cloud-layout-status").textContent.includes("当前桌面版本未提供云布局"));
     await openCloudPanel();
@@ -309,6 +324,14 @@ async function prepare(t, { legacyHost = false } = {}) {
   }
   return { page, frame, errors, readLocal, readScene, applyGrid, save, select, waitForStatus, waitForOptions };
 }
+
+test("missing bundled classroom assets pause cloud layouts until a successful retry without CDN access", browserOptions, async t => {
+  const { page, errors } = await prepare(t, { failCourseStyleOnce: true });
+  assert.equal(await page.locator("#retry-simulator").isHidden(), true);
+  assert.equal(await page.locator("#cloud-layout-refresh").isEnabled(), true);
+  assert.equal(await page.evaluate(() => cloudFixture.calls.filter(call => call.file === "bumi/classroom-layouts/index.json").length), 1);
+  assert.deepEqual(errors, []);
+});
 
 test("a legacy desktop host keeps local editing and reload recovery without cloud controls", browserOptions, async t => {
   await prepare(t, { legacyHost: true });

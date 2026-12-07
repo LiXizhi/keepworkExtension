@@ -1,5 +1,5 @@
 import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteKey, RemoteMotion, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
-import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createTeachPanel, playRemoteGreeting, remoteActions, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
+import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, remoteClassroomHelp, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision } from "./bumi-vision";
@@ -11,11 +11,8 @@ import { createPulseSettings, inspectClassroom, observeClassroom, readCalibratio
 import { createBumiVoiceControl } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
 import { connectionHint, createBumiConnection } from "./bumi-connection";
-import { commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
+import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
 
-const spokenGestures = new Map<string, Gesture>([
-  ["跳舞", "dance"], ["挥手", "wave"], ["握手", "handshake"], ["握个手", "handshake"], ["欢呼", "cheer"],
-]);
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
 const volume = document.getElementById("volume") as HTMLInputElement;
 const speech = document.getElementById("speech-text") as HTMLInputElement;
@@ -67,7 +64,6 @@ const remoteMotions: Record<RemoteMotion, Motion> = {
   strafeRight: { vx: 0, vyaw: 0, vy: -DIGITAL_AXIS },
 };
 const remoteKeys: Record<RemoteKey, string> = { up: "上", down: "下", left: "左", right: "右", menu: "菜单", ok: "确认", back: "返回" };
-const remoteClassroomHelp = "上、下键控制前后，左右单击或长按转向，双击侧移。菜单键选择动作，确认键执行。";
 const REMOTE_TIMEOUT_MS = 500;
 const REMOTE_RETRY_MS = 1_000;
 let remote: RemoteSession | null = null;
@@ -607,7 +603,7 @@ function render() {
   text("error", error || (unavailable ? "Bumi 蓝牙控制目前支持 macOS 和 Windows 桌面版。" : ""));
   vision.refreshTarget();
   voiceInput.render();
-  syncRemoteShield(remoteStatus);
+  renderRemoteShield(remoteStatus, remote, remotePaused, Boolean(classroom));
 }
 
 async function pumpMotion(refresh = false) {
@@ -937,10 +933,6 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
   feedback(`未识别这个指令。可以说${remoteVoiceExamples(snapshot, spokenGestures.keys())}。`);
 }
 
-function currentVoiceSample(sample: RemoteSample) {
-  return Math.abs(Date.now() - sample.sampledAt) <= REMOTE_TIMEOUT_MS;
-}
-
 function remoteSample(session: RemoteSession, sample: RemoteSample) {
   if (session !== remote) return;
   if (sample.error) {
@@ -950,7 +942,7 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
   const age = Date.now() - sample.sampledAt;
   if (sample.voiceCommand !== undefined || sample.voiceError !== undefined) {
     const voiceId = sample.voiceId ?? 0;
-    if (!currentVoiceSample(sample) || !Number.isSafeInteger(voiceId) ||
+    if (!currentVoiceSample(sample, REMOTE_TIMEOUT_MS) || !Number.isSafeInteger(voiceId) ||
         voiceId <= Math.max(session.lastVoiceId, session.pendingVoice?.voiceId ?? 0)) return;
     if (session.nativeMotion && Date.now() - session.lastSample > REMOTE_TIMEOUT_MS) {
       // A hidden webview can receive the fresh voice result before its next
@@ -989,7 +981,7 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
     classroomRemoteSample(session, sample, previous);
     const voice = session.pendingVoice;
     session.pendingVoice = undefined;
-    if (voice && currentVoiceSample(voice)) remoteVoiceCommand(session, voice);
+    if (voice && currentVoiceSample(voice, REMOTE_TIMEOUT_MS)) remoteVoiceCommand(session, voice);
     return;
   }
   if (held && cancelHandshake) {
@@ -1280,40 +1272,7 @@ async function startRemote(drive: boolean, automatic = false) {
   }
 }
 
-const remoteShield = document.getElementById("remote-shield") as HTMLDialogElement;
-const classroomPanel = document.getElementById("classroom-panel")!;
-let panelInShield = false;
-function syncRemoteShield(status: string) {
-  const visible = (remote?.drive === true && !remote.automatic) || remotePaused;
-  const active = visible && remote?.drive === true && remote.ready;
-  // Keep the classroom stop beside a running task, inside the remote modal,
-  // and for camera-only work when the main movement stop is disabled.
-  button("classroom-stop").hidden = !active && !classroom && !button("stop-move").disabled;
-  if (panelInShield !== active) {
-    panelInShield = active;
-    const destination = document.getElementById(active ? "classroom-shield" : "classroom-home")!;
-    destination.appendChild(classroomPanel);
-    // Older WebViews pause an attached video when its parent is reinserted.
-    const video = document.getElementById("vision-video") as HTMLVideoElement;
-    if (video?.srcObject) void video.play().catch(() => {});
-  }
-  text("remote-shield-title", remotePaused ? "遥控已暂停" : "小米遥控器控制 Bumi");
-  text("remote-shield-close", remotePaused ? "返回控制面板" : "关闭遥控");
-  text("remote-shield-help", remote?.ready && !remote.gaitReady
-    ? "保持此窗口在前台。按住语音键说指令，松开后执行。"
-    : remote?.classroomKeys ? remoteClassroomHelp : "保持此窗口在前台。按住方向键移动或转向，松开即请求停止。");
-  syncRemoteMenu("remote-shield-actions", active ? remote?.menuIndex ?? null : null,
-    active ? remote?.menuTeachActions : undefined);
-  document.getElementById("remote-shield-help")!.hidden = remotePaused;
-  document.getElementById("remote-shield-voice")!.hidden = remotePaused;
-  text("remote-shield-status", status);
-  if (visible && !remoteShield.open) {
-    remoteShield.showModal();
-    remoteShield.focus();
-  } else if (!visible && remoteShield.open) {
-    remoteShield.close();
-  }
-}
+const { dialog: remoteShield, render: renderRemoteShield } = createRemoteShield();
 function swallowRemoteKeys(event: KeyboardEvent) {
   // Native RC003 OK also arrives as Enter in the webview. Use the
   // source-checked channel for robot actions, so Enter cannot activate a focused control.

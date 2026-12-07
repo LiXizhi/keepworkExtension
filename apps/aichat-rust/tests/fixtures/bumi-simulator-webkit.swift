@@ -9,6 +9,7 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
     private var window: NSWindow!
     private var served: Set<String> = []
     private var results: Set<String> = []
+    private let expected: Set<String> = ["ready", "menu-blocked", "greeting-ended", "footstep-ended"]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -21,7 +22,12 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
         if (window === window.top) {
           window.addEventListener('message', event => {
             if (event.source === document.querySelector('iframe')?.contentWindow && event.origin === 'null') {
-              webkit.messageHandlers.result.postMessage(event.data.bumiSimulator);
+              const state = event.data?.bumiSimulator;
+              if (state === 'layout-request') {
+                event.source.postMessage({ bumiSimulator: 'layout-load', layout: null }, '*');
+              } else if (['ready', 'missing-assets', 'unavailable', 'no-webgl'].includes(state)) {
+                webkit.messageHandlers.result.postMessage(state);
+              }
             }
           });
         } else {
@@ -56,7 +62,14 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 680, height: 480), configuration: config)
         window = NSWindow(contentRect: webView.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = webView
-        webView.load(URLRequest(url: parent))
+        let rulePath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        let ruleStore = WKContentRuleListStore(url: rulePath)!
+        let blockRemote = #"[{"trigger":{"url-filter":"^https://"},"action":{"type":"block"}}]"#
+        ruleStore.compileContentRuleList(forIdentifier: "offline-classroom", encodedContentRuleList: blockRemote) { rule, error in
+            guard let rule else { self.fail("Could not disable remote resources: \(String(describing: error))") }
+            config.userContentController.add(rule)
+            self.webView.load(URLRequest(url: self.parent))
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
             self.fail("Timed out waiting for simulator. Results \(self.results.sorted()). Served \(self.served.sorted())")
         }
@@ -87,23 +100,17 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
             <!doctype html><meta http-equiv="Content-Security-Policy" content="frame-src 'self'">
             <iframe sandbox="allow-scripts" src="./bumi-simulator.html" title="Classroom"></iframe>
             """
-        case "bumi-simulator.html", "bumi-classroom-scene.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css", "bumi-footstep.js":
+        case "bumi-simulator.html", "bumi-classroom-scene.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css", "bumi-footstep.js",
+             "bumi-course.css", "bumi-three-r128.min.js", "bumi-orbit-controls-r128.js":
             guard let raw = try? String(contentsOf: source.appendingPathComponent(file), encoding: .utf8) else {
                 fail("Missing simulator fixture asset \(file)")
             }
-            if file.hasSuffix(".html") {
-                mime = "text/html"
-                // Keep the production CSP. Omit remote tags so this test can
-                // check the local adapter and its failure signal without a network.
-                content = raw.split(separator: "\n").filter { line in
-                    let tag = line.trimmingCharacters(in: .whitespaces)
-                    return !((tag.hasPrefix("<script") || tag.hasPrefix("<link")) &&
-                        tag.contains("https://cdn.keepwork.com"))
-                }.joined(separator: "\n")
-            } else {
-                mime = file.hasSuffix(".js") ? "text/javascript" : "text/css"
-                content = raw
+            switch url.pathExtension {
+            case "html": mime = "text/html"
+            case "js": mime = "text/javascript"
+            default: mime = "text/css"
             }
+            content = raw
         default:
             task.didFailWithError(URLError(.fileDoesNotExist))
             return
@@ -120,14 +127,11 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        let localAssetsLoaded = served.isSuperset(of: ["bumi-classroom-scene.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css", "bumi-footstep.js"])
-        guard let result = message.body as? String,
-              ["menu-blocked", "greeting-ended", "footstep-ended"].contains(result)
-                || (result == "unavailable" && (parent.scheme == "http" || localAssetsLoaded)) else {
+        guard let result = message.body as? String, expected.contains(result) else {
             fail("Unexpected simulator result \(message.body). Served \(served.sorted())")
         }
         results.insert(result)
-        if results.count == 4 { exit(0) }
+        if results == expected { exit(0) }
     }
 
     private func fail(_ reason: String) -> Never {

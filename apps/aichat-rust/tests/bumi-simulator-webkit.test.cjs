@@ -8,7 +8,7 @@ const path = require("node:path");
 const { promisify } = require("node:util");
 const run = promisify(execFile);
 
-test("macOS WebKit plays the classroom's bundled audio on both desktop origins", {
+test("macOS WebKit renders the classroom offline and plays bundled audio on both desktop origins", {
   skip: process.platform !== "darwin",
 }, async t => {
   const dir = mkdtempSync(path.join(tmpdir(), "keepwork-bumi-webkit-"));
@@ -26,6 +26,9 @@ test("macOS WebKit plays the classroom's bundled audio on both desktop origins",
     const html = readFileSync(path.join(assets, "bumi-simulator.html"), "utf8");
     const localAssets = new Map([
       ["/bumi-classroom-scene.js", "text/javascript"],
+      ["/bumi-course.css", "text/css"],
+      ["/bumi-three-r128.min.js", "text/javascript"],
+      ["/bumi-orbit-controls-r128.js", "text/javascript"],
       ["/bumi-simulator-frame.js", "text/javascript"],
       ["/bumi-simulator-frame.css", "text/css"],
       ["/bumi-greeting.mp3", "audio/mpeg"],
@@ -44,8 +47,7 @@ test("macOS WebKit plays the classroom's bundled audio on both desktop origins",
       }
       if (request.url === "/bumi-simulator.html") {
         response.setHeader("Content-Type", "text/html; charset=utf-8");
-        return response.end(html.replace(/^\s*<(?:link|script)\b[^\n]*https:\/\/cdn\.keepwork\.com[^\n]*$/gm, "")
-          .replaceAll("http://127.0.0.1:1430/", `http://127.0.0.1:${server.address().port}/`));
+        return response.end(html.replaceAll("http://127.0.0.1:1430/", `http://127.0.0.1:${server.address().port}/`));
       }
       if (localAssets.has(request.url)) {
         response.setHeader("Content-Type", localAssets.get(request.url));

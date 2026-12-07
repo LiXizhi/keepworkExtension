@@ -4,7 +4,7 @@
 
 虚拟教室、Bumi 机器人和小米语音遥控器均需使用有效的 Keepwork SVIP 账号。桌面端使用 AIChat 主窗口当前登录的账号验证会员资格，标题栏图标会提示登录、会员要求或验证失败。退出登录或会员资格失效后，桌面端会停止遥控器输入并关闭相关窗口。
 
-沙箱 iframe 加载随桌面打包的课堂场景脚本，桌面版基于原有 `mountClassroomSimulator` 加入侧步和动作菜单。课堂样式、Three.js 0.128.0 和 OrbitControls 仍从原 CDN 加载并按 SHA-384 校验。首次加载需要访问 CDN，课堂动作需要 WebGL。 [课堂原示例](https://cdn.keepwork.com/keepwork/cdn/bumi-classroom-lessons/index.html#sim-3d)
+从 0.2.454 起，桌面端随安装包提供课堂样式、Three.js 0.128.0、OrbitControls 和场景脚本。3D 教室渲染无需访问 CDN，课堂动作需要 WebGL。云布局仍通过 AIChat 主窗口连接服务，教室就绪后才会读取列表。课堂样式沿用原示例的 `20261129-video` 版本，Three.js 和 OrbitControls 沿用 0.128.0 原始文件并随包附上 MIT 许可证。 [课堂原示例](https://cdn.keepwork.com/keepwork/cdn/bumi-classroom-lessons/index.html#sim-3d)
 
 iframe 的内容安全策略放行课堂脚本、挂载脚本和样式的精确路径，覆盖开发版的 `http://127.0.0.1:1430`、macOS 安装版的 `tauri://localhost` 和 Windows 安装版的 `http://tauri.localhost`。加载失败或 30 秒内未收到就绪消息时，教室窗口提供「重试加载」按钮。
 

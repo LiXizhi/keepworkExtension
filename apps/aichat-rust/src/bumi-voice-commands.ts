@@ -1,3 +1,4 @@
+import type { Gesture, RemoteSample } from "./bumi-control-types";
 import { parseCountedWalk, parseEmbodiedTask, walkIntentCandidate, type CountedWalk, type EmbodiedDirection } from "./bumi-embodied";
 
 export type StepDirection = EmbodiedDirection | "strafeLeft" | "strafeRight";
@@ -66,4 +67,12 @@ export function remoteVoiceExamples(snapshot: {
   const classroomExample = snapshot.sceneVisionVersion === 1 ? ["走到讲台旁边", "跟着靠门的人"] : [];
   if (snapshot.sceneInspectionVersion === 1) classroomExample.unshift("看看垃圾桶");
   return [...steps, ...gestures, ...classroomExample, "停止"].map(name => `“${name}”`).join("、");
+}
+
+export const spokenGestures = new Map<string, Gesture>([
+  ["跳舞", "dance"], ["挥手", "wave"], ["握手", "handshake"], ["握个手", "handshake"], ["欢呼", "cheer"],
+]);
+
+export function currentVoiceSample(sample: RemoteSample, timeoutMs: number) {
+  return Math.abs(Date.now() - sample.sampledAt) <= timeoutMs;
 }
