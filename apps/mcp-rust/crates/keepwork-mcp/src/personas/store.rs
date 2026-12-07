@@ -867,6 +867,24 @@ impl PersonaStore {
                     result.map_err(|e| e.message),
             };
             (sent, 1, 1)
+        } else if let Some(wechat_tools::Task::Semantic(turn)) = direct {
+            match presence
+                .owner_client(&spec.owner)
+                .filter(|client| !client.token.is_empty())
+            {
+                Some(client) => match turn
+                    .run(&self.wechat, &spec, client.clone(), &mut cancel)
+                    .await
+                {
+                    Ok(Some(receipt)) => (Ok(receipt), 1, 1),
+                    Ok(None) => {
+                        self.run_with_tools(client, prepared, &spec, &mut cancel)
+                            .await
+                    }
+                    Err(error) => (Err(error), 0, 0),
+                },
+                None => (Err("需要登录 AIChat".into()), 0, 0),
+            }
         } else if let Some(wechat_tools::Task::Model(turn)) = direct {
             turn.run(
                 &self.wechat,
@@ -1230,6 +1248,12 @@ impl PersonaStore {
         };
         let state = self.wechat.view(owner, &id);
         view["wechatStatus"] = state["status"].clone();
+        if state["connectionMode"] == "windows" && state["status"] == "已连接" {
+            view["wechatContextVersion"] = json!(1);
+            if let Some(recipient) = self.wechat.recent_recipient(owner, &id) {
+                view["wechatRecipient"] = json!(recipient);
+            }
+        }
         if state["windowsChatReadVersion"] == 1 {
             view["windowsChatReadVersion"] = json!(1);
         }

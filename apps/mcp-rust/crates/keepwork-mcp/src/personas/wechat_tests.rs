@@ -448,3 +448,94 @@ async fn existing_node_file_is_opaque_and_never_changed_or_used_to_restore_a_gra
     assert_eq!(f.service.view("owner", "persona")["status"], "未绑定");
     assert!(f.send(true).await.is_err());
 }
+
+#[tokio::test]
+async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
+    use super::super::{model::MODEL_FIXTURE, store::RunSpec, wechat_tools::Task, AichatClient};
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+        .await
+        .unwrap();
+    let client: AichatClient =
+        serde_json::from_value(json!({"url":"","token":"fixture","baseURL":"","seenAt":0}))
+            .unwrap();
+    let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+    for (text, expected) in [
+        ("给传输助手发等下要开会", "文件传输助手"),
+        ("开会的内容是智能体大赛", "文件传输助手"),
+        ("给SZ-合成联系人发消息，这是测试", "SZ-合成联系人"),
+        ("你好", "SZ-合成联系人"),
+        ("查看最新消息回复", "SZ-合成联系人"),
+    ] {
+        let input = json!({"text":text,"ownerComposer":true,"wechatContextVersion":1,"wechatComposeMode":true,"chatReadVersion":1,"sendGrantVersion":1});
+        let Some(Task::Semantic(turn)) = Task::from_input(&input) else {
+            panic!("missing semantic route")
+        };
+        let spec = RunSpec {
+            key: "key".into(),
+            owner: "owner".into(),
+            id: "persona".into(),
+            request_id: "test".into(),
+            text: text.into(),
+            context_mode: "conversation".into(),
+        };
+        if text == "查看最新消息回复" {
+            f.mock.lock().unwrap().receipt =
+                Some(json!({"verified":true,"recipient":expected,"messages":[{"text":"[图片]"}]}));
+        }
+        let reply = MODEL_FIXTURE
+            .scope(
+                |payload| {
+                    assert_eq!(payload["model"], "keepwork-flash");
+                    assert_eq!(payload["stream"], false);
+                    assert!(payload.get("localTools").is_none());
+                    let (previous, route) = match payload["messages"][1]["content"]
+                        .as_str()
+                        .unwrap()
+                    {
+                        "给传输助手发等下要开会" => (
+                            None,
+                            json!({"action":"send","recipient":"传输助手","text":"等下要开会"}),
+                        ),
+                        "开会的内容是智能体大赛" => {
+                            (Some("文件传输助手"), json!({"action":"compose"}))
+                        }
+                        "给SZ-合成联系人发消息，这是测试" => (
+                            Some("文件传输助手"),
+                            json!({"action":"send","recipient":"SZ-合成联系人","text":"这是测试"}),
+                        ),
+                        "你好" => (Some("SZ-合成联系人"), json!({"action":"compose"})),
+                        "查看最新消息回复" => (
+                            Some("SZ-合成联系人"),
+                            json!({"action":"read","recipient":null}),
+                        ),
+                        text => panic!("unexpected input {text}"),
+                    };
+                    let prompt = payload["messages"][0]["content"].as_str().unwrap();
+                    assert!(prompt.contains(&format!("\"currentRecipient\":{}", json!(previous))));
+                    json!({"result":route.to_string()})
+                },
+                turn.run(&f.service, &spec, client.clone(), &mut cancel),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.contains(&format!("微信「{expected}」")));
+        if text == "查看最新消息回复" {
+            assert!(reply.contains("[图片]"));
+        }
+    }
+    let mock = f.mock.lock().unwrap();
+    let sends: Vec<_> = mock
+        .calls
+        .iter()
+        .filter(|call| call["action"] == "send")
+        .collect();
+    assert_eq!(sends.len(), 4);
+    assert!(sends
+        .iter()
+        .all(|send| send["window"]["sendMode"] == "session"));
+    assert_eq!(sends[1]["text"], "开会的内容是智能体大赛");
+    assert_eq!(sends[3]["recipient"], "SZ-合成联系人");
+}
