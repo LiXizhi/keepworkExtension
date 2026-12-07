@@ -6,7 +6,7 @@ const path=require('node:path');
 const Module=require('node:module');
 const {createHash, randomUUID}=require('node:crypto');
 const ts=require('typescript');
-function moduleFor(mocks) {
+function moduleFor(mocks, entry='./personas') {
     // Persona orchestration tests run independently of the interactive Windows desktop.
     const dependencies = {'./wechatWindow': {windowsWechat:null}, ...mocks};
     const core = new Set(['./personaWechat','./personaWechatIntent','./personaMessaging','./agentRolePolicy','./personaSales',
@@ -26,7 +26,7 @@ function moduleFor(mocks) {
         loaded._compile(outputText, file);
         return loaded.exports;
     }
-    return load('./personas');
+    return load(entry);
 }
 function isolatedVault() {
     const credentials = new Map();
@@ -535,6 +535,98 @@ test('natural reads display actual bubbles with the verified full name and exclu
         ordinary.resolve('normal');await tick();
     }
     assert.deepEqual(reads,[['owner','first','测试']]);
+});
+
+test('structured WeChat routes reuse only a verified recipient and require literal input',()=>{
+    const {resolveWechatRoute}=moduleFor({},'./personaWechatIntent');
+    const route=(value,input,recent)=>resolveWechatRoute(JSON.stringify(value),input,recent);
+    const follow={action:'send',recipient:null,text:'明天见'};
+    assert.deepEqual(route(follow,'再给他发一句，明天见','SZ-叶定邦'),{action:'send',recipient:'SZ-叶定邦',text:'明天见'});
+    assert.equal(route(follow,'再给他发一句，明天见'), 'clarify');
+    assert.equal(route({...follow,text:'明早见'},'再给他发一句，明天见','SZ-叶定邦'), 'clarify');
+    assert.equal(route({...follow,recipient:'另一个人'},'再给他发一句，明天见','SZ-叶定邦'), 'clarify');
+    assert.deepEqual(route({...follow,recipient:'小林'},'改给小林发：明天见','SZ-叶定邦'),{action:'send',recipient:'小林',text:'明天见'});
+    assert.equal(route({action:'chat'},'明天见','SZ-叶定邦'),undefined);
+});
+
+test('semantic follow-up sends the literal body to the verified contact with native confirmation',async t=>{
+    const f=fixture(t), sends=[];
+    f.service.wechat.view=()=>({connectionMode:'windows',status:'已连接'});
+    f.service.wechat.recentRecipient=()=> 'SZ-叶定邦';
+    f.service.wechat.send=async(owner,id,name,body,signal,version)=>{
+        sends.push([owner,id,name,body,version]);
+        return 'verified native receipt';
+    };
+    f.service.submit('owner','first',{requestId:'followup',text:'再给他发一句，明天见',ownerComposer:true,wechatContextVersion:1,sendGrantVersion:1});
+    const router=f.peerRequests.at(-1);
+    assert.equal(router.input.stream,false);
+    assert.equal(router.input.tools,undefined);
+    assert.equal(router.input.messages.at(-1).content,'再给他发一句，明天见');
+    router.resolve({result:JSON.stringify({action:'send',recipient:null,text:'明天见'})});
+    await tick();
+    assert.deepEqual(sends,[['owner','first','SZ-叶定邦','明天见',1]]);
+    assert.equal(f.service.read('owner','first').messages.at(-1).text,'verified native receipt');
+});
+
+test('semantic WeChat switches recipients, keeps the verified follow-up context and fails closed',async t=>{
+    const f=fixture(t), sends=[];
+    let current='文件传输助手';
+    f.service.wechat.view=()=>({connectionMode:'windows',status:'已连接'});
+    f.service.wechat.recentRecipient=()=>current;
+    f.service.wechat.send=async(owner,id,name,body,signal,version)=>{
+        sends.push([name,body,version]);
+        current=name==='叶定邦' ? 'SZ-叶定邦' : name;
+        return 'verified native receipt';
+    };
+    async function issue(id,text,route,sendGrantVersion=1){
+        const count=f.peerRequests.length;
+        f.service.submit('owner','first',{requestId:id,text,ownerComposer:true,wechatContextVersion:1,wechatComposeMode:true,sendGrantVersion});
+        assert.equal(f.peerRequests.length,count+1);
+        const request=f.peerRequests.at(-1);
+        assert.equal(request.input.messages.at(-1).content,text);
+        assert.ok(request.input.messages[0].content.includes(JSON.stringify({composeMode:true,currentRecipient:current})));
+        if(route)request.resolve({result:JSON.stringify(route)});
+        else {
+            request.reject(Error('classifier disconnected'));
+            await tick();
+            const retry=f.peerRequests.at(-1);
+            assert.notEqual(retry,request);
+            assert.equal(retry.input.stream,true);
+            retry.reject(Error('classifier disconnected again'));
+        }
+        await tick();
+    }
+    await issue('switch','给叶定邦发消息，这是测试',{action:'send',recipient:'叶定邦',text:'这是测试'});
+    await issue('question','你打算去哪里吃饭',{action:'send',recipient:null,text:'你打算去哪里吃饭'});
+    await issue('transfer','给传输转发消息明天见',{action:'send',recipient:'传输',text:'明天见'});
+    await issue('relay','告诉他明天见',{action:'send',recipient:null,text:'明天见'},0);
+    await issue('literal','这次是真实内容，刚刚都是机器人发的',{action:'compose'});
+    await issue('greeting','你好啊',{action:'compose'});
+    await issue('clarify','查一下其他人的聊天记录',{action:'clarify'});
+    await issue('failure','明天见',null);
+    assert.deepEqual(sends,[
+        ['叶定邦','这是测试',1],
+        ['SZ-叶定邦','你打算去哪里吃饭',1],
+        ['文件传输助手','明天见',1],
+        ['文件传输助手','明天见',undefined],
+        ['文件传输助手','这次是真实内容，刚刚都是机器人发的',1],
+        ['文件传输助手','你好啊',1]
+    ]);
+});
+
+test('short named WeChat reads execute directly without a Keepwork model turn',async t=>{
+    const f=fixture(t), reads=[];
+    f.service.wechat.readChat=async(owner,id,recipient)=>{
+        reads.push([owner,id,recipient]);
+        return {verified:true,recipient,messages:[{text:'fixture receipt'}]};
+    };
+    for (const [i,text] of ['传输助手最近消息','文件传输助手 最近消息','和叶定邦最近的消息'].entries()){
+        f.service.submit('owner','first',{requestId:'short-read-'+i,text,ownerComposer:true,chatReadVersion:1});
+        await tick();
+        assert.match(f.service.read('owner','first').messages.at(-1).text,/fixture receipt/);
+    }
+    assert.deepEqual(reads,['文件传输助手','文件传输助手','叶定邦'].map(recipient=>['owner','first',recipient]));
+    assert.equal(f.calls.length,0);
 });
 
 test('native CLI handles the same literal send and read locally and asks for missing fields',async t=>{

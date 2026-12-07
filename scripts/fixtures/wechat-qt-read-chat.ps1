@@ -51,7 +51,8 @@ $list | Add-Member ScriptMethod FindAll { param($scope,$condition)
 }
 $sessions=[pscustomobject]@{id='sessions';Current=@{ProcessId=12;BoundingRectangle=[Windows.Rect]::new(0,0,200,500)}}
 $sessions | Add-Member ScriptMethod FindAll { param($scope,$condition); return $script:names }
-$targetRows=@((New-Bubble 21 '第一条'),(New-Bubble 22 '第二条'))
+$image=New-Bubble 27 ''; $image.Current.ClassName='mmui::ChatImageItemView'
+$targetRows=@((New-Bubble 21 '第一条'),(New-Bubble 22 '第二条'),$image)
 $hidden=New-Bubble 23 'off-screen'; $hidden.Current.IsOffscreen=$true
 $clipped=New-Bubble 24 'clipped'; $clipped.Current.BoundingRectangle=[Windows.Rect]::new(280,390,100,70)
 $stranger=New-Bubble 25 'wrong PID'; $stranger.Current.ProcessId=13

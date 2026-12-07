@@ -1,5 +1,5 @@
 import { PersonaWechat, wechatSendCommand } from './personaWechat';
-import { wechatIntent, WechatTurn } from './personaWechatIntent';
+import { resolveWechatRoute, wechatIntent, wechatRoutePrompt, WechatTurn } from './personaWechatIntent';
 import { createMcpAgentRuntime, keepworkRuntimeRequest } from './aichatRuntime';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -259,7 +259,7 @@ export class Personas {
     }
     private view(p:Persona){const {owner,messages,requests,summary,cliApprovalGrant,sales,...rest}=p;
         const wechat=this.wechat.view(p.owner,p.id);
-        return {...rest,wechatVersion:1,wechatStatus:wechat.status,windowsSendGrantVersion:wechat.connectionMode==='windows' ? wechat.windowsSendGrantVersion : undefined,windowsChatReadVersion:wechat.connectionMode==='windows' ? wechat.windowsChatReadVersion : undefined,windowsChatReadGranted:wechat.windowsChatReadGranted,salesRuntimeVersion:1,salesDisconnectVersion:1,sales:agentJobView(sales),taskContextVersion:1,peerMessagingVersion:1,scheduleIntervalVersion:1,selfEditVersion:1,profileUpdatedAt:p.profileUpdatedAt||0,groupWorkActive:this.messaging.isAgentBusy?.(p.owner,p.id)||false,messagingVersion:1,roleWriteVersion:1,writePolicy:roleAgent(p)?'role-prompt':'owner-approval',nicknameSync:this.messaging.nicknameStatus?.(p.owner)||{pending:false,warnings:[]},
+        return {...rest,wechatVersion:1,wechatStatus:wechat.status,windowsSendGrantVersion:wechat.connectionMode==='windows' ? wechat.windowsSendGrantVersion : undefined,windowsChatReadVersion:wechat.connectionMode==='windows' ? wechat.windowsChatReadVersion : undefined,windowsChatReadGranted:wechat.windowsChatReadGranted,wechatContextVersion:wechat.connectionMode==='windows'?1:undefined,wechatRecipient:this.wechat.recentRecipient(p.owner,p.id),salesRuntimeVersion:1,salesDisconnectVersion:1,sales:agentJobView(sales),taskContextVersion:1,peerMessagingVersion:1,scheduleIntervalVersion:1,selfEditVersion:1,profileUpdatedAt:p.profileUpdatedAt||0,groupWorkActive:this.messaging.isAgentBusy?.(p.owner,p.id)||false,messagingVersion:1,roleWriteVersion:1,writePolicy:roleAgent(p)?'role-prompt':'owner-approval',nicknameSync:this.messaging.nicknameStatus?.(p.owner)||{pending:false,warnings:[]},
         cliApproval:{scope:this.approvalScope(p)},
         ...(p.job?{job:{...p.job,execution:messages.find(m=>m.id===p.job!.id+'-answer')?.execution,pending:(p.job.pending||[]).map(request=>({...request,personaApprovalScopes:request.decisionCapabilities?.autoApproval===true?['session','always']:[]}))}}:{}),
         unread:messages.filter(m=>m.role==='assistant'&&m.time>p.readAt).length,channels:this.messaging.agentBindings(p.owner,p.id)};}
@@ -339,6 +339,7 @@ export class Personas {
         const p=this.get(owner,id);
         if(active(p)||this.agentJobs.hasRun(p))throw Error('请先等待或取消当前任务再清空上下文');
         this.sessionGrants.delete(this.key(owner,id));
+        this.wechat.clearRecentRecipient(owner,id);
         p.messages=[];p.summary='';p.readAt=0;p.job=undefined;
         // Keep request receipts: a delayed retry must not replay a cleared task.
         this.save(p);return this.read(owner,id);
@@ -354,10 +355,10 @@ export class Personas {
         p.preference=latestAichatClient(owner)?.defaultExecutor||p.preference;
         this.save(p);const controller=new AbortController();this.aborts.set(this.key(owner,id),controller);
         const sendGrantVersion=input.sendGrantVersion===1 ? 1 : undefined;
-        void this.run(p,text,controller.signal,input.ownerComposer===true,sendGrantVersion,input.chatReadVersion===1).finally(()=>{controller.abort();if(this.aborts.get(this.key(owner,id))===controller)this.aborts.delete(this.key(owner,id));});
+        void this.run(p,text,controller.signal,input.ownerComposer===true,sendGrantVersion,input.chatReadVersion===1,input.wechatContextVersion===1,input.wechatComposeMode===true).finally(()=>{controller.abort();if(this.aborts.get(this.key(owner,id))===controller)this.aborts.delete(this.key(owner,id));});
         return this.view(p);
     }
-    private async run(p:Persona,text:string,signal:AbortSignal,ownerComposer:boolean,sendGrantVersion?:number,chatReadVersion=false){
+    private async run(p:Persona,text:string,signal:AbortSignal,ownerComposer:boolean,sendGrantVersion?:number,chatReadVersion=false,wechatContext=false,wechatComposeMode=false){
         const runOwner=this.key(p.owner,p.id),agentJob=this.agentJobs.cycleFor(p,p.job?.id);
         const decisionId=agentJob?.state.decision?.id;
         const job=p.job!;this.groupSearches.delete(this.key(p.owner,p.id));this.contactSearches.delete(this.key(p.owner,p.id));job.state='running';this.save(p);
@@ -421,11 +422,62 @@ export class Personas {
         let execution:Message['execution'];
         try {
             const manual=ownerComposer && !agentJob;
-            const intent=manual && (sendGrantVersion===1 || chatReadVersion) ? wechatIntent(text) : undefined;
-            const direct=manual && wechatSendCommand(text);
-            const wechat=typeof intent==='object' && (intent.action==='send' || chatReadVersion)
+            const semanticWechat=manual && wechatContext && this.wechat.view(p.owner,p.id).connectionMode==='windows' && !text.trimStart().startsWith("/微信");
+            const intent=manual && !semanticWechat && (sendGrantVersion===1 || chatReadVersion) ? wechatIntent(text) : undefined;
+            const direct=manual && !semanticWechat && wechatSendCommand(text);
+            const recentWechat=manual && job.contextMode!=='isolated' ? this.wechat.recentRecipient(p.owner,p.id) : undefined;
+            if(semanticWechat){
+                const client=latestAichatClient(p.owner);
+                if(!client){submitted=true;answer='请先连接 AIChat 账号。也可以使用 /微信 联系人：正文 明确发送。';}
+                else {
+                    let route:ReturnType<typeof resolveWechatRoute>;
+                    const context=JSON.stringify({composeMode:wechatComposeMode,currentRecipient:recentWechat ?? null});
+                    const messages=[{role:'system',content:wechatRoutePrompt+'\n应用提供的上下文数据：'+context},{role:'user',content:text}];
+                    // Classification has no tools or side effects. Only the resolved route can send.
+                    let classified=false;
+                    const failures:string[]=[];
+                    for(const [model,stream] of [['keepwork-flash',false],['keepwork-pro',true]] as const){
+                        try {
+                            const result=await keepworkRuntimeRequest(client,{model,stream,maxTokens:800,messages,
+                                abortController:{signal:AbortSignal.any([signal,AbortSignal.timeout(12000)])}});
+                            signal.throwIfAborted();
+                            const response=typeof result.result==='string' ? result.result.trim().replace(/^```(?:json)?\s*|\s*```$/gi,'') : '';
+                            let action;
+                            try { action=JSON.parse(response)?.action; } catch { failures.push(response ? '模型输出格式无效' : '模型未返回正文'); continue; }
+                            if(!['send','read','compose','chat','clarify'].includes(action)){failures.push('模型未返回支持的动作');continue;}
+                            const verifiedRecent=this.wechat.recentRecipient(p.owner,p.id);
+                            route=resolveWechatRoute(response,text,verifiedRecent===recentWechat ? recentWechat : undefined,wechatComposeMode);
+                            classified=true;
+                            break;
+                        } catch (error) {
+                            signal.throwIfAborted();
+                            const detail=error instanceof Error ? error.message : '';
+                            const status=/Keepwork model request failed \((\d+)\)/u.exec(detail)?.[1];
+                            failures.push(status ? '模型服务 HTTP '+status : detail==='需要重新登录 AIChat' ? detail
+                                : error instanceof Error && error.name==='TimeoutError' ? '模型请求超时'
+                                : detail.includes('stream') ? '模型响应流中断' : '模型请求失败');
+                        }
+                    }
+                    if(!classified){
+                        submitted=true;
+                        answer='微信意图识别失败（'+[...new Set(failures)].join('、')+'），本轮未执行。';
+                    }
+                    if(route==='clarify'){
+                        submitted=true;
+                        answer=recentWechat ? '请明确要发送的原文或要读取的会话。当前微信联系人：'+recentWechat+'。'
+                            : '请先指定微信联系人和要发送的原文，或指定要读取的联系人。';
+                    } else if(route){
+                        submitted=true;
+                        if(route.action==='read' && !chatReadVersion)answer='请在微信面板授权读取指定会话的可见消息。';
+                        else answer=await new WechatTurn(route,this.wechat,p.owner,p.id,signal,sendGrantVersion).receipt();
+                    }
+                }
+            }
+            const wechat=!submitted && typeof intent==='object' && (intent.action==='send' || chatReadVersion)
                 ? new WechatTurn(intent,this.wechat,p.owner,p.id,signal,sendGrantVersion) : undefined;
-            if(wechat && backend!=='keepwork'){
+            if(submitted) {
+                // The semantic router resolved this owner turn before any general model tool can run.
+            } else if(wechat && (backend!=='keepwork' || (typeof intent==='object' && intent.action==='read' && intent.direct))){
                 submitted=true;
                 answer=await wechat.receipt();
             } else if(typeof intent==='object' && intent.action==='read' && !chatReadVersion){

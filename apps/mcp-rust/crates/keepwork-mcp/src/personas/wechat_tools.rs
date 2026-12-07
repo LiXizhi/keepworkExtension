@@ -21,6 +21,7 @@ pub(super) struct Turn {
     action: Action,
     // Unambiguous wordings work even if the model doesn't emit tool calls.
     explicit: Option<(String, String)>,
+    direct_read: bool,
 }
 
 fn request_text(text: &str) -> &str {
@@ -42,6 +43,34 @@ impl Task {
         let text = request_text(input["text"].as_str()?);
         if text.starts_with("/微信") {
             return Some(Self::Usage);
+        }
+        static FILE_TRANSFER_READ: OnceLock<Regex> = OnceLock::new();
+        let file_transfer_read = FILE_TRANSFER_READ.get_or_init(|| {
+            Regex::new(r"^(?:微信\s*)?(?:文件)?传输助手\s*(?:的\s*)?(?:最近|最新)(?:消息|聊天记录)[。？?]?$").unwrap()
+        });
+        static RECENT_CONTACT_READ: OnceLock<Regex> = OnceLock::new();
+        let recent_contact = RECENT_CONTACT_READ.get_or_init(|| {
+            Regex::new(r"^(?:和|与|跟)[ \t]*([^\s：:，,。？！?]{1,100}?)[ \t]*(?:的[ \t]*)?(?:最近|最新)[ \t]*(?:的[ \t]*)?(?:消息|聊天记录)[。？?]?$").unwrap()
+        });
+        let direct_recipient = if file_transfer_read.is_match(text) {
+            Some("文件传输助手")
+        } else {
+            recent_contact
+                .captures(text)
+                .and_then(|captures| captures.get(1))
+                .map(|name| name.as_str())
+        };
+        if let Some(recipient) = direct_recipient {
+            return (input["chatReadVersion"].as_u64() == Some(1)
+                && !matches!(
+                    recipient,
+                    "他" | "她" | "对方" | "联系人" | "好友" | "大家" | "所有人"
+                ))
+            .then_some(Self::Model(Turn {
+                action: Action::Read,
+                explicit: Some((recipient.into(), String::new())),
+                direct_read: true,
+            }));
         }
         if !text.contains("微信") && !text.to_ascii_lowercase().contains("wechat") {
             return None;
@@ -99,7 +128,11 @@ impl Task {
             Action::Read => "chatReadVersion",
             Action::Send => "sendGrantVersion",
         };
-        (input[version].as_u64() == Some(1)).then_some(Self::Model(Turn { action, explicit }))
+        (input[version].as_u64() == Some(1)).then_some(Self::Model(Turn {
+            action,
+            explicit,
+            direct_read: false,
+        }))
     }
 }
 
@@ -191,7 +224,7 @@ impl Turn {
             );
         }
         let mut calls = Vec::new();
-        if let Some(client) = client {
+        if let Some(client) = client.filter(|_| !self.direct_read) {
             let messages = vec![
                 json!({"role":"system","content":"仅解析当前用户的微信操作。对明确的请求调用提供的工具一次，逐字提取联系人与正文；遇到讨论、示例、否定或歧义时不要调用工具。"}),
                 json!({"role":"user","content":spec.text}),

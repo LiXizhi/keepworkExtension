@@ -161,7 +161,7 @@ function confirmLocalUnbind(personaId:string):Promise<boolean>{
 export class PersonaWechat {
     private binding?:Binding;
     // A native window grant belongs to this process and never becomes a browser login.
-    private desktop?:{owner:string;id:string;window:WechatWindowIdentity;state:WechatWindowSnapshot;checked:number};
+    private desktop?:{owner:string;id:string;window:WechatWindowIdentity;state:WechatWindowSnapshot;checked:number;recentRecipient?:string};
     private checkingWindow?:{owner:string;id:string};
     private sessionSend?:AbortController;
     private readingChat?:AbortController;
@@ -227,6 +227,14 @@ export class PersonaWechat {
         if(this.binding?.enabled && this.binding.next<=now && !this.busy)
             void this.request(this.binding.owner,this.binding.id,'poll').catch(()=>{});
     }
+    recentRecipient(owner:string,id:string) {
+        const desktop=this.desktop;
+        return desktop?.owner===owner && desktop.id===id && desktop.state.status==='已连接' && !desktop.state.expired
+            ? desktop.recentRecipient : undefined;
+    }
+    clearRecentRecipient(owner:string,id:string) {
+        if(this.desktop?.owner===owner && this.desktop.id===id)delete this.desktop.recentRecipient;
+    }
     async readChat(owner:string,id:string,recipient:string,signal:AbortSignal):Promise<WechatChatSnapshot> {
         signal.throwIfAborted();
         const selected=this.desktop, adapter=this.windows;
@@ -243,6 +251,7 @@ export class PersonaWechat {
             const combined=AbortSignal.any([controller.signal,signal]);
             const receipt=await adapter.readChat(selected.window,recipient,combined);
             combined.throwIfAborted();
+            if(this.desktop===selected && receipt.verified)selected.recentRecipient=receipt.recipient;
             return receipt;
         } finally {this.readingChat=undefined;this.busy=false;}
     }
@@ -268,7 +277,13 @@ export class PersonaWechat {
             this.busy=true;
             try{
                 const sendSignal=sessionSend ? AbortSignal.any([signal,sessionSend.signal]) : signal;
-                return await this.windows.send(window,target,text,sendSignal);
+                const receipt=await this.windows.send(window,target,text,sendSignal);
+                const lead='微信「', tail='」中已核实本次发出的消息：'+text;
+                if(this.desktop===desktop && receipt.startsWith(lead) && receipt.endsWith(tail)){
+                    const verified=receipt.slice(lead.length,-tail.length);
+                    if(verified && verified.length<=200)desktop.recentRecipient=verified;
+                }
+                return receipt;
             }finally{this.sessionSend=undefined;this.busy=false;}
         }
         const b=this.binding;
@@ -337,7 +352,7 @@ export class PersonaWechat {
                 this.binding=undefined;
             }
             if(state.expired && window.sendMode==='session')window={...window,sendMode:'confirm'};
-            this.desktop={owner,id,window,state,checked:Date.now()};
+            this.desktop={owner,id,window,state,checked:Date.now(),recentRecipient:!select && !state.expired ? current?.recentRecipient : undefined};
             this.change(owner);
             return this.view(owner,id);
         }finally{this.busy=false;this.checkingWindow=undefined;}
