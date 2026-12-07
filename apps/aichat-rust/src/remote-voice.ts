@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 
 interface Config { device: string; autoStart: boolean; robotVoiceCommands?: boolean }
 interface ButtonStatus { supported: boolean; ready: boolean; homeReady?: boolean; clearKey?: string; device: string; error: string }
-interface Device { id: string; name: string; connected: boolean }
+interface Device { id: string; name: string; connected: boolean; paired?: boolean }
 interface Snapshot { supported: boolean; running: boolean; state: string; error: string; device: string; config: Config; devices?: Device[]; buttons?: ButtonStatus; autoPaused?: boolean; diagnostic?: string; keyRevision?: number; pressedKeys?: string[] }
 interface KeyActivity { revision: number; pressedKeys: string[] }
 interface DemoKeyEdge { key: string; pressed: boolean }
@@ -44,7 +44,7 @@ const labels: Record<string, string> = {
   "waiting-selection": "请选择要使用的遥控器",
   "needs-permission": "已检测到遥控器 · 请授权后按住语音键说话",
   "auto-error": "自动开启已暂停 · 可手动启动重试",
-  scanning: "正在查找遥控器", connecting: "正在连接蓝牙", "preparing-microphone": "正在准备麦克风…", ready: "已就绪 · 按住语音键说话",
+  scanning: "正在查找遥控器", connecting: "正在连接蓝牙", pairing: "正在等待并自动配对遥控器", "preparing-microphone": "正在准备麦克风…", ready: "已就绪 · 按住语音键说话",
   "no-audio": "未收到遥控器音频 · 请再次按住语音键说话",
   "audio-too-short": "录音太短 · 请按住语音键，说完再松手",
   "silent-audio": "录音音量过低 · 请靠近遥控器麦克风再试",
@@ -88,7 +88,11 @@ function renderDevices(next: Snapshot, replaceConfig: boolean) {
       const option = document.createElement("option");
       option.value = device.id;
       const suffix = devices.length > 1 && device.id.length > 20 ? device.id.slice(-8) + " · " : "";
-      option.textContent = `${suffix}${device.name || "小米遥控器"} · ${device.id}${device.connected ? " · 已连接" : ""}`;
+      const stateTag = device.connected ? " · 已连接"
+        : device.paired === true ? " · 已配对"
+        : device.paired === false ? " · 未配对"
+        : "";
+      option.textContent = `${suffix}${device.name || "小米遥控器"} · ${device.id}${stateTag}`;
       picker.appendChild(option);
     }
   }
@@ -121,8 +125,8 @@ function render(next: Snapshot, replaceConfig = false) {
   button("start").disabled = !next.supported || next.running || pending || choiceMissing || (next.state === "waiting-selection" && !config().device);
   button("start").hidden = next.running;
   button("begin").hidden = !next.running;
-  button("begin").disabled = pending || ["sleeping", "stopping", "scanning", "connecting", "preparing-microphone", "reconnecting"].includes(next.state);
-  button("stop").disabled = pending || !next.supported || (!next.running && !["sleeping", "reconnecting"].includes(next.state) && (next.config.autoStart === false || next.autoPaused === true));
+  button("begin").disabled = pending || ["sleeping", "stopping", "scanning", "connecting", "pairing", "preparing-microphone", "reconnecting"].includes(next.state);
+  button("stop").disabled = pending || !next.supported || (!next.running && !["sleeping", "pairing", "reconnecting"].includes(next.state) && (next.config.autoStart === false || next.autoPaused === true));
   document.getElementById("connected-device")!.textContent = next.device ? "当前蓝牙设备：" + next.device : "";
   const keys = next.buttons;
   text("home-help", keys?.homeReady

@@ -12,10 +12,12 @@ fn old_configuration_keeps_device_and_opts_into_pairing_without_restoring_legacy
     let snapshot = voice.snapshot();
     assert_eq!(snapshot.config.device, "RC003");
     assert!(snapshot.config.auto_start);
+    assert!(!snapshot.config.robot_voice_commands);
     voice.set_bumi_target(|_, _| VoiceTarget::Blocked);
-    if cfg!(target_os = "macos") {
-        assert!(matches!(voice.voice_target_at(Instant::now(), "RC003"), VoiceTarget::Desktop));
-    }
+    assert!(matches!(
+        voice.voice_target_at(Instant::now(), "RC003"),
+        VoiceTarget::Desktop
+    ));
     voice.inner.lock().unwrap().snapshot.config.robot_voice_commands = true;
     assert!(matches!(voice.voice_target_at(Instant::now(), "RC003"), VoiceTarget::Blocked));
     assert!(!snapshot.running);

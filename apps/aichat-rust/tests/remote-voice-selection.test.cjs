@@ -560,3 +560,21 @@ test('only the local settings document can refresh discovered remotes', () => {
   assert.ok(read('src-tauri/src/app/startup.rs').includes('remote_voice_host::remote_voice_refresh_devices'));
   assert.equal((read('src/bridge.ts') + read('src-tauri/src/bridge.rs')).includes('remote_voice_refresh_devices'), false);
 });
+
+test('pairing state renders dedicated copy and device labels show paired status when provided', async () => {
+  const pairedSleeping = { id: 'E8:55:40:EE:4D:D9', name: 'MI RC', connected: false, paired: true };
+  const unpaired = { id: 'AA:BB:CC:DD:EE:01', name: 'MI RC', connected: false, paired: false };
+  const view = await renderer(snapshot({
+    running: true,
+    state: 'pairing',
+    error: '遥控器尚未完成配对：请同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式，正在自动配对…',
+    devices: [pairedSleeping, unpaired],
+  }));
+  assert.equal(view.get('status').textContent, '正在等待并自动配对遥控器');
+  assert.equal(view.get('begin').disabled, true);
+  assert.equal(view.get('stop').disabled, false);
+  const pairedOption = view.get('device-picker').options.find(option => option.value === pairedSleeping.id);
+  const unpairedOption = view.get('device-picker').options.find(option => option.value === unpaired.id);
+  assert.ok(pairedOption.textContent.includes('已配对'));
+  assert.ok(unpairedOption.textContent.includes('未配对'));
+});

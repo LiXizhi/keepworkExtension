@@ -30,8 +30,12 @@ mod startup;
 use startup::{NotificationInbox, TimedNotification};
 #[path = "ble_gatt.rs"]
 mod gatt;
+#[path = "ble_discovery.rs"]
+mod discovery;
 #[path = "ble_wake.rs"]
 mod wake;
+use discovery::{merge_discovered_devices, remote_name, requested_id, unique};
+use wake::{next_short_links, retry_wake_restore, stale_pairing, with_idle_buttons, StalePairing, STALE_PAIRING_HINT, STALE_PAIRING_REPAIR};
 
 pub(super) const BLUETOOTH_OFF: &str = "没有已开启的 BLE 蓝牙适配器，请开启系统蓝牙后重试。";
 pub(super) const NO_ADAPTER: &str = "没有可用的 BLE 蓝牙适配器，请开启蓝牙后重试。";
@@ -41,24 +45,8 @@ pub(super) const NO_ADAPTER: &str = "没有可用的 BLE 蓝牙适配器，请�
 /// establish a fresh one — the same thing the user would otherwise do in Settings.
 const STALE_PAIRING: &str = "遥控器每次连接后立刻断开，无法建立语音通道。请靠近电脑；若仍如此，将自动清除失效的配对并重新配对。";
 const STALE_PAIRING_CLEARED: &str = "已清除失效的遥控器配对信息。现在同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式，正在自动重新配对。";
-const STALE_PAIRING_HINT: u32 = 4;
-const STALE_PAIRING_REPAIR: u32 = 6;
-
-#[derive(Debug, PartialEq, Eq)]
-enum StalePairing {
-    No,
-    Hint,
-    Repair,
-}
-fn stale_pairing(short_links: u32, repair_done: bool) -> StalePairing {
-    if short_links >= STALE_PAIRING_REPAIR && !repair_done {
-        StalePairing::Repair
-    } else if short_links >= STALE_PAIRING_HINT {
-        StalePairing::Hint
-    } else {
-        StalePairing::No
-    }
-}
+const WAKE_RESTORE_ATTEMPTS: usize = 3;
+const WAKE_RESTORE_DELAY: Duration = Duration::from_millis(200);
 
 /// Removes a pairing that no longer sustains a link. Only Windows pairs from here.
 async fn unpair_stale(id: &PeripheralId) -> Result<(), String> {
@@ -79,6 +67,8 @@ struct Failure {
     retry: bool,
     devices: Option<Vec<VoiceDevice>>,
     incomplete_atvv: bool,
+    unreachable: bool,
+    state: Option<&'static str>,
 }
 impl Failure {
     fn temporary(message: &str) -> Self {
@@ -87,6 +77,22 @@ impl Failure {
             retry: true,
             devices: None,
             incomplete_atvv: false,
+            unreachable: false,
+            state: None,
+        }
+    }
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn unreachable(message: &str) -> Self {
+        Self {
+            unreachable: true,
+            ..Self::temporary(message)
+        }
+    }
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn pairing(message: &str) -> Self {
+        Self {
+            state: Some("pairing"),
+            ..Self::temporary(message)
         }
     }
     fn permanent(message: &str) -> Self {
@@ -95,6 +101,8 @@ impl Failure {
             retry: false,
             devices: None,
             incomplete_atvv: false,
+            unreachable: false,
+            state: None,
         }
     }
 }
@@ -138,31 +146,6 @@ async fn operation<T>(
         }
     }
 }
-fn requested_id(device: &str) -> Result<PeripheralId, Failure> {
-    #[cfg(target_os = "macos")]
-    {
-        Uuid::parse_str(device)
-            .map(Into::into)
-            .map_err(|_| Failure::permanent("macOS 蓝牙设备 ID 必须是系统 CoreBluetooth UUID。"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        device
-            .parse::<btleplug::api::BDAddr>()
-            .map(Into::into)
-            .map_err(|_| {
-                Failure::permanent("Windows 蓝牙设备 ID 必须是 XX:XX:XX:XX:XX:XX 格式的地址。")
-            })
-    }
-}
-fn remote_name(name: &str) -> bool {
-    super::paired::known_remote_name(name)
-}
-fn unique(mut peripherals: Vec<Peripheral>) -> Vec<Peripheral> {
-    let mut seen = std::collections::HashSet::new();
-    peripherals.retain(|p| seen.insert(p.id()));
-    peripherals
-}
 async fn describe(
     peripherals: Vec<Peripheral>,
     cancel: &watch::Receiver<bool>,
@@ -177,11 +160,13 @@ async fn describe(
             id: peripheral.id().to_string(),
             name: name.chars().take(120).collect(),
             connected: operation(cancel, peripheral.is_connected(), 3).await?,
+            paired: None,
         });
     }
     devices.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     Ok(devices)
 }
+
 async fn choose(
     peripherals: Vec<Peripheral>,
     cancel: &watch::Receiver<bool>,
@@ -193,6 +178,8 @@ async fn choose(
             retry: false,
             devices: Some(describe(peripherals, cancel).await?),
             incomplete_atvv: false,
+            unreachable: false,
+            state: None,
         });
     }
     Ok(peripherals.pop())
@@ -280,6 +267,9 @@ async fn scan(
         let candidates = loop {
             let found = matching_peripherals(adapter, requested, cancel).await?;
             if !found.is_empty() {
+                if requested.is_some() {
+                    break found;
+                }
                 first_match.get_or_insert_with(Instant::now);
                 if scan_settled(first_match, Instant::now()) { break found; }
             }
@@ -312,7 +302,16 @@ pub(super) async fn scan_devices(
         let adapter = powered_adapter(cancel).await?;
         let mut peripherals = known_peripherals(&adapter, cancel).await?;
         peripherals.extend(scan(&adapter, None, cancel).await?);
-        describe(peripherals, cancel).await
+        let scanned = describe(peripherals, cancel).await?;
+        #[cfg(target_os = "windows")]
+        {
+            let paired = super::paired::paired_devices().await;
+            Ok(merge_discovered_devices(paired, scanned))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(scanned)
+        }
     }
     .await;
     result.map_err(|error: Failure| error.message)
@@ -346,6 +345,25 @@ async fn discover(
     } else {
         if let Some(peripheral) = choose(known_peripherals(adapter, cancel).await?, cancel).await? {
             return Ok(peripheral);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let paired = super::paired::paired_devices().await;
+            if paired.len() > 1 {
+                return Err(Failure {
+                    message: "发现多个遥控器，请选择要使用的设备。".into(),
+                    retry: false,
+                    devices: Some(paired),
+                    incomplete_atvv: false,
+                    unreachable: false,
+                    state: None,
+                });
+            }
+            if let Some(device) = paired.into_iter().next() {
+                if let Ok(id) = requested_id(&device.id) {
+                    return operation(cancel, adapter.add_peripheral(&id), 10).await;
+                }
+            }
         }
     }
     choose(scan(adapter, requested, cancel).await?, cancel)
@@ -493,25 +511,6 @@ async fn powered_adapter(cancel: &watch::Receiver<bool>) -> Result<Adapter, Fail
     Err(last_error.unwrap_or_else(|| radio_unavailable(absent, false)))
 }
 
-async fn with_idle_buttons<T>(
-    service: &RemoteVoice,
-    generation: u64,
-    work: impl Future<Output = T>,
-) -> T {
-    tokio::pin!(work);
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut key_changes = super::buttons::activity_changes();
-    loop {
-        tokio::select! {
-            biased;
-            output = &mut work => return output,
-            _ = key_changes.changed() => service.dispatch_idle_buttons(generation),
-            _ = tick.tick() => service.dispatch_idle_buttons(generation),
-        }
-    }
-}
-
 /// A failed attempt to a sleeping remote costs about two seconds, so the backoff stays
 /// short; on Windows the OS link watch below ends it as soon as a key wakes the remote.
 const RECONNECT_DELAY_CAP: u64 = 4;
@@ -570,11 +569,31 @@ pub(super) async fn run(
     let mut retry_target = None;
     let mut timings = ConnectTimings::default();
     let mut unpair_attempted = false;
-    let mut wake = wake::ConnectionWatch::new(requested.as_ref()).await;
+    let mut pairing_mode = false;
+    let mut cached_adapter: Option<Adapter> = None;
+    let mut wake: Option<wake::ConnectionWatch> = None;
     while service.current(generation) {
-        service.update(generation, "scanning", "", None);
+        if !pairing_mode {
+            service.update(generation, "scanning", "", None);
+        }
         let attempt = async {
-            let adapter = with_idle_buttons(service, generation, powered_adapter(&cancel)).await?;
+            let adapter = match cached_adapter.take() {
+                Some(adapter)
+                    if matches!(
+                        with_idle_buttons(
+                            service,
+                            generation,
+                            operation(&cancel, adapter.adapter_state(), 5),
+                        )
+                        .await,
+                        Ok(CentralState::PoweredOn)
+                    ) =>
+                {
+                    adapter
+                }
+                _ => with_idle_buttons(service, generation, powered_adapter(&cancel)).await?,
+            };
+            cached_adapter = Some(adapter.clone());
             let discovered = Instant::now();
             let peripheral = with_idle_buttons(
                 service,
@@ -587,20 +606,40 @@ pub(super) async fn run(
             )
             .await?;
             timings.discover = discovered.elapsed();
-            if wake.is_none() {
-                wake = wake::ConnectionWatch::new(Some(&peripheral.id())).await;
+            if !pairing_mode {
+                service.update(
+                    generation,
+                    "connecting",
+                    "",
+                    Some(peripheral.id().to_string()),
+                );
             }
-            service.update(
-                generation,
-                "connecting",
-                "",
-                Some(peripheral.id().to_string()),
-            );
             #[cfg(target_os = "windows")]
             {
                 let paired = Instant::now();
-                ensure_windows_paired(service, generation, &peripheral, &cancel).await?;
+                ensure_windows_paired(
+                    service,
+                    generation,
+                    &adapter,
+                    &peripheral,
+                    &mut wake,
+                    pairing_mode,
+                    &cancel,
+                )
+                .await?;
                 timings.paired = Some(paired.elapsed());
+                if pairing_mode {
+                    pairing_mode = false;
+                    service.update(
+                        generation,
+                        "connecting",
+                        "",
+                        Some(peripheral.id().to_string()),
+                    );
+                }
+            }
+            if wake.is_none() {
+                wake = wake::ConnectionWatch::new(Some(&peripheral.id())).await;
             }
             let mut result = connection(
                 service,
@@ -611,6 +650,7 @@ pub(super) async fn run(
                 &mut initial_retries,
                 &mut timings,
                 &mut unpair_attempted,
+                &mut wake,
             )
             .await;
             if let Err(error) = &mut result {
@@ -653,7 +693,9 @@ pub(super) async fn run(
                     }
                     *retries -= 1;
                 }
-                service.update(generation, "reconnecting", &error.message, None);
+                let next_state = error.state.unwrap_or("reconnecting");
+                pairing_mode = next_state == "pairing";
+                service.update(generation, next_state, &error.message, None);
             }
         }
         // Wait out the backoff, unless the OS connects the remote first.
@@ -1196,42 +1238,143 @@ fn recover_missing_atvv(
 }
 
 #[cfg(target_os = "windows")]
+fn pairing_diagnostic(device_id: &str, seen_adv: bool, detail: &str) -> String {
+    format!(
+        "{} {} / {} / {}\n设备 ID：{device_id}\n配对前主动扫描收到广播：{}\nWindows 配对结果：{detail}",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if seen_adv { "是" } else { "否" },
+    )
+}
+
+#[cfg(target_os = "windows")]
 async fn ensure_windows_paired(
     service: &RemoteVoice,
     generation: u64,
+    adapter: &Adapter,
     peripheral: &Peripheral,
+    wake: &mut Option<wake::ConnectionWatch>,
+    already_pairing: bool,
     cancel: &watch::Receiver<bool>,
 ) -> Result<(), Failure> {
-    use super::paired::{ensure_paired, PairOutcome};
+    use super::paired::{ensure_paired, is_paired, BleAddressKind, PairOutcome};
+    use btleplug::api::AddressType;
+
+    let device_id = peripheral.id();
+    let device_label = device_id.to_string();
     let bytes = peripheral.address().into_inner();
     let address = u64::from_be_bytes([
         0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
     ]);
+
+    // Fast path: already paired in Windows AEP inventory — no scan or WinRT
+    // BluetoothLEDevice handle needed.
+    if matches!(
+        with_idle_buttons(service, generation, is_paired(address)).await,
+        Ok(true)
+    ) {
+        return Ok(());
+    }
+
+    // Release any open ConnectionWatch BluetoothLEDevice handle before pairing so
+    // Windows does not pin a stale unpairable device instance.
+    if let Some(mut watch) = wake.take() {
+        watch.close();
+    }
+
+    if !already_pairing {
+        service.update(
+            generation,
+            "pairing",
+            "遥控器尚未完成配对：请同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式，正在自动配对…",
+            Some(device_label.clone()),
+        );
+    }
+
+    // Actively scan for the target's pairing advertisement so Windows' BLE stack
+    // refreshes its advertisement cache and exposes its Public/Random address type.
+    // Stop scanning before starting PairAsync so the radio does not contend.
+    let scanned = with_idle_buttons(
+        service,
+        generation,
+        scan(adapter, Some(&device_id), cancel),
+    )
+    .await
+    .unwrap_or_default();
+    let mut address_kind = None;
+    let seen_adv = !scanned.is_empty();
+    if let Some(found) = scanned.into_iter().next() {
+        if let Ok(Some(props)) = operation(cancel, found.properties(), 2).await {
+            address_kind = match props.address_type {
+                Some(AddressType::Public) => Some(BleAddressKind::Public),
+                Some(AddressType::Random) => Some(BleAddressKind::Random),
+                None => None,
+            };
+        }
+    }
+
     let mut stop = cancel.clone();
     let outcome = with_idle_buttons(service, generation, async {
         tokio::select! {
             biased;
             _ = cancelled(&mut stop) => Err(Failure::permanent("已停止。")),
-            result = timeout(Duration::from_secs(15), ensure_paired(address)) => match result {
+            result = timeout(Duration::from_secs(15), ensure_paired(address, address_kind)) => match result {
                 Ok(Ok(outcome)) => Ok(outcome),
-                Ok(Err(message)) => Err(Failure::temporary(&message)),
-                Err(_) => Err(Failure::temporary("蓝牙配对超时。请同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式后重试。")),
+                Ok(Err(message)) => {
+                    eprintln!("[remote-voice] windows pair error ({device_label}): {message}");
+                    service.set_diagnostic(generation, pairing_diagnostic(&device_label, seen_adv, &message));
+                    Err(Failure::pairing(&message))
+                }
+                Err(_) => {
+                    let detail = "PairAsync timed out after 15s (cancelled)";
+                    eprintln!("[remote-voice] windows pair timeout ({device_label}): {detail}");
+                    service.set_diagnostic(generation, pairing_diagnostic(&device_label, seen_adv, detail));
+                    Err(Failure::pairing("蓝牙配对超时。请同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式后重试。"))
+                }
             }
         }
     })
     .await?;
+
     match outcome {
         PairOutcome::AlreadyPaired => Ok(()),
         PairOutcome::NewlyPaired => {
+            eprintln!("[remote-voice] windows pair succeeded ({device_label})");
             with_idle_buttons(service, generation, sleep(Duration::from_millis(400))).await;
             Ok(())
         }
-        PairOutcome::NeedsPairingMode => Err(Failure::temporary(
-            "遥控器尚未完成配对：请同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式，正在自动配对…",
-        )),
+        PairOutcome::AccessDenied { detail } => {
+            eprintln!("[remote-voice] windows pair denied ({device_label}): {detail}");
+            service.set_diagnostic(generation, pairing_diagnostic(&device_label, seen_adv, &detail));
+            Err(Failure::permanent(
+                "系统拒绝蓝牙配对，请检查 Keepwork 蓝牙权限后重试。",
+            ))
+        }
+        PairOutcome::Busy { detail } => {
+            eprintln!("[remote-voice] windows pair busy ({device_label}): {detail}");
+            service.set_diagnostic(generation, pairing_diagnostic(&device_label, seen_adv, &detail));
+            Err(Failure::pairing("系统蓝牙正在进行配对，请稍候片刻…"))
+        }
+        PairOutcome::Rejected { detail } => {
+            eprintln!("[remote-voice] windows pair rejected ({device_label}): {detail}");
+            service.set_diagnostic(generation, pairing_diagnostic(&device_label, seen_adv, &detail));
+            Err(Failure::pairing(
+                "遥控器拒绝了配对，可能仍绑定在电视或其他设备上。请同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式；如仍失败，请在系统蓝牙设置中先删除该设备。",
+            ))
+        }
+        PairOutcome::NeedsPairingMode { detail } => {
+            eprintln!("[remote-voice] windows pair waiting ({device_label}): {detail}");
+            service.set_diagnostic(generation, pairing_diagnostic(&device_label, seen_adv, &detail));
+            Err(Failure::pairing(
+                "遥控器尚未完成配对：请同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式，正在自动配对…",
+            ))
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connection(
     service: &RemoteVoice,
     generation: u64,
@@ -1241,6 +1384,7 @@ async fn connection(
     initial_retries: &mut Option<u8>,
     timings: &mut ConnectTimings,
     unpair_attempted: &mut bool,
+    wake: &mut Option<wake::ConnectionWatch>,
 ) -> Result<(), Failure> {
     let mut events =
         with_idle_buttons(service, generation, operation(cancel, adapter.events(), 5)).await?;
@@ -1328,6 +1472,7 @@ async fn connection(
     );
 
     let mut main_window_changes = service.main_window.subscribe();
+    let mut needs_stale_unpair = false;
     let result = async {
     // Subscribe and negotiate. A Windows remote may bring its link up only briefly per
     // key press, so wait for such a window and repeat the handshake at the next one.
@@ -1343,12 +1488,11 @@ async fn connection(
         let stream = with_idle_buttons(service, generation, transport.notifications(cancel)).await?;
         let mut notifications = NotificationInbox::new(stream);
         let setup = async {
-            // Register both channels without waiting for the first subscription's
-            // acknowledgement. The reader is already listening to both.
-            tokio::try_join!(
-                transport.subscribe(&control, cancel),
-                transport.subscribe(&audio, cancel),
-            )?;
+            // Subscribe serially: BLE ATT permits only one outstanding GATT request
+            // per ACL link, and concurrent CCCD writes during Windows link bring-up
+            // can trigger Unreachable / ProtocolError while SMP/HOGP settles.
+            transport.subscribe(&control, cancel).await?;
+            transport.subscribe(&audio, cancel).await?;
             write(&transport, &tx, GET_CAPS, cancel).await
         };
         let setup_mode = *service.demo_mode.borrow();
@@ -1393,31 +1537,27 @@ async fn connection(
                     startup_press_bound = false;
                     voice_target = VoiceTarget::Desktop;
                     // The link dropped mid-handshake; the next key press brings it back.
-                    timings.negotiate = negotiated.elapsed();
-                    // A link that never survives its first exchange points at a stale
-                    // pairing rather than at a sleeping remote; say so after a few tries.
-                    short_links = if negotiated.elapsed() < Duration::from_millis(600) { short_links + 1 } else { 0 };
+                    let elapsed = negotiated.elapsed();
+                    timings.negotiate = elapsed;
+                    let still_connected = transport.is_connected(cancel).await.unwrap_or(false);
+                    // Only genuine short link drops count toward stale-pairing recovery.
+                    // Transient failures while the link is still connected (e.g. SMP/HOGP
+                    // settle right after wake) must never wipe a valid system bond.
+                    short_links = next_short_links(short_links, elapsed, error.unreachable, still_connected);
                     if stale_pairing(short_links, *unpair_attempted) == StalePairing::Repair {
-                        // The pairing itself is unusable: every link dies before its first
-                        // exchange. Remove it once; the next attempts pair again from
-                        // pairing mode through the regular ensure-paired path.
-                        *unpair_attempted = true;
-                        let message = match unpair_stale(&device_id).await {
-                            Ok(()) => STALE_PAIRING_CLEARED.to_owned(),
-                            Err(reason) if reason.is_empty() => STALE_PAIRING.to_owned(),
-                            Err(reason) => format!("{STALE_PAIRING}（{reason}）"),
-                        };
-                        eprintln!("[remote-voice] stale pairing removed: {message}");
-                        return Err(Failure::temporary(&message));
+                        needs_stale_unpair = true;
+                        return Err(Failure::pairing(STALE_PAIRING));
                     }
                     let message = match stale_pairing(short_links, *unpair_attempted) {
                         StalePairing::No => error.message.clone(),
                         _ => STALE_PAIRING.to_owned(),
                     };
-                    eprintln!("[remote-voice] handshake failed after {} ms (link {}): {}", negotiated.elapsed().as_millis(),
-                        transport.is_connected(cancel).await.unwrap_or(false), message);
+                    eprintln!("[remote-voice] handshake failed after {} ms (link {}, unreachable {}, short_links {}): {}",
+                        elapsed.as_millis(), still_connected, error.unreachable, short_links, message);
                     service.update(generation, "reconnecting", &message, None);
-                    if transport.is_connected(cancel).await? { with_idle_buttons(service, generation, sleep(Duration::from_millis(300))).await; }
+                    if still_connected {
+                        with_idle_buttons(service, generation, sleep(Duration::from_millis(250))).await;
+                    }
                     continue;
                 }
                 timings.negotiate = negotiated.elapsed();
@@ -1515,8 +1655,17 @@ async fn connection(
                     // The key that woke the remote can expire while GATT restores
                     // its subscriptions. Keep processing Home and Clear while waiting.
                     let restored = with_idle_buttons(service, generation, async {
-                        transport.subscribe(&control, cancel).await.is_ok()
-                            && transport.subscribe(&audio, cancel).await.is_ok()
+                        retry_wake_restore(
+                            cancel,
+                            WAKE_RESTORE_ATTEMPTS,
+                            WAKE_RESTORE_DELAY,
+                            || async {
+                                transport.subscribe(&control, cancel).await.is_ok()
+                                    && transport.subscribe(&audio, cancel).await.is_ok()
+                            },
+                            || async { transport.is_connected(cancel).await.unwrap_or(false) },
+                        )
+                        .await
                     }).await;
                     if restored {
                         service.update(generation, if startup_target.is_some() { "preparing-microphone" } else { "ready" }, "", None);
@@ -1804,6 +1953,23 @@ async fn connection(
     }
     }.await;
     transport.disconnect().await;
+    drop(transport);
+    #[cfg(target_os = "windows")]
+    drop(windows_session);
+    if needs_stale_unpair {
+        // Release every BluetoothLEDevice handle before asking Windows to unpair.
+        if let Some(mut watch) = wake.take() {
+            watch.close();
+        }
+        *unpair_attempted = true;
+        let message = match unpair_stale(&device_id).await {
+            Ok(()) => STALE_PAIRING_CLEARED.to_owned(),
+            Err(reason) if reason.is_empty() => STALE_PAIRING.to_owned(),
+            Err(reason) => format!("{STALE_PAIRING}（{reason}）"),
+        };
+        eprintln!("[remote-voice] stale pairing removed: {message}");
+        return Err(Failure::pairing(&message));
+    }
     result
 }
 

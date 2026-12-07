@@ -267,3 +267,11 @@ fn dropping_resources_before_disconnect_still_releases_every_reference_once() {
         ]
     );
 }
+
+#[test]
+fn subscription_descriptor_prefers_notify_over_indicate() {
+    assert_eq!(subscription_descriptor(true, true), Some(Descriptor::Notify));
+    assert_eq!(subscription_descriptor(true, false), Some(Descriptor::Notify));
+    assert_eq!(subscription_descriptor(false, true), Some(Descriptor::Indicate));
+    assert_eq!(subscription_descriptor(false, false), None);
+}

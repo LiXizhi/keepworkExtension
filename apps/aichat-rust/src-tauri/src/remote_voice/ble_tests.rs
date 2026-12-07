@@ -360,6 +360,64 @@ fn stale_pairing_is_named_after_a_few_dead_links_and_removed_only_once() {
 }
 
 #[test]
+fn short_link_counter_ignores_connected_transient_errors_and_non_unreachable_failures() {
+    let mut count = 0;
+    for _ in 0..10 {
+        // Still connected (e.g. SMP encryption / HOGP settle): never triggers unpair.
+        count = next_short_links(count, Duration::from_millis(120), true, true);
+    }
+    assert_eq!(count, 0);
+
+    // Non-unreachable error after disconnect does not count as a dead bond.
+    count = next_short_links(count, Duration::from_millis(120), false, false);
+    assert_eq!(count, 0);
+
+    // Genuine rapid link drops do increment.
+    for expected in 1..=STALE_PAIRING_REPAIR {
+        count = next_short_links(count, Duration::from_millis(180), true, false);
+        assert_eq!(count, expected);
+    }
+    assert_eq!(stale_pairing(count, false), StalePairing::Repair);
+
+    // A link that survived >= 600ms resets the counter.
+    assert_eq!(
+        next_short_links(count, Duration::from_millis(600), true, false),
+        0
+    );
+}
+
+#[test]
+fn discovered_devices_merge_paired_sleeping_and_scanned_remotes_without_duplicates() {
+    let paired = vec![VoiceDevice {
+        id: "E8:55:40:EE:4D:D9".into(),
+        name: "MI RC".into(),
+        connected: false,
+        paired: Some(true),
+    }];
+    let scanned = vec![
+        VoiceDevice {
+            id: "e8:55:40:ee:4d:d9".into(),
+            name: "小米遥控器".into(),
+            connected: false,
+            paired: None,
+        },
+        VoiceDevice {
+            id: "AA:BB:CC:DD:EE:01".into(),
+            name: "MI RC".into(),
+            connected: false,
+            paired: None,
+        },
+    ];
+    let merged = merge_discovered_devices(paired, scanned);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].id, "E8:55:40:EE:4D:D9");
+    assert_eq!(merged[0].name, "MI RC");
+    assert_eq!(merged[0].paired, Some(true));
+    assert_eq!(merged[1].id, "AA:BB:CC:DD:EE:01");
+    assert_eq!(merged[1].paired, Some(false));
+}
+
+#[test]
 fn timing_line_reports_each_measured_phase_and_hides_unknown_ones() {
     let mut timings = ConnectTimings::default();
     assert_eq!(
@@ -622,4 +680,66 @@ async fn clear_wins_over_an_already_ready_result_without_poisoning_the_next_utte
         let next = released_job(Ok(None), async { Ok("fresh next utterance".into()) });
         assert_eq!(next.work.await.unwrap(), "fresh next utterance");
     }
+}
+
+#[tokio::test]
+async fn wake_restore_retries_transient_failures_while_connected_and_stops_on_link_loss() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tx, cancel) = watch::channel(false);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = Arc::clone(&attempts);
+    let restored = retry_wake_restore(
+        &cancel,
+        3,
+        Duration::from_millis(1),
+        move || {
+            let attempts = Arc::clone(&attempts_clone);
+            async move { attempts.fetch_add(1, Ordering::SeqCst) >= 1 }
+        },
+        || async { true },
+    )
+    .await;
+    assert!(restored);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    let disconnected_attempts = Arc::new(AtomicUsize::new(0));
+    let disconnected_clone = Arc::clone(&disconnected_attempts);
+    let aborted = retry_wake_restore(
+        &cancel,
+        3,
+        Duration::from_millis(50),
+        move || {
+            let attempts = Arc::clone(&disconnected_clone);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+        },
+        || async { false },
+    )
+    .await;
+    assert!(!aborted);
+    assert_eq!(disconnected_attempts.load(Ordering::SeqCst), 1);
+
+    let (cancel_tx, cancelled_rx) = watch::channel(true);
+    let cancelled_attempts = Arc::new(AtomicUsize::new(0));
+    let cancelled_clone = Arc::clone(&cancelled_attempts);
+    let cancelled_res = retry_wake_restore(
+        &cancelled_rx,
+        3,
+        Duration::from_millis(50),
+        move || {
+            let attempts = Arc::clone(&cancelled_clone);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        },
+        || async { true },
+    )
+    .await;
+    drop(cancel_tx);
+    assert!(!cancelled_res);
+    assert_eq!(cancelled_attempts.load(Ordering::SeqCst), 0);
 }

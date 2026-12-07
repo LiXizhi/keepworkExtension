@@ -519,11 +519,11 @@ mod platform {
         Bluetooth::{BluetoothAddressType, BluetoothLEDevice},
         Enumeration::{
             DeviceInformation, DeviceInformationCustomPairing, DevicePairingKinds,
-            DevicePairingProtectionLevel, DevicePairingRequestedEventArgs, DevicePairingResult,
+            DevicePairingProtectionLevel, DevicePairingRequestedEventArgs,
             DevicePairingResultStatus, DeviceUnpairingResultStatus,
         },
     };
-    use windows::Foundation::{IAsyncOperation, IPropertyValue, TypedEventHandler};
+    use windows::Foundation::{IPropertyValue, TypedEventHandler};
 
     struct BleDeviceGuard(BluetoothLEDevice);
     impl Drop for BleDeviceGuard {
@@ -535,17 +535,17 @@ mod platform {
     struct PairingOpGuard {
         custom: DeviceInformationCustomPairing,
         token: i64,
-        operation: Option<IAsyncOperation<DevicePairingResult>>,
+        cancel: Option<Box<dyn FnOnce() + Send>>,
     }
     impl PairingOpGuard {
         fn complete(&mut self) {
-            self.operation = None;
+            self.cancel = None;
         }
     }
     impl Drop for PairingOpGuard {
         fn drop(&mut self) {
-            if let Some(op) = self.operation.take() {
-                let _ = op.Cancel();
+            if let Some(cancel) = self.cancel.take() {
+                cancel();
             }
             let _ = self.custom.RemovePairingRequested(self.token);
         }
@@ -749,14 +749,17 @@ mod platform {
         let mut guard = PairingOpGuard {
             custom: custom.clone(),
             token,
-            operation: None,
+            cancel: None,
         };
         let op = match level {
             DevicePairingProtectionLevel::Default => custom.PairAsync(DevicePairingKinds::ConfirmOnly),
             other => custom.PairWithProtectionLevelAsync(DevicePairingKinds::ConfirmOnly, other),
         }
         .map_err(pair_error)?;
-        guard.operation = Some(op.clone());
+        let cancel_op = op.clone();
+        guard.cancel = Some(Box::new(move || {
+            let _ = cancel_op.Cancel();
+        }));
         let result = op.await;
         guard.complete();
         result.map_err(pair_error)?.Status().map_err(pair_error)

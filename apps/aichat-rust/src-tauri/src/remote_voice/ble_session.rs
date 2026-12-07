@@ -30,7 +30,7 @@ const HID: Uuid = Uuid::from_u128(0x0000_1812_0000_1000_8000_00805f9b34fb);
 fn plain(error: windows::core::Error) -> Failure {
     // WinRT reports a device that vanished mid-operation as ERROR_CANCELLED.
     if error.code().0 as u32 == 0x8007_04C7 {
-        Failure::temporary("遥控器连接已中断，按键唤醒后将重试。")
+        Failure::unreachable("遥控器连接已中断，按键唤醒后将重试。")
     } else {
         Failure::temporary(&error.to_string())
     }
@@ -55,6 +55,11 @@ fn communication(status: GattCommunicationStatus, what: &str) -> Result<(), Fail
     } else if status == GattCommunicationStatus::AccessDenied {
         Err(Failure::permanent(&format!(
             "系统拒绝访问遥控器{what}，请检查蓝牙权限。"
+        )))
+    } else if status == GattCommunicationStatus::Unreachable {
+        Err(Failure::unreachable(&format!(
+            "遥控器{what}暂不可用（{}），按键唤醒遥控器后将重试。",
+            status_name(status)
         )))
     } else {
         Err(Failure::temporary(&format!(
@@ -211,18 +216,33 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
         )
         .await
         {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => note = Some(format!("刷新服务缓存未完成：{}", error.message)),
-            Err(_) => note = Some("刷新服务缓存超时，遥控器可能处于休眠。".into()),
+            Ok(Ok(fresh)) => cached = fresh,
+            Ok(Err(error)) => {
+                note = Some(format!("刷新服务缓存未完成：{}", error.message));
+                cached = services(&device, BluetoothCacheMode::Cached).await?;
+            }
+            Err(_) => {
+                note = Some("刷新服务缓存超时，遥控器可能处于休眠。".into());
+                cached = services(&device, BluetoothCacheMode::Cached).await?;
+            }
         }
-        refresh = Some(started.elapsed());
-        cached = services(&device, BluetoothCacheMode::Cached).await?;
         channels = match atvv(&cached) {
-            Some(service) => characteristics(&service, BluetoothCacheMode::Cached)
+            Some(service) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    characteristics(&service, BluetoothCacheMode::Uncached),
+                )
                 .await
-                .ok(),
+                {
+                    Ok(Ok(list)) => Some(list),
+                    _ => characteristics(&service, BluetoothCacheMode::Cached)
+                        .await
+                        .ok(),
+                }
+            }
             None => None,
         };
+        refresh = Some(started.elapsed());
     }
     let discovery = discovering.elapsed();
     let service = atvv(&cached);
@@ -437,17 +457,12 @@ impl Session {
             .characteristic(id)
             .ok_or_else(|| Failure::permanent("遥控器不提供所需的语音通道。"))?;
         let properties = target.CharacteristicProperties().map_err(plain)?;
-        let config = if properties & GattCharacteristicProperties::Indicate
-            != GattCharacteristicProperties::None
-        {
-            Descriptor::Indicate
-        } else if properties & GattCharacteristicProperties::Notify
-            != GattCharacteristicProperties::None
-        {
-            Descriptor::Notify
-        } else {
-            return Err(Failure::permanent("遥控器语音通道不支持通知。"));
-        };
+        let config = subscription_descriptor(
+            properties & GattCharacteristicProperties::Notify != GattCharacteristicProperties::None,
+            properties & GattCharacteristicProperties::Indicate
+                != GattCharacteristicProperties::None,
+        )
+        .ok_or_else(|| Failure::permanent("遥控器语音通道不支持通知。"))?;
         {
             let mut handlers = self
                 .handlers
@@ -585,6 +600,17 @@ fn close_resources<R: DisconnectResources>(resources: &mut R) {
 impl Drop for Session {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn subscription_descriptor(notify: bool, indicate: bool) -> Option<Descriptor> {
+    // Prefer Notify over Indicate (matching macOS CoreBluetooth and ATVV spec).
+    if notify {
+        Some(Descriptor::Notify)
+    } else if indicate {
+        Some(Descriptor::Indicate)
+    } else {
+        None
     }
 }
 

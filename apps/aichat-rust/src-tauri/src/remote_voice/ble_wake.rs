@@ -1,8 +1,11 @@
 //! OS-level link state for the target remote. Windows connects a paired HID remote
 //! on its own when the user presses a key; that transition must end a reconnect
 //! backoff at once instead of waiting for the next timed attempt.
-use std::future::pending;
+use crate::remote_voice::{cancelled, RemoteVoice};
+use std::future::{pending, Future};
+use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::sleep;
 
 #[cfg(target_os = "windows")]
 pub(super) fn address(id: &btleplug::platform::PeripheralId) -> u64 {
@@ -14,7 +17,6 @@ pub(super) fn address(id: &btleplug::platform::PeripheralId) -> u64 {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use std::future::pending;
     use tokio::sync::watch;
     use windows::core::IInspectable;
     use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothLEDevice};
@@ -47,14 +49,18 @@ mod platform {
                 .await
                 .ok()?;
             let (sender, connected) = watch::channel(is_connected(&device));
+            let handler_sender = sender.clone();
             let handler =
                 TypedEventHandler::<BluetoothLEDevice, IInspectable>::new(move |device, _| {
                     if let Some(device) = device.as_ref() {
-                        sender.send_replace(is_connected(device));
+                        handler_sender.send_replace(is_connected(device));
                     }
                     Ok(())
                 });
             let token = device.ConnectionStatusChanged(&handler).ok()?;
+            // Re-read after subscribing so a link-up between initial read and
+            // handler registration is never lost.
+            sender.send_replace(is_connected(&device));
             Some(Self {
                 device,
                 token,
@@ -73,14 +79,7 @@ mod platform {
 
         /// Resolves once the OS reports the remote connected. A disconnect keeps waiting.
         pub(in crate::remote_voice::ble) async fn wait_connected(&self) {
-            let mut connected = self.connected.clone();
-            while connected.changed().await.is_ok() {
-                if *connected.borrow_and_update() {
-                    return;
-                }
-            }
-            // The sender is gone; nothing will ever be reported again.
-            pending().await
+            super::wait_until_connected(self.connected.clone()).await
         }
     }
 
@@ -129,10 +128,25 @@ mod platform {
         pub(in crate::remote_voice::ble) async fn wait_connected(&self) {
             pending().await
         }
+        pub(in crate::remote_voice::ble) fn close(&mut self) {}
     }
 }
 
 pub(super) use platform::ConnectionWatch;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+async fn wait_until_connected(mut connected: watch::Receiver<bool>) {
+    if *connected.borrow_and_update() {
+        return;
+    }
+    while connected.changed().await.is_ok() {
+        if *connected.borrow_and_update() {
+            return;
+        }
+    }
+    // The sender is gone; nothing will ever be reported again.
+    pending().await
+}
 
 pub(super) async fn wait_connected(watch: &Option<ConnectionWatch>) {
     match watch {
@@ -148,5 +162,131 @@ pub(super) async fn link_changed(link: &mut Option<watch::Receiver<bool>>) {
             let _ = link.changed().await;
         }
         None => pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_until_connected_returns_immediately_when_already_connected() {
+        let (_tx, rx) = watch::channel(true);
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait_until_connected(rx))
+            .await
+            .expect("already-connected watch must not hang");
+    }
+
+    #[tokio::test]
+    async fn wait_until_connected_waits_for_false_to_true_transition() {
+        let (tx, rx) = watch::channel(false);
+        let waiter = tokio::spawn(wait_until_connected(rx));
+        tx.send_replace(false);
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        tx.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("transition to true must wake waiter")
+            .unwrap();
+    }
+}
+
+
+/// Retries Windows post-wake CCCD restoration a bounded number of times while
+/// the link stays up, absorbing transient GATT/SMP contention (e.g. when Bumi
+/// BLE shares the same adapter).
+pub(super) async fn retry_wake_restore<F, Fut, C, CFut>(
+    cancel: &watch::Receiver<bool>,
+    attempts: usize,
+    delay: Duration,
+    mut restore: F,
+    mut still_connected: C,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+    C: FnMut() -> CFut,
+    CFut: Future<Output = bool>,
+{
+    let total = attempts.max(1);
+    for attempt in 0..total {
+        if *cancel.borrow() {
+            return false;
+        }
+        if restore().await {
+            return true;
+        }
+        if attempt + 1 >= total || *cancel.borrow() || !still_connected().await {
+            return false;
+        }
+        let mut stop = cancel.clone();
+        tokio::select! {
+            biased;
+            _ = cancelled(&mut stop) => return false,
+            _ = sleep(delay) => {}
+        }
+    }
+    false
+}
+
+/// Counts only genuine short-lived link drops (`Unreachable` / `ERROR_CANCELLED`
+/// where the link actually went down within 600 ms). Transient errors while the
+/// link is still up (e.g. SMP encryption or HOGP settle) must never count toward
+/// unpairing a working remote.
+pub(super) fn next_short_links(
+    short_links: u32,
+    elapsed: Duration,
+    unreachable: bool,
+    still_connected: bool,
+) -> u32 {
+    if still_connected {
+        short_links
+    } else if elapsed >= Duration::from_millis(600) {
+        0
+    } else if unreachable {
+        short_links.saturating_add(1)
+    } else {
+        short_links
+    }
+}
+
+pub(super) async fn with_idle_buttons<T>(
+    service: &RemoteVoice,
+    generation: u64,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut key_changes = super::super::buttons::activity_changes();
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut work => return output,
+            _ = key_changes.changed() => service.dispatch_idle_buttons(generation),
+            _ = tick.tick() => service.dispatch_idle_buttons(generation),
+        }
+    }
+}
+
+
+pub(super) const STALE_PAIRING_HINT: u32 = 4;
+pub(super) const STALE_PAIRING_REPAIR: u32 = 6;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StalePairing {
+    No,
+    Hint,
+    Repair,
+}
+
+pub(super) fn stale_pairing(short_links: u32, repair_done: bool) -> StalePairing {
+    if short_links >= STALE_PAIRING_REPAIR && !repair_done {
+        StalePairing::Repair
+    } else if short_links >= STALE_PAIRING_HINT {
+        StalePairing::Hint
+    } else {
+        StalePairing::No
     }
 }

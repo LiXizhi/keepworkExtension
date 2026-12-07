@@ -1,4 +1,4 @@
-import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteKey, RemoteMotion, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
+import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
 import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, remoteClassroomHelp, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -7,12 +7,13 @@ import { createEmbodiedController, defaultSceneConfidence, parseEmbodiedTask, us
 import { createChatHandoff, reportChat, isLiveChat, type ChatTask } from "./bumi-chat";
 import { confirmedGait, executeCountedWalk, executeForwardContinueWalk, requestedMode, verifyWalkIntent } from "./bumi-walk";
 import { bindRouteControls, classroomSettleMs, createRoutePreviewCache, executeSingleFrameRoute, planDirections, supportsRouteWalk } from "./bumi-route";
-import { createPulseSettings, inspectClassroom, observeClassroom, readCalibration, type ClassroomFrameSource } from "./bumi-classroom-vision";
+import { createPulseSettings, inspectClassroom, observeClassroom, readCalibration } from "./bumi-classroom-vision";
 import { createBumiVoiceControl } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
 import { connectionHint, createBumiConnection } from "./bumi-connection";
 import { createBumiWifi } from "./bumi-wifi";
 import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
+import { MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
 
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
 const volume = document.getElementById("volume") as HTMLInputElement;
@@ -26,14 +27,6 @@ bindSectionShortcuts();
 const pad = document.getElementById("direction-pad")!;
 const stick = document.getElementById("motion-stick") as HTMLButtonElement;
 const stickHorizontal = bindStickHorizontal(render);
-// The remote and jog buttons use a fixed step. The virtual stick scales to ±127.
-const DIGITAL_AXIS = 80;
-const moveVectors: Record<string, Motion> = {
-  forward: { vx: DIGITAL_AXIS, vyaw: 0 }, backward: { vx: -DIGITAL_AXIS, vyaw: 0 },
-  left: { vx: 0, vyaw: DIGITAL_AXIS }, right: { vx: 0, vyaw: -DIGITAL_AXIS },
-};
-const zeroMotion = (): Motion => ({ vx: 0, vyaw: 0 });
-const MOTION_REFRESH_MS = 100;
 let snapshot: Snapshot = { available: true, devices: [], connected: null, battery: null, status: null, moving: false, walkMode: false, listening: false };
 let pending = false;
 let motionBusy = false;
@@ -58,15 +51,6 @@ let awaitingTeach: { name: string; previousIds: Set<number> } | null = null;
 let teachNote = "";
 const teachPanel = createTeachPanel(teachName, playTeachAction, deleteTeachAction);
 
-const remoteMotions: Record<RemoteMotion, Motion> = {
-  forward: moveVectors.forward, backward: moveVectors.backward,
-  turnLeft: moveVectors.left, turnRight: moveVectors.right,
-  strafeLeft: { vx: 0, vyaw: 0, vy: DIGITAL_AXIS },
-  strafeRight: { vx: 0, vyaw: 0, vy: -DIGITAL_AXIS },
-};
-const remoteKeys: Record<RemoteKey, string> = { up: "上", down: "下", left: "左", right: "右", menu: "菜单", ok: "确认", back: "返回" };
-const REMOTE_TIMEOUT_MS = 500;
-const REMOTE_RETRY_MS = 1_000;
 let remote: RemoteSession | null = null;
 let remotePaused = false;
 let automaticRemoteTimer: number | undefined;
@@ -76,21 +60,9 @@ let nextCapture = Date.now();
 let remoteNote = "可先检查按键，诊断期间不会发送运动指令。";
 let lostConnectionId: string | null = null;
 let disconnectMonitor: Promise<void> | undefined;
-type HeldLeg = { session: RemoteSession; pressId: number; timer?: number; deadline?: number; writing: boolean; pulse: SinglePulse };
 let heldLeg: HeldLeg | null = null;
 let stoppingLeg: HeldLeg | null = null;
 let nextPress = 0;
-interface ClassroomRun extends ClassroomFrameSource {
-  directionsOnly: boolean;
-  id: string;
-  link: string;
-  session?: RemoteSession;
-  chat?: ChatTask;
-  sequence: number;
-  halt?: Promise<void>;
-  begin?: Promise<Snapshot>;
-  interpreting?: boolean;
-}
 let classroom: ClassroomRun | undefined;
 let classroomClosing: Promise<void> | undefined;
 let nextClassroomId = 0;
@@ -119,18 +91,19 @@ const bluetoothLog = bindBluetoothLog(() => snapshot.listening, active => {
   snapshot = { ...snapshot, listening: active };
   render();
 });
+function onConnected() {
+  const diagnosticStop = snapshot.remoteAutoRoute === true && remote && !remote.drive
+    ? endRemote("机器人已连接，正在切换到遥控模式。", true) : undefined;
+  resetConnectionMotion();
+  bluetoothLog.clear();
+  return diagnosticStop;
+}
 const connection = createBumiConnection({
   pageId: connectionPageId, picker, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote,
   confirmedWalk: () => confirmedGait(snapshot,  "walk"),
   remoteDriving: () => remote?.drive === true,
   isLost: id => id === lostConnectionId,
-  onConnected() {
-    const diagnosticStop = snapshot.remoteAutoRoute === true && remote && !remote.drive
-      ? endRemote("机器人已连接，正在切换到遥控模式。", true) : undefined;
-    resetConnectionMotion();
-    bluetoothLog.clear();
-    return diagnosticStop;
-  },
+  onConnected,
   state: {
     get snapshot() { return snapshot; },
     get pending() { return pending; },
@@ -146,13 +119,7 @@ const wifi = createBumiWifi({
   pageId: connectionPageId, blePicker: picker, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote,
   confirmedWalk: () => confirmedGait(snapshot, "walk"),
   remoteDriving: () => remote?.drive === true,
-  onConnected() {
-    const diagnosticStop = snapshot.remoteAutoRoute === true && remote && !remote.drive
-      ? endRemote("机器人已连接，正在切换到遥控模式。", true) : undefined;
-    resetConnectionMotion();
-    bluetoothLog.clear();
-    return diagnosticStop;
-  },
+  onConnected,
   state: {
     get snapshot() { return snapshot; },
     get pending() { return pending; },
@@ -183,11 +150,6 @@ const chatHandoff = createChatHandoff({
   start: (task, owner) => startClassroom(task, undefined, undefined, owner),
 });
 
-interface SinglePulse {
-  session?: RemoteSession;
-  stopped: Promise<boolean>;
-  finish(confirmed: boolean): void;
-}
 let singlePulse: SinglePulse | undefined;
 let jogPulse: SinglePulse | undefined;
 function beginSinglePulse(session?: RemoteSession) {

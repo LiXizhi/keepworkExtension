@@ -1,0 +1,42 @@
+import type { Motion, RemoteKey, RemoteMotion, RemoteSession, Snapshot } from "./bumi-control-types";
+import type { ChatTask } from "./bumi-chat";
+import type { ClassroomFrameSource } from "./bumi-classroom-vision";
+
+// The remote and jog buttons use a fixed step. The virtual stick scales to ±127.
+export const DIGITAL_AXIS = 80;
+export const moveVectors: Record<string, Motion> = {
+  forward: { vx: DIGITAL_AXIS, vyaw: 0 }, backward: { vx: -DIGITAL_AXIS, vyaw: 0 },
+  left: { vx: 0, vyaw: DIGITAL_AXIS }, right: { vx: 0, vyaw: -DIGITAL_AXIS },
+};
+export const zeroMotion = (): Motion => ({ vx: 0, vyaw: 0 });
+export const MOTION_REFRESH_MS = 100;
+export const remoteMotions: Record<RemoteMotion, Motion> = {
+  forward: moveVectors.forward, backward: moveVectors.backward,
+  turnLeft: moveVectors.left, turnRight: moveVectors.right,
+  strafeLeft: { vx: 0, vyaw: 0, vy: DIGITAL_AXIS },
+  strafeRight: { vx: 0, vyaw: 0, vy: -DIGITAL_AXIS },
+};
+export const remoteKeys: Record<RemoteKey, string> = { up: "上", down: "下", left: "左", right: "右", menu: "菜单", ok: "确认", back: "返回" };
+export const REMOTE_TIMEOUT_MS = 500;
+export const REMOTE_RETRY_MS = 1_000;
+
+export interface ClassroomRun extends ClassroomFrameSource {
+  directionsOnly: boolean;
+  id: string;
+  link: string;
+  session?: RemoteSession;
+  chat?: ChatTask;
+  sequence: number;
+  halt?: Promise<void>;
+  begin?: Promise<Snapshot>;
+  interpreting?: boolean;
+}
+
+export interface SinglePulse {
+  session?: RemoteSession;
+  stopped: Promise<boolean>;
+  finish(confirmed: boolean): void;
+}
+
+
+export type HeldLeg = { session: RemoteSession; pressId: number; timer?: number; deadline?: number; writing: boolean; pulse: SinglePulse };

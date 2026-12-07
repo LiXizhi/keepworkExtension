@@ -154,7 +154,7 @@ impl Default for VoiceConfig {
         Self {
             device: String::new(),
             auto_start: true,
-            robot_voice_commands: !cfg!(target_os = "macos"),
+            robot_voice_commands: false,
         }
     }
 }

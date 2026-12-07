@@ -69,11 +69,13 @@ test('Home and Back/TV are independent device-scoped controls and the HID reader
 
 test('GATT wake recovery continues polling the Home queue during both subscriptions', () => {
   const ble = read('src-tauri/src/remote_voice/ble.rs');
-  const idle = ble.slice(ble.indexOf('async fn with_idle_buttons'), ble.indexOf('const RECONNECT_DELAY_CAP'));
+  const wakeSource = read('src-tauri/src/remote_voice/ble_wake.rs');
+  const idle = wakeSource.slice(wakeSource.indexOf('async fn with_idle_buttons'));
   assert.match(idle, /key_changes\.changed\(\)\s*=>\s*service\.dispatch_idle_buttons\(generation\)/);
   assert.match(idle, /tick\.tick\(\)\s*=>\s*service\.dispatch_idle_buttons\(generation\)/);
   const wake = ble.slice(ble.indexOf('_=wake::link_changed(&mut link)=>{'));
-  assert.match(wake, /let restored = with_idle_buttons\(service, generation, async \{\s*transport\.subscribe\(&control, cancel\)\.await\.is_ok\(\)\s*&& transport\.subscribe\(&audio, cancel\)\.await\.is_ok\(\)\s*\}\)\.await;/);
+  assert.match(wake, /let restored = with_idle_buttons\(service, generation, async \{\s*retry_wake_restore\(/);
+  assert.match(wake, /transport\.subscribe\(&control, cancel\)\.await\.is_ok\(\)\s*&& transport\.subscribe\(&audio, cancel\)\.await\.is_ok\(\)/);
 });
 
 test('clearing drops the owned ASR future before mutating the current input', () => {
