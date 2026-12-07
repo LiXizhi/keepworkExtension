@@ -164,6 +164,8 @@ pub struct VoiceDevice {
     pub id: String,
     pub name: String,
     pub connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired: Option<bool>,
 }
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -505,7 +507,7 @@ impl RemoteVoice {
             // Input guards stay armed across a Windows link loss so a key can wake
             // the remote. Only a live session phase may report a connected toolbar.
             "scanning" => "searching",
-            "connecting" | "preparing-microphone" => "connecting",
+            "connecting" | "pairing" | "preparing-microphone" => "connecting",
             "reconnecting" | "sleeping" | "stopping" => "reconnecting",
             _ if snapshot.running && inner.native.as_deref().is_some_and(NativeInput::is_armed) => {
                 "connected"
@@ -1553,7 +1555,7 @@ impl RemoteVoice {
     fn finish_pet_back(&self, generation: u64) {
         if !matches!(
             self.snapshot().state.as_str(),
-            "scanning" | "connecting" | "reconnecting" | "preparing-microphone"
+            "scanning" | "connecting" | "pairing" | "reconnecting" | "preparing-microphone"
         ) {
             self.update(generation, "ready", "", None);
         }

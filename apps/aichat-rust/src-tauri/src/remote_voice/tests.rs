@@ -203,6 +203,7 @@ fn selection_fixture() -> Vec<VoiceDevice> {
         id: id.into(),
         name: "同名遥控器".into(),
         connected: true,
+        paired: None,
     })
     .collect()
 }
