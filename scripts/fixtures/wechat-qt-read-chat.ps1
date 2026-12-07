@@ -7,6 +7,7 @@ class FixtureUia {
 }
 class WxWindow {
     static [bool] IsIconic([IntPtr]$handle) { return $false }
+    static [bool] IsWindowVisible([IntPtr]$handle) { return $true }
 }
 function New-Row($title) {
     [pscustomobject]@{Current=@{Name=$title;IsOffscreen=$false;ProcessId=12;

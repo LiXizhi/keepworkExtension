@@ -38,11 +38,21 @@ function Invoke-FixtureClick {
 }
 function Resolve-Grant($grant) { return [IntPtr]3 }
 function Confirm-WindowMessage($recipient,$text,$grant) { $script:confirmations++ }
-function Enter-SendWindow($grant) {
-    $expected=if ($caseName -in 'session-double','session-overlay') { 0 } else { 1 }
-    if ($script:confirmations -ne $expected) { throw 'unexpected confirmation count' }
+function Enter-SendWindow($grant,$allowListFocus) {}
+function Get-SendRoot($grant) { return $header }
+function Get-ChatRecipient($root,$processId,$recipient) {
+    if ($caseName -eq 'tray-delay' -and (++$script:lookups) -eq 1) { throw 'chat-target' }
+    if ($caseName -eq 'alias') { return 'Full Fixture contact' }
+    if ($caseName -in 'ambiguous','search-contact') { throw 'chat-ambiguous' }
+    return $recipient
 }
 function Open-SendRecipient($grant,$recipient) {}
+function Open-SendRecipientFromSearch($grant,$recipient,$message) {
+    if ($caseName -ne 'search-contact') { throw 'chat-ambiguous' }
+    if ($recipient -cne 'Fixture contact' -or $message -cne 'same literal') { throw 'wrong search request' }
+    Confirm-WindowMessage 'Full Fixture contact' $message $grant
+    return 'Full Fixture contact'
+}
 function Get-SendView($grant,$recipient) {
     if (!(Test-RecipientTitle $null $grant.pid $recipient)) { throw 'send-target' }
     $script:reads++
@@ -66,7 +76,8 @@ $legacy=[pscustomobject]@{}
 $legacy | Add-Member ScriptMethod Invoke { $script:invokes++ } # Qt advertises this operation but does nothing.
 $results=foreach ($caseName in 'button','same-draft','wrong-draft','overlay','nested-action','wrong-title',
         'replaced-button','win32-blocked','unknown-after-down','no-new-message','recycled-id',
-        'explicit-confirm','invalid-mode','forged-packet','session-double','session-overlay') {
+        'explicit-confirm','invalid-mode','forged-packet','session-double','session-overlay','alias','ambiguous','tray-delay','search-contact') {
+    $script:lookups=0
     $script:clicks=0; $script:attempts=0; $script:writes=0; $script:invokes=0; $script:confirmations=0; $script:reads=0
     $script:draft=switch ($caseName) { 'same-draft' {$packet.text} 'wrong-draft' {$packet.text+' '} default {''} }
     $script:messages=@(New-Message 7 $packet.text)
@@ -77,10 +88,12 @@ $results=foreach ($caseName in 'button','same-draft','wrong-draft','overlay','ne
         'forged-packet' { $packet.sendMode='session' }
         'session-double' { $packet.window.sendMode='session' }
         'session-overlay' { $packet.window.sendMode='session' }
+        'alias' { $packet.window.sendMode='session' }
+        'ambiguous' { $packet.window.sendMode='session' }
     }
     [FixtureUia]::now=[datetime]::UtcNow
     $header=New-Element 'header' $type::Text $null
-    $header.Current | Add-Member NoteProperty Name $(if ($caseName -eq 'wrong-title') {'Other contact'} else {$packet.recipient})
+    $header.Current | Add-Member NoteProperty Name $(if ($caseName -eq 'wrong-title') {'Other contact'} elseif ($caseName -in 'alias','search-contact') {'Full Fixture contact'} else {$packet.recipient})
     $editor=New-Element 'editor' $type::Edit $null
     $sendButton=New-Element 'send' $type::Button $null
     $sendButton | Add-Member ScriptMethod TryGetCurrentPattern { param($pattern,[ref]$result); $result.Value=$legacy; return $true }
