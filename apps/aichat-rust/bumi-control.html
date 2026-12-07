@@ -49,6 +49,45 @@
           <button type="button" class="text-button" data-query="status" disabled>查询状态</button>
         </div>
       </section>
+      <details id="wifi-panel" class="wifi-panel" hidden>
+        <summary>Wi-Fi 连接与蓝牙配网（Windows 推荐）</summary>
+        <p class="description">通过蓝牙向 Bumi 下发路由器 Wi-Fi 凭据（支持 HKDF + AES-256-GCM 加密），随后自动监听 UDP 9090 并建立 TCP 8888 控制连接。机器人与电脑需在同一 2.4GHz 路由器下。</p>
+        <div class="wifi-current-row">
+          <span id="wifi-current-info" class="hint"></span>
+          <button id="wifi-refresh-info" class="text-button" type="button">读取当前 Wi-Fi</button>
+        </div>
+        <div class="wifi-grid">
+          <label>Wi-Fi 名称（SSID）
+            <input id="wifi-ssid" type="text" maxlength="64" placeholder="例如：Office_2.4G" autocomplete="off" spellcheck="false">
+          </label>
+          <label>Wi-Fi 密码
+            <input id="wifi-password" type="password" maxlength="128" placeholder="可留空（开放网络）" autocomplete="off">
+          </label>
+        </div>
+        <label class="vision-check wifi-encrypt-option">
+          <input id="wifi-use-encryption" type="checkbox" checked>
+          使用加密配网 v2（HKDF-SHA256 + AES-256-GCM，默认使用机器人名称作为密钥）
+        </label>
+        <div class="connection-actions">
+          <button id="wifi-provision" class="primary" type="button">蓝牙配网并连接</button>
+          <button id="wifi-scan" class="secondary" type="button">扫描局域网（UDP 9090）</button>
+          <button id="wifi-cancel" class="secondary" type="button" hidden>取消</button>
+        </div>
+        <div class="wifi-lan-row">
+          <label id="wifi-device-choice" hidden>局域网发现的机器人
+            <select id="wifi-device-picker">
+              <option value="">请选择机器人…</option>
+            </select>
+          </label>
+          <div class="wifi-direct-row">
+            <label>机器人局域网 IP（TCP 8888）
+              <input id="wifi-ip" type="text" inputmode="decimal" maxlength="15" placeholder="例如：192.168.1.50" autocomplete="off" spellcheck="false">
+            </label>
+            <button id="wifi-connect" class="secondary" type="button">连接 Wi-Fi</button>
+          </div>
+        </div>
+        <p id="wifi-status" class="operation" role="status"></p>
+      </details>
     </section>
 
     <div class="control-toolbar" id="control-toolbar">

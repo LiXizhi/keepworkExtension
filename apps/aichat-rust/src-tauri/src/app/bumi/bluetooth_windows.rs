@@ -288,15 +288,156 @@ impl ControlLink {
             let _ = self.characteristic.RemoveValueChanged(token);
         }
     }
+
+    /// Explicitly close WinRT GATT service and BluetoothLEDevice handles so
+    /// Windows releases the underlying BLE ACL link instead of keeping it open.
+    pub(super) fn close(&mut self) {
+        self.remove_handler();
+        let _ = self._service.Close();
+        let _ = self._device.Close();
+    }
 }
 
 impl Drop for ControlLink {
     fn drop(&mut self) {
-        self.remove_handler();
+        self.close();
     }
 }
 
 fn robot_name(device: &DeviceInformation) -> Option<String> {
     let name = device.Name().ok()?.to_string();
     supported_name(&name).then_some(name)
+}
+
+pub(super) struct WinrtNotifyHandle {
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    done_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl WinrtNotifyHandle {
+    /// Signal the WinRT listener thread to clear CCCD and `Close()` its
+    /// `GattDeviceService` / `BluetoothLEDevice` handles, then wait briefly
+    /// for release to finish before btleplug disconnects.
+    pub(super) async fn stop(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.done_rx).await;
+    }
+}
+
+/// Open a WinRT Notify subscription on a dedicated thread so the `!Send`
+/// WinRT COM objects stay confined to one thread while forwarding packets
+/// over a `Send` channel. Call `handle.stop().await` to release WinRT handles.
+pub(super) fn spawn_notify_listener(
+    address: u64,
+    service: uuid::Uuid,
+    notify: uuid::Uuid,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    WinrtNotifyHandle,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            let _ = done_tx.send(());
+            return;
+        };
+        rt.block_on(async move {
+            if let Ok(mut link) = ControlLink::open(address, service, notify).await {
+                if link
+                    .on_value(move |value| {
+                        let _ = tx.send(value);
+                    })
+                    .is_ok()
+                {
+                    let _ = link.write_cccd(Some(Subscription::Notify)).await;
+                    let _ = stop_rx.await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(800),
+                        link.write_cccd(None),
+                    )
+                    .await;
+                }
+                link.close();
+            }
+            let _ = done_tx.send(());
+        });
+    });
+    (
+        rx,
+        WinrtNotifyHandle {
+            stop_tx: Some(stop_tx),
+            done_rx,
+        },
+    )
+}
+
+/// Find any Windows-connected Bumi BLE devices (matching `target_name` or any
+/// `NTX*` robot), clear Notify CCCD if reachable, explicitly `Close()` WinRT
+/// GATT/device handles, and return their `PeripheralId`s so btleplug can also
+/// drop its cached handles.
+pub(super) async fn disconnect_connected_robots(
+    target_name: Option<String>,
+    service: uuid::Uuid,
+    notify: uuid::Uuid,
+) -> Vec<PeripheralId> {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Vec<PeripheralId>>();
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            let _ = done_tx.send(Vec::new());
+            return;
+        };
+        let ids = rt.block_on(async move {
+            let Ok(robots) = connected_robots().await else {
+                return Vec::new();
+            };
+            let target = target_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut matched = Vec::new();
+            for (id, name) in robots {
+                let matches_target = target.is_none_or(|t| {
+                    name.eq_ignore_ascii_case(t)
+                        || name.to_ascii_lowercase().contains(&t.to_ascii_lowercase())
+                        || t.to_ascii_lowercase().contains(&name.to_ascii_lowercase())
+                });
+                if !matches_target {
+                    continue;
+                }
+                if let Ok(addr) = id.to_string().parse::<btleplug::api::BDAddr>() {
+                    let raw_addr: u64 = addr.into();
+                    if let Ok(mut link) = ControlLink::open(raw_addr, service, notify).await {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(600),
+                            link.write_cccd(None),
+                        )
+                        .await;
+                        link.close();
+                    } else if let Ok(op) = BluetoothLEDevice::FromBluetoothAddressAsync(raw_addr) {
+                        if let Ok(device) = op.await {
+                            let _ = device.Close();
+                        }
+                    }
+                }
+                matched.push(id);
+            }
+            matched
+        });
+        let _ = done_tx.send(ids);
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), done_rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }

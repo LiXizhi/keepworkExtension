@@ -60,6 +60,9 @@ Bumi GATT 服务
 | `apps/aichat-rust/src-tauri/src/app/bumi.rs` | 窗口生命周期、请求模型、页面来源校验和快照 |
 | `apps/aichat-rust/src-tauri/src/app/bumi/bluetooth.rs` | 扫描、连接、GATT、分包写入、通知监听、窗口定向事件和停止保护 |
 | `apps/aichat-rust/src-tauri/src/app/bumi/protocol.rs` | BLE 指令编码、帧封装和响应解析 |
+| `apps/aichat-rust/src-tauri/src/app/bumi/wifi_protocol.rs` | BLE Wi-Fi 配网（v1 明文 / v2 HKDF-SHA256 + AES-256-GCM）、UDP 9090 解析、TCP 8888 包络与 JSON 编解码 |
+| `apps/aichat-rust/src-tauri/src/app/bumi/wifi.rs` | Windows 当前 Wi-Fi 读取（Win32 WLAN API）、UDP 9090 被动发现、TCP 8888 客户端（15 秒超时看门狗、5 秒心跳、3×2 秒重连） |
+| `apps/aichat-rust/src/bumi-wifi.ts` | 控制台 Wi-Fi 配网与局域网连接面板（能力协商 `wifiControlVersion: 1`） |
 | `apps/aichat-rust/src-tauri/capabilities/bumi-control.json` | 仅授予 `bumi-control` 窗口本地 IPC 权限 |
 | `apps/aichat-rust/src-tauri/permissions/desktop-commands.toml` | `allow-bumi-control` 权限定义 |
 | `apps/aichat-rust/tests/bumi-control.test.cjs` | 菜单、ACL、打包、界面和安全约束回归测试 |
@@ -333,3 +336,21 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib live_bumi_first_connection
 界面测试覆盖菜单入口、独立 ACL、生产入口、方向输入、停止按钮、行走和全身行走模式请求、安全确认、说话输入、监听开关、200 条日志上限、窗口定向事件和主题同步。
 
 真实机器人的移动、动作和声音仍需要在平坦、安全的环境中逐项现场验收；单元测试和生产构建不能替代物理动作验证。
+
+## 11. Windows 蓝牙配网与 Wi-Fi 控制（BLE → UDP 9090 → TCP 8888）
+
+为解决部分 Windows 蓝牙适配器 BLE 通知不稳定或缺失回包的问题，桌面端支持与 NOETIX Run 3.2.2 一致的三段式 Wi-Fi 控制链路，由快照字段 `wifiControlVersion: 1` 协商启用：
+
+1. **读取当前 Wi-Fi**：Windows 通过 Win32 `WlanQueryInterface`（`wlan_intf_opcode_current_connection`）读取当前已连接的 SSID 与 BSSID 并自动预填，也可手动输入。
+2. **BLE 配网（`0x1D`）**：连接目标 `NTX*` 设备的 GATT 服务后下发 Wi-Fi 凭据：
+   - 加密 v2（默认，密钥默认使用机器人 BLE 名称 / `ble_psk`）：`HKDF-SHA256(ikm=ble_psk, salt="noetix-bumi-ble-wifi-v2", info="aes-256-gcm wifi credentials", L=32)` + 12 字节随机 nonce + AAD `[0x1D, 0x02, ssidLen]` + `AES-256-GCM(ssid || pwd)`；
+   - 明文 v1（取消勾选加密时）：`[0x1D, ssidLen, ssid..., pwd...]`；
+   - 外层沿用 `55 AA <len> <inner...> <len>` 帧格式。配网期间 Windows 同步通过 WinRT `ControlLink` 开启 `Notify` CCCD 以监听 `NET_RESULT (0x24)` 和分片 `ROBOT_IP_RESULT (0x53)`，并每 4 秒轮询 `GET_NET_RESULT (0x1F)`。
+3. **局域网发现（UDP 9090 被动监听）**：配网期间及手动「扫描局域网」时绑定 `0.0.0.0:9090`（`SO_REUSEADDR`）被动接收机器人广播的 JSON（`name / host / perception_ip / motion_ip`），按 `perception_ip` 去重。即使 Windows BLE 通知未返回，机器人连入同一路由器后仍可通过 UDP 9090 自动拿到 IP。
+4. **控制通道（TCP 8888）**：断开临时 BLE 配网链路后连接 `perception_ip:8888`（最多重试 3 次、间隔 2 秒），按 20 字节包络协议 `BE BA FE CA EF BE AD DE | dataLen(4 LE) | msgType(4 LE) | UTF-8 JSON | dataLen(4 LE)` 收发指令，内置 15 秒无数据断线看门狗和 5 秒只读 `get_status` 保活（实测 Bumi 固件不对 `heartbeat` 回包，改用 `get_status` 保持链路活跃并同步状态）。成功建立 Wi-Fi 连接后自动关闭所有本机到 Bumi 的 BLE 连接（包括 Windows WinRT `GattDeviceService`/`BluetoothLEDevice` 的 `Close()` 与 `btleplug` 断连），并允许在已连接 BLE 时直接切换到 Wi-Fi。连接后复用全部既有控制能力（步态确认、摇杆/点动、常用动作、起身收纳、语音播报、音量、示教动作库、小米 RC003 遥控、课堂视觉与虚拟教室数字孪生）。
+
+现场实机测试入口（需在 Windows 接入同一 2.4GHz 路由器并准备一台 Bumi）：
+
+```bash
+BUMI_WIFI_SSID="你的WiFi" BUMI_WIFI_PWD="你的密码" cargo test --manifest-path src-tauri/Cargo.toml --lib live_bumi_wifi_ble_provision_and_control -- --ignored --nocapture
+```

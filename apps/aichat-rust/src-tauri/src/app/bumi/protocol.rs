@@ -88,7 +88,7 @@ pub(super) fn frame(command: Command) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn frame_data(bytes: &[u8]) -> Option<&[u8]> {
+pub(super) fn frame_data(bytes: &[u8]) -> Option<&[u8]> {
     match bytes {
         [0x55, 0xaa, len, inner @ .., trailer]
             if *len as usize == bytes.len() && len == trailer && !inner.is_empty() =>

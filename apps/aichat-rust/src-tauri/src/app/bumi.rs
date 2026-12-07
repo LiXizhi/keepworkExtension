@@ -30,6 +30,10 @@ mod twin;
 mod vision;
 pub(super) mod voice_input;
 mod walk_intent;
+#[cfg(any(target_os = "macos", windows))]
+mod wifi;
+#[cfg(any(target_os = "macos", windows, test))]
+mod wifi_protocol;
 
 const LABEL: &str = "bumi-control";
 const PAGE: &str = "bumi-control.html";
@@ -91,6 +95,33 @@ pub(super) enum Request {
     },
     Connect {
         id: String,
+        #[serde(rename = "attemptId", default)]
+        attempt_id: Option<String>,
+    },
+    WifiInfo,
+    WifiScan {
+        #[serde(rename = "timeoutSecs", default)]
+        timeout_secs: Option<u8>,
+        #[serde(rename = "attemptId", default)]
+        attempt_id: Option<String>,
+    },
+    WifiConnect {
+        ip: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(rename = "attemptId", default)]
+        attempt_id: Option<String>,
+    },
+    WifiProvision {
+        #[serde(rename = "deviceId", default)]
+        device_id: Option<String>,
+        ssid: String,
+        #[serde(default)]
+        password: String,
+        #[serde(rename = "blePsk", default)]
+        ble_psk: Option<String>,
+        #[serde(rename = "useEncryption", default)]
+        use_encryption: Option<bool>,
         #[serde(rename = "attemptId", default)]
         attempt_id: Option<String>,
     },
@@ -339,6 +370,13 @@ enum LocomotionMode {
     Run,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum TransportKind {
+    Ble,
+    Wifi,
+}
+
 #[derive(Clone, Serialize)]
 struct Device {
     id: String,
@@ -422,6 +460,18 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     teach_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    wifi_control_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport: Option<TransportKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wifi_ip: Option<String>,
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wifi_info: Option<wifi::CurrentWifiInfo>,
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    wifi_devices: Vec<wifi_protocol::WifiRobotDevice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     walk_intent: Option<walk_intent::WalkIntent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vision_pose: Option<vision::VisionPose>,
@@ -477,6 +527,11 @@ impl Snapshot {
             scene_spoken_choice: Some(true),
             classroom_pulse_version: Some(1),
             teach_version: Some(1),
+            wifi_control_version: Some(1),
+            transport: None,
+            wifi_ip: None,
+            wifi_info: None,
+            wifi_devices: Vec::new(),
             walk_intent_version: Some(1),
             walk_intent,
             vision_pose,
@@ -778,9 +833,11 @@ pub(super) async fn bumi_control(
     #[cfg(any(target_os = "macos", windows))]
     {
         let attempt_id = match &request {
-            Request::Scan { attempt_id } | Request::Connect { attempt_id, .. } => {
-                attempt_id.as_deref()
-            }
+            Request::Scan { attempt_id }
+            | Request::Connect { attempt_id, .. }
+            | Request::WifiScan { attempt_id, .. }
+            | Request::WifiConnect { attempt_id, .. }
+            | Request::WifiProvision { attempt_id, .. } => attempt_id.as_deref(),
             Request::CancelConnection { attempt_id } => Some(attempt_id.as_str()),
             _ => None,
         };
@@ -884,7 +941,9 @@ pub(super) async fn bumi_control(
             .await;
         }
         let mut bluetooth = match &request {
-            Request::Status | Request::CancelConnection { .. } => control.bluetooth.lock().await,
+            Request::Status | Request::WifiInfo | Request::CancelConnection { .. } => {
+                control.bluetooth.lock().await
+            }
             // A remote refresh can overlap the stop from a native key edge.
             // Check the capture again after the serialized stop completes.
             Request::Send {
@@ -908,6 +967,18 @@ pub(super) async fn bumi_control(
                 attempt_id: Some(id),
             }
             | Request::Connect {
+                attempt_id: Some(id),
+                ..
+            }
+            | Request::WifiScan {
+                attempt_id: Some(id),
+                ..
+            }
+            | Request::WifiConnect {
+                attempt_id: Some(id),
+                ..
+            }
+            | Request::WifiProvision {
                 attempt_id: Some(id),
                 ..
             } => {
@@ -983,6 +1054,9 @@ pub(super) async fn bumi_control(
                 scene_spoken_choice: None,
                 classroom_pulse_version: None,
                 teach_version: None,
+                wifi_control_version: None,
+                transport: None,
+                wifi_ip: None,
                 walk_intent_version: None,
                 walk_intent: None,
                 vision_pose: None,

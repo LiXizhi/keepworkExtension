@@ -11,6 +11,7 @@ import { createPulseSettings, inspectClassroom, observeClassroom, readCalibratio
 import { createBumiVoiceControl } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
 import { connectionHint, createBumiConnection } from "./bumi-connection";
+import { createBumiWifi } from "./bumi-wifi";
 import { commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
 
 const spokenGestures = new Map<string, Gesture>([
@@ -126,6 +127,28 @@ const connection = createBumiConnection({
   confirmedWalk: () => confirmedGait(snapshot,  "walk"),
   remoteDriving: () => remote?.drive === true,
   isLost: id => id === lostConnectionId,
+  onConnected() {
+    const diagnosticStop = snapshot.remoteAutoRoute === true && remote && !remote.drive
+      ? endRemote("机器人已连接，正在切换到遥控模式。", true) : undefined;
+    resetConnectionMotion();
+    bluetoothLog.clear();
+    return diagnosticStop;
+  },
+  state: {
+    get snapshot() { return snapshot; },
+    get pending() { return pending; },
+    set pending(value) { pending = value; },
+    get error() { return error; },
+    set error(value) { error = value; },
+    set operation(value: string) { operation = value; },
+    get disconnecting() { return disconnecting; },
+    get leaving() { return leaving; },
+  },
+});
+const wifi = createBumiWifi({
+  pageId: connectionPageId, blePicker: picker, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote,
+  confirmedWalk: () => confirmedGait(snapshot, "walk"),
+  remoteDriving: () => remote?.drive === true,
   onConnected() {
     const diagnosticStop = snapshot.remoteAutoRoute === true && remote && !remote.drive
       ? endRemote("机器人已连接，正在切换到遥控模式。", true) : undefined;
@@ -326,7 +349,8 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
   if (directionsOnly && !pulseDirections && snapshot.singleFrameDirectionsVersion !== 1) { declined("当前桌面不支持单图指路。"); return; }
   if (!directionsOnly && !routeWalk && snapshot.sceneVisionVersion !== 1) { declined("当前桌面宿主没有课堂目标跟随能力。"); return; }
   if (!directionsOnly && (!snapshot.connectionId || !snapshot.connected || !confirmedGait(snapshot, "walk"))) {
-    declined("BLE 连接后，还需机器人确认行走步态。请让它在平坦地面站稳，再重试。"); return;
+    const linkLabel = snapshot.transport === "wifi" ? "Wi-Fi" : "BLE";
+    declined(`${linkLabel} 连接后，还需机器人确认行走步态。请让它在平坦地面站稳，再重试。`); return;
   }
   if (classroom || classroomClosing || (session ? remote !== session : remote && !remote.automatic) ||
       pending || moving() || motionBusy || stopQueued || motionFailed || teaching() || disconnecting ||
@@ -515,6 +539,7 @@ function render() {
   renderConnectionPanel(picker, snapshot, {
     pending, connecting: connection.connecting(), disconnecting, moving: isMoving, teaching: isTeaching,
   });
+  wifi.render();
   chatHandoff.refresh(connected && !disconnecting && snapshot.sceneVisionVersion === 1);
   const classroomBusy = !!classroom || !!classroomClosing;
   pulseSettings.sync(snapshot.connected?.id, snapshot.classroomPulseVersion, classroomBusy || isMoving);
@@ -531,9 +556,10 @@ function render() {
   const mode = requestedMode(snapshot);
   const gaitReady = confirmedGait(snapshot, mode);
   const lastStatus = snapshot.status == null ? "尚未收到状态码。" : `最近收到的状态码为 ${snapshot.status}。`;
+  const linkLabel = snapshot.transport === "wifi" ? "Wi-Fi" : "BLE";
   text("gait-help", !connected ? "按随机说明书或厂商说明开机，放在平坦地面并退出手机 App，再连接机器人。"
     : gaitError ? `${gaitError} ${lastStatus}${gaitReady ? "" : "移动控制保持锁定。"}`
-    : !mode ? `BLE 已连接，当前没有已确认的步态。${lastStatus} 确认机器人站稳后，可手动选择步态。`
+    : !mode ? `${linkLabel} 已连接，当前没有已确认的步态。${lastStatus} 确认机器人站稳后，可手动选择步态。`
       : !gaitReady ? `已发送${mode === "walk" ? "行走" : "全身行走"}模式指令，正在等待机器人确认。${lastStatus}移动控制保持锁定。`
         : `③ 已确认${mode === "walk" ? "行走" : "全身行走"}步态，可以移动。点动前请确认机器人在平坦地面站稳。`);
   const trialStep = button("class-trial-step");
@@ -1137,17 +1163,20 @@ function watchRobotDisconnect() {
     lostConnectionId = payload.connectionId;
     singlePulse?.finish(false);
     cancelHandshake?.();
-    cancelClassroom("蓝牙连接已断开，请现场确认机器人已停稳。");
+    const wasWifi = snapshot.transport === "wifi";
+    cancelClassroom(wasWifi ? "Wi-Fi 连接已断开，请现场确认机器人已停稳。" : "蓝牙连接已断开，请现场确认机器人已停稳。");
     vision.resetTracking();
     resetTeachState();
-    snapshot = { ...snapshot, connected: null, connectionId: null, moving: false, walkMode: false,
+    snapshot = { ...snapshot, connected: null, connectionId: null, transport: null, wifiIp: null, moving: false, walkMode: false,
       locomotionMode: null, teachRecording: false, teachActions: [], status: null, battery: null, listening: false };
     window.clearInterval(refreshTimer);
     desiredMotion = sentMotion = zeroMotion();
     motionRemote = undefined;
     stopQueued = false;
     resetStick();
-    operation = "机器人蓝牙连接已断开，停止状态未知。请现场确认机器人已停稳。";
+    operation = wasWifi
+      ? "机器人 Wi-Fi 连接已断开，停止状态未知。请现场确认机器人已停稳。"
+      : "机器人蓝牙连接已断开，停止状态未知。请现场确认机器人已停稳。";
     if (remote?.drive) endRemote(operation, snapshot.remoteAutoRoute === true);
     else if (remotePaused) {
       remoteNote = operation;
@@ -1348,7 +1377,9 @@ async function request(request: Request, success = "", activity = "", confirming
     if (request.operation === "send" && request.command.action === "battery") {
       operation = "本次电量查询未完成。";
     } else {
-      operation = "操作未完成，请检查机器人与蓝牙状态后重试。";
+      operation = snapshot.transport === "wifi"
+        ? "操作未完成，请检查机器人与 Wi-Fi 状态后重试。"
+        : "操作未完成，请检查机器人与蓝牙状态后重试。";
     }
   } finally {
     pending = false;
@@ -1618,6 +1649,7 @@ function pressControl(control: HTMLButtonElement | undefined, unavailable: strin
 function resetConnectionMotion() {
   resetStick();
   resetTeachState();
+  gaitError = "";
   desiredMotion = zeroMotion();
   sentMotion = zeroMotion();
   motionRemote = undefined;
@@ -1632,7 +1664,8 @@ function jog(direction: string) {
     return;
   }
   if (!confirmedGait(snapshot, requestedMode(snapshot))) {
-    voiceNote("BLE 已连接后，还需选择步态并等窗口确认。请确认机器人在平坦地面站稳。");
+    const linkLabel = snapshot.transport === "wifi" ? "Wi-Fi" : "BLE";
+    voiceNote(`${linkLabel} 已连接后，还需选择步态并等窗口确认。请确认机器人在平坦地面站稳。`);
     return;
   }
   if (classroom || classroomClosing || pending || motionBusy || motionFailed || teaching() || grip || stickKey || moving()) {
@@ -1980,10 +2013,12 @@ window.addEventListener("pagehide", () => {
   leaving = true;
   window.clearTimeout(automaticRemoteTimer);
   void connection.cancel();
+  void wifi.cancel();
   stopAllInput();
 });
 bindVolume(volume, percent => void request({ operation: "send", command: { action: "volume", percent } }, commandLabels.volume));
 bindSpeech(speech, render, utterance => {
   void request({ operation: "send", command: { action: "speak", text: utterance } }, commandLabels.speak);
 });
+wifi.initialize();
 connection.initialize();

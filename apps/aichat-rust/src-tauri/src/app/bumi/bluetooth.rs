@@ -1,5 +1,11 @@
 use super::protocol::{self, Reading, TeachListAssembler, NOTIFY, SERVICE, WRITE};
-use super::{twin, Command, Control, Device, LocomotionMode, Request, Snapshot, TeachAction};
+use super::wifi;
+use super::wifi_protocol::{
+    self, RobotIpAssembler, WifiConfigState, WifiRobotDevice, UDP_DISCOVERY_PORT,
+};
+use super::{
+    twin, Command, Control, Device, LocomotionMode, Request, Snapshot, TeachAction, TransportKind,
+};
 use crate::remote_voice::buttons::directions::{set_bumi_link, BumiLink, Motion};
 use btleplug::api::{
     Central, CentralEvent, CentralState, CharPropFlags, Characteristic, Manager as _,
@@ -34,6 +40,9 @@ pub(super) struct Bluetooth {
     adapters: Option<Adapters>,
     owner: Option<watch::Receiver<()>>,
     devices: Vec<(Device, Peripheral, Adapter)>,
+    wifi_info: Option<wifi::CurrentWifiInfo>,
+    wifi_devices: Vec<WifiRobotDevice>,
+    wifi_monitor: Arc<AtomicBool>,
     connection: Option<Connection>,
     listener: Option<Listener>,
 }
@@ -48,15 +57,24 @@ pub(super) enum RemoteWrite {
     Blocked(&'static str),
 }
 
+enum LinkTransport {
+    Ble {
+        peripheral: Peripheral,
+        tx: Characteristic,
+        write_type: WriteType,
+    },
+    Wifi {
+        tcp: wifi::TcpLink,
+    },
+}
+
 struct Connection {
     device: Device,
     id: String,
     attempt_id: Option<String>,
     link_lost: Arc<AtomicBool>,
     cancel_link_monitor: watch::Sender<()>,
-    peripheral: Peripheral,
-    tx: Characteristic,
-    write_type: WriteType,
+    transport: LinkTransport,
     last_motion_write: Option<Instant>,
     drive_estimate: Arc<std::sync::Mutex<super::command_pose::DriveEstimate>>,
     battery: Option<u8>,
@@ -69,6 +87,22 @@ struct Connection {
     teach_recording: bool,
     teach_actions: watch::Sender<Arc<[TeachAction]>>,
     teach_saved_at: Option<Instant>,
+}
+
+impl Connection {
+    fn transport_kind(&self) -> TransportKind {
+        match &self.transport {
+            LinkTransport::Ble { .. } => TransportKind::Ble,
+            LinkTransport::Wifi { .. } => TransportKind::Wifi,
+        }
+    }
+
+    fn wifi_ip(&self) -> Option<String> {
+        match &self.transport {
+            LinkTransport::Ble { .. } => None,
+            LinkTransport::Wifi { tcp } => Some(tcp.ip.to_string()),
+        }
+    }
 }
 
 impl Bluetooth {
@@ -97,12 +131,13 @@ impl Bluetooth {
             ) || matches!(&request, Request::Send { command, .. } if command.motion_active() == Some(false));
             let lost = connection.link_lost.load(Ordering::Acquire)
                 || (!stopping
-                    && !during(
-                        &mut lifetime,
-                        2,
-                        connection.peripheral.is_connected().map(map_error),
-                    )
-                    .await?);
+                    && match &connection.transport {
+                        LinkTransport::Ble { peripheral, .. } => {
+                            !during(&mut lifetime, 2, peripheral.is_connected().map(map_error))
+                                .await?
+                        }
+                        LinkTransport::Wifi { tcp } => !tcp.is_live(),
+                    });
             if lost || connection.link_lost.load(Ordering::Acquire) {
                 report_link_loss(
                     app,
@@ -123,7 +158,136 @@ impl Bluetooth {
             Request::Guide { .. } => return Err("导航步进需先验证当前遥控会话。".into()),
             Request::InterpretWalk(_) => return Err("行走指令由独立的识别通道解析。".into()),
             Request::LocateVision(_) => return Err("视觉定位请求已由独立通道处理。".into()),
-            Request::Status => {}
+            Request::Status => {
+                if self.wifi_info.is_none() {
+                    self.wifi_info = Some(wifi::current_wifi_info());
+                }
+            }
+            Request::WifiInfo => {
+                self.wifi_info = Some(wifi::current_wifi_info());
+            }
+            Request::WifiScan { timeout_secs, .. }
+                if !self
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.transport, LinkTransport::Wifi { .. })) =>
+            {
+                let seconds = u64::from(timeout_secs.unwrap_or(6).clamp(2, 20));
+                self.wifi_devices =
+                    wifi::scan_udp_robots(Duration::from_secs(seconds), None, &mut lifetime)
+                        .await?;
+            }
+            Request::WifiConnect {
+                ip,
+                name,
+                attempt_id,
+            } if !self
+                .connection
+                .as_ref()
+                .is_some_and(|c| matches!(c.transport, LinkTransport::Wifi { .. })) =>
+            {
+                let ipv4 = wifi::parse_robot_ipv4(&ip)?;
+                let device_name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        self.wifi_devices
+                            .iter()
+                            .find(|d| d.perception_ip == ipv4.to_string())
+                            .map(|d| d.name.clone())
+                    })
+                    .unwrap_or_else(|| format!("Bumi ({ipv4})"));
+                self.connect_wifi_tcp(app, ipv4, device_name, attempt_id, owner, &mut lifetime)
+                    .await?;
+            }
+            Request::WifiProvision {
+                device_id,
+                ssid,
+                password,
+                ble_psk,
+                use_encryption,
+                attempt_id,
+            } if !self
+                .connection
+                .as_ref()
+                .is_some_and(|c| matches!(c.transport, LinkTransport::Wifi { .. })) =>
+            {
+                let ssid_trimmed = ssid.trim();
+                if ssid_trimmed.is_empty() {
+                    return Err("Wi-Fi 名称（SSID）不能为空。".into());
+                }
+                let active_ble = match self.connection.take() {
+                    Some(conn) => match conn.transport {
+                        LinkTransport::Ble { peripheral, .. } => {
+                            self.stop_listening();
+                            let _ = conn.cancel_link_monitor.send(());
+                            Some((conn.device, peripheral))
+                        }
+                        LinkTransport::Wifi { .. } => {
+                            self.connection = Some(conn);
+                            return Err("当前已通过 Wi-Fi 连接机器人，请先断开后再配网。".into());
+                        }
+                    },
+                    None => None,
+                };
+                let (device, peripheral) = match active_ble {
+                    Some(pair)
+                        if device_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|id| id == pair.0.id) =>
+                    {
+                        pair
+                    }
+                    Some((_, old_peripheral)) => {
+                        disconnect(&old_peripheral).await;
+                        self.resolve_ble_target_for_provisioning(
+                            device_id.as_deref(),
+                            &mut lifetime,
+                        )
+                        .await?
+                    }
+                    None => {
+                        self.resolve_ble_target_for_provisioning(
+                            device_id.as_deref(),
+                            &mut lifetime,
+                        )
+                        .await?
+                    }
+                };
+                let effective_psk = match ble_psk.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(explicit) => Some(explicit.to_owned()),
+                    None if use_encryption.unwrap_or(true) => Some(device.name.clone()),
+                    None => None,
+                };
+                let (ipv4, resolved_name) = provision_wifi_over_ble(
+                    &device,
+                    &peripheral,
+                    ssid_trimmed,
+                    &password,
+                    effective_psk.as_deref(),
+                    &mut lifetime,
+                )
+                .await?;
+                let final_name = resolved_name.unwrap_or_else(|| device.name.clone());
+                self.wifi_devices = vec![WifiRobotDevice {
+                    name: final_name.clone(),
+                    host: ipv4.to_string(),
+                    perception_ip: ipv4.to_string(),
+                    motion_ip: None,
+                }];
+                self.connect_wifi_tcp(app, ipv4, final_name, attempt_id, owner, &mut lifetime)
+                    .await?;
+            }
+            Request::WifiScan { .. }
+            | Request::WifiConnect { .. }
+            | Request::WifiProvision { .. } => {
+                return Err("当前已通过 Wi-Fi 连接机器人，请先断开后再切换。".into())
+            }
             Request::Scan { .. } if self.connection.is_none() => {
                 self.devices.clear();
                 self.devices = scan(self.adapter(&mut lifetime).await?, &mut lifetime).await?;
@@ -279,6 +443,11 @@ impl Bluetooth {
             scene_spoken_choice: Some(true),
             classroom_pulse_version: Some(1),
             teach_version: Some(1),
+            wifi_control_version: Some(1),
+            transport: self.connection.as_ref().map(Connection::transport_kind),
+            wifi_ip: self.connection.as_ref().and_then(Connection::wifi_ip),
+            wifi_info: self.wifi_info.clone(),
+            wifi_devices: self.wifi_devices.clone(),
             walk_intent_version: Some(1),
             walk_intent: None,
             vision_pose: None,
@@ -320,7 +489,8 @@ impl Bluetooth {
             listening: self
                 .listener
                 .as_ref()
-                .is_some_and(|listener| listener.active.load(Ordering::Relaxed)),
+                .is_some_and(|listener| listener.active.load(Ordering::Relaxed))
+                || self.wifi_monitor.load(Ordering::Relaxed),
         }
     }
 
@@ -334,63 +504,265 @@ impl Bluetooth {
             self.stop_listening();
             return Ok(());
         }
-        if self
-            .listener
-            .as_ref()
-            .is_some_and(|listener| listener.active.load(Ordering::Relaxed))
-        {
-            return Ok(());
-        }
-        let peripheral = self
-            .connection
-            .as_ref()
-            .ok_or(DISCONNECTED)?
-            .peripheral
-            .clone();
-        let notifications = during(lifetime, 2, peripheral.notifications().map(map_error)).await?;
-        self.stop_listening();
-        let active = Arc::new(AtomicBool::new(true));
-        let (stop, mut cancelled) = watch::channel(());
-        let task_active = Arc::clone(&active);
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut notifications = notifications;
-            loop {
-                let value = tokio::select! {
-                    biased;
-                    _ = cancelled.changed() => break,
-                    value = notifications.next() => value,
-                };
-                let Some(value) = value else { break };
-                if value.uuid != NOTIFY {
-                    continue;
+        let connection = self.connection.as_ref().ok_or(DISCONNECTED)?;
+        match &connection.transport {
+            LinkTransport::Wifi { .. } => {
+                self.wifi_monitor.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            LinkTransport::Ble { peripheral, .. } => {
+                if self
+                    .listener
+                    .as_ref()
+                    .is_some_and(|listener| listener.active.load(Ordering::Relaxed))
+                {
+                    return Ok(());
                 }
-                let description = protocol::describe(&value.value);
-                emit_frame(&app, "rx", &value.value, description);
+                let peripheral = peripheral.clone();
+                let notifications =
+                    during(lifetime, 2, peripheral.notifications().map(map_error)).await?;
+                self.stop_listening();
+                let active = Arc::new(AtomicBool::new(true));
+                let (stop, mut cancelled) = watch::channel(());
+                let task_active = Arc::clone(&active);
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut notifications = notifications;
+                    loop {
+                        let value = tokio::select! {
+                            biased;
+                            _ = cancelled.changed() => break,
+                            value = notifications.next() => value,
+                        };
+                        let Some(value) = value else { break };
+                        if value.uuid != NOTIFY {
+                            continue;
+                        }
+                        let description = protocol::describe(&value.value);
+                        emit_frame(&app, "rx", &value.value, description);
+                    }
+                    // Explicit stops already return a snapshot. A cancelled task must
+                    // not overwrite the next listener's active state.
+                    if task_active.swap(false, Ordering::Relaxed) {
+                        let _ = app.emit_to(
+                            super::LABEL,
+                            "bumi:listener",
+                            serde_json::json!({ "active": false }),
+                        );
+                    }
+                });
+                self.listener = Some(Listener {
+                    _stop: stop,
+                    active,
+                });
+                Ok(())
             }
-            // Explicit stops already return a snapshot. A cancelled task must
-            // not overwrite the next listener's active state.
-            if task_active.swap(false, Ordering::Relaxed) {
-                let _ = app.emit_to(
-                    super::LABEL,
-                    "bumi:listener",
-                    serde_json::json!({ "active": false }),
-                );
-            }
-        });
-        self.listener = Some(Listener {
-            _stop: stop,
-            active,
-        });
-        Ok(())
+        }
     }
 
     fn stop_listening(&mut self) {
+        self.wifi_monitor.store(false, Ordering::Relaxed);
         if let Some(connection) = &mut self.connection {
             connection.last_motion_write = None;
         }
         if let Some(listener) = self.listener.take() {
             listener.active.store(false, Ordering::Relaxed);
+        }
+    }
+
+    async fn resolve_ble_target_for_provisioning(
+        &mut self,
+        device_id: Option<&str>,
+        lifetime: &mut watch::Receiver<()>,
+    ) -> Result<(Device, Peripheral), String> {
+        if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((device, peripheral, _)) =
+                self.devices.iter().find(|(d, _, _)| d.id == id).cloned()
+            {
+                return Ok((device, peripheral));
+            }
+        }
+        self.devices.clear();
+        self.devices = scan(self.adapter(lifetime).await?, lifetime).await?;
+        if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((device, peripheral, _)) =
+                self.devices.iter().find(|(d, _, _)| d.id == id).cloned()
+            {
+                return Ok((device, peripheral));
+            }
+            return Err("未在本次扫描中找到所选蓝牙机器人，请重试。".into());
+        }
+        match self.devices.as_slice() {
+            [] => Err("未发现 Bumi 蓝牙设备。请确认机器人已开机且未连接手机 App。".into()),
+            [(device, peripheral, _)] => Ok((device.clone(), peripheral.clone())),
+            many => Err(format!(
+                "发现 {} 台 Bumi 蓝牙设备，请先在上方设备列表中选择一台后再配网。",
+                many.len()
+            )),
+        }
+    }
+
+    async fn connect_wifi_tcp(
+        &mut self,
+        app: &AppHandle,
+        ip: std::net::Ipv4Addr,
+        device_name: String,
+        attempt_id: Option<String>,
+        owner: watch::Receiver<()>,
+        lifetime: &mut watch::Receiver<()>,
+    ) -> Result<(), String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let device_id = format!("wifi:{ip}");
+        let device = Device {
+            id: device_id.clone(),
+            name: device_name,
+            rssi: None,
+        };
+        let (cancel_link_monitor, _cancelled) = watch::channel(());
+        let (updates, readings) = watch::channel(twin::Readings::default());
+        let disc_app = app.clone();
+        let disc_device_id = device_id.clone();
+        let disc_conn_id = id.clone();
+        let disc_flag = Arc::new(AtomicBool::new(false));
+        let tcp = wifi::TcpLink::connect(
+            ip,
+            lifetime,
+            updates,
+            Some(app.clone()),
+            Arc::clone(&self.wifi_monitor),
+            move || report_link_loss(&disc_app, &disc_device_id, &disc_conn_id, &disc_flag),
+        )
+        .await?;
+        let link_lost = Arc::clone(&tcp.link_lost);
+        let mut connection = Connection {
+            device,
+            id,
+            attempt_id,
+            link_lost,
+            cancel_link_monitor,
+            transport: LinkTransport::Wifi { tcp },
+            last_motion_write: None,
+            drive_estimate: Default::default(),
+            battery: None,
+            status: None,
+            moving: false,
+            motion_owner: None,
+            locomotion_mode: None,
+            gait_confirmed: false,
+            voice_posture_owner: None,
+            teach_recording: false,
+            teach_actions: watch::Sender::new(Arc::from([])),
+            teach_saved_at: None,
+        };
+        let _ = connection.select_default_walk(lifetime).await;
+        if !connection.link_lost.load(Ordering::Acquire)
+            && owner.has_changed().is_ok()
+            && lifetime.has_changed().is_ok()
+        {
+            let _ = connection
+                .send(Command::TeachList, lifetime, None, None)
+                .await;
+        }
+        if owner.has_changed().is_err() || lifetime.has_changed().is_err() {
+            self.connection = Some(connection);
+            self.disconnect().await;
+            return Err(CLOSED.into());
+        }
+        if connection.link_lost.load(Ordering::Acquire) {
+            return Err("Bumi Wi-Fi 连接已中断，请重新连接。".into());
+        }
+        let target_name = connection.device.name.clone();
+        self.disconnect_bluetooth_after_wifi(&target_name).await;
+        let link = BumiLink {
+            id: connection.id.clone(),
+            device_name: connection.device.name.clone(),
+            window: owner,
+            disconnected: connection.cancel_link_monitor.subscribe(),
+            lost: Arc::clone(&connection.link_lost),
+            teach_actions: connection.teach_actions.subscribe(),
+        };
+        set_bumi_link(link.clone());
+        *app.state::<Arc<Control>>().twin.lock().unwrap() = Some(twin::Source {
+            link,
+            readings,
+            drive: Arc::clone(&connection.drive_estimate),
+        });
+        self.connection = Some(connection);
+        wifi::on_wifi_connected(app);
+        Ok(())
+    }
+
+    /// Release every PC-to-Bumi Bluetooth link once Wi-Fi TCP 8888 is established:
+    /// closes any active BLE session, disconnects cached/known NTX peripherals
+    /// via btleplug, and on Windows explicitly closes WinRT GATT/device handles.
+    async fn disconnect_bluetooth_after_wifi(&mut self, target_name: &str) {
+        self.stop_listening();
+        if let Some(previous) = self.connection.take() {
+            let _ = previous.cancel_link_monitor.send(());
+            match &previous.transport {
+                LinkTransport::Ble { peripheral, .. } => disconnect(peripheral).await,
+                LinkTransport::Wifi { tcp } => tcp.close().await,
+            }
+        }
+        let cached = std::mem::take(&mut self.devices);
+        for (_, peripheral, _) in cached {
+            if matches!(
+                timeout(Duration::from_secs(1), peripheral.is_connected()).await,
+                Ok(Ok(true))
+            ) {
+                disconnect(&peripheral).await;
+            }
+        }
+        #[cfg(windows)]
+        let winrt_ids = windows_discovery::disconnect_connected_robots(
+            Some(target_name.to_owned()),
+            SERVICE,
+            NOTIFY,
+        )
+        .await;
+        #[cfg(not(windows))]
+        let _ = target_name;
+        if let Some(pending_adapters) = self.adapters.clone() {
+            if let Ok(Ok(adapters)) =
+                timeout(Duration::from_secs(2), pending_adapters).await
+            {
+                for adapter in adapters {
+                    #[cfg(windows)]
+                    for id in &winrt_ids {
+                        if adapter.add_peripheral(id).await.is_ok() {
+                            if let Ok(peripheral) = adapter.peripheral(id).await {
+                                disconnect(&peripheral).await;
+                            }
+                        }
+                    }
+                    if let Ok(peripherals) = adapter.peripherals().await {
+                        for peripheral in peripherals {
+                            let is_bumi = peripheral
+                                .properties()
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|p| {
+                                    p.local_name
+                                        .as_deref()
+                                        .is_some_and(supported_name)
+                                        || p.advertisement_name
+                                            .as_deref()
+                                            .is_some_and(supported_name)
+                                });
+                            if is_bumi
+                                && matches!(
+                                    timeout(Duration::from_secs(1), peripheral.is_connected())
+                                        .await,
+                                    Ok(Ok(true))
+                                )
+                            {
+                                disconnect(&peripheral).await;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -491,11 +863,12 @@ impl Bluetooth {
         {
             return Ok(RemoteWrite::Blocked("当前运动控制权已变化"));
         }
-        let monitor = self
+        let monitor = (self
             .listener
             .as_ref()
-            .filter(|listener| listener.active.load(Ordering::Relaxed))
-            .map(|_| app);
+            .is_some_and(|listener| listener.active.load(Ordering::Relaxed))
+            || self.wifi_monitor.load(Ordering::Relaxed))
+        .then_some(app);
         connection
             .send(
                 remote_motion_command(motion),
@@ -534,11 +907,13 @@ impl Bluetooth {
         matches_connection: impl FnOnce(&Connection) -> bool,
     ) -> Result<bool, String> {
         if self.owned_by(lifetime) {
-            let monitor = self
+            let monitor = (self
                 .listener
                 .as_ref()
-                .filter(|listener| listener.active.load(Ordering::Relaxed))
-                .and(app);
+                .is_some_and(|listener| listener.active.load(Ordering::Relaxed))
+                || self.wifi_monitor.load(Ordering::Relaxed))
+            .then_some(app)
+            .flatten();
             if let Some(connection) = self.connection.as_mut().filter(|c| matches_connection(c)) {
                 if connection.link_lost.load(Ordering::Acquire) {
                     return Err("机器人蓝牙已断开，停止状态未知。".into());
@@ -583,7 +958,10 @@ impl Bluetooth {
                     eprintln!("Bumi: failed to stop movement before disconnect: {error}");
                 }
             }
-            disconnect(&connection.peripheral).await;
+            match &connection.transport {
+                LinkTransport::Ble { peripheral, .. } => disconnect(peripheral).await,
+                LinkTransport::Wifi { tcp } => tcp.close().await,
+            }
         }
     }
 }
@@ -900,9 +1278,11 @@ async fn connect(
                     attempt_id,
                     link_lost,
                     cancel_link_monitor,
-                    peripheral,
-                    tx,
-                    write_type,
+                    transport: LinkTransport::Ble {
+                        peripheral,
+                        tx,
+                        write_type,
+                    },
                     last_motion_write: None,
                     drive_estimate: Default::default(),
                     battery: None,
@@ -1155,7 +1535,7 @@ impl Connection {
         check_teach_recording(self.teach_recording, &command)?;
         let motion_active = command.motion_active();
         if self.moving && motion_active.is_none() {
-            self.write_frame(&protocol::frame(Command::STOP)?, lifetime, monitor)
+            self.write_command(&Command::STOP, lifetime, monitor)
                 .await?;
             self.moving = false;
             self.motion_owner = None;
@@ -1181,23 +1561,30 @@ impl Connection {
                 }
             }
         }
-        let frame = protocol::frame(command.clone())?;
         let is_query = matches!(
             command,
             Command::Battery | Command::Status | Command::TeachList
         );
-        let mut notifications = if is_query {
-            Some(during(lifetime, 2, self.peripheral.notifications().map(map_error)).await?)
-        } else {
-            None
-        };
+        let mut ble_notifications = None;
+        let mut wifi_rx = None;
+        if is_query {
+            match &self.transport {
+                LinkTransport::Ble { peripheral, .. } => {
+                    ble_notifications =
+                        Some(during(lifetime, 2, peripheral.notifications().map(map_error)).await?);
+                }
+                LinkTransport::Wifi { tcp } => {
+                    wifi_rx = Some(tcp.subscribe());
+                }
+            }
+        }
         // A cancelled write may already have reached the robot. Keep disconnect's
         // stop armed until a zero-speed write actually completes.
         if motion_active == Some(true) {
             self.moving = true;
             self.motion_owner = remote_capture_id;
         }
-        self.write_frame(&frame, lifetime, monitor).await?;
+        self.write_command(&command, lifetime, monitor).await?;
         self.locomotion_mode = selected;
         match &command {
             Command::StartTeach => self.teach_recording = true,
@@ -1227,7 +1614,7 @@ impl Connection {
             self.motion_owner = None;
         }
 
-        if let Some(notifications) = &mut notifications {
+        if let Some(notifications) = &mut ble_notifications {
             if matches!(command, Command::TeachList) {
                 let actions = query_teach_list(notifications, lifetime).await?;
                 self.teach_actions.send_replace(actions.into());
@@ -1243,12 +1630,67 @@ impl Connection {
                     }
                 }
             }
+        } else if let Some(rx) = wifi_rx {
+            if matches!(command, Command::TeachList) {
+                let actions = wifi::TcpLink::query_teach_list(rx, lifetime).await?;
+                self.teach_actions.send_replace(actions.into());
+            } else {
+                match wifi::TcpLink::query_reading(rx, &command, lifetime).await? {
+                    Reading::Battery(percent) => self.battery = Some(percent),
+                    Reading::Status(status) => {
+                        self.status = Some(status);
+                        self.gait_confirmed = matches!(
+                            (self.locomotion_mode, status),
+                            (Some(LocomotionMode::Walk), 2) | (Some(LocomotionMode::Run), 3)
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    async fn write_frame(
+    async fn write_command(
         &mut self,
+        command: &Command,
+        lifetime: &mut watch::Receiver<()>,
+        monitor: Option<&AppHandle>,
+    ) -> Result<(), String> {
+        let ble_frame = protocol::frame(command.clone())?;
+        match &self.transport {
+            LinkTransport::Ble {
+                peripheral,
+                tx,
+                write_type,
+            } => {
+                let peripheral = peripheral.clone();
+                let tx = tx.clone();
+                let write_type = *write_type;
+                self.write_ble_frame(&peripheral, &tx, write_type, &ble_frame, lifetime, monitor)
+                    .await
+            }
+            LinkTransport::Wifi { tcp } => {
+                let result = tcp.send_command(command, lifetime, monitor).await;
+                if let Err(error) = result {
+                    if matches!(command, Command::Move { .. }) {
+                        *self.drive_estimate.lock().unwrap() = Default::default();
+                    }
+                    return Err(error);
+                }
+                self.drive_estimate
+                    .lock()
+                    .unwrap()
+                    .written(&ble_frame, Instant::now());
+                Ok(())
+            }
+        }
+    }
+
+    async fn write_ble_frame(
+        &mut self,
+        peripheral: &Peripheral,
+        tx: &Characteristic,
+        write_type: WriteType,
         frame: &[u8],
         lifetime: &mut watch::Receiver<()>,
         monitor: Option<&AppHandle>,
@@ -1260,9 +1702,7 @@ impl Connection {
             let result = during(
                 lifetime,
                 3,
-                self.peripheral
-                    .write(&self.tx, chunk, self.write_type)
-                    .map(map_error),
+                peripheral.write(tx, chunk, write_type).map(map_error),
             )
             .await;
             if let Err(error) = result {
@@ -1273,7 +1713,7 @@ impl Connection {
                 }
                 return Err(error);
             }
-            if frame.len() > 20 && matches!(self.write_type, WriteType::WithoutResponse) {
+            if frame.len() > 20 && matches!(write_type, WriteType::WithoutResponse) {
                 sleep(Duration::from_millis(15)).await;
             }
         }
@@ -1300,6 +1740,159 @@ impl Connection {
         }
         Ok(())
     }
+}
+
+async fn write_raw_ble_frame(
+    peripheral: &Peripheral,
+    tx: &Characteristic,
+    write_type: WriteType,
+    frame: &[u8],
+    lifetime: &mut watch::Receiver<()>,
+) -> Result<(), String> {
+    for chunk in frame.chunks(20) {
+        during(
+            lifetime,
+            3,
+            peripheral.write(tx, chunk, write_type).map(map_error),
+        )
+        .await?;
+        if frame.len() > 20 && matches!(write_type, WriteType::WithoutResponse) {
+            sleep(Duration::from_millis(15)).await;
+        }
+    }
+    Ok(())
+}
+
+/// BLE Wi-Fi provisioning (`WIFI_CONNECT` 0x1D) followed by concurrent
+/// BLE `NET_RESULT`/`ROBOT_IP_RESULT` and passive UDP 9090 discovery.
+async fn provision_wifi_over_ble(
+    device: &Device,
+    peripheral: &Peripheral,
+    ssid: &str,
+    password: &str,
+    ble_psk: Option<&str>,
+    lifetime: &mut watch::Receiver<()>,
+) -> Result<(std::net::Ipv4Addr, Option<String>), String> {
+    let wifi_frame = wifi_protocol::build_ble_wifi_connect_frame(ssid, password, ble_psk)?;
+    let (tx, write_type, mut ble_notifications) = open_gatt(peripheral, lifetime).await?;
+
+    // On Windows, explicitly enable Notify CCCD through WinRT in parallel so
+    // BLE NET_RESULT / ROBOT_IP_RESULT replies arrive even when btleplug chose Indicate.
+    #[cfg(windows)]
+    let (mut winrt_rx, winrt_handle) =
+        windows_discovery::spawn_notify_listener(peripheral.address().into(), SERVICE, NOTIFY);
+    #[cfg(not(windows))]
+    let (_winrt_tx, mut winrt_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    let write_res =
+        write_raw_ble_frame(peripheral, &tx, write_type, &wifi_frame, lifetime).await;
+    if let Err(error) = write_res {
+        #[cfg(windows)]
+        winrt_handle.stop().await;
+        disconnect(peripheral).await;
+        return Err(format!("通过蓝牙下发 Wi-Fi 凭据失败：{error}"));
+    }
+
+    let mut udp_life = lifetime.clone();
+    let expected_name = device.name.clone();
+    let udp_wait = wifi::wait_for_udp_robot(
+        UDP_DISCOVERY_PORT,
+        Some(&expected_name),
+        Duration::from_secs(30),
+        &mut udp_life,
+    );
+    tokio::pin!(udp_wait);
+
+    let poll_frame = wifi_protocol::build_ble_get_net_result_frame();
+    let mut poll_timer = tokio::time::interval(Duration::from_secs(4));
+    poll_timer.tick().await; // skip immediate tick; let robot process WIFI_CONNECT first
+
+    let overall_deadline = sleep(Duration::from_secs(30));
+    tokio::pin!(overall_deadline);
+
+    let mut ip_assembler = RobotIpAssembler::default();
+    let mut last_net_state: Option<WifiConfigState> = None;
+    let mut resolved: Option<(std::net::Ipv4Addr, Option<String>)> = None;
+    let mut cancelled = false;
+
+    loop {
+        let handle_ble_bytes = |bytes: &[u8],
+                                ip_asm: &mut RobotIpAssembler,
+                                last_state: &mut Option<WifiConfigState>|
+         -> Option<std::net::Ipv4Addr> {
+            if let Some(state) = wifi_protocol::parse_ble_net_result(bytes) {
+                *last_state = Some(state);
+            }
+            if let Some(Ok(ip)) = ip_asm.push(bytes, Instant::now()) {
+                return Some(ip);
+            }
+            None
+        };
+
+        tokio::select! {
+            biased;
+            _ = lifetime.changed() => {
+                cancelled = true;
+                break;
+            }
+            udp_res = &mut udp_wait => {
+                if let Ok(Some(found)) = udp_res {
+                    if let Ok(ip) = found.perception_ip.parse::<std::net::Ipv4Addr>() {
+                        resolved = Some((ip, Some(found.name)));
+                        break;
+                    }
+                }
+            }
+            Some(bytes) = winrt_rx.recv() => {
+                if let Some(ip) = handle_ble_bytes(&bytes, &mut ip_assembler, &mut last_net_state) {
+                    resolved = Some((ip, None));
+                    break;
+                }
+            }
+            ble_msg = async {
+                match ble_notifications.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(value) = ble_msg {
+                    if value.uuid == NOTIFY {
+                        if let Some(ip) = handle_ble_bytes(&value.value, &mut ip_assembler, &mut last_net_state) {
+                            resolved = Some((ip, None));
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = poll_timer.tick() => {
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    peripheral.write(&tx, &poll_frame, write_type),
+                )
+                .await;
+            }
+            _ = &mut overall_deadline => break,
+        }
+    }
+
+    #[cfg(windows)]
+    winrt_handle.stop().await;
+    disconnect(peripheral).await;
+
+    if cancelled {
+        return Err("已取消配网连接。".into());
+    }
+    if let Some(result) = resolved {
+        return Ok(result);
+    }
+    let state_hint = match last_net_state {
+        Some(state) => format!("（机器人最后上报状态：{}）", state.label()),
+        None => String::new(),
+    };
+    Err(format!(
+        "已通过蓝牙向 {} 下发 Wi-Fi 凭据{state_hint}，但 30 秒内未获取到机器人局域网 IP。请确认密码正确、电脑与机器人处于同一 2.4GHz 路由器下，并允许 UDP 9090 入站，随后可点「扫描局域网」直接连接。",
+        device.name
+    ))
 }
 
 async fn disconnect(peripheral: &Peripheral) {
@@ -1900,6 +2493,63 @@ mod tests {
         .await;
         drop(link);
         result.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a nearby Bumi robot plus BUMI_WIFI_SSID and BUMI_WIFI_PWD env vars"]
+    async fn live_bumi_wifi_ble_provision_and_control() {
+        use super::*;
+
+        let ssid = std::env::var("BUMI_WIFI_SSID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| wifi::current_wifi_info().ssid)
+            .expect("set BUMI_WIFI_SSID or connect Windows to Wi-Fi");
+        let password = std::env::var("BUMI_WIFI_PWD").unwrap_or_default();
+        let explicit_psk = std::env::var("BUMI_WIFI_PSK").ok();
+
+        let (_owner, mut lifetime) = watch::channel(());
+        let mut bluetooth = Bluetooth::default();
+        let adapter = bluetooth.adapter(&mut lifetime).await.unwrap();
+        let devices = scan(adapter, &mut lifetime).await.unwrap();
+        assert!(!devices.is_empty(), "expected at least one Bumi robot");
+        let (device, peripheral, _) = devices.into_iter().next().unwrap();
+        let psk = explicit_psk.as_deref().or(Some(device.name.as_str()));
+        println!("Provisioning {} onto Wi-Fi SSID={ssid:?}", device.name);
+        let (ip, udp_name) =
+            provision_wifi_over_ble(&device, &peripheral, &ssid, &password, psk, &mut lifetime)
+                .await
+                .unwrap();
+        println!("Resolved Bumi IP={ip}, udp_name={udp_name:?}; connecting TCP 8888...");
+
+        let (readings_tx, _readings_rx) = watch::channel(twin::Readings::default());
+        let tcp = wifi::TcpLink::connect(
+            ip,
+            &mut lifetime,
+            readings_tx,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            || {},
+        )
+        .await
+        .unwrap();
+        let rx = tcp.subscribe();
+        tcp.send_command(&Command::Battery, &mut lifetime, None)
+            .await
+            .unwrap();
+        let battery = wifi::TcpLink::query_reading(rx, &Command::Battery, &mut lifetime)
+            .await
+            .unwrap();
+        let rx = tcp.subscribe();
+        tcp.send_command(&Command::Status, &mut lifetime, None)
+            .await
+            .unwrap();
+        let status = wifi::TcpLink::query_reading(rx, &Command::Status, &mut lifetime)
+            .await
+            .unwrap();
+        tcp.close().await;
+        println!("Live Wi-Fi TCP 8888 verified: battery={battery:?}, status={status:?}");
     }
 
     #[test]

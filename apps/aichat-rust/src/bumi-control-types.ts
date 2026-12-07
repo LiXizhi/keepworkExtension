@@ -9,6 +9,20 @@ export interface TeachAction {
   time?: string | null;
 }
 export type LocomotionMode = "walk" | "run";
+export type TransportKind = "ble" | "wifi";
+export interface CurrentWifiInfo {
+  available: boolean;
+  connected: boolean;
+  ssid?: string | null;
+  bssid?: string | null;
+  note?: string | null;
+}
+export interface WifiRobotDevice {
+  name: string;
+  host: string;
+  perceptionIp: string;
+  motionIp?: string | null;
+}
 export type Gesture = "dance" | "wave" | "handshake" | "cheer";
 export type PostureAction = LocomotionMode | Gesture | "standUp" | "standToFall";
 export interface Snapshot {
@@ -50,6 +64,11 @@ export interface Snapshot {
   classroomPulseVersion?: number;
   sceneSpokenChoice?: boolean;
   teachVersion?: number;
+  wifiControlVersion?: number;
+  transport?: TransportKind | null;
+  wifiIp?: string | null;
+  wifiInfo?: CurrentWifiInfo | null;
+  wifiDevices?: WifiRobotDevice[];
   teachRecording?: boolean;
   teachActions?: TeachAction[];
   listening: boolean;
@@ -72,7 +91,11 @@ type Command =
   | ({ action: "move" } & Motion)
   | { action: "speak"; text: string };
 export type Request =
-  | { operation: "status" | "disconnect" }
+  | { operation: "status" | "disconnect" | "wifiInfo" }
+  | { operation: "wifiScan"; timeoutSecs?: number; attemptId?: string }
+  | { operation: "wifiConnect"; ip: string; name?: string; attemptId?: string }
+  | { operation: "wifiProvision"; deviceId?: string; ssid: string; password: string; blePsk?: string; useEncryption?: boolean; attemptId?: string }
+  | { operation: "cancelConnection"; attemptId: string }
   | { operation: "listen"; enabled: boolean }
   | { operation: "beginClassroom"; taskId: string; connectionId: string; captureId?: number; voiceId?: number; pulseProfile?: ClassroomPulseProfile }
   | { operation: "classroomStep"; taskId: string; sequence: number; action: EmbodiedDirection | "handshake" | "wave" | "greet" | "askDoorOrLectern" | "askWhich" }

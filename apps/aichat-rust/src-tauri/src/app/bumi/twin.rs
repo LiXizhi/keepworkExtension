@@ -14,6 +14,26 @@ pub(super) struct Readings {
     status: Option<i8>,
 }
 
+impl Readings {
+    pub(super) fn set_battery(&mut self, value: u8) {
+        self.battery = Some(value);
+    }
+
+    pub(super) fn set_status(&mut self, value: i8) {
+        self.status = Some(value);
+    }
+
+    #[cfg(test)]
+    pub(super) fn battery(self) -> Option<u8> {
+        self.battery
+    }
+
+    #[cfg(test)]
+    pub(super) fn status(self) -> Option<i8> {
+        self.status
+    }
+}
+
 pub(super) struct Source {
     pub(super) link: BumiLink,
     pub(super) readings: watch::Receiver<Readings>,
