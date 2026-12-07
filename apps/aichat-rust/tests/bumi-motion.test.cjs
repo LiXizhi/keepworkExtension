@@ -13,7 +13,7 @@ const compileRenderer = name => ts.transpileModule(read("src/" + name + ".ts"), 
 const script = compileRenderer("bumi-control");
 const classroomModules = Object.fromEntries([
   "bumi-workspace", "bumi-chat", "bumi-classroom-vision", "bumi-route", "bumi-walk",
-  "bumi-voice-commands", "bumi-voice-input", "bumi-voice-control", "bumi-bluetooth-log", "bumi-connection", "bumi-wifi",
+  "bumi-voice-commands", "bumi-voice-input", "bumi-voice-control", "bumi-bluetooth-log", "bumi-connection", "bumi-wifi", "bumi-control-model",
 ].map(name =>
   ["./" + name, new vm.Script("(function(exports){" + compileRenderer(name) + "\n})")]));
 const embodiedScript = new vm.Script("(function(exports){" + compileRenderer("bumi-embodied") + "\n})");
