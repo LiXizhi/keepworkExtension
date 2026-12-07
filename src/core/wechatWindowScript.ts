@@ -175,6 +175,44 @@ public static class WxWindow {
     } catch { return pressed ? 0 : -1; }
     finally { if (previousDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(previousDpi); }
   }
+  public class ProcessIdentity {
+    public int Id;
+    public uint SessionId;
+    public string Path;
+    public DateTime StartTime;
+    public IntPtr MainWindowHandle;
+  }
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(int pid, out uint session);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref int size);
+  [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+  public static ProcessIdentity Identity(int pid) {
+    var h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    if (h == IntPtr.Zero) return null;
+    try {
+      uint session; long created, exited, kernel, user;
+      var path = new StringBuilder(32768); int size = path.Capacity;
+      if (!ProcessIdToSessionId(pid, out session) || !GetProcessTimes(h, out created, out exited, out kernel, out user)
+          || !QueryFullProcessImageName(h, 0, path, ref size)) return null;
+      var windows = MainHandles(pid, true);
+      return new ProcessIdentity { Id=pid, SessionId=session, Path=path.ToString(),
+        StartTime=DateTime.FromFileTimeUtc(created), MainWindowHandle=windows.Length > 0 ? windows[0] : IntPtr.Zero };
+    } finally { CloseHandle(h); }
+  }
+  static bool IsWechatClass(string name) {
+    return name == "WeChatMainWndForPC" || name == "WeChatLoginWndForPC" || name == "mmui::MainWindow" ||
+      name == "mmui::LoginWindow" || System.Text.RegularExpressions.Regex.IsMatch(name, @"^Qt\d+QWindow");
+  }
+  public static int[] MainWindowProcesses(bool visible) {
+    var owners = new HashSet<int>();
+    EnumWindows((h, unused) => {
+      if (IsWindowVisible(h) == visible && GetWindow(h, 4) == IntPtr.Zero && IsWechatClass(ClassName(h)))
+        owners.Add(WindowProcess(h));
+      return true;
+    }, IntPtr.Zero);
+    return new List<int>(owners).ToArray();
+  }
   public static IntPtr[] MainHandles(int pid, bool visible) {
     var windows = new List<IntPtr>();
     EnumWindows((h, unused) => { if (IsWindowVisible(h) == visible && OwnsMainHandle(h, pid)) windows.Add(h); return true; }, IntPtr.Zero);
@@ -203,13 +241,19 @@ function Get-Identity($proc, [IntPtr]$handle) {
 }
 function Resolve-Grant($grant) {
     if (!$grant -or [string]$grant.hwnd -notmatch '^\d{1,19}$') { return }
-    $proc = Get-Process -Id ([int]$grant.pid) -ErrorAction SilentlyContinue
+    $proc = [WxWindow]::Identity([int]$grant.pid)
     if (!(Is-Official $proc) -or [string]$proc.StartTime.ToUniversalTime().Ticks -ne $grant.started) { return }
     $handle = [IntPtr]([long]$grant.hwnd)
     if ([WxWindow]::OwnsMainHandle($handle, $proc.Id)) { return $handle }
 }
+function Get-WechatWindowProcesses([bool]$visible) {
+    foreach ($owner in [WxWindow]::MainWindowProcesses($visible)) {
+        $proc = [WxWindow]::Identity($owner)
+        if ($proc -and [IO.Path]::GetFileName($proc.Path) -in 'Weixin.exe','WeChat.exe') { $proc }
+    }
+}
 function Get-Candidates {
-    foreach ($proc in @(Get-Process -Name Weixin,WeChat -ErrorAction SilentlyContinue)) {
+    foreach ($proc in @(Get-WechatWindowProcesses $true)) {
         foreach ($handle in [WxWindow]::MainHandles($proc.Id,$true)) {
             $className = [WxWindow]::ClassName($handle)
             if ($className -notin 'WeChatMainWndForPC','WeChatLoginWndForPC','mmui::MainWindow','mmui::LoginWindow') {
@@ -222,7 +266,7 @@ function Get-Candidates {
 function Get-ShellTrayRoot([string]$class) {
     $handle=[WxWindow]::FindWindow($class,[IntPtr]::Zero)
     if (!$handle -or ![WxWindow]::IsWindowVisible($handle)) { return }
-    $shell=Get-Process -Id ([WxWindow]::WindowProcess($handle)) -ErrorAction SilentlyContinue
+    $shell=[WxWindow]::Identity([WxWindow]::WindowProcess($handle))
     if (!$shell -or $shell.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
         $shell.Path -ine (Join-Path $env:SystemRoot 'explorer.exe')) { return }
     return [Windows.Automation.AutomationElement]::FromHandle($handle)
@@ -280,7 +324,7 @@ function Open-WechatTrayWindow($grant) {
 }
 
 function Restore-TrayCandidate {
-    $candidates=@(foreach ($proc in @(Get-Process -Name Weixin,WeChat -ErrorAction SilentlyContinue)) {
+    $candidates=@(foreach ($proc in @(Get-WechatWindowProcesses $false)) {
         if (!(Is-Official $proc)) { continue }
         foreach ($handle in [WxWindow]::MainHandles($proc.Id,$false)) {
             $className=[WxWindow]::ClassName($handle)

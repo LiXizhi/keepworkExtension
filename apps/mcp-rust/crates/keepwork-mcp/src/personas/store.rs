@@ -167,9 +167,13 @@ impl PersonaStore {
             body: None,
         };
         let text = serde_json::to_string(value).map_err(|_| failure())?;
-        std::fs::write(&tmp, text).map_err(|_| failure())?;
+        std::fs::write(&tmp, text).map_err(|error| {
+            eprintln!("keepwork-mcp: writing temporary persona record: {error}");
+            failure()
+        })?;
         restrict_file(&tmp);
-        if std::fs::rename(&tmp, &path).is_err() {
+        if let Err(error) = std::fs::rename(&tmp, &path) {
+            eprintln!("keepwork-mcp: replacing persona record: {error}");
             let _ = std::fs::remove_file(&tmp);
             return Err(failure());
         }

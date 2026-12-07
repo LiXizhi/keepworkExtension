@@ -172,6 +172,37 @@ try {
     mod tests {
         use super::*;
 
+        // Requires a logged-in official WeChat with exactly one visible main window.
+        // Exercise the shipped timer and selection controls; close before consent.
+        #[tokio::test]
+        #[ignore = "requires interactive Windows desktop with one visible WeChat window"]
+        async fn visible_wechat_is_preselected_before_consent() {
+            let dialog = r#"
+                $tick = $scanTimer.GetType().GetMethod('OnTick', [Reflection.BindingFlags]'Instance,NonPublic')
+                $tick.Invoke($scanTimer, @([EventArgs]::Empty))
+                $selected = $box.SelectedIndex -eq 0 -and $box.Items.Count -eq 1 -and $allow.Enabled
+                if (!$selected) { throw 'picker-regression' }
+                throw 'verified-before-consent'
+            "#;
+            let script = SCRIPT
+                .replace("$response = $form.ShowDialog()", dialog)
+                .replace(
+                "'no-window' {",
+                "'verified-before-consent' { 'verified-before-consent' }\n        'no-window' {",
+            );
+            let packet = json!({"script":script,"request":{"action":"select","offerSessionSend":true,"offerChatRead":true}});
+            let output = tokio::time::timeout(
+                Duration::from_secs(20),
+                exchange(serde_json::to_vec(&packet).unwrap()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["error"], "verified-before-consent");
+            assert_eq!(response["ok"], false);
+        }
+
         #[tokio::test]
         async fn system_helper_reads_only_a_valid_window() {
             if !super::super::available() {
