@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-interface Config { device: string; autoStart: boolean }
+interface Config { device: string; autoStart: boolean; robotVoiceCommands?: boolean }
 interface ButtonStatus { supported: boolean; ready: boolean; homeReady?: boolean; clearKey?: string; device: string; error: string }
 interface Device { id: string; name: string; connected: boolean }
 interface Snapshot { supported: boolean; running: boolean; state: string; error: string; device: string; config: Config; devices?: Device[]; buttons?: ButtonStatus; autoPaused?: boolean; diagnostic?: string; keyRevision?: number; pressedKeys?: string[] }
@@ -63,7 +63,11 @@ let selectedDevice = "";
 let deviceList = "";
 let choiceMissing = false;
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
-function config(): Config { return { device: input("device").value.trim(), autoStart: input("auto-start").checked }; }
+function config(): Config {
+  const config: Config = { device: input("device").value.trim(), autoStart: input("auto-start").checked };
+  if (typeof snapshot?.config.robotVoiceCommands === "boolean") config.robotVoiceCommands = input("robot-voice").checked;
+  return config;
+}
 function renderDevices(next: Snapshot, replaceConfig: boolean) {
   const devices = next.devices || [];
   if (!dirty || replaceConfig) selectedDevice = devices.find(device => device.id === input("device").value)?.id || "";
@@ -106,6 +110,8 @@ function render(next: Snapshot, replaceConfig = false) {
   text("error", actionError || next.error || (!next.supported ? "目前支持 Windows 和 macOS。" : ""));
   input("diagnostic").value = next.diagnostic || "";
   document.getElementById("voice-diagnostic")!.hidden = !next.diagnostic;
+  input("robot-voice").disabled = typeof next.config.robotVoiceCommands !== "boolean";
+  if (!dirty || replaceConfig) input("robot-voice").checked = next.config.robotVoiceCommands !== false;
   if (!dirty || replaceConfig) { input("device").value = next.config.device; dirty = false; }
   if (replaceConfig) choiceMissing = false;
   renderDevices(next, replaceConfig);
@@ -149,6 +155,7 @@ async function action(command: "remote_voice_start" | "remote_voice_stop" | "rem
   } catch (error) { actionError = String(error); }
   finally { pending = false; if (snapshot) render(snapshot); }
 }
+input("robot-voice").onchange = () => { dirty = true; };
 input("device").addEventListener("input", () => {
   dirty = true;
   choiceMissing = false;

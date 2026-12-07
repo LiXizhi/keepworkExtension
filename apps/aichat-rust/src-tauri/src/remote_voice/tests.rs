@@ -12,6 +12,12 @@ fn old_configuration_keeps_device_and_opts_into_pairing_without_restoring_legacy
     let snapshot = voice.snapshot();
     assert_eq!(snapshot.config.device, "RC003");
     assert!(snapshot.config.auto_start);
+    voice.set_bumi_target(|_, _| VoiceTarget::Blocked);
+    if cfg!(target_os = "macos") {
+        assert!(matches!(voice.voice_target_at(Instant::now(), "RC003"), VoiceTarget::Desktop));
+    }
+    voice.inner.lock().unwrap().snapshot.config.robot_voice_commands = true;
+    assert!(matches!(voice.voice_target_at(Instant::now(), "RC003"), VoiceTarget::Blocked));
     assert!(!snapshot.running);
     let json = serde_json::to_string(&snapshot).unwrap();
     assert!(!json.contains("old-exe") && !json.contains("old-model"));
@@ -281,6 +287,7 @@ fn selected_target_persists_through_preference_changes_restart_and_wake() {
     let config = VoiceConfig {
         device: selection_fixture()[1].id.clone(),
         auto_start: false,
+        ..Default::default()
     };
     atomic_json_write(&profile.join("remote-voice/config.json"), &config).unwrap();
     let voice = RemoteVoice::new(&profile);
@@ -1227,6 +1234,7 @@ async fn live_remote_session_reaches_ready_across_reconnects_without_repairing()
             .start(VoiceConfig {
                 device: address.clone(),
                 auto_start: false,
+                ..Default::default()
             })
             .expect("explicit start");
         eprintln!("[live] cycle {cycle}: session started; press a key on the remote");

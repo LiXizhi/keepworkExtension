@@ -221,7 +221,7 @@ function sessionGrantFixture(t) {
     return {...f, offers, modes, connect, send};
 }
 
-test('Windows sending resolves a unique full ASCII-case match and refuses duplicates', async t=>{
+test('Windows sending resolves unique cached names and delegates duplicates to native selection', async t=>{
     const f=windowsFixture(t),targets=[];
     f.adapter.send=async(_window,recipient)=>{
         targets.push(recipient);
@@ -238,9 +238,10 @@ test('Windows sending resolves a unique full ASCII-case match and refuses duplic
     for(const duplicate of ['sz-测试','SZ-测试']){
         f.adapter.result={status:'已连接',rows:[{...sampleRows[0],name:'SZ-测试'},{...sampleRows[0],name:duplicate}]};
         await f.request('check-windows');
-        await assert.rejects(send('SZ-测试'),/多个同名会话/);
+        await send('sz-测试').catch(error=>assert.match(error.message,/no exact native target/));
+        assert.equal(targets.at(-1),'sz-测试');
     }
-    assert.equal(targets.length,3);
+    assert.equal(targets.length,5);
 });
 
 test('read-chat requires separate native consent and the original persona and window', async t=>{
@@ -473,10 +474,10 @@ test('Qt send clicks only the verified button once and requires a new matching m
         {input:fixture.replace('# NATIVE_TEST_FUNCTIONS', () => selected), encoding:'utf8', timeout:15000, windowsHide:true}));
     const cases = Object.fromEntries(rows.map(row => [row.name,row]));
     for (const row of rows) {
-        assert.equal(row.confirmations, row.name.startsWith('session-') ? 0 : 1, row.name);
+        assert.equal(row.confirmations, row.name.startsWith('session-') || row.name === 'ambiguous' ? 0 : 1, row.name);
         assert.equal(row.invokes, 0, row.name);
     }
-    for (const name of ['button','same-draft','explicit-confirm','invalid-mode','forged-packet']) {
+    for (const name of ['button','same-draft','explicit-confirm','invalid-mode','forged-packet','tray-delay']) {
         const row = cases[name];
         assert.equal(row.verified, true, row.error || name);
         assert.equal(row.recipient, 'Fixture contact');
@@ -486,6 +487,12 @@ test('Qt send clicks only the verified button once and requires a new matching m
         assert.equal(row.attempts, 1);
         assert.equal(row.writes, name === 'same-draft' ? 0 : 1);
     }
+    assert.equal(cases.alias.recipient, 'Full Fixture contact');
+    assert.equal(cases['search-contact'].recipient, 'Full Fixture contact');
+    assert.equal(cases['search-contact'].clicks, 1);
+    assert.equal(cases.alias.clicks, 1);
+    assert.equal(cases.ambiguous.error, 'chat-ambiguous');
+    assert.equal(cases.ambiguous.clicks, 0);
     const twice = cases['session-double'];
     assert.equal(twice.verified, true, twice.error);
     assert.equal(twice.clicks, 2);
@@ -647,6 +654,7 @@ function Get-Candidates {
     }
     @{pid=1; hwnd='0'}
 }
+function Restore-TrayCandidate { return $false }
 function Resolve-Grant($grant) { return $grant.pid -eq 1 -and $grant.hwnd -eq '0' }
 function Invoke-FixtureDialog($form,$timer,$scanTimer) {
     $script:taskbar=$form.ShowInTaskbar
@@ -675,10 +683,10 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
         $chat=$form.Controls['AllowChatRead']
         $script:hasChat=$null -ne $chat
         $script:initialChat=$script:hasChat -and $chat.Checked
-        if ($chat -and $scenario -in 'grant-session','grant-chat') { $chat.Checked=$true }
+        if ($chat -and $scenario -eq 'grant-default') { $chat.Checked=$false }
         $script:hasOption=$null -ne $option
         $script:initiallyChecked=$script:hasOption -and $option.Checked
-        if ($scenario -eq 'grant-session') { $option.Checked=$true }
+        if ($scenario -eq 'grant-default') { $option.Checked=$false }
         return [Windows.Forms.DialogResult]::OK
     }
     return [Windows.Forms.DialogResult]::Cancel
@@ -735,10 +743,10 @@ ConvertTo-Json -InputObject @($cases) -Compress
     const selections = result.slice(5);
     for (const row of selections) assert.ok(row.ok, JSON.stringify(row));
     assert.deepEqual(selections.map(row => row.hasOption), [false,true,true,false,false]);
-    assert.ok(selections.every(row => !row.initiallyChecked));
+    assert.deepEqual(selections.map(row => row.initiallyChecked), [false,true,true,false,false]);
     assert.deepEqual(selections.map(row => row.sendMode), [null,'confirm','session',null,null]);
     assert.deepEqual(selections.map(row => row.hasChat), [false,true,true,false,true]);
-    assert.ok(selections.every(row => !row.initialChat));
+    assert.deepEqual(selections.map(row => row.initialChat), [false,true,true,false,true]);
     assert.deepEqual(selections.map(row => row.chatVersion), [null,null,1,null,1]);
     for (const [index, response] of result.entries()) {
         assert.equal(response.ok, index >= 5, response.error);

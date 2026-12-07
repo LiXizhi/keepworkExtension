@@ -81,8 +81,11 @@ export const windowsWechat: WechatWindowAdapter | undefined = process.platform =
     },
     async send(window, recipient, text, signal) {
         const receipt = await run({action:'send', window, recipient, text}, signal) as
-            {verified?:boolean; recipient?:string; text?:string} | undefined;
-        if (receipt?.verified !== true || receipt.recipient !== recipient || receipt.text !== text) throw Error(unknownSend);
-        return '微信「' + recipient + '」中已核实本次发出的消息：' + text;
+            {verified?:boolean; recipient?:string; requestedRecipient?:string; text?:string} | undefined;
+        const resolved = receipt?.recipient;
+        const matches = typeof resolved === 'string' && (resolved === recipient ||
+            (receipt?.requestedRecipient === recipient && Array.from(recipient).length >= 2 && resolved.includes(recipient)));
+        if (receipt?.verified !== true || !matches || receipt.text !== text) throw Error(unknownSend);
+        return '微信「' + resolved + '」中已核实本次发出的消息：' + text;
     },
 } : undefined;

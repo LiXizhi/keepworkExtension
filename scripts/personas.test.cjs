@@ -1060,3 +1060,107 @@ test('a sealed credential copied across accounts never authorizes a request and 
     assert.ok(requests.at(-1) === 'Bearer ' + replacement.token);
     assertProtected(file, service.read('owner', 'first'), first.token, replacement.token);
 });
+
+test('direct owner chat edits persona profile and daemon schedules while blocking non-owner/scheduled mutations', async t => {
+    const f = fixture(t);
+    const promptUpdates = [];
+    f.messaging.setAgentPrompt = (owner, id, prompt) => promptUpdates.push({owner, id, prompt});
+    f.service.upsert('owner', {id: 'first', name: '我的分身', prompt: '你是我的长期分身。', root: f.home});
+
+    // 1. Direct owner chat (ownerComposer: true) can read config, update profile, and manage interval/daily schedules
+    f.service.submit('owner', 'first', {requestId: 'owner-edit', text: '把你的描述加上三点汇报原则，并建一个每30分钟巡检任务', ownerComposer: true});
+    const turn = f.pending.at(-1);
+    assert.match(turn.input.prompt, /update_persona_profile/);
+    assert.match(turn.input.prompt, /manage_persona_schedule/);
+
+    const beforeCfg = await turn.executeTool('get_persona_config', {});
+    assert.equal(beforeCfg.scheduleIntervalVersion, 1);
+    assert.equal(beforeCfg.selfEditVersion, 1);
+    assert.equal(beforeCfg.canSelfEdit, true);
+    assert.equal(beforeCfg.role, '你是我的长期分身。');
+
+    const updatedProfile = await turn.executeTool('update_persona_profile', {
+        name: '总管分身',
+        appendRole: '汇报先给结论，不超过三点。',
+        skills: [{name: '巡检', instructions: '无新事项时保持安静。'}],
+    });
+    assert.equal(updatedProfile.updated, true);
+    assert.equal(updatedProfile.name, '总管分身');
+    assert.match(updatedProfile.role, /你是我的长期分身。[\s\S]*汇报先给结论/);
+    assert.equal(updatedProfile.skills.length, 1);
+    assert.ok(updatedProfile.profileUpdatedAt > 0);
+    assert.equal(promptUpdates.at(-1).id, 'first');
+
+    const addedSched = await turn.executeTool('manage_persona_schedule', {
+        action: 'upsert',
+        id: 'check-30m',
+        title: '每30分钟巡检',
+        prompt: '检查待办与钉钉未读，无变化保持安静。',
+        intervalMinutes: 30,
+        timezone: 'Asia/Shanghai',
+    });
+    assert.equal(addedSched.saved, true);
+    assert.equal(addedSched.created, true);
+    assert.equal(addedSched.schedule.intervalMinutes, 30);
+    assert.equal(addedSched.schedule.time, '09:00', 'stores valid fallback HH:mm for downgrade compatibility');
+    assert.equal(addedSched.schedule.enabled, true);
+
+    const paused = await turn.executeTool('manage_persona_schedule', {action: 'pause', id: 'check-30m'});
+    assert.equal(paused.schedule.enabled, false);
+    const resumed = await turn.executeTool('manage_persona_schedule', {action: 'resume', id: 'check-30m'});
+    assert.equal(resumed.schedule.enabled, true);
+
+    turn.resolve('已更新描述并开启每30分钟巡检。');
+    await tick();
+
+    // 2. Interval schedule fires repeatedly (>1/day) in tick() without ownerComposer
+    const firstNext = f.service.read('owner', 'first').schedules[0].next;
+    f.service.tick(firstNext + 5000);
+    const scheduledTurn1 = f.pending.at(-1);
+    assert.match(scheduledTurn1.input.question, /检查待办/);
+    // Scheduled background turn MUST NOT mutate profile or schedules (anti-prompt-injection)
+    await assert.rejects(scheduledTurn1.executeTool('update_persona_profile', {appendRole: 'injected'}), /直接与分身对话/);
+    await assert.rejects(scheduledTurn1.executeTool('manage_persona_schedule', {action: 'upsert', id: 'rogue', prompt: 'evil', intervalMinutes: 5}), /直接与分身对话/);
+    const readOnlyList = await scheduledTurn1.executeTool('manage_persona_schedule', {action: 'list'});
+    assert.equal(readOnlyList.schedules.length, 1);
+    scheduledTurn1.resolve('无新事项。');
+    await tick();
+
+    const secondNext = f.service.read('owner', 'first').schedules[0].next;
+    assert.ok(secondNext >= firstNext + 30 * 60000 - 1000, 'schedules next 30-min interval');
+    f.service.tick(secondNext + 5000);
+    const scheduledTurn2 = f.pending.at(-1);
+    assert.notEqual(scheduledTurn2, scheduledTurn1, 'fires multiple times on the same day');
+    scheduledTurn2.resolve('仍然安静。');
+    await tick();
+
+    // 3. Switching interval schedule back to daily time + removing schedule + restart persistence
+    f.service.submit('owner', 'first', {requestId: 'owner-switch-daily', text: '把巡检改成每天 08:30', ownerComposer: true});
+    const turn2 = f.pending.at(-1);
+    const switched = await turn2.executeTool('manage_persona_schedule', {action: 'upsert', id: 'check-30m', time: '08:30'});
+    assert.equal(switched.schedule.time, '08:30');
+    assert.equal(switched.schedule.intervalMinutes, undefined);
+    turn2.resolve('已改为每天 08:30。');
+    await tick();
+
+    const savedAt = f.service.read('owner', 'first').profileUpdatedAt;
+    f.service.close();
+    const restarted = f.startService();
+    t.after(() => restarted.close());
+    const reloaded = restarted.read('owner', 'first');
+    assert.equal(reloaded.name, '总管分身');
+    assert.equal(reloaded.profileUpdatedAt, savedAt);
+    assert.equal(reloaded.schedules.length, 1);
+    assert.equal(reloaded.schedules[0].time, '08:30');
+});
+
+test('CLI-backed persona routes direct owner schedule and memory edits to ownerTools runtime', async t => {
+    const f = fixture(t, 'codex');
+    f.service.submit('owner', 'first', {requestId: 'cli-self-cfg', text: '修改你的描述，顺便加一个每30分钟巡检的定时任务', ownerComposer: true});
+    assert.equal(f.calls.length, 0, 'bypasses external CLI session so daemon self-edit tools are available');
+    const worker = f.pending.at(-1);
+    assert.ok(worker.input.tools.some(tool => tool.function.name === 'update_persona_profile'));
+    assert.ok(worker.input.tools.some(tool => tool.function.name === 'manage_persona_schedule'));
+    worker.resolve('已处理。');
+    await tick();
+});

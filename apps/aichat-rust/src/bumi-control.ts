@@ -12,11 +12,8 @@ import { createBumiVoiceControl } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
 import { connectionHint, createBumiConnection } from "./bumi-connection";
 import { createBumiWifi } from "./bumi-wifi";
-import { commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
+import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
 
-const spokenGestures = new Map<string, Gesture>([
-  ["跳舞", "dance"], ["挥手", "wave"], ["握手", "handshake"], ["握个手", "handshake"], ["欢呼", "cheer"],
-]);
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
 const volume = document.getElementById("volume") as HTMLInputElement;
 const speech = document.getElementById("speech-text") as HTMLInputElement;
@@ -970,7 +967,17 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
   }
   const age = Date.now() - sample.sampledAt;
   if (sample.voiceCommand !== undefined || sample.voiceError !== undefined) {
-    if (Number.isFinite(age) && Math.abs(age) <= REMOTE_TIMEOUT_MS) remoteVoiceCommand(session, sample);
+    const voiceId = sample.voiceId ?? 0;
+    if (!currentVoiceSample(sample, REMOTE_TIMEOUT_MS) || !Number.isSafeInteger(voiceId) ||
+        voiceId <= Math.max(session.lastVoiceId, session.pendingVoice?.voiceId ?? 0)) return;
+    if (session.nativeMotion && Date.now() - session.lastSample > REMOTE_TIMEOUT_MS) {
+      // A hidden webview can receive the fresh voice result before its next
+      // current direction sample. Apply the normal interlocks once both arrive.
+      session.pendingVoice = sample;
+    } else {
+      session.pendingVoice = undefined;
+      remoteVoiceCommand(session, sample);
+    }
     return;
   }
   if (session.nativeMotion && Number.isFinite(age) && age > REMOTE_TIMEOUT_MS) return;
@@ -998,6 +1005,9 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
   session.held = held;
   if (session.classroomKeys && session.drive) {
     classroomRemoteSample(session, sample, previous);
+    const voice = session.pendingVoice;
+    session.pendingVoice = undefined;
+    if (voice && currentVoiceSample(voice, REMOTE_TIMEOUT_MS)) remoteVoiceCommand(session, voice);
     return;
   }
   if (held && cancelHandshake) {
@@ -1267,7 +1277,7 @@ async function startRemote(drive: boolean, automatic = false) {
       void locks.request("keepwork-bumi-remote", () => released).catch(() => {});
     }
     if (drive) text("remote-shield-voice", voiceCommands
-      ? `按住小米遥控器语音键，说一句指令后松开。可说${remoteVoiceExamples(snapshot, spokenGestures.keys())}。`
+      ? `启用遥控器语音设置中的机器人口令后，按住语音键说话，松开执行。可说${remoteVoiceExamples(snapshot, spokenGestures.keys())}。`
       : "此版本支持方向键。可以输入目标，只识别当前位置。");
     if (session.held === null) session.lastSample = Date.now();
     remoteNote = drive ? `${device} · 上、下键控制前后。` :

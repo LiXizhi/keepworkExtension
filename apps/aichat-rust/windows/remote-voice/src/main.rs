@@ -83,7 +83,7 @@ fn run(profile: std::path::PathBuf) -> Result<(), String> {
             let result = match command(&bytes) {
                 Ok(Command::Status {}) => Ok(voice.snapshot()),
                 Ok(Command::RefreshDevices {}) => voice.refresh_devices(),
-                Ok(Command::Start { device, auto_start }) => voice.start(VoiceConfig { device, auto_start }),
+                Ok(Command::Start { device, auto_start }) => voice.start(VoiceConfig { device, auto_start, ..Default::default() }),
                 Ok(Command::Stop {}) => Ok(voice.stop()),
                 Ok(Command::Auto { enabled }) => voice.set_auto_start(enabled),
                 Ok(Command::Shutdown {}) => { shutdown = true; voice.shutdown(); Ok(voice.snapshot()) },

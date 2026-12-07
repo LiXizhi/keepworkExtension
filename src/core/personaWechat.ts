@@ -257,10 +257,9 @@ export class PersonaWechat {
             if(this.busy)throw Error('微信正在处理其他请求，请稍后重试');
             const fullName=asciiLower(recipient);
             const matches=desktop.state.rows?.filter(row=>asciiLower(row.name)===fullName) ?? [];
-            if(matches.length>1)throw Error('当前微信列表有多个同名会话，无法唯一确定收件人');
             // An unlisted contact can still be the open chat. The native helper
             // verifies the full name against the selected window before sending.
-            const target=matches[0]?.name ?? recipient;
+            const target=matches.length===1 ? matches[0].name : recipient;
             // Old clients promise a confirmation for every message, even if another tab granted session sends.
             const window=desktop.window.sendMode==='session' && sendGrantVersion!==1
                 ? {...desktop.window,sendMode:'confirm' as const} : desktop.window;

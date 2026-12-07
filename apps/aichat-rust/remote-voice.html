@@ -37,7 +37,7 @@
       </details>
 
       <ul class="controls" aria-label="常用按键">
-        <li><kbd>语音键</kbd><span>按住听写，双击通话</span></li>
+        <li><kbd>语音键</kbd><span>单击打断播放，长按听写，双击通话</span></li>
         <li><kbd>OK 键</kbd><span>听写完成后按 OK 发送</span></li>
         <li><kbd id="clear-key">清除键</kbd><span id="clear-help">检测中…</span></li>
         <li><kbd>主页键</kbd><span id="home-help">检测中…</span></li>
@@ -46,6 +46,7 @@
       <details>
         <summary>设备与使用说明</summary>
         <fieldset id="configuration">
+          <label><input id="robot-voice" type="checkbox"> 连接小布米时，将录音键用于机器人口令</label>
           <label for="device">手动指定设备 ID</label>
           <input id="device" type="text" spellcheck="false" placeholder="留空自动查找，或填入蓝牙地址 / UUID">
         </fieldset>

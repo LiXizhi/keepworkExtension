@@ -485,12 +485,13 @@ impl PersonaWechat {
                 .flatten()
                 .map(|r| r.name.as_str())
                 .filter(|name| name.eq_ignore_ascii_case(recipient));
-            let recipient = names.next().unwrap_or(recipient).to_owned();
-            if names.next().is_some() {
-                return Err(PersonaError::bad(
-                    "当前微信列表有多个同名会话，无法唯一确定收件人",
-                ));
+            let matched = names.next();
+            let recipient = if names.next().is_none() {
+                matched.unwrap_or(recipient)
+            } else {
+                recipient
             }
+            .to_owned();
             let window = binding.window.clone();
             let direct = send_grant_version && window.send_mode.as_deref() == Some("session");
             (self.begin(&mut state, owner, id, direct), window, recipient)
@@ -504,13 +505,15 @@ impl PersonaWechat {
                 UNKNOWN_SEND,
             )
             .await?;
-        if receipt["verified"] != true
-            || receipt["recipient"].as_str() != Some(recipient.as_str())
-            || receipt["text"].as_str() != Some(text)
-        {
+        let resolved = receipt["recipient"].as_str().unwrap_or_default();
+        let matches = resolved == recipient
+            || (receipt["requestedRecipient"].as_str() == Some(recipient.as_str())
+                && recipient.chars().count() >= 2
+                && resolved.contains(&recipient));
+        if receipt["verified"] != true || !matches || receipt["text"].as_str() != Some(text) {
             return Err(PersonaError::bad(UNKNOWN_SEND));
         }
-        Ok(format!("微信「{recipient}」中已核实本次发出的消息：{text}"))
+        Ok(format!("微信「{resolved}」中已核实本次发出的消息：{text}"))
     }
 }
 

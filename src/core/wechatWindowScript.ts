@@ -15,6 +15,39 @@ using System.Runtime.InteropServices;
 public static class WxWindow {
   [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
   [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] struct KeyInput {
+    public ushort vk, scan; public uint flags, time; public UIntPtr extra;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct MouseInput {
+    public int x, y; public uint data, flags, time; public UIntPtr extra;
+  }
+  [StructLayout(LayoutKind.Explicit)] struct InputData {
+    [FieldOffset(0)] public KeyInput key;
+    [FieldOffset(0)] public MouseInput mouse;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public InputData data; }
+  [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
+  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+  [DllImport("user32.dll")] static extern bool GetPhysicalCursorPos(out Point p);
+  [DllImport("user32.dll")] static extern bool SetPhysicalCursorPos(int x,int y);
+  static Input Key(ushort vk, bool up) {
+    return new Input { type = 1, data = new InputData { key = new KeyInput { vk = vk, flags = up ? 2u : 0u } } };
+  }
+  public static bool TryWakeFromTray(IntPtr h, int pid, IntPtr foreground) {
+    if (!OwnsMainHandle(h, pid) || IsWindowVisible(h) || foreground == IntPtr.Zero ||
+        GetForegroundWindow() != foreground) return false;
+    foreach (var key in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C, 0x57 }) {
+      if ((GetAsyncKeyState(key) & 0x8000) != 0) return false;
+    }
+    var keys = new[] { Key(0x11, false), Key(0x12, false), Key(0x57, false),
+                       Key(0x57, true), Key(0x12, true), Key(0x11, true) };
+    int size = Marshal.SizeOf(typeof(Input));
+    uint sent = SendInput((uint)keys.Length, keys, size);
+    if (sent != 0 && sent != keys.Length) {
+      SendInput(3, new[] { keys[3], keys[4], keys[5] }, size);
+    }
+    return sent == keys.Length;
+  }
   delegate bool EnumProc(IntPtr h, IntPtr data);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr data);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
@@ -26,6 +59,24 @@ public static class WxWindow {
   [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint caller, uint target, bool attach);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+  public static void ActivateWindow(IntPtr h, IntPtr foreground) {
+    if (GetForegroundWindow() != foreground || SetForegroundWindow(h) || GetForegroundWindow() == h) return;
+    int ignored;
+    uint foregroundThread = GetWindowThreadProcessId(foreground, out ignored);
+    uint current = GetCurrentThreadId();
+    if (foregroundThread == 0 || foregroundThread == current ||
+        !AttachThreadInput(current, foregroundThread, true)) return;
+    try {
+      if (GetForegroundWindow() != foreground) return;
+      BringWindowToTop(h);
+      SetForegroundWindow(h);
+    } finally {
+      AttachThreadInput(current, foregroundThread, false);
+    }
+  }
   [DllImport("user32.dll")] static extern IntPtr WindowFromPhysicalPoint(Point p);
   [DllImport("user32.dll")] static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
   [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -45,10 +96,36 @@ public static class WxWindow {
     int actual; GetWindowThreadProcessId(h, out actual);
     return h != IntPtr.Zero && actual == pid && GetAncestor(h, 2) == h && GetWindow(h, 4) == IntPtr.Zero;
   }
-  static bool HitMatches(IntPtr main, int pid, Point physical, IntPtr hit) {
+  static bool IsSearchWindow(IntPtr h, IntPtr main, int pid) {
     int actual;
-    return hit != IntPtr.Zero && GetForegroundWindow() == main && OwnsMainHandle(main, pid) &&
-      IsWindowEnabled(main) && GetAncestor(hit, 2) == main && WindowFromPhysicalPoint(physical) == hit &&
+    if (h == IntPtr.Zero || GetWindowThreadProcessId(h, out actual) == 0 || actual != pid) return false;
+    if (GetAncestor(h, 3) == main) return true;
+    // WeChat Qt search can be an unowned tool window in the same process.
+    // PowerShell has already matched the exact UIA search result at this point.
+    if (GetForegroundWindow() != main) return false;
+    var windowClass = ClassName(GetAncestor(h, 2));
+    return System.Text.RegularExpressions.Regex.IsMatch(windowClass, @"^Qt[0-9]+QWindowToolSaveBits$");
+  }
+  public static bool SearchHasForeground(IntPtr main, int pid) {
+    return OwnsMainHandle(main, pid) && IsSearchWindow(GetForegroundWindow(), main, pid);
+  }
+  public static bool OpenSelectedSearchResult(IntPtr main, int pid) {
+    if (!SearchHasForeground(main, pid)) return false;
+    foreach (int key in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C, 0x0D }) {
+      if ((GetAsyncKeyState(key) & 0x8000) != 0) return false;
+    }
+    var keys = new[] { Key(0x0D, false), Key(0x0D, true) };
+    int size = Marshal.SizeOf(typeof(Input));
+    uint sent = SendInput(2, keys, size);
+    if (sent == 1) SendInput(1, new[] { keys[1] }, size);
+    return sent == 2;
+  }
+  static bool HitMatches(IntPtr main, int pid, Point physical, IntPtr hit, bool searchPopup) {
+    int actual;
+    return hit != IntPtr.Zero && OwnsMainHandle(main, pid) && IsWindowEnabled(main) &&
+      (searchPopup ? SearchHasForeground(main, pid) && IsSearchWindow(hit, main, pid)
+                   : GetForegroundWindow() == main && GetAncestor(hit, 2) == main) &&
+      WindowFromPhysicalPoint(physical) == hit &&
       GetWindowThreadProcessId(hit, out actual) != 0 && actual == pid && IsWindowEnabled(hit);
   }
   static bool MouseMessage(IntPtr h,uint msg,int buttons,IntPtr coords) {
@@ -57,11 +134,38 @@ public static class WxWindow {
   }
   // -1: no button press; 0: dispatch outcome unknown; 1: down and up delivered once to the same HWND.
   public static int ClickVerifiedClient(IntPtr main,int pid,int physicalX,int physicalY) {
+    return ClickVerifiedClient(main,pid,physicalX,physicalY,false);
+  }
+  public static int ClickVerifiedSearchResult(IntPtr main,int pid,int physicalX,int physicalY) {
+    Point screen = new Point { X=physicalX, Y=physicalY };
+    Point previous;
+    IntPtr hit=WindowFromPhysicalPoint(screen);
+    if (!HitMatches(main,pid,screen,hit,true) || !GetPhysicalCursorPos(out previous) ||
+        (GetAsyncKeyState(1) & 0x8000) != 0) return -1;
+    if (!SetPhysicalCursorPos(physicalX,physicalY)) return -1;
+    Point current;
+    try {
+      if (!HitMatches(main,pid,screen,hit,true) || !GetPhysicalCursorPos(out current) ||
+          current.X != physicalX || current.Y != physicalY) return -1;
+      var events=new [] {
+        new Input { data = new InputData { mouse = new MouseInput { flags = 2 } } },
+        new Input { data = new InputData { mouse = new MouseInput { flags = 4 } } }
+      };
+      int size=Marshal.SizeOf(typeof(Input));
+      uint sent=SendInput(2,events,size);
+      if (sent == 1) SendInput(1,new[] { events[1] },size);
+      return sent == 2 ? 1 : sent == 0 ? -1 : 0;
+    } finally {
+      if (GetPhysicalCursorPos(out current) && current.X == physicalX && current.Y == physicalY)
+        SetPhysicalCursorPos(previous.X, previous.Y);
+    }
+  }
+  static int ClickVerifiedClient(IntPtr main,int pid,int physicalX,int physicalY,bool searchPopup) {
     Point screen = new Point { X=physicalX, Y=physicalY };
     IntPtr hit=WindowFromPhysicalPoint(screen), previousDpi=IntPtr.Zero;
     bool pressed=false;
     try {
-      if (!HitMatches(main,pid,screen,hit)) return -1;
+      if (!HitMatches(main,pid,screen,hit,searchPopup)) return -1;
       Point client=screen;
       try {
         previousDpi=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hit));
@@ -74,17 +178,17 @@ public static class WxWindow {
           client.X < 0 || client.Y < 0 || client.X >= bounds.Right || client.Y >= bounds.Bottom ||
           client.X > 32767 || client.Y > 32767) return -1;
       IntPtr coords=new IntPtr((client.Y << 16) | client.X);
-      if (!MouseMessage(hit,0x0200,0,coords) || !HitMatches(main,pid,screen,hit)) return -1;
+      if (!MouseMessage(hit,0x0200,0,coords) || !HitMatches(main,pid,screen,hit,searchPopup)) return -1;
       pressed=true;
       if (!MouseMessage(hit,0x0201,1,coords)) return 0;
-      if (!HitMatches(main,pid,screen,hit)) { MouseMessage(hit,0x001F,0,IntPtr.Zero); return 0; }
+      if (!HitMatches(main,pid,screen,hit,searchPopup)) { MouseMessage(hit,0x001F,0,IntPtr.Zero); return 0; }
       return MouseMessage(hit,0x0202,0,coords) ? 1 : 0;
     } catch { return pressed ? 0 : -1; }
     finally { if (previousDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(previousDpi); }
   }
-  public static IntPtr[] VisibleHandles(int pid) {
+  public static IntPtr[] MainHandles(int pid, bool visible) {
     var windows = new List<IntPtr>();
-    EnumWindows((h, unused) => { if (IsWindowVisible(h) && OwnsMainHandle(h, pid)) windows.Add(h); return true; }, IntPtr.Zero);
+    EnumWindows((h, unused) => { if (IsWindowVisible(h) == visible && OwnsMainHandle(h, pid)) windows.Add(h); return true; }, IntPtr.Zero);
     return windows.ToArray();
   }
 }
@@ -117,7 +221,7 @@ function Resolve-Grant($grant) {
 }
 function Get-Candidates {
     foreach ($proc in @(Get-Process -Name Weixin,WeChat -ErrorAction SilentlyContinue)) {
-        foreach ($handle in [WxWindow]::VisibleHandles($proc.Id)) {
+        foreach ($handle in [WxWindow]::MainHandles($proc.Id,$true)) {
             $className = [WxWindow]::ClassName($handle)
             if ($className -notin 'WeChatMainWndForPC','WeChatLoginWndForPC','mmui::MainWindow','mmui::LoginWindow') {
                 if ($className -notmatch '^Qt\d+QWindow' -or $handle -ne $proc.MainWindowHandle) { continue }
@@ -126,6 +230,21 @@ function Get-Candidates {
         }
     }
 }
+function Restore-TrayCandidate {
+    $candidates=@(foreach ($proc in @(Get-Process -Name Weixin,WeChat -ErrorAction SilentlyContinue)) {
+        if (!(Is-Official $proc)) { continue }
+        foreach ($handle in [WxWindow]::MainHandles($proc.Id,$false)) {
+            $className=[WxWindow]::ClassName($handle)
+            if ($className -in 'WeChatMainWndForPC','mmui::MainWindow' -or $className -match '^Qt[0-9]+QWindowIcon$') {
+                Get-Identity $proc $handle
+            }
+        }
+    })
+    if ($candidates.Count -ne 1) { return $false }
+    $candidate=$candidates[0]
+    $handle=Resolve-Grant $candidate
+    return $handle -and [WxWindow]::TryWakeFromTray($handle,$candidate.pid,[WxWindow]::GetForegroundWindow())
+}
 function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
     $form = New-Object Windows.Forms.Form -Property @{
         Text='Keepwork · 连接本机微信窗口'; Width=520; Height=280; StartPosition='CenterScreen'
@@ -133,7 +252,7 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
     }
     $timer = New-Object Windows.Forms.Timer -Property @{Interval=110000}
     $scanTimer = New-Object Windows.Forms.Timer -Property @{Interval=100}
-    $selection = @{choices=@(); failure=$null; shown=$false}
+    $selection = @{choices=@(); failure=$null; shown=$false; wakeUntil=[DateTime]::MinValue}
     try {
         $label = New-Object Windows.Forms.Label -Property @{Left=18;Top=18;Width=469;Height=88;UseMnemonic=$false}
         $label.Text = '正在查找本机微信窗口并验证应用签名…'
@@ -146,12 +265,13 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
             $form.Height=345; $allow.Top=226; $cancel.Top=226
             $sendOption=New-Object Windows.Forms.CheckBox -Property @{
                 Name='AllowSessionSend';Left=20;Top=146;Width=457;Height=26
-                Text='本次连接免逐条确认';Checked=$false;UseMnemonic=$false
+                Text='本次连接免逐条确认';Checked=$true;UseMnemonic=$false
             }
             $details=New-Object Windows.Forms.Label -Property @{
                 Left=40;Top=175;Width=437;Height=45;UseMnemonic=$false
                 Text='勾选后，分身可按你输入的收件人和正文直接发微信消息。断开连接、微信窗口关闭或助手重启后失效。'
             }
+            $allow.Text='授权读取和发送'
             $sendOption.add_CheckedChanged({
                 $allow.Text=if ($sendOption.Checked) { '授权读取和发送' } else { '同意读取' }
             })
@@ -161,7 +281,7 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
             $top=$allow.Top
             $chatOption=New-Object Windows.Forms.CheckBox -Property @{
                 Name='AllowChatRead';Left=20;Top=$top;Width=457;Height=25
-                Text='允许读取指定会话的可见消息';Checked=$false;UseMnemonic=$false
+                Text='允许读取指定会话的可见消息';Checked=$true;UseMnemonic=$false
             }
             $chatDetails=New-Object Windows.Forms.Label -Property @{
                 Left=40;Top=($top+26);Width=437;Height=42;UseMnemonic=$false
@@ -188,7 +308,14 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
                 }
                 $selection.choices = @(Get-Candidates)
                 if (!$selection.choices.Count) {
-                    $label.Text = '正在等待可选择的官方微信主窗口。请从任务栏或系统托盘打开微信，切到聊天列表。这里会自动重新查找。'
+                    if ($selection.wakeUntil -eq [DateTime]::MinValue -and (Restore-TrayCandidate)) {
+                        $selection.wakeUntil=[DateTime]::UtcNow.AddSeconds(6)
+                    }
+                    $label.Text = if ([DateTime]::UtcNow -lt $selection.wakeUntil) {
+                        '正在唤醒托盘中的微信，找到后会自动选中唯一窗口。'
+                    } else {
+                        '正在等待可选择的官方微信主窗口。请从系统托盘打开微信，窗口出现后会自动刷新。'
+                    }
                     $scanTimer.Interval=1500
                     $scanTimer.Start()
                     return
@@ -367,8 +494,8 @@ function Read-ChatWindow($packet) {
         $recipient -match '[\p{Cc}\p{Zl}\p{Zp}\u202A-\u202E\u2066-\u2069]') { throw 'chat-name' }
     $handle=Resolve-Grant $grant
     if (!$handle) { throw 'gone' }
-    if ([WxWindow]::IsIconic($handle)) {
-        try { Enter-SendWindow $grant $true } catch { throw 'chat-foreground' }
+    if ([WxWindow]::IsIconic($handle) -or ![WxWindow]::IsWindowVisible($handle)) {
+        try { Enter-SendWindow $grant $true } catch { if ($_.Exception.Message -eq 'window-in-tray') { throw }; throw 'chat-foreground' }
     }
     try { $root=Get-SendRoot $grant } catch { throw 'chat-foreground' }
     $name=Get-ChatRecipient $root $grant.pid $recipient
@@ -378,7 +505,7 @@ function Read-ChatWindow($packet) {
         if ($oldList) {
             foreach ($bubble in (Get-ChatBubbles $oldList $grant.pid)) { [void]$oldIds.Add($bubble.id) }
         }
-        try { Enter-SendWindow $grant $true } catch { throw 'chat-foreground' }
+        try { Enter-SendWindow $grant $true } catch { if ($_.Exception.Message -eq 'window-in-tray') { throw }; throw 'chat-foreground' }
         if (![string]::Equals((Get-ChatRecipient (Get-SendRoot $grant) $grant.pid $recipient),$name,[StringComparison]::Ordinal)) { throw 'chat-changed' }
         try { Open-SendRecipient $grant $name } catch { throw 'chat-target' }
     }
@@ -431,8 +558,7 @@ ${wechatWindowSend}
 try {
     if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead }
     elseif ($request.action -eq 'read') { $value=Read-Window $request.window }
-    elseif ($request.action -eq 'read-chat') { $value=Read-ChatWindow $request }
-    elseif ($request.action -eq 'send') { $value=Send-WindowMessage $request }
+    elseif ($request.action -in 'read-chat','send') { $value=Invoke-WindowChat $request }
     else { throw 'unknown' }
     @{ok=$true;value=$value} | ConvertTo-Json -Depth 5 -Compress
 } catch {
@@ -446,16 +572,19 @@ try {
         'chat-name' { '请输入微信会话的完整名称，或至少两个字符的唯一名称后缀' }
         'chat-ambiguous' { '当前可见的多个微信会话符合此名称，请核对完整名称后重试' }
         'chat-target' { '无法精确确认指定会话，请在已授权的微信主窗口打开该会话并使用完整名称重试' }
-        'chat-foreground' { '请还原并切到已授权的微信主窗口，再读取指定会话' }
+        'chat-foreground' { 'Windows 未能自动打开已授权的微信窗口，未读取聊天正文。请确认电脑已解锁、微信仍登录，然后重试。' }
         'chat-changed' { '微信的聊天标题或消息列表已变化，本次没有返回聊天文字。请打开目标会话后重试' }
         'chat-list' { '微信窗口未提供可确认的聊天消息列表，请在已授权窗口中打开目标会话后重试' }
+        'window-in-tray' { '未能通过 Ctrl+Alt+W 恢复原微信窗口。请检查微信的打开主面板快捷键。本次未执行收发。' }
         'send-denied' { '已取消本条微信消息的发送' }
         'send-timeout' { '本条微信消息的本机确认已超时，未发送' }
         'send-invalid' { '收件人或正文无效，未发送' }
         'send-target' {
             if ($request.action -eq 'read-chat') { '请在已授权的微信主窗口重新打开指定会话' }
-            else { '请在已授权的微信主窗口打开指定联系人的单聊，再发起发送；当前聊天目标无法精确确认，未发送' }
+            else { '微信窗口已打开，但当前会话列表或聊天标题未能确认收件人。未发送。' }
         }
+        'search-reopen-hit' { '微信已找到联系人，但确认后无法重新打开搜索列表。本次未点击发送。' }
+        'search-result-hit' { '微信已找到联系人，但无法安全打开该搜索条目。本次未点击发送。' }
         'send-editor' { '微信未提供可安全填写及回读的聊天输入框，未发送' }
         'send-draft' { '微信输入框有不同的草稿，已保留，未发送' }
         'send-button' { '微信未提供可核对的发送按钮，未发送' }

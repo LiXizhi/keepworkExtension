@@ -74,14 +74,14 @@ async fn remote_dialogue_atvv_taps_discard_ready_cloud_results_and_mode_controls
     let mut job = Recognition::with_transcriber(Ok(None), |_, _| {
         Box::pin(async { Ok("old dictation".into()) })
     });
-    assert!(matches!(
-        remote.packet(130, &[0]).as_slice(),
-        [Action::Recognize { .. }]
-    ));
-    job.release();
     job.result = Some(job.work.as_mut().await);
     remote.recognition = Some(job);
-    assert!(remote.ptt.busy);
+    assert!(matches!(
+        remote.packet(130, &[0]).as_slice(),
+        [Action::State("ready")]
+    ));
+    assert!(remote.recognition.is_none(), "a stop tap must not insert text");
+    assert!(!remote.ptt.busy);
     assert!(remote
         .gesture
         .defer_result(remote.now + Duration::from_millis(131)));

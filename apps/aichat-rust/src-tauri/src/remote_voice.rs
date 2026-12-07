@@ -147,12 +147,14 @@ type ComposerDeliveryCallback =
 pub struct VoiceConfig {
     pub device: String,
     pub auto_start: bool,
+    pub robot_voice_commands: bool,
 }
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             device: String::new(),
             auto_start: true,
+            robot_voice_commands: !cfg!(target_os = "macos"),
         }
     }
 }
@@ -557,7 +559,13 @@ impl RemoteVoice {
     ) {
         let _ = self.bumi_target.set(Box::new(callback));
     }
+    fn robot_voice_commands(&self) -> bool {
+        self.inner.lock().unwrap().snapshot.config.robot_voice_commands
+    }
     fn voice_target_at(&self, at: Instant, source: &str) -> VoiceTarget {
+        if !self.robot_voice_commands() {
+            return VoiceTarget::Desktop;
+        }
         self.bumi_target
             .get()
             .map_or(VoiceTarget::Desktop, |callback| callback(at, source))

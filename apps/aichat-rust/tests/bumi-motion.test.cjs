@@ -2242,6 +2242,35 @@ test("a connected RC003 keeps its native capture when the console hides or loses
   assert.deepEqual(ui.actions.filter(action => action !== "move"), ["wave"], "a revoked capture cannot deliver a late voice action");
 });
 
+test("a fresh RC003 voice result waits for current direction state after the console stalls", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+    remoteNativeMotionVersion: 1, locomotionMode: "walk", gaitConfirmed: true, status: 2,
+  } });
+  const [capture] = ui.captures;
+  assert.equal(capture.nativeMotion, true);
+  ui.document.hasFocus = () => false;
+  ui.document.hidden = true;
+  ui.window.fire("blur");
+  ui.document.fire("visibilitychange");
+  pushClassroomKeys(capture);
+
+  await ui.tick(550);
+  pushVoice(capture, "跳舞");
+  await ui.tick(550);
+  pushClassroomKeys(capture);
+  await settle();
+  assert.deepEqual(ui.actions, [], "expired voice never runs when direction samples resume");
+
+  await ui.tick(550);
+  pushVoice(capture, "挥手");
+  await settle();
+  assert.deepEqual(ui.actions, [], "wait for fresh direction state before acting");
+  pushClassroomKeys(capture);
+  await settle();
+  assert.deepEqual(ui.actions, ["wave"]);
+});
+
 test("a Bumi link without a confirmed default gait stays connected and can select it manually", async t => {
   let finishConnect;
   const robot = { id: "test-bumi", name: "Bumi", rssi: -50 };
