@@ -120,6 +120,7 @@ export interface RemoteSession {
   blocked: boolean;
   connectionId: string | null | undefined;
   lastVoiceId: number;
+  pendingVoice?: RemoteSample;
   releaseWakeLock?: () => void;
   watchdog?: number;
 }

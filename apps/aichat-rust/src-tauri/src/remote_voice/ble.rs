@@ -1029,6 +1029,13 @@ fn handle_record_control(
             Press::Dictate => dialogue.interrupt(),
             Press::Duplicate => {}
         },
+        Edge::Up(Release::Tap) => {
+            // The down edge already interrupted playback. Discard the short
+            // capture, including any ready ASR result, and consume its release.
+            cancel_utterance(ptt, recognition);
+            ptt.control(data)?;
+            return Ok(vec![Action::State("ready")]);
+        }
         Edge::Up(Release::Enter) => {
             cancel_utterance(ptt, recognition);
             dialogue.enter();
@@ -1732,7 +1739,7 @@ async fn connection(
             }
             // A desktop utterance already in progress can finish after the
             // Bumi window takes focus. Do not prepare or edit that window.
-            if job.bumi.is_none() && bumi_robot_is_connected() {
+            if job.bumi.is_none() && service.robot_voice_commands() && bumi_robot_is_connected() {
                 service.update(generation, "ready", "", None);
                 continue;
             }
@@ -1764,7 +1771,7 @@ async fn connection(
                 service.clear(generation);
                 continue;
             }
-            if !service.input_target_current(generation, owner) || (job.bumi.is_none() && bumi_robot_is_connected()) {
+            if !service.input_target_current(generation, owner) || (job.bumi.is_none() && service.robot_voice_commands() && bumi_robot_is_connected()) {
                 service.update(generation, "ready", "", None);
                 continue;
             }

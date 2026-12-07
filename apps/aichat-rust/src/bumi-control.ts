@@ -937,6 +937,10 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
   feedback(`未识别这个指令。可以说${remoteVoiceExamples(snapshot, spokenGestures.keys())}。`);
 }
 
+function currentVoiceSample(sample: RemoteSample) {
+  return Math.abs(Date.now() - sample.sampledAt) <= REMOTE_TIMEOUT_MS;
+}
+
 function remoteSample(session: RemoteSession, sample: RemoteSample) {
   if (session !== remote) return;
   if (sample.error) {
@@ -945,7 +949,17 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
   }
   const age = Date.now() - sample.sampledAt;
   if (sample.voiceCommand !== undefined || sample.voiceError !== undefined) {
-    if (Number.isFinite(age) && Math.abs(age) <= REMOTE_TIMEOUT_MS) remoteVoiceCommand(session, sample);
+    const voiceId = sample.voiceId ?? 0;
+    if (!currentVoiceSample(sample) || !Number.isSafeInteger(voiceId) ||
+        voiceId <= Math.max(session.lastVoiceId, session.pendingVoice?.voiceId ?? 0)) return;
+    if (session.nativeMotion && Date.now() - session.lastSample > REMOTE_TIMEOUT_MS) {
+      // A hidden webview can receive the fresh voice result before its next
+      // current direction sample. Apply the normal interlocks once both arrive.
+      session.pendingVoice = sample;
+    } else {
+      session.pendingVoice = undefined;
+      remoteVoiceCommand(session, sample);
+    }
     return;
   }
   if (session.nativeMotion && Number.isFinite(age) && age > REMOTE_TIMEOUT_MS) return;
@@ -973,6 +987,9 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
   session.held = held;
   if (session.classroomKeys && session.drive) {
     classroomRemoteSample(session, sample, previous);
+    const voice = session.pendingVoice;
+    session.pendingVoice = undefined;
+    if (voice && currentVoiceSample(voice)) remoteVoiceCommand(session, voice);
     return;
   }
   if (held && cancelHandshake) {
@@ -1239,7 +1256,7 @@ async function startRemote(drive: boolean, automatic = false) {
       void locks.request("keepwork-bumi-remote", () => released).catch(() => {});
     }
     if (drive) text("remote-shield-voice", voiceCommands
-      ? `按住小米遥控器语音键，说一句指令后松开。可说${remoteVoiceExamples(snapshot, spokenGestures.keys())}。`
+      ? `启用遥控器语音设置中的机器人口令后，按住语音键说话，松开执行。可说${remoteVoiceExamples(snapshot, spokenGestures.keys())}。`
       : "此版本支持方向键。可以输入目标，只识别当前位置。");
     if (session.held === null) session.lastSample = Date.now();
     remoteNote = drive ? `${device} · 上、下键控制前后。` :
