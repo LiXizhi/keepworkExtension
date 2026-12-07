@@ -80,6 +80,22 @@ pub(super) fn frame(command: Command) -> Result<Vec<u8>, &'static str> {
         }
         Command::Volume { percent } if percent <= 100 => vec![0x32, percent],
         Command::Volume { .. } => return Err("音量必须在 0–100 之间。"),
+        Command::StopSpeak => {
+            return Err("停止说话（tts_stop）仅支持 Wi-Fi 连接，蓝牙没有对应操作码。")
+        }
+        Command::AudioList
+        | Command::PlayAudio { .. }
+        | Command::StopAudio
+        | Command::DeleteAudio { .. } => {
+            return Err("机器人本地音频管理与播放仅支持 Wi-Fi 连接（TCP 8888），蓝牙不支持。")
+        }
+        Command::XmlyPlay { .. }
+        | Command::XmlyPause
+        | Command::XmlyStop
+        | Command::XmlyNext
+        | Command::XmlyPrev => {
+            return Err("喜马拉雅故事播放控制仅支持 Wi-Fi 连接（TCP 8888），蓝牙不支持。")
+        }
     };
     let length = (inner.len() + 4) as u8;
     let mut bytes = vec![0x55, 0xaa, length];
@@ -117,6 +133,7 @@ pub(super) struct Description {
 
 pub(super) fn describe_write(bytes: &[u8]) -> Description {
     let opcode = bytes.get(3).copied();
+    let mut text = None;
     let summary = match bytes {
         [_, _, _, 0x13, 0, 0, 0, _] => "停止（零速度）".into(),
         [_, _, _, 0x13, vx, yaw, vy, _] => {
@@ -127,6 +144,12 @@ pub(super) fn describe_write(bytes: &[u8]) -> Description {
         }
         [_, _, _, 0x12, 1, _] => "请求行走模式".into(),
         [_, _, _, 0x12, 2, _] => "请求全身行走模式".into(),
+        [_, _, _, 0x16, payload @ .., _] => {
+            text = std::str::from_utf8(payload)
+                .ok()
+                .map(|s| s.chars().take(512).collect());
+            "文字说话（VOICE_TEXT 0x16）".into()
+        }
         [_, _, _, 0x17, _] => "开始示教录制".into(),
         [_, _, _, 0x18, _] => "停止示教录制".into(),
         [_, _, _, 0x19, ..] => "保存示教动作".into(),
@@ -135,12 +158,85 @@ pub(super) fn describe_write(bytes: &[u8]) -> Description {
         [_, _, _, 0x1b, id, _] => format!("删除示教动作 #{id}"),
         [_, _, _, 0x22, _] => "查询电量".into(),
         [_, _, _, 0x31, _] => "查询状态".into(),
+        [_, _, _, 0x32, percent, _] => format!("设置音量：{percent}%（SET_VOLUME 0x32）"),
+        [_, _, _, 0x32, _] => "设置音量（SET_VOLUME 0x32）".into(),
         _ => "蓝牙指令".into(),
     };
     Description {
         opcode,
         summary,
-        text: None,
+        text,
+    }
+}
+
+const VOICE_CONTROL_MAX_BYTES: usize = 64 * 1024;
+const VOICE_CONTROL_SLICE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Reassemble fragmented `DOUBAO_VOICE_CONTROL_RESULT` (0x55) BLE notifications
+/// into UTF-8 JSON payloads, matching NOETIX Run 3.2.2 `RobotVoiceControlHandler`.
+#[derive(Default)]
+pub(super) struct VoiceControlResultAssembler {
+    buffer: Vec<u8>,
+    in_session: bool,
+    last_index: Option<u8>,
+    last_slice_at: Option<Instant>,
+}
+
+impl VoiceControlResultAssembler {
+    fn reset(&mut self) {
+        self.buffer.clear();
+        self.in_session = false;
+        self.last_index = None;
+        self.last_slice_at = None;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn push(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+    ) -> Option<Result<serde_json::Value, String>> {
+        let [0x55, index, total, chunk @ ..] = frame_data(bytes)? else {
+            return None;
+        };
+        let (index, total) = (*index, *total);
+        if total == 0 || index >= total {
+            self.reset();
+            return Some(Err("收到无效的语音开关结果分片。".into()));
+        }
+        if index == 0 {
+            self.reset();
+            self.in_session = true;
+        } else {
+            let expected = self.last_index.and_then(|last| last.checked_add(1));
+            let timed_out = self
+                .last_slice_at
+                .is_some_and(|at| now.saturating_duration_since(at) > VOICE_CONTROL_SLICE_TIMEOUT);
+            if !self.in_session || expected != Some(index) || timed_out {
+                self.reset();
+                return None;
+            }
+        }
+        if self.buffer.len().saturating_add(chunk.len()) > VOICE_CONTROL_MAX_BYTES {
+            self.reset();
+            return Some(Err("语音开关结果响应超出容量上限。".into()));
+        }
+        self.buffer.extend_from_slice(chunk);
+        self.last_index = Some(index);
+        self.last_slice_at = Some(now);
+        if usize::from(index) + 1 < usize::from(total) {
+            return None;
+        }
+        let payload = std::mem::take(&mut self.buffer);
+        self.reset();
+        let text = match String::from_utf8(payload) {
+            Ok(text) => text,
+            Err(_) => return Some(Err("语音开关结果不是有效的 UTF-8 文本。".into())),
+        };
+        Some(
+            serde_json::from_str::<serde_json::Value>(text.trim())
+                .map_err(|_| "语音开关结果 JSON 解析失败。".to_owned()),
+        )
     }
 }
 
@@ -774,5 +870,68 @@ mod tests {
             vec![]
         );
         assert!(parse_teach_list("not-json").is_err());
+    }
+
+    #[test]
+    fn ble_rejects_wifi_only_audio_commands_and_describes_voice_and_volume_writes() {
+        for command in [
+            Command::StopSpeak,
+            Command::AudioList,
+            Command::PlayAudio {
+                filename: "demo.wav".into(),
+            },
+            Command::StopAudio,
+            Command::DeleteAudio {
+                filename: "demo.wav".into(),
+            },
+            Command::XmlyPlay {
+                track_id: "123".into(),
+                album_id: "456".into(),
+                sort: None,
+                current_time: 0,
+                track_title: "故事".into(),
+                duration: 60,
+            },
+            Command::XmlyPause,
+            Command::XmlyStop,
+            Command::XmlyNext,
+            Command::XmlyPrev,
+        ] {
+            let err = frame(command).unwrap_err();
+            assert!(err.contains("Wi-Fi"), "{err}");
+        }
+
+        let speak_desc = describe_write(
+            &frame(Command::Speak {
+                text: "你好".into(),
+            })
+            .unwrap(),
+        );
+        assert_eq!(speak_desc.opcode, Some(0x16));
+        assert!(speak_desc.summary.contains("0x16"));
+        assert_eq!(speak_desc.text.as_deref(), Some("你好"));
+
+        let vol_desc = describe_write(&frame(Command::Volume { percent: 75 }).unwrap());
+        assert_eq!(vol_desc.opcode, Some(0x32));
+        assert!(vol_desc.summary.contains("75%"));
+
+        // Reassemble fragmented DOUBAO_VOICE_CONTROL_RESULT (0x55).
+        let json = br#"{"enabled":true,"status":"ok"}"#;
+        let mid = json.len() / 2;
+        let make_voice = |index: u8, total: u8, chunk: &[u8]| {
+            let len = (chunk.len() + 7) as u8;
+            let mut f = vec![0x55, 0xaa, len, 0x55, index, total];
+            f.extend_from_slice(chunk);
+            f.push(len);
+            f
+        };
+        let now = Instant::now();
+        let mut asm = VoiceControlResultAssembler::default();
+        assert!(asm.push(&make_voice(0, 2, &json[..mid]), now).is_none());
+        let parsed = asm
+            .push(&make_voice(1, 2, &json[mid..]), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed["enabled"], true);
     }
 }

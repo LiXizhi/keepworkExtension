@@ -29,7 +29,7 @@
 - 设置 0–100% 音量；
 - 跟随桌面端深浅色主题。
 
-这个窗口通过蓝牙直接控制设备。打开窗口时不会自动连接。连接后的步态初始化只选择行走模式，移动需由用户发出操作指令。
+这个窗口通过蓝牙直接控制设备。打开窗口时不会自动连接 BLE；已保存的 Wi-Fi 目标会在后台自动发现并尝试重连。连接后的步态初始化只选择行走模式，移动需由用户发出操作指令，自动重连不会重放此前缓存的运动指令。
 
 ## 2. 实现结构
 
@@ -59,10 +59,13 @@ Bumi GATT 服务
 | `apps/aichat-rust/src/bumi-control.css` | 窗口布局及深浅色主题 |
 | `apps/aichat-rust/src-tauri/src/app/bumi.rs` | 窗口生命周期、请求模型、页面来源校验和快照 |
 | `apps/aichat-rust/src-tauri/src/app/bumi/bluetooth.rs` | 扫描、连接、GATT、分包写入、通知监听、窗口定向事件和停止保护 |
+| `apps/aichat-rust/src-tauri/src/app/bumi/bluetooth/wifi_auto.rs` | Wi-Fi 自动发现事件、目标匹配、后台重连调度与主动断开保护 |
 | `apps/aichat-rust/src-tauri/src/app/bumi/protocol.rs` | BLE 指令编码、帧封装和响应解析 |
 | `apps/aichat-rust/src-tauri/src/app/bumi/wifi_protocol.rs` | BLE Wi-Fi 配网（v1 明文 / v2 HKDF-SHA256 + AES-256-GCM）、UDP 9090 解析、TCP 8888 包络与 JSON 编解码 |
-| `apps/aichat-rust/src-tauri/src/app/bumi/wifi.rs` | Windows 当前 Wi-Fi 读取（Win32 WLAN API）、UDP 9090 被动发现、TCP 8888 客户端（15 秒超时看门狗、5 秒心跳、3×2 秒重连） |
-| `apps/aichat-rust/src/bumi-wifi.ts` | 控制台 Wi-Fi 配网与局域网连接面板（能力协商 `wifiControlVersion: 1`） |
+| `apps/aichat-rust/src-tauri/src/app/bumi/wifi.rs` | Windows 当前 Wi-Fi 读取（Win32 WLAN API）、按需 UDP 9090 扫描、TCP 8888 客户端（15 秒超时看门狗、5 秒心跳、3×2 秒连接重试） |
+| `apps/aichat-rust/src-tauri/src/app/bumi/wifi_discovery.rs` | 常驻 UDP 9090 被动发现、广播去重、15 秒在线超时和监听失败重试 |
+| `apps/aichat-rust/src-tauri/src/app/bumi/wifi_history.rs` | Wi-Fi 凭据与最后一次 Wi-Fi 连接目标的原子持久化 |
+| `apps/aichat-rust/src/bumi-wifi.ts` | 控制台 Wi-Fi 配网、局域网连接、在线状态与自动重连面板（能力协商 `wifiControlVersion: 1` / `wifiAutoDiscoveryVersion: 1`） |
 | `apps/aichat-rust/src-tauri/capabilities/bumi-control.json` | 仅授予 `bumi-control` 窗口本地 IPC 权限 |
 | `apps/aichat-rust/src-tauri/permissions/desktop-commands.toml` | `allow-bumi-control` 权限定义 |
 | `apps/aichat-rust/tests/bumi-control.test.cjs` | 菜单、ACL、打包、界面和安全约束回归测试 |
@@ -341,16 +344,56 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib live_bumi_first_connection
 
 为解决部分 Windows 蓝牙适配器 BLE 通知不稳定或缺失回包的问题，桌面端支持与 NOETIX Run 3.2.2 一致的三段式 Wi-Fi 控制链路，由快照字段 `wifiControlVersion: 1` 协商启用：
 
-1. **读取当前 Wi-Fi**：Windows 通过 Win32 `WlanQueryInterface`（`wlan_intf_opcode_current_connection`）读取当前已连接的 SSID 与 BSSID 并自动预填，也可手动输入。
-2. **BLE 配网（`0x1D`）**：连接目标 `NTX*` 设备的 GATT 服务后下发 Wi-Fi 凭据：
+1. **读取当前 Wi-Fi 与历史凭证**：Windows 通过 Win32 `WlanQueryInterface`（`wlan_intf_opcode_current_connection` / `wlan_intf_opcode_channel_number`）读取当前已连接的 SSID、BSSID 与频段并自动预填，也可手动输入。若 WinRT `NetworkOperatorTetheringManager` 报告本机移动热点为 `TetheringOperationalState::On`，则改为优先预填热点配置中的 SSID 和频段（快照以 `wifiInfo.isHotspot` 标识），未开启或读取失败时仍回退到当前连接的 Wi-Fi，再回退到最近的历史凭证；自动预填不会覆盖用户已手动修改的 SSID。用户提交配网时的 Wi-Fi 名称、密码与加密选项由 Rust 后端原子写入 `profile_dir/bumi-wifi-credentials.json`（最多保留最近 20 条，按 SSID 去重并按最近使用倒序排列），由快照字段 `wifiHistoryVersion: 1` 协商启用，供后续配网在下拉列表中直接选择复用或删除。
+2. **BLE 配网（`0x1D`）**：扫描时合并 `btleplug` 适配器缓存外设（避免高频 BLE 环境下 16 槽广播通道丢包导致漏检稀疏广播的 `NTX*` 机器人），GATT 连接对稀疏广播导致的瞬时 `NotConnected` 最多重试 3 次，Windows 端等待 WinRT `ControlLink` 开启 `Notify` CCCD 就绪后再下发 Wi-Fi 凭据：
    - 加密 v2（默认，密钥默认使用机器人 BLE 名称 / `ble_psk`）：`HKDF-SHA256(ikm=ble_psk, salt="noetix-bumi-ble-wifi-v2", info="aes-256-gcm wifi credentials", L=32)` + 12 字节随机 nonce + AAD `[0x1D, 0x02, ssidLen]` + `AES-256-GCM(ssid || pwd)`；
    - 明文 v1（取消勾选加密时）：`[0x1D, ssidLen, ssid..., pwd...]`；
    - 外层沿用 `55 AA <len> <inner...> <len>` 帧格式。配网期间 Windows 同步通过 WinRT `ControlLink` 开启 `Notify` CCCD 以监听 `NET_RESULT (0x24)` 和分片 `ROBOT_IP_RESULT (0x53)`，并每 4 秒轮询 `GET_NET_RESULT (0x1F)`。
-3. **局域网发现（UDP 9090 被动监听）**：配网期间及手动「扫描局域网」时绑定 `0.0.0.0:9090`（`SO_REUSEADDR`）被动接收机器人广播的 JSON（`name / host / perception_ip / motion_ip`），按 `perception_ip` 去重。即使 Windows BLE 通知未返回，机器人连入同一路由器后仍可通过 UDP 9090 自动拿到 IP。
+3. **局域网发现（UDP 9090 被动监听）**：Bumi 控制会话存活期间持续绑定 `0.0.0.0:9090`（`SO_REUSEADDR`）被动接收机器人广播的 JSON（`name / host / perception_ip / motion_ip`），按 `perception_ip` 去重；连续 15 秒未收到某设备广播后将其从在线列表移除。顶部徽章区分「Wi-Fi 在线 · 未连接」与「Wi-Fi 已连接」，Wi-Fi 面板显示监听、上线、离线和重连状态。正常情况下手动「扫描局域网」与配网等待复用同一发现服务；监听服务故障时回退到原有的独立 UDP 监听，并可输入 IP 手动连接。即使 Windows BLE 通知未返回，机器人连入同一路由器后仍可通过 UDP 9090 自动拿到 IP。监听失败时每 5 秒重试，快照以 `wifiAutoDiscoveryVersion: 1` 声明此能力。
 4. **控制通道（TCP 8888）**：断开临时 BLE 配网链路后连接 `perception_ip:8888`（最多重试 3 次、间隔 2 秒），按 20 字节包络协议 `BE BA FE CA EF BE AD DE | dataLen(4 LE) | msgType(4 LE) | UTF-8 JSON | dataLen(4 LE)` 收发指令，内置 15 秒无数据断线看门狗和 5 秒只读 `get_status` 保活（实测 Bumi 固件不对 `heartbeat` 回包，改用 `get_status` 保持链路活跃并同步状态）。成功建立 Wi-Fi 连接后自动关闭所有本机到 Bumi 的 BLE 连接（包括 Windows WinRT `GattDeviceService`/`BluetoothLEDevice` 的 `Close()` 与 `btleplug` 断连），并允许在已连接 BLE 时直接切换到 Wi-Fi。连接后复用全部既有控制能力（步态确认、摇杆/点动、常用动作、起身收纳、语音播报、音量、示教动作库、小米 RC003 遥控、课堂视觉与虚拟教室数字孪生）。
+
+**自动重连与主动断开语义**：
+
+- 每次手动或自动建立 Wi-Fi 连接后，将最后目标的广播名称与最近 IP 保存到 `profile_dir/bumi-wifi-credentials.json` 的 `lastRobot`；该文件原有 Wi-Fi 凭据保持兼容。直接 IP 连接且尚不知道广播名称时保存空名称，只按该 IP 匹配；已知名称时按名称精确匹配（忽略大小写），因此 DHCP 换 IP 后仍可重连，同时避免误连其他 Bumi。
+- 收到匹配目标的 UDP 广播后，原生后台任务通过同一连接互斥锁建立 TCP 8888；连接前再次核对窗口所有权、当前链路和目标，失败后等待 10 秒冷却，后续广播可再次触发。断线不会清除目标，机器人关机再开机回连 Wi-Fi 后无需重新配网或手动扫描。自动重连只执行新连接固有的步态初始化与只读查询，不恢复运动状态，也不重放未确认指令。
+- 桌面端会员状态变为可用时，若存在 `lastRobot`，会恢复隐藏 Bumi 控制会话并启动自动发现；没有历史目标时不会在后台擅自连接局域网设备。首次使用或需要显示其他机器人时，打开 Bumi 面板即可开始被动发现。
+- 用户主动「断开连接」「禁用自动重连」或成功改用 BLE 时，只清除 `lastRobot`，保留 Wi-Fi 凭据；自动重连进行中也可取消。窗口隐藏不清除目标，窗口真正销毁会停止其发现服务。
 
 现场实机测试入口（需在 Windows 接入同一 2.4GHz 路由器并准备一台 Bumi）：
 
 ```bash
 BUMI_WIFI_SSID="你的WiFi" BUMI_WIFI_PWD="你的密码" cargo test --manifest-path src-tauri/Cargo.toml --lib live_bumi_wifi_ble_provision_and_control -- --ignored --nocapture
 ```
+
+## 12. 机器人内置摄像头图传（TCP 8888 + UDP 8080）
+
+由快照字段 `robotCameraVersion: 1` 协商启用。通过离线核对 NOETIX Run 3.2.2（`libapp.so` Dart AOT 快照中 `ControlRobotController.openImgTrans`、`CameraRenderPage` 与 `VisionCmeraHelper`），Bumi 内置摄像头图传走的是 **TCP 8888 开关指令 + UDP 8080 原始图像帧**（而非 RTSP）：
+
+1. **前置条件**：机器人已通过 Wi-Fi TCP 8888 建立连接（具备已验证的 `perception_ip`）。
+2. **开启图传**：
+   - 在已建立的 TCP 8888 链路发送 `{"cmd":"start_image"}`（对应官方 `WifiCommand.imageStart` / `CommandNoetix2Util.startImage`）；
+   - 本机绑定 UDP `0.0.0.0:8080`（`SO_REUSEADDR`；若本机 8080 被占用则退回临时端口并提示用户）；
+   - 向 `<perception_ip>:8080` 发送原始 UTF-8 JSON `{"cmd":"start_stream"}`（无二进制包头）；
+   - 每 1 秒发送一次 UDP 心跳 `{"cmd":"heartbeat"}`（首帧未到达前按 2 秒间隔最多补发 2 次 `start_stream`）。
+3. **接收与展示**：
+   - 仅接收来源 IP 与当前机器人 `perception_ip` 一致的 UDP 数据报，通过魔数识别完整图像帧（JPEG / PNG / WebP），忽略非图像文本包，并经 `bumi_robot_camera` Tauri `Channel` 推给 `bumi-control` 窗口；
+   - 在「课堂摄像头与语音 → 摄像头」下拉列表中自动注册为 `Bumi 内置摄像头（<设备名>）`（`bumi-robot`），可直接用于实时预览、水平镜像、只识别、课堂视觉导航与 AIChat 主聊天授权查看；Wi-Fi 面板中也提供「查看内置摄像头」快捷入口。
+4. **关闭与清理**：
+   - 关闭预览、断开 Wi-Fi、链路掉线、关闭控制窗口或退出 Keepwork 时，向 `<perception_ip>:8080` 发送 `{"cmd":"stop_stream"}`，释放本地 UDP 端口，并在 TCP 8888 仍在线时发送 `{"cmd":"stop_image"}`。
+
+## 13. 机器人自带喇叭音频播放（NOETIX Run 3.2.2 音频逻辑）
+
+由快照字段 `robotAudioVersion: 1` 协商启用（旧宿主省略该字段时隐藏「机器人喇叭与音频播放」面板，保留原有基础音量与语音指令能力）。桌面端不代播音频，所有声音均由机器人自带喇叭播放，严格区分蓝牙（BLE）与 Wi-Fi（TCP 8888 `TXT = 0`）两条链路的能力边界：
+
+| 功能 | IPC `action` | Wi-Fi TCP 8888 JSON (`TXT = 0`) | BLE 帧 (`55 AA <len> ... <len>`) | 机器人回包 |
+| --- | --- | --- | --- | --- |
+| 文字说话（TTS） | `speak` | `{"cmd":"tts","data":{"text":"..."}}`（≤500 UTF-8 字节） | `0x16` (`VOICE_TEXT = 22`) + UTF-8（≤120 字节） | 无完成回执 |
+| 停止说话 | `stopSpeak` | `{"cmd":"tts_stop"}` | 无对应操作码（仅 Wi-Fi） | 无 |
+| 设置音量 | `volume` | `{"cmd":"set_volume","data":{"volume":0.0..1.0}}` | `0x32` (`SET_VOLUME = 50`) + `0..=100` 字节 | 不回读 |
+| 查询本地音频列表 | `audioList` | `{"cmd":"show_audio_list"}` | 仅 Wi-Fi | `audio_list` 字符串数组（通过 `bumi:audio` 与快照 `audioFiles` 同步） |
+| 播放本地音频 | `playAudio` | `{"cmd":"play_audio","data":{"filename":"..."}}` | 仅 Wi-Fi | 无（按文件名播放，不向喇叭推送原始 WAV 字节） |
+| 停止本地音频 | `stopAudio` | `{"cmd":"stop_play"}` | 仅 Wi-Fi | 无 |
+| 删除本地音频 | `deleteAudio` | `{"cmd":"delete_audio","data":{"filename":"..."}}` | 仅 Wi-Fi | 无（确认后删除并更新缓存列表） |
+| 喜马拉雅播放/控制 | `xmlyPlay` / `xmlyPause` / `xmlyStop` / `xmlyNext` / `xmlyPrev` | `xmly_play`（含 `trackId`/`albumId`/`sort`/`currentTime`/`trackTitle`/`duration`）、`xmly_pause`、`xmly_stop`、`xmly_next`、`xmly_prev` | 仅 Wi-Fi | `xmly_return`（TCP `TXT` 原包经 `bumi:audio` 定向投递至 `bumi-control`） |
+
+TCP 二进制消息类型 `WAV_BYTE = 1` 与 `VOICE = 5` 按官方接收行为保持忽略，仅解析 `TXT = 0` JSON 帧；同时兼容识别 `audio_upload_result`、`asr_text` 回包及 BLE `DOUBAO_VOICE_CONTROL_RESULT (0x55)` 分片回包重组。

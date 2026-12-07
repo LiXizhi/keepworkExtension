@@ -310,11 +310,25 @@ fn robot_name(device: &DeviceInformation) -> Option<String> {
 }
 
 pub(super) struct WinrtNotifyHandle {
+    ready_rx: Option<tokio::sync::oneshot::Receiver<bool>>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     done_rx: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl WinrtNotifyHandle {
+    /// Wait briefly for the WinRT listener thread to open the GATT notify
+    /// characteristic and write `Cccd::Notify` before sending provisioning frames.
+    pub(super) async fn wait_ready(&mut self) -> bool {
+        let Some(ready_rx) = self.ready_rx.take() else {
+            return false;
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), ready_rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
+    }
+
     /// Signal the WinRT listener thread to clear CCCD and `Close()` its
     /// `GattDeviceService` / `BluetoothLEDevice` handles, then wait briefly
     /// for release to finish before btleplug disconnects.
@@ -328,7 +342,8 @@ impl WinrtNotifyHandle {
 
 /// Open a WinRT Notify subscription on a dedicated thread so the `!Send`
 /// WinRT COM objects stay confined to one thread while forwarding packets
-/// over a `Send` channel. Call `handle.stop().await` to release WinRT handles.
+/// over a `Send` channel. Call `handle.wait_ready().await` before writing
+/// commands and `handle.stop().await` to release WinRT handles.
 pub(super) fn spawn_notify_listener(
     address: u64,
     service: uuid::Uuid,
@@ -338,6 +353,7 @@ pub(super) fn spawn_notify_listener(
     WinrtNotifyHandle,
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<bool>();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     std::thread::spawn(move || {
@@ -345,10 +361,12 @@ pub(super) fn spawn_notify_listener(
             .enable_all()
             .build()
         else {
+            let _ = ready_tx.send(false);
             let _ = done_tx.send(());
             return;
         };
         rt.block_on(async move {
+            let mut ready_tx = Some(ready_tx);
             if let Ok(mut link) = ControlLink::open(address, service, notify).await {
                 if link
                     .on_value(move |value| {
@@ -356,7 +374,10 @@ pub(super) fn spawn_notify_listener(
                     })
                     .is_ok()
                 {
-                    let _ = link.write_cccd(Some(Subscription::Notify)).await;
+                    let subscribed = link.write_cccd(Some(Subscription::Notify)).await.is_ok();
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(subscribed);
+                    }
                     let _ = stop_rx.await;
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_millis(800),
@@ -366,12 +387,16 @@ pub(super) fn spawn_notify_listener(
                 }
                 link.close();
             }
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(false);
+            }
             let _ = done_tx.send(());
         });
     });
     (
         rx,
         WinrtNotifyHandle {
+            ready_rx: Some(ready_rx),
             stop_tx: Some(stop_tx),
             done_rx,
         },

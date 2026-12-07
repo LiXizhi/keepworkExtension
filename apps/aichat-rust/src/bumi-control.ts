@@ -1,8 +1,8 @@
 import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
-import { bindSectionShortcuts, bindSpeech, bindStickHorizontal, bindVolume, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, remoteClassroomHelp, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
+import { bindSectionShortcuts, bindStickHorizontal, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, remoteClassroomHelp, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { createBumiVision } from "./bumi-vision";
+import { createBumiVision, ROBOT_CAMERA_ID } from "./bumi-vision";
 import { createEmbodiedController, defaultSceneConfidence, parseEmbodiedTask, usableMotionFrame, type CountedWalk, type EmbodiedTask, type EmbodiedDirection } from "./bumi-embodied";
 import { createChatHandoff, reportChat, isLiveChat, type ChatTask } from "./bumi-chat";
 import { confirmedGait, executeCountedWalk, executeForwardContinueWalk, requestedMode, verifyWalkIntent } from "./bumi-walk";
@@ -12,6 +12,7 @@ import { createBumiVoiceControl } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
 import { connectionHint, createBumiConnection } from "./bumi-connection";
 import { createBumiWifi } from "./bumi-wifi";
+import { createBumiAudio } from "./bumi-audio";
 import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
 import { MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
 
@@ -26,7 +27,8 @@ const moveButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[da
 bindSectionShortcuts();
 const pad = document.getElementById("direction-pad")!;
 const stick = document.getElementById("motion-stick") as HTMLButtonElement;
-const stickHorizontal = bindStickHorizontal(render);
+const stickHorizontal = bindStickHorizontal(updateRemoteLateralMode);
+let remoteLateralPending = false;
 let snapshot: Snapshot = { available: true, devices: [], connected: null, battery: null, status: null, moving: false, walkMode: false, listening: false };
 let pending = false;
 let motionBusy = false;
@@ -95,6 +97,7 @@ function onConnected() {
   const diagnosticStop = snapshot.remoteAutoRoute === true && remote && !remote.drive
     ? endRemote("机器人已连接，正在切换到遥控模式。", true) : undefined;
   resetConnectionMotion();
+  audio.reset();
   bluetoothLog.clear();
   return diagnosticStop;
 }
@@ -104,6 +107,7 @@ const connection = createBumiConnection({
   remoteDriving: () => remote?.drive === true,
   isLost: id => id === lostConnectionId,
   onConnected,
+  onStatus: () => wifi.syncConnection(),
   state: {
     get snapshot() { return snapshot; },
     get pending() { return pending; },
@@ -120,6 +124,10 @@ const wifi = createBumiWifi({
   confirmedWalk: () => confirmedGait(snapshot, "walk"),
   remoteDriving: () => remote?.drive === true,
   onConnected,
+  async openRobotCameraView() {
+    document.getElementById("vision-panel")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    await vision.openExternalCamera(ROBOT_CAMERA_ID);
+  },
   state: {
     get snapshot() { return snapshot; },
     get pending() { return pending; },
@@ -131,6 +139,8 @@ const wifi = createBumiWifi({
     get leaving() { return leaving; },
   },
 });
+const audio = createBumiAudio({ volume, speech, render, request,
+  state: { get snapshot() { return snapshot; }, get pending() { return pending; }, get disconnecting() { return disconnecting; }, get error() { return error; } } });
 const chatHandoff = createChatHandoff({
   connection: () => snapshot.connected && !disconnecting ? snapshot.connectionId ?? undefined : undefined,
   run: () => classroom,
@@ -540,7 +550,8 @@ function render() {
   stick.disabled = motionDisabled || (isMoving && !grip && !stickKey);
   const supportsLateral = snapshot.remoteMotionVersion === 1 || snapshot.remoteMotionVersion === 2;
   stickHorizontal.sync({ connected, supportsLateral, gaitSelected: gaitReady,
-    locked: motionDisabled || isMoving || motionBusy || stopQueued });
+    locked: motionDisabled || isMoving || motionBusy || stopQueued || remoteLateralPending ||
+      !!(remote && remoteSupportsLateralMode(remote) && (!remote.ready || remote.held !== "")) });
   for (const control of moveButtons) {
     control.disabled = motionDisabled || !!grip || !!stickKey;
     const direction = control.dataset.move!;
@@ -555,10 +566,7 @@ function render() {
     control.setAttribute("aria-pressed", String(active));
   }
   button("stop-move").disabled = !connected || unavailable;
-  volume.disabled = classroomBusy || pending || !connected || isMoving || teachBusy;
-  button("set-volume").disabled = classroomBusy || pending || !connected || isMoving || teachBusy;
-  speech.disabled = classroomBusy || pending || !connected || isMoving || teachBusy;
-  button("speak").disabled = classroomBusy || pending || !connected || isMoving || teachBusy || !speech.value.trim();
+  audio.render(classroomBusy || pending || !connected || isMoving || teachBusy);
   button("remote-toggle").hidden = !snapshot.available || snapshot.remoteMotionVersion !== 2 || supportsAutomaticRemote();
   button("remote-toggle").disabled = remote ? !remote.drive :
     snapshot.remoteMotionVersion !== 2 || (!mode && snapshot.remoteAutoRoute !== true) || controlsBusy || motionFailed;
@@ -581,7 +589,8 @@ function render() {
   const report = document.getElementById("remote-strafe-report")!;
   report.hidden = !remote?.strafeReport;
   text("remote-strafe-report", remote?.strafeReport ?? "");
-  text("remote-help", remote?.classroomKeys ? remoteClassroomHelp : "RC003 可用方向键移动，按住语音键说话，松开执行。");
+  const lateralRemote = !!remote && remoteSupportsLateralMode(remote) && stickHorizontal.lateral;
+  text("remote-help", remote?.classroomKeys ? remoteClassroomHelp(lateralRemote, remoteSupportsLateralMode(remote)) : "RC003 可用方向键移动，按住语音键说话，松开执行。");
   syncRemoteMenu("remote-action-menu", remote?.automatic ? remote.menuIndex : null,
     remote?.automatic ? remote.menuTeachActions : undefined);
   button("listen-toggle").disabled = classroomBusy || pending || !connected || isMoving || disconnecting;
@@ -591,7 +600,7 @@ function render() {
   text("error", error || (unavailable ? "Bumi 蓝牙控制目前支持 macOS 和 Windows 桌面版。" : ""));
   vision.refreshTarget();
   voiceInput.render();
-  renderRemoteShield(remoteStatus, remote, remotePaused, Boolean(classroom));
+  renderRemoteShield(remoteStatus, remote, remotePaused, Boolean(classroom), lateralRemote);
 }
 
 async function pumpMotion(refresh = false) {
@@ -960,7 +969,10 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
   }
   session.lastSample = sample.sampledAt;
   if (typeof sample.strafeReport === "string") session.strafeReport = sample.strafeReport;
-  session.strafe = session.menuSwitch && sample.strafe === true;
+  if (remoteSupportsLateralMode(session) && typeof sample.strafe === "boolean" && !remoteLateralPending) {
+    stickHorizontal.restore(sample.strafe);
+  }
+  session.strafe = (session.menuSwitch || remoteSupportsLateralMode(session)) && sample.strafe === true;
   const held = sample.keys.join("+");
   if (held === session.held && !(session.classroomKeys && session.drive)) return;
   const previous = session.held;
@@ -1056,7 +1068,9 @@ function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, pre
       if (sample.keys.includes("menu") && !previous?.split("+").includes("menu") && drivingHere(session)) {
         session.blocked ||= !singlePress;
         remoteNote = !singlePress ? "已请求停止移动。请松开全部按键。" :
-          session.menuIndex === null ? "动作菜单已关闭。" : "上下选择，按确认执行，再按菜单关闭。";
+          session.menuIndex === null ? (remoteSupportsLateralMode(session) && priorSelection === null
+            ? "短按菜单键切换转向或侧移，长按后松开打开动作菜单。" : "动作菜单已关闭。")
+          : "上下选择，按确认执行，再按菜单关闭。";
         stopRemoteGreeting();
         stopAllInput(true, "已按下菜单键，停止当前动作。", session, sample.menuStopped === true);
         render();
@@ -1147,7 +1161,7 @@ function watchRobotDisconnect() {
     stopQueued = false;
     resetStick();
     operation = wasWifi
-      ? "机器人 Wi-Fi 连接已断开，停止状态未知。请现场确认机器人已停稳。"
+      ? `机器人 Wi-Fi 连接已断开，停止状态未知。请现场确认机器人已停稳。${wifi.autoReconnectEnabled() ? "收到上线广播后将自动重连。" : ""}`
       : "机器人蓝牙连接已断开，停止状态未知。请现场确认机器人已停稳。";
     if (remote?.drive) endRemote(operation, snapshot.remoteAutoRoute === true);
     else if (remotePaused) {
@@ -1176,6 +1190,27 @@ function tryAutomaticRemote() {
       automaticRemoteTimer = window.setTimeout(tryAutomaticRemote, REMOTE_RETRY_MS);
     }
   });
+}
+
+function remoteSupportsLateralMode(session: RemoteSession) {
+  return session.nativeMotion && snapshot.remoteLateralModeVersion === 1;
+}
+
+function updateRemoteLateralMode(previous: boolean) {
+  const session = remote;
+  const lateral = stickHorizontal.lateral;
+  if (session?.ready && remoteSupportsLateralMode(session) && lateral !== previous) {
+    remoteLateralPending = true;
+    void invoke("bumi_remote_input", { enabled: true, captureId: session.id, lateral }).catch(cause => {
+      if (remote !== session) return;
+      stickHorizontal.restore(previous);
+      remoteNote = `无法切换遥控方向键模式：${String(cause)}`;
+    }).finally(() => {
+      remoteLateralPending = false;
+      render();
+    });
+  }
+  render();
 }
 
 async function startRemote(drive: boolean, automatic = false) {
@@ -1223,6 +1258,7 @@ async function startRemote(drive: boolean, automatic = false) {
       classroomKeys: classroomKeys || undefined,
       nativeStrafe: session.nativeStrafe || undefined,
       nativeMotion: session.nativeMotion || undefined,
+      lateral: remoteSupportsLateralMode(session) ? stickHorizontal.lateral : undefined,
       background: session.background || undefined,
       connectionId: drive ? session.connectionId ?? undefined : undefined,
     });
@@ -1988,9 +2024,6 @@ window.addEventListener("pagehide", () => {
   void wifi.cancel();
   stopAllInput();
 });
-bindVolume(volume, percent => void request({ operation: "send", command: { action: "volume", percent } }, commandLabels.volume));
-bindSpeech(speech, render, utterance => {
-  void request({ operation: "send", command: { action: "speak", text: utterance } }, commandLabels.speak);
-});
+audio.initialize();
 wifi.initialize();
 connection.initialize();

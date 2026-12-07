@@ -17,7 +17,6 @@ use tauri_plugin_dialog::DialogExt;
 #[cfg(test)]
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
-#[cfg(test)]
 use tokio::time::timeout;
 use tokio::time::{sleep_until, Instant};
 use tokio_tungstenite::tungstenite::Message;
@@ -32,6 +31,9 @@ const MAX_PLAYING: usize = 16_000 * 2 * 60 * 2;
 const ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_ALOUD_STOP_HISTORY: usize = 64;
+const READ_ALOUD_CHUNK_SAMPLES: usize = PCM_FRAME / 2 * 10;
+const READ_ALOUD_STREAM_IDLE: Duration = Duration::from_secs(30);
+const READ_ALOUD_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,6 +83,7 @@ pub(in crate::app) struct Session {
     pub(super) volume_request: Option<VolumeRequest>,
     pub(super) next_volume_request: u64,
     pub(super) read_aloud: Option<ReadAloudPlayback>,
+    read_aloud_stream: Option<ReadAloudStream>,
     stopped_read_aloud: VecDeque<uuid::Uuid>,
 }
 
@@ -89,6 +92,19 @@ pub(super) struct ReadAloudPlayback {
     pub(super) completed: oneshot::Sender<ReadAloudReply>,
     pub(super) failed: bool,
     input_sent: bool,
+}
+
+struct ReadAloudStream {
+    document: String,
+    input: mpsc::Sender<ReadAloudChunk>,
+    receipt: oneshot::Receiver<ReadAloudReply>,
+    samples: usize,
+    input_ended: bool,
+}
+
+struct ReadAloudChunk {
+    pcm: Vec<u8>,
+    sent: oneshot::Sender<()>,
 }
 
 pub(super) struct VolumeRequest {
@@ -111,6 +127,7 @@ impl Default for Session {
             volume_request: None,
             next_volume_request: 0,
             read_aloud: None,
+            read_aloud_stream: None,
             stopped_read_aloud: VecDeque::new(),
         }
     }
@@ -145,6 +162,16 @@ pub(in crate::app) enum ReadAloudRequest {
         session_id: String,
         samples: Vec<i16>,
     },
+    StreamStart {
+        session_id: String,
+    },
+    StreamChunk {
+        session_id: String,
+        samples: Vec<i16>,
+    },
+    StreamFinish {
+        session_id: String,
+    },
     Stop {
         session_id: String,
     },
@@ -164,6 +191,9 @@ pub(in crate::app) async fn bumi_box_read_aloud(
     let session_id = match &request {
         ReadAloudRequest::Status { session_id }
         | ReadAloudRequest::Play { session_id, .. }
+        | ReadAloudRequest::StreamStart { session_id }
+        | ReadAloudRequest::StreamChunk { session_id, .. }
+        | ReadAloudRequest::StreamFinish { session_id }
         | ReadAloudRequest::Stop { session_id } => session_id,
     };
     let session_id = uuid::Uuid::parse_str(session_id).map_err(|_| "朗读会话参数无效。")?;
@@ -172,12 +202,19 @@ pub(in crate::app) async fn bumi_box_read_aloud(
         intents.authenticate(&token)?;
         intents.bind_document(&document, &origin)?;
     }
-    if !matches!(request, ReadAloudRequest::Stop { .. }) {
+    if matches!(
+        request,
+        ReadAloudRequest::Status { .. }
+            | ReadAloudRequest::Play { .. }
+            | ReadAloudRequest::StreamStart { .. }
+    ) {
         state
             .membership
             .refresh(window.app_handle(), &state)
             .await
             .require()?;
+    }
+    if !matches!(request, ReadAloudRequest::Stop { .. }) {
         if !state
             .launch_intents
             .lock()
@@ -192,7 +229,12 @@ pub(in crate::app) async fn bumi_box_read_aloud(
             if let Err(error) = super::connect_for_read_aloud(control.inner()).await {
                 return Ok(read_aloud_reply("unavailable", error));
             }
-            if !state.launch_intents.lock().unwrap().current_document(&document, &origin) {
+            if !state
+                .launch_intents
+                .lock()
+                .unwrap()
+                .current_document(&document, &origin)
+            {
                 return Err("主聊天页面已切换。".into());
             }
             let link = control.box_link.lock().unwrap();
@@ -218,7 +260,81 @@ pub(in crate::app) async fn bumi_box_read_aloud(
         ReadAloudRequest::Play { samples, .. } => {
             play_read_aloud(control.inner(), session_id, samples).await
         }
+        ReadAloudRequest::StreamStart { .. } => {
+            start_read_aloud_stream(control.inner(), session_id, document)
+        }
+        ReadAloudRequest::StreamChunk { samples, .. } => {
+            send_read_aloud_chunk(control.inner(), session_id, &document, samples).await
+        }
+        ReadAloudRequest::StreamFinish { .. } => {
+            finish_read_aloud_stream(control.inner(), session_id, &document).await
+        }
     }
+}
+
+struct ReadAloudLease {
+    receipt: oneshot::Receiver<ReadAloudReply>,
+    cancelled: watch::Receiver<()>,
+    socket: Option<mpsc::Sender<Message>>,
+}
+
+enum ReadAloudStartError {
+    Rejected(ReadAloudReply),
+    Transport(String),
+}
+
+impl ReadAloudStartError {
+    fn into_reply(self) -> Result<ReadAloudReply, String> {
+        match self {
+            Self::Rejected(reply) => Ok(reply),
+            Self::Transport(error) => Err(error),
+        }
+    }
+}
+
+fn begin_read_aloud(
+    link: &mut super::Link,
+    session_id: uuid::Uuid,
+) -> Result<ReadAloudLease, ReadAloudStartError> {
+    if link.connected.is_none() || link.socket.is_none() {
+        return Err(ReadAloudStartError::Rejected(read_aloud_reply(
+            "unavailable",
+            link.disconnect_reason
+                .unwrap_or("请先在 Bumi 控制窗口连接视频语音盒子。"),
+        )));
+    }
+    if link.audio.stopped_read_aloud.contains(&session_id) {
+        return Err(ReadAloudStartError::Rejected(read_aloud_reply(
+            "stopped",
+            "朗读已停止。",
+        )));
+    }
+    if link.audio.phase != Phase::Idle || link.audio.read_aloud.is_some() {
+        return Err(ReadAloudStartError::Rejected(read_aloud_reply(
+            "unavailable",
+            "请先结束当前盒子音频操作。",
+        )));
+    }
+    link.audio
+        .send(&link.socket, operation_message("pcm_play_start", json!({})))
+        .map_err(ReadAloudStartError::Transport)?;
+    let (stop, cancelled) = watch::channel(());
+    let (completed, receipt) = oneshot::channel();
+    link.audio.operation = Some(stop);
+    link.audio.live_frames = 0;
+    link.audio.read_aloud = Some(ReadAloudPlayback {
+        id: session_id,
+        completed,
+        failed: false,
+        input_sent: false,
+    });
+    link.audio
+        .state(Phase::Playing, Some("机器人正在朗读…".into()));
+    Ok(ReadAloudLease {
+        receipt,
+        cancelled,
+        socket: link.socket.clone(),
+    })
 }
 
 async fn play_read_aloud(
@@ -227,39 +343,13 @@ async fn play_read_aloud(
     samples: Vec<i16>,
 ) -> Result<ReadAloudReply, String> {
     let pcm = pcm_bytes(samples, MAX_PLAYING / 2)?;
-    let (receipt, mut cancelled, socket) = {
-        let mut link = control.box_link.lock().unwrap();
-        if link.connected.is_none() || link.socket.is_none() {
-            return Ok(read_aloud_reply(
-                "unavailable",
-                link.disconnect_reason
-                    .unwrap_or("请先在 Bumi 控制窗口连接视频语音盒子。"),
-            ));
-        }
-        if link.audio.stopped_read_aloud.contains(&session_id) {
-            return Ok(read_aloud_reply("stopped", "朗读已停止。"));
-        }
-        if link.audio.phase != Phase::Idle || link.audio.read_aloud.is_some() {
-            return Ok(read_aloud_reply(
-                "unavailable",
-                "请先结束当前盒子音频操作。",
-            ));
-        }
-        link.audio
-            .send(&link.socket, operation_message("pcm_play_start", json!({})))?;
-        let (stop, cancelled) = watch::channel(());
-        let (completed, receipt) = oneshot::channel();
-        link.audio.operation = Some(stop);
-        link.audio.live_frames = 0;
-        link.audio.read_aloud = Some(ReadAloudPlayback {
-            id: session_id,
-            completed,
-            failed: false,
-            input_sent: false,
-        });
-        link.audio
-            .state(Phase::Playing, Some("机器人正在朗读…".into()));
-        (receipt, cancelled, link.socket.clone())
+    let ReadAloudLease {
+        receipt,
+        mut cancelled,
+        socket,
+    } = match begin_read_aloud(&mut control.box_link.lock().unwrap(), session_id) {
+        Ok(lease) => lease,
+        Err(error) => return error.into_reply(),
     };
     let worker = Arc::clone(control);
     tauri::async_runtime::spawn(async move {
@@ -270,6 +360,134 @@ async fn play_read_aloud(
         }
     });
     receipt.await.map_err(|_| "机器人朗读通道已关闭。".into())
+}
+
+fn start_read_aloud_stream(
+    control: &Arc<Control>,
+    session_id: uuid::Uuid,
+    document: String,
+) -> Result<ReadAloudReply, String> {
+    let (input, mut chunks) = mpsc::channel(1);
+    let (mut cancelled, socket) = {
+        let mut link = control.box_link.lock().unwrap();
+        let lease = match begin_read_aloud(&mut link, session_id) {
+            Ok(lease) => lease,
+            Err(error) => return error.into_reply(),
+        };
+        link.audio.read_aloud_stream = Some(ReadAloudStream {
+            document,
+            input,
+            receipt: lease.receipt,
+            samples: 0,
+            input_ended: false,
+        });
+        (lease.cancelled, lease.socket)
+    };
+    let worker = Arc::clone(control);
+    tauri::async_runtime::spawn(async move {
+        let outcome = play_read_aloud_stream(&worker, &socket, &mut chunks, &mut cancelled).await;
+        if let Err(error) = outcome {
+            stop_after_error(&worker, Some(&cancelled), error);
+        }
+    });
+    Ok(read_aloud_reply("ready", "机器人朗读已就绪。"))
+}
+
+fn owns_read_aloud_stream(link: &super::Link, session_id: uuid::Uuid, document: &str) -> bool {
+    link.audio
+        .read_aloud
+        .as_ref()
+        .is_some_and(|playback| playback.id == session_id)
+        && link
+            .audio
+            .read_aloud_stream
+            .as_ref()
+            .is_some_and(|stream| stream.document == document)
+}
+
+async fn send_read_aloud_chunk(
+    control: &Arc<Control>,
+    session_id: uuid::Uuid,
+    document: &str,
+    samples: Vec<i16>,
+) -> Result<ReadAloudReply, String> {
+    let length = samples.len();
+    let pcm = pcm_bytes(samples, READ_ALOUD_CHUNK_SAMPLES)?;
+    let (sent, delivered) = oneshot::channel();
+    {
+        let mut link = control.box_link.lock().unwrap();
+        if !owns_read_aloud_stream(&link, session_id, document) {
+            return Ok(read_aloud_reply("stopped", "当前没有匹配的机器人朗读。"));
+        }
+        let stream = link.audio.read_aloud_stream.as_mut().unwrap();
+        if stream.input_ended || stream.samples + length > MAX_PLAYING / 2 {
+            return Err("机器人朗读输入已结束或超过长度限制。".into());
+        }
+        stream
+            .input
+            .try_send(ReadAloudChunk { pcm, sent })
+            .map_err(|_| "机器人朗读音频通道暂时不可用。".to_string())?;
+        stream.samples += length;
+        stream.input_ended = length % (PCM_FRAME / 2) != 0;
+    }
+    match delivered.await {
+        Ok(()) => Ok(read_aloud_reply("ready", "朗读音频已发送。")),
+        Err(_) => Ok(read_aloud_reply("failed", "机器人朗读音频发送已中断。")),
+    }
+}
+
+async fn finish_read_aloud_stream(
+    control: &Arc<Control>,
+    session_id: uuid::Uuid,
+    document: &str,
+) -> Result<ReadAloudReply, String> {
+    let ReadAloudStream { input, receipt, .. } = {
+        let mut link = control.box_link.lock().unwrap();
+        if !owns_read_aloud_stream(&link, session_id, document) {
+            return Ok(read_aloud_reply("stopped", "当前没有匹配的机器人朗读。"));
+        }
+        if link
+            .audio
+            .read_aloud_stream
+            .as_ref()
+            .is_some_and(|stream| stream.samples == 0)
+        {
+            return Err("机器人朗读没有收到音频。".into());
+        }
+        link.audio.read_aloud_stream.take().unwrap()
+    };
+    drop(input);
+    receipt.await.map_err(|_| "机器人朗读通道已关闭。".into())
+}
+
+async fn play_read_aloud_stream(
+    control: &Arc<Control>,
+    socket: &Option<mpsc::Sender<Message>>,
+    chunks: &mut mpsc::Receiver<ReadAloudChunk>,
+    cancelled: &mut watch::Receiver<()>,
+) -> Result<(), String> {
+    let sender = socket.as_ref().ok_or("请先连接视频语音盒子。")?;
+    let mut index = 0;
+    loop {
+        let chunk = tokio::select! {
+            _ = cancelled.changed() => return Ok(()),
+            chunk = timeout(READ_ALOUD_STREAM_IDLE, chunks.recv()) =>
+                chunk.map_err(|_| "等待机器人朗读音频超时。")?,
+        };
+        let Some(chunk) = chunk else {
+            return complete_pcm_playback(control, socket, cancelled).await;
+        };
+        let sent = timeout(
+            READ_ALOUD_SEND_TIMEOUT,
+            send_playback_frames(control, sender, &chunk.pcm, cancelled, &mut index),
+        )
+        .await
+        .map_err(|_| "发送机器人朗读音频超时。")??;
+        if !sent {
+            return Ok(());
+        }
+        let _ = chunk.sent.send(());
+    }
 }
 
 fn stop_read_aloud(control: &Arc<Control>, id: Option<uuid::Uuid>) {
@@ -321,6 +539,7 @@ impl Session {
             ));
         }
         self.operation = None;
+        self.read_aloud_stream = None;
         self.deadline = None;
         self.pcm.clear();
         self.live_input = None;
@@ -407,20 +626,17 @@ fn stop_after_error(
     operation: Option<&watch::Receiver<()>>,
     message: String,
 ) {
-    let (op, socket) = {
-        let mut link = control.box_link.lock().unwrap();
-        if operation.is_some_and(|operation| !link.owns_audio(operation)) {
-            return;
-        }
-        let op = stop_operation(link.audio.phase);
-        if let Some(playback) = link.audio.read_aloud.as_mut() {
-            playback.failed = true;
-        }
-        link.audio.cancel(Some(message));
-        (op, link.socket.clone())
-    };
-    if let (Some(op), Some(socket)) = (op, socket) {
-        let _ = socket.try_send(Message::Text(operation_message(op, json!({})).to_string()));
+    let mut link = control.box_link.lock().unwrap();
+    if operation.is_some_and(|operation| !link.owns_audio(operation)) {
+        return;
+    }
+    let op = stop_operation(link.audio.phase);
+    if let Some(playback) = link.audio.read_aloud.as_mut() {
+        playback.failed = true;
+    }
+    link.audio.cancel(Some(message));
+    if let Some(op) = op {
+        let _ = link.audio.send(&link.socket, operation_message(op, json!({})));
     }
 }
 
@@ -978,28 +1194,50 @@ async fn play_file(
     cancelled: &mut watch::Receiver<()>,
 ) -> Result<(), String> {
     let sender = socket.as_ref().ok_or("请先连接视频语音盒子。")?;
+    if send_playback_frames(control, sender, &pcm, cancelled, &mut 0).await? {
+        complete_pcm_playback(control, socket, cancelled).await?;
+    }
+    Ok(())
+}
+
+async fn send_playback_frames(
+    control: &Arc<Control>,
+    sender: &mpsc::Sender<Message>,
+    pcm: &[u8],
+    cancelled: &mut watch::Receiver<()>,
+    index: &mut usize,
+) -> Result<bool, String> {
     let started = Instant::now();
-    for (index, frame) in pcm.chunks(PCM_FRAME).enumerate() {
+    for (offset, frame) in pcm.chunks(PCM_FRAME).enumerate() {
         if cancelled.has_changed().unwrap_or(true) {
-            return Ok(());
+            return Ok(false);
         }
         {
             let link = control.box_link.lock().unwrap();
             if !link.owns_audio(cancelled) {
-                return Ok(());
+                return Ok(false);
             }
         }
-        let message = Message::Binary(pack_frame(frame, index as u16, (index * 20) as u32, 0x06));
+        let message = Message::Binary(pack_frame(frame, *index as u16, (*index * 20) as u32, 0x06));
         tokio::select! {
-            _ = cancelled.changed() => return Ok(()),
+            _ = cancelled.changed() => return Ok(false),
             result = sender.send(message) =>
                 result.map_err(|_| "播放失败，请重新连接盒子。".to_string())?,
         }
+        *index += 1;
         tokio::select! {
-            _ = cancelled.changed() => return Ok(()),
-            _ = sleep_until(started + Duration::from_millis(((index + 1) * 20) as u64)) => {}
+            _ = cancelled.changed() => return Ok(false),
+            _ = sleep_until(started + Duration::from_millis(((offset + 1) * 20) as u64)) => {}
         }
     }
+    Ok(true)
+}
+
+async fn complete_pcm_playback(
+    control: &Arc<Control>,
+    socket: &Option<mpsc::Sender<Message>>,
+    cancelled: &mut watch::Receiver<()>,
+) -> Result<(), String> {
     let wait_for_receipt = {
         let mut link = control.box_link.lock().unwrap();
         if !link.owns_audio(cancelled) {
@@ -1354,6 +1592,119 @@ mod tests {
         let reply = play_read_aloud(&control, uuid::Uuid::new_v4(), samples).await.unwrap();
         control.box_link.lock().unwrap().disconnect();
         assert_eq!(reply.status, "completed", "{}", reply.message);
+    }
+
+    #[tokio::test]
+    async fn read_aloud_stream_sends_pcm_before_finish_and_waits_for_box_receipt() {
+        let control = Arc::new(Control::default());
+        let (socket, mut frames) = mpsc::channel(8);
+        {
+            let mut link = control.box_link.lock().unwrap();
+            link.connected = Some(super::super::Device::default());
+            link.socket = Some(socket);
+        }
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            start_read_aloud_stream(&control, id, "owner".into())
+                .unwrap()
+                .status,
+            "ready"
+        );
+        assert!(
+            matches!(frames.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_start"))
+        );
+        assert_eq!(
+            send_read_aloud_chunk(&control, id, "other", vec![0; 320])
+                .await
+                .unwrap()
+                .status,
+            "stopped"
+        );
+
+        for (sequence, length) in [(0_u16, 320), (1, 12)] {
+            assert_eq!(
+                send_read_aloud_chunk(&control, id, "owner", vec![-1; length])
+                    .await
+                    .unwrap()
+                    .status,
+                "ready"
+            );
+            let Message::Binary(frame) = frames.try_recv().unwrap() else {
+                panic!("missing PCM before stream finish");
+            };
+            assert_eq!(
+                frame,
+                pack_frame(
+                    &vec![255; length * 2],
+                    sequence,
+                    u32::from(sequence) * 20,
+                    0x06
+                )
+            );
+        }
+        assert!(send_read_aloud_chunk(&control, id, "owner", vec![0; 320])
+            .await
+            .is_err());
+        assert!(frames.try_recv().is_err());
+
+        let worker = Arc::clone(&control);
+        let finished =
+            tokio::spawn(async move { finish_read_aloud_stream(&worker, id, "owner").await });
+        assert!(
+            matches!(timeout(Duration::from_secs(1), frames.recv()).await.unwrap(), Some(Message::Text(message)) if message.contains("pcm_play_stop"))
+        );
+        assert!(!finished.is_finished());
+        received(&control, json!({"t":"audio","op":"pcm_play_stop"}));
+        assert_eq!(
+            timeout(Duration::from_secs(1), finished)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
+        assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
+    }
+
+    #[tokio::test]
+    async fn read_aloud_stream_stop_releases_the_lease_and_rejects_late_input() {
+        let control = Arc::new(Control::default());
+        let (socket, mut frames) = mpsc::channel(8);
+        {
+            let mut link = control.box_link.lock().unwrap();
+            link.connected = Some(super::super::Device::default());
+            link.socket = Some(socket);
+        }
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            start_read_aloud_stream(&control, id, "owner".into())
+                .unwrap()
+                .status,
+            "ready"
+        );
+        assert!(
+            matches!(frames.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_start"))
+        );
+        stop_read_aloud(&control, Some(id));
+        assert!(
+            matches!(frames.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_stop"))
+        );
+        assert_eq!(
+            send_read_aloud_chunk(&control, id, "owner", vec![0; 320])
+                .await
+                .unwrap()
+                .status,
+            "stopped"
+        );
+        assert_eq!(
+            start_read_aloud_stream(&control, id, "owner".into())
+                .unwrap()
+                .status,
+            "stopped"
+        );
+        assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
+        assert!(frames.try_recv().is_err());
     }
 
     #[tokio::test]

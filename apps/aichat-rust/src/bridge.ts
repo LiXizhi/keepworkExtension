@@ -91,7 +91,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     petStreamingSpeechVersion: 1,
     ...(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "darwin" ? { remoteNarrationPauseVersion: 1 as const } : {}),
     startupSignIn: true,
-    ...(launchEnabled && ["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { desktopScreenshotVersion: 1 as const, bumiClassroomVersion: 1 as const, bumiBoxReadAloudVersion: 1 as const, bumiCountedWalkVersion: 1 as const, bumiWalkIntentVersion: 1 as const } : {}),
+    ...(launchEnabled && ["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { desktopScreenshotVersion: 1 as const, bumiClassroomVersion: 1 as const, bumiBoxReadAloudVersion: 1 as const, bumiBoxReadAloudStreamVersion: 1 as const, bumiCountedWalkVersion: 1 as const, bumiWalkIntentVersion: 1 as const } : {}),
     ...(launchEnabled && window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "darwin" ? { petCameraPresentationVersion: 1 as const } : {}),
     ...(launchEnabled ? { launchIntents: true as const, petApprovalRevealVersion: 1 as const, petApprovalReturnVersion: 1 as const } : {}),
     ...(["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { browserSurfaceVersion: 1 as const, remoteDialogueVersion: 1 as const, remotePhoneVersion: 1 as const, remotePhoneCaptionVersion: 1 as const, remotePhoneActivityVersion: 1 as const } : {}),

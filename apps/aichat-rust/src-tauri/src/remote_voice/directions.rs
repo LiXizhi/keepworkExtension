@@ -163,6 +163,9 @@ enum Horizontal {
 #[derive(Clone)]
 struct ClassroomKeys {
     horizontal: Option<Horizontal>,
+    lateral: bool,
+    menu_changes_lateral: bool,
+    menu_pressed: Option<Instant>,
     menu_index: Option<usize>,
     teach_actions: Option<Arc<[TeachAction]>>,
     strafe_duration: Duration,
@@ -173,7 +176,23 @@ impl ClassroomKeys {
         use Horizontal::*;
         if conflicted {
             self.horizontal = None;
+            self.menu_pressed = None;
             return;
+        }
+        if self.menu_changes_lateral && key == Some("menu") && self.menu_index.is_none() {
+            self.menu_pressed = Some(now);
+            self.horizontal = None;
+            return;
+        }
+        if let Some(pressed) = self.menu_pressed.take() {
+            if key.is_none() {
+                if now.duration_since(pressed) >= Duration::from_millis(600) {
+                    self.menu_index = Some(0);
+                } else {
+                    self.lateral = !self.lateral;
+                    self.teach_actions = None;
+                }
+            }
         }
         match key {
             Some("menu") => self.menu_index = self.menu_index.is_none().then_some(0),
@@ -193,6 +212,7 @@ impl ClassroomKeys {
         } else {
             self.teach_actions = None;
             match (key, self.horizontal) {
+                _ if self.lateral => None,
                 (Some("left"), Some(Tapped(Side::Left, start))) if now <= start + DOUBLE_PRESS => {
                     Some(Strafe(Side::Left, now))
                 }
@@ -219,6 +239,8 @@ impl ClassroomKeys {
         match (key, self.horizontal) {
             (Some("up"), _) => Some(Motion::Forward),
             (Some("down"), _) => Some(Motion::Backward),
+            (Some("left"), _) if self.lateral => Some(Motion::StrafeLeft),
+            (Some("right"), _) if self.lateral => Some(Motion::StrafeRight),
             (_, Some(Horizontal::Pressed(side, at))) if now >= at + TURN_HOLD => {
                 Some(side.motion(false))
             }
@@ -272,6 +294,9 @@ impl Directions {
             background,
             classroom: classroom_keys.then(|| ClassroomKeys {
                 horizontal: None,
+                lateral: false,
+                menu_changes_lateral: false,
+                menu_pressed: None,
                 menu_index: None,
                 teach_actions: None,
                 strafe_duration: if simulation {
@@ -325,6 +350,21 @@ impl Directions {
             && !matches!(direction, "menu" | "ok" | "back")
     }
 
+    fn set_lateral(&mut self, lateral: bool) -> bool {
+        let Some(classroom) = &mut self.classroom else {
+            return false;
+        };
+        if classroom.lateral == lateral {
+            return false;
+        }
+        classroom.lateral = lateral;
+        classroom.horizontal = None;
+        // A mode change must not reinterpret a key that is already held.
+        self.conflicted |= !self.keys.is_empty();
+        self.revision += 1;
+        true
+    }
+
     pub(crate) fn motion_at(&self, now: Instant) -> Option<Motion> {
         if self.revoked || self.conflicted {
             return None;
@@ -344,6 +384,11 @@ impl Directions {
         };
         let motion = side.motion(true);
         (self.motion_at(now) == Some(motion)).then_some(StrafePulse { motion, started })
+    }
+
+    pub(crate) fn lateral_mode(&self) -> Option<bool> {
+        let classroom = self.classroom.as_ref()?;
+        classroom.menu_changes_lateral.then_some(classroom.lateral)
     }
 
     pub(crate) fn menu_index(&self) -> Option<usize> {
@@ -377,8 +422,21 @@ impl Feeds {
         let mut menu_owned = false;
         // Paired feeds must interpret the same buttons as the same actions.
         let simulator = self.simulator.upgrade();
+        let paired_mode = self
+            .robot
+            .upgrade()
+            .is_some_and(|robot| robot.state.lock().unwrap().lateral_mode().is_some());
         for feed in self.live() {
             let mut state = feed.state.lock().unwrap();
+            if state.simulation {
+                if let Some(classroom) = &mut state.classroom {
+                    if !paired_mode && classroom.menu_changes_lateral {
+                        classroom.lateral = false;
+                        classroom.menu_pressed = None;
+                    }
+                    classroom.menu_changes_lateral = paired_mode;
+                }
+            }
             if simulator.is_none() && keys == ["menu"] && state.keys.is_empty() {
                 if let Some(classroom) = state
                     .classroom
@@ -498,17 +556,19 @@ impl DirectionReader {
         simulation: bool,
         classroom_keys: bool,
         background: bool,
+        lateral: Option<bool>,
         link: Option<BumiLink>,
     ) -> Result<(Self, Edges, Directions), String> {
         let listener = shared_listener().map_err(|error| format!("无法读取遥控方向键。{error}"))?;
         let (sender, edges) = broadcast::channel(32);
+        let mut state =
+            Directions::for_capture(menu_switch, simulation, classroom_keys, background);
+        if let (Some(classroom), Some(lateral)) = (&mut state.classroom, lateral) {
+            classroom.menu_changes_lateral = true;
+            classroom.lateral = lateral;
+        }
         let feed = Arc::new(Feed {
-            state: Mutex::new(Directions::for_capture(
-                menu_switch,
-                simulation,
-                classroom_keys,
-                background,
-            )),
+            state: Mutex::new(state),
             sender,
             link,
         });
@@ -552,6 +612,17 @@ impl DirectionReader {
             edges,
             state,
         ))
+    }
+
+    pub(crate) fn set_lateral(&self, lateral: bool) -> Result<(), String> {
+        let mut state = self.feed.state.lock().unwrap();
+        if state.revoked {
+            return Err("遥控器按键来源已变化，请重新启用。".into());
+        }
+        if state.set_lateral(lateral) {
+            let _ = self.feed.sender.send((Instant::now(), state.clone()));
+        }
+        Ok(())
     }
 
     pub(crate) fn state(&self) -> Result<Directions, String> {
@@ -950,6 +1021,79 @@ mod tests {
         assert_eq!(state.motion_at(at(619)), Some(Motion::StrafeRight));
         assert_eq!(state.next_motion_deadline(at(619)), Some(at(620)));
         assert_eq!(state.motion_at(at(620)), None);
+    }
+
+    #[test]
+    fn menu_click_switches_lateral_and_hold_opens_actions() {
+        let mut state = classroom_keys();
+        state.classroom.as_mut().unwrap().menu_changes_lateral = true;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        state.update_at(&["menu".into()], at(0));
+        state.update_at(&[], at(100));
+        assert_eq!(state.lateral_mode(), Some(true));
+        assert_eq!(state.menu_index(), None);
+        for (key, motion, ms) in [
+            ("left", Motion::StrafeLeft, 120),
+            ("right", Motion::StrafeRight, 240),
+        ] {
+            state.update_at(&[key.into()], at(ms));
+            assert_eq!(state.motion_at(at(ms)), Some(motion));
+            state.update_at(&[], at(ms + 50));
+            assert_eq!(state.motion_at(at(ms + 50)), None);
+        }
+        state.update_at(&["menu".into()], at(300));
+        state.update_at(&[], at(400));
+        assert_eq!(state.lateral_mode(), Some(false));
+        state.update_at(&["menu".into()], at(500));
+        state.update_at(&[], at(1150));
+        assert_eq!(state.menu_index(), Some(0));
+        assert_eq!(state.lateral_mode(), Some(false));
+    }
+
+    #[test]
+    fn switched_lateral_mode_uses_fresh_single_keys_until_release() {
+        let mut state = classroom_keys();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        state.update_at(&["left".into()], at(0));
+        assert!(state.set_lateral(true));
+        assert_eq!(
+            state.motion_at(at(300)),
+            None,
+            "the old held key stays blocked"
+        );
+        state.update_at(&[], at(310));
+
+        for (key, motion, ms) in [
+            ("left", Motion::StrafeLeft, 320),
+            ("right", Motion::StrafeRight, 420),
+        ] {
+            state.update_at(&[key.into()], at(ms));
+            assert_eq!(state.motion_at(at(ms)), Some(motion));
+            assert_eq!(state.strafe_pulse(at(ms)), None);
+            state.update_at(&[], at(ms + 40));
+            assert_eq!(state.motion_at(at(ms + 40)), None);
+        }
+
+        state.update_at(&["menu".into()], at(500));
+        state.update_at(&[], at(510));
+        state.update_at(&["left".into()], at(520));
+        assert_eq!(
+            state.motion_at(at(520)),
+            None,
+            "the action menu owns the key"
+        );
+        state.update_at(&[], at(530));
+        state.update_at(&["menu".into()], at(540));
+        state.update_at(&[], at(550));
+        assert!(state.set_lateral(false));
+        state.update_at(&["right".into()], at(560));
+        assert_eq!(state.motion_at(at(560)), None);
+        assert_eq!(
+            state.motion_at(at(560) + TURN_HOLD),
+            Some(Motion::TurnRight)
+        );
     }
 
     #[test]

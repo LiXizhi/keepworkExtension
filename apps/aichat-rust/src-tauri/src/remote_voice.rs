@@ -802,7 +802,6 @@ impl RemoteVoice {
             return Ok(());
         }
         inner.automatic.explicit_start();
-        // The titlebar selection applies to this session. Preferences are edited in settings.
         let result = self.launch_locked(inner, config, !toolbar, toolbar);
         if result.is_err() {
             inner.automatic.block();
@@ -1299,6 +1298,35 @@ impl RemoteVoice {
         let _ = inner.buttons.start();
         inner.buttons.set_demo_mode(self.demo_mode.borrow().active);
         Ok(())
+    }
+    fn complete_connection(&self, generation: u64, device: &str, idle: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        if !Self::session_current(&inner, generation) {
+            return;
+        }
+        if idle {
+            inner.snapshot.state = "ready".into();
+            inner.snapshot.error.clear();
+        }
+        if inner.snapshot.config.device == device {
+            return;
+        }
+        let mut config = inner.snapshot.config.clone();
+        config.device = device.to_owned();
+        match atomic_json_write(&self.config_path, &config) {
+            Ok(()) => {
+                if let Some(session) = &mut inner.session_config {
+                    session.device.clone_from(&config.device);
+                }
+                inner.snapshot.config = config;
+            }
+            Err(error) => {
+                inner.snapshot.error = format!("遥控器已连接，但保存设备失败：{error}")
+                    .chars()
+                    .take(500)
+                    .collect();
+            }
+        }
     }
     fn disarm(&self, generation: u64) {
         let inner = self.inner.lock().unwrap();

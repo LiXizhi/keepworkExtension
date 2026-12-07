@@ -30,23 +30,92 @@ use tokio::time::{sleep, timeout, Instant};
 pub(super) struct CurrentWifiInfo {
     pub(super) available: bool,
     pub(super) connected: bool,
+    pub(super) is_hotspot: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ssid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) bssid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) band: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) note: Option<String>,
 }
 
 #[cfg(windows)]
 pub(super) fn current_wifi_info() -> CurrentWifiInfo {
+    preferred_wifi_info(shared_hotspot_info, connected_wifi_info)
+}
+
+#[cfg(windows)]
+fn preferred_wifi_info(
+    hotspot: impl FnOnce() -> Option<CurrentWifiInfo>,
+    connected: impl FnOnce() -> CurrentWifiInfo,
+) -> CurrentWifiInfo {
+    hotspot().unwrap_or_else(connected)
+}
+
+#[cfg(windows)]
+fn shared_hotspot_info() -> Option<CurrentWifiInfo> {
+    use windows::Networking::{
+        Connectivity::{ConnectionProfile, NetworkInformation},
+        NetworkOperators::{
+            NetworkOperatorTetheringManager, TetheringOperationalState, TetheringWiFiBand,
+        },
+    };
+
+    let read_hotspot = |profile: ConnectionProfile| {
+        let manager = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile).ok()?;
+        if manager.TetheringOperationalState().ok()? != TetheringOperationalState::On {
+            return None;
+        }
+        manager.GetCurrentAccessPointConfiguration().ok()
+    };
+    let configuration = NetworkInformation::GetInternetConnectionProfile()
+        .ok()
+        .and_then(read_hotspot)
+        .or_else(|| {
+            NetworkInformation::GetConnectionProfiles()
+                .ok()?
+                .into_iter()
+                .find_map(read_hotspot)
+        })?;
+    let ssid = configuration.Ssid().ok()?.to_string();
+    let ssid = ssid.trim();
+    if ssid.is_empty() {
+        return None;
+    }
+    let band = configuration.Band().ok().and_then(|band| {
+        if band == TetheringWiFiBand::TwoPointFourGigahertz {
+            Some("2.4GHz".to_owned())
+        } else if band == TetheringWiFiBand::FiveGigahertz {
+            Some("5GHz".to_owned())
+        } else if band == TetheringWiFiBand::SixGigahertz {
+            Some("6GHz".to_owned())
+        } else {
+            None
+        }
+    });
+    Some(CurrentWifiInfo {
+        available: true,
+        connected: true,
+        is_hotspot: true,
+        ssid: Some(ssid.to_owned()),
+        bssid: None,
+        band,
+        note: None,
+    })
+}
+
+#[cfg(windows)]
+fn connected_wifi_info() -> CurrentWifiInfo {
     use std::{ptr, slice};
     use windows_sys::Win32::{
         Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE},
         NetworkManagement::WiFi::{
-            wlan_interface_state_connected, wlan_intf_opcode_current_connection, WlanCloseHandle,
-            WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
-            WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
+            wlan_interface_state_connected, wlan_intf_opcode_channel_number,
+            wlan_intf_opcode_current_connection, WlanCloseHandle, WlanEnumInterfaces,
+            WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, WLAN_CONNECTION_ATTRIBUTES,
+            WLAN_INTERFACE_INFO_LIST,
         },
     };
 
@@ -63,8 +132,10 @@ pub(super) fn current_wifi_info() -> CurrentWifiInfo {
         return CurrentWifiInfo {
             available: false,
             connected: false,
+            is_hotspot: false,
             ssid: None,
             bssid: None,
+            band: None,
             note: Some("未检测到可用的 Windows Wi-Fi 服务，请手动输入 Wi-Fi 名称。".into()),
         };
     }
@@ -80,8 +151,10 @@ pub(super) fn current_wifi_info() -> CurrentWifiInfo {
         return CurrentWifiInfo {
             available: false,
             connected: false,
+            is_hotspot: false,
             ssid: None,
             bssid: None,
+            band: None,
             note: Some(note.into()),
         };
     }
@@ -91,8 +164,10 @@ pub(super) fn current_wifi_info() -> CurrentWifiInfo {
     let mut result = CurrentWifiInfo {
         available: !interfaces.is_empty(),
         connected: false,
+        is_hotspot: false,
         ssid: None,
         bssid: None,
+        band: None,
         note: if interfaces.is_empty() {
             Some("未检测到无线网卡，可手动输入同一路由器的 Wi-Fi 名称。".into())
         } else {
@@ -132,11 +207,43 @@ pub(super) fn current_wifi_info() -> CurrentWifiInfo {
                 .join(":");
             unsafe { WlanFreeMemory(raw_data) };
             if !ssid.is_empty() && !ssid.eq_ignore_ascii_case("<unknown ssid>") {
+                let mut ch_size = 0u32;
+                let mut ch_raw: *mut core::ffi::c_void = ptr::null_mut();
+                let mut ch_opcode_type = 0i32;
+                let band = if unsafe {
+                    WlanQueryInterface(
+                        handle.0,
+                        &iface.InterfaceGuid,
+                        wlan_intf_opcode_channel_number,
+                        ptr::null(),
+                        &mut ch_size,
+                        &mut ch_raw,
+                        &mut ch_opcode_type,
+                    )
+                } == ERROR_SUCCESS
+                    && !ch_raw.is_null()
+                    && ch_size as usize >= std::mem::size_of::<u32>()
+                {
+                    let channel = unsafe { *(ch_raw as *const u32) };
+                    unsafe { WlanFreeMemory(ch_raw) };
+                    match channel {
+                        1..=14 => Some("2.4GHz".to_owned()),
+                        15..=u32::MAX => Some("5GHz".to_owned()),
+                        0 => None,
+                    }
+                } else {
+                    if !ch_raw.is_null() {
+                        unsafe { WlanFreeMemory(ch_raw) };
+                    }
+                    None
+                };
                 result = CurrentWifiInfo {
                     available: true,
                     connected: true,
+                    is_hotspot: false,
                     ssid: Some(ssid),
                     bssid: Some(bssid),
+                    band,
                     note: None,
                 };
                 break;
@@ -152,8 +259,10 @@ pub(super) fn current_wifi_info() -> CurrentWifiInfo {
     CurrentWifiInfo {
         available: true,
         connected: false,
+        is_hotspot: false,
         ssid: None,
         bssid: None,
+        band: None,
         note: Some("请输入电脑和机器人共用的 2.4GHz Wi-Fi 名称和密码。".into()),
     }
 }
@@ -162,7 +271,7 @@ pub(super) fn on_wifi_connected(app: &AppHandle) {
     crate::app::pet_host::set_pet_appearance(app, "bumi");
 }
 
-fn bind_udp_listener(port: u16) -> Result<UdpSocket, String> {
+pub(super) fn bind_udp_listener(port: u16) -> Result<UdpSocket, String> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| format!("创建 UDP 监听套接字失败（{e}）"))?;
     socket
@@ -179,7 +288,7 @@ fn bind_udp_listener(port: u16) -> Result<UdpSocket, String> {
     UdpSocket::from_std(std_socket).map_err(|e| format!("初始化异步 UDP 监听失败（{e}）"))
 }
 
-fn matches_robot_name(name: &str, expected: Option<&str>) -> bool {
+pub(super) fn matches_robot_name(name: &str, expected: Option<&str>) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return false;
@@ -274,6 +383,43 @@ pub(super) async fn wait_for_udp_robot(
 pub(super) struct IncomingTcpMessage {
     pub(super) msg_type: u32,
     pub(super) payload: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub(super) struct TcpSender {
+    writer: Arc<Mutex<OwnedWriteHalf>>,
+    link_lost: Arc<AtomicBool>,
+}
+
+impl TcpSender {
+    pub(super) async fn send_json(
+        &self,
+        json: &serde_json::Value,
+        monitor: Option<&AppHandle>,
+    ) -> Result<(), String> {
+        if self.link_lost.load(Ordering::Acquire) {
+            return Err("Bumi Wi-Fi 连接已断开，请重新连接。".into());
+        }
+        let (packet, text) = encode_tcp_json(json)?;
+        let write_result = timeout(Duration::from_secs(3), async {
+            let mut guard = self.writer.lock().await;
+            guard.write_all(&packet).await
+        })
+        .await;
+        match write_result {
+            Ok(Ok(())) => {
+                if let Some(app) = monitor {
+                    emit_wifi_frame(app, "tx", &packet, describe_tcp_tx(&text));
+                }
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                self.link_lost.store(true, Ordering::Release);
+                Err(format!("发送 Wi-Fi 指令失败（{err}）"))
+            }
+            Err(_) => Err("发送 Wi-Fi 指令超时，请检查网络连接。".into()),
+        }
+    }
 }
 
 pub(super) struct TcpLink {
@@ -402,11 +548,62 @@ impl TcpLink {
                         last_rx = Instant::now();
                         if frame.msg_type == TCP_MSG_TYPE_TXT {
                             if let Ok(text) = std::str::from_utf8(&frame.payload) {
-                                if let Some(TcpEvent::Reading(reading)) = parse_tcp_json(text) {
-                                    readings_tx.send_modify(|state| match reading {
-                                        Reading::Battery(v) => state.set_battery(v),
-                                        Reading::Status(v) => state.set_status(v),
-                                    });
+                                match parse_tcp_json(text) {
+                                    Some(TcpEvent::Reading(reading)) => {
+                                        readings_tx.send_modify(|state| match reading {
+                                            Reading::Battery(v) => state.set_battery(v),
+                                            Reading::Status(v) => state.set_status(v),
+                                        });
+                                    }
+                                    Some(TcpEvent::AudioList(files)) => {
+                                        if let Some(app) = reader_monitor_app.as_ref() {
+                                            let _ = app.emit_to(
+                                                super::LABEL,
+                                                "bumi:audio",
+                                                serde_json::json!({
+                                                    "kind": "audio_list",
+                                                    "files": files,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    Some(TcpEvent::AudioUploadResult(payload)) => {
+                                        if let Some(app) = reader_monitor_app.as_ref() {
+                                            let _ = app.emit_to(
+                                                super::LABEL,
+                                                "bumi:audio",
+                                                serde_json::json!({
+                                                    "kind": "audio_upload_result",
+                                                    "payload": payload,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    Some(TcpEvent::XmlyReturn(payload)) => {
+                                        if let Some(app) = reader_monitor_app.as_ref() {
+                                            let _ = app.emit_to(
+                                                super::LABEL,
+                                                "bumi:audio",
+                                                serde_json::json!({
+                                                    "kind": "xmly_return",
+                                                    "payload": payload,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    Some(TcpEvent::AsrText(asr_text)) => {
+                                        if let Some(app) = reader_monitor_app.as_ref() {
+                                            let _ = app.emit_to(
+                                                super::LABEL,
+                                                "bumi:audio",
+                                                serde_json::json!({
+                                                    "kind": "asr_text",
+                                                    "text": asr_text,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -473,6 +670,13 @@ impl TcpLink {
 
     pub(super) fn is_live(&self) -> bool {
         !self.link_lost.load(Ordering::Acquire)
+    }
+
+    pub(super) fn sender(&self) -> TcpSender {
+        TcpSender {
+            writer: Arc::clone(&self.writer),
+            link_lost: Arc::clone(&self.link_lost),
+        }
     }
 
     pub(super) async fn send_command(
@@ -593,6 +797,40 @@ impl TcpLink {
         }
     }
 
+    pub(super) async fn query_audio_list(
+        mut rx: broadcast::Receiver<IncomingTcpMessage>,
+        lifetime: &mut watch::Receiver<()>,
+    ) -> Result<Vec<String>, String> {
+        let result = tokio::select! {
+            biased;
+            _ = lifetime.changed() => return Err("Bumi 控制窗口已关闭。".into()),
+            res = timeout(Duration::from_secs(6), async {
+                loop {
+                    match rx.recv().await {
+                        Ok(msg) => {
+                            if msg.msg_type != TCP_MSG_TYPE_TXT {
+                                continue;
+                            }
+                            if let Ok(text) = std::str::from_utf8(&msg.payload) {
+                                if let Some(TcpEvent::AudioList(files)) = parse_tcp_json(text) {
+                                    return Ok(files);
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Err("Bumi Wi-Fi 连接已断开。".to_owned());
+                        }
+                    }
+                }
+            }) => res,
+        };
+        match result {
+            Ok(inner) => inner,
+            Err(_) => Err("已发送 Wi-Fi 音频列表查询（show_audio_list），6 秒内未收到机器人回复。".into()),
+        }
+    }
+
     pub(super) async fn close(&self) {
         let _ = self.stop.send(());
         let mut guard = self.writer.lock().await;
@@ -644,6 +882,53 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::net::TcpListener;
+
+    #[cfg(windows)]
+    fn connected_info() -> CurrentWifiInfo {
+        CurrentWifiInfo {
+            available: true,
+            connected: true,
+            is_hotspot: false,
+            ssid: Some("ROUTER_WIFI".into()),
+            bssid: Some("00:11:22:33:44:55".into()),
+            band: Some("2.4GHz".into()),
+            note: None,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn active_hotspot_precedes_connected_wifi_for_default_ssid() {
+        let selected = preferred_wifi_info(
+            || {
+                Some(CurrentWifiInfo {
+                    is_hotspot: true,
+                    ssid: Some("PC_HOTSPOT".into()),
+                    bssid: None,
+                    ..connected_info()
+                })
+            },
+            || panic!("connected Wi-Fi must not replace an active hotspot"),
+        );
+        assert!(selected.is_hotspot);
+        assert_eq!(selected.ssid.as_deref(), Some("PC_HOTSPOT"));
+        assert_eq!(serde_json::to_value(&selected).unwrap()["isHotspot"], true);
+
+        let fallback = preferred_wifi_info(|| None, connected_info);
+        assert!(!fallback.is_hotspot);
+        assert_eq!(fallback.ssid.as_deref(), Some("ROUTER_WIFI"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads the host Windows Wi-Fi and mobile hotspot state"]
+    fn live_windows_wifi_selection() {
+        let info = current_wifi_info();
+        println!("Windows Wi-Fi selection: {info:?}");
+        if info.connected {
+            assert!(info.ssid.as_deref().is_some_and(|ssid| !ssid.is_empty()));
+        }
+    }
 
     #[tokio::test]
     async fn passive_udp_discovery_collects_and_deduplicates_ntx_robots() {
@@ -854,6 +1139,158 @@ mod tests {
         assert_eq!(readings_rx.borrow().status(), Some(2));
         link.close().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_8888_client_handles_robot_audio_commands_and_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_server = Arc::clone(&seen);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            loop {
+                let Ok(frame) = read_tcp_frame(&mut stream).await else {
+                    break;
+                };
+                assert_eq!(frame.msg_type, TCP_MSG_TYPE_TXT);
+                let parsed: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+                let cmd = parsed["cmd"].as_str().unwrap_or("").to_owned();
+                seen_server.lock().await.push(parsed);
+                let reply = match cmd.as_str() {
+                    "show_audio_list" => {
+                        Some(json!({"cmd": "audio_list", "data": ["intro.wav", "story.mp3"]}))
+                    }
+                    "xmly_play" => Some(json!({
+                        "cmd": "xmly_return",
+                        "data": {"status": "playing", "trackId": "42"}
+                    })),
+                    _ => None,
+                };
+                if let Some(reply) = reply {
+                    let (pkt, _) = encode_tcp_json(&reply).unwrap();
+                    if stream.write_all(&pkt).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (_tx, mut lifetime) = watch::channel(());
+        let (readings_tx, _readings_rx) = watch::channel(twin::Readings::default());
+        let link = TcpLink::connect_with_options(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            1,
+            Duration::from_millis(50),
+            &mut lifetime,
+            readings_tx,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            || {},
+        )
+        .await
+        .unwrap();
+
+        link.send_command(&Command::Speak { text: "你好布米".into() }, &mut lifetime, None)
+            .await
+            .unwrap();
+        link.send_command(&Command::StopSpeak, &mut lifetime, None)
+            .await
+            .unwrap();
+        link.send_command(&Command::Volume { percent: 65 }, &mut lifetime, None)
+            .await
+            .unwrap();
+
+        let rx = link.subscribe();
+        link.send_command(&Command::AudioList, &mut lifetime, None)
+            .await
+            .unwrap();
+        let files = TcpLink::query_audio_list(rx, &mut lifetime).await.unwrap();
+        assert_eq!(files, vec!["intro.wav".to_owned(), "story.mp3".to_owned()]);
+
+        link.send_command(
+            &Command::PlayAudio {
+                filename: "intro.wav".into(),
+            },
+            &mut lifetime,
+            None,
+        )
+        .await
+        .unwrap();
+        link.send_command(&Command::StopAudio, &mut lifetime, None)
+            .await
+            .unwrap();
+        link.send_command(
+            &Command::DeleteAudio {
+                filename: "story.mp3".into(),
+            },
+            &mut lifetime,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut xmly_rx = link.subscribe();
+        link.send_command(
+            &Command::XmlyPlay {
+                track_id: "42".into(),
+                album_id: "7".into(),
+                sort: Some("asc".into()),
+                current_time: 0,
+                track_title: "测试故事".into(),
+                duration: 120,
+            },
+            &mut lifetime,
+            None,
+        )
+        .await
+        .unwrap();
+        let msg = timeout(Duration::from_secs(2), xmly_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            parse_tcp_json(std::str::from_utf8(&msg.payload).unwrap()),
+            Some(TcpEvent::XmlyReturn(v)) if v["data"]["trackId"] == "42"
+        ));
+
+        for cmd in [
+            Command::XmlyPause,
+            Command::XmlyStop,
+            Command::XmlyNext,
+            Command::XmlyPrev,
+        ] {
+            link.send_command(&cmd, &mut lifetime, None).await.unwrap();
+        }
+
+        link.close().await;
+        let _ = timeout(Duration::from_secs(2), server).await;
+
+        let recorded = seen.lock().await;
+        let names: Vec<&str> = recorded
+            .iter()
+            .filter_map(|v| v["cmd"].as_str())
+            .collect();
+        for expected in [
+            "tts",
+            "tts_stop",
+            "set_volume",
+            "show_audio_list",
+            "play_audio",
+            "stop_play",
+            "delete_audio",
+            "xmly_play",
+            "xmly_pause",
+            "xmly_stop",
+            "xmly_next",
+            "xmly_prev",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
     }
 
     #[test]

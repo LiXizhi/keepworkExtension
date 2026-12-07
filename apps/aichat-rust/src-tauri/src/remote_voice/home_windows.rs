@@ -1432,8 +1432,9 @@ mod tests {
                 );
             }
         }
-        let (reader, _edges, _initial) = DirectionReader::open(false, false, true, true, None)
-            .expect("opening Windows Bumi direction reader");
+        let (reader, _edges, _initial) =
+            DirectionReader::open(false, false, true, true, None, None)
+                .expect("opening Windows Bumi direction reader");
         reader.state().expect("checking armed direction reader");
         eprintln!("[live] RC003 direction reader armed and current");
         let probe = tokio::time::timeout(Duration::from_secs(10), paired_remote(""))

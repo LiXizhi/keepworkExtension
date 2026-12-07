@@ -1573,7 +1573,7 @@ async fn connection(
     }
     // A usable connection retains the normal background reconnection policy.
     *initial_retries = None;
-    if startup_target.is_none() { service.update(generation, "ready", "", None); }
+    service.complete_connection(generation, &voice_source, startup_target.is_none());
     service.set_diagnostic(generation, report(timings, &device_id.to_string(), &services, &chars, note.as_deref()));
     eprintln!("[remote-voice] ready | {}", timings.line());
     let mut ptt = Ptt::new(caps);

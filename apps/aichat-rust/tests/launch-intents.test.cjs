@@ -116,12 +116,19 @@ for (const implementation of ['injected', 'typescript']) {
       : typescriptBridge();
     const bridge = fixture.window.aichatDesktop;
     assert.equal(bridge.capabilities.bumiBoxReadAloudVersion, 1);
+    assert.equal(bridge.capabilities.bumiBoxReadAloudStreamVersion, 1);
     await bridge.bumiBoxReadAloud({ operation: 'status', sessionId: documentId });
     assert.deepEqual(JSON.parse(JSON.stringify(fixture.calls.at(-1))), {
       command: 'bumi_box_read_aloud', args: {
         document: documentId, token: 'fixture-launch-token',
         request: { operation: 'status', sessionId: documentId },
       },
+    });
+    const chunk = { operation: 'streamChunk', sessionId: documentId, samples: [1, -2] };
+    await bridge.bumiBoxReadAloud(chunk);
+    assert.deepEqual(JSON.parse(JSON.stringify(fixture.calls.at(-1))), {
+      command: 'bumi_box_read_aloud',
+      args: { document: documentId, token: 'fixture-launch-token', request: chunk },
     });
     if (implementation === 'injected') fixture.fire(fixture.window, 'pagehide');
     else fixture.pagehide();

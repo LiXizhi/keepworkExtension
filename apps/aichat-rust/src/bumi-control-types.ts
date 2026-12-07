@@ -13,9 +13,17 @@ export type TransportKind = "ble" | "wifi";
 export interface CurrentWifiInfo {
   available: boolean;
   connected: boolean;
+  isHotspot?: boolean;
   ssid?: string | null;
   bssid?: string | null;
+  band?: string | null;
   note?: string | null;
+}
+export interface SavedWifiCredential {
+  ssid: string;
+  password: string;
+  useEncryption: boolean;
+  updatedAt?: number;
 }
 export interface WifiRobotDevice {
   name: string;
@@ -42,6 +50,7 @@ export interface Snapshot {
   remoteClassroomKeysVersion?: number;
   remoteNativeStrafe?: boolean;
   remoteNativeMotionVersion?: number;
+  remoteLateralModeVersion?: number;
   remoteBackgroundVersion?: number;
   remoteVoiceCommandVersion?: number;
   remoteVoiceGestures?: boolean;
@@ -65,10 +74,17 @@ export interface Snapshot {
   sceneSpokenChoice?: boolean;
   teachVersion?: number;
   wifiControlVersion?: number;
+  wifiHistoryVersion?: number;
+  wifiAutoDiscoveryVersion?: number;
+  robotCameraVersion?: number;
+  robotAudioVersion?: number;
+  audioFiles?: string[];
   transport?: TransportKind | null;
   wifiIp?: string | null;
+  wifiAutoReconnectName?: string | null;
   wifiInfo?: CurrentWifiInfo | null;
   wifiDevices?: WifiRobotDevice[];
+  wifiCredentials?: SavedWifiCredential[];
   teachRecording?: boolean;
   teachActions?: TeachAction[];
   listening: boolean;
@@ -83,18 +99,50 @@ export interface BluetoothMessage {
   summary: string;
   text: string | null;
 }
+export interface BumiAudioEvent {
+  kind: "audio_list" | "audio_upload_result" | "xmly_return" | "asr_text";
+  files?: string[];
+  payload?: unknown;
+  text?: string;
+}
 type Command =
-  | { action: "battery" | "status" | PostureAction | "startTeach" | "stopTeach" | "teachList" }
+  | {
+      action:
+        | "battery"
+        | "status"
+        | PostureAction
+        | "startTeach"
+        | "stopTeach"
+        | "teachList"
+        | "stopSpeak"
+        | "audioList"
+        | "stopAudio"
+        | "xmlyPause"
+        | "xmlyStop"
+        | "xmlyNext"
+        | "xmlyPrev";
+    }
   | { action: "saveTeach"; name: string }
   | { action: "playTeach" | "deleteTeach"; id: number }
   | { action: "volume"; percent: number }
   | ({ action: "move" } & Motion)
-  | { action: "speak"; text: string };
+  | { action: "speak"; text: string }
+  | { action: "playAudio" | "deleteAudio"; filename: string }
+  | {
+      action: "xmlyPlay";
+      trackId: string;
+      albumId?: string;
+      sort?: "asc" | "desc";
+      currentTime?: number;
+      trackTitle?: string;
+      duration?: number;
+    };
 export type Request =
   | { operation: "status" | "disconnect" | "wifiInfo" }
   | { operation: "wifiScan"; timeoutSecs?: number; attemptId?: string }
   | { operation: "wifiConnect"; ip: string; name?: string; attemptId?: string }
   | { operation: "wifiProvision"; deviceId?: string; ssid: string; password: string; blePsk?: string; useEncryption?: boolean; attemptId?: string }
+  | { operation: "deleteWifiCredential"; ssid: string }
   | { operation: "cancelConnection"; attemptId: string }
   | { operation: "listen"; enabled: boolean }
   | { operation: "beginClassroom"; taskId: string; connectionId: string; captureId?: number; voiceId?: number; pulseProfile?: ClassroomPulseProfile }

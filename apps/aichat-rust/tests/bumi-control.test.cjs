@@ -38,7 +38,7 @@ test("Bumi IPC is limited to the bundled local robot and virtual classroom windo
   assert.equal(Object.hasOwn(simulatorCapability, "remote"), false);
   assert.deepEqual(simulatorCapability.permissions, ["allow-bumi-classroom"]);
   const bridge = read("src/bridge.ts") + read("src-tauri/src/bridge.rs");
-  for (const command of ["bumi_control", "bumi_voice_input", "bumi_box_link", "bumi_box_camera", "bumi_chat_handoff"]) {
+  for (const command of ["bumi_control", "bumi_voice_input", "bumi_box_link", "bumi_box_camera", "bumi_robot_camera", "bumi_chat_handoff"]) {
     assert.ok(own.includes(`"${command}"`));
     assert.equal(main.includes(`"${command}"`), false);
     assert.equal(simulator.includes(`"${command}"`), false);

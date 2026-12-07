@@ -46,11 +46,21 @@ export interface ClassroomCamera {
 type CalibratedCamera = { deviceId: string; width: number; height: number };
 type CameraView = CanvasImageSource & { videoWidth: number; videoHeight: number };
 const BOX_CAMERA_ID = "xiaozhi-box";
+export const ROBOT_CAMERA_ID = "bumi-robot";
 
 interface BoxCameraChoice { label: string }
 interface BoxCameraHost {
   current?: () => BoxCameraChoice | null;
   open?: (onFrame: (jpegBase64: string) => void, onEnded: (reason: string) => void) => Promise<() => void>;
+}
+interface RobotCameraChoice { label: string }
+interface RobotCameraHost {
+  current?: () => RobotCameraChoice | null;
+  open?: (
+    onFrame: (imageBase64: string, mime?: string) => void,
+    onEnded: (reason: string) => void,
+    onStatus?: (message: string) => void,
+  ) => Promise<() => void>;
 }
 
 export type SearchView = "passive" | "dominant";
@@ -413,6 +423,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   if (!toggleBtn || !video || !overlay || !statusEl) {
     return {
       stop: (_reason?: string) => {},
+      openExternalCamera: async (_deviceId: string) => {},
       isActive: () => false,
       isReady: () => false,
       readConfidenceThreshold: () => defaultSceneConfidence,
@@ -465,8 +476,10 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   let classroom: { release(reason?: string): void; checkGeometry(): boolean } | null = null;
   let sceneMarkers: SceneMarkers | null = null;
   let boxFrames: (HTMLCanvasElement & CameraView) | null = null;
+  let activeExternalCameraId = "";
   let closeBoxCamera: (() => void) | undefined;
   let boxCameraLabel = "";
+  let robotCameraLabel = "";
   let boxSerial = 0;
   let boxSession = 0;
   let boxSize = "";
@@ -549,6 +562,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
 
   function noteBoxFrame() {
     boxSerial++;
+    const hadSize = !!boxSize;
     const size = boxFrames ? `${boxFrames.width}x${boxFrames.height}` : "";
     if (boxSize && size !== boxSize) {
       if (classroom && !classroom.checkGeometry()) classroom.release("摄像头画幅已变化，课堂任务已停止。");
@@ -556,7 +570,10 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
     }
     boxSize = size;
     for (const waiter of [...boxWaiters]) waiter();
-    if (stream) drawPreview();
+    if (stream) {
+      drawPreview();
+      if (!hadSize && size) syncUi();
+    }
   }
 
   function setStatus(message: string) {
@@ -621,7 +638,9 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
     const current = deviceSelect.value;
     const placeholder = document.createElement("option");
     placeholder.value = "";
-    placeholder.textContent = devices.length ? "默认本机摄像头" : boxCameraLabel ? "请选择摄像头" : "未发现摄像头设备";
+    placeholder.textContent = devices.length
+      ? "默认本机摄像头"
+      : (boxCameraLabel || robotCameraLabel) ? "请选择摄像头" : "未发现摄像头设备";
     deviceSelect.replaceChildren(placeholder);
     devices.forEach((device, idx) => {
       const option = document.createElement("option");
@@ -629,13 +648,23 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
       option.textContent = device.label || `摄像头 ${idx + 1}`;
       deviceSelect.appendChild(option);
     });
+    if (robotCameraLabel) {
+      const option = document.createElement("option");
+      option.value = ROBOT_CAMERA_ID;
+      option.textContent = robotCameraLabel;
+      deviceSelect.appendChild(option);
+    }
     if (boxCameraLabel) {
       const option = document.createElement("option");
       option.value = BOX_CAMERA_ID;
       option.textContent = boxCameraLabel;
       deviceSelect.appendChild(option);
     }
-    const known = current === BOX_CAMERA_ID ? !!boxCameraLabel : devices.some(item => item.deviceId === current);
+    const known = current === BOX_CAMERA_ID
+      ? !!boxCameraLabel
+      : current === ROBOT_CAMERA_ID
+        ? !!robotCameraLabel
+        : devices.some(item => item.deviceId === current);
     if (known) deviceSelect.value = current;
     return devices;
   }
@@ -734,7 +763,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   }
 
   function currentCamera(): CalibratedCamera {
-    if (boxFrames) return { deviceId: BOX_CAMERA_ID, width: boxFrames.width, height: boxFrames.height };
+    if (boxFrames) return { deviceId: activeExternalCameraId || BOX_CAMERA_ID, width: boxFrames.width, height: boxFrames.height };
     const track = stream?.getVideoTracks?.()[0];
     return { deviceId: track?.getSettings?.().deviceId || "", width: videoEl.videoWidth, height: videoEl.videoHeight };
   }
@@ -965,6 +994,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
     closeBoxCamera = undefined;
     boxFrames?.remove?.();
     boxFrames = null;
+    activeExternalCameraId = "";
     boxSize = "";
     close?.();
     if (stream) {
@@ -978,35 +1008,36 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
     syncUi();
   }
 
-  function paintBoxFrame(canvas: HTMLCanvasElement, jpeg: string): Promise<void> {
-    if (!jpeg || jpeg.length > 2_000_000) return Promise.reject(new Error("盒子摄像头画面无效。"));
+  function paintExternalFrame(canvas: HTMLCanvasElement, data: string, mime = "image/jpeg", sourceName = "摄像头"): Promise<void> {
+    if (!data || data.length > 2_000_000) return Promise.reject(new Error(`${sourceName}画面无效。`));
+    const safeMime = mime === "image/png" || mime === "image/webp" ? mime : "image/jpeg";
     return new Promise((resolve, reject) => {
       const image = new Image();
       image.onload = () => {
         const width = image.naturalWidth || image.width;
         const height = image.naturalHeight || image.height;
-        if (!width || !height) { reject(new Error("盒子摄像头没有返回有效画面。")); return; }
+        if (!width || !height) { reject(new Error(`${sourceName}没有返回有效画面。`)); return; }
         if (canvas.width !== width || canvas.height !== height) {
           canvas.width = width;
           canvas.height = height;
         }
         const ctx = canvas.getContext("2d");
-        if (!ctx) { reject(new Error("盒子摄像头画面无法显示。")); return; }
+        if (!ctx) { reject(new Error(`${sourceName}画面无法显示。`)); return; }
         ctx.drawImage(image, 0, 0, width, height);
         resolve();
       };
-      image.onerror = () => reject(new Error("盒子摄像头画面无法显示。"));
-      image.src = `data:image/jpeg;base64,${jpeg}`;
+      image.onerror = () => reject(new Error(`${sourceName}画面无法显示。`));
+      image.src = `data:${safeMime};base64,${data}`;
     });
   }
 
-  function boxPreviewStream(): MediaStream {
+  function externalPreviewStream(deviceId: string): MediaStream {
     const track = {
       readyState: "live" as "live" | "ended",
       muted: false,
       stop() { track.readyState = "ended"; },
       addEventListener() {},
-      getSettings: () => ({ deviceId: BOX_CAMERA_ID }),
+      getSettings: () => ({ deviceId }),
     };
     return { active: true, getTracks: () => [track], getVideoTracks: () => [track] } as unknown as MediaStream;
   }
@@ -1025,6 +1056,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
     Object.defineProperty(view, "videoHeight", { get: () => view.height, configurable: true });
     if (view.style) view.style.transform = config.mirror ? "scaleX(-1)" : "";
     boxFrames = view;
+    activeExternalCameraId = BOX_CAMERA_ID;
     let paintQueue = Promise.resolve();
     let close: (() => void) | undefined;
     try {
@@ -1032,7 +1064,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
         jpeg => {
           paintQueue = paintQueue.then(async () => {
             if (session !== boxSession || boxFrames !== view) return;
-            await paintBoxFrame(view, jpeg);
+            await paintExternalFrame(view, jpeg, "image/jpeg", "盒子摄像头");
             if (session !== boxSession || boxFrames !== view) return;
             noteBoxFrame();
           }).catch(() => {});
@@ -1041,11 +1073,11 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
       );
       if (pendingStart !== attempt) {
         if (closeBoxCamera !== close) close();
-        if (boxFrames === view) boxFrames = null;
+        if (boxFrames === view) { boxFrames = null; activeExternalCameraId = ""; }
         return;
       }
       closeBoxCamera = close;
-      stream = boxPreviewStream();
+      stream = externalPreviewStream(BOX_CAMERA_ID);
       if (overlay) overlay.parentElement?.insertBefore(view, overlay);
       if (video) video.srcObject = null;
       if (preview) preview.hidden = false;
@@ -1058,6 +1090,65 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
       close?.();
       if (pendingStart !== attempt) return;
       stop(`无法打开摄像头：${String(cause)}。请检查盒子连接和摄像头。`);
+    }
+  }
+
+  async function startRobotCamera(attempt: symbol) {
+    const host = (window as Window & { __keepworkRobotCamera?: RobotCameraHost }).__keepworkRobotCamera;
+    const label = robotCameraLabel;
+    if (!label || !host?.open) {
+      stop("请先通过 Wi-Fi 连接 Bumi 机器人，再选择它的内置摄像头。");
+      return;
+    }
+    setStatus("正在开启机器人内置摄像头…");
+    const session = boxSession;
+    const view = document.createElement("canvas") as HTMLCanvasElement & CameraView;
+    Object.defineProperty(view, "videoWidth", { get: () => view.width, configurable: true });
+    Object.defineProperty(view, "videoHeight", { get: () => view.height, configurable: true });
+    if (view.style) view.style.transform = config.mirror ? "scaleX(-1)" : "";
+    boxFrames = view;
+    activeExternalCameraId = ROBOT_CAMERA_ID;
+    let paintQueue = Promise.resolve();
+    let close: (() => void) | undefined;
+    let gotFirstFrame = false;
+    try {
+      close = await host.open(
+        (image, mime) => {
+          paintQueue = paintQueue.then(async () => {
+            if (session !== boxSession || boxFrames !== view) return;
+            await paintExternalFrame(view, image, mime, "机器人内置摄像头");
+            if (session !== boxSession || boxFrames !== view) return;
+            if (!gotFirstFrame) {
+              gotFirstFrame = true;
+              setStatus(`正在使用「${label}」。`);
+            }
+            noteBoxFrame();
+          }).catch(() => {});
+        },
+        reason => { if (session === boxSession && (stream || pendingStart === attempt)) stop(reason); },
+        message => { if (session === boxSession && !gotFirstFrame && (stream || pendingStart === attempt)) setStatus(message); },
+      );
+      if (pendingStart !== attempt) {
+        if (closeBoxCamera !== close) close();
+        if (boxFrames === view) { boxFrames = null; activeExternalCameraId = ""; }
+        return;
+      }
+      closeBoxCamera = close;
+      stream = externalPreviewStream(ROBOT_CAMERA_ID);
+      if (overlay) overlay.parentElement?.insertBefore(view, overlay);
+      if (video) video.srcObject = null;
+      if (preview) preview.hidden = false;
+      timer = window.setInterval(processTick, 200);
+      if (!gotFirstFrame && statusEl?.textContent === "正在开启机器人内置摄像头…") {
+        setStatus(`已开启「${label}」，正在等待机器人画面…`);
+      }
+      pendingStart = null;
+      drawPreview();
+      syncUi();
+    } catch (cause) {
+      close?.();
+      if (pendingStart !== attempt) return;
+      stop(`无法打开机器人内置摄像头：${String(cause)}。`);
     }
   }
 
@@ -1074,6 +1165,10 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
       await startBoxCamera(attempt);
       return;
     }
+    if (deviceSelect?.value === ROBOT_CAMERA_ID) {
+      await startRobotCamera(attempt);
+      return;
+    }
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
       stop("当前窗口无法使用摄像头。请在桌面端打开小布米控制窗口。");
       return;
@@ -1084,7 +1179,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
       const saved = config.calibratedCamera;
       // Prefer the original capture mode when reopening a calibrated webcam.
       // A different system-default device still needs its own floor calibration.
-      const previousMode = saved && saved.deviceId !== BOX_CAMERA_ID && (!deviceId || saved.deviceId === deviceId) ? saved : undefined;
+      const previousMode = saved && saved.deviceId !== BOX_CAMERA_ID && saved.deviceId !== ROBOT_CAMERA_ID && (!deviceId || saved.deviceId === deviceId) ? saved : undefined;
       const videoConstraints: MediaTrackConstraints = {
         width: { ideal: previousMode?.width ?? 1280 },
         height: { ideal: previousMode?.height ?? 720 },
@@ -1252,6 +1347,8 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   const hostWindow = window as Window & {
     __keepworkBoxCamera?: BoxCameraHost;
     __keepworkBoxCameraNotify?: (camera: BoxCameraChoice | null) => void;
+    __keepworkRobotCamera?: RobotCameraHost;
+    __keepworkRobotCameraNotify?: (camera: RobotCameraChoice | null) => void;
   };
   function applyBoxCamera(camera: BoxCameraChoice | null) {
     const label = camera?.label?.trim() || "";
@@ -1263,14 +1360,36 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
       stop("盒子已断开，摄像头已关闭。");
     }
   }
+  function applyRobotCamera(camera: RobotCameraChoice | null) {
+    const label = camera?.label?.trim() || "";
+    if (label === robotCameraLabel) return;
+    const removed = !!robotCameraLabel && !label;
+    robotCameraLabel = label;
+    void refreshDevices();
+    if (removed && (activeExternalCameraId === ROBOT_CAMERA_ID || deviceSelect?.value === ROBOT_CAMERA_ID) && (stream || pendingStart)) {
+      stop("机器人 Wi-Fi 已断开，内置摄像头已关闭。");
+    }
+  }
   hostWindow.__keepworkBoxCameraNotify = applyBoxCamera;
   applyBoxCamera(hostWindow.__keepworkBoxCamera?.current?.() ?? null);
+  hostWindow.__keepworkRobotCameraNotify = applyRobotCamera;
+  applyRobotCamera(hostWindow.__keepworkRobotCamera?.current?.() ?? null);
+
+  async function openExternalCamera(deviceId: string) {
+    await refreshDevices();
+    if (deviceSelect) deviceSelect.value = deviceId;
+    if (stream || pendingStart) {
+      if (activeExternalCameraId === deviceId) return;
+      stop("正在切换摄像头…");
+    }
+    await start();
+  }
 
   void refreshDevices();
   syncUi();
   setStatus("摄像头尚未开启。");
 
-  return { stop, clearSnapshot, resetTracking, refreshTarget, acquireClassroomCamera, inspectTarget, readConfidenceThreshold, syncConfidenceField, syncSearchView,
+  return { stop, openExternalCamera, clearSnapshot, resetTracking, refreshTarget, acquireClassroomCamera, inspectTarget, readConfidenceThreshold, syncConfidenceField, syncSearchView,
     syncWalkContinue, walkContinueEnabled, syncRoutePlan, routePlanEnabled,
     classroomActive: () => !!classroom, isActive: () => !!stream, isReady: () => cameraOpen() && calibratingIndex < 0 };
 }

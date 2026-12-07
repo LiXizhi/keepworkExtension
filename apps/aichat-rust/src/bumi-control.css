@@ -113,6 +113,8 @@ h3 { font-size: 14px; }
 .connection-state[data-state="connected"]::before { background: currentColor; }
 .connection-state[data-state="working"]::before { border-style: dotted; }
 .connection-state[data-state="connected"] { color: var(--success); background: var(--success-soft); }
+.connection-state[data-state="online"] { color: var(--primary); background: var(--success-soft); }
+.connection-state[data-state="online"]::before { background: currentColor; }
 .connection-state[data-state="working"] { color: var(--primary); }
 .description { margin: 4px 0 12px; }
 label { display: block; font-size: 13px; font-weight: 600; }
@@ -191,6 +193,13 @@ select {
   gap: 8px;
   flex-wrap: wrap;
 }
+.wifi-history-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wifi-history-row label { flex: 1 1 220px; }
 .wifi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
@@ -375,6 +384,24 @@ select {
 .volume-heading { display: flex; gap: 10px; justify-content: space-between; align-items: center; }
 #volume-value { color: var(--primary); font-weight: 650; font-variant-numeric: tabular-nums; }
 .volume-controls { flex: 1 1 200px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: center; }
+.volume-note { flex-basis: 100%; }
+.audio-panel { display: grid; gap: 10px; }
+.audio-heading, .audio-sub-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+.audio-sub { display: grid; gap: 6px; padding-top: 10px; border-top: 1px solid var(--border); }
+.audio-sub-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.audio-tts-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; }
+.audio-tts-row input, .audio-xmly-grid input {
+  min-width: 0;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-input);
+  background: var(--surface);
+  color: inherit;
+}
+.audio-xmly { padding-top: 10px; border-top: 1px solid var(--border); display: grid; gap: 8px; }
+.audio-xmly summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.audio-xmly-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
+.audio-xmly-grid label input, .audio-xmly-grid label select { margin-top: 4px; }
 input[type="range"] { width: 100%; accent-color: var(--primary); }
 .remote-shield {
   width: min(860px, calc(100vw - 32px));

@@ -42,7 +42,7 @@ class MockElement extends EventTarget {
   play() { return Promise.resolve(); }
 }
 
-function createIntegratedHarness({ storage = new Map(), timers, boxCamera } = {}) {
+function createIntegratedHarness({ storage = new Map(), timers, boxCamera, robotCamera } = {}) {
   const elements = new Map();
   const el = id => {
     if (!elements.has(id)) elements.set(id, new MockElement());
@@ -114,6 +114,7 @@ function createIntegratedHarness({ storage = new Map(), timers, boxCamera } = {}
     setInterval() { return 2; }, clearInterval() {},
     ...timers,
     __keepworkBoxCamera: boxCamera,
+    __keepworkRobotCamera: robotCamera,
     localStorage: {
       getItem: key => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
@@ -795,4 +796,63 @@ test("a connected xiaozhi box camera is listed with the other cameras and suppli
   assert.equal(closed, true);
   assert.match(ui.el("vision-status").textContent, /盒子摄像头已断开/);
   assert.equal(ui.camera.isActive(), false);
+});
+
+test("a Wi-Fi connected Bumi built-in camera is listed in vision-device, renders frames, and stops on disconnect", async () => {
+  let opened = 0;
+  let closed = false;
+  let onFrame;
+  let onEnded;
+  let onStatus;
+  const ui = createIntegratedHarness({
+    robotCamera: {
+      current: () => ({ label: "Bumi 内置摄像头（NTX-001）" }),
+      open(frame, ended, status) {
+        opened++;
+        onFrame = frame;
+        onEnded = ended;
+        onStatus = status;
+        return Promise.resolve(() => { closed = true; });
+      },
+    },
+  });
+  let localRequests = 0;
+  ui.mediaDevices.getUserMedia = async () => { localRequests++; throw new Error("local camera"); };
+  await settleVision();
+
+  const option = ui.el("vision-device").children.find(item => item.value === "bumi-robot");
+  assert.equal(option?.textContent, "Bumi 内置摄像头（NTX-001）");
+
+  await ui.camera.openExternalCamera("bumi-robot");
+  await settleVision();
+  assert.equal(localRequests, 0);
+  assert.equal(opened, 1);
+  assert.equal(ui.el("vision-device").value, "bumi-robot");
+  assert.equal(ui.el("vision-stage").hidden, false);
+
+  onStatus("已向 192.168.1.50:8080 发送图传指令，正在等待机器人画面…");
+  assert.match(ui.el("vision-status").textContent, /192\.168\.1\.50:8080/);
+
+  onFrame("robot-frame-1", "image/jpeg");
+  await settleVision();
+  ui.decoding.at(-1).finish(640, 480);
+  await settleVision();
+  assert.match(ui.el("vision-status").textContent, /正在使用「Bumi 内置摄像头（NTX-001）」/);
+
+  const camera = ui.camera.acquireClassroomCamera(() => {});
+  assert.equal(camera.source, "forward");
+  const pending = camera.captureFreshFrame();
+  onFrame("robot-frame-2", "image/png");
+  await settleVision();
+  ui.decoding.at(-1).finish(640, 480);
+  await settleVision();
+  assert.equal(await pending, "data:image/jpeg;base64,/9j/4AAQSkZJRg==");
+
+  // Simulate robot Wi-Fi disconnect via notify callback.
+  ui.window.__keepworkRobotCameraNotify(null);
+  await settleVision();
+  assert.equal(closed, true);
+  assert.match(ui.el("vision-status").textContent, /机器人 Wi-Fi 已断开/);
+  assert.equal(ui.camera.isActive(), false);
+  assert.equal(ui.el("vision-device").children.find(item => item.value === "bumi-robot"), undefined);
 });

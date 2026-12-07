@@ -13,7 +13,7 @@ const compileRenderer = name => ts.transpileModule(read("src/" + name + ".ts"), 
 const script = compileRenderer("bumi-control");
 const classroomModules = Object.fromEntries([
   "bumi-workspace", "bumi-chat", "bumi-classroom-vision", "bumi-route", "bumi-walk",
-  "bumi-voice-commands", "bumi-voice-input", "bumi-voice-control", "bumi-bluetooth-log", "bumi-connection", "bumi-wifi", "bumi-control-model",
+  "bumi-voice-commands", "bumi-voice-input", "bumi-voice-control", "bumi-bluetooth-log", "bumi-connection", "bumi-wifi", "bumi-audio", "bumi-control-model",
 ].map(name =>
   ["./" + name, new vm.Script("(function(exports){" + compileRenderer(name) + "\n})")]));
 const embodiedScript = new vm.Script("(function(exports){" + compileRenderer("bumi-embodied") + "\n})");
@@ -173,6 +173,7 @@ async function renderer(t, {
   const listeners = new Set();
   const monitorRequests = [];
   const captures = [];
+  const lateralUpdates = [];
   const captureStops = [];
   async function listen(event, handle, options) {
     await beforeListen(event);
@@ -190,6 +191,11 @@ async function renderer(t, {
     if (name === "bumi_remote_input") {
       assert.ok(remote, "native remote capture requires support from the host");
       if (args.enabled) {
+        if (!args.events && typeof args.lateral === "boolean") {
+          assert.equal(args.captureId, captures.at(-1)?.captureId);
+          lateralUpdates.push(args.lateral);
+          return;
+        }
         assert.ok(args.events);
         captures.push(args);
         await beforeCapture(args);
@@ -259,7 +265,7 @@ async function renderer(t, {
       });
       Object.assign(snapshot, connectSnapshot);
     } else if (request.operation === "disconnect") {
-      Object.assign(snapshot, { connected: null, walkMode: false, locomotionMode: null, teachRecording: false, teachActions: [], moving: false, status: null });
+      Object.assign(snapshot, { connected: null, walkMode: false, locomotionMode: null, teachRecording: false, teachActions: [], moving: false, status: null, wifiAutoReconnectName: null });
     } else if (request.operation === "listen") {
       monitorRequests.push(request.enabled);
       snapshot.listening = request.enabled;
@@ -373,7 +379,7 @@ async function renderer(t, {
   }
   return {
     document, window, actions, moves, calls, forward, chooseMode, monitorRequests, listeners, emit,
-    captures, captureStops, commandRequests, guidanceRequests, movementRequests, connectionRequests, classroomRequests, robotSnapshot: snapshot,
+    captures, captureStops, lateralUpdates, commandRequests, guidanceRequests, movementRequests, connectionRequests, classroomRequests, robotSnapshot: snapshot,
     previewLabels, previewLabelHistory, capturedLabels, snapshotPaint, encodedFrameSizes, videoFramesRequested: () => videoFramesRequested,
     stick(type, dx = 0, dy = 0, pointerId = 2) {
       // The user grabs the thumb off-center. Available drag radius is 100 px.
@@ -394,7 +400,56 @@ test("opening a connected robot shows its name and replaces the discovery instru
   assert.equal(ui.document.getElementById("operation").textContent, "已读取机器人连接状态。");
 });
 
-test("the native monitor starts after both window event subscriptions are ready", async t => {
+test("Wi-Fi discovery and auto-connect events update presence and initialize each link once", async t => {
+  const ui = await renderer(t, { initial: {
+    connected: null, devices: [], wifiControlVersion: 1, wifiAutoDiscoveryVersion: 1,
+    wifiDevices: [], remoteAutoRoute: false,
+  } });
+  const device = { name: "NTX-Auto", host: "192.168.1.50", perceptionIp: "192.168.1.50" };
+  ui.emit("bumi:wifi-discovery", { listening: true, devices: [device] });
+  await settle();
+  assert.equal(ui.document.getElementById("connection-state").textContent, "Wi-Fi 在线（1）· 未连接");
+  assert.match(ui.document.getElementById("wifi-discovery-status").textContent, /在线：NTX-Auto/);
+
+  const connected = {
+    ...ui.robotSnapshot,
+    connected: { id: "wifi:192.168.1.50", name: device.name, rssi: null },
+    connectionId: "wifi-auto-link", transport: "wifi", wifiIp: device.perceptionIp,
+    wifiAutoReconnectName: device.name, wifiAutoDiscoveryVersion: 1,
+  };
+  Object.assign(ui.robotSnapshot, connected);
+  const event = { active: false, connected: true, name: device.name, snapshot: connected };
+  ui.emit("bumi:wifi-auto-connect", event);
+  await settle();
+  await settle();
+  assert.equal(ui.document.getElementById("connection-state").textContent, "Wi-Fi（192.168.1.50） 已连接");
+  assert.match(ui.document.getElementById("operation").textContent, /已自动重连 NTX-Auto/);
+  const initializedCalls = ui.calls.length;
+  ui.emit("bumi:wifi-auto-connect", event);
+  await settle();
+  assert.equal(ui.calls.length, initializedCalls);
+
+  ui.emit("bumi:wifi-discovery", { listening: true, devices: [] });
+  await settle();
+  assert.equal(ui.document.getElementById("connection-state").textContent, "Wi-Fi（192.168.1.50） 已连接");
+});
+
+test("pagehide preserves the saved Wi-Fi target while explicit disable sends disconnect", async t => {
+  const ui = await renderer(t, { initial: {
+    connected: null, devices: [], wifiControlVersion: 1, wifiAutoDiscoveryVersion: 1,
+    wifiAutoReconnectName: "NTX-Auto", remoteAutoRoute: false,
+  } });
+  ui.window.fire("pagehide");
+  await settle();
+  assert.equal(ui.calls.filter(call => call === "disconnect").length, 0);
+
+  ui.document.getElementById("wifi-cancel").click();
+  await settle();
+  assert.equal(ui.calls.filter(call => call === "disconnect").length, 1);
+  assert.match(ui.document.getElementById("wifi-status").textContent, /已禁用 Wi-Fi 自动重连/);
+});
+
+test("the native monitor starts after all window event subscriptions are ready", async t => {
   let finishRegistration;
   const registering = new Promise(resolve => { finishRegistration = resolve; });
   const ui = await renderer(t, {
@@ -406,7 +461,9 @@ test("the native monitor starts after both window event subscriptions are ready"
   finishRegistration();
   await settle();
   assert.deepEqual(ui.monitorRequests, [true]);
-  assert.deepEqual([...ui.listeners].map(({ event }) => event).sort(), ["bumi:listener", "bumi:message"]);
+  assert.deepEqual([...ui.listeners].map(({ event }) => event).sort(), [
+    "bumi:listener", "bumi:message", "bumi:wifi-auto-connect", "bumi:wifi-discovery",
+  ]);
   for (const { target } of ui.listeners) assert.equal(target, "bumi-control");
 });
 
@@ -437,7 +494,7 @@ test("an event registration failure is visible and a retry registers each listen
   toggle.click();
   await settle();
   assert.deepEqual(ui.monitorRequests, [true]);
-  assert.equal(ui.listeners.size, 2);
+  assert.equal(ui.listeners.size, 4);
   assert.equal(ui.document.getElementById("error").textContent, "");
 });
 
@@ -959,6 +1016,40 @@ test("one RC003 controls the foreground classroom and the connected Bumi in the 
   assert.equal(robot.document.getElementById("connection-state").textContent, "BLE 已连接");
   assert.ok(robot.movementRequests.filter(({ command }) => command.vx !== 0)
     .every(request => request.remoteCaptureId === real.captureId));
+});
+
+test("switching horizontal mode updates the same native RC003 capture", async t => {
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: {
+      remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+      remoteNativeMotionVersion: 1, remoteLateralModeVersion: 1,
+      locomotionMode: "walk", gaitConfirmed: true, status: 2,
+    },
+  });
+  const [capture] = ui.captures;
+  assert.equal(capture.lateral, false);
+  pushClassroomKeys(capture);
+  selectStickMode(ui, "lateral");
+  await settle();
+  assert.deepEqual(ui.lateralUpdates, [true]);
+  assert.match(ui.document.getElementById("remote-help").textContent, /按住左、右键侧移/);
+  for (const [key, motion] of [["left", "strafeLeft"], ["right", "strafeRight"]]) {
+    pushClassroomKeys(capture, [key], motion);
+    assert.equal(ui.document.getElementById("stick-horizontal").disabled, true);
+    pushClassroomKeys(capture, [], null, null, true);
+  }
+  selectStickMode(ui, "yaw");
+  await settle();
+  assert.deepEqual(ui.lateralUpdates, [true, false]);
+  capture.events.onmessage({ keys: ["menu"], motion: null, menuIndex: null, menuStopped: true, strafe: false, sampledAt: Date.now() });
+  capture.events.onmessage({ keys: [], motion: null, menuIndex: null, strafe: true, sampledAt: Date.now() });
+  assert.equal(ui.document.getElementById("stick-lateral").checked, true);
+  assert.match(ui.document.getElementById("remote-help").textContent, /按住左、右键侧移/);
+  assert.deepEqual(ui.lateralUpdates, [true, false], "native mode updates must not echo an IPC request");
+  assert.deepEqual(ui.captures, [capture]);
+  assert.deepEqual(ui.captureStops, []);
+  assert.deepEqual(ui.moves, [], "the renderer does not duplicate native movement");
 });
 
 test("native movement survives a hidden Bumi console delaying its RC003 samples while the classroom responds", async t => {

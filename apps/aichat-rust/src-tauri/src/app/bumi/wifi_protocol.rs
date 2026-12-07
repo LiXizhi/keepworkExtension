@@ -15,8 +15,20 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(super) const UDP_DISCOVERY_PORT: u16 = 9090;
 pub(super) const TCP_CONTROL_PORT: u16 = 8888;
+pub(super) const UDP_CAMERA_PORT: u16 = 8080;
+pub(super) const UDP_CAMERA_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const UDP_CAMERA_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) const TCP_MAGIC: [u8; 8] = [0xBE, 0xBA, 0xFE, 0xCA, 0xEF, 0xBE, 0xAD, 0xDE];
 pub(super) const TCP_MSG_TYPE_TXT: u32 = 0;
+/// Documented NOETIX Run 3.2.2 binary TCP message types (not processed on receive).
+#[allow(dead_code)]
+pub(super) const TCP_MSG_TYPE_WAV_BYTE: u32 = 1;
+#[allow(dead_code)]
+pub(super) const TCP_MSG_TYPE_VOICE: u32 = 5;
+const WIFI_TTS_MAX_BYTES: usize = 500;
+const AUDIO_FILENAME_MAX_BYTES: usize = 255;
+const XMLY_ID_MAX_BYTES: usize = 128;
+const XMLY_TITLE_MAX_BYTES: usize = 256;
 pub(super) const TCP_MAX_READ_BYTES: usize = 10 * 1024 * 1024;
 pub(super) const TCP_RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const TCP_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -437,18 +449,92 @@ pub(super) fn command_to_tcp_json(command: &Command) -> Result<Value, &'static s
             if text.is_empty() {
                 return Err("请输入要让机器人说的内容。");
             }
-            if text.len() > 120 {
-                return Err("说话内容最多 120 个 UTF-8 字节，请缩短后重试。");
+            if text.len() > WIFI_TTS_MAX_BYTES {
+                return Err("Wi-Fi 说话内容最多 500 个 UTF-8 字节，请缩短后重试。");
             }
             json!({ "cmd": "tts", "data": { "text": text } })
         }
+        Command::StopSpeak => json!({ "cmd": "tts_stop" }),
         Command::Volume { percent } if *percent <= 100 => {
             // CommandBtUtils.setVolume multiplies TCP data.volume by 100.
             let volume = ((f64::from(*percent) / 100.0) * 100.0).round() / 100.0;
             json!({ "cmd": "set_volume", "data": { "volume": volume } })
         }
         Command::Volume { .. } => return Err("音量必须在 0–100 之间。"),
+        Command::AudioList => json!({ "cmd": "show_audio_list" }),
+        Command::PlayAudio { filename } => {
+            let name = validate_audio_filename(filename)?;
+            json!({ "cmd": "play_audio", "data": { "filename": name } })
+        }
+        Command::StopAudio => json!({ "cmd": "stop_play" }),
+        Command::DeleteAudio { filename } => {
+            let name = validate_audio_filename(filename)?;
+            json!({ "cmd": "delete_audio", "data": { "filename": name } })
+        }
+        Command::XmlyPlay {
+            track_id,
+            album_id,
+            sort,
+            current_time,
+            track_title,
+            duration,
+        } => {
+            let track_id = track_id.trim();
+            if track_id.is_empty() {
+                return Err("请输入喜马拉雅曲目 ID（trackId）。");
+            }
+            if track_id.len() > XMLY_ID_MAX_BYTES || track_id.chars().any(char::is_control) {
+                return Err("喜马拉雅曲目 ID 格式无效。");
+            }
+            let album_id = album_id.trim();
+            if album_id.len() > XMLY_ID_MAX_BYTES || album_id.chars().any(char::is_control) {
+                return Err("喜马拉雅专辑 ID 格式无效。");
+            }
+            let track_title = track_title.trim();
+            if track_title.len() > XMLY_TITLE_MAX_BYTES
+                || track_title.chars().any(char::is_control)
+            {
+                return Err("喜马拉雅曲目标题格式无效或过长。");
+            }
+            let sort = match sort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None | Some("asc") => "asc",
+                Some("desc") => "desc",
+                Some(_) => return Err("排序方式仅支持 asc 或 desc。"),
+            };
+            json!({
+                "cmd": "xmly_play",
+                "data": {
+                    "trackId": track_id,
+                    "albumId": album_id,
+                    "sort": sort,
+                    "currentTime": *current_time,
+                    "trackTitle": track_title,
+                    "duration": *duration,
+                }
+            })
+        }
+        Command::XmlyPause => json!({ "cmd": "xmly_pause", "data": {} }),
+        Command::XmlyStop => json!({ "cmd": "xmly_stop", "data": {} }),
+        Command::XmlyNext => json!({ "cmd": "xmly_next", "data": {} }),
+        Command::XmlyPrev => json!({ "cmd": "xmly_prev", "data": {} }),
     })
+}
+
+fn validate_audio_filename(raw: &str) -> Result<&str, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("请选择或输入音频文件名。");
+    }
+    if name.chars().any(char::is_control) {
+        return Err("音频文件名不能包含控制字符。");
+    }
+    if name.len() > AUDIO_FILENAME_MAX_BYTES {
+        return Err("音频文件名过长（最多 255 字节）。");
+    }
+    if name.contains("..") {
+        return Err("音频文件名不能包含路径穿越片段（..）。");
+    }
+    Ok(name)
 }
 
 /// Read-only status query used as TCP 8888 keepalive: live Bumi firmware
@@ -462,11 +548,85 @@ pub(super) fn tcp_hello_json() -> Value {
     json!({ "cmd": "hello", "data": { "name": "keepwork-desktop" } })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// Official `WifiCommand.imageStart` / `CommandNoetix2Util.startImage` on TCP 8888.
+pub(super) fn tcp_image_start_json() -> Value {
+    json!({ "cmd": "start_image" })
+}
+
+/// Official `WifiCommand.imageStop` / `CommandNoetix2Util.stopImage` on TCP 8888.
+pub(super) fn tcp_image_stop_json() -> Value {
+    json!({ "cmd": "stop_image" })
+}
+
+/// Official `VisionCmeraHelper._buildCommand(cmd)` on UDP 8080:
+/// raw UTF-8 `{"cmd":"start_stream"|"stop_stream"|"heartbeat"}` with no framing header.
+pub(super) fn udp_camera_command_bytes(cmd: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({ "cmd": cmd })).unwrap_or_default()
+}
+
+/// Detect the MIME type of a complete image frame received on UDP 8080
+/// (`CameraRenderPage` renders each UDP datagram directly via `Image.memory`).
+pub(super) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+#[derive(Debug, PartialEq)]
 pub(super) enum TcpEvent {
     Reading(Reading),
     TeachList(Vec<TeachAction>),
+    AudioList(Vec<String>),
+    AudioUploadResult(Value),
+    XmlyReturn(Value),
+    AsrText(String),
     Other { cmd: String },
+}
+
+fn parse_audio_name_array(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::Array(items) => {
+            let mut files = Vec::new();
+            for item in items {
+                let candidate = match item {
+                    Value::String(s) => Some(s.as_str()),
+                    Value::Object(map) => map
+                        .get("filename")
+                        .or_else(|| map.get("name"))
+                        .and_then(Value::as_str),
+                    _ => None,
+                };
+                if let Some(raw) = candidate {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                        let name: String = trimmed.chars().take(AUDIO_FILENAME_MAX_BYTES).collect();
+                        if !files.contains(&name) {
+                            files.push(name);
+                        }
+                    }
+                }
+            }
+            Some(files)
+        }
+        Value::String(nested) => {
+            let parsed: Value = serde_json::from_str(nested.trim()).ok()?;
+            parse_audio_name_array(&parsed)
+        }
+        Value::Object(map) => map
+            .get("audio_list")
+            .or_else(|| map.get("audioList"))
+            .or_else(|| map.get("files"))
+            .or_else(|| map.get("list"))
+            .and_then(parse_audio_name_array),
+        _ => None,
+    }
 }
 
 fn json_u8(value: Option<&Value>) -> Option<u8> {
@@ -523,9 +683,45 @@ pub(super) fn parse_tcp_json(raw: &str) -> Option<TcpEvent> {
             let list = parse_teach_list(raw).ok()?;
             Some(TcpEvent::TeachList(list))
         }
-        _ => Some(TcpEvent::Other {
-            cmd: if cmd.is_empty() { "json".into() } else { cmd },
-        }),
+        "audio_list" | "show_audio_list" => {
+            let list = value
+                .get("audio_list")
+                .and_then(parse_audio_name_array)
+                .or_else(|| data.and_then(parse_audio_name_array))
+                .unwrap_or_default();
+            Some(TcpEvent::AudioList(list))
+        }
+        "audio_upload_result" => Some(TcpEvent::AudioUploadResult(
+            data.cloned().unwrap_or_else(|| value.clone()),
+        )),
+        "xmly_return" => Some(TcpEvent::XmlyReturn(value)),
+        "asr_text" => {
+            let text = data
+                .and_then(|d| {
+                    d.as_str()
+                        .or_else(|| d.get("asr_text").and_then(Value::as_str))
+                        .or_else(|| d.get("text").and_then(Value::as_str))
+                })
+                .or_else(|| value.get("asr_text").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            Some(TcpEvent::AsrText(text))
+        }
+        _ => {
+            if let Some(list) = value.get("audio_list").and_then(parse_audio_name_array) {
+                return Some(TcpEvent::AudioList(list));
+            }
+            if let Some(upload) = value.get("audio_upload_result") {
+                return Some(TcpEvent::AudioUploadResult(upload.clone()));
+            }
+            if let Some(asr) = value.get("asr_text").and_then(Value::as_str) {
+                return Some(TcpEvent::AsrText(asr.trim().to_owned()));
+            }
+            Some(TcpEvent::Other {
+                cmd: if cmd.is_empty() { "json".into() } else { cmd },
+            })
+        }
     }
 }
 
@@ -549,6 +745,52 @@ pub(super) fn describe_tcp_tx(json_text: &str) -> Description {
             }
             Some("heartbeat") => "Wi-Fi 心跳".into(),
             Some("hello") => "Wi-Fi 握手".into(),
+            Some("start_image") => "Wi-Fi 开启机器人内置摄像头".into(),
+            Some("stop_image") => "Wi-Fi 关闭机器人内置摄像头".into(),
+            Some("tts") => "Wi-Fi 文字说话（tts）".into(),
+            Some("tts_stop") => "Wi-Fi 停止说话（tts_stop）".into(),
+            Some("set_volume") => {
+                if let Some(v) = value
+                    .get("data")
+                    .and_then(|d| d.get("volume"))
+                    .and_then(Value::as_f64)
+                {
+                    format!("Wi-Fi 设置音量：{}%", (v * 100.0).round() as i64)
+                } else {
+                    "Wi-Fi 设置音量".into()
+                }
+            }
+            Some("show_audio_list") => "Wi-Fi 查询机器人音频列表".into(),
+            Some("play_audio") => {
+                if let Some(name) = value
+                    .get("data")
+                    .and_then(|d| d.get("filename"))
+                    .and_then(Value::as_str)
+                {
+                    format!("Wi-Fi 播放机器人音频：{name}")
+                } else {
+                    "Wi-Fi 播放机器人音频".into()
+                }
+            }
+            Some("stop_play") => "Wi-Fi 停止播放机器人音频".into(),
+            Some("delete_audio") => {
+                if let Some(name) = value
+                    .get("data")
+                    .and_then(|d| d.get("filename"))
+                    .and_then(Value::as_str)
+                {
+                    format!("Wi-Fi 删除机器人音频：{name}")
+                } else {
+                    "Wi-Fi 删除机器人音频".into()
+                }
+            }
+            Some("xmly_play") => "Wi-Fi 喜马拉雅播放".into(),
+            Some("xmly_pause") => "Wi-Fi 喜马拉雅暂停".into(),
+            Some("xmly_stop") => "Wi-Fi 喜马拉雅停止".into(),
+            Some("xmly_next") => "Wi-Fi 喜马拉雅下一首".into(),
+            Some("xmly_prev") => "Wi-Fi 喜马拉雅上一首".into(),
+            Some("asr") => "Wi-Fi 开启机器人收音识别".into(),
+            Some("asr_stop") => "Wi-Fi 停止机器人收音识别".into(),
             Some(cmd) => format!("Wi-Fi 指令（{cmd}）"),
             None => "Wi-Fi JSON 指令".into(),
         },
@@ -574,6 +816,10 @@ pub(super) fn describe_tcp_rx(msg_type: u32, payload: &[u8]) -> Description {
         Some(TcpEvent::Reading(Reading::Battery(p))) => format!("Wi-Fi 电量：{p}%"),
         Some(TcpEvent::Reading(Reading::Status(s))) => format!("Wi-Fi 运行状态码：{s}"),
         Some(TcpEvent::TeachList(list)) => format!("Wi-Fi 示教动作库（{} 项）", list.len()),
+        Some(TcpEvent::AudioList(list)) => format!("Wi-Fi 机器人音频列表（{} 项）", list.len()),
+        Some(TcpEvent::AudioUploadResult(_)) => "Wi-Fi 音频上传结果（audio_upload_result）".into(),
+        Some(TcpEvent::XmlyReturn(_)) => "Wi-Fi 喜马拉雅回包（xmly_return）".into(),
+        Some(TcpEvent::AsrText(asr)) => format!("Wi-Fi 语音识别（asr_text）：{asr}"),
         Some(TcpEvent::Other { cmd }) => format!("Wi-Fi 消息（{cmd}）"),
         None => "Wi-Fi 文本帧".into(),
     };
@@ -781,5 +1027,140 @@ mod tests {
             r#"{"cmd":"teach_list","data":{"1":{"teach_id":1,"teach_name":"挥手","teach_duration":4}}}"#,
         );
         assert!(matches!(teach, Some(TcpEvent::TeachList(list)) if list.len() == 1 && list[0].id == 1));
+    }
+
+    #[test]
+    fn encodes_noetix_322_audio_commands_and_parses_audio_responses() {
+        // Section 2: TTS and TTS stop
+        assert_eq!(
+            command_to_tcp_json(&Command::Speak { text: "大家好".into() }).unwrap(),
+            json!({"cmd": "tts", "data": {"text": "大家好"}})
+        );
+        assert_eq!(
+            command_to_tcp_json(&Command::StopSpeak).unwrap(),
+            json!({"cmd": "tts_stop"})
+        );
+        assert!(command_to_tcp_json(&Command::Speak { text: "   ".into() }).is_err());
+
+        // Section 3.2: Volume 0.0..=1.0
+        assert_eq!(
+            command_to_tcp_json(&Command::Volume { percent: 0 }).unwrap(),
+            json!({"cmd": "set_volume", "data": {"volume": 0.0}})
+        );
+        assert_eq!(
+            command_to_tcp_json(&Command::Volume { percent: 100 }).unwrap(),
+            json!({"cmd": "set_volume", "data": {"volume": 1.0}})
+        );
+
+        // Section 6: Robot local audio files
+        assert_eq!(
+            command_to_tcp_json(&Command::AudioList).unwrap(),
+            json!({"cmd": "show_audio_list"})
+        );
+        assert_eq!(
+            command_to_tcp_json(&Command::PlayAudio {
+                filename: "story_01.wav".into()
+            })
+            .unwrap(),
+            json!({"cmd": "play_audio", "data": {"filename": "story_01.wav"}})
+        );
+        assert_eq!(
+            command_to_tcp_json(&Command::StopAudio).unwrap(),
+            json!({"cmd": "stop_play"})
+        );
+        assert_eq!(
+            command_to_tcp_json(&Command::DeleteAudio {
+                filename: "story_01.wav".into()
+            })
+            .unwrap(),
+            json!({"cmd": "delete_audio", "data": {"filename": "story_01.wav"}})
+        );
+        for bad_name in ["", "   ", "../secret.wav", "a\nb.wav"] {
+            assert!(
+                command_to_tcp_json(&Command::PlayAudio {
+                    filename: bad_name.into()
+                })
+                .is_err(),
+                "must reject invalid filename {bad_name:?}"
+            );
+        }
+
+        // Section 5.2: Ximalaya robot playback commands
+        assert_eq!(
+            command_to_tcp_json(&Command::XmlyPlay {
+                track_id: "1001".into(),
+                album_id: "2002".into(),
+                sort: None,
+                current_time: 12,
+                track_title: "睡前故事".into(),
+                duration: 180,
+            })
+            .unwrap(),
+            json!({
+                "cmd": "xmly_play",
+                "data": {
+                    "trackId": "1001",
+                    "albumId": "2002",
+                    "sort": "asc",
+                    "currentTime": 12,
+                    "trackTitle": "睡前故事",
+                    "duration": 180
+                }
+            })
+        );
+        assert_eq!(
+            command_to_tcp_json(&Command::XmlyPause).unwrap(),
+            json!({"cmd": "xmly_pause", "data": {}})
+        );
+        assert_eq!(
+            command_to_tcp_json(&Command::XmlyStop).unwrap(),
+            json!({"cmd": "xmly_stop", "data": {}})
+        );
+        assert_eq!(
+            command_to_tcp_json(&Command::XmlyNext).unwrap(),
+            json!({"cmd": "xmly_next", "data": {}})
+        );
+        assert_eq!(
+            command_to_tcp_json(&Command::XmlyPrev).unwrap(),
+            json!({"cmd": "xmly_prev", "data": {}})
+        );
+        assert!(command_to_tcp_json(&Command::XmlyPlay {
+            track_id: "  ".into(),
+            album_id: String::new(),
+            sort: None,
+            current_time: 0,
+            track_title: String::new(),
+            duration: 0,
+        })
+        .is_err());
+
+        // Response parsing: audio_list (multiple shapes), audio_upload_result, xmly_return, asr_text
+        for sample in [
+            r#"{"cmd":"audio_list","data":["hello.wav","story.mp3"]}"#,
+            r#"{"cmd":"show_audio_list","data":{"audio_list":["hello.wav","story.mp3"]}}"#,
+            r#"{"audio_list":["hello.wav","story.mp3"]}"#,
+            r#"{"cmd":"audio_list","data":"[\"hello.wav\",\"story.mp3\"]"}"#,
+        ] {
+            assert_eq!(
+                parse_tcp_json(sample),
+                Some(TcpEvent::AudioList(vec![
+                    "hello.wav".into(),
+                    "story.mp3".into()
+                ])),
+                "sample: {sample}"
+            );
+        }
+        assert!(matches!(
+            parse_tcp_json(r#"{"audio_upload_result":{"ok":true}}"#),
+            Some(TcpEvent::AudioUploadResult(_))
+        ));
+        assert!(matches!(
+            parse_tcp_json(r#"{"cmd":"xmly_return","data":{"status":"playing","trackId":"1001"}}"#),
+            Some(TcpEvent::XmlyReturn(v)) if v["data"]["status"] == "playing"
+        ));
+        assert_eq!(
+            parse_tcp_json(r#"{"asr_text":"你好布米"}"#),
+            Some(TcpEvent::AsrText("你好布米".into()))
+        );
     }
 }

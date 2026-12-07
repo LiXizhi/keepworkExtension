@@ -769,6 +769,7 @@ pub fn run() {
             super::bumi::simulator_layout::bumi_classroom_layout_result,
             super::bumi::box_link::bumi_box_link,
             super::bumi::box_link::bumi_box_camera,
+            super::bumi::robot_camera::bumi_robot_camera,
             super::bumi::box_link::audio::bumi_box_audio,
             super::bumi::box_link::audio::bumi_box_read_aloud,
             super::bumi::box_link::audio::bumi_box_save_recording,

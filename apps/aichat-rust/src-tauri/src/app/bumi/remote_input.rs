@@ -627,6 +627,7 @@ pub(crate) async fn bumi_remote_input(
     classroom_keys: Option<bool>,
     native_strafe: Option<bool>,
     native_motion: Option<bool>,
+    lateral: Option<bool>,
     background: Option<bool>,
     connection_id: Option<String>,
     simulation: Option<bool>,
@@ -653,6 +654,7 @@ pub(crate) async fn bumi_remote_input(
             classroom_keys,
             native_strafe,
             native_motion,
+            lateral,
             background,
             connection_id,
             simulation,
@@ -690,6 +692,27 @@ pub(crate) async fn bumi_remote_input(
             }
             return Ok(String::new());
         }
+        // With no event channel, update the owned native capture in place.
+        if let (None, Some(lateral)) = (&events, lateral) {
+            if classroom_window || !running(&window) || !focused(&window) {
+                return Err("请先激活 Bumi 控制窗口。".into());
+            }
+            let sessions = core.remote.lock().unwrap();
+            let reader = sessions
+                .active
+                .as_ref()
+                .filter(|capture| {
+                    capture.id == capture_id
+                        && capture.window.same_channel(&lifetime)
+                        && capture.native_motion
+                        && !*capture.cancel.borrow()
+                        && capture.link.as_ref().is_some_and(BumiLink::is_live)
+                })
+                .and_then(|capture| capture.reader.as_ref())
+                .ok_or("遥控会话已结束，请重新启用。")?;
+            reader.set_lateral(lateral)?;
+            return Ok(String::new());
+        }
         let channel = events.ok_or("缺少遥控按键接收通道。")?.channel_on(webview);
         let (cancel, mut cancelled) = watch::channel(false);
         let drive = drive.unwrap_or(false);
@@ -707,6 +730,9 @@ pub(crate) async fn bumi_remote_input(
         let native_motion = native_motion.unwrap_or(false);
         if native_motion && !background {
             return Err("原生方向键控制需要真机后台遥控会话。".into());
+        }
+        if lateral == Some(true) && !native_motion {
+            return Err("侧移模式需要原生方向键控制。".into());
         }
         if !running(&window) || (!background && !focused(&window)) {
             return Err("请先激活遥控窗口。".into());
@@ -779,6 +805,7 @@ pub(crate) async fn bumi_remote_input(
             simulation,
             normalized_keys,
             background,
+            lateral,
             link.clone(),
         )
         .and_then(|(reader, edges, state)| {
@@ -793,7 +820,9 @@ pub(crate) async fn bumi_remote_input(
                 return Err("机器人蓝牙连接已断开。".into());
             }
             let mut initial = event(Vec::new(), Duration::ZERO, None);
-            initial.strafe = menu_switch.then_some(false);
+            initial.strafe = state
+                .lateral_mode()
+                .or_else(|| menu_switch.then_some(false));
             initial.motion = normalized_keys.then_some(None);
             initial.menu_index = normalized_keys.then_some(state.menu_index());
             initial.parallel_robot = simulation && owns_background_remote();
@@ -1006,7 +1035,9 @@ pub(crate) async fn bumi_remote_input(
                     }
                 }
                 let mut sample = event(state.keys.clone(), age, None);
-                sample.strafe = menu_switch.then_some(state.strafe);
+                sample.strafe = state
+                    .lateral_mode()
+                    .or_else(|| menu_switch.then_some(state.strafe));
                 sample.strafe_report = strafe_report;
                 let reported_motion = if native_direction.is_some() {
                     motion.filter(|_| native.as_ref().is_some_and(|drive| drive.wrote))

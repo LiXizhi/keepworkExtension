@@ -51,10 +51,25 @@
       </section>
       <details id="wifi-panel" class="wifi-panel" hidden>
         <summary>Wi-Fi 连接与蓝牙配网（Windows 推荐）</summary>
-        <p class="description">通过蓝牙向 Bumi 下发路由器 Wi-Fi 凭据（支持 HKDF + AES-256-GCM 加密），随后自动监听 UDP 9090 并建立 TCP 8888 控制连接。机器人与电脑需在同一 2.4GHz 路由器下。</p>
+        <p class="description">持续被动监听 UDP 9090，自动显示在线机器人，并在上次 Wi-Fi 连接意外中断或机器人重新开机后自动重连。首次使用可通过蓝牙下发路由器凭据（支持 HKDF + AES-256-GCM 加密），再建立 TCP 8888 控制连接。</p>
+        <p id="wifi-discovery-status" class="operation" role="status"></p>
         <div class="wifi-current-row">
           <span id="wifi-current-info" class="hint"></span>
-          <button id="wifi-refresh-info" class="text-button" type="button">读取当前 Wi-Fi</button>
+          <button id="wifi-refresh-info" class="text-button" type="button">使用本机热点或当前 Wi-Fi</button>
+          <button id="wifi-scan-networks" class="text-button" type="button">扫描附近 Wi-Fi</button>
+        </div>
+        <label id="wifi-network-choice" hidden>附近 Wi-Fi
+          <select id="wifi-network-picker"></select>
+        </label>
+        <p id="wifi-network-status" class="hint" role="status" hidden></p>
+        <p id="wifi-band-hint" class="hint" hidden></p>
+        <div id="wifi-history-row" class="wifi-history-row" hidden>
+          <label>历史 Wi-Fi 凭证
+            <select id="wifi-history-picker">
+              <option value="">选择已保存的 Wi-Fi…</option>
+            </select>
+          </label>
+          <button id="wifi-history-delete" class="secondary" type="button" hidden>删除记录</button>
         </div>
         <div class="wifi-grid">
           <label>Wi-Fi 名称（SSID）
@@ -84,6 +99,7 @@
               <input id="wifi-ip" type="text" inputmode="decimal" maxlength="15" placeholder="例如：192.168.1.50" autocomplete="off" spellcheck="false">
             </label>
             <button id="wifi-connect" class="secondary" type="button">连接 Wi-Fi</button>
+            <button id="wifi-open-camera" class="secondary" type="button" hidden>查看内置摄像头</button>
           </div>
         </div>
         <p id="wifi-status" class="operation" role="status"></p>
@@ -125,7 +141,7 @@
         </div>
         <div class="movement-help">
           <fieldset id="stick-horizontal" aria-describedby="stick-status" disabled>
-            <legend>屏幕左右操作</legend>
+            <legend>左右操作</legend>
             <div class="horizontal-options">
               <div class="horizontal-option">
                 <input type="radio" id="stick-yaw" name="stick-horizontal" value="yaw" checked>
@@ -448,6 +464,71 @@
           <p id="box-media-status" class="operation" role="status">连接盒子后可预览画面、收音和播放声音。</p>
         </section>
       </section>
+      <section class="panel audio-panel" id="audio-panel" aria-labelledby="audio-title" hidden>
+        <div class="audio-heading">
+          <h2 id="audio-title">机器人喇叭与音频播放</h2>
+          <span id="audio-transport-badge" class="hint"></span>
+        </div>
+        <p class="description">通过 Bumi 自带喇叭播放。可用功能取决于连接方式和机器人固件。</p>
+        <div class="audio-sub">
+          <div class="audio-sub-heading">
+            <h3>文字说话（实验功能）</h3>
+            <span id="audio-tts-bytes" class="hint">0 / 120 字节</span>
+          </div>
+          <p class="movement-note">此功能使用 NOETIX Run 内部指令，当前连接无法验证固件是否支持，也无法确认机器人是否发声。</p>
+          <label><input id="audio-tts-enable" type="checkbox" autocomplete="off" disabled> 在本次连接中试用文字说话</label>
+          <div class="audio-tts-row">
+            <input id="audio-tts-text" type="text" maxlength="250" placeholder="例如：大家好，我是小布米" aria-label="让机器人喇叭朗读的文字" autocomplete="off" disabled>
+            <button id="audio-tts-send" class="primary" type="button" disabled>发送试用指令</button>
+            <button id="audio-tts-stop" class="secondary" type="button" disabled>发送停止指令</button>
+          </div>
+        </div>
+        <div class="audio-sub">
+          <div class="audio-sub-heading">
+            <h3>机器人本地音频（Wi-Fi）</h3>
+            <div class="audio-sub-actions">
+              <button id="audio-list-refresh" class="secondary" type="button" disabled>刷新音频列表</button>
+              <button id="audio-stop-play" class="secondary" type="button" disabled>停止播放</button>
+            </div>
+          </div>
+          <p id="audio-local-note" class="movement-note">通过 Wi-Fi 连接机器人后，可查看、播放或删除机器人本地音频文件。</p>
+          <div id="audio-file-list" class="teach-list" role="list" aria-label="机器人本地音频文件">
+            <p class="teach-empty">通过 Wi-Fi 连接机器人后，点击“刷新音频列表”可读取并播放机器人端音频文件。</p>
+          </div>
+        </div>
+        <details id="audio-xmly-panel" class="audio-xmly">
+          <summary>喜马拉雅故事控制（Wi-Fi）</summary>
+          <p class="movement-note">下发 xmly_play / xmly_pause / xmly_stop / xmly_next / xmly_prev 由机器人喇叭播放，并接收 xmly_return 回包。</p>
+          <div class="connection-actions">
+            <button id="audio-xmly-prev" class="secondary" type="button" disabled>上一首</button>
+            <button id="audio-xmly-pause" class="secondary" type="button" disabled>暂停</button>
+            <button id="audio-xmly-stop" class="secondary" type="button" disabled>停止</button>
+            <button id="audio-xmly-next" class="secondary" type="button" disabled>下一首</button>
+          </div>
+          <div class="audio-xmly-grid">
+            <label>曲目 ID（trackId）
+              <input id="audio-xmly-track-id" type="text" maxlength="128" placeholder="必填，例如：123456" autocomplete="off" spellcheck="false" disabled>
+            </label>
+            <label>专辑 ID（albumId）
+              <input id="audio-xmly-album-id" type="text" maxlength="128" placeholder="可选" autocomplete="off" spellcheck="false" disabled>
+            </label>
+            <label>曲目标题（trackTitle）
+              <input id="audio-xmly-track-title" type="text" maxlength="128" placeholder="可选" autocomplete="off" disabled>
+            </label>
+            <label>顺序（sort）
+              <select id="audio-xmly-sort" disabled>
+                <option value="asc" selected>正序（asc）</option>
+                <option value="desc">倒序（desc）</option>
+              </select>
+            </label>
+          </div>
+          <div class="connection-actions">
+            <button id="audio-xmly-play" class="primary" type="button" disabled>播放喜马拉雅故事</button>
+          </div>
+          <p id="audio-xmly-return" class="hint" hidden></p>
+        </details>
+        <p id="audio-status" class="operation" role="status"></p>
+      </section>
       <section class="panel volume-panel" aria-labelledby="volume-title">
         <div class="volume-heading">
           <h2 id="volume-title">音量</h2>
@@ -457,6 +538,7 @@
           <input id="volume" type="range" min="0" max="100" step="1" value="50" aria-label="机器人音量" disabled>
           <button id="set-volume" class="secondary" type="button" disabled>设置音量</button>
         </div>
+        <p class="movement-note volume-note">设置机器人喇叭目标音量（Wi-Fi set_volume 0–1 / BLE 0x32 0–100）；协议不回读机器人当前音量。</p>
       </section>
       <div class="diagnostics">
         <details class="monitor-panel">

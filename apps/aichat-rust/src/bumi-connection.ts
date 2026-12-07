@@ -17,6 +17,7 @@ interface ConnectionOptions {
   acceptSnapshot(snapshot: Snapshot): void;
   watchRobotDisconnect(): Promise<void>;
   tryAutomaticRemote(): Promise<void> | undefined;
+  onStatus?(): Promise<unknown> | undefined;
   confirmedWalk(): boolean;
   remoteDriving(): boolean;
   isLost(id: string): boolean;
@@ -33,7 +34,7 @@ interface ConnectionOptions {
 
 export function createBumiConnection(options: ConnectionOptions) {
   const { pageId, picker, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote,
-    confirmedWalk, remoteDriving, isLost, onConnected, state } = options;
+    confirmedWalk, remoteDriving, isLost, onConnected, onStatus, state } = options;
   let nextAttempt = 0;
   let connectionAttempt: ConnectionAttempt | null = null;
   let toolbarConnectionId: string | undefined;
@@ -226,7 +227,7 @@ export function createBumiConnection(options: ConnectionOptions) {
     button("connect").addEventListener("click", () => { void connectRobot(); });
     button("cancel-connect").addEventListener("click", () => { void cancelConnection(); });
     button("rescan").addEventListener("click", () => { void rescanRobots(); });
-    const initialStatus = request({ operation: "status" }).then(tryAutomaticRemote);
+    const initialStatus = request({ operation: "status" }).then(() => onStatus?.()).then(tryAutomaticRemote);
     window.addEventListener("bumi:toolbar-connected", event => {
       const id = (event as CustomEvent<string>).detail;
       toolbarConnectionId = id;

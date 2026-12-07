@@ -1,6 +1,31 @@
 use super::{prepare_locomotion_mode, supported_name, Command, LocomotionMode};
 
 #[test]
+fn wifi_reconnect_matches_exact_name_or_ip_only_when_name_is_unknown() {
+    use super::{wifi_reconnect_matches, SavedWifiRobot, WifiRobotDevice};
+    let device = |name: &str, ip: &str| WifiRobotDevice {
+        name: name.into(),
+        host: ip.into(),
+        perception_ip: ip.into(),
+        motion_ip: None,
+    };
+    let named = SavedWifiRobot {
+        name: Some("NTX-Target".into()),
+        ip: "192.168.1.50".into(),
+    };
+    assert!(wifi_reconnect_matches(&named, &device("ntx-target", "192.168.1.77")));
+    assert!(!wifi_reconnect_matches(&named, &device("NTX-Other", "192.168.1.50")));
+    assert!(!wifi_reconnect_matches(&named, &device("NTX-Target-Backup", "192.168.1.50")));
+
+    let unnamed = SavedWifiRobot {
+        name: None,
+        ip: "192.168.1.50".into(),
+    };
+    assert!(wifi_reconnect_matches(&unnamed, &device("NTX-Renamed", "192.168.1.50")));
+    assert!(!wifi_reconnect_matches(&unnamed, &device("NTX-Renamed", "192.168.1.51")));
+}
+
+#[test]
 fn only_the_session_that_sent_the_posture_can_use_a_fresh_ready_status() {
     use super::{ensure_ready_for_posture, needs_voice_status};
     let (_first, first) = tokio::sync::watch::channel(false);
@@ -238,6 +263,28 @@ fn movement_requires_a_successfully_written_gait_and_stop_is_always_available() 
         prepare_locomotion_mode(&mut mode, &Command::DeleteTeach { id: 1 }),
         Ok(Some(LocomotionMode::Walk))
     );
+    for audio in [
+        Command::Speak { text: "你好".into() },
+        Command::StopSpeak,
+        Command::Volume { percent: 50 },
+        Command::AudioList,
+        Command::PlayAudio {
+            filename: "a.wav".into(),
+        },
+        Command::StopAudio,
+        Command::DeleteAudio {
+            filename: "a.wav".into(),
+        },
+        Command::XmlyPause,
+        Command::XmlyStop,
+        Command::XmlyNext,
+        Command::XmlyPrev,
+    ] {
+        assert_eq!(
+            prepare_locomotion_mode(&mut mode, &audio),
+            Ok(Some(LocomotionMode::Walk))
+        );
+    }
 }
 
 #[test]
@@ -494,7 +541,7 @@ async fn live_bumi_wifi_ble_provision_and_control() {
     let psk = explicit_psk.as_deref().or(Some(device.name.as_str()));
     println!("Provisioning {} onto Wi-Fi SSID={ssid:?}", device.name);
     let (ip, udp_name) =
-        provision_wifi_over_ble(&device, &peripheral, &ssid, &password, psk, &mut lifetime)
+        provision_wifi_over_ble(&device, &peripheral, &ssid, &password, psk, None, &mut lifetime)
             .await
             .unwrap();
     println!("Resolved Bumi IP={ip}, udp_name={udp_name:?}; connecting TCP 8888...");
@@ -526,6 +573,19 @@ async fn live_bumi_wifi_ble_provision_and_control() {
         .unwrap();
     tcp.close().await;
     println!("Live Wi-Fi TCP 8888 verified: battery={battery:?}, status={status:?}");
+}
+
+#[test]
+fn retryable_ble_connect_errors_cover_transient_unreachable_failures() {
+    use super::is_retryable_connect_error;
+    assert!(is_retryable_connect_error(&btleplug::Error::NotConnected));
+    assert!(is_retryable_connect_error(&btleplug::Error::DeviceNotFound));
+    assert!(is_retryable_connect_error(&btleplug::Error::TimedOut(
+        std::time::Duration::from_secs(5),
+    )));
+    assert!(!is_retryable_connect_error(
+        &btleplug::Error::PermissionDenied
+    ));
 }
 
 #[test]

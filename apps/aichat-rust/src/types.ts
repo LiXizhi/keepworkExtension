@@ -14,6 +14,7 @@ export interface DesktopCapabilities {
   readonly desktopScreenshotVersion?: 1;
   readonly bumiClassroomVersion?: 1;
   readonly bumiBoxReadAloudVersion?: 1;
+  readonly bumiBoxReadAloudStreamVersion?: 1;
   readonly bumiCountedWalkVersion?: 1;
   readonly bumiWalkIntentVersion?: 1;
   readonly petApprovalRevealVersion?: 1;
@@ -48,6 +49,9 @@ export interface BumiClassroomResult {
 export type BumiBoxReadAloudRequest =
   | { operation: "status"; sessionId: string }
   | { operation: "play"; sessionId: string; samples: number[] }
+  | { operation: "streamStart"; sessionId: string }
+  | { operation: "streamChunk"; sessionId: string; samples: number[] }
+  | { operation: "streamFinish"; sessionId: string }
   | { operation: "stop"; sessionId: string };
 
 export interface BumiBoxReadAloudResult {

@@ -22,6 +22,7 @@ mod model;
 #[cfg(any(target_os = "macos", windows, test))]
 mod protocol;
 pub(super) mod remote_input;
+pub(super) mod robot_camera;
 pub(super) mod simulator;
 pub(super) mod simulator_layout;
 pub(super) mod simulator_menu;
@@ -32,6 +33,10 @@ pub(super) mod voice_input;
 mod walk_intent;
 #[cfg(any(target_os = "macos", windows))]
 mod wifi;
+#[cfg(any(target_os = "macos", windows, test))]
+mod wifi_discovery;
+#[cfg(any(target_os = "macos", windows, test))]
+mod wifi_history;
 #[cfg(any(target_os = "macos", windows, test))]
 mod wifi_protocol;
 
@@ -46,6 +51,7 @@ pub(super) struct Control {
     simulator: Mutex<Option<simulator::Session>>,
     layout_requests: simulator_layout::Requests,
     box_link: Mutex<box_link::Link>,
+    robot_camera: Mutex<robot_camera::RobotCamera>,
     chat: Mutex<chat::Bridge>,
     voice_input: Mutex<voice_input::Sessions>,
     #[cfg(any(target_os = "macos", windows))]
@@ -54,6 +60,14 @@ pub(super) struct Control {
     twin: Mutex<Option<twin::Source>>,
     #[cfg(any(target_os = "macos", windows))]
     attempts: Mutex<ConnectionAttempts>,
+    #[cfg(any(target_os = "macos", windows))]
+    wifi_discovery: Mutex<Option<wifi_discovery::Discovery>>,
+    #[cfg(any(target_os = "macos", windows))]
+    wifi_reconnect_pending: std::sync::atomic::AtomicBool,
+    #[cfg(any(target_os = "macos", windows))]
+    wifi_reconnect_after: Mutex<Option<std::time::Instant>>,
+    #[cfg(any(target_os = "macos", windows))]
+    wifi_auto_attempt: Mutex<Option<String>>,
     #[cfg(any(target_os = "macos", windows))]
     remote: Mutex<remote_input::Sessions>,
     #[cfg(any(target_os = "macos", windows))]
@@ -124,6 +138,9 @@ pub(super) enum Request {
         use_encryption: Option<bool>,
         #[serde(rename = "attemptId", default)]
         attempt_id: Option<String>,
+    },
+    DeleteWifiCredential {
+        ssid: String,
     },
     CancelConnection {
         #[serde(rename = "attemptId")]
@@ -281,9 +298,36 @@ pub(super) enum Command {
     Speak {
         text: String,
     },
+    StopSpeak,
     Volume {
         percent: u8,
     },
+    AudioList,
+    PlayAudio {
+        filename: String,
+    },
+    StopAudio,
+    DeleteAudio {
+        filename: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    XmlyPlay {
+        track_id: String,
+        #[serde(default)]
+        album_id: String,
+        #[serde(default)]
+        sort: Option<String>,
+        #[serde(default)]
+        current_time: u64,
+        #[serde(default)]
+        track_title: String,
+        #[serde(default)]
+        duration: u64,
+    },
+    XmlyPause,
+    XmlyStop,
+    XmlyNext,
+    XmlyPrev,
 }
 
 #[derive(Clone, Copy)]
@@ -333,6 +377,24 @@ impl Command {
             Self::Move { vx, vyaw, vy } => Some(*vx != 0 || *vyaw != 0 || *vy != 0),
             _ => None,
         }
+    }
+
+    pub(super) fn is_audio(&self) -> bool {
+        matches!(
+            self,
+            Self::Speak { .. }
+                | Self::StopSpeak
+                | Self::Volume { .. }
+                | Self::AudioList
+                | Self::PlayAudio { .. }
+                | Self::StopAudio
+                | Self::DeleteAudio { .. }
+                | Self::XmlyPlay { .. }
+                | Self::XmlyPause
+                | Self::XmlyStop
+                | Self::XmlyNext
+                | Self::XmlyPrev
+        )
     }
 
     fn remote_direction(&self) -> Result<Option<RemoteDirection>, &'static str> {
@@ -416,6 +478,8 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_native_motion_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    remote_lateral_mode_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     remote_background_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_voice_command_version: Option<u8>,
@@ -462,15 +526,30 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     wifi_control_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    wifi_history_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wifi_auto_discovery_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    robot_camera_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    robot_audio_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_files: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     transport: Option<TransportKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wifi_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wifi_auto_reconnect_name: Option<String>,
     #[cfg(any(target_os = "macos", windows))]
     #[serde(skip_serializing_if = "Option::is_none")]
     wifi_info: Option<wifi::CurrentWifiInfo>,
     #[cfg(any(target_os = "macos", windows))]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     wifi_devices: Vec<wifi_protocol::WifiRobotDevice>,
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    wifi_credentials: Vec<wifi_history::SavedWifiCredential>,
     #[serde(skip_serializing_if = "Option::is_none")]
     walk_intent: Option<walk_intent::WalkIntent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -506,6 +585,7 @@ impl Snapshot {
             remote_classroom_keys_version: Some(1),
             remote_native_strafe: Some(true),
             remote_native_motion_version: Some(1),
+            remote_lateral_mode_version: Some(1),
             remote_background_version: Some(1),
             remote_voice_command_version: Some(1),
             remote_voice_gestures: Some(true),
@@ -528,10 +608,17 @@ impl Snapshot {
             classroom_pulse_version: Some(1),
             teach_version: Some(1),
             wifi_control_version: Some(1),
+            wifi_history_version: Some(1),
+            wifi_auto_discovery_version: Some(1),
+            robot_camera_version: Some(1),
+            robot_audio_version: Some(1),
+            audio_files: None,
             transport: None,
             wifi_ip: None,
+            wifi_auto_reconnect_name: None,
             wifi_info: None,
             wifi_devices: Vec::new(),
+            wifi_credentials: Vec::new(),
             walk_intent_version: Some(1),
             walk_intent,
             vision_pose,
@@ -575,6 +662,24 @@ fn local_page(url: &Url) -> bool {
 pub(super) async fn open(app: &AppHandle, connect_device: bool) -> Result<(), String> {
     open_window(app, true, connect_device).await.map(|_| ())
 }
+
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn restore_saved_wifi(app: &AppHandle) {
+    if app.get_webview_window(LABEL).is_some()
+        || wifi_history::load_last_robot(&wifi_history::store_path(app)).is_none()
+    {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = open_window(&app, false, false).await {
+            eprintln!("Bumi: failed to restore Wi-Fi discovery: {error}");
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(super) fn restore_saved_wifi(_app: &AppHandle) {}
 
 pub(super) async fn toolbar_connection(
     app: &AppHandle,
@@ -723,6 +828,11 @@ fn open_on_window_thread(
     match window {
         Ok(window) => {
             #[cfg(any(target_os = "macos", windows))]
+            {
+                let discovery = bluetooth::start_wifi_discovery(app, &control, closed.clone());
+                *control.wifi_discovery.lock().unwrap() = Some(discovery);
+            }
+            #[cfg(any(target_os = "macos", windows))]
             let event_window = window.clone();
             window.on_window_event(move |event| {
                 #[cfg(any(target_os = "macos", windows))]
@@ -763,6 +873,8 @@ impl Control {
     #[cfg(any(target_os = "macos", windows))]
     pub(super) async fn shutdown(&self) {
         self.box_link.lock().unwrap().disconnect();
+        self.robot_camera.lock().unwrap().stop(None);
+        self.wifi_discovery.lock().unwrap().take();
         let owner = self.window.lock().unwrap().take();
         if let Some(owner) = owner {
             let lifetime = owner.subscribe();
@@ -780,10 +892,12 @@ impl Control {
         {
             window.take();
             self.box_link.lock().unwrap().detach_console();
+            self.robot_camera.lock().unwrap().stop(None);
             *self.chat.lock().unwrap() = Default::default();
             self.voice_input.lock().unwrap().revoke_window(closed);
             #[cfg(any(target_os = "macos", windows))]
             {
+                self.wifi_discovery.lock().unwrap().take();
                 *self.classroom.lock().unwrap() = classroom::Sessions::default();
                 *self.attempts.lock().unwrap() = ConnectionAttempts::default();
                 self.remote.lock().unwrap().revoke_window(closed);
@@ -824,7 +938,12 @@ pub(super) async fn bumi_control(
                     vx: 0,
                     vyaw: 0,
                     vy: 0
-                } | Command::StopTeach,
+                }
+                | Command::StopTeach
+                | Command::StopSpeak
+                | Command::StopAudio
+                | Command::XmlyStop
+                | Command::XmlyPause,
                 ..
             }
     ) {
@@ -909,14 +1028,11 @@ pub(super) async fn bumi_control(
                 direction: Some(_), ..
             } => classroom::end(&control, None),
             Request::Send { ref command, .. }
-                if !matches!(
-                    command,
-                    Command::Battery
-                        | Command::Status
-                        | Command::TeachList
-                        | Command::Volume { .. }
-                        | Command::Speak { .. }
-                ) =>
+                if !command.is_audio()
+                    && !matches!(
+                        command,
+                        Command::Battery | Command::Status | Command::TeachList
+                    ) =>
             {
                 classroom::end(&control, None)
             }
@@ -940,10 +1056,26 @@ pub(super) async fn bumi_control(
             )
             .await;
         }
-        let mut bluetooth = match &request {
-            Request::Status | Request::WifiInfo | Request::CancelConnection { .. } => {
-                control.bluetooth.lock().await
+        if matches!(request, Request::Disconnect) {
+            let attempt = control.wifi_auto_attempt.lock().unwrap().clone();
+            if let Some(attempt) = attempt {
+                control.attempts.lock().unwrap().cancel(&attempt);
             }
+            let stopped_ip = control.robot_camera.lock().unwrap().stop(None);
+            if let Some(ip) = stopped_ip {
+                robot_camera::send_stop_image_best_effort(
+                    control.inner(),
+                    Some(window.app_handle()),
+                    ip,
+                )
+                .await;
+            }
+        }
+        let mut bluetooth = match &request {
+            Request::Status
+            | Request::WifiInfo
+            | Request::DeleteWifiCredential { .. }
+            | Request::CancelConnection { .. } => control.bluetooth.lock().await,
             // A remote refresh can overlap the stop from a native key edge.
             // Check the capture again after the serialized stop completes.
             Request::Send {
@@ -1033,6 +1165,7 @@ pub(super) async fn bumi_control(
                 remote_classroom_keys_version: None,
                 remote_native_strafe: None,
                 remote_native_motion_version: None,
+                remote_lateral_mode_version: None,
                 remote_background_version: None,
                 remote_voice_command_version: None,
                 remote_voice_gestures: None,
@@ -1055,8 +1188,14 @@ pub(super) async fn bumi_control(
                 classroom_pulse_version: None,
                 teach_version: None,
                 wifi_control_version: None,
+                wifi_history_version: None,
+                wifi_auto_discovery_version: None,
+                robot_camera_version: None,
+                robot_audio_version: None,
+                audio_files: None,
                 transport: None,
                 wifi_ip: None,
+                wifi_auto_reconnect_name: None,
                 walk_intent_version: None,
                 walk_intent: None,
                 vision_pose: None,

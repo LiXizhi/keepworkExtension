@@ -24,14 +24,21 @@ export function syncRemoteMenu(id: string, selection: number | null, actions: Te
   }
 }
 
-export const remoteClassroomHelp = "上、下键控制前后，左右单击或长按转向，双击侧移。菜单键选择动作，确认键执行。";
+export function remoteClassroomHelp(lateral: boolean, menuChangesLateral = false) {
+  const motion = lateral
+    ? "上、下键控制前后，按住左、右键侧移，松开即停。"
+    : "上、下键控制前后，左右单击或长按转向，双击侧移。";
+  return motion + (menuChangesLateral
+    ? "短按菜单键切换转向或侧移，长按后松开打开动作菜单。"
+    : "菜单键选择动作，确认键执行。");
+}
 
 export function createRemoteShield() {
   const dialog = document.getElementById("remote-shield") as HTMLDialogElement;
   const classroomPanel = document.getElementById("classroom-panel")!;
   let panelInShield = false;
 
-  function render(status: string, remote: RemoteSession | null, remotePaused: boolean, classroomActive: boolean) {
+  function render(status: string, remote: RemoteSession | null, remotePaused: boolean, classroomActive: boolean, lateral: boolean) {
     const visible = (remote?.drive === true && !remote.automatic) || remotePaused;
     const active = visible && remote?.drive === true && remote.ready;
     // Keep the classroom stop beside a running task, inside the remote modal,
@@ -49,7 +56,7 @@ export function createRemoteShield() {
     text("remote-shield-close", remotePaused ? "返回控制面板" : "关闭遥控");
     text("remote-shield-help", remote?.ready && !remote.gaitReady
       ? "保持此窗口在前台。按住语音键说指令，松开后执行。"
-      : remote?.classroomKeys ? remoteClassroomHelp : "保持此窗口在前台。按住方向键移动或转向，松开即请求停止。");
+      : remote?.classroomKeys ? remoteClassroomHelp(lateral) : "保持此窗口在前台。按住方向键移动或转向，松开即请求停止。");
     syncRemoteMenu("remote-shield-actions", active ? remote?.menuIndex ?? null : null,
       active ? remote?.menuTeachActions : undefined);
     document.getElementById("remote-shield-help")!.hidden = remotePaused;
@@ -134,7 +141,7 @@ export function bindSectionShortcuts() {
   updateToolbarHeight();
 }
 
-export function bindStickHorizontal(onChange: () => void) {
+export function bindStickHorizontal(onChange: (previous: boolean) => void) {
   const fieldset = document.getElementById("stick-horizontal") as HTMLFieldSetElement;
   const yaw = document.getElementById("stick-yaw") as HTMLInputElement;
   const lateral = document.getElementById("stick-lateral") as HTMLInputElement;
@@ -143,13 +150,15 @@ export function bindStickHorizontal(onChange: () => void) {
 
   for (const input of [yaw, lateral]) {
     input.addEventListener("change", () => {
+      const previous = lateralSelected;
       if (!fieldset.disabled && input.checked) lateralSelected = input === lateral;
-      onChange();
+      onChange(previous);
     });
   }
 
   return {
     get lateral() { return lateralSelected; },
+    restore(previous: boolean) { lateralSelected = previous; },
     sync({ connected, supportsLateral, gaitSelected, locked }: {
       connected: boolean; supportsLateral: boolean; gaitSelected: boolean; locked: boolean;
     }) {
@@ -200,13 +209,17 @@ export function renderConnectionPanel(picker: HTMLSelectElement, snapshot: Snaps
   const connected = device !== null;
   const unavailable = !snapshot.available;
   const connectionState = document.getElementById("connection-state")!;
-  connectionState.dataset.state = connected ? "connected" : pending ? "working" : "offline";
+  const onlineDevices = connected ? [] : snapshot.wifiDevices ?? [];
+  const online = onlineDevices.length > 0;
+  connectionState.dataset.state = connected ? "connected" : pending ? "working" : online ? "online" : "offline";
   const isWifi = snapshot.transport === "wifi";
   const linkKind = isWifi ? (snapshot.wifiIp ? `Wi-Fi（${snapshot.wifiIp}）` : "Wi-Fi") : "BLE";
   const bluetoothLabel = connected ? teaching ? `${linkKind} 已连接 · 示教录制中` : moving ? `${linkKind} 已连接 · 移动控制中` : `${linkKind} 已连接`
-    : pending ? "处理中" : "未连接";
+    : pending ? "处理中" : online ? `Wi-Fi 在线（${onlineDevices.length}）· 未连接` : "未连接";
   text("connection-state", bluetoothLabel);
-  text("device-help", device ? `② ${linkKind} 已连接：${device.name || "Bumi"}。③ 请选择步态，等窗口确认对应步态和状态码后再移动。` : "① 按随机说明书或厂商说明开机，放在平坦地面并退出手机 App 的连接。② 点“连接机器人”，搜索名称以 NTX 开头的设备，或在下方通过蓝牙配网 / 局域网 Wi-Fi 连接。③ 连接后选择步态，等窗口确认才能移动。");
+  text("device-help", device ? `② ${linkKind} 已连接：${device.name || "Bumi"}。③ 请选择步态，等窗口确认对应步态和状态码后再移动。`
+    : online ? `已通过 UDP 9090 自动发现 ${onlineDevices[0].name}（${onlineDevices[0].perceptionIp}）${onlineDevices.length > 1 ? ` 等 ${onlineDevices.length} 台机器人` : ""}。可在下方选择并连接；历史目标将自动重连。`
+    : "① 按随机说明书或厂商说明开机，放在平坦地面并退出手机 App 的连接。② 点“连接机器人”，搜索名称以 NTX 开头的设备，或在下方通过蓝牙配网 / 局域网 Wi-Fi 连接。③ 连接后选择步态，等窗口确认才能移动。");
   const showChoice = !connected && !pending && snapshot.devices.length > 1;
   document.getElementById("device-choice")!.hidden = !showChoice;
   picker.disabled = !showChoice || unavailable;
@@ -330,7 +343,18 @@ export const commandLabels: Record<string, string> = {
   stopTeach: "示教录制已停止。",
   saveTeach: "示教动作保存指令已发送。",
   teachList: "示教动作库已刷新。",
-  volume: "音量指令已发送", speak: "说话指令已发送",
+  volume: "音量指令已发送",
+  speak: "说话指令已发送（由机器人喇叭播放，无完成回执）。",
+  stopSpeak: "停止说话指令（tts_stop）已发送。",
+  audioList: "机器人音频列表已刷新。",
+  playAudio: "音频播放指令（play_audio）已发送。",
+  stopAudio: "停止播放指令（stop_play）已发送。",
+  deleteAudio: "音频删除指令（delete_audio）已发送。",
+  xmlyPlay: "喜马拉雅播放指令（xmly_play）已发送。",
+  xmlyPause: "喜马拉雅暂停指令（xmly_pause）已发送。",
+  xmlyStop: "喜马拉雅停止指令（xmly_stop）已发送。",
+  xmlyNext: "喜马拉雅下一首指令（xmly_next）已发送。",
+  xmlyPrev: "喜马拉雅上一首指令（xmly_prev）已发送。",
 };
 
 // BLE status labels used by NOETIX Run 3.2.2 for the gait and power states.

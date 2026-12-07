@@ -285,6 +285,57 @@ fn discovery_cleanup_preserves_choices_but_stop_and_new_generations_revoke_late_
 }
 
 #[test]
+fn successful_toolbar_connection_saves_the_actual_remote_for_the_next_automatic_start() {
+    let profile = auto_profile("remember-connected");
+    let voice = RemoteVoice::new(&profile);
+    let device = selection_fixture()[1].id.clone();
+    let (cancel, _receiver) = watch::channel(false);
+    {
+        let mut inner = voice.inner.lock().unwrap();
+        inner.generation = 1;
+        inner.cancel = Some(cancel);
+        inner.snapshot.running = true;
+        inner.snapshot.device = device.clone();
+        inner.snapshot.config.robot_voice_commands = true;
+        inner.session_config = Some(inner.snapshot.config.clone());
+        inner.toolbar_start = true;
+    }
+    voice.complete_connection(0, &device, true);
+    assert!(
+        !voice.config_path.exists(),
+        "an obsolete connection saves nothing"
+    );
+    assert_ne!(voice.snapshot().state, "ready");
+
+    voice.complete_connection(1, &device, true);
+    let snapshot = voice.snapshot();
+    assert_eq!(snapshot.state, "ready");
+    assert_eq!(snapshot.config.device, device);
+    assert!(snapshot.config.auto_start);
+    assert!(snapshot.config.robot_voice_commands);
+    assert!(snapshot.error.is_empty());
+    assert_eq!(
+        voice
+            .inner
+            .lock()
+            .unwrap()
+            .session_config
+            .as_ref()
+            .unwrap()
+            .device,
+        device
+    );
+    let reopened = RemoteVoice::new(&profile);
+    assert_eq!(reopened.snapshot().config.device, device);
+    assert!(reopened.snapshot().config.auto_start);
+    assert!(reopened.snapshot().config.robot_voice_commands);
+    assert_no_native_session(&reopened);
+
+    drop((voice, reopened));
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
 fn selected_target_persists_through_preference_changes_restart_and_wake() {
     let profile = auto_profile("selected-target");
     let config = VoiceConfig {

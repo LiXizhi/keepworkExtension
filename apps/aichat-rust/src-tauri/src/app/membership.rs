@@ -116,6 +116,9 @@ impl Membership {
         if access == previous {
             return;
         }
+        if access == Access::Granted {
+            super::bumi::restore_saved_wifi(app);
+        }
         core.remote_voice
             .set_membership_allowed(access == Access::Granted);
         if previous == Access::Granted {
