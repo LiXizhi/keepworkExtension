@@ -540,6 +540,13 @@ test('natural reads display actual bubbles with the verified full name and exclu
 test('structured WeChat routes reuse only a verified recipient and require literal input',()=>{
     const {resolveWechatRoute}=moduleFor({},'./personaWechatIntent');
     const route=(value,input,recent)=>resolveWechatRoute(JSON.stringify(value),input,recent);
+    for(const contact of ['小陈','Alex Chen','🌻 家人（妈妈）']){
+        for(const input of ['看下他的回复消息','后来聊到哪儿了','那边有动静吗']){
+            assert.deepEqual(route({action:'read',target:'current'},input,contact),{action:'read',recipient:contact,direct:true});
+            assert.equal(route({action:'read',target:'current'},input), 'clarify');
+        }
+    }
+    assert.equal(route({action:'read',target:'current',recipient:'小林'},'查看小林的消息','Alex Chen'),'clarify');
     const follow={action:'send',recipient:null,text:'明天见'};
     assert.deepEqual(route(follow,'再给他发一句，明天见','SZ-叶定邦'),{action:'send',recipient:'SZ-叶定邦',text:'明天见'});
     assert.equal(route(follow,'再给他发一句，明天见'), 'clarify');
