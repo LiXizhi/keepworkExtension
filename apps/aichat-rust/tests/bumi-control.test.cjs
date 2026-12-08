@@ -99,7 +99,8 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   assert.match(read("public/bumi-simulator.html"), /default-src 'none'/);
   assert.match(html, /script-src 'self'/);
   assert.match(html, /src="\/src\/bumi-control\.ts"/);
-  assert.match(html, /src="\/src\/bumi-box-link\.ts"/);
+  assert.match(renderer, /setupBumiBoxLink\(wifi\.defaultCredentials, wifi\.refreshInfo\)/);
+  assert.match(renderer, /boxLink\.syncWifiCredentials\(\)/);
   assert.doesNotMatch(html, /<(?:script|link)\b[^>]*(?:src|href)="https?:\/\//);
   for (const action of ["dance", "wave", "handshake", "cheer"]) {
     assert.ok(html.includes(`data-command="${action}" disabled`));

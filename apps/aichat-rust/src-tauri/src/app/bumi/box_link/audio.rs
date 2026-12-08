@@ -32,6 +32,9 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_ALOUD_STOP_HISTORY: usize = 64;
 const READ_ALOUD_CHUNK_SAMPLES: usize = PCM_FRAME / 2 * 10;
+const READ_ALOUD_QUEUE_CHUNKS: usize = 4;
+const READ_ALOUD_PREBUFFER_BYTES: usize = PCM_FRAME * 10;
+const READ_ALOUD_PREBUFFER_WAIT: Duration = Duration::from_millis(300);
 const READ_ALOUD_STREAM_IDLE: Duration = Duration::from_secs(30);
 const READ_ALOUD_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -104,7 +107,7 @@ struct ReadAloudStream {
 
 struct ReadAloudChunk {
     pcm: Vec<u8>,
-    sent: oneshot::Sender<()>,
+    accepted: oneshot::Sender<()>,
 }
 
 pub(super) struct VolumeRequest {
@@ -367,7 +370,7 @@ fn start_read_aloud_stream(
     session_id: uuid::Uuid,
     document: String,
 ) -> Result<ReadAloudReply, String> {
-    let (input, mut chunks) = mpsc::channel(1);
+    let (input, mut chunks) = mpsc::channel(READ_ALOUD_QUEUE_CHUNKS);
     let (mut cancelled, socket) = {
         let mut link = control.box_link.lock().unwrap();
         let lease = match begin_read_aloud(&mut link, session_id) {
@@ -413,8 +416,8 @@ async fn send_read_aloud_chunk(
 ) -> Result<ReadAloudReply, String> {
     let length = samples.len();
     let pcm = pcm_bytes(samples, READ_ALOUD_CHUNK_SAMPLES)?;
-    let (sent, delivered) = oneshot::channel();
-    {
+    let (accepted, queued) = oneshot::channel();
+    let queue_full = {
         let mut link = control.box_link.lock().unwrap();
         if !owns_read_aloud_stream(&link, session_id, document) {
             return Ok(read_aloud_reply("stopped", "当前没有匹配的机器人朗读。"));
@@ -425,15 +428,18 @@ async fn send_read_aloud_chunk(
         }
         stream
             .input
-            .try_send(ReadAloudChunk { pcm, sent })
+            .try_send(ReadAloudChunk { pcm, accepted })
             .map_err(|_| "机器人朗读音频通道暂时不可用。".to_string())?;
         stream.samples += length;
         stream.input_ended = length % (PCM_FRAME / 2) != 0;
+        stream.input.capacity() == 0
+    };
+    // Let IPC fill the queue while the worker paces earlier frames. Once full,
+    // return credit when the worker takes this chunk.
+    if queue_full && queued.await.is_err() {
+        return Ok(read_aloud_reply("failed", "机器人朗读音频发送已中断。"));
     }
-    match delivered.await {
-        Ok(()) => Ok(read_aloud_reply("ready", "朗读音频已发送。")),
-        Err(_) => Ok(read_aloud_reply("failed", "机器人朗读音频发送已中断。")),
-    }
+    Ok(read_aloud_reply("ready", "朗读音频已接收。"))
 }
 
 async fn finish_read_aloud_stream(
@@ -468,25 +474,65 @@ async fn play_read_aloud_stream(
 ) -> Result<(), String> {
     let sender = socket.as_ref().ok_or("请先连接视频语音盒子。")?;
     let mut index = 0;
+    let mut next_frame = Instant::now();
+    let mut prebuffer = Vec::with_capacity(READ_ALOUD_PREBUFFER_BYTES);
+    let mut prebuffer_deadline = None;
+    let mut input_closed = false;
     loop {
         let chunk = tokio::select! {
+            biased;
             _ = cancelled.changed() => return Ok(()),
-            chunk = timeout(READ_ALOUD_STREAM_IDLE, chunks.recv()) =>
-                chunk.map_err(|_| "等待机器人朗读音频超时。")?,
+            chunk = timeout(
+                prebuffer_deadline.map_or(READ_ALOUD_STREAM_IDLE, |deadline: Instant| {
+                    deadline.saturating_duration_since(Instant::now())
+                }),
+                chunks.recv(),
+            ) => chunk,
         };
-        let Some(chunk) = chunk else {
-            return complete_pcm_playback(control, socket, cancelled).await;
+        let pcm = match chunk {
+            Ok(Some(ReadAloudChunk { pcm, accepted })) => {
+                // Release the producer before pacing this chunk so the next IPC
+                // call can fill the bounded queue while these frames are playing.
+                let _ = accepted.send(());
+                if index != 0 {
+                    pcm
+                } else {
+                    prebuffer.extend_from_slice(&pcm);
+                    if prebuffer.len() < READ_ALOUD_PREBUFFER_BYTES {
+                        prebuffer_deadline
+                            .get_or_insert_with(|| Instant::now() + READ_ALOUD_PREBUFFER_WAIT);
+                        continue;
+                    }
+                    std::mem::take(&mut prebuffer)
+                }
+            }
+            Ok(None) => {
+                input_closed = true;
+                std::mem::take(&mut prebuffer)
+            }
+            Err(_) if prebuffer_deadline.is_some() => std::mem::take(&mut prebuffer),
+            Err(_) => return Err("等待机器人朗读音频超时。".into()),
         };
+        prebuffer_deadline = None;
         let sent = timeout(
             READ_ALOUD_SEND_TIMEOUT,
-            send_playback_frames(control, sender, &chunk.pcm, cancelled, &mut index),
+            send_playback_frames(
+                control,
+                sender,
+                &pcm,
+                cancelled,
+                &mut index,
+                &mut next_frame,
+            ),
         )
         .await
         .map_err(|_| "发送机器人朗读音频超时。")??;
         if !sent {
             return Ok(());
         }
-        let _ = chunk.sent.send(());
+        if input_closed {
+            return complete_pcm_playback(control, socket, cancelled).await;
+        }
     }
 }
 
@@ -1194,7 +1240,16 @@ async fn play_file(
     cancelled: &mut watch::Receiver<()>,
 ) -> Result<(), String> {
     let sender = socket.as_ref().ok_or("请先连接视频语音盒子。")?;
-    if send_playback_frames(control, sender, &pcm, cancelled, &mut 0).await? {
+    if send_playback_frames(
+        control,
+        sender,
+        &pcm,
+        cancelled,
+        &mut 0,
+        &mut Instant::now(),
+    )
+    .await?
+    {
         complete_pcm_playback(control, socket, cancelled).await?;
     }
     Ok(())
@@ -1206,9 +1261,14 @@ async fn send_playback_frames(
     pcm: &[u8],
     cancelled: &mut watch::Receiver<()>,
     index: &mut usize,
+    next_frame: &mut Instant,
 ) -> Result<bool, String> {
-    let started = Instant::now();
-    for (offset, frame) in pcm.chunks(PCM_FRAME).enumerate() {
+    let frame_duration = Duration::from_millis(20);
+    let now = Instant::now();
+    if now.saturating_duration_since(*next_frame) >= frame_duration {
+        *next_frame = now;
+    }
+    for frame in pcm.chunks(PCM_FRAME) {
         if cancelled.has_changed().unwrap_or(true) {
             return Ok(false);
         }
@@ -1225,9 +1285,10 @@ async fn send_playback_frames(
                 result.map_err(|_| "播放失败，请重新连接盒子。".to_string())?,
         }
         *index += 1;
+        *next_frame += frame_duration;
         tokio::select! {
             _ = cancelled.changed() => return Ok(false),
-            _ = sleep_until(started + Duration::from_millis(((offset + 1) * 20) as u64)) => {}
+            _ = sleep_until(*next_frame) => {}
         }
     }
     Ok(true)
@@ -1621,27 +1682,48 @@ mod tests {
             "stopped"
         );
 
-        for (sequence, length) in [(0_u16, 320), (1, 12)] {
-            assert_eq!(
-                send_read_aloud_chunk(&control, id, "owner", vec![-1; length])
-                    .await
-                    .unwrap()
-                    .status,
-                "ready"
-            );
-            let Message::Binary(frame) = frames.try_recv().unwrap() else {
-                panic!("missing PCM before stream finish");
+        let half = READ_ALOUD_PREBUFFER_BYTES / 4;
+        assert_eq!(
+            send_read_aloud_chunk(&control, id, "owner", vec![-1; half])
+                .await
+                .unwrap()
+                .status,
+            "ready"
+        );
+        assert!(frames.try_recv().is_err());
+        // The next input can arrive while the worker is still buffering.
+        assert_eq!(
+            send_read_aloud_chunk(&control, id, "owner", vec![-1; half])
+                .await
+                .unwrap()
+                .status,
+            "ready"
+        );
+        for sequence in 0_u16..10 {
+            let Some(Message::Binary(frame)) = timeout(Duration::from_secs(1), frames.recv())
+                .await
+                .unwrap()
+            else {
+                panic!("missing buffered PCM before stream finish");
             };
             assert_eq!(
                 frame,
-                pack_frame(
-                    &vec![255; length * 2],
-                    sequence,
-                    u32::from(sequence) * 20,
-                    0x06
-                )
+                pack_frame(&[255; PCM_FRAME], sequence, u32::from(sequence) * 20, 0x06)
             );
         }
+        assert_eq!(
+            send_read_aloud_chunk(&control, id, "owner", vec![-1; 12])
+                .await
+                .unwrap()
+                .status,
+            "ready"
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(1), frames.recv())
+                .await
+                .unwrap(),
+            Some(Message::Binary(pack_frame(&[255; 24], 10, 200, 0x06)))
+        );
         assert!(send_read_aloud_chunk(&control, id, "owner", vec![0; 320])
             .await
             .is_err());
@@ -1665,6 +1747,97 @@ mod tests {
             "completed"
         );
         assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
+    }
+
+    #[tokio::test]
+    async fn read_aloud_stream_queues_ahead_and_backpressures_at_capacity() {
+        let (control, _cancelled, receipt, id) = reading_control();
+        let (input, mut chunks) = mpsc::channel(READ_ALOUD_QUEUE_CHUNKS);
+        control.box_link.lock().unwrap().audio.read_aloud_stream = Some(ReadAloudStream {
+            document: "owner".into(),
+            input,
+            receipt,
+            samples: 0,
+            input_ended: false,
+        });
+        for _ in 1..READ_ALOUD_QUEUE_CHUNKS {
+            let reply = timeout(
+                Duration::from_secs(1),
+                send_read_aloud_chunk(&control, id, "owner", vec![0; PCM_FRAME / 2]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(reply.status, "ready");
+        }
+        let worker = Arc::clone(&control);
+        let blocked = tokio::spawn(async move {
+            send_read_aloud_chunk(&worker, id, "owner", vec![0; PCM_FRAME / 2]).await
+        });
+        timeout(Duration::from_secs(1), async {
+            while chunks.len() < READ_ALOUD_QUEUE_CHUNKS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!blocked.is_finished());
+        for _ in 0..READ_ALOUD_QUEUE_CHUNKS {
+            let _ = chunks.recv().await.unwrap().accepted.send(());
+        }
+        assert_eq!(blocked.await.unwrap().unwrap().status, "ready");
+    }
+
+    #[tokio::test]
+    async fn read_aloud_stream_flushes_a_short_clip_on_finish() {
+        let control = Arc::new(Control::default());
+        let (socket, mut frames) = mpsc::channel(8);
+        {
+            let mut link = control.box_link.lock().unwrap();
+            link.connected = Some(super::super::Device::default());
+            link.socket = Some(socket);
+        }
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            start_read_aloud_stream(&control, id, "owner".into())
+                .unwrap()
+                .status,
+            "ready"
+        );
+        assert!(
+            matches!(frames.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_start"))
+        );
+        assert_eq!(
+            send_read_aloud_chunk(&control, id, "owner", vec![-1; 12])
+                .await
+                .unwrap()
+                .status,
+            "ready"
+        );
+        assert!(frames.try_recv().is_err());
+        let worker = Arc::clone(&control);
+        let finished =
+            tokio::spawn(async move { finish_read_aloud_stream(&worker, id, "owner").await });
+        assert_eq!(
+            timeout(Duration::from_secs(1), frames.recv())
+                .await
+                .unwrap(),
+            Some(Message::Binary(pack_frame(&[255; 24], 0, 0, 0x06)))
+        );
+        assert!(
+            matches!(timeout(Duration::from_secs(1), frames.recv()).await.unwrap(),
+            Some(Message::Text(message)) if message.contains("pcm_play_stop"))
+        );
+        received(&control, json!({"t":"audio","op":"pcm_play_stop"}));
+        assert_eq!(
+            timeout(Duration::from_secs(1), finished)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
     }
 
     #[tokio::test]

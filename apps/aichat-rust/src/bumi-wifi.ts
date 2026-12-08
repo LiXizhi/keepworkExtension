@@ -229,6 +229,22 @@ export function createBumiWifi(options: WifiControllerOptions) {
     return state.snapshot.wifiCredentials ?? [];
   }
 
+  function defaultSsid(): string {
+    return state.snapshot.wifiInfo?.ssid ?? savedCredentials()[0]?.ssid ?? "";
+  }
+
+  function defaultCredentials() {
+    const ssid = defaultSsid();
+    const password = savedCredentials().find(item => item.ssid === ssid)?.password ?? "";
+    return { ssid, password };
+  }
+
+  function refreshInfo() {
+    if (!state.leaving && !state.pending && !state.disconnecting) {
+      void request({ operation: "wifiInfo" }, "", "正在读取本机 Wi-Fi…");
+    }
+  }
+
   function findSavedCredential(ssid: string): SavedWifiCredential | undefined {
     const trimmed = ssid.trim();
     if (!trimmed) return undefined;
@@ -369,8 +385,8 @@ export function createBumiWifi(options: WifiControllerOptions) {
     renderDiscoveryStatus();
     const credentials = savedCredentials();
     if (!ssidTouched && !passwordTouched) {
-      const defaultSsid = state.snapshot.wifiInfo?.ssid ?? credentials[0]?.ssid ?? "";
-      if (ssidInput.value !== defaultSsid) setSsid(defaultSsid, false);
+      const ssid = defaultSsid();
+      if (ssidInput.value !== ssid) setSsid(ssid, false);
     }
     if (!passwordTouched && !passwordInput.value && ssidInput.value.trim()) {
       const matched = findSavedCredential(ssidInput.value);
@@ -625,9 +641,7 @@ export function createBumiWifi(options: WifiControllerOptions) {
       render();
     });
     const refreshOpenPanel = () => {
-      if (panel.open && !panel.hidden && !networkChoice.open && !state.leaving && !state.pending && !state.disconnecting) {
-        void request({ operation: "wifiInfo" }, "", "正在读取本机 Wi-Fi…");
-      }
+      if (panel.open && !panel.hidden && !networkChoice.open) refreshInfo();
     };
     panel.addEventListener("toggle", () => {
       if (!panel.open) setPasswordRevealed(false);
@@ -715,6 +729,8 @@ export function createBumiWifi(options: WifiControllerOptions) {
     initialize,
     openSetup,
     render: renderPanel,
+    defaultCredentials,
+    refreshInfo,
     cancel,
     syncConnection,
     autoReconnectEnabled: () => reconnectTarget() !== null,

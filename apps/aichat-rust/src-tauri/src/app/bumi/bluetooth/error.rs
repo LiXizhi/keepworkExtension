@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-pub(super) async fn during<T>(
+pub(in crate::app::bumi) async fn during<T>(
     lifetime: &mut watch::Receiver<()>,
     seconds: u64,
     work: impl Future<Output = Result<T, String>>,
@@ -20,7 +20,7 @@ pub(super) fn map_error<T>(result: btleplug::Result<T>) -> Result<T, String> {
     result.map_err(ble_error)
 }
 
-pub(super) fn ble_error(error: btleplug::Error) -> String {
+pub(in crate::app::bumi) fn ble_error(error: btleplug::Error) -> String {
     if matches!(error, btleplug::Error::PermissionDenied) || permission_denied() {
         PERMISSION.into()
     } else {

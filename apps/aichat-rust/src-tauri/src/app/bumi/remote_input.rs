@@ -1,7 +1,7 @@
 #[cfg(any(target_os = "macos", windows))]
 use super::simulator_menu::present_robot_menu;
 #[cfg(any(target_os = "macos", windows))]
-use super::{bluetooth::RemoteWrite, RemoteDirection};
+use super::{bluetooth::RemoteWrite, Command, RemoteDirection};
 use super::{trusted_page, Control};
 use serde::Serialize;
 use std::sync::Arc;
@@ -69,6 +69,7 @@ const MOTION_REFRESH: Duration = Duration::from_millis(100);
 #[cfg(any(target_os = "macos", windows))]
 struct NativeMotion {
     direction: Motion,
+    axis: i8,
     pulse: Option<StrafePulse>,
     revision: u64,
     next_write: Option<Instant>,
@@ -81,9 +82,16 @@ struct NativeMotion {
 
 #[cfg(any(target_os = "macos", windows))]
 impl NativeMotion {
-    fn new(direction: Motion, pulse: Option<StrafePulse>, revision: u64, now: Instant) -> Self {
+    fn new(
+        direction: Motion,
+        axis: i8,
+        pulse: Option<StrafePulse>,
+        revision: u64,
+        now: Instant,
+    ) -> Self {
         Self {
             direction,
+            axis,
             pulse,
             revision,
             next_write: Some(now),
@@ -230,6 +238,7 @@ struct Capture {
     classroom_keys: bool,
     native_strafe: bool,
     native_motion: bool,
+    manual_axis: i8,
     background: bool,
     link: Option<BumiLink>,
     voice_channel: Option<Channel<DirectionEvent>>,
@@ -628,6 +637,7 @@ pub(crate) async fn bumi_remote_input(
     native_strafe: Option<bool>,
     native_motion: Option<bool>,
     lateral: Option<bool>,
+    manual_axis: Option<i8>,
     background: Option<bool>,
     connection_id: Option<String>,
     simulation: Option<bool>,
@@ -655,6 +665,7 @@ pub(crate) async fn bumi_remote_input(
             native_strafe,
             native_motion,
             lateral,
+            manual_axis,
             background,
             connection_id,
             simulation,
@@ -692,15 +703,18 @@ pub(crate) async fn bumi_remote_input(
             }
             return Ok(String::new());
         }
+        if manual_axis.is_some_and(|axis| !Command::REMOTE_MANUAL_AXES.contains(&axis)) {
+            return Err("无效的手动遥控速度。".into());
+        }
         // With no event channel, update the owned native capture in place.
-        if let (None, Some(lateral)) = (&events, lateral) {
+        if events.is_none() && (lateral.is_some() || manual_axis.is_some()) {
             if classroom_window || !running(&window) || !focused(&window) {
                 return Err("请先激活 Bumi 控制窗口。".into());
             }
-            let sessions = core.remote.lock().unwrap();
-            let reader = sessions
+            let mut sessions = core.remote.lock().unwrap();
+            let capture = sessions
                 .active
-                .as_ref()
+                .as_mut()
                 .filter(|capture| {
                     capture.id == capture_id
                         && capture.window.same_channel(&lifetime)
@@ -708,9 +722,21 @@ pub(crate) async fn bumi_remote_input(
                         && !*capture.cancel.borrow()
                         && capture.link.as_ref().is_some_and(BumiLink::is_live)
                 })
-                .and_then(|capture| capture.reader.as_ref())
                 .ok_or("遥控会话已结束，请重新启用。")?;
-            reader.set_lateral(lateral)?;
+            let reader = capture.reader.as_ref().ok_or("遥控器尚未就绪。")?;
+            if manual_axis.is_some()
+                && (capture.motion.direction.is_some()
+                    || capture.motion.issued
+                    || !reader.state()?.keys.is_empty())
+            {
+                return Err("请松开遥控按键，等机器人停稳后再调整速度。".into());
+            }
+            if let Some(lateral) = lateral {
+                reader.set_lateral(lateral)?;
+            }
+            if let Some(axis) = manual_axis {
+                capture.manual_axis = axis;
+            }
             return Ok(String::new());
         }
         let channel = events.ok_or("缺少遥控按键接收通道。")?.channel_on(webview);
@@ -733,6 +759,9 @@ pub(crate) async fn bumi_remote_input(
         }
         if lateral == Some(true) && !native_motion {
             return Err("侧移模式需要原生方向键控制。".into());
+        }
+        if manual_axis.is_some() && !native_motion {
+            return Err("调整遥控器速度需要原生方向键控制。".into());
         }
         if !running(&window) || (!background && !focused(&window)) {
             return Err("请先激活遥控窗口。".into());
@@ -777,6 +806,7 @@ pub(crate) async fn bumi_remote_input(
                 classroom_keys,
                 native_strafe,
                 native_motion,
+                manual_axis: manual_axis.unwrap_or(Command::REMOTE_AXIS_MAX),
                 background,
                 link: link.clone(),
                 voice_channel: if drive && voice_commands == Some(true) {
@@ -975,8 +1005,18 @@ pub(crate) async fn bumi_remote_input(
                     })
                 {
                     strafe_report = native.as_ref().and_then(NativeMotion::strafe_report);
-                    native = native_direction
-                        .map(|direction| NativeMotion::new(direction, pulse, state.revision, last));
+                    native = native_direction.map(|direction| {
+                        // Keep this speed for the entire press or double-tap pulse.
+                        let axis = core
+                            .remote
+                            .lock()
+                            .unwrap()
+                            .active
+                            .as_ref()
+                            .filter(|capture| capture.id == capture_id)
+                            .map_or(Command::REMOTE_AXIS_MAX, |capture| capture.manual_axis);
+                        NativeMotion::new(direction, axis, pulse, state.revision, last)
+                    });
                 }
                 if let (Some(drive), Some(link)) = (&mut native, &link) {
                     if drive.due(last) && drive.matches(&live_state, last) {
@@ -994,6 +1034,7 @@ pub(crate) async fn bumi_remote_input(
                                         link,
                                         capture_id,
                                         drive.direction,
+                                        drive.axis,
                                         drive.wrote,
                                     )
                                     .await
@@ -1108,7 +1149,7 @@ mod tests {
     #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn classroom_and_robot_release_only_their_own_capture() {
-        use super::{watch, Capture, Instant, Sessions};
+        use super::{watch, Capture, Command, Instant, Sessions};
 
         fn capture(window: watch::Receiver<()>, drive: bool) -> (Capture, watch::Receiver<bool>) {
             let (cancel, cancelled) = watch::channel(false);
@@ -1119,6 +1160,7 @@ mod tests {
                     classroom_keys: true,
                     native_strafe: drive,
                     native_motion: drive,
+                    manual_axis: Command::REMOTE_AXIS_MAX,
                     background: drive,
                     link: None,
                     voice_channel: None,
@@ -1176,8 +1218,13 @@ mod tests {
             assert_ne!(state.revision, pressed_revision);
             assert_eq!(state.strafe_pulse(at(145)), Some(pulse));
 
-            let mut drive =
-                NativeMotion::new(pulse.motion, Some(pulse), pressed_revision, pulse.started);
+            let mut drive = NativeMotion::new(
+                pulse.motion,
+                80,
+                Some(pulse),
+                pressed_revision,
+                pulse.started,
+            );
             let mut delivery = MotionDelivery {
                 direction: Some(pulse.motion),
                 strafe: Some(pulse),
@@ -1190,7 +1237,7 @@ mod tests {
                     (false, false)
                 );
                 if drive.due(at(ms)) && drive.matches(&state, at(ms)) {
-                    writes.push(frame(remote_motion_command(pulse.motion)).unwrap());
+                    writes.push(frame(remote_motion_command(pulse.motion, drive.axis)).unwrap());
                     delivery.issued = true;
                 }
             }
@@ -1222,7 +1269,8 @@ mod tests {
             state.update_at(&[key.into()], at(160));
             let pulse = state.strafe_pulse(at(160)).unwrap();
             state.update_at(&[], at(210));
-            let mut drive = NativeMotion::new(pulse.motion, Some(pulse), state.revision, at(160));
+            let mut drive =
+                NativeMotion::new(pulse.motion, 80, Some(pulse), state.revision, at(160));
             drive.busy(at(160), true);
             assert!(!drive.due(at(260)));
             assert_eq!(
@@ -1230,7 +1278,8 @@ mod tests {
                 format!("{side}双击已识别 · 侧移帧 0 条 · 蓝牙正在处理其他操作")
             );
 
-            let mut drive = NativeMotion::new(pulse.motion, Some(pulse), state.revision, at(160));
+            let mut drive =
+                NativeMotion::new(pulse.motion, 80, Some(pulse), state.revision, at(160));
             assert!(drive.due(at(160)));
             drive.written(at(170));
             assert!(drive.due(at(260)));
@@ -1265,7 +1314,8 @@ mod tests {
             state.update_at(&[], at(up));
         }
         let pulse = state.strafe_pulse(at(120)).unwrap();
-        let previous = NativeMotion::new(pulse.motion, Some(pulse), state.revision, pulse.started);
+        let previous =
+            NativeMotion::new(pulse.motion, 80, Some(pulse), state.revision, pulse.started);
         for (down, up) in [(200, 240), (300, 320)] {
             state.update_at(&left, at(down));
             state.update_at(&[], at(up));
@@ -1280,11 +1330,13 @@ mod tests {
         use super::{Directions, Duration, Instant, MotionDelivery, NativeMotion};
         use crate::app::bumi::{bluetooth::remote_motion_command, protocol::frame, Command};
 
-        for (key, expected) in [
-            ("up", [0x50, 0, 0]),
-            ("down", [0xb0, 0, 0]),
-            ("left", [0, 0x50, 0]),
-            ("right", [0, 0xb0, 0]),
+        for (key, axis, expected) in [
+            ("up", 80, [0x50, 0, 0]),
+            ("down", 80, [0xb0, 0, 0]),
+            ("left", 80, [0, 0x50, 0]),
+            ("right", 80, [0, 0xb0, 0]),
+            ("up", 64, [0x40, 0, 0]),
+            ("right", 72, [0, 0xb8, 0]),
         ] {
             let mut state = Directions::for_capture(false, false, true, true);
             let start = Instant::now();
@@ -1292,11 +1344,11 @@ mod tests {
             let keys = [key.to_owned()];
             state.update_at(&keys, at(0));
             let direction = state.motion_at(at(210)).unwrap();
-            let mut drive = NativeMotion::new(direction, None, state.revision, at(210));
+            let mut drive = NativeMotion::new(direction, axis, None, state.revision, at(210));
             for ms in [210, 310] {
                 assert!(drive.due(at(ms)) && drive.matches(&state, at(ms)));
                 assert_eq!(
-                    &frame(remote_motion_command(drive.direction)).unwrap()[4..7],
+                    &frame(remote_motion_command(drive.direction, drive.axis)).unwrap()[4..7],
                     &expected
                 );
             }

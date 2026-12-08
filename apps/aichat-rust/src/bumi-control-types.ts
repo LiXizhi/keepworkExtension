@@ -51,6 +51,8 @@ export interface Snapshot {
   remoteNativeStrafe?: boolean;
   remoteNativeMotionVersion?: number;
   remoteLateralModeVersion?: number;
+  remoteManualSpeedVersion?: number;
+  remoteManualSpeedAxes?: number[];
   remoteBackgroundVersion?: number;
   remoteVoiceCommandVersion?: number;
   remoteVoiceGestures?: boolean;

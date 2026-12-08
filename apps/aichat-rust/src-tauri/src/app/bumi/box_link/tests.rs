@@ -20,6 +20,54 @@ fn hotspot_scanning_is_an_additive_box_link_operation() {
 }
 
 #[test]
+fn bluetooth_provisioning_is_additive_and_uses_separate_credentials() {
+    assert!(matches!(
+        serde_json::from_str::<Request>(r#"{"operation":"bleScan"}"#).unwrap(),
+        Request::BleScan
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(r#"{"operation":"bleCancel"}"#).unwrap(),
+        Request::BleCancel
+    ));
+    let request = serde_json::from_str::<Request>(
+        r#"{"operation":"bleProvision","deviceId":"selected","ssid":" Wi-Fi "}"#,
+    )
+    .unwrap();
+    assert!(matches!(request, Request::BleProvision { device_id, ssid, password }
+        if device_id == "selected" && ssid == " Wi-Fi " && password.is_empty()));
+    assert_eq!(serde_json::to_value(Reply::BleCompleted).unwrap(), Value::Null);
+    #[cfg(any(target_os = "macos", windows))]
+    assert_eq!(
+        serde_json::to_value(Reply::Status {
+            last: None,
+            connected: None,
+            disconnect_reason: None,
+            ble_provision_version: 1,
+        })
+        .unwrap(),
+        json!({"last": null, "connected": null, "disconnectReason": null, "bleProvisionVersion": 1})
+    );
+}
+
+#[tokio::test]
+async fn cancelling_bluetooth_preserves_lan_state_and_waits_for_cleanup() {
+    let mut link = Link::default();
+    let lan = link.begin().unwrap();
+    assert!(link.cancel_ble().is_none());
+    assert!(!lan.has_changed().unwrap());
+    link.operation = None;
+
+    let mut provisioning = link.begin_ble().unwrap();
+    let mut waiting = link.cancel_ble().unwrap();
+    assert!(provisioning.changed().await.is_ok());
+    assert!(link.begin().is_err());
+    assert!(link.owns(&provisioning));
+    link.detach_console();
+    assert!(waiting.changed().await.is_err());
+    assert!(!link.auto_connect_disabled);
+}
+
+#[test]
 fn box_and_pc_hotspots_are_included_in_tcp_fallback() {
     let box_hotspot = Interface::with_prefix("192.168.5.10".parse().unwrap(), 24).unwrap();
     assert_eq!(

@@ -173,6 +173,16 @@
           </fieldset>
           <p class="movement-note" id="stick-status">连接机器人并选择步态后可使用。</p>
           <p class="movement-note" id="stick-help">摇杆拖得越远越快。按住屏幕方向键，松开即停。</p>
+          <details class="vision-panel">
+            <summary>手动行走设置</summary>
+            <label for="manual-speed">遥控速度</label>
+            <select id="manual-speed" aria-describedby="manual-speed-help">
+              <option value="64">低速</option>
+              <option value="72">中速</option>
+              <option value="80" selected>标准</option>
+            </select>
+            <p class="movement-note" id="manual-speed-help" role="status"></p>
+          </details>
         </div>
       </div>
       <div class="classroom-remote">
@@ -187,6 +197,21 @@
           <li>跳舞</li><li>挥手</li><li>握手</li><li>欢呼</li>
         </ul>
       </div>
+      <section class="posture-controls" aria-labelledby="posture-title">
+        <h3 id="posture-title">起身与收纳</h3>
+        <div class="posture-grid">
+          <div>
+            <h4>一键起身</h4>
+            <p>仅限正面朝上平躺、四肢自然放在腰部两侧、双腿伸直时使用。地面须平坦防滑，周围 3m × 3m 内无人且无杂物。</p>
+            <button type="button" class="posture-button" data-command="standUp" disabled>确认环境并起身…</button>
+          </div>
+          <div>
+            <h4>一键收纳</h4>
+            <p>仅从站姿开始。地面须平坦防滑，周围无人且无杂物。完成后请扶稳机器人，让它坐于地面。</p>
+            <button type="button" class="posture-button" data-command="standToFall" disabled>确认环境并收纳…</button>
+          </div>
+        </div>
+      </section>
     </section>
 
     <div id="classroom-home" role="region" aria-label="课堂任务" tabindex="-1">
@@ -374,21 +399,6 @@
           <p class="teach-empty">连接机器人后自动读取自定义动作。</p>
         </div>
       </section>
-      <section class="panel" aria-labelledby="posture-title">
-        <h2 id="posture-title">起身与收纳</h2>
-        <div class="posture-grid">
-          <div>
-            <h3>一键起身</h3>
-            <p>仅限正面朝上平躺、四肢自然放在腰部两侧、双腿伸直时使用。地面须平坦防滑，周围 3m × 3m 内无人且无杂物。</p>
-            <button type="button" class="posture-button" data-command="standUp" disabled>确认环境并起身…</button>
-          </div>
-          <div>
-            <h3>一键收纳</h3>
-            <p>仅从站姿开始。地面须平坦防滑，周围无人且无杂物。完成后请扶稳机器人，让它坐于地面。</p>
-            <button type="button" class="posture-button" data-command="standToFall" disabled>确认环境并收纳…</button>
-          </div>
-        </div>
-      </section>
       <section class="panel" aria-labelledby="speech-title" hidden>
         <h2 id="speech-title">让 Bumi 说话</h2>
         <p class="description">输入要播放的文字，最长 120 个 UTF-8 字节。</p>
@@ -406,6 +416,31 @@
           <span id="box-link-state" class="connection-state" data-state="offline">未连接</span>
         </div>
         <p class="description">电脑和盒子在同一网络时，地址留空即可自动查找。直连 xiaozhi-box-XXXX 热点时，可填 192.168.5.1。</p>
+        <details id="box-link-ble" class="box-link-ble" hidden>
+          <summary>蓝牙配网</summary>
+          <form id="box-link-ble-form" autocomplete="off">
+            <p class="hint">支持盒子固件 v2.2.3 及以上。首次配网请打开盒子。重新配网时，长按盒子的 BOOT 键 3–10 秒后松开，再扫描蓝牙。</p>
+            <div class="connection-actions">
+              <button id="box-link-ble-scan" class="secondary" type="button">扫描蓝牙盒子</button>
+            </div>
+            <label id="box-link-ble-devices" hidden>选择蓝牙盒子
+              <select id="box-link-ble-picker" required><option value="">请选择 BUMI_ 盒子…</option></select>
+            </label>
+            <div class="box-link-addresses">
+              <label>Wi-Fi 名称
+                <input id="box-link-ble-ssid" type="text" autocomplete="off" spellcheck="false" required>
+              </label>
+              <label>Wi-Fi 密码（开放网络留空）
+                <input id="box-link-ble-password" type="password" autocomplete="off">
+              </label>
+            </div>
+            <p class="hint" id="box-link-ble-note">配网时，盒子通过蓝牙接收未加密的 Wi-Fi 凭据。</p>
+            <div class="connection-actions">
+              <button id="box-link-ble-provision" class="primary" type="submit" aria-describedby="box-link-ble-note" disabled>发送并连接 Wi-Fi</button>
+              <button id="box-link-ble-use-bumi-wifi" class="secondary" type="button" disabled>使用 Bumi 的 Wi-Fi</button>
+            </div>
+          </form>
+        </details>
         <form id="box-link-form">
           <div class="box-link-addresses">
             <label>盒子 IPv4 地址
@@ -598,6 +633,5 @@
     <audio id="remote-greeting" src="./bumi-greeting.mp3" preload="none"></audio>
   </main>
   <script type="module" src="/src/bumi-control.ts"></script>
-  <script type="module" src="/src/bumi-box-link.ts"></script>
 </body>
 </html>

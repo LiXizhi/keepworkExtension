@@ -56,6 +56,8 @@ pub(super) struct Control {
     simulator: Mutex<Option<simulator::Session>>,
     layout_requests: simulator_layout::Requests,
     box_link: Mutex<box_link::Link>,
+    #[cfg(any(target_os = "macos", windows))]
+    box_ble: tokio::sync::Mutex<box_link::ble::Provisioner>,
     robot_camera: Mutex<robot_camera::RobotCamera>,
     chat: Mutex<chat::Bridge>,
     voice_input: Mutex<voice_input::Sessions>,
@@ -377,6 +379,7 @@ impl Command {
     };
     /// Maximum magnitude of a single remote direction key.
     const REMOTE_AXIS_MAX: i8 = 80;
+    const REMOTE_MANUAL_AXES: [i8; 4] = [40, 64, 72, Self::REMOTE_AXIS_MAX];
 
     fn motion_active(&self) -> Option<bool> {
         match self {
@@ -486,6 +489,10 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_lateral_mode_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    remote_manual_speed_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_manual_speed_axes: Option<[i8; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     remote_background_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_voice_command_version: Option<u8>,
@@ -592,6 +599,8 @@ impl Snapshot {
             remote_native_strafe: Some(true),
             remote_native_motion_version: Some(1),
             remote_lateral_mode_version: Some(1),
+            remote_manual_speed_version: Some(1),
+            remote_manual_speed_axes: Some(Command::REMOTE_MANUAL_AXES),
             remote_background_version: Some(1),
             remote_voice_command_version: Some(1),
             remote_voice_gestures: Some(true),
@@ -1176,6 +1185,8 @@ pub(super) async fn bumi_control(
                 remote_native_strafe: None,
                 remote_native_motion_version: None,
                 remote_lateral_mode_version: None,
+                remote_manual_speed_version: None,
+                remote_manual_speed_axes: None,
                 remote_background_version: None,
                 remote_voice_command_version: None,
                 remote_voice_gestures: None,

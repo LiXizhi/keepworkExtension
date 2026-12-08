@@ -14,6 +14,7 @@ const script = compileRenderer("bumi-control");
 const classroomModules = Object.fromEntries([
   "bumi-workspace", "bumi-chat", "bumi-classroom-vision", "bumi-route", "bumi-walk",
   "bumi-voice-commands", "bumi-voice-input", "bumi-voice-control", "bumi-bluetooth-log", "bumi-connection", "bumi-wifi", "bumi-audio", "bumi-control-model",
+  "bumi-box-link", "bumi-box-media",
 ].map(name =>
   ["./" + name, new vm.Script("(function(exports){" + compileRenderer(name) + "\n})")]));
 const embodiedScript = new vm.Script("(function(exports){" + compileRenderer("bumi-embodied") + "\n})");
@@ -63,7 +64,7 @@ async function renderer(t, {
   scanDevices = null, beforeStatus = () => {}, beforeScan = () => {}, beforeConnect = () => {},
   remote = false, robotStatus = null, connectSnapshot, beforeCapture = () => {}, beforeCaptureStop = () => {}, readBattery = () => 83,
   readVoiceModeStatus = mode => mode === "walk" ? 2 : 3,
-  readTeachList = actions => actions, classroom, platform,
+  readTeachList = actions => actions, classroom, platform, setManualAxis = () => {}, manualSpeedStorage,
 } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   const ids = new Map();
@@ -104,6 +105,10 @@ async function renderer(t, {
     querySelectorAll: selector => groups.get(selector) || [],
   });
   const window = Object.assign(new Control(), { setTimeout, clearTimeout, setInterval, clearInterval, confirm: () => true });
+  if (manualSpeedStorage) window.localStorage = {
+    getItem: key => manualSpeedStorage.get(key),
+    setItem: (key, value) => manualSpeedStorage.set(key, value),
+  };
   const classroomRequests = [];
   const previewLabels = [];
   const previewLabelHistory = [];
@@ -188,6 +193,10 @@ async function renderer(t, {
     }
   }
   async function invoke(name, args) {
+    if (name === "bumi_box_link") {
+      assert.equal(args.request.operation, "status");
+      return { bleProvisionVersion: 1 };
+    }
     if (name === "bumi_chat_handoff" && classroom?.handoff) return classroom.handoff(args.request);
     if (name === "bumi_remote_input") {
       assert.ok(remote, "native remote capture requires support from the host");
@@ -196,6 +205,10 @@ async function renderer(t, {
           assert.equal(args.captureId, captures.at(-1)?.captureId);
           lateralUpdates.push(args.lateral);
           return;
+        }
+        if (!args.events && typeof args.manualAxis === "number") {
+          assert.equal(args.captureId, captures.at(-1)?.captureId);
+          return setManualAxis(args.manualAxis);
         }
         assert.ok(args.events);
         captures.push(args);
@@ -394,11 +407,54 @@ async function renderer(t, {
   };
 }
 
+test("manual controls contain the stand-up and stow buttons", async t => {
+  const { document } = await renderer(t);
+  const manual = document.getElementById("manual-controls");
+  const commands = document.querySelectorAll("[data-command]");
+  for (const action of ["standUp", "standToFall"]) {
+    const buttons = commands.filter(button => button.dataset.command === action);
+    assert.equal(buttons.length, 1, action);
+    assert.ok(manual.contains(buttons[0]), action);
+  }
+});
+
 test("opening a connected robot shows its name and replaces the discovery instructions", async t => {
   const connected = { id: "classroom", name: "NTXB-01", rssi: -50 };
   const ui = await renderer(t, { initial: { connected } });
   assert.match(ui.document.getElementById("device-help").textContent, /BLE 已连接：NTXB-01/);
   assert.equal(ui.document.getElementById("operation").textContent, "已读取机器人连接状态。");
+});
+
+test("the box prefills the same detected or saved Wi-Fi credentials as the robot", async t => {
+  const ui = await renderer(t, { initial: {
+    connected: null, wifiControlVersion: 1, wifiInfo: null,
+    wifiCredentials: [
+      { ssid: "Saved network", password: "saved-password", useEncryption: true },
+      { ssid: "Current network", password: " current-password ", useEncryption: true },
+    ],
+  } });
+  const box = ui.document.getElementById("box-link-ble");
+  const boxSsid = ui.document.getElementById("box-link-ble-ssid");
+  const robotSsid = ui.document.getElementById("wifi-ssid");
+  assert.equal(boxSsid.value, "Saved network");
+  assert.equal(robotSsid.value, boxSsid.value);
+  const boxPassword = ui.document.getElementById("box-link-ble-password");
+  assert.equal(boxPassword.value, "saved-password");
+
+  ui.robotSnapshot.wifiInfo = { available: true, connected: true, ssid: "Current network" };
+  box.open = true;
+  box.fire("toggle");
+  await settle();
+  assert.ok(ui.calls.includes("wifiInfo"));
+  assert.equal(boxSsid.value, "Current network");
+  assert.equal(robotSsid.value, boxSsid.value);
+  assert.equal(boxPassword.value, " current-password ");
+
+  ui.robotSnapshot.wifiInfo = { available: true, connected: true, ssid: "New network" };
+  ui.window.fire("focus");
+  await settle();
+  assert.equal(boxSsid.value, "New network");
+  assert.equal(boxPassword.value, "");
 });
 
 test("Wi-Fi discovery and auto-connect events update presence and initialize each link once", async t => {
@@ -1053,6 +1109,73 @@ test("switching horizontal mode updates the same native RC003 capture", async t 
   assert.deepEqual(ui.moves, [], "the renderer does not duplicate native movement");
 });
 
+test("manual speed updates the owned RC003 capture only while stopped and keeps its last accepted setting", async t => {
+  const updates = [];
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: {
+      remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+      remoteNativeMotionVersion: 1, remoteManualSpeedVersion: 1,
+      remoteManualSpeedAxes: [40, 64, 72, 80],
+      locomotionMode: "walk", gaitConfirmed: true, status: 2,
+    },
+    setManualAxis(axis) {
+      updates.push(axis);
+      if (axis === 72) throw new Error("capture busy");
+    },
+  });
+  const [capture] = ui.captures;
+  const speed = ui.document.getElementById("manual-speed");
+  assert.equal(capture.manualAxis, 80);
+  pushClassroomKeys(capture);
+  speed.value = "64";
+  speed.fire("change");
+  await settle();
+  assert.equal(speed.value, "64");
+  assert.deepEqual(updates, [64]);
+  pushClassroomKeys(capture, ["up"], "forward");
+  assert.equal(speed.disabled, true);
+  speed.value = "72";
+  speed.fire("change");
+  assert.deepEqual(updates, [64]);
+  pushClassroomKeys(capture, [], null, null, true);
+  speed.value = "72";
+  speed.fire("change");
+  await settle();
+  assert.deepEqual(updates, [64, 72]);
+  assert.equal(speed.value, "64");
+  assert.match(ui.document.getElementById("manual-speed-help").textContent, /capture busy/);
+  assert.deepEqual(ui.captureStops, []);
+  assert.deepEqual(ui.moves, []);
+});
+
+test("a v1 RC003 capture uses the supported low axis when the selected middle axis is unavailable", async t => {
+  const updates = [];
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: {
+      remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+      remoteNativeMotionVersion: 1, remoteManualSpeedVersion: 1,
+      locomotionMode: "walk", gaitConfirmed: true, status: 2,
+    },
+    manualSpeedStorage: new Map([["keepwork.bumi.manual-speed.v1", "64"]]),
+    setManualAxis: axis => updates.push(axis),
+  });
+  const [capture] = ui.captures;
+  const speed = ui.document.getElementById("manual-speed");
+  assert.equal(speed.value, "72");
+  assert.equal(capture.manualAxis, 64);
+  assert.match(ui.document.getElementById("manual-speed-help").textContent, /中速档使用低速/);
+  pushClassroomKeys(capture);
+  speed.value = "80";
+  speed.fire("change");
+  await settle();
+  speed.value = "72";
+  speed.fire("change");
+  await settle();
+  assert.deepEqual(updates, [80, 64]);
+});
+
 test("native movement survives a hidden Bumi console delaying its RC003 samples while the classroom responds", async t => {
   const robot = await renderer(t, {
     remote: true, robotStatus: 2,
@@ -1438,6 +1561,29 @@ test("four directions follow the official x/yaw axes: forward, backward, left tu
     expected.forward, [0, 0], expected.backward, [0, 0],
     expected.left, [0, 0], expected.right, [0, 0],
   ]);
+});
+
+test("manual speed scales screen buttons and joystick even on an older host", async t => {
+  const storage = new Map([["keepwork.bumi.manual-speed.v1", "40"]]);
+  const ui = await renderer(t, { manualSpeedStorage: storage });
+  await ui.chooseMode("walk");
+  const speed = ui.document.getElementById("manual-speed");
+  assert.match(ui.document.getElementById("manual-speed-help").textContent, /仅支持调整屏幕/);
+  assert.equal(speed.value, "64");
+  ui.press();
+  await settle();
+  assert.equal(speed.disabled, true);
+  ui.release();
+  await settle();
+  speed.value = "72";
+  speed.fire("change");
+  ui.stick("pointerdown");
+  ui.stick("pointermove", -100, 0);
+  await settle();
+  ui.stick("pointerup");
+  await settle();
+  assert.deepEqual(ui.moves, [[64, 0], [0, 0], [0, 114], [0, 0]]);
+  assert.equal(storage.get("keepwork.bumi.manual-speed.v2"), "72");
 });
 
 test("portrait stick travel controls speed and maps the screen axes to forward and yaw", async t => {

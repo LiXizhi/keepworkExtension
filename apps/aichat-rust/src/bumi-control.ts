@@ -1,5 +1,5 @@
 import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
-import { bindSectionShortcuts, bindStickHorizontal, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, remoteClassroomHelp, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
+import { arrowDirections, bindManualSpeed, bindManualStick, bindSectionShortcuts, bindStickHorizontal, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, remoteClassroomHelp, renderConnectionPanel, stopRemoteGreeting, syncRemoteMenu, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision, ROBOT_CAMERA_ID } from "./bumi-vision";
@@ -12,9 +12,10 @@ import { createBumiVoiceControl } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
 import { connectionHint, createBumiConnection } from "./bumi-connection";
 import { createBumiWifi } from "./bumi-wifi";
+import { setupBumiBoxLink } from "./bumi-box-link";
 import { createBumiAudio } from "./bumi-audio";
 import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
-import { MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
+import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
 
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
 const preferWifi = /^Win/i.test(globalThis.navigator?.platform ?? "");
@@ -27,10 +28,12 @@ const queryButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[d
 const moveButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-move]"));
 
 bindSectionShortcuts();
-const pad = document.getElementById("direction-pad")!;
-const stick = document.getElementById("motion-stick") as HTMLButtonElement;
 const stickHorizontal = bindStickHorizontal(updateRemoteLateralMode);
 let remoteLateralPending = false;
+const manualSpeed = bindManualSpeed(DIGITAL_AXIS, axis => remote && remoteSupportsManualSpeed(remote)
+  ? invoke("bumi_remote_input", { enabled: true, captureId: remote.id, manualAxis: supportedRemoteAxis(axis) }) : undefined, render);
+const stick = bindManualStick({ axis: () => manualSpeed.axis, defaultAxis: DIGITAL_AXIS, directions: moveVectors,
+  lateral: () => stickHorizontal.lateral, moving, move: setMotion, stop: stopInput, render });
 let snapshot: Snapshot = { available: true, devices: [], connected: null, battery: null, status: null, moving: false, walkMode: false, listening: false };
 let pending = false;
 let motionBusy = false;
@@ -40,8 +43,6 @@ let disconnecting = false;
 const connectionPageId = Math.random().toString(36).slice(2);
 let stopQueued = false;
 let refreshTimer: number | undefined;
-let grip: { pointerId: number; x: number; y: number; radius: number } | null = null;
-let stickKey: string | null = null;
 let desiredMotion = zeroMotion();
 let sentMotion = zeroMotion();
 let motionRemote: RemoteSession | undefined;
@@ -141,6 +142,7 @@ const wifi = createBumiWifi({
     get leaving() { return leaving; },
   },
 });
+const boxLink = setupBumiBoxLink(wifi.defaultCredentials, wifi.refreshInfo);
 const audio = createBumiAudio({ volume, speech, render, request,
   state: { get snapshot() { return snapshot; }, get pending() { return pending; }, get disconnecting() { return disconnecting; }, get error() { return error; } } });
 const chatHandoff = createChatHandoff({
@@ -472,7 +474,7 @@ function sameMotion(left: Motion, right: Motion) {
   return left.vx === right.vx && left.vyaw === right.vyaw && (left.vy ?? 0) === (right.vy ?? 0);
 }
 function isZero(motion: Motion) { return motion.vx === 0 && motion.vyaw === 0 && !motion.vy; }
-function moving() { return snapshot.moving || !!remote?.nativeMoving || !isZero(desiredMotion) || !!grip || !!stickKey || !!heldLeg || !!stoppingLeg; }
+function moving() { return snapshot.moving || !!remote?.nativeMoving || !isZero(desiredMotion) || stick.active || !!heldLeg || !!stoppingLeg; }
 function supportsAutomaticRemote() {
   return snapshot.remoteAutoRoute === true && snapshot.remoteMotionVersion === 2 &&
     (!snapshot.connected || !!snapshot.connectionId);
@@ -511,6 +513,7 @@ function render() {
     preferWifi, pending, connecting: connection.connecting(), disconnecting, moving: isMoving, teaching: isTeaching,
   });
   wifi.render();
+  boxLink.syncWifiCredentials();
   chatHandoff.refresh(connected && !disconnecting && snapshot.sceneVisionVersion === 1);
   const classroomBusy = !!classroom || !!classroomClosing;
   pulseSettings.sync(snapshot.connected?.id, snapshot.classroomPulseVersion, classroomBusy || isMoving);
@@ -547,15 +550,20 @@ function render() {
   button("run-mode").disabled = legacyHost || modeDisabled;
   text("walk-mode", mode === "walk" ? "重发行走模式指令" : "进入行走模式");
   text("run-mode", mode === "run" ? "重发全身行走模式指令" : "进入全身行走模式");
-  const motionDisabled = classroomBusy || exclusiveRemote || !!motionRemote || !connected || unavailable || !gaitReady ||
+  const motionDisabled = classroomBusy || exclusiveRemote || !!motionRemote || !connected || unavailable || !gaitReady || manualSpeed.pending ||
     disconnecting || motionFailed || teachBusy || (pending && !motionBusy);
-  stick.disabled = motionDisabled || (isMoving && !grip && !stickKey);
+  manualSpeed.sync(isMoving || motionBusy || stopQueued || remoteLateralPending ||
+    !!(remote && remoteSupportsManualSpeed(remote) && (!remote.ready || remote.held !== "" || remote.stopping)),
+    !connected ? "" : snapshot.remoteManualSpeedVersion !== 1 || snapshot.remoteNativeMotionVersion !== 1 || !supportsBackgroundRemote()
+      ? "当前桌面版本仅支持调整屏幕摇杆和方向按钮的速度。"
+      : supportedRemoteAxis(manualSpeed.axis) !== manualSpeed.axis ? "当前桌面版本的小米方向键在中速档使用低速。" : "");
+  stick.disabled = motionDisabled || (isMoving && !stick.active);
   const supportsLateral = snapshot.remoteMotionVersion === 1 || snapshot.remoteMotionVersion === 2;
   stickHorizontal.sync({ connected, supportsLateral, gaitSelected: gaitReady,
     locked: motionDisabled || isMoving || motionBusy || stopQueued || remoteLateralPending ||
       !!(remote && remoteSupportsLateralMode(remote) && (!remote.ready || remote.held !== "")) });
   for (const control of moveButtons) {
-    control.disabled = motionDisabled || !!grip || !!stickKey;
+    control.disabled = motionDisabled || stick.active;
     const direction = control.dataset.move!;
     if (direction === "left" || direction === "right") {
       const label = (direction === "left" ? "左" : "右") + (stickHorizontal.lateral ? "移" : "转");
@@ -564,7 +572,7 @@ function render() {
         control.setAttribute("aria-label", `按住${label}`);
       }
     }
-    const active = !isZero(desiredMotion) && sameMotion(desiredMotion, padStep(direction));
+    const active = !isZero(desiredMotion) && sameMotion(desiredMotion, stick.step(direction));
     control.setAttribute("aria-pressed", String(active));
   }
   button("stop-move").disabled = !connected || unavailable;
@@ -649,7 +657,7 @@ async function pumpMotion(refresh = false) {
     }
     if (remote?.drive) endRemote("机器人通信异常，遥控已关闭。请确认机器人已停稳。");
     error = String(cause);
-    resetStick();
+    stick.reset();
     window.clearInterval(refreshTimer);
     desiredMotion = zeroMotion();
     motionRemote = undefined;
@@ -701,14 +709,8 @@ function setMotion(next: Motion, force = false, source?: RemoteSession) {
   if (starting || stopQueued) void pumpMotion();
 }
 
-function resetStick() {
-  grip = null;
-  stickKey = null;
-  stick.style.transform = "";
-}
-
 function stopInput(force = false) {
-  resetStick();
+  stick.reset();
   setMotion(zeroMotion(), force);
   render();
 }
@@ -1051,7 +1053,7 @@ function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, pre
     snapshot = { ...snapshot, moving: false };
     operation = "停止指令已发送。";
     if (sample.menuStopped) {
-      resetStick();
+      stick.reset();
       stopQueued = false;
       motionFailed = false;
       session.stopping = false;
@@ -1161,7 +1163,7 @@ function watchRobotDisconnect() {
     desiredMotion = sentMotion = zeroMotion();
     motionRemote = undefined;
     stopQueued = false;
-    resetStick();
+    stick.reset();
     operation = wasWifi
       ? `机器人 Wi-Fi 连接已断开，停止状态未知。请现场确认机器人已停稳。${wifi.autoReconnectEnabled() ? "收到上线广播后将自动重连。" : ""}`
       : "机器人蓝牙连接已断开，停止状态未知。请现场确认机器人已停稳。";
@@ -1183,7 +1185,7 @@ function tryAutomaticRemote() {
   const link = snapshot.connectionId;
   if (!supportsAutomaticRemote() || !snapshot.connected || !link || leaving || remote || remotePaused ||
       disconnecting || (!supportsBackgroundRemote() && !consoleFocused()) || motionFailed) return;
-  if (pending || moving() || motionBusy || stopQueued || teaching() || classroom || classroomClosing) {
+  if (pending || moving() || motionBusy || stopQueued || manualSpeed.pending || teaching() || classroom || classroomClosing) {
     automaticRemoteTimer = window.setTimeout(tryAutomaticRemote, REMOTE_RETRY_MS);
     return;
   }
@@ -1196,6 +1198,15 @@ function tryAutomaticRemote() {
 
 function remoteSupportsLateralMode(session: RemoteSession) {
   return session.nativeMotion && snapshot.remoteLateralModeVersion === 1;
+}
+
+function remoteSupportsManualSpeed(session: RemoteSession) {
+  return session.nativeMotion && snapshot.remoteManualSpeedVersion === 1;
+}
+
+function supportedRemoteAxis(axis: number) {
+  const axes = snapshot.remoteManualSpeedAxes;
+  return axis === 72 && !(Array.isArray(axes) && axes.includes(72)) ? 64 : axis;
 }
 
 function updateRemoteLateralMode(previous: boolean) {
@@ -1218,7 +1229,7 @@ function updateRemoteLateralMode(previous: boolean) {
 async function startRemote(drive: boolean, automatic = false) {
   if (remotePaused) return;
   if (remote) { closeRemote(); return; }
-  if (pending || disconnecting || moving()) return;
+  if (pending || disconnecting || moving() || manualSpeed.pending) return;
   if (drive && (!snapshot.connected || snapshot.remoteMotionVersion !== 2 ||
       (!requestedMode(snapshot) && snapshot.remoteAutoRoute !== true))) return;
   const classroomKeys = snapshot.remoteClassroomKeysVersion === 1;
@@ -1261,6 +1272,7 @@ async function startRemote(drive: boolean, automatic = false) {
       nativeStrafe: session.nativeStrafe || undefined,
       nativeMotion: session.nativeMotion || undefined,
       lateral: remoteSupportsLateralMode(session) ? stickHorizontal.lateral : undefined,
+      manualAxis: remoteSupportsManualSpeed(session) ? supportedRemoteAxis(manualSpeed.axis) : undefined,
       background: session.background || undefined,
       connectionId: drive ? session.connectionId ?? undefined : undefined,
     });
@@ -1657,7 +1669,7 @@ function pressControl(control: HTMLButtonElement | undefined, unavailable: strin
   return true;
 }
 function resetConnectionMotion() {
-  resetStick();
+  stick.reset();
   resetTeachState();
   gaitError = "";
   desiredMotion = zeroMotion();
@@ -1678,7 +1690,7 @@ function jog(direction: string) {
     voiceNote(`${linkLabel} 已连接后，还需选择步态并等窗口确认。请确认机器人在平坦地面站稳。`);
     return;
   }
-  if (classroom || classroomClosing || pending || motionBusy || motionFailed || teaching() || grip || stickKey || moving()) {
+  if (classroom || classroomClosing || pending || motionBusy || motionFailed || teaching() || moving()) {
     voiceNote("机器人正在移动。先说“停止”。");
     return;
   }
@@ -1687,7 +1699,7 @@ function jog(direction: string) {
   jogPulse = beginSinglePulse();
   voiceNote("正在短距离点动，松手一样会停止。");
   window.setTimeout(() => {
-    if (!motionRemote && !grip && stickKey === null && sameMotion(desiredMotion, motion)) stopInput();
+    if (!motionRemote && !stick.active && sameMotion(desiredMotion, motion)) stopInput();
   }, 800);
 }
 function runVoiceCommand(raw: string) {
@@ -1892,61 +1904,9 @@ for (const control of queryButtons) {
     void request({ operation: "send", command: { action } }, commandLabels[action]);
   });
 }
-stick.addEventListener("pointerdown", event => {
-  if (event.button !== 0 || stick.disabled || grip || stickKey || moving()) return;
-  const radius = (pad.getBoundingClientRect().width - stick.getBoundingClientRect().width) / 2;
-  if (radius <= 0) return;
-  event.preventDefault();
-  stick.setPointerCapture(event.pointerId);
-  grip = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, radius };
-  render();
-});
-stick.addEventListener("pointermove", event => {
-  if (!grip || event.pointerId !== grip.pointerId) return;
-  const dx = event.clientX - grip.x;
-  const dy = event.clientY - grip.y;
-  const scale = Math.max(grip.radius, Math.hypot(dx, dy));
-  const x = dx / scale;
-  const y = dy / scale;
-  stick.style.transform = `translate(${x * grip.radius}px, ${y * grip.radius}px)`;
-  setMotion(stickVector(signedAxis(-y), signedAxis(-x)));
-});
-function stickVector(vx: number, horizontal: number): Motion {
-  return stickHorizontal.lateral ? { vx, vyaw: 0, vy: horizontal } : { vx, vyaw: horizontal };
-}
-function padStep(direction: string): Motion {
-  const { vx, vyaw } = moveVectors[direction];
-  return stickVector(vx, vyaw);
-}
-function signedAxis(value: number) {
-  const magnitude = Math.round(Math.abs(value) * 127);
-  return value < 0 && magnitude > 0 ? -magnitude : magnitude;
-}
-for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const) {
-  stick.addEventListener(type, event => {
-    if (grip?.pointerId === event.pointerId) stopInput();
-  });
-}
-const arrowDirections: Record<string, string> = {
-  ArrowUp: "forward", ArrowDown: "backward", ArrowLeft: "left", ArrowRight: "right",
-};
-stick.addEventListener("keydown", event => {
-  const direction = arrowDirections[event.key];
-  if (!direction) return;
-  event.preventDefault();
-  if (stick.disabled || grip || stickKey || event.repeat) return;
-  stickKey = event.key;
-  setMotion(padStep(direction));
-});
-stick.addEventListener("keyup", event => {
-  if (event.key === stickKey) stopInput();
-});
-stick.addEventListener("blur", () => { if (grip || stickKey) stopInput(); });
-stick.addEventListener("contextmenu", event => event.preventDefault());
-
 for (const control of moveButtons) {
   const start = () => {
-    if (!control.disabled) setMotion(padStep(control.dataset.move!));
+    if (!control.disabled) setMotion(stick.step(control.dataset.move!));
   };
   const stop = () => { if (!motionRemote && (!remote || remote.automatic)) setMotion(zeroMotion()); };
   control.addEventListener("pointerdown", event => {

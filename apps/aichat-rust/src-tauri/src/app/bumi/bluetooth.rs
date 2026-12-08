@@ -25,14 +25,15 @@ use tokio::time::{sleep, timeout};
 #[cfg(windows)]
 #[path = "bluetooth_windows.rs"]
 mod windows_discovery;
-mod error;
+pub(super) mod error;
 mod provision;
 mod query;
 use error::{ble_error, during, map_error, permission_denied};
 use provision::provision_wifi_over_ble;
 use query::{query_reading, query_teach_list, TIMED_OUT};
 
-type Adapters = Shared<futures_util::future::BoxFuture<'static, Result<Vec<Adapter>, String>>>;
+pub(super) type Adapters =
+    Shared<futures_util::future::BoxFuture<'static, Result<Vec<Adapter>, String>>>;
 
 const CLOSED: &str = "Bumi 控制窗口已关闭。";
 const DISCONNECTED: &str = "请先连接 Bumi 机器人。";
@@ -535,6 +536,8 @@ impl Bluetooth {
             remote_native_strafe: Some(true),
             remote_native_motion_version: Some(1),
             remote_lateral_mode_version: Some(1),
+            remote_manual_speed_version: Some(1),
+            remote_manual_speed_axes: Some(Command::REMOTE_MANUAL_AXES),
             remote_background_version: Some(1),
             remote_voice_command_version: Some(1),
             remote_voice_gestures: Some(true),
@@ -897,46 +900,7 @@ impl Bluetooth {
     }
 
     async fn adapter(&mut self, lifetime: &mut watch::Receiver<()>) -> Result<Adapter, String> {
-        // Keep the pending macOS central initialization across timeouts. It owns
-        // a CoreBluetooth thread and may be waiting for system Bluetooth consent.
-        let pending = self.adapters.get_or_insert_with(|| {
-            async {
-                let manager = Manager::new().await.map_err(ble_error)?;
-                manager.adapters().await.map_err(ble_error)
-            }
-            .boxed()
-            .shared()
-        });
-        let result = during(lifetime, 60, async {
-            let adapters = pending.clone().await?;
-            loop {
-                if permission_denied() {
-                    return Err(PERMISSION.into());
-                }
-                let mut initializing = false;
-                for adapter in &adapters {
-                    match adapter.adapter_state().await.map_err(ble_error)? {
-                        CentralState::PoweredOn => return Ok(adapter.clone()),
-                        CentralState::Unknown => initializing = true,
-                        CentralState::PoweredOff => {}
-                    }
-                }
-                if !initializing {
-                    return Err("没有可用的蓝牙适配器。请开启系统蓝牙，然后重试。".into());
-                }
-                sleep(Duration::from_millis(250)).await;
-            }
-        })
-        .await;
-        // A completed error is cached by Shared too. Drop it so the next
-        // request can initialize again, while retaining unfinished work.
-        if pending
-            .peek()
-            .is_some_and(|list| list.as_ref().map_or(true, Vec::is_empty))
-        {
-            self.adapters = None;
-        }
-        result
+        powered_adapter(&mut self.adapters, lifetime).await
     }
 
     pub(super) fn owned_by(&self, lifetime: &watch::Receiver<()>) -> bool {
@@ -969,6 +933,7 @@ impl Bluetooth {
         link: &BumiLink,
         capture_id: u64,
         motion: Motion,
+        axis: i8,
         refreshing: bool,
     ) -> Result<RemoteWrite, String> {
         super::super::membership::require(app)?;
@@ -1001,7 +966,7 @@ impl Bluetooth {
         .then_some(app);
         connection
             .send(
-                remote_motion_command(motion),
+                remote_motion_command(motion, axis),
                 &mut lifetime.clone(),
                 monitor,
                 Some(capture_id),
@@ -1096,8 +1061,7 @@ impl Bluetooth {
     }
 }
 
-pub(super) fn remote_motion_command(motion: Motion) -> Command {
-    let axis = Command::REMOTE_AXIS_MAX;
+pub(super) fn remote_motion_command(motion: Motion, axis: i8) -> Command {
     let (vx, vyaw, vy) = match motion {
         Motion::Forward => (axis, 0, 0),
         Motion::Backward => (-axis, 0, 0),
@@ -1140,6 +1104,52 @@ fn supported_name(name: &str) -> bool {
     name.trim()
         .get(..3)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("NTX"))
+}
+
+pub(super) async fn powered_adapter(
+    adapters: &mut Option<Adapters>,
+    lifetime: &mut watch::Receiver<()>,
+) -> Result<Adapter, String> {
+    // Keep the pending macOS central initialization across timeouts. It owns
+    // a CoreBluetooth thread and may be waiting for system Bluetooth consent.
+    let pending = adapters.get_or_insert_with(|| {
+        async {
+            let manager = Manager::new().await.map_err(ble_error)?;
+            manager.adapters().await.map_err(ble_error)
+        }
+        .boxed()
+        .shared()
+    });
+    let result = during(lifetime, 60, async {
+        let adapters = pending.clone().await?;
+        loop {
+            if permission_denied() {
+                return Err(PERMISSION.into());
+            }
+            let mut initializing = false;
+            for adapter in &adapters {
+                match adapter.adapter_state().await.map_err(ble_error)? {
+                    CentralState::PoweredOn => return Ok(adapter.clone()),
+                    CentralState::Unknown => initializing = true,
+                    CentralState::PoweredOff => {}
+                }
+            }
+            if !initializing {
+                return Err("没有可用的蓝牙适配器。请开启系统蓝牙，然后重试。".into());
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await;
+    // A completed error is cached by Shared too. Drop it so the next
+    // request can initialize again, while retaining unfinished work.
+    if pending
+        .peek()
+        .is_some_and(|list| list.as_ref().map_or(true, Vec::is_empty))
+    {
+        *adapters = None;
+    }
+    result
 }
 
 fn remember_scan_name(name: &mut Option<String>, advertised: Option<&str>, local: Option<&str>) {

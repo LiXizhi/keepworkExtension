@@ -34,7 +34,7 @@ class Control extends EventTarget {
 
 function loadRenderer(respond, audio = async () => null) {
   const fields = new Map();
-  for (const [tag, id] of html.matchAll(/<[^>]+\bid="(box-(?:link|media)-[^"]+)"[^>]*>/g)) {
+  for (const [tag, id] of html.matchAll(/<[^>]+\bid="(box-(?:link|media)-[^"]+|wifi-ssid|wifi-password)"[^>]*>/g)) {
     fields.set(id, Object.assign(new Control(), {
       hidden: /\shidden\b/.test(tag), disabled: /\sdisabled\b/.test(tag),
     }));
@@ -61,7 +61,7 @@ function loadRenderer(respond, audio = async () => null) {
   vm.runInNewContext(script, {
     exports, document, window,
     URL: { createObjectURL: () => "blob:test-recording", revokeObjectURL() {} },
-    Blob, Uint8Array, TextDecoder, atob, console,
+    Blob, Uint8Array, TextDecoder, TextEncoder, atob, console,
     crypto: require("node:crypto").webcrypto,
     require(name) {
       if (name === "./bumi-box-media") return exports;
@@ -85,10 +85,19 @@ function loadRenderer(respond, audio = async () => null) {
       } };
     },
   });
+  let defaultCredentials = { ssid: "", password: "" };
+  let wifiRefreshes = 0;
+  const boxLink = exports.setupBumiBoxLink(() => defaultCredentials, () => { wifiRefreshes++; });
   const field = id => fields.get("box-link-" + id);
   const mediaField = id => fields.get("box-media-" + id);
   return {
-    calls, audioCalls, cameraCalls, field, mediaField, boxCamera: () => window.__keepworkBoxCamera,
+    calls, audioCalls, cameraCalls, field, mediaField, robotWifiField: id => fields.get("wifi-" + id),
+    setDefaultCredentials(ssid, password = "") {
+      defaultCredentials = { ssid, password };
+      boxLink.syncWifiCredentials();
+    },
+    wifiRefreshes: () => wifiRefreshes,
+    boxCamera: () => window.__keepworkBoxCamera,
     emitAudio(event, session = 0) { audioCalls[session].events.onmessage(event); },
     async fire(id, event, media = false) { (media ? mediaField : field)(id).fire(event); await settle(); },
     async poll() { for (const callback of pendingPolls.values()) callback(); await settle(); },
@@ -192,10 +201,41 @@ test("a remembered box reconnects once and stops showing connected when the nati
   assert.equal(ui.calls.filter(call => call.operation === "connect").length, 1);
 });
 
+test("scanning reconnects the remembered box by ID at its new address and respects manual disconnect", async () => {
+  const moved = { ...routerBox, ip: "192.168.1.24" };
+  const replacement = { ...routerBox, id: "other-box" };
+  let found = [replacement];
+  const ui = loadRenderer(({ operation, ip }) => {
+    if (operation === "status") return { last: { ip: routerBox.ip, id: routerBox.id } };
+    if (operation === "scan") return found;
+    if (operation === "connect" && ip === routerBox.ip) throw "盒子暂时离线。";
+    if (operation === "connect" && ip === moved.ip) return moved;
+    if (operation === "disconnect") return null;
+    assert.fail(`Unexpected operation ${operation}`);
+  });
+  await settle();
+  await ui.fire("scan", "click");
+  assert.deepEqual(ui.calls.map(call => call.operation), ["status", "connect", "scan"]);
+
+  found = [replacement, moved];
+  await ui.fire("scan", "click");
+  assert.deepEqual(ui.calls.at(-1), {
+    operation: "connect", ip: moved.ip, expectedId: moved.id, key: "", lan: false,
+  });
+  assert.equal(ui.field("ip").value, moved.ip);
+  assert.equal(ui.field("state").dataset.state, "connected");
+
+  await ui.fire("disconnect", "click");
+  await ui.fire("scan", "click");
+  assert.equal(ui.calls.at(-1).operation, "scan");
+  assert.equal(ui.field("state").dataset.state, "offline");
+});
+
 test("a remembered protected box waits for a key and a failed connection can be retried", async () => {
   let attempts = 0;
   const ui = loadRenderer(({ operation }) => {
-    if (operation === "status") return { last: { ip: hotspotBox.ip, requiresKey: true } };
+    if (operation === "status") return { last: { ip: hotspotBox.ip, id: hotspotBox.id, requiresKey: true } };
+    if (operation === "scan") return [hotspotBox];
     if (operation === "connect") {
       if (++attempts === 1) throw "盒子拒绝了配对密钥。";
       return hotspotBox;
@@ -208,6 +248,8 @@ test("a remembered protected box waits for a key and a failed connection can be 
   assert.equal(ui.field("key").value, "");
   assert.deepEqual(ui.calls.map(call => call.operation), ["status"]);
 
+  await ui.fire("scan", "click");
+  assert.equal(ui.calls.at(-1).operation, "scan");
   ui.field("key").value = "wrong-test-key";
   await ui.fire("form", "submit");
   assert.equal(ui.calls.at(-1).key, "wrong-test-key");
@@ -396,6 +438,186 @@ test("a pending hotspot scan can be cancelled and ignores its late reply", async
   assert.match(ui.field("status").textContent, /已取消/);
   assert.equal(ui.field("wifi").hidden, true);
   assert.equal(ui.field("wifi-scan").disabled, false);
+});
+
+const bleBox = { id: "ble-box-1", name: "BUMI_001122338D91" };
+
+test("the offline box prefills Wi-Fi as network info arrives and preserves provisioning edits", async () => {
+  for (const editedField of ["ble-ssid", "ble-password"]) {
+    const ui = loadRenderer(({ operation }) => {
+      if (operation === "status") return { bleProvisionVersion: 1 };
+      if (operation === "bleScan") return [bleBox];
+      assert.fail(`Unexpected operation ${operation}`);
+    });
+    ui.setDefaultCredentials("Saved network", "saved-password");
+    await settle();
+    assert.equal(ui.field("ble-ssid").value, "Saved network");
+    assert.equal(ui.field("ble-password").value, "saved-password");
+    ui.field("ble").open = true;
+    await ui.fire("ble", "toggle");
+    assert.equal(ui.wifiRefreshes(), 1);
+    ui.setDefaultCredentials("Current network");
+    assert.equal(ui.field("ble-ssid").value, "Current network");
+    assert.equal(ui.field("ble-password").value, "");
+    ui.setDefaultCredentials("Current network", "current-password");
+    assert.equal(ui.field("ble-password").value, "current-password");
+    await ui.fire("ble-scan", "click");
+    ui.field(editedField).value = editedField === "ble-ssid" ? "" : "typed-password";
+    await ui.fire(editedField, "input");
+    ui.setDefaultCredentials("Changed network", "changed-password");
+    assert.equal(ui.field("ble-ssid").value, editedField === "ble-ssid" ? "" : "Current network");
+    assert.equal(ui.field("ble-password").value, editedField === "ble-password" ? "typed-password" : "");
+    assert.deepEqual(ui.calls.map(call => call.operation), ["status", "bleScan"]);
+  }
+});
+
+test("box provisioning can reuse the current Bumi Wi-Fi fields before explicit submission", async () => {
+  const ui = loadRenderer(({ operation }) => {
+    if (operation === "status") return { bleProvisionVersion: 1 };
+    if (operation === "bleScan") return [bleBox];
+    if (operation === "bleProvision") return null;
+    if (operation === "scan") return [];
+    assert.fail(`Unexpected operation ${operation}`);
+  });
+  await settle();
+  assert.equal(ui.field("ble-use-bumi-wifi").disabled, true);
+  await ui.fire("ble-scan", "click");
+  ui.field("ble-picker").value = bleBox.id;
+  await ui.fire("ble-picker", "change");
+
+  ui.field("ble-ssid").value = "Manual network";
+  await ui.fire("ble-ssid", "input");
+  ui.field("ble-password").value = "manual-password";
+  await ui.fire("ble-password", "input");
+  await ui.fire("ble-use-bumi-wifi", "click");
+  assert.equal(ui.field("ble-ssid").value, "Manual network");
+  assert.equal(ui.field("ble-password").value, "manual-password");
+
+  ui.robotWifiField("ssid").value = "Open network";
+  await ui.fire("ble-use-bumi-wifi", "click");
+  assert.equal(ui.field("ble-ssid").value, "Open network");
+  assert.equal(ui.field("ble-password").value, "");
+
+  ui.robotWifiField("ssid").value = "Bumi network";
+  ui.robotWifiField("password").value = " test password ";
+  await ui.fire("ble-use-bumi-wifi", "click");
+  assert.equal(ui.field("ble-ssid").value, "Bumi network");
+  assert.equal(ui.field("ble-password").value, " test password ");
+  assert.deepEqual(ui.calls.map(call => call.operation), ["status", "bleScan"]);
+
+  ui.field("ble-ssid").value = "Other network";
+  await ui.fire("ble-ssid", "input");
+  assert.equal(ui.field("ble-password").value, "");
+  await ui.fire("ble-use-bumi-wifi", "click");
+  await ui.fire("ble-form", "submit");
+  assert.deepEqual(ui.calls.find(call => call.operation === "bleProvision"), {
+    operation: "bleProvision", deviceId: bleBox.id, ssid: "Bumi network", password: " test password ",
+  });
+  assert.equal(ui.field("ble-password").value, "");
+});
+const otherBleBox = { id: "ble-box-2", name: "BUMI_001122338D92" };
+
+test("box provisioning is hidden on old or unknown native capabilities while LAN scanning works", async () => {
+  for (const snapshot of [{}, { bleProvisionVersion: 2 }]) {
+    const ui = loadRenderer(({ operation }) => {
+      if (operation === "status") return snapshot;
+      if (operation === "scan") return [routerBox];
+      assert.fail(`Unexpected operation ${operation}`);
+    });
+    await settle();
+    assert.equal(ui.field("ble").hidden, true);
+    await ui.fire("ble-scan", "click");
+    await ui.fire("scan", "click");
+    assert.deepEqual(ui.calls.map(call => call.operation), ["status", "scan"]);
+    assert.equal(ui.field("ip").value, routerBox.ip);
+  }
+});
+
+test("BluFi provisions the selected box and waits for explicit LAN selection after confirmation", async () => {
+  let confirmWifi;
+  let firstConnect = true;
+  const ui = loadRenderer(({ operation }) => {
+    if (operation === "status") return {
+      bleProvisionVersion: 1, extraField: true, last: { ip: routerBox.ip, id: routerBox.id },
+    };
+    if (operation === "bleScan") return [bleBox, otherBleBox];
+    if (operation === "bleProvision") return new Promise(resolve => { confirmWifi = resolve; });
+    if (operation === "scan") return [routerBox];
+    if (operation === "connect") {
+      if (firstConnect) {
+        firstConnect = false;
+        throw "盒子暂时离线。";
+      }
+      return routerBox;
+    }
+    assert.fail(`Unexpected operation ${operation}`);
+  });
+  await settle();
+  assert.equal(ui.field("ble").hidden, false);
+  await ui.fire("ble-scan", "click");
+  const picker = ui.field("ble-picker");
+  assert.ok(picker.children.some(option => option.value === bleBox.id && option.textContent.includes(bleBox.name)));
+  assert.ok(picker.children.some(option => option.value === otherBleBox.id));
+  ui.field("ble-ssid").value = "  教室 Wi-Fi  ";
+  ui.field("ble-password").value = " test password ";
+  await ui.fire("ble-form", "submit");
+  assert.deepEqual(ui.calls.map(call => call.operation), ["status", "connect", "bleScan"]);
+
+  picker.value = otherBleBox.id;
+  await ui.fire("ble-picker", "change");
+  await ui.fire("ble-form", "submit");
+  assert.deepEqual(ui.calls.at(-1), {
+    operation: "bleProvision", deviceId: otherBleBox.id, ssid: "  教室 Wi-Fi  ", password: " test password ",
+  });
+  assert.equal(ui.field("ble-password").value, "");
+  assert.equal(ui.field("scan").disabled, true);
+  assert.equal(ui.calls.some(call => call.operation === "scan"), false);
+
+  confirmWifi(null);
+  await settle();
+  assert.deepEqual(ui.calls.map(call => call.operation), ["status", "connect", "bleScan", "bleProvision", "scan"]);
+  assert.equal(ui.field("devices").hidden, false);
+  assert.equal(ui.field("ip").value, "");
+  assert.equal(ui.field("picker").value, "");
+  assert.doesNotMatch(ui.field("state").textContent, /已连接/);
+  await ui.fire("form", "submit");
+  assert.equal(ui.calls.at(-1).operation, "scan");
+
+  ui.field("picker").value = routerBox.ip;
+  await ui.fire("picker", "change");
+  await ui.fire("form", "submit");
+  assert.equal(ui.calls.at(-1).expectedId, routerBox.id);
+  assert.equal(ui.calls.at(-1).ip, routerBox.ip);
+  assert.equal(ui.calls.at(-1).lan, false);
+  assert.match(ui.field("state").textContent, /已连接/);
+});
+
+test("cancelling BluFi provisioning discards a late confirmation and keeps LAN available", async () => {
+  let confirmWifi;
+  const ui = loadRenderer(({ operation }) => {
+    if (operation === "status") return { bleProvisionVersion: 1 };
+    if (operation === "bleScan") return [bleBox];
+    if (operation === "bleProvision") return new Promise(resolve => { confirmWifi = resolve; });
+    if (operation === "bleCancel") return null;
+    if (operation === "scan") return [];
+    assert.fail(`Unexpected operation ${operation}`);
+  });
+  await settle();
+  await ui.fire("ble-scan", "click");
+  ui.field("ble-picker").value = bleBox.id;
+  await ui.fire("ble-picker", "change");
+  ui.field("ble-ssid").value = "Open network";
+  await ui.fire("ble-form", "submit");
+  assert.equal(ui.calls.at(-1).password, "");
+  assert.equal(ui.field("cancel").hidden, false);
+  await ui.fire("cancel", "click");
+  confirmWifi(null);
+  await settle();
+  assert.deepEqual(ui.calls.map(call => call.operation), ["status", "bleScan", "bleProvision", "bleCancel"]);
+  assert.match(ui.field("status").textContent, /已取消/);
+  assert.equal(ui.field("scan").disabled, false);
+  await ui.fire("scan", "click");
+  assert.equal(ui.calls.at(-1).operation, "scan");
 });
 
 test("a connected xiaozhi box camera is offered under its device name and can be opened", async () => {

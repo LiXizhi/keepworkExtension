@@ -144,6 +144,8 @@ select {
 }
 .box-link-panel label input::placeholder { color: var(--text-muted); font-size: 12px; }
 .box-link-panel label input[type="range"] { padding: 0; border: 0; background: transparent; }
+.box-link-ble { margin-bottom: 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 7px; }
+.box-link-ble summary { color: var(--primary); font-size: 13px; font-weight: 600; cursor: pointer; }
 .wifi-results { display: grid; gap: 6px; font-size: 13px; font-weight: 600; }
 .wifi-list {
   list-style: none;
@@ -426,9 +428,11 @@ select {
 .teach-item-actions { display: flex; gap: 6px; flex: none; }
 .teach-item-actions button { padding: 5px 10px; font-size: 12px; }
 .teach-delete { color: var(--error); }
+.posture-controls { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
 .posture-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 10px; }
 .posture-grid > div { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
 .posture-grid > div + div { border-left: 1px solid var(--border); padding-left: 16px; }
+.posture-grid h4 { margin: 0; font-size: 13px; }
 .posture-button { margin-top: auto; color: var(--warning); font-weight: 600; }
 .posture-grid p { padding-bottom: 5px; }
 .volume-panel { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 24px; }

@@ -28,6 +28,8 @@ use tokio_tungstenite::{
 };
 
 pub(in crate::app) mod audio;
+#[cfg(any(target_os = "macos", windows))]
+pub(super) mod ble;
 mod h264;
 mod network;
 #[cfg(test)]
@@ -115,6 +117,7 @@ fn last_device() -> Option<Remembered> {
 #[derive(Default)]
 pub(super) struct Link {
     operation: Option<watch::Sender<()>>,
+    ble_operation: bool,
     background_connect: bool,
     auto_connect_disabled: bool,
     // Request cancellation is independent from the lifetime of an established socket.
@@ -167,8 +170,24 @@ impl Link {
         }
         let (operation, cancelled) = watch::channel(());
         self.operation = Some(operation);
+        self.ble_operation = false;
         self.disconnect_reason = None;
         Ok(cancelled)
+    }
+
+    fn begin_ble(&mut self) -> Result<watch::Receiver<()>, String> {
+        if self.connected.is_some() {
+            return Err("请先断开盒子的局域网连接，再进行蓝牙配网。".into());
+        }
+        let cancelled = self.begin()?;
+        self.ble_operation = true;
+        Ok(cancelled)
+    }
+
+    fn cancel_ble(&self) -> Option<watch::Receiver<()>> {
+        let operation = self.operation.as_ref().filter(|_| self.ble_operation)?;
+        operation.send_replace(());
+        Some(operation.subscribe())
     }
 
     fn owns(&self, cancelled: &watch::Receiver<()>) -> bool {
@@ -235,6 +254,14 @@ pub(in crate::app) enum Request {
     Status,
     Scan,
     ScanWifi,
+    BleScan,
+    BleProvision {
+        device_id: String,
+        ssid: String,
+        #[serde(default)]
+        password: String,
+    },
+    BleCancel,
     Connect {
         #[serde(default)]
         ip: Option<Ipv4Addr>,
@@ -256,9 +283,14 @@ pub(in crate::app) enum Reply {
         last: Option<Remembered>,
         connected: Option<Device>,
         disconnect_reason: Option<&'static str>,
+        #[cfg(any(target_os = "macos", windows))]
+        ble_provision_version: u8,
     },
     Devices(Vec<Device>),
     Networks(Vec<wifi::Network>),
+    #[cfg(any(target_os = "macos", windows))]
+    BleDevices(Vec<ble::Device>),
+    BleCompleted,
     Connected(Device),
     Disconnected,
 }
@@ -275,8 +307,23 @@ pub(in crate::app) async fn bumi_box_link(
     {
         return Err("只能在 Bumi 控制窗口连接视频语音盒子。".into());
     }
-    if !matches!(&request, Request::Disconnect) {
+    if !matches!(&request, Request::Disconnect | Request::BleCancel) {
         super::super::membership::require(window.app_handle())?;
+    }
+    if matches!(&request, Request::BleCancel) {
+        let waiting = {
+            let owner = control.window.lock().unwrap();
+            if owner.is_none() {
+                return Err("Bumi 控制窗口已关闭。".into());
+            }
+            control.box_link.lock().unwrap().cancel_ble()
+        };
+        if let Some(mut waiting) = waiting {
+            // Repeated cancellation requests can update the channel again.
+            // Wait for the original operation to release it.
+            while waiting.changed().await.is_ok() {}
+        }
+        return Ok(Reply::BleCompleted);
     }
     let mut cancelled = {
         let owner = control.window.lock().unwrap();
@@ -290,6 +337,8 @@ pub(in crate::app) async fn bumi_box_link(
                     last: last_device(),
                     connected: link.connected.clone(),
                     disconnect_reason: link.disconnect_reason,
+                    #[cfg(any(target_os = "macos", windows))]
+                    ble_provision_version: 1,
                 })
             }
             Request::Disconnect => {
@@ -304,11 +353,32 @@ pub(in crate::app) async fn bumi_box_link(
             Request::Connect { .. } if link.connected.is_some() => {
                 return Ok(Reply::Connected(link.connected.clone().unwrap()));
             }
+            Request::BleScan | Request::BleProvision { .. } => link.begin_ble()?,
             _ => link.begin()?,
         }
     };
 
     let result = match request {
+        #[cfg(any(target_os = "macos", windows))]
+        Request::BleScan | Request::BleProvision { .. } => {
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => Err(CANCELLED.into()),
+                mut ble = control.box_ble.lock() => match request {
+                    Request::BleScan => ble.scan(&mut cancelled).await.map(Reply::BleDevices),
+                    Request::BleProvision { device_id, ssid, password } => {
+                        ble.provision(&device_id, &ssid, &password, &mut cancelled)
+                            .await
+                            .map(|()| Reply::BleCompleted)
+                    }
+                    _ => unreachable!(),
+                },
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        Request::BleScan | Request::BleProvision { .. } => {
+            Err("当前平台不支持盒子蓝牙配网。".into())
+        }
         Request::Scan => tokio::select! {
             _ = cancelled.changed() => Err(CANCELLED.into()),
             devices = discover(last_device().map(|device| device.ip)) => devices.map(Reply::Devices),
@@ -371,8 +441,14 @@ pub(in crate::app) async fn bumi_box_link(
     };
     let mut link = control.box_link.lock().unwrap();
     if link.owns(&cancelled) {
+        let ble_cancelled = link.ble_operation && cancelled.has_changed().unwrap_or(false);
         link.operation = None;
-        result
+        link.ble_operation = false;
+        if ble_cancelled {
+            Err(CANCELLED.into())
+        } else {
+            result
+        }
     } else {
         Err(CANCELLED.into())
     }
@@ -838,6 +914,8 @@ async fn connect(
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(10))
         .with_interval(Duration::from_secs(3));
+    // PCM frames are paced at 20 ms and need not wait for TCP coalescing.
+    let _ = tcp.set_nodelay(true);
     let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
     let config = WebSocketConfig {
         max_message_size: Some(64 * 1024),

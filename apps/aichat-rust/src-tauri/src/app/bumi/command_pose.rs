@@ -99,7 +99,7 @@ mod tests {
             (Motion::TurnLeft, 831_213, 30.0),
             (Motion::TurnRight, 1_246_821, -15.0),
         ] {
-            let command = frame(remote_motion_command(motion)).unwrap();
+            let command = frame(remote_motion_command(motion, Command::REMOTE_AXIS_MAX)).unwrap();
             for elapsed in (0..micros).step_by(100_000) {
                 drive.written(&command, now + Duration::from_micros(elapsed));
             }
@@ -111,7 +111,11 @@ mod tests {
         }
         let mut reconnected = DriveEstimate::default();
         reconnected.written(
-            &frame(remote_motion_command(Motion::TurnLeft)).unwrap(),
+            &frame(remote_motion_command(
+                Motion::TurnLeft,
+                Command::REMOTE_AXIS_MAX,
+            ))
+            .unwrap(),
             now,
         );
         emit(reconnected.sample(now + Duration::from_millis(250)));
@@ -125,7 +129,7 @@ mod tests {
         ] {
             let mut estimate = DriveEstimate::default();
             let start = estimate.since;
-            let command = frame(remote_motion_command(motion)).unwrap();
+            let command = frame(remote_motion_command(motion, Command::REMOTE_AXIS_MAX)).unwrap();
             assert_eq!(&command[4..7], &[0, byte, 0]);
             for ms in [0, 100, 210, 305, 430] {
                 estimate.written(&command, start + Duration::from_millis(ms));

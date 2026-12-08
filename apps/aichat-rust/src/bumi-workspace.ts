@@ -1,4 +1,4 @@
-import type { RemoteSession, Snapshot, TeachAction } from "./bumi-control-types";
+import type { Motion, RemoteSession, Snapshot, TeachAction } from "./bumi-control-types";
 
 export function button(id: string) { return document.getElementById(id) as HTMLButtonElement; }
 export const remoteActions = ["dance", "wave", "handshake", "cheer"] as const;
@@ -170,6 +170,126 @@ export function bindStickHorizontal(onChange: (previous: boolean) => void) {
         : !supportsLateral ? "当前连接的左右操作仅支持转向。"
         : !gaitSelected ? "选择步态后可切换。" : "";
       if (status.textContent !== hint) status.textContent = hint;
+    },
+  };
+}
+
+export function bindManualSpeed(defaultAxis: number, updateRemote: (axis: number) => Promise<unknown> | undefined, render: () => void) {
+  const select = document.getElementById("manual-speed") as HTMLSelectElement;
+  const key = "keepwork.bumi.manual-speed.v2";
+  let axis = defaultAxis;
+  let pending = false;
+  let error = "";
+  try {
+    const saved = Number(window.localStorage.getItem(key));
+    if (saved === 64 || saved === 72 || saved === defaultAxis) axis = saved;
+    else {
+      const previous = Number(window.localStorage.getItem("keepwork.bumi.manual-speed.v1"));
+      if (previous === 40 || previous === 64) axis = previous === 40 ? 64 : 72;
+    }
+  } catch { /* Storage may be unavailable. */ }
+
+  select.addEventListener("change", async () => {
+    const next = Number(select.value);
+    if (select.disabled || (next !== 64 && next !== 72 && next !== defaultAxis) || next === axis) {
+      render();
+      return;
+    }
+    error = "";
+    const updated = updateRemote(next);
+    if (updated) {
+      pending = true;
+      render();
+      try {
+        await updated;
+      } catch (cause) {
+        error = `无法调整遥控速度：${String(cause)}`;
+      } finally {
+        pending = false;
+      }
+    }
+    if (!error) {
+      axis = next;
+      try { window.localStorage.setItem(key, String(axis)); } catch { /* Storage may be unavailable. */ }
+    }
+    render();
+  });
+
+  return {
+    get axis() { return axis; },
+    get pending() { return pending; },
+    sync(locked: boolean, hint: string) {
+      select.disabled = locked || pending;
+      select.value = String(axis);
+      text("manual-speed-help", error || hint || "调节屏幕摇杆、方向按钮和小米遥控器方向键的速度。");
+    },
+  };
+}
+
+export const arrowDirections: Record<string, string> = {
+  ArrowUp: "forward", ArrowDown: "backward", ArrowLeft: "left", ArrowRight: "right",
+};
+
+export function bindManualStick({ axis, defaultAxis, directions, lateral, moving, move, stop, render }: {
+  axis: () => number; defaultAxis: number; directions: Record<string, Motion>;
+  lateral: () => boolean; moving: () => boolean;
+  move: (motion: Motion) => void; stop: () => void; render: () => void;
+}) {
+  const pad = document.getElementById("direction-pad")!;
+  const stick = button("motion-stick");
+  let grip: { pointerId: number; x: number; y: number; radius: number } | null = null;
+  let stickKey: string | null = null;
+  const vector = (vx: number, horizontal: number): Motion =>
+    lateral() ? { vx, vyaw: 0, vy: horizontal } : { vx, vyaw: horizontal };
+  function step(direction: string) {
+    const { vx, vyaw } = directions[direction];
+    return vector(Math.sign(vx) * axis(), Math.sign(vyaw) * axis());
+  }
+  function signedAxis(value: number) {
+    const magnitude = Math.round(Math.abs(value) * 127 * axis() / defaultAxis);
+    return value < 0 && magnitude > 0 ? -magnitude : magnitude;
+  }
+  stick.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || stick.disabled || grip || stickKey || moving()) return;
+    const radius = (pad.getBoundingClientRect().width - stick.getBoundingClientRect().width) / 2;
+    if (radius <= 0) return;
+    event.preventDefault();
+    stick.setPointerCapture(event.pointerId);
+    grip = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, radius };
+    render();
+  });
+  stick.addEventListener("pointermove", event => {
+    if (!grip || event.pointerId !== grip.pointerId) return;
+    const dx = event.clientX - grip.x;
+    const dy = event.clientY - grip.y;
+    const scale = Math.max(grip.radius, Math.hypot(dx, dy));
+    const x = dx / scale;
+    const y = dy / scale;
+    stick.style.transform = `translate(${x * grip.radius}px, ${y * grip.radius}px)`;
+    move(vector(signedAxis(-y), signedAxis(-x)));
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const) {
+    stick.addEventListener(type, event => { if (grip?.pointerId === event.pointerId) stop(); });
+  }
+  stick.addEventListener("keydown", event => {
+    const direction = arrowDirections[event.key];
+    if (!direction) return;
+    event.preventDefault();
+    if (stick.disabled || grip || stickKey || event.repeat) return;
+    stickKey = event.key;
+    move(step(direction));
+  });
+  stick.addEventListener("keyup", event => { if (event.key === stickKey) stop(); });
+  stick.addEventListener("blur", () => { if (grip || stickKey) stop(); });
+  stick.addEventListener("contextmenu", event => event.preventDefault());
+  return {
+    get active() { return !!(grip || stickKey); },
+    set disabled(disabled: boolean) { stick.disabled = disabled; },
+    step,
+    reset() {
+      grip = null;
+      stickKey = null;
+      stick.style.transform = "";
     },
   };
 }
