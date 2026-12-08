@@ -72,8 +72,13 @@ pub(crate) async fn call_model(
         messages.push(json!({ "role": role, "content": content }));
     }
     messages.push(json!({ "role": "user", "content": prepared.text }));
-    let (content_type, body) =
-        post_model(client, prepared.model, messages, None, cancel, None).await?;
+    let (content_type, body) = post_model(
+        client,
+        model_payload(prepared.model, messages, None),
+        cancel,
+        None,
+    )
+    .await?;
     // The messaging pump has no executor loop; tool calls stay rejected there.
     parse_model_output(&content_type, &body)
 }
@@ -91,23 +96,61 @@ pub(crate) async fn call_model_turn(
     if *cancel.borrow() {
         return Err("已取消".into());
     }
-    let (content_type, body) = post_model(client, model, messages, tools, cancel, output).await?;
+    let (content_type, body) = post_model(
+        client,
+        model_payload(model, messages, tools),
+        cancel,
+        output,
+    )
+    .await?;
     parse_model_turn(&content_type, &body)
+}
+
+pub(super) async fn classify_wechat(
+    client: AichatClient,
+    messages: Vec<Value>,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Value, String> {
+    for (model, stream) in [("keepwork-flash", false), ("keepwork-pro", true)] {
+        if *cancel.borrow() {
+            return Err("已取消".into());
+        }
+        let payload = json!({"model":model,"messages":messages,"stream":stream,"reasoning":false,"max_tokens":800});
+        let request = post_model(client.clone(), payload, cancel, None);
+        if let Ok(Ok((content_type, body))) =
+            tokio::time::timeout(Duration::from_secs(12), request).await
+        {
+            if let Ok(text) = parse_model_output(&content_type, &body) {
+                let text = text
+                    .trim()
+                    .strip_prefix("```json")
+                    .or_else(|| text.trim().strip_prefix("```"))
+                    .unwrap_or(text.trim());
+                let text = text.trim().strip_suffix("```").unwrap_or(text.trim());
+                if let Ok(value) = serde_json::from_str::<Value>(text) {
+                    if matches!(
+                        value["action"].as_str(),
+                        Some("send" | "read" | "compose" | "chat" | "clarify")
+                    ) {
+                        return Ok(value);
+                    }
+                }
+            }
+        }
+    }
+    Err("微信意图识别失败，本轮未执行。".into())
 }
 
 /// Posts one chat-completions request and returns `(content_type, body)`.
 /// Cancel aborts the in-flight request.
 async fn post_model(
     client: AichatClient,
-    model: String,
-    messages: Vec<Value>,
-    tools: Option<Vec<Value>>,
+    payload: Value,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
     output: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<(String, String), String> {
     let url = keepwork_chat_url(&client.base_url)?;
     let token = client.token;
-    let payload = model_payload(model, messages, tools);
     #[cfg(test)]
     if let Ok(body) = MODEL_FIXTURE.try_with(|reply| reply(&payload)) {
         return Ok(("application/json".into(), body.to_string()));

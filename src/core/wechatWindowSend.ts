@@ -66,7 +66,7 @@ function Enter-SendWindow($grant, [bool]$allowListFocus=$false) {
     if (!$handle) { throw 'gone' }
     $foreground=[WxWindow]::GetForegroundWindow()
     if (![WxWindow]::IsWindowVisible($handle)) {
-        if (![WxWindow]::TryWakeFromTray($handle,$grant.pid,$foreground)) { throw 'window-in-tray' }
+        if (!(Open-WechatTrayWindow $grant)) { throw 'window-in-tray' }
         $wakeBy=[DateTime]::UtcNow.AddSeconds(5)
         while (![WxWindow]::IsWindowVisible($handle)) {
             if ((Resolve-Grant $grant) -ne $handle) { throw 'gone' }
@@ -74,6 +74,7 @@ function Enter-SendWindow($grant, [bool]$allowListFocus=$false) {
             Start-Sleep -Milliseconds 100
         }
         if ((Resolve-Grant $grant) -ne $handle) { throw 'gone' }
+        $foreground=[WxWindow]::GetForegroundWindow()
     } else {
         if (![WxWindow]::IsIconic($handle) -and $foreground -eq $handle) { return }
         $showCommand=if ([WxWindow]::IsIconic($handle)) { 9 } else { 5 }
@@ -192,7 +193,7 @@ function Get-SearchRecipients($grant,[string]$query) {
         $name=$info.Name; $id=$info.AutomationId
         if (!$id) { $section=$name; continue }
         if ($info.IsOffscreen -or !$info.IsEnabled -or !$name) { continue }
-        $knownContact=$section -ceq '联系人' -and $id -ceq ('search_item_'+$name)
+        $knownContact=$section -cin '联系人','最常使用' -and $id -ceq ('search_item_'+$name)
         $fileTransfer=$section -ceq '功能' -and $query -ceq '文件传输助手' -and
             $id -ceq 'search_item_function_文件传输助手' -and $name -ceq $query
         if (!$fileTransfer -and (!$knownContact -or (!$name.Equals($query,[StringComparison]::Ordinal) -and
@@ -261,8 +262,11 @@ function Open-SendRecipientFromSearch($grant,[string]$requested,[string]$message
         } while ([DateTime]::UtcNow -lt $until)
         if (!$stable) { throw 'send-target' }
         $key=$options[0].key
-        if ($options.Count -gt 1) { $key=Select-SearchRecipient $options $message }
-        else { Confirm-WindowMessage $options[0].name $message $grant }
+        if ($null -eq $message) {
+            if ($query -cne '文件传输助手' -or $options.Count -ne 1 -or $options[0].name -cne $query) { throw 'chat-target' }
+        } elseif ($options.Count -gt 1) {
+            $key=Select-SearchRecipient $options $message
+        } else { Confirm-WindowMessage $options[0].name $message $grant }
         Enter-SendWindow $grant $true
         if ($value.Current.Value -cnotin '',$query) { throw 'send-target' }
         if ($value.Current.Value -ceq '' -or !@(Get-SearchRecipients $grant $query | Where-Object key -CEQ $key).Count) {

@@ -517,7 +517,7 @@ test('Qt send clicks only the verified button once and requires a new matching m
     }
 });
 
-test('native chat read requires separate consent and returns only stable visible text from a single matching chat',
+test('native chat read requires separate consent and returns stable visible text and image markers from a single matching chat',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
     const functions = ['Read-Row','Get-ChatRecipient','Find-ChatTranscript','Get-ChatBubbles','Read-ChatWindow'];
@@ -536,7 +536,7 @@ test('native chat read requires separate consent and returns only stable visible
         {input:fixture.replace('# NATIVE_TEST_FUNCTIONS', () => selected), encoding:'utf8',timeout:15000,windowsHide:true});
     const cases = Object.fromEntries(JSON.parse(output).map(row => [row.case,row]));
     for (const name of ['exact','suffix','exact-preferred']) {
-        assert.deepEqual(cases[name].value, {verified:true,recipient:'叶定邦',truncated:false,messages:[{text:'第一条'},{text:'第二条'}]},
+        assert.deepEqual(cases[name].value, {verified:true,recipient:'叶定邦',truncated:false,messages:[{text:'第一条'},{text:'第二条'},{text:'[图片]'}]},
             JSON.stringify(cases[name]));
     }
     assert.doesNotMatch(output, /Unrelated private text|off-screen|wrong PID|quote metadata/);

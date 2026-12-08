@@ -26,7 +26,7 @@ export async function keepworkRuntimeRequest(login: AichatClient | null, options
     if (base.protocol !== 'https:' || !['api.keepwork.com','keepwork.com','api-dev.kp-para.cn'].includes(base.hostname)
         || base.username || base.password || base.search || base.hash || base.pathname.replace(/\/$/,'') !== '/core/v0') throw Error('Unsupported Keepwork API origin');
     // Keepwork's non-streaming aggregation returns text only and loses local tool calls.
-    const body:any = { model: options.model || 'keepwork-pro', messages: options.messages, stream: true, reasoning: false, max_tokens: options.maxTokens || 6000 };
+    const body:any = { model: options.model || 'keepwork-pro', messages: options.messages, stream: !!options.tools?.length || options.stream !== false, reasoning: false, max_tokens: options.maxTokens || 6000 };
     if (options.tools?.length) body.localTools = options.tools;
     const response = await fetchImpl(`${base.href.replace(/\/$/,'')}/gpt/chat`, { method:'POST', redirect:'error', headers:{'Content-Type':'application/json',Authorization:`Bearer ${login.token}`}, body:JSON.stringify(body), signal:options.abortController?.signal });
     if ([401,403].includes(response.status)) throw Error('需要重新登录 AIChat');

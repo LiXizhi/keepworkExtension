@@ -73,6 +73,7 @@ struct Binding {
     window: Window,
     snapshot: Snapshot,
     checked: i64,
+    recent_recipient: Option<String>,
 }
 
 impl Binding {
@@ -207,6 +208,21 @@ impl PersonaWechat {
 
     pub(crate) fn view(&self, owner: &str, id: &str) -> Value {
         self.view_locked(&mut self.lock(), owner, id)
+    }
+
+    pub(super) fn recent_recipient(&self, owner: &str, id: &str) -> Option<String> {
+        let mut state = self.lock();
+        self.connected_window(&mut state, owner, id)
+            .ok()?
+            .recent_recipient
+            .clone()
+    }
+
+    fn remember_recipient(&self, owner: &str, id: &str, name: &str) {
+        let mut state = self.lock();
+        if let Some(binding) = state.binding.as_mut().filter(|b| b.belongs_to(owner, id)) {
+            binding.recent_recipient = Some(name.into());
+        }
     }
 
     fn view_locked(&self, state: &mut State, owner: &str, id: &str) -> Value {
@@ -380,6 +396,7 @@ impl PersonaWechat {
             window,
             snapshot,
             checked: now_ms(),
+            recent_recipient: None,
         });
         Ok(self.view_locked(&mut state, owner, id))
     }
@@ -440,9 +457,10 @@ impl PersonaWechat {
         }
         let messages = result["messages"].as_array().ok_or_else(invalid)?;
         if messages.is_empty() {
-            return Ok(format!("微信「{name}」中未读到可见的文字消息。"));
+            self.remember_recipient(owner, id, name);
+            return Ok(format!("微信「{name}」中未读到可见消息。"));
         }
-        let mut lines = vec![format!("微信「{name}」当前可见的文字消息（按界面顺序）：")];
+        let mut lines = vec![format!("微信「{name}」当前可见消息（按界面顺序）：")];
         for message in messages {
             let text = message["text"]
                 .as_str()
@@ -457,6 +475,7 @@ impl PersonaWechat {
         if result["truncated"] == true {
             lines.push("（仅显示部分可见消息）".into());
         }
+        self.remember_recipient(owner, id, name);
         Ok(lines.join("\n"))
     }
 
@@ -513,6 +532,7 @@ impl PersonaWechat {
         if receipt["verified"] != true || !matches || receipt["text"].as_str() != Some(text) {
             return Err(PersonaError::bad(UNKNOWN_SEND));
         }
+        self.remember_recipient(owner, id, resolved);
         Ok(format!("微信「{resolved}」中已核实本次发出的消息：{text}"))
     }
 }

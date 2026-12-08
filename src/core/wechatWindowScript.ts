@@ -33,20 +33,9 @@ public static class WxWindow {
   static Input Key(ushort vk, bool up) {
     return new Input { type = 1, data = new InputData { key = new KeyInput { vk = vk, flags = up ? 2u : 0u } } };
   }
-  public static bool TryWakeFromTray(IntPtr h, int pid, IntPtr foreground) {
-    if (!OwnsMainHandle(h, pid) || IsWindowVisible(h) || foreground == IntPtr.Zero ||
-        GetForegroundWindow() != foreground) return false;
-    foreach (var key in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C, 0x57 }) {
-      if ((GetAsyncKeyState(key) & 0x8000) != 0) return false;
-    }
-    var keys = new[] { Key(0x11, false), Key(0x12, false), Key(0x57, false),
-                       Key(0x57, true), Key(0x12, true), Key(0x11, true) };
-    int size = Marshal.SizeOf(typeof(Input));
-    uint sent = SendInput((uint)keys.Length, keys, size);
-    if (sent != 0 && sent != keys.Length) {
-      SendInput(3, new[] { keys[3], keys[4], keys[5] }, size);
-    }
-    return sent == keys.Length;
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, IntPtr title);
+  public static int WindowProcess(IntPtr h) {
+    int pid; GetWindowThreadProcessId(h, out pid); return pid;
   }
   delegate bool EnumProc(IntPtr h, IntPtr data);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr data);
@@ -186,6 +175,44 @@ public static class WxWindow {
     } catch { return pressed ? 0 : -1; }
     finally { if (previousDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(previousDpi); }
   }
+  public class ProcessIdentity {
+    public int Id;
+    public uint SessionId;
+    public string Path;
+    public DateTime StartTime;
+    public IntPtr MainWindowHandle;
+  }
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(int pid, out uint session);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref int size);
+  [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+  public static ProcessIdentity Identity(int pid) {
+    var h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    if (h == IntPtr.Zero) return null;
+    try {
+      uint session; long created, exited, kernel, user;
+      var path = new StringBuilder(32768); int size = path.Capacity;
+      if (!ProcessIdToSessionId(pid, out session) || !GetProcessTimes(h, out created, out exited, out kernel, out user)
+          || !QueryFullProcessImageName(h, 0, path, ref size)) return null;
+      var windows = MainHandles(pid, true);
+      return new ProcessIdentity { Id=pid, SessionId=session, Path=path.ToString(),
+        StartTime=DateTime.FromFileTimeUtc(created), MainWindowHandle=windows.Length > 0 ? windows[0] : IntPtr.Zero };
+    } finally { CloseHandle(h); }
+  }
+  static bool IsWechatClass(string name) {
+    return name == "WeChatMainWndForPC" || name == "WeChatLoginWndForPC" || name == "mmui::MainWindow" ||
+      name == "mmui::LoginWindow" || System.Text.RegularExpressions.Regex.IsMatch(name, @"^Qt\d+QWindow");
+  }
+  public static int[] MainWindowProcesses(bool visible) {
+    var owners = new HashSet<int>();
+    EnumWindows((h, unused) => {
+      if (IsWindowVisible(h) == visible && GetWindow(h, 4) == IntPtr.Zero && IsWechatClass(ClassName(h)))
+        owners.Add(WindowProcess(h));
+      return true;
+    }, IntPtr.Zero);
+    return new List<int>(owners).ToArray();
+  }
   public static IntPtr[] MainHandles(int pid, bool visible) {
     var windows = new List<IntPtr>();
     EnumWindows((h, unused) => { if (IsWindowVisible(h) == visible && OwnsMainHandle(h, pid)) windows.Add(h); return true; }, IntPtr.Zero);
@@ -214,13 +241,19 @@ function Get-Identity($proc, [IntPtr]$handle) {
 }
 function Resolve-Grant($grant) {
     if (!$grant -or [string]$grant.hwnd -notmatch '^\d{1,19}$') { return }
-    $proc = Get-Process -Id ([int]$grant.pid) -ErrorAction SilentlyContinue
+    $proc = [WxWindow]::Identity([int]$grant.pid)
     if (!(Is-Official $proc) -or [string]$proc.StartTime.ToUniversalTime().Ticks -ne $grant.started) { return }
     $handle = [IntPtr]([long]$grant.hwnd)
     if ([WxWindow]::OwnsMainHandle($handle, $proc.Id)) { return $handle }
 }
+function Get-WechatWindowProcesses([bool]$visible) {
+    foreach ($owner in [WxWindow]::MainWindowProcesses($visible)) {
+        $proc = [WxWindow]::Identity($owner)
+        if ($proc -and [IO.Path]::GetFileName($proc.Path) -in 'Weixin.exe','WeChat.exe') { $proc }
+    }
+}
 function Get-Candidates {
-    foreach ($proc in @(Get-Process -Name Weixin,WeChat -ErrorAction SilentlyContinue)) {
+    foreach ($proc in @(Get-WechatWindowProcesses $true)) {
         foreach ($handle in [WxWindow]::MainHandles($proc.Id,$true)) {
             $className = [WxWindow]::ClassName($handle)
             if ($className -notin 'WeChatMainWndForPC','WeChatLoginWndForPC','mmui::MainWindow','mmui::LoginWindow') {
@@ -230,8 +263,68 @@ function Get-Candidates {
         }
     }
 }
+function Get-ShellTrayRoot([string]$class) {
+    $handle=[WxWindow]::FindWindow($class,[IntPtr]::Zero)
+    if (!$handle -or ![WxWindow]::IsWindowVisible($handle)) { return }
+    $shell=[WxWindow]::Identity([WxWindow]::WindowProcess($handle))
+    if (!$shell -or $shell.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
+        $shell.Path -ine (Join-Path $env:SystemRoot 'explorer.exe')) { return }
+    return [Windows.Automation.AutomationElement]::FromHandle($handle)
+}
+
+function Get-TrayWechatIcon {
+    $ae=[Windows.Automation.AutomationElement]
+    foreach ($class in 'Shell_TrayWnd','TopLevelWindowForOverflowXamlIsland','NotifyIconOverflowWindow') {
+        $root=Get-ShellTrayRoot $class
+        if (!$root) { continue }
+        $pidForTray=$root.Current.ProcessId
+        foreach ($button in $root.FindAll('Descendants',(Property-Is $ae::ControlTypeProperty ([Windows.Automation.ControlType]::Button)))) {
+            $item=$button.Current
+            if ($item.ProcessId -eq $pidForTray -and $item.IsEnabled -and !$item.IsOffscreen -and
+                $item.AutomationId -ceq 'NotifyItemIcon' -and $item.Name.Trim() -in '微信','WeChat','Weixin') {
+                $button
+            }
+        }
+    }
+}
+
+function Open-WechatTrayWindow($grant) {
+    $handle=Resolve-Grant $grant
+    if (!$handle) { return $false }
+    if ([WxWindow]::IsWindowVisible($handle)) { return $true }
+    $ae=[Windows.Automation.AutomationElement]
+    $expanded=$false
+    for ($attempt=0;$attempt -lt 5;$attempt++) {
+        try {
+            $icons=@(Get-TrayWechatIcon)
+            if ($icons.Count -gt 1 -or (Resolve-Grant $grant) -ne $handle) { return $false }
+            if ($icons.Count -eq 1) {
+                $invoke=$null
+                if (!$icons[0].TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) { return $false }
+                $invoke.Invoke()
+                return $true
+            }
+            if (!$expanded) {
+                $root=Get-ShellTrayRoot 'Shell_TrayWnd'
+                if ($root) {
+                    $buttons=@($root.FindAll('Descendants',(Property-Is $ae::AutomationIdProperty 'SystemTrayIcon')) |
+                        Where-Object { !$_.Current.IsOffscreen -and $_.Current.Name -in 'Show Hidden Icons','显示隐藏的图标','显示隐藏图标' })
+                    if ($buttons.Count -eq 1) {
+                        $invoke=$null
+                        if ($buttons[0].TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+                            $invoke.Invoke(); $expanded=$true
+                        }
+                    }
+                }
+            }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
 function Restore-TrayCandidate {
-    $candidates=@(foreach ($proc in @(Get-Process -Name Weixin,WeChat -ErrorAction SilentlyContinue)) {
+    $candidates=@(foreach ($proc in @(Get-WechatWindowProcesses $false)) {
         if (!(Is-Official $proc)) { continue }
         foreach ($handle in [WxWindow]::MainHandles($proc.Id,$false)) {
             $className=[WxWindow]::ClassName($handle)
@@ -242,8 +335,7 @@ function Restore-TrayCandidate {
     })
     if ($candidates.Count -ne 1) { return $false }
     $candidate=$candidates[0]
-    $handle=Resolve-Grant $candidate
-    return $handle -and [WxWindow]::TryWakeFromTray($handle,$candidate.pid,[WxWindow]::GetForegroundWindow())
+    return Open-WechatTrayWindow $candidate
 }
 function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
     $form = New-Object Windows.Forms.Form -Property @{
@@ -437,7 +529,7 @@ function Read-Window($grant) {
     if (!($pinned | Where-Object preview)) { $result.notice='本次读取到会话名称，微信窗口没有提供可单独识别的预览文本。' }
     return $result
 }
-function Get-ChatRecipient($root,$processId,[string]$recipient) {
+function Get-ChatRecipient($root,$processId,[string]$recipient,[bool]$allowOpenSuffix=$false) {
     $exact=@(); $suffix=@()
     $allowSuffix=[Globalization.StringInfo]::ParseCombiningCharacters($recipient).Length -ge 2
     $sessions=Find-SessionList $root
@@ -459,6 +551,15 @@ function Get-ChatRecipient($root,$processId,[string]$recipient) {
     if (Test-RecipientTitle $root $processId $recipient) { return $recipient }
     $options=if ($exact.Count) { ,$exact } else { ,$suffix }
     if ($options.Count -gt 1) { throw 'chat-ambiguous' }
+    if (!$options.Count -and $allowSuffix -and $allowOpenSuffix) {
+        $ae=[Windows.Automation.AutomationElement]
+        $heading=Find-SendElement $root $ae::AutomationIdProperty 'content_view.top_content_view.title_h_view.left_v_view.left_content_v_view.left_ui_.big_title_line_h_view.current_chat_name_label' $processId
+        if ($heading) {
+            $openName=$heading.Current.Name
+            if ($openName -and $openName.EndsWith($recipient,[StringComparison]::Ordinal) -and
+                (Test-RecipientTitle $root $processId $openName)) { return $openName }
+        }
+    }
     if ($options.Count -ne 1) { throw 'chat-target' }
     $candidate=$options[0]; $name=$candidate.name
     if (![string]::Equals((Read-Row $candidate.row).name,$name,[StringComparison]::Ordinal) -or
@@ -475,7 +576,7 @@ function Get-ChatBubbles($list,$processId) {
     $items=$list.FindAll('Children',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)))
     foreach ($item in $items) {
         $row=$item.Current
-        if ($row.ProcessId -ne $processId -or $row.IsOffscreen -or $row.ClassName -cne 'mmui::ChatTextItemView' -or
+        if ($row.ProcessId -ne $processId -or $row.IsOffscreen -or $row.ClassName -cnotin 'mmui::ChatTextItemView','mmui::ChatImageItemView' -or
             $row.AutomationId -cnotmatch '(?:^|\.)chat_bubble_item_view$') { continue }
         $rect=$row.BoundingRectangle
         if ($rect.IsEmpty -or $rect.Height -le 0 -or $rect.Width -le 0 -or $rect.Top -lt $area.Top-1 -or
@@ -483,7 +584,7 @@ function Get-ChatBubbles($list,$processId) {
         $id=$item.GetRuntimeId() -join '.'
         if (!$id) { throw 'chat-changed' }
         # Do not access the previous conversation's text when collecting IDs before a switch.
-        @{id=$id; element=$item}
+        @{id=$id; element=$item; isImage=($row.ClassName -ceq 'mmui::ChatImageItemView')}
     }
 }
 function Read-ChatWindow($packet) {
@@ -498,16 +599,24 @@ function Read-ChatWindow($packet) {
         try { Enter-SendWindow $grant $true } catch { if ($_.Exception.Message -eq 'window-in-tray') { throw }; throw 'chat-foreground' }
     }
     try { $root=Get-SendRoot $grant } catch { throw 'chat-foreground' }
-    $name=Get-ChatRecipient $root $grant.pid $recipient
+    $search=$false
+    try { $name=Get-ChatRecipient $root $grant.pid $recipient $true } catch {
+        if ($_.Exception.Message -ne 'chat-target' -or $recipient -cnotin '文件传输助手','传输助手') { throw }
+        $search=$true
+    }
     $oldIds=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    if (!(Test-RecipientTitle $root $grant.pid $name)) {
+    if ($search -or !(Test-RecipientTitle $root $grant.pid $name)) {
         $oldList=Find-ChatTranscript $root $grant.pid
         if ($oldList) {
             foreach ($bubble in (Get-ChatBubbles $oldList $grant.pid)) { [void]$oldIds.Add($bubble.id) }
         }
         try { Enter-SendWindow $grant $true } catch { if ($_.Exception.Message -eq 'window-in-tray') { throw }; throw 'chat-foreground' }
-        if (![string]::Equals((Get-ChatRecipient (Get-SendRoot $grant) $grant.pid $recipient),$name,[StringComparison]::Ordinal)) { throw 'chat-changed' }
-        try { Open-SendRecipient $grant $name } catch { throw 'chat-target' }
+        if ($search) {
+            try { $name=Open-SendRecipientFromSearch $grant $recipient $null } catch { throw 'chat-target' }
+        } else {
+            if (![string]::Equals((Get-ChatRecipient (Get-SendRoot $grant) $grant.pid $recipient $true),$name,[StringComparison]::Ordinal)) { throw 'chat-changed' }
+            try { Open-SendRecipient $grant $name } catch { throw 'chat-target' }
+        }
     }
     $deadline=[DateTime]::UtcNow.AddSeconds(3)
     $previous=$null; $previousList=$null
@@ -518,10 +627,10 @@ function Read-ChatWindow($packet) {
         if (!$list) { throw 'chat-list' }
         $rows=@(Get-ChatBubbles $list $grant.pid)
         $messages=@(); $ids=@(); $length=0; $truncated=$false; $stale=$false
-        # Bound the result to the last visible text rows without changing the scroll position.
+        # Bound the result to the last visible message rows without changing the scroll position.
         for ($i=$rows.Count-1; $i -ge 0; $i--) {
             if ($oldIds.Contains($rows[$i].id)) { $stale=$true; break }
-            $text=$rows[$i].element.Current.Name
+            $text=if ($rows[$i].isImage) { '[图片]' } else { $rows[$i].element.Current.Name }
             if ([string]::IsNullOrWhiteSpace($text)) { continue }
             if ($messages.Count -ge 40) { $truncated=$true; break }
             if ($length+$text.Length -gt 12000) {
@@ -543,7 +652,8 @@ function Read-ChatWindow($packet) {
             $signature=ConvertTo-Json -InputObject @($ids,$messages) -Depth 5 -Compress
             if ($previousList -and [Windows.Automation.Automation]::Compare($list,$previousList) -and
                 [string]::Equals($previous,$signature,[StringComparison]::Ordinal)) {
-                if (![string]::Equals((Get-ChatRecipient $root $grant.pid $recipient),$name,[StringComparison]::Ordinal) -or
+                $verifiedRecipient=if ($search) { $name } else { $recipient }
+                if (![string]::Equals((Get-ChatRecipient $root $grant.pid $verifiedRecipient $true),$name,[StringComparison]::Ordinal) -or
                     !(Test-RecipientTitle $root $grant.pid $name)) { throw 'chat-changed' }
                 if (!(Resolve-Grant $grant)) { throw 'gone' }
                 return $result
@@ -575,7 +685,7 @@ try {
         'chat-foreground' { 'Windows 未能自动打开已授权的微信窗口，未读取聊天正文。请确认电脑已解锁、微信仍登录，然后重试。' }
         'chat-changed' { '微信的聊天标题或消息列表已变化，本次没有返回聊天文字。请打开目标会话后重试' }
         'chat-list' { '微信窗口未提供可确认的聊天消息列表，请在已授权窗口中打开目标会话后重试' }
-        'window-in-tray' { '未能通过 Ctrl+Alt+W 恢复原微信窗口。请检查微信的打开主面板快捷键。本次未执行收发。' }
+        'window-in-tray' { '未能从系统托盘恢复原微信窗口。请确认托盘中的微信图标可用。本次未执行收发。' }
         'send-denied' { '已取消本条微信消息的发送' }
         'send-timeout' { '本条微信消息的本机确认已超时，未发送' }
         'send-invalid' { '收件人或正文无效，未发送' }
