@@ -193,7 +193,7 @@ function Get-SearchRecipients($grant,[string]$query) {
         $name=$info.Name; $id=$info.AutomationId
         if (!$id) { $section=$name; continue }
         if ($info.IsOffscreen -or !$info.IsEnabled -or !$name) { continue }
-        $knownContact=$section -ceq '联系人' -and $id -ceq ('search_item_'+$name)
+        $knownContact=$section -cin '联系人','最常使用' -and $id -ceq ('search_item_'+$name)
         $fileTransfer=$section -ceq '功能' -and $query -ceq '文件传输助手' -and
             $id -ceq 'search_item_function_文件传输助手' -and $name -ceq $query
         if (!$fileTransfer -and (!$knownContact -or (!$name.Equals($query,[StringComparison]::Ordinal) -and
