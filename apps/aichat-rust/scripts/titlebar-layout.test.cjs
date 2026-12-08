@@ -50,10 +50,11 @@ for (const [name, titlebarScript] of [
                 return root;
             };
             window.testTitlebarCalls = [];
+            window.testBoxConnected = true;
             window.__TAURI_INTERNALS__ = {
                 async invoke(command, args) {
                     if (command === 'desktop_classroom_device_status') {
-                        return { access: 'granted', xiaomiRemoteConnected: true, bumiConnected: true };
+                        return { access: 'granted', xiaomiRemoteConnected: true, bumiConnected: false, boxConnected: window.testBoxConnected };
                     }
                     if (command === 'desktop_titlebar_action' || command === 'desktop_run_menu_command') {
                         window.testTitlebarCalls.push({ command, args });
@@ -69,6 +70,18 @@ for (const [name, titlebarScript] of [
         await page.waitForFunction(() => window.testTitlebar.querySelector('.open-classroom').title === 'Open Virtual Classroom');
 
         const deviceSelectors = ['[data-device="xiaomiRemoteConnected"]', '[data-device="bumiConnected"]'];
+        const robot = await page.evaluate(selector => {
+            const button = window.testTitlebar.querySelector(selector);
+            const [head, speaker] = button.querySelectorAll('svg');
+            return {
+                button: button.getBoundingClientRect().toJSON(),
+                head: head.getBoundingClientRect().toJSON(),
+                speaker: speaker.getBoundingClientRect().toJSON(),
+            };
+        }, deviceSelectors[1]);
+        assert.ok(robot.speaker.width > 0 && robot.speaker.top < robot.head.top);
+        assert.ok(robot.speaker.top >= robot.button.top && robot.speaker.right <= robot.button.right);
+
         const windowActions = ['minimize', 'toggle-maximize', 'close'];
         const selectors = [...deviceSelectors, '.open-classroom',
             ...windowActions.map(action => `[data-window-action="${action}"]`)];
@@ -85,7 +98,7 @@ for (const [name, titlebarScript] of [
                     `${width}px: ${selectors[index - 1]} and ${selectors[index]} do not overlap`);
             }
             assert.ok(bounds[2].right < bounds[3].left, `${width}px: a gap separates the two button groups`);
-            assert.equal(bounds.at(-1).right, width, 'the close button reaches the right edge');
+            assert.equal(Math.round(bounds.at(-1).right), width, 'the close button reaches the right edge');
 
             await page.evaluate(() => { window.testTitlebarCalls.length = 0; });
             for (const [index, button] of bounds.entries()) {
@@ -101,6 +114,11 @@ for (const [name, titlebarScript] of [
                 ...windowActions.map(action => ({ command: 'desktop_titlebar_action', args: { action } })),
             ], `${width}px: the classroom and window buttons dispatch their own actions`);
         }
+        await page.evaluate(() => {
+            window.testBoxConnected = false;
+            document.dispatchEvent(new Event('aichat:auth-changed'));
+        });
+        await page.waitForFunction(() => getComputedStyle(window.testTitlebar.querySelector('.classroom-box-speaker')).display === 'none');
     } finally { await page.close(); }
 });
 

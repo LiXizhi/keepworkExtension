@@ -18,6 +18,12 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     .classroom-tools [data-device] svg { opacity: .62; }
     .classroom-tools [data-locked] svg { opacity: .62; }
     .classroom-tools [data-state="connected"] svg { color: #25834f; opacity: 1; }
+    .classroom-tools [data-device="bumiConnected"] { position: relative; }
+    .classroom-tools [data-device="bumiConnected"] .classroom-box-speaker {
+      display: none; position: absolute; top: 0; right: 2px;
+      width: 11px; height: 11px; color: #25834f; opacity: 1; pointer-events: none;
+    }
+    .classroom-tools [data-box-connected="true"] .classroom-box-speaker { display: block; }
     .classroom-device { position: relative; }
     .classroom-device-status {
       position: absolute; z-index: 5; inset-inline-end: 0; top: calc(100% + 7px);
@@ -54,7 +60,7 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
   group.className = "classroom-tools";
   right.append(group);
 
-  const glyph = content => `<svg viewBox="0 0 24 24" aria-hidden="true">${content}</svg>`;
+  const glyph = (content, className = "") => `<svg class="${className}" viewBox="0 0 24 24" aria-hidden="true">${content}</svg>`;
   const devices = bluetoothSupported ? [
     {
       key: "xiaomiRemoteConnected",
@@ -69,6 +75,7 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
       command: "bumi-control",
       actionLabel: ["打开机器人面板", "Open Robot Panel"],
       icon: '<rect x="4.5" y="7.5" width="15" height="12" rx="3"/><path d="M12 4v3.5M2 12v3m20-3v3m-12 1h4M8.5 12h.1m6.8 0h.1"/>',
+      badge: glyph('<path stroke-width="2.6" d="M3 9h4l6-4v14l-6-4H3zM17 8a5.7 5.7 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>', "classroom-box-speaker"),
     },
   ].map(device => {
     const anchor = document.createElement("div");
@@ -77,7 +84,7 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     element.type = "button";
     element.setAttribute("aria-expanded", "false");
     element.dataset.device = device.key;
-    element.innerHTML = glyph(device.icon);
+    element.innerHTML = glyph(device.icon) + (device.badge || "");
     anchor.append(element);
     group.append(anchor);
     return { ...device, anchor, element };
@@ -221,7 +228,13 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     for (const { key, title, element } of devices) {
       const state = deviceState(key);
       if (element.dataset.state !== state) element.dataset.state = state;
-      describe(element, `${localized(title)}${english ? ": " : "："}${accessLabel || localized(labels[state])}`);
+      let label = `${localized(title)}${english ? ": " : "："}${accessLabel || localized(labels[state])}`;
+      if (key === "bumiConnected") {
+        const boxConnected = granted && status?.boxConnected === true;
+        if (element.dataset.boxConnected !== String(boxConnected)) element.dataset.boxConnected = String(boxConnected);
+        if (boxConnected) label += localized(["，语音盒子已连接", ", voice box connected"]);
+      }
+      describe(element, label);
     }
     describe(classroom, accessLabel ? `${localized(classroomTool.title)}${english ? ": " : "："}${accessLabel}` : openFailed
       ? (english ? "Couldn’t open Virtual Classroom" : "无法打开虚拟教室")

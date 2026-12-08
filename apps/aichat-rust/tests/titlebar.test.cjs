@@ -28,12 +28,27 @@ for (const implementation of ["typescript", "rust-init-script"]) {
       assert.deepEqual([remote.dataset.state, robot.dataset.state], ["connected", "disconnected"]);
       assert.equal(remote.title, "小米语音遥控器：已连接");
       assert.equal(robot.getAttribute("aria-label"), "Bumi 机器人：未连接");
+      assert.equal(robot.dataset.boxConnected, "false", "older hosts omit the box state");
 
-      status = { xiaomiRemoteConnected: true, bumiConnected: true };
       const refresh = [...timers][0];
       assert.ok(refresh, "status refresh is scheduled while the document is visible");
+      status = { xiaomiRemoteConnected: false, bumiConnected: false, boxConnected: true };
+      await refresh();
+      assert.equal(robot.dataset.boxConnected, "true");
+      assert.equal(robot.dataset.state, "disconnected");
+      assert.equal(robot.getAttribute("aria-label"), "Bumi 机器人：未连接，语音盒子已连接");
+      assert.equal(remote.dataset.boxConnected, undefined);
+      bar.document.documentElement.lang = "en";
+      bar.mutation(bar.document.documentElement, "lang");
+      assert.equal(robot.title, "Bumi robot: Disconnected, voice box connected");
+      bar.document.documentElement.lang = "zh-CN";
+      bar.mutation(bar.document.documentElement, "lang");
+
+      status = { xiaomiRemoteConnected: true, bumiConnected: true, boxConnected: false };
       await refresh();
       assert.deepEqual([remote.dataset.state, robot.dataset.state], ["connected", "connected"]);
+      assert.equal(robot.dataset.boxConnected, "false");
+      assert.equal(robot.title, "Bumi 机器人：已连接");
       status = { xiaomiRemoteConnected: false, bumiConnected: true };
       await refresh();
       assert.deepEqual([remote.dataset.state, robot.dataset.state], ["disconnected", "connected"]);

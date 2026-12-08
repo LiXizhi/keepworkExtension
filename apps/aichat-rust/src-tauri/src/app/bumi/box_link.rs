@@ -46,6 +46,11 @@ const MAX_JPEG: usize = 1_500_000;
 const BOX_HOTSPOT: Ipv4Addr = Ipv4Addr::new(192, 168, 5, 1);
 const CANCELLED: &str = "已取消盒子连接操作。";
 
+#[cfg(any(target_os = "macos", windows))]
+pub(in crate::app) fn toolbar_connected(control: &Control) -> bool {
+    control.box_link.lock().unwrap().connected.is_some()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::app) struct Device {

@@ -236,6 +236,9 @@ pub(super) async fn desktop_classroom_device_status(
             .is_ok()
         {
             status["remoteVoice"] = json!(state.remote_voice.toolbar_status());
+            let control = window.state::<Arc<super::bumi::Control>>();
+            status["boxConnected"] =
+                json!(super::bumi::box_link::toolbar_connected(control.inner()));
         }
         Ok(status)
     }
