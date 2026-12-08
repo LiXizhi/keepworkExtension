@@ -59,6 +59,7 @@ export interface EmbodiedTask {
   mode: "approach" | "follow";
   target: string;
   gesture?: EmbodiedGesture;
+  standOffM?: number | null;
 }
 type Point = { x: number; y: number };
 export interface EmbodiedObservation {
@@ -106,8 +107,19 @@ export interface EmbodiedDriver {
   ended?(): void;
   wait?(ms: number): Promise<void>;
 }
+
+function standOffDistance(amount: string, unit: string): number | null {
+  const digits = amount.replace(/[零〇一二两三四五六七八九点]/gu, digit =>
+    digit === "点" ? "." : String(namedCounts[digit] ?? 0));
+  const [tens, ones] = digits.split("十");
+  const value = amount === "半" ? 0.5 : /^\d?十\d?$/u.test(digits)
+    ? Number(tens || 1) * 10 + Number(ones) : Number(digits);
+  const meters = value / (/^(?:米|m)$/iu.test(unit) ? 1 : /^(?:毫米|mm)$/iu.test(unit) ? 1000 : 100);
+  return meters > 0 && meters <= 100 ? meters : null;
+}
+
 export function parseEmbodiedTask(raw: string): EmbodiedTask | null {
-  const phrase = raw.trim().replace(/\s+/gu, "").replace(/[。！!]+$/u, "");
+  const phrase = raw.trim().replace(/\s+/gu, "").replace(/[。.!！]+$/u, "");
   if (/[？?]/u.test(phrase) || /不要|别再|别去|别走|能不能|可不可以|要不要|可以吗|行吗|好吗|吗$/u.test(phrase)) return null;
   const match = /^(?:请)?(?:小布米)?(走到|走去|前往|去|跟着|跟随|跟上)(.+)$/u.exec(phrase);
   if (!match) return null;
@@ -121,9 +133,12 @@ export function parseEmbodiedTask(raw: string): EmbodiedTask | null {
     gesture = suffix[1].startsWith("握") ? "handshake" : "wave";
     target = target.slice(0, suffix.index);
   }
+  const standOff = /^(?:距离|距|离)(.+?)(?:大约|约)?([+-]?[\d.零〇一二两三四五六七八九十百千万点半]+|几|多少|若干)(毫米|厘米|公分|米|mm|cm|m)(?:远)?(?:的?地方|的?位置|处)?$/iu.exec(target.normalize("NFKC"));
+  if (standOff) target = standOff[1];
   target = target.replace(/(?:的)?(?:旁边|身旁|旁|身边|附近)$/u, "");
   if (!target || target.length > 64 || /[，,。！？!?；;]|然后|接着|并且/u.test(target)) return null;
-  return { mode, target, ...(gesture ? { gesture } : {}) };
+  return { mode, target, ...(gesture ? { gesture } : {}),
+    ...(standOff ? { standOffM: standOffDistance(standOff[2], standOff[3]) } : {}) };
 }
 
 const radians = Math.PI / 180;
@@ -656,7 +671,8 @@ export function createEmbodiedController(driver: EmbodiedDriver) {
           if (run.task.gesture) await driver.gesture(run.task.gesture);
           if (active !== run) return;
           if (run.task.gesture === "wave") await driver.greet();
-          if (active === run) finish(run, `${arrival?.measured || measured}画面确认已停在${run.task.target}旁，距离 ${range.toFixed(2)} 米。`, "completed");
+          const distanceLabel = run.task.standOffM === undefined ? "距离" : "地面标定估算距离约";
+          if (active === run) finish(run, `${arrival?.measured || measured}画面确认已停在${run.task.target}旁，${distanceLabel} ${range.toFixed(2)} 米。`, "completed");
           return;
         }
         arrival = undefined;

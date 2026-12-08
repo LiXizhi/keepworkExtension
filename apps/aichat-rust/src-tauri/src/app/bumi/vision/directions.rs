@@ -1,6 +1,8 @@
 //! Robot-relative directions from a single camera image.
 
-use super::{extract_json_object, InspectionQuery, VisionPose, NOMINAL_FORWARD_STEP_M};
+use super::{
+    extract_json_object, InspectionQuery, VisionPose, MAX_REASON_CHARS, NOMINAL_FORWARD_STEP_M,
+};
 use serde::{Deserialize, Serialize};
 
 const MAX_DIRECTIONS: usize = 10;
@@ -33,13 +35,17 @@ pub(super) fn prompt(query: &InspectionQuery, dominant: bool) -> String {
     let target = serde_json::json!(query.target.trim());
     if query.pulse_directions {
         return format!(
-            "{view}目标名称（仅作图中物体匹配）为 {target}。从这张照片给出小布米走到该静物旁并停下的完整走法。\
+            "{view}目标名称（仅作图中物体匹配）为 {target}。从这张照片给出小布米走到该静物旁并停下的估计走法。\
+             先确认静物接触地面的位置，再选机身可以站稳、与物体和墙面有余量的空地作停靠点。\
+             按地面透视判断路线。在走廊内沿可通行的空地行走，物体在画面一侧不代表一开始就需要转向。\
+             如果当前朝向能通过可见的空地到达停靠点，保持直行。需要转向时，按每次转动后面向的可通行方向规划，核对转身净空。\
              只用机器人自身的 left（向左短转）、right（向右短转）、forward（直行）。每段 count 是正整数点动次数。\
-             按图中目标相对机器人正前方的偏向估计转动方向和次数，略偏时可转一次。\
-             按每步约 {NOMINAL_FORWARD_STEP_M} 米估计直行步数，走向目标旁的空位。所有段累计最多 {MAX_DIRECTIONS} 次。\
-             只返回 JSON 对象，含 status、stationaryTarget（目标是静物为 true）和 segments。\
-             ready 表示图中有完整可走的路线，例如 {{\"status\":\"ready\",\"stationaryTarget\":true,\"segments\":[{{\"direction\":\"left\",\"count\":1}},{{\"direction\":\"forward\",\"count\":2}}]}}。\
-             已到目标旁用 arrived 和空数组。目标不明确、方向或步数无法估算、路线不通或超过次数上限时用 unknown 和空数组。"
+             对每段 forward，先给出 distanceM（留出机身和停靠余量后可走到该段终点的米数），每步按约 {NOMINAL_FORWARD_STEP_M} 米，次数向下取整。\
+             不足一步时不能进位。按整数次数后实际预计到达的位置检查下一段的起点和朝向；最后一步须停在目标旁的空地内。\
+             所有段累计最多 {MAX_DIRECTIONS} 次。只返回 JSON 对象，含 status、stationaryTarget（目标是静物为 true）、\
+             pathClear（所有路段及停靠点有机身净空）、turnClear（所有转身有净空）和 segments。\
+             ready 表示完整路线，例如 {{\"status\":\"ready\",\"stationaryTarget\":true,\"pathClear\":true,\"segments\":[{{\"direction\":\"forward\",\"count\":2,\"distanceM\":0.9}}]}}。\
+             只有当前就处在可停靠的空地且在目标旁才返回 arrived 和空数组。目标不明确、距离或转向无法可靠估算、通路被遮挡或无法用整步到达时，返回 unknown、空数组及简短中文 reason。"
         );
     }
     format!(
@@ -64,13 +70,32 @@ pub(super) fn parse_pulses(raw: &str) -> Result<VisionPose, String> {
     struct Reply {
         status: Status,
         stationary_target: bool,
-        segments: Vec<PulseSegment>,
+        #[serde(default)]
+        path_clear: bool,
+        #[serde(default)]
+        turn_clear: bool,
+        reason: Option<String>,
+        segments: Vec<ProposedSegment>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProposedSegment {
+        direction: Direction,
+        count: u8,
+        distance_m: Option<f64>,
     }
     let invalid = "未能将这张照片的走法转换成点动指令。";
     let object = extract_json_object(raw).ok_or(invalid)?;
     let reply: Reply = serde_json::from_str(object).map_err(|_| invalid)?;
     let valid_status = match reply.status {
-        Status::Ready => reply.stationary_target && !reply.segments.is_empty(),
+        Status::Ready => {
+            reply.stationary_target
+                && reply.path_clear
+                && reply
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.direction == Direction::Forward)
+        }
         Status::Arrived => reply.stationary_target && reply.segments.is_empty(),
         Status::Unknown => reply.segments.is_empty(),
     };
@@ -80,27 +105,47 @@ pub(super) fn parse_pulses(raw: &str) -> Result<VisionPose, String> {
     let mut total = 0;
     let mut directions = Vec::new();
     let mut counts = Vec::new();
-    for part in &reply.segments {
+    let mut segments = Vec::new();
+    for part in reply.segments {
         total += usize::from(part.count);
-        if !matches!(
-            part.direction,
-            Direction::Left | Direction::Right | Direction::Forward
-        ) || part.count == 0
-            || total > MAX_DIRECTIONS
-        {
+        let supported = match part.direction {
+            Direction::Forward => part.distance_m.is_some_and(|m| {
+                let estimated_steps = (m + 1e-9) / NOMINAL_FORWARD_STEP_M;
+                estimated_steps.floor() == f64::from(part.count)
+            }),
+            Direction::Left | Direction::Right => reply.turn_clear && part.distance_m.is_none(),
+            _ => false,
+        };
+        if !supported || part.count == 0 || total > MAX_DIRECTIONS {
             return Err(invalid.into());
         }
         directions.push(part.direction.clone());
         counts.push(Some(u32::from(part.count)));
+        segments.push(PulseSegment {
+            direction: part.direction,
+            count: part.count,
+        });
     }
     if reply.status != Status::Unknown {
         directions.push(Direction::Stop);
         counts.push(None);
     }
+    let reason = reply
+        .reason
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_REASON_CHARS)
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty());
     Ok(VisionPose {
         directions: Some(directions),
         direction_steps: Some(counts),
-        pulse_directions: Some(reply.segments),
+        pulse_directions: Some(segments),
+        reason,
         ..VisionPose::default()
     })
 }
@@ -190,7 +235,10 @@ mod tests {
     #[test]
     fn pulse_directions_use_the_same_segments_for_display_and_motion() {
         let segments = json!([{"direction":"left","count":2},{"direction":"forward","count":8}]);
-        let ready = json!({"status":"ready","stationaryTarget":true,"segments":segments});
+        let ready = json!({
+            "status":"ready","stationaryTarget":true,"pathClear":true,"turnClear":true,
+            "segments":[{"direction":"left","count":2},{"direction":"forward","count":8,"distanceM":3.25}]
+        });
         let pose = serde_json::to_value(parse_pulses(&ready.to_string()).unwrap()).unwrap();
         assert_eq!(pose["pulseDirections"], segments);
         assert_eq!(pose["directions"], json!(["left", "forward", "stop"]));
@@ -215,9 +263,16 @@ mod tests {
             json!({"direction":"forward","count":null}),
             json!({"direction":"right","count":0}),
             json!({"direction":"right","count":1.5}),
-            json!({"direction":"forward","count":10}),
+            json!({"direction":"forward","count":10,"distanceM":4.0}),
+            json!({"direction":"forward","count":1}),
+            json!({"direction":"forward","count":1,"distanceM":0.05}),
+            json!({"direction":"forward","count":3,"distanceM":1.09}),
+            json!({"direction":"forward","count":2,"distanceM":1.4}),
         ] {
-            let raw = json!({"status":"ready","stationaryTarget":true,"segments":[{"direction":"left","count":1},suffix]});
+            let raw = json!({
+                "status":"ready","stationaryTarget":true,"pathClear":true,"turnClear":true,
+                "segments":[{"direction":"left","count":1},suffix]
+            });
             assert!(parse_pulses(&raw.to_string()).is_err(), "{raw}");
         }
         for (status, fixed, segments) in [
@@ -229,6 +284,25 @@ mod tests {
             let raw = json!({"status":status,"stationaryTarget":fixed,"segments":segments});
             assert!(parse_pulses(&raw.to_string()).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn pulse_route_requires_clearance_and_reports_why_it_cannot_move() {
+        let mut ready = json!({
+            "status":"ready","stationaryTarget":true,"pathClear":true,"turnClear":true,
+            "segments":[{"direction":"right","count":1},{"direction":"forward","count":3,"distanceM":1.2}]
+        });
+        assert!(parse_pulses(&ready.to_string()).is_ok());
+        ready["turnClear"] = false.into();
+        assert!(parse_pulses(&ready.to_string()).is_err());
+        ready["segments"].as_array_mut().unwrap().remove(0);
+        assert!(parse_pulses(&ready.to_string()).is_ok());
+        ready["pathClear"] = false.into();
+        assert!(parse_pulses(&ready.to_string()).is_err());
+        let unknown = json!({"status":"unknown","stationaryTarget":true,"segments":[],"reason":"剩余通路不足一步"});
+        let pose = parse_pulses(&unknown.to_string()).unwrap();
+        assert_eq!(pose.reason.as_deref(), Some("剩余通路不足一步"));
+        assert_eq!(pose.pulse_directions, Some(vec![]));
     }
 
     #[test]

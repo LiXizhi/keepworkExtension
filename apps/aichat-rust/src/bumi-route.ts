@@ -45,7 +45,7 @@ export function bindRouteControls({ command, enabled, render, voiceActive, note,
   function sync(supported: boolean, local: boolean, disabled: boolean) {
     updateLabel();
     help.textContent = supported
-      ? "输入「走到垃圾桶旁边」。连接机器人，进入行走模式，开启摄像头，点「单图规划并行走」。也可先预览，再执行刚才的走法。"
+      ? "输入「走到垃圾桶旁边」可预览走法。连接机器人并进入行走模式后，可按单张照片估算的路线行走。需要停稳后重新拍照核对距离时，请关闭「单图规划」。"
       : "开启摄像头，输入「走到垃圾桶旁边」，点「预览走法」查看预计步数。";
     walk.hidden = !enabled() || !supported || !local;
     walk.disabled = walk.hidden || disabled;
@@ -147,6 +147,7 @@ interface PulseReply {
   directions?: unknown;
   directionSteps?: unknown;
   pulseDirections?: unknown;
+  reason?: unknown;
 }
 function readPulsePlan(reply?: PulseReply): PulsePlan {
   const segments: PulseSegment[] = [];
@@ -156,7 +157,10 @@ function readPulsePlan(reply?: PulseReply): PulsePlan {
   const invalid = "未收到有效的单图动作序列。";
   if (!Array.isArray(pulses) || !Array.isArray(displayed) || !Array.isArray(counts) ||
       pulses.length > 10 || counts.length !== displayed.length) throw new Error(invalid);
-  if (!displayed.length && !pulses.length) return { segments, summary: "未识别到路线", noRoute: true };
+  if (!displayed.length && !pulses.length) {
+    const reason = typeof reply?.reason === "string" && reply.reason.trim();
+    return { segments, summary: reason || "未识别到路线", noRoute: true };
+  }
   if (displayed.length !== pulses.length + 1 || displayed[pulses.length] !== "stop" || counts[pulses.length] !== null) {
     throw new Error(invalid);
   }
@@ -217,7 +221,7 @@ export async function executeSingleFrameRoute(current: () => ClassroomFrameSourc
   const { plan, capturedAt } = photo;
   if (!usableMotionFrame(capturedAt, Date.now())) throw new Error("单图走法已过期，请重新规划。");
   if (plan.noRoute) throw new Error(plan.summary);
-  if (!plan.segments.length) return "画面显示已在目标旁。";
+  if (!plan.segments.length) return "单图估计已在目标旁。";
   const total = plan.segments.reduce((sum, part) => sum + part.count, 0);
   const scheduledStepMs = pulseDurationMs[profile ?? "gentle"] + classroomSettleMs;
   let done = 0;

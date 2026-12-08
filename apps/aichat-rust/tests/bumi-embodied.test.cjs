@@ -94,6 +94,18 @@ test("classroom requests distinguish arrival gestures, following, and questions 
   for (const text of ["别去讲台", "可以去讲台吗？", "去讲台吗", "握个手", "走到讲台然后跳舞"]) assert.equal(parse(text), null);
 });
 
+test("classroom requests separate stand-off distances from target names", () => {
+  const parse = raw => JSON.parse(JSON.stringify(controller.parseEmbodiedTask(raw)));
+  const fireExtinguisher = { mode: "approach", target: "灭火器" };
+  for (const phrase of ["走到距离灭火器5厘米处。", "走到距灭火器５厘米处", "走到离灭火器五公分的位置", "走到距离灭火器50mm处."]) {
+    assert.deepEqual(parse(phrase), { ...fireExtinguisher, standOffM: 0.05 });
+  }
+  assert.deepEqual(parse("走到距灭火器零点五米处"), { ...fireExtinguisher, standOffM: 0.5 });
+  assert.deepEqual(parse("走到距灭火器0厘米处"), { ...fireExtinguisher, standOffM: null });
+  assert.deepEqual(parse("走到离灭火器几厘米处"), { ...fireExtinguisher, standOffM: null });
+  assert.deepEqual(parse("走到2号灭火器旁边"), { ...fireExtinguisher, target: "2号灭火器" });
+});
+
 test("reobserve after each settled pulse, update to target's new position, then wave and greet once", async () => {
   const f = [view(), view(0.3, 0.5), view(0.3, 0.5)];
   let settle;

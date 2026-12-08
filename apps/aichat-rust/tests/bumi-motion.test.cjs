@@ -3015,6 +3015,53 @@ test("preview remains read-only when executable routes are supported", async t =
   assert.equal(ui.scenes()[0].inspection.directionsOnly, true);
 });
 
+test("a 5 cm stand-off cannot use a single-photo preview or walk", async t => {
+  const ui = await executableRouteRenderer(t, straightRoute);
+  await click(ui, "voice-run");
+  const command = ui.document.getElementById("voice-command");
+  command.value = "走到距离灭火器5厘米处。";
+  command.fire("input");
+  for (const id of ["voice-run", "class-route-walk"]) {
+    await click(ui, id);
+    assert.match(ui.document.getElementById("voice-status").textContent, /单图无法可靠核对 0.05 米/);
+  }
+  assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["locateVision"]);
+  const singlePhoto = ui.document.getElementById("class-route-plan");
+  singlePhoto.checked = false;
+  singlePhoto.fire("change");
+  await click(ui, "voice-run");
+  assert.match(ui.document.getElementById("voice-status").textContent, /标定固定摄像头的地面/);
+  assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["locateVision"]);
+});
+
+test("progressive stand-off uses calibrated geometry and rejects a distance smaller than the step", async t => {
+  let robotX = 0.25;
+  const ui = await classroomRenderer(t, false, { observe: () => ({
+    ...classroomScene(robotX), approach: { x: 0.35, y: 0.5 },
+  }), step: request => { if (request.action === "forward") robotX = 0.35; } });
+  await ui.say("走到距离灭火器5厘米处。");
+  assert.match(ui.document.getElementById("voice-status").textContent, /小于当前档位的一步距离/);
+  assert.deepEqual(ui.classroomRequests, []);
+  await ui.say("走到距离灭火器50厘米处。");
+  await ui.tick(3000);
+  assert.equal(ui.scenes()[0].sceneTarget, "灭火器");
+  assert.equal(ui.scenes()[0].sceneScale.greetingM, 0.5);
+  assert.equal(ui.scenes().length, 2);
+  assert.deepEqual(ui.steps().map(step => step.action), ["forward"]);
+  assert.match(ui.document.getElementById("voice-status").textContent, /地面标定估算距离约 0.50 米/);
+});
+
+test("an unknown pulse route shows the planning reason and issues no motion", async t => {
+  const ui = await executableRouteRenderer(t, () => ({
+    directions: [], directionSteps: [], pulseDirections: [], reason: "剩余通路不足一步",
+  }));
+  await click(ui, "voice-run");
+  assert.match(ui.document.getElementById("voice-status").textContent, /剩余通路不足一步/);
+  await click(ui, "class-route-walk");
+  assert.match(ui.document.getElementById("voice-status").textContent, /剩余通路不足一步/);
+  assert.deepEqual(ui.steps(), []);
+});
+
 test("a fresh local preview dispatches its displayed pulses with no second photo or plan", async t => {
   const ui = await executableRouteRenderer(t, straightRoute);
   const command = ui.document.getElementById("voice-command");

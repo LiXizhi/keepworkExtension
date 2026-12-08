@@ -339,6 +339,15 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
   if (typeof task === "object" && "count" in task && snapshot.sceneWalkPathVersion !== 1) { declined("当前桌面宿主不支持逐步观察通路，请分次发出单步指令。"); return; }
   const directionsOnly = !routeWalk && typeof task === "object" && "target" in task && task.mode === "approach" && !task.gesture
     && vision.routePlanEnabled();
+  const standOffM = typeof task === "object" && "target" in task ? task.standOffM : undefined;
+  if (standOffM !== undefined) {
+    if (standOffM === null) {
+      declined("请输入有效的停靠距离，例如「走到距离灭火器 0.8 米处」。"); return;
+    }
+    if (directionsOnly || routeWalk) {
+      declined(`单图无法可靠核对 ${standOffM} 米的停靠距离。请标定固定摄像头、实测步幅，再关闭「单图规划」逐步观察。`); return;
+    }
+  }
   if (routeWalk && (!supportsRouteWalk(snapshot) || !vision.routePlanEnabled())) { declined("当前未启用单图行走。"); return; }
   const pulseDirections = (routeWalk || directionsOnly) && supportsRouteWalk(snapshot);
   if (directionsOnly && !pulseDirections && snapshot.singleFrameDirectionsVersion !== 1) { declined("当前桌面不支持单图指路。"); return; }
@@ -398,6 +407,25 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
       run.camera = vision.acquireClassroomCamera(cancelClassroom, pulseDirections);
       if (!pulseDirections) run.calibration = readCalibration(run.camera.calibrated);
       run.calibration.minConfidence = minConfidence;
+      if (typeof standOffM === "number") {
+        const { auto, widthM, heightM, stepM } = run.calibration;
+        let problem: string | undefined;
+        if (run.camera.source !== "classroom" || auto || widthM === undefined || heightM === undefined ||
+            stepM === undefined || ![widthM, heightM, stepM].every(m => Number.isFinite(m) && m > 0) ||
+            widthM > 1000 || heightM > 1000 || stepM > 100) {
+          problem = "指定停靠距离需要标定固定摄像头的地面、填写场地尺寸和当前档位的实测前进步幅。";
+        } else if (standOffM < stepM) {
+          problem = "指定停靠距离小于当前档位的一步距离，无法可靠停靠。";
+        }
+        if (problem) {
+          run.camera.release();
+          classroom = undefined;
+          declined(problem);
+          render();
+          return;
+        }
+        run.calibration.greetingM = standOffM;
+      }
       if (chat) {
         if (typeof task === "object" && "target" in task) chat.description = { ...task };
         chat.sameCamera = run.camera.matchesSource;
