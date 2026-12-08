@@ -15,6 +15,7 @@ import { createBumiWifi } from "./bumi-wifi";
 import { createBumiAudio } from "./bumi-audio";
 import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
 import { MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
+import { createBumiTeach } from "./bumi-control-teach";
 
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
 const volume = document.getElementById("volume") as HTMLInputElement;
@@ -45,13 +46,34 @@ let sentMotion = zeroMotion();
 let motionRemote: RemoteSession | undefined;
 let operation = connectionHint;
 let error = "";
-const TEACH_MAX_SECONDS = 60;
 let teachTimer: number | undefined;
 let teachRemaining = 0;
 let namingTeach = false;
 let awaitingTeach: { name: string; previousIds: Set<number> } | null = null;
 let teachNote = "";
-const teachPanel = createTeachPanel(teachName, playTeachAction, deleteTeachAction);
+const teach = createBumiTeach({
+  teachName, render, request, moving, endRemote, watchRobotDisconnect, teaching, clearTeachTimer,
+  resetTracking: () => vision.resetTracking(),
+  state: {
+    get snapshot() { return snapshot; },
+    get pending() { return pending; },
+    get disconnecting() { return disconnecting; },
+    get motionFailed() { return motionFailed; },
+    get error() { return error; },
+    get remote() { return remote; },
+    get namingTeach() { return namingTeach; },
+    set namingTeach(value: boolean) { namingTeach = value; },
+    get teachNote() { return teachNote; },
+    set teachNote(value: string) { teachNote = value; },
+    get teachRemaining() { return teachRemaining; },
+    set teachRemaining(value: number) { teachRemaining = value; },
+    get awaitingTeach() { return awaitingTeach; },
+    set awaitingTeach(value: { name: string; previousIds: Set<number> } | null) { awaitingTeach = value; },
+    set teachTimer(value: number | undefined) { teachTimer = value; },
+    set remoteNote(value: string) { remoteNote = value; },
+  },
+});
+const teachPanel = createTeachPanel(teachName, teach.playTeachAction, teach.deleteTeachAction);
 
 let remote: RemoteSession | null = null;
 let remotePaused = false;
@@ -1124,7 +1146,7 @@ async function runRemoteAction(session: RemoteSession, action: Gesture | TeachAc
   }
   try {
     if (typeof action !== "string") {
-      await playTeachAction(action, session);
+      await teach.playTeachAction(action, session);
       return;
     }
     if (action === "handshake") await settledHandshake(session);
@@ -1506,145 +1528,6 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
   render();
 }
 
-async function startTeachRecording() {
-  if (pending || disconnecting || moving() || motionFailed || teaching() || namingTeach || !snapshot.connected || snapshot.teachVersion !== 1) return;
-  if (remote) endRemote("已进入示教录制，遥控已关闭。");
-  vision.resetTracking();
-  snapshot.walkMode = false;
-  if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
-  void watchRobotDisconnect().catch(() => {});
-  await request({ operation: "send", command: { action: "startTeach" } }, commandLabels.startTeach, "正在进入示教录制…");
-  if (!error && snapshot.connected && teaching()) {
-    teachRemaining = TEACH_MAX_SECONDS;
-    teachNote = "示教录制中：请轻缓引导 Bumi 手臂摆动，完成后点“命名并结束录制”。";
-    clearTeachTimer();
-    const deadline = Date.now() + TEACH_MAX_SECONDS * 1000;
-    teachTimer = window.setInterval(() => {
-      if (!teaching() || !snapshot.connected) { clearTeachTimer(); render(); return; }
-      teachRemaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-      if (teachRemaining === 0) {
-        if (!pending) void stopTeachRecording(true);
-        return;
-      }
-      render();
-    }, 1000);
-    render();
-  }
-}
-
-function nameTeachRecording() {
-  if (pending || disconnecting || !teaching() || namingTeach) return;
-  namingTeach = true;
-  teachNote = "录制仍在进行。输入名称后点击“保存动作”即可结束录制，也可点击“放弃”。";
-  render();
-  teachName.focus();
-}
-
-async function stopTeachRecording(expired: boolean) {
-  if (pending || disconnecting || !snapshot.connected || !teaching()) return;
-  clearTeachTimer();
-  namingTeach = true;
-  await request({ operation: "send", command: { action: "stopTeach" } }, commandLabels.stopTeach, "正在停止示教录制…");
-  if (!snapshot.connected) return;
-  teachNote = error
-    ? "未能确认录制已停止，请点击“放弃”重试停止，或断开连接。"
-    : expired ? "已达到 60 秒上限并自动停止录制，请为动作命名并保存。" : "录制已停止，请为动作命名并保存。";
-  render();
-}
-
-async function discardTeachRecording() {
-  if (pending || disconnecting || !namingTeach || !snapshot.connected) return;
-  if (teaching()) {
-    await request({ operation: "send", command: { action: "stopTeach" } }, commandLabels.stopTeach);
-    if (error || !snapshot.connected) return;
-  }
-  clearTeachTimer();
-  namingTeach = false;
-  teachName.value = "";
-  teachNote = "已放弃保存本次示教录制。";
-  render();
-}
-
-async function saveTeachAction() {
-  if (pending || disconnecting || !snapshot.connected || !namingTeach) return;
-  const name = teachName.value.trim();
-  if (!name) {
-    teachNote = "请输入动作名称。";
-    render();
-    return;
-  }
-  const previousIds = new Set((snapshot.teachActions ?? []).map(item => item.id));
-  await request(
-    { operation: "send", command: { action: "saveTeach", name } },
-    commandLabels.saveTeach,
-    "正在保存示教动作…",
-  );
-  if (!error && snapshot.connected) {
-    clearTeachTimer();
-    namingTeach = false;
-    awaitingTeach = { name, previousIds };
-    teachName.value = "";
-    teachNote = `已发送保存指令，正在从机器人读取“${name}”…`;
-    render();
-    await refreshTeachList();
-  }
-}
-
-async function refreshTeachList() {
-  if (pending || disconnecting || moving() || teaching() || !snapshot.connected || snapshot.teachVersion !== 1) return;
-  await request({ operation: "send", command: { action: "teachList" } }, commandLabels.teachList, "正在读取示教动作库…");
-  if (!snapshot.connected) return;
-  const actions = snapshot.teachActions ?? [];
-  const expected = awaitingTeach;
-  if (expected) {
-    const entry = !error && actions.find(item => item.name === expected.name && !expected.previousIds.has(item.id));
-    if (entry) {
-      teachNote = `动作库已读到“${entry.name}”（#${entry.id}），共 ${actions.length} 个自定义动作。`;
-      awaitingTeach = null;
-    } else {
-      teachNote = `暂未确认“${expected.name}”已保存，请稍后点击“刷新动作库”核对。`;
-    }
-  } else if (!error) {
-    teachNote = actions.length ? `动作库已更新，共 ${actions.length} 个自定义动作。` : "动作库已更新，当前暂无已保存的自定义动作。";
-  }
-  render();
-}
-
-async function playTeachAction(action: TeachAction, session?: RemoteSession) {
-  if (pending || disconnecting || moving() || motionFailed || teaching() || namingTeach || !snapshot.connected) return;
-  const connectionId = snapshot.connectionId;
-  const deviceId = snapshot.connected.id;
-  if (session) session.gaitReady = false;
-  else if (remote) endRemote("已切换为自定义动作回放，请重新开启遥控。");
-  vision.resetTracking();
-  snapshot.walkMode = false;
-  if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
-  await request(
-    { operation: "send", command: { action: "playTeach", id: action.id }, ...(connectionId && { connectionId }) },
-    `自定义动作“${action.name}”回放指令已发送。`,
-    `正在回放“${action.name}”…`,
-  );
-  if (snapshot.connectionId !== connectionId || snapshot.connected?.id !== deviceId) return;
-  if (!error) teachNote = `已发送回放：${action.name}（#${action.id}）。`;
-  if (session && remote === session) remoteNote = error || teachNote;
-  render();
-}
-
-async function deleteTeachAction(action: TeachAction) {
-  if (pending || disconnecting || moving() || teaching() || namingTeach || !snapshot.connected) return;
-  if (!window.confirm(`确定删除自定义动作“${action.name}”（#${action.id}）吗？此操作无法撤销。`)) return;
-  await request(
-    { operation: "send", command: { action: "deleteTeach", id: action.id } },
-    `自定义动作“${action.name}”已删除。`,
-    `正在删除“${action.name}”…`,
-  );
-  if (!error) {
-    teachNote = `已删除动作：${action.name}。`;
-    render();
-  }
-}
-
-
 function voiceNote(message: string) { text("voice-status", message); }
 function pressControl(control: HTMLButtonElement | undefined, unavailable: string) {
   if (!control || control.disabled || control.hidden) {
@@ -1783,7 +1666,7 @@ function runVoiceCommand(raw: string) {
   if (phrase === "停止示教" || phrase === "停止录制" || phrase === "结束示教") {
     if (teaching() && !pending && !disconnecting) {
       voiceNote("正在停止录制。");
-      void stopTeachRecording(false);
+      void teach.stopTeachRecording(false);
     } else {
       voiceNote("当前不能停止示教录制。");
     }
@@ -1801,7 +1684,7 @@ function runVoiceCommand(raw: string) {
         voiceNote("现在不能回放自定义动作。请等机器人停稳。");
       } else {
         voiceNote(`正在回放自定义动作“${matched.name}”…`);
-        void playTeachAction(matched);
+        void teach.playTeachAction(matched);
       }
       return;
     }
@@ -1853,15 +1736,6 @@ button("listen-toggle").addEventListener("click", () => {
 });
 button("walk-mode").addEventListener("click", () => sendPostureCommand("walk"));
 button("run-mode").addEventListener("click", () => sendPostureCommand("run"));
-button("teach-start").addEventListener("click", () => { void startTeachRecording(); });
-button("teach-stop").addEventListener("click", nameTeachRecording);
-button("teach-save").addEventListener("click", () => { void saveTeachAction(); });
-button("teach-discard").addEventListener("click", () => { void discardTeachRecording(); });
-button("teach-refresh").addEventListener("click", () => { void refreshTeachList(); });
-teachName.addEventListener("input", render);
-teachName.addEventListener("keydown", event => {
-  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !button("teach-save").disabled) button("teach-save").click();
-});
 button("disconnect").addEventListener("click", () => {
   if (disconnecting) return;
   disconnecting = true;
@@ -2024,6 +1898,7 @@ window.addEventListener("pagehide", () => {
   void wifi.cancel();
   stopAllInput();
 });
+teach.initialize();
 audio.initialize();
 wifi.initialize();
 connection.initialize();

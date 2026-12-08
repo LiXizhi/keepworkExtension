@@ -30,6 +30,7 @@ use tokio_tungstenite::{
 pub(in crate::app) mod audio;
 mod h264;
 mod network;
+mod pcm;
 #[cfg(test)]
 mod tests;
 use network::{usable_address, Interface};
