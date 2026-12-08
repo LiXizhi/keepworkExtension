@@ -202,13 +202,33 @@ fn unavailable_adapters_retry_across_sleep_but_confirmed_denial_stops() {
     assert!(bluetooth_error(btleplug::Error::TimedOut(Duration::from_secs(5))).retry);
     let localized_denial = btleplug::Error::Other("HRESULT(0x80070005): 拒绝访问".into());
     assert!(!bluetooth_error(localized_denial).retry);
-    assert!(missing_atvv(true, false).retry);
-    assert!(missing_atvv(false, true).retry);
-    assert!(!missing_atvv(false, false).retry);
+    assert!(missing_atvv(false, false).retry);
+    assert!(missing_atvv(true, true).retry);
+    assert!(!missing_atvv(true, false).retry);
     for absent in [false, true] {
         assert!(radio_unavailable(absent, false).retry);
         assert!(!radio_unavailable(absent, true).retry);
     }
+}
+
+#[test]
+fn gatt_access_denial_reopens_the_session_once() {
+    let mut attempted = false;
+    let mut unrelated = Failure::permanent("permission denied");
+    assert!(!retry_after_gatt_denial(&mut unrelated, &mut attempted));
+    assert!(!attempted);
+
+    let denied = Failure {
+        gatt_access_denied: true,
+        ..Failure::permanent("GATT access denied")
+    };
+    let mut first = denied.clone();
+    assert!(retry_after_gatt_denial(&mut first, &mut attempted));
+    assert!(first.retry);
+    let mut repeated = denied;
+    assert!(!retry_after_gatt_denial(&mut repeated, &mut attempted));
+    assert!(!repeated.retry);
+    assert_eq!(repeated.message, "GATT access denied");
 }
 
 #[test]
@@ -219,11 +239,15 @@ fn incomplete_first_discovery_retries_once_and_pins_the_same_remote() {
     let identity = "E8:55:40:EE:4D:D9";
     let device = requested_id(identity).unwrap();
     let mut target = None;
-    let mut first = missing_atvv(false, false);
+    let mut uncertain = missing_atvv(false, false);
+    recover_missing_atvv(&mut uncertain, device.clone(), &mut target);
+    assert!(uncertain.retry);
+    assert!(target.is_none(), "failed live discovery does not spend the confirmed retry");
+    let mut first = missing_atvv(true, false);
     recover_missing_atvv(&mut first, device.clone(), &mut target);
     assert!(first.retry);
     assert_eq!(target.as_ref(), Some(&device));
-    let mut second = missing_atvv(false, false);
+    let mut second = missing_atvv(true, false);
     recover_missing_atvv(&mut second, device.clone(), &mut target);
     assert!(!second.retry);
     assert!(second.message.contains("蓝牙服务诊断"));
@@ -238,8 +262,8 @@ fn incomplete_first_discovery_retries_once_and_pins_the_same_remote() {
         assert!(!error.retry);
         assert!(target.is_none());
     }
-    for empty in [false, true] {
-        let mut error = missing_atvv(empty, true);
+    for confirmed in [false, true] {
+        let mut error = missing_atvv(confirmed, true);
         recover_missing_atvv(&mut error, device.clone(), &mut target);
         assert!(
             error.retry,

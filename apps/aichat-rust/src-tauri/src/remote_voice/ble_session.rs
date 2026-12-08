@@ -29,11 +29,20 @@ const HID: Uuid = Uuid::from_u128(0x0000_1812_0000_1000_8000_00805f9b34fb);
 
 fn plain(error: windows::core::Error) -> Failure {
     // WinRT reports a device that vanished mid-operation as ERROR_CANCELLED.
-    if error.code().0 as u32 == 0x8007_04C7 {
+    if error.code().0 as u32 == 0x8007_0005 {
+        access_denied("蓝牙会话")
+    } else if error.code().0 as u32 == 0x8007_04C7 {
         Failure::unreachable("遥控器连接已中断，按键唤醒后将重试。")
     } else {
         Failure::temporary(&error.to_string())
     }
+}
+fn access_denied(what: &str) -> Failure {
+    let mut failure = Failure::permanent(&format!(
+        "Windows 拒绝访问遥控器{what}。如果遥控器已连接，请在 Windows 蓝牙设置中断开后重新连接，再试一次。"
+    ));
+    failure.gatt_access_denied = true;
+    failure
 }
 fn uuid(guid: GUID) -> Uuid {
     Uuid::from_u128(guid.to_u128())
@@ -53,9 +62,7 @@ fn communication(status: GattCommunicationStatus, what: &str) -> Result<(), Fail
     if status == GattCommunicationStatus::Success {
         Ok(())
     } else if status == GattCommunicationStatus::AccessDenied {
-        Err(Failure::permanent(&format!(
-            "系统拒绝访问遥控器{what}，请检查蓝牙权限。"
-        )))
+        Err(access_denied(what))
     } else if status == GattCommunicationStatus::Unreachable {
         Err(Failure::unreachable(&format!(
             "遥控器{what}暂不可用（{}），按键唤醒遥控器后将重试。",
@@ -170,6 +177,8 @@ pub(in crate::remote_voice::ble) struct Opened {
     pub session: Option<Session>,
     pub services: BTreeSet<Service>,
     pub chars: BTreeSet<Characteristic>,
+    /// A live service inventory and, if present, a live ATVV characteristic list.
+    pub discovery_confirmed: bool,
     pub open: Duration,
     pub discovery: Duration,
     pub refresh: Option<Duration>,
@@ -179,12 +188,28 @@ pub(in crate::remote_voice::ble) struct Opened {
 /// Opens the remote through the system GATT cache, so it works while the remote
 /// sleeps. Windows only refreshes a paired device's database on an uncached read;
 /// that read needs the link, so it runs only when the cache lacks ATVV.
-pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, Failure> {
+pub(in crate::remote_voice::ble) async fn open(
+    address: u64,
+    refresh_gatt: bool,
+) -> Result<Opened, Failure> {
     let started = Instant::now();
     let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
         .map_err(plain)?
         .await
         .map_err(plain)?;
+    let result = discover(device.clone(), address, started, refresh_gatt).await;
+    if result.as_ref().map_or(true, |opened| opened.session.is_none()) {
+        let _ = device.Close();
+    }
+    result
+}
+
+async fn discover(
+    device: BluetoothLEDevice,
+    address: u64,
+    started: Instant,
+    refresh_gatt: bool,
+) -> Result<Opened, Failure> {
     let link = ConnectionWatch::from_address(address)
         .await
         .ok_or_else(|| Failure::temporary("无法监听遥控器连接状态，请稍后重试。"))?;
@@ -192,9 +217,7 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
     let discovering = Instant::now();
     let mut cached = services(&device, BluetoothCacheMode::Cached).await?;
     let mut channels = match atvv(&cached) {
-        Some(service) => characteristics(&service, BluetoothCacheMode::Cached)
-            .await
-            .ok(),
+        Some(service) => characteristics(&service, BluetoothCacheMode::Cached).await.ok(),
         None => None,
     };
     #[cfg(test)]
@@ -202,7 +225,9 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
     #[cfg(not(test))]
     let simulate = false;
     let (mut refresh, mut note) = (None, None);
-    if simulate
+    let mut discovery_confirmed = false;
+    if refresh_gatt
+        || simulate
         || channels.as_ref().map_or(true, |list| {
             [TX, CONTROL, AUDIO]
                 .iter()
@@ -210,37 +235,67 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
         })
     {
         let started = Instant::now();
-        match tokio::time::timeout(
+        let fresh_services = match tokio::time::timeout(
             Duration::from_secs(5),
             services(&device, BluetoothCacheMode::Uncached),
         )
         .await
         {
-            Ok(Ok(fresh)) => cached = fresh,
+            Ok(Ok(fresh)) if !fresh.is_empty() => {
+                cached = fresh;
+                true
+            }
+            Ok(Ok(_)) => {
+                note = Some("实时读取未返回蓝牙服务，遥控器可能处于休眠。".into());
+                false
+            }
+            Ok(Err(error)) if !error.retry => return Err(error),
             Ok(Err(error)) => {
                 note = Some(format!("刷新服务缓存未完成：{}", error.message));
-                cached = services(&device, BluetoothCacheMode::Cached).await?;
+                false
             }
             Err(_) => {
                 note = Some("刷新服务缓存超时，遥控器可能处于休眠。".into());
-                cached = services(&device, BluetoothCacheMode::Cached).await?;
+                false
+            }
+        };
+        if !fresh_services {
+            match services(&device, BluetoothCacheMode::Cached).await {
+                Ok(services) if !services.is_empty() => cached = services,
+                Err(error) if !error.retry => return Err(error),
+                _ => {}
             }
         }
         channels = match atvv(&cached) {
             Some(service) => {
-                match tokio::time::timeout(
+                let live = tokio::time::timeout(
                     Duration::from_secs(5),
                     characteristics(&service, BluetoothCacheMode::Uncached),
                 )
                 .await
-                {
-                    Ok(Ok(list)) => Some(list),
-                    _ => characteristics(&service, BluetoothCacheMode::Cached)
-                        .await
-                        .ok(),
+                .unwrap_or_else(|_| {
+                    Err(Failure::temporary("读取语音特征超时，遥控器可能处于休眠。"))
+                });
+                match live {
+                    Ok(list) => {
+                        discovery_confirmed = fresh_services;
+                        Some(list)
+                    }
+                    Err(error) if !error.retry => return Err(error),
+                    Err(error) => {
+                        let note = note.get_or_insert_with(String::new);
+                        if !note.is_empty() {
+                            note.push('\n');
+                        }
+                        note.push_str(&format!("实时读取语音特征未完成：{}", error.message));
+                        characteristics(&service, BluetoothCacheMode::Cached).await.ok()
+                    }
                 }
             }
-            None => None,
+            None => {
+                discovery_confirmed = fresh_services;
+                None
+            }
         };
         refresh = Some(started.elapsed());
     }
@@ -250,24 +305,21 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
     if let Some(list) = &channels {
         chars.extend(metadata(list, SERVICE));
     }
-    // The remaining services only enrich the copyable diagnostic report.
-    for other in cached.iter().filter(|other| {
-        other
-            .Uuid()
-            .map(|guid| uuid(guid) != SERVICE)
-            .unwrap_or(true)
-    }) {
-        let Ok(id) = other.Uuid() else {
-            continue;
-        };
-        let id = uuid(id);
-        if id == HID {
-            continue;
+    // Optional diagnostic metadata must not hold up an otherwise usable session.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        for other in &cached {
+            let Ok(id) = other.Uuid().map(uuid) else {
+                continue;
+            };
+            if id == SERVICE || id == HID {
+                continue;
+            }
+            if let Ok(list) = characteristics(other, BluetoothCacheMode::Cached).await {
+                chars.extend(metadata(&list, id));
+            }
         }
-        if let Ok(list) = characteristics(other, BluetoothCacheMode::Cached).await {
-            chars.extend(metadata(&list, id));
-        }
-    }
+    })
+    .await;
     let services = cached
         .iter()
         .filter_map(|item| item.Uuid().ok().map(uuid))
@@ -307,6 +359,7 @@ pub(in crate::remote_voice::ble) async fn open(address: u64) -> Result<Opened, F
         session,
         services,
         chars,
+        discovery_confirmed,
         open,
         discovery,
         refresh,

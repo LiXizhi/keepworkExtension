@@ -9,6 +9,8 @@ static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 // RC003 and touch controls normally refresh every 100 ms. Avoid predicting
 // unbounded travel if a release is lost or the machine goes to sleep.
 const MAX_PREDICTION: Duration = Duration::from_millis(500);
+// Bumi SDK walking axis_mappings.scalez. This is a nominal command rate.
+const FULL_SCALE_YAW_RAD_PER_SEC: f64 = 1.0;
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct CommandPose {
@@ -47,13 +49,13 @@ impl DriveEstimate {
         let elapsed = now.saturating_duration_since(self.since);
         let seconds = elapsed.min(MAX_PREDICTION).as_secs_f64();
         let [vx, vyaw, vy] = self.axes.map(f64::from);
-        // These are the classroom gait's nominal rates at RC003 amplitude.
+        // Translation uses the classroom gait's nominal rates at RC003 amplitude.
         // Both control panels use the same signed BLE axes, including mixed
         // joystick translation and rotation. Local +X is left when facing +Z.
         let scale = seconds / f64::from(Command::REMOTE_AXIS_MAX);
         let forward = scale * vx * if vx < 0.0 { 0.32 } else { 0.50 };
         let side = scale * vy * 0.36;
-        let turn = scale * vyaw * 1.65;
+        let turn = seconds * (vyaw / f64::from(i8::MAX)) * FULL_SCALE_YAW_RAD_PER_SEC;
         let half = turn / 2.0;
         let arc = if half.abs() > 1e-8 {
             half.sin() / half
@@ -94,10 +96,13 @@ mod tests {
         let mut now = drive.since;
         emit(drive.sample(now));
         for (motion, micros, expected) in [
-            (Motion::TurnLeft, 317_333, 30.0),
-            (Motion::TurnRight, 476_000, -15.0),
+            (Motion::TurnLeft, 831_213, 30.0),
+            (Motion::TurnRight, 1_246_821, -15.0),
         ] {
-            drive.written(&frame(remote_motion_command(motion)).unwrap(), now);
+            let command = frame(remote_motion_command(motion)).unwrap();
+            for elapsed in (0..micros).step_by(100_000) {
+                drive.written(&command, now + Duration::from_micros(elapsed));
+            }
             now += Duration::from_micros(micros);
             drive.written(&frame(Command::STOP).unwrap(), now);
             let pose = drive.sample(now);
@@ -131,7 +136,7 @@ mod tests {
             );
             let pose = estimate.sample(start + Duration::from_secs(9));
             assert_eq!((pose.x, pose.z, pose.moving), (0.0, 0.0, false));
-            assert!((pose.yaw - sign * 1.65 * 0.5).abs() < 1e-12);
+            assert!((pose.yaw - sign * (80.0 / 127.0) * 0.5).abs() < 1e-12);
         }
     }
 
@@ -145,13 +150,13 @@ mod tests {
         estimate.written(&touch(80, 0, 0), at(400));
         estimate.written(&touch(0, 0, 0), at(600));
         let pose = estimate.sample(at(900));
-        let yaw = 0.4_f64 * 0.5 * 1.65;
+        let yaw = 0.4_f64 * (40.0 / 127.0);
         assert!((pose.yaw - yaw).abs() < 1e-12);
         assert!((pose.x - 0.1 * yaw.sin()).abs() < 1e-12);
         assert!((pose.z - 0.1 * yaw.cos()).abs() < 1e-12);
         estimate.written(&touch(0, -40, 0), at(900));
         let stale = estimate.sample(at(9900));
         assert!(!stale.moving);
-        assert!((stale.yaw - (yaw - 0.5 * 0.5 * 1.65)).abs() < 1e-12);
+        assert!((stale.yaw - (yaw - 0.5 * (40.0 / 127.0))).abs() < 1e-12);
     }
 }

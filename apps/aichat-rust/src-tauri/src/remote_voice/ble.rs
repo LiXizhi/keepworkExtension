@@ -67,6 +67,7 @@ struct Failure {
     retry: bool,
     devices: Option<Vec<VoiceDevice>>,
     incomplete_atvv: bool,
+    gatt_access_denied: bool,
     unreachable: bool,
     state: Option<&'static str>,
 }
@@ -77,6 +78,7 @@ impl Failure {
             retry: true,
             devices: None,
             incomplete_atvv: false,
+            gatt_access_denied: false,
             unreachable: false,
             state: None,
         }
@@ -101,6 +103,7 @@ impl Failure {
             retry: false,
             devices: None,
             incomplete_atvv: false,
+            gatt_access_denied: false,
             unreachable: false,
             state: None,
         }
@@ -178,6 +181,7 @@ async fn choose(
             retry: false,
             devices: Some(describe(peripherals, cancel).await?),
             incomplete_atvv: false,
+            gatt_access_denied: false,
             unreachable: false,
             state: None,
         });
@@ -355,6 +359,7 @@ async fn discover(
                     retry: false,
                     devices: Some(paired),
                     incomplete_atvv: false,
+                    gatt_access_denied: false,
                     unreachable: false,
                     state: None,
                 });
@@ -567,6 +572,9 @@ pub(super) async fn run(
     // Partial discovery can be a transient OS cache failure. Retry once, keeping
     // the exact identity even if another remote becomes available meanwhile.
     let mut retry_target = None;
+    let mut discovery_target = None;
+    let mut gatt_reset_attempted = false;
+    let mut refresh_gatt = false;
     let mut timings = ConnectTimings::default();
     let mut unpair_attempted = false;
     let mut pairing_mode = false;
@@ -600,7 +608,10 @@ pub(super) async fn run(
                 generation,
                 discover(
                     &adapter,
-                    requested.as_ref().or(retry_target.as_ref()),
+                    requested
+                        .as_ref()
+                        .or(retry_target.as_ref())
+                        .or(discovery_target.as_ref()),
                     &cancel,
                 ),
             )
@@ -651,10 +662,25 @@ pub(super) async fn run(
                 &mut timings,
                 &mut unpair_attempted,
                 &mut wake,
+                std::mem::take(&mut refresh_gatt),
             )
             .await;
             if let Err(error) = &mut result {
+                if retry_after_gatt_denial(error, &mut gatt_reset_attempted) {
+                    refresh_gatt = true;
+                    // Allow the one session reset even after a transient startup retry.
+                    if initial_retries == Some(0) {
+                        initial_retries = Some(1);
+                    }
+                    discovery_target = Some(peripheral.id());
+                    if let Some(mut watch) = wake.take() {
+                        watch.close();
+                    }
+                }
                 recover_missing_atvv(error, peripheral.id(), &mut retry_target);
+                if error.incomplete_atvv {
+                    discovery_target = Some(peripheral.id());
+                }
                 eprintln!("[remote-voice] {} | {}", error.message, timings.line());
             }
             service.dialogue.exit("disconnected");
@@ -679,7 +705,7 @@ pub(super) async fn run(
         if !service.current(generation) || *cancel.borrow() {
             break;
         }
-        match attempt {
+        let discovery_retry = match attempt {
             Ok(()) => break,
             Err(error) if error.devices.is_some() => {
                 service.offer_devices(generation, error.devices.unwrap());
@@ -696,9 +722,17 @@ pub(super) async fn run(
                 let next_state = error.state.unwrap_or("reconnecting");
                 pairing_mode = next_state == "pairing";
                 service.update(generation, next_state, &error.message, None);
+                error.incomplete_atvv
             }
-        }
+        };
         // Wait out the backoff, unless the OS connects the remote first.
+        #[cfg(target_os = "windows")]
+        let watch_wake = !discovery_retry || !wake.as_ref().is_some_and(|watch| watch.connected());
+        #[cfg(not(target_os = "windows"))]
+        let watch_wake = {
+            let _ = discovery_retry;
+            true
+        };
         let mut stop = cancel.clone();
         let backoff = with_idle_buttons(service, generation, sleep(Duration::from_secs(delay)));
         tokio::pin!(backoff);
@@ -707,7 +741,7 @@ pub(super) async fn run(
             tokio::select! {
                 biased;
                 _ = cancelled(&mut stop) => { stopped = true; break; }
-                _ = wake::wait_connected(&mut wake) => break,
+                _ = wake::wait_connected(&mut wake), if watch_wake => break,
                 _ = &mut backoff => break,
             }
         }
@@ -1216,21 +1250,33 @@ async fn write(
     }
 }
 
-fn missing_atvv(empty: bool, previously_validated: bool) -> Failure {
-    if empty || previously_validated {
-        Failure::temporary("系统尚未恢复遥控器的语音服务，将重新连接。")
+fn missing_atvv(discovery_confirmed: bool, previously_validated: bool) -> Failure {
+    if !discovery_confirmed || previously_validated {
+        let mut failure = Failure::temporary("暂未读取到完整语音服务，请按键唤醒遥控器后重试。");
+        failure.incomplete_atvv = cfg!(target_os = "windows");
+        failure
     } else {
         let mut failure = Failure::permanent("未发现本客户端支持的完整语音服务。请断开电视或其他遥控软件、唤醒遥控器后重试；仍失败时，请提供电池仓型号和下方蓝牙服务诊断。");
         failure.incomplete_atvv = true;
         failure
     }
 }
+
+fn retry_after_gatt_denial(error: &mut Failure, attempted: &mut bool) -> bool {
+    if !error.gatt_access_denied || *attempted {
+        return false;
+    }
+    *attempted = true;
+    error.retry = true;
+    error.message = "Windows 暂时拒绝访问语音服务，正在重新打开同一遥控器的蓝牙会话。".into();
+    true
+}
 fn recover_missing_atvv(
     error: &mut Failure,
     device: PeripheralId,
     retry_target: &mut Option<PeripheralId>,
 ) {
-    if error.incomplete_atvv && retry_target.is_none() {
+    if error.incomplete_atvv && !error.retry && retry_target.is_none() {
         *retry_target = Some(device);
         error.retry = true;
         error.message = "遥控器语音服务尚未完整发现，正在对同一设备重新连接一次。".into();
@@ -1385,6 +1431,7 @@ async fn connection(
     timings: &mut ConnectTimings,
     unpair_attempted: &mut bool,
     wake: &mut Option<wake::ConnectionWatch>,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] refresh_gatt: bool,
 ) -> Result<(), Failure> {
     let mut events =
         with_idle_buttons(service, generation, operation(cancel, adapter.events(), 5)).await?;
@@ -1436,18 +1483,26 @@ async fn connection(
         (peripheral.services(), peripheral.characteristics(), None::<String>)
     };
     #[cfg(target_os = "windows")]
-    let (mut windows_session, services, chars, note) = {
+    let (mut windows_session, services, chars, note, discovery_confirmed) = {
         let opened = with_idle_buttons(
             service,
             generation,
-            session::open(wake::address(&device_id)),
+            within(cancel, 25, session::open(wake::address(&device_id), refresh_gatt)),
         )
         .await?;
         timings.connect = opened.open;
         timings.services = opened.discovery;
         timings.refresh = opened.refresh;
-        (opened.session, opened.services, opened.chars, opened.note)
+        (
+            opened.session,
+            opened.services,
+            opened.chars,
+            opened.note,
+            opened.discovery_confirmed,
+        )
     };
+    #[cfg(not(target_os = "windows"))]
+    let discovery_confirmed = !chars.is_empty();
     service.set_diagnostic(
         generation,
         report(
@@ -1460,7 +1515,7 @@ async fn connection(
     );
     let gatt::Channels { tx, control, audio } = gatt::channels(&chars).ok_or_else(|| {
         let known = LAST_VALIDATED.lock().unwrap().as_ref() == Some(&device_id);
-        missing_atvv(chars.is_empty(), known)
+        missing_atvv(discovery_confirmed, known)
     })?;
     #[cfg(not(target_os = "windows"))]
     let mut transport = Transport::Ble(peripheral);

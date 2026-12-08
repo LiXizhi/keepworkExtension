@@ -14,7 +14,8 @@
   const bumiForwardSpeed = 0.5;
   const bumiBackwardSpeed = 0.32;
   const bumiSideSpeed = 0.36;
-  const bumiTurnSpeed = 1.65;
+  // RC003 sends 80 of 127. Bumi SDK walking yaw scale is 1.0 rad/s at full input.
+  const bumiTurnSpeed = 80 / 127;
   const dragTurnSpeed = 2 * Math.PI;
   const driveStartTime = 0.16;
   const driveStopTime = 0.10;

@@ -1983,7 +1983,7 @@ test("classroom remote accelerates from rest, turns on hold, and brakes on relea
   await page.mouse.move(left.x + left.width / 2, left.y + left.height / 2);
   const turn = await trace(async () => {
     await page.mouse.down();
-    await page.waitForTimeout(420);
+    await page.waitForTimeout(650);
     await page.mouse.move(left.x + left.width / 2, left.y - 12);
     await page.mouse.up();
   });
