@@ -52,7 +52,9 @@ fn semantic_args<'a>(
         _ => return Err(clarify()),
     };
     let recipient = match (route.get("target"), route.get("recipient")) {
-        (Some(target), None | Some(Value::Null)) if target == "current" => recent.ok_or_else(clarify)?,
+        (Some(target), None | Some(Value::Null)) if target == "current" => {
+            recent.ok_or_else(clarify)?
+        }
         (None, Some(Value::Null)) => recent.ok_or_else(clarify)?,
         (target, Some(Value::String(name)))
             if target.is_none_or(|t| t == "named")
