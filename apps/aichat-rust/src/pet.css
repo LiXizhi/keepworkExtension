@@ -27,7 +27,6 @@ button:disabled { opacity: .5; cursor: default; }
 #panel > :is(#status, #error, #options, #draft) { flex: 0 1 auto; }
 #panel > :is(#status, #error, #options) { min-height: 1.6em; }
 header { display: flex; align-items: center; justify-content: flex-end; }
-#panel > header { margin-right: -6px; }
 #remote-voice-indicator, .window-control { align-self: flex-start; margin-top: -4px; }
 #messages { flex: 1; min-height: 40px; overflow: auto; white-space: pre-wrap; }
 .message { margin: 4px 0; padding: 6px 8px; border-radius: 8px; background: #ebf2ed; }
