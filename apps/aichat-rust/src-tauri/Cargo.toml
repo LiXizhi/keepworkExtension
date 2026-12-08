@@ -1,7 +1,7 @@
 [package]
 name = "aichat-rust"
-version = "0.2.475"
-description = "KeepWork 第二大脑 (AIChat Desktop) — Rust + Tauri 2 native desktop application"
+version = "0.2.477"
+description ="KeepWork 第二大脑 (AIChat Desktop) — Rust + Tauri 2 native desktop application"
 authors = ["Keepwork"]
 edition = "2021"
 default-run = "Keepwork"
