@@ -464,9 +464,9 @@ async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
     for (text, expected) in [
         ("给传输助手发等下要开会", "文件传输助手"),
         ("开会的内容是智能体大赛", "文件传输助手"),
-        ("给SZ-合成联系人发消息，这是测试", "SZ-合成联系人"),
-        ("你好", "SZ-合成联系人"),
-        ("查看最新消息回复", "SZ-合成联系人"),
+        ("给Alex Chen发消息，这是测试", "Alex Chen"),
+        ("你好", "Alex Chen"),
+        ("看下他的回复消息", "Alex Chen"),
     ] {
         let input = json!({"text":text,"ownerComposer":true,"wechatContextVersion":1,"wechatComposeMode":true,"chatReadVersion":1,"sendGrantVersion":1});
         let Some(Task::Semantic(turn)) = Task::from_input(&input) else {
@@ -480,7 +480,7 @@ async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
             text: text.into(),
             context_mode: "conversation".into(),
         };
-        if text == "查看最新消息回复" {
+        if text == "看下他的回复消息" {
             f.mock.lock().unwrap().receipt =
                 Some(json!({"verified":true,"recipient":expected,"messages":[{"text":"[图片]"}]}));
         }
@@ -501,14 +501,14 @@ async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
                         "开会的内容是智能体大赛" => {
                             (Some("文件传输助手"), json!({"action":"compose"}))
                         }
-                        "给SZ-合成联系人发消息，这是测试" => (
+                        "给Alex Chen发消息，这是测试" => (
                             Some("文件传输助手"),
-                            json!({"action":"send","recipient":"SZ-合成联系人","text":"这是测试"}),
+                            json!({"action":"send","target":"named","recipient":"Alex Chen","text":"这是测试"}),
                         ),
-                        "你好" => (Some("SZ-合成联系人"), json!({"action":"compose"})),
-                        "查看最新消息回复" => (
-                            Some("SZ-合成联系人"),
-                            json!({"action":"read","recipient":null}),
+                        "你好" => (Some("Alex Chen"), json!({"action":"compose"})),
+                        "看下他的回复消息" => (
+                            Some("Alex Chen"),
+                            json!({"action":"read","target":"current"}),
                         ),
                         text => panic!("unexpected input {text}"),
                     };
@@ -522,7 +522,7 @@ async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
             .unwrap()
             .unwrap();
         assert!(reply.contains(&format!("微信「{expected}」")));
-        if text == "查看最新消息回复" {
+        if text == "看下他的回复消息" {
             assert!(reply.contains("[图片]"));
         }
     }
@@ -537,5 +537,5 @@ async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
         .iter()
         .all(|send| send["window"]["sendMode"] == "session"));
     assert_eq!(sends[1]["text"], "开会的内容是智能体大赛");
-    assert_eq!(sends[3]["recipient"], "SZ-合成联系人");
+    assert_eq!(sends[3]["recipient"], "Alex Chen");
 }
