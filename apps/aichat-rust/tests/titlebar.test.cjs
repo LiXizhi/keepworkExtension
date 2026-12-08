@@ -90,24 +90,24 @@ for (const implementation of ["typescript", "rust-init-script"]) {
       assert.equal(remote.getAttribute("aria-expanded"), "false");
       assert.equal(robot.getAttribute("aria-expanded"), "true");
       await new Promise(resolve => setImmediate(resolve));
-      assert.equal(detail(), "Bluetooth disconnected");
+      assert.equal(detail(), platform === "win32" ? "Connect over Wi-Fi or set up Wi-Fi via Bluetooth." : "Bluetooth disconnected");
       assert.equal(names(), "");
       assert.equal(action().hidden, true);
 
       status = { xiaomiRemoteConnected: false, bumiConnected: true, bumiName: "Bumi <Classroom>" };
       await [...timers][0]();
-      assert.equal(detail(), "Bluetooth connected");
+      assert.equal(detail(), platform === "win32" ? "Robot connected" : "Bluetooth connected");
       assert.equal(names(), "Bumi <Classroom>");
       bar.document.documentElement.lang = "zh-CN";
       bar.mutation(bar.document.documentElement, "lang");
-      assert.equal(detail(), "蓝牙已连接");
+      assert.equal(detail(), platform === "win32" ? "机器人已连接" : "蓝牙已连接");
       assert.equal(action().textContent, "打开机器人面板");
       assert.equal(action().hidden, false);
 
       status = { xiaomiRemoteConnected: true, bumiConnected: false };
       await refresh();
       assert.deepEqual([remote.dataset.state, robot.dataset.state], ["connected", "disconnected"]);
-      assert.equal(detail(), "蓝牙未连接");
+      assert.equal(detail(), platform === "win32" ? "请选择 Wi-Fi 连接或蓝牙配网。" : "蓝牙未连接");
       assert.equal(action().hidden, true);
       bar.fire(action(), "click");
       assert.deepEqual(menuCommands(), ["remote-voice"]);
@@ -149,9 +149,9 @@ for (const implementation of ["typescript", "rust-init-script"]) {
   const robotA = { id: "nearby-a", name: "Bumi A" };
   const robotB = { id: "nearby-b", name: "Bumi B" };
 
-  async function openRobotPopover(handleConnection) {
+  async function openRobotPopover(handleConnection, platform = "darwin") {
     const status = { access: "granted", xiaomiRemoteConnected: true, bumiConnected: false };
-    const bar = renderer(implementation, "darwin", false, false, {
+    const bar = renderer(implementation, platform, false, false, {
       classroomToolbar: true,
       invoke(command, args) {
         if (command === "desktop_classroom_device_status") return Promise.resolve(status);
@@ -174,6 +174,19 @@ for (const implementation of ["typescript", "rust-init-script"]) {
       connectionCalls: () => bar.calls.filter(call => call.command === "desktop_bumi_connection").map(call => call.args),
       menuCalls: () => bar.calls.filter(call => call.command === "desktop_run_menu_command").map(call => call.args),
     };
+  }
+
+  for (const platform of ["win32", "windows"]) {
+    test(`${implementation} ${platform}: Connect Robot opens Wi-Fi setup`, async () => {
+      const { bar, trigger, connect, connectionCalls, menuCalls } = await openRobotPopover(
+        () => assert.fail("Windows toolbar started a direct BLE operation"), platform,
+      );
+      bar.fire(connect, "click");
+      await flush();
+      assert.deepEqual(connectionCalls(), []);
+      assert.deepEqual(menuCalls(), [{ id: "bumi-control", connectDevice: token }]);
+      assert.equal(trigger.getAttribute("aria-expanded"), "false");
+    });
   }
 
   test(`${implementation}: a single Bumi connects and updates its popover without opening the console`, async () => {

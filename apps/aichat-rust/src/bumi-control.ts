@@ -17,6 +17,8 @@ import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, 
 import { MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
 
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
+const preferWifi = /^Win/i.test(globalThis.navigator?.platform ?? "");
+const disconnectedHint = preferWifi ? "可通过蓝牙配网后使用 Wi-Fi，或选择蓝牙直连。" : connectionHint;
 const volume = document.getElementById("volume") as HTMLInputElement;
 const speech = document.getElementById("speech-text") as HTMLInputElement;
 const teachName = document.getElementById("teach-name") as HTMLInputElement;
@@ -43,7 +45,7 @@ let stickKey: string | null = null;
 let desiredMotion = zeroMotion();
 let sentMotion = zeroMotion();
 let motionRemote: RemoteSession | undefined;
-let operation = connectionHint;
+let operation = disconnectedHint;
 let error = "";
 const TEACH_MAX_SECONDS = 60;
 let teachTimer: number | undefined;
@@ -506,7 +508,7 @@ function render() {
   const isTeaching = teaching();
   const teachBusy = isTeaching || namingTeach;
   renderConnectionPanel(picker, snapshot, {
-    pending, connecting: connection.connecting(), disconnecting, moving: isMoving, teaching: isTeaching,
+    preferWifi, pending, connecting: connection.connecting(), disconnecting, moving: isMoving, teaching: isTeaching,
   });
   wifi.render();
   chatHandoff.refresh(connected && !disconnecting && snapshot.sceneVisionVersion === 1);
@@ -1375,7 +1377,7 @@ async function request(request: Request, success = "", activity = "", confirming
     }
     if (request.operation === "status") {
       if (snapshot.listening) await bluetoothLog.register();
-      operation = snapshot.connected ? "已读取机器人连接状态。" : connectionHint;
+      operation = snapshot.connected ? "已读取机器人连接状态。" : disconnectedHint;
     } else {
       operation = success || (request.operation === "disconnect" ? "已断开连接。" : "状态已更新。");
     }
@@ -2026,4 +2028,6 @@ window.addEventListener("pagehide", () => {
 });
 audio.initialize();
 wifi.initialize();
+button("connect").addEventListener("click", preferWifi ? wifi.openSetup : connection.connectRobot);
+button("connect-ble").addEventListener("click", connection.connectRobot);
 connection.initialize();

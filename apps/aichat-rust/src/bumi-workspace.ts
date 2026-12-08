@@ -199,15 +199,16 @@ function renderDevices(picker: HTMLSelectElement, devices: Device[]) {
 }
 
 export function renderConnectionPanel(picker: HTMLSelectElement, snapshot: Snapshot, {
-  pending, connecting, disconnecting, moving, teaching,
+  preferWifi, pending, connecting, disconnecting, moving, teaching,
 }: {
-  pending: boolean; connecting: boolean; disconnecting: boolean;
+  preferWifi: boolean; pending: boolean; connecting: boolean; disconnecting: boolean;
   moving: boolean; teaching: boolean;
 }) {
   renderDevices(picker, snapshot.devices);
   const device = snapshot.connected;
   const connected = device !== null;
   const unavailable = !snapshot.available;
+  const wifiSupported = snapshot.wifiControlVersion === 1;
   const connectionState = document.getElementById("connection-state")!;
   const onlineDevices = connected ? [] : snapshot.wifiDevices ?? [];
   const online = onlineDevices.length > 0;
@@ -219,14 +220,23 @@ export function renderConnectionPanel(picker: HTMLSelectElement, snapshot: Snaps
   text("connection-state", bluetoothLabel);
   text("device-help", device ? `② ${linkKind} 已连接：${device.name || "Bumi"}。③ 请选择步态，等窗口确认对应步态和状态码后再移动。`
     : online ? `已通过 UDP 9090 自动发现 ${onlineDevices[0].name}（${onlineDevices[0].perceptionIp}）${onlineDevices.length > 1 ? ` 等 ${onlineDevices.length} 台机器人` : ""}。可在下方选择并连接；历史目标将自动重连。`
-    : "① 按随机说明书或厂商说明开机，放在平坦地面并退出手机 App 的连接。② 点“连接机器人”，搜索名称以 NTX 开头的设备，或在下方通过蓝牙配网 / 局域网 Wi-Fi 连接。③ 连接后选择步态，等窗口确认才能移动。");
+    : "① 按随机说明书或厂商说明开机，放在平坦地面并退出手机 App 的连接。② "
+      + (preferWifi
+        ? wifiSupported ? "点“连接机器人”打开 Wi-Fi 配网，或点“蓝牙直连”搜索附近设备。" : "当前无法使用 Wi-Fi 配网，可点“蓝牙直连”搜索附近设备。"
+        : "点“连接机器人”，搜索名称以 NTX 开头的蓝牙设备。")
+      + "③ 连接后选择步态，等窗口确认才能移动。");
   const showChoice = !connected && !pending && snapshot.devices.length > 1;
   document.getElementById("device-choice")!.hidden = !showChoice;
   picker.disabled = !showChoice || unavailable;
-  button("connect").disabled = pending || unavailable || (showChoice && !picker.value);
+  const connectionLocked = pending || unavailable || disconnecting;
+  const bleDisabled = connectionLocked || (showChoice && !picker.value);
+  button("connect").disabled = preferWifi ? connectionLocked || !wifiSupported : bleDisabled;
   button("connect").hidden = connected;
+  button("connect-ble").disabled = bleDisabled;
+  button("connect-ble").hidden = connected || !preferWifi;
   button("cancel-connect").hidden = !connecting;
-  text("connect", pending && !connected ? "请稍候…" : showChoice ? "连接所选机器人" : "连接机器人");
+  text("connect", pending && !connected ? "请稍候…" : showChoice && !preferWifi ? "连接所选机器人" : "连接机器人");
+  text("connect-ble", showChoice ? "蓝牙连接所选机器人" : "蓝牙直连");
   button("rescan").hidden = !showChoice;
   button("rescan").disabled = pending || unavailable;
   button("disconnect").hidden = !connected;

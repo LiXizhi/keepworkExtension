@@ -4,4 +4,5 @@ export function mountClassroomToolbar(options: {
   shadow: ShadowRoot;
   invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
   bluetoothSupported: boolean;
+  preferRobotWifi?: boolean;
 }): (english: boolean) => void;

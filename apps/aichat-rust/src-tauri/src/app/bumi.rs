@@ -1,4 +1,4 @@
-use super::events::{device_connection_on_load, request_device_connection};
+use super::events::{device_connection_on_load, request_device_connection, DEVICE_CONNECT_EVENT};
 use super::main_window::run_on_window_thread;
 use super::state::AppCore;
 use crate::remote_voice::buttons::TeachAction;
@@ -41,6 +41,11 @@ mod wifi_history;
 mod wifi_protocol;
 
 const LABEL: &str = "bumi-control";
+const CONNECT_EVENT: &str = if cfg!(windows) {
+    "aichat:bumi-wifi-connect"
+} else {
+    DEVICE_CONNECT_EVENT
+};
 const PAGE: &str = "bumi-control.html";
 #[cfg(not(any(target_os = "macos", windows)))]
 const UNSUPPORTED: &str = "Bumi 蓝牙控制需要 macOS 或 Windows 桌面版。";
@@ -113,6 +118,7 @@ pub(super) enum Request {
         attempt_id: Option<String>,
     },
     WifiInfo,
+    OpenHotspotSettings,
     WifiScan {
         #[serde(rename = "timeoutSecs", default)]
         timeout_secs: Option<u8>,
@@ -769,7 +775,7 @@ fn open_on_window_thread(
             window.set_focus()?;
         }
         if connect_device {
-            request_device_connection(&window)?;
+            request_device_connection(&window, CONNECT_EVENT)?;
         }
         return Ok(window);
     }
@@ -823,7 +829,11 @@ fn open_on_window_thread(
             allowed
         })
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-        .on_page_load(device_connection_on_load(connect_device, trusted_page))
+        .on_page_load(device_connection_on_load(
+            connect_device,
+            trusted_page,
+            CONNECT_EVENT,
+        ))
         .build();
     match window {
         Ok(window) => {

@@ -33,6 +33,7 @@ class Control extends EventTarget {
     setTimeout(() => this.fire("close"), 0);
   }
   focus() {}
+  scrollIntoView() {}
   setAttribute(name, value) { this[name] = value; }
   setPointerCapture(id) { this.captured = id; }
   hasPointerCapture(id) { return this.captured === id; }
@@ -62,7 +63,7 @@ async function renderer(t, {
   scanDevices = null, beforeStatus = () => {}, beforeScan = () => {}, beforeConnect = () => {},
   remote = false, robotStatus = null, connectSnapshot, beforeCapture = () => {}, beforeCaptureStop = () => {}, readBattery = () => 83,
   readVoiceModeStatus = mode => mode === "walk" ? 2 : 3,
-  readTeachList = actions => actions, classroom,
+  readTeachList = actions => actions, classroom, platform,
 } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   const ids = new Map();
@@ -347,7 +348,7 @@ async function renderer(t, {
     }
     return result;
   }
-  const context = vm.createContext({ exports: {}, document, window, navigator: media, Date, TextEncoder, Image: window.Image, setTimeout, clearTimeout,
+  const context = vm.createContext({ exports: {}, document, window, navigator: { ...media, platform }, Date, TextEncoder, Image: window.Image, setTimeout, clearTimeout,
     require(name) {
       if (name === "@tauri-apps/api/event") return { listen };
       if (classroomModules[name]) { const m = {}; classroomModules[name].runInContext(context)(m); return m; }
@@ -1755,6 +1756,72 @@ test("the titlebar connection request waits for status and uses the existing sin
   assert.match(ui.document.getElementById("operation").textContent, /电量和状态已更新/);
   await ui.tick(80_000);
   assert.equal(ui.calls.filter(call => call === "scan").length, 1);
+});
+
+test("the Windows panel primary button opens Wi-Fi setup even with multiple BLE devices", async t => {
+  const devices = [
+    { id: "first-bumi", name: "Bumi 1", rssi: -40 },
+    { id: "second-bumi", name: "Bumi 2", rssi: -50 },
+  ];
+  const ui = await renderer(t, {
+    platform: "Win32",
+    initial: { connected: null, devices, wifiControlVersion: 1 },
+  });
+  const panel = ui.document.getElementById("wifi-panel");
+  assert.equal(panel.open, false);
+  assert.equal(ui.document.getElementById("connect").disabled, false);
+  ui.document.getElementById("connect").click();
+  await settle();
+  assert.equal(panel.open, true);
+  assert.deepEqual(ui.calls, ["status"]);
+});
+
+test("the Windows secondary BLE button still connects directly", async t => {
+  const ui = await renderer(t, {
+    platform: "Win32",
+    initial: { connected: null, devices: [], wifiControlVersion: 1 },
+    scanDevices: [{ id: "only-bumi", name: "Bumi", rssi: -40 }],
+  });
+  assert.equal(ui.document.getElementById("connect-ble").hidden, false);
+  ui.document.getElementById("connect-ble").click();
+  await settle();
+  assert.deepEqual(ui.calls.filter(call => call === "scan" || call.startsWith("connect:")), ["scan", "connect:only-bumi"]);
+  assert.equal(ui.document.getElementById("wifi-panel").open, false);
+});
+
+test("the macOS panel primary button uses BLE even with Wi-Fi support", async t => {
+  const ui = await renderer(t, {
+    platform: "MacIntel",
+    initial: { connected: null, devices: [], wifiControlVersion: 1 },
+    scanDevices: [{ id: "only-bumi", name: "Bumi", rssi: -40 }],
+  });
+  assert.equal(ui.document.getElementById("connect-ble").hidden, true);
+  ui.document.getElementById("connect").click();
+  await settle();
+  assert.deepEqual(ui.calls.filter(call => call === "scan" || call.startsWith("connect:")), ["scan", "connect:only-bumi"]);
+  assert.equal(ui.document.getElementById("wifi-panel").open, false);
+});
+
+test("the Windows titlebar request opens Wi-Fi setup when support is known", async t => {
+  let finishStatus;
+  const status = new Promise(resolve => { finishStatus = resolve; });
+  const ui = await renderer(t, {
+    initial: { connected: null, devices: [], wifiControlVersion: 1 },
+    beforeStatus: () => status,
+  });
+  const panel = ui.document.getElementById("wifi-panel");
+  ui.window.fire("aichat:bumi-wifi-connect");
+  assert.equal(panel.hidden, true);
+  assert.equal(panel.open, false);
+  finishStatus();
+  await settle();
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.open, true);
+  assert.deepEqual(ui.calls, ["status"]);
+
+  panel.open = false;
+  ui.window.fire("aichat:bumi-wifi-connect");
+  assert.equal(panel.open, true);
 });
 
 test("a toolbar connection starts RC003 in the hidden console", async t => {

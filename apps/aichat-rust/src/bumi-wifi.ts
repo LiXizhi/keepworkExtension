@@ -81,10 +81,12 @@ export function createBumiWifi(options: WifiControllerOptions) {
 
   const panel = document.getElementById("wifi-panel") as HTMLDetailsElement;
   const ssidInput = document.getElementById("wifi-ssid") as HTMLInputElement;
-  const networkPicker = document.getElementById("wifi-network-picker") as HTMLSelectElement;
-  const networkChoice = document.getElementById("wifi-network-choice")!;
+  const networkPicker = document.getElementById("wifi-network-picker") as HTMLUListElement;
+  const networkChoice = document.getElementById("wifi-network-choice") as HTMLDetailsElement;
   const networkStatus = document.getElementById("wifi-network-status")!;
   const passwordInput = document.getElementById("wifi-password") as HTMLInputElement;
+  const togglePassword = button("wifi-toggle-password");
+  const editHotspotPassword = document.getElementById("wifi-edit-hotspot-password") as HTMLButtonElement;
   const encryptInput = document.getElementById("wifi-use-encryption") as HTMLInputElement;
   const ipInput = document.getElementById("wifi-ip") as HTMLInputElement;
   const wifiPicker = document.getElementById("wifi-device-picker") as HTMLSelectElement;
@@ -94,6 +96,16 @@ export function createBumiWifi(options: WifiControllerOptions) {
   const historyDeleteBtn = document.getElementById("wifi-history-delete") as HTMLButtonElement | null;
   const bandHint = document.getElementById("wifi-band-hint");
   const openCameraBtn = document.getElementById("wifi-open-camera") as HTMLButtonElement | null;
+
+  function setPasswordRevealed(revealed: boolean): void {
+    passwordInput.type = revealed ? "text" : "password";
+    togglePassword.setAttribute("aria-pressed", String(revealed));
+  }
+
+  function setPassword(value: string): void {
+    if (passwordInput.value !== value) setPasswordRevealed(false);
+    passwordInput.value = value;
+  }
 
   let nextAttempt = 0;
   let activeAttemptId: string | null = null;
@@ -108,6 +120,7 @@ export function createBumiWifi(options: WifiControllerOptions) {
   let autoActive = false;
   let autoError = "";
   let preparedConnectionId: string | null = null;
+  let setupRequested = false;
   let robotCamera: RobotCameraChoice | null = null;
   const host = window as Window & {
     __keepworkRobotCamera?: { current: () => RobotCameraChoice | null; open: typeof openRobotCamera };
@@ -228,18 +241,20 @@ export function createBumiWifi(options: WifiControllerOptions) {
     ssidTouched = touched;
     const matched = findSavedCredential(ssid);
     if (matched) {
-      passwordInput.value = matched.password;
+      setPassword(matched.password);
       encryptInput.checked = matched.useEncryption;
       passwordTouched = false;
     } else if (changedNetwork) {
-      passwordInput.value = "";
+      setPassword("");
       encryptInput.checked = encryptInput.defaultChecked;
       passwordTouched = false;
     }
   }
 
   async function scanNetworks() {
+    if (scanningNetworks || ssidInput.disabled) return;
     scanningNetworks = true;
+    networkPicker.replaceChildren();
     networkStatus.hidden = false;
     networkStatus.textContent = "正在扫描附近 Wi-Fi…";
     render();
@@ -258,9 +273,22 @@ export function createBumiWifi(options: WifiControllerOptions) {
     for (const { ssid } of networks) {
       if (!options.has(ssid)) options.set(ssid, ssid);
     }
-    networkPicker.replaceChildren(new Option("选择 Wi-Fi", ""));
-    for (const [ssid, label] of options) networkPicker.add(new Option(label, ssid));
-    networkChoice.hidden = !options.size;
+    for (const [ssid, label] of options) {
+      const row = document.createElement("li");
+      const selectNetwork = document.createElement("button");
+      selectNetwork.type = "button";
+      selectNetwork.className = "secondary";
+      selectNetwork.textContent = label;
+      selectNetwork.addEventListener("click", () => {
+        if (ssidInput.disabled) return;
+        setSsid(ssid, true);
+        networkChoice.open = false;
+        ssidInput.focus();
+        render();
+      });
+      row.append(selectNetwork);
+      networkPicker.append(row);
+    }
     networkStatus.hidden = !networkStatus.textContent;
     scanningNetworks = false;
     render();
@@ -268,7 +296,7 @@ export function createBumiWifi(options: WifiControllerOptions) {
 
   function applySavedCredential(entry: SavedWifiCredential, announce = false) {
     ssidInput.value = entry.ssid;
-    passwordInput.value = entry.password;
+    setPassword(entry.password);
     encryptInput.checked = entry.useEncryption;
     ssidTouched = true;
     passwordTouched = true;
@@ -333,6 +361,11 @@ export function createBumiWifi(options: WifiControllerOptions) {
     const supported = state.snapshot.wifiControlVersion === 1;
     panel.hidden = !supported;
     if (!supported) return;
+    if (setupRequested) {
+      setupRequested = false;
+      panel.open = true;
+      panel.scrollIntoView({ block: "nearest" });
+    }
     renderDiscoveryStatus();
     const credentials = savedCredentials();
     if (!ssidTouched && !passwordTouched) {
@@ -342,7 +375,7 @@ export function createBumiWifi(options: WifiControllerOptions) {
     if (!passwordTouched && !passwordInput.value && ssidInput.value.trim()) {
       const matched = findSavedCredential(ssidInput.value);
       if (matched) {
-        passwordInput.value = matched.password;
+        setPassword(matched.password);
         encryptInput.checked = matched.useEncryption;
       }
     }
@@ -356,6 +389,7 @@ export function createBumiWifi(options: WifiControllerOptions) {
     } else {
       text("wifi-current-info", "可扫描附近 Wi-Fi 或手动输入名称。");
     }
+    editHotspotPassword.hidden = !(info?.isHotspot && info.ssid === ssidInput.value.trim());
 
     const connected = state.snapshot.connected !== null;
     const wifiConnected = connected && state.snapshot.transport === "wifi";
@@ -372,12 +406,12 @@ export function createBumiWifi(options: WifiControllerOptions) {
 
     ssidInput.disabled = locked;
     passwordInput.disabled = locked;
+    togglePassword.disabled = locked;
     encryptInput.disabled = locked;
     ipInput.disabled = locked;
     wifiPicker.disabled = locked;
-    networkPicker.value = Array.from(networkPicker.options).some(option => option.value === ssidInput.value)
-      ? ssidInput.value : "";
-    networkPicker.disabled = locked || scanningNetworks;
+    networkChoice.inert = locked;
+    if (locked) networkChoice.open = false;
     button("wifi-scan-networks").disabled = locked || scanningNetworks;
     button("wifi-refresh-info").disabled = locked;
     button("wifi-provision").disabled = locked || !ssidInput.value.trim();
@@ -508,7 +542,13 @@ export function createBumiWifi(options: WifiControllerOptions) {
     }
   }
 
+  function openSetup() {
+    setupRequested = true;
+    renderPanel();
+  }
+
   function initialize() {
+    window.addEventListener("aichat:bumi-wifi-connect", openSetup);
     void listen<WifiDiscoveryEvent>("bumi:wifi-discovery", event => {
       discovery = event.payload;
       acceptSnapshot({ ...state.snapshot, wifiDevices: event.payload.devices });
@@ -538,13 +578,22 @@ export function createBumiWifi(options: WifiControllerOptions) {
       ssidTouched = true;
       const matched = findSavedCredential(ssidInput.value);
       if (matched && !passwordTouched) {
-        passwordInput.value = matched.password;
+        setPassword(matched.password);
         encryptInput.checked = matched.useEncryption;
       }
       render();
     });
     passwordInput.addEventListener("input", () => {
       passwordTouched = true;
+    });
+    togglePassword.addEventListener("click", () => {
+      setPasswordRevealed(passwordInput.type === "password");
+    });
+    editHotspotPassword.addEventListener("click", () => {
+      void invoke("bumi_control", { request: { operation: "openHotspotSettings" } }).catch(cause => {
+        state.error = String(cause);
+        render();
+      });
     });
     historyPicker?.addEventListener("change", () => {
       const selected = findSavedCredential(historyPicker.value);
@@ -563,7 +612,7 @@ export function createBumiWifi(options: WifiControllerOptions) {
       ).then(() => {
         if (state.error) return;
         if (ssidInput.value.trim() === ssid) {
-          passwordInput.value = "";
+          setPassword("");
           passwordTouched = false;
         }
         setStatus(`已删除历史 Wi-Fi「${ssid}」的凭据。`);
@@ -576,16 +625,24 @@ export function createBumiWifi(options: WifiControllerOptions) {
       render();
     });
     const refreshOpenPanel = () => {
-      if (panel.open && !panel.hidden && !state.leaving && !state.pending && !state.disconnecting) {
+      if (panel.open && !panel.hidden && !networkChoice.open && !state.leaving && !state.pending && !state.disconnecting) {
         void request({ operation: "wifiInfo" }, "", "正在读取本机 Wi-Fi…");
       }
     };
-    panel.addEventListener("toggle", refreshOpenPanel);
+    panel.addEventListener("toggle", () => {
+      if (!panel.open) setPasswordRevealed(false);
+      refreshOpenPanel();
+    });
     window.addEventListener("focus", refreshOpenPanel);
     button("wifi-scan-networks").addEventListener("click", () => void scanNetworks());
-    networkPicker.addEventListener("change", () => {
-      if (networkPicker.value) setSsid(networkPicker.value, true);
-      render();
+    networkChoice.addEventListener("toggle", () => {
+      if (networkChoice.open) void scanNetworks();
+    });
+    networkChoice.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || !networkChoice.open) return;
+      event.stopPropagation();
+      networkChoice.open = false;
+      networkChoice.querySelector("summary")?.focus();
     });
     button("wifi-refresh-info").addEventListener("click", () => {
       void request({ operation: "wifiInfo" }, "已读取本机 Wi-Fi 信息。", "正在读取本机 Wi-Fi 信息…")
@@ -656,6 +713,7 @@ export function createBumiWifi(options: WifiControllerOptions) {
 
   return {
     initialize,
+    openSetup,
     render: renderPanel,
     cancel,
     syncConnection,

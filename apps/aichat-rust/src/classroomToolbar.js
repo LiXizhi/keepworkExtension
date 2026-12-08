@@ -1,5 +1,5 @@
 // Shared by the bundled fallback page and the Rust main-frame init script.
-export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSupported, deviceConnectToken = "" }) {
+export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSupported, preferRobotWifi = false, deviceConnectToken = "" }) {
   const style = document.createElement("style");
   style.textContent = `
     .classroom-tools { display: flex; flex: none; align-items: center; gap: 10px; margin-inline-end: 12px; }
@@ -246,7 +246,11 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     if (!robot) setDeviceChoices(remote?.devices || []);
     const choosing = state !== "checking" && devicePicker.children.length > 1 &&
       (robot ? state === "disconnected" : remote?.state === "select");
-    let connectionLabel = bluetoothLabels[state];
+    let connectionLabel = robot && preferRobotWifi && state === "disconnected"
+      ? ["请选择 Wi-Fi 连接或蓝牙配网。", "Connect over Wi-Fi or set up Wi-Fi via Bluetooth."]
+      : robot && preferRobotWifi && state === "connected"
+        ? ["机器人已连接", "Robot connected"]
+        : bluetoothLabels[state];
     if (robot && robotOperation === "scan") {
       connectionLabel = ["正在搜索附近的 Bumi，每轮约 20 秒。未发现时会再搜一轮。如系统提示，请允许蓝牙访问。", "Searching for nearby Bumi robots. Each scan takes about 20 seconds. If none are found, a second scan runs. Allow Bluetooth access if prompted."];
     } else if (robot && robotOperation === "connect") {
@@ -315,7 +319,10 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     panelOpenFailed = false;
     render();
     try {
-      await invoke("desktop_run_menu_command", { id: device.command });
+      await invoke("desktop_run_menu_command", {
+        id: device.command,
+        ...(button === panelConnect && { connectDevice: deviceConnectToken }),
+      });
       if (selected === device) closePanel();
     } catch {
       if (selected === device) panelOpenFailed = true;
@@ -398,7 +405,10 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
   devicePicker.addEventListener("change", render);
   panelAction.addEventListener("click", () => void runDeviceAction(panelAction));
   panelConnect.addEventListener("click", () => {
-    if (selected?.key === "bumiConnected") void connectRobot();
+    if (selected?.key === "bumiConnected") {
+      if (preferRobotWifi) void runDeviceAction(panelConnect);
+      else void connectRobot();
+    }
     else void connectRemote();
   });
   panelSettings.addEventListener("click", () => void runDeviceAction(panelSettings));

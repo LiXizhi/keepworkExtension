@@ -193,6 +193,7 @@ impl Bluetooth {
                 self.wifi_info = Some(wifi::current_wifi_info());
                 self.ensure_wifi_credentials_loaded(app);
             }
+            Request::OpenHotspotSettings => wifi::open_hotspot_settings()?,
             Request::DeleteWifiCredential { ssid } => {
                 let path = wifi_history::store_path(app);
                 self.wifi_credentials = wifi_history::delete(&path, &ssid)?;

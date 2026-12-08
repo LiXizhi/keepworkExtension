@@ -1,5 +1,5 @@
 //! Only the local settings window can start/stop native cloud dictation.
-use super::events::{device_connection_on_load, request_device_connection};
+use super::events::{device_connection_on_load, request_device_connection, DEVICE_CONNECT_EVENT};
 use super::state::AppCore;
 use crate::remote_voice::{
     recording_window_changed, recording_window_current, BackRoute, RecordingFocus, RecordingWindow,
@@ -677,7 +677,8 @@ pub(super) fn open_remote_voice_window(
         let _ = window.show();
         let _ = window.set_focus();
         if connect_device {
-            request_device_connection(&window).map_err(|error| error.to_string())?;
+            request_device_connection(&window, DEVICE_CONNECT_EVENT)
+                .map_err(|error| error.to_string())?;
         }
         return Ok(());
     }
@@ -772,6 +773,7 @@ fn build_voice_settings(
     .on_page_load(device_connection_on_load(
         connect_device,
         trusted_voice_settings,
+        DEVICE_CONNECT_EVENT,
     ))
     .build()?;
     #[cfg(windows)]

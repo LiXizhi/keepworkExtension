@@ -55,6 +55,33 @@ fn preferred_wifi_info(
 }
 
 #[cfg(windows)]
+pub(super) fn open_hotspot_settings() -> Result<(), String> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let uri: Vec<u16> = "ms-settings:network-mobilehotspot\0".encode_utf16().collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            uri.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(format!("无法打开 Windows 移动热点设置（错误 {result}）。"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn open_hotspot_settings() -> Result<(), String> {
+    Err("此功能仅支持 Windows 移动热点。".into())
+}
+
+#[cfg(windows)]
 fn shared_hotspot_info() -> Option<CurrentWifiInfo> {
     use windows::Networking::{
         Connectivity::{ConnectionProfile, NetworkInformation},

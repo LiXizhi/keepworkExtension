@@ -206,12 +206,63 @@ select {
   gap: 8px;
 }
 .wifi-panel label input, .wifi-panel label select { margin-top: 4px; }
-.wifi-panel label input:not([type="checkbox"]) {
+.wifi-panel label input:not([type="checkbox"]),
+.wifi-ssid-row > input,
+.wifi-password-row > input {
   width: 100%;
   padding: 7px 10px;
   border: 1px solid var(--border-input);
   color: inherit;
   background: var(--surface);
+}
+.wifi-ssid-row,
+.wifi-password-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.wifi-ssid-row > input,
+.wifi-password-row > input { min-width: 0; }
+#wifi-password::-ms-reveal { display: none; }
+#wifi-toggle-password {
+  flex: none;
+  padding-inline: 8px;
+}
+#wifi-toggle-password svg { display: block; }
+#wifi-toggle-password[aria-pressed="false"] .wifi-password-eye-slash { display: none; }
+#wifi-edit-hotspot-password { flex: none; }
+#wifi-network-choice { flex: none; }
+#wifi-network-choice > summary {
+  padding: 7px 8px;
+  border: 1px solid var(--border-input);
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.wifi-network-menu {
+  position: absolute;
+  /* Keep the open menu above the sticky section shortcuts. */
+  z-index: 5;
+  inset-inline-end: 0;
+  width: min(260px, 100%);
+  padding: 8px;
+  border: 1px solid var(--border-input);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.wifi-network-menu ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 180px;
+  overflow: auto;
+}
+.wifi-network-menu li button {
+  width: 100%;
+  padding: 5px 8px;
+  text-align: start;
+  overflow-wrap: anywhere;
 }
 .wifi-encrypt-option { font-weight: 400; font-size: 12px; color: var(--text-muted); }
 .wifi-lan-row { display: grid; gap: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }

@@ -306,6 +306,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   const mountChrome = () => {{
     if (document.getElementById("keepwork-desktop-titlebar")) return;
     const isMac = bootstrap.platform === "darwin" || bootstrap.platform === "macos";
+    const isWindows = ["win32", "windows"].includes(bootstrap.platform);
     const host = document.createElement("div");
     host.id = "keepwork-desktop-titlebar";
     if (isMac) {{
@@ -456,7 +457,7 @@ pub fn build_main_window_init_script_with_launch_capability(
 
     // Keep both button groups in flow inside the shadow root. Page styles can reset host padding.
     const onLanguage = bootstrap.classroomToolbar ? mountClassroomToolbar({{
-      host, right, shadow, invoke, bluetoothSupported: isMac || ["win32", "windows"].includes(bootstrap.platform),
+      host, right, shadow, invoke, bluetoothSupported: isMac || isWindows, preferRobotWifi: isWindows,
       deviceConnectToken: launchCapability,
     }}) : undefined;
 

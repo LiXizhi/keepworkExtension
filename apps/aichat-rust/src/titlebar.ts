@@ -176,6 +176,7 @@ export function mountDesktopTitlebar(options: {
   if (document.getElementById("keepwork-desktop-titlebar")) return;
 
   const isMac = options.platform === "darwin" || options.platform === "macos";
+  const isWindows = ["win32", "windows"].includes(options.platform);
   const host = document.createElement("div");
   host.id = "keepwork-desktop-titlebar";
   if (isMac) {
@@ -244,7 +245,7 @@ export function mountDesktopTitlebar(options: {
 
   // Keep both button groups in flow inside the shadow root. Page styles can reset host padding.
   const onLanguage = options.classroomToolbar ? mountClassroomToolbar({
-    host, right, shadow, invoke, bluetoothSupported: isMac || ["win32", "windows"].includes(options.platform),
+    host, right, shadow, invoke, bluetoothSupported: isMac || isWindows, preferRobotWifi: isWindows,
   }) : undefined;
 
   // Frameless Windows/Linux windows have no native caption buttons.

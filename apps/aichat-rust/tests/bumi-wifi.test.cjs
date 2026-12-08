@@ -100,8 +100,14 @@ test("Bumi control UI exposes capability-gated Wi-Fi provisioning and LAN connec
   assert.ok(wifiTs.includes("state.snapshot.wifiHistoryVersion === 1"));
   assert.ok(wifiTs.includes('operation: "deleteWifiCredential"'));
   assert.ok(wifiTs.includes('operation: "scanWifi"'));
-  assert.ok(wifiTs.includes('setSsid(networkPicker.value, true)'));
+  assert.match(html, /class="wifi-ssid-row">\s*<input id="wifi-ssid"[^>]*>\s*<details id="wifi-network-choice">/);
+  assert.match(wifiTs, /networkChoice.addEventListener\("toggle", \(\) => \{\s*if \(networkChoice.open\) void scanNetworks\(\);/);
+  assert.ok(wifiTs.includes('setSsid(ssid, true)'));
   assert.ok(wifiTs.includes('info.isHotspot ? "本机热点 Wi-Fi" : "当前电脑 Wi-Fi"'));
+  assert.match(html, /id="wifi-edit-hotspot-password" type="button" hidden>修改密码/);
+  assert.ok(wifiTs.includes("editHotspotPassword.hidden = !(info?.isHotspot && info.ssid === ssidInput.value.trim())"));
+  assert.ok(wifiTs.includes('operation: "openHotspotSettings"'));
+  assert.ok(read("src-tauri/src/app/bumi/wifi.rs").includes("ms-settings:network-mobilehotspot"));
   assert.ok(historyRs.includes("bumi-wifi-credentials.json"));
   assert.ok(historyRs.includes("atomic_json_write"));
   assert.doesNotMatch(wifiTs, /localStorage|writeFile|innerHTML/);

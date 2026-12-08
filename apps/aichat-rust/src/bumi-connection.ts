@@ -224,7 +224,6 @@ export function createBumiConnection(options: ConnectionOptions) {
       }
       render();
     });
-    button("connect").addEventListener("click", () => { void connectRobot(); });
     button("cancel-connect").addEventListener("click", () => { void cancelConnection(); });
     button("rescan").addEventListener("click", () => { void rescanRobots(); });
     const initialStatus = request({ operation: "status" }).then(() => onStatus?.()).then(tryAutomaticRemote);
@@ -243,7 +242,7 @@ export function createBumiConnection(options: ConnectionOptions) {
   }
 
   return {
-    initialize, connecting: () => connectionAttempt !== null,
+    initialize, connectRobot, connecting: () => connectionAttempt !== null,
     handleVoiceCommand, cancel: cancelConnection,
   };
 }
