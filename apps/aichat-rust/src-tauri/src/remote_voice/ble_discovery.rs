@@ -5,6 +5,17 @@ use btleplug::platform::{Peripheral, PeripheralId};
 #[cfg(target_os = "macos")]
 use uuid::Uuid;
 
+// On Windows btleplug emits these two events from the advertisement watcher.
+// Its peripheral list also contains explicitly added and previously seen devices.
+#[cfg(target_os = "windows")]
+pub(super) fn advertised_device(event: btleplug::api::CentralEvent) -> Option<PeripheralId> {
+    use btleplug::api::CentralEvent::{DeviceDiscovered, DeviceUpdated};
+    match event {
+        DeviceDiscovered(id) | DeviceUpdated(id) => Some(id),
+        _ => None,
+    }
+}
+
 pub(super) fn requested_id(device: &str) -> Result<PeripheralId, Failure> {
     #[cfg(target_os = "macos")]
     {

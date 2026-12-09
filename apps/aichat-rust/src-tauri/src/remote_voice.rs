@@ -1047,12 +1047,17 @@ impl RemoteVoice {
             return;
         }
         inner.snapshot.devices = devices;
-        inner.snapshot.state = "waiting-selection".into();
-        inner.snapshot.error = if inner.snapshot.devices.is_empty() {
-            "未找到可选择的遥控器，请先配对并按键唤醒，再刷新设备。".into()
+        if cfg!(target_os = "windows") && inner.snapshot.devices.is_empty() {
+            inner.snapshot.state = "waiting-pairing-mode".into();
+            inner.snapshot.error = "同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式。".into();
         } else {
-            String::new()
-        };
+            inner.snapshot.state = "waiting-selection".into();
+            inner.snapshot.error = if inner.snapshot.devices.is_empty() {
+                "未找到可选择的遥控器，请先配对并按键唤醒，再刷新设备。".into()
+            } else {
+                String::new()
+            };
+        }
     }
 
     fn power_changed(&self, sleeping: bool) {
@@ -1691,7 +1696,12 @@ impl RemoteVoice {
                 inner.automatic.block();
                 inner.snapshot.state = "error".into();
                 inner.snapshot.error = error;
-            } else if !cancelled && inner.snapshot.state == "waiting-selection" {
+            } else if !cancelled
+                && matches!(
+                    inner.snapshot.state.as_str(),
+                    "waiting-selection" | "waiting-pairing-mode"
+                )
+            {
                 inner.automatic.block();
             } else {
                 inner.snapshot.state = "stopped".into();

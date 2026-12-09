@@ -242,6 +242,35 @@ fn ambiguous_inventory_offers_choices_without_input_or_persisting_a_default() {
 }
 
 #[test]
+fn completed_empty_discovery_offers_manual_pairing_only_on_windows() {
+    let profile = auto_profile("empty-discovery");
+    let voice = RemoteVoice::new(&profile);
+    let (cancel, _receiver) = watch::channel(false);
+    {
+        let mut inner = voice.inner.lock().unwrap();
+        inner.generation = 1;
+        inner.cancel = Some(cancel);
+        inner.snapshot.running = true;
+    }
+    voice.offer_devices(1, Vec::new());
+    voice.finish(1, None);
+    let snapshot = voice.snapshot();
+    assert!(!snapshot.running);
+    assert!(snapshot.devices.is_empty());
+    assert!(snapshot.config.device.is_empty());
+    assert_eq!(
+        snapshot.state,
+        if cfg!(target_os = "windows") {
+            "waiting-pairing-mode"
+        } else {
+            "waiting-selection"
+        }
+    );
+    drop(voice);
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
 fn discovery_cleanup_preserves_choices_but_stop_and_new_generations_revoke_late_results() {
     for stop in [false, true] {
         let profile = auto_profile("selection-cleanup");
