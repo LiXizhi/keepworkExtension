@@ -209,6 +209,7 @@ class RemoteVoiceController {
     std::wstring status = L"状态：";
     if (state == "waiting-paired") status += L"等待系统已配对的小米遥控器";
     else if (state == "waiting-selection") status += L"请选择要使用的遥控器；未找到时请唤醒后刷新";
+    else if (state == "waiting-pairing-mode") status += L"暂未发现遥控器";
     else if (state == "preparing-microphone") status += L"正在准备麦克风，请保持按住语音键";
     else if (state == "no-audio") status += L"未收到音频，请重新按住语音键";
     else if (state == "scanning" || state == "connecting") status += L"正在连接遥控器";
@@ -327,7 +328,7 @@ class RemoteVoiceController {
     SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE); return control;
   }
   void CreateControls() {
-    Control(L"STATIC", L"适配小米蓝牙语音遥控器 2 / 2 Pro（RC001 / RC003）。请先在 Windows 蓝牙设置中配对。按住语音键录音，松手后由 Keepwork 云端识别；录音不落盘。", 0, 20, 20, 560, 54);
+    Control(L"STATIC", L"小米蓝牙语音遥控器 2 / 2 Pro（RC001 / RC003）。点击启动语音输入，同时长按主页键和菜单键 3～5 秒进入配对模式。就绪后按住语音键录音，松手后由 Keepwork 云端识别。", 0, 20, 20, 560, 54);
     Control(L"STATIC", L"选择遥控器（选择后点击启动，客户端会记住设备）", 0, 20, 84, 550, 22);
     picker_ = Control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 20, 110, 420, 180, picker_id);
     SendMessageW(picker_, CB_SETDROPPEDWIDTH, 550, 0);

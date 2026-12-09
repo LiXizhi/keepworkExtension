@@ -482,24 +482,24 @@ pub(super) enum PairOutcome {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) async fn paired_devices() -> Vec<VoiceDevice> {
-    let Ok(candidates) = platform::candidates("").await else {
-        return Vec::new();
-    };
-    device_choices(candidates).unwrap_or_default()
+pub(super) async fn paired_devices() -> Result<Vec<VoiceDevice>, String> {
+    let candidates = platform::candidates("").await.map_err(|error| match error {
+        InventoryError::Temporary(message) | InventoryError::Blocked(message) => message,
+    })?;
+    device_choices(candidates)
 }
 
 #[cfg(target_os = "windows")]
-pub(super) async fn is_paired(address: u64) -> Result<bool, String> {
-    platform::is_paired(address).await
-}
+#[path = "windows_pairing_endpoint.rs"]
+mod windows_pairing_endpoint;
 
 #[cfg(target_os = "windows")]
 pub(super) async fn ensure_paired(
     address: u64,
     address_kind: Option<BleAddressKind>,
+    on_pairing: impl FnOnce(),
 ) -> Result<PairOutcome, String> {
-    platform::ensure_paired(address, address_kind).await
+    platform::ensure_paired(address, address_kind, on_pairing).await
 }
 
 /// Removes the system pairing of a remote whose bond no longer sustains a link, so
@@ -516,7 +516,7 @@ mod platform {
     };
     use windows::core::{Interface, HSTRING};
     use windows::Devices::{
-        Bluetooth::{BluetoothAddressType, BluetoothLEDevice},
+        Bluetooth::BluetoothLEDevice,
         Enumeration::{
             DeviceInformation, DeviceInformationCustomPairing, DevicePairingKinds,
             DevicePairingProtectionLevel, DevicePairingRequestedEventArgs,
@@ -535,19 +535,20 @@ mod platform {
     struct PairingOpGuard {
         custom: DeviceInformationCustomPairing,
         token: i64,
-        cancel: Option<Box<dyn FnOnce() + Send>>,
-    }
-    impl PairingOpGuard {
-        fn complete(&mut self) {
-            self.cancel = None;
-        }
     }
     impl Drop for PairingOpGuard {
         fn drop(&mut self) {
-            if let Some(cancel) = self.cancel.take() {
+            let _ = self.custom.RemovePairingRequested(self.token);
+        }
+    }
+
+    // Dropping a Rust future doesn't cancel the underlying WinRT operation.
+    struct CancelOnDrop<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for CancelOnDrop<F> {
+        fn drop(&mut self) {
+            if let Some(cancel) = self.0.take() {
                 cancel();
             }
-            let _ = self.custom.RemovePairingRequested(self.token);
         }
     }
 
@@ -590,7 +591,13 @@ mod platform {
             )
             .map_err(error)?
         };
-        let devices = query.await.map_err(error)?;
+        let cancel_query = query.clone();
+        let mut guard = CancelOnDrop(Some(move || {
+            let _ = cancel_query.Cancel();
+        }));
+        let result = query.await;
+        guard.0 = None;
+        let devices = result.map_err(error)?;
         let count = devices.Size().map_err(error)?;
         if count > 256 {
             return Err("已配对设备列表过长，请指定遥控器设备 ID。".into());
@@ -639,38 +646,6 @@ mod platform {
         Ok(candidates)
     }
 
-    pub(super) async fn is_paired(address: u64) -> Result<bool, String> {
-        let paired_selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)
-            .map_err(pair_error)?
-            .to_string();
-        let address_selector = BluetoothLEDevice::GetDeviceSelectorFromBluetoothAddress(address)
-            .map_err(pair_error)?
-            .to_string();
-        let selector = format!("({paired_selector}) AND ({address_selector})");
-        let query = {
-            let properties: windows_collections::IIterable<HSTRING> =
-                vec![HSTRING::from("System.Devices.Aep.IsPaired")].into();
-            DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(
-                &HSTRING::from(selector),
-                &properties,
-            )
-            .map_err(pair_error)?
-        };
-        let devices = query.await.map_err(pair_error)?;
-        let count = devices.Size().map_err(pair_error)?;
-        for index in 0..count {
-            let info = devices.GetAt(index).map_err(pair_error)?;
-            if info
-                .Pairing()
-                .and_then(|pairing| pairing.IsPaired())
-                .unwrap_or(false)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     fn pair_error(error: windows::core::Error) -> String {
         if error.code().0 as u32 == 0x80070005 || error.code().0 as u32 == 0x80070522 {
             "系统拒绝蓝牙配对，请检查 Keepwork 蓝牙权限后重试。".into()
@@ -680,30 +655,6 @@ mod platform {
                 error.code().0 as u32
             )
         }
-    }
-
-    async fn open_device(
-        address: u64,
-        address_kind: Option<BleAddressKind>,
-    ) -> Result<BleDeviceGuard, String> {
-        if let Some(kind) = address_kind {
-            let winrt_type = match kind {
-                BleAddressKind::Public => BluetoothAddressType::Public,
-                BleAddressKind::Random => BluetoothAddressType::Random,
-            };
-            if let Ok(op) =
-                BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(address, winrt_type)
-            {
-                if let Ok(device) = op.await {
-                    return Ok(BleDeviceGuard(device));
-                }
-            }
-        }
-        let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
-            .map_err(pair_error)?
-            .await
-            .map_err(pair_error)?;
-        Ok(BleDeviceGuard(device))
     }
 
     pub(super) fn classify_pairing_status(status: DevicePairingResultStatus) -> PairOutcome {
@@ -746,10 +697,9 @@ mod platform {
                 Ok(())
             }))
             .map_err(pair_error)?;
-        let mut guard = PairingOpGuard {
+        let _handler = PairingOpGuard {
             custom: custom.clone(),
             token,
-            cancel: None,
         };
         let op = match level {
             DevicePairingProtectionLevel::Default => custom.PairAsync(DevicePairingKinds::ConfirmOnly),
@@ -757,29 +707,23 @@ mod platform {
         }
         .map_err(pair_error)?;
         let cancel_op = op.clone();
-        guard.cancel = Some(Box::new(move || {
+        let mut guard = CancelOnDrop(Some(move || {
             let _ = cancel_op.Cancel();
         }));
-        let result = op.await;
-        guard.complete();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(45), async { op.await })
+            .await
+            .map_err(|_| "Windows 已找到可配对的遥控器，但在 45 秒内未完成配对，已请求取消。请检查系统配对提示，也可在 Windows 蓝牙设置中添加该遥控器。")?;
+        guard.0 = None;
         result.map_err(pair_error)?.Status().map_err(pair_error)
     }
 
     pub(super) async fn ensure_paired(
         address: u64,
         address_kind: Option<BleAddressKind>,
+        on_pairing: impl FnOnce(),
     ) -> Result<PairOutcome, String> {
-        // Check read-only paired inventory first without opening a BLE device handle.
-        if is_paired(address).await.unwrap_or(false) {
-            return Ok(PairOutcome::AlreadyPaired);
-        }
-        let device = open_device(address, address_kind).await?;
-        let pairing = device
-            .0
-            .DeviceInformation()
-            .map_err(pair_error)?
-            .Pairing()
-            .map_err(pair_error)?;
+        let endpoint = super::windows_pairing_endpoint::pairing_endpoint(address, address_kind).await?;
+        let pairing = endpoint.Pairing().map_err(pair_error)?;
         if pairing.IsPaired().map_err(pair_error)? {
             return Ok(PairOutcome::AlreadyPaired);
         }
@@ -792,6 +736,7 @@ mod platform {
                 detail: format!("CanPair=false (addressType={kind})"),
             });
         }
+        on_pairing();
         let custom = pairing.Custom().map_err(pair_error)?;
         let mut status =
             run_custom_pair(&custom, DevicePairingProtectionLevel::Encryption).await?;
@@ -807,7 +752,12 @@ mod platform {
     /// Same as removing the device in Bluetooth settings, minus the device node:
     /// the stale bond goes away and the remote can pair again from pairing mode.
     pub(super) async fn unpair(address: u64) -> Result<(), String> {
-        let device = open_device(address, None).await?;
+        let device = BleDeviceGuard(
+            BluetoothLEDevice::FromBluetoothAddressAsync(address)
+                .map_err(pair_error)?
+                .await
+                .map_err(pair_error)?,
+        );
         let pairing = device
             .0
             .DeviceInformation()

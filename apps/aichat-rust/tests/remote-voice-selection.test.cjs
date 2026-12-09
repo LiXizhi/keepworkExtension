@@ -429,6 +429,8 @@ test('a vanished selection is cleared and never turns into an automatic start of
   await view.poll(snapshot({ devices: [deviceA] }));
   assert.equal(view.get('device-picker').value, '');
   assert.equal(view.get('connect-device').disabled, true);
+  await view.poll(snapshot({ state: 'waiting-pairing-mode', devices: [] }));
+  assert.equal(view.get('start').disabled, true, 'a lost choice must not be replaced by a new pairing search');
   await view.click('connect-device');
   await view.click('start');
   assert.equal(view.calls.some(call => call.command === 'remote_voice_start'), false,
@@ -438,6 +440,23 @@ test('a vanished selection is cleared and never turns into an automatic start of
   await view.choose(deviceA.id);
   await view.click('connect-device');
   assert.equal(view.calls.find(call => call.command === 'remote_voice_start').args.config.device, deviceA.id);
+});
+
+test('an empty Windows refresh permits an explicit pairing search while legacy selection still requires a target', async () => {
+  const view = await renderer(snapshot({ state: 'waiting-paired', devices: [] }));
+  view.setSnapshot(snapshot({ state: 'waiting-pairing-mode', devices: [] }));
+  await view.click('refresh-devices');
+  assert.equal(view.get('start').disabled, false);
+  assert.notEqual(view.get('status').textContent, 'waiting-pairing-mode');
+  assert.equal(view.calls.some(call => call.command === 'remote_voice_start'), false);
+  await view.click('start');
+  assert.deepEqual(view.calls.find(call => call.command === 'remote_voice_start').args,
+    { config: { device: '', autoStart: true } });
+
+  const legacy = await renderer(snapshot({ state: 'waiting-selection', devices: [] }));
+  assert.equal(legacy.get('start').disabled, true);
+  await legacy.click('start');
+  assert.equal(legacy.calls.some(call => call.command === 'remote_voice_start'), false);
 });
 
 test('legacy snapshots without device candidates preserve manual device selection', async () => {
@@ -561,20 +580,29 @@ test('only the local settings document can refresh discovered remotes', () => {
   assert.equal((read('src/bridge.ts') + read('src-tauri/src/bridge.rs')).includes('remote_voice_refresh_devices'), false);
 });
 
-test('pairing state renders dedicated copy and device labels show paired status when provided', async () => {
+test('selecting an unpaired Windows remote after refresh starts pairing the chosen address and allows stopping', async () => {
   const pairedSleeping = { id: 'E8:55:40:EE:4D:D9', name: 'MI RC', connected: false, paired: true };
   const unpaired = { id: 'AA:BB:CC:DD:EE:01', name: 'MI RC', connected: false, paired: false };
-  const view = await renderer(snapshot({
-    running: true,
-    state: 'pairing',
-    error: '遥控器尚未完成配对：请同时长按遥控器「主页 + 菜单」3～5 秒进入配对模式，正在自动配对…',
-    devices: [pairedSleeping, unpaired],
-  }));
-  assert.equal(view.get('status').textContent, '正在等待并自动配对遥控器');
-  assert.equal(view.get('begin').disabled, true);
-  assert.equal(view.get('stop').disabled, false);
+  const devices = [pairedSleeping, unpaired];
+  const view = await renderer(snapshot({ state: 'waiting-paired', devices: [] }), {
+    remote_voice_start: ({ config }) => snapshot({ state: 'pairing', running: true, devices, config }),
+  });
+  view.setSnapshot(snapshot({ devices }));
+  await view.click('refresh-devices');
   const pairedOption = view.get('device-picker').options.find(option => option.value === pairedSleeping.id);
   const unpairedOption = view.get('device-picker').options.find(option => option.value === unpaired.id);
   assert.ok(pairedOption.textContent.includes('已配对'));
   assert.ok(unpairedOption.textContent.includes('未配对'));
+  await view.choose(unpaired.id);
+  assert.equal(view.calls.some(call => call.command === 'remote_voice_start'), false);
+  await view.click('connect-device');
+  assert.equal(view.get('status').textContent, '正在等待并自动配对遥控器');
+  assert.equal(view.get('begin').disabled, true);
+  assert.equal(view.get('stop').disabled, false);
+  await view.click('stop');
+  assert.deepEqual(view.calls.filter(call => call.command !== 'remote_voice_status'), [
+    { command: 'remote_voice_refresh_devices', args: {} },
+    { command: 'remote_voice_start', args: { config: { device: unpaired.id, autoStart: true } } },
+    { command: 'remote_voice_stop', args: {} },
+  ]);
 });

@@ -170,6 +170,7 @@ async fn describe(
     Ok(devices)
 }
 
+#[cfg(target_os = "macos")]
 async fn choose(
     peripherals: Vec<Peripheral>,
     cancel: &watch::Receiver<bool>,
@@ -231,12 +232,15 @@ async fn known_peripherals(
 /// connection for the full window.
 const SCAN_LIMIT: Duration = Duration::from_secs(8);
 const SCAN_SETTLE: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
 const SCAN_POLL: Duration = Duration::from_millis(250);
 
+#[cfg(any(target_os = "macos", test))]
 fn scan_settled(first_match: Option<Instant>, now: Instant) -> bool {
     first_match.is_some_and(|first| now.saturating_duration_since(first) >= SCAN_SETTLE)
 }
 
+#[cfg(target_os = "macos")]
 async fn matching_peripherals(
     adapter: &Adapter,
     requested: Option<&PeripheralId>,
@@ -259,6 +263,7 @@ async fn matching_peripherals(
     Ok(candidates)
 }
 
+#[cfg(target_os = "macos")]
 async fn scan(
     adapter: &Adapter,
     requested: Option<&PeripheralId>,
@@ -288,6 +293,53 @@ async fn scan(
     scanning
 }
 
+#[cfg(target_os = "windows")]
+async fn scan_advertising_remotes(
+    adapter: &Adapter,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Vec<Peripheral>, Failure> {
+    let mut events = operation(cancel, adapter.events(), 2).await?;
+    let mut stop = cancel.clone();
+    let scanning = async {
+        operation(cancel, adapter.start_scan(ScanFilter::default()), 5).await?;
+        let mut deadline = tokio::time::Instant::now() + SCAN_LIMIT;
+        let mut remotes = Vec::new();
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = cancelled(&mut stop) => return Err(Failure::permanent("已停止。")),
+                _ = tokio::time::sleep_until(deadline) => break,
+                event = events.next() => event.ok_or_else(|| Failure::temporary("蓝牙扫描已中断，请重试。"))?,
+            };
+            let Some(id) = discovery::advertised_device(event) else {
+                continue;
+            };
+            if remotes.iter().any(|p: &Peripheral| p.id() == id) {
+                continue;
+            }
+            // A disconnected device can disappear between the event and lookup.
+            let peripheral = match adapter.peripheral(&id).await {
+                Ok(device) => device,
+                Err(btleplug::Error::DeviceNotFound) => continue,
+                Err(error) => return Err(bluetooth_error(error)),
+            };
+            let props = operation(cancel, peripheral.properties(), 2).await?;
+            if props.is_some_and(|p| {
+                p.services.contains(&SERVICE) || p.local_name.as_deref().is_some_and(remote_name)
+            }) {
+                if remotes.is_empty() {
+                    deadline = deadline.min(tokio::time::Instant::now() + SCAN_SETTLE);
+                }
+                remotes.push(peripheral);
+            }
+        }
+        Ok(remotes)
+    }
+    .await;
+    let _ = timeout(Duration::from_secs(2), adapter.stop_scan()).await;
+    scanning
+}
+
 #[cfg(target_os = "macos")]
 pub(super) async fn known_devices() -> Result<Vec<VoiceDevice>, String> {
     let (_sender, cancel) = watch::channel(false);
@@ -304,72 +356,120 @@ pub(super) async fn scan_devices(
 ) -> Result<Vec<VoiceDevice>, String> {
     let result = async {
         let adapter = powered_adapter(cancel).await?;
-        let mut peripherals = known_peripherals(&adapter, cancel).await?;
-        peripherals.extend(scan(&adapter, None, cancel).await?);
-        let scanned = describe(peripherals, cancel).await?;
         #[cfg(target_os = "windows")]
         {
-            let paired = super::paired::paired_devices().await;
-            Ok(merge_discovered_devices(paired, scanned))
+            windows_devices(&adapter, cancel).await
         }
         #[cfg(not(target_os = "windows"))]
         {
-            Ok(scanned)
+            let mut peripherals = known_peripherals(&adapter, cancel).await?;
+            peripherals.extend(scan(&adapter, None, cancel).await?);
+            describe(peripherals, cancel).await
         }
     }
     .await;
     result.map_err(|error: Failure| error.message)
 }
+
+#[cfg(target_os = "windows")]
+async fn windows_devices(
+    adapter: &Adapter,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Vec<VoiceDevice>, Failure> {
+    // Start listening immediately. A slow system inventory must not consume the
+    // short interval during which a newly unpaired remote advertises.
+    // Collect sleeping/connected devices for as long as the active scan runs.
+    // Drop any pending inventory reads as soon as the scan has its results.
+    let (scan_done, mut scanning) = watch::channel(());
+    let mut scanning_connected = scanning.clone();
+    let advertisements = async {
+        let result = scan_advertising_remotes(adapter, cancel).await;
+        drop(scan_done);
+        result
+    };
+    let paired_inventory = async {
+        tokio::select! {
+            biased;
+            result = super::paired::paired_devices() => result.ok(),
+            _ = scanning.changed() => None,
+        }
+    };
+    let connected_inventory = async {
+        tokio::select! {
+            biased;
+            result = known_peripherals(adapter, cancel) => result.unwrap_or_default(),
+            _ = scanning_connected.changed() => Vec::new(),
+        }
+    };
+    let (scanned, mut peripherals, paired) =
+        tokio::join!(advertisements, connected_inventory, paired_inventory);
+    if *cancel.borrow() {
+        return Err(Failure::permanent("已停止。"));
+    }
+    match scanned {
+        Ok(found) => peripherals.extend(found),
+        Err(error) if peripherals.is_empty() && paired.as_ref().is_none_or(Vec::is_empty) => {
+            return Err(error);
+        }
+        Err(_) => {}
+    }
+    let devices = describe(peripherals, cancel).await?;
+    Ok(match paired {
+        Some(paired) => merge_discovered_devices(paired, devices),
+        None => devices,
+    })
+}
+
+#[cfg(target_os = "windows")]
 async fn discover(
     adapter: &Adapter,
     requested: Option<&PeripheralId>,
     cancel: &watch::Receiver<bool>,
 ) -> Result<Peripheral, Failure> {
     if let Some(id) = requested {
-        #[cfg(target_os = "windows")]
-        {
-            return operation(cancel, adapter.add_peripheral(id), 10).await;
+        return operation(cancel, adapter.add_peripheral(id), 5).await;
+    }
+    let devices = windows_devices(adapter, cancel).await?;
+    let selected = match devices.as_slice() {
+        [] => {
+            return Err(Failure::temporary(
+                "正在查找遥控器。请同时长按「主页 + 菜单」3～5 秒，客户端会自动配对。",
+            ));
         }
-        #[cfg(target_os = "macos")]
-        {
-            let known = operation(
-                cancel,
-                adapter.retrieve_peripherals(RetrievePeripheralsOptions {
-                    identifiers: Some(vec![id.clone()]),
-                    services: None,
-                }),
-                10,
-            )
-            .await?;
-            let known = known.into_iter().filter(|p| &p.id() == id).collect();
-            if let Some(peripheral) = choose(known, cancel).await? {
-                return Ok(peripheral);
-            }
+        [only] => only,
+        _ => {
+            return Err(Failure {
+                devices: Some(devices),
+                ..Failure::permanent("发现多个遥控器，请选择要使用的设备。")
+            });
         }
-    } else {
-        if let Some(peripheral) = choose(known_peripherals(adapter, cancel).await?, cancel).await? {
+    };
+    let id = requested_id(&selected.id)?;
+    operation(cancel, adapter.add_peripheral(&id), 5).await
+}
+
+#[cfg(target_os = "macos")]
+async fn discover(
+    adapter: &Adapter,
+    requested: Option<&PeripheralId>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Peripheral, Failure> {
+    if let Some(id) = requested {
+        let known = operation(
+            cancel,
+            adapter.retrieve_peripherals(RetrievePeripheralsOptions {
+                identifiers: Some(vec![id.clone()]),
+                services: None,
+            }),
+            10,
+        )
+        .await?;
+        let known = known.into_iter().filter(|p| &p.id() == id).collect();
+        if let Some(peripheral) = choose(known, cancel).await? {
             return Ok(peripheral);
         }
-        #[cfg(target_os = "windows")]
-        {
-            let paired = super::paired::paired_devices().await;
-            if paired.len() > 1 {
-                return Err(Failure {
-                    message: "发现多个遥控器，请选择要使用的设备。".into(),
-                    retry: false,
-                    devices: Some(paired),
-                    incomplete_atvv: false,
-                    gatt_access_denied: false,
-                    unreachable: false,
-                    state: None,
-                });
-            }
-            if let Some(device) = paired.into_iter().next() {
-                if let Ok(id) = requested_id(&device.id) {
-                    return operation(cancel, adapter.add_peripheral(&id), 10).await;
-                }
-            }
-        }
+    } else if let Some(peripheral) = choose(known_peripherals(adapter, cancel).await?, cancel).await? {
+        return Ok(peripheral);
     }
     choose(scan(adapter, requested, cancel).await?, cancel)
         .await?
@@ -628,16 +728,21 @@ pub(super) async fn run(
             #[cfg(target_os = "windows")]
             {
                 let paired = Instant::now();
-                ensure_windows_paired(
+                let pairing_result = ensure_windows_paired(
                     service,
                     generation,
-                    &adapter,
                     &peripheral,
                     &mut wake,
                     pairing_mode,
                     &cancel,
                 )
-                .await?;
+                .await;
+                if let Err(error) = pairing_result {
+                    if error.state == Some("pairing") {
+                        discovery_target = Some(peripheral.id());
+                    }
+                    return Err(error);
+                }
                 timings.paired = Some(paired.elapsed());
                 if pairing_mode {
                     pairing_mode = false;
@@ -678,7 +783,7 @@ pub(super) async fn run(
                     }
                 }
                 recover_missing_atvv(error, peripheral.id(), &mut retry_target);
-                if error.incomplete_atvv {
+                if error.incomplete_atvv || error.state == Some("pairing") {
                     discovery_target = Some(peripheral.id());
                 }
                 eprintln!("[remote-voice] {} | {}", error.message, timings.line());

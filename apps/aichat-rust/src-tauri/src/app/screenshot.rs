@@ -7,16 +7,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 
 use super::{launch::trusted_main_document_origin, state::AppCore};
 
 const MAX_JPEG: usize = 3 * 1024 * 1024;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const ONCE: &str = "允许本次";
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const ALWAYS: &str = "始终允许此来源截图";
+#[cfg(not(windows))]
 const DENIED: &str = "桌面截图请求已取消。";
 
 #[derive(Default)]
@@ -26,10 +27,15 @@ pub(super) struct ScreenshotAccess {
     revision: Mutex<u64>,
 }
 
-fn grant_path(core: &AppCore) -> PathBuf {
-    core.profile_dir.join("desktop-screenshot-origins.json")
+fn permission_path(core: &AppCore) -> PathBuf {
+    let file = if cfg!(windows) {
+        "desktop-screenshot-blocked-origins.json"
+    } else {
+        "desktop-screenshot-origins.json"
+    };
+    core.profile_dir.join(file)
 }
-fn grants(path: &Path) -> Result<BTreeSet<String>, String> {
+fn saved_origins(path: &Path) -> Result<BTreeSet<String>, String> {
     match std::fs::read(path) {
         Ok(bytes) => {
             serde_json::from_slice(&bytes).map_err(|_| "无法读取本机截图授权记录。".into())
@@ -38,9 +44,15 @@ fn grants(path: &Path) -> Result<BTreeSet<String>, String> {
         Err(e) => Err(format!("无法读取本机截图授权记录：{e}")),
     }
 }
-fn change_grant(path: &Path, scope: &str, enabled: bool) -> Result<(), String> {
-    let mut saved = grants(path)?;
-    let changed = if enabled {
+fn screenshot_allowed(path: &Path, origin: &str) -> Result<bool, String> {
+    let listed = saved_origins(path)?.contains(origin);
+    // Windows lists blocked origins. Other platforms list remembered grants.
+    Ok(if cfg!(windows) { !listed } else { listed })
+}
+
+fn change_origin_entry(path: &Path, scope: &str, listed: bool) -> Result<(), String> {
+    let mut saved = saved_origins(path)?;
+    let changed = if listed {
         saved.insert(scope.to_owned())
     } else {
         saved.remove(scope)
@@ -115,7 +127,7 @@ async fn consent(caller: &Caller, setting: bool) -> Result<bool, String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn consent(caller: &Caller, setting: bool) -> Result<bool, String> {
     let message = format!("来源：{}\n允许截取主屏幕并将画面交给当前会话的 AI 吗？截图可能包含其他应用中的内容。可在聊天的 MCP 设置中关闭始终允许截图。",caller.origin);
     let buttons = if setting {
@@ -157,7 +169,7 @@ pub(super) async fn desktop_get_screenshot_permission(
     let caller = Caller::bind(window, document, &token)?;
     let access = caller.app.state::<ScreenshotAccess>();
     let core = caller.app.state::<Arc<AppCore>>();
-    let enabled = grants(&grant_path(&core))?.contains(&caller.origin);
+    let enabled = screenshot_allowed(&permission_path(&core), &caller.origin)?;
     Ok(json!({"alwaysAllowScreenshots":enabled,"pending":access.busy.try_lock().is_err()}))
 }
 
@@ -170,7 +182,17 @@ pub(super) async fn desktop_set_screenshot_permission(
 ) -> Result<Value, String> {
     let caller = Caller::bind(window, document, &token)?;
     let access = caller.app.state::<ScreenshotAccess>();
-    let path = grant_path(&caller.app.state::<Arc<AppCore>>());
+    let path = permission_path(&caller.app.state::<Arc<AppCore>>());
+    #[cfg(windows)]
+    {
+        caller.validate()?;
+        let mut current = access.revision.lock().unwrap();
+        change_origin_entry(&path, &caller.origin, !enabled)?;
+        if !enabled {
+            *current = current.wrapping_add(1);
+        }
+    }
+    #[cfg(not(windows))]
     if enabled {
         let _active = access
             .busy
@@ -181,11 +203,11 @@ pub(super) async fn desktop_set_screenshot_permission(
         caller.validate()?;
         let current = access.revision.lock().unwrap();
         check_revision(*current, revision)?;
-        change_grant(&path, &caller.origin, true)?;
+        change_origin_entry(&path, &caller.origin, true)?;
     } else {
         let mut current = access.revision.lock().unwrap();
         *current = current.wrapping_add(1);
-        change_grant(&path, &caller.origin, false)?;
+        change_origin_entry(&path, &caller.origin, false)?;
     }
     Ok(json!({"alwaysAllowScreenshots":enabled,"pending":access.busy.try_lock().is_err()}))
 }
@@ -237,16 +259,21 @@ pub(super) async fn desktop_capture_screenshot(
         .busy
         .try_lock()
         .map_err(|_| "已有桌面截图请求正在处理。")?;
-    let path = grant_path(&caller.app.state::<Arc<AppCore>>());
+    let path = permission_path(&caller.app.state::<Arc<AppCore>>());
     let revision = *access.revision.lock().unwrap();
-    if !grants(&path)?.contains(&caller.origin) {
+    #[cfg(windows)]
+    if !screenshot_allowed(&path, &caller.origin)? {
+        return Err("当前来源的桌面截图已关闭，可在 MCP 设置中重新开启。".into());
+    }
+    #[cfg(not(windows))]
+    if !screenshot_allowed(&path, &caller.origin)? {
         let remember = consent(&caller, false).await?;
         caller.validate()?;
         {
             let current = access.revision.lock().unwrap();
             check_revision(*current, revision)?;
             if remember {
-                change_grant(&path, &caller.origin, true)?;
+                change_origin_entry(&path, &caller.origin, true)?;
             }
         }
         // Allow the window compositor to remove the dismissed consent dialog.
@@ -297,14 +324,20 @@ fn capture() -> Result<Shot, String> {
 mod tests {
     use super::*;
     #[test]
-    fn remembered_grant_is_origin_scoped_and_revocable() {
+    fn screenshot_setting_is_origin_scoped_and_reversible() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let path = root.join("grant.json");
-        assert!(grants(&path).unwrap().is_empty());
-        change_grant(&path, "http://127.0.0.1:3001", true).unwrap();
-        assert!(!grants(&path).unwrap().contains("http://127.0.0.1:3002"));
-        change_grant(&path, "http://127.0.0.1:3001", false).unwrap();
-        assert!(grants(&path).unwrap().is_empty());
+        let path = root.join("permission.json");
+        let origin = "http://127.0.0.1:3001";
+        let default = cfg!(windows);
+        assert_eq!(screenshot_allowed(&path, origin).unwrap(), default);
+        change_origin_entry(&path, origin, true).unwrap();
+        assert_eq!(screenshot_allowed(&path, origin).unwrap(), !default);
+        assert_eq!(
+            screenshot_allowed(&path, "http://127.0.0.1:3002").unwrap(),
+            default
+        );
+        change_origin_entry(&path, origin, false).unwrap();
+        assert_eq!(screenshot_allowed(&path, origin).unwrap(), default);
         assert!(check_revision(1, 0).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }

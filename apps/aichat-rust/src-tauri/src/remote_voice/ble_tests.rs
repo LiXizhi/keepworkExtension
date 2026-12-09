@@ -441,6 +441,26 @@ fn discovered_devices_merge_paired_sleeping_and_scanned_remotes_without_duplicat
     assert_eq!(merged[1].paired, Some(false));
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_fresh_scan_uses_advertisement_events_and_preserves_their_device_ids() {
+    use btleplug::api::BDAddr;
+
+    let target: PeripheralId = BDAddr::from([0xe8, 0x55, 0x40, 0xee, 0x4d, 0xd9]).into();
+    let other: PeripheralId = BDAddr::from([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]).into();
+    let events = [
+        CentralEvent::DeviceConnected(target.clone()),
+        CentralEvent::DeviceDiscovered(other.clone()),
+        CentralEvent::DeviceDisconnected(other.clone()),
+        CentralEvent::DeviceUpdated(target.clone()),
+    ];
+    let advertised: Vec<_> = events
+        .into_iter()
+        .filter_map(discovery::advertised_device)
+        .collect();
+    assert_eq!(advertised, [other, target]);
+}
+
 #[test]
 fn timing_line_reports_each_measured_phase_and_hides_unknown_ones() {
     let mut timings = ConnectTimings::default();

@@ -42,6 +42,7 @@ const labels: Record<string, string> = {
   stopped: "已停止", stopping: "正在停止并释放蓝牙连接",
   "waiting-paired": "自动开启已启用 · 等待配对或唤醒遥控器",
   "waiting-selection": "请选择要使用的遥控器",
+  "waiting-pairing-mode": "暂未发现遥控器",
   "needs-permission": "已检测到遥控器 · 请授权后按住语音键说话",
   "auto-error": "自动开启已暂停 · 可手动启动重试",
   scanning: "正在查找遥控器", connecting: "正在连接蓝牙", pairing: "正在等待并自动配对遥控器", "preparing-microphone": "正在准备麦克风…", ready: "已就绪 · 按住语音键说话",
@@ -103,6 +104,7 @@ function renderDevices(next: Snapshot, replaceConfig: boolean) {
   button("refresh-devices").disabled = !next.supported || next.running || pending;
   document.getElementById("device-selection")!.hidden = !next.supported;
   text("device-help", choiceMissing ? "所选设备已离线，请唤醒后刷新或重新选择。"
+    : next.state === "waiting-pairing-mode" ? "点击“启动语音输入”可重新查找并配对。"
     : next.state === "waiting-selection" && !devices.length ? "按键唤醒遥控器，再点“刷新”。"
     : "");
 }
