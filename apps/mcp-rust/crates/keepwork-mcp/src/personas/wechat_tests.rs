@@ -128,6 +128,7 @@ impl Mock {
                     "verified":true,"recipient":"SZ-合成联系人","messages":[{"text":"收到，下周见"}]
                 })
             }),
+            "park-wechat-window" => json!({"verified":true}),
             "send" => self.send_receipt.clone().or_else(|| self.receipt.clone()).unwrap_or_else(|| {
                 json!({
                     "verified":true, "recipient":packet["recipient"], "text":packet["text"],
@@ -858,6 +859,8 @@ async fn group_background_reply_requires_new_system_mention_and_exact_incoming_b
             "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[2],
             "bubbleIds":[[1],[2]],"directions":["incoming","incoming"],"questions":["@其他人 普通群消息","@我 另一个问题"]
         }));
+        mock.send_receipt =
+            Some(json!({"verified":true,"recipient":"测试群","text":OWNER_NEEDED_REPLY}));
     }
     assert!(
         f.service
@@ -875,7 +878,17 @@ async fn group_background_reply_requires_new_system_mention_and_exact_incoming_b
     );
     assert_eq!(
         f.service.view("owner", "persona")["backgroundDrafts"]["测试群"]["status"],
-        "needs-owner"
+        "sent"
+    );
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call["action"] == "send")
+            .count(),
+        1
     );
     {
         let mut mock = f.mock.lock().unwrap();
@@ -918,7 +931,7 @@ async fn group_background_reply_requires_new_system_mention_and_exact_incoming_b
                 |call| call["action"] == "restore-group-chat" && call["returnTo"] == "之前的会话"
             )
             .count(),
-        2
+        0
     );
     assert_eq!(
         mock.calls
@@ -932,8 +945,64 @@ async fn group_background_reply_requires_new_system_mention_and_exact_incoming_b
             .iter()
             .filter(|call| call["action"] == "send")
             .count(),
-        1
+        2
     );
+    assert!(mock
+        .calls
+        .iter()
+        .any(|call| call["action"] == "send" && call["text"] == OWNER_NEEDED_REPLY));
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn tray_group_mention_wakes_the_window_and_parks_it_after_the_tick() {
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+        .await
+        .unwrap();
+    f.mock.lock().unwrap().group_notice = Some(json!({
+        "verified":true,"recipient":"测试群","wokenFromTray":true,
+        "groupMentionBadge":1,"mentionPreview":"@我 托盘里的问题","noticeKey":"tray-1"
+    }));
+    f.mock.lock().unwrap().receipt = Some(json!({
+        "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[1],
+        "bubbleIds":[[1]],"directions":["incoming"],"questions":["@我 托盘里的问题"]
+    }));
+    f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":[],"groups":["测试群"],
+        "backgroundDrafts":true,"backgroundSend":false,"knowledge":["public"]}})).await.unwrap();
+    assert!(
+        f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "测试群",
+                || true,
+                |question| async move {
+                    assert!(question.contains("托盘里的问题"));
+                    Ok(json!({"status":"draft","text":"稍后回复"}))
+                }
+            )
+            .await
+    );
+    let calls = f.mock.lock().unwrap().calls.clone();
+    assert!(calls.iter().any(|call| call["action"] == "open-group-chat"));
+    assert!(calls
+        .iter()
+        .all(|call| call["action"] != "park-wechat-window"));
+    assert!(calls
+        .iter()
+        .all(|call| call["action"] != "restore-group-chat"));
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[test]
+fn tray_observe_script_wakes_and_parks_the_authorized_window() {
+    let source = include_str!("../../../../../../src/core/wechatWindowScript.ts");
+    assert!(source.contains("wokenFromTray"));
+    assert!(source.contains("park-wechat-window"));
+    assert!(source.contains("Enter-SendWindow $request.window $false"));
+    assert!(!source.contains("Enter-SendWindow $request.window $true"));
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -950,7 +1019,8 @@ async fn open_group_uses_new_incoming_native_mention_without_unread_badge() {
         let mut mock = f.mock.lock().unwrap();
         mock.group_notice = Some(json!({"verified":true,"recipient":"群","groupOpen":true}));
         mock.receipt = Some(snapshot.clone());
-        mock.send_receipt = Some(json!({"verified":true,"recipient":"群","text":"答复"}));
+        mock.send_receipt =
+            Some(json!({"verified":true,"recipient":"群","text":OWNER_NEEDED_REPLY}));
     }
     f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":[],"groups":["群"],
         "groupNicknames":{"群":"我的昵称"},"backgroundDrafts":true,"backgroundSend":true,"knowledge":["public"]}})).await.unwrap();
@@ -1001,9 +1071,11 @@ async fn open_group_uses_new_incoming_native_mention_without_unread_badge() {
             );
             assert_eq!(
                 f.service.view("owner", "persona")["backgroundDrafts"]["群"]["status"],
-                "needs-owner"
+                "sent"
             );
         } else {
+            f.mock.lock().unwrap().send_receipt =
+                Some(json!({"verified":true,"recipient":"群","text":"答复"}));
             assert!(
                 f.service
                     .background_tick(

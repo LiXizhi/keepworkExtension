@@ -194,6 +194,9 @@ impl ReplySnapshot {
     }
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
+const OWNER_NEEDED_REPLY: &str = "这条我暂时没有足够的公开资料，请主人处理。";
+
 struct Binding {
     owner: String,
     id: String,
@@ -229,10 +232,20 @@ struct Pending {
     cancel_on_revoke: bool,
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[derive(Clone, Copy)]
+enum WindowPark {
+    Hide,
+    Minimize,
+}
+
 #[derive(Default)]
 struct State {
     binding: Option<Binding>,
     pending: Option<Pending>,
+    /// Set when a background check had to restore a tray or minimized window.
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    window_park: Option<WindowPark>,
 }
 
 impl State {
@@ -470,7 +483,67 @@ impl PersonaWechat {
     }
 
     #[cfg(all(windows, not(target_vendor = "win7")))]
+    fn note_wake(state: &mut State, value: &Value) {
+        if value["wokenFromTray"] == true {
+            state.window_park = Some(WindowPark::Hide);
+        } else if value["wokenFromMinimized"] == true && state.window_park.is_none() {
+            state.window_park = Some(WindowPark::Minimize);
+        }
+    }
+
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    async fn park_noted_window(&self, owner: &str, id: &str) {
+        let (window, park) = {
+            let mut state = self.lock();
+            let park = state.window_park.take();
+            let window = state
+                .binding
+                .as_ref()
+                .filter(|binding| binding.belongs_to(owner, id))
+                .map(|binding| binding.window.clone());
+            (window, park)
+        };
+        let (Some(window), Some(park)) = (window, park) else {
+            return;
+        };
+        let mut operation = {
+            let mut state = self.lock();
+            if state.pending.is_some() {
+                state.window_park = Some(park);
+                return;
+            }
+            self.begin(&mut state, owner, id, false)
+        };
+        let hide = matches!(park, WindowPark::Hide);
+        let _ = operation
+            .call(
+                json!({"action":"park-wechat-window","window":window,"hide":hide,"minimize":!hide}),
+                CHANGED,
+            )
+            .await;
+    }
+
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     pub(super) async fn background_tick<F>(
+        &self,
+        owner: &str,
+        id: &str,
+        recipient: &str,
+        still_exists: impl FnOnce() -> bool + Send,
+        generate: impl FnOnce(String) -> F,
+    ) -> bool
+    where
+        F: std::future::Future<Output = Result<Value, PersonaError>>,
+    {
+        let finished = self
+            .background_tick_work(owner, id, recipient, still_exists, generate)
+            .await;
+        self.park_noted_window(owner, id).await;
+        finished
+    }
+
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    async fn background_tick_work<F>(
         &self,
         owner: &str,
         id: &str,
@@ -499,7 +572,10 @@ impl PersonaWechat {
             match self.capture_group_question(owner, id, recipient).await {
                 Ok(true) => {}
                 Ok(false) => {
-                    self.restore_group_view(owner, id, recipient).await;
+                    // Opening the group already clears WeChat's unread @ badge.
+                    // Jumping back to the previous private chat here drops the
+                    // question before a reply can be sent.
+                    self.clear_group_return(owner, id, recipient);
                     return false;
                 }
                 Err(_) => {
@@ -509,7 +585,7 @@ impl PersonaWechat {
                         recipient,
                         json!({"status":"group-notice-unverified"}),
                     );
-                    self.restore_group_view(owner, id, recipient).await;
+                    self.clear_group_return(owner, id, recipient);
                     return true;
                 }
             }
@@ -519,6 +595,10 @@ impl PersonaWechat {
             let Ok(check) = self.request(owner, id, &input, still_exists).await else {
                 return false;
             };
+            {
+                let mut state = self.lock();
+                Self::note_wake(&mut state, &check);
+            }
             if check["newIncomingCount"].as_u64().unwrap_or(0) == 0
                 || check["draftAvailable"] != true
             {
@@ -533,7 +613,7 @@ impl PersonaWechat {
                     recipient,
                     json!({"status":"group-question-unavailable"}),
                 );
-                self.restore_group_view(owner, id, recipient).await;
+                self.clear_group_return(owner, id, recipient);
             }
             return false;
         };
@@ -541,7 +621,12 @@ impl PersonaWechat {
             .await
             .unwrap_or_else(|_| json!({"status":"needs-owner"}));
         let send_requested = self.view(owner, id)["autoReply"]["backgroundSend"] == true;
-        if send_requested && result["status"] == "draft" {
+        if send_requested && result["status"] == "needs-owner" && result["text"].as_str().is_none()
+        {
+            // A detected question must not stay silent. This is not an answer.
+            result["text"] = json!(OWNER_NEEDED_REPLY);
+        }
+        if send_requested && matches!(result["status"].as_str(), Some("draft" | "needs-owner")) {
             if let Some(text) = result["text"].as_str() {
                 match self
                     .send_background_reply(owner, id, recipient, &expected, text)
@@ -555,7 +640,11 @@ impl PersonaWechat {
         }
         self.record_background_draft(owner, id, recipient, result);
         if group {
-            self.restore_group_view(owner, id, recipient).await;
+            // Stay in the group. Switching back to the previous private chat
+            // is what the user sees as jumping out after the model returns.
+            self.clear_group_return(owner, id, recipient);
+            let mut state = self.lock();
+            state.window_park = None;
         }
         true
     }
@@ -593,6 +682,10 @@ impl PersonaWechat {
         if notice["verified"] != true || notice["recipient"] != recipient {
             return Ok(false);
         }
+        {
+            let mut state = self.lock();
+            Self::note_wake(&mut state, &notice);
+        }
         if notice["groupOpen"] == true && notice["groupMentionBadge"].is_null() {
             let nickname = {
                 let state = self.lock();
@@ -612,6 +705,10 @@ impl PersonaWechat {
                     .await?;
                 if observed["verified"] != true || observed["recipient"] != recipient {
                     return Ok(false);
+                }
+                {
+                    let mut state = self.lock();
+                    Self::note_wake(&mut state, &observed);
                 }
                 let snapshot: ReplySnapshot = serde_json::from_value(observed)
                     .map_err(|_| PersonaError::bad("无法核对已打开的群聊"))?;
@@ -824,6 +921,18 @@ impl PersonaWechat {
     }
 
     #[cfg(all(windows, not(target_vendor = "win7")))]
+    fn clear_group_return(&self, owner: &str, id: &str, recipient: &str) {
+        let mut state = self.lock();
+        if let Some(binding) = state
+            .binding
+            .as_mut()
+            .filter(|binding| binding.belongs_to(owner, id))
+        {
+            binding.group_return_targets.remove(recipient);
+        }
+    }
+
+    #[allow(dead_code)]
     async fn restore_group_view(&self, owner: &str, id: &str, recipient: &str) {
         let (mut operation, window, previous) = {
             let mut state = self.lock();
@@ -1000,6 +1109,10 @@ impl PersonaWechat {
                         CHANGED,
                     )
                     .await?;
+                if input["background"] == true {
+                    let mut state = self.lock();
+                    Self::note_wake(&mut state, &result);
+                }
                 let invalid = || PersonaError::bad("无法核对指定微信会话");
                 if result["verified"] != true || result["recipient"] != recipient {
                     return Err(invalid());

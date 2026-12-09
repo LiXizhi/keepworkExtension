@@ -115,6 +115,8 @@ function Invoke-WindowChat($packet) {
         return Send-WindowMessage $packet
     } finally {
         try {
+            # A background reply must stay in the chat it just verified.
+            if ($packet.stayInChat -eq $true) { throw 'stay' }
             if ((Resolve-Grant $grant) -eq $handle -and [WxWindow]::GetForegroundWindow() -eq $handle) {
                 if ($foreground -ne $handle -and $foreground -ne [IntPtr]::Zero) {
                     [WxWindow]::ActivateWindow($foreground,$handle)
@@ -382,7 +384,8 @@ function Send-WindowMessage($packet) {
     if ($packet.stayInChat -eq $true) {
         if ($grant.sendMode -cne 'session' -or !(Test-RecipientTitle (Get-SendRoot $grant) $grant.pid $recipient)) { throw 'send-target' }
         $requested=$recipient
-        Enter-SendWindow $grant $true
+        # Do not focus the session list. That activates the selected private chat.
+        Enter-SendWindow $grant $false
         if (!(Test-RecipientTitle (Get-SendRoot $grant) $grant.pid $recipient)) { throw 'send-target' }
     } else {
         $requested=$recipient; $confirmedSearch=$false

@@ -160,16 +160,54 @@ try {
         ) {
             let check = json!({"action":"observe-window","window":input["window"]});
             let before = request_script(&check).await?;
-            let snapshot = tokio::task::spawn_blocking(move || super::observe::snapshot(&input))
-                .await
-                .map_err(|_| PersonaError::bad(WINDOW_FAILED))??;
-            let after = request_script(&check).await?;
-            if before["verified"] != true || after["verified"] != true {
+            if before["verified"] != true {
                 return Err(PersonaError::bad(WINDOW_FAILED));
+            }
+            let snapshot =
+                match tokio::task::spawn_blocking(move || super::observe::snapshot(&input)).await {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(error)) => {
+                        park_if_woken(&check, &before).await;
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        park_if_woken(&check, &before).await;
+                        return Err(PersonaError::bad(WINDOW_FAILED));
+                    }
+                };
+            let after = request_script(&check).await;
+            if after
+                .as_ref()
+                .ok()
+                .is_none_or(|value| value["verified"] != true)
+            {
+                park_if_woken(&check, &before).await;
+                return Err(PersonaError::bad(WINDOW_FAILED));
+            }
+            let mut snapshot = snapshot;
+            if before["wokenFromTray"] == true {
+                snapshot["wokenFromTray"] = json!(true);
+            } else if before["wokenFromMinimized"] == true {
+                snapshot["wokenFromMinimized"] = json!(true);
             }
             return Ok(snapshot);
         }
         request_script(&input).await
+    }
+
+    async fn park_if_woken(check: &Value, before: &Value) {
+        let hide = before["wokenFromTray"] == true;
+        let minimize = before["wokenFromMinimized"] == true;
+        if !hide && !minimize {
+            return;
+        }
+        let _ = request_script(&json!({
+            "action":"park-wechat-window",
+            "window":check["window"],
+            "hide":hide,
+            "minimize":minimize
+        }))
+        .await;
     }
 
     async fn request_script(input: &Value) -> Result<Value, PersonaError> {
@@ -178,7 +216,9 @@ try {
             "select" => 125,
             "read" => 18,
             "read-chat" => 25,
-            "observe-window" | "open-group-chat" | "restore-group-chat" => 15,
+            "observe-window" | "open-group-chat" | "restore-group-chat" | "park-wechat-window" => {
+                25
+            }
             "send" => 150,
             _ => return Err(PersonaError::bad("未知的微信窗口操作")),
         };

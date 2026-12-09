@@ -678,14 +678,35 @@ try {
         $handle=Resolve-Grant $request.window
         if (!$handle) { throw 'gone' }
         if ($request.window.chatReadVersion -ne 1) { throw 'chat-permission' }
-        if ([WxWindow]::IsIconic($handle) -or ![WxWindow]::IsWindowVisible($handle)) { throw 'chat-foreground' }
+        # A tray-hidden or minimized main window has no readable session list.
+        # Show it without focusing the session list: list focus activates the
+        # selected row and can open the sender's private chat before we reply.
+        $hidden=![WxWindow]::IsWindowVisible($handle)
+        $minimized=[WxWindow]::IsIconic($handle)
+        if ($hidden -or $minimized) {
+            try { Enter-SendWindow $request.window $false } catch {
+                if ($_.Exception.Message -eq 'window-in-tray') { throw }
+                throw 'chat-foreground'
+            }
+            $handle=Resolve-Grant $request.window
+            if (!$handle -or ![WxWindow]::IsWindowVisible($handle) -or [WxWindow]::IsIconic($handle)) { throw 'chat-foreground' }
+        }
+        $value=@{verified=$true;wokenFromTray=[bool]$hidden;wokenFromMinimized=[bool](!$hidden -and $minimized)}
+    }
+    elseif ($request.action -eq 'park-wechat-window') {
+        $handle=Resolve-Grant $request.window
+        if (!$handle) { throw 'gone' }
+        if ([WxWindow]::GetForegroundWindow() -eq $handle) {
+            if ($request.hide -eq $true) { [void][WxWindow]::ShowWindowAsync($handle,0) }
+            elseif ($request.minimize -eq $true -and ![WxWindow]::IsIconic($handle)) { [void][WxWindow]::ShowWindowAsync($handle,7) }
+        }
         $value=@{verified=$true}
     }
     elseif ($request.action -eq 'open-group-chat') {
         $grant=$request.window; $recipient=$request.recipient
         if ($grant.chatReadVersion -ne 1) { throw 'chat-permission' }
         if ($recipient -isnot [string] -or [string]::IsNullOrWhiteSpace($recipient) -or $recipient.Length -gt 100) { throw 'chat-name' }
-        Enter-SendWindow $grant $true
+        Enter-SendWindow $grant $false
         $root=Get-SendRoot $grant
         if ($request.ifCurrent -and !(Test-RecipientTitle $root $grant.pid $request.ifCurrent)) { throw 'chat-changed' }
         $name=Get-ChatRecipient $root $grant.pid $recipient
