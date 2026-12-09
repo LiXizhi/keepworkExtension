@@ -616,12 +616,18 @@ pub(crate) fn visit_knowledge(
             .unwrap_or_else(|_| name.clone());
         let mut start = 0usize;
         while start < text.len() {
-            let end = (start + 3500).min(text.len());
-            let mut chunk_start = end;
-            while !text.is_char_boundary(chunk_start) {
-                chunk_start -= 1;
+            if !text.is_char_boundary(start) {
+                start += 1;
+                continue;
             }
-            let chunk = &text[start..chunk_start];
+            let mut end = (start + 3500).min(text.len());
+            while end > start && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end <= start {
+                break;
+            }
+            let chunk = &text[start..end];
             let lower = format!("{}\n{}", relative, chunk).to_lowercase();
             let score = terms
                 .iter()
@@ -630,7 +636,14 @@ pub(crate) fn visit_knowledge(
             if score > 0 {
                 candidates.push((relative.clone(), chunk.to_string(), score));
             }
-            start += 3000;
+            let mut next = (start + 3000).min(text.len());
+            while next < text.len() && !text.is_char_boundary(next) {
+                next += 1;
+            }
+            if next <= start {
+                break;
+            }
+            start = next;
         }
     }
 }

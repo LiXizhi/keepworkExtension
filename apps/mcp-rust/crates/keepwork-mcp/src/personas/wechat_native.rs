@@ -26,12 +26,15 @@ pub(super) async fn request(input: Value) -> Result<Value, PersonaError> {
     ))
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_observe.rs"]
+mod observe;
+
 #[cfg(windows)]
 mod windows {
     use super::*;
     use serde_json::json;
     use std::io;
-    use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -67,9 +70,19 @@ try {
         let mut command = std::process::Command::new(
             root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
         );
+        let helper_temp = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from(r"C:\"))
+            .join("AppData")
+            .join("LocalLow")
+            .join("keepwork-mcp");
+        let _ = std::fs::create_dir_all(&helper_temp);
         command
-            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW, dialogs manage their own visible HWND.
+            .args(["-NoProfile", "-STA", "-Command", script])
+            // A hidden console hides the first WinForms dialog. Keep a normal
+            // window station so the authorization window can be shown.
+            // LocalLow is writable by both normal and low-integrity helpers.
+            .env("TEMP", &helper_temp)
+            .env("TMP", &helper_temp)
             .stderr(Stdio::null());
         command
     }
@@ -102,9 +115,11 @@ try {
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
         let write = async move {
             stdin.write_all(&packet).await?;
             stdin.shutdown().await
@@ -120,19 +135,50 @@ try {
             }
             Ok(bytes)
         };
-        let (_, bytes, status) = tokio::try_join!(write, read, child.wait())?;
-        if !status.success() {
-            return Err(io::Error::other("WeChat window helper exited"));
+        let read_err = async move {
+            let mut bytes = Vec::new();
+            stderr.take(8 * 1024).read_to_end(&mut bytes).await?;
+            Ok(bytes)
+        };
+        let (_, bytes, err_bytes, status) = tokio::try_join!(write, read, read_err, child.wait())?;
+        if !status.success() && serde_json::from_slice::<Value>(&bytes).is_err() {
+            let detail = String::from_utf8_lossy(&err_bytes);
+            let detail = detail.trim();
+            if detail.is_empty() {
+                return Err(io::Error::other("WeChat window helper exited"));
+            }
+            return Err(io::Error::other(detail.to_string()));
         }
         Ok(bytes)
     }
 
     pub(super) async fn request(input: Value) -> Result<Value, PersonaError> {
+        #[cfg(not(target_vendor = "win7"))]
+        if matches!(
+            input["action"].as_str(),
+            Some("observe-chat" | "observe-group-notice")
+        ) {
+            let check = json!({"action":"observe-window","window":input["window"]});
+            let before = request_script(&check).await?;
+            let snapshot = tokio::task::spawn_blocking(move || super::observe::snapshot(&input))
+                .await
+                .map_err(|_| PersonaError::bad(WINDOW_FAILED))??;
+            let after = request_script(&check).await?;
+            if before["verified"] != true || after["verified"] != true {
+                return Err(PersonaError::bad(WINDOW_FAILED));
+            }
+            return Ok(snapshot);
+        }
+        request_script(&input).await
+    }
+
+    async fn request_script(input: &Value) -> Result<Value, PersonaError> {
         let action = input["action"].as_str().unwrap_or("");
         let seconds = match action {
             "select" => 125,
             "read" => 18,
             "read-chat" => 25,
+            "observe-window" | "open-group-chat" | "restore-group-chat" => 15,
             "send" => 150,
             _ => return Err(PersonaError::bad("未知的微信窗口操作")),
         };
@@ -152,7 +198,14 @@ try {
                     failure
                 })
             })?
-            .map_err(|_| PersonaError::bad(failure))?;
+            .map_err(|error| {
+                let detail = error.to_string();
+                if detail.is_empty() || detail == "WeChat window helper exited" {
+                    PersonaError::bad(failure)
+                } else {
+                    PersonaError::bad(detail)
+                }
+            })?;
         let mut response: Value =
             serde_json::from_slice(&bytes).map_err(|_| PersonaError::bad(failure))?;
         if response["ok"] != true {
@@ -201,6 +254,38 @@ try {
             let response: Value = serde_json::from_slice(&output).unwrap();
             assert_eq!(response["error"], "verified-before-consent");
             assert_eq!(response["ok"], false);
+        }
+
+        #[cfg(not(target_vendor = "win7"))]
+        #[tokio::test]
+        #[ignore = "requires a real WeChat window already displaying the selected test chat"]
+        async fn observes_the_open_test_chat_without_switching() {
+            let recipient = std::env::var("KEEPWORK_WECHAT_TEST_CHAT").unwrap();
+            let script = SCRIPT.replace(
+                "if ($request.action -eq 'select') {",
+                "if ($request.action -eq 'candidate') {
+                    $candidates=@(Get-Candidates)
+                    if ($candidates.Count -ne 1) { throw 'no-window' }
+                    $value=$candidates[0]
+                } elseif ($request.action -eq 'select') {",
+            );
+            let packet = json!({"script":script,"request":{"action":"candidate"}});
+            let output = exchange(serde_json::to_vec(&packet).unwrap())
+                .await
+                .unwrap();
+            let mut response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["ok"], true, "{}", response["error"]);
+            let mut window = response["value"].take();
+            window["chatReadVersion"] = json!(1);
+            let input = json!({"action":"observe-chat","window":window,"recipient":recipient});
+            let first = request(input.clone()).await.unwrap();
+            let second = request(input).await.unwrap();
+            assert_eq!(first, second);
+            assert_eq!(first["recipient"], recipient);
+            assert!(first["bubbleIds"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty()));
+            assert!(first["messages"].is_null());
         }
 
         #[tokio::test]

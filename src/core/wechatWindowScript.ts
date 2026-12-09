@@ -4,6 +4,12 @@ import { wechatWindowSend } from './wechatWindowSend';
 export const wechatWindowScript = String.raw`
 param($request)
 $ErrorActionPreference = 'Stop'
+# Add-Type compiles a temporary assembly. A low-integrity helper cannot write
+# the normal Temp directory, so keep that compilation under LocalLow.
+$wxTemp = Join-Path $env:USERPROFILE 'AppData\LocalLow\keepwork-mcp'
+if (!(Test-Path -LiteralPath $wxTemp)) { New-Item -ItemType Directory -Force -Path $wxTemp | Out-Null }
+$env:TEMP = $wxTemp
+$env:TMP = $wxTemp
 # A daemon launched from pwsh can inherit the PowerShell 7 module search path.
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
 Add-Type -AssemblyName System.Windows.Forms, UIAutomationClient, UIAutomationTypes
@@ -668,6 +674,39 @@ ${wechatWindowSend}
 try {
     if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead }
     elseif ($request.action -eq 'read') { $value=Read-Window $request.window }
+    elseif ($request.action -eq 'observe-window') {
+        $handle=Resolve-Grant $request.window
+        if (!$handle) { throw 'gone' }
+        if ($request.window.chatReadVersion -ne 1) { throw 'chat-permission' }
+        if ([WxWindow]::IsIconic($handle) -or ![WxWindow]::IsWindowVisible($handle)) { throw 'chat-foreground' }
+        $value=@{verified=$true}
+    }
+    elseif ($request.action -eq 'open-group-chat') {
+        $grant=$request.window; $recipient=$request.recipient
+        if ($grant.chatReadVersion -ne 1) { throw 'chat-permission' }
+        if ($recipient -isnot [string] -or [string]::IsNullOrWhiteSpace($recipient) -or $recipient.Length -gt 100) { throw 'chat-name' }
+        Enter-SendWindow $grant $true
+        $root=Get-SendRoot $grant
+        if ($request.ifCurrent -and !(Test-RecipientTitle $root $grant.pid $request.ifCurrent)) { throw 'chat-changed' }
+        $name=Get-ChatRecipient $root $grant.pid $recipient
+        if (![string]::Equals($name,$recipient,[StringComparison]::Ordinal)) { throw 'chat-target' }
+        $heading=Find-SendElement $root ([Windows.Automation.AutomationElement]::AutomationIdProperty) 'content_view.top_content_view.title_h_view.left_v_view.left_content_v_view.left_ui_.big_title_line_h_view.current_chat_name_label' $grant.pid
+        $previous=if ($heading -and $heading.Current.Name -cne $recipient) { $heading.Current.Name }
+        Open-SendRecipient $grant $recipient
+        $value=@{verified=$true;recipient=$recipient;returnTo=$previous}
+    }
+    elseif ($request.action -eq 'restore-group-chat') {
+        $grant=$request.window; $recipient=$request.recipient; $previous=$request.returnTo
+        if ($grant.chatReadVersion -ne 1) { throw 'chat-permission' }
+        if ($previous -isnot [string] -or [string]::IsNullOrWhiteSpace($previous) -or $previous.Length -gt 100) { throw 'chat-name' }
+        $root=Get-SendRoot $grant
+        if ([WxWindow]::GetForegroundWindow() -ne (Resolve-Grant $grant) -or
+            !(Test-RecipientTitle $root $grant.pid $recipient)) { throw 'chat-changed' }
+        $name=Get-ChatRecipient $root $grant.pid $previous
+        if (![string]::Equals($name,$previous,[StringComparison]::Ordinal)) { throw 'chat-target' }
+        Open-SendRecipient $grant $previous
+        $value=@{verified=$true}
+    }
     elseif ($request.action -in 'read-chat','send') { $value=Invoke-WindowChat $request }
     else { throw 'unknown' }
     @{ok=$true;value=$value} | ConvertTo-Json -Depth 5 -Compress

@@ -1,6 +1,6 @@
 [package]
 name = "keepwork-mcp"
-version = "0.2.132"
+version = "0.2.153"
 description = "Keepwork local MCP daemon (Rust)"
 edition.workspace = true
 license.workspace = true
@@ -51,3 +51,6 @@ sha2 = "0.10"
 dirs = "6"
 portable-pty = "0.8"
 rusqlite = { version = "0.43", features = ["bundled"] }
+
+[target.'cfg(all(windows, not(target_vendor = "win7")))'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }

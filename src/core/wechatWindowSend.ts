@@ -379,31 +379,38 @@ function Send-WindowMessage($packet) {
         $recipient.Length -gt 100 -or $message.Length -gt 12000 -or
         $recipient -match '[\p{C}]' -or $message -match '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]') { throw 'send-invalid' }
     if (!(Resolve-Grant $grant)) { throw 'gone' }
-    $requested=$recipient; $confirmedSearch=$false
-    Enter-SendWindow $grant $true
-    # Restoring a window can make the HWND visible before Qt rebuilds its session list.
-    # Retry only the read-only lookup, before showing confirmation or interacting with the chat.
-    $readyBy=[DateTime]::UtcNow.AddSeconds(4)
-    while ($true) {
-        try {
-            $recipient=Get-ChatRecipient (Get-SendRoot $grant) $grant.pid $requested
-            break
-        } catch {
-            if ($_.Exception.Message -notin 'chat-target','send-target','chat-ambiguous') { throw }
-            if ($_.Exception.Message -eq 'chat-ambiguous' -or [DateTime]::UtcNow -ge $readyBy) {
-                $recipient=Open-SendRecipientFromSearch $grant $requested $message
-                $confirmedSearch=$true
+    if ($packet.stayInChat -eq $true) {
+        if ($grant.sendMode -cne 'session' -or !(Test-RecipientTitle (Get-SendRoot $grant) $grant.pid $recipient)) { throw 'send-target' }
+        $requested=$recipient
+        Enter-SendWindow $grant $true
+        if (!(Test-RecipientTitle (Get-SendRoot $grant) $grant.pid $recipient)) { throw 'send-target' }
+    } else {
+        $requested=$recipient; $confirmedSearch=$false
+        Enter-SendWindow $grant $true
+        # Restoring a window can make the HWND visible before Qt rebuilds its session list.
+        # Retry only the read-only lookup, before showing confirmation or interacting with the chat.
+        $readyBy=[DateTime]::UtcNow.AddSeconds(4)
+        while ($true) {
+            try {
+                $recipient=Get-ChatRecipient (Get-SendRoot $grant) $grant.pid $requested
                 break
+            } catch {
+                if ($_.Exception.Message -notin 'chat-target','send-target','chat-ambiguous') { throw }
+                if ($_.Exception.Message -eq 'chat-ambiguous' -or [DateTime]::UtcNow -ge $readyBy) {
+                    $recipient=Open-SendRecipientFromSearch $grant $requested $message
+                    $confirmedSearch=$true
+                    break
+                }
             }
+            Start-Sleep -Milliseconds 150
         }
-        Start-Sleep -Milliseconds 150
+        $matchedAlias=![string]::Equals($recipient,$requested,[StringComparison]::Ordinal)
+        if (!$confirmedSearch -and ($matchedAlias -or $grant.sendMode -isnot [string] -or $grant.sendMode -cne 'session')) {
+            Confirm-WindowMessage $recipient $message $grant
+            Enter-SendWindow $grant
+        }
+        if (!$confirmedSearch) { Open-SendRecipient $grant $recipient }
     }
-    $matchedAlias=![string]::Equals($recipient,$requested,[StringComparison]::Ordinal)
-    if (!$confirmedSearch -and ($matchedAlias -or $grant.sendMode -isnot [string] -or $grant.sendMode -cne 'session')) {
-        Confirm-WindowMessage $recipient $message $grant
-        Enter-SendWindow $grant
-    }
-    if (!$confirmedSearch) { Open-SendRecipient $grant $recipient }
     $view=Get-SendView $grant $recipient
     $draft=Get-SendEditorText $view.editor
     if ($draft.Length -ne 0 -and ![string]::Equals($draft,$message,[StringComparison]::Ordinal)) { throw 'send-draft' }

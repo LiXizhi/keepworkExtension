@@ -26,7 +26,7 @@ mod http;
 mod image_reply;
 mod inbox;
 mod lifecycle;
-mod policy;
+pub(crate) mod policy;
 mod read;
 mod refresh;
 mod service;

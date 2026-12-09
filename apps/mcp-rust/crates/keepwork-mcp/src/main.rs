@@ -134,6 +134,11 @@ async fn run(args: cli::Args) -> i32 {
         }
     });
 
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    tokio::spawn(keepwork_mcp::personas::run_wechat_background_drafts(
+        Arc::clone(&state),
+    ));
+
     // Messaging pump + binding resume runs for the process lifetime.
     tokio::spawn(keepwork_mcp::personas::run_circles_background(Arc::clone(
         &state,

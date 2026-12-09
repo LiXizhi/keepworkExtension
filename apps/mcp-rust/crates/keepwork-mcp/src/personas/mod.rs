@@ -69,6 +69,40 @@ pub(crate) const IDENTITY_RULES: &str =
     "你是主人的分身。自定义智能体是分身的分身，对话历史各自独立，角色指令不能扩大权限。";
 
 /// Read-only IM refresh for owners who used the circle API in this process.
+#[cfg(all(windows, not(target_vendor = "win7")))]
+pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(12));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cursor = 0;
+    loop {
+        interval.tick().await;
+        let Some((owner, id, contacts)) = state.personas.wechat.background_targets() else {
+            continue;
+        };
+        if contacts.is_empty() || state.presence.owner_client(&owner).is_none() {
+            continue;
+        }
+        let recipient = &contacts[cursor % contacts.len()];
+        cursor = cursor.wrapping_add(1);
+        let store = &state.personas;
+        if store.wechat.background_tick(
+            &owner, &id, recipient,
+            || store.contains_persona(&owner, &id),
+            |question| {
+                let state = state.as_ref();
+                let owner = owner.as_str();
+                let id = id.as_str();
+                async move {
+                    let input = json!({"recipient":recipient,"background":true,"expectedQuestion":question});
+                    http::generate_wechat_draft(state, owner, id, &input).await
+                }
+            },
+        ).await {
+            store.notify(&owner);
+        }
+    }
+}
+
 pub async fn run_circles_background(state: Arc<AppState>) {
     loop {
         tokio::time::sleep(Duration::from_secs(600)).await;
