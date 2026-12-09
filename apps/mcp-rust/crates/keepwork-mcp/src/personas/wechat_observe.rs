@@ -68,7 +68,7 @@ unsafe fn read_group_notice(
             && element.CurrentProcessId()? as u64 == pid
             && element.CurrentControlType()? == UIA_TextControlTypeId
             && !element.CurrentIsOffscreen()?.as_bool()
-            && element.CurrentName()?.to_string() == recipient
+            && element.CurrentName()? == recipient
         {
             group_open = true;
         }
@@ -90,7 +90,7 @@ unsafe fn read_group_notice(
         return Ok(None);
     };
     let name = row.CurrentName()?.to_string();
-    if row.CurrentAutomationId()?.to_string() != target_id || row.CurrentIsOffscreen()?.as_bool() {
+    if row.CurrentAutomationId()? != target_id.as_str() || row.CurrentIsOffscreen()?.as_bool() {
         return Ok(None);
     }
     let mention_badge = group_mention_badge(&name, recipient);
@@ -176,7 +176,7 @@ unsafe fn read_snapshot(
     let (Some(header), Some(transcript)) = (header, transcript) else {
         return Ok(None);
     };
-    if header.CurrentName()?.to_string() != recipient {
+    if header.CurrentName()? != recipient {
         return Ok(None);
     }
     let mention_badge = if duplicate_session {
@@ -207,7 +207,7 @@ unsafe fn read_snapshot(
                 .ok()
                 .and_then(|row| avatar_direction(hwnd, row));
             let question = if direction == Some("incoming")
-                && element.CurrentClassName()?.to_string() == "mmui::ChatTextItemView"
+                && element.CurrentClassName()? == "mmui::ChatTextItemView"
             {
                 let text = element.CurrentName()?.to_string();
                 (!text.trim().is_empty() && text.chars().count() <= 1_000).then_some(text)
@@ -221,7 +221,7 @@ unsafe fn read_snapshot(
             return Ok(None);
         }
     }
-    if header.CurrentName()?.to_string() != recipient || transcript_id != runtime_id(&transcript)? {
+    if header.CurrentName()? != recipient || transcript_id != runtime_id(&transcript)? {
         return Ok(None);
     }
     Ok(Some(

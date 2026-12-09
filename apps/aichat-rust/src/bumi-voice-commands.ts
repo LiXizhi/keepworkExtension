@@ -80,3 +80,22 @@ export const spokenGestures = new Map<string, Gesture>([
 export function currentVoiceSample(sample: RemoteSample, timeoutMs: number) {
   return Math.abs(Date.now() - sample.sampledAt) <= timeoutMs;
 }
+
+export const remoteVoiceStatusText = new Map([
+  ["scanning", "正在查找小米遥控器…"],
+  ["connecting", "正在连接遥控器麦克风…"],
+  ["pairing", "正在配对小米遥控器…"],
+  ["reconnecting", "正在重新连接遥控器麦克风…"],
+  ["sleeping", "遥控器已休眠，请按语音键唤醒。"],
+  ["ready", "遥控器麦克风已就绪。"],
+  ["preparing-microphone", "正在准备遥控器麦克风…"],
+  ["recording", "遥控器正在录音，说完请松开语音键。"],
+  ["transcribing", "正在识别遥控器语音…"],
+  ["no-audio", "未收到遥控器音频，请按住语音键说话。"],
+  ["no-speech", "没有识别到口令文字，请重试。"],
+  ["audio-too-short", "录音太短，请按住语音键说完再松手。"],
+  ["silent-audio", "录音音量过低，请靠近遥控器麦克风。"],
+  ["waiting-selection", "请在「编辑 → 遥控器语音输入」选择遥控器。"],
+  ["waiting-paired", "请在系统蓝牙设置中配对小米遥控器。"],
+  ["busy", "正在识别上一段，请稍后再按语音键。"],
+]);

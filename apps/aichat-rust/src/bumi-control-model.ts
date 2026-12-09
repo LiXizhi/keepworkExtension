@@ -40,3 +40,16 @@ export interface SinglePulse {
 
 
 export type HeldLeg = { session: RemoteSession; pressId: number; timer?: number; deadline?: number; writing: boolean; pulse: SinglePulse; foregroundVoiceStep: boolean };
+
+export function supportsAutomaticRemote(snapshot: Snapshot) {
+  return snapshot.remoteAutoRoute === true && snapshot.remoteMotionVersion === 2 &&
+    (!snapshot.connected || !!snapshot.connectionId);
+}
+export function remoteGaitHint(snapshot: Snapshot, automatic?: boolean) {
+  if (automatic) {
+    return "等机器人站稳后，选择步态。待机器人确认后即可用方向键移动。";
+  }
+  return snapshot.remoteVoiceContinue === true
+    ? "移动前，请等机器人站稳后说“进入行走模式”或“进入全身行走模式”。"
+    : "当前桌面版本需先关闭遥控，重新选择步态后再开启遥控。";
+}

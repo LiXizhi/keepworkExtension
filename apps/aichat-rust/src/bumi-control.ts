@@ -14,8 +14,8 @@ import { connectionHint, createBumiConnection } from "./bumi-connection";
 import { createBumiWifi } from "./bumi-wifi";
 import { setupBumiBoxLink } from "./bumi-box-link";
 import { createBumiAudio } from "./bumi-audio";
-import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isForwardStepPrompt, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
-import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
+import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isForwardStepPrompt, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, remoteVoiceStatusText, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
+import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, remoteGaitHint, supportsAutomaticRemote, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
 import { createBumiTeach } from "./bumi-control-teach";
 
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
@@ -525,19 +525,6 @@ function sameMotion(left: Motion, right: Motion) {
 }
 function isZero(motion: Motion) { return motion.vx === 0 && motion.vyaw === 0 && !motion.vy; }
 function moving() { return snapshot.moving || !!remote?.nativeMoving || !isZero(desiredMotion) || stick.active || !!heldLeg || !!stoppingLeg; }
-function supportsAutomaticRemote() {
-  return snapshot.remoteAutoRoute === true && snapshot.remoteMotionVersion === 2 &&
-    (!snapshot.connected || !!snapshot.connectionId);
-}
-function remoteGaitHint() {
-  if (remote?.automatic) {
-    return "等机器人站稳后，选择步态。待机器人确认后即可用方向键移动。";
-  }
-  return snapshot.remoteVoiceContinue === true
-    ? "移动前，请等机器人站稳后说“进入行走模式”或“进入全身行走模式”。"
-    : "当前桌面版本需先关闭遥控，重新选择步态后再开启遥控。";
-}
-
 function teaching() { return snapshot.teachRecording === true; }
 function clearTeachTimer() {
   window.clearInterval(teachTimer);
@@ -627,7 +614,7 @@ function render() {
   }
   button("stop-move").disabled = !connected || unavailable;
   audio.render(classroomBusy || pending || !connected || isMoving || teachBusy);
-  button("remote-toggle").hidden = !snapshot.available || snapshot.remoteMotionVersion !== 2 || supportsAutomaticRemote();
+  button("remote-toggle").hidden = !snapshot.available || snapshot.remoteMotionVersion !== 2 || supportsAutomaticRemote(snapshot);
   button("remote-toggle").disabled = remote ? !remote.drive :
     snapshot.remoteMotionVersion !== 2 || (!mode && snapshot.remoteAutoRoute !== true) || controlsBusy || motionFailed;
   button("remote-diagnose").disabled = (remote?.drive === true && !remote.automatic) ||
@@ -637,12 +624,12 @@ function render() {
   const keyStatus = remote?.menuSwitch && remote.ready
     ? `左右键：${remote.strafe ? "平移" : "转向"}（菜单键切换） · ${remoteNote}` : remoteNote;
   const remoteStatus = remote?.drive && remote.ready && !remote.gaitReady && remote.menuIndex === null
-    ? (remote.classroomKeys ? `${error || keyStatus} ${remoteGaitHint()}` :
-      remote.automatic && error ? `${error} ${remoteGaitHint()}` : remoteGaitHint()) : keyStatus;
+    ? (remote.classroomKeys ? `${error || keyStatus} ${remoteGaitHint(snapshot, remote?.automatic)}` :
+      remote.automatic && error ? `${error} ${remoteGaitHint(snapshot, remote?.automatic)}` : remoteGaitHint(snapshot, remote?.automatic)) : keyStatus;
   let panelRemoteStatus = remoteStatus;
   if (!remote && connected && snapshot.remoteMotionVersion !== 2) {
     panelRemoteStatus = "当前桌面接口不支持遥控器左右转向。可继续使用屏幕摇杆。";
-  } else if (!remote && !connected && supportsAutomaticRemote()) {
+  } else if (!remote && !connected && supportsAutomaticRemote(snapshot)) {
     panelRemoteStatus = "连接 Bumi 后自动启用已配对的小米遥控器。";
   }
   text("remote-status", panelRemoteStatus);
@@ -958,7 +945,7 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
   const { step, walk, intent, hint } = parseSpokenSteps(phrase);
   if (hint) { feedback(hint); return; }
   if ((step || walk || intent) && !session.gaitReady) {
-    feedback(remoteGaitHint());
+    feedback(remoteGaitHint(snapshot, remote?.automatic));
     return;
   }
   const walkCommand = walk ?? intent;
@@ -990,7 +977,7 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
       return;
     }
     if (snapshot.remoteVoiceContinue !== true && (gait || !session.gaitReady)) {
-      feedback(remoteGaitHint());
+      feedback(remoteGaitHint(snapshot, remote?.automatic));
       return;
     }
     if (gesture === "handshake") {
@@ -1269,7 +1256,7 @@ function watchRobotDisconnect() {
 function tryAutomaticRemote() {
   window.clearTimeout(automaticRemoteTimer);
   const link = snapshot.connectionId;
-  if (!supportsAutomaticRemote() || !snapshot.connected || !link || leaving || remote || remotePaused ||
+  if (!supportsAutomaticRemote(snapshot) || !snapshot.connected || !link || leaving || remote || remotePaused ||
       disconnecting || (!supportsBackgroundRemote() && !consoleFocused()) || motionFailed) return;
   if (pending || moving() || motionBusy || stopQueued || manualSpeed.pending || teaching() || classroom || classroomClosing) {
     automaticRemoteTimer = window.setTimeout(tryAutomaticRemote, REMOTE_RETRY_MS);
@@ -1610,24 +1597,6 @@ function voiceNote(message: string) { text("voice-status", message); }
 
 const remoteVoiceStepControl = document.getElementById("class-remote-voice-step") as HTMLInputElement;
 const remoteVoiceStatus = document.getElementById("class-remote-voice-status")!;
-const remoteVoiceStatusText = new Map([
-  ["scanning", "正在查找小米遥控器…"],
-  ["connecting", "正在连接遥控器麦克风…"],
-  ["pairing", "正在配对小米遥控器…"],
-  ["reconnecting", "正在重新连接遥控器麦克风…"],
-  ["sleeping", "遥控器已休眠，请按语音键唤醒。"],
-  ["ready", "遥控器麦克风已就绪。"],
-  ["preparing-microphone", "正在准备遥控器麦克风…"],
-  ["recording", "遥控器正在录音，说完请松开语音键。"],
-  ["transcribing", "正在识别遥控器语音…"],
-  ["no-audio", "未收到遥控器音频，请按住语音键说话。"],
-  ["no-speech", "没有识别到口令文字，请重试。"],
-  ["audio-too-short", "录音太短，请按住语音键说完再松手。"],
-  ["silent-audio", "录音音量过低，请靠近遥控器麦克风。"],
-  ["waiting-selection", "请在「编辑 → 遥控器语音输入」选择遥控器。"],
-  ["waiting-paired", "请在系统蓝牙设置中配对小米遥控器。"],
-  ["busy", "正在识别上一段，请稍后再按语音键。"],
-]);
 let remoteVoiceStatusOwner: RemoteSession | undefined;
 let remoteVoiceStatusTimer: number | undefined;
 let remoteVoiceStatusGeneration = 0;

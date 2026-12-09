@@ -136,6 +136,7 @@ impl AutoReplySettings {
     }
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReplySnapshot {
@@ -205,6 +206,7 @@ struct Binding {
     auto_reply_snapshots: std::collections::HashMap<String, ReplySnapshot>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     reply_questions: std::collections::HashMap<String, String>,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     group_previews: std::collections::HashMap<String, String>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     group_notice_baselines: std::collections::HashMap<String, Option<String>>,
@@ -1321,6 +1323,7 @@ impl PersonaWechat {
             auto_reply_snapshots: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             reply_questions: Default::default(),
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             group_previews: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             group_notice_baselines: Default::default(),
