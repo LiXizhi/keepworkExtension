@@ -932,31 +932,6 @@ impl PersonaWechat {
         }
     }
 
-    #[allow(dead_code)]
-    async fn restore_group_view(&self, owner: &str, id: &str, recipient: &str) {
-        let (mut operation, window, previous) = {
-            let mut state = self.lock();
-            let Ok(binding) = self.connected_window(&mut state, owner, id) else {
-                return;
-            };
-            if binding.window.chat_read_version != Some(1) {
-                return;
-            }
-            let window = binding.window.clone();
-            let Some(previous) = state
-                .binding
-                .as_mut()
-                .and_then(|binding| binding.group_return_targets.remove(recipient))
-            else {
-                return;
-            };
-            (self.begin(&mut state, owner, id, false), window, previous)
-        };
-        let _ = operation.call(json!({
-            "action":"restore-group-chat","window":window,"recipient":recipient,"returnTo":previous
-        }), CHANGED).await;
-    }
-
     #[cfg(all(windows, not(target_vendor = "win7")))]
     pub(super) fn record_background_draft(
         &self,
