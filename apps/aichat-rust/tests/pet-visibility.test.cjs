@@ -95,7 +95,7 @@ test("Double Back toggles a collapsed pet and other remote keys restore it witho
   assert.match(route, /let enabled = core\.settings\(\)\.pet_visible;/);
   assert.match(route, /route_back\(pressed, enabled, collapsed\)/);
   assert.match(route, /let collapsed = enabled\s*&& !core\.pet_visibility\.temporarily_hidden\(\)\s*&& !snapshot\["expanded"\]\.as_bool\(\)\.unwrap_or\(false\)\s*&& app\s*\.get_webview_window\("pet"\)\s*\.map\(\|pet\| pet_is_active\(&pet\)\)/);
-  assert.match(route, /PetBackRoute::Unhandled => route_pet_button\(app, "aichat:remote-back"\)/);
+  assert.match(route, /PetBackRoute::Unhandled => route_pet_button\(app, "aichat:remote-back", false\)/);
   assert.match(route, /PetBackRoute::WaitForDouble => Ok\(PetBackDisposition::PendingDouble\)/);
   assert.match(route, /PetBackRoute::Hide => \{\s*let context = snapshot\["context"\]\.clone\(\);\s*temporarily_hide_pet\(app, &core, &context, false\)\?;/);
   assert.match(route, /PetBackRoute::Reveal => \{\s*restore_pet_on_remote_key\(app\);/);
