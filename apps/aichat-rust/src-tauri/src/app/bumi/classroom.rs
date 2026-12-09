@@ -72,6 +72,7 @@ struct Task {
     connection: String,
     capture: Option<u64>,
     voice_session: Option<watch::Receiver<bool>>,
+    route_voice: Option<u64>,
     owner: watch::Sender<()>,
     sequence: u32,
 }
@@ -183,11 +184,13 @@ pub(super) fn begin(
     }
     // No synchronous Tauri window query while the classroom mutex is held:
     // the event loop can itself be delivering a blur that revokes this task.
-    let voice_session = match (capture, voice) {
+    let (voice_session, route_voice) = match (capture, voice) {
         (Some(capture), Some(voice)) => {
-            Some(remote_input::claim_voice(window, core, capture, voice)?)
+            let (session, route_only) =
+                remote_input::claim_voice(window, core, capture, voice, true)?;
+            (Some(session), route_only.then_some(voice))
         }
-        _ => None,
+        _ => (None, None),
     };
     let window_owner = core.window.lock().unwrap();
     if !window_owner
@@ -207,6 +210,7 @@ pub(super) fn begin(
         connection,
         capture,
         voice_session,
+        route_voice,
         owner: watch::channel(()).0,
         sequence: 0,
     });
@@ -359,7 +363,7 @@ pub(super) async fn step(
         .bluetooth
         .try_lock()
         .map_err(|_| "蓝牙操作尚未结束。")?;
-    let (owner, capture, voice_session, command, settings) = {
+    let (owner, capture, voice_session, route_voice, command, settings) = {
         let mut sessions = core.classroom.lock().unwrap();
         let task = sessions
             .active
@@ -373,6 +377,8 @@ pub(super) async fn step(
             || snapshot.connection_id.as_deref() != Some(&task.connection)
             || snapshot.moving
             || snapshot.teach_recording
+            || (task.route_voice.is_some()
+                && !matches!(action, Action::Forward | Action::Left | Action::Right))
             || (command.motion_active() == Some(true)
                 && snapshot.locomotion_mode != Some(LocomotionMode::Walk))
         {
@@ -383,6 +389,7 @@ pub(super) async fn step(
             task.owner.subscribe(),
             task.capture,
             task.voice_session.clone(),
+            task.route_voice,
             command,
             task.pulse,
         )
@@ -397,7 +404,11 @@ pub(super) async fn step(
             return Err(EXPIRED.into());
         }
         if let Some(capture) = capture {
-            remote_input::verify_voice_idle(window, core, capture)?;
+            if let Some(voice_id) = route_voice {
+                remote_input::verify_route_voice(window, core, capture, voice_id)?;
+            } else {
+                remote_input::verify_voice_idle(window, core, capture)?;
+            }
         } else if remote_input::current_capture(core).is_some() {
             return Err(EXPIRED.into());
         }
@@ -520,6 +531,7 @@ mod tests {
                 connection: "robot-2".into(),
                 capture: None,
                 voice_session: None,
+                route_voice: None,
                 owner,
             }),
             ..Sessions::default()

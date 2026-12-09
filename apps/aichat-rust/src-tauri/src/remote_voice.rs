@@ -127,7 +127,7 @@ impl VoiceTarget {
         }
     }
 }
-type BumiTargetCallback = dyn Fn(Instant, &str) -> VoiceTarget + Send + Sync;
+type BumiTargetCallback = dyn Fn(Instant, &str, bool) -> VoiceTarget + Send + Sync;
 type RecordingFocusCallback = dyn Fn() -> RecordingTarget + Send + Sync;
 type ComposerFocusCallback = dyn Fn(u64) -> RecordingFocus + Send + Sync;
 
@@ -557,7 +557,7 @@ impl RemoteVoice {
     }
     pub(crate) fn set_bumi_target(
         &self,
-        callback: impl Fn(Instant, &str) -> VoiceTarget + Send + Sync + 'static,
+        callback: impl Fn(Instant, &str, bool) -> VoiceTarget + Send + Sync + 'static,
     ) {
         let _ = self.bumi_target.set(Box::new(callback));
     }
@@ -565,12 +565,11 @@ impl RemoteVoice {
         self.inner.lock().unwrap().snapshot.config.robot_voice_commands
     }
     fn voice_target_at(&self, at: Instant, source: &str) -> VoiceTarget {
-        if !self.robot_voice_commands() {
-            return VoiceTarget::Desktop;
-        }
         self.bumi_target
             .get()
-            .map_or(VoiceTarget::Desktop, |callback| callback(at, source))
+            .map_or(VoiceTarget::Desktop, |callback| {
+                callback(at, source, self.robot_voice_commands())
+            })
     }
     pub(crate) fn set_composer_focus(
         &self,
@@ -743,6 +742,21 @@ impl RemoteVoice {
         } else if id.is_some() {
             return Err("遥控器列表已更新，请重新查找。".into());
         }
+        self.start_locked(&mut inner, config, true)
+    }
+
+    pub(crate) fn ensure_classroom_input(self: &Arc<Self>) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.snapshot.state == "stopping" {
+            return Err("遥控器语音正在停止，请稍后重新勾选。".into());
+        }
+        if inner.snapshot.running {
+            return Ok(());
+        }
+        if Self::toolbar_has_choices(&inner) {
+            return Err("请先在「编辑 → 遥控器语音输入」选择遥控器。".into());
+        }
+        let config = inner.snapshot.config.clone();
         self.start_locked(&mut inner, config, true)
     }
 

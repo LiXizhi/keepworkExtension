@@ -180,6 +180,27 @@ test("Bumi window follows the desktop theme and disconnects with its owner", () 
   assert.match(css, /:root\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;/);
 });
 
+test("Windows Bumi and remote voice settings install the native refresh key guard", () => {
+  const constructors = [
+    ["src-tauri/src/app/bumi.rs", "fn open_on_window_thread(", "\nimpl Control {"],
+    ["src-tauri/src/app/remote_voice_host.rs", "fn build_voice_settings(", "\n#[tauri::command]"],
+  ];
+  for (const [file, start, end] of constructors) {
+    const host = read(file);
+    assert.ok(host.includes(start), file);
+    const constructor = host.slice(host.indexOf(start)).split(end)[0];
+    assert.match(constructor, /WebviewWindowBuilder::new\([\s\S]*?\.build\(\)[\s\S]*?#\[cfg\(windows\)\][\s\S]*?install_remote_accelerator_guard\(&window\)/, file);
+  }
+
+  const startup = read("src-tauri/src/app/startup.rs");
+  const guard = startup.split("fn install_remote_accelerator_guard(")[1]
+    ?.split("fn signal_launcher_webview_ready(")[0];
+  assert.ok(guard);
+  assert.match(guard, /\.add_AcceleratorKeyPressed\(/);
+  assert.match(guard, /matches!\(key, VK_F5 \| VK_BROWSER_REFRESH\)[\s\S]*?\.SetHandled\(true\)/);
+  assert.match(guard, /main && matches!\(key, VK_BROWSER_BACK \| VK_APPS\)/);
+});
+
 test("Windows recovers connected Bumi BLE records without a cached service and diagnoses Classic Bluetooth without BLE", () => {
   const bluetooth = read("src-tauri/src/app/bumi/bluetooth.rs");
   const discovery = read("src-tauri/src/app/bumi/bluetooth_windows.rs");

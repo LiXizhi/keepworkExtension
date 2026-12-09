@@ -4,6 +4,10 @@ import { parseCountedWalk, parseEmbodiedTask, walkIntentCandidate, type CountedW
 export type StepDirection = EmbodiedDirection | "strafeLeft" | "strafeRight";
 export type SpokenWalkIntent = { walkText: string; expected: CountedWalk };
 
+export function isForwardStepPrompt(text: string) {
+  return /^向前走一步[。！!.]*$/u.test(text.trim());
+}
+
 interface SpokenSteps {
   step?: StepDirection;
   walk?: CountedWalk;

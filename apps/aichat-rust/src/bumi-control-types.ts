@@ -55,6 +55,9 @@ export interface Snapshot {
   remoteManualSpeedAxes?: number[];
   remoteBackgroundVersion?: number;
   remoteVoiceCommandVersion?: number;
+  remoteClassroomVoiceStepVersion?: number;
+  remoteClassroomVoiceStatusVersion?: number;
+  remoteClassroomVoiceRouteVersion?: number;
   remoteVoiceGestures?: boolean;
   remoteVoiceContinue?: boolean;
   remoteVoiceStepDirections?: boolean;
@@ -169,6 +172,8 @@ export interface RemoteSample {
   voiceCommand?: string;
   voiceError?: string;
   voiceId?: number;
+  voiceStep?: boolean;
+  voiceRoute?: boolean;
 }
 export interface RemoteSession {
   id: number;
@@ -193,6 +198,8 @@ export interface RemoteSession {
   blocked: boolean;
   connectionId: string | null | undefined;
   lastVoiceId: number;
+  voiceStep?: boolean;
+  voiceStepPending?: boolean;
   pendingVoice?: RemoteSample;
   releaseWakeLock?: () => void;
   watchdog?: number;

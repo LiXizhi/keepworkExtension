@@ -68,7 +68,7 @@ commands.allow = [
 [[permission]]
 identifier = "allow-bumi-control"
 description = "Allows the bundled Bumi window to discover and operate a selected robot, connect its Box Link device, and use its camera and microphone."
-commands.allow = ["bumi_control", "bumi_remote_input", "bumi_voice_input", "bumi_chat_handoff", "bumi_box_link", "bumi_box_camera", "bumi_robot_camera", "bumi_box_audio", "bumi_box_save_recording"]
+commands.allow = ["bumi_control", "bumi_remote_input", "bumi_remote_voice_status", "bumi_voice_input", "bumi_chat_handoff", "bumi_box_link", "bumi_box_camera", "bumi_robot_camera", "bumi_box_audio", "bumi_box_save_recording"]
 
 [[permission]]
 identifier = "allow-bumi-classroom"

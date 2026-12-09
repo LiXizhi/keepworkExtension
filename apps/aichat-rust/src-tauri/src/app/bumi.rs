@@ -497,6 +497,12 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_voice_command_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    remote_classroom_voice_step_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_classroom_voice_status_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_classroom_voice_route_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     remote_voice_gestures: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_voice_continue: Option<bool>,
@@ -603,6 +609,9 @@ impl Snapshot {
             remote_manual_speed_axes: Some(Command::REMOTE_MANUAL_AXES),
             remote_background_version: Some(1),
             remote_voice_command_version: Some(1),
+            remote_classroom_voice_step_version: Some(1),
+            remote_classroom_voice_status_version: Some(1),
+            remote_classroom_voice_route_version: Some(2),
             remote_voice_gestures: Some(true),
             remote_voice_continue: Some(true),
             remote_voice_step_directions: Some(true),
@@ -846,6 +855,8 @@ fn open_on_window_thread(
         .build();
     match window {
         Ok(window) => {
+            #[cfg(windows)]
+            super::startup::install_remote_accelerator_guard(&window);
             #[cfg(any(target_os = "macos", windows))]
             {
                 let discovery = bluetooth::start_wifi_discovery(app, &control, closed.clone());
@@ -866,6 +877,7 @@ fn open_on_window_thread(
                         && event_window.hide().is_ok()
                     {
                         api.prevent_close();
+                        control.remote.lock().unwrap().revoke_foreground(&closed);
                         let _ = event_window
                             .eval("window.dispatchEvent(new Event('bumi:console-hidden'))");
                     }
@@ -1143,7 +1155,10 @@ pub(super) async fn bumi_control(
         };
         let voice_action = request.remote_voice_action()?;
         let voice_session = voice_action
-            .map(|(id, turn)| remote_input::claim_voice(&window, &control, id, turn))
+            .map(|(id, turn)| {
+                remote_input::claim_voice(&window, &control, id, turn, false)
+                    .map(|(session, _)| session)
+            })
             .transpose()?;
         let direction = match &request {
             Request::Send {
@@ -1189,6 +1204,9 @@ pub(super) async fn bumi_control(
                 remote_manual_speed_axes: None,
                 remote_background_version: None,
                 remote_voice_command_version: None,
+                remote_classroom_voice_step_version: None,
+                remote_classroom_voice_status_version: None,
+                remote_classroom_voice_route_version: None,
                 remote_voice_gestures: None,
                 remote_voice_continue: None,
                 remote_voice_step_directions: None,

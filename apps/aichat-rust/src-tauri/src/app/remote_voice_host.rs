@@ -777,7 +777,10 @@ fn build_voice_settings(
     ))
     .build()?;
     #[cfg(windows)]
-    super::remote_demo::prepare_window(&window);
+    {
+        super::startup::install_remote_accelerator_guard(&window);
+        super::remote_demo::prepare_window(&window);
+    }
     window.on_window_event(move |event| {
         if matches!(
             event,

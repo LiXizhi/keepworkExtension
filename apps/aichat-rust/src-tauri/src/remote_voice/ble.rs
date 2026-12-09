@@ -1092,7 +1092,10 @@ fn deliver_bumi_result(
     result: Result<String, RecognitionError>,
 ) -> (&'static str, String) {
     let (status, message) = match result {
-        Ok(text) if text.trim().is_empty() => return ("ready", String::new()),
+        Ok(text) if text.trim().is_empty() => (
+            "no-speech",
+            "没有识别到口令文字，请重新按住遥控器语音键说话。".to_owned(),
+        ),
         Ok(text) if text.encode_utf16().take(121).count() > 120 || text.contains('\0') => {
             ("input-blocked", "请重新说一句简短的 Bumi 指令。".to_owned())
         }

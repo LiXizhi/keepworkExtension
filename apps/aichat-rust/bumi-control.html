@@ -225,7 +225,7 @@
             <label for="voice-command">识别目标或动作指令</label>
             <div class="classroom-command-input">
               <input id="voice-command" type="text" maxlength="128" placeholder="例如：向前走一步" autocomplete="off">
-              <button type="button" id="voice-input" class="secondary" aria-pressed="false">语音输入</button>
+              <button type="button" id="voice-input" class="secondary" aria-pressed="false">电脑麦克风</button>
             </div>
             <div class="classroom-command-actions">
               <button type="button" id="vision-inspect-classroom" class="secondary" disabled>只识别，不移动</button>
@@ -233,7 +233,12 @@
               <button id="class-route-walk" class="primary" type="button" hidden disabled>单图规划并行走</button>
               <button id="class-trial-step" class="secondary" type="button" title="按当前档位前进一步后停下，无需摄像头" hidden disabled>前进试走一步</button>
             </div>
-            <p class="movement-note">没有遥控器时可用电脑麦克风。语音发往 Keepwork 转成文字，核对后再执行，不会自动移动。</p>
+            <p class="movement-note">没有遥控器时也可用电脑麦克风。Keepwork 将语音转写到指令框，请核对后手动执行，转写时不会自动移动。</p>
+            <div id="class-remote-voice" hidden>
+              <label class="movement-note"><input type="checkbox" id="class-remote-voice-step" aria-describedby="class-remote-voice-hint" disabled> 启用小米遥控器行走口令</label>
+              <p id="class-remote-voice-hint" class="movement-note"></p>
+              <p id="class-remote-voice-status" class="movement-note" role="status"></p>
+            </div>
             <p id="vision-cloud-hint" class="movement-note">识别时会用 AIChat 主窗口的账号将当前画面发往 Keepwork；解析步数时会发送口令文字。</p>
             <p id="vision-inspect-status" class="operation" role="status"></p>
             <p id="voice-status" class="operation" role="status"></p>

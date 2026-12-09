@@ -46,6 +46,7 @@ fn bumi_press_never_focuses_an_editor_or_turns_partial_audio_into_a_command() {
         deliver_bumi_result(bound, Ok("跳舞\0停止".into())).0,
         "input-blocked"
     );
+    assert_eq!(deliver_bumi_result(bound, Ok(" ".into())).0, "no-speech");
     assert_eq!(deliver_bumi_result(bound, Ok(" 跳舞。 ".into())).0, "ready");
     assert_eq!(deliver_bumi_result(bound, Ok("走到讲台".into())).0, "ready");
     assert_eq!(&delivered.lock().unwrap()[..], &["跳舞。", "走到讲台"]);

@@ -82,7 +82,10 @@ pub(in crate::app) struct Inspection {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InspectionQuery {
+    #[serde(default)]
     target: String,
+    #[serde(default)]
+    spoken_instruction: Option<String>,
     calibrated_floor: bool,
     #[serde(default)]
     directions_only: bool,
@@ -299,6 +302,18 @@ impl LocateInput {
         {
             return Err("单图点动需要同时请求走法。".into());
         }
+        if let Some(query) = &self.inspection {
+            if let Some(instruction) = &query.spoken_instruction {
+                if !query.pulse_directions
+                    || !query.target.is_empty()
+                    || instruction.trim().is_empty()
+                    || instruction.encode_utf16().take(121).count() > 120
+                    || instruction.contains('\0')
+                {
+                    return Err("单图语音规划需要完整的转写文字，最多 120 字。".into());
+                }
+            }
+        }
         if self.inspection.is_some()
             && (self.scene_target.is_some()
                 || self.target_name.is_some()
@@ -411,7 +426,7 @@ impl LocateInput {
             .as_ref()
             .or(self.single_frame_route.as_ref().map(|query| &query.target))
             .or(self.target_name.as_ref())
-            .or(self.inspection.as_ref().map(|query| &query.target))
+            .or(self.inspection.as_ref().filter(|query| query.spoken_instruction.is_none()).map(|query| &query.target))
         {
             if name.trim().is_empty()
                 || name.chars().count() > 80
@@ -1041,7 +1056,9 @@ async fn request_frame_markers(
 }
 
 async fn request_pose(input: LocateInput, token: &str, url: &str) -> Result<VisionPose, String> {
-    let max_tokens = if input.single_frame_route.is_some() {
+    let max_tokens = if input.single_frame_route.is_some()
+        || input.inspection.as_ref().is_some_and(|q| q.spoken_instruction.is_some())
+    {
         1024
     } else if input.scene_target.is_some() || input.walk_path.is_some() {
         512
@@ -1071,7 +1088,11 @@ async fn request_pose(input: LocateInput, token: &str, url: &str) -> Result<Visi
         parse_walk_path(&text, input.is_dominant(), walk)
     } else if let Some(query) = &input.inspection {
         if query.pulse_directions {
-            directions::parse_pulses(&text)
+            if query.spoken_instruction.is_some() {
+                directions::parse_spoken_pulses(&text)
+            } else {
+                directions::parse_pulses(&text)
+            }
         } else if query.directions_only {
             directions::parse_reply(&text)
         } else {

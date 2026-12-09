@@ -58,6 +58,10 @@ pub(crate) struct DirectionEvent {
     voice_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     voice_id: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    voice_step: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    voice_route: bool,
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -190,6 +194,15 @@ impl MotionDelivery {
 struct VoiceTurn {
     revision: u64,
     state: VoiceState,
+    scope: VoiceScope,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+#[derive(Clone, Copy, Default, PartialEq)]
+enum VoiceScope {
+    #[default]
+    Legacy,
+    ForegroundRoute,
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -204,9 +217,10 @@ enum VoiceState {
 
 #[cfg(any(target_os = "macos", windows, test))]
 impl VoiceTurn {
-    fn begin(&mut self) -> Option<u64> {
+    fn begin(&mut self, scoped: bool) -> Option<u64> {
         self.revision = self.revision.checked_add(1)?;
         self.state = VoiceState::Recording;
+        self.scope = if scoped { VoiceScope::ForegroundRoute } else { VoiceScope::Legacy };
         Some(self.revision)
     }
 
@@ -242,6 +256,7 @@ struct Capture {
     background: bool,
     link: Option<BumiLink>,
     voice_channel: Option<Channel<DirectionEvent>>,
+    voice_step_armed_at: Option<Instant>,
     voice_turn: VoiceTurn,
     armed_at: Instant,
     window: watch::Receiver<()>,
@@ -275,13 +290,37 @@ impl Sessions {
             .is_some_and(|capture| capture.reader.is_some() && !*capture.cancel.borrow())
     }
 
+    fn voice_capture(
+        &mut self,
+        id: u64,
+        lifetime: &watch::Receiver<()>,
+    ) -> Result<&mut Capture, &'static str> {
+        self.active
+            .as_mut()
+            .filter(|capture| {
+                capture.id == id
+                    && capture.window.same_channel(lifetime)
+                    && capture.voice_live()
+                    && capture.reader.is_some()
+            })
+            .ok_or("遥控器尚未就绪。请先连接 Bumi 和小米 RC003。")
+    }
+
     pub(super) fn revoke_foreground(&mut self, lifetime: &watch::Receiver<()>) {
-        if self
+        if let Some(capture) = self
             .active
-            .as_ref()
-            .is_some_and(|capture| !capture.background)
+            .as_mut()
+            .filter(|c| c.window.same_channel(lifetime))
         {
-            self.revoke_window(lifetime);
+            if capture.voice_step_armed_at.is_some() {
+                capture.voice_step_armed_at = Some(Instant::now());
+            }
+            if capture.voice_turn.scope != VoiceScope::Legacy {
+                capture.voice_turn.state = VoiceState::Rejected;
+            }
+            if !capture.background {
+                capture.cancel.send_replace(true);
+            }
         }
     }
 
@@ -338,9 +377,33 @@ impl Capture {
 /// A direction reader already enforces a single, connected RC003 and detects a
 /// changed HID source. Retain its exact capture, not a window label, across ASR.
 #[cfg(any(target_os = "macos", windows))]
-pub(in super::super) fn bind_voice(app: &AppHandle, pressed: Instant, source: &str) -> VoiceTarget {
+pub(in super::super) fn bind_voice(
+    app: &AppHandle,
+    pressed: Instant,
+    source: &str,
+    robot_commands: bool,
+) -> VoiceTarget {
+    let control = app.state::<Arc<Control>>();
+    let step = control
+        .remote
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .is_some_and(|capture| capture.voice_step_armed_at.is_some());
+    if step
+        && app
+            .get_webview_window(super::LABEL)
+            .is_some_and(|window| focused(&window))
+    {
+        return live_bumi_link()
+            .and_then(|link| bind_capture_voice(app, &link, pressed, source, true))
+            .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi);
+    }
+    if !robot_commands {
+        return VoiceTarget::Desktop;
+    }
     if let Some(link) = live_bumi_link() {
-        let control = app.state::<Arc<Control>>();
         let background = control
             .remote
             .lock()
@@ -349,12 +412,12 @@ pub(in super::super) fn bind_voice(app: &AppHandle, pressed: Instant, source: &s
             .as_ref()
             .is_some_and(|capture| capture.background);
         if background {
-            return bind_capture_voice(app, &link, pressed, source)
+            return bind_capture_voice(app, &link, pressed, source, false)
                 .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi);
         }
     }
     match active_bumi_connection() {
-        Some(BumiConnection::Bluetooth(link)) => bind_capture_voice(app, &link, pressed, source)
+        Some(BumiConnection::Bluetooth(link)) => bind_capture_voice(app, &link, pressed, source, false)
             .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi),
         Some(BumiConnection::Simulator) => VoiceTarget::Blocked,
         None => VoiceTarget::Desktop,
@@ -367,6 +430,7 @@ fn bind_capture_voice(
     link: &BumiLink,
     pressed: Instant,
     source: &str,
+    step: bool,
 ) -> Option<BumiDelivery> {
     let core = app.state::<Arc<Control>>().inner().clone();
     if !core
@@ -395,10 +459,13 @@ fn bind_capture_voice(
             || pressed < capture.armed_at
             || capture.reader.is_none()
             || (!foreground && !capture.background)
+            || (step
+                && (!foreground || capture.voice_step_armed_at.is_none_or(|armed| pressed < armed)))
+            || (!step && foreground && capture.voice_step_armed_at.is_some())
         {
             return None;
         }
-        (capture.cancel.subscribe(), capture.voice_turn.begin()?)
+        (capture.cancel.subscribe(), capture.voice_turn.begin(step)?)
     };
     #[cfg(windows)]
     let source = source.to_owned();
@@ -422,6 +489,7 @@ fn bind_capture_voice(
                 (foreground || capture.background)
                     && capture.voice_live()
                     && capture.cancel.subscribe().same_channel(&owner)
+                    && (!step || (foreground && capture.voice_step_armed_at.is_some()))
             })
             .ok_or(EXPIRED)?;
         // STOP must still reach the controller while a direction is held.
@@ -437,8 +505,12 @@ fn bind_capture_voice(
             return Err(EXPIRED.into());
         }
         let mut message = event(Vec::new(), Duration::ZERO, None);
+        message.voice_step = step;
         match outcome {
-            Ok(text) => message.voice_command = Some(text.to_owned()),
+            Ok(text) => {
+                message.voice_route = step;
+                message.voice_command = Some(text.to_owned());
+            }
             Err(reason) => {
                 capture.voice_turn.state = VoiceState::Rejected;
                 message.voice_error = Some(reason.to_owned());
@@ -500,12 +572,39 @@ pub(super) fn claim_voice(
     control: &Control,
     id: u64,
     voice_id: u64,
-) -> Result<watch::Receiver<bool>, String> {
+    classroom: bool,
+) -> Result<(watch::Receiver<bool>, bool), String> {
+    let foreground_classroom = classroom && focused(window);
     with_idle_voice(window, control, id, |capture| {
-        if !capture.voice_turn.consume(voice_id) {
+        let route = capture.voice_turn.scope == VoiceScope::ForegroundRoute
+            && foreground_classroom && capture.voice_step_armed_at.is_some();
+        if !(route || capture.voice_turn.scope == VoiceScope::Legacy)
+            || !capture.voice_turn.consume(voice_id)
+        {
             return Err(EXPIRED_VOICE.into());
         }
-        Ok(capture.cancel.subscribe())
+        Ok((capture.cancel.subscribe(), route))
+    })
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn verify_route_voice(
+    window: &WebviewWindow,
+    control: &Control,
+    id: u64,
+    voice_id: u64,
+) -> Result<(), String> {
+    if !focused(window) {
+        return Err(EXPIRED_VOICE.into());
+    }
+    with_idle_voice(window, control, id, |capture| {
+        if capture.voice_step_armed_at.is_none()
+            || capture.voice_turn.scope != VoiceScope::ForegroundRoute
+            || !capture.voice_turn.current_action(voice_id)
+        {
+            return Err(EXPIRED_VOICE.into());
+        }
+        Ok(())
     })
 }
 
@@ -517,11 +616,17 @@ pub(super) fn verify_guided_voice(
     voice_id: u64,
     first: bool,
 ) -> Result<(), String> {
-    if first {
-        return claim_voice(window, control, id, voice_id).map(drop);
-    }
     with_idle_voice(window, control, id, |capture| {
-        if !capture.voice_turn.current_action(voice_id) {
+        if capture.voice_turn.scope != VoiceScope::Legacy {
+            return Err(EXPIRED_VOICE.into());
+        }
+        let turn = &mut capture.voice_turn;
+        let authorized = if first {
+            turn.consume(voice_id)
+        } else {
+            turn.current_action(voice_id)
+        };
+        if !authorized {
             return Err(EXPIRED_VOICE.into());
         }
         Ok(())
@@ -619,6 +724,8 @@ fn event(keys: Vec<String>, age: Duration, error: Option<String>) -> DirectionEv
         voice_command: None,
         voice_error: None,
         voice_id: None,
+        voice_step: false,
+        voice_route: false,
     }
 }
 
@@ -632,6 +739,7 @@ pub(crate) async fn bumi_remote_input(
     events: Option<JavaScriptChannelId>,
     drive: Option<bool>,
     voice_commands: Option<bool>,
+    voice_step: Option<bool>,
     menu_switch: Option<bool>,
     classroom_keys: Option<bool>,
     native_strafe: Option<bool>,
@@ -660,6 +768,7 @@ pub(crate) async fn bumi_remote_input(
             webview,
             drive,
             voice_commands,
+            voice_step,
             menu_switch,
             classroom_keys,
             native_strafe,
@@ -700,6 +809,26 @@ pub(crate) async fn bumi_remote_input(
             };
             if let Some(stopped) = stopped {
                 wait_for_release(stopped).await;
+            }
+            return Ok(String::new());
+        }
+        if let Some(step) = voice_step {
+            if classroom_window || events.is_some() || !running(&window) || !focused(&window) {
+                return Err("请在 Bumi 控制窗口设置遥控器行走口令。".into());
+            }
+            if step {
+                core.remote.lock().unwrap().voice_capture(capture_id, &lifetime)?;
+                window
+                    .app_handle()
+                    .state::<Arc<super::AppCore>>()
+                    .remote_voice
+                    .ensure_classroom_input()?;
+            }
+            let mut sessions = core.remote.lock().unwrap();
+            let capture = sessions.voice_capture(capture_id, &lifetime)?;
+            if capture.voice_step_armed_at.is_some() != step {
+                capture.voice_turn.state = VoiceState::Rejected;
+                capture.voice_step_armed_at = step.then(Instant::now);
             }
             return Ok(String::new());
         }
@@ -815,6 +944,7 @@ pub(crate) async fn bumi_remote_input(
                     None
                 },
                 voice_turn: VoiceTurn::default(),
+                voice_step_armed_at: None,
                 armed_at: Instant::now(),
                 window: lifetime.clone(),
                 cancel,
@@ -1142,6 +1272,19 @@ pub(crate) async fn bumi_remote_input(
     }
 }
 
+#[tauri::command]
+pub(in crate::app) fn bumi_remote_voice_status(
+    window: WebviewWindow,
+    state: tauri::State<'_, Arc<super::AppCore>>,
+) -> Result<serde_json::Value, String> {
+    if !window.url().is_ok_and(|url| trusted_page(window.label(), &url)) {
+        return Err("只能在 Bumi 控制窗口读取遥控器语音状态。".into());
+    }
+    super::super::membership::require(window.app_handle())?;
+    let snapshot = state.remote_voice.snapshot();
+    Ok(serde_json::json!({ "state": snapshot.state, "error": snapshot.error }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::VoiceTurn;
@@ -1165,6 +1308,7 @@ mod tests {
                     link: None,
                     voice_channel: None,
                     voice_turn: VoiceTurn::default(),
+                    voice_step_armed_at: None,
                     armed_at: Instant::now(),
                     window,
                     cancel,
@@ -1184,8 +1328,15 @@ mod tests {
             active: Some(active),
             simulator: Some(simulator),
         };
+        let active = sessions.active.as_mut().unwrap();
+        let pressed = Instant::now();
+        active.voice_step_armed_at = Some(pressed);
+        let turn = active.voice_turn.begin(true).unwrap();
         sessions.revoke_foreground(&robot);
         assert!(!*robot_cancelled.borrow());
+        let active = sessions.active.as_mut().unwrap();
+        assert!(active.voice_step_armed_at.is_some_and(|armed| armed >= pressed));
+        assert!(!active.voice_turn.publish(turn));
         sessions.revoke_window(&classroom);
         assert!(*classroom_cancelled.borrow());
         assert!(!*robot_cancelled.borrow());
@@ -1376,9 +1527,9 @@ mod tests {
     #[test]
     fn only_the_current_complete_voice_turn_can_authorize_one_dance() {
         let mut turn = VoiceTurn::default();
-        let first = turn.begin().unwrap();
+        let first = turn.begin(false).unwrap();
         assert!(!turn.consume(first));
-        let second = turn.begin().unwrap();
+        let second = turn.begin(false).unwrap();
         assert!(!turn.publish(first));
         assert!(turn.publish(second));
         assert!(!turn.current_action(second));
@@ -1387,10 +1538,23 @@ mod tests {
         assert!(turn.current_action(second));
         assert!(!turn.consume(second));
         assert!(!turn.publish(second));
-        let third = turn.begin().unwrap();
+        let third = turn.begin(false).unwrap();
         assert!(!turn.current_action(second));
         assert!(turn.publish(third));
-        turn.begin();
+        turn.begin(false);
         assert!(!turn.consume(third));
+    }
+
+    #[test]
+    fn classroom_turn_can_only_be_claimed_once_for_route_planning() {
+        let mut turn = VoiceTurn::default();
+        let voice = turn.begin(true).unwrap();
+        assert!(turn.scope == super::VoiceScope::ForegroundRoute);
+        assert!(turn.publish(voice));
+        assert!(turn.consume(voice));
+        assert!(!turn.consume(voice));
+        turn.begin(false);
+        assert!(turn.scope == super::VoiceScope::Legacy);
+        assert!(!turn.current_action(voice));
     }
 }

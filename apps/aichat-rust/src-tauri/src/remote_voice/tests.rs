@@ -13,7 +13,13 @@ fn old_configuration_keeps_device_and_opts_into_pairing_without_restoring_legacy
     assert_eq!(snapshot.config.device, "RC003");
     assert!(snapshot.config.auto_start);
     assert!(!snapshot.config.robot_voice_commands);
-    voice.set_bumi_target(|_, _| VoiceTarget::Blocked);
+    voice.set_bumi_target(|_, _, robot_commands| {
+        if robot_commands {
+            VoiceTarget::Blocked
+        } else {
+            VoiceTarget::Desktop
+        }
+    });
     assert!(matches!(
         voice.voice_target_at(Instant::now(), "RC003"),
         VoiceTarget::Desktop
@@ -208,6 +214,28 @@ fn selection_fixture() -> Vec<VoiceDevice> {
         paired: None,
     })
     .collect()
+}
+
+#[test]
+fn classroom_reuses_the_running_worker_and_requires_an_explicit_device_choice() {
+    let voice = Arc::new(RemoteVoice::new(Path::new("unused-classroom-voice-fixture")));
+    {
+        let mut inner = voice.inner.lock().unwrap();
+        inner.generation = 7;
+        inner.snapshot.running = true;
+        inner.snapshot.state = "recording".into();
+    }
+    voice.ensure_classroom_input().unwrap();
+    {
+        let mut inner = voice.inner.lock().unwrap();
+        assert_eq!(inner.generation, 7);
+        assert_eq!(inner.snapshot.state, "recording");
+        inner.snapshot.running = false;
+        inner.snapshot.state = "waiting-selection".into();
+        inner.snapshot.devices = selection_fixture();
+    }
+    assert!(voice.ensure_classroom_input().unwrap_err().contains("选择遥控器"));
+    assert_eq!(voice.inner.lock().unwrap().generation, 7);
 }
 
 #[test]

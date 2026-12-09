@@ -436,8 +436,8 @@ pub fn run() {
             #[cfg(any(target_os = "macos", windows))]
             {
                 let bumi_app = app_handle.clone();
-                core_for_setup.remote_voice.set_bumi_target(move |pressed, source| {
-                    super::bumi::remote_input::bind_voice(&bumi_app, pressed, source)
+                core_for_setup.remote_voice.set_bumi_target(move |pressed, source, robot_commands| {
+                    super::bumi::remote_input::bind_voice(&bumi_app, pressed, source, robot_commands)
                 });
             }
             let key_activity_app = app_handle.clone();
@@ -776,6 +776,7 @@ pub fn run() {
             super::bumi::chat::desktop_bumi_classroom,
             super::bumi::chat::bumi_chat_handoff,
             super::bumi::remote_input::bumi_remote_input,
+            super::bumi::remote_input::bumi_remote_voice_status,
             super::bumi::voice_input::bumi_voice_input,
             super::browser_surface::desktop_browser_surface,
             super::screenshot::desktop_capture_screenshot,

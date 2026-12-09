@@ -14,7 +14,7 @@ import { connectionHint, createBumiConnection } from "./bumi-connection";
 import { createBumiWifi } from "./bumi-wifi";
 import { setupBumiBoxLink } from "./bumi-box-link";
 import { createBumiAudio } from "./bumi-audio";
-import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
+import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isForwardStepPrompt, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
 import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
 import { createBumiTeach } from "./bumi-control-teach";
 
@@ -325,7 +325,7 @@ const embodied = createEmbodiedController({
   pulse: classroomAction, gesture: classroomAction, greet: () => classroomAction("greet"),
   say: classroomNote, stop: classroomStop, ended: releaseClassroom,
 });
-async function startClassroom(command: EmbodiedTask | { singleFrameWalk: EmbodiedTask } | CountedWalk | SpokenWalkIntent | EmbodiedDirection | "wave" | "greet" | "trialForward", session?: RemoteSession, voiceId?: number, chat?: ChatTask) {
+async function startClassroom(command: EmbodiedTask | { singleFrameWalk: EmbodiedTask; spokenInstruction?: string } | CountedWalk | SpokenWalkIntent | EmbodiedDirection | "wave" | "greet" | "trialForward", session?: RemoteSession, voiceId?: number, chat?: ChatTask) {
   function declined(message: string) {
     classroomNote(message);
     if (chat) reportChat(chat, "failed", message);
@@ -464,7 +464,7 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
         };
         const note = await executeSingleFrameRoute(currentRouteRun, task.target,
           (direction, checkRoute) => classroomAction(direction, run, checkRoute), classroomNote, profile.pulseProfile,
-          { cache: routePreview, link: run.link });
+          { cache: routePreview, link: run.link, spokenInstruction: command.spokenInstruction });
         await complete(note);
         return;
       }
@@ -660,6 +660,7 @@ function render() {
   text("error", error || (unavailable ? "Bumi 蓝牙控制目前支持 macOS 和 Windows 桌面版。" : ""));
   vision.refreshTarget();
   voiceInput.render();
+  renderRemoteVoiceStep();
   renderRemoteShield(remoteStatus, remote, remotePaused, Boolean(classroom), lateralRemote);
 }
 
@@ -796,11 +797,11 @@ function drivingHere(session: RemoteSession) {
     Date.now() - session.lastSample <= REMOTE_TIMEOUT_MS;
 }
 
-function startLeg(direction: StepDirection, voiceId: number) {
+function startLeg(direction: StepDirection, voiceId: number, foregroundVoiceStep = false) {
   const session = remote;
   if (!session || !drivingHere(session) || !session.gaitReady || session.stopping || snapshot.guidedMotionVersion !== 1 || pending || moving() ||
       motionBusy || stopQueued || motionFailed || session.held !== "" || session.blocked) return false;
-  const leg: HeldLeg = { session, pressId: ++nextPress, writing: false, pulse: beginSinglePulse(session) };
+  const leg: HeldLeg = { session, pressId: ++nextPress, writing: false, pulse: beginSinglePulse(session), foregroundVoiceStep };
   vision.resetTracking();
   heldLeg = leg;
   async function refresh() {
@@ -870,10 +871,45 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
       !Number.isSafeInteger(voiceId) || voiceId <= session.lastVoiceId) return;
   session.lastVoiceId = voiceId;
   const feedback = voiceNote;
+  if (session.voiceStepPending) return;
+  const foreground = consoleFocused();
+  if ((session.voiceStep && foreground) || sample.voiceStep === true) {
+    if (!session.voiceStep || sample.voiceStep !== true || !foreground) return;
+    if (typeof sample.voiceError === "string") { feedback(sample.voiceError.slice(0, 180)); return; }
+    if (voiceInput.active()) { feedback("请先结束电脑麦克风录音，再使用遥控器行走口令。"); return; }
+    const routeVersion = snapshot.remoteClassroomVoiceRouteVersion;
+    if (sample.voiceRoute === true || routeVersion === 2) {
+      if (sample.voiceRoute !== true) return;
+      if ((routeVersion !== 1 && routeVersion !== 2) || !supportsRouteWalk(snapshot) || !vision.routePlanEnabled()) {
+        feedback("目的地语音口令需要开启「单图规划」。");
+        return;
+      }
+      if (typeof raw !== "string" || !raw.trim() || raw.length > 120) return;
+      const task: EmbodiedTask | undefined = routeVersion === 2 ? { mode: "approach", target: raw } :
+        /^(?:请)?走到.+旁边[。！!.]*$/u.test(raw.trim()) ? routeControls.approach(commandSentence(raw)) : undefined;
+      if (!task || task.standOffM !== undefined) { feedback("请说出一个静物目标，例如“走到灭火器旁边”。"); return; }
+      if (session.held !== "" || session.blocked || session.stopping) {
+        feedback("请松开方向键，等机器人停稳后再说目的地口令。");
+        return;
+      }
+      void startClassroom({ singleFrameWalk: task, spokenInstruction: routeVersion === 2 ? raw : undefined }, session, voiceId);
+      return;
+    }
+    if (typeof raw !== "string" || raw.length > 120 || !isForwardStepPrompt(raw)) {
+      feedback("未匹配行走口令。请只说“向前走一步”。");
+      return;
+    }
+    if (classroom || !startLeg("forward", voiceId, true)) {
+      feedback("请松开方向键，确认步态就绪并等机器人停稳后，再说“向前走一步”。");
+      return;
+    }
+    feedback("已请求向前点动一次，约 0.4 秒后发送停止指令。");
+    return;
+  }
   if (typeof sample.voiceError === "string") { feedback(sample.voiceError.slice(0, 180)); return; }
   if (typeof raw !== "string" || !raw.trim() || raw.length > 120) return;
   const phrase = commandSentence(raw);
-  const background = session.background && !consoleFocused();
+  const background = session.background && !foreground;
   if (background && (observationRequest(phrase) !== undefined || parseEmbodiedTask(phrase))) {
     feedback("请打开控制台并开启摄像头后，再说这条指令。");
     return;
@@ -1571,6 +1607,99 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
 }
 
 function voiceNote(message: string) { text("voice-status", message); }
+
+const remoteVoiceStepControl = document.getElementById("class-remote-voice-step") as HTMLInputElement;
+const remoteVoiceStatus = document.getElementById("class-remote-voice-status")!;
+const remoteVoiceStatusText = new Map([
+  ["scanning", "正在查找小米遥控器…"],
+  ["connecting", "正在连接遥控器麦克风…"],
+  ["pairing", "正在配对小米遥控器…"],
+  ["reconnecting", "正在重新连接遥控器麦克风…"],
+  ["sleeping", "遥控器已休眠，请按语音键唤醒。"],
+  ["ready", "遥控器麦克风已就绪。"],
+  ["preparing-microphone", "正在准备遥控器麦克风…"],
+  ["recording", "遥控器正在录音，说完请松开语音键。"],
+  ["transcribing", "正在识别遥控器语音…"],
+  ["no-audio", "未收到遥控器音频，请按住语音键说话。"],
+  ["no-speech", "没有识别到口令文字，请重试。"],
+  ["audio-too-short", "录音太短，请按住语音键说完再松手。"],
+  ["silent-audio", "录音音量过低，请靠近遥控器麦克风。"],
+  ["waiting-selection", "请在「编辑 → 遥控器语音输入」选择遥控器。"],
+  ["waiting-paired", "请在系统蓝牙设置中配对小米遥控器。"],
+  ["busy", "正在识别上一段，请稍后再按语音键。"],
+]);
+let remoteVoiceStatusOwner: RemoteSession | undefined;
+let remoteVoiceStatusTimer: number | undefined;
+let remoteVoiceStatusGeneration = 0;
+
+function observeRemoteVoiceStatus(session?: RemoteSession) {
+  if (session === remoteVoiceStatusOwner) return;
+  window.clearInterval(remoteVoiceStatusTimer);
+  remoteVoiceStatusOwner = session;
+  const generation = ++remoteVoiceStatusGeneration;
+  remoteVoiceStatus.textContent = "";
+  if (!session) return;
+  let pending = false;
+  async function poll() {
+    if (pending || document.hidden) return;
+    pending = true;
+    try {
+      const status = await invoke<{ state: string; error: string }>("bumi_remote_voice_status");
+      if (generation !== remoteVoiceStatusGeneration) return;
+      const message = status.error || remoteVoiceStatusText.get(status.state) ||
+        "遥控器语音服务未就绪。可在「编辑 → 遥控器语音输入」查看或重试。";
+      if (remoteVoiceStatus.textContent !== message) remoteVoiceStatus.textContent = message;
+    } catch {
+      if (generation === remoteVoiceStatusGeneration) remoteVoiceStatus.textContent = "暂时无法读取遥控器语音状态。";
+    } finally {
+      pending = false;
+    }
+  }
+  void poll();
+  remoteVoiceStatusTimer = window.setInterval(poll, 500);
+}
+
+function canSetRemoteVoiceStep(session: RemoteSession | null): session is RemoteSession {
+  return snapshot.remoteClassroomVoiceStepVersion === 1 && snapshot.remoteVoiceCommandVersion === 1 &&
+    snapshot.guidedMotionVersion === 1 && !!session?.ready && session.drive &&
+    !!session.connectionId && session.connectionId === snapshot.connectionId && !!snapshot.connected &&
+    !session.voiceStepPending && !disconnecting && !pending && !classroom && !moving() && !motionBusy && !stopQueued;
+}
+
+function renderRemoteVoiceStep() {
+  document.getElementById("class-remote-voice")!.hidden = snapshot.remoteClassroomVoiceStepVersion !== 1;
+  remoteVoiceStepControl.checked = remote?.voiceStep === true;
+  remoteVoiceStepControl.disabled = !canSetRemoteVoiceStep(remote);
+  observeRemoteVoiceStatus(remote?.voiceStep && snapshot.remoteClassroomVoiceStatusVersion === 1 ? remote : undefined);
+  const routeHint = snapshot.remoteClassroomVoiceRouteVersion === 1 && supportsRouteWalk(snapshot)
+    ? "开启「单图规划」后，也可说“走到灭火器旁边”，松开后规划并行走。"
+    : "";
+  text("class-remote-voice-hint", !remote?.ready || !remote.drive
+    ? "请连接 Bumi，并在 Keepwork 主窗口连接小米 RC003 遥控器。"
+    : snapshot.remoteClassroomVoiceRouteVersion === 2
+    ? "开启摄像头和「单图规划」，按住遥控器语音键说出目的地和停靠要求，松开后规划。"
+    : remote.voiceStep
+      ? `在此窗口按住遥控器语音键说“向前走一步”，松开后点动一次。${routeHint}`
+      : "勾选后，在此窗口用口令“向前走一步”点动。");
+}
+
+remoteVoiceStepControl.addEventListener("change", async () => {
+  const session = remote;
+  if (!canSetRemoteVoiceStep(session) || !consoleFocused()) { renderRemoteVoiceStep(); return; }
+  const voiceStep = remoteVoiceStepControl.checked;
+  session.voiceStepPending = true;
+  session.pendingVoice = undefined;
+  renderRemoteVoiceStep();
+  try {
+    await invoke("bumi_remote_input", { enabled: true, captureId: session.id, voiceStep });
+    if (remote === session) session.voiceStep = voiceStep;
+  } catch (cause) {
+    if (remote === session) voiceNote(String(cause));
+  } finally {
+    session.voiceStepPending = false;
+    renderRemoteVoiceStep();
+  }
+});
 function pressControl(control: HTMLButtonElement | undefined, unavailable: string) {
   if (!control || control.disabled || control.hidden) {
     voiceNote(unavailable);
@@ -1854,6 +1983,7 @@ function stopAllInput(force = false, note = "已请求停止移动。", keepRemo
 button("stop-move").addEventListener("click", () => stopAllInput(true));
 window.addEventListener("bumi:console-hidden", () => {
   voiceInput.cancel("控制台已关闭。");
+  if (heldLeg?.foregroundVoiceStep) stopLeg();
   vision.stop();
 });
 button("classroom-stop").addEventListener("click", () => {
@@ -1861,6 +1991,8 @@ button("classroom-stop").addEventListener("click", () => {
   voiceNote(snapshot.connected ? "已请求停止。" : "已停止当前课堂操作。");
 });
 function suspendClassroomForFocusLoss(note: string) {
+  if (remote?.pendingVoice?.voiceStep) remote.pendingVoice = undefined;
+  if (heldLeg?.foregroundVoiceStep) stopLeg();
   const task = classroom?.chat;
   // Ambiguity was reported only after a confirmed stop. Keep the question
   // without keeping a motion lease while the operator answers in main chat.

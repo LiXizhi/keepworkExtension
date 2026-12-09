@@ -39,4 +39,4 @@ export interface SinglePulse {
 }
 
 
-export type HeldLeg = { session: RemoteSession; pressId: number; timer?: number; deadline?: number; writing: boolean; pulse: SinglePulse };
+export type HeldLeg = { session: RemoteSession; pressId: number; timer?: number; deadline?: number; writing: boolean; pulse: SinglePulse; foregroundVoiceStep: boolean };

@@ -64,7 +64,8 @@ async function renderer(t, {
   scanDevices = null, beforeStatus = () => {}, beforeScan = () => {}, beforeConnect = () => {},
   remote = false, robotStatus = null, connectSnapshot, beforeCapture = () => {}, beforeCaptureStop = () => {}, readBattery = () => 83,
   readVoiceModeStatus = mode => mode === "walk" ? 2 : 3,
-  readTeachList = actions => actions, classroom, platform, setManualAxis = () => {}, manualSpeedStorage,
+  readTeachList = actions => actions, classroom, platform, setManualAxis = () => {}, manualSpeedStorage, microphone = false,
+  readRemoteVoiceStatus = () => { throw new Error("Unexpected classroom remote voice status read"); }, beforeVoiceStep = () => {},
 } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   const ids = new Map();
@@ -180,6 +181,10 @@ async function renderer(t, {
   const monitorRequests = [];
   const captures = [];
   const lateralUpdates = [];
+  const voiceStepUpdates = [];
+  const remoteVoiceStatusRequests = [];
+  const microphoneRequests = [];
+  let microphoneEvents;
   const captureStops = [];
   async function listen(event, handle, options) {
     await beforeListen(event);
@@ -198,6 +203,16 @@ async function renderer(t, {
       return { bleProvisionVersion: 1 };
     }
     if (name === "bumi_chat_handoff" && classroom?.handoff) return classroom.handoff(args.request);
+    if (name === "bumi_voice_input" && microphone) {
+      microphoneRequests.push(args.request);
+      if (args.request.operation === "start") microphoneEvents = args.events;
+      return;
+    }
+    if (name === "bumi_remote_voice_status") {
+      assert.equal(snapshot.remoteClassroomVoiceStatusVersion, 1);
+      remoteVoiceStatusRequests.push(args);
+      return readRemoteVoiceStatus(args);
+    }
     if (name === "bumi_remote_input") {
       assert.ok(remote, "native remote capture requires support from the host");
       if (args.enabled) {
@@ -209,6 +224,12 @@ async function renderer(t, {
         if (!args.events && typeof args.manualAxis === "number") {
           assert.equal(args.captureId, captures.at(-1)?.captureId);
           return setManualAxis(args.manualAxis);
+        }
+        if (!args.events && typeof args.voiceStep === "boolean") {
+          assert.equal(snapshot.remoteClassroomVoiceStepVersion, 1);
+          assert.equal(args.captureId, captures.at(-1)?.captureId);
+          voiceStepUpdates.push(args.voiceStep);
+          return beforeVoiceStep(args.voiceStep);
         }
         assert.ok(args.events);
         captures.push(args);
@@ -361,7 +382,20 @@ async function renderer(t, {
     }
     return result;
   }
-  const context = vm.createContext({ exports: {}, document, window, navigator: { ...media, platform }, Date, TextEncoder, Image: window.Image, setTimeout, clearTimeout,
+  if (microphone) {
+    window.isSecureContext = true;
+    const track = Object.assign(new EventTarget(), { stop() {} });
+    media = { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track] }) } };
+  }
+  const audioNode = () => ({ connect() {}, disconnect() {} });
+  const context = vm.createContext({ exports: {}, document, window, navigator: { ...media, platform }, Date, Event, crypto, TextEncoder, Image: window.Image, setTimeout, clearTimeout,
+    AudioContext: class {
+      state = "running";
+      createMediaStreamSource = audioNode;
+      createScriptProcessor = audioNode;
+      createGain = () => ({ ...audioNode(), gain: { value: 1 } });
+      async close() {}
+    },
     require(name) {
       if (name === "@tauri-apps/api/event") return { listen };
       if (classroomModules[name]) { const m = {}; classroomModules[name].runInContext(context)(m); return m; }
@@ -393,7 +427,10 @@ async function renderer(t, {
   }
   return {
     document, window, actions, moves, calls, forward, chooseMode, monitorRequests, listeners, emit,
-    captures, captureStops, lateralUpdates, commandRequests, guidanceRequests, movementRequests, connectionRequests, classroomRequests, robotSnapshot: snapshot,
+    captures, captureStops, lateralUpdates, voiceStepUpdates, remoteVoiceStatusRequests,
+    commandRequests, guidanceRequests, movementRequests, connectionRequests, classroomRequests, robotSnapshot: snapshot,
+    microphoneRequests,
+    finishTranscription(text) { microphoneEvents.onmessage({ type: "done", text }); },
     previewLabels, previewLabelHistory, capturedLabels, snapshotPaint, encodedFrameSizes, videoFramesRequested: () => videoFramesRequested,
     stick(type, dx = 0, dy = 0, pointerId = 2) {
       // The user grabs the thumb off-center. Available drag radius is 100 px.
@@ -2264,9 +2301,9 @@ function pushClassroomKeys(capture, keys = [], motion = null, menuIndex = null, 
   capture.events.onmessage({ keys, motion, menuIndex, nativeStopped, sampledAt: Date.now() });
 }
 
-function pushVoice(capture, voiceCommand, { sampledAt = Date.now(), voiceId = (capture.lastVoiceId || 0) + 1 } = {}) {
+function pushVoice(capture, voiceCommand, { sampledAt = Date.now(), voiceId = (capture.lastVoiceId || 0) + 1, voiceStep, voiceRoute } = {}) {
   capture.lastVoiceId = Math.max(capture.lastVoiceId || 0, voiceId);
-  capture.events.onmessage({ keys: [], sampledAt, voiceId, voiceCommand });
+  capture.events.onmessage({ keys: [], sampledAt, voiceId, voiceCommand, voiceStep, voiceRoute });
 }
 
 async function click(ui, id) {
@@ -2970,6 +3007,234 @@ function pulsePlan(...segments) {
 
 function straightRoute() {
   return pulsePlan({ direction: "forward", count: 2 });
+}
+
+async function classroomVoiceRoute(t, capabilities = {}, pulseDirections = straightRoute) {
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2,
+    classroom: { uncalibrated: true, pulseDirections },
+    initial: {
+      ...executableRouteCapabilities, sceneVisionVersion: 1, visionVersion: 2,
+      remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+      remoteClassroomVoiceStepVersion: 1, remoteClassroomVoiceRouteVersion: 1,
+      locomotionMode: "walk", gaitConfirmed: true, status: 2, ...capabilities,
+    },
+  });
+  const [capture] = ui.captures;
+  assert.ok(capture?.background, "the classroom is using the automatic RC003 capture");
+  pushClassroomKeys(capture);
+  await click(ui, "vision-toggle");
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  assert.equal(toggle.disabled, false);
+  toggle.checked = true;
+  toggle.fire("change");
+  await settle();
+  assert.deepEqual(ui.voiceStepUpdates, [true]);
+  return { ui, capture };
+}
+
+test("the Xiaomi classroom target prompt runs the same single-photo plan as the walk button", async t => {
+  const { ui, capture } = await classroomVoiceRoute(t);
+  const targetCommand = "走到灭火器的旁边。";
+  const route = { voiceStep: true, voiceRoute: true };
+  assert.equal(ui.document.getElementById("class-route-plan").checked, true);
+
+  pushVoice(capture, targetCommand, { voiceStep: true });
+  for (const phrase of ["你好", "跟着老师", "不要走到灭火器旁边", "走到灭火器旁边吗？", "走到灭火器旁边，然后后退"]) {
+    pushVoice(capture, phrase, route);
+  }
+  pushVoice(capture, targetCommand, { ...route, sampledAt: Date.now() - 2_000 });
+  await settle();
+  assert.deepEqual(ui.classroomRequests, []);
+  assert.deepEqual(ui.guidanceRequests, []);
+
+  const baseline = ui.videoFramesRequested();
+  pushVoice(capture, targetCommand, route);
+  const voiceId = capture.lastVoiceId;
+  await settle();
+  for (let elapsed = 0; elapsed < 3000; elapsed += 200) {
+    pushClassroomKeys(capture);
+    await ui.tick(200);
+  }
+  const plans = ui.classroomRequests.filter(req => req.operation === "locateVision");
+  assert.equal(plans.length, 1);
+  assert.equal(ui.videoFramesRequested() - baseline, 1);
+  assert.deepEqual(plans[0].inspection, {
+    target: "灭火器", calibratedFloor: false, directionsOnly: true, pulseDirections: true,
+  });
+  const [begin] = ui.classroomRequests.filter(req => req.operation === "beginClassroom");
+  assert.equal(begin.captureId, capture.captureId);
+  assert.equal(begin.voiceId, voiceId);
+  assert.equal(begin.connectionId, "test-link");
+  assert.deepEqual(ui.classroomRequests.filter(req => req.operation === "classroomStep")
+    .map(req => [req.taskId, req.action, req.sequence]), [
+    [begin.taskId, "forward", 1], [begin.taskId, "forward", 2],
+  ]);
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+  assert.deepEqual(ui.guidanceRequests, []);
+  assert.deepEqual(ui.moves.filter(nonzero), []);
+
+  const requestCount = ui.classroomRequests.length;
+  pushVoice(capture, targetCommand, { ...route, voiceId });
+  await settle();
+  assert.equal(ui.classroomRequests.length, requestCount, "a spoken route is not replayed");
+});
+
+for (const scenario of ["single-photo disabled", "older host", "camera closed", "window unfocused"]) {
+  test(`the Xiaomi classroom target prompt stays still with ${scenario}`, async t => {
+    const { ui, capture } = await classroomVoiceRoute(t,
+      scenario === "older host" ? { remoteClassroomVoiceRouteVersion: undefined } : {});
+    if (scenario === "single-photo disabled") {
+      const mode = ui.document.getElementById("class-route-plan");
+      mode.checked = false;
+      mode.fire("change");
+    }
+    if (scenario === "camera closed") await click(ui, "vision-toggle");
+    if (scenario === "window unfocused") {
+      ui.document.hasFocus = () => false;
+      ui.window.fire("blur");
+    }
+    pushVoice(capture, "走到灭火器的旁边。", { voiceStep: true, voiceRoute: true });
+    await settle();
+    assert.deepEqual(ui.classroomRequests.filter(req => req.operation === "classroomStep" || req.operation === "locateVision"), []);
+    assert.deepEqual(ui.guidanceRequests, []);
+    assert.deepEqual(ui.moves.filter(nonzero), []);
+  });
+}
+
+const modelRouteSample = { voiceStep: true, voiceRoute: true };
+const modelRouteCapabilities = { remoteClassroomVoiceRouteVersion: 2 };
+const spokenInspection = (spokenInstruction) => ({
+  spokenInstruction, calibratedFloor: false, directionsOnly: true, pulseDirections: true,
+});
+
+test("the Xiaomi model route sends the full spoken destination, then executes only the validated plan", async t => {
+  const spoken = "沿着左边的空地走，绕开椅子，停在红色箱子前大约一米。";
+  const { ui, capture } = await classroomVoiceRoute(t, modelRouteCapabilities, ({ inspection }) => {
+    assert.equal(inspection.spokenInstruction, spoken);
+    return pulsePlan({ direction: "left", count: 1 }, { direction: "forward", count: 2 });
+  });
+  const baseline = ui.videoFramesRequested();
+  pushVoice(capture, spoken, modelRouteSample);
+  const voiceId = capture.lastVoiceId;
+  await settle();
+  for (let elapsed = 0; elapsed < 4200; elapsed += 200) {
+    pushClassroomKeys(capture);
+    await ui.tick(200);
+  }
+  const [plan, ...extraPlans] = ui.classroomRequests.filter(req => req.operation === "locateVision");
+  assert.equal(extraPlans.length, 0);
+  assert.deepEqual(plan.inspection, spokenInspection(spoken));
+  assert.equal(ui.videoFramesRequested() - baseline, 1);
+  const [begin] = ui.classroomRequests.filter(req => req.operation === "beginClassroom");
+  assert.equal(begin.captureId, capture.captureId);
+  assert.equal(begin.voiceId, voiceId);
+  assert.deepEqual(ui.classroomRequests.filter(req => req.operation === "classroomStep")
+    .map(req => [req.taskId, req.action, req.sequence]), [
+    [begin.taskId, "left", 1], [begin.taskId, "forward", 2], [begin.taskId, "forward", 3],
+  ]);
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+  assert.deepEqual(ui.guidanceRequests, []);
+  assert.deepEqual(ui.moves.filter(nonzero), []);
+
+  const requestCount = ui.classroomRequests.length;
+  pushVoice(capture, spoken, { ...modelRouteSample, voiceId });
+  await settle();
+  assert.equal(ui.classroomRequests.length, requestCount, "the completed model route cannot be replayed");
+});
+
+test("the Xiaomi model route can walk a bounded estimate and show its limits", async t => {
+  const spoken = "走到灭火器的10厘米处。";
+  const reason = "地面反光，先按估算前进一步，当前画面无法确认 10 厘米的停靠距离。";
+  const { ui, capture } = await classroomVoiceRoute(t, modelRouteCapabilities, ({ inspection }) => {
+    assert.equal(inspection.spokenInstruction, spoken);
+    return { ...pulsePlan({ direction: "forward", count: 1 }), reason };
+  });
+  pushVoice(capture, spoken, modelRouteSample);
+  await settle();
+  for (let elapsed = 0; elapsed < 2000; elapsed += 200) {
+    pushClassroomKeys(capture);
+    await ui.tick(200);
+  }
+
+  const plans = ui.classroomRequests.filter(req => req.operation === "locateVision");
+  assert.equal(plans.length, 1);
+  assert.deepEqual(plans[0].inspection, spokenInspection(spoken));
+  assert.deepEqual(ui.classroomRequests.filter(req => req.operation === "classroomStep")
+    .map(req => [req.action, req.sequence]), [["forward", 1]]);
+  assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+  assert.ok(ui.document.getElementById("voice-status").textContent.includes(reason));
+  assert.deepEqual(ui.guidanceRequests, []);
+  assert.deepEqual(ui.moves.filter(nonzero), []);
+});
+
+for (const [spoken, reason] of [
+  ["走到灭火器的10厘米处。", "无法仅从这一张画面确认 10 厘米的停靠距离。"],
+  ["向前走一步", "前方通路被遮挡。"],
+  ["你好", "没有发出行走指令。"],
+  ["不要走到灭火器旁边。", "没有发出行走指令。"],
+  ["能走到灭火器旁边吗？", "没有发出行走指令。"],
+]) {
+  test(`the Xiaomi model route passes through ${spoken} and honors a no-route decision`, async t => {
+    const { ui, capture } = await classroomVoiceRoute(t, modelRouteCapabilities, () => ({
+      directions: [], directionSteps: [], pulseDirections: [], reason,
+    }));
+    pushVoice(capture, spoken, modelRouteSample);
+    await settle();
+    const plans = ui.classroomRequests.filter(req => req.operation === "locateVision");
+    assert.equal(plans.length, 1);
+    assert.deepEqual(plans[0].inspection, spokenInspection(spoken));
+    assert.ok(ui.document.getElementById("voice-status").textContent.includes(reason));
+    assert.deepEqual(ui.classroomRequests.filter(req => req.operation === "classroomStep"), []);
+    assert.deepEqual(ui.guidanceRequests, []);
+    assert.deepEqual(ui.moves.filter(nonzero), []);
+  });
+}
+
+test("stopping a Xiaomi model route while planning discards a later validated plan", async t => {
+  let finishPlan;
+  const { ui, capture } = await classroomVoiceRoute(t, modelRouteCapabilities,
+    () => new Promise(resolve => { finishPlan = resolve; }));
+  pushVoice(capture, "走到灭火器的10厘米处。", modelRouteSample);
+  await settle();
+  assert.equal(typeof finishPlan, "function", "the model request reached the planner");
+  await click(ui, "classroom-stop");
+  finishPlan(straightRoute());
+  await settle();
+  assert.deepEqual(ui.classroomRequests.filter(req => req.operation === "classroomStep"), []);
+  assert.deepEqual(ui.moves.filter(nonzero), []);
+});
+
+test("a Xiaomi model route exceeding the movement limit cannot release even its first pulse", async t => {
+  const { ui, capture } = await classroomVoiceRoute(t, modelRouteCapabilities,
+    () => pulsePlan({ direction: "left", count: 1 }, { direction: "forward", count: 10 }));
+  pushVoice(capture, "从左侧绕过去，停在前方的纸箱附近。", modelRouteSample);
+  await settle();
+  assert.equal(ui.classroomRequests.filter(req => req.operation === "locateVision").length, 1);
+  assert.deepEqual(ui.classroomRequests.filter(req => req.operation === "classroomStep"), []);
+  assert.deepEqual(ui.guidanceRequests, []);
+  assert.deepEqual(ui.moves.filter(nonzero), []);
+});
+
+for (const scenario of ["single-photo disabled", "camera closed", "window unfocused"]) {
+  test(`the Xiaomi model route does not plan or move with ${scenario}`, async t => {
+    const { ui, capture } = await classroomVoiceRoute(t, modelRouteCapabilities);
+    if (scenario === "single-photo disabled") {
+      const mode = ui.document.getElementById("class-route-plan");
+      mode.checked = false;
+      mode.fire("change");
+    }
+    if (scenario === "camera closed") await click(ui, "vision-toggle");
+    if (scenario === "window unfocused") {
+      ui.document.hasFocus = () => false;
+      ui.window.fire("blur");
+    }
+    pushVoice(capture, "走到灭火器的10厘米处。", modelRouteSample);
+    await settle();
+    assert.deepEqual(ui.classroomRequests.filter(req => req.operation === "classroomStep" || req.operation === "locateVision"), []);
+    assert.deepEqual(ui.guidanceRequests, []);
+    assert.deepEqual(ui.moves.filter(nonzero), []);
+  });
 }
 
 async function executableRouteRenderer(t, pulseDirections, capabilities = executableRouteCapabilities) {
@@ -4719,6 +4984,309 @@ test("Xiaomi voice steps work without a route and stop after 400 ms for each dir
     assert.deepEqual(ui.captureStops, []);
   }
   assert.deepEqual(ui.moves, [], "a spoken step never uses a free-running move");
+});
+
+test("classroom Xiaomi voice runs exactly one forward pulse for the selected command", async t => {
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2, microphone: true, initial: { remoteClassroomVoiceStepVersion: 1 },
+  });
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  assert.equal(toggle.disabled, true);
+  const capture = await beginRemote(ui);
+  pushKeys(capture);
+  assert.equal(toggle.disabled, false);
+  assert.ok(!toggle.checked);
+  pushVoice(capture, "向前走一步", { voiceStep: true });
+  assert.deepEqual(ui.guidanceRequests, [], "a marked result cannot arm the control");
+
+  toggle.checked = true;
+  toggle.fire("change");
+  await settle();
+  assert.deepEqual(ui.voiceStepUpdates, [true]);
+  for (const phrase of [
+    "你好", "不要向前走一步", "向前走一步？", "请向前走一步",
+    "我说的是向前走一步", "向前走一步再后退", "向前走两步", "后退一步", "跳舞",
+  ]) pushVoice(capture, phrase, { voiceStep: true });
+  pushVoice(capture, "向前走一步");
+  pushVoice(capture, "向前走一步", { voiceStep: true, sampledAt: Date.now() - 2_000 });
+  await settle();
+  assert.deepEqual(ui.guidanceRequests, []);
+  assert.ok(!ui.actions.includes("dance"));
+  assert.ok(ui.moves.every(axes => !nonzero(axes)));
+
+  await click(ui, "voice-input");
+  pushVoice(capture, "向前走一步", { voiceStep: true });
+  await settle();
+  assert.deepEqual(ui.guidanceRequests, [], "an active microphone keeps the result from moving the robot");
+  await click(ui, "voice-input");
+  ui.finishTranscription("向前走一步");
+  await settle();
+  assert.deepEqual(ui.microphoneRequests.map(req => req.operation), ["start", "stop"]);
+  assert.equal(ui.document.getElementById("voice-command").value, "向前走一步");
+  assert.deepEqual(ui.guidanceRequests, []);
+  assert.ok(ui.moves.every(axes => !nonzero(axes)));
+
+  pushVoice(capture, "向前走一步。", { voiceStep: true });
+  await settle();
+  const first = ui.guidanceRequests[0];
+  assert.equal(first?.direction, "forward");
+  assert.equal(first.captureId, capture.captureId);
+  assert.equal(first.voiceId, capture.lastVoiceId);
+  await ui.tick(399);
+  assert.ok(ui.guidanceRequests.every(req => req.direction === "forward" && req.pressId === first.pressId));
+  await ui.tick(1);
+  assert.deepEqual(ui.guidanceRequests.at(-1), {
+    operation: "guide", captureId: capture.captureId, pressId: first.pressId,
+  });
+  const stoppedAt = ui.guidanceRequests.length;
+  pushKeys(capture);
+  pushVoice(capture, "向前走一步", { voiceStep: true, voiceId: first.voiceId });
+  await settle();
+  assert.equal(ui.guidanceRequests.length, stoppedAt, "a final result cannot be replayed");
+
+  toggle.checked = false;
+  toggle.fire("change");
+  await settle();
+  assert.deepEqual(ui.voiceStepUpdates, [true, false]);
+  pushVoice(capture, "向前走一步", { voiceStep: true });
+  await settle();
+  assert.equal(ui.guidanceRequests.length, stoppedAt);
+  pushVoice(capture, "跳舞");
+  await settle();
+  assert.equal(ui.actions.filter(action => action === "dance").length, 1, "the legacy voice route remains usable");
+});
+
+test("the classroom voice checkbox is unavailable on hosts without the capability", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: { remoteClassroomVoiceStepVersion: 2 } });
+  const capture = await beginRemote(ui);
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  assert.ok(toggle.disabled || toggle.hidden);
+  pushKeys(capture);
+  pushVoice(capture, "向前走一步");
+  await settle();
+  assert.equal(ui.guidanceRequests[0]?.direction, "forward");
+  assert.deepEqual(ui.voiceStepUpdates, []);
+});
+
+test("classroom remote voice reports native microphone and recognition states only while enabled", async t => {
+  let status = { state: "scanning", error: "" };
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: { remoteClassroomVoiceStepVersion: 1, remoteClassroomVoiceStatusVersion: 1 },
+    readRemoteVoiceStatus: () => status,
+  });
+  const capture = await beginRemote(ui);
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  const feedback = ui.document.getElementById("class-remote-voice-status");
+  assert.ok(feedback, "the classroom displays its own remote microphone status");
+  async function pollStatus() {
+    pushKeys(capture);
+    await ui.tick(500);
+  }
+  await pollStatus();
+  assert.deepEqual(ui.remoteVoiceStatusRequests, []);
+  assert.equal(feedback.textContent ?? "", "");
+
+  toggle.checked = true;
+  toggle.fire("change");
+  await settle();
+  assert.deepEqual(ui.voiceStepUpdates, [true]);
+  await pollStatus();
+  assert.match(feedback.textContent, /查找|搜索|连接/);
+
+  for (const [state, message] of [
+    ["ready", /就绪/],
+    ["preparing-microphone", /准备.*麦克风|打开.*麦克风/],
+    ["recording", /录音|正在听/],
+    ["transcribing", /识别/],
+    ["no-audio", /音频|声音|收音/],
+  ]) {
+    status = { state, error: "" };
+    await pollStatus();
+    assert.match(feedback.textContent, message, state);
+  }
+  status = { state: "cloud-error", error: "语音识别服务暂时无法连接" };
+  await pollStatus();
+  assert.match(feedback.textContent, /语音识别服务暂时无法连接/);
+  assert.deepEqual(ui.guidanceRequests, [], "connection and recognition statuses cannot move the robot");
+
+  toggle.checked = false;
+  toggle.fire("change");
+  await settle();
+  assert.deepEqual(ui.voiceStepUpdates, [true, false]);
+  const readsBeforeDisable = ui.remoteVoiceStatusRequests.length;
+  await pollStatus();
+  await pollStatus();
+  assert.equal(ui.remoteVoiceStatusRequests.length, readsBeforeDisable);
+  assert.equal(feedback.textContent ?? "", "");
+});
+
+test("a rejected classroom microphone start is visible and leaves the checkbox available for retry", async t => {
+  let failStart = true;
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: { remoteClassroomVoiceStepVersion: 1, remoteClassroomVoiceStatusVersion: 1 },
+    beforeVoiceStep(step) {
+      if (step && failStart) throw new Error("蓝牙语音输入暂不可用");
+    },
+    readRemoteVoiceStatus: () => ({ state: "ready", error: "" }),
+  });
+  const capture = await beginRemote(ui);
+  pushKeys(capture);
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  toggle.checked = true;
+  toggle.fire("change");
+  await settle();
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  assert.match(ui.document.getElementById("voice-status").textContent, /蓝牙语音输入暂不可用/);
+  assert.deepEqual(ui.remoteVoiceStatusRequests, []);
+
+  failStart = false;
+  toggle.checked = true;
+  toggle.fire("change");
+  await settle();
+  pushKeys(capture);
+  await ui.tick(500);
+  assert.deepEqual(ui.voiceStepUpdates, [true, true]);
+  assert.equal(toggle.checked, true);
+  assert.match(ui.document.getElementById("class-remote-voice-status").textContent, /就绪/);
+});
+
+test("an old microphone status does not overwrite feedback after toggling classroom voice back on", async t => {
+  let finishOldRead;
+  const oldRead = new Promise(resolve => { finishOldRead = resolve; });
+  let reads = 0;
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: { remoteClassroomVoiceStepVersion: 1, remoteClassroomVoiceStatusVersion: 1 },
+    readRemoteVoiceStatus: () => ++reads === 1 ? oldRead : { state: "ready", error: "" },
+  });
+  const capture = await beginRemote(ui);
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  const feedback = ui.document.getElementById("class-remote-voice-status");
+  for (const checked of [true, false, true]) {
+    pushKeys(capture);
+    toggle.checked = checked;
+    toggle.fire("change");
+    await settle();
+    await ui.tick(500);
+    assert.equal(toggle.checked, checked);
+  }
+  assert.match(feedback.textContent, /就绪/);
+  finishOldRead({ state: "cloud-error", error: "第一次录音识别失败" });
+  await settle();
+  assert.match(feedback.textContent, /就绪/);
+});
+
+test("a host with classroom voice steps and no status capability still runs the existing step command", async t => {
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2, initial: { remoteClassroomVoiceStepVersion: 1 },
+  });
+  const capture = await beginRemote(ui);
+  pushKeys(capture);
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  toggle.checked = true;
+  toggle.fire("change");
+  await settle();
+  assert.deepEqual(ui.voiceStepUpdates, [true]);
+  pushKeys(capture);
+  await ui.tick(500);
+  pushKeys(capture);
+  pushVoice(capture, "向前走一步", { voiceStep: true });
+  await settle();
+  assert.equal(ui.guidanceRequests[0]?.direction, "forward");
+  assert.deepEqual(ui.remoteVoiceStatusRequests, []);
+});
+
+test("Xiaomi classroom voice keeps the built-in camera open during and after a spoken step", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, classroom: {}, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+    remoteClassroomVoiceStepVersion: 1, locomotionMode: "walk", gaitConfirmed: true, status: 2,
+  } });
+  const [capture] = ui.captures;
+  assert.ok(capture?.background);
+  pushClassroomKeys(capture);
+  const camera = ui.document.getElementById("vision-toggle");
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  const robotCamera = { label: "Bumi 内置摄像头" };
+  let closeCount = 0;
+  ui.window.__keepworkRobotCamera = {
+    current: () => robotCamera,
+    async open(onFrame) {
+      onFrame("robot-camera-frame");
+      return () => { closeCount++; };
+    },
+  };
+  ui.window.__keepworkRobotCameraNotify(robotCamera);
+  await settle();
+  ui.document.getElementById("vision-device").value = "bumi-robot";
+
+  assert.equal(toggle.disabled, false);
+  toggle.checked = true;
+  toggle.fire("change");
+  await settle();
+  await click(ui, "vision-toggle");
+  assert.equal(camera.textContent, "关闭摄像头");
+  pushVoice(capture, "向前走一步", { voiceStep: true });
+  await settle();
+  const first = ui.guidanceRequests[0];
+  assert.equal(first?.direction, "forward");
+  assert.equal(closeCount, 0);
+  await ui.tick(400);
+  assert.deepEqual(ui.guidanceRequests.at(-1), {
+    operation: "guide", captureId: capture.captureId, pressId: first.pressId,
+  });
+  assert.equal(camera.textContent, "关闭摄像头");
+  assert.equal(closeCount, 0, "the original robot camera session remains open");
+
+  await click(ui, "vision-toggle");
+  assert.equal(camera.textContent, "开启摄像头");
+  assert.equal(closeCount, 1);
+});
+
+test("a classroom voice pulse stops on focus loss without cancelling background direction control", async t => {
+  const ui = await renderer(t, { remote: true, robotStatus: 2, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+    remoteClassroomVoiceStepVersion: 1, locomotionMode: "walk", gaitConfirmed: true, status: 2,
+  } });
+  const [capture] = ui.captures;
+  assert.equal(capture.background, true);
+  pushClassroomKeys(capture);
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  assert.equal(toggle.disabled, false);
+  toggle.checked = true;
+  toggle.fire("change");
+  await settle();
+  pushVoice(capture, "向前走一步", { voiceStep: true });
+  await settle();
+  const first = ui.guidanceRequests[0];
+  assert.equal(first?.direction, "forward");
+
+  ui.document.hasFocus = () => false;
+  ui.window.fire("blur");
+  await settle();
+  assert.deepEqual(ui.guidanceRequests.at(-1), {
+    operation: "guide", captureId: capture.captureId, pressId: first.pressId,
+  });
+  const stoppedAt = ui.guidanceRequests.length;
+  pushClassroomKeys(capture);
+  pushVoice(capture, "向前走一步", { voiceStep: true });
+  await settle();
+  assert.equal(ui.guidanceRequests.length, stoppedAt);
+  assert.deepEqual(ui.captureStops, []);
+  pushClassroomKeys(capture, ["up"], "forward");
+  await settle();
+  assert.deepEqual(ui.moves.at(-1), [80, 0, 0]);
+  pushClassroomKeys(capture);
+  await settle();
+  assert.deepEqual(ui.moves.at(-1), [0, 0, 0]);
+  // The native host emits an unmarked result here only if global robot
+  // commands are independently enabled.
+  pushVoice(capture, "向前走一步");
+  await settle();
+  assert.equal(ui.guidanceRequests.at(-1)?.direction, "forward");
+  assert.notEqual(ui.guidanceRequests.at(-1)?.pressId, first.pressId);
 });
 
 test("Xiaomi step commands require a complete imperative, fresh speech, and released directions", async t => {

@@ -14,7 +14,7 @@ export function createBumiVoiceControl(options: VoiceControlOptions) {
     const active = phase !== "idle";
     control.dataset.state = phase;
     control.setAttribute("aria-pressed", String(active));
-    control.textContent = phase === "recording" ? "结束并识别" : phase === "starting" ? "取消语音输入" : phase === "transcribing" ? "取消识别" : "语音输入";
+    control.textContent = phase === "recording" ? "结束并识别" : phase === "starting" ? "取消语音输入" : phase === "transcribing" ? "取消识别" : "电脑麦克风";
     command.readOnly = active;
     (document.getElementById("voice-run") as HTMLButtonElement).disabled = active;
     options.refreshTarget();
