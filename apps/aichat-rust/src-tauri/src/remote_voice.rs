@@ -114,6 +114,7 @@ pub(crate) type RecordingTarget = Result<Option<RecordingFeedback>, String>;
 /// transcript to this capture, even if another window gains focus before release.
 pub(crate) type BumiDelivery = Arc<dyn Fn(Result<&str, &str>) -> Result<(), String> + Send + Sync>;
 #[cfg(any(target_os = "macos", windows, test))]
+#[path = "remote_voice/bumi_speech.rs"]
 pub(crate) mod bumi_speech;
 pub(crate) enum VoiceTarget {
     Desktop,
