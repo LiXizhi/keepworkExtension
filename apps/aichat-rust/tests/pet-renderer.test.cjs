@@ -158,6 +158,7 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "" } =
     exports: {},
     require(name) {
       if (name === "@tauri-apps/api/core") return {
+        isTauri: () => false,
         async invoke(command, args) { nativeCalls.push({ command, args: JSON.parse(JSON.stringify(args)) }); },
       };
       if (name === "./petAudio") return { installPetAudioCapture() {} };
@@ -467,6 +468,30 @@ test("main chat thinking clears on streamed prose and the bubble expires after s
   assert.equal(speech.utterances.length, 0);
 });
 
+test("clicking the reply or its bubble controls narration owned by the main chat", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const speech = speechBrowser();
+  const pet = await renderer(petTurn({ expanded: false, draft: "" }), { speech });
+  const token = "reply:fixture";
+  pet.publish({ busy: true, reply: { thinking: true, text: "Thinking" } });
+  pet.publish({ busy: false, reply: { text: "Read by main chat" }, remoteNarrationToken: token });
+  assert.equal(pet.element("reply").classList.contains("speech-control"), true);
+  pet.element("reply").click();
+  await settle();
+  t.mock.timers.tick(60_000);
+  assert.equal(pet.element("bubble").hidden, false);
+  const bubble = pet.element("bubble");
+  bubble.onclick({ target: bubble });
+  await settle();
+  assert.deepEqual(pet.calls, Array.from({ length: 2 }, () => ({
+    name: "toggle-reply-narration", args: { context: "session:fixture", token },
+  })));
+  assert.equal(speech.utterances.length, 0);
+  pet.publish({ remoteNarrationToken: null });
+  t.mock.timers.tick(15_000);
+  assert.equal(bubble.hidden, true);
+});
+
 test("thinking clears when a main chat stops or repeats a recently displayed reply", async () => {
   const pet = await renderer(petTurn({ expanded: false, draft: "" }));
   const reply = { thinking: false, text: "Previous answer" };
@@ -695,11 +720,15 @@ test("shared pet speech displays live prose before the final reply and controls 
   assert.deepEqual(system.utterances, [], "shared SDK speech must never be replayed through the system voice");
 });
 
-test("remote OK pauses a busy narrated reply without submitting, resuming or opening chat", async () => {
+test("Windows remote OK pauses a busy narrated reply with the composer closed", async () => {
   const { pet } = await sharedPet();
-  const ok = context => pet.windowEvent("aichat:remote-ok", { detail: { context } });
-  pet.publish({ busy: true, draft: "retain", petSpeech: sharedSpeech("speaking", "讲解内容") });
-  ok("old"); ok("session:fixture"); ok("session:fixture");
+  const ok = context => pet.windowEvent("aichat:remote-ok", { detail: { context, voiceDraftOnly: true } });
+  pet.publish({ expanded: false, busy: true, draft: "", petSpeech: sharedSpeech("speaking", "讲解内容") });
+  assert.equal(pet.element("panel").hidden, true);
+  ok("old");
+  assert.deepEqual(pet.calls.map(call => call.name), ["send"]);
+  ok("session:fixture");
+  ok("session:fixture");
   await settle();
   pet.publish({ busy: false, draft: "retain", petSpeech: sharedSpeech("paused", "讲解内容") });
   ok("session:fixture");
@@ -710,6 +739,29 @@ test("remote OK pauses a busy narrated reply without submitting, resuming or ope
   pet.element("reply").click();
   await settle();
   assert.equal(pet.calls.at(-1).name, "resume-speech");
+});
+
+test("Windows remote OK in the foreground chat pauses the pet's local speech", async () => {
+  const speech = speechBrowser();
+  const pet = await renderer(petTurn(), { speech });
+  await beginPetTurn(pet);
+  pet.publish(finalPetReply("讲解内容"));
+  await settle();
+  assert.equal(pet.element("panel").hidden, true);
+  assert.equal(pet.element("reply").textContent, "讲解内容");
+  const ok = () => pet.windowEvent("aichat:remote-ok", {
+    detail: { context: "session:fixture", voiceDraftOnly: true, narrationOnly: true },
+  });
+  ok();
+  ok();
+  assert.deepEqual(speech.actions, ["pause"]);
+  assert.equal(pet.element("reply").hidden, false);
+  pet.element("reply").click();
+  assert.deepEqual(speech.actions, ["pause", "resume"]);
+  speech.finish();
+  ok();
+  await settle();
+  assert.deepEqual(pet.calls.map(call => call.name), ["send"]);
 });
 
 test("shared pet speech binds pre-ack snapshots to the originating request and ignores foreign IDs", async () => {
@@ -1293,6 +1345,11 @@ test("remote OK sends a completed voice draft once without reopening the focused
   assert.equal(pet.calls.some(call => call.name === "send"), false);
   pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
   pet.element("open").focus();
+  pet.windowEvent("aichat:remote-ok", {
+    detail: { context: initial.context, voiceDraftOnly: true, narrationOnly: true },
+  });
+  await settle();
+  assert.equal(pet.calls.some(call => call.name === "send"), false);
   ok();
   ok();
   await settle();

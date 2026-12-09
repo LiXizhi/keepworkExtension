@@ -14,7 +14,7 @@ const script = compileRenderer("bumi-control");
 const classroomModules = Object.fromEntries([
   "bumi-workspace", "bumi-chat", "bumi-classroom-vision", "bumi-route", "bumi-walk",
   "bumi-voice-commands", "bumi-voice-input", "bumi-voice-control", "bumi-bluetooth-log", "bumi-connection", "bumi-wifi", "bumi-audio", "bumi-control-model",
-  "bumi-box-link", "bumi-box-media", "bumi-control-teach",
+  "bumi-box-link", "bumi-box-media", "bumi-control-teach", "bumi-pet-route",
 ].map(name =>
   ["./" + name, new vm.Script("(function(exports){" + compileRenderer(name) + "\n})")]));
 const embodiedScript = new vm.Script("(function(exports){" + compileRenderer("bumi-embodied") + "\n})");
@@ -66,6 +66,7 @@ async function renderer(t, {
   readVoiceModeStatus = mode => mode === "walk" ? 2 : 3,
   readTeachList = actions => actions, classroom, platform, setManualAxis = () => {}, manualSpeedStorage, microphone = false,
   readRemoteVoiceStatus = () => { throw new Error("Unexpected classroom remote voice status read"); }, beforeVoiceStep = () => {},
+  hiddenAtStart = false,
 } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   const ids = new Map();
@@ -100,7 +101,8 @@ async function renderer(t, {
     }
   }
   const document = Object.assign(new Control(), {
-    hasFocus: () => true,
+    hidden: hiddenAtStart,
+    hasFocus: () => !hiddenAtStart,
     getElementById: id => ids.get(id),
     createElement: () => new Control(),
     querySelectorAll: selector => groups.get(selector) || [],
@@ -126,7 +128,7 @@ async function renderer(t, {
     }));
     window.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
     const track = Object.assign(new EventTarget(), { stop() {}, getSettings: () => ({ deviceId: "classroom-camera" }) });
-    media = { mediaDevices: { getUserMedia: async () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) } };
+    media = { mediaDevices: classroom.mediaDevices ?? { getUserMedia: async () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) } };
     const pixels = (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) });
     const context2d = {
       beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, arc() {}, fill() {}, clearRect() {}, drawImage() {},
@@ -155,7 +157,7 @@ async function renderer(t, {
     });
     document.createElement = tag => {
       if (tag !== "canvas") return new Control();
-      return Object.assign(new Control(), { getContext: () => context2d,
+      return Object.assign(new Control(), { width: 300, height: 150, getContext: () => context2d,
         toDataURL() {
           encodedFrameSizes.push([this.width, this.height]);
           return "data:image/jpeg;base64," + Buffer.from("jpeg" + videoFramesRequested).toString("base64");
@@ -245,6 +247,11 @@ async function renderer(t, {
     calls.push(request.operation === "connect" ? `connect:${request.id}` : request.operation);
     if (request.operation === "status") await beforeStatus();
     if (classroom) {
+      if (["ackPetRoute", "petRouteStatus"].includes(request.operation)) {
+        classroomRequests.push(JSON.parse(JSON.stringify(request)));
+        if (request.operation === "ackPetRoute" && classroom.ackPetRoute) await classroom.ackPetRoute(request);
+        return { ...snapshot };
+      }
       if (request.operation === "interpretWalk") return { ...snapshot, walkIntent: await classroom.interpret(request.text) };
       if (request.operation === "locateVision") {
         if (request.inspection?.pulseDirections) {
@@ -2301,9 +2308,9 @@ function pushClassroomKeys(capture, keys = [], motion = null, menuIndex = null, 
   capture.events.onmessage({ keys, motion, menuIndex, nativeStopped, sampledAt: Date.now() });
 }
 
-function pushVoice(capture, voiceCommand, { sampledAt = Date.now(), voiceId = (capture.lastVoiceId || 0) + 1, voiceStep, voiceRoute } = {}) {
+function pushVoice(capture, voiceCommand, { sampledAt = Date.now(), voiceId = (capture.lastVoiceId || 0) + 1, ...flags } = {}) {
   capture.lastVoiceId = Math.max(capture.lastVoiceId || 0, voiceId);
-  capture.events.onmessage({ keys: [], sampledAt, voiceId, voiceCommand, voiceStep, voiceRoute });
+  capture.events.onmessage({ keys: [], sampledAt, voiceId, voiceCommand, ...flags });
 }
 
 async function click(ui, id) {
@@ -2581,6 +2588,21 @@ test("a connected RC003 keeps its native capture when the console hides or loses
   pushVoice(capture, "跳舞");
   await settle();
   assert.deepEqual(ui.actions.filter(action => action !== "move"), ["wave"], "a revoked capture cannot deliver a late voice action");
+});
+
+test("a console that starts hidden can execute an ordinary RC003 voice command", async t => {
+  const ui = await renderer(t, { hiddenAtStart: true, remote: true, robotStatus: 2, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
+    locomotionMode: "walk", gaitConfirmed: true, status: 2,
+  } });
+  const [capture] = ui.captures;
+  assert.equal(capture?.background, true);
+  assert.equal(ui.document.getElementById("remote-shield").open, false);
+  pushClassroomKeys(capture);
+  pushVoice(capture, "挥手");
+  await settle();
+  assert.deepEqual(ui.actions.filter(action => action !== "move"), ["wave"]);
+  assert.deepEqual(ui.captureStops, []);
 });
 
 test("a fresh RC003 voice result waits for current direction state after the console stalls", async t => {
@@ -3080,7 +3102,7 @@ test("the Xiaomi classroom target prompt runs the same single-photo plan as the 
   assert.equal(ui.classroomRequests.length, requestCount, "a spoken route is not replayed");
 });
 
-for (const scenario of ["single-photo disabled", "older host", "camera closed", "window unfocused"]) {
+for (const scenario of ["single-photo disabled", "older host", "camera closed", "window unfocused", "console closed"]) {
   test(`the Xiaomi classroom target prompt stays still with ${scenario}`, async t => {
     const { ui, capture } = await classroomVoiceRoute(t,
       scenario === "older host" ? { remoteClassroomVoiceRouteVersion: undefined } : {});
@@ -3090,9 +3112,14 @@ for (const scenario of ["single-photo disabled", "older host", "camera closed", 
       mode.fire("change");
     }
     if (scenario === "camera closed") await click(ui, "vision-toggle");
-    if (scenario === "window unfocused") {
+    if (scenario === "window unfocused" || scenario === "console closed") {
       ui.document.hasFocus = () => false;
       ui.window.fire("blur");
+    }
+    if (scenario === "console closed") {
+      ui.document.hidden = true;
+      ui.document.fire("visibilitychange");
+      ui.window.fire("bumi:console-hidden");
     }
     pushVoice(capture, "走到灭火器的旁边。", { voiceStep: true, voiceRoute: true });
     await settle();
@@ -3104,6 +3131,52 @@ for (const scenario of ["single-photo disabled", "older host", "camera closed", 
 
 const modelRouteSample = { voiceStep: true, voiceRoute: true };
 const modelRouteCapabilities = { remoteClassroomVoiceRouteVersion: 2 };
+test("foreground RC003 gestures and gait commands use their original action without camera or visual planning", async t => {
+  const { ui, capture } = await classroomVoiceRoute(t, { ...modelRouteCapabilities, remoteVoiceContinue: true, remoteVoiceGestures: true });
+  await click(ui, "vision-toggle");
+  const mode = ui.document.getElementById("class-route-plan");
+  mode.checked = false;
+  mode.fire("change");
+  for (const [phrase, action] of [["小布米：挥手。", "wave"], ["进入行走模式吧！", "walk"]]) {
+    pushClassroomKeys(capture);
+    pushVoice(capture, phrase, { voiceStep: true, voicePosture: true });
+    await settle();
+    assert.equal(ui.actions.filter(item => item === action).length, 1);
+    assert.equal(ui.document.getElementById("remote-transcript").textContent, "遥控器识别：" + phrase);
+  }
+  assert.equal(ui.classroomRequests.filter(req => req.operation === "locateVision").length, 0);
+  assert.deepEqual(ui.guidanceRequests, []);
+});
+test("a foreground RC003 shows complete dictation and runs a single addressed step with single-photo planning off", async t => {
+  const { ui, capture } = await classroomVoiceRoute(t, modelRouteCapabilities);
+  const plan = ui.document.getElementById("class-route-plan");
+  plan.checked = false;
+  plan.fire("change");
+  const draft = ui.document.getElementById("voice-command");
+  draft.value = "问题：";
+  const ordinary = "今天深圳的天气多少度？";
+  pushVoice(capture, ordinary, { voiceStep: true, voiceDictation: true });
+  pushVoice(capture, ordinary, { voiceStep: true, voiceDictation: true, voiceId: capture.lastVoiceId });
+  await settle();
+  assert.equal(draft.value, "问题：" + ordinary);
+  assert.equal(ui.document.getElementById("remote-transcript").textContent, "遥控器识别：" + ordinary);
+  assert.deepEqual(ui.guidanceRequests, []);
+  const command = "小布米，向前走一步。";
+  pushVoice(capture, command, { voiceStep: true, voiceForwardStep: true });
+  await settle();
+  const first = ui.guidanceRequests[0];
+  assert.equal(first.direction, "forward");
+  assert.equal(first.voiceId, capture.lastVoiceId);
+  assert.equal(draft.value, "问题：" + ordinary);
+  assert.equal(ui.document.getElementById("remote-transcript").textContent, "遥控器识别：" + command);
+  await ui.tick(200);
+  pushVoice(capture, "小布米，停下来", { voiceStep: true, voiceStop: true });
+  await settle();
+  await ui.tick(200);
+  assert.equal(ui.guidanceRequests.at(-1).direction, undefined);
+  assert.ok(ui.guidanceRequests.filter(req => req.direction).every(req => req.pressId === first.pressId));
+  assert.equal(ui.classroomRequests.filter(req => req.operation === "locateVision").length, 0);
+});
 const spokenInspection = (spokenInstruction) => ({
   spokenInstruction, calibratedFloor: false, directionsOnly: true, pulseDirections: true,
 });
@@ -3271,6 +3344,231 @@ test("single-photo execution takes one photo and issues every planned pulse once
   assert.equal(begins[0].connectionId, "test-link");
   assert.ok(ui.steps().every(s => s.taskId === begins[0].taskId));
   assert.equal(ui.classroomRequests.at(-1).operation, "endClassroom");
+});
+
+test("a pet route uses a fresh built-in camera frame for the named target", async t => {
+  const ui = await executableRouteRenderer(t, straightRoute);
+  const toggle = ui.document.getElementById("class-route-plan");
+  toggle.checked = false;
+  toggle.fire("change");
+  const robotCamera = { label: "Bumi 内置摄像头" };
+  let pushFrame;
+  ui.window.__keepworkRobotCamera = {
+    current: () => robotCamera,
+    async open(onFrame) {
+      pushFrame = onFrame;
+      onFrame("initial-robot-frame");
+      return () => {};
+    },
+  };
+  ui.window.__keepworkRobotCameraNotify(robotCamera);
+  await settle();
+  ui.window.fire("bumi:pet-route", { detail: { target: "灭火器", connection: "old-link" } });
+  await settle();
+  assert.equal(pushFrame, undefined);
+  ui.window.fire("bumi:pet-route", { detail: { target: "灭火器", connection: "test-link" } });
+  await ui.tick(150);
+  assert.equal(typeof pushFrame, "function");
+  assert.deepEqual(ui.scenes(), []);
+  pushFrame("fresh-robot-frame");
+  await ui.tick(3000);
+  const [request] = ui.scenes();
+  assert.deepEqual(request.inspection, { target: "灭火器", calibratedFloor: false, directionsOnly: true, pulseDirections: true });
+  assert.equal(request.searchView, "dominant");
+  assert.deepEqual(ui.steps().map(step => step.action), ["forward", "forward"]);
+});
+
+test("a pet stop discards a late plan from the built-in camera", async t => {
+  let finishPlan;
+  const ui = await executableRouteRenderer(t, () => new Promise(resolve => { finishPlan = resolve; }));
+  const robotCamera = { label: "Bumi 内置摄像头" };
+  let pushFrame;
+  ui.window.__keepworkRobotCamera = {
+    current: () => robotCamera,
+    async open(onFrame) {
+      pushFrame = onFrame;
+      onFrame("initial-robot-frame");
+      return () => {};
+    },
+  };
+  ui.window.__keepworkRobotCameraNotify(robotCamera);
+  await settle();
+  ui.window.fire("bumi:pet-route", { detail: { target: "灭火器", connection: "test-link" } });
+  await ui.tick(150);
+  pushFrame("fresh-robot-frame");
+  await ui.tick(150);
+  assert.equal(typeof finishPlan, "function");
+  ui.window.fire("bumi:pet-route", { detail: { stop: true } });
+  await settle();
+  finishPlan(straightRoute());
+  await ui.tick(3000);
+  assert.deepEqual(ui.steps(), []);
+  assert.ok(ui.classroomRequests.some(request => request.operation === "classroomStop"));
+});
+
+const petRouteId = "14da60ca-4edc-46d1-ba2d-5148bf9c6b72";
+
+async function hiddenPetRoute(t, pulseDirections, snapshot = {}, options = {}) {
+  const acknowledged = new Set();
+  const ui = await renderer(t, {
+    hiddenAtStart: true,
+    initial: {
+      ...executableRouteCapabilities, sceneVisionVersion: 1, visionVersion: 2, connectionId: "test-link",
+      transport: "wifi", walkMode: true, locomotionMode: "walk", status: 2, gaitConfirmed: true, ...snapshot,
+    },
+    classroom: { uncalibrated: true, pulseDirections, mediaDevices: {
+      // A hidden webview can wait for visibility before exposing local devices.
+      enumerateDevices: () => new Promise(() => {}),
+      getUserMedia: () => { throw new Error("the pet must use Bumi's camera"); },
+    }, ackPetRoute({ petRouteId }) {
+      if (acknowledged.has(petRouteId)) throw new Error("已领取本次任务");
+      acknowledged.add(petRouteId);
+    }, ...options },
+  });
+  const camera = { label: "Bumi 内置摄像头" };
+  let frame;
+  ui.window.__keepworkRobotCamera = {
+    current: () => camera,
+    async open(onFrame) {
+      frame = onFrame;
+      if (!options.delayedCamera) onFrame("initial-robot-frame");
+      return () => {};
+    },
+  };
+  ui.window.__keepworkRobotCameraNotify(camera);
+  await settle();
+  return {
+    ...ui,
+    send(overrides = {}) {
+      ui.window.fire("bumi:pet-route", { detail: { target: "灭火器", connection: "test-link", petRouteId, ...overrides } });
+    },
+    freshFrame() {
+      assert.equal(typeof frame, "function", "the hidden planner subscribed to the built-in camera");
+      frame("fresh-robot-frame");
+    },
+    requests(operation) { return ui.classroomRequests.filter(req => req.operation === operation); },
+    async advance(ms) { for (let elapsed = 0; elapsed < ms; elapsed += 100) await ui.tick(100); },
+  };
+}
+
+test("a hidden pet destination route takes a new robot frame and dispatches its validated turn and steps once", async t => {
+  const ui = await hiddenPetRoute(t, () => pulsePlan({ direction: "left", count: 1 }, { direction: "forward", count: 2 }));
+  assert.ok(ui.document.hidden && !ui.document.hasFocus());
+  ui.send({ connection: "previous-link", petRouteId: "previous-grant" });
+  await ui.advance(100);
+  assert.deepEqual(ui.requests("beginClassroom"), []);
+  ui.send();
+  await ui.advance(200);
+  ui.send(); // A duplicate delivery must never start a second route.
+  assert.deepEqual(ui.requests("locateVision"), []);
+  ui.window.fire("blur");
+  ui.document.fire("visibilitychange");
+  ui.freshFrame();
+  await ui.advance(4000);
+  const began = ui.requests("beginClassroom");
+  assert.equal(began.length, 1);
+  assert.equal(began[0].petRouteId, petRouteId);
+  const plans = ui.requests("locateVision");
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].inspection.target, "灭火器");
+  assert.equal(plans[0].searchView, "dominant");
+  assert.deepEqual(ui.requests("classroomStep").map(req => [req.taskId, req.action, req.sequence]),
+    [[began[0].taskId, "left", 1], [began[0].taskId, "forward", 2], [began[0].taskId, "forward", 3]]);
+  assert.ok(ui.requests("classroomStep").every(req => req.petRouteId === petRouteId));
+  assert.equal(ui.requests("endClassroom").length, 1);
+  const statuses = ui.requests("petRouteStatus").filter(req => req.petRouteId === petRouteId);
+  assert.ok(statuses.some(req => !req.done && req.message));
+  assert.equal(statuses.at(-1).done, true);
+  assert.ok(ui.document.hidden && !ui.document.hasFocus());
+});
+
+for (const interruption of ["pet stop", "robot disconnect", "camera loss"]) {
+  test(`a hidden pet destination route discards the late plan after ${interruption}`, async t => {
+    let resolvePlan;
+    const ui = await hiddenPetRoute(t, () => new Promise(resolve => { resolvePlan = resolve; }));
+    ui.send();
+    await ui.advance(200);
+    ui.freshFrame();
+    await ui.advance(200);
+    assert.equal(typeof resolvePlan, "function");
+    if (interruption === "pet stop") ui.window.fire("bumi:pet-route", { detail: { stop: true, petRouteId } });
+    if (interruption === "robot disconnect") ui.emit("bumi:disconnected", { id: "test-bumi", connectionId: "test-link" });
+    if (interruption === "camera loss") ui.window.__keepworkRobotCameraNotify(null);
+    await settle();
+    resolvePlan(straightRoute());
+    await ui.advance(3000);
+    assert.deepEqual(ui.requests("classroomStep"), []);
+  });
+}
+
+test("a hidden pet destination route refuses an unconfirmed walking gait", async t => {
+  const ui = await hiddenPetRoute(t, straightRoute, { gaitConfirmed: false });
+  ui.send();
+  await ui.advance(1000);
+  assert.deepEqual(ui.requests("beginClassroom"), []);
+  assert.deepEqual(ui.requests("locateVision"), []);
+  assert.deepEqual(ui.requests("classroomStep"), []);
+  assert.match(ui.requests("petRouteStatus").at(-1)?.message ?? "", /步态|行走模式/);
+});
+
+test("a rejected native pet authorization cannot start hidden planning or movement", async t => {
+  const ui = await hiddenPetRoute(t, straightRoute, {}, { ackPetRoute() { throw new Error("已过期"); } });
+  ui.send();
+  await ui.advance(1000);
+  assert.equal(ui.requests("ackPetRoute").length, 1);
+  assert.deepEqual(ui.requests("beginClassroom"), []);
+  assert.deepEqual(ui.requests("locateVision"), []);
+  assert.deepEqual(ui.requests("classroomStep"), []);
+});
+
+test("an older pet event without native route authorization stays foreground-only", async t => {
+  const ui = await hiddenPetRoute(t, straightRoute);
+  ui.send({ petRouteId: undefined });
+  await ui.advance(9000);
+  assert.deepEqual(ui.requests("ackPetRoute"), []);
+  assert.deepEqual(ui.requests("beginClassroom"), []);
+  assert.deepEqual(ui.requests("locateVision"), []);
+  assert.deepEqual(ui.requests("classroomStep"), []);
+});
+
+test("a hidden pet route waits for real camera geometry when the first Wi-Fi image is delayed", async t => {
+  const ui = await hiddenPetRoute(t, straightRoute, {}, { delayedCamera: true });
+  ui.send();
+  await ui.advance(400);
+  assert.deepEqual(ui.requests("beginClassroom"), []);
+  ui.freshFrame();
+  await ui.advance(150);
+  ui.freshFrame();
+  await ui.advance(3000);
+  assert.equal(ui.requests("locateVision").length, 1);
+  assert.deepEqual(ui.requests("classroomStep").map(step => step.action), ["forward", "forward"]);
+});
+
+test("a blocked robot write reports the error in the pet and never attempts the next route step", async t => {
+  const ui = await hiddenPetRoute(t, straightRoute, {}, {
+    step() { throw new Error("机器人运动指令写入失败。"); },
+  });
+  ui.send();
+  await ui.advance(200);
+  ui.freshFrame();
+  await ui.advance(3000);
+  assert.equal(ui.requests("classroomStep").length, 1);
+  const result = ui.requests("petRouteStatus").at(-1);
+  assert.equal(result?.done, true);
+  assert.match(result.message, /运动指令写入失败/);
+});
+
+test("the Bumi settings renderer ignores native desktop pet forward commands", async t => {
+  const ui = await classroomRenderer(t, false, {}, { walkContinueVersion: 1 });
+  assert.equal(ui.document.getElementById("class-walk-continue").checked, true);
+  ui.window.fire("bumi:pet-route", { detail: { forwardStep: true, connection: "old-link" } });
+  await settle();
+  assert.deepEqual(ui.steps(), []);
+  ui.window.fire("bumi:pet-route", { detail: { forwardStep: true, connection: "test-link" } });
+  ui.window.fire("bumi:pet-route", { detail: { forwardStep: true, connection: "test-link" } });
+  await ui.tick(2500);
+  assert.deepEqual(ui.steps(), []);
+  assert.deepEqual(ui.scenes(), []);
 });
 
 test("preview remains read-only when executable routes are supported", async t => {
@@ -5199,6 +5497,31 @@ test("a host with classroom voice steps and no status capability still runs the 
   assert.deepEqual(ui.remoteVoiceStatusRequests, []);
 });
 
+test("a validated classroom stop still requests zero while the voice checkbox update is pending", async t => {
+  let finishDisable;
+  const ui = await renderer(t, {
+    remote: true, robotStatus: 2,
+    initial: { remoteVoiceContinue: true, remoteClassroomVoiceStepVersion: 1 },
+    beforeVoiceStep: step => step ? undefined : new Promise(resolve => { finishDisable = resolve; }),
+  });
+  const capture = await beginRemote(ui);
+  pushKeys(capture);
+  const toggle = ui.document.getElementById("class-remote-voice-step");
+  toggle.checked = true;
+  toggle.fire("change");
+  await settle();
+  toggle.checked = false;
+  toggle.fire("change");
+  await settle();
+  assert.equal(typeof finishDisable, "function");
+  const baseline = ui.moves.length;
+  pushVoice(capture, "小布米，停下来", { voiceStep: true, voiceStop: true });
+  await settle();
+  assert.ok(ui.moves.slice(baseline).some(axes => axes.every(axis => axis === 0)));
+  finishDisable();
+  await settle();
+});
+
 test("Xiaomi classroom voice keeps the built-in camera open during and after a spoken step", async t => {
   const ui = await renderer(t, { remote: true, robotStatus: 2, classroom: {}, initial: {
     remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
@@ -5245,7 +5568,7 @@ test("Xiaomi classroom voice keeps the built-in camera open during and after a s
   assert.equal(closeCount, 1);
 });
 
-test("a classroom voice pulse stops on focus loss without cancelling background direction control", async t => {
+test("closing the Bumi console ends classroom voice motion and keeps ordinary RC003 control", async t => {
   const ui = await renderer(t, { remote: true, robotStatus: 2, initial: {
     remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1,
     remoteClassroomVoiceStepVersion: 1, locomotionMode: "walk", gaitConfirmed: true, status: 2,
@@ -5264,7 +5587,10 @@ test("a classroom voice pulse stops on focus loss without cancelling background 
   assert.equal(first?.direction, "forward");
 
   ui.document.hasFocus = () => false;
+  ui.document.hidden = true;
   ui.window.fire("blur");
+  ui.document.fire("visibilitychange");
+  ui.window.fire("bumi:console-hidden");
   await settle();
   assert.deepEqual(ui.guidanceRequests.at(-1), {
     operation: "guide", captureId: capture.captureId, pressId: first.pressId,
@@ -5281,8 +5607,7 @@ test("a classroom voice pulse stops on focus loss without cancelling background 
   pushClassroomKeys(capture);
   await settle();
   assert.deepEqual(ui.moves.at(-1), [0, 0, 0]);
-  // The native host emits an unmarked result here only if global robot
-  // commands are independently enabled.
+  // A fresh recording while hidden uses the ordinary Bumi voice route.
   pushVoice(capture, "向前走一步");
   await settle();
   assert.equal(ui.guidanceRequests.at(-1)?.direction, "forward");

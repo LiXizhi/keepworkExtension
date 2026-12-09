@@ -138,6 +138,7 @@ interface RouteContext {
   cache: ReturnType<typeof createRoutePreviewCache>;
   link: string;
   spokenInstruction?: string;
+  petRoute?: boolean;
 }
 interface PreviewContext extends RouteContext {
   profile?: ClassroomPulseProfile;
@@ -251,6 +252,7 @@ export async function executeSingleFrameRoute(current: () => ClassroomFrameSourc
     }
   }
   current();
+  if (context.petRoute) return `已向 Bumi 写入 ${done} 次点动及停止指令，请通过视频确认实际位置。`;
   return context.spokenInstruction === undefined
     ? `已执行：${plan.summary}。` : `已执行估算路线。${plan.summary}`;
 }

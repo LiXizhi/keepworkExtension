@@ -71,6 +71,11 @@ description = "Allows the bundled Bumi window to discover and operate a selected
 commands.allow = ["bumi_control", "bumi_remote_input", "bumi_remote_voice_status", "bumi_voice_input", "bumi_chat_handoff", "bumi_box_link", "bumi_box_camera", "bumi_robot_camera", "bumi_box_audio", "bumi_box_save_recording"]
 
 [[permission]]
+identifier = "allow-bumi-camera"
+description = "Allows the bundled desktop pet to subscribe to the Bumi camera."
+commands.allow = ["bumi_robot_camera"]
+
+[[permission]]
 identifier = "allow-bumi-classroom"
 description = "Allows the bundled virtual classroom to handle simulator inputs, capture the TV image and close its window."
 commands.allow = ["bumi_simulator_close", "bumi_simulator_layout", "bumi_simulator_locate", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_remote_input"]

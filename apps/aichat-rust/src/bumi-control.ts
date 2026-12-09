@@ -3,19 +3,20 @@ import { arrowDirections, bindManualSpeed, bindManualStick, bindSectionShortcuts
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision, ROBOT_CAMERA_ID } from "./bumi-vision";
+import { bindPetBumiRoute } from "./bumi-pet-route";
 import { createEmbodiedController, defaultSceneConfidence, parseEmbodiedTask, usableMotionFrame, type CountedWalk, type EmbodiedTask, type EmbodiedDirection } from "./bumi-embodied";
 import { createChatHandoff, reportChat, isLiveChat, type ChatTask } from "./bumi-chat";
 import { confirmedGait, executeCountedWalk, executeForwardContinueWalk, requestedMode, verifyWalkIntent } from "./bumi-walk";
 import { bindRouteControls, classroomSettleMs, createRoutePreviewCache, executeSingleFrameRoute, planDirections, supportsRouteWalk } from "./bumi-route";
 import { createPulseSettings, inspectClassroom, observeClassroom, readCalibration } from "./bumi-classroom-vision";
-import { createBumiVoiceControl } from "./bumi-voice-control";
+import { createBumiVoiceControl, syncRemoteVoiceStep } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
 import { connectionHint, createBumiConnection } from "./bumi-connection";
 import { createBumiWifi } from "./bumi-wifi";
 import { setupBumiBoxLink } from "./bumi-box-link";
 import { createBumiAudio } from "./bumi-audio";
-import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isForwardStepPrompt, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, remoteVoiceStatusText, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
-import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, remoteGaitHint, supportsAutomaticRemote, zeroMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
+import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isForwardStepPrompt, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
+import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, remoteGaitHint, supportsAutomaticRemote, zeroMotion, isZero, sameMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
 import { createBumiTeach } from "./bumi-control-teach";
 
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
@@ -93,10 +94,12 @@ let nextPress = 0;
 let classroom: ClassroomRun | undefined;
 let classroomClosing: Promise<void> | undefined;
 let nextClassroomId = 0;
+let petRoutes: ReturnType<typeof bindPetBumiRoute> | undefined;
 
 const voiceCommand = document.getElementById("voice-command") as HTMLInputElement;
 const routePreview = createRoutePreviewCache();
 const vision = createBumiVision({
+  petRouteActive: () => petRoutes?.background() === true,
   onTrackingReset: routePreview.clear,
   inspectClassroom,
   inspectionTarget: () => inspectionTarget(voiceCommand.value),
@@ -202,6 +205,7 @@ function beginSinglePulse(session?: RemoteSession) {
 }
 
 function classroomNote(message: string) {
+  classroom?.pet?.report(message);
   voiceNote(message);
   const task = classroom?.chat;
   if (task?.result.status === "running") reportChat(task, "running", message);
@@ -268,11 +272,15 @@ function cancelClassroom(reason: string, preserveFailureFrame = false) {
   if (embodied.isActive()) embodied.stop(reason);
   else {
     const task = classroom.chat;
+    const pet = classroom.pet;
     const notify = task && isLiveChat(task) && task.result.status !== "stopping";
     if (notify) reportChat(task, "stopping", reason);
     const halt = classroomStop();
     classroomNote(reason);
     const closing = releaseClassroom();
+    if (pet) void Promise.all([halt, closing]).then(([, closed]) => {
+      pet.report(closed && halt ? reason : reason + " 停止写入未获确认。", true);
+    }, cause => pet.report(reason + " 停止写入未获确认。" + String(cause), true));
     if (notify) void Promise.all([halt, closing]).then(([, closed]) => {
       const confirmed = !!halt && closed && snapshot.connectionId === task.link;
       reportChat(task, confirmed ? "stopped" : "failed", reason + (confirmed ? " 原连接已确认零速。" : " 停止写入未获确认。"));
@@ -281,7 +289,7 @@ function cancelClassroom(reason: string, preserveFailureFrame = false) {
 }
 function currentClassroom(run?: ClassroomRun): ClassroomRun {
   if (!run || run !== classroom || run.link !== (snapshot.connectionId ?? "") || disconnecting ||
-      motionFailed || !document.hasFocus() || document.hidden || (run.camera && !run.camera.isCurrent()) ||
+      motionFailed || (run.pet ? !run.pet.current() : !consoleFocused()) || (run.camera && !run.camera.isCurrent()) ||
       (run.session && !drivingHere(run.session))) throw new Error("课堂任务或摄像头已停止。");
   return run;
 }
@@ -298,7 +306,8 @@ async function classroomAction(action: EmbodiedDirection | "handshake" | "wave" 
   if (pulse) run.camera?.clearObservation();
   run.halt = undefined;
   if (typeof requireFrame === "function") requireFrame();
-  const next = await classroomRequest({ operation: "classroomStep", taskId: run.id, sequence: ++run.sequence, action });
+  const next = await classroomRequest({ operation: "classroomStep", taskId: run.id, sequence: ++run.sequence, action,
+    ...(run.pet && { petRouteId: run.pet.id }) });
   currentClassroom(run);
   if (next.connectionId !== run.link || next.moving) throw new Error("未能确认原机器人已停止移动。");
   acceptSnapshot(next);
@@ -325,8 +334,10 @@ const embodied = createEmbodiedController({
   pulse: classroomAction, gesture: classroomAction, greet: () => classroomAction("greet"),
   say: classroomNote, stop: classroomStop, ended: releaseClassroom,
 });
-async function startClassroom(command: EmbodiedTask | { singleFrameWalk: EmbodiedTask; spokenInstruction?: string } | CountedWalk | SpokenWalkIntent | EmbodiedDirection | "wave" | "greet" | "trialForward", session?: RemoteSession, voiceId?: number, chat?: ChatTask) {
+async function startClassroom(command: EmbodiedTask | { singleFrameWalk: EmbodiedTask; spokenInstruction?: string; petConnection?: string; pet?: ClassroomRun["pet"] } | CountedWalk | SpokenWalkIntent | EmbodiedDirection | "wave" | "greet" | "trialForward", session?: RemoteSession, voiceId?: number, chat?: ChatTask) {
+  const pet = typeof command === "object" && "singleFrameWalk" in command ? command.pet : undefined;
   function declined(message: string) {
+    if (pet) { pet.report(message, true); return; }
     classroomNote(message);
     if (chat) reportChat(chat, "failed", message);
   }
@@ -348,7 +359,9 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
       declined(`单图无法可靠核对 ${standOffM} 米的停靠距离。请标定固定摄像头、实测步幅，再关闭「单图规划」逐步观察。`); return;
     }
   }
-  if (routeWalk && (!supportsRouteWalk(snapshot) || !vision.routePlanEnabled())) { declined("当前未启用单图行走。"); return; }
+  const petConnection = routeWalk ? command.petConnection : undefined;
+  if (routeWalk && (!supportsRouteWalk(snapshot) || (!petConnection && !vision.routePlanEnabled()))) { declined("当前未启用单图行走。"); return; }
+  if (petConnection && (snapshot.connectionId !== petConnection || !vision.externalCameraReady(ROBOT_CAMERA_ID))) { declined("Bumi 连接或内置摄像头已改变。"); return; }
   const pulseDirections = (routeWalk || directionsOnly) && supportsRouteWalk(snapshot);
   if (directionsOnly && !pulseDirections && snapshot.singleFrameDirectionsVersion !== 1) { declined("当前桌面不支持单图指路。"); return; }
   if (!directionsOnly && !routeWalk && snapshot.sceneVisionVersion !== 1) { declined("当前桌面宿主没有课堂目标跟随能力。"); return; }
@@ -358,7 +371,7 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
   }
   if (classroom || classroomClosing || (session ? remote !== session : remote && !remote.automatic) ||
       pending || moving() || motionBusy || stopQueued || motionFailed || teaching() || disconnecting ||
-      !document.hasFocus() || document.hidden || (!directionsOnly && session && !session.gaitReady)) {
+      (pet ? !pet.current() : !consoleFocused()) || (!directionsOnly && session && !session.gaitReady)) {
     declined("请先结束当前控制，等机器人停稳后再执行。"); return;
   }
   let minConfidence: number | undefined;
@@ -371,13 +384,13 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
   }
   const profile = pulseSettings.request(snapshot.classroomPulseVersion);
   const run: ClassroomRun = { id: connectionPageId + "-" + ++nextClassroomId, link: snapshot.connectionId ?? "", directionsOnly,
-    session, chat, interpreting: !!intent, calibration: readCalibration(false),
+    session, chat, pet, interpreting: !!intent, calibration: readCalibration(false),
     automaticWalkClearance: snapshot.automaticWalkClearanceVersion === 1,
     walkFloorScale: snapshot.walkFloorScaleVersion === 1, supportsSearchView: snapshot.searchViewVersion === 1,
     frames: 0, sequence: 0 };
-  const released = !session && remote?.automatic ? endRemote("课堂任务进行中。", true) : undefined;
+  const released = !pet && !session && remote?.automatic ? endRemote("课堂任务进行中。", true) : undefined;
   classroom = run;
-  if (!routeWalk) routePreview.clear();
+  if (!routeWalk || petConnection) routePreview.clear();
   const autoContinueForward = command !== "trialForward" && task === "forward" && snapshot.walkContinueVersion === 1
     && vision.walkContinueEnabled() && vision.isReady();
   const pulse = typeof task === "string" && !autoContinueForward && ["forward", "backward", "left", "right"].includes(task) ? beginSinglePulse(session) : undefined;
@@ -385,6 +398,7 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
     currentClassroom(run);
     classroomNote(note);
     const closed = await releaseClassroom();
+    pet?.report(closed ? note : "结束导航未获确认，请检查机器人是否已停稳。", true);
     pulse?.finish(closed === true);
     if (chat && isLiveChat(chat) && chat.result.status !== "stopping") reportChat(chat, closed ? "completed" : "failed", closed ? note : "结束课堂会话未获确认。");
   }
@@ -404,7 +418,7 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
   try {
     if (released) { await released; currentClassroom(run); }
     if (typeof task !== "string" || autoContinueForward) {
-      run.camera = vision.acquireClassroomCamera(cancelClassroom, pulseDirections);
+      run.camera = vision.acquireClassroomCamera(cancelClassroom, pulseDirections, pet?.current);
       if (!pulseDirections) run.calibration = readCalibration(run.camera.calibrated);
       run.calibration.minConfidence = minConfidence;
       if (typeof standOffM === "number") {
@@ -452,6 +466,7 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
       classroomNote(`AI 已核对口令：${intent.expected.direction === "forward" ? "前进" : "后退"}${intent.expected.count}步。`);
     }
     run.begin = classroomRequest({ operation: "beginClassroom", taskId: run.id, connectionId: run.link, ...profile,
+      ...(pet && { petRouteId: pet.id }),
       ...(session ? { captureId: session.id, voiceId } : {}) });
     await run.begin;
     run.begin = undefined;
@@ -464,7 +479,7 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
         };
         const note = await executeSingleFrameRoute(currentRouteRun, task.target,
           (direction, checkRoute) => classroomAction(direction, run, checkRoute), classroomNote, profile.pulseProfile,
-          { cache: routePreview, link: run.link, spokenInstruction: command.spokenInstruction });
+          { cache: routePreview, link: run.link, spokenInstruction: command.spokenInstruction, petRoute: !!pet });
         await complete(note);
         return;
       }
@@ -520,10 +535,6 @@ function acceptSnapshot(next: Snapshot) {
   }
 }
 
-function sameMotion(left: Motion, right: Motion) {
-  return left.vx === right.vx && left.vyaw === right.vyaw && (left.vy ?? 0) === (right.vy ?? 0);
-}
-function isZero(motion: Motion) { return motion.vx === 0 && motion.vyaw === 0 && !motion.vy; }
 function moving() { return snapshot.moving || !!remote?.nativeMoving || !isZero(desiredMotion) || stick.active || !!heldLeg || !!stoppingLeg; }
 function teaching() { return snapshot.teachRecording === true; }
 function clearTeachTimer() {
@@ -756,6 +767,7 @@ function stopInput(force = false) {
 function endRemote(note: string, dismiss = false) {
   const session = remote;
   if (!session) return;
+  voiceInput.clearRemoteResult();
   if (singlePulse?.session === session) singlePulse.finish(false);
   cancelHandshake?.();
   cancelClassroom(note);
@@ -858,50 +870,16 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
       !Number.isSafeInteger(voiceId) || voiceId <= session.lastVoiceId) return;
   session.lastVoiceId = voiceId;
   const feedback = voiceNote;
-  if (session.voiceStepPending) return;
+  if (session.voiceStepPending && sample.voiceStop !== true) return;
   const foreground = consoleFocused();
-  if ((session.voiceStep && foreground) || sample.voiceStep === true) {
-    if (!session.voiceStep || sample.voiceStep !== true || !foreground) return;
-    if (typeof sample.voiceError === "string") { feedback(sample.voiceError.slice(0, 180)); return; }
-    if (voiceInput.active()) { feedback("请先结束电脑麦克风录音，再使用遥控器行走口令。"); return; }
-    const routeVersion = snapshot.remoteClassroomVoiceRouteVersion;
-    if (sample.voiceRoute === true || routeVersion === 2) {
-      if (sample.voiceRoute !== true) return;
-      if ((routeVersion !== 1 && routeVersion !== 2) || !supportsRouteWalk(snapshot) || !vision.routePlanEnabled()) {
-        feedback("目的地语音口令需要开启「单图规划」。");
-        return;
-      }
-      if (typeof raw !== "string" || !raw.trim() || raw.length > 120) return;
-      const task: EmbodiedTask | undefined = routeVersion === 2 ? { mode: "approach", target: raw } :
-        /^(?:请)?走到.+旁边[。！!.]*$/u.test(raw.trim()) ? routeControls.approach(commandSentence(raw)) : undefined;
-      if (!task || task.standOffM !== undefined) { feedback("请说出一个静物目标，例如“走到灭火器旁边”。"); return; }
-      if (session.held !== "" || session.blocked || session.stopping) {
-        feedback("请松开方向键，等机器人停稳后再说目的地口令。");
-        return;
-      }
-      void startClassroom({ singleFrameWalk: task, spokenInstruction: routeVersion === 2 ? raw : undefined }, session, voiceId);
-      return;
-    }
-    if (typeof raw !== "string" || raw.length > 120 || !isForwardStepPrompt(raw)) {
-      feedback("未匹配行走口令。请只说“向前走一步”。");
-      return;
-    }
-    if (classroom || !startLeg("forward", voiceId, true)) {
-      feedback("请松开方向键，确认步态就绪并等机器人停稳后，再说“向前走一步”。");
-      return;
-    }
-    feedback("已请求向前点动一次，约 0.4 秒后发送停止指令。");
-    return;
-  }
+  const scoped = (session.voiceStep && foreground) || sample.voiceStep === true;
+  if (scoped && (!session.voiceStep || sample.voiceStep !== true || !foreground)) return;
   if (typeof sample.voiceError === "string") { feedback(sample.voiceError.slice(0, 180)); return; }
   if (typeof raw !== "string" || !raw.trim() || raw.length > 120) return;
+  if (foreground) voiceInput.showRemoteResult(raw, scoped && sample.voiceDictation === true);
+  if (sample.voiceDictation === true) return;
   const phrase = commandSentence(raw);
-  const background = session.background && !foreground;
-  if (background && (observationRequest(phrase) !== undefined || parseEmbodiedTask(phrase))) {
-    feedback("请打开控制台并开启摄像头后，再说这条指令。");
-    return;
-  }
-  if (isStopCommand(phrase)) {
+  if (sample.voiceStop === true || isStopCommand(phrase)) {
     singlePulse?.finish(false);
     cancelHandshake?.();
     const note = "已收到停止口令，已请求停止移动。";
@@ -920,6 +898,41 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
       stopAllInput(true, note);
     }
     feedback(note);
+    return;
+  }
+  if (scoped && voiceInput.active()) { feedback("请先结束电脑麦克风录音，再使用遥控器行走口令。"); return; }
+  if (scoped && sample.voicePosture !== true) {
+    const routeVersion = snapshot.remoteClassroomVoiceRouteVersion;
+    if (sample.voiceForwardStep !== true && (sample.voiceRoute === true || routeVersion === 2)) {
+      if (sample.voiceRoute !== true) return;
+      if ((routeVersion !== 1 && routeVersion !== 2) || !supportsRouteWalk(snapshot) || !vision.routePlanEnabled()) {
+        feedback("目的地语音口令需要开启「单图规划」。");
+        return;
+      }
+      const task: EmbodiedTask | undefined = routeVersion === 2 ? { mode: "approach", target: raw } :
+        /^(?:请)?走到.+旁边[。！!.]*$/u.test(raw.trim()) ? routeControls.approach(commandSentence(raw)) : undefined;
+      if (!task || task.standOffM !== undefined) { feedback("请说出一个静物目标，例如“走到灭火器旁边”。"); return; }
+      if (session.held !== "" || session.blocked || session.stopping) {
+        feedback("请松开方向键，等机器人停稳后再说目的地口令。");
+        return;
+      }
+      void startClassroom({ singleFrameWalk: task, spokenInstruction: routeVersion === 2 ? raw : undefined }, session, voiceId);
+      return;
+    }
+    if (sample.voiceForwardStep !== true && !isForwardStepPrompt(raw)) {
+      feedback("未匹配行走口令。请只说“向前走一步”。");
+      return;
+    }
+    if (classroom || !startLeg("forward", voiceId, true)) {
+      feedback("请松开方向键，确认步态就绪并等机器人停稳后，再说“向前走一步”。");
+      return;
+    }
+    feedback("已请求向前点动一次，约 0.4 秒后发送停止指令。");
+    return;
+  }
+  const background = session.background && !foreground;
+  if (background && (observationRequest(phrase) !== undefined || parseEmbodiedTask(phrase))) {
+    feedback("请打开控制台并开启摄像头后，再说这条指令。");
     return;
   }
   if (classroom?.interpreting) { cancelClassroom("已收到新的语音输入，先前的步数分析已取消。请重新发出指令。"); return; }
@@ -969,7 +982,7 @@ function remoteVoiceCommand(session: RemoteSession, sample: RemoteSample) {
   }
   const gestureName = phrase.replace(/吧$/u, "").replace(/^跳(?:个|支|一支)舞$/u, "跳舞");
   const gesture = spokenGestures.get(gestureName);
-  const gait = phrase === "进入行走模式" ? "walk" : phrase === "进入全身行走模式" ? "run" : null;
+  const gait = gestureName === "进入行走模式" ? "walk" : gestureName === "进入全身行走模式" ? "run" : null;
   const posture = gait ?? gesture;
   if (posture) {
     if (gesture && gesture !== "dance" && snapshot.remoteVoiceGestures !== true) {
@@ -1596,38 +1609,6 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
 function voiceNote(message: string) { text("voice-status", message); }
 
 const remoteVoiceStepControl = document.getElementById("class-remote-voice-step") as HTMLInputElement;
-const remoteVoiceStatus = document.getElementById("class-remote-voice-status")!;
-let remoteVoiceStatusOwner: RemoteSession | undefined;
-let remoteVoiceStatusTimer: number | undefined;
-let remoteVoiceStatusGeneration = 0;
-
-function observeRemoteVoiceStatus(session?: RemoteSession) {
-  if (session === remoteVoiceStatusOwner) return;
-  window.clearInterval(remoteVoiceStatusTimer);
-  remoteVoiceStatusOwner = session;
-  const generation = ++remoteVoiceStatusGeneration;
-  remoteVoiceStatus.textContent = "";
-  if (!session) return;
-  let pending = false;
-  async function poll() {
-    if (pending || document.hidden) return;
-    pending = true;
-    try {
-      const status = await invoke<{ state: string; error: string }>("bumi_remote_voice_status");
-      if (generation !== remoteVoiceStatusGeneration) return;
-      const message = status.error || remoteVoiceStatusText.get(status.state) ||
-        "遥控器语音服务未就绪。可在「编辑 → 遥控器语音输入」查看或重试。";
-      if (remoteVoiceStatus.textContent !== message) remoteVoiceStatus.textContent = message;
-    } catch {
-      if (generation === remoteVoiceStatusGeneration) remoteVoiceStatus.textContent = "暂时无法读取遥控器语音状态。";
-    } finally {
-      pending = false;
-    }
-  }
-  void poll();
-  remoteVoiceStatusTimer = window.setInterval(poll, 500);
-}
-
 function canSetRemoteVoiceStep(session: RemoteSession | null): session is RemoteSession {
   return snapshot.remoteClassroomVoiceStepVersion === 1 && snapshot.remoteVoiceCommandVersion === 1 &&
     snapshot.guidedMotionVersion === 1 && !!session?.ready && session.drive &&
@@ -1636,20 +1617,7 @@ function canSetRemoteVoiceStep(session: RemoteSession | null): session is Remote
 }
 
 function renderRemoteVoiceStep() {
-  document.getElementById("class-remote-voice")!.hidden = snapshot.remoteClassroomVoiceStepVersion !== 1;
-  remoteVoiceStepControl.checked = remote?.voiceStep === true;
-  remoteVoiceStepControl.disabled = !canSetRemoteVoiceStep(remote);
-  observeRemoteVoiceStatus(remote?.voiceStep && snapshot.remoteClassroomVoiceStatusVersion === 1 ? remote : undefined);
-  const routeHint = snapshot.remoteClassroomVoiceRouteVersion === 1 && supportsRouteWalk(snapshot)
-    ? "开启「单图规划」后，也可说“走到灭火器旁边”，松开后规划并行走。"
-    : "";
-  text("class-remote-voice-hint", !remote?.ready || !remote.drive
-    ? "请连接 Bumi，并在 Keepwork 主窗口连接小米 RC003 遥控器。"
-    : snapshot.remoteClassroomVoiceRouteVersion === 2
-    ? "开启摄像头和「单图规划」，按住遥控器语音键说出目的地和停靠要求，松开后规划。"
-    : remote.voiceStep
-      ? `在此窗口按住遥控器语音键说“向前走一步”，松开后点动一次。${routeHint}`
-      : "勾选后，在此窗口用口令“向前走一步”点动。");
+  syncRemoteVoiceStep(snapshot, remote, remoteVoiceStepControl, canSetRemoteVoiceStep(remote), supportsRouteWalk(snapshot));
 }
 
 remoteVoiceStepControl.addEventListener("change", async () => {
@@ -1929,6 +1897,7 @@ for (const control of moveButtons) {
   control.addEventListener("contextmenu", event => event.preventDefault());
 }
 function stopAllInput(force = false, note = "已请求停止移动。", keepRemote?: RemoteSession, nativeStopped = false) {
+  petRoutes?.cancel(note);
   routePreview.clear();
   singlePulse?.finish(false);
   cancelHandshake?.();
@@ -1953,7 +1922,7 @@ button("stop-move").addEventListener("click", () => stopAllInput(true));
 window.addEventListener("bumi:console-hidden", () => {
   voiceInput.cancel("控制台已关闭。");
   if (heldLeg?.foregroundVoiceStep) stopLeg();
-  vision.stop();
+  if (!petRoutes?.background()) vision.stop();
 });
 button("classroom-stop").addEventListener("click", () => {
   stopAllInput(true);
@@ -1962,6 +1931,7 @@ button("classroom-stop").addEventListener("click", () => {
 function suspendClassroomForFocusLoss(note: string) {
   if (remote?.pendingVoice?.voiceStep) remote.pendingVoice = undefined;
   if (heldLeg?.foregroundVoiceStep) stopLeg();
+  if (petRoutes?.background() && (classroom?.pet || (!classroom && !moving() && !motionBusy && !stopQueued))) return;
   const task = classroom?.chat;
   // Ambiguity was reported only after a confirmed stop. Keep the question
   // without keeping a motion lease while the operator answers in main chat.
@@ -1994,4 +1964,22 @@ audio.initialize();
 wifi.initialize();
 button("connect").addEventListener("click", preferWifi ? wifi.openSetup : connection.connectRobot);
 button("connect-ble").addEventListener("click", connection.connectRobot);
+petRoutes = bindPetBumiRoute({
+  connection: () => snapshot.connected && !disconnecting ? snapshot.connectionId ?? undefined : undefined,
+  refresh: () => request({ operation: "status" }),
+  ready: () => confirmedGait(snapshot, "walk"),
+  canStart: () => !classroom && !classroomClosing && !(remote && !remote.automatic) && !pending && !moving() && !motionBusy && !stopQueued && !motionFailed && !teaching() && !voiceInput.active(),
+  openCamera: () => vision.openExternalCamera(ROBOT_CAMERA_ID),
+  releaseCamera: vision.releaseRobotCamera,
+  cameraReady: () => vision.externalCameraReady(ROBOT_CAMERA_ID),
+  start: (task, petConnection, pet) => startClassroom({ singleFrameWalk: task, petConnection, pet }),
+  stop: id => {
+    if (!id) { stopAllInput(true); return; }
+    petRoutes?.cancel();
+    if (classroom?.pet?.id === id) cancelClassroom("已请求停止导航。");
+  },
+  note: voiceNote,
+  acknowledge: petRouteId => classroomRequest({ operation: "ackPetRoute", petRouteId }),
+  status: (petRouteId, message, done) => classroomRequest({ operation: "petRouteStatus", petRouteId, message, done }),
+});
 connection.initialize();

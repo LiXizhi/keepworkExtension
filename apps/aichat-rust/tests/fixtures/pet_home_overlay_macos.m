@@ -8,10 +8,16 @@ extern bool keepwork_pet_overlay_show(void *);
 extern bool keepwork_pet_rect_fills_screen(CGRect, CGRect, CGRect);
 extern void keepwork_pet_overlay_finish(void *, bool);
 
-extern void keepwork_pet_watch_ok(void *, void (*)(uint64_t));
-extern bool keepwork_pet_queue_ok(uint64_t);
+extern void keepwork_pet_watch_ok(void *, void (*)(uint64_t, bool));
+extern bool keepwork_pet_queue_ok(uint64_t, bool);
 static int deliveredOK;
-static void petOK(uint64_t epoch) { if (epoch == 42) deliveredOK++; }
+static bool lastRobotOwned;
+static void petOK(uint64_t epoch, bool robotOwned) {
+    if (epoch == 42) {
+        deliveredOK++;
+        lastRobotOwned = robotOwned;
+    }
+}
 
 static BOOL waitFor(NSTimeInterval seconds, BOOL (^condition)(void)) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
@@ -115,7 +121,7 @@ static int testOverlay(NSString *executable, NSString *mode, NSString *dir) {
         }
         if (!peer.running) return peer.terminationStatus == 77 ? 77 : 1;
         keepwork_pet_watch_ok((__bridge void *)pet, petOK);
-        if (keepwork_pet_queue_ok(42)) return 1; // The editor owns Return before presentation.
+        if (keepwork_pet_queue_ok(42, false)) return 1; // The editor owns Return before presentation.
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:ready];
         NSInteger editorID = [info[@"editor"] integerValue];
         if (foreground() != peer.processIdentifier || editorID <= 0) {
@@ -157,12 +163,14 @@ static int testOverlay(NSString *executable, NSString *mode, NSString *dir) {
                     (long)onscreenIndex(list, editorID, peer.processIdentifier), (long)NSNotFound, (long)pet.level);
                 return 1;
             }
-            if (!keepwork_pet_queue_ok(42) || !waitFor(1, ^{ return (BOOL)(deliveredOK == press + 1); }) ||
+            bool robotOwned = press % 2 != 0;
+            if (!keepwork_pet_queue_ok(42, robotOwned) || !waitFor(1, ^{ return (BOOL)(deliveredOK == press + 1); }) ||
+                lastRobotOwned != robotOwned ||
                 foreground() != peer.processIdentifier) {
                 fprintf(stderr, "Visible overlay did not consume exactly one OK without activating.\n");
                 return 1;
             }
-            if (!keepwork_pet_queue_ok(42)) return 1; // Hide before this callback is dispatched.
+            if (!keepwork_pet_queue_ok(42, true)) return 1; // Hide before this callback is dispatched.
             if (press == 1) [pet orderOut:nil]; // Normal Tauri hide precedes native style restoration.
             keepwork_pet_overlay_finish((__bridge void *)pet, press == 0);
             if (!waitFor(1, ^{
@@ -173,7 +181,7 @@ static int testOverlay(NSString *executable, NSString *mode, NSString *dir) {
                 fprintf(stderr, "Dismissing the fixture pet altered focus, restored chat, or left overlay flags.\n");
                 return 1;
             }
-            if (keepwork_pet_queue_ok(42) || deliveredOK != press + 1) return 1;
+            if (keepwork_pet_queue_ok(42, false) || deliveredOK != press + 1) return 1;
         }
         printf("passed %s: foreground retained, pet above editor on active Space, chat hidden, two show/hide cycles\n",
                mode.UTF8String);

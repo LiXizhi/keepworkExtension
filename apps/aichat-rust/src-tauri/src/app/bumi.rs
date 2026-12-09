@@ -19,8 +19,12 @@ mod command_pose;
 #[cfg(any(target_os = "macos", windows))]
 mod guided;
 mod model;
+#[cfg(any(target_os = "macos", windows))]
+pub(super) mod pet_route;
 #[cfg(any(target_os = "macos", windows, test))]
 mod protocol;
+#[cfg(any(target_os = "macos", windows))]
+pub(super) mod remote_feedback;
 pub(super) mod remote_input;
 pub(super) mod robot_camera;
 pub(super) mod simulator;
@@ -81,6 +85,8 @@ pub(super) struct Control {
     guide: Mutex<guided::Lease>,
     #[cfg(any(target_os = "macos", windows))]
     classroom: Mutex<classroom::Sessions>,
+    #[cfg(any(target_os = "macos", windows))]
+    pet_routes: Mutex<pet_route::Grants>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -161,8 +167,13 @@ pub(super) enum Request {
     LocateVision(vision::LocateInput),
     InterpretWalk(walk_intent::Input),
     #[serde(rename_all = "camelCase")]
+    AckPetRoute { pet_route_id: String },
+    #[serde(rename_all = "camelCase")]
+    PetRouteStatus { pet_route_id: String, message: String, done: bool },
+    #[serde(rename_all = "camelCase")]
     BeginClassroom {
         task_id: String,
+        pet_route_id: Option<String>,
         connection_id: String,
         capture_id: Option<u64>,
         voice_id: Option<u64>,
@@ -171,6 +182,7 @@ pub(super) enum Request {
     #[serde(rename_all = "camelCase")]
     ClassroomStep {
         task_id: String,
+        pet_route_id: Option<String>,
         sequence: u32,
         action: ClassroomAction,
     },
@@ -687,6 +699,45 @@ pub(super) async fn open(app: &AppHandle, connect_device: bool) -> Result<(), St
     open_window(app, true, connect_device).await.map(|_| ())
 }
 
+pub(super) async fn pet_route(
+    app: &AppHandle,
+    target: Option<&str>,
+    forward_step: bool,
+    stop: bool,
+    context: Option<&str>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let control = app.state::<Arc<Control>>();
+        if stop {
+            let route = pet_route::stop(app, &control, "已取消桌宠导航。");
+            if classroom::interrupt_pet_step(&control) || route { return Ok(()); }
+        }
+        if forward_step && !stop {
+            let control = Arc::clone(control.inner());
+            let app = app.clone();
+            return tauri::async_runtime::spawn(async move {
+                classroom::pet_forward_step(&app, &control).await
+            }).await.map_err(|error| error.to_string())?;
+        }
+        if !stop {
+            return pet_route::handoff(app, target.unwrap_or_default(), context.ok_or("桌宠对话已切换。")?).await;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    if !stop {
+        let _ = (target, forward_step, context);
+        return Err(UNSUPPORTED.into());
+    }
+    let window = app.get_webview_window(LABEL).ok_or("Bumi 控制窗口尚未就绪。")?;
+    let payload = serde_json::json!({ "stop": true });
+    if !window.url().is_ok_and(|url| trusted_page(window.label(), &url)) {
+        return Err("Bumi 控制窗口尚未就绪。".into());
+    }
+    window.eval(format!("window.dispatchEvent(new CustomEvent('bumi:pet-route', {{detail: {payload}}}))"))
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(any(target_os = "macos", windows))]
 pub(super) fn restore_saved_wifi(app: &AppHandle) {
     if app.get_webview_window(LABEL).is_some()
@@ -829,6 +880,7 @@ fn open_on_window_thread(
             #[cfg(any(target_os = "macos", windows))]
             if allowed {
                 // A reloaded document no longer owns its predecessor's IPC channel.
+                navigation_owner.0.robot_camera.lock().unwrap().stop_control();
                 *navigation_owner.0.chat.lock().unwrap() = Default::default();
                 navigation_owner
                     .0
@@ -878,13 +930,14 @@ fn open_on_window_thread(
                     {
                         api.prevent_close();
                         control.remote.lock().unwrap().revoke_foreground(&closed);
+                        control.robot_camera.lock().unwrap().stop_control();
                         let _ = event_window
                             .eval("window.dispatchEvent(new Event('bumi:console-hidden'))");
                     }
                 }
                 #[cfg(any(target_os = "macos", windows))]
                 if matches!(event, WindowEvent::Focused(false)) {
-                    classroom::end_window(&control, &closed);
+                    classroom::blur_window(&control, &closed);
                     control.remote.lock().unwrap().revoke_foreground(&closed);
                 }
                 if matches!(event, WindowEvent::Destroyed) {
@@ -904,7 +957,10 @@ impl Control {
     #[cfg(any(target_os = "macos", windows))]
     pub(super) async fn shutdown(&self) {
         self.box_link.lock().unwrap().disconnect();
-        self.robot_camera.lock().unwrap().stop(None);
+        let finished = self.robot_camera.lock().unwrap().stop(None);
+        if let Some(mut finished) = finished {
+            let _ = finished.changed().await;
+        }
         self.wifi_discovery.lock().unwrap().take();
         let owner = self.window.lock().unwrap().take();
         if let Some(owner) = owner {
@@ -1006,6 +1062,14 @@ pub(super) async fn bumi_control(
             lifetime
         };
         match request {
+            Request::AckPetRoute { pet_route_id } => {
+                pet_route::acknowledge(window.app_handle(), &control, &pet_route_id)?;
+                return Ok(Snapshot::model_result(None, None));
+            }
+            Request::PetRouteStatus { pet_route_id, message, done } => {
+                pet_route::status(window.app_handle(), &control, &pet_route_id, &message, done)?;
+                return Ok(Snapshot::model_result(None, None));
+            }
             Request::LocateVision(input) => {
                 let pose = vision::locate(window.app_handle(), input, lifetime).await?;
                 return Ok(Snapshot::model_result(Some(pose), None));
@@ -1016,6 +1080,7 @@ pub(super) async fn bumi_control(
             }
             Request::BeginClassroom {
                 task_id,
+                pet_route_id,
                 connection_id,
                 capture_id,
                 voice_id,
@@ -1030,10 +1095,12 @@ pub(super) async fn bumi_control(
                     voice_id,
                     pulse_profile,
                     &lifetime,
+                    pet_route_id.as_deref(),
                 )
             }
             Request::ClassroomStep {
                 task_id,
+                pet_route_id,
                 sequence,
                 action,
             } => {
@@ -1044,6 +1111,7 @@ pub(super) async fn bumi_control(
                     task_id,
                     sequence,
                     action,
+                    pet_route_id.as_deref(),
                 )
                 .await
             }
@@ -1092,15 +1160,6 @@ pub(super) async fn bumi_control(
             if let Some(attempt) = attempt {
                 control.attempts.lock().unwrap().cancel(&attempt);
             }
-            let stopped_ip = control.robot_camera.lock().unwrap().stop(None);
-            if let Some(ip) = stopped_ip {
-                robot_camera::send_stop_image_best_effort(
-                    control.inner(),
-                    Some(window.app_handle()),
-                    ip,
-                )
-                .await;
-            }
         }
         let mut bluetooth = match &request {
             Request::Status
@@ -1125,6 +1184,12 @@ pub(super) async fn bumi_control(
                 .try_lock()
                 .map_err(|_| "蓝牙操作正在进行，请稍后重试。")?,
         };
+        if matches!(request, Request::Disconnect) {
+            let finished = control.robot_camera.lock().unwrap().stop(None);
+            if let Some(mut finished) = finished {
+                let _ = finished.changed().await;
+            }
+        }
         let operation_lifetime = match &request {
             Request::Scan {
                 attempt_id: Some(id),
@@ -1153,10 +1218,14 @@ pub(super) async fn bumi_control(
             }
             _ => lifetime.clone(),
         };
-        let voice_action = request.remote_voice_action()?;
+        let voice_action = match &request {
+            Request::Send { command, .. } => request.remote_voice_action()?
+                .map(|(id, turn)| (id, turn, remote_input::posture_scope(command))),
+            _ => None,
+        };
         let voice_session = voice_action
-            .map(|(id, turn)| {
-                remote_input::claim_voice(&window, &control, id, turn, false)
+            .map(|(id, turn, scope)| {
+                remote_input::claim_voice(&window, &control, id, turn, scope)
                     .map(|(session, _)| session)
             })
             .transpose()?;
@@ -1170,8 +1239,8 @@ pub(super) async fn bumi_control(
         };
         let verify = || match (direction, voice_action) {
             (Some((id, key)), _) => remote_input::verify_direction(&window, &control, id, key),
-            (_, Some((id, voice_id))) => {
-                remote_input::verify_guided_voice(&window, &control, id, voice_id, false)
+            (_, Some((id, voice_id, scope))) => {
+                remote_input::verify_voice_write(&window, &control, id, voice_id, false, scope)
             }
             _ => Ok(()),
         };

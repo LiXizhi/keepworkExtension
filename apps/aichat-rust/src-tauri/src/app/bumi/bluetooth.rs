@@ -166,7 +166,7 @@ impl Bluetooth {
         }
 
         match request {
-            Request::BeginClassroom { .. }
+            Request::AckPetRoute { .. } | Request::PetRouteStatus { .. } | Request::BeginClassroom { .. }
             | Request::ClassroomStep { .. }
             | Request::ClassroomStop { .. }
             | Request::EndClassroom { .. } => return Err("课堂任务需要独立的控制会话。".into()),
@@ -502,28 +502,6 @@ impl Bluetooth {
             self.wifi_credentials_loaded = true;
         }
     }
-
-
-    pub(super) fn active_wifi_link(&self) -> Option<(std::net::Ipv4Addr, wifi::TcpSender, bool)> {
-        let connection = self.connection.as_ref()?;
-        match &connection.transport {
-            LinkTransport::Wifi { tcp } if tcp.is_live() => Some((
-                tcp.ip,
-                tcp.sender(),
-                self.wifi_monitor.load(Ordering::Acquire),
-            )),
-            _ => None,
-        }
-    }
-
-    pub(super) fn wifi_link_for(
-        &self,
-        ip: std::net::Ipv4Addr,
-    ) -> Option<(wifi::TcpSender, bool)> {
-        let (active_ip, sender, monitor) = self.active_wifi_link()?;
-        (active_ip == ip).then_some((sender, monitor))
-    }
-
     pub(super) fn snapshot(&self) -> Snapshot {
         let locomotion_mode = self.connection.as_ref().and_then(|c| c.locomotion_mode);
         Snapshot {
@@ -1541,7 +1519,7 @@ async fn wait_for_link_loss(
 fn report_link_loss(app: &AppHandle, id: &str, connection_id: &str, lost: &AtomicBool) {
     if !lost.swap(true, Ordering::AcqRel) {
         if let Some(control) = app.try_state::<Arc<Control>>() {
-            control.robot_camera.lock().unwrap().stop(None);
+            control.robot_camera.lock().unwrap().stop(Some(connection_id));
         }
         let _ = app.emit_to(
             super::LABEL,
@@ -1696,8 +1674,7 @@ impl Connection {
         &mut self,
         lifetime: &mut watch::Receiver<()>,
     ) -> Result<(), String> {
-        self.read_gait_status(lifetime, None, false, || Ok(()))
-            .await?;
+        self.read_auto_walk_status(lifetime, false).await?;
         ensure_ready_for_posture(self.status)?;
         if self.status == Some(2) {
             // This is a fresh reply on the current connection. Keep its
@@ -1708,8 +1685,37 @@ impl Connection {
             return Ok(());
         }
         self.send(Command::Walk, lifetime, None, None).await?;
-        let status = self.read_gait_status(lifetime, None, true, || Ok(())).await;
+        let status = self.read_auto_walk_status(lifetime, true).await;
         confirm_gait(&mut self.locomotion_mode, &mut self.gait_confirmed, status)
+    }
+
+    async fn read_auto_walk_status(
+        &mut self,
+        lifetime: &mut watch::Receiver<()>,
+        after_mode_write: bool,
+    ) -> Result<(), String> {
+        self.read_gait_status(lifetime, None, after_mode_write, || Ok(()))
+            .await?;
+        let pending: &[i8] = if after_mode_write { &[1, 3] } else { &[0] };
+        timeout(Duration::from_secs(2), async {
+            // Read-only polling lets firmware finish starting up or switching
+            // from the previous gait without replaying a mode write.
+            for _ in 0..3 {
+                if !self.status.is_some_and(|status| pending.contains(&status)) {
+                    break;
+                }
+                during(lifetime, 1, async {
+                    sleep(Duration::from_millis(350)).await;
+                    Ok(())
+                })
+                .await?;
+                self.read_gait_status(lifetime, None, false, || Ok(()))
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| TIMED_OUT.to_owned())?
     }
 
     async fn send_voice_action(

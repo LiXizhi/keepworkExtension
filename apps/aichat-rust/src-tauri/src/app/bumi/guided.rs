@@ -179,7 +179,14 @@ pub(super) async fn request(
     let authorize_write = || {
         verify_lease()?;
         match voice_id {
-            Some(turn) => remote_input::verify_guided_voice(window, core, capture, turn, started),
+            Some(turn) => {
+                let scope = if direction == GuidedDirection::Forward {
+                    remote_input::VoiceScope::ForegroundForward
+                } else {
+                    remote_input::VoiceScope::Legacy
+                };
+                remote_input::verify_voice_write(window, core, capture, turn, started, scope)
+            }
             None => Ok(()),
         }
     };

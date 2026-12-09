@@ -62,6 +62,14 @@ pub(crate) struct DirectionEvent {
     voice_step: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     voice_route: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    voice_forward_step: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    voice_posture: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    voice_dictation: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    voice_stop: bool,
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -199,10 +207,35 @@ struct VoiceTurn {
 
 #[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Copy, Default, PartialEq)]
-enum VoiceScope {
+pub(super) enum VoiceScope {
     #[default]
     Legacy,
     ForegroundRoute,
+    ForegroundForward,
+    ForegroundPosture(std::mem::Discriminant<super::Command>),
+    BackgroundForward,
+    BackgroundDestination,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+pub(super) fn posture_scope(command: &super::Command) -> VoiceScope {
+    VoiceScope::ForegroundPosture(std::mem::discriminant(command))
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn voice_scope(
+    foreground: bool,
+    background: bool,
+    classroom_armed: bool,
+    robot_commands: bool,
+) -> Option<VoiceScope> {
+    if classroom_armed && foreground {
+        Some(VoiceScope::ForegroundRoute)
+    } else if robot_commands || (classroom_armed && background) {
+        Some(VoiceScope::Legacy)
+    } else {
+        None
+    }
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -217,6 +250,37 @@ enum VoiceState {
 
 #[cfg(any(target_os = "macos", windows, test))]
 impl VoiceTurn {
+    fn classify_foreground(&mut self, text: &str, message: &mut DirectionEvent) {
+        use super::Command;
+        use crate::remote_voice::bumi_speech::{is_forward_step, is_motion_instruction, is_stop, normalized_command};
+        let phrase = normalized_command(text);
+        let posture = match phrase.strip_suffix('吧').unwrap_or(phrase) {
+            "挥手" => Some(Command::Wave),
+            "握手" | "握个手" => Some(Command::Handshake),
+            "欢呼" => Some(Command::Cheer),
+            "跳舞" | "跳个舞" | "跳支舞" | "跳一支舞" => Some(Command::Dance),
+            "进入行走模式" => Some(Command::Walk),
+            "进入全身行走模式" => Some(Command::Run),
+            _ => None,
+        };
+        if is_forward_step(text) {
+            self.scope = VoiceScope::ForegroundForward;
+            message.voice_forward_step = true;
+        } else if is_stop(text) {
+            // Stop only cancels. A stop transcript cannot authorize another action.
+            self.state = VoiceState::Rejected;
+            message.voice_stop = true;
+        } else if let Some(command) = posture {
+            self.scope = posture_scope(&command);
+            message.voice_posture = true;
+        } else if is_motion_instruction(text) {
+            message.voice_route = true;
+        } else {
+            self.state = VoiceState::Rejected;
+            message.voice_dictation = true;
+        }
+    }
+
     fn begin(&mut self, scoped: bool) -> Option<u64> {
         self.revision = self.revision.checked_add(1)?;
         self.state = VoiceState::Recording;
@@ -237,6 +301,20 @@ impl VoiceTurn {
             return false;
         }
         self.state = VoiceState::Consumed;
+        true
+    }
+
+    fn allows(&self, requested: VoiceScope, foreground_armed: bool) -> bool {
+        self.scope == VoiceScope::Legacy || (self.scope == requested && foreground_armed)
+    }
+
+    fn take_background_forward(&mut self, revision: u64, background_at_press: bool, text: &str) -> bool {
+        if !background_at_press || self.scope != VoiceScope::Legacy
+            || !crate::remote_voice::bumi_speech::is_forward_step(text) || !self.consume(revision)
+        {
+            return false;
+        }
+        self.scope = VoiceScope::BackgroundForward;
         true
     }
 
@@ -315,7 +393,8 @@ impl Sessions {
             if capture.voice_step_armed_at.is_some() {
                 capture.voice_step_armed_at = Some(Instant::now());
             }
-            if capture.voice_turn.scope != VoiceScope::Legacy {
+            if matches!(capture.voice_turn.scope, VoiceScope::ForegroundForward
+                | VoiceScope::ForegroundPosture(_) | VoiceScope::ForegroundRoute) {
                 capture.voice_turn.state = VoiceState::Rejected;
             }
             if !capture.background {
@@ -384,40 +463,35 @@ pub(in super::super) fn bind_voice(
     robot_commands: bool,
 ) -> VoiceTarget {
     let control = app.state::<Arc<Control>>();
-    let step = control
+    let (classroom_armed, background) = control
         .remote
         .lock()
         .unwrap()
         .active
         .as_ref()
-        .is_some_and(|capture| capture.voice_step_armed_at.is_some());
-    if step
+        .map(|capture| (capture.voice_step_armed_at.is_some(), capture.background))
+        .unwrap_or_default();
+    let foreground = classroom_armed
         && app
             .get_webview_window(super::LABEL)
-            .is_some_and(|window| focused(&window))
-    {
+            .is_some_and(|window| focused(&window));
+    let Some(scope) = voice_scope(foreground, background, classroom_armed, robot_commands) else {
+        return VoiceTarget::Desktop;
+    };
+    if scope == VoiceScope::ForegroundRoute {
         return live_bumi_link()
-            .and_then(|link| bind_capture_voice(app, &link, pressed, source, true))
+            .and_then(|link| bind_capture_voice(app, &link, pressed, source, scope, robot_commands))
+            .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi);
+    }
+    if let Some(link) = live_bumi_link().filter(|_| background) {
+        return bind_capture_voice(app, &link, pressed, source, scope, robot_commands)
             .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi);
     }
     if !robot_commands {
         return VoiceTarget::Desktop;
     }
-    if let Some(link) = live_bumi_link() {
-        let background = control
-            .remote
-            .lock()
-            .unwrap()
-            .active
-            .as_ref()
-            .is_some_and(|capture| capture.background);
-        if background {
-            return bind_capture_voice(app, &link, pressed, source, false)
-                .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi);
-        }
-    }
     match active_bumi_connection() {
-        Some(BumiConnection::Bluetooth(link)) => bind_capture_voice(app, &link, pressed, source, false)
+        Some(BumiConnection::Bluetooth(link)) => bind_capture_voice(app, &link, pressed, source, scope, robot_commands)
             .map_or(VoiceTarget::Blocked, VoiceTarget::Bumi),
         Some(BumiConnection::Simulator) => VoiceTarget::Blocked,
         None => VoiceTarget::Desktop,
@@ -430,7 +504,8 @@ fn bind_capture_voice(
     link: &BumiLink,
     pressed: Instant,
     source: &str,
-    step: bool,
+    scope: VoiceScope,
+    robot_commands: bool,
 ) -> Option<BumiDelivery> {
     let core = app.state::<Arc<Control>>().inner().clone();
     if !core
@@ -448,7 +523,10 @@ fn bind_capture_voice(
         return None;
     }
     let foreground = focused(&window);
-    let (owner, revision) = {
+    let step = scope == VoiceScope::ForegroundRoute;
+    let voice = app.state::<Arc<super::AppCore>>().remote_voice.clone();
+    let generation = voice.active_generation()?;
+    let (owner, revision, background_at_press, key_revision) = {
         let mut sessions = core.remote.lock().unwrap();
         let capture = sessions.active.as_mut()?;
         if !capture.voice_live()
@@ -459,14 +537,27 @@ fn bind_capture_voice(
             || pressed < capture.armed_at
             || capture.reader.is_none()
             || (!foreground && !capture.background)
-            || (step
-                && (!foreground || capture.voice_step_armed_at.is_none_or(|armed| pressed < armed)))
-            || (!step && foreground && capture.voice_step_armed_at.is_some())
+            || voice_scope(foreground, capture.background, capture.voice_step_armed_at.is_some(), robot_commands)
+                != Some(scope)
+            || ((step || !robot_commands)
+                && capture.voice_step_armed_at.is_none_or(|armed| pressed < armed))
         {
             return None;
         }
-        (capture.cancel.subscribe(), capture.voice_turn.begin(step)?)
+        let key_revision = capture.reader.as_ref()?.state().ok()?.revision;
+        (capture.cancel.subscribe(), capture.voice_turn.begin(step)?, !foreground && capture.background, key_revision)
     };
+    let link = link.clone();
+    // A delayed transcript may only navigate from the pet view that was open
+    // when recording began, even if the same robot reconnects in the meantime.
+    let pet_origin = if background_at_press {
+        let preview = core.robot_camera.lock().unwrap().pet_subscription()
+            .filter(|(connection, _)| *connection == link.id).map(|(_, viewer)| viewer);
+        preview.and_then(|viewer| {
+            let context = app.state::<Arc<super::AppCore>>().pet.snapshot()["context"].as_str()?.to_owned();
+            Some((viewer, context))
+        })
+    } else { None };
     #[cfg(windows)]
     let source = source.to_owned();
     #[cfg(not(windows))]
@@ -504,11 +595,59 @@ fn bind_capture_voice(
         if !capture.voice_turn.publish(revision) {
             return Err(EXPIRED.into());
         }
+        if let Ok(text) = outcome {
+            let destination = crate::remote_voice::bumi_speech::addressed_destination(text)
+                .filter(|_| background_at_press && capture.voice_turn.scope == VoiceScope::Legacy);
+            let forward = capture.voice_turn.take_background_forward(revision, background_at_press, text);
+            if forward || (destination.is_some() && capture.voice_turn.consume(revision)) {
+                if !forward { capture.voice_turn.scope = VoiceScope::BackgroundDestination; }
+                let token = BackgroundStep {
+                    capture: capture.id,
+                    revision,
+                    key_revision,
+                    owner: owner.clone(),
+                    delivered: Instant::now(),
+                    service: Arc::clone(&voice),
+                    generation,
+                    pressed,
+                    scope: capture.voice_turn.scope,
+                };
+                let link = link.clone();
+                let core = Arc::clone(&core);
+                let app = window.app_handle().clone();
+                drop(sessions);
+                let destination = destination.map(str::to_owned);
+                let origin = pet_origin.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(target) = destination {
+                        let weak = Arc::downgrade(&core);
+                        let state = Arc::downgrade(app.state::<Arc<super::AppCore>>().inner());
+                        let guard = Arc::new(move || {
+                            let (viewer, context) = origin.as_ref().ok_or("请先打开桌宠的 Bumi 视频，再说出目的地。")?;
+                            if viewer.upgrade().is_none() || !state.upgrade().is_some_and(|s| s.pet.snapshot()["context"].as_str() == Some(context.as_str())) {
+                                return Err("录音后桌宠会话或视频已切换，请重新说出目的地。".into());
+                            }
+                            let core = weak.upgrade().ok_or(EXPIRED_VOICE)?;
+                            token.verify(&core, &link)
+                        });
+                        super::pet_route::handoff_for_voice(&app, &target, guard).await;
+                        return;
+                    }
+                    let result = super::classroom::remote_forward_step(&app, &core, &link, &token).await;
+                    super::remote_feedback::step_result(&app, result);
+                });
+                // The native owner sends both the movement and zero. Do not also
+                // enqueue this turn in a webview that may resume much later.
+                return Ok(());
+            }
+        }
         let mut message = event(Vec::new(), Duration::ZERO, None);
         message.voice_step = step;
         match outcome {
             Ok(text) => {
-                message.voice_route = step;
+                if step {
+                    capture.voice_turn.classify_foreground(text, &mut message);
+                }
                 message.voice_command = Some(text.to_owned());
             }
             Err(reason) => {
@@ -519,11 +658,58 @@ fn bind_capture_voice(
         message.voice_id = Some(revision);
         let channel = capture.voice_channel.clone().ok_or(EXPIRED)?;
         drop(sessions);
+        if background_at_press && outcome.is_ok_and(crate::remote_voice::bumi_speech::is_stop) {
+            super::classroom::interrupt_pet_step(&core);
+            super::pet_route::stop_connection(window.app_handle(), &core, &link.id, "已收到遥控器停止口令，取消导航。");
+        }
         channel
             .send(message)
             .map_err(|_| "Bumi 控制窗口已关闭。".to_owned())?;
         outcome.map(|_| ()).map_err(str::to_owned)
     }))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(super) struct BackgroundStep {
+    pub(super) capture: u64,
+    revision: u64,
+    key_revision: u64,
+    owner: watch::Receiver<bool>,
+    delivered: Instant,
+    service: Arc<crate::remote_voice::RemoteVoice>,
+    generation: u64,
+    pressed: Instant,
+    scope: VoiceScope,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl BackgroundStep {
+    pub(super) fn verify_fresh(&self) -> Result<(), String> {
+        if self.delivered.elapsed() >= STALE {
+            return Err("本次单步口令已过期，请重新录音。".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify(&self, core: &Control, link: &BumiLink) -> Result<(), String> {
+        if !link.is_live() || !self.service.input_allowed(self.generation, self.pressed) {
+            return Err("机器人连接或遥控器语音服务已结束，本次移动已取消。".into());
+        }
+        let sessions = core.remote.lock().unwrap();
+        let active = sessions.active.as_ref().filter(|c| {
+            c.id == self.capture && c.background && c.voice_live()
+                && c.cancel.subscribe().same_channel(&self.owner)
+                && c.link.as_ref().is_some_and(|live| live.id == link.id && live.window.same_channel(&link.window))
+                && c.voice_turn.scope == self.scope
+                && c.voice_turn.current_action(self.revision)
+        }).ok_or("本次遥控移动已取消，连接、授权或语音口令已改变。")?;
+        let state = active.reader.as_ref().ok_or(EXPIRED_VOICE)?.state()?;
+        if state.revision != self.key_revision || active.delivered_revision != self.key_revision
+            || !state.keys.is_empty() || state.motion_at(Instant::now()).is_some() {
+            return Err("请松开遥控器按键，等机器人停稳后再发送行走口令。".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -564,6 +750,20 @@ pub(super) fn verify_voice_idle(
 }
 
 #[cfg(any(target_os = "macos", windows))]
+pub(super) fn verify_pet_step_idle(control: &Control) -> Result<(), String> {
+    let sessions = control.remote.lock().unwrap();
+    let Some(capture) = sessions.active.as_ref().filter(|capture| capture.drive) else {
+        return Ok(());
+    };
+    let blocked = "请松开小米遥控器上的按键，再发送单步口令。";
+    let state = capture.reader.as_ref().ok_or(blocked)?.state()?;
+    if !state.keys.is_empty() || state.motion_at(Instant::now()).is_some() {
+        return Err(blocked.into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", windows))]
 const EXPIRED_VOICE: &str = "Bumi 语音指令已过期，或已经执行。";
 
 #[cfg(any(target_os = "macos", windows))]
@@ -572,18 +772,16 @@ pub(super) fn claim_voice(
     control: &Control,
     id: u64,
     voice_id: u64,
-    classroom: bool,
+    requested: VoiceScope,
 ) -> Result<(watch::Receiver<bool>, bool), String> {
-    let foreground_classroom = classroom && focused(window);
+    let foreground = focused(window);
     with_idle_voice(window, control, id, |capture| {
-        let route = capture.voice_turn.scope == VoiceScope::ForegroundRoute
-            && foreground_classroom && capture.voice_step_armed_at.is_some();
-        if !(route || capture.voice_turn.scope == VoiceScope::Legacy)
+        if !capture.voice_turn.allows(requested, foreground && capture.voice_step_armed_at.is_some())
             || !capture.voice_turn.consume(voice_id)
         {
             return Err(EXPIRED_VOICE.into());
         }
-        Ok((capture.cancel.subscribe(), route))
+        Ok((capture.cancel.subscribe(), capture.voice_turn.scope == VoiceScope::ForegroundRoute))
     })
 }
 
@@ -609,15 +807,17 @@ pub(super) fn verify_route_voice(
 }
 
 #[cfg(any(target_os = "macos", windows))]
-pub(super) fn verify_guided_voice(
+pub(super) fn verify_voice_write(
     window: &WebviewWindow,
     control: &Control,
     id: u64,
     voice_id: u64,
     first: bool,
+    requested: VoiceScope,
 ) -> Result<(), String> {
+    let foreground = focused(window);
     with_idle_voice(window, control, id, |capture| {
-        if capture.voice_turn.scope != VoiceScope::Legacy {
+        if !capture.voice_turn.allows(requested, foreground && capture.voice_step_armed_at.is_some()) {
             return Err(EXPIRED_VOICE.into());
         }
         let turn = &mut capture.voice_turn;
@@ -726,6 +926,10 @@ fn event(keys: Vec<String>, age: Duration, error: Option<String>) -> DirectionEv
         voice_id: None,
         voice_step: false,
         voice_route: false,
+        voice_forward_step: false,
+        voice_posture: false,
+        voice_dictation: false,
+        voice_stop: false,
     }
 }
 
@@ -1035,6 +1239,7 @@ pub(crate) async fn bumi_remote_input(
                             state = next;
                             must_stop = state.keys.first().is_none_or(|key| !state.permits(key));
                             if !simulation && !state.keys.is_empty() {
+                                super::classroom::interrupt_pet_step(&core);
                                 super::classroom::end_window(&core, &lifetime);
                             }
                         }
@@ -1288,6 +1493,16 @@ pub(in crate::app) fn bumi_remote_voice_status(
 #[cfg(test)]
 mod tests {
     use super::VoiceTurn;
+
+    #[test]
+    fn opted_in_robot_voice_has_a_background_scope_without_the_console() {
+        use super::{voice_scope, VoiceScope};
+        assert!(voice_scope(true, true, true, false) == Some(VoiceScope::ForegroundRoute));
+        assert!(voice_scope(false, true, true, false) == Some(VoiceScope::Legacy));
+        assert!(voice_scope(false, true, false, true) == Some(VoiceScope::Legacy));
+        assert!(voice_scope(false, true, false, false).is_none());
+        assert!(voice_scope(false, false, true, false).is_none());
+    }
 
     #[cfg(any(target_os = "macos", windows))]
     #[test]
@@ -1556,5 +1771,72 @@ mod tests {
         turn.begin(false);
         assert!(turn.scope == super::VoiceScope::Legacy);
         assert!(!turn.current_action(voice));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn foreground_transcripts_grant_only_the_action_spoken() {
+        use super::{event, Duration, VoiceScope};
+        for (text, forward, route, stop) in [
+            ("小布米，向前走一步。", true, false, false),
+            ("沿着左边的空地走，绕开椅子。", false, true, false),
+            ("停下来！", false, false, true),
+            ("今天深圳多少度？", false, false, false),
+            ("小布米，向前走一步吗？", false, false, false),
+        ] {
+            let mut turn = VoiceTurn::default();
+            let revision = turn.begin(true).unwrap();
+            assert!(turn.publish(revision));
+            let mut message = event(Vec::new(), Duration::ZERO, None);
+            turn.classify_foreground(text, &mut message);
+            assert_eq!(message.voice_forward_step, forward);
+            assert_eq!(message.voice_route, route);
+            assert_eq!(message.voice_stop, stop);
+            assert_eq!(message.voice_dictation, !(forward || route || stop));
+            assert_eq!(turn.scope == VoiceScope::ForegroundForward, forward);
+            assert_eq!(turn.consume(revision), forward || route);
+            assert!(!turn.consume(revision));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn foreground_posture_matches_only_the_spoken_action_while_armed() {
+        use super::{event, posture_scope, Command, Duration, VoiceScope};
+        let mut turn = VoiceTurn::default();
+        let revision = turn.begin(true).unwrap();
+        assert!(turn.publish(revision));
+        let mut message = event(Vec::new(), Duration::ZERO, None);
+        turn.classify_foreground("小布米：挥手。", &mut message);
+        assert!(message.voice_posture);
+        assert!(!message.voice_route);
+        assert!(!turn.allows(posture_scope(&Command::Handshake), true));
+        assert!(!turn.allows(VoiceScope::ForegroundForward, true));
+        assert!(!turn.allows(VoiceScope::ForegroundRoute, true));
+        assert!(!turn.allows(posture_scope(&Command::Wave), false));
+        assert!(turn.allows(posture_scope(&Command::Wave), true));
+        assert!(turn.consume(revision));
+        assert!(!turn.consume(revision));
+    }
+
+    #[test]
+    fn a_background_forward_command_is_taken_once_before_renderer_dispatch() {
+        let mut turn = VoiceTurn::default();
+        let revision = turn.begin(false).unwrap();
+        assert!(!turn.take_background_forward(revision, true, "小布米，向前走一步。"));
+        assert!(turn.publish(revision));
+        for phrase in ["小布米，向前走一步吗？", "小布米，走到灭火器旁边", "今天深圳多少度？"] {
+            assert!(!turn.take_background_forward(revision, true, phrase));
+        }
+        assert!(!turn.take_background_forward(revision, false, "向前走一步"));
+        assert!(turn.take_background_forward(revision, true, "小布米，向前走一步。"));
+        assert!(!turn.take_background_forward(revision, true, "小布米，向前走一步。"));
+        assert!(turn.current_action(revision));
+        assert!(!turn.allows(super::VoiceScope::Legacy, true));
+        turn.begin(false).unwrap();
+        assert!(!turn.current_action(revision));
+        let foreground = turn.begin(true).unwrap();
+        assert!(turn.publish(foreground));
+        assert!(!turn.take_background_forward(foreground, true, "向前走一步"));
     }
 }

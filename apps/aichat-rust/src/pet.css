@@ -6,7 +6,53 @@ button:hover { background: #d5e9dc; }
 button:focus-visible, textarea:focus-visible { outline: 2px solid #3b875b; outline-offset: 1px; }
 button:disabled { opacity: .5; cursor: default; }
 [hidden] { display: none !important; }
+#bumi-camera-preview {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 220px;
+  aspect-ratio: 16 / 9;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border: 1px solid #53685f;
+  border-radius: 12px;
+  background: #1c2622;
+  color: #f1f7f4;
+  box-shadow: 0 4px 12px #0004;
+  pointer-events: none;
+}
+#bumi-camera-image { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+#bumi-camera-status { padding: 8px; font-size: 12px; line-height: 1.4; text-align: center; overflow-wrap: anywhere; }
+#bumi-route-stop {
+  position: absolute; inset: auto auto 4px 50%; transform: translateX(-50%);
+  pointer-events: auto; white-space: nowrap; padding: 4px 10px;
+  background: #942d28; color: white; font-size: 12px;
+}
+#bumi-camera-resize {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-end: 0;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 40px;
+  padding: 0;
+  border-radius: 7px 0 0 7px;
+  background: #1c2622dc;
+  cursor: ew-resize;
+  pointer-events: auto;
+  touch-action: none;
+}
+#bumi-camera-resize::before { content: ""; width: 4px; height: 16px; border-inline: 1px solid #f1f7f4; }
+#bumi-camera-resize:hover, #bumi-camera-resize:active { background: #486358; }
+#bumi-camera-resize:focus-visible { outline-offset: -3px; }
+#bumi-camera-preview[data-side="left"] #bumi-camera-resize {
+  inset-inline: 0 auto;
+  border-radius: 0 7px 7px 0;
+}
 #pet { position: absolute; background: transparent; padding: 0; touch-action: none; user-select: none; }
+#pet:focus-visible { outline: none; }
 #art { display: block; background-repeat: no-repeat; font-size: 72px; line-height: 112px; filter: drop-shadow(0 3px 3px #0003); }
 #badge { position: absolute; right: 8px; top: 8px; color: #e7772c; font-size: 20px; }
 #stack { position: absolute; left: 6px; right: 6px; display: flex; flex-direction: column; gap: 10px; overflow-wrap: anywhere; }
@@ -33,6 +79,7 @@ header { display: flex; align-items: center; justify-content: flex-end; }
 .message.user { background: #d9eddf; margin-left: 20px; }
 #status, #error { font-size: var(--desktop-text-small); white-space: pre-wrap; max-height: 4.8em; overflow: auto; }
 #error { color: #a52a23; }
+#bumi-step-status { font-size: var(--desktop-text-small); overflow-wrap: anywhere; }
 #status:empty, #error:empty { display: none; }
 #draft { width: 100%; min-height: 48px; resize: none; border: 1px solid #bed5c7; border-radius: 9px; padding: 8px; background: #fff; color: #23312a; }
 .actions { display: flex; gap: 5px; flex-wrap: wrap; }
@@ -119,6 +166,8 @@ body.dragging #art{filter:none}
 }
 #panel .actions button:hover:enabled { border-color: #2563a8; color: #1d4f87; }
 #panel .actions button:focus-visible { outline-color: #2563a8; }
+#panel #bumi-camera-toggle { margin-inline-end: auto; }
+#panel #bumi-camera-toggle[aria-pressed="true"] { border-color: #2563a8; background: #dbeafe; color: #1d4f87; }
 #panel:not(.remote-voice-station) #call {
   display: inline-flex;
   align-items: center;

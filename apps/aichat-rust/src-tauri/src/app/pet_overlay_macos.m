@@ -27,7 +27,7 @@ bool keepwork_pet_is_presented(void *window) {
 // to let the remote's native Return through, even for a nonactivating overlay.
 static __weak NSWindow *okPet;
 static _Atomic uint64_t okPresentation;
-static void (*petOKAction)(uint64_t);
+static void (*petOKAction)(uint64_t, bool);
 
 static void updatePetOKVisibility(void) {
     uint64_t epoch = atomic_load(&okPresentation);
@@ -35,7 +35,7 @@ static void updatePetOKVisibility(void) {
     if ((epoch & 1) != visible) atomic_fetch_add(&okPresentation, 1);
 }
 
-void keepwork_pet_watch_ok(void *window, void (*action)(uint64_t)) {
+void keepwork_pet_watch_ok(void *window, void (*action)(uint64_t, bool)) {
     NSCAssert(NSThread.isMainThread, @"Watch pet presentation on the main queue");
     NSWindow *pet = (__bridge NSWindow *)window;
     if (okPet != pet) {
@@ -66,14 +66,14 @@ void keepwork_pet_watch_ok(void *window, void (*action)(uint64_t)) {
 }
 
 // Called by the source-checked keyboard event tap. No AppKit work on this thread.
-bool keepwork_pet_queue_ok(uint64_t deviceEpoch) {
+bool keepwork_pet_queue_ok(uint64_t deviceEpoch, bool robotOwned) {
     uint64_t epoch = atomic_load(&okPresentation);
     if (!(epoch & 1)) return false;
     uint64_t pressed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     dispatch_async(dispatch_get_main_queue(), ^{
         updatePetOKVisibility();
         if (epoch == atomic_load(&okPresentation) &&
-            clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - pressed < 750000000 && petOKAction) petOKAction(deviceEpoch);
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - pressed < 750000000 && petOKAction) petOKAction(deviceEpoch, robotOwned);
     });
     return true;
 }

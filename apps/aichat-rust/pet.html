@@ -9,6 +9,12 @@
   <link rel="stylesheet" href="/src/pet.css">
 </head>
 <body>
+  <section id="bumi-camera-preview" aria-label="Bumi 内置摄像头" hidden>
+    <img id="bumi-camera-image" alt="Bumi 内置摄像头画面" hidden>
+    <span id="bumi-camera-status" role="status"></span>
+    <button id="bumi-route-stop" type="button" hidden>停止导航</button>
+    <button id="bumi-camera-resize" type="button" aria-label="调整 Bumi 预览大小" title="拖动调整预览大小"></button>
+  </section>
   <div id="stack">
     <section id="permission-bubble" role="alertdialog" aria-modal="true" aria-labelledby="permission-title" hidden>
       <strong id="permission-title">允许截取主屏幕？</strong>
@@ -73,10 +79,16 @@
       </header>
       <div id="status"></div>
       <div id="error"></div>
+      <div id="bumi-step-status" role="status" hidden></div>
       <div id="remote-voice-preview" aria-label="语音预览" hidden></div>
       <div id="options"></div>
       <textarea id="draft" aria-label="聊天草稿" rows="3" maxlength="32000" placeholder="和宠物说点什么…"></textarea>
       <div class="actions">
+        <button id="bumi-camera-toggle" type="button" aria-label="Bumi 视频" aria-controls="bumi-camera-preview" aria-pressed="false" title="显示 Bumi 视频" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/>
+          </svg>
+        </button>
         <button id="mute" type="button" hidden>
           <span id="mute-label" class="action-label">静音</span>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path class="normal" d="m16 9 5 6m0-6-5 6"/><path class="alternate" d="M15 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12"/></svg>

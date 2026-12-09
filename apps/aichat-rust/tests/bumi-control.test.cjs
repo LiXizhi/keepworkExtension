@@ -6,6 +6,15 @@ const path = require("node:path");
 const root = path.resolve(__dirname, "..");
 const read = relative => fs.readFileSync(path.join(root, relative), "utf8");
 
+test("a desktop pet navigation request cannot create, show or focus the Bumi settings window", () => {
+  const bumi = read("src-tauri/src/app/bumi.rs");
+  const petRoute = bumi.match(/pub\(super\) async fn pet_route\([\s\S]+?\r?\n\}/)?.[0];
+  const handoff = read("src-tauri/src/app/bumi/pet_route.rs");
+  assert.match(petRoute, /pet_route::handoff\(/);
+  assert.match(handoff, /get_webview_window\(LABEL\)/);
+  assert.doesNotMatch(petRoute + handoff, /\bopen_window\(|WebviewWindowBuilder|\.show\(\)|\.set_focus\(\)|\.unminimize\(\)/);
+});
+
 test("a new Bumi connection selects the robot pet", () => {
   const bluetooth = read("src-tauri/src/app/bumi/bluetooth.rs");
   const connectArm = bluetooth.match(

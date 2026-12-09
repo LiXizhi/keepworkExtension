@@ -1,8 +1,10 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { DesktopPetBridge } from "./types";
 import { installPetAudioCapture } from "./petAudio";
 import { petSpokenText, startPetNarration } from "./petNarration";
+import { installPetBumiCamera } from "./petBumiCamera";
+import { parsePetBumiRoute } from "./bumi-pet-route";
 
 interface PetOption {
   icon?: string;
@@ -82,6 +84,7 @@ interface PetSnapshot {
   petReplyPresentationVersion?: number;
   petStreamingSpeechVersion?: number;
   petSpeech?: PetSpeech | null;
+  remoteNarrationToken?: string | null;
   remoteDialogue?: { id?: string; state?: string; caption?: PhoneCaption } | null;
   phoneCaption?: PhoneCaption | null;
   petStopOnlyCallVersion?: number;
@@ -203,6 +206,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   let jelly: Animation | undefined;
   const artStyle: Record<string, string> = {};
   const hitSurfaceIds = ["pet", "panel", "bubble", "exit-bubble", "permission-bubble"];
+  const bumiCamera = isTauri() ? installPetBumiCamera(scheduleHitRegions) : undefined;
+  if (bumiCamera) hitSurfaceIds.push("bumi-camera-resize", "bumi-route-stop");
   const hitSurfaceSelector = [...hitSurfaceIds, "dialogue-icon"].map((id) => `#${id}`).join(", ");
 
   function scheduleHitRegions(): void {
@@ -237,6 +242,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   function positionLayers(): void {
     if (typeof state.petLeft !== "number" || typeof state.petTop !== "number") return;
     const petPixels = state.petPixels || 112;
+    bumiCamera?.position(state.petLeft, state.petTop, petPixels);
     // Composite the moving sprite with a transform; changing left/top plus the
     // drop-shadow filter on every pointermove leaves visible ghost trails in
     // WKWebView.
@@ -290,6 +296,11 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
 
   function currentSpeech(): PetSpeech | undefined {
     return waiting?.streaming && waiting.requestId ? waiting.earlySpeech.get(waiting.requestId) : undefined;
+  }
+
+  function mainReplyNarration(): string | undefined {
+    const token = state.remoteNarrationToken;
+    return token?.startsWith("reply:") ? token : undefined;
   }
 
   function callPhase(snapshot = state): string {
@@ -368,10 +379,11 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     const reply = $("reply");
     reply.hidden = !textVisible;
     const canControl = speech && !["ended", "unavailable"].includes(speech.state);
-    reply.classList.toggle("speech-control", !!(canControl || narration));
+    const mainNarration = mainReplyNarration();
+    reply.classList.toggle("speech-control", !!(canControl || narration || mainNarration));
     reply.title = canControl || narration
       ? (speech?.state === "paused" || paused ? "点击继续朗读" : "点击暂停朗读")
-      : "点击打开桌面查看完整回复";
+      : mainNarration ? "点击暂停或继续朗读" : "点击打开桌面查看完整回复";
     reply.setAttribute("aria-label", [shownReply?.text, reply.title].filter(Boolean).join("，"));
     scheduleHitRegions();
   }
@@ -384,6 +396,10 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     const sequence = presentationSequence;
     const expire = () => {
       if (sequence !== presentationSequence) return;
+      if (!speak && mainReplyNarration()) {
+        presentationTimer = window.setTimeout(expire, 1000);
+        return;
+      }
       narration = null;
       paused = false;
       textExpired = true;
@@ -865,6 +881,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       }
       if (name === "stop") dismissPresentation();
       if (next) render(next);
+      if (name === "bumi-route" && args.forwardStep === true) showStepStatus(next?.stepMessage);
       return true;
     });
     queue = task.catch((err: unknown) => {
@@ -914,6 +931,62 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
 
   const draftEl = $<HTMLTextAreaElement>("draft");
   const panel = $("panel");
+  const stepStatus = $("bumi-step-status");
+  let stepStatusTimer = 0;
+  function clearStepStatus() {
+    window.clearTimeout(stepStatusTimer);
+    stepStatus.hidden = true;
+    stepStatus.textContent = "";
+  }
+  function showStepStatus(message: unknown): boolean {
+    if (document.hidden || panel.hidden || typeof message !== "string" || !message.trim()) return false;
+    clearStepStatus();
+    stepStatus.textContent = message.slice(0, 360);
+    stepStatus.hidden = false;
+    stepStatusTimer = window.setTimeout(clearStepStatus, 6500);
+    return true;
+  }
+  window.addEventListener("aichat:bumi-step-result", event => {
+    if (showStepStatus((event as CustomEvent<unknown>).detail)) event.preventDefault();
+  });
+  window.addEventListener("aichat:pet-hidden", clearStepStatus);
+  const routeStop = $<HTMLButtonElement>("bumi-route-stop");
+  let activeRouteId = "";
+  const finishedRoutes: string[] = [];
+  function rememberFinishedRoute(id: string) {
+    if (!id || finishedRoutes.includes(id)) return;
+    finishedRoutes.push(id);
+    if (finishedRoutes.length > 16) finishedRoutes.shift();
+  }
+  window.addEventListener("aichat:bumi-route-status", event => {
+    const info = (event as CustomEvent<{ petRouteId: string; message: string; done: boolean }>).detail;
+    if (!info || typeof info.petRouteId !== "string" || typeof info.message !== "string" || document.hidden) return;
+    if (finishedRoutes.includes(info.petRouteId)) { event.preventDefault(); return; }
+    if (info.done) rememberFinishedRoute(info.petRouteId);
+    if (info.done && activeRouteId && activeRouteId !== info.petRouteId) return;
+    if (!info.done && activeRouteId !== info.petRouteId) rememberFinishedRoute(activeRouteId);
+    activeRouteId = info.done ? "" : info.petRouteId;
+    routeStop.hidden = !activeRouteId;
+    scheduleHitRegions();
+    if (showStepStatus(info.message)) {
+      if (!info.done) window.clearTimeout(stepStatusTimer);
+      event.preventDefault();
+    }
+  });
+  routeStop.onclick = async () => {
+    if (!activeRouteId) return;
+    try {
+      await api.action("bumi-route", { stop: true, context: state.context });
+    } catch (error) {
+      showStepStatus(String(error));
+    }
+  };
+  window.addEventListener("aichat:pet-hidden", () => {
+    rememberFinishedRoute(activeRouteId);
+    activeRouteId = "";
+    routeStop.hidden = true;
+    scheduleHitRegions();
+  });
   const indicator = $("remote-voice-indicator");
   const indicatorLabel = $("remote-voice-label");
   const preview = $("remote-voice-preview");
@@ -1151,13 +1224,17 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   draftEl.addEventListener("input", () => void syncDraftEdit());
 
   window.addEventListener("aichat:remote-ok", (event) => {
-    const detail = (event as CustomEvent<{ context?: string; voiceDraftOnly?: boolean }>).detail;
+    const detail = (event as CustomEvent<{
+      context?: string;
+      voiceDraftOnly?: boolean;
+      narrationOnly?: boolean;
+    }>).detail;
     const context = detail?.context;
     if (!context || context !== state.context || document.hidden || state.permission || state.exitPrompt ||
         activeRemotePress || callPhase()) return;
+    if (controlNarration(false) || detail.narrationOnly || draftEl.disabled) return;
     if (detail?.voiceDraftOnly && (panel.hidden || !draftEl.value.trim() ||
         remoteVoiceDraft?.revision !== draftRevision || remoteVoiceDraft.text !== draftEl.value)) return;
-    if (controlNarration(false) || draftEl.disabled) return;
     if (!draftEl.value.trim()) {
       // A prompt or conversation change can supersede this press in the host.
       void expand(!expanded, context)
@@ -1215,6 +1292,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     void action("send", { iframeHandoff: true, text: snapshot.draft });
   });
 
+  let petRouteSending = false;
   $("send").onclick = async () => {
     if ($<HTMLButtonElement>("send").disabled) return;
     const name = state.busy ? "stop" : "send";
@@ -1223,6 +1301,22 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       handoffPrompt = "";
     }
     const context = state.context;
+    const stopText = draftEl.value;
+    const stopRoute = name === "send" && bumiCamera && parsePetBumiRoute(stopText);
+    if (stopRoute && "stop" in stopRoute) {
+      try {
+        await api.action("bumi-route", { ...stopRoute, context });
+        if (context === state.context && draftEl.value === stopText) {
+          draftEl.value = "";
+          await syncDraftEdit();
+        }
+      } catch (error) {
+        if (context !== state.context) return;
+        localError = error instanceof Error ? error.message : String(error);
+        $("error").textContent = localError;
+      }
+      return;
+    }
     if (edits || unsynced) await queue;
     if (context !== state.context || !state.ready) return;
     if (name === "send" && (state.busy || state.richDraft || state.dictating)) return;
@@ -1233,7 +1327,28 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
           state.busy || state.richDraft || state.dictating) return;
       unsynced = false;
     }
-    if (name === "stop" || draftEl.value.trim()) void action(name);
+    const text = draftEl.value;
+    const route = name === "send" && bumiCamera && parsePetBumiRoute(text);
+    if (route) {
+      if (petRouteSending) return;
+      clearStepStatus();
+      if (!("stop" in route) && !bumiCamera.isEnabled()) {
+        localError = "请先打开桌宠的 Bumi 视频，再发送行走口令。";
+        $("error").textContent = localError;
+        return;
+      }
+      petRouteSending = true;
+      try {
+        if (await action("bumi-route", route) && context === state.context && draftEl.value === text) {
+          draftEl.value = "";
+          await syncDraftEdit();
+        }
+      } finally {
+        petRouteSending = false;
+      }
+      return;
+    }
+    if (name === "stop" || text.trim()) void action(name);
   };
 
   for (const name of ["dictation", "call", "mute"]) {
@@ -1280,10 +1395,20 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   }
 
   function activateReply(): void {
-    if (controlNarration(true) || window.getSelection()?.toString()) return;
-    if (!textExpired && shownReply?.text) void api.action("open");
+    if (document.hidden || !state.context || state.permission || state.exitPrompt || callPhase() ||
+        $("bubble").hidden || $("reply").hidden) return;
+    if (controlNarration(true)) return;
+    const token = mainReplyNarration();
+    if (token) {
+      void action("toggle-reply-narration", { token }, () => token === mainReplyNarration());
+    } else if (!window.getSelection()?.toString()) {
+      void api.action("open");
+    }
   }
 
+  $("bubble").onclick = (event) => {
+    if (event.target === $("bubble") || event.target === $("handoff-prompt")) activateReply();
+  };
   $("reply").onclick = activateReply;
   $("reply").onkeydown = (event) => {
     if (event.key === "Enter" || event.key === " ") {

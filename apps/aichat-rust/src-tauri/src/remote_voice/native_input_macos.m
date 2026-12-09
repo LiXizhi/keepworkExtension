@@ -34,6 +34,7 @@ extern bool keepwork_remote_home_sender(uint64_t sender);
 extern bool keepwork_remote_tv_sender(uint64_t sender);
 extern bool keepwork_bumi_owns_remote(void) __attribute__((weak_import));
 extern bool keepwork_remote_dialogue_ok_edge(bool down) __attribute__((weak_import));
+extern void keepwork_remote_bumi_ok_edge(bool down) __attribute__((weak_import));
 
 static uint64_t eventHIDSender(CGEventRef event) {
     if (!event || !CGEventCopyIOHIDEvent || !IOHIDEventGetSenderID) return 0;
@@ -93,7 +94,11 @@ static CGEventRef voiceKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         // Arrows and OK can also arrive as ordinary keyboard shortcuts.
         if ((key == 36 || key == 76 || (key >= 123 && key <= 126))
             && keepwork_bumi_owns_remote && keepwork_bumi_owns_remote()
-            && keepwork_remote_event_from_selected_remote(event)) return NULL;
+            && keepwork_remote_event_from_selected_remote(event)) {
+            if ((key == 36 || key == 76) && keepwork_remote_bumi_ok_edge)
+                keepwork_remote_bumi_ok_edge(type == kCGEventKeyDown);
+            return NULL;
+        }
         if ((key == 36 || key == 76) && keepwork_remote_dialogue_ok_edge && keepwork_remote_event_from_selected_remote(event)
             && keepwork_remote_dialogue_ok_edge(type == kCGEventKeyDown)) return NULL;
     }

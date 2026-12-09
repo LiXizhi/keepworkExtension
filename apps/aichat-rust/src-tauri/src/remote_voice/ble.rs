@@ -873,6 +873,7 @@ const MAX_PENDING_CHUNKS: usize = 16_000 * 60 / CHUNK_SAMPLES;
 struct Recognition {
     work: RecognitionWork,
     bumi: Option<super::BumiDelivery>,
+    mixed_focus: Option<RecordingFocus>,
     audio: Option<tokio::sync::mpsc::Sender<Vec<i16>>>,
     feedback: Option<std::sync::Arc<RecordingFeedback>>,
     stream_started: bool,
@@ -882,29 +883,10 @@ struct Recognition {
     result: Option<Result<String, RecognitionError>>,
 }
 
+#[path = "ble_routing.rs"]
+mod routing;
+
 impl Recognition {
-    fn start(
-        service: &RemoteVoice,
-        bumi: Option<super::BumiDelivery>,
-        editor_target: impl FnOnce() -> RecordingTarget,
-        cancel: watch::Receiver<bool>,
-        speech: std::sync::Arc<asr::SpeechConnection>,
-    ) -> Self {
-        let target = if bumi.is_some() {
-            Ok(None)
-        } else {
-            editor_target()
-        };
-        let window = target
-            .as_ref()
-            .ok()
-            .and_then(|target| service.recording_window(target.as_ref()));
-        let mut job = Self::with_window(target, window, move |pcm, preview| {
-            Box::pin(async move { speech.transcribe(pcm, cancel, preview).await })
-        });
-        job.bumi = bumi;
-        job
-    }
     fn with_transcriber(
         target: RecordingTarget,
         transcribe: impl FnOnce(PcmStream, Preview) -> SpeechRequest + Send + 'static,
@@ -937,6 +919,7 @@ impl Recognition {
         Self {
             work: Box::pin(work),
             bumi: None,
+            mixed_focus: None,
             audio: Some(audio),
             feedback,
             stream_started: false,
@@ -1159,7 +1142,7 @@ fn cancel_utterance(ptt: &mut Ptt, recognition: &mut Option<Recognition>) {
 // its own capture lifetime and checks the same live owner again at delivery.
 fn follows_desktop_focus(target: &VoiceTarget, job: Option<&Recognition>) -> bool {
     match job {
-        Some(job) => job.bumi.is_none(),
+        Some(job) => job.bumi.is_none() && job.mixed_focus.is_none(),
         None => matches!(target, VoiceTarget::Desktop),
     }
 }
@@ -1191,7 +1174,7 @@ fn handle_record_control(
             *gesture = RecordGesture::default();
             return ptt.discard_buffered_control(data);
         }
-        VoiceTarget::Bumi(_) => {
+        VoiceTarget::Bumi(_) | VoiceTarget::ChatAndBumi(_) => {
             // Two short robot commands must never become a desktop double-tap.
             *gesture = RecordGesture::default();
             return ptt.control(data);
@@ -1520,7 +1503,8 @@ async fn connection(
                 if !matches!(voice_target, VoiceTarget::Blocked) {
                     service.update(generation, "preparing-microphone", "", None);
                 }
-                if matches!(voice_target, VoiceTarget::Desktop) && !service.dialogue.active() {
+                if matches!(voice_target, VoiceTarget::ChatAndBumi(_)) ||
+                    (matches!(voice_target, VoiceTarget::Desktop) && !service.dialogue.active()) {
                     startup_target = Some(service.prepare_recording_focus(generation));
                 }
             })) => result,
@@ -1743,6 +1727,9 @@ async fn connection(
                             if !std::mem::take(&mut startup_press_bound) {
                                 startup_target.take();
                                 voice_target = if discard_demo { VoiceTarget::Desktop } else { service.voice_target_at(at, &voice_source) };
+                                if matches!(voice_target, VoiceTarget::ChatAndBumi(_)) {
+                                    startup_target = Some(service.prepare_recording_focus(generation));
+                                }
                             }
                             if matches!(voice_target, VoiceTarget::Blocked) {
                                 cancel_utterance(&mut ptt, &mut recognition);
@@ -1813,8 +1800,8 @@ async fn connection(
                             // before waiting for its GATT response or the first audio packet.
                             service.update(generation, "preparing-microphone", "", None);
                             let mut job = Recognition::start(
-                                service, voice_target.bumi_delivery(),
-                                || startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation)),
+                                service, &voice_target, startup_target.take(),
+                                || service.prepare_recording_focus(generation),
                                 cancel.clone(), speech.clone());
                             notifications.drain_available(&mut backlog)?;
                             if backlog.mic_open_obsolete() {
@@ -1843,8 +1830,8 @@ async fn connection(
                                     recognition = None;
                                 }
                                 let job = recognition.get_or_insert_with(|| Recognition::start(
-                                    service, voice_target.bumi_delivery(),
-                                    || startup_target.take().unwrap_or_else(|| service.prepare_recording_focus(generation)),
+                                    service, &voice_target, startup_target.take(),
+                                    || service.prepare_recording_focus(generation),
                                     cancel.clone(), speech.clone()));
                                 job.stream_started = true;
                                 let (state, error) = job.live_status("preparing-microphone");
@@ -1889,11 +1876,12 @@ async fn connection(
             }
             // A desktop utterance already in progress can finish after the
             // Bumi window takes focus. Do not prepare or edit that window.
-            if job.bumi.is_none() && service.robot_voice_commands() && bumi_robot_is_connected() {
+            let desktop_only = job.bumi.is_none() && job.mixed_focus.is_none();
+            if desktop_only && service.robot_voice_commands() && bumi_robot_is_connected() {
                 service.update(generation, "ready", "", None);
                 continue;
             }
-            if !service.input_target_current(generation, job.feedback.as_deref()) {
+            if desktop_only && !service.input_target_current(generation, job.feedback.as_deref()) {
                 service.update(generation, "ready", "", None);
                 continue;
             }
@@ -1902,7 +1890,7 @@ async fn connection(
                 _ => false,
             };
             let owner = job.feedback.as_deref();
-            if job.bumi.is_none() && pending_text && !owner.is_some_and(|target| target.pet_delivery.is_some()) {
+            if desktop_only && pending_text && !owner.is_some_and(|target| target.pet_delivery.is_some()) {
                 let ready = tokio::select! {
                     biased;
                     _=cancelled(&mut stop)=>return Ok(()),
@@ -1921,13 +1909,16 @@ async fn connection(
                 service.clear(generation);
                 continue;
             }
-            if !service.input_target_current(generation, owner) || (job.bumi.is_none() && service.robot_voice_commands() && bumi_robot_is_connected()) {
+            if job.finish_mixed(service, generation, &result).await { continue; }
+            let owner = job.feedback.as_deref();
+            if desktop_only && (!service.input_target_current(generation, owner) || (service.robot_voice_commands() && bumi_robot_is_connected())) {
                 service.update(generation, "ready", "", None);
                 continue;
             }
             if let Some(deliver) = &job.bumi {
                 // Robot voice is an explicitly bound, independent session target.
                 if !service.input_allowed(generation, started) { continue; }
+                let addressed_motion = result.as_ref().is_ok_and(|text| super::bumi_speech::needs_motion_feedback(text));
                 #[cfg(target_os = "macos")]
                 if matches!(&result, Ok(text) if !text.trim().is_empty()) {
                     if !only_connected_bumi_voice_source(adapter, &peripheral.id()).await {
@@ -1935,13 +1926,12 @@ async fn connection(
                     }
                     if !service.input_allowed(generation, started) { continue; }
                 }
-                let (state, error) = deliver_bumi_result(deliver, result);
-                service.update(generation, state, &error, None);
+                service.finish_bumi_speech(generation, deliver, addressed_motion, result);
                 continue;
             }
             match result {
                 Ok(text) if text.is_empty() => service.update(generation, "ready", "", None),
-                Ok(text) => { service.deliver_recognition(generation, owner, &text, true).await; }
+                Ok(text) => { service.deliver_desktop_speech(generation, owner, &text).await; }
                 Err(RecognitionError::Partial(text, error)) => {
                     if text.is_empty() || service.deliver_recognition(generation, owner, &text, false).await {
                         service.update(generation, "cloud-error", &format!("部分语音未能识别。{error}"), None);

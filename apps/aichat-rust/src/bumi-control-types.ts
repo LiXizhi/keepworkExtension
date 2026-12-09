@@ -150,8 +150,10 @@ export type Request =
   | { operation: "deleteWifiCredential"; ssid: string }
   | { operation: "cancelConnection"; attemptId: string }
   | { operation: "listen"; enabled: boolean }
-  | { operation: "beginClassroom"; taskId: string; connectionId: string; captureId?: number; voiceId?: number; pulseProfile?: ClassroomPulseProfile }
-  | { operation: "classroomStep"; taskId: string; sequence: number; action: EmbodiedDirection | "handshake" | "wave" | "greet" | "askDoorOrLectern" | "askWhich" }
+  | { operation: "ackPetRoute"; petRouteId: string }
+  | { operation: "petRouteStatus"; petRouteId: string; message: string; done: boolean }
+  | { operation: "beginClassroom"; taskId: string; connectionId: string; petRouteId?: string; captureId?: number; voiceId?: number; pulseProfile?: ClassroomPulseProfile }
+  | { operation: "classroomStep"; taskId: string; sequence: number; petRouteId?: string; action: EmbodiedDirection | "handshake" | "wave" | "greet" | "askDoorOrLectern" | "askWhich" }
   | { operation: "endClassroom"; taskId: string }
   | { operation: "classroomStop"; taskId: string; sequence: number }
   | { operation: "send"; command: Command; connectionId?: string; remoteCaptureId?: number; voiceId?: number };
@@ -174,6 +176,10 @@ export interface RemoteSample {
   voiceId?: number;
   voiceStep?: boolean;
   voiceRoute?: boolean;
+  voiceForwardStep?: boolean;
+  voicePosture?: boolean;
+  voiceDictation?: boolean;
+  voiceStop?: boolean;
 }
 export interface RemoteSession {
   id: number;

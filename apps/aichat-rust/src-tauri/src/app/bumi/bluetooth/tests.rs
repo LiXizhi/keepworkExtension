@@ -117,6 +117,114 @@ fn unconfirmed_spoken_gait_allows_another_utterance_but_never_a_step() {
     assert!(confirmed);
 }
 
+#[tokio::test]
+async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion() {
+    use super::super::wifi_protocol::{encode_tcp_json, read_tcp_frame};
+    use super::{twin, watch, wifi, Connection, Device, LinkTransport};
+    use serde_json::{json, Value};
+    use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+
+    for (initial, after_walk, confirmed) in [
+        (&[0, 0, 1][..], &[1, 1, 2][..], true),
+        (&[3][..], &[3, 1, 2][..], true),
+        (&[2][..], &[][..], true),
+        (&[0, 26][..], &[][..], false),
+        (&[30][..], &[][..], false),
+        (&[99][..], &[][..], false),
+        (&[0, 0, 0, 0][..], &[][..], false),
+        (&[1][..], &[26][..], false),
+        (&[1][..], &[1, 1, 1, 1, 1][..], false),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let steps = [("hello", None)]
+            .into_iter()
+            .chain(initial.iter().map(|&status| ("get_status", Some(status))))
+            .chain((!after_walk.is_empty()).then_some(("walk", None)))
+            .chain(
+                after_walk
+                    .iter()
+                    .map(|&status| ("get_status", Some(status))),
+            )
+            .collect::<Vec<_>>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for (command, status) in steps {
+                let frame = read_tcp_frame(&mut socket).await.unwrap();
+                let request: Value = serde_json::from_slice(&frame.payload).unwrap();
+                assert_eq!(request["cmd"], command);
+                if let Some(status) = status {
+                    let (packet, _) =
+                        encode_tcp_json(&json!({"cmd": "status", "data": {"status": status}}))
+                            .unwrap();
+                    socket.write_all(&packet).await.unwrap();
+                }
+            }
+            assert!(read_tcp_frame(&mut socket).await.is_err());
+        });
+        let (_owner, mut lifetime) = watch::channel(());
+        let tcp = wifi::TcpLink::connect_with_options(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            1,
+            Duration::ZERO,
+            &mut lifetime,
+            watch::Sender::new(twin::Readings::default()),
+            None,
+            Arc::default(),
+            || {},
+        )
+        .await
+        .unwrap();
+        let mut connection = Connection {
+            device: Device {
+                id: "test".into(),
+                name: "Bumi".into(),
+                rssi: None,
+            },
+            id: "test-connection".into(),
+            attempt_id: None,
+            link_lost: Arc::clone(&tcp.link_lost),
+            cancel_link_monitor: watch::Sender::new(()),
+            transport: LinkTransport::Wifi { tcp },
+            last_motion_write: None,
+            drive_estimate: Default::default(),
+            battery: None,
+            status: None,
+            moving: false,
+            motion_owner: None,
+            locomotion_mode: None,
+            gait_confirmed: false,
+            voice_posture_owner: None,
+            teach_recording: false,
+            teach_actions: watch::Sender::new(Arc::from([])),
+            teach_saved_at: None,
+            audio_files: Vec::new(),
+        };
+
+        let result = connection.select_default_walk(&mut lifetime).await;
+        assert_eq!(result.is_ok(), confirmed, "{initial:?} -> {after_walk:?}");
+        assert_eq!(connection.gait_confirmed, confirmed);
+        assert_eq!(
+            connection.locomotion_mode,
+            confirmed.then_some(LocomotionMode::Walk)
+        );
+        assert!(!connection.moving);
+        let LinkTransport::Wifi { tcp } = connection.transport else {
+            unreachable!()
+        };
+        assert!(tcp.is_live());
+        tcp.close().await;
+        timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn battery_query_distinguishes_silence_other_notifications_and_invalid_readings() {
     use super::{query_reading, Reading, ValueNotification, NOTIFY, SERVICE};

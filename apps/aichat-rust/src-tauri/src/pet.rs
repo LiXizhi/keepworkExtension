@@ -78,7 +78,7 @@ impl PetHitRegion {
     fn clipped(mut self, area: WorkArea) -> Option<Self> {
         if !matches!(
             self.id.as_str(),
-            "pet" | "panel" | "bubble" | "exit-bubble" | "permission-bubble"
+            "pet" | "panel" | "bubble" | "exit-bubble" | "permission-bubble" | "bumi-camera-resize" | "bumi-route-stop"
         ) || ![self.left, self.top, self.width, self.height]
             .iter()
             .all(|n| n.is_finite())
@@ -712,7 +712,7 @@ impl PetController {
             .map(|regions| {
                 regions
                     .iter()
-                    .take(6)
+                    .take(7)
                     .filter_map(|region| {
                         serde_json::from_value::<PetHitRegion>(region.clone()).ok()
                     })

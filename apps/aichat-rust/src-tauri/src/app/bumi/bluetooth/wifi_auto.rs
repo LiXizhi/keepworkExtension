@@ -2,7 +2,7 @@ use super::super::wifi_discovery::{Discovery, WifiDiscoveryState};
 use super::super::wifi_history::{self, SavedWifiRobot};
 use super::super::wifi_protocol::WifiRobotDevice;
 use super::super::{Control, Request, Snapshot};
-use super::{Bluetooth, CLOSED};
+use super::{wifi, Bluetooth, LinkTransport, CLOSED};
 use std::sync::{atomic::Ordering, Arc};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -146,6 +146,18 @@ fn schedule_wifi_reconnect(app: AppHandle, control: Arc<Control>, device: WifiRo
 }
 
 impl Bluetooth {
+    pub(in crate::app::bumi) fn active_wifi_link(&self) -> Option<(std::net::Ipv4Addr, wifi::TcpSender, bool)> {
+        let connection = self.connection.as_ref()?;
+        match &connection.transport {
+            LinkTransport::Wifi { tcp } if tcp.is_live() => Some((
+                tcp.ip,
+                tcp.sender(),
+                self.wifi_monitor.load(Ordering::Acquire),
+            )),
+            _ => None,
+        }
+    }
+
     pub(super) fn ensure_wifi_reconnect_loaded(&mut self, app: &AppHandle) {
         if !self.wifi_reconnect_loaded {
             self.wifi_reconnect = wifi_history::load_last_robot(&wifi_history::store_path(app));

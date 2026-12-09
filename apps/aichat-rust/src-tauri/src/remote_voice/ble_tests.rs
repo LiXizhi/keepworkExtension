@@ -28,7 +28,8 @@ fn bumi_press_never_focuses_an_editor_or_turns_partial_audio_into_a_command() {
     let service = RemoteVoice::new(std::path::Path::new("unused-recognition-test"));
     let job = Recognition::start(
         &service,
-        Some(target),
+        &VoiceTarget::Bumi(target),
+        None,
         || panic!("a Bumi recording must not prepare chat, pet, or system input"),
         receiver,
         std::sync::Arc::new(asr::SpeechConnection::default()),
@@ -52,6 +53,200 @@ fn bumi_press_never_focuses_an_editor_or_turns_partial_audio_into_a_command() {
     assert_eq!(&delivered.lock().unwrap()[..], &["跳舞。", "走到讲台"]);
 }
 use std::sync::Arc;
+
+#[tokio::test]
+async fn mixed_press_selects_one_recipient_and_never_retargets_a_draft() {
+    let service = RemoteVoice::new(std::path::Path::new("unused-mixed-voice-test"));
+    let (cancel, receiver) = watch::channel(false);
+    {
+        let mut inner = service.inner.lock().unwrap();
+        inner.generation = 1;
+        inner.cancel = Some(cancel);
+        inner.snapshot.running = true;
+    }
+    let edits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reported = notices.clone();
+    service.set_bumi_step_error(move |reason| reported.lock().unwrap().push(reason.to_owned()));
+    let capture = commands.clone();
+    let target = VoiceTarget::ChatAndBumi(Some(Arc::new(move |result| {
+        capture.lock().unwrap().push(result.unwrap().to_owned());
+        Ok(())
+    })));
+    let press = |target| {
+        let edits = edits.clone();
+        let (send, ack) = tokio::sync::oneshot::channel();
+        send.send(true).unwrap();
+        let owner = RecordingFeedback {
+            focus: Some(ack),
+            window_revision: Some(service.main_window_voice_state().revision),
+            pet_delivery: Some(Box::new(move |action, text| {
+                assert_eq!(action, "insert");
+                edits.lock().unwrap().push(text.to_owned());
+                let (send, ack) = tokio::sync::oneshot::channel();
+                send.send(true).unwrap();
+                Ok(ack)
+            })),
+            notify: Box::new(|_| {}),
+        };
+        Recognition::start(
+            &service,
+            target,
+            Some(Ok(Some(owner))),
+            || panic!("late binding"),
+            receiver.clone(),
+            Arc::new(asr::SpeechConnection::default()),
+        )
+    };
+    let weather = Ok("今天深圳的天气多少度？".into());
+    assert!(press(&target).finish_mixed(&service, 1, &weather).await);
+    let step = Ok("小布米，向前走一步。".into());
+    let mut moving = press(&target);
+    assert!(!moving.finish_mixed(&service, 1, &step).await);
+    assert_eq!(
+        deliver_bumi_result(moving.bumi.as_ref().unwrap(), step).0,
+        "ready"
+    );
+    let mut late = press(&target);
+    service.sync_main_window_state(true, true);
+    assert!(late.finish_mixed(&service, 1, &weather).await);
+    service.sync_main_window_state(false, false);
+    let blocked = VoiceTarget::ChatAndBumi(None);
+    assert!(
+        press(&blocked)
+            .finish_mixed(&service, 1, &Ok("小布米向前走一步".into()))
+            .await
+    );
+    assert!(
+        press(&blocked)
+            .finish_mixed(&service, 1, &Ok("普通听写".into()))
+            .await
+    );
+    assert!(
+        press(&target)
+            .finish_mixed(
+                &service,
+                1,
+                &Err(RecognitionError::Partial("小布米".into(), "断线".into()))
+            )
+            .await
+    );
+    assert_eq!(
+        *edits.lock().unwrap(),
+        ["今天深圳的天气多少度？", "普通听写"]
+    );
+    assert_eq!(*commands.lock().unwrap(), ["小布米，向前走一步。"]);
+    assert_eq!(notices.lock().unwrap().len(), 1);
+    assert!(notices.lock().unwrap()[0].contains("本次录音没有可用的 Bumi 遥控连接"));
+}
+
+#[tokio::test]
+async fn addressed_step_feedback_preserves_dictation_and_only_reports_current_trusted_failures() {
+    let service = Arc::new(RemoteVoice::new(std::path::Path::new(
+        "unused-step-feedback-test",
+    )));
+    let (cancel, _receiver) = watch::channel(false);
+    assert_eq!(service.active_generation(), None);
+    {
+        let mut inner = service.inner.lock().unwrap();
+        inner.generation = 1;
+        inner.cancel = Some(cancel.clone());
+        inner.snapshot.running = true;
+    }
+    let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = notices.clone();
+    let active = Arc::downgrade(&service);
+    service.set_bumi_step_error(move |reason| {
+        assert_eq!(active.upgrade().unwrap().active_generation(), Some(1));
+        observed.lock().unwrap().push(reason.to_owned());
+    });
+    let edits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = edits.clone();
+    let owner = RecordingFeedback {
+        focus: None,
+        window_revision: Some(service.main_window_voice_state().revision),
+        pet_delivery: Some(Box::new(move |action, text| {
+            assert_eq!(action, "insert");
+            recorded.lock().unwrap().push(text.to_owned());
+            let (send, ack) = tokio::sync::oneshot::channel();
+            send.send(true).unwrap();
+            Ok(ack)
+        })),
+        notify: Box::new(|_| {}),
+    };
+    let phrase = "小布米，向前走一步。";
+    let drafts = [
+        "今天天气怎么样？",
+        "向前走一步",
+        "小布米，向前走一步吗？",
+        phrase,
+    ];
+    for draft in drafts {
+        service.deliver_desktop_speech(1, Some(&owner), draft).await;
+    }
+    assert_eq!(*edits.lock().unwrap(), drafts);
+    assert_eq!(notices.lock().unwrap().len(), 1);
+    assert!(notices.lock().unwrap()[0].contains("草稿"));
+
+    let refuse: crate::remote_voice::BumiDelivery = Arc::new(|_| Err("private detail".into()));
+    service.finish_bumi_speech(1, &refuse, true, Ok(phrase.into()));
+    service.finish_bumi_speech(1, &refuse, false, Ok("挥手".into()));
+    cancel.send(true).unwrap();
+    assert_eq!(service.active_generation(), None);
+    service.finish_bumi_speech(1, &refuse, true, Ok(phrase.into()));
+    let notices = notices.lock().unwrap();
+    assert_eq!(notices.len(), 2);
+    assert!(notices
+        .iter()
+        .all(|detail| !detail.contains(phrase) && !detail.contains("private")));
+}
+
+#[tokio::test]
+async fn mixed_press_inserts_literal_text_in_the_bound_main_composer() {
+    use crate::remote_voice::ComposerDelivery;
+    let service = RemoteVoice::new(std::path::Path::new("unused-mixed-composer-test"));
+    let (cancel, receiver) = watch::channel(false);
+    {
+        let mut inner = service.inner.lock().unwrap();
+        inner.generation = 1;
+        inner.cancel = Some(cancel);
+        inner.snapshot.running = true;
+    }
+    service.sync_main_window_state(true, true);
+    let revision = service.main_window_voice_state().revision;
+    let edits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = edits.clone();
+    service.set_composer_delivery(move |_, bound, text| {
+        assert_eq!(bound, Some(revision));
+        recorded.lock().unwrap().push(text.to_owned());
+        let (send, ack) = tokio::sync::oneshot::channel();
+        send.send(Ok(ComposerDelivery::Inserted)).unwrap();
+        Ok(Some(ack))
+    });
+    let target = VoiceTarget::ChatAndBumi(Some(Arc::new(|_| panic!("dictation reached robot"))));
+    for (ready, text) in [(true, "今天深圳的天气多少度？"), (false, "输入框已切换")]
+    {
+        let (send, ack) = tokio::sync::oneshot::channel();
+        send.send(ready).unwrap();
+        let owner = RecordingFeedback {
+            focus: Some(ack),
+            window_revision: Some(revision),
+            pet_delivery: None,
+            notify: Box::new(|_| {}),
+        };
+        let mut job = Recognition::start(
+            &service,
+            &target,
+            Some(Ok(Some(owner))),
+            || panic!("late binding"),
+            receiver.clone(),
+            Arc::new(asr::SpeechConnection::default()),
+        );
+        assert!(job.finish_mixed(&service, 1, &Ok(text.into())).await);
+    }
+    assert_eq!(*edits.lock().unwrap(), ["今天深圳的天气多少度？"]);
+}
 
 #[tokio::test]
 async fn a_bumi_press_keeps_its_owner_through_desktop_focus_changes() {
@@ -243,7 +438,10 @@ fn incomplete_first_discovery_retries_once_and_pins_the_same_remote() {
     let mut uncertain = missing_atvv(false, false);
     recover_missing_atvv(&mut uncertain, device.clone(), &mut target);
     assert!(uncertain.retry);
-    assert!(target.is_none(), "failed live discovery does not spend the confirmed retry");
+    assert!(
+        target.is_none(),
+        "failed live discovery does not spend the confirmed retry"
+    );
     let mut first = missing_atvv(true, false);
     recover_missing_atvv(&mut first, device.clone(), &mut target);
     assert!(first.retry);

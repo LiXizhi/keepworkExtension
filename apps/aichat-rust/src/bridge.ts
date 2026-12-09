@@ -89,7 +89,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     floatingPet: true,
     petReplyPresentationVersion: 1,
     petStreamingSpeechVersion: 1,
-    ...(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "darwin" ? { remoteNarrationPauseVersion: 1 as const } : {}),
+    ...(["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform ?? "") ? { remoteNarrationPauseVersion: 1 as const } : {}),
     startupSignIn: true,
     ...(launchEnabled && ["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { desktopScreenshotVersion: 1 as const, bumiClassroomVersion: 1 as const, bumiBoxReadAloudVersion: 1 as const, bumiBoxReadAloudStreamVersion: 1 as const, bumiCountedWalkVersion: 1 as const, bumiWalkIntentVersion: 1 as const } : {}),
     ...(launchEnabled && window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "darwin" ? { petCameraPresentationVersion: 1 as const } : {}),

@@ -366,7 +366,7 @@ pub(super) fn route_remote_back(
             .map_err(|e| e.to_string())?
             .unwrap_or(false);
     match core.pet_visibility.route_back(pressed, enabled, collapsed) {
-        PetBackRoute::Unhandled => route_pet_button(app, "aichat:remote-back").map(|handled| {
+        PetBackRoute::Unhandled => route_pet_button(app, "aichat:remote-back", false).map(|handled| {
             if handled {
                 PetBackDisposition::Handled
             } else {
@@ -403,7 +403,27 @@ pub(super) fn restore_pet_on_remote_key(app: &AppHandle) {
     );
 }
 
-pub(super) fn route_pet_button(app: &AppHandle, event: &'static str) -> Result<bool, String> {
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn route_pet_ok(app: &AppHandle, robot_owned: bool) -> Result<bool, String> {
+    let core = app.state::<Arc<AppCore>>();
+    if core.remote_voice.dialogue.active() {
+        return Ok(false);
+    }
+    let snapshot = core.pet.snapshot();
+    let foreground = cfg!(windows) && super::main_window::main_window_voice_foreground(app);
+    if snapshot["permission"].is_null() && snapshot["exitPrompt"].is_null()
+        && !matches!(snapshot["petSpeech"]["state"].as_str(), Some("waiting" | "speaking" | "paused"))
+        && (foreground || app.get_webview_window("pet").is_some_and(|pet| pet_is_active(&pet).unwrap_or(false)))
+        && route_main_narration_ok(app, &snapshot)
+    {
+        return Ok(true);
+    }
+    // Windows' native Enter still belongs to the focused main composer.
+    let narration_only = robot_owned || (foreground && snapshot["iframePetInput"] != true);
+    route_pet_button(app, "aichat:remote-ok", narration_only)
+}
+
+fn route_pet_button(app: &AppHandle, event: &'static str, narration_only: bool) -> Result<bool, String> {
     let core = app.state::<Arc<AppCore>>();
     let Some(pet) = app.get_webview_window("pet") else {
         return Ok(false);
@@ -423,17 +443,11 @@ pub(super) fn route_pet_button(app: &AppHandle, event: &'static str) -> Result<b
     )?;
     let snapshot = core.pet.snapshot();
     if snapshot["permission"].is_null() && snapshot["exitPrompt"].is_null() {
-        #[cfg(target_os = "macos")]
-        if event == "aichat:remote-ok"
-            && !matches!(
-                snapshot["petSpeech"]["state"].as_str(),
-                Some("waiting" | "speaking" | "paused")
-            )
-            && route_main_narration_ok(app, &snapshot)
-        {
-            return Ok(true);
-        }
-        let detail = json!({"context": snapshot["context"], "voiceDraftOnly": cfg!(windows)});
+        let detail = json!({
+            "context": snapshot["context"],
+            "voiceDraftOnly": cfg!(windows),
+            "narrationOnly": narration_only,
+        });
         let page = json!(url.as_str());
         pet.eval(format!("if (window === window.top && location.href === {page}) window.dispatchEvent(new CustomEvent('{event}', {{detail:{detail},cancelable:true}}))"))
             .map_err(|e| e.to_string())?;
@@ -441,7 +455,6 @@ pub(super) fn route_pet_button(app: &AppHandle, event: &'static str) -> Result<b
     Ok(true)
 }
 
-#[cfg(target_os = "macos")]
 fn route_main_narration_ok(app: &AppHandle, snapshot: &Value) -> bool {
     let Some(token) = snapshot["remoteNarrationToken"].as_str() else {
         return false;
@@ -484,10 +497,10 @@ pub(super) fn watch_main_narration_ok(window: &WebviewWindow) -> tauri::Result<(
 #[cfg(target_os = "macos")]
 fn watch_pet_ok(window: &WebviewWindow) {
     static HOST: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
-    extern "C" fn deliver(device_epoch: u64) {
+    extern "C" fn deliver(device_epoch: u64, robot_owned: bool) {
         if crate::remote_voice::dialogue::pet_ok_current(device_epoch) {
             if let Some(app) = HOST.get() {
-                let _ = route_pet_button(app, "aichat:remote-ok");
+                let _ = route_pet_ok(app, robot_owned);
             }
         }
     }
@@ -496,7 +509,7 @@ fn watch_pet_ok(window: &WebviewWindow) {
     let _ = window.run_on_main_thread(move || {
         if let Ok(native) = pet.ns_window() {
             extern "C" {
-                fn keepwork_pet_watch_ok(window: *mut std::ffi::c_void, action: extern "C" fn(u64));
+                fn keepwork_pet_watch_ok(window: *mut std::ffi::c_void, action: extern "C" fn(u64, bool));
             }
             unsafe {
                 keepwork_pet_watch_ok(native, deliver);
@@ -825,6 +838,8 @@ pub(super) fn ensure_pet_window_on_ui(
                 present_pet_window(&window, matches!(presentation, PetPresentation::Standalone))
             {
                 eprintln!("[desktop] Cannot show desktop pet: {error}");
+            } else {
+                let _ = window.eval("window.dispatchEvent(new Event('aichat:pet-shown'))");
             }
             #[cfg(target_os = "macos")]
             watch_pet_ok(&window);
@@ -890,6 +905,7 @@ fn create_pet_window(
                 controller.set_pointer_hold(false);
             }
             if matches!(event, WindowEvent::Destroyed) {
+                super::bumi::robot_camera::stop_pet(&audio_app);
                 if let Some(identity) = audio.stop(None) {
                     notify_pet_audio_stopped(&audio_app, identity, "宠物窗口已关闭", false);
                 }
@@ -1281,6 +1297,7 @@ pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     watch_pet_ok(window);
     let app = window.app_handle();
+    super::bumi::robot_camera::stop_pet(app);
     // Windows may report stale pet focus after ShowWindow. Only a visible main
     // window can consume the corresponding asynchronous Focused handoff.
     app.state::<Arc<AppCore>>().pet_hide_handoff.store(
@@ -1406,6 +1423,31 @@ pub(super) async fn desktop_pet_action(
     verify_pet_sender(&window, &state)?;
     match name.as_str() {
         "state" => Ok(state.pet.snapshot()),
+        "toggle-reply-narration" => {
+            let snapshot = state.pet.snapshot();
+            let token_matches = args["token"].as_str().is_some_and(|token| {
+                token.starts_with("reply:") && snapshot["remoteNarrationToken"] == token
+            });
+            let delivered = token_matches
+                && pet_back_context_matches(&snapshot, &args["context"])
+                && pet_is_active(&window).unwrap_or(false)
+                && route_main_narration_ok(&app, &snapshot);
+            Ok(json!({ "ok": delivered }))
+        }
+        "bumi-route" => {
+            let snapshot = state.pet.snapshot();
+            if !pet_back_context_matches(&snapshot, &args["context"]) || !pet_is_active(&window).unwrap_or(false) {
+                return Err("桌宠对话已切换，请重新发送。".into());
+            }
+            let forward_step = args["forwardStep"] == true;
+            let stop = args["stop"] == true;
+            super::bumi::pet_route(&app, args["target"].as_str(), forward_step, stop, args["context"].as_str()).await?;
+            #[cfg(any(target_os = "macos", windows))]
+            if forward_step && !stop {
+                return Ok(json!({ "ok": true, "stepMessage": super::bumi::remote_feedback::STEP_SENT }));
+            }
+            Ok(json!({ "ok": true }))
+        }
         "hangup" => {
             let snapshot = state.pet.snapshot();
             let id = args["dialogueId"].as_str().ok_or("缺少通话标识。")?;

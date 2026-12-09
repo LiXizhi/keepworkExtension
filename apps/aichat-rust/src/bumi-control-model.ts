@@ -1,5 +1,6 @@
 import type { Motion, RemoteKey, RemoteMotion, RemoteSession, Snapshot } from "./bumi-control-types";
 import type { ChatTask } from "./bumi-chat";
+import type { PetNavigation } from "./bumi-pet-route";
 import type { ClassroomFrameSource } from "./bumi-classroom-vision";
 
 // The remote and jog buttons use a fixed step. The virtual stick scales to ±127.
@@ -9,6 +10,10 @@ export const moveVectors: Record<string, Motion> = {
   left: { vx: 0, vyaw: DIGITAL_AXIS }, right: { vx: 0, vyaw: -DIGITAL_AXIS },
 };
 export const zeroMotion = (): Motion => ({ vx: 0, vyaw: 0 });
+export function sameMotion(left: Motion, right: Motion) {
+  return left.vx === right.vx && left.vyaw === right.vyaw && (left.vy ?? 0) === (right.vy ?? 0);
+}
+export function isZero(motion: Motion) { return motion.vx === 0 && motion.vyaw === 0 && !motion.vy; }
 export const MOTION_REFRESH_MS = 100;
 export const remoteMotions: Record<RemoteMotion, Motion> = {
   forward: moveVectors.forward, backward: moveVectors.backward,
@@ -26,6 +31,7 @@ export interface ClassroomRun extends ClassroomFrameSource {
   link: string;
   session?: RemoteSession;
   chat?: ChatTask;
+  pet?: PetNavigation;
   sequence: number;
   halt?: Promise<void>;
   begin?: Promise<Snapshot>;

@@ -208,7 +208,8 @@ fn native_pointer_hit_testing_recovers_without_renderer_mousemove() {
     controller.update_hit_regions(
         &json!([
             {"id":"panel","left":700,"top":100,"width":348,"height":160},
-            {"id":"bubble","left":700,"top":300,"width":348,"height":80}
+            {"id":"bubble","left":700,"top":300,"width":348,"height":80},
+            {"id":"bumi-camera-resize","left":400,"top":350,"width":22,"height":40}
         ]),
         controller.hit_regions_epoch(),
     );
@@ -222,6 +223,8 @@ fn native_pointer_hit_testing_recovers_without_renderer_mousemove() {
     assert!(!controller.pointer_needs_update(true));
     assert!(!controller.pointer_interactive(Some((-500, 80)), false)); // gap
     assert!(controller.pointer_interactive(Some((-500, 120)), false));
+    assert!(controller.pointer_interactive(Some((-875, 160)), false));
+    assert!(!controller.pointer_interactive(Some((-850, 160)), false));
     controller.update_hit_regions(&json!([]), controller.hit_regions_epoch());
     assert!(!controller.pointer_interactive(Some((-500, 120)), false));
     let snap = controller.snapshot();

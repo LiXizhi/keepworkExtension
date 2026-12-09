@@ -1,4 +1,8 @@
+import { text } from "./bumi-workspace";
+import { invoke } from "@tauri-apps/api/core";
+import type { RemoteSession, Snapshot } from "./bumi-control-types";
 import { createLocalBumiVoiceInput, type VoicePhase } from "./bumi-voice-input";
+import { remoteVoiceStatusText } from "./bumi-voice-commands";
 
 interface VoiceControlOptions {
   note(message: string): void;
@@ -46,5 +50,69 @@ export function createBumiVoiceControl(options: VoiceControlOptions) {
   });
   window.addEventListener("pagehide", () => input.cancel());
 
-  return { active: input.active, cancel: input.cancel, render };
+  const transcript = document.getElementById("remote-transcript")!;
+  function showRemoteResult(raw: string, dictation: boolean) {
+    transcript.textContent = `遥控器识别：${raw}`;
+    transcript.hidden = false;
+    if (!dictation || input.active()) return;
+    const from = command.selectionStart ?? command.value.length;
+    const to = command.selectionEnd ?? from;
+    const value = command.value.slice(0, from) + raw + command.value.slice(to);
+    if (value.length > 128) { options.note("指令框剩余空间不足，完整文字显示在遥控器识别结果中。"); return; }
+    command.value = value;
+    command.setSelectionRange?.(from + raw.length, from + raw.length);
+    command.dispatchEvent(new Event("input", { bubbles: true }));
+    options.note("听写已填入指令框。");
+  }
+  function clearRemoteResult() { transcript.textContent = ""; transcript.hidden = true; }
+  return { active: input.active, cancel: input.cancel, render, showRemoteResult, clearRemoteResult };
+}
+
+let remoteVoiceStatusOwner: RemoteSession | undefined;
+let remoteVoiceStatusTimer: number | undefined;
+let remoteVoiceStatusGeneration = 0;
+
+export function observeRemoteVoiceStatus(session?: RemoteSession) {
+  const remoteVoiceStatus = document.getElementById("class-remote-voice-status")!;
+  if (session === remoteVoiceStatusOwner) return;
+  window.clearInterval(remoteVoiceStatusTimer);
+  remoteVoiceStatusOwner = session;
+  const generation = ++remoteVoiceStatusGeneration;
+  remoteVoiceStatus.textContent = "";
+  if (!session) return;
+  let pending = false;
+  async function poll() {
+    if (pending || document.hidden) return;
+    pending = true;
+    try {
+      const status = await invoke<{ state: string; error: string }>("bumi_remote_voice_status");
+      if (generation !== remoteVoiceStatusGeneration) return;
+      const message = status.error || remoteVoiceStatusText.get(status.state) ||
+        "遥控器语音服务未就绪。可在「编辑 → 遥控器语音输入」查看或重试。";
+      if (remoteVoiceStatus.textContent !== message) remoteVoiceStatus.textContent = message;
+    } catch {
+      if (generation === remoteVoiceStatusGeneration) remoteVoiceStatus.textContent = "暂时无法读取遥控器语音状态。";
+    } finally {
+      pending = false;
+    }
+  }
+  void poll();
+  remoteVoiceStatusTimer = window.setInterval(poll, 500);
+}
+
+export function syncRemoteVoiceStep(snapshot: Snapshot, remote: RemoteSession | null, remoteVoiceStepControl: HTMLInputElement, canSet: boolean, routeWalk: boolean) {
+  document.getElementById("class-remote-voice")!.hidden = snapshot.remoteClassroomVoiceStepVersion !== 1;
+  remoteVoiceStepControl.checked = remote?.voiceStep === true;
+  remoteVoiceStepControl.disabled = !canSet;
+  observeRemoteVoiceStatus(remote?.voiceStep && snapshot.remoteClassroomVoiceStatusVersion === 1 ? remote : undefined);
+  const routeHint = snapshot.remoteClassroomVoiceRouteVersion === 1 && routeWalk
+    ? "开启「单图规划」后，也可说“走到灭火器旁边”，松开后规划并行走。"
+    : "";
+  text("class-remote-voice-hint", !remote?.ready || !remote.drive
+    ? "请连接 Bumi，并在 Keepwork 主窗口连接小米 RC003 遥控器。"
+    : snapshot.remoteClassroomVoiceRouteVersion === 2
+    ? "勾选后，在此窗口开启摄像头和「单图规划」即可说出目的地。切回聊天或桌宠后，普通口述会写入草稿。说“小布米，向前走一步”可点动一次，也可直接说“停止”。"
+    : remote.voiceStep
+      ? `在此窗口按住遥控器语音键说“向前走一步”，松开后点动一次。${routeHint}`
+      : "勾选后，在此窗口用口令“向前走一步”点动。");
 }

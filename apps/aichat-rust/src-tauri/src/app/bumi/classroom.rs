@@ -1,14 +1,15 @@
-// One foreground task owns one connection. Native timing starts immediately
+// One foreground task or desktop pet step owns one robot connection. Native timing starts immediately
 // before the GATT write and does not depend on its acknowledgement or the UI.
 use super::{
-    bluetooth::Bluetooth, remote_input, Command, Control, LocomotionMode, Request, Snapshot,
+    bluetooth::Bluetooth, pet_route, remote_input, Command, Control, LocomotionMode, Request, Snapshot,
 };
 use super::{ClassroomAction as Action, ClassroomPulseProfile as Profile};
+use crate::remote_voice::buttons::directions::{live_bumi_link, BumiLink};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 
@@ -22,6 +23,15 @@ struct Pulse {
 }
 
 impl Pulse {
+    fn for_single_step(mode: LocomotionMode) -> Self {
+        // Match the console's standard walking pulse. Keep the shorter
+        // pulse for the remote's full-body gait.
+        Self::for_profile(Some(match mode {
+            LocomotionMode::Walk => Profile::Standard,
+            LocomotionMode::Run => Profile::Gentle,
+        }))
+    }
+
     fn for_profile(profile: Option<Profile>) -> Self {
         let (axis, millis) = match profile {
             Some(Profile::Strong) => (80, 1000),
@@ -73,6 +83,7 @@ struct Task {
     capture: Option<u64>,
     voice_session: Option<watch::Receiver<bool>>,
     route_voice: Option<u64>,
+    pet_route: Option<Arc<pet_route::Grant>>,
     owner: watch::Sender<()>,
     sequence: u32,
 }
@@ -80,6 +91,7 @@ struct Task {
 #[derive(Default)]
 pub(super) struct Sessions {
     active: Option<Task>,
+    pet_step: Option<watch::Sender<()>>,
     // The renderer allocates pageNonce-counter IDs. One watermark per opened
     // document rejects a delayed begin even when end arrived first.
     latest: HashMap<String, u64>,
@@ -138,7 +150,24 @@ impl Sessions {
 }
 
 pub(super) fn end(core: &Control, id: Option<&str>) {
-    core.classroom.lock().unwrap().end(id);
+    if id.is_none() { pet_route::revoke(core); }
+    let mut sessions = core.classroom.lock().unwrap();
+    if id.is_none() {
+        if let Some(step) = &sessions.pet_step {
+            step.send_replace(());
+        }
+    }
+    sessions.end(id);
+}
+
+pub(super) fn interrupt_pet_step(core: &Control) -> bool {
+    let sessions = core.classroom.lock().unwrap();
+    if let Some(step) = &sessions.pet_step {
+        step.send_replace(());
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn end_window(core: &Control, lifetime: &watch::Receiver<()>) {
@@ -147,7 +176,25 @@ pub(super) fn end_window(core: &Control, lifetime: &watch::Receiver<()>) {
         .as_ref()
         .is_some_and(|w| w.subscribe().same_channel(lifetime))
     {
-        end(core, None);
+        pet_route::revoke(core);
+        core.classroom.lock().unwrap().end(None);
+    }
+}
+
+pub(super) fn blur_window(core: &Control, lifetime: &watch::Receiver<()>) {
+    let owner = core.window.lock().unwrap();
+    if owner.as_ref().is_some_and(|w| w.subscribe().same_channel(lifetime)) {
+        let mut sessions = core.classroom.lock().unwrap();
+        if sessions.active.as_ref().is_some_and(|task| task.pet_route.is_none()) {
+            sessions.end(None);
+        }
+    }
+}
+
+pub(super) fn end_pet_route(core: &Control, id: &str) {
+    let mut sessions = core.classroom.lock().unwrap();
+    if sessions.active.as_ref().and_then(|t| t.pet_route.as_ref()).is_some_and(|g| g.id == id) {
+        sessions.end(None);
     }
 }
 
@@ -164,9 +211,11 @@ pub(super) fn begin(
     voice: Option<u64>,
     pulse_profile: Option<Profile>,
     lifetime: &watch::Receiver<()>,
+    pet_route_id: Option<&str>,
 ) -> Result<Snapshot, String> {
     task_number(&id)?;
-    if capture.is_some() != voice.is_some() || !foreground(window) {
+    if capture.is_some() != voice.is_some() || (pet_route_id.is_some() && capture.is_some())
+        || (pet_route_id.is_none() && !foreground(window)) {
         return Err("请保持控制窗口在前台，用当前控制会话开始课堂任务。".into());
     }
     let bluetooth = core
@@ -178,6 +227,7 @@ pub(super) fn begin(
         || snapshot.connection_id.as_deref() != Some(&connection)
         || snapshot.moving
         || snapshot.teach_recording
+        || (pet_route_id.is_some() && snapshot.gait_confirmed != Some(true))
         || snapshot.locomotion_mode != Some(LocomotionMode::Walk)
     {
         return Err("请先连接机器人，进入行走模式并等它站稳。".into());
@@ -187,11 +237,15 @@ pub(super) fn begin(
     let (voice_session, route_voice) = match (capture, voice) {
         (Some(capture), Some(voice)) => {
             let (session, route_only) =
-                remote_input::claim_voice(window, core, capture, voice, true)?;
+                remote_input::claim_voice(window, core, capture, voice, remote_input::VoiceScope::ForegroundRoute)?;
             (Some(session), route_only.then_some(voice))
         }
         _ => (None, None),
     };
+    let pet_route = if let Some(route) = pet_route_id {
+        remote_input::verify_pet_step_idle(core)?;
+        Some(pet_route::claim(window.app_handle(), core, route, &connection, &id)?)
+    } else { None };
     let window_owner = core.window.lock().unwrap();
     if !window_owner
         .as_ref()
@@ -200,10 +254,14 @@ pub(super) fn begin(
         return Err(EXPIRED.into());
     }
     let mut sessions = core.classroom.lock().unwrap();
-    if sessions.active.is_some() || remote_input::current_capture(core) != capture {
+    if sessions.active.is_some()
+        || sessions.pet_step.is_some()
+        || (pet_route.is_none() && remote_input::current_capture(core) != capture)
+    {
         return Err("请先结束当前任务或方向键遥控。".into());
     }
     sessions.remember(&id)?;
+    if let Some(route) = &pet_route { pet_route::active(core, &route.id, &id)?; }
     sessions.active = Some(Task {
         id,
         pulse: Pulse::for_profile(pulse_profile),
@@ -211,6 +269,7 @@ pub(super) fn begin(
         capture,
         voice_session,
         route_voice,
+        pet_route,
         owner: watch::channel(()).0,
         sequence: 0,
     });
@@ -219,7 +278,7 @@ pub(super) fn begin(
 
 async fn write(
     bluetooth: &mut Bluetooth,
-    window: &WebviewWindow,
+    app: &AppHandle,
     lifetime: &watch::Receiver<()>,
     capture: Option<u64>,
     voice_session: Option<watch::Receiver<bool>>,
@@ -228,7 +287,7 @@ async fn write(
 ) -> Result<Snapshot, String> {
     bluetooth
         .request(
-            window.app_handle(),
+            app,
             Request::Send {
                 command,
                 connection_id: None,
@@ -281,7 +340,7 @@ pub(super) async fn stop(
     }
     write(
         &mut bluetooth,
-        window,
+        window.app_handle(),
         &lifetime,
         None,
         None,
@@ -358,12 +417,13 @@ pub(super) async fn step(
     id: String,
     sequence: u32,
     action: Action,
+    pet_route_id: Option<&str>,
 ) -> Result<Snapshot, String> {
     let mut bluetooth = core
         .bluetooth
         .try_lock()
         .map_err(|_| "蓝牙操作尚未结束。")?;
-    let (owner, capture, voice_session, route_voice, command, settings) = {
+    let (owner, capture, voice_session, route_voice, pet_route, command, settings) = {
         let mut sessions = core.classroom.lock().unwrap();
         let task = sessions
             .active
@@ -373,6 +433,8 @@ pub(super) async fn step(
         let command = action.command(task.pulse.axis);
         let snapshot = bluetooth.snapshot();
         if !bluetooth.owned_by(&lifetime)
+            || !pet_route::permits_step(task.pet_route.as_ref().map(|g| g.id.as_str()),
+                pet_route_id, sequence, action, snapshot.gait_confirmed)
             || task.sequence.checked_add(1) != Some(sequence)
             || snapshot.connection_id.as_deref() != Some(&task.connection)
             || snapshot.moving
@@ -390,20 +452,25 @@ pub(super) async fn step(
             task.capture,
             task.voice_session.clone(),
             task.route_voice,
+            task.pet_route.clone(),
             command,
             task.pulse,
         )
     };
     let verify = || {
         if !matches!(owner.has_changed(), Ok(false))
-            || !foreground(window)
+            || (pet_route.is_none() && !foreground(window))
             || voice_session
                 .as_ref()
                 .is_some_and(|s| *s.borrow() || s.has_changed().is_err())
         {
             return Err(EXPIRED.into());
         }
-        if let Some(capture) = capture {
+        if let Some(grant) = &pet_route {
+            pet_route::active(core, &grant.id, &id)?;
+            grant.verify(window.app_handle(), core)?;
+            remote_input::verify_pet_step_idle(core)?;
+        } else if let Some(capture) = capture {
             if let Some(voice_id) = route_voice {
                 remote_input::verify_route_voice(window, core, capture, voice_id)?;
             } else {
@@ -437,21 +504,44 @@ pub(super) async fn step(
         return tokio::select! {
             biased;
             _ = guard => Err(EXPIRED.into()),
-            result = write(&mut bluetooth, window, &lifetime, capture, posture, command, verify) => result,
+            result = write(&mut bluetooth, window.app_handle(), &lifetime, capture, posture, command, verify) => result,
         };
     }
+    run_pulse(
+        &mut bluetooth,
+        window.app_handle(),
+        &lifetime,
+        capture,
+        command,
+        settings,
+        |_| verify(),
+        guard,
+    )
+    .await
+}
+
+async fn run_pulse(
+    bluetooth: &mut Bluetooth,
+    app: &AppHandle,
+    lifetime: &watch::Receiver<()>,
+    capture: Option<u64>,
+    command: Command,
+    settings: Pulse,
+    verify: impl Fn(bool) -> Result<(), String>,
+    guard: impl Future<Output = ()>,
+) -> Result<Snapshot, String> {
     let clock = PulseClock::new(settings);
     let movement = async {
         loop {
             write(
-                &mut bluetooth,
-                window,
-                &lifetime,
+                bluetooth,
+                app,
+                lifetime,
                 capture,
                 None,
                 command.clone(),
                 || {
-                    verify()?;
+                    verify(clock.started.borrow().is_none())?;
                     clock.before_write()
                 },
             )
@@ -467,24 +557,178 @@ pub(super) async fn step(
         result = clock.run(movement) => result,
     };
     // Even a timeout or cancellation can mean the motor received the command.
-    let stopped = write(
-        &mut bluetooth,
-        window,
-        &lifetime,
-        None,
-        None,
-        Command::STOP,
-        || Ok(()),
-    )
+    let stopped = write(bluetooth, app, lifetime, None, None, Command::STOP, || {
+        Ok(())
+    })
     .await
     .map_err(|e| format!("停止指令未确认，请现场确认机器人已停稳。{e}"))?;
     result?;
     Ok(stopped)
 }
 
+pub(super) async fn pet_forward_step(app: &AppHandle, core: &Control) -> Result<(), String> {
+    let link = live_bumi_link().ok_or("请先连接 Bumi 机器人。")?;
+    forward_step(app, core, &link, None).await
+}
+
+pub(super) async fn remote_forward_step(
+    app: &AppHandle,
+    core: &Control,
+    link: &BumiLink,
+    turn: &remote_input::BackgroundStep,
+) -> Result<(), String> {
+    forward_step(app, core, link, Some(turn)).await
+}
+
+async fn forward_step(
+    app: &AppHandle,
+    core: &Control,
+    link: &BumiLink,
+    turn: Option<&remote_input::BackgroundStep>,
+) -> Result<(), String> {
+    super::super::membership::require(app)?;
+    let mut bluetooth = core
+        .bluetooth
+        .try_lock()
+        .map_err(|_| "请先等机器人停稳，再发送单步口令。")?;
+    let snapshot = bluetooth.snapshot();
+    if !bluetooth.owned_by(&link.window)
+        || snapshot.connection_id.as_deref() != Some(&link.id)
+        || snapshot.moving
+        || snapshot.teach_recording
+    {
+        return Err("请确认 Bumi 仍已连接并停稳，且已结束示教录制。".into());
+    }
+    let mode = match snapshot.locomotion_mode {
+        Some(LocomotionMode::Walk) => LocomotionMode::Walk,
+        Some(LocomotionMode::Run) if turn.is_some() => LocomotionMode::Run,
+        _ => return Err("请先让 Bumi 进入行走步态，再发送单步口令。".into()),
+    };
+    let owner = {
+        let mut sessions = core.classroom.lock().unwrap();
+        if sessions.active.is_some() || sessions.pet_step.is_some() {
+            return Err("请等上一个 Bumi 任务结束，再发送单步口令。".into());
+        }
+        let (stop, owner) = watch::channel(());
+        sessions.pet_step = Some(stop);
+        owner
+    };
+    let verify = || {
+        super::super::membership::require(app)?;
+        if !matches!(owner.has_changed(), Ok(false)) || !link.is_live() {
+            return Err("本次单步已取消或 Bumi 连接已改变。".into());
+        }
+        if let Some(turn) = turn {
+            return turn.verify(core, link);
+        }
+        if core.robot_camera.lock().unwrap().pet_connection() != Some(link.id.as_str()) {
+            return Err("Bumi 视频连接已改变。".into());
+        }
+        remote_input::verify_pet_step_idle(core)
+    };
+    let mut cancelled = owner.clone();
+    let guard = async {
+        loop {
+            tokio::select! {
+                _ = cancelled.changed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(40)) => {
+                    if verify().is_err() { break; }
+                }
+            }
+        }
+    };
+    let result = async {
+        verify()?;
+        if snapshot.gait_confirmed != Some(true) {
+            let status = write(
+                &mut bluetooth,
+                app,
+                &link.window,
+                None,
+                None,
+                Command::Status,
+                verify,
+            )
+            .await
+            .map_err(|_| "未收到 Bumi 的步态确认，请确认机器人已进入行走模式。")?;
+            if status.gait_confirmed != Some(true)
+                || status.locomotion_mode != Some(mode)
+            {
+                return Err("Bumi 尚未确认行走步态，请确认机器人已进入行走模式。".into());
+            }
+        }
+        verify()?;
+        let pulse = Pulse::for_single_step(mode);
+        run_pulse(
+            &mut bluetooth,
+            app,
+            &link.window,
+            turn.map(|remote| remote.capture),
+            Action::Forward.command(pulse.axis),
+            pulse,
+            |first_write| {
+                verify()?;
+                if first_write {
+                    if let Some(turn) = turn {
+                        turn.verify_fresh()?;
+                    }
+                }
+                Ok(())
+            },
+            guard,
+        )
+        .await
+        .map(|_| ())
+    }
+    .await;
+    core.classroom.lock().unwrap().pet_step.take();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn pet_and_background_forward_refresh_a_single_bounded_pulse() {
+        for (mode, axis, duration) in [
+            (LocomotionMode::Walk, 64, 800),
+            (LocomotionMode::Run, 40, 400),
+        ] {
+            let pulse = Pulse::for_single_step(mode);
+            assert!(matches!(
+                Action::Forward.command(pulse.axis),
+                Command::Move { vx, vyaw: 0, vy: 0 } if vx == axis
+            ));
+            let clock = PulseClock::new(pulse);
+            let start = Instant::now();
+            let mut writes = Vec::new();
+            clock
+                .run(async {
+                    loop {
+                        clock.before_write()?;
+                        writes.push(start.elapsed().as_millis());
+                        if !clock.wait_for_refresh().await? {
+                            return Ok(());
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(writes, (0..duration).step_by(100).collect::<Vec<_>>());
+            assert_eq!(start.elapsed().as_millis(), duration);
+        }
+    }
+
+    #[test]
+    fn a_pet_step_can_be_interrupted_without_a_camera_control_window() {
+        let core = Control::default();
+        let (stop, owner) = watch::channel(());
+        core.classroom.lock().unwrap().pet_step = Some(stop);
+        assert!(matches!(owner.has_changed(), Ok(false)));
+        assert!(interrupt_pet_step(&core));
+        assert!(matches!(owner.has_changed(), Ok(true)));
+    }
 
     #[test]
     fn calibrated_pulses_are_single_axis_and_greetings_use_existing_commands() {
@@ -532,6 +776,7 @@ mod tests {
                 capture: None,
                 voice_session: None,
                 route_voice: None,
+                pet_route: None,
                 owner,
             }),
             ..Sessions::default()

@@ -29,6 +29,17 @@ pub(super) fn set_demo_mode(active: bool) {
 #[cfg(target_os = "macos")]
 #[no_mangle]
 pub extern "C" fn keepwork_remote_dialogue_ok_edge(down: bool) -> bool {
+    remote_ok_edge(down, false)
+}
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn keepwork_remote_bumi_ok_edge(down: bool) {
+    let _ = remote_ok_edge(down, true);
+}
+
+#[cfg(target_os = "macos")]
+fn remote_ok_edge(down: bool, robot_owned: bool) -> bool {
     const NATIVE: u8 = 1;
     const CONSUMED: u8 = 2;
     if !down {
@@ -42,13 +53,16 @@ pub extern "C" fn keepwork_remote_dialogue_ok_edge(down: bool) -> bool {
     let consumed = if DEMO_MODE.load(Ordering::Acquire) {
         true
     } else if CONTROLS.load(Ordering::Acquire) {
-        OK_PRESSED.store(true, Ordering::Release);
+        if !robot_owned {
+            OK_PRESSED.store(true, Ordering::Release);
+        }
         true
     } else {
         extern "C" {
-            fn keepwork_pet_queue_ok(device_epoch: u64) -> bool;
+            fn keepwork_pet_queue_ok(device_epoch: u64, robot_owned: bool) -> bool;
         }
-        unsafe { keepwork_pet_queue_ok(DEVICE_EPOCH.load(Ordering::Acquire)) }
+        let queued = unsafe { keepwork_pet_queue_ok(DEVICE_EPOCH.load(Ordering::Acquire), robot_owned) };
+        queued || robot_owned
     };
     OK_EDGE.store(if consumed { CONSUMED } else { NATIVE }, Ordering::Release);
     consumed

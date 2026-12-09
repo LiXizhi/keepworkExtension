@@ -113,9 +113,13 @@ pub(crate) type RecordingTarget = Result<Option<RecordingFeedback>, String>;
 /// Bound at the physical key-down. A Bumi recording can only deliver a complete
 /// transcript to this capture, even if another window gains focus before release.
 pub(crate) type BumiDelivery = Arc<dyn Fn(Result<&str, &str>) -> Result<(), String> + Send + Sync>;
+#[cfg(any(target_os = "macos", windows, test))]
+pub(crate) mod bumi_speech;
 pub(crate) enum VoiceTarget {
     Desktop,
     Bumi(BumiDelivery),
+    // Bind both candidates on key-down. Only the complete transcript selects a recipient.
+    ChatAndBumi(Option<BumiDelivery>),
     Blocked,
 }
 #[cfg(any(target_os = "macos", windows))]
@@ -123,6 +127,7 @@ impl VoiceTarget {
     fn bumi_delivery(&self) -> Option<BumiDelivery> {
         match self {
             Self::Bumi(deliver) => Some(Arc::clone(deliver)),
+            Self::ChatAndBumi(deliver) => deliver.clone(),
             _ => None,
         }
     }
@@ -383,10 +388,11 @@ pub struct RemoteVoice {
     auto_events: watch::Sender<()>,
     recording_focus: std::sync::OnceLock<Box<RecordingFocusCallback>>,
     bumi_target: std::sync::OnceLock<Box<BumiTargetCallback>>,
+    bumi_step_error: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
     composer_focus: std::sync::OnceLock<Box<ComposerFocusCallback>>,
     composer_delivery: std::sync::OnceLock<Box<ComposerDeliveryCallback>>,
     #[cfg(windows)]
-    ok_pressed: std::sync::OnceLock<Box<dyn Fn(u64, Instant) + Send + Sync>>,
+    ok_pressed: std::sync::OnceLock<Box<dyn Fn(u64, Instant, bool) + Send + Sync>>,
     home_pressed: std::sync::OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
     back_route: std::sync::OnceLock<Box<dyn Fn(u64) -> Result<BackRoute, String> + Send + Sync>>,
     key_activity_callback: std::sync::OnceLock<Box<dyn Fn(RemoteKeyActivity, Option<(u64, Instant)>) + Send + Sync>>,
@@ -454,6 +460,7 @@ impl RemoteVoice {
             main_window,
             recording_focus: std::sync::OnceLock::new(),
             bumi_target: std::sync::OnceLock::new(),
+            bumi_step_error: std::sync::OnceLock::new(),
             composer_focus: std::sync::OnceLock::new(),
             composer_delivery: std::sync::OnceLock::new(),
             dialogue: Arc::new(dialogue::Dialogue::default()),
@@ -564,6 +571,16 @@ impl RemoteVoice {
     fn robot_voice_commands(&self) -> bool {
         self.inner.lock().unwrap().snapshot.config.robot_voice_commands
     }
+    pub(crate) fn set_bumi_step_error(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.bumi_step_error.set(Box::new(callback));
+    }
+    fn report_bumi_step_error(&self, generation: u64, reason: &'static str) {
+        if self.input_allowed(generation, Instant::now()) {
+            if let Some(report) = self.bumi_step_error.get() {
+                report(reason);
+            }
+        }
+    }
     fn voice_target_at(&self, at: Instant, source: &str) -> VoiceTarget {
         self.bumi_target
             .get()
@@ -651,7 +668,7 @@ impl RemoteVoice {
         let _ = self.composer_delivery.set(Box::new(callback));
     }
     #[cfg(windows)]
-    pub(crate) fn set_ok_pressed(&self, callback: impl Fn(u64, Instant) + Send + Sync + 'static) {
+    pub(crate) fn set_ok_pressed(&self, callback: impl Fn(u64, Instant, bool) + Send + Sync + 'static) {
         let _ = self.ok_pressed.set(Box::new(callback));
     }
     pub(crate) fn set_home_pressed(&self, callback: impl Fn(u64) + Send + Sync + 'static) {
@@ -1269,6 +1286,10 @@ impl RemoteVoice {
         let inner = self.inner.lock().unwrap();
         Self::session_current(&inner, generation)
     }
+    pub(crate) fn active_generation(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        Self::session_current(&inner, inner.generation).then_some(inner.generation)
+    }
     fn session_current(inner: &Inner, generation: u64) -> bool {
         inner.membership_allowed
             && inner.generation == generation
@@ -1430,6 +1451,16 @@ impl RemoteVoice {
         text: &str,
         complete: bool,
     ) -> bool {
+        self.deliver_text(generation, owner, text, complete, true).await
+    }
+    async fn deliver_text(
+        &self,
+        generation: u64,
+        owner: Option<&RecordingFeedback>,
+        text: &str,
+        complete: bool,
+        native_fallback: bool,
+    ) -> bool {
         let started = Instant::now();
         if !self.input_target_current(generation, owner) {
             return false;
@@ -1530,6 +1561,10 @@ impl RemoteVoice {
             }
             // Only an explicitly untouched, inapplicable target may use the
             // legacy current-focus native path. Unknown edits never get replayed.
+            Ok(None) if !native_fallback => {
+                self.update(generation, "input-blocked", "聊天输入框未就绪，请重新录音。", None);
+                return false;
+            }
             Ok(None) => {}
         }
         if !self.input_target_current(generation, owner) {
@@ -1570,11 +1605,11 @@ impl RemoteVoice {
                 }
             };
             if let Some(at) = ok_at {
-                if self.input_allowed(generation, at)
-                    && !buttons::directions::owns_background_remote()
-                {
+                if self.input_allowed(generation, at) {
                     if let Some(callback) = self.ok_pressed.get() {
-                        callback(generation, at);
+                        // The robot still receives the original key. Only the
+                        // narration action may also observe it.
+                        callback(generation, at, buttons::directions::owns_background_remote());
                     }
                 }
             }

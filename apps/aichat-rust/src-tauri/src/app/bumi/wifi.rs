@@ -993,6 +993,8 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let seen_commands = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_server = Arc::clone(&seen_commands);
+        let motion_frames = Arc::new(Mutex::new(Vec::new()));
+        let server_motion = Arc::clone(&motion_frames);
 
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -1004,6 +1006,9 @@ mod tests {
                 let text = String::from_utf8(frame.payload).unwrap();
                 let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
                 let cmd = parsed["cmd"].as_str().unwrap_or("").to_owned();
+                if cmd == "move" {
+                    server_motion.lock().await.push(parsed["data"].clone());
+                }
                 seen_server.lock().await.push(cmd.clone());
                 let reply = match cmd.as_str() {
                     "get_battery" => Some(json!({"cmd": "battery", "data": {"battery_percent": 91}})),
@@ -1089,6 +1094,7 @@ mod tests {
         )
         .await
         .unwrap();
+        link.send_command(&Command::STOP, &mut lifetime, None).await.unwrap();
         link.send_command(
             &Command::Speak {
                 text: "你好".into(),
@@ -1113,6 +1119,10 @@ mod tests {
         link.close().await;
         server.abort();
         let cmds = seen_commands.lock().await;
+        assert_eq!(*motion_frames.lock().await, [
+            json!({"vx": 0.504, "vy": 0.0, "vyaw": 0.0}),
+            json!({"vx": 0.0, "vy": 0.0, "vyaw": 0.0}),
+        ]);
         for expected in ["hello", "get_battery", "get_status", "get_teach_list", "walk", "move", "tts", "set_volume"] {
             assert!(cmds.iter().any(|c| c == expected), "missing {expected} in {cmds:?}");
         }

@@ -46,7 +46,8 @@
       <details>
         <summary>设备与使用说明</summary>
         <fieldset id="configuration">
-          <label><input id="robot-voice" type="checkbox"> 连接小布米时，将录音键用于机器人口令</label>
+          <label><input id="robot-voice" type="checkbox" aria-describedby="robot-voice-help"> 连接小布米时，将录音键用于机器人口令</label>
+          <p class="hint" id="robot-voice-help">控制台在后台时，可说“小布米，向前走一步”控制机器人，也可直接说“停止”。在聊天框或桌宠里说普通内容，会写入草稿。</p>
           <label for="device">手动指定设备 ID</label>
           <input id="device" type="text" spellcheck="false" placeholder="留空自动查找，或填入蓝牙地址 / UUID">
         </fieldset>

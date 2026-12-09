@@ -38,6 +38,183 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
   t.after(() => browser.close());
   const dist = path.resolve(__dirname, "../dist");
 
+  await t.test("the desktop pet starts with Bumi video hidden and opens, resizes and releases it on request", async t => {
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    t.after(() => page.close());
+    const types = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
+    await page.route("https://pet.test/**", async route => {
+      const file = path.join(dist, new URL(route.request().url()).pathname);
+      return route.fulfill({ contentType: types[path.extname(file)], body: await fs.readFile(file) });
+    });
+    await page.addInitScript(() => {
+      window.isTauri = true;
+      window.cameraCalls = [];
+      window.petHitRegions = [];
+      window.petRoutes = [];
+      window.chatSends = 0;
+      let nextChannel = 0;
+      window.__TAURI_INTERNALS__ = {
+        transformCallback: () => ++nextChannel,
+        async invoke(command, args) {
+          if (command !== "bumi_robot_camera") throw new Error(command);
+          window.cameraCalls.push({ enabled: args.enabled, id: args.options.streamId });
+          if (!args.enabled) return "stopped";
+          window.cameraFrames = args.frames;
+          return "udp-image";
+        },
+      };
+      let state = { version: 1, context: "persona:test", ready: true, expanded: true, petLeft: 880, petTop: 400, petPixels: 112 };
+      window.desktopPet = {
+        subscribe(publish) { window.movePet = left => { state = { ...state, petLeft: left }; publish(state); }; },
+        async action(name, args) {
+          if (name === "hit-regions") window.petHitRegions = args.regions;
+          if (name === "input") state = { ...state, draft: args.text };
+          if (name === "bumi-route") {
+            window.petRoutes.push(args);
+            if (args.forwardStep) {
+              if (window.rejectStep) throw new Error("请确认 Bumi 已进入行走步态。");
+              return { ok: true, stepMessage: "已发送向前点动和停止指令，请查看视频或现场确认实际动作。" };
+            }
+          }
+          if (name === "send") window.chatSends++;
+          return name === "state" || name === "input" ? state : {};
+        },
+      };
+    });
+    await page.goto("https://pet.test/pet.html");
+    const preview = page.locator("#bumi-camera-preview");
+    const picture = page.locator("#bumi-camera-image");
+    const toggle = page.getByRole("button", { name: "Bumi 视频" });
+    await toggle.waitFor({ state: "visible" });
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+    assert.equal(await preview.isVisible(), false);
+    await page.evaluate(() => window.dispatchEvent(new Event("aichat:pet-shown")));
+    assert.deepEqual(await page.evaluate(() => window.cameraCalls), []);
+    const draft = page.locator("#draft");
+    const send = page.locator("#send");
+    await draft.fill("保留这段草稿");
+    const shown = await page.evaluate(() => !window.dispatchEvent(new CustomEvent("aichat:bumi-step-result", {
+      cancelable: true, detail: "请确认 Bumi 已进入行走步态。",
+    })));
+    assert.equal(shown, true);
+    assert.equal(await page.locator("#bumi-step-status").innerText(), "请确认 Bumi 已进入行走步态。");
+    assert.equal(await draft.inputValue(), "保留这段草稿");
+    assert.deepEqual(await page.evaluate(() => window.petRoutes), []);
+    assert.equal(await page.evaluate(() => window.chatSends), 0);
+    await page.evaluate(() => window.dispatchEvent(new Event("aichat:pet-hidden")));
+    assert.equal(await page.locator("#bumi-step-status").isVisible(), false);
+    await page.evaluate(() => window.dispatchEvent(new Event("aichat:pet-shown")));
+    await draft.fill("小布米，走到灭火器的旁边");
+    await send.click();
+    await page.waitForFunction(() => document.getElementById("error").textContent.includes("请先打开桌宠"));
+    assert.deepEqual(await page.evaluate(() => window.petRoutes), []);
+    await toggle.click();
+    assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+    await preview.waitFor({ state: "visible" });
+    assert.equal(await picture.isVisible(), false);
+    const frame = await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 64;
+      canvas.height = 36;
+      const paint = canvas.getContext("2d");
+      paint.fillStyle = "#4a90d9";
+      paint.fillRect(0, 0, 64, 36);
+      return canvas.toDataURL("image/png").split(",")[1];
+    });
+    await page.evaluate(frame => window.cameraFrames.onmessage({ image: frame, mime: "image/png" }), frame);
+    await picture.waitFor({ state: "visible" });
+    assert.equal(await picture.evaluate(async img => { await img.decode(); return img.naturalWidth; }), 64);
+    const box = await preview.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width < 880, "preview fits on the left of the pet at the right edge");
+    assert.equal(await preview.evaluate(el => getComputedStyle(el).pointerEvents), "none");
+    const handle = page.locator("#bumi-camera-resize");
+    async function resize(dx) {
+      const bounds = await handle.boundingBox();
+      const x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + dx, y, { steps: 4 });
+      await page.mouse.up();
+      await page.waitForFunction(x => window.petHitRegions.some(region =>
+        region.id === "bumi-camera-resize" && Math.abs(region.left - x) < 2
+      ), (await handle.boundingBox()).x);
+      return preview.boundingBox();
+    }
+    const grown = await resize(-100);
+    assert.equal(grown.width, box.width + 100);
+    assert.equal(grown.height, grown.width * 9 / 16);
+    const smaller = await resize(250);
+    assert.equal(smaller.width, 144);
+    await page.evaluate(() => window.movePet(10));
+    const mirrored = await resize(700);
+    assert.equal(mirrored.width, 480);
+    assert.ok(mirrored.x >= 122 && mirrored.x + mirrored.width <= 1000);
+    assert.equal(await picture.evaluate(img => img.naturalWidth), 64);
+    assert.equal(await page.evaluate(() => window.cameraCalls.length), 1);
+    await send.click();
+    await page.waitForFunction(() => window.petRoutes.length === 1 && document.getElementById("draft").value === "");
+    assert.deepEqual(await page.evaluate(() => window.petRoutes), [{ context: "persona:test", target: "灭火器" }]);
+    const routeStop = page.getByRole("button", { name: "停止导航" });
+    const routeStatus = (petRouteId, message, done) => page.evaluate(detail =>
+      window.dispatchEvent(new CustomEvent("aichat:bumi-route-status", { detail, cancelable: true })),
+    { petRouteId, message, done });
+    await routeStatus("route-1", "正在规划灭火器的路线。", false);
+    assert.equal(await routeStop.isVisible(), true);
+    assert.equal(await page.locator("#bumi-step-status").innerText(), "正在规划灭火器的路线。");
+    await routeStatus("old-route", "旧任务已结束。", true);
+    assert.equal(await routeStop.isVisible(), true);
+    await routeStop.click();
+    await page.waitForFunction(() => window.petRoutes.at(-1)?.stop === true);
+    await routeStatus("route-1", "已停止导航。", true);
+    assert.equal(await routeStop.isVisible(), false);
+    assert.equal(await page.locator("#bumi-step-status").innerText(), "已停止导航。");
+    await draft.fill("小布米，向前走一步。");
+    await send.click();
+    await page.waitForFunction(() => window.petRoutes.length === 3 && document.getElementById("draft").value === "");
+    assert.deepEqual(await page.evaluate(() => window.petRoutes.at(-1)), { context: "persona:test", forwardStep: true });
+    assert.equal(await page.locator("#bumi-step-status").innerText(), "已发送向前点动和停止指令，请查看视频或现场确认实际动作。");
+    await page.evaluate(() => { window.rejectStep = true; });
+    await draft.fill("小布米，向前走一步。");
+    await send.click();
+    await page.waitForFunction(() => document.getElementById("error").textContent === "请确认 Bumi 已进入行走步态。");
+    assert.equal(await draft.inputValue(), "小布米，向前走一步。");
+    assert.equal(await page.locator("#bumi-step-status").isVisible(), false);
+    assert.equal(await page.evaluate(() => window.chatSends), 0);
+
+    await page.evaluate(() => window.dispatchEvent(new Event("aichat:pet-hidden")));
+    assert.equal(await preview.isVisible(), false);
+    assert.equal(await picture.getAttribute("src"), null);
+    await page.evaluate(() => window.dispatchEvent(new Event("aichat:pet-shown")));
+    await preview.waitFor({ state: "visible" });
+    const [open, stop, reopened] = await page.evaluate(() => window.cameraCalls);
+    assert.equal(open.enabled, true);
+    assert.deepEqual(stop, { enabled: false, id: open.id });
+    assert.equal(reopened.enabled, true);
+    assert.notEqual(reopened.id, open.id);
+    await toggle.click();
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+    assert.equal(await preview.isVisible(), false);
+    assert.equal(await picture.getAttribute("src"), null);
+    await page.evaluate(frame => {
+      window.cameraFrames.onmessage({ image: frame, mime: "image/png" });
+      window.dispatchEvent(new Event("aichat:pet-shown"));
+    }, frame);
+    assert.equal(await picture.getAttribute("src"), null);
+    assert.deepEqual(await page.evaluate(() => window.cameraCalls.slice(3)), [{ enabled: false, id: reopened.id }]);
+    await draft.fill("小布米，停下来");
+    await send.click();
+    await page.waitForFunction(() => window.petRoutes.length === 5 && document.getElementById("draft").value === "");
+    assert.deepEqual(await page.evaluate(() => window.petRoutes.at(-1)), { context: "persona:test", stop: true });
+    await draft.fill("小布米，你觉得灭火器放在哪里比较好？");
+    await send.click();
+    await page.waitForFunction(() => window.chatSends === 1);
+    assert.equal(await page.evaluate(() => window.petRoutes.length), 5);
+    await page.reload();
+    await toggle.waitFor({ state: "visible" });
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+    assert.equal(await preview.isVisible(), false);
+  });
+
   await t.test("Client keeps composer and empty-state pets hidden across redraws", async t => {
     const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
     t.after(() => page.close());

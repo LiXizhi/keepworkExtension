@@ -91,6 +91,11 @@ CFTypeRef fixtureCopyHID(CGEventRef event) { return CFRetain(event); }
 uint64_t fixtureSenderID(CFTypeRef hid) { return fixtureSender; }
 static bool bumiOwnsRemote;
 bool keepwork_bumi_owns_remote(void) { return bumiOwnsRemote; }
+static unsigned bumiOKDownEdges, bumiOKUpEdges;
+void keepwork_remote_bumi_ok_edge(bool down) {
+    assert(bumiOwnsRemote && fixtureSender == 42);
+    if (down) bumiOKDownEdges++; else bumiOKUpEdges++;
+}
 static bool dialogueActive;
 static unsigned dialogueDownEdges, dialogueUpEdges;
 bool keepwork_remote_dialogue_ok_edge(bool down) {
@@ -391,6 +396,7 @@ static void background_bumi_consumes_only_the_paired_remotes_motion_keys(void) {
         }
     }
     assert(dialogueDownEdges + dialogueUpEdges == before);
+    assert(bumiOKDownEdges == 2 && bumiOKUpEdges == 2);
     CGEventRef ordinary = fixtureCreateKeyboardEvent(NULL, 0, true);
     assert(voiceKey(NULL, kCGEventKeyDown, ordinary, &tap) == ordinary);
     CFRelease(ordinary);

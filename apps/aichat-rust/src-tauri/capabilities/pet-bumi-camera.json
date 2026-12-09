@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pet-bumi-camera",
+  "description": "Lets the bundled desktop pet display the connected Bumi camera.",
+  "local": true,
+  "windows": ["pet"],
+  "permissions": ["allow-bumi-camera"]
+}

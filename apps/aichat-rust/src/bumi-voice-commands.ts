@@ -39,10 +39,10 @@ export function isStopCommand(sentence: string) {
 }
 
 export function withoutAddress(raw: string) {
-  return raw.trim().replace(/^(?:(?:小布米|布米|Bumi|机器人)[，,\s]*)?(?:请你|请)?/iu, "").trim();
+  return raw.trim().replace(/^(?:(?:小布米|布米|Bumi|机器人)[，,：:\s]*)?(?:请你|请)?/iu, "").trim();
 }
 export function commandSentence(raw: string) {
-  return withoutAddress(raw).replace(/[。！!\s]+$/u, "");
+  return withoutAddress(raw).replace(/[。！!.\s]+$/u, "");
 }
 export function observationRequest(sentence: string): string | undefined {
   return /^(?:只(?:看(?:看|一下)?|识别(?:一下)?)|看一看|看看|看一下|识别(?:一下)?)\s*[：:]?\s*(.*)$/u.exec(sentence)?.[1].trim();

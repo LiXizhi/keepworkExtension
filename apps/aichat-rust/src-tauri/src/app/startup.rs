@@ -436,8 +436,26 @@ pub fn run() {
             #[cfg(any(target_os = "macos", windows))]
             {
                 let bumi_app = app_handle.clone();
+                let feedback_app = app_handle.clone();
+                core_for_setup.remote_voice.set_bumi_step_error(move |reason| {
+                    super::bumi::remote_feedback::step_result(&feedback_app, Err(reason.to_owned()));
+                });
                 core_for_setup.remote_voice.set_bumi_target(move |pressed, source, robot_commands| {
-                    super::bumi::remote_input::bind_voice(&bumi_app, pressed, source, robot_commands)
+                    use crate::remote_voice::VoiceTarget;
+                    let target = super::bumi::remote_input::bind_voice(&bumi_app, pressed, source, robot_commands);
+                    let delivery = match target {
+                        VoiceTarget::Bumi(deliver) => Some(deliver),
+                        VoiceTarget::Blocked => None,
+                        _ => return target,
+                    };
+                    let console_focused = bumi_app.get_webview_window("bumi-control")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
+                    if !console_focused && (main_window::main_window_voice_foreground(&bumi_app)
+                        || bumi_app.get_webview_window("pet").is_some_and(|pet| pet_host::pet_is_active(&pet).unwrap_or(false))) {
+                        VoiceTarget::ChatAndBumi(delivery)
+                    } else {
+                        delivery.map_or(VoiceTarget::Blocked, VoiceTarget::Bumi)
+                    }
                 });
             }
             let key_activity_app = app_handle.clone();
@@ -471,15 +489,13 @@ pub fn run() {
             #[cfg(windows)]
             {
                 let ok_app = app_handle.clone();
-                core_for_setup.remote_voice.set_ok_pressed(move |generation, pressed| {
+                core_for_setup.remote_voice.set_ok_pressed(move |generation, pressed, robot_owned| {
                     let handle = ok_app.clone();
                     let _ = main_window::run_on_window_thread(&ok_app, move || {
                         if pressed.elapsed() < Duration::from_secs(1)
                             && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed)
-                            && (!main_window::main_window_voice_foreground(&handle)
-                                || handle.state::<Arc<AppCore>>().pet.snapshot()["iframePetInput"] == true)
                         {
-                            let _ = super::pet_host::route_pet_button(&handle, "aichat:remote-ok");
+                            let _ = super::pet_host::route_pet_ok(&handle, robot_owned);
                         }
                     });
                 });
