@@ -443,6 +443,8 @@ impl PersonaWechat {
     #[cfg(all(windows, not(target_vendor = "win7")))]
     pub(super) fn background_targets(&self) -> Option<(String, String, Vec<String>)> {
         let mut state = self.lock();
+        // An idle daemon has no authorized window to inspect.
+        state.binding.as_ref()?;
         self.ensure_native(&mut state).ok()?;
         state.check_idle().ok()?;
         let binding = state.binding.as_ref()?;
