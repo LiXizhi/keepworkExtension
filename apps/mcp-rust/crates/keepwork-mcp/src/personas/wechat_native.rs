@@ -70,7 +70,7 @@ try {
         let mut command = std::process::Command::new(
             root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
         );
-        let helper_temp = dirs::home_dir()
+        let helper_temp = crate::config::os_home_dir()
             .unwrap_or_else(|| PathBuf::from(r"C:\"))
             .join("AppData")
             .join("LocalLow")
