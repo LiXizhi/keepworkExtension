@@ -10,7 +10,7 @@ struct Gate {
 
 #[tokio::test]
 async fn manual_wechat_model_tools_reach_only_the_authorized_conversation() {
-    use super::super::{AichatClient, model::MODEL_FIXTURE, store::RunSpec, wechat_tools::Task};
+    use super::super::{model::MODEL_FIXTURE, store::RunSpec, wechat_tools::Task, AichatClient};
     let f = Fixture::new();
     {
         let mut m = f.mock.lock().unwrap();
@@ -18,23 +18,21 @@ async fn manual_wechat_model_tools_reach_only_the_authorized_conversation() {
         m.snapshot["rows"][0]["name"] = json!("SZ-合成联系人");
     }
     f.connect().await;
-    assert!(
-        f.service
-            .read_chat("owner", "persona", "合成联系人")
-            .await
-            .is_err()
-    );
+    assert!(f
+        .service
+        .read_chat("owner", "persona", "合成联系人")
+        .await
+        .is_err());
     let state = f
         .action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
         .await
         .unwrap();
     assert_eq!(state["windowsChatReadGranted"], true);
-    assert!(
-        f.service
-            .read_chat("owner", "another", "合成联系人")
-            .await
-            .is_err()
-    );
+    assert!(f
+        .service
+        .read_chat("owner", "another", "合成联系人")
+        .await
+        .is_err());
     for (text, expected) in [
         (
             "发消息给微信联系人sz-合成联系人说 第二大脑可以用微信了",
@@ -96,12 +94,11 @@ async fn manual_wechat_model_tools_reach_only_the_authorized_conversation() {
     }
     f.mock.lock().unwrap().receipt =
         Some(json!({"verified":true,"recipient":"其他会话","messages":[{"text":"不应返回"}]}));
-    assert!(
-        f.service
-            .read_chat("owner", "persona", "合成联系人")
-            .await
-            .is_err()
-    );
+    assert!(f
+        .service
+        .read_chat("owner", "persona", "合成联系人")
+        .await
+        .is_err());
 }
 
 struct Mock {
@@ -247,15 +244,14 @@ async fn negotiates_native_grants_without_offering_web_login_or_leaking_window_i
             .await
             .unwrap();
         assert_eq!(view["windowsSendMode"], "confirm");
-        assert!(
-            f.mock
-                .lock()
-                .unwrap()
-                .calls
-                .iter()
-                .filter(|p| p["action"] == "select")
-                .all(|p| p["offerSessionSend"] == false && p["window"].is_null())
-        );
+        assert!(f
+            .mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|p| p["action"] == "select")
+            .all(|p| p["offerSessionSend"] == false && p["window"].is_null()));
     }
     let view = f.connect().await;
     assert_eq!(view["rows"][0]["name"], "合成会话");
@@ -272,12 +268,11 @@ async fn negotiates_native_grants_without_offering_web_login_or_leaking_window_i
             "unbind",
             "revoke-windows-send",
         ] {
-            assert!(
-                f.service
-                    .request(owner, id, &json!({"action":action}), || true)
-                    .await
-                    .is_err()
-            );
+            assert!(f
+                .service
+                .request(owner, id, &json!({"action":action}), || true)
+                .await
+                .is_err());
         }
         assert!(f.service.send(owner, id, "x", "y", true).await.is_err());
         f.service.remove(owner, id);
@@ -431,14 +426,13 @@ async fn removal_and_unbind_during_first_selection_cannot_resurrect_a_deleted_bi
         assert!(resume.send(()).is_err());
         assert_eq!(f.service.view("owner", "persona")["status"], "未绑定");
     }
-    assert!(
-        !f.mock
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .any(|p| p["action"] == "read")
-    );
+    assert!(!f
+        .mock
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|p| p["action"] == "read"));
 }
 
 #[tokio::test]
@@ -467,7 +461,7 @@ async fn existing_node_file_is_opaque_and_never_changed_or_used_to_restore_a_gra
 
 #[tokio::test]
 async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
-    use super::super::{AichatClient, model::MODEL_FIXTURE, store::RunSpec, wechat_tools::Task};
+    use super::super::{model::MODEL_FIXTURE, store::RunSpec, wechat_tools::Task, AichatClient};
     let f = Fixture::new();
     f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
     f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
@@ -549,11 +543,9 @@ async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
         .filter(|call| call["action"] == "send")
         .collect();
     assert_eq!(sends.len(), 4);
-    assert!(
-        sends
-            .iter()
-            .all(|send| send["window"]["sendMode"] == "session")
-    );
+    assert!(sends
+        .iter()
+        .all(|send| send["window"]["sendMode"] == "session"));
     assert_eq!(sends[1]["text"], "开会的内容是智能体大赛");
     assert_eq!(sends[3]["recipient"], "Alex Chen");
 }
@@ -570,25 +562,23 @@ async fn auto_reply_settings_belong_to_the_authorized_binding() {
         f.service.view("owner", "persona")["autoReply"]["enabled"],
         false
     );
-    assert!(
-        f.service
-            .request("owner", "another", &action, || true)
-            .await
-            .is_err()
-    );
+    assert!(f
+        .service
+        .request("owner", "another", &action, || true)
+        .await
+        .is_err());
     let configured = f.action(action).await.unwrap();
     assert_eq!(configured["autoReply"]["contacts"], json!(["小陈"]));
     assert_eq!(configured["autoReply"]["groups"], json!(["项目讨论群"]));
     let checked = f.action(json!({"action":"check-windows"})).await.unwrap();
     assert_eq!(checked["autoReply"], configured["autoReply"]);
     assert!(f.service.view("owner", "another")["autoReply"].is_null());
-    assert!(
-        f.action(json!({"action":"set-auto-reply","settings":{
+    assert!(f
+        .action(json!({"action":"set-auto-reply","settings":{
             "enabled":true,"contacts":[],"groups":[]
         }}))
         .await
-        .is_err()
-    );
+        .is_err());
     f.connect().await;
     assert_eq!(
         f.service.view("owner", "persona")["autoReply"]["enabled"],
@@ -613,17 +603,15 @@ async fn auto_reply_check_requires_read_grant_and_exact_configured_session() {
         .await
         .unwrap();
     f.action(configure).await.unwrap();
-    assert!(
-        f.action(json!({"action":"check-auto-reply","recipient":"小"}))
-            .await
-            .is_err()
-    );
-    assert!(
-        f.service
-            .request("owner", "another", &check, || true)
-            .await
-            .is_err()
-    );
+    assert!(f
+        .action(json!({"action":"check-auto-reply","recipient":"小"}))
+        .await
+        .is_err());
+    assert!(f
+        .service
+        .request("owner", "another", &check, || true)
+        .await
+        .is_err());
     assert_eq!(
         f.action(check.clone()).await.unwrap(),
         json!({"verified":true,"visibleCount":1,"newIncomingCount":0,"baselineCreated":true,"draftAvailable":false})
@@ -639,27 +627,24 @@ async fn auto_reply_check_requires_read_grant_and_exact_configured_session() {
     assert_eq!(appended["newIncomingCount"], 1);
     assert_eq!(appended["draftAvailable"], true);
     assert!(f.service.background_targets().is_none());
-    assert!(
-        f.service
-            .draft_inputs("owner", "persona", "小陈", true)
-            .is_err()
-    );
+    assert!(f
+        .service
+        .draft_inputs("owner", "persona", "小陈", true)
+        .is_err());
     assert_eq!(
         f.service
             .draft_inputs("owner", "persona", "小陈", false)
             .unwrap(),
         ("新问题".into(), vec!["公开资料".into()])
     );
-    assert!(
-        f.service
-            .draft_inputs("owner", "another", "小陈", false)
-            .is_err()
-    );
-    assert!(
-        f.service
-            .draft_inputs("owner", "persona", "其他人", false)
-            .is_err()
-    );
+    assert!(f
+        .service
+        .draft_inputs("owner", "another", "小陈", false)
+        .is_err());
+    assert!(f
+        .service
+        .draft_inputs("owner", "persona", "其他人", false)
+        .is_err());
     assert_eq!(
         f.action(check.clone()).await.unwrap()["newIncomingCount"],
         0
@@ -705,36 +690,32 @@ async fn automatic_reply_requires_enabled_session_and_consumes_the_question_once
         .service
         .draft_inputs("owner", "persona", "小陈", true)
         .unwrap();
-    assert!(
-        !f.service
-            .send_background_reply("owner", "persona", "其他联系人", &ticket, "模拟回复")
-            .await
-            .unwrap()
-    );
-    assert!(
-        f.service
-            .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
-            .await
-            .unwrap()
-    );
-    assert!(
-        !f.service
-            .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
-            .await
-            .unwrap()
-    );
+    assert!(!f
+        .service
+        .send_background_reply("owner", "persona", "其他联系人", &ticket, "模拟回复")
+        .await
+        .unwrap());
+    assert!(f
+        .service
+        .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
+        .await
+        .unwrap());
+    assert!(!f
+        .service
+        .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
+        .await
+        .unwrap());
     assert_eq!(
         f.service.view("owner", "persona")["autoReply"]["backgroundSend"],
         true
     );
     f.action(settings(false)).await.unwrap();
     f.action(review).await.unwrap();
-    assert!(
-        !f.service
-            .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
-            .await
-            .unwrap()
-    );
+    assert!(!f
+        .service
+        .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
+        .await
+        .unwrap());
     assert_eq!(
         f.service.view("owner", "persona")["autoReply"]["backgroundSend"],
         false
@@ -746,12 +727,11 @@ async fn automatic_reply_requires_enabled_session_and_consumes_the_question_once
         "verified":true,"recipient":"小陈","transcriptId":[1],
         "bubbleIds":[[9]],"directions":["incoming"],"questions":["旧问题"]
     }));
-    assert!(
-        !f.service
-            .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
-            .await
-            .unwrap()
-    );
+    assert!(!f
+        .service
+        .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
+        .await
+        .unwrap());
     assert_eq!(
         f.mock
             .lock()
@@ -767,18 +747,16 @@ async fn automatic_reply_requires_enabled_session_and_consumes_the_question_once
     f.mock.lock().unwrap().receipt = None;
     f.action(review).await.unwrap();
     f.mock.lock().unwrap().send_receipt = Some(json!({"verified":false}));
-    assert!(
-        f.service
-            .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
-            .await
-            .is_err()
-    );
-    assert!(
-        !f.service
-            .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
-            .await
-            .unwrap()
-    );
+    assert!(f
+        .service
+        .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
+        .await
+        .is_err());
+    assert!(!f
+        .service
+        .send_background_reply("owner", "persona", "小陈", &ticket, "模拟回复")
+        .await
+        .unwrap());
     let mock = f.mock.lock().unwrap();
     let sent: Vec<_> = mock
         .calls
@@ -990,8 +968,7 @@ async fn open_group_uses_new_incoming_native_mention_without_unread_badge() {
             )
             .await
     );
-    let unexpected =
-        |_| async { panic!("Repeated messages must be ignored") };
+    let unexpected = |_| async { panic!("Repeated messages must be ignored") };
     for (id, question) in [(2, "@其他人\u{2005}问题"), (3, "新问题 @我的昵称\u{2005}")]
     {
         snapshot["bubbleIds"]
@@ -1052,14 +1029,13 @@ async fn open_group_uses_new_incoming_native_mention_without_unread_badge() {
             .background_tick("owner", "persona", "群", || true, unexpected)
             .await
     );
-    assert!(
-        !f.mock
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .any(|p| p["action"] == "open-group-chat")
-    );
+    assert!(!f
+        .mock
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|p| p["action"] == "open-group-chat"));
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -1134,8 +1110,11 @@ async fn group_background_reply_answers_mention_already_visible_when_rules_are_s
     }}))
     .await
     .unwrap();
-    assert!(f.service.view("owner", "persona")["backgroundDrafts"].get("测试群").is_none());
-    f.mock.lock().unwrap().send_receipt = Some(json!({"verified":true,"recipient":"测试群","text":"星期二"}));
+    assert!(f.service.view("owner", "persona")["backgroundDrafts"]
+        .get("测试群")
+        .is_none());
+    f.mock.lock().unwrap().send_receipt =
+        Some(json!({"verified":true,"recipient":"测试群","text":"星期二"}));
     assert!(
         f.service
             .background_tick(

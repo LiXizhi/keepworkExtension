@@ -1,8 +1,8 @@
 //! A native window grant is local to one owner/persona and one daemon lifetime.
-use super::{PersonaError, util::now_ms, wechat_native};
+use super::{util::now_ms, wechat_native, PersonaError};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::oneshot;
@@ -135,8 +135,6 @@ impl AutoReplySettings {
         Ok(settings)
     }
 }
-
-
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -924,11 +922,7 @@ impl PersonaWechat {
             return (None, None);
         };
         (
-            binding
-                .auto_reply
-                .group_nicknames
-                .get(recipient)
-                .cloned(),
+            binding.auto_reply.group_nicknames.get(recipient).cloned(),
             binding.group_previews.get(recipient).cloned(),
         )
     }
@@ -1114,9 +1108,9 @@ impl PersonaWechat {
                                 // An unread @ already on screen is still a question.
                                 // Do not snapshot or baseline it, or the first tick skips it.
                                 let unread_mention = notice["mentionPreview"].is_string()
-                                    || notice["groupMentionBadge"].as_u64().is_some_and(|count| {
-                                        (1..=20).contains(&count)
-                                    });
+                                    || notice["groupMentionBadge"]
+                                        .as_u64()
+                                        .is_some_and(|count| (1..=20).contains(&count));
                                 if unread_mention {
                                     continue;
                                 }

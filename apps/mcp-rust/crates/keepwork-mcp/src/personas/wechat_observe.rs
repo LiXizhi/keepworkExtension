@@ -1,6 +1,6 @@
 //! Read-only structural snapshot of an already open, authorized WeChat conversation.
 use super::PersonaError;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::*,
@@ -434,7 +434,10 @@ mod tests {
             Some("方块怎么放置？\u{2005}@独角戏")
         );
         assert_eq!(
-            mention_preview("测试\nSZ-罗锡林: 方块怎么放置？\u{2005}@独角戏\n22:01", "测试"),
+            mention_preview(
+                "测试\nSZ-罗锡林: 方块怎么放置？\u{2005}@独角戏\n22:01",
+                "测试"
+            ),
             None
         );
     }
