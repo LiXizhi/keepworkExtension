@@ -332,7 +332,9 @@ struct Binding {
     group_notice_baselines: std::collections::HashMap<String, GroupNoticeBaseline>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     group_return_targets: std::collections::HashMap<String, String>,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     hidden_window_title: Option<String>,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     hidden_read_at: Option<i64>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     background_drafts: std::collections::HashMap<String, Value>,
@@ -1678,7 +1680,9 @@ impl PersonaWechat {
             group_notice_baselines: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             group_return_targets: Default::default(),
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             hidden_window_title: None,
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             hidden_read_at: None,
             #[cfg(all(windows, not(target_vendor = "win7")))]
             background_drafts: Default::default(),
