@@ -41,6 +41,15 @@ pub(super) fn snapshot(input: &Value) -> Result<Value, PersonaError> {
         .ok_or_else(unavailable)
 }
 
+fn badge_on_row(row: RECT, badge: RECT) -> bool {
+    let mid_y = badge.top.saturating_add(badge.bottom) / 2;
+    let mid_x = badge.left.saturating_add(badge.right) / 2;
+    mid_y >= row.top
+        && mid_y < row.bottom
+        && mid_x >= row.left.saturating_sub(48)
+        && mid_x <= row.right
+}
+
 fn private_row(label: &str, recipient: &str) -> Option<Value> {
     let rest = label.strip_prefix(recipient)?;
     if !rest.starts_with(char::is_whitespace) {
@@ -92,6 +101,8 @@ unsafe fn read_private_state(
     let mut stack = vec![root];
     let mut rows = HashMap::new();
     let mut seen = HashSet::new();
+    let mut placed = Vec::new();
+    let mut badges = Vec::new();
     let mut opened = None;
     let mut count = 0;
     while let Some(e) = stack.pop() {
@@ -103,17 +114,29 @@ unsafe fn read_private_state(
         if e.CurrentProcessId()? as u64 != pid {
             continue;
         }
+        let class = e.CurrentClassName().unwrap_or_default().to_string();
+        if class == "mmui::XBadge" && e.CurrentIsOffscreen().is_ok_and(|value| !value.as_bool()) {
+            if let Ok(rect) = e.CurrentBoundingRectangle() {
+                badges.push(rect);
+            }
+        }
         if let Some(name) = id.strip_prefix("session_item_") {
-            if targets.contains(name)
-                && !e.CurrentIsOffscreen()?.as_bool()
+            if !e.CurrentIsOffscreen()?.as_bool()
                 && e.CurrentControlType()? == UIA_ListItemControlTypeId
             {
-                if seen.insert(name.to_owned()) {
-                    if let Some(row) = private_row(&e.CurrentName()?.to_string(), name) {
-                        rows.insert(name.to_owned(), row);
+                let rect = e.CurrentBoundingRectangle().ok();
+                if let Some(rect) = rect {
+                    placed.push((rect.top, name.to_owned(), rect));
+                }
+                if targets.contains(name) {
+                    if seen.insert(name.to_owned()) {
+                        if let Some(row) = private_row(&e.CurrentName()?.to_string(), name) {
+                            rows.insert(name.to_owned(), row);
+                        }
+                    } else {
+                        rows.remove(name);
+                        placed.retain(|(_, item, _)| item != name);
                     }
-                } else {
-                    rows.remove(name);
                 }
             }
             continue;
@@ -134,6 +157,18 @@ unsafe fn read_private_state(
         while let Ok(el) = child {
             child = walker.GetNextSiblingElement(&el);
             stack.push(el);
+        }
+    }
+    placed.sort_by_key(|(top, _, _)| *top);
+    for (index, (_, name, rect)) in placed.iter().enumerate() {
+        let Some(row) = rows.get_mut(name) else {
+            continue;
+        };
+        if index < 4 {
+            row["nearTop"] = json!(true);
+        }
+        if badges.iter().any(|badge| badge_on_row(*rect, *badge)) {
+            row["unread"] = json!(true);
         }
     }
     let opened = opened.filter(|name| targets.contains(name.as_str()));
@@ -682,6 +717,15 @@ fn wechat_private_row_reads_plain_and_unread_previews_for_exact_contact() {
         );
     }
     assert!(private_row("合成乙副本\n最新消息", "合成乙").is_none());
+}
+
+#[test]
+fn wechat_private_badge_can_sit_just_left_of_the_session_row() {
+    let row = RECT { left: 1041, top: 841, right: 1281, bottom: 906 };
+    let badge = RECT { left: 1014, top: 860, right: 1031, bottom: 877 };
+    assert!(badge_on_row(row, badge));
+    let other = RECT { left: 1041, top: 451, right: 1281, bottom: 516 };
+    assert!(!badge_on_row(other, badge));
 }
 
 // Opt-in diagnostic; no activation, clicking, generation or sending.

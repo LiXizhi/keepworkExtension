@@ -2,16 +2,43 @@ use super::*;
 use std::collections::HashMap;
 
 #[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Row {
     preview: String,
     unread: bool,
+    /// The row is among the first visible session cells. WeChat moves a new
+    /// private message there; a red dot is not written into the cell name.
+    #[serde(default)]
+    near_top: bool,
 }
 impl Row {
-    fn fresh(&self, previous: Option<&Self>) -> bool {
-        previous.map_or(self.unread, |old| {
-            old.preview != self.preview || (!old.unread && self.unread)
-        })
+    fn fresh(&self, previous: Option<&Self>, scanned: bool) -> bool {
+        match previous {
+            Some(old) => old.preview != self.preview || (!old.unread && self.unread),
+            // A first scan must not replay history. After that, a configured
+            // contact newly bumped to the top is a message, even without [N条].
+            None => self.unread || (scanned && self.near_top),
+        }
     }
+}
+
+pub(super) fn preview_matches(preview: &str, bubble: &str) -> bool {
+    let norm = |text: &str| {
+        text.trim()
+            .chars()
+            .map(|ch| if ch == '\u{2005}' { ' ' } else { ch })
+            .collect::<String>()
+    };
+    let preview = norm(preview);
+    let bubble = norm(bubble);
+    if preview.is_empty() || bubble.is_empty() {
+        return false;
+    }
+    if preview == bubble {
+        return true;
+    }
+    let cut = preview.trim_end_matches(['…', '.']);
+    cut.chars().count() >= 4 && bubble.starts_with(cut)
 }
 
 fn row(state: &Value, name: &str) -> Option<Row> {
@@ -83,6 +110,20 @@ impl PersonaWechat {
         if v["verified"] != true {
             return Ok(false);
         }
+        let scanned = self
+            .lock()
+            .binding
+            .as_ref()
+            .filter(|b| b.belongs_to(owner, id))
+            .is_some_and(|b| b.private_scanned);
+        if let Some(b) = self
+            .lock()
+            .binding
+            .as_mut()
+            .filter(|b| b.belongs_to(owner, id))
+        {
+            b.private_scanned = true;
+        }
         let opened = v["opened"] == name;
         let r = row(&v, name);
         let fresh = {
@@ -91,7 +132,7 @@ impl PersonaWechat {
                 return Ok(false);
             };
             r.as_ref()
-                .is_some_and(|r| r.fresh(b.private_rows.get(name)))
+                .is_some_and(|r| r.fresh(b.private_rows.get(name), scanned))
         };
         let raw = if opened {
             v["snapshot"].clone()
@@ -164,7 +205,8 @@ impl PersonaWechat {
             .map(|r| r.preview.as_str())
             .or_else(|| b.private_pending.get(name).map(String::as_str));
         let latest_text = s.questions[i].as_deref();
-        let matches_notice = expected.is_some_and(|p| Some(p) == latest_text.map(str::trim));
+        let matches_notice =
+            expected.is_some_and(|p| latest_text.is_some_and(|text| preview_matches(p, text)));
         let ordinary_incoming = !b.private_pending.contains_key(name)
             && s.new_incoming(previous).is_some_and(|ids| ids.contains(&i));
         let question = latest_text

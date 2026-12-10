@@ -327,6 +327,8 @@ struct Binding {
     #[cfg(all(windows, not(target_vendor = "win7")))]
     private_pending: std::collections::HashMap<String, String>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
+    private_scanned: bool,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     group_previews: std::collections::HashMap<String, String>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     group_notice_baselines: std::collections::HashMap<String, GroupNoticeBaseline>,
@@ -1439,10 +1441,13 @@ impl PersonaWechat {
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 let mut private_rows = std::collections::HashMap::new();
                 #[cfg(all(windows, not(target_vendor = "win7")))]
+                let mut private_scanned = false;
+                #[cfg(all(windows, not(target_vendor = "win7")))]
                 if let Some((operation, window)) = baseline_operation.as_mut() {
                     if !settings.contacts.is_empty() {
                         // Seed all visible private rows at save time without switching chats.
                         if let Ok(v) = operation.call(json!({"action":"observe-private-state","window":window,"contacts":settings.contacts}), CHANGED).await {
+                            private_scanned = v["verified"] == true;
                             private::seed(&v, &settings.contacts, &mut private_rows, &mut open_snapshots);
                         }
                     }
@@ -1543,6 +1548,7 @@ impl PersonaWechat {
                     binding.auto_reply_snapshots = open_snapshots;
                     binding.private_rows = private_rows;
                     binding.private_pending.clear();
+                    binding.private_scanned = private_scanned;
                     binding.reply_questions.clear();
                     binding.group_previews.clear();
                     binding.background_drafts.clear();
@@ -1674,6 +1680,8 @@ impl PersonaWechat {
             private_rows: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             private_pending: Default::default(),
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            private_scanned: false,
             #[cfg(all(windows, not(target_vendor = "win7")))]
             group_previews: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
