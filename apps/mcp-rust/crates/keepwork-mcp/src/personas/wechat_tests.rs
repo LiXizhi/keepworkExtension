@@ -1814,3 +1814,80 @@ async fn wechat_private_unread_requires_latest_verified_incoming_text() {
             .any(|p| p["action"] == "send"));
     }
 }
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn wechat_private_contact_bumped_to_the_top_is_not_swallowed_as_history() {
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+        .await
+        .unwrap();
+    let transcript = |name: &str, text: &str| json!({"verified":true,"recipient":name,"transcriptId":[1],"bubbleIds":[[1]],"directions":["incoming"],"questions":[text],"isGroup":false});
+    f.mock.lock().unwrap().private_state = Some(json!({
+        "verified": true,
+        "opened": "甲",
+        "rows": {"甲": {"preview": "旧甲", "unread": false, "nearTop": true}},
+        "snapshot": transcript("甲", "旧甲")
+    }));
+    f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":["甲","乙"],"groups":[],"knowledge":["public"],"backgroundDrafts":true,"backgroundSend":true}})).await.unwrap();
+    let never = |_| async { panic!("a lower or already seen private row must not generate") };
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "乙", || true, never)
+            .await
+    );
+
+    let snap = transcript("乙", "新问题");
+    {
+        let mut m = f.mock.lock().unwrap();
+        m.private_state = Some(json!({
+            "verified": true,
+            "opened": null,
+            "rows": {"乙": {"preview": "新问题", "unread": false, "nearTop": true}}
+        }));
+        m.receipt = Some(snap);
+        m.send_receipt = Some(json!({"verified":true,"recipient":"乙","text":"答乙"}));
+    }
+    assert!(
+        f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "乙",
+                || true,
+                |q| async move {
+                    assert_eq!(q, "新问题");
+                    Ok(json!({"status":"draft","text":"答乙"}))
+                }
+            )
+            .await
+    );
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn wechat_private_contact_revealed_below_the_top_is_not_replayed() {
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1}))
+        .await
+        .unwrap();
+    f.mock.lock().unwrap().private_state = Some(json!({
+        "verified": true,
+        "opened": null,
+        "rows": {"甲": {"preview": "旧甲", "unread": false, "nearTop": true}}
+    }));
+    f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":["甲","乙"],"groups":[],"knowledge":["public"],"backgroundDrafts":true}})).await.unwrap();
+    f.mock.lock().unwrap().private_state = Some(json!({
+        "verified": true,
+        "opened": null,
+        "rows": {"乙": {"preview": "旧乙", "unread": false, "nearTop": false}}
+    }));
+    let never = |_| async { panic!("scrolling an old private row into view must not generate") };
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "乙", || true, never)
+            .await
+    );
+}
