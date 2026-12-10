@@ -84,3 +84,24 @@ test("silent fallback handles missing or stalled engines, and cancel releases a 
   assert.equal(p.speech.paused, false);
   assert.deepEqual(p.ended, [false]);
 });
+
+test("speech boundaries report offsets across utterances and ignore old or paused events", () => {
+  const p = playback();
+  const progress = [];
+  const text = "这是课堂讲解。".repeat(25);
+  const speech = p.api.startPetNarration(text, () => {}, value => progress.push(value.offset));
+  const first = p.spoken[0];
+  first.onstart();
+  first.onboundary({ charIndex: 4 });
+  speech.pause();
+  first.onboundary({ charIndex: 9 });
+  speech.resume();
+  first.onend();
+  const second = p.spoken[1];
+  second.onstart();
+  first.onboundary({ charIndex: 12 });
+  const late = second.onboundary;
+  speech.cancel();
+  late({ charIndex: 3 });
+  assert.deepEqual(progress, [0, 4, first.text.length]);
+});

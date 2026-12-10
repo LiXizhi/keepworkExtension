@@ -193,6 +193,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     petReplyPresentationVersion: 1,
     iframePetSendVersion: 1,
     petStreamingSpeechVersion: 1,
+    petSpeechProgressVersion: 1,
     ...(["darwin", "win32"].includes(bootstrap.platform) ? {{ remoteNarrationPauseVersion: 1 }} : {{}}),
     petDictationAudioVersion: 1,
     petVoiceAudioVersion: 1,

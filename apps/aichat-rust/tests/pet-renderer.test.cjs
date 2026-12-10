@@ -7,7 +7,7 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(process.env.AICHAT_PET_RENDERER_BASELINE || path.join(__dirname, "../src/pet.ts"), "utf8");
 const javascript = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
 }).outputText;
 const settle = async () => {
   for (let i = 0; i < 4; i++) await new Promise(setImmediate);
@@ -71,6 +71,7 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "" } =
     hidden: false,
     visibilityState: "visible",
     querySelectorAll: () => [],
+    createTreeWalker: () => ({ nextNode: () => null }),
     addEventListener(type, callback) { addListener(documentListeners, type, callback); },
     body: { style: { setProperty() {} }, classList: {
       add(...names) { for (const name of names) bodyClasses.add(name); },
@@ -81,6 +82,11 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "" } =
         const listeners = new Map();
         const classes = new Set();
         elements.set(id, {
+          get innerHTML() { return this.html || ""; },
+          set innerHTML(html) {
+            this.html = html;
+            this.textContent = html.replace(/<[^>]+>/g, "").trimEnd();
+          },
           id, style: {}, dataset: {}, children: [], value: "", textContent: "", disabled: false,
           hidden: ["remote-voice-indicator", "remote-voice-preview"].includes(id) || (surfaceIds.includes(id) && id !== "pet"),
           rect: { left: 0, top: 0, width: 0, height: 0, ...defaultRects[id] },
@@ -162,6 +168,7 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "" } =
         async invoke(command, args) { nativeCalls.push({ command, args: JSON.parse(JSON.stringify(args)) }); },
       };
       if (name === "./petAudio") return { installPetAudioCapture() {} };
+      if (name === "markdown-it") return require(name);
       if (!name.startsWith("./")) return {};
       if (!modules.has(name)) {
         const moduleSource = fs.readFileSync(path.join(__dirname, "../src", name + ".ts"), "utf8");
@@ -175,7 +182,7 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "" } =
       return modules.get(name);
     },
     window, setTimeout, clearTimeout, Date, ...speech?.browser,
-    document,
+    document, NodeFilter: { SHOW_TEXT: 4 },
     performance: { now: () => performance.now() + elapsed },
     ResizeObserver,
     getComputedStyle: element => ({ display: visible(element) ? "block" : "none", visibility: "visible" }),
@@ -417,7 +424,7 @@ test("iframe handoff sends the draft once and shows the prompt with its matching
   assert.equal(pet.element("reply").textContent, "This slide introduces the lesson.");
 });
 
-test("pet reply narrates matched final prose once, pauses and resumes on click, and dismisses at speech end", async t => {
+test("pet reply renders Markdown, narrates once, and stays visible after speech ends", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const speech = speechBrowser();
   speech.browser.getSelection = () => ({ toString: () => "Selected text" });
@@ -425,9 +432,14 @@ test("pet reply narrates matched final prose once, pauses and resumes on click, 
   await beginPetTurn(pet);
   pet.publish({ busy: true, reply: { text: "Partial response", requestId: "pet-turn-1" } });
   assert.equal(speech.utterances.length, 0, "old, reasoning, and partial replies must stay silent");
-  const final = finalPetReply("Hello! ![diagram](https://example.test/chart.png)", { speechText: "Hello!" });
+  const final = finalPetReply("这页用**小圆片**。\n\n- 12 个\n- [说明](https://example.test) ![图](https://example.test/chart.png) <img src=x>", { speechText: "Hello!" });
   pet.publish(final);
   await settle();
+  const html = pet.element("reply").innerHTML;
+  assert.match(html, /这页用<strong>小圆片<\/strong>。/);
+  assert.match(html, /<li>12 个<\/li>/);
+  assert.match(html, /说明 图 &lt;img src=x&gt;/);
+  assert.doesNotMatch(html, /<(?:a|img)\b/);
   assert.deepEqual(speech.utterances.map(u => u.text), ["Hello!"]);
   assert.equal(pet.element("bubble").hidden, false);
   assert.equal(pet.element("bubble").classList.contains("thinking"), false);
@@ -442,13 +454,16 @@ test("pet reply narrates matched final prose once, pauses and resumes on click, 
   assert.equal(pet.calls.some(call => call.name === "open"), false);
   speech.finish();
   await settle();
-  assert.equal(pet.element("bubble").hidden, true);
+  t.mock.timers.tick(60_000);
+  assert.equal(pet.element("bubble").hidden, false);
+  assert.equal(pet.element("reply").innerHTML, html);
+  assert.equal(pet.element("reply").classList.contains("speech-control"), false);
   pet.publish(final);
-  assert.equal(pet.element("bubble").hidden, true, "an identical later snapshot cannot resurrect a finished reply");
+  assert.equal(pet.element("bubble").hidden, false);
   assert.equal(speech.utterances.length, 1);
 });
 
-test("main chat thinking clears on streamed prose and the bubble expires after settlement", async t => {
+test("main chat thinking clears on streamed prose and the answer remains after settlement", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const speech = speechBrowser();
   const pet = await renderer(petTurn({ expanded: false, draft: "" }), { speech });
@@ -464,7 +479,7 @@ test("main chat thinking clears on streamed prose and the bubble expires after s
   assert.equal(pet.element("thinking").hidden, true);
   assert.equal(pet.element("bubble").hidden, false);
   t.mock.timers.tick(15_000);
-  assert.equal(pet.element("bubble").hidden, true);
+  assert.equal(pet.element("bubble").hidden, false);
   assert.equal(speech.utterances.length, 0);
 });
 
@@ -489,7 +504,8 @@ test("clicking the reply or its bubble controls narration owned by the main chat
   assert.equal(speech.utterances.length, 0);
   pet.publish({ remoteNarrationToken: null });
   t.mock.timers.tick(15_000);
-  assert.equal(bubble.hidden, true);
+  assert.equal(bubble.hidden, false);
+  assert.equal(pet.element("reply").classList.contains("speech-control"), false);
 });
 
 test("thinking clears when a main chat stops or repeats a recently displayed reply", async () => {
@@ -507,7 +523,7 @@ test("thinking clears when a main chat stops or repeats a recently displayed rep
   assert.equal(pet.element("bubble").hidden, true);
 });
 
-test("pet reply expiry clears the bubble even when the answer offers quick replies", async t => {
+test("silent pet replies stay visible until the composer opens", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   async function timedReply(text, options = []) {
     const pet = await renderer(petTurn());
@@ -519,20 +535,11 @@ test("pet reply expiry clears the bubble even when the answer offers quick repli
   }
   const short = await timedReply("Yes.");
   const long = await timedReply("A longer answer for the reader to finish. ".repeat(12), [{ text: "Continue" }]);
-  let shortExpiry;
-  let longExpiry;
-  for (let seconds = 1; seconds <= 20; seconds++) {
-    t.mock.timers.tick(1000);
-    await settle();
-    if (shortExpiry === undefined && short.element("bubble").hidden) shortExpiry = seconds;
-    if (longExpiry === undefined && long.element("reply").hidden) longExpiry = seconds;
-  }
-  assert.ok(shortExpiry >= 2 && shortExpiry < longExpiry && longExpiry <= 20,
-    `expected short then long expiry, got ${shortExpiry}s and ${longExpiry}s`);
-  assert.equal(long.element("bubble").hidden, true);
-  await long.flushLayout();
-  assert.deepEqual(surfaceIds(long), []);
+  t.mock.timers.tick(20_000);
+  assert.equal(short.element("bubble").hidden, false);
+  assert.equal(long.element("bubble").hidden, false);
   long.publish({ expanded: true });
+  assert.equal(long.element("bubble").hidden, true);
   assert.equal(long.element("options").children[0].disabled, false);
 });
 
@@ -592,7 +599,7 @@ for (const elapsed of [0, 180_001]) {
   });
 }
 
-test("pet reply shows untagged coalesced or external answers silently without reviving expired text", async t => {
+test("pet reply shows untagged coalesced or external answers silently without reviving superseded text", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const speech = speechBrowser();
   const initial = snapshot({ ready: true, draft: "Hello", reply: { text: "Previous" } });
@@ -716,7 +723,8 @@ test("shared pet speech displays live prose before the final reply and controls 
   pet.publish({ ...finalPetReply(more), petSpeech: sharedSpeech("speaking", more) });
   assert.equal(pet.element("reply").hidden, false, "receiving the final text must keep ongoing playback visible");
   pet.publish({ petSpeech: sharedSpeech("ended", more) });
-  assert.equal(pet.element("bubble").hidden, true);
+  assert.equal(pet.element("bubble").hidden, false);
+  assert.equal(pet.element("reply").textContent, more);
   assert.deepEqual(system.utterances, [], "shared SDK speech must never be replayed through the system voice");
 });
 
@@ -786,18 +794,23 @@ test("shared pet speech binds pre-ack snapshots to the originating request and i
   assert.deepEqual(system.utterances, []);
 });
 
-test("shared pet speech stays dismissed when audio ends before the final snapshot or after hiding", async () => {
+test("shared pet speech keeps the final answer after audio ends and respects explicit dismissal", async () => {
   for (const finish of ["ended", "native-hide", "context-change"]) {
     const { pet, system } = await sharedPet();
     pet.publish({ busy: true, reply: null, petSpeech: sharedSpeech("speaking", "Audio first.") });
     assert.equal(pet.element("reply").hidden, false);
-    if (finish === "ended") pet.publish({ busy: true, petSpeech: sharedSpeech("ended", "Audio first.") });
+    if (finish === "ended") {
+      pet.publish({ busy: true, petSpeech: sharedSpeech("ended") });
+      assert.equal(pet.element("reply").textContent, "Audio first.");
+      assert.equal(pet.element("bubble").hidden, false);
+    }
     if (finish === "native-hide") pet.windowEvent("aichat:pet-hidden");
     if (finish === "context-change") pet.publish({ context: "session:next", busy: false, reply: null, petSpeech: null });
-    const oldTurn = { ...finalPetReply("Audio first."), petSpeech: sharedSpeech("ended", "Audio first.") };
+    const oldTurn = { ...finalPetReply("Audio first. **Complete answer.**"), petSpeech: sharedSpeech("ended", "Audio first.") };
     pet.publish(oldTurn);
     await settle();
-    assert.equal(pet.element("bubble").hidden, true, `late final after ${finish} revived the reply`);
+    assert.equal(pet.element("bubble").hidden, finish !== "ended");
+    if (finish === "ended") assert.match(pet.element("reply").innerHTML, /<strong>Complete answer\.<\/strong>/);
     assert.deepEqual(system.utterances, []);
   }
 });
@@ -821,7 +834,7 @@ test("shared pet speech cancels the original send if its acknowledgment arrives 
   assert.deepEqual(system.utterances, []);
 });
 
-test("shared pet speech falls back to timed text if the configured voice is unavailable", async t => {
+test("shared pet speech keeps text visible if the configured voice is unavailable", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const { pet, system } = await sharedPet();
   pet.publish({ busy: true, petSpeech: sharedSpeech("unavailable") });
@@ -830,7 +843,7 @@ test("shared pet speech falls back to timed text if the configured voice is unav
   assert.equal(pet.element("reply").hidden, false);
   assert.deepEqual(system.utterances, []);
   t.mock.timers.tick(16_000);
-  assert.equal(pet.element("bubble").hidden, true);
+  assert.equal(pet.element("bubble").hidden, false);
 });
 
 test("offline and legacy pet snapshots allow typing while remote actions stay unavailable", async () => {
@@ -1343,6 +1356,10 @@ test("remote OK sends a completed voice draft once without reopening the focused
   assert.equal(remoteEdit(pet, 31, "insert", "voice transcript"), true);
   ok();
   assert.equal(pet.calls.some(call => call.name === "send"), false);
+  assert.deepEqual(pet.calls.filter(call => call.name === "remote-voice-ok").map(call => call.args), [
+    { context: initial.context, eligible: true },
+  ]);
+  pet.setHidden(true);
   pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
   pet.element("open").focus();
   pet.windowEvent("aichat:remote-ok", {
@@ -1357,6 +1374,27 @@ test("remote OK sends a completed voice draft once without reopening the focused
     { name: "input", args: { context: initial.context, text: "voice transcript" } },
     { name: "send", args: { context: initial.context } },
   ]);
+  assert.deepEqual(pet.calls.filter(call => call.name === "remote-voice-ok").map(call => call.args), [
+    { context: initial.context, eligible: true },
+    { context: initial.context, eligible: false },
+  ]);
+});
+
+test("fullscreen presentation sends only a confirmed final voice draft into an empty composer", async () => {
+  for (const [draft, final, expected] of [["", true, 1], ["existing", true, 0], ["", false, 0]]) {
+    const initial = snapshot({ ready: true, expanded: true, draft });
+    const pet = await renderer(initial);
+    const input = pet.element("draft");
+    input.setRangeText = text => { input.value += text; };
+    assert.equal(remoteVoiceFocus(pet, { press: 31, snapshot: initial, background: true }), true);
+    assert.equal(remoteEdit(pet, 31, "insert", "voice transcript"), true);
+    if (final) pet.windowEvent("aichat:remote-voice-presentation-send", { detail: 31 });
+    assert.equal(pet.calls.filter(call => call.name === "send").length, 0);
+    pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
+    pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
+    await settle();
+    assert.equal(pet.calls.filter(call => call.name === "send").length, expected);
+  }
 });
 
 test("a visible background pet applies dictation to its draft selection and handles clear and submit", async () => {

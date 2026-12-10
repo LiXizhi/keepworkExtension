@@ -430,9 +430,33 @@ mod platform {
     }
 
     unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        thread_local! {
+            static PET_OK_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
         if code >= 0 && lparam != 0 {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
             if RESERVED.load(Ordering::Acquire) && kb.vkCode == VK_F5 as u32 {
+                return 1;
+            }
+            if MENU_GUARD.load(Ordering::Acquire)
+                && kb.vkCode == VK_RETURN as u32
+                && kb.flags & LLKHF_INJECTED == 0
+                && PET_OK_DOWN.with(|held| {
+                    use super::super::{buttons, home_windows};
+                    let release = kb.flags & LLKHF_UP != 0;
+                    let already_owned = held.get();
+                    let claim = !release
+                        && !buttons::directions::owns_background_remote()
+                        && GetAsyncKeyState(i32::from(VK_RETURN)) >= 0
+                        && home_windows::pet_owns_ok();
+                    // Windows can call the low-level hook before the Raw Input
+                    // observer sees the key. Reserve Return before delivery.
+                    // Only the selected remote's Raw Input can trigger send.
+                    let consume = already_owned || claim;
+                    held.set(consume && !release);
+                    consume
+                })
+            {
                 return 1;
             }
             let tv_scan = super::super::home_windows::is_tv_scan_code(

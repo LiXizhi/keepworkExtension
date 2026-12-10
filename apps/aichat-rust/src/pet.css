@@ -87,7 +87,12 @@ header { display: flex; align-items: center; justify-content: flex-end; }
 #bubble { position: relative; display: flex; flex-direction: column; min-height: 0; padding: 12px; border-radius: 18px; background: #f7fbf8fa; border: 1px solid #bed5c7; box-shadow: 0 3px 8px #0002; }
 #bubble::after { content: ""; position: absolute; right: 43px; bottom: -8px; width: 14px; height: 14px; transform: rotate(45deg); background: #f7fbf8; border-right: 1px solid #bed5c7; border-bottom: 1px solid #bed5c7; }
 #handoff-prompt { margin-bottom: 8px; padding: 6px 8px; border-radius: 8px; background: #d9eddf; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5em; overflow-y: auto; }
-#reply { min-height: 0; max-height: 200px; white-space: pre-wrap; overflow-y: auto; cursor: pointer; scrollbar-width: thin; }
+#reply { min-height: 0; max-height: 200px; overflow-wrap: anywhere; overflow-y: auto; overflow-anchor: none; cursor: pointer; scrollbar-width: thin; }
+#reply > :first-child { margin-top: 0; }
+#reply > :last-child { margin-bottom: 0; }
+#reply pre, #reply table { max-width: 100%; overflow-x: auto; }
+#reply table { display: block; border-collapse: collapse; }
+#reply :is(th, td) { border: 1px solid #bed5c7; padding: 2px 5px; }
 #reply.speech-control { user-select: none; }
 #reply:focus-visible { outline: 2px solid #3b875b; }
 #options { display: flex; flex-wrap: wrap; gap: 6px; max-height: 90px; overflow-y: auto; margin-top: 8px; }

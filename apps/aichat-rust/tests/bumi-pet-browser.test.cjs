@@ -38,6 +38,91 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
   t.after(() => browser.close());
   const dist = path.resolve(__dirname, "../dist");
 
+  await t.test("the reply follows playback across Markdown lines and resets for a new send", async t => {
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    t.after(() => page.close());
+    await page.route("https://pet.test/**", async route => {
+      const file = path.join(dist, new URL(route.request().url()).pathname);
+      const types = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
+      return route.fulfill({ contentType: types[path.extname(file)], body: await fs.readFile(file) });
+    });
+    await page.addInitScript(() => {
+      let publish;
+      let turn = 0;
+      let state = {
+        version: 1, context: "session:scroll", ready: true, expanded: true, draft: "Question",
+        petLeft: 880, petTop: 400, petPixels: 112, petReplyPresentationVersion: 1, petStreamingSpeechVersion: 1,
+      };
+      window.publishPet = patch => { state = { ...state, ...patch }; publish(state); };
+      window.utterances = [];
+      Object.defineProperty(window, "speechSynthesis", { value: {
+        getVoices: () => [], speak: utterance => window.utterances.push(utterance), cancel() {},
+      } });
+      window.desktopPet = {
+        subscribe(callback) { publish = callback; },
+        async action(name) {
+          if (name === "state") return state;
+          if (name === "send") {
+            state = { ...state, expanded: false, draft: "", busy: true, reply: null, petSpeech: null,
+              sentRequestId: "turn-" + ++turn };
+            return state;
+          }
+        },
+      };
+    });
+    await page.goto("https://pet.test/pet.html");
+    const send = page.locator("#send");
+    const reply = page.locator("#reply");
+    await send.click();
+    const lines = Array.from({ length: 24 }, (_, index) => "第 " + (index + 1) + " 行课堂内容。");
+    const markdown = lines.map(line => "**" + line + "**").join("\n\n");
+    const spoken = lines.join("\n\n");
+    const progress = index => ({ offset: spoken.indexOf(lines[index]), text: lines[index] });
+    const publish = patch => page.evaluate(value => window.publishPet(value), patch);
+    const scrollTop = () => reply.evaluate(node => node.scrollTop);
+    await publish({ busy: false, reply: { text: markdown, requestId: "turn-1" },
+      petSpeech: { requestId: "turn-1", state: "speaking", text: spoken, progress: progress(0) } });
+    await reply.waitFor({ state: "visible" });
+    assert.equal(await scrollTop(), 0, "generated text must not move the card ahead of speech");
+    await publish({ petSpeech: { requestId: "turn-1", state: "speaking", progress: progress(15) } });
+    const scrolled = await scrollTop();
+    assert.ok(scrolled > 0);
+    assert.ok(await reply.evaluate((node, line) => {
+      const target = [...node.querySelectorAll("strong")].find(item => item.textContent === line).getBoundingClientRect();
+      const box = node.getBoundingClientRect();
+      return target.top >= box.top && target.bottom <= box.bottom;
+    }, lines[15]));
+    await publish({ petSpeech: { requestId: "turn-1", state: "paused", progress: progress(20) } });
+    assert.equal(await scrollTop(), scrolled);
+    await publish({ petSpeech: { requestId: "turn-1", state: "ended" } });
+    assert.equal(await scrollTop(), scrolled);
+    assert.equal(await reply.isVisible(), true);
+    await publish({ expanded: true, draft: "Next question" });
+    await send.click();
+    await publish({ busy: false, reply: { text: markdown, requestId: "turn-2" },
+      petSpeech: { requestId: "turn-1", state: "speaking", progress: progress(20) } });
+    await reply.waitFor({ state: "visible" });
+    assert.equal(await scrollTop(), 0, "a new send ignores progress from the old request");
+    await publish({ context: "session:new", reply: null, petSpeech: null });
+    assert.equal(await scrollTop(), 0);
+
+    await publish({ expanded: true, draft: "Local voice", petStreamingSpeechVersion: undefined });
+    await send.click();
+    await publish({ busy: false, reply: { text: markdown, speechText: spoken, requestId: "turn-3" } });
+    await reply.waitFor({ state: "visible" });
+    assert.equal(await scrollTop(), 0);
+    await page.evaluate(offset => {
+      let utterance = window.utterances.at(-1);
+      while (offset >= utterance.text.length) {
+        offset -= utterance.text.length;
+        utterance.onend();
+        utterance = window.utterances.at(-1);
+      }
+      utterance.onboundary({ charIndex: offset });
+    }, progress(15).offset);
+    assert.ok(await scrollTop() > 0, "local speech boundaries follow the rendered reply");
+  });
+
   await t.test("the desktop pet starts with Bumi video hidden and opens, resizes and releases it on request", async t => {
     const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
     t.after(() => page.close());

@@ -5,7 +5,7 @@ use super::buttons::{record_activity, ButtonStatus};
 use std::collections::{HashSet, VecDeque};
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,6 +42,8 @@ static KEY_HELD: [AtomicBool; VK_TABLE_LEN] = [const { AtomicBool::new(false) };
 static KEY_SUPPRESS_UNTIL_MS: [AtomicU64; VK_TABLE_LEN] =
     [const { AtomicU64::new(0) }; VK_TABLE_LEN];
 static RAW_TV_STAMP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PET_OK_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static MAIN_OK_WINDOW: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static RAW_KEY_WAIT_TEST: Mutex<Option<mpsc::SyncSender<()>>> = Mutex::new(None);
 #[cfg(test)]
@@ -49,6 +51,19 @@ static SUPPRESSION_TEST: Mutex<()> = Mutex::new(());
 
 pub(super) fn has_unique_remote() -> bool {
     UNIQUE_REMOTE.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_pet_voice_ok(pet: HWND, main: HWND) {
+    MAIN_OK_WINDOW.store(main as usize, Ordering::Release);
+    PET_OK_WINDOW.store(pet as usize, Ordering::Release);
+}
+
+pub(super) fn pet_owns_ok() -> bool {
+    let pet = PET_OK_WINDOW.load(Ordering::Acquire) as HWND;
+    !pet.is_null() && unsafe {
+        IsWindowVisible(pet) != 0 && IsIconic(pet) == 0
+            && GetForegroundWindow() as usize != MAIN_OK_WINDOW.load(Ordering::Acquire)
+    }
 }
 
 fn monotonic_ms() -> u64 {
@@ -137,7 +152,9 @@ fn record_remote_key(vk: u16, release: bool, stamp: u32) {
     }
     RAW_TV_STAMP[usize::from(release)].store(u64::from(stamp) + 1, Ordering::Release);
     #[cfg(feature = "tv-probe")]
-    eprintln!("TV RAW release={release} stamp={stamp}");
+    if vk == VK_OEM_3 {
+        eprintln!("TV RAW release={release} stamp={stamp}");
+    }
     if let Some(signal) = raw_input_signal() {
         unsafe { SetEvent(signal) };
     }

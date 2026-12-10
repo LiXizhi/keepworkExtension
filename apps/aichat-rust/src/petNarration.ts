@@ -34,7 +34,13 @@ interface Narration {
   cancel(): void;
 }
 
-export function startPetNarration(text: string, onEnd: (completed: boolean) => void): Narration | null {
+export interface PetSpeechProgress {
+  offset: number;
+  text: string;
+}
+
+export function startPetNarration(text: string, onEnd: (completed: boolean) => void,
+  onProgress?: (progress: PetSpeechProgress) => void): Narration | null {
   const synth = window.speechSynthesis;
   const Utterance = window.SpeechSynthesisUtterance;
   if (!text.trim() || !synth || !Utterance) return null;
@@ -42,7 +48,9 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
   // Keep each utterance short enough for system voices with length limits.
   // Prefer the last word or sentence boundary that fits; long unbroken text
   // still advances by whole Unicode code points.
-  const chunks = text.trim().match(/[\s\S]{1,179}(?:[\s。！？.!?]|$)|[\s\S]{1,180}/gu) || [];
+  const chunks = text.trim().match(onProgress
+    ? /[\s\S]{1,63}(?:[\s。！？.!?]|$)|[\s\S]{1,64}/gu
+    : /[\s\S]{1,179}(?:[\s。！？.!?]|$)|[\s\S]{1,180}/gu) || [];
   if (!chunks.length) return null;
   let language: string | undefined;
   if (/[\u3040-\u30ff]/.test(text)) language = "ja";
@@ -53,6 +61,7 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
   const voice = synth.getVoices().find(v => v.localService &&
     (language ? v.lang.startsWith(language) : v.default));
   let index = 0;
+  let offset = 0;
   let paused = false;
   let closed = false;
   let utterance: SpeechSynthesisUtterance | undefined;
@@ -62,8 +71,8 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
     if (closed) return;
     closed = true;
     window.clearTimeout(timer);
-    // Late events from cancelled speech must not dismiss a subsequent reply.
-    if (utterance) utterance.onstart = utterance.onend = utterance.onerror = null;
+    // Late events from cancelled speech must not affect a subsequent reply.
+    if (utterance) utterance.onstart = utterance.onend = utterance.onerror = utterance.onboundary = null;
     if (!completed) {
       synth.cancel();
       if (paused) synth.resume(); // Reset this pet WebView's speech queue for the next turn.
@@ -75,11 +84,23 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
     timer = window.setTimeout(() => finish(false), ms);
   }
   function next() {
-    const current = new Utterance(chunks[index++]);
+    const chunk = chunks[index++];
+    const start = offset;
+    offset += chunk.length;
+    const current = new Utterance(chunk);
     utterance = current;
     if (voice) current.voice = voice;
     if (language) current.lang = voice?.lang || language;
-    current.onstart = () => { if (!closed && !paused && utterance === current) watch(90000); };
+    const report = (charIndex: number) => {
+      if (!closed && !paused && utterance === current && charIndex >= 0 && charIndex < chunk.length) {
+        onProgress?.({ offset: start + charIndex, text: chunk.slice(charIndex) });
+      }
+    };
+    current.onstart = () => {
+      if (!closed && !paused && utterance === current) watch(90000);
+      report(0);
+    };
+    current.onboundary = event => report(event.charIndex);
     current.onerror = () => { if (utterance === current) finish(false); };
     current.onend = () => {
       if (closed || current !== utterance) return;

@@ -20,6 +20,7 @@ export interface DesktopCapabilities {
   readonly petApprovalRevealVersion?: 1;
   readonly petReplyPresentationVersion?: 1;
   readonly petStreamingSpeechVersion?: 1;
+  readonly petSpeechProgressVersion?: 1;
   readonly remoteNarrationPauseVersion?: 1;
   readonly remoteDialogueVersion?: 1;
   readonly remotePhoneVersion?: 1;

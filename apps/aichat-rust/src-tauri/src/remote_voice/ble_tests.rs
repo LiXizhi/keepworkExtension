@@ -308,6 +308,7 @@ async fn key_down_opens_one_stream_which_receives_all_pcm_and_finishes_only_on_r
         notify: Box::new(move |phase| {
             ui.lock().unwrap().push(match phase {
                 RecordingPhase::Recording => "record".into(),
+                RecordingPhase::FinalDraft => "final-draft".into(),
                 RecordingPhase::NoAudio => "no-audio".into(),
                 RecordingPhase::Preview(text) => text,
                 RecordingPhase::Transcribing => "waiting".into(),

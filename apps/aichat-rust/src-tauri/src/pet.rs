@@ -300,6 +300,12 @@ fn supports_streaming_speech(raw: &Value) -> bool {
         && raw["petStreamingSpeechVersion"].as_u64() == Some(1)
 }
 
+fn speech_progress(raw: &Value) -> Option<Value> {
+    let offset = raw["offset"].as_u64().filter(|offset| *offset < 16000)?;
+    let text = raw["text"].as_str().filter(|text| !text.trim().is_empty())?;
+    Some(json!({ "offset": offset, "text": truncate_str(text, 256) }))
+}
+
 fn pet_speech(raw: &Value) -> Option<Value> {
     if !supports_streaming_speech(raw) {
         return None;
@@ -318,6 +324,9 @@ fn pet_speech(raw: &Value) -> Option<Value> {
     let mut result = json!({ "requestId": id, "state": state });
     if let Some(text) = speech["text"].as_str() {
         result["text"] = json!(truncate_str(text, 8000));
+    }
+    if let Some(progress) = speech_progress(&speech["progress"]) {
+        result["progress"] = progress;
     }
     Some(result)
 }
@@ -531,6 +540,14 @@ pub fn sanitize_pet_state(
         "exitPrompt": exit_prompt,
         "permission": permission_prompt,
     });
+    if snapshot["remoteNarrationToken"]
+        .as_str()
+        .is_some_and(|token| token.starts_with("reply:"))
+    {
+        if let Some(progress) = speech_progress(&raw["remoteNarrationProgress"]) {
+            snapshot["remoteNarrationProgress"] = progress;
+        }
+    }
     snapshot["iframePetInput"] = Value::Bool(raw["iframePetInput"].as_bool().unwrap_or(false));
     snapshot
 }

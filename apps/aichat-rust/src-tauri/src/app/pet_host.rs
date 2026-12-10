@@ -622,8 +622,20 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
             }
         },
     ).map_err(|_| UNAVAILABLE)?;
+    #[cfg(windows)]
+    let presentation = fullscreen_presentation();
     let target = pet.clone();
     let target_url = preview_url.clone();
+    #[cfg(windows)]
+    let ok_windows = (
+        pet.hwnd().map_err(|_| UNAVAILABLE)?.0 as usize,
+        if expanded["iframePetInput"] == true {
+            0
+        } else {
+            app.get_webview_window("main").and_then(|window| window.hwnd().ok())
+                .map_or(0, |hwnd| hwnd.0 as usize)
+        },
+    );
     Ok(Some(RecordingFeedback {
         focus: Some(focused),
         window_revision: None,
@@ -631,19 +643,38 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
             if !pet_is_active(&target).map_err(|_| UNAVAILABLE)? {
                 return Err(UNAVAILABLE.into());
             }
-            let detail =
-                json!({"press": press, "context": context, "action": action, "text": text});
+            let detail = json!({"press": press, "context": context, "action": action, "text": text});
             let (ack, result) = tokio::sync::oneshot::channel();
             let ack = std::sync::Mutex::new(Some(ack));
+            #[cfg(windows)]
+            let arm_ok = action == "insert";
             target.eval_with_callback(format!(
                 "window === window.top && location.href === {target_url} && !window.dispatchEvent(new CustomEvent('aichat:remote-voice-edit', {{detail:{detail}, cancelable:true}}))"
             ), move |value| {
-                if let Some(ack) = ack.lock().unwrap().take() { let _ = ack.send(value == "true"); }
+                if let Some(ack) = ack.lock().unwrap().take() {
+                    let accepted = value == "true";
+                    #[cfg(windows)]
+                    if accepted && arm_ok {
+                        crate::remote_voice::home_windows::set_pet_voice_ok(
+                            ok_windows.0 as _, ok_windows.1 as _,
+                        );
+                    }
+                    let _ = ack.send(accepted);
+                }
             }).map_err(|_| UNAVAILABLE)?;
             Ok(result)
         })),
         notify: Box::new(move |phase| {
             let event = match phase {
+                RecordingPhase::FinalDraft => {
+                    #[cfg(windows)]
+                    if presentation.is_some() && fullscreen_presentation() == presentation {
+                        let _ = pet.eval(format!(
+                            "if (window === window.top && location.href === {preview_url}) window.dispatchEvent(new CustomEvent('aichat:remote-voice-presentation-send', {{detail:{press}}}));"
+                        ));
+                    }
+                    return;
+                }
                 RecordingPhase::Preview(text) => {
                     // Only the original local pet page can receive the ephemeral caption.
                     let detail =
@@ -661,6 +692,51 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
             ));
         }),
     }))
+}
+
+#[cfg(windows)]
+fn fullscreen_presentation() -> Option<(usize, u32)> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, RECT},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
+        System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
+        UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
+        },
+    };
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut rect = RECT::default();
+        if window.is_null() || IsZoomed(window) != 0 || GetWindowRect(window, &mut rect) == 0 {
+            return None;
+        }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let screen = info.rcMonitor;
+        if rect.left != screen.left || rect.top != screen.top ||
+            rect.right != screen.right || rect.bottom != screen.bottom {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut path = [0; 1024];
+        let mut len = path.len() as u32;
+        let found = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if found == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&path[..len as usize]);
+        let exe = path.rsplit('\\').next()?.to_ascii_lowercase();
+        matches!(exe.as_str(), "wpp.exe" | "powerpnt.exe").then_some((window as usize, pid))
+    }
 }
 
 pub fn ensure_pet_window(app: &AppHandle, core: &Arc<AppCore>, show_now: bool) {
@@ -1290,6 +1366,7 @@ pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        crate::remote_voice::home_windows::set_pet_voice_ok(std::ptr::null_mut(), std::ptr::null_mut());
         ShowWindow(window.hwnd()?.0, SW_HIDE);
     }
     #[cfg(not(windows))]
@@ -1423,6 +1500,28 @@ pub(super) async fn desktop_pet_action(
     verify_pet_sender(&window, &state)?;
     match name.as_str() {
         "state" => Ok(state.pet.snapshot()),
+        "remote-voice-ok" => {
+            #[cfg(windows)]
+            {
+                let snapshot = state.pet.snapshot();
+                let mut pet = std::ptr::null_mut();
+                let mut main = std::ptr::null_mut();
+                if args["eligible"] == true
+                    && pet_back_context_matches(&snapshot, &args["context"])
+                    && snapshot["expanded"] == true
+                    && pet_is_active(&window).unwrap_or(false)
+                {
+                    pet = window.hwnd().map_err(|err| err.to_string())?.0;
+                    if snapshot["iframePetInput"] != true {
+                        if let Some(window) = app.get_webview_window("main") {
+                            main = window.hwnd().map_err(|err| err.to_string())?.0;
+                        }
+                    }
+                }
+                crate::remote_voice::home_windows::set_pet_voice_ok(pet, main);
+            }
+            Ok(json!({ "ok": true }))
+        }
         "toggle-reply-narration" => {
             let snapshot = state.pet.snapshot();
             let token_matches = args["token"].as_str().is_some_and(|token| {

@@ -43,6 +43,7 @@ use tokio::sync::watch;
 
 pub(crate) type RecordingFocus = Result<Option<tokio::sync::oneshot::Receiver<bool>>, String>;
 pub(crate) enum RecordingPhase {
+    FinalDraft,
     Recording,
     Preview(String),
     Transcribing,
@@ -1534,6 +1535,12 @@ impl RemoteVoice {
                 return false;
             }
             Self::input_result(&mut inner.snapshot, Ok(outcome));
+            drop(inner);
+            if complete && outcome == Delivery::Pasted {
+                if let Some(owner) = owner {
+                    (owner.notify)(RecordingPhase::FinalDraft);
+                }
+            }
             return outcome == Delivery::Pasted;
         }
         match self

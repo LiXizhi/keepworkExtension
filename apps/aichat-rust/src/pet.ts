@@ -1,10 +1,19 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import MarkdownIt from "markdown-it";
 import type { DesktopPetBridge } from "./types";
 import { installPetAudioCapture } from "./petAudio";
-import { petSpokenText, startPetNarration } from "./petNarration";
+import { petSpokenText, startPetNarration, type PetSpeechProgress } from "./petNarration";
+import { indexReplyText } from "./petReplyScroll";
 import { installPetBumiCamera } from "./petBumiCamera";
 import { parsePetBumiRoute } from "./bumi-pet-route";
+
+const replyMarkdown = new MarkdownIt({ html: false, breaks: true });
+// The entire reply is a playback/open control. Keep link labels and image
+// descriptions readable here without nested controls or network requests.
+replyMarkdown.renderer.rules.link_open = () => "";
+replyMarkdown.renderer.rules.link_close = () => "";
+replyMarkdown.renderer.rules.image = (tokens, index) => replyMarkdown.utils.escapeHtml(tokens[index].content);
 
 interface PetOption {
   icon?: string;
@@ -42,6 +51,7 @@ interface PetSpeech {
   requestId: string;
   state: "waiting" | "speaking" | "paused" | "ended" | "unavailable";
   text?: string;
+  progress?: PetSpeechProgress;
 }
 
 type PhoneCaption = { role: "user" | "assistant"; text: string };
@@ -85,6 +95,7 @@ interface PetSnapshot {
   petStreamingSpeechVersion?: number;
   petSpeech?: PetSpeech | null;
   remoteNarrationToken?: string | null;
+  remoteNarrationProgress?: PetSpeechProgress | null;
   remoteDialogue?: { id?: string; state?: string; caption?: PhoneCaption } | null;
   phoneCaption?: PhoneCaption | null;
   petStopOnlyCallVersion?: number;
@@ -144,7 +155,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   let pendingHangup: object | null = null;
   let edits = 0;
   let draftRevision = 0;
-  let remoteVoiceDraft: { revision: number; text: string } | undefined;
+  let remoteVoiceDraft: { revision: number; text: string; press: number; wasEmpty: boolean } | undefined;
   let unsynced = false;
   let localError = "";
   let queue: Promise<boolean> = Promise.resolve(true);
@@ -168,13 +179,17 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   let releasedTap = false;
   let firstTap = false;
   let renderedMessages = "";
+  let resetReplyScroll = false;
+  let followReplyText: ReturnType<typeof indexReplyText> | undefined;
+  let followedSpeech = "";
+  let lastFollowedProgress = "";
+  let localSpeechProgress: PetSpeechProgress | undefined;
   let renderedChoices = "";
   let shownReply: PetReply | null = null;
   let previousReply = "";
   let previousReplyBusy = false;
   const recentReplies = new Set<string>();
   let pinnedReply = false;
-  let textExpired = false;
   let handoffPrompt = "";
   let paused = false;
   let narration: ReturnType<typeof startPetNarration> = null;
@@ -182,12 +197,12 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   let presentationSequence = 0;
   let optimisticCollapse = false;
   type PendingTurn = {
+    allowOccludedSend: boolean;
     correlated: boolean;
     context?: string;
     streaming: boolean;
     speechControlPending?: boolean;
     earlySpeech: Map<string, PetSpeech>;
-    timingSilentFinal?: boolean;
     baseline: string;
     initialError?: string;
     reopen: boolean;
@@ -283,6 +298,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     presentationTimer = 0;
     narration?.cancel();
     narration = null;
+    localSpeechProgress = undefined;
     paused = false;
     if (waiting?.streaming && waiting.requestId) {
       cancelSpeech(waiting.context, waiting.requestId);
@@ -301,6 +317,26 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   function mainReplyNarration(): string | undefined {
     const token = state.remoteNarrationToken;
     return token?.startsWith("reply:") ? token : undefined;
+  }
+
+  function followNarration(): void {
+    const log = $("reply");
+    if (log.hidden || $("bubble").hidden) return;
+    const speech = currentSpeech();
+    const progress = speech ? (speech.state === "speaking" ? speech.progress : undefined)
+      : narration ? (!paused ? localSpeechProgress : undefined)
+        : mainReplyNarration() ? state.remoteNarrationProgress : undefined;
+    if (!progress || !Number.isSafeInteger(progress.offset) || progress.offset < 0 || !progress.text) return;
+    const owner = speech ? `shared:${speech.requestId}` : narration ? `local:${presentationSequence}` : mainReplyNarration();
+    if (owner !== followedSpeech) {
+      followedSpeech = owner || "";
+      followReplyText = undefined;
+      lastFollowedProgress = "";
+    }
+    const key = JSON.stringify(progress);
+    if (key === lastFollowedProgress) return;
+    lastFollowedProgress = key;
+    (followReplyText ??= indexReplyText(log))(progress);
   }
 
   function callPhase(snapshot = state): string {
@@ -332,7 +368,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     const speech = currentSpeech();
     const thinking = (!!waiting && !shownReply?.text && speech?.state !== "ended" &&
       (state.busy || (!waiting.timedOut && !(waiting.accepted && waiting.sawBusy)))) || !!shownReply?.thinking;
-    const textVisible = !thinking && !textExpired && !!shownReply?.text;
+    const textVisible = !thinking && !!shownReply?.text;
     const phoneState = callPhase();
     const phoneIcon = $<HTMLButtonElement>("dialogue-icon");
     const showCall = !!phoneState && !document.hidden && !state.exitPrompt && !state.permission;
@@ -384,45 +420,31 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     reply.title = canControl || narration
       ? (speech?.state === "paused" || paused ? "点击继续朗读" : "点击暂停朗读")
       : mainNarration ? "点击暂停或继续朗读" : "点击打开桌面查看完整回复";
-    reply.setAttribute("aria-label", [shownReply?.text, reply.title].filter(Boolean).join("，"));
+    reply.setAttribute("aria-label", [reply.textContent, reply.title].filter(Boolean).join("，"));
     scheduleHitRegions();
   }
 
-  function showReply(reply: PetReply | null, speak: boolean, streaming = false): void {
+  function showReply(reply: PetReply | null, speak: boolean): void {
     stopPresentation();
     shownReply = reply;
-    textExpired = false;
-    if (!reply || reply.thinking || streaming) return;
-    const sequence = presentationSequence;
-    const expire = () => {
-      if (sequence !== presentationSequence) return;
-      if (!speak && mainReplyNarration()) {
-        presentationTimer = window.setTimeout(expire, 1000);
-        return;
-      }
-      narration = null;
-      paused = false;
-      textExpired = true;
-      paintBubble();
-      positionLayers();
-    };
-    const timeDisplay = () => {
-      if (reply.text) {
-        presentationTimer = window.setTimeout(expire, replyDisplayTime(reply.text));
-      }
-    };
-    const prose = speak ? reply.speechText ?? petSpokenText(reply.text || "") : "";
+    if (!reply || reply.thinking || !speak) return;
+    const prose = reply.speechText ?? petSpokenText(reply.text || "");
     if (prose && !state.voice?.active && !state.dictating && !activeRemotePress) {
-      const speech = startPetNarration(prose, completed => {
+      const sequence = presentationSequence;
+      let finished = false;
+      const speech = startPetNarration(prose, () => {
+        finished = true;
         if (sequence !== presentationSequence) return;
         narration = null;
         paused = false;
-        if (completed) expire();
-        else { timeDisplay(); paintBubble(); }
+        paintBubble();
+      }, progress => {
+        if (sequence !== presentationSequence) return;
+        localSpeechProgress = progress;
+        followNarration();
       });
-      if (!textExpired && !presentationTimer) narration = speech;
+      if (!finished) narration = speech;
     }
-    if (!narration && !presentationTimer && !textExpired) timeDisplay();
   }
 
   function dismissPresentation(): void {
@@ -431,7 +453,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     handoffPrompt = "";
     optimisticCollapse = false;
     shownReply = null;
-    textExpired = true;
     paintBubble();
     positionLayers();
   }
@@ -444,8 +465,9 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     return JSON.stringify([reply.text || "", !!reply.thinking, options, reply.immediate !== false]);
   }
 
-  function beginTurn(): PendingTurn {
+  function beginTurn(allowOccludedSend: boolean): PendingTurn {
     const turn: PendingTurn = {
+      allowOccludedSend,
       correlated: state.petReplyPresentationVersion === 1,
       context: state.context,
       streaming: state.petReplyPresentationVersion === 1 && state.petStreamingSpeechVersion === 1,
@@ -458,6 +480,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       earlyReplies: new Map(),
     };
     showReply(null, false);
+    resetReplyScroll = true;
     waiting = turn;
     pinnedReply = true;
     optimisticCollapse = expanded;
@@ -484,7 +507,11 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     const previous = turn.earlySpeech.get(speech.requestId);
     // A late publication or acknowledgement cannot restart a finished stream.
     if (previous?.state === "ended" || previous?.state === "unavailable") return;
-    turn.earlySpeech.set(speech.requestId, { ...speech, text: speech.text ?? previous?.text });
+    turn.earlySpeech.set(speech.requestId, {
+      ...speech,
+      text: speech.text || previous?.text,
+      progress: speech.progress || previous?.progress,
+    });
     if (turn.earlySpeech.size > 4) {
       const oldest = turn.earlySpeech.keys().next().value;
       if (oldest) turn.earlySpeech.delete(oldest);
@@ -496,33 +523,21 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (final && (speech?.state === "unavailable" || speech?.state === "ended")) {
       turn.streaming = false; // Already terminal on the owner page.
       showReply(final, false);
-      if (speech.state === "ended") textExpired = true;
       return;
     }
-    textExpired = speech?.state === "ended";
     shownReply = final || (speech?.text ? { text: speech.text } : null);
-    if (final && !speech && !turn.timingSilentFinal) {
-      // If a negotiated page disappears between delivering text and its audio
-      // status, preserve visual-only expiry and scope any late audio to this send.
-      turn.timingSilentFinal = true;
+    if (shownReply?.text) {
       window.clearTimeout(presentationTimer);
-      presentationTimer = window.setTimeout(() => {
-        if (waiting !== turn || currentSpeech()) return;
-        showReply(final, false);
-        textExpired = true;
-        paintBubble();
-      }, replyDisplayTime(final.text || ""));
+      presentationTimer = 0;
     }
-  }
-
-  function replyDisplayTime(text: string): number {
-    return Math.max(3000, Math.min(15000, Array.from(text).length * 120));
   }
 
   function updatePresentation(restored: boolean): void {
     const reply = state.reply || null;
     const signature = replySignature(reply);
     const turn = waiting;
+    if (document.hidden && turn?.allowOccludedSend && !turn.accepted &&
+        !state.exitPrompt && !state.permission && !callPhase() && state.ready && !state.dictating) return;
     if (document.hidden || state.exitPrompt || state.permission || callPhase() ||
         (turn?.streaming && state.petStreamingSpeechVersion !== 1) ||
         ((turn || narration) && (!state.ready || state.voice?.active || state.dictating))) {
@@ -567,6 +582,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       // An idle snapshot carries the last assistant message from the conversation.
       // Opening a draft (including a remote paste) is not a new assistant turn.
       const hasDraft = !!state.draft || unsynced || !!state.dictating || !!activeRemotePress;
+      if (state.busy && !previousReplyBusy) resetReplyScroll = true;
       if (restored || expanded || hasDraft) {
         if (shownReply) showReply(null, false);
       } else if (state.busy && reply?.thinking) {
@@ -574,7 +590,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       } else if (reply && !reply.thinking && !reply.requestId &&
                  (signature !== previousReply || previousReplyBusy !== !!state.busy) &&
                  !recentReplies.has(signature)) {
-        showReply(reply, false, !!state.busy);
+        if (!state.busy && !previousReplyBusy) resetReplyScroll = true;
+        showReply(reply, false);
       } else if (shownReply?.thinking || (previousReplyBusy && !state.busy) || (!reply && !pinnedReply)) {
         showReply(null, false);
       }
@@ -588,7 +605,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     }
     previousReply = signature;
     previousReplyBusy = !!state.busy;
-    paintBubble();
   }
 
   function render(raw: Record<string, unknown> | null): void {
@@ -609,6 +625,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (next.context !== state.context) {
       if (activeRemotePress) finishRemotePress();
       showReply(null, false);
+      resetReplyScroll = true;
       pinnedReply = false;
       previousReply = "";
       previousReplyBusy = false;
@@ -714,17 +731,22 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
 
     updatePresentation(restored);
     const reply = shownReply;
-    const signature = JSON.stringify([state.context, reply]);
+    const log = $("reply");
+    const signature = JSON.stringify([state.context, reply?.text, !!reply?.thinking]);
     if (signature !== renderedMessages) {
       renderedMessages = signature;
-      const log = $("reply");
-      const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
-      const wasThinking = log.dataset.thinking === "true";
-      log.textContent = reply?.text || "";
-      log.dataset.thinking = String(!!reply?.thinking);
-      if (wasThinking && !reply?.thinking) log.scrollTop = 0;
-      else if (atBottom && state.busy) log.scrollTop = log.scrollHeight;
+      log.innerHTML = reply?.text ? replyMarkdown.render(reply.text) : "";
+      followReplyText = undefined;
+      lastFollowedProgress = "";
     }
+    paintBubble();
+    if (resetReplyScroll && !log.hidden && !$("bubble").hidden) {
+      log.scrollTop = 0;
+      followReplyText = undefined;
+      lastFollowedProgress = "";
+      resetReplyScroll = false;
+    }
+    followNarration();
 
     // Suggestions belong to the composer; their lifetime is independent of the answer bubble.
     const choices = state.reply;
@@ -848,6 +870,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     }
     positionLayers();
     scheduleHitRegions();
+    syncRemoteVoiceOk();
   }
 
   for (const el of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-permission]"))) {
@@ -858,10 +881,11 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     };
   }
 
-  function action(name: string, args: Record<string, unknown> = {}, stillValid?: () => boolean): Promise<boolean> {
+  function action(name: string, args: Record<string, unknown> = {}, stillValid?: () => boolean,
+    allowOccludedSend = false): Promise<boolean> {
     const context = state.context;
     if (name === "send" && waiting && !waiting.accepted) return Promise.resolve(false);
-    const turn = name === "send" ? beginTurn() : null;
+    const turn = name === "send" ? beginTurn(allowOccludedSend) : null;
     const task = queue.then(async () => {
       if (stillValid && !stillValid()) return false;
       if (turn && waiting !== turn) return false;
@@ -921,6 +945,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     }
     state = { ...state, expanded: value };
     $("panel").hidden = !expanded;
+    syncRemoteVoiceOk();
     if (!expanded) $("panel").classList.remove("remote-voice-open");
     paintBubble();
     const draftEl = $<HTMLTextAreaElement>("draft");
@@ -992,6 +1017,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   const preview = $("remote-voice-preview");
   let lastRemotePress = 0;
   let activeRemotePress = 0;
+  let presentationSendPress = 0;
   let backgroundRemotePress = false;
   let pressPhase = "";
   const deviceCues: Record<string, [string, string]> = {
@@ -1107,6 +1133,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (id !== undefined) {
       lastRemotePress = activeRemotePress = id;
       backgroundRemotePress = typeof detail === "object" && detail?.background === true;
+      syncRemoteVoiceOk();
       preview.textContent = "";
       preview.hidden = true;
       pressPhase = "preparing-microphone";
@@ -1146,11 +1173,12 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       if (send.disabled || state.busy || !draftEl.value.trim()) return;
       send.click();
     } else if (detail.action === "clear" || (detail.action === "insert" && typeof detail.text === "string")) {
+      const wasEmpty = draftEl.value === "";
       if (detail.action === "clear") draftEl.value = "";
       else draftEl.setRangeText(detail.text, draftEl.selectionStart, draftEl.selectionEnd, "end");
       void syncDraftEdit();
-      remoteVoiceDraft = detail.action === "insert"
-        ? { revision: draftRevision, text: draftEl.value }
+      remoteVoiceDraft = detail.action === "insert" && backgroundRemotePress
+        ? { revision: draftRevision, text: draftEl.value, press: detail.press, wasEmpty }
         : undefined;
     } else {
       return;
@@ -1187,13 +1215,24 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       paintVoiceIndicator();
     }, 3000);
   });
+  window.addEventListener("aichat:remote-voice-presentation-send", (event) => {
+    const press = (event as CustomEvent<number>).detail;
+    if (activeRemotePress && press === activeRemotePress) presentationSendPress = press;
+  });
   window.addEventListener("aichat:remote-voice-end", (event) => {
     const id = (event as CustomEvent<number>).detail;
     if (!Number.isSafeInteger(id) || id <= 0) return;
     lastRemotePress = Math.max(lastRemotePress, id);
-    if (id === activeRemotePress) finishRemotePress();
+    if (id !== activeRemotePress) return;
+    const send = id === presentationSendPress && remoteVoiceDraft?.press === id &&
+      remoteVoiceDraft.wasEmpty && isRemoteVoiceDraft() && state.ready && !state.busy &&
+      !state.permission && !state.exitPrompt && !callPhase();
+    finishRemotePress();
+    if (send) void sendDraft(true);
   });
   function finishRemotePress(): void {
+    const wasBackground = backgroundRemotePress;
+    presentationSendPress = 0;
     activeRemotePress = 0;
     backgroundRemotePress = false;
     pressPhase = "";
@@ -1201,10 +1240,12 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     preview.hidden = true;
     preview.textContent = "";
     panel.classList.remove("remote-recording");
+    syncRemoteVoiceOk(wasBackground);
   }
   async function syncDraftEdit(): Promise<void> {
     const context = state.context;
     const revision = ++draftRevision;
+    syncRemoteVoiceOk();
     if (shownReply || waiting) dismissPresentation();
     unsynced = true;
     // Older AIChat pages reject input while offline. Keep these edits local
@@ -1223,6 +1264,25 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   }
   draftEl.addEventListener("input", () => void syncDraftEdit());
 
+  function isRemoteVoiceDraft(): boolean {
+    return !panel.hidden && !!draftEl.value.trim() &&
+      remoteVoiceDraft?.revision === draftRevision && remoteVoiceDraft.text === draftEl.value;
+  }
+
+  let remoteVoiceOkContext: string | undefined;
+  function syncRemoteVoiceOk(releaseNativeClaim = false): void {
+    // The Windows host checks native visibility. A fullscreen foreground app
+    // can occlude the WebView without dismissing the pet.
+    const ownsRecording = activeRemotePress !== 0 && backgroundRemotePress;
+    const ownsDraft = !activeRemotePress && !state.busy &&
+      !$<HTMLButtonElement>("send").disabled && isRemoteVoiceDraft();
+    const context = !state.permission && !state.exitPrompt && !callPhase() &&
+      !draftEl.disabled && (ownsRecording || ownsDraft) ? state.context : undefined;
+    if (context === remoteVoiceOkContext && (context || !releaseNativeClaim)) return;
+    remoteVoiceOkContext = context;
+    void api.action("remote-voice-ok", { context: context || state.context, eligible: !!context }).catch(() => {});
+  }
+
   window.addEventListener("aichat:remote-ok", (event) => {
     const detail = (event as CustomEvent<{
       context?: string;
@@ -1230,11 +1290,11 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       narrationOnly?: boolean;
     }>).detail;
     const context = detail?.context;
-    if (!context || context !== state.context || document.hidden || state.permission || state.exitPrompt ||
+    if (!context || context !== state.context || (document.hidden && !detail?.voiceDraftOnly) ||
+        state.permission || state.exitPrompt ||
         activeRemotePress || callPhase()) return;
     if (controlNarration(false) || detail.narrationOnly || draftEl.disabled) return;
-    if (detail?.voiceDraftOnly && (panel.hidden || !draftEl.value.trim() ||
-        remoteVoiceDraft?.revision !== draftRevision || remoteVoiceDraft.text !== draftEl.value)) return;
+    if (detail?.voiceDraftOnly && !isRemoteVoiceDraft()) return;
     if (!draftEl.value.trim()) {
       // A prompt or conversation change can supersede this press in the host.
       void expand(!expanded, context)
@@ -1244,7 +1304,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     }
     if (state.busy) return;
     const send = $<HTMLButtonElement>("send");
-    if (!send.disabled) send.click();
+    if (!send.disabled) void sendDraft(detail.voiceDraftOnly === true);
   });
 
   let backPresses: Promise<void> = Promise.resolve();
@@ -1293,11 +1353,13 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   });
 
   let petRouteSending = false;
-  $("send").onclick = async () => {
+  $("send").onclick = () => sendDraft();
+  async function sendDraft(allowOccludedSend = false): Promise<void> {
     if ($<HTMLButtonElement>("send").disabled) return;
     const name = state.busy ? "stop" : "send";
     if (name === "send") {
       remoteVoiceDraft = undefined;
+      syncRemoteVoiceOk();
       handoffPrompt = "";
     }
     const context = state.context;
@@ -1343,8 +1405,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       }
       return;
     }
-    if (name === "stop" || text.trim()) void action(name);
-  };
+    if (name === "stop" || text.trim()) void action(name, {}, undefined, allowOccludedSend);
+  }
 
   for (const name of ["dictation", "call", "mute"]) {
     $(name).onclick = () => {
@@ -1444,13 +1506,17 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   $("phone-error").onclick = () => { void api.action("open"); };
   const petHidden = () => {
     remoteVoiceDraft = undefined;
+    syncRemoteVoiceOk();
     if (activeRemotePress) finishRemotePress();
     dismissPresentation();
   };
   window.addEventListener("aichat:pet-hidden", petHidden);
   window.addEventListener("pagehide", petHidden);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) dismissPresentation();
+    if (document.hidden) {
+      updatePresentation(false);
+      paintBubble();
+    }
     else paintBubble();
   });
 
