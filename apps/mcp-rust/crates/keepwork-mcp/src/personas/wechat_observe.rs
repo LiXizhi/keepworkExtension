@@ -721,10 +721,25 @@ fn wechat_private_row_reads_plain_and_unread_previews_for_exact_contact() {
 
 #[test]
 fn wechat_private_badge_can_sit_just_left_of_the_session_row() {
-    let row = RECT { left: 1041, top: 841, right: 1281, bottom: 906 };
-    let badge = RECT { left: 1014, top: 860, right: 1031, bottom: 877 };
+    let row = RECT {
+        left: 1041,
+        top: 841,
+        right: 1281,
+        bottom: 906,
+    };
+    let badge = RECT {
+        left: 1014,
+        top: 860,
+        right: 1031,
+        bottom: 877,
+    };
     assert!(badge_on_row(row, badge));
-    let other = RECT { left: 1041, top: 451, right: 1281, bottom: 516 };
+    let other = RECT {
+        left: 1041,
+        top: 451,
+        right: 1281,
+        bottom: 516,
+    };
     assert!(!badge_on_row(other, badge));
 }
 

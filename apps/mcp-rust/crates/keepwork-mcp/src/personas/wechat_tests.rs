@@ -1823,9 +1823,7 @@ async fn wechat_private_contact_bumped_to_the_top_is_not_swallowed_as_history() 
     f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
         .await
         .unwrap();
-    let transcript = |name: &str, text: &str| {
-        json!({"verified":true,"recipient":name,"transcriptId":[1],"bubbleIds":[[1]],"directions":["incoming"],"questions":[text],"isGroup":false})
-    };
+    let transcript = |name: &str, text: &str| json!({"verified":true,"recipient":name,"transcriptId":[1],"bubbleIds":[[1]],"directions":["incoming"],"questions":[text],"isGroup":false});
     f.mock.lock().unwrap().private_state = Some(json!({
         "verified": true,
         "opened": "甲",
@@ -1834,7 +1832,11 @@ async fn wechat_private_contact_bumped_to_the_top_is_not_swallowed_as_history() 
     }));
     f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":["甲","乙"],"groups":[],"knowledge":["public"],"backgroundDrafts":true,"backgroundSend":true}})).await.unwrap();
     let never = |_| async { panic!("a lower or already seen private row must not generate") };
-    assert!(!f.service.background_tick("owner", "persona", "乙", || true, never).await);
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "乙", || true, never)
+            .await
+    );
 
     let snap = transcript("乙", "新问题");
     {
@@ -1883,5 +1885,9 @@ async fn wechat_private_contact_revealed_below_the_top_is_not_replayed() {
         "rows": {"乙": {"preview": "旧乙", "unread": false, "nearTop": false}}
     }));
     let never = |_| async { panic!("scrolling an old private row into view must not generate") };
-    assert!(!f.service.background_tick("owner", "persona", "乙", || true, never).await);
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "乙", || true, never)
+            .await
+    );
 }
