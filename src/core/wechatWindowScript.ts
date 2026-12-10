@@ -91,6 +91,21 @@ public static class WxWindow {
     int actual; GetWindowThreadProcessId(h, out actual);
     return h != IntPtr.Zero && actual == pid && GetAncestor(h, 2) == h && GetWindow(h, 4) == IntPtr.Zero;
   }
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int max);
+  public static string WindowText(IntPtr h) {
+    var text = new StringBuilder(512);
+    GetWindowText(h, text, text.Capacity);
+    return text.ToString();
+  }
+  public static IntPtr[] ProcessWindows(int pid) {
+    var windows = new List<IntPtr>();
+    EnumWindows((h, unused) => {
+      int actual;
+      if (GetWindowThreadProcessId(h, out actual) != 0 && actual == pid) windows.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    return windows.ToArray();
+  }
   static bool IsSearchWindow(IntPtr h, IntPtr main, int pid) {
     int actual;
     if (h == IntPtr.Zero || GetWindowThreadProcessId(h, out actual) == 0 || actual != pid) return false;
@@ -671,6 +686,31 @@ function Read-ChatWindow($packet) {
     throw 'chat-changed'
 }
 ${wechatWindowSend}
+function Get-HiddenWindowProbe($grant, $handle) {
+    $title=[WxWindow]::WindowText($handle)
+    if ($title.Length -gt 200) { $title=$title.Substring(0,200) }
+    $chunks=New-Object System.Collections.Generic.List[string]
+    foreach ($popup in [WxWindow]::ProcessWindows([int]$grant.pid)) {
+        if ($popup -eq $handle) { continue }
+        $class=[WxWindow]::ClassName($popup)
+        $tool=$class -match '^Qt\d+QWindowToolSaveBits$'
+        if (!$tool -and ![WxWindow]::IsWindowVisible($popup)) { continue }
+        if ($class -match 'IME|MSCTFIME|SystemMessageWindow|WxTrayIconMessageWindow|PowerMessageWindow') { continue }
+        $text=[WxWindow]::WindowText($popup)
+        if ([string]::IsNullOrWhiteSpace($text) -or $text -in @('Weixin','WeChat','微信')) {
+            try { $text=[Windows.Automation.AutomationElement]::FromHandle($popup).Current.Name } catch { $text='' }
+        }
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        $text=$text.Trim()
+        if ($text -in @('Weixin','WeChat','微信','Default IME','MSCTFIME UI')) { continue }
+        if ($text.Length -gt 300) { $text=$text.Substring(0,300) }
+        $chunks.Add($text)
+        if ($chunks.Count -ge 8) { break }
+    }
+    $popupText=[string]::Join([string][char]10, $chunks)
+    if ($popupText.Length -gt 2000) { $popupText=$popupText.Substring(0,2000) }
+    return @{title=$title;popupText=$popupText}
+}
 try {
     if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead }
     elseif ($request.action -eq 'read') { $value=Read-Window $request.window }
@@ -678,9 +718,22 @@ try {
         $handle=Resolve-Grant $request.window
         if (!$handle) { throw 'gone' }
         if ($request.window.chatReadVersion -ne 1) { throw 'chat-permission' }
-        # A tray-hidden or minimized main window has no readable session list.
-        # Show it without focusing the session list: list focus activates the
-        # selected row and can open the sender's private chat before we reply.
+        # A hidden or minimized window has no readable session list. Do not show
+        # it on the polling path. Callers wake only after a notification or title
+        # change, and that wake is not reversed.
+        $hidden=![WxWindow]::IsWindowVisible($handle)
+        $minimized=[WxWindow]::IsIconic($handle)
+        if ($hidden -or $minimized) {
+            $probe=Get-HiddenWindowProbe $request.window $handle
+            $value=@{verified=$false;windowHidden=$true;title=$probe.title;popupText=$probe.popupText}
+        } else {
+            $value=@{verified=$true;wokenFromTray=$false;wokenFromMinimized=$false}
+        }
+    }
+    elseif ($request.action -eq 'wake-window') {
+        $handle=Resolve-Grant $request.window
+        if (!$handle) { throw 'gone' }
+        if ($request.window.chatReadVersion -ne 1) { throw 'chat-permission' }
         $hidden=![WxWindow]::IsWindowVisible($handle)
         $minimized=[WxWindow]::IsIconic($handle)
         if ($hidden -or $minimized) {
@@ -691,16 +744,13 @@ try {
             $handle=Resolve-Grant $request.window
             if (!$handle -or ![WxWindow]::IsWindowVisible($handle) -or [WxWindow]::IsIconic($handle)) { throw 'chat-foreground' }
         }
-        $value=@{verified=$true;wokenFromTray=[bool]$hidden;wokenFromMinimized=[bool](!$hidden -and $minimized)}
+        $value=@{verified=$true;leftOpen=$true}
     }
     elseif ($request.action -eq 'park-wechat-window') {
+        # Kept for older callers. Hiding here is what closed WeChat after each check.
         $handle=Resolve-Grant $request.window
         if (!$handle) { throw 'gone' }
-        if ([WxWindow]::GetForegroundWindow() -eq $handle) {
-            if ($request.hide -eq $true) { [void][WxWindow]::ShowWindowAsync($handle,0) }
-            elseif ($request.minimize -eq $true -and ![WxWindow]::IsIconic($handle)) { [void][WxWindow]::ShowWindowAsync($handle,7) }
-        }
-        $value=@{verified=$true}
+        $value=@{verified=$true;leftOpen=$true}
     }
     elseif ($request.action -eq 'open-group-chat') {
         $grant=$request.window; $recipient=$request.recipient

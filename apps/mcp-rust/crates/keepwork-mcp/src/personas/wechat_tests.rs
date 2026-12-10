@@ -107,7 +107,10 @@ struct Mock {
     snapshot: Value,
     receipt: Option<Value>,
     send_receipt: Option<Value>,
+    private_state: Option<Value>,
     group_notice: Option<Value>,
+    hidden_probe: Option<Value>,
+    woken: bool,
     gate: Option<Gate>,
 }
 
@@ -117,7 +120,26 @@ impl Mock {
         match packet["action"].as_str().unwrap() {
             "select" => self.selection.clone(),
             "read" => self.snapshot.clone(),
-            "observe-group-notice" => self.group_notice.clone().unwrap_or_else(|| json!({"verified":true,"recipient":packet["recipient"]})),
+            "observe-private-state" => self.private_state.clone().unwrap_or_else(|| {
+                let name = &packet["contacts"][0];
+                let snap = self.receipt.clone().unwrap_or_else(|| json!({"verified":true,"recipient":name,"transcriptId":[1],"bubbleIds":[[1,2,3]],"directions":["incoming"],"questions":["旧问题"]}));
+                json!({"verified":true,"opened":name,"rows":{},"snapshot":snap})
+            }),
+            "open-private-chat" => json!({"verified":true,"recipient":packet["recipient"]}),
+            "observe-group-notice" => {
+                if packet["background"] == true {
+                    if let Some(hidden) = self.hidden_probe.clone() {
+                        if !self.woken {
+                            return hidden;
+                        }
+                    }
+                }
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                if let Some(row) = self.group_notice.as_ref().and_then(Value::as_str) {
+                    return wechat_native::group_notice_from_row(row, packet["recipient"].as_str().unwrap(), false, packet["nickname"].as_str());
+                }
+                self.group_notice.clone().unwrap_or_else(|| json!({"verified":true,"recipient":packet["recipient"]}))
+            }
             "open-group-chat" => json!({"verified":true,"recipient":packet["recipient"],"returnTo":"之前的会话"}),
             "restore-group-chat" => json!({"verified":true}),
             "observe-chat" => self.receipt.clone().unwrap_or_else(
@@ -128,7 +150,10 @@ impl Mock {
                     "verified":true,"recipient":"SZ-合成联系人","messages":[{"text":"收到，下周见"}]
                 })
             }),
-            "park-wechat-window" => json!({"verified":true}),
+            "park-wechat-window" | "wake-window" => {
+                self.woken = true;
+                json!({"verified":true,"leftOpen":true})
+            }
             "send" => self.send_receipt.clone().or_else(|| self.receipt.clone()).unwrap_or_else(|| {
                 json!({
                     "verified":true, "recipient":packet["recipient"], "text":packet["text"],
@@ -152,7 +177,10 @@ impl Fixture {
             snapshot: json!({"status":"已连接","rows":[{"name":"合成会话","preview":"摘要","time":"12:34","pinned":true}]}),
             receipt: None,
             send_receipt: None,
+            private_state: None,
             group_notice: None,
+            hidden_probe: None,
+            woken: false,
             gate: None,
         }));
         let target = mock.clone();
@@ -632,12 +660,13 @@ async fn auto_reply_check_requires_read_grant_and_exact_configured_session() {
         .service
         .draft_inputs("owner", "persona", "小陈", true)
         .is_err());
-    assert_eq!(
-        f.service
-            .draft_inputs("owner", "persona", "小陈", false)
-            .unwrap(),
-        ("新问题".into(), vec!["公开资料".into()])
-    );
+    let inputs = f
+        .service
+        .draft_inputs("owner", "persona", "小陈", false)
+        .unwrap();
+    assert_eq!(inputs.question, "新问题");
+    assert_eq!(inputs.knowledge, ["公开资料"]);
+    assert!(inputs.group.is_none());
     assert!(f
         .service
         .draft_inputs("owner", "another", "小陈", false)
@@ -793,7 +822,8 @@ async fn background_tick_replies_once_for_new_inbound_and_never_replays_history(
     );
     f.mock.lock().unwrap().receipt = Some(json!({
         "verified":true,"recipient":"合成私聊","transcriptId":[1],
-        "bubbleIds":[[1,2,3],[2]],"directions":["incoming","incoming"],"questions":["旧问题","合成新问题"]
+        "bubbleIds":[[1,2,3],[2]],"directions":["incoming","incoming"],"questions":["旧问题","合成新问题"],
+        "latestSender":"私聊联系人"
     }));
     f.mock.lock().unwrap().send_receipt =
         Some(json!({"verified":true,"recipient":"合成私聊","text":"合成回复"}));
@@ -853,14 +883,16 @@ async fn group_background_reply_requires_new_system_mention_and_exact_incoming_b
     {
         let mut mock = f.mock.lock().unwrap();
         mock.group_notice = Some(json!({
-            "verified":true,"recipient":"测试群","groupMentionBadge":2,"mentionPreview":"@我 另一个问题"
+            "verified":true,"recipient":"测试群","groupMentionBadge":2,"mentionPreview":"@我 另一个问题",
+            "mentionSender":"SZ-测试成员"
         }));
         mock.receipt = Some(json!({
             "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[2],
             "bubbleIds":[[1],[2]],"directions":["incoming","incoming"],"questions":["@其他人 普通群消息","@我 另一个问题"]
         }));
-        mock.send_receipt =
-            Some(json!({"verified":true,"recipient":"测试群","text":OWNER_NEEDED_REPLY}));
+        mock.send_receipt = Some(
+            json!({"verified":true,"recipient":"测试群","text":format!("@SZ-测试成员 {OWNER_NEEDED_REPLY}")}),
+        );
     }
     assert!(
         f.service
@@ -896,10 +928,12 @@ async fn group_background_reply_requires_new_system_mention_and_exact_incoming_b
             "verified":true,"recipient":"测试群","groupMentionBadge":3,"mentionPreview":"@我 新问题"
         }));
         mock.receipt = Some(json!({
-            "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[2],
+            "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[2],"latestSender":"小周",
             "bubbleIds":[[3],[4],[5]],"directions":["incoming","incoming","incoming"],"questions":["普通群消息","@我\u{2005}前一个问题","@我\u{2005}新问题"]
         }));
-        mock.send_receipt = Some(json!({"verified":true,"recipient":"测试群","text":"模拟群回复"}));
+        mock.send_receipt = Some(
+            json!({"verified":true,"recipient":"测试群","text":"@小周 【分身代答】模拟群回复"}),
+        );
     }
     assert!(
         f.service
@@ -910,7 +944,7 @@ async fn group_background_reply_requires_new_system_mention_and_exact_incoming_b
                 || true,
                 |question| async move {
                     assert_eq!(question, "@我\u{2005}新问题");
-                    Ok(json!({"status":"draft","text":"模拟群回复"}))
+                    Ok(json!({"status":"draft","text":"【分身代答】模拟群回复"}))
                 }
             )
             .await
@@ -940,17 +974,207 @@ async fn group_background_reply_requires_new_system_mention_and_exact_incoming_b
             .count(),
         2
     );
-    assert_eq!(
-        mock.calls
-            .iter()
-            .filter(|call| call["action"] == "send")
-            .count(),
-        2
-    );
-    assert!(mock
+    let sent: Vec<_> = mock
         .calls
         .iter()
-        .any(|call| call["action"] == "send" && call["text"] == OWNER_NEEDED_REPLY));
+        .filter(|call| call["action"] == "send")
+        .map(|call| call["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            format!("@SZ-测试成员 {OWNER_NEEDED_REPLY}"),
+            "@小周 【分身代答】模拟群回复".to_owned()
+        ]
+    );
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn closed_group_recognizes_only_fresh_nickname_previews_and_verifies_the_bubble() {
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+        .await
+        .unwrap();
+    let configure = || {
+        json!({"action":"set-auto-reply","settings":{"enabled":true,
+        "contacts":[],"groups":["群"],"groupNicknames":{"群":"我的昵称"},"knowledge":["public"],
+        "backgroundDrafts":true,"backgroundSend":true}})
+    };
+    let unexpected = |_| async { panic!("old, unrelated or superseded mention reached the model") };
+    let closed = |row: &str| {
+        f.mock.lock().unwrap().group_notice = Some(json!(row));
+    };
+    closed("群\n甲: @我的昵称 旧问题\n22:30");
+    f.action(configure()).await.unwrap();
+    for row in [
+        "群\n甲: @我的昵称 旧问题\n昨天",
+        "群\n[1条]\n甲: @我的昵称乙 问题",
+    ] {
+        closed(row);
+        assert!(
+            !f.service
+                .background_tick("owner", "persona", "群", || true, unexpected)
+                .await
+        );
+    }
+    assert!(!f
+        .mock
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|call| call["action"] == "open-group-chat"));
+    let snap = |id, text| {
+        json!({"verified":true,"recipient":"群","isGroup":true,"transcriptId":[1],
+        "bubbleIds":[[id]],"directions":["incoming"],"questions":[text]})
+    };
+    let send_text = "@甲 【分身代答】答复";
+    let generate = |_| async { Ok(json!({"status":"draft","text":"【分身代答】答复"})) };
+    for (id, row, question) in [
+        (
+            1,
+            "群\n[1条]\n甲: @我的昵称 新问题\n22:32",
+            "@我的昵称\u{2005}新问题",
+        ),
+        (2, "群\n甲: 后续问题 @我的昵称\n22:33", "后续问题 @我的昵称"),
+    ] {
+        closed(row);
+        if id == 1 {
+            f.action(configure()).await.unwrap();
+            let checked = f
+                .action(json!({"action":"check-group-notice","recipient":"群"}))
+                .await
+                .unwrap();
+            assert_eq!(checked["nicknameMention"], true);
+            assert!(checked["groupMentionBadge"].is_null());
+        }
+        {
+            let mut mock = f.mock.lock().unwrap();
+            mock.receipt = Some(snap(id, question));
+            mock.send_receipt = Some(json!({"verified":true,"recipient":"群","text":send_text}));
+        }
+        assert!(
+            f.service
+                .background_tick("owner", "persona", "群", || true, generate)
+                .await
+        );
+        assert_eq!(
+            f.service.view("owner", "persona")["backgroundDrafts"]["群"]["status"],
+            "sent"
+        );
+        assert!(
+            !f.service
+                .background_tick("owner", "persona", "群", || true, unexpected)
+                .await
+        );
+    }
+    for (text, sender, direction) in [
+        ("插入的消息", "乙", "incoming"),
+        ("@我的昵称 变动", "乙", "incoming"),
+        ("@我的昵称 变动", "甲", "outgoing"),
+    ] {
+        closed("群\n甲: 普通消息");
+        assert!(
+            !f.service
+                .background_tick("owner", "persona", "群", || true, unexpected)
+                .await
+        );
+        closed("群\n[1条]\n甲: @我的昵称 变动");
+        let mut observed = snap(3, text);
+        observed["latestSender"] = json!(sender);
+        observed["directions"] = json!([direction]);
+        f.mock.lock().unwrap().receipt = Some(observed);
+        assert!(
+            !f.service
+                .background_tick("owner", "persona", "群", || true, unexpected)
+                .await
+        );
+        f.mock.lock().unwrap().group_notice =
+            Some(json!({"verified":true,"recipient":"群","groupOpen":true}));
+        assert!(
+            !f.service
+                .background_tick("owner", "persona", "群", || true, unexpected)
+                .await
+        );
+    }
+    let mock = f.mock.lock().unwrap();
+    let sends: Vec<_> = mock
+        .calls
+        .iter()
+        .filter(|p| p["action"] == "send")
+        .collect();
+    assert_eq!(sends.len(), 2);
+    assert!(sends
+        .iter()
+        .all(|p| p["text"] == send_text && p["recipient"] == "群"));
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn group_reply_requires_a_sender_bound_to_the_same_incoming_bubble() {
+    let question = "@我 开会啦";
+    for (preview, preview_sender, replace_bubble) in [
+        (question, None, false),
+        ("@我 上一条通知", Some("旧发言人"), false),
+        (question, Some("原发言人"), true),
+    ] {
+        let f = Fixture::new();
+        f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+        f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+            .await
+            .unwrap();
+        f.action(json!({"action":"set-auto-reply","settings":{
+            "enabled":true,"contacts":[],"groups":["测试群"],"knowledge":["public"],
+            "backgroundDrafts":true,"backgroundSend":true
+        }}))
+        .await
+        .unwrap();
+        {
+            let mut mock = f.mock.lock().unwrap();
+            mock.group_notice = Some(json!({
+                "verified":true,"recipient":"测试群","groupMentionBadge":1,
+                "mentionPreview":preview,"mentionSender":preview_sender,"noticeKey":"new"
+            }));
+            mock.receipt = Some(json!({
+                "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[1],
+                "bubbleIds":[[1]],"directions":["incoming"],"questions":[question]
+            }));
+        }
+        let mock = f.mock.clone();
+        f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "测试群",
+                || true,
+                |_| async move {
+                    if replace_bubble {
+                        let mut mock = mock.lock().unwrap();
+                        let snapshot = mock.receipt.as_mut().unwrap();
+                        snapshot["bubbleIds"] = json!([[2]]);
+                        snapshot["latestSender"] = json!("另一位群友");
+                    }
+                    Ok(json!({"status":"draft","text":"【分身代答】稍后开会"}))
+                },
+            )
+            .await;
+        let view = f.service.view("owner", "persona");
+        let draft = &view["backgroundDrafts"]["测试群"];
+        assert_eq!(draft["status"], "draft-not-sent");
+        assert!(draft["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("【分身代答】稍后开会"));
+        assert!(f
+            .mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .all(|call| call["action"] != "send"));
+    }
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -999,10 +1223,17 @@ async fn tray_group_mention_wakes_the_window_and_parks_it_after_the_tick() {
 #[test]
 fn tray_observe_script_wakes_and_parks_the_authorized_window() {
     let source = include_str!("../../../../../../src/core/wechatWindowScript.ts");
-    assert!(source.contains("wokenFromTray"));
-    assert!(source.contains("park-wechat-window"));
-    assert!(source.contains("Enter-SendWindow $request.window $false"));
-    assert!(!source.contains("Enter-SendWindow $request.window $true"));
+    let observe = source
+        .split("elseif ($request.action -eq 'observe-window')")
+        .nth(1)
+        .and_then(|rest| rest.split("elseif").next())
+        .unwrap_or("");
+    assert!(observe.contains("windowHidden"));
+    assert!(!observe.contains("Enter-SendWindow"));
+    assert!(source.contains("action -eq 'wake-window'"));
+    assert!(source.contains("Get-HiddenWindowProbe"));
+    assert!(source.contains("leftOpen"));
+    assert!(!source.contains("ShowWindowAsync($handle,0)"));
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -1013,14 +1244,15 @@ async fn open_group_uses_new_incoming_native_mention_without_unread_badge() {
     f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
         .await
         .unwrap();
-    let mut snapshot = json!({"verified":true,"recipient":"群","isGroup":true,"transcriptId":[1],
+    let mut snapshot = json!({"verified":true,"recipient":"群","isGroup":true,"transcriptId":[1],"latestSender":"小林",
         "bubbleIds":[[1]],"directions":["incoming"],"questions":["@我的昵称\u{2005}旧问题"]});
     {
         let mut mock = f.mock.lock().unwrap();
         mock.group_notice = Some(json!({"verified":true,"recipient":"群","groupOpen":true}));
         mock.receipt = Some(snapshot.clone());
-        mock.send_receipt =
-            Some(json!({"verified":true,"recipient":"群","text":OWNER_NEEDED_REPLY}));
+        mock.send_receipt = Some(
+            json!({"verified":true,"recipient":"群","text":format!("@小林 {OWNER_NEEDED_REPLY}")}),
+        );
     }
     f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":[],"groups":["群"],
         "groupNicknames":{"群":"我的昵称"},"backgroundDrafts":true,"backgroundSend":true,"knowledge":["public"]}})).await.unwrap();
@@ -1075,7 +1307,7 @@ async fn open_group_uses_new_incoming_native_mention_without_unread_badge() {
             );
         } else {
             f.mock.lock().unwrap().send_receipt =
-                Some(json!({"verified":true,"recipient":"群","text":"答复"}));
+                Some(json!({"verified":true,"recipient":"群","text":"@小林 【分身代答】答复"}));
             assert!(
                 f.service
                     .background_tick(
@@ -1085,7 +1317,7 @@ async fn open_group_uses_new_incoming_native_mention_without_unread_badge() {
                         || true,
                         |q| async move {
                             assert_eq!(q, question);
-                            Ok(json!({"status":"draft","text":"答复"}))
+                            Ok(json!({"status":"draft","text":"【分身代答】答复"}))
                         }
                     )
                     .await
@@ -1132,11 +1364,13 @@ async fn group_background_reply_sends_when_mention_follows_the_question() {
             "mentionPreview":"方块怎么放置？","noticeKey":"row-1"
         }));
         mock.receipt = Some(json!({
-            "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[9],
+            "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[9],"latestSender":"小陈",
             "bubbleIds":[[9]],"directions":["incoming"],
             "questions":["方块怎么放置？\u{2005}@独角戏"]
         }));
-        mock.send_receipt = Some(json!({"verified":true,"recipient":"测试群","text":"放在地面上"}));
+        mock.send_receipt = Some(
+            json!({"verified":true,"recipient":"测试群","text":"@小陈 【分身代答】放在地面上"}),
+        );
     }
     assert!(
         f.service
@@ -1147,7 +1381,7 @@ async fn group_background_reply_sends_when_mention_follows_the_question() {
                 || true,
                 |question| async move {
                     assert_eq!(question, "方块怎么放置？\u{2005}@独角戏");
-                    Ok(json!({"status":"draft","text":"放在地面上"}))
+                    Ok(json!({"status":"draft","text":"【分身代答】放在地面上"}))
                 }
             )
             .await
@@ -1171,7 +1405,7 @@ async fn group_background_reply_answers_mention_already_visible_when_rules_are_s
         "mentionPreview":"今天星期几","noticeKey":"row-now"
     }));
     f.mock.lock().unwrap().receipt = Some(json!({
-        "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[1],
+        "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[1],"latestSender":"小陈",
         "bubbleIds":[[1]],"directions":["incoming"],
         "questions":["@独角戏\u{2005}今天星期几"]
     }));
@@ -1186,7 +1420,7 @@ async fn group_background_reply_answers_mention_already_visible_when_rules_are_s
         .get("测试群")
         .is_none());
     f.mock.lock().unwrap().send_receipt =
-        Some(json!({"verified":true,"recipient":"测试群","text":"星期二"}));
+        Some(json!({"verified":true,"recipient":"测试群","text":"@小陈 【分身代答】星期二"}));
     assert!(
         f.service
             .background_tick(
@@ -1196,7 +1430,7 @@ async fn group_background_reply_answers_mention_already_visible_when_rules_are_s
                 || true,
                 |question| async move {
                     assert_eq!(question, "@独角戏\u{2005}今天星期几");
-                    Ok(json!({"status":"draft","text":"星期二"}))
+                    Ok(json!({"status":"draft","text":"【分身代答】星期二"}))
                 }
             )
             .await
@@ -1205,4 +1439,378 @@ async fn group_background_reply_answers_mention_already_visible_when_rules_are_s
         f.service.view("owner", "persona")["backgroundDrafts"]["测试群"]["status"],
         "sent"
     );
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn hidden_group_poll_reads_once_then_waits() {
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+        .await
+        .unwrap();
+    f.action(json!({"action":"set-auto-reply","settings":{
+        "enabled":true,"contacts":[],"groups":["测试群"],"knowledge":["public"],
+        "backgroundDrafts":true,"backgroundSend":true
+    }}))
+    .await
+    .unwrap();
+    f.mock.lock().unwrap().hidden_probe = Some(json!({
+        "verified":false,"windowHidden":true,"title":"微信","popupText":""
+    }));
+    f.mock.lock().unwrap().group_notice = Some(json!({"verified":true,"recipient":"测试群"}));
+    assert!(
+        !f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "测试群",
+                || true,
+                |_| async { panic!("a hidden read with no mention must not call the model") }
+            )
+            .await
+    );
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call["action"] == "wake-window")
+            .count(),
+        1
+    );
+    f.mock.lock().unwrap().woken = false;
+    assert!(
+        !f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "测试群",
+                || true,
+                |_| async {
+                    panic!("the same hidden window must not be opened again within a minute")
+                }
+            )
+            .await
+    );
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call["action"] == "wake-window")
+            .count(),
+        1
+    );
+    assert!(f
+        .mock
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .all(|call| call["action"] != "open-group-chat"));
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn hidden_group_popup_wakes_once_then_replies() {
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+        .await
+        .unwrap();
+    f.action(json!({"action":"set-auto-reply","settings":{
+        "enabled":true,"contacts":[],"groups":["测试群"],"knowledge":["public"],
+        "backgroundDrafts":true,"backgroundSend":false
+    }}))
+    .await
+    .unwrap();
+    {
+        let mut mock = f.mock.lock().unwrap();
+        mock.hidden_probe = Some(json!({
+            "verified":false,"windowHidden":true,"title":"微信",
+            "popupText":"测试群\n[有人@我] 小陈: 托盘里的问题"
+        }));
+        mock.group_notice = Some(json!({
+            "verified":true,"recipient":"测试群","groupMentionBadge":1,
+            "mentionPreview":"托盘里的问题","noticeKey":"popup-1"
+        }));
+        mock.receipt = Some(json!({
+            "verified":true,"recipient":"测试群","isGroup":true,"transcriptId":[1],
+            "bubbleIds":[[1]],"directions":["incoming"],"questions":["托盘里的问题"]
+        }));
+    }
+    assert!(
+        f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "测试群",
+                || true,
+                |question| async move {
+                    assert!(question.contains("托盘里的问题"));
+                    Ok(json!({"status":"draft","text":"稍后回复"}))
+                }
+            )
+            .await
+    );
+    let calls = f.mock.lock().unwrap().calls.clone();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["action"] == "wake-window")
+            .count(),
+        1
+    );
+    assert!(calls.iter().any(|call| call["action"] == "open-group-chat"));
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn hidden_title_change_wakes_once_and_a_repeat_does_not() {
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+        .await
+        .unwrap();
+    f.action(json!({"action":"set-auto-reply","settings":{
+        "enabled":true,"contacts":[],"groups":["测试群"],"knowledge":["public"],
+        "backgroundDrafts":true,"backgroundSend":false
+    }}))
+    .await
+    .unwrap();
+    f.mock.lock().unwrap().hidden_probe = Some(json!({
+        "verified":false,"windowHidden":true,"title":"微信","popupText":""
+    }));
+    f.mock.lock().unwrap().group_notice = Some(json!({
+        "verified":true,"recipient":"测试群"
+    }));
+    assert!(
+        !f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "测试群",
+                || true,
+                |_| async { panic!("the first hidden read has no mention yet") }
+            )
+            .await
+    );
+    f.mock.lock().unwrap().woken = false;
+    f.mock.lock().unwrap().hidden_probe = Some(json!({
+        "verified":false,"windowHidden":true,"title":"微信(1)","popupText":""
+    }));
+    assert!(
+        !f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "测试群",
+                || true,
+                |_| async {
+                    panic!("a title change without a verified mention does not call the model")
+                }
+            )
+            .await
+    );
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call["action"] == "wake-window")
+            .count(),
+        2
+    );
+    f.mock.lock().unwrap().woken = false;
+    assert!(
+        !f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "测试群",
+                || true,
+                |_| async { panic!("the same hidden title must not wake again") }
+            )
+            .await
+    );
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call["action"] == "wake-window")
+            .count(),
+        2
+    );
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn wechat_two_private_contacts_receive_separate_replies_without_replaying_history() {
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+        .await
+        .unwrap();
+    let configure = |contacts: Value| json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":contacts,"groups":[],"knowledge":["public"],"backgroundDrafts":true,"backgroundSend":true}});
+    let transcript = |name: &str, ids: Value, questions: Value, directions: Value| json!({"verified":true,"recipient":name,"transcriptId":[1],"bubbleIds":ids,"directions":directions,"questions":questions});
+    let state = |a: &str, b: &str, opened: &str, snap: Value, unread: bool| json!({"verified":true,"opened":opened,"rows":{"甲":{"preview":a,"unread":false},"乙":{"preview":b,"unread":unread}},"snapshot":snap});
+    let a0 = transcript("甲", json!([[1]]), json!(["旧甲"]), json!(["incoming"]));
+    f.mock.lock().unwrap().private_state = Some(state("旧甲", "旧乙", "甲", a0, false));
+    f.action(configure(json!(["甲"]))).await.unwrap();
+    f.action(configure(json!(["甲", "乙"]))).await.unwrap();
+    assert_eq!(f.service.background_targets().unwrap().2, ["甲", "乙"]);
+    let never =
+        |_| async { panic!("history, mismatch or a repeated observation should not generate") };
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "乙", || true, never)
+            .await
+    );
+    assert!(!f
+        .mock
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|p| p["action"] == "open-private-chat"));
+
+    // A burst from the second person changes the preview before any transcript for B exists.
+    // The old chat can still be rendered immediately after the click.
+    {
+        let mut m = f.mock.lock().unwrap();
+        m.private_state = Some(state("旧甲", "乙的第二条", "甲", Value::Null, false));
+        m.receipt = Some(transcript(
+            "甲",
+            json!([[1]]),
+            json!(["乙的第二条"]),
+            json!(["incoming"]),
+        ));
+    }
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "乙", || true, never)
+            .await
+    );
+    let b1 = transcript(
+        "乙",
+        json!([[10], [11]]),
+        json!(["乙的第一条", "乙的第二条"]),
+        json!(["incoming", "incoming"]),
+    );
+    {
+        let mut m = f.mock.lock().unwrap();
+        m.private_state = Some(state("旧甲", "乙的第二条", "乙", b1.clone(), false));
+        m.receipt = Some(b1);
+        m.send_receipt = Some(json!({"verified":true,"recipient":"乙","text":"答乙"}));
+    }
+    assert!(
+        f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "乙",
+                || true,
+                |q| async move {
+                    assert_eq!(q, "乙的第二条");
+                    Ok(json!({"status":"draft","text":"答乙"}))
+                }
+            )
+            .await
+    );
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "乙", || true, never)
+            .await
+    );
+    {
+        let mut m = f.mock.lock().unwrap();
+        m.private_state = Some(state("甲的新问题", "乙的第二条", "乙", Value::Null, false));
+        m.receipt = Some(transcript(
+            "甲",
+            json!([[1], [2]]),
+            json!(["旧甲", "甲的新问题"]),
+            json!(["incoming", "incoming"]),
+        ));
+        m.send_receipt = Some(json!({"verified":true,"recipient":"甲","text":"答甲"}));
+    }
+    assert!(
+        f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "甲",
+                || true,
+                |q| async move {
+                    assert_eq!(q, "甲的新问题");
+                    Ok(json!({"status":"draft","text":"答甲"}))
+                }
+            )
+            .await
+    );
+    let calls = &f.mock.lock().unwrap().calls;
+    let sends: Vec<_> = calls
+        .iter()
+        .filter(|p| p["action"] == "send")
+        .map(|p| (&p["recipient"], &p["text"]))
+        .collect();
+    assert_eq!(
+        sends,
+        vec![
+            (&json!("乙"), &json!("答乙")),
+            (&json!("甲"), &json!("答甲"))
+        ]
+    );
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn wechat_private_unread_requires_latest_verified_incoming_text() {
+    for (direction, text, group, generate) in [
+        (Some("incoming"), "不同正文", false, false),
+        (Some("outgoing"), "新问题", false, false),
+        (None, "新问题", false, false),
+        (Some("incoming"), "新问题", true, false),
+        (Some("incoming"), "新问题", false, true),
+    ] {
+        let f = Fixture::new();
+        f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+        f.action(json!({"action":"connect-windows","chatReadVersion":1}))
+            .await
+            .unwrap();
+        f.mock.lock().unwrap().private_state = Some(
+            json!({"verified":true,"opened":null,"rows":{"乙":{"unread":true,"preview":"新问题"}}}),
+        );
+        f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":["乙"],"groups":[],"knowledge":["public"],"backgroundDrafts":true}})).await.unwrap();
+        let snap = json!({"verified":true,"recipient":"乙","transcriptId":[1],"bubbleIds":[[1]],"directions":[direction],"questions":[text],"isGroup":group});
+        f.mock.lock().unwrap().receipt = Some(snap);
+        assert_eq!(
+            f.service
+                .background_tick(
+                    "owner",
+                    "persona",
+                    "乙",
+                    || true,
+                    |q| async move {
+                        assert!(generate);
+                        assert_eq!(q, "新问题");
+                        Ok(json!({"status":"draft","text":"草稿"}))
+                    }
+                )
+                .await,
+            generate
+        );
+        assert!(!f
+            .mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|p| p["action"] == "send"));
+    }
 }

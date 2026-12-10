@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::oneshot;
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_private.rs"]
+mod private;
+
 const LEGACY: &str =
     "本机已有网页版微信绑定，请使用原 Keepwork 助手管理或解除后再连接 Windows 微信";
 const OTHER: &str = "本机微信已绑定其他分身";
@@ -145,6 +149,8 @@ struct ReplySnapshot {
     directions: Vec<Option<String>>,
     questions: Vec<Option<String>>,
     #[serde(default)]
+    latest_sender: Option<String>,
+    #[serde(default)]
     group_mention_badge: Option<u32>,
     #[serde(default)]
     is_group: bool,
@@ -152,6 +158,30 @@ struct ReplySnapshot {
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
 impl ReplySnapshot {
+    fn latest_seen_in(&self, previous: Option<&Self>) -> bool {
+        previous.is_some_and(|old| {
+            old.transcript_id == self.transcript_id
+                && self
+                    .bubble_ids
+                    .last()
+                    .is_some_and(|id| old.bubble_ids.contains(id))
+        })
+    }
+
+    fn group_reply_target(&self, question: &str) -> Option<GroupReplyTarget> {
+        if !self.is_group || self.questions.last()?.as_deref()? != question {
+            return None;
+        }
+        Some(GroupReplyTarget {
+            transcript_id: self.transcript_id.clone(),
+            bubble_id: self.bubble_ids.last()?.clone(),
+            sender: self
+                .latest_sender
+                .clone()
+                .filter(|name| !name.trim().is_empty()),
+        })
+    }
+
     fn new_incoming(&self, previous: Option<&Self>) -> Option<Vec<usize>> {
         let Some(previous) = previous.filter(|old| old.transcript_id == self.transcript_id) else {
             return Some(Vec::new());
@@ -195,7 +225,90 @@ impl ReplySnapshot {
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
-const OWNER_NEEDED_REPLY: &str = "这条我暂时没有足够的公开资料，请主人处理。";
+const OWNER_NEEDED_REPLY: &str = "【分身代答】这条我暂时没有足够的公开资料，请主人处理。";
+
+// WeChat can render the space after an @ as U+2005 in the bubble and ASCII in the list.
+#[cfg(all(windows, not(target_vendor = "win7")))]
+pub(super) fn group_preview_matches(preview: &str, question: &str) -> bool {
+    let spaces = |ch| if ch == '\u{2005}' { ' ' } else { ch };
+    preview
+        .trim()
+        .chars()
+        .map(spaces)
+        .eq(question.trim().chars().map(spaces))
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[derive(Clone, Deserialize, PartialEq)]
+struct NicknameMention {
+    sender: String,
+    text: String,
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+impl NicknameMention {
+    fn matches(&self, snapshot: &ReplySnapshot) -> bool {
+        snapshot.directions.last().and_then(Option::as_deref) == Some("incoming")
+            && snapshot
+                .questions
+                .last()
+                .and_then(Option::as_deref)
+                .is_some_and(|question| group_preview_matches(&self.text, question))
+            && snapshot
+                .latest_sender
+                .as_ref()
+                .is_none_or(|sender| sender == &self.sender)
+    }
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[derive(Default)]
+struct GroupNoticeBaseline {
+    key: Option<String>,
+    unread: bool,
+    // Opening the group clears the unread count. Keep the evidence if the bubble
+    // is not readable until the next poll.
+    pending: Option<NicknameMention>,
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+impl GroupNoticeBaseline {
+    fn from_notice(notice: &Value) -> Self {
+        let pending: Option<NicknameMention> =
+            serde_json::from_value(notice["nicknameMention"].clone()).ok();
+        let key = pending
+            .as_ref()
+            .map(|m| format!("{}\n{}", m.sender, m.text))
+            .or_else(|| {
+                notice["noticeKey"]
+                    .as_str()
+                    .or_else(|| notice["mentionPreview"].as_str())
+                    .map(str::to_owned)
+            });
+        Self {
+            key,
+            unread: notice["rowUnread"] == true
+                || notice["groupMentionBadge"].as_u64().is_some_and(|n| n > 0),
+            pending,
+        }
+    }
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[derive(Debug, PartialEq)]
+struct GroupReplyTarget {
+    transcript_id: Vec<i32>,
+    bubble_id: Vec<i32>,
+    sender: Option<String>,
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[derive(Debug, PartialEq)]
+pub(super) struct DraftInputs {
+    pub(super) question: String,
+    pub(super) knowledge: Vec<String>,
+    group: Option<GroupReplyTarget>,
+}
 
 struct Binding {
     owner: String,
@@ -210,11 +323,17 @@ struct Binding {
     #[cfg(all(windows, not(target_vendor = "win7")))]
     reply_questions: std::collections::HashMap<String, String>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
+    private_rows: std::collections::HashMap<String, private::Row>,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    private_pending: std::collections::HashMap<String, String>,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     group_previews: std::collections::HashMap<String, String>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
-    group_notice_baselines: std::collections::HashMap<String, Option<String>>,
+    group_notice_baselines: std::collections::HashMap<String, GroupNoticeBaseline>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     group_return_targets: std::collections::HashMap<String, String>,
+    hidden_window_title: Option<String>,
+    hidden_read_at: Option<i64>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     background_drafts: std::collections::HashMap<String, Value>,
 }
@@ -406,9 +525,11 @@ impl PersonaWechat {
             view["windowsGroupNoticeVersion"] = json!(1);
             view["windowsGroupAutoReplyVersion"] = json!(1);
             view["windowsOpenGroupMentionVersion"] = json!(1);
+            view["windowsGroupPreviewMentionVersion"] = json!(1);
             view["windowsAutoReplyDraftVersion"] = json!(1);
             view["windowsAutoReplyBackgroundDraftVersion"] = json!(1);
             view["windowsAutoReplyBackgroundSendVersion"] = json!(1);
+            view["windowsQuietHiddenCheckVersion"] = json!(1);
         }
         if let Some(binding) = &state.binding {
             view["autoReply"] = json!(binding.auto_reply);
@@ -492,6 +613,7 @@ impl PersonaWechat {
     }
 
     #[cfg(all(windows, not(target_vendor = "win7")))]
+    #[allow(dead_code)]
     async fn park_noted_window(&self, owner: &str, id: &str) {
         let (window, park) = {
             let mut state = self.lock();
@@ -535,11 +657,8 @@ impl PersonaWechat {
     where
         F: std::future::Future<Output = Result<Value, PersonaError>>,
     {
-        let finished = self
-            .background_tick_work(owner, id, recipient, still_exists, generate)
-            .await;
-        self.park_noted_window(owner, id).await;
-        finished
+        self.background_tick_work(owner, id, recipient, still_exists, generate)
+            .await
     }
 
     #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -589,21 +708,13 @@ impl PersonaWechat {
                     return true;
                 }
             }
-        } else {
-            let input =
-                json!({"action":"check-auto-reply","recipient":recipient,"background":true});
-            let Ok(check) = self.request(owner, id, &input, still_exists).await else {
-                return false;
-            };
-            {
-                let mut state = self.lock();
-                Self::note_wake(&mut state, &check);
-            }
-            if check["newIncomingCount"].as_u64().unwrap_or(0) == 0
-                || check["draftAvailable"] != true
-            {
-                return false;
-            }
+        } else if !still_exists()
+            || !self
+                .capture_private_question(owner, id, recipient)
+                .await
+                .unwrap_or(false)
+        {
+            return false;
         }
         let Ok(expected) = self.draft_inputs(owner, id, recipient, true) else {
             if group {
@@ -617,7 +728,7 @@ impl PersonaWechat {
             }
             return false;
         };
-        let mut result = generate(expected.0.clone())
+        let mut result = generate(expected.question.clone())
             .await
             .unwrap_or_else(|_| json!({"status":"needs-owner"}));
         let send_requested = self.view(owner, id)["autoReply"]["backgroundSend"] == true;
@@ -625,6 +736,11 @@ impl PersonaWechat {
         {
             // A detected question must not stay silent. This is not an answer.
             result["text"] = json!(OWNER_NEEDED_REPLY);
+        }
+        if let (Some(target), Some(text)) = (&expected.group, result["text"].as_str()) {
+            if let Some(sender) = &target.sender {
+                result["text"] = json!(format!("@{sender} {text}"));
+            }
         }
         if send_requested && matches!(result["status"].as_str(), Some("draft" | "needs-owner")) {
             if let Some(text) = result["text"].as_str() {
@@ -649,6 +765,53 @@ impl PersonaWechat {
         true
     }
 
+    /// Tray and minimized windows have no readable session list, and WeChat's
+    /// toast is gone by the time a later poll runs. Read once immediately, then
+    /// at most once a minute, unless a notification or title change arrives.
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    fn consume_hidden_wake(
+        &self,
+        owner: &str,
+        id: &str,
+        recipient: &str,
+        notice: &Value,
+        group: bool,
+    ) -> bool {
+        const HIDDEN_REREAD_MS: i64 = 60_000;
+        let popup = notice["popupText"].as_str().unwrap_or("").trim();
+        let title = notice["title"].as_str().unwrap_or("").trim();
+        let popup_hit = !popup.is_empty()
+            && popup.contains(recipient)
+            && (!group || popup.contains("有人@我") || popup.contains('@') || popup.contains('＠'));
+        let mut state = self.lock();
+        let Some(binding) = state
+            .binding
+            .as_mut()
+            .filter(|binding| binding.belongs_to(owner, id))
+        else {
+            return false;
+        };
+        let title_changed = match binding.hidden_window_title.as_deref() {
+            None => {
+                binding.hidden_window_title = Some(title.to_owned());
+                false
+            }
+            Some(old) if old == title => false,
+            Some(_) => {
+                binding.hidden_window_title = Some(title.to_owned());
+                true
+            }
+        };
+        let due = binding
+            .hidden_read_at
+            .is_none_or(|at| now_ms().saturating_sub(at) >= HIDDEN_REREAD_MS);
+        let wake = popup_hit || title_changed || due;
+        if wake {
+            binding.hidden_read_at = Some(now_ms());
+        }
+        wake
+    }
+
     #[cfg(all(windows, not(target_vendor = "win7")))]
     async fn capture_group_question(
         &self,
@@ -656,7 +819,7 @@ impl PersonaWechat {
         id: &str,
         recipient: &str,
     ) -> Result<bool, PersonaError> {
-        let (mut operation, window) = {
+        let (mut operation, window, nickname) = {
             let mut state = self.lock();
             let binding = self.connected_window(&mut state, owner, id)?;
             if !binding.auto_reply.enabled
@@ -671,14 +834,23 @@ impl PersonaWechat {
                 return Ok(false);
             }
             let window = binding.window.clone();
-            (self.begin(&mut state, owner, id, true), window)
+            let nickname = binding.auto_reply.group_nicknames.get(recipient).cloned();
+            (self.begin(&mut state, owner, id, true), window, nickname)
         };
-        let notice = operation
-            .call(
-                json!({"action":"observe-group-notice","window":window,"recipient":recipient}),
-                CHANGED,
-            )
-            .await?;
+        let probe = json!({"action":"observe-group-notice","window":window,"recipient":recipient,"nickname":nickname,"background":true});
+        let mut notice = operation.call(probe.clone(), CHANGED).await?;
+        if notice["windowHidden"] == true && notice["verified"] != true {
+            if !self.consume_hidden_wake(owner, id, recipient, &notice, true) {
+                return Ok(false);
+            }
+            let woken = operation
+                .call(json!({"action":"wake-window","window":window}), CHANGED)
+                .await?;
+            if woken["verified"] != true {
+                return Ok(false);
+            }
+            notice = operation.call(probe, CHANGED).await?;
+        }
         if notice["verified"] != true || notice["recipient"] != recipient {
             return Ok(false);
         }
@@ -687,16 +859,7 @@ impl PersonaWechat {
             Self::note_wake(&mut state, &notice);
         }
         if notice["groupOpen"] == true && notice["groupMentionBadge"].is_null() {
-            let nickname = {
-                let state = self.lock();
-                state
-                    .binding
-                    .as_ref()
-                    .filter(|b| b.belongs_to(owner, id))
-                    .and_then(|b| b.auto_reply.group_nicknames.get(recipient))
-                    .cloned()
-            };
-            if let Some(nickname) = nickname {
+            if let Some(ref nickname) = nickname {
                 let observed = operation
                     .call(
                         json!({"action":"observe-chat","window":window,"recipient":recipient}),
@@ -710,7 +873,7 @@ impl PersonaWechat {
                     let mut state = self.lock();
                     Self::note_wake(&mut state, &observed);
                 }
-                let snapshot: ReplySnapshot = serde_json::from_value(observed)
+                let mut snapshot: ReplySnapshot = serde_json::from_value(observed)
                     .map_err(|_| PersonaError::bad("无法核对已打开的群聊"))?;
                 if !snapshot.is_group || !snapshot.is_consistent() {
                     return Ok(false);
@@ -720,39 +883,56 @@ impl PersonaWechat {
                     b.belongs_to(owner, id)
                         && b.auto_reply.enabled
                         && b.auto_reply.background_drafts
-                        && b.auto_reply.group_nicknames.get(recipient) == Some(&nickname)
+                        && b.auto_reply.group_nicknames.get(recipient) == Some(nickname)
                 }) else {
                     return Ok(false);
                 };
-                let first_look = !binding.auto_reply_snapshots.contains_key(recipient);
-                let incoming = if first_look {
+                let previous = binding.auto_reply_snapshots.get(recipient);
+                let pending = binding
+                    .group_notice_baselines
+                    .get_mut(recipient)
+                    .and_then(|baseline| baseline.pending.as_mut());
+                let latest_incoming = if let Some(expected) = pending {
+                    if snapshot
+                        .directions
+                        .last()
+                        .and_then(Option::as_ref)
+                        .is_none()
+                    {
+                        return Ok(false);
+                    }
+                    let matches = expected.matches(&snapshot) && !snapshot.latest_seen_in(previous);
+                    if matches {
+                        snapshot.latest_sender = Some(expected.sender.clone());
+                    }
+                    matches
+                } else if previous.is_none() {
                     // The group is already open, so WeChat may have cleared the
                     // unread @ badge. Still give the latest incoming line to the model once.
-                    match snapshot.directions.last().map(Option::as_deref) {
-                        Some(Some("incoming")) if !snapshot.questions.is_empty() => {
-                            vec![snapshot.questions.len() - 1]
-                        }
-                        _ => Vec::new(),
-                    }
+                    snapshot.directions.last().and_then(Option::as_deref) == Some("incoming")
                 } else {
-                    let Some(found) =
-                        snapshot.new_incoming(binding.auto_reply_snapshots.get(recipient))
-                    else {
+                    let Some(found) = snapshot.new_incoming(previous) else {
                         return Ok(false);
                     };
                     found
+                        .last()
+                        .is_some_and(|&index| index + 1 == snapshot.questions.len())
                 };
-                // Mention position is not a gate. The model sees the nickname and decides.
-                let question = incoming
+                let question = snapshot
+                    .questions
                     .last()
-                    .filter(|&&index| index + 1 == snapshot.questions.len())
-                    .and_then(|&index| snapshot.questions[index].as_ref())
+                    .and_then(Option::as_ref)
+                    .filter(|_| latest_incoming)
                     .filter(|text| !text.trim().is_empty())
                     .cloned();
+                if let Some(baseline) = binding.group_notice_baselines.get_mut(recipient) {
+                    baseline.pending = None;
+                }
                 binding
                     .auto_reply_snapshots
                     .insert(recipient.into(), snapshot);
                 if let Some(question) = question {
+                    binding.group_previews.remove(recipient);
                     binding.reply_questions.insert(recipient.into(), question);
                     return Ok(true);
                 }
@@ -763,9 +943,16 @@ impl PersonaWechat {
             .as_u64()
             .filter(|count| (1..=20).contains(count))
             .unwrap_or(0) as usize;
-        let preview = (unread_count > 0)
-            .then(|| notice["mentionPreview"].as_str())
-            .flatten();
+        let mut baseline = GroupNoticeBaseline::from_notice(&notice);
+        let nickname_mention = baseline.pending.take();
+        let preview = nickname_mention
+            .as_ref()
+            .map(|m| m.text.as_str())
+            .or_else(|| {
+                (unread_count > 0)
+                    .then(|| notice["mentionPreview"].as_str())
+                    .flatten()
+            });
         if !notice["groupMentionBadge"].is_null() && preview.is_none() {
             self.record_background_draft(
                 owner,
@@ -775,7 +962,7 @@ impl PersonaWechat {
             );
             return Ok(false);
         }
-        let notice_key = preview.and_then(|text| notice["noticeKey"].as_str().or(Some(text)));
+        let notice_key = baseline.key.clone();
         let is_new = {
             let mut state = self.lock();
             let Some(binding) = state.binding.as_mut().filter(|b| b.belongs_to(owner, id)) else {
@@ -791,12 +978,17 @@ impl PersonaWechat {
             {
                 return Ok(false);
             }
-            let previous = binding
+            let previous = binding.group_notice_baselines.get(recipient);
+            let fresh = previous.map_or(baseline.unread, |old| {
+                old.key != baseline.key || (!old.unread && baseline.unread)
+            });
+            if fresh {
+                baseline.pending = nickname_mention.clone();
+            }
+            binding
                 .group_notice_baselines
-                .insert(recipient.into(), notice_key.map(str::to_owned));
-            // An unread @ already on screen when monitoring starts is still a
-            // new question. Only a repeated notice key is ignored.
-            previous.is_none_or(|old| old.as_deref() != notice_key)
+                .insert(recipient.into(), baseline);
+            fresh
         };
         let Some(preview) = preview.filter(|_| is_new) else {
             return Ok(false);
@@ -855,33 +1047,47 @@ impl PersonaWechat {
             {
                 continue;
             }
-            if observed
-                .questions
-                .last()
-                .and_then(Option::as_deref)
-                .is_none_or(|text| text.trim().is_empty())
+            if observed.directions.last().and_then(Option::as_deref) != Some("incoming")
+                || observed
+                    .questions
+                    .last()
+                    .and_then(Option::as_deref)
+                    .is_none_or(|text| text.trim().is_empty())
             {
                 status = "group-incoming-unverified";
                 continue;
             }
-            // WeChat already marked this conversation as @ me. The nickname may
-            // sit at the start, middle or end, so do not reject on mention shape.
+            if nickname_mention
+                .as_ref()
+                .is_some_and(|mention| !mention.matches(&observed))
+            {
+                status = "group-mention-unverified";
+                continue;
+            }
             snapshot = Some(observed);
             break;
         }
-        let Some(snapshot) = snapshot else {
+        let Some(mut snapshot) = snapshot else {
             report(status);
             return Ok(false);
         };
         let Some(text) = snapshot.questions.last().and_then(Option::as_deref) else {
             return Ok(false);
         };
+        // Opening a group can clear the notice before the snapshot reads its sender.
+        if snapshot.latest_sender.is_none() && group_preview_matches(preview, text) {
+            snapshot.latest_sender = nickname_mention
+                .as_ref()
+                .map(|m| m.sender.clone())
+                .or_else(|| notice["mentionSender"].as_str().map(str::to_owned));
+        }
         let mut state = self.lock();
         let Some(binding) = state.binding.as_mut().filter(|b| b.belongs_to(owner, id)) else {
             return Ok(false);
         };
         if !binding.auto_reply.enabled
             || !binding.auto_reply.background_drafts
+            || binding.auto_reply.group_nicknames.get(recipient) != nickname.as_ref()
             || !binding
                 .auto_reply
                 .groups
@@ -890,22 +1096,15 @@ impl PersonaWechat {
             || binding
                 .group_notice_baselines
                 .get(recipient)
-                .and_then(Option::as_deref)
-                != notice_key
+                .and_then(|baseline| baseline.key.as_ref())
+                != notice_key.as_ref()
         {
             return Ok(false);
         }
-        if binding
-            .auto_reply_snapshots
-            .get(recipient)
-            .is_some_and(|previous| {
-                previous.transcript_id == snapshot.transcript_id
-                    && snapshot
-                        .bubble_ids
-                        .last()
-                        .is_some_and(|id| previous.bubble_ids.contains(id))
-            })
-        {
+        if let Some(baseline) = binding.group_notice_baselines.get_mut(recipient) {
+            baseline.pending = None;
+        }
+        if snapshot.latest_seen_in(binding.auto_reply_snapshots.get(recipient)) {
             return Ok(false);
         }
         binding
@@ -975,7 +1174,7 @@ impl PersonaWechat {
         id: &str,
         recipient: &str,
         background: bool,
-    ) -> Result<(String, Vec<String>), PersonaError> {
+    ) -> Result<DraftInputs, PersonaError> {
         let mut state = self.lock();
         let binding = self.connected_window(&mut state, owner, id)?;
         if !binding.auto_reply.enabled
@@ -995,7 +1194,27 @@ impl PersonaWechat {
             .get(recipient)
             .cloned()
             .ok_or_else(|| PersonaError::bad("尚未识别到新的入站文字消息"))?;
-        Ok((question, binding.auto_reply.knowledge.clone()))
+        let group = if binding
+            .auto_reply
+            .groups
+            .iter()
+            .any(|name| name == recipient)
+        {
+            Some(
+                binding
+                    .auto_reply_snapshots
+                    .get(recipient)
+                    .and_then(|snapshot| snapshot.group_reply_target(&question))
+                    .ok_or_else(|| PersonaError::bad("无法核对群消息"))?,
+            )
+        } else {
+            None
+        };
+        Ok(DraftInputs {
+            question,
+            knowledge: binding.auto_reply.knowledge.clone(),
+            group,
+        })
     }
 
     #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -1029,7 +1248,7 @@ impl PersonaWechat {
                 let recipient = input["recipient"]
                     .as_str()
                     .ok_or_else(|| PersonaError::bad("请选择已配置的微信群聊"))?;
-                let (mut operation, window) = {
+                let (mut operation, window, nickname) = {
                     let mut state = self.lock();
                     let binding = self.connected_window(&mut state, owner, id)?;
                     if binding.window.chat_read_version != Some(1)
@@ -1042,17 +1261,22 @@ impl PersonaWechat {
                         return Err(PersonaError::bad("请先授权读取并保存此微信群聊的规则"));
                     }
                     let window = binding.window.clone();
-                    (self.begin(&mut state, owner, id, false), window)
+                    let nickname = binding.auto_reply.group_nicknames.get(recipient).cloned();
+                    (self.begin(&mut state, owner, id, false), window, nickname)
                 };
-                let result = operation.call(
-                    json!({"action":"observe-group-notice","window":window,"recipient":recipient}),
-                    CHANGED,
-                ).await?;
+                let probe = json!({"action":"observe-group-notice","window":window,"recipient":recipient,"nickname":nickname});
+                let mut result = operation.call(probe.clone(), CHANGED).await?;
+                if result["windowHidden"] == true && result["verified"] != true {
+                    operation
+                        .call(json!({"action":"wake-window","window":window}), CHANGED)
+                        .await?;
+                    result = operation.call(probe, CHANGED).await?;
+                }
                 if result["verified"] != true || result["recipient"] != recipient {
                     return Err(PersonaError::bad("无法核对指定微信群聊"));
                 }
                 return Ok(
-                    json!({"verified":true,"groupMentionBadge":result["groupMentionBadge"],"groupOpen":result["groupOpen"]}),
+                    json!({"verified":true,"groupMentionBadge":result["groupMentionBadge"],"nicknameMention":result["nicknameMention"].is_object(),"groupOpen":result["groupOpen"]}),
                 );
             }
             #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -1078,12 +1302,36 @@ impl PersonaWechat {
                     let window = binding.window.clone();
                     (self.begin(&mut state, owner, id, false), window)
                 };
-                let result = operation
+                let mut result = operation
                     .call(
                         json!({"action":"observe-chat","window":window,"recipient":recipient}),
                         CHANGED,
                     )
                     .await?;
+                if result["windowHidden"] == true && result["verified"] != true {
+                    let wake = if input["background"] == true {
+                        self.consume_hidden_wake(owner, id, recipient, &result, false)
+                    } else {
+                        true
+                    };
+                    if !wake {
+                        return Ok(json!({
+                            "verified": true,
+                            "windowHidden": true,
+                            "newIncomingCount": 0,
+                            "draftAvailable": false
+                        }));
+                    }
+                    operation
+                        .call(json!({"action":"wake-window","window":window}), CHANGED)
+                        .await?;
+                    result = operation
+                        .call(
+                            json!({"action":"observe-chat","window":window,"recipient":recipient}),
+                            CHANGED,
+                        )
+                        .await?;
+                }
                 if input["background"] == true {
                     let mut state = self.lock();
                     Self::note_wake(&mut state, &result);
@@ -1173,7 +1421,7 @@ impl PersonaWechat {
                     let binding = self.connected_window(&mut state, owner, id)?;
                     if settings.enabled
                         && settings.background_drafts
-                        && !settings.groups.is_empty()
+                        && (!settings.groups.is_empty() || !settings.contacts.is_empty())
                         && binding.window.chat_read_version == Some(1)
                     {
                         let window = binding.window.clone();
@@ -1185,13 +1433,21 @@ impl PersonaWechat {
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 let mut baselines = std::collections::HashMap::new();
                 #[cfg(all(windows, not(target_vendor = "win7")))]
-                let open_snapshots = std::collections::HashMap::new();
+                let mut open_snapshots = std::collections::HashMap::new();
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                let mut private_rows = std::collections::HashMap::new();
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 if let Some((operation, window)) = baseline_operation.as_mut() {
+                    if !settings.contacts.is_empty() {
+                        // Seed all visible private rows at save time without switching chats.
+                        if let Ok(v) = operation.call(json!({"action":"observe-private-state","window":window,"contacts":settings.contacts}), CHANGED).await {
+                            private::seed(&v, &settings.contacts, &mut private_rows, &mut open_snapshots);
+                        }
+                    }
                     for group in &settings.groups {
                         let notice = operation
                             .call(
-                                json!({"action":"observe-group-notice","window":window,"recipient":group}),
+                                json!({"action":"observe-group-notice","window":window,"recipient":group,"nickname":settings.group_nicknames.get(group)}),
                                 CHANGED,
                             )
                             .await;
@@ -1199,7 +1455,8 @@ impl PersonaWechat {
                             if notice["verified"] == true && notice["recipient"] == *group {
                                 // An unread @ already on screen is still a question.
                                 // Do not snapshot or baseline it, or the first tick skips it.
-                                let unread_mention = notice["mentionPreview"].is_string()
+                                let unread_mention = notice["rowUnread"] == true
+                                    || notice["mentionPreview"].is_string()
                                     || notice["groupMentionBadge"]
                                         .as_u64()
                                         .is_some_and(|count| (1..=20).contains(&count));
@@ -1247,13 +1504,9 @@ impl PersonaWechat {
                                         ));
                                     }
                                 }
-                                baselines.insert(
-                                    group.clone(),
-                                    notice["noticeKey"]
-                                        .as_str()
-                                        .or_else(|| notice["mentionPreview"].as_str())
-                                        .map(str::to_owned),
-                                );
+                                let mut baseline = GroupNoticeBaseline::from_notice(&notice);
+                                baseline.pending = None;
+                                baselines.insert(group.clone(), baseline);
                             }
                         }
                     }
@@ -1286,6 +1539,8 @@ impl PersonaWechat {
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 {
                     binding.auto_reply_snapshots = open_snapshots;
+                    binding.private_rows = private_rows;
+                    binding.private_pending.clear();
                     binding.reply_questions.clear();
                     binding.group_previews.clear();
                     binding.background_drafts.clear();
@@ -1414,11 +1669,17 @@ impl PersonaWechat {
             #[cfg(all(windows, not(target_vendor = "win7")))]
             reply_questions: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
+            private_rows: Default::default(),
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            private_pending: Default::default(),
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             group_previews: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             group_notice_baselines: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             group_return_targets: Default::default(),
+            hidden_window_title: None,
+            hidden_read_at: None,
             #[cfg(all(windows, not(target_vendor = "win7")))]
             background_drafts: Default::default(),
         });
@@ -1509,7 +1770,7 @@ impl PersonaWechat {
         owner: &str,
         id: &str,
         recipient: &str,
-        expected: &(String, Vec<String>),
+        expected: &DraftInputs,
         text: &str,
     ) -> Result<bool, PersonaError> {
         if text.trim().is_empty() || text.encode_utf16().count() > 12000 {
@@ -1529,21 +1790,30 @@ impl PersonaWechat {
                     .iter()
                     .chain(&rules.groups)
                     .any(|name| name == recipient)
-                || binding.reply_questions.get(recipient) != Some(&expected.0)
-                || rules.knowledge != expected.1
+                || binding.reply_questions.get(recipient) != Some(&expected.question)
+                || rules.knowledge != expected.knowledge
+                || rules.groups.iter().any(|name| name == recipient) != expected.group.is_some()
             {
                 return Ok(false);
             }
             let Some(snapshot) = binding.auto_reply_snapshots.get(recipient) else {
                 return Ok(false);
             };
-            if snapshot.questions.last().and_then(Option::as_ref) != Some(&expected.0) {
+            if snapshot.questions.last().and_then(Option::as_ref) != Some(&expected.question) {
                 return Ok(false);
             }
             let Some(bubble_id) = snapshot.bubble_ids.last().cloned() else {
                 return Ok(false);
             };
             let transcript_id = snapshot.transcript_id.clone();
+            if let Some(target) = &expected.group {
+                if target.sender.is_none()
+                    || target.bubble_id != bubble_id
+                    || target.transcript_id != transcript_id
+                {
+                    return Ok(false);
+                }
+            }
             let window = binding.window.clone();
             let binding = state.binding.as_mut().expect("verified binding");
             // Consume this question before native input so a missing receipt cannot
@@ -1568,7 +1838,14 @@ impl PersonaWechat {
         if !live.is_consistent()
             || live.transcript_id != transcript_id
             || live.bubble_ids.last() != Some(&bubble_id)
-            || live.questions.last().and_then(Option::as_ref) != Some(&expected.0)
+            || live.questions.last().and_then(Option::as_ref) != Some(&expected.question)
+            || expected.group.as_ref().is_some_and(|target| {
+                !live.is_group
+                    || live
+                        .latest_sender
+                        .as_ref()
+                        .is_some_and(|sender| Some(sender) != target.sender.as_ref())
+            })
         {
             return Ok(false);
         }

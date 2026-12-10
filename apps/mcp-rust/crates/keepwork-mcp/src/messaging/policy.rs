@@ -503,15 +503,31 @@ pub(crate) fn knowledge_context(root: &str, config: &MessageConfig, question: &s
     }
     let lower: Vec<char> = question.to_lowercase().chars().collect();
     let mut index = 0usize;
-    while index + 2 <= lower.len() {
+    while index < lower.len() {
         let ch = lower[index] as u32;
-        if (0x3400..=0x9fff).contains(&ch) {
-            let term: String = lower[index..index + 2].iter().collect();
-            if !terms.contains(&term) {
-                terms.push(term);
+        if !(0x3400..=0x9fff).contains(&ch) {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        while end < lower.len() && (0x3400..=0x9fff).contains(&(lower[end] as u32)) {
+            end += 1;
+        }
+        for start in index..end {
+            for len in 2..=4 {
+                if start + len > end || terms.len() >= 80 {
+                    continue;
+                }
+                if overlaps_question_word(&lower, start, len) || terms.len() >= 80 {
+                    continue;
+                }
+                let term: String = lower[start..start + len].iter().collect();
+                if !terms.contains(&term) {
+                    terms.push(term);
+                }
             }
         }
-        index += 1;
+        index = end;
     }
 
     let mut candidates: Vec<(String, String, usize)> = Vec::new();
@@ -560,6 +576,25 @@ pub(crate) fn knowledge_context(root: &str, config: &MessageConfig, question: &s
         .chars()
         .take(18_000)
         .collect()
+}
+
+fn overlaps_question_word(chars: &[char], start: usize, len: usize) -> bool {
+    const WORDS: [&str; 6] = ["什么", "怎么", "如何", "为什么", "介绍", "请问"];
+    let end = start + len;
+    for word in WORDS {
+        let word: Vec<char> = word.chars().collect();
+        let mut index = 0;
+        while index + word.len() <= chars.len() {
+            if chars[index..index + word.len()] == word[..] {
+                let word_end = index + word.len();
+                if start < word_end && index < end {
+                    return true;
+                }
+            }
+            index += 1;
+        }
+    }
+    false
 }
 
 pub(crate) fn visit_knowledge(
@@ -629,10 +664,20 @@ pub(crate) fn visit_knowledge(
             }
             let chunk = &text[start..end];
             let lower = format!("{}\n{}", relative, chunk).to_lowercase();
-            let score = terms
+            let matched: Vec<_> = terms
                 .iter()
                 .filter(|term| lower.contains(term.as_str()))
-                .count();
+                .collect();
+            let max_len = matched
+                .iter()
+                .map(|term| term.chars().count())
+                .max()
+                .unwrap_or(0);
+            let score = max_len * 100
+                + matched
+                    .iter()
+                    .map(|term| term.chars().count())
+                    .sum::<usize>();
             if score > 0 {
                 candidates.push((relative.clone(), chunk.to_string(), score));
             }
@@ -773,3 +818,39 @@ pub(crate) fn conversation_context(messages: &[Incoming], self_id: &str) -> Vec<
 // ---------------------------------------------------------------------------
 // Runtime structures
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod knowledge_rank_tests {
+    use super::{knowledge_context, MessageConfig};
+
+    #[test]
+    fn longer_phrase_outranks_scattered_bigrams() {
+        let root = std::env::temp_dir().join(format!("kw-knowledge-{}", uuid::Uuid::new_v4()));
+        let notes = root.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(
+            notes.join("aaa-noise.md"),
+            "什么是活动，另一个模型，以及销售什么。",
+        )
+        .unwrap();
+        std::fs::write(
+            notes.join("zzz-definition.md"),
+            "Live Model（活动模型）是带完整骨骼、可以当角色使用的模型。",
+        )
+        .unwrap();
+        let text = knowledge_context(
+            root.to_str().unwrap(),
+            &MessageConfig {
+                knowledge: vec!["notes".into()],
+                ..Default::default()
+            },
+            "@独角戏 什么是活动模型",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            text.find("zzz-definition.md") < text.find("aaa-noise.md"),
+            "{text}"
+        );
+        assert!(text.contains("活动模型"));
+    }
+}
