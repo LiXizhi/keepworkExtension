@@ -11,9 +11,9 @@ export function parsePetBumiRoute(raw: string): PetRoute | undefined {
   const { step, walk } = parseSpokenSteps(commandSentence(sentence));
   if (step === "forward") return { forwardStep: true };
   if (walk?.direction === "forward") return { forwardSteps: walk.count };
-  if (!/^(?:走到|走去|前往).+(?:旁边|身旁|旁|附近)[。！!.]*$/u.test(sentence)) return;
+  if (!/^(?:走到|走去|前往).+(?:旁边|身旁|旁|附近|处)[。！!.]*$/u.test(sentence)) return;
   const task = parseEmbodiedTask(sentence);
-  if (task?.mode === "approach" && !task.gesture && task.standOffM === undefined) {
+  if (task?.mode === "approach" && !task.gesture && task.standOffM === undefined && task.forwardDistanceM === undefined) {
     return { target: task.target };
   }
 }
@@ -28,6 +28,7 @@ interface PetRouteControls {
   connection(): string | undefined;
   refresh(): Promise<unknown>;
   ready(): boolean;
+  singleFrameEnabled(): boolean;
   canStart(): boolean;
   openCamera(owner?: symbol): Promise<void>;
   releaseCamera(owner: symbol): void;
@@ -79,6 +80,10 @@ export function bindPetBumiRoute(controls: PetRouteControls) {
       controls.note(message);
       if (id) void controls.status(id, Array.from(message).slice(0, 500).join(""), terminal).catch(() => {});
     };
+    if (!controls.singleFrameEnabled()) {
+      report("已选择逐步观察。请打开 Bumi 控制台和摄像头，再执行行走指令。", true);
+      return;
+    }
     if (active) {
       report("请确认 Bumi 已连接并停稳，再重新发送行走口令。", true);
       return;

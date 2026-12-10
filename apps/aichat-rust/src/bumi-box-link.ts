@@ -57,6 +57,8 @@ interface Status {
   connected?: Device | null;
   disconnectReason?: string | null;
   bleProvisionVersion?: number;
+  bleProvisionProgress?: boolean;
+  bleProvisionSendOnly?: boolean;
 }
 
 interface BleDevice {
@@ -68,8 +70,8 @@ type Request =
   // `lan` lets the desktop look for the box on this computer's networks when no
   // address is given or no box answers at the one given.
   | { operation: "status" | "scan" | "scanWifi" | "disconnect" | "bleScan" | "bleCancel" }
-  | { operation: "connect"; ip?: string; key: string; expectedId?: string; lan: boolean }
-  | { operation: "bleProvision"; deviceId: string; ssid: string; password: string };
+  | { operation: "connect"; ip?: string; key: string; expectedId?: string; lan: boolean; provisionedName?: string }
+  | { operation: "bleProvision"; deviceId: string; ssid: string; password: string; sendOnly?: boolean };
 
 const SECURITY: Record<Network["security"], string> = {
   open: "开放", wep: "WEP", wpa: "WPA", wpa2: "WPA2", wpa3: "WPA3", wpa3Transition: "WPA2/WPA3",
@@ -86,8 +88,8 @@ function validIPv4(address: string) {
     && !address.split(".").some(octet => Number(octet) > 255);
 }
 
-function boxLink<T>(request: Request): Promise<T> {
-  return invoke<T>("bumi_box_link", { request });
+function boxLink<T>(request: Request, progress?: Channel<string>): Promise<T> {
+  return invoke<T>("bumi_box_link", progress ? { request, progress } : { request });
 }
 
 export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; password: string }, refreshWifiInfo: () => void) {
@@ -107,6 +109,8 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
   const disconnectButton = field<HTMLButtonElement>("disconnect");
   const state = field("state");
   const status = field("status");
+  const logPanel = field<HTMLDetailsElement>("log-panel");
+  const logOutput = field("log");
   const details = field("details");
   const ble = field<HTMLDetailsElement>("ble");
   const bleForm = field<HTMLFormElement>("ble-form");
@@ -124,6 +128,8 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
   let scanned: Device[] = [];
   let chosen: Device | null = null;
   let bleSupported = false;
+  let bleProgressSupported = false;
+  let bleSendOnlySupported = false;
   let bleDevices: BleDevice[] = [];
   let bleWifiEdited = false;
   let reusedWifiSsid = "";
@@ -134,6 +140,8 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
   let boxCamera: BoxCameraChoice | null = null;
   let media: ReturnType<typeof setupBumiBoxMedia> | null = null;
   let destroyed = false;
+  const logEntries: string[] = [];
+  let lastLogMessage = "";
   const host = window as Window & {
     __keepworkBoxCamera?: { current: () => BoxCameraChoice | null; open: typeof openBoxCamera };
     __keepworkBoxCameraNotify?: (camera: BoxCameraChoice | null) => void;
@@ -156,10 +164,20 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
     reusedWifiSsid = password ? ssid : "";
   }
 
+  function appendLog(message: string) {
+    if (destroyed || !message || message === lastLogMessage) return;
+    lastLogMessage = message;
+    logEntries.push(`[${new Date().toLocaleTimeString()}] ${message}`);
+    if (logEntries.length > 80) logEntries.shift();
+    logOutput.textContent = logEntries.join("\n");
+    logOutput.scrollTop = logOutput.scrollHeight;
+  }
+
   function update(message = "") {
     state.dataset.state = busy ? "working" : device ? "connected" : "offline";
     state.textContent = busy ? "处理中" : device ? "已连接" : "未连接";
     status.textContent = message;
+    appendLog(message);
     const locked = Boolean(busy || device);
     ip.disabled = key.disabled = picker.disabled = scanButton.disabled = wifiScan.disabled = connectButton.disabled = locked;
     disconnectButton.hidden = !device;
@@ -225,6 +243,16 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
     }, 3000);
   }
 
+  function acceptConnection(found: Device, pairingKey: string) {
+    device = found;
+    last = { ip: found.ip, id: found.id, requiresKey: Boolean(pairingKey) };
+    ip.value = found.ip;
+    requireLanSelection = false;
+    key.value = "";
+    startPolling();
+    return `已连接盒子 ${found.ip}:${found.port}。`;
+  }
+
   async function connect(expectedId?: string, lan = !requireLanSelection) {
     if (busy || device) return;
     const address = ip.value.trim();
@@ -253,12 +281,7 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
         ip.value = "";
         message = `${address ? `无法访问盒子 ${address}。` : ""}局域网中有 ${found.length} 个盒子，请选择后连接。`;
       } else {
-        device = found;
-        last = { ip: found.ip, id: found.id, requiresKey: Boolean(pairingKey) };
-        ip.value = found.ip;
-        requireLanSelection = false;
-        key.value = "";
-        startPolling();
+        message = acceptConnection(found, pairingKey);
       }
     } catch (cause) {
       message = String(cause);
@@ -275,25 +298,24 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
     pending: string,
     request: Request,
     accept: (reply: T) => string,
-    prefix = "",
   ) {
     const current = ++generation;
     busy = kind;
-    update(prefix + pending);
+    update(pending);
     let message = "";
     try {
       const reply = await boxLink<T>(request);
       if (current !== generation) return;
       message = accept(reply);
-      return current;
     } catch (cause) {
       message = String(cause);
     } finally {
       if (current === generation) {
         busy = null;
-        update(prefix + message);
+        update(message);
       }
     }
+    return current;
   }
 
   function showDevices(devices: Device[]) {
@@ -306,7 +328,7 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
     for (const item of devices) {
       const option = document.createElement("option");
       option.value = item.ip;
-      option.textContent = [item.name || item.id || "视频语音盒子", item.ip].join(" · ");
+      option.textContent = [item.name || item.id || "视频语音盒子", `${item.ip}:${item.port}`].join(" · ");
       picker.append(option);
     }
     picker.value = "";
@@ -363,7 +385,7 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
     return `发现 ${networks.length} 个 Wi-Fi 热点，未发现 xiaozhi-box 热点。请确认盒子已开机并靠近电脑后重试。`;
   }
 
-  async function scanLan(prefix = "") {
+  async function scanLan() {
     if (busy || device) return;
     if (requireLanSelection && chosen?.ip === ip.value) ip.value = "";
     choices.hidden = true;
@@ -384,11 +406,106 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
         return "已找到盒子，点击“连接盒子”。";
       }
       return devices.length ? "请选择盒子并连接。" : "未发现盒子。请确认电脑与盒子在同一网络，再扫描设备或手动输入盒子 IP。";
-    }, prefix);
+    });
     if (completed === generation && reconnect) await connect(reconnect.id ?? undefined, false);
   }
 
   scanButton.addEventListener("click", () => { void scanLan(); });
+
+  async function findProvisionedBox(name: string, deadline: number) {
+    const rounds = 3;
+    const found = new Map<string, Device>();
+    for (let round = 1; round <= rounds; round++) {
+      let foundTarget = false;
+      const completed = await run<Device[]>(
+        "scan",
+        `正在扫描局域网中的盒子（第 ${round}/${rounds} 轮）…`,
+        { operation: "scan" },
+        devices => {
+          for (const item of devices) {
+            found.set(item.id || item.ip, item);
+            foundTarget ||= item.name === name || item.id === name;
+          }
+          showDevices([...found.values()]);
+          const addresses = devices.map(item => `${item.ip}:${item.port}`).join("、");
+          return addresses
+            ? `第 ${round} 轮发现盒子 ${addresses}。请选择要连接的盒子。`
+            : `第 ${round} 轮未发现盒子。`;
+        },
+      );
+      if (completed !== generation || destroyed || busy || device) return;
+      if (foundTarget || Date.now() >= deadline) break;
+    }
+    if (!found.size) update("盒子已确认连接 Wi-Fi，但局域网暂未发现盒子。请确认电脑与盒子在同一网络，或手动输入盒子 IP。");
+  }
+
+  async function provisionAndConnect(
+    request: Extract<Request, { operation: "bleProvision" }>,
+    name: string,
+    current: number,
+  ) {
+    const address = ip.value.trim();
+    const pairingKey = key.value;
+    const connection: Request = {
+      operation: "connect",
+      ip: validIPv4(address) ? address : undefined,
+      key: pairingKey,
+      lan: true,
+      provisionedName: name,
+    };
+    const attempts = 10;
+    let failure = "";
+    for (let round = 1; round <= 2; round++) {
+      busy = "bleProvision";
+      update(round === 1 ? `正在向 ${name} 发送 Wi-Fi 设置…` : "10 次局域网连接未成功，正在重新发送 Wi-Fi 设置…");
+      await boxLink<null>({ ...request, sendOnly: true }, provisionProgress(current));
+      if (current !== generation) return;
+      busy = "connect";
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        update(`正在检测盒子局域网连接（第 ${round} 轮，第 ${attempt}/${attempts} 次）…`);
+        try {
+          const found = await boxLink<Device | Device[]>(connection);
+          if (current !== generation) return;
+          if (!Array.isArray(found)) {
+            clearProvisionForm();
+            busy = null;
+            update(acceptConnection(found, pairingKey));
+            return;
+          }
+          showDevices(found);
+          failure = `发现 ${found.map(item => `${item.ip}:${item.port}`).join("、")}，无法确认哪个是刚配网的盒子。`;
+        } catch (cause) {
+          if (current !== generation) return;
+          failure = String(cause);
+        }
+        appendLog(failure);
+        if (attempt < attempts) {
+          await new Promise<void>(resolve => { window.setTimeout(resolve, 1000); });
+          if (current !== generation) return;
+        }
+      }
+    }
+    throw new Error(`两轮配网后仍未能确认盒子联网。${failure}`);
+  }
+
+  function clearProvisionForm() {
+    ble.open = false;
+    bleSsid.value = "";
+    blePassword.value = "";
+    reusedWifiSsid = "";
+    bleWifiEdited = false;
+    showBleDevices([]);
+    showDevices([]);
+  }
+
+  function provisionProgress(current: number) {
+    if (!bleProgressSupported) return undefined;
+    const progress = new Channel<string>();
+    progress.onmessage = message => {
+      if (current === generation && busy === "bleProvision") appendLog(message);
+    };
+    return progress;
+  }
 
   bleScan.addEventListener("click", () => {
     if (!bleSupported || busy || device) return;
@@ -438,25 +555,26 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
     if (!bleSupported || busy || device || !bleSsid.value) return;
     const target = bleDevices.find(item => item.id === blePicker.value);
     if (!target) return;
+    const deadline = Date.now() + 60_000;
     const current = ++generation;
     bleWifiEdited = true;
     busy = "bleProvision";
-    update("正在通过蓝牙发送 Wi-Fi 设置，并等待盒子确认联网…");
-    const request: Request = { operation: "bleProvision", deviceId: target.id, ssid: bleSsid.value, password: blePassword.value };
+    logPanel.open = true;
+    update(`正在为 ${target.name} 配置 Wi-Fi，等待盒子确认联网…`);
+    const request = { operation: "bleProvision", deviceId: target.id, ssid: bleSsid.value, password: blePassword.value } as const;
     try {
-      await boxLink<null>(request);
+      if (bleSendOnlySupported) {
+        await provisionAndConnect(request, target.name, current);
+        return;
+      }
+      await boxLink<null>(request, provisionProgress(current));
       if (current !== generation) return;
-      ble.open = false;
-      bleSsid.value = "";
-      blePassword.value = "";
-      reusedWifiSsid = "";
-      bleWifiEdited = false;
-      showBleDevices([]);
-      showDevices([]);
+      clearProvisionForm();
       ip.value = key.value = "";
       requireLanSelection = true;
       busy = null;
-      void scanLan("盒子已连接 Wi-Fi。");
+      appendLog("盒子已连接 Wi-Fi。");
+      void findProvisionedBox(target.name, deadline);
     } catch (cause) {
       if (current !== generation) return;
       busy = null;
@@ -543,6 +661,8 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
   void boxLink<Status>({ operation: "status" }).then(snapshot => {
     if (destroyed) return;
     bleSupported = snapshot.bleProvisionVersion === 1;
+    bleProgressSupported = bleSupported && snapshot.bleProvisionProgress === true;
+    bleSendOnlySupported = bleSupported && snapshot.bleProvisionSendOnly === true;
     last = snapshot.last;
     busy = null;
     device = snapshot.connected ?? null;

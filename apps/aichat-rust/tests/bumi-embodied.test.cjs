@@ -101,6 +101,11 @@ test("classroom requests separate stand-off distances from target names", () => 
     assert.deepEqual(parse(phrase), { ...fireExtinguisher, standOffM: 0.05 });
   }
   assert.deepEqual(parse("走到距灭火器零点五米处"), { ...fireExtinguisher, standOffM: 0.5 });
+  assert.deepEqual(parse("走到灭火器 0.8 米旁边"), { ...fireExtinguisher, standOffM: 0.8 });
+  assert.deepEqual(parse("走到灭火器旁边 0.8 米"), { ...fireExtinguisher, standOffM: 0.8 });
+  for (const phrase of ["走到2米处", "走到两米旁边"]) {
+    assert.deepEqual(parse(phrase), { mode: "approach", target: "", forwardDistanceM: 2 });
+  }
   assert.deepEqual(parse("走到距灭火器0厘米处"), { ...fireExtinguisher, standOffM: null });
   assert.deepEqual(parse("走到离灭火器几厘米处"), { ...fireExtinguisher, standOffM: null });
   assert.deepEqual(parse("走到2号灭火器旁边"), { ...fireExtinguisher, target: "2号灭火器" });

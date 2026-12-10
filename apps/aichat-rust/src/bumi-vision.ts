@@ -72,6 +72,7 @@ interface VisionConfig {
   minSceneConfidence: number;
   searchView: SearchView;
   walkContinue: boolean;
+  routePlan?: boolean;
 }
 
 interface ClassroomVisionBridge {
@@ -141,6 +142,7 @@ export function loadVisionConfig(): VisionConfig {
     minSceneConfidence: validSceneConfidenceThreshold(candidate.minSceneConfidence) ? candidate.minSceneConfidence : defaultSceneConfidence,
     searchView: candidate.searchView === "dominant" ? "dominant" : "passive",
     walkContinue: candidate.walkContinue !== false,
+    routePlan: typeof candidate.routePlan === "boolean" ? candidate.routePlan : undefined,
   };
   if (Array.isArray(candidate.quad) && candidate.quad.length === 4 && candidate.quad.every(validPoint) && validFloorQuad(candidate.quad)) {
     config.quad = candidate.quad;
@@ -163,6 +165,7 @@ export function saveVisionConfig(config: VisionConfig): void {
       ...saved, quad: config.quad, mirror: config.mirror, minSceneConfidence: config.minSceneConfidence,
       searchView: config.searchView === "dominant" ? "dominant" : "passive",
       walkContinue: config.walkContinue !== false,
+      routePlan: config.routePlan,
       calibratedCamera: config.calibratedCamera?.deviceId ? config.calibratedCamera : undefined,
     }));
   } catch { /* Keep session calibration in memory. */ }
@@ -436,6 +439,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
       walkContinueEnabled: () => false,
       syncRoutePlan: (_mode: RoutePlanMode, _busy: boolean) => {},
       routePlanEnabled: () => false,
+      prefersSingleFrameRoute: () => loadVisionConfig().routePlan !== false,
       inspectTarget: async (_target: string) => {},
       acquireClassroomCamera: (_onInvalidated: (reason: string) => void, _rawFrame = false, _petRoute?: () => boolean): ClassroomCamera => {
         throw new Error("当前窗口没有可用的课堂摄像头。");
@@ -539,7 +543,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
     const supported = mode !== "unavailable";
     if (routePlanSetting) routePlanSetting.hidden = !supported;
     if (!routePlanToggle) return;
-    if (mode !== routePlanMode) routePlanToggle.checked = mode === "walk";
+    if (mode !== routePlanMode) routePlanToggle.checked = supported && (config.routePlan ?? (mode === "walk"));
     routePlanMode = mode;
     routePlanToggle.disabled = !supported || busy;
     syncManualCalibration();
@@ -550,7 +554,11 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   function syncManualCalibration() {
     if (manualCalibration) manualCalibration.hidden = routePlanEnabled();
   }
-  routePlanToggle?.addEventListener("change", syncManualCalibration);
+  routePlanToggle?.addEventListener("change", () => {
+    config.routePlan = routePlanToggle.checked;
+    saveVisionConfig(config);
+    syncManualCalibration();
+  });
   syncRoutePlan("unavailable", false);
 
   function cameraOpen(): boolean {
@@ -1421,6 +1429,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   };
   return { stop, openExternalCamera, releaseRobotCamera, clearSnapshot, resetTracking, refreshTarget, acquireClassroomCamera, inspectTarget, readConfidenceThreshold, syncConfidenceField, syncSearchView,
     syncWalkContinue, walkContinueEnabled, syncRoutePlan, routePlanEnabled,
+    prefersSingleFrameRoute: () => config.routePlan !== false,
     externalCameraReady: (deviceId: string) => activeExternalCameraId === deviceId && cameraOpen(),
     classroomActive: () => !!classroom, isActive: () => !!stream, isReady: () => cameraOpen() && calibratingIndex < 0 };
 }

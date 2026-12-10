@@ -266,6 +266,8 @@ pub(in crate::app) enum Request {
         ssid: String,
         #[serde(default)]
         password: String,
+        #[serde(default)]
+        send_only: bool,
     },
     BleCancel,
     Connect {
@@ -274,6 +276,7 @@ pub(in crate::app) enum Request {
         #[serde(default)]
         key: String,
         expected_id: Option<String>,
+        provisioned_name: Option<String>,
         // Search this computer's networks when no address is given or no box answers there.
         #[serde(default)]
         lan: bool,
@@ -291,6 +294,10 @@ pub(in crate::app) enum Reply {
         disconnect_reason: Option<&'static str>,
         #[cfg(any(target_os = "macos", windows))]
         ble_provision_version: u8,
+        #[cfg(any(target_os = "macos", windows))]
+        ble_provision_progress: bool,
+        #[cfg(any(target_os = "macos", windows))]
+        ble_provision_send_only: bool,
     },
     Devices(Vec<Device>),
     Networks(Vec<wifi::Network>),
@@ -306,7 +313,10 @@ pub(in crate::app) async fn bumi_box_link(
     window: WebviewWindow,
     control: tauri::State<'_, Arc<Control>>,
     request: Request,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<Reply, String> {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = progress;
     if !window
         .url()
         .is_ok_and(|url| trusted_page(window.label(), &url))
@@ -345,6 +355,10 @@ pub(in crate::app) async fn bumi_box_link(
                     disconnect_reason: link.disconnect_reason,
                     #[cfg(any(target_os = "macos", windows))]
                     ble_provision_version: 1,
+                    #[cfg(any(target_os = "macos", windows))]
+                    ble_provision_progress: true,
+                    #[cfg(any(target_os = "macos", windows))]
+                    ble_provision_send_only: true,
                 })
             }
             Request::Disconnect => {
@@ -372,8 +386,14 @@ pub(in crate::app) async fn bumi_box_link(
                 _ = cancelled.changed() => Err(CANCELLED.into()),
                 mut ble = control.box_ble.lock() => match request {
                     Request::BleScan => ble.scan(&mut cancelled).await.map(Reply::BleDevices),
-                    Request::BleProvision { device_id, ssid, password } => {
-                        ble.provision(&device_id, &ssid, &password, &mut cancelled)
+                    Request::BleProvision { device_id, ssid, password, send_only } => {
+                        let progress = progress.map(|id| id.channel_on(window.as_ref().clone()));
+                        let log = |message: &str| {
+                            if let Some(progress) = &progress {
+                                let _ = progress.send(message.to_owned());
+                            }
+                        };
+                        ble.provision(&device_id, &ssid, &password, send_only, &mut cancelled, &log)
                             .await
                             .map(|()| Reply::BleCompleted)
                     }
@@ -413,11 +433,18 @@ pub(in crate::app) async fn bumi_box_link(
             ip,
             key,
             expected_id,
+            provisioned_name,
             lan,
         } => {
             let result = tokio::select! {
                 _ = cancelled.changed() => Err(CANCELLED.into()),
-                result = dial(ip, &key, expected_id.as_deref(), lan) => result,
+                result = async {
+                    if let Some(name) = provisioned_name.as_deref() {
+                        dial_provisioned(ip, &key, name).await
+                    } else {
+                        dial(ip, &key, expected_id.as_deref(), lan).await
+                    }
+                } => result,
             };
             match result {
                 Ok(Dial::Linked(device, socket)) => {
@@ -945,6 +972,32 @@ async fn connect(
 enum Dial {
     Linked(Device, WebSocketStream<TcpStream>),
     Choices(Vec<Device>),
+}
+
+async fn dial_provisioned(
+    target: Option<Ipv4Addr>,
+    key: &str,
+    name: &str,
+) -> Result<Dial, String> {
+    if let Some(ip) = target {
+        match connect(ip, key, None).await {
+            Ok((device, socket)) => return Ok(Dial::Linked(device, socket)),
+            Err(failure) if !failure.absent => return Err(failure.message),
+            Err(_) => {}
+        }
+    }
+    let devices = discover(target).await?;
+    let mut matching = devices.iter().filter(|item| {
+        item.id.as_deref() == Some(name) || item.name.as_deref() == Some(name)
+    });
+    if let (Some(item), None) = (matching.next(), matching.next()) {
+        return dial(Some(item.ip), key, item.id.as_deref(), false).await;
+    }
+    if devices.is_empty() {
+        Err(no_box(target))
+    } else {
+        Ok(Dial::Choices(devices))
+    }
 }
 
 // Connects to `target`. With `lan`, an address no box answers at, or no address at

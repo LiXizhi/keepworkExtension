@@ -81,7 +81,7 @@ function loadRenderer(respond, audio = async () => null) {
         assert.equal(command, "bumi_box_link");
         const call = JSON.parse(JSON.stringify(args.request));
         calls.push(call);
-        return await respond(call);
+        return await respond(call, args.progress);
       } };
     },
   });
@@ -537,6 +537,7 @@ test("BluFi provisions the selected box and waits for explicit LAN selection aft
   let confirmWifi;
   let rejectWifi;
   let firstConnect = true;
+  let lanScans = 0;
   const ui = loadRenderer(({ operation }) => {
     if (operation === "status") return {
       bleProvisionVersion: 1, extraField: true, last: { ip: routerBox.ip, id: routerBox.id },
@@ -546,7 +547,7 @@ test("BluFi provisions the selected box and waits for explicit LAN selection aft
       confirmWifi = resolve;
       rejectWifi = reject;
     });
-    if (operation === "scan") return [routerBox];
+    if (operation === "scan") return ++lanScans === 3 ? [routerBox] : [];
     if (operation === "connect") {
       if (firstConnect) {
         firstConnect = false;
@@ -591,7 +592,10 @@ test("BluFi provisions the selected box and waits for explicit LAN selection aft
   confirmWifi(null);
   await settle();
   assert.equal(ui.field("ble-password").value, "");
-  assert.deepEqual(ui.calls.map(call => call.operation), ["status", "connect", "bleScan", "bleProvision", "bleProvision", "scan"]);
+  assert.deepEqual(ui.calls.map(call => call.operation), [
+    "status", "connect", "bleScan", "bleProvision", "bleProvision", "scan", "scan", "scan",
+  ]);
+  assert.match(ui.field("log").textContent, /第 3 轮发现盒子 192\.168\.1\.23:8080/);
   assert.equal(ui.field("devices").hidden, false);
   assert.equal(ui.field("ip").value, "");
   assert.equal(ui.field("picker").value, "");
@@ -634,6 +638,101 @@ test("cancelling BluFi provisioning discards a late confirmation and keeps LAN a
   assert.equal(ui.field("scan").disabled, false);
   await ui.fire("scan", "click");
   assert.equal(ui.calls.at(-1).operation, "scan");
+});
+
+test("the box panel shows live BluFi progress and retains the failure for retry", async () => {
+  let progress;
+  let rejectWifi;
+  const ui = loadRenderer(({ operation }, channel) => {
+    if (operation === "status") return { bleProvisionVersion: 1, bleProvisionProgress: true };
+    if (operation === "bleScan") return [bleBox];
+    if (operation === "bleProvision") {
+      progress = channel;
+      return new Promise((_, reject) => { rejectWifi = reject; });
+    }
+    assert.fail(`Unexpected operation ${operation}`);
+  });
+  await settle();
+  await ui.fire("ble-scan", "click");
+  ui.field("ble-picker").value = bleBox.id;
+  await ui.fire("ble-picker", "change");
+  ui.field("ble-ssid").value = "Wi-Fi";
+  ui.field("ble-password").value = "test secret";
+  await ui.fire("ble-form", "submit");
+  assert.equal(ui.field("log-panel").open, true);
+  progress.onmessage("蓝牙写入成功");
+  assert.match(ui.field("log").textContent, /蓝牙写入成功/);
+  rejectWifi("盒子未能连接 Wi-Fi（状态 1，原因码 201）。");
+  await settle();
+  progress.onmessage("迟到的蓝牙日志");
+  assert.match(ui.field("log").textContent, /蓝牙写入成功[\s\S]*原因码 201/);
+  assert.doesNotMatch(ui.field("log").textContent, /test secret|迟到的蓝牙日志/);
+  assert.equal(ui.field("ble-password").value, "test secret");
+});
+
+test("send-only provisioning checks the LAN ten times before sending settings again", async () => {
+  let connects = 0;
+  const progressChannels = [];
+  const ui = loadRenderer(({ operation }, progress) => {
+    if (operation === "status") {
+      return { bleProvisionVersion: 1, bleProvisionProgress: true, bleProvisionSendOnly: true };
+    }
+    if (operation === "bleScan") return [bleBox];
+    if (operation === "bleProvision") {
+      progressChannels.push(progress);
+      return null;
+    }
+    if (operation === "connect") {
+      if (++connects <= 10) throw "盒子暂时离线。";
+      return routerBox;
+    }
+    assert.fail(`Unexpected operation ${operation}`);
+  });
+  await settle();
+  await ui.fire("ble-scan", "click");
+  ui.field("ble-picker").value = bleBox.id;
+  ui.field("ble-ssid").value = "Wi-Fi";
+  ui.field("ble-password").value = " test password ";
+  ui.field("ip").value = routerBox.ip;
+  await ui.fire("ble-form", "submit");
+  assert.equal(ui.field("ble-password").value, " test password ");
+  for (let retry = 1; retry < 10; retry++) await ui.advanceTimers();
+  assert.deepEqual(ui.calls.map(call => call.operation), [
+    "status", "bleScan", "bleProvision", ...Array(10).fill("connect"), "bleProvision", "connect",
+  ]);
+  assert.deepEqual(ui.calls[2], ui.calls.at(-2));
+  assert.equal(ui.calls[2].sendOnly, true);
+  assert.equal(ui.calls[2].password, " test password ");
+  assert.notEqual(progressChannels[0], progressChannels[1]);
+  assert.deepEqual(ui.calls.at(-1), {
+    operation: "connect", ip: routerBox.ip, key: "", lan: true, provisionedName: bleBox.name,
+  });
+  assert.equal(ui.field("ble-password").value, "");
+  assert.match(ui.field("state").textContent, /已连接/);
+});
+
+test("cancelling LAN verification prevents another connection or provisioning round", async () => {
+  let rejectConnection;
+  const ui = loadRenderer(({ operation }) => {
+    if (operation === "status") return { bleProvisionVersion: 1, bleProvisionSendOnly: true };
+    if (operation === "bleScan") return [bleBox];
+    if (operation === "bleProvision" || operation === "disconnect") return null;
+    if (operation === "connect") return new Promise((_, reject) => { rejectConnection = reject; });
+    assert.fail(`Unexpected operation ${operation}`);
+  });
+  await settle();
+  await ui.fire("ble-scan", "click");
+  ui.field("ble-picker").value = bleBox.id;
+  ui.field("ble-ssid").value = "Wi-Fi";
+  await ui.fire("ble-form", "submit");
+  await ui.fire("cancel", "click");
+  rejectConnection("盒子暂时离线。");
+  await settle();
+  await ui.advanceTimers();
+  assert.deepEqual(ui.calls.map(call => call.operation), [
+    "status", "bleScan", "bleProvision", "connect", "disconnect",
+  ]);
+  assert.match(ui.field("status").textContent, /已取消/);
 });
 
 test("a connected xiaozhi box camera is offered under its device name and can be opened", async () => {

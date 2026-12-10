@@ -60,6 +60,7 @@ export interface EmbodiedTask {
   target: string;
   gesture?: EmbodiedGesture;
   standOffM?: number | null;
+  forwardDistanceM?: number | null;
 }
 type Point = { x: number; y: number };
 export interface EmbodiedObservation {
@@ -133,12 +134,18 @@ export function parseEmbodiedTask(raw: string): EmbodiedTask | null {
     gesture = suffix[1].startsWith("握") ? "handshake" : "wave";
     target = target.slice(0, suffix.index);
   }
-  const standOff = /^(?:距离|距|离)(.+?)(?:大约|约)?([+-]?[\d.零〇一二两三四五六七八九十百千万点半]+|几|多少|若干)(毫米|厘米|公分|米|mm|cm|m)(?:远)?(?:的?地方|的?位置|处)?$/iu.exec(target.normalize("NFKC"));
-  if (standOff) target = standOff[1];
-  target = target.replace(/(?:的)?(?:旁边|身旁|旁|身边|附近)$/u, "");
+  const metric = /([+-]?[\d.零〇一二两三四五六七八九十百千万点半]+|几|多少|若干)(毫米|厘米|公分|米|mm|cm|m)(?:远)?(的?地方|的?位置|处|旁边)?$/iu.exec(target.normalize("NFKC"));
+  const reference = metric ? target.normalize("NFKC").slice(0, metric.index).replace(/(?:大约|约)$/u, "") : "";
+  if (metric && mode === "approach" && !reference) {
+    return gesture ? null : { mode, target: "", forwardDistanceM: standOffDistance(metric[1], metric[2]) };
+  }
+  const standOff = metric && mode === "approach"
+    && (/^(?:距离|距|离)./u.test(reference) || metric[3] || /旁边$/u.test(reference));
+  if (standOff) target = reference.replace(/^(?:距离|距|离)(?=.)|的$/gu, "");
+  target = target.replace(/(?:的)?(?:旁边|身旁|旁|身边|附近|处)$/u, "");
   if (!target || target.length > 64 || /[，,。！？!?；;]|然后|接着|并且/u.test(target)) return null;
   return { mode, target, ...(gesture ? { gesture } : {}),
-    ...(standOff ? { standOffM: standOffDistance(standOff[2], standOff[3]) } : {}) };
+    ...(standOff ? { standOffM: standOffDistance(metric[1], metric[2]) } : {}) };
 }
 
 const radians = Math.PI / 180;

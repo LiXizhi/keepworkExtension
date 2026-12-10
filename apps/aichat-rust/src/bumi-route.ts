@@ -139,6 +139,7 @@ interface RouteContext {
   link: string;
   spokenInstruction?: string;
   forwardSteps?: number;
+  maxForwardSteps?: number;
   petRoute?: boolean;
 }
 interface PreviewContext extends RouteContext {
@@ -182,7 +183,7 @@ function readPulsePlan(reply?: PulseReply, estimated = false): PulsePlan {
 }
 
 const isForwardView = (camera: ClassroomCamera) => camera.source === "forward" || readSearchView() === "dominant";
-async function photographDirections(camera: ClassroomCamera, target: string, forwardView: boolean, options?: Pick<RouteContext, "spokenInstruction" | "forwardSteps">): Promise<PulsePhoto> {
+async function photographDirections(camera: ClassroomCamera, target: string, forwardView: boolean, options?: RouteContext): Promise<PulsePhoto> {
   const { imageDataUrl, capturedAt } = await runWorkspaceCmd({ cmd: "takeCameraScreenshot" }, { camera });
   if (!camera.isCurrent()) throw new Error("本次规划已取消。");
   const { visionPose } = await invoke<{ visionPose?: PulseReply }>("bumi_control", {
@@ -197,15 +198,20 @@ async function photographDirections(camera: ClassroomCamera, target: string, for
   });
   if (!camera.isCurrent() || isForwardView(camera) !== forwardView) throw new Error("摄像头或寻找视角已变化。");
   camera.showInputFrame(imageDataUrl, capturedAt);
-  return { plan: readPulsePlan(visionPose, options?.spokenInstruction !== undefined || options?.forwardSteps !== undefined), capturedAt, imageDataUrl };
+  const plan = readPulsePlan(visionPose, options?.spokenInstruction !== undefined || options?.forwardSteps !== undefined);
+  if (options?.maxForwardSteps !== undefined && (plan.segments.some(segment => segment.direction !== "forward")
+    || plan.segments.reduce((count, segment) => count + segment.count, 0) > options.maxForwardSteps)) {
+    throw new Error("单图走法超出指定的直行范围，已取消本次行走。");
+  }
+  return { plan, capturedAt, imageDataUrl };
 }
 
 export async function planDirections(camera: ClassroomCamera, target: string, context?: PreviewContext): Promise<string> {
   if (!context) return readLegacyDirections(camera, target);
   const publish = context.cache.beginPreview();
   const forwardView = isForwardView(camera);
-  const photo = await photographDirections(camera, target, forwardView);
-  if (context.local && context.link) {
+  const photo = await photographDirections(camera, target, forwardView, context);
+  if (!context.spokenInstruction && context.local && context.link) {
     publish({ photo, target, link: context.link, profile: context.profile, forwardView, matchesSource: camera.matchesSource });
   }
   return photo.plan.summary;

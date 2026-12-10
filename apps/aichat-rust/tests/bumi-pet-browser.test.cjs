@@ -113,7 +113,7 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
       assert.deepEqual(await page.evaluate(() => window.petRoutes.at(-1)), { context: "persona:test", ...payload });
       assert.equal(await page.evaluate(() => window.chatSends), 0);
     }
-    await sendRobotCommand("小布米，走到灭火器的旁边", { target: "灭火器" });
+    await sendRobotCommand("小布米，走到红色灭火器处", { target: "红色灭火器" });
     await sendRobotCommand("小布米，向前走一步。", { forwardStep: true });
     await sendRobotCommand("小布米，向前走三步。", { forwardSteps: 3 });
     await sendRobotCommand("小布米，停下来", { stop: true });

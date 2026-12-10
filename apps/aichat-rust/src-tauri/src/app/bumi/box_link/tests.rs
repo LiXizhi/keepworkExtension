@@ -33,7 +33,7 @@ fn bluetooth_provisioning_is_additive_and_uses_separate_credentials() {
         r#"{"operation":"bleProvision","deviceId":"selected","ssid":" Wi-Fi "}"#,
     )
     .unwrap();
-    assert!(matches!(request, Request::BleProvision { device_id, ssid, password }
+    assert!(matches!(request, Request::BleProvision { device_id, ssid, password, send_only: false }
         if device_id == "selected" && ssid == " Wi-Fi " && password.is_empty()));
     assert_eq!(serde_json::to_value(Reply::BleCompleted).unwrap(), Value::Null);
     #[cfg(any(target_os = "macos", windows))]
@@ -43,9 +43,14 @@ fn bluetooth_provisioning_is_additive_and_uses_separate_credentials() {
             connected: None,
             disconnect_reason: None,
             ble_provision_version: 1,
+            ble_provision_progress: true,
+            ble_provision_send_only: true,
         })
         .unwrap(),
-        json!({"last": null, "connected": null, "disconnectReason": null, "bleProvisionVersion": 1})
+        json!({
+            "last": null, "connected": null, "disconnectReason": null,
+            "bleProvisionVersion": 1, "bleProvisionProgress": true, "bleProvisionSendOnly": true
+        })
     );
 }
 

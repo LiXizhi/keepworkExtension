@@ -133,9 +133,19 @@ pub(crate) fn addressed_destination(text: &str) -> Option<&str> {
     let phrase = imperative(without_address(text)?);
     let destination = ["走到", "走去", "前往"].iter()
         .find_map(|verb| phrase.strip_prefix(verb))?.trim();
-    let target = ["旁边", "身旁", "附近", "旁"].iter()
+    let target = ["旁边", "身旁", "附近", "旁", "处"].iter()
         .find_map(|suffix| destination.strip_suffix(suffix))?.trim();
     let target = target.strip_suffix('的').unwrap_or(target).trim();
+    let lower = target.to_ascii_lowercase();
+    let measured = lower.strip_suffix('远').unwrap_or(&lower).trim_end();
+    let distance = ["毫米", "厘米", "公分", "米", "mm", "cm", "m"].iter()
+        .find_map(|unit| measured.strip_suffix(unit))
+        .is_some_and(|amount| amount.trim_end().ends_with(|ch: char| {
+            ch.is_ascii_digit() || "０１２３４５６７８９零〇一二两三四五六七八九十百千万半几".contains(ch)
+        }) || amount.ends_with("多少") || amount.ends_with("若干"));
+    if distance {
+        return None;
+    }
     if target.is_empty() || target.chars().count() > 64
         || target.contains(['，', ',', '。', '！', '!', '？', '?', '；', ';'])
         || ["不要", "别走", "别去", "然后", "接着", "并且", "能不能", "可不可以", "要不要"]
@@ -168,6 +178,10 @@ mod tests {
     #[test]
     fn only_addressed_single_destinations_start_pet_navigation() {
         assert_eq!(addressed_destination("小布米，走到灭火器的旁边。"), Some("灭火器"));
+        assert_eq!(addressed_destination("小布米，走到红色灭火器处。"), Some("红色灭火器"));
+        assert_eq!(addressed_destination("小布米，走到距离灭火器5厘米处。"), None);
+        assert_eq!(addressed_destination("小布米，走到灭火器的５厘米处。"), None);
+        assert_eq!(addressed_destination("小布米，走到2米旁边。"), None);
         assert_eq!(addressed_destination("Bumi, 请前往门附近"), Some("门"));
         for text in ["走到灭火器旁边", "小布米，走到门旁边吗？", "小布米，走到的旁边",
             "小布米，走到门然后走到花盆旁边", "小布米，向前走一步", "小布米，前往门附近\n然后停下"] {

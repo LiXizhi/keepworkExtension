@@ -440,7 +440,7 @@
                 <input id="box-link-ble-password" type="password" autocomplete="off">
               </label>
             </div>
-            <p class="hint" id="box-link-ble-note">配网时，盒子通过蓝牙接收未加密的 Wi-Fi 凭据。</p>
+            <p class="hint" id="box-link-ble-note">优先使用 2.4 GHz Wi-Fi。配网时，盒子通过蓝牙接收未加密的 Wi-Fi 凭据。</p>
             <div class="connection-actions">
               <button id="box-link-ble-provision" class="primary" type="submit" aria-describedby="box-link-ble-note" disabled>发送并连接 Wi-Fi</button>
               <button id="box-link-ble-use-bumi-wifi" class="secondary" type="button" disabled>使用 Bumi 的 Wi-Fi</button>
@@ -473,6 +473,10 @@
         </form>
         <p id="box-link-details" class="hint" hidden></p>
         <p id="box-link-status" class="operation" role="status"></p>
+        <details id="box-link-log-panel" class="box-link-ble">
+          <summary>连接日志</summary>
+          <pre id="box-link-log" class="box-link-log" role="log" aria-label="盒子连接日志" tabindex="0"></pre>
+        </details>
         <section class="box-media" aria-labelledby="box-media-title">
           <div class="movement-heading">
             <h3 id="box-media-title">画面与声音</h3>

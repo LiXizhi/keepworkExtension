@@ -146,6 +146,7 @@ select {
 .box-link-panel label input[type="range"] { padding: 0; border: 0; background: transparent; }
 .box-link-ble { margin-bottom: 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 7px; }
 .box-link-ble summary { color: var(--primary); font-size: 13px; font-weight: 600; cursor: pointer; }
+.box-link-log { max-height: 12rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .wifi-results { display: grid; gap: 6px; font-size: 13px; font-weight: 600; }
 .wifi-list {
   list-style: none;

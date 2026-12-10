@@ -268,8 +268,9 @@ test("an older classroom host allows restoring a saved custom threshold while a 
   assert.equal(setting.hidden, true);
 });
 
-test("single-photo walking defaults on and preserves a manual choice while host support stays the same", () => {
-  const ui = createIntegratedHarness();
+test("single-photo walking defaults on and preserves a manual choice across host changes and restarts", () => {
+  const storage = new Map();
+  const ui = createIntegratedHarness({ storage });
   const toggle = ui.el("class-route-plan");
   const setting = ui.el("class-route-plan-setting");
   const calibration = ui.el("class-manual-calibration");
@@ -292,7 +293,10 @@ test("single-photo walking defaults on and preserves a manual choice while host 
   assert.equal(setting.hidden, false);
   assert.equal(toggle.checked, false);
   ui.camera.syncRoutePlan("walk", false);
-  assert.equal(ui.camera.routePlanEnabled(), true);
+  assert.equal(ui.camera.routePlanEnabled(), false);
+  const reopened = createIntegratedHarness({ storage });
+  reopened.camera.syncRoutePlan("walk", false);
+  assert.equal(reopened.camera.routePlanEnabled(), false);
   ui.camera.syncRoutePlan("unavailable", false);
   assert.equal(setting.hidden, true);
   assert.equal(toggle.checked, false);

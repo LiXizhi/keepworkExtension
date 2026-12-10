@@ -3348,9 +3348,6 @@ test("single-photo execution takes one photo and issues every planned pulse once
 
 test("a pet route uses a fresh built-in camera frame for the named target", async t => {
   const ui = await executableRouteRenderer(t, straightRoute);
-  const toggle = ui.document.getElementById("class-route-plan");
-  toggle.checked = false;
-  toggle.fire("change");
   const robotCamera = { label: "Bumi 内置摄像头" };
   let pushFrame;
   ui.window.__keepworkRobotCamera = {
@@ -3366,6 +3363,15 @@ test("a pet route uses a fresh built-in camera frame for the named target", asyn
   ui.window.fire("bumi:pet-route", { detail: { target: "灭火器", connection: "old-link" } });
   await settle();
   assert.equal(pushFrame, undefined);
+  const toggle = ui.document.getElementById("class-route-plan");
+  toggle.checked = false;
+  toggle.fire("change");
+  ui.window.fire("bumi:pet-route", { detail: { target: "灭火器", connection: "test-link" } });
+  await settle();
+  assert.equal(pushFrame, undefined);
+  assert.match(ui.document.getElementById("voice-status").textContent, /已选择逐步观察/);
+  toggle.checked = true;
+  toggle.fire("change");
   ui.window.fire("bumi:pet-route", { detail: { target: "灭火器", connection: "test-link" } });
   await ui.tick(150);
   assert.equal(typeof pushFrame, "function");
@@ -3643,6 +3649,33 @@ test("a 5 cm stand-off cannot use a single-photo preview or walk", async t => {
   await click(ui, "voice-run");
   assert.match(ui.document.getElementById("voice-status").textContent, /标定固定摄像头的地面/);
   assert.deepEqual(ui.classroomRequests.map(r => r.operation), ["locateVision"]);
+});
+
+test("single-photo distance commands distinguish straight travel from a named stand-off", async t => {
+  const ui = await executableRouteRenderer(t, straightRoute, { ...executableRouteCapabilities, ...modelRouteCapabilities });
+  const command = ui.document.getElementById("voice-command");
+  for (const [phrase, expected] of [
+    ["走到2米处", "沿当前朝向直行约 2 米并停下"],
+    ["走到灭火器0.8米旁边", "走到距离灭火器约 0.8 米的位置"],
+  ]) {
+    command.value = phrase;
+    command.fire("input");
+    await click(ui, "class-route-walk");
+    await ui.tick(3000);
+    assert.equal(ui.scenes().at(-1).inspection.spokenInstruction, expected);
+  }
+  assert.deepEqual(ui.steps().map(step => step.action), ["forward", "forward", "forward", "forward"]);
+});
+
+test("single-photo straight distance rejects a route beyond the requested range", async t => {
+  const ui = await executableRouteRenderer(t, straightRoute, { ...executableRouteCapabilities, ...modelRouteCapabilities });
+  const command = ui.document.getElementById("voice-command");
+  command.value = "走到0.4米旁边";
+  command.fire("input");
+  await click(ui, "class-route-walk");
+  await ui.tick(3000);
+  assert.deepEqual(ui.steps(), []);
+  assert.match(ui.document.getElementById("voice-status").textContent, /超出指定的直行范围/);
 });
 
 test("progressive stand-off uses calibrated geometry and rejects a distance smaller than the step", async t => {
@@ -4169,6 +4202,16 @@ async function authorizedChat(t, vision, capabilities, pulseProfile, walkPath, i
   }
   return { ...ui, chat, local };
 }
+test("a chat destination uses single-photo execution by default", async t => {
+  const ui = await authorizedChat(t, { uncalibrated: true, pulseDirections: straightRoute }, executableRouteCapabilities);
+  const taskId = "route-default";
+  await ui.chat({ operation: "start", taskId, command: "走到红色灭火器处" });
+  await ui.tick(3000);
+  assert.equal(ui.scenes().length, 1);
+  assert.equal(ui.scenes()[0].inspection.target, "红色灭火器");
+  assert.deepEqual(ui.steps().map(step => step.action), ["forward", "forward"]);
+  assert.equal((await ui.chat({ operation: "status", taskId })).status, "completed");
+});
 test("stopping and restarting a single-frame route in chat discards the old result and never replays a task ID", async t => {
   const replies = [];
   const ui = await authorizedChat(t, { directions: () => new Promise(resolve => replies.push(resolve)) }, { singleFrameDirectionsVersion: 1 });
