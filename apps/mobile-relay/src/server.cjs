@@ -1,0 +1,1218 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+const path = require('node:path');
+const pkg = require('../package.json');
+const {
+    PROTOCOL_VERSION,
+    isLoopbackHost,
+    resolveWorkspaceById,
+    findWorkspaceByRoot,
+    verifyBearerToken,
+    loadSessionMeta,
+    saveSessionMeta,
+} = require('./config.cjs');
+const {
+    compactSession,
+    compactSessionSummary,
+    compactLiveSummary,
+    liveSummaryDigest,
+} = require('./compact.cjs');
+const { McpClient, McpUpstreamError } = require('./mcpClient.cjs');
+const {
+    isPrivateLanIpv4,
+    listPrivateLanIps,
+    resolveLanBindHost,
+    ensureLanCertificate,
+} = require('./lanTls.cjs');
+const { startMdnsAdvertisement } = require('./mdns.cjs');
+const { createPetAssetStore } = require('./petAssets.cjs');
+const {
+    isInteractivePromptSupported,
+    sanitizeClientName,
+    promptPairingApproval,
+} = require('./macPrompt.cjs');
+
+const MAX_BODY_BYTES = 512 * 1024;
+const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,160}$/;
+const VALID_DECISIONS = new Set(['accept', 'decline', 'cancel']);
+const VALID_MODES = new Set(['craft', 'ask', 'plan']);
+const VALID_INPUT_MODES = new Set(['text', 'voice']);
+
+function sendJson(res, status, data) {
+    if (res.headersSent) return;
+    res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Relay-Protocol': String(PROTOCOL_VERSION),
+    });
+    res.end(JSON.stringify(data));
+}
+
+function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+        const contentType = String(req.headers['content-type'] || '');
+        if (!contentType.toLowerCase().startsWith('application/json')) {
+            reject(new McpUpstreamError('Content-Type: application/json required', { status: 415, code: 'INVALID_CONTENT_TYPE' }));
+            return;
+        }
+        const chunks = [];
+        let size = 0;
+        req.on('data', (chunk) => {
+            size += chunk.length;
+            if (size > MAX_BODY_BYTES) {
+                reject(new McpUpstreamError('Request body exceeds 512 KiB limit', { status: 413, code: 'BODY_TOO_LARGE' }));
+                req.destroy();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            try {
+                const raw = Buffer.concat(chunks).toString('utf8').trim();
+                const parsed = raw ? JSON.parse(raw) : {};
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    reject(new McpUpstreamError('JSON object body required', { status: 400, code: 'INVALID_JSON' }));
+                    return;
+                }
+                resolve(parsed);
+            } catch {
+                reject(new McpUpstreamError('Malformed JSON body', { status: 400, code: 'INVALID_JSON' }));
+            }
+        });
+        req.on('error', (err) => reject(err));
+    });
+}
+
+function createRelayServer(config, options = {}) {
+    if (!isLoopbackHost(config.listenHost)) {
+        throw new Error(`Refusing to bind non-loopback host: ${config.listenHost}`);
+    }
+    const mcp = options.mcpClient || new McpClient(config);
+    const petAssets = options.petAssets !== undefined
+        ? options.petAssets
+        : createPetAssetStore(options.petAssetsOptions || {});
+    const sessionMeta = loadSessionMeta(config.sessionMetaPath);
+    const liveSummarySubscribers = new Set();
+    let liveSummaryTimer = null;
+    let liveSummaryInFlight = null;
+    let liveSummaryDirty = false;
+    const liveSummaryPollMs = Number(options.liveSummaryPollMs || 4000);
+    const pairingTtlMs = Math.max(1000, Number(options.pairingTtlMs || 120_000));
+    const interactivePairTtlMs = Math.max(2000, Number(options.interactivePairTtlMs || 60_000));
+    const pairPromptCooldownMs = Math.max(0, Number(options.pairPromptCooldownMs ?? 15_000));
+    const lanWatchIntervalMs = Math.max(1000, Number(options.lanWatchIntervalMs || 10_000));
+    const pairApprover = options.pairApprover !== undefined
+        ? options.pairApprover
+        : (isInteractivePromptSupported() ? promptPairingApproval : null);
+    let activePairing = null;
+    let interactivePair = null;
+    let interactiveCooldownUntil = 0;
+    let lanServer = null;
+    let lanWatchTimer = null;
+    let lanRebinding = false;
+    let lanInfo = { enabled: false, host: '', port: 0, url: '', certSha256: '', mdnsActive: false };
+    let mdnsHandle = null;
+
+    function normalizedRemoteIp(req) {
+        const raw = String(req.socket && req.socket.remoteAddress || '').trim();
+        if (raw.startsWith('::ffff:')) return raw.slice('::ffff:'.length);
+        return raw;
+    }
+
+    function isLoopbackRemote(req) {
+        const ip = normalizedRemoteIp(req);
+        return ip === '127.0.0.1' || ip === '::1';
+    }
+
+    function isPrivateOrLoopbackRemote(req) {
+        const ip = normalizedRemoteIp(req);
+        return ip === '127.0.0.1' || ip === '::1' || isPrivateLanIpv4(ip);
+    }
+
+    function timingSafeStrEqual(a, b) {
+        if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+        const da = crypto.createHash('sha256').update(a).digest();
+        const db = crypto.createHash('sha256').update(b).digest();
+        return crypto.timingSafeEqual(da, db);
+    }
+
+    function clearInteractivePair(cancelDialog = false) {
+        if (!interactivePair) return;
+        const prev = interactivePair;
+        interactivePair = null;
+        if (prev.retentionTimer) {
+            clearTimeout(prev.retentionTimer);
+            prev.retentionTimer = null;
+        }
+        if (cancelDialog && typeof prev.cancelPrompt === 'function') {
+            try { prev.cancelPrompt(); } catch { /* ignore */ }
+        }
+    }
+
+    function startInteractivePairing(clientName, clientIp) {
+        const requestId = `pair_${crypto.randomBytes(12).toString('hex')}`;
+        const claimSecret = crypto.randomBytes(24).toString('hex');
+        const verifyCode = crypto.randomInt(0, 1_000_000).toString().padStart(6, '0');
+        const now = Date.now();
+        const timeoutSeconds = Math.max(2, Math.round(interactivePairTtlMs / 1000));
+        const safeClient = sanitizeClientName(clientName);
+
+        const state = {
+            requestId,
+            claimSecret,
+            verifyCode,
+            clientName: safeClient,
+            clientIp,
+            status: 'pending',
+            error: '',
+            createdAt: now,
+            expiresAt: now + interactivePairTtlMs,
+            cancelPrompt: null,
+            retentionTimer: null,
+        };
+        interactivePair = state;
+
+        const scheduleCleanup = (ms) => {
+            if (state.retentionTimer) clearTimeout(state.retentionTimer);
+            state.retentionTimer = setTimeout(() => {
+                if (interactivePair === state) interactivePair = null;
+            }, ms);
+            state.retentionTimer.unref();
+        };
+
+        const promptHandle = pairApprover({
+            clientName: safeClient,
+            clientIp,
+            verifyCode,
+            hostName: config.hostName,
+            timeoutSeconds,
+        });
+        state.cancelPrompt = promptHandle && typeof promptHandle.cancel === 'function'
+            ? promptHandle.cancel
+            : null;
+
+        Promise.resolve(promptHandle && promptHandle.promise)
+            .then((result) => {
+                if (interactivePair !== state || state.status !== 'pending') return;
+                const outcome = result && result.outcome ? result.outcome : 'denied';
+                if (outcome === 'approved') {
+                    state.status = 'approved';
+                    scheduleCleanup(60_000);
+                } else if (outcome === 'expired') {
+                    state.status = 'expired';
+                    state.error = 'Mac 授权弹窗已超时，请在手机上重试';
+                    interactiveCooldownUntil = Date.now() + pairPromptCooldownMs;
+                    scheduleCleanup(20_000);
+                } else if (outcome === 'error') {
+                    state.status = 'denied';
+                    state.error = (result && result.error) || '无法在 Mac 桌面弹出授权窗，请改用 6 位码手动配对';
+                    scheduleCleanup(20_000);
+                } else {
+                    state.status = 'denied';
+                    state.error = 'Mac 端已拒绝本次配对请求';
+                    interactiveCooldownUntil = Date.now() + pairPromptCooldownMs;
+                    scheduleCleanup(20_000);
+                }
+            })
+            .catch((err) => {
+                if (interactivePair !== state || state.status !== 'pending') return;
+                state.status = 'denied';
+                state.error = (err && err.message) || 'Mac 弹窗授权失败';
+                scheduleCleanup(20_000);
+            });
+
+        return {
+            requestId,
+            claimSecret,
+            verifyCode,
+            expiresInSeconds: timeoutSeconds,
+            deviceId: config.deviceId,
+            hostName: config.hostName,
+            certSha256: lanInfo.certSha256 || '',
+        };
+    }
+
+    function createPairingChallenge() {
+        const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, '0');
+        const expiresAt = Date.now() + pairingTtlMs;
+        activePairing = {
+            code,
+            expiresAt,
+            remainingAttempts: 5,
+        };
+        return {
+            code,
+            expiresAt,
+            expiresInSeconds: Math.round(pairingTtlMs / 1000),
+            deviceId: config.deviceId,
+            hostName: config.hostName,
+            lanUrl: lanInfo.url || '',
+            certSha256: lanInfo.certSha256 || '',
+            tailscaleUrl: config.tailscaleUrl || '',
+        };
+    }
+
+    function verifyPairingCode(provided) {
+        if (!activePairing) return { ok: false, reason: 'CLOSED' };
+        if (Date.now() > activePairing.expiresAt) {
+            activePairing = null;
+            return { ok: false, reason: 'EXPIRED' };
+        }
+        const clean = String(provided || '').replace(/\s+/g, '');
+        if (!/^\d{6}$/.test(clean)) {
+            activePairing.remainingAttempts -= 1;
+            const left = activePairing.remainingAttempts;
+            if (left <= 0) activePairing = null;
+            return { ok: false, reason: 'MISMATCH', remainingAttempts: Math.max(0, left) };
+        }
+        const matched = crypto.timingSafeEqual(
+            Buffer.from(clean, 'utf8'),
+            Buffer.from(activePairing.code, 'utf8')
+        );
+        if (!matched) {
+            activePairing.remainingAttempts -= 1;
+            const left = activePairing.remainingAttempts;
+            if (left <= 0) activePairing = null;
+            return { ok: false, reason: 'MISMATCH', remainingAttempts: Math.max(0, left) };
+        }
+        activePairing = null;
+        return { ok: true };
+    }
+
+    function metaForSession(rawSession) {
+        const id = rawSession && rawSession.id ? String(rawSession.id) : '';
+        const stored = id && sessionMeta[id] ? sessionMeta[id] : {};
+        const root = Array.isArray(rawSession && rawSession.roots) ? rawSession.roots[0] : null;
+        const matchedWs = root ? findWorkspaceByRoot(config, root) : null;
+        return {
+            roleId: stored.roleId || '',
+            workspaceId: stored.workspaceId || (matchedWs ? matchedWs.id : ''),
+            workspaceName: stored.workspaceName || (matchedWs ? matchedWs.name : ''),
+            lastInputMode: stored.lastInputMode || 'text',
+            turnStartedAt: Number(stored.turnStartedAt || 0),
+            updatedAt: Number(stored.updatedAt || 0),
+        };
+    }
+
+    function recordSessionMeta(sessionId, meta) {
+        if (!sessionId) return;
+        sessionMeta[sessionId] = {
+            ...(sessionMeta[sessionId] || {}),
+            ...meta,
+            updatedAt: Date.now(),
+        };
+        const keys = Object.keys(sessionMeta);
+        if (keys.length > 500) {
+            keys.sort((a, b) => (sessionMeta[a].updatedAt || 0) - (sessionMeta[b].updatedAt || 0));
+            for (const old of keys.slice(0, keys.length - 500)) delete sessionMeta[old];
+        }
+        saveSessionMeta(config.sessionMetaPath, sessionMeta);
+    }
+
+    async function buildLiveSummary() {
+        const health = await mcp.health();
+        if (!health.online) {
+            return compactLiveSummary([], {
+                hostName: config.hostName,
+                daemonOnline: false,
+                roleRoutes: config.roleRoutes,
+            });
+        }
+        let rawList = [];
+        try {
+            const listed = await mcp.listSessions(0);
+            rawList = Array.isArray(listed.sessions) ? listed.sessions.slice(0, 12) : [];
+        } catch {
+            return compactLiveSummary([], {
+                hostName: config.hostName,
+                daemonOnline: false,
+                roleRoutes: config.roleRoutes,
+            });
+        }
+        // Enrich active/top sessions when list entries omit pending/items.
+        const sorted = [...rawList].sort((a, b) => Number(b && b.updatedAt || 0) - Number(a && a.updatedAt || 0));
+        const toInspect = sorted.slice(0, 6);
+        const enriched = await Promise.all(toInspect.map(async (item) => {
+            if (!item || !item.id) return null;
+            let full = item;
+            const status = String(item.status || 'idle');
+            const needsDetail = !Array.isArray(item.pending) || !Array.isArray(item.items)
+                || status === 'running' || status === 'starting' || status === 'waiting';
+            if (needsDetail) {
+                try {
+                    full = await mcp.getSession(String(item.id));
+                } catch {
+                    full = item;
+                }
+            }
+            return { session: full, meta: metaForSession(full) };
+        }));
+
+        return compactLiveSummary(enriched.filter(Boolean), {
+            hostName: config.hostName,
+            daemonOnline: true,
+            roleRoutes: config.roleRoutes,
+        });
+    }
+
+    async function broadcastLiveSummary() {
+        if (liveSummarySubscribers.size === 0) return;
+        if (liveSummaryInFlight) {
+            liveSummaryDirty = true;
+            return liveSummaryInFlight;
+        }
+        liveSummaryInFlight = (async () => {
+            do {
+                liveSummaryDirty = false;
+                try {
+                    const summary = await buildLiveSummary();
+                    const digest = liveSummaryDigest(summary);
+                    for (const sub of liveSummarySubscribers) {
+                        sub.emit(summary, digest);
+                    }
+                } catch {
+                    // Subscribers stay connected and retry on next trigger/heartbeat.
+                }
+            } while (liveSummaryDirty && liveSummarySubscribers.size > 0);
+            liveSummaryInFlight = null;
+        })();
+        return liveSummaryInFlight;
+    }
+
+    function notifyLiveSummary() {
+        if (liveSummarySubscribers.size === 0) return;
+        void broadcastLiveSummary();
+    }
+
+    function ensureLiveSummaryPoller() {
+        if (liveSummaryTimer || liveSummarySubscribers.size === 0) return;
+        liveSummaryTimer = setInterval(() => {
+            if (liveSummarySubscribers.size === 0) {
+                clearInterval(liveSummaryTimer);
+                liveSummaryTimer = null;
+                return;
+            }
+            void broadcastLiveSummary();
+        }, liveSummaryPollMs);
+        liveSummaryTimer.unref();
+    }
+
+    function stopLiveSummaryPollerIfIdle() {
+        if (liveSummarySubscribers.size === 0 && liveSummaryTimer) {
+            clearInterval(liveSummaryTimer);
+            liveSummaryTimer = null;
+        }
+    }
+
+    async function handleRequest(req, res) {
+        const url = new URL(req.url || '/', `http://${config.listenHost}:${config.listenPort}`);
+        const method = req.method || 'GET';
+
+        if (!url.pathname.startsWith('/v1/')) {
+            sendJson(res, 404, { error: 'Not found', code: 'NOT_FOUND' });
+            return;
+        }
+
+        const parts = url.pathname.split('/').filter(Boolean); // ['v1', ...]
+
+        // POST /v1/pair/request (AirDrop-style phone-initiated pairing -> native Mac approval popup)
+        if (method === 'POST' && parts.length === 3 && parts[1] === 'pair' && parts[2] === 'request') {
+            try {
+                if (!pairApprover) {
+                    sendJson(res, 501, {
+                        error: '当前主机不支持桌面弹窗授权，请改用 6 位配对码连接',
+                        code: 'INTERACTIVE_PAIR_UNAVAILABLE',
+                    });
+                    return;
+                }
+                if (!isPrivateOrLoopbackRemote(req)) {
+                    sendJson(res, 403, {
+                        error: '一键弹窗配对仅限同一私网 Wi-Fi 设备发起',
+                        code: 'LAN_ONLY',
+                    });
+                    return;
+                }
+                const now = Date.now();
+                if (interactivePair && interactivePair.status === 'pending') {
+                    if (now > interactivePair.expiresAt) {
+                        clearInteractivePair(true);
+                    } else {
+                        const waitSec = Math.max(1, Math.ceil((interactivePair.expiresAt - now) / 1000));
+                        sendJson(res, 429, {
+                            error: `Mac 正在等待另一台设备确认，请 ${waitSec} 秒后重试`,
+                            code: 'PAIRING_BUSY',
+                            retryAfterSeconds: waitSec,
+                        });
+                        return;
+                    }
+                }
+                if (now < interactiveCooldownUntil) {
+                    const waitSec = Math.max(1, Math.ceil((interactiveCooldownUntil - now) / 1000));
+                    sendJson(res, 429, {
+                        error: `配对请求过于频繁，请 ${waitSec} 秒后再试`,
+                        code: 'PAIRING_COOLDOWN',
+                        retryAfterSeconds: waitSec,
+                    });
+                    return;
+                }
+                const body = await readJsonBody(req);
+                const started = startInteractivePairing(body.clientName, normalizedRemoteIp(req));
+                sendJson(res, 200, started);
+            } catch (err) {
+                const status = err instanceof McpUpstreamError ? err.status : 400;
+                const code = err instanceof McpUpstreamError ? err.code : 'INVALID_REQUEST';
+                sendJson(res, status, { error: err.message || 'Interactive pairing request failed', code });
+            }
+            return;
+        }
+
+        // POST /v1/pair/poll (phone polls approval status with secret claimSecret; consumes approved token once)
+        if (method === 'POST' && parts.length === 3 && parts[1] === 'pair' && parts[2] === 'poll') {
+            try {
+                const body = await readJsonBody(req);
+                const requestId = String(body.requestId || '').trim();
+                const claimSecret = String(body.claimSecret || '').trim();
+                if (!interactivePair
+                    || !timingSafeStrEqual(requestId, interactivePair.requestId)
+                    || !timingSafeStrEqual(claimSecret, interactivePair.claimSecret)) {
+                    sendJson(res, 404, { error: '配对请求已失效或不存在，请重新发起', code: 'PAIR_NOT_FOUND' });
+                    return;
+                }
+                const state = interactivePair;
+                if (state.status === 'pending') {
+                    const remainingMs = state.expiresAt - Date.now();
+                    if (remainingMs <= 0) {
+                        clearInteractivePair(true);
+                        sendJson(res, 200, { status: 'expired', error: 'Mac 授权弹窗已超时，请重试' });
+                        return;
+                    }
+                    sendJson(res, 200, {
+                        status: 'pending',
+                        remainingSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
+                    });
+                    return;
+                }
+                if (state.status === 'approved') {
+                    clearInteractivePair(false);
+                    sendJson(res, 200, {
+                        status: 'approved',
+                        ok: true,
+                        protocolVersion: PROTOCOL_VERSION,
+                        deviceId: config.deviceId,
+                        hostName: config.hostName,
+                        pairingToken: config.pairingToken,
+                        certSha256: lanInfo.certSha256 || '',
+                        lanUrl: lanInfo.url || '',
+                        tailscaleUrl: config.tailscaleUrl || '',
+                    });
+                    return;
+                }
+                const outcomeStatus = state.status;
+                const outcomeError = state.error || '配对未通过';
+                clearInteractivePair(false);
+                sendJson(res, 200, { status: outcomeStatus, error: outcomeError });
+            } catch (err) {
+                const status = err instanceof McpUpstreamError ? err.status : 400;
+                const code = err instanceof McpUpstreamError ? err.code : 'INVALID_REQUEST';
+                sendJson(res, status, { error: err.message || 'Poll failed', code });
+            }
+            return;
+        }
+
+        // POST /v1/pair/cancel (dismisses open Mac approval dialog when user cancels on phone)
+        if (method === 'POST' && parts.length === 3 && parts[1] === 'pair' && parts[2] === 'cancel') {
+            try {
+                const body = await readJsonBody(req);
+                const requestId = String(body.requestId || '').trim();
+                const claimSecret = String(body.claimSecret || '').trim();
+                if (interactivePair
+                    && timingSafeStrEqual(requestId, interactivePair.requestId)
+                    && timingSafeStrEqual(claimSecret, interactivePair.claimSecret)) {
+                    clearInteractivePair(true);
+                }
+                sendJson(res, 200, { ok: true });
+            } catch (err) {
+                const status = err instanceof McpUpstreamError ? err.status : 400;
+                const code = err instanceof McpUpstreamError ? err.code : 'INVALID_REQUEST';
+                sendJson(res, status, { error: err.message || 'Cancel failed', code });
+            }
+            return;
+        }
+
+        // POST /v1/pair/claim (one-time 6-digit pairing claim; only allowed during an active 2-min challenge window)
+        if (method === 'POST' && parts.length === 3 && parts[1] === 'pair' && parts[2] === 'claim') {
+            try {
+                const body = await readJsonBody(req);
+                const result = verifyPairingCode(body.code);
+                if (!result.ok) {
+                    const closed = result.reason === 'CLOSED' || result.reason === 'EXPIRED';
+                    sendJson(res, closed ? 403 : 401, {
+                        error: closed
+                            ? '配对窗口未开启或已过期，请在 Mac 端运行 mobile-relay pair 重新生成 6 位码'
+                            : `6 位配对码错误${result.remainingAttempts > 0 ? `（剩余 ${result.remainingAttempts} 次机会）` : '，配对码已自动失效'}`,
+                        code: closed ? 'PAIRING_CLOSED' : 'INVALID_PAIRING_CODE',
+                        remainingAttempts: result.remainingAttempts ?? 0,
+                    });
+                    return;
+                }
+                sendJson(res, 200, {
+                    ok: true,
+                    protocolVersion: PROTOCOL_VERSION,
+                    deviceId: config.deviceId,
+                    hostName: config.hostName,
+                    pairingToken: config.pairingToken,
+                    certSha256: lanInfo.certSha256 || '',
+                    lanUrl: lanInfo.url || '',
+                    tailscaleUrl: config.tailscaleUrl || '',
+                });
+            } catch (err) {
+                const status = err instanceof McpUpstreamError ? err.status : 400;
+                const code = err instanceof McpUpstreamError ? err.code : 'INVALID_REQUEST';
+                sendJson(res, status, { error: err.message || 'Pairing failed', code });
+            }
+            return;
+        }
+
+        if (!verifyBearerToken(req.headers.authorization, config.pairingToken)) {
+            sendJson(res, 401, { error: 'Valid Bearer pairing token required', code: 'UNAUTHORIZED' });
+            return;
+        }
+
+        try {
+            // POST /v1/pair/create (loopback-only local CLI control to open a 2-minute 6-digit pairing window)
+            if (method === 'POST' && parts.length === 3 && parts[1] === 'pair' && parts[2] === 'create') {
+                if (!isLoopbackRemote(req)) {
+                    sendJson(res, 403, { error: 'Pairing code generation is restricted to local loopback', code: 'LOOPBACK_ONLY' });
+                    return;
+                }
+                const challenge = createPairingChallenge();
+                sendJson(res, 200, challenge);
+                return;
+            }
+
+            // GET /v1/handshake
+            if (method === 'GET' && parts.length === 2 && parts[1] === 'handshake') {
+                const health = await mcp.health();
+                const backendParam = url.searchParams.get('backend') || '';
+                const probeParam = url.searchParams.get('probe') || 'executable';
+                const refresh = url.searchParams.get('refresh') === '1';
+
+                let backends = {};
+                let backendsError = '';
+                if (health.online) {
+                    try {
+                        backends = await mcp.backends({ probe: probeParam, backend: backendParam, refresh });
+                    } catch (err) {
+                        backendsError = err.message;
+                    }
+                }
+
+                const workspaces = config.workspaces.map((ws) => {
+                    const resolved = resolveWorkspaceById(config, ws.id);
+                    return { id: ws.id, name: ws.name, exists: Boolean(resolved && resolved.exists) };
+                });
+
+                sendJson(res, 200, {
+                    protocolVersion: PROTOCOL_VERSION,
+                    relayVersion: pkg.version,
+                    deviceId: config.deviceId,
+                    hostName: config.hostName,
+                    daemonOnline: health.online,
+                    daemonEngine: health.online ? String(health.data.runtimeEngine || 'node') : null,
+                    daemonVersion: health.online ? String(health.data.runtimeVersion || health.data.version || '') : null,
+                    daemonError: health.online ? '' : (health.error || 'keepwork-mcp offline'),
+                    lanTls: {
+                        enabled: lanInfo.enabled,
+                        lanUrl: lanInfo.url || '',
+                        certSha256: lanInfo.certSha256 || '',
+                        mdnsActive: lanInfo.mdnsActive,
+                    },
+                    capabilities: {
+                        approvals: Boolean(health.online && health.data.agentSessionApi),
+                        interrupt: Boolean(health.online && health.data.agentSessionApi),
+                        streaming: Boolean(health.online && health.data.agentSessionApi),
+                        imageTurns: Boolean(health.online && health.data.agentImageTurnApi),
+                        liveSummary: Boolean(health.online && health.data.agentSessionApi),
+                        voiceTurns: true,
+                        lanPairing: true,
+                        lanInteractivePair: Boolean(pairApprover),
+                        petAssets: Boolean(petAssets && petAssets.isAvailable()),
+                    },
+                    workspaces,
+                    roleRoutes: config.roleRoutes,
+                    backends,
+                    ...(backendsError ? { backendsError } : {}),
+                });
+                return;
+            }
+
+            // GET /v1/pet-assets/* (local Animated WebP manifest + content-addressed streaming)
+            if (method === 'GET' && parts[1] === 'pet-assets') {
+                if (!petAssets || !petAssets.isAvailable()) {
+                    sendJson(res, 503, { error: 'Local pet assets are not available on this host', code: 'PET_ASSETS_UNAVAILABLE' });
+                    return;
+                }
+                const sendWebpAsset = (asset) => {
+                    if (!asset || !asset.filePath || !fs.existsSync(asset.filePath)) {
+                        sendJson(res, 404, { error: 'Pet asset not found', code: 'NOT_FOUND' });
+                        return;
+                    }
+                    const stat = fs.statSync(asset.filePath);
+                    res.writeHead(200, {
+                        'Content-Type': 'image/webp',
+                        'Content-Length': String(stat.size),
+                        'Cache-Control': 'public, max-age=31536000, immutable',
+                        'X-Asset-Sha256': asset.sha256,
+                        'X-Asset-Format': asset.format || 'webp_anim',
+                        'X-Relay-Protocol': String(PROTOCOL_VERSION),
+                    });
+                    fs.createReadStream(asset.filePath).pipe(res);
+                };
+
+                // GET /v1/pet-assets/manifest[?role=<id>]
+                if (parts.length === 3 && parts[2] === 'manifest') {
+                    const roleParam = url.searchParams.get('role') || '';
+                    const result = await petAssets.getManifest({ role: roleParam });
+                    if (!result) {
+                        sendJson(res, 503, { error: 'Pet manifest unavailable', code: 'PET_ASSETS_UNAVAILABLE' });
+                        return;
+                    }
+                    const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+                    if (ifNoneMatch && ifNoneMatch === result.etag) {
+                        res.writeHead(304, {
+                            ETag: result.etag,
+                            'Cache-Control': 'no-cache',
+                            'X-Relay-Protocol': String(PROTOCOL_VERSION),
+                        });
+                        res.end();
+                        return;
+                    }
+                    res.writeHead(200, {
+                        'Content-Type': 'application/json; charset=utf-8',
+                        ETag: result.etag,
+                        'Cache-Control': 'no-cache',
+                        'X-Relay-Protocol': String(PROTOCOL_VERSION),
+                    });
+                    res.end(result.raw);
+                    return;
+                }
+
+                // GET /v1/pet-assets/sha256/:hash
+                if (parts.length === 4 && parts[2] === 'sha256') {
+                    const hash = parts[3].toLowerCase();
+                    if (!/^[a-f0-9]{64}$/.test(hash)) {
+                        sendJson(res, 400, { error: 'Invalid asset digest', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    const asset = await petAssets.ensureAssetByHash(hash);
+                    sendWebpAsset(asset);
+                    return;
+                }
+
+                // GET /v1/pet-assets/pose/:role/:pose
+                if (parts.length === 5 && parts[2] === 'pose') {
+                    const roleId = parts[3];
+                    const poseName = parts[4];
+                    if (!petAssets.isValidRole(roleId) || !petAssets.isValidPose(poseName)) {
+                        sendJson(res, 404, { error: 'Unknown role or pose', code: 'NOT_FOUND' });
+                        return;
+                    }
+                    const asset = await petAssets.ensureCorePose(roleId, poseName);
+                    sendWebpAsset(asset);
+                    return;
+                }
+
+                // GET /v1/pet-assets/scene/:role/:action
+                if (parts.length === 5 && parts[2] === 'scene') {
+                    const roleId = parts[3];
+                    const actionId = parts[4];
+                    if (!petAssets.isValidAction(roleId, actionId)) {
+                        sendJson(res, 404, { error: 'Unknown role or work action', code: 'NOT_FOUND' });
+                        return;
+                    }
+                    const asset = await petAssets.ensureWorkScene(roleId, actionId);
+                    sendWebpAsset(asset);
+                    return;
+                }
+            }
+
+            // GET /v1/live-summary (compact privacy-safe snapshot for iOS Dynamic Island & cross-device sync)
+            if (method === 'GET' && parts.length === 2 && parts[1] === 'live-summary') {
+                const summary = await buildLiveSummary();
+                sendJson(res, 200, summary);
+                return;
+            }
+
+            // GET /v1/live-summary/events (NDJSON stream of live-summary updates)
+            if (method === 'GET' && parts.length === 3 && parts[1] === 'live-summary' && parts[2] === 'events') {
+                const initial = await buildLiveSummary();
+                if (res.destroyed) return;
+
+                res.writeHead(200, {
+                    'Content-Type': 'application/x-ndjson; charset=utf-8',
+                    'Cache-Control': 'no-store',
+                    'X-Relay-Protocol': String(PROTOCOL_VERSION),
+                });
+
+                let blocked = false;
+                let pendingFrame = null;
+                let drainTimer = null;
+                let lastDigest = '';
+
+                const writeText = (chunk) => {
+                    if (res.destroyed) return;
+                    blocked = !res.write(chunk);
+                    if (blocked) {
+                        drainTimer = setTimeout(() => res.destroy(), 30000);
+                        drainTimer.unref();
+                    }
+                };
+                const flush = () => {
+                    if (res.destroyed || blocked) return;
+                    if (pendingFrame) {
+                        const line = pendingFrame;
+                        pendingFrame = null;
+                        writeText(line);
+                    }
+                };
+                const subscriber = {
+                    emit(summary, digest) {
+                        if (res.destroyed) return;
+                        if (digest && digest === lastDigest) return;
+                        lastDigest = digest;
+                        pendingFrame = JSON.stringify({ summary }) + '\n';
+                        flush();
+                    },
+                };
+
+                liveSummarySubscribers.add(subscriber);
+                ensureLiveSummaryPoller();
+
+                const heartbeat = setInterval(() => {
+                    if (!res.destroyed && !blocked) writeText('\n');
+                }, 20000);
+                heartbeat.unref();
+
+                res.on('drain', () => {
+                    if (drainTimer) clearTimeout(drainTimer);
+                    drainTimer = null;
+                    blocked = false;
+                    flush();
+                });
+
+                subscriber.emit(initial, liveSummaryDigest(initial));
+
+                res.on('close', () => {
+                    clearInterval(heartbeat);
+                    if (drainTimer) clearTimeout(drainTimer);
+                    liveSummarySubscribers.delete(subscriber);
+                    stopLiveSummaryPollerIfIdle();
+                });
+                return;
+            }
+
+            // GET /v1/sessions
+            if (method === 'GET' && parts.length === 2 && parts[1] === 'sessions') {
+                const cursor = Number(url.searchParams.get('cursor') || 0);
+                if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > 10000) {
+                    sendJson(res, 400, { error: 'Invalid cursor', code: 'INVALID_REQUEST' });
+                    return;
+                }
+                const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || 30)));
+                const raw = await mcp.listSessions(cursor);
+                const list = Array.isArray(raw.sessions) ? raw.sessions : [];
+                const sessions = list
+                    .slice(0, limit)
+                    .map((s) => compactSessionSummary(s, metaForSession(s)))
+                    .filter(Boolean);
+                sendJson(res, 200, { sessions, nextCursor: raw.nextCursor ?? null });
+                return;
+            }
+
+            // POST /v1/sessions
+            if (method === 'POST' && parts.length === 2 && parts[1] === 'sessions') {
+                const body = await readJsonBody(req);
+                const conversationId = String(body.conversationId || '').trim();
+                const backend = String(body.backend || '').trim();
+                const roleId = String(body.roleId || '').trim();
+                const workspaceId = String(body.workspaceId || '').trim();
+                if (!VALID_ID_RE.test(conversationId)) {
+                    sendJson(res, 400, { error: 'Valid conversationId required', code: 'INVALID_REQUEST' });
+                    return;
+                }
+                if (!VALID_ID_RE.test(backend)) {
+                    sendJson(res, 400, { error: 'Valid backend ID required', code: 'INVALID_REQUEST' });
+                    return;
+                }
+                const ws = resolveWorkspaceById(config, workspaceId);
+                if (!ws) {
+                    sendJson(res, 403, { error: `Workspace "${workspaceId}" is not in the host allowlist`, code: 'WORKSPACE_FORBIDDEN' });
+                    return;
+                }
+                if (!ws.exists || !ws.canonicalPath) {
+                    sendJson(res, 400, { error: `Workspace "${ws.name}" directory does not exist on host`, code: 'WORKSPACE_MISSING' });
+                    return;
+                }
+                const mode = body.mode ? String(body.mode) : 'craft';
+                if (!VALID_MODES.has(mode)) {
+                    sendJson(res, 400, { error: 'Unsupported mode (expected craft, ask, or plan)', code: 'INVALID_REQUEST' });
+                    return;
+                }
+                const payload = {
+                    conversationId,
+                    backend,
+                    roots: [ws.canonicalPath],
+                    rootNames: [ws.name],
+                    mode,
+                };
+                if (typeof body.model === 'string' && body.model.trim()) payload.model = body.model.trim();
+                if (typeof body.approvalMode === 'string' && body.approvalMode.trim()) payload.approvalMode = body.approvalMode.trim();
+
+                const created = await mcp.createSession(payload);
+                recordSessionMeta(created.id, { roleId, workspaceId: ws.id, workspaceName: ws.name });
+                notifyLiveSummary();
+                sendJson(res, 200, compactSession(created, { roleId, workspaceId: ws.id, workspaceName: ws.name }));
+                return;
+            }
+
+            // /v1/sessions/:id[/action]
+            if (parts[1] === 'sessions' && parts[2]) {
+                const sessionId = parts[2];
+                const action = parts[3] || '';
+                if (!VALID_ID_RE.test(sessionId)) {
+                    sendJson(res, 400, { error: 'Invalid session ID', code: 'INVALID_REQUEST' });
+                    return;
+                }
+
+                // GET /v1/sessions/:id
+                if (method === 'GET' && !action) {
+                    const raw = await mcp.getSession(sessionId);
+                    sendJson(res, 200, compactSession(raw, metaForSession(raw)));
+                    return;
+                }
+
+                // POST /v1/sessions/:id/turns
+                if (method === 'POST' && action === 'turns') {
+                    const body = await readJsonBody(req);
+                    const requestId = String(body.requestId || '').trim();
+                    const text = typeof body.text === 'string' ? body.text : '';
+                    const inputMode = body.inputMode === undefined || body.inputMode === null
+                        ? 'text'
+                        : String(body.inputMode).trim();
+                    if (!VALID_ID_RE.test(requestId)) {
+                        sendJson(res, 400, { error: 'Valid requestId required', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    if (!text.trim() || text.length > 64000) {
+                        sendJson(res, 400, { error: 'Non-empty text (<= 64000 chars) required', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    if (!VALID_INPUT_MODES.has(inputMode)) {
+                        sendJson(res, 400, { error: 'Unsupported inputMode (expected text or voice)', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    const payload = { requestId, text };
+                    if (typeof body.model === 'string' && body.model.trim()) payload.model = body.model.trim();
+                    if (typeof body.effort === 'string' && body.effort.trim()) payload.effort = body.effort.trim();
+                    if (typeof body.mode === 'string' && VALID_MODES.has(body.mode)) payload.mode = body.mode;
+                    if (typeof body.approvalMode === 'string' && body.approvalMode.trim()) payload.approvalMode = body.approvalMode.trim();
+
+                    const reply = await mcp.sendTurn(sessionId, payload);
+                    const rawSession = reply.session || reply;
+                    recordSessionMeta(sessionId, { lastInputMode: inputMode, turnStartedAt: Date.now() });
+                    notifyLiveSummary();
+                    sendJson(res, 200, {
+                        submission: reply.submission || { id: requestId, state: 'accepted' },
+                        session: compactSession(rawSession, metaForSession(rawSession)),
+                        ...(Array.isArray(reply.warnings) && reply.warnings.length ? { warnings: reply.warnings } : {}),
+                    });
+                    return;
+                }
+
+                // POST /v1/sessions/:id/interrupt
+                if (method === 'POST' && action === 'interrupt') {
+                    const raw = await mcp.interruptSession(sessionId);
+                    notifyLiveSummary();
+                    sendJson(res, 200, compactSession(raw, metaForSession(raw)));
+                    return;
+                }
+
+                // POST /v1/sessions/:id/respond
+                if (method === 'POST' && action === 'respond') {
+                    const body = await readJsonBody(req);
+                    const pendingId = String(body.id || '').trim();
+                    if (!VALID_ID_RE.test(pendingId)) {
+                        sendJson(res, 400, { error: 'Valid approval request id required', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    const payload = { id: pendingId };
+                    if (body.answers && typeof body.answers === 'object' && !Array.isArray(body.answers)) {
+                        payload.answers = body.answers;
+                    } else {
+                        const decision = String(body.decision || '').trim();
+                        if (!VALID_DECISIONS.has(decision)) {
+                            sendJson(res, 400, { error: 'decision must be accept, decline, or cancel', code: 'INVALID_REQUEST' });
+                            return;
+                        }
+                        payload.decision = decision;
+                    }
+                    const raw = await mcp.respondSession(sessionId, payload);
+                    notifyLiveSummary();
+                    sendJson(res, 200, compactSession(raw, metaForSession(raw)));
+                    return;
+                }
+
+                // GET /v1/sessions/:id/events (NDJSON)
+                if (method === 'GET' && action === 'events') {
+                    // Verify session exists first so 404/503 returns JSON cleanly before streaming headers.
+                    const initial = await mcp.getSession(sessionId);
+                    if (res.destroyed) return;
+
+                    res.writeHead(200, {
+                        'Content-Type': 'application/x-ndjson; charset=utf-8',
+                        'Cache-Control': 'no-store',
+                        'X-Relay-Protocol': String(PROTOCOL_VERSION),
+                    });
+
+                    let blocked = false;
+                    let pendingFrame = null;
+                    let ending = false;
+                    let drainTimer = null;
+
+                    const writeText = (chunk) => {
+                        if (res.destroyed) return;
+                        blocked = !res.write(chunk);
+                        if (blocked) {
+                            drainTimer = setTimeout(() => res.destroy(), 30000);
+                            drainTimer.unref();
+                        }
+                    };
+                    const flush = () => {
+                        if (res.destroyed || blocked) return;
+                        if (pendingFrame) {
+                            const line = pendingFrame;
+                            pendingFrame = null;
+                            writeText(line);
+                        }
+                        if (ending && !blocked) res.end();
+                    };
+                    const emitSnapshot = (rawSession, cursor) => {
+                        const compacted = compactSession(rawSession, metaForSession(rawSession));
+                        if (!compacted) return;
+                        pendingFrame = JSON.stringify({
+                            cursor: Number(cursor ?? compacted.cursor ?? 0),
+                            session: compacted,
+                        }) + '\n';
+                        flush();
+                    };
+
+                    const heartbeat = setInterval(() => {
+                        if (!res.destroyed && !blocked && !ending) writeText('\n');
+                    }, 20000);
+                    heartbeat.unref();
+
+                    res.on('drain', () => {
+                        if (drainTimer) clearTimeout(drainTimer);
+                        drainTimer = null;
+                        blocked = false;
+                        flush();
+                    });
+
+                    emitSnapshot(initial, initial.cursor);
+
+                    const abortUpstream = mcp.openEventStream(sessionId, {
+                        onSnapshot(packet) {
+                            if (packet && packet.session) {
+                                emitSnapshot(packet.session, packet.cursor);
+                                notifyLiveSummary();
+                            }
+                        },
+                        onHeartbeat() {
+                            if (!res.destroyed && !blocked && !ending) writeText('\n');
+                        },
+                        onError(err) {
+                            if (!res.destroyed) {
+                                pendingFrame = JSON.stringify({ error: err.message, code: err.code || 'STREAM_ERROR' }) + '\n';
+                                ending = true;
+                                flush();
+                            }
+                        },
+                        onClose() {
+                            ending = true;
+                            flush();
+                        },
+                    });
+
+                    res.on('close', () => {
+                        clearInterval(heartbeat);
+                        if (drainTimer) clearTimeout(drainTimer);
+                        abortUpstream();
+                    });
+                    return;
+                }
+            }
+
+            sendJson(res, 404, { error: 'Unknown mobile-relay endpoint', code: 'NOT_FOUND' });
+        } catch (err) {
+            const status = err instanceof McpUpstreamError ? err.status : 500;
+            const code = err instanceof McpUpstreamError ? err.code : 'INTERNAL_ERROR';
+            const acceptanceUnknown = err instanceof McpUpstreamError ? err.acceptanceUnknown : false;
+            sendJson(res, status, {
+                error: err.message || 'Relay request failed',
+                code,
+                acceptanceUnknown,
+            });
+        }
+    }
+
+    const dispatcher = (req, res) => {
+        handleRequest(req, res).catch((err) => {
+            sendJson(res, 500, { error: err.message || 'Internal relay error', code: 'INTERNAL_ERROR' });
+        });
+    };
+
+    const server = http.createServer(dispatcher);
+
+    async function stopLanListener() {
+        if (mdnsHandle) {
+            mdnsHandle.stop();
+            mdnsHandle = null;
+        }
+        if (lanServer) {
+            const target = lanServer;
+            lanServer = null;
+            await new Promise((resolve) => {
+                target.close(() => resolve());
+                if (typeof target.closeAllConnections === 'function') target.closeAllConnections();
+            });
+        }
+        lanInfo = { enabled: false, host: '', port: 0, url: '', certSha256: '', mdnsActive: false };
+    }
+
+    async function bindLanListener(bindHost) {
+        const certDir = path.dirname(config.configPath);
+        const sanIps = listPrivateLanIps();
+        if (!sanIps.includes(bindHost)) sanIps.unshift(bindHost);
+        const cert = ensureLanCertificate({
+            certDir,
+            hostName: config.hostName,
+            sanIps,
+        });
+        const nextServer = https.createServer({ cert: cert.certPem, key: cert.keyPem }, dispatcher);
+        const boundLanPort = await new Promise((resolve, reject) => {
+            nextServer.once('error', reject);
+            nextServer.listen(config.lanTls.port, bindHost, () => {
+                nextServer.off('error', reject);
+                const addr = nextServer.address();
+                resolve(addr && typeof addr === 'object' ? addr.port : config.lanTls.port);
+            });
+        });
+        lanServer = nextServer;
+        if (!options.disableMdns) {
+            mdnsHandle = startMdnsAdvertisement({
+                serviceName: config.hostName,
+                port: boundLanPort,
+                deviceId: config.deviceId,
+                hostName: config.hostName,
+                certSha256: cert.certSha256,
+            });
+        }
+        lanInfo = {
+            enabled: true,
+            host: bindHost,
+            port: boundLanPort,
+            url: `https://${bindHost}:${boundLanPort}`,
+            certSha256: cert.certSha256,
+            mdnsActive: Boolean(mdnsHandle && mdnsHandle.active),
+        };
+        return lanInfo;
+    }
+
+    function startLanWatcherIfAuto() {
+        if (options.disableLanWatch) return;
+        const configured = String((config.lanTls && config.lanTls.bindHost) || 'auto').trim().toLowerCase();
+        if (configured && configured !== 'auto') return;
+        if (lanWatchTimer) return;
+        lanWatchTimer = setInterval(async () => {
+            if (lanRebinding) return;
+            const currentIp = resolveLanBindHost('auto');
+            if (!currentIp) {
+                if (lanServer) {
+                    lanRebinding = true;
+                    try { await stopLanListener(); } finally { lanRebinding = false; }
+                }
+                return;
+            }
+            if (lanInfo.enabled && lanInfo.host === currentIp) return;
+            lanRebinding = true;
+            try {
+                await stopLanListener();
+                await bindLanListener(currentIp);
+                console.log(`[mobile-relay] LAN TLS rebound to ${lanInfo.url} (pin=${lanInfo.certSha256.slice(0, 16)}…)`);
+            } catch {
+                // Retry on next tick if Wi-Fi interface is still settling.
+            } finally {
+                lanRebinding = false;
+            }
+        }, lanWatchIntervalMs);
+        lanWatchTimer.unref();
+    }
+
+    return {
+        server,
+        get lanInfo() {
+            return { ...lanInfo };
+        },
+        async listen() {
+            const loopback = await new Promise((resolve, reject) => {
+                server.once('error', reject);
+                server.listen(config.listenPort, config.listenHost, () => {
+                    server.off('error', reject);
+                    const addr = server.address();
+                    resolve({ host: config.listenHost, port: addr && typeof addr === 'object' ? addr.port : config.listenPort });
+                });
+            });
+
+            if (config.lanTls && config.lanTls.enabled) {
+                const bindHost = resolveLanBindHost(config.lanTls.bindHost);
+                if (bindHost) {
+                    await bindLanListener(bindHost);
+                }
+                startLanWatcherIfAuto();
+            }
+
+            return {
+                ...loopback,
+                lanTls: { ...lanInfo },
+            };
+        },
+        async close() {
+            activePairing = null;
+            clearInteractivePair(true);
+            if (lanWatchTimer) {
+                clearInterval(lanWatchTimer);
+                lanWatchTimer = null;
+            }
+            if (liveSummaryTimer) {
+                clearInterval(liveSummaryTimer);
+                liveSummaryTimer = null;
+            }
+            liveSummarySubscribers.clear();
+            await Promise.all([
+                new Promise((resolve) => {
+                    server.close(() => resolve());
+                    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+                }),
+                stopLanListener(),
+            ]);
+        },
+    };
+}
+
+module.exports = {
+    createRelayServer,
+};

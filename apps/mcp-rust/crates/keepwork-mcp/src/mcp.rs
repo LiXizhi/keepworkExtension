@@ -389,19 +389,16 @@ fn wants_streamed_replies(params: Option<&Value>) -> bool {
 }
 
 fn initialize_result(params: Option<&Value>) -> Value {
-    let protocol = params
-        .and_then(|params| params.get("protocolVersion"))
-        .and_then(Value::as_str)
-        .unwrap_or("2025-03-26");
-    json!({
-        "protocolVersion": protocol,
-        "capabilities": {
+    keepwork_mcp_protocol::initialize_result(
+        params,
+        SERVER_NAME,
+        SERVER_VERSION,
+        json!({
             "tools": { "listChanged": true },
             "resources": { "listChanged": true },
             "experimental": { "keepwork/events": { "version": 1, "presence": "mcp-v1" } },
-        },
-        "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
-    })
+        }),
+    )
 }
 
 async fn dispatch_message(

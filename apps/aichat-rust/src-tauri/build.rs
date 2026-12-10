@@ -9,6 +9,9 @@ mod macos_resources;
 mod windows_manifest;
 
 fn main() {
+    if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("android" | "ios")) {
+        return;
+    }
     let manifest = std::path::PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
     )

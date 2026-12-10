@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src __CACHE_ORIGIN__; base-uri 'none'; form-action 'none'">
+<title>工作动作图册</title>
+<style>
+*{box-sizing:border-box}body{font:16px/1.5 system-ui,sans-serif;color:#27332d;background:#f8f6f0;margin:0}main{max-width:46rem;margin:auto;padding:1rem}
+h1{font-size:1.5rem;margin:0 0 1rem}label{display:block;margin:.6rem 0}select,input,button{background:white;border:1px solid #a7aea6;border-radius:.5rem;font:inherit;color:inherit;padding:.55rem}
+input,select{width:100%}button{cursor:pointer}#results{display:grid;grid-template-columns:repeat(auto-fit,minmax(8rem,1fr));gap:.4rem}#results button[aria-pressed=true]{background:#dcecdf}
+#sprite{width:min(46vw,13rem);aspect-ratio:1;background-size:1200% 800%;background-repeat:no-repeat;margin:auto}
+figure{margin:.75rem 0;text-align:center;background:#fffcf6;border-radius:.8rem;padding:.65rem}figcaption{font-weight:600}
+nav{display:flex;align-items:center;justify-content:center;gap:.55rem;margin:.65rem 0}button:disabled{opacity:.46}
+</style></head><body><main>
+<h1>工作动作图册</h1>
+<label>角色<select id="role"></select></label>
+<label>搜索动作<input id="search" type="search" placeholder="动作名或关键词"></label>
+<p id="status" role="status">选择动作后下载，缓存后可离线播放。</p>
+<figure hidden id="viewer"><div id="sprite" role="img"></div><figcaption id="caption"></figcaption>
+<nav><button id="toggle">暂停</button><button id="step">下一帧</button></nav></figure>
+<div id="results" aria-label="选择动作"></div>
+<nav><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></nav>
+</main><script type="application/json" id="catalog">__SCENE_DATA__</script><script>
+const data=JSON.parse(document.getElementById('catalog').textContent);
+const el=id=>document.getElementById(id);
+const role=el('role'),search=el('search'),results=el('results'),motion=matchMedia('(prefers-reduced-motion: reduce)');
+let page=0, request=0, frame=0, start=0, timer, playing=false, selected=null, loaded=false;
+for(const [id,info] of Object.entries(data))role.add(new Option(info.name,id));
+function draw(){el('sprite').style.backgroundPosition=(frame%12*100/11)+'% '+(Math.floor(frame/12)*100/7)+'%'}
+function tick(){frame=Math.floor((performance.now()-start)*16/1000)%96;draw()}
+function schedule(){
+ clearInterval(timer);el('toggle').textContent=playing?'暂停':'播放';
+ if(playing&&!document.hidden&&loaded){start=performance.now()-frame*62.5;timer=setInterval(tick,31)}
+}
+function resetSelection(){++request;playing=loaded=false;selected=null;clearInterval(timer);el('viewer').hidden=true;el('sprite').style.backgroundImage='none';el('status').textContent='选择动作后下载，缓存后可离线播放。'}
+function openScene(action){
+ const ticket=++request;selected=action;playing=loaded=false;schedule();el('viewer').hidden=true;
+ el('status').textContent='正在读取「'+action.label+'」…';render();
+ const image=new Image();
+ const url='__CACHE_ORIGIN__/scenes/'+action.hash+'.webp';
+ image.onload=()=>{
+  if(ticket!==request)return;
+  if(image.naturalWidth!==1536||image.naturalHeight!==1024){image.onerror();return}
+  el('sprite').style.backgroundImage='url("'+url+'")';el('sprite').setAttribute('aria-label',action.label);
+  el('caption').textContent=action.label;el('viewer').hidden=false;
+  el('status').textContent='6 秒 · 16 帧/秒';loaded=true;frame=0;draw();playing=!motion.matches;schedule();
+ };
+ image.onerror=()=>{if(ticket===request){el('status').textContent='暂时无法读取「'+action.label+'」，联网后点此动作重试。'}};
+ image.src=url;
+}
+function render(){
+ const q=search.value.trim().toLowerCase();
+ const list=data[role.value].actions.filter(a=>[a.id,a.label,...a.cues].some(t=>t.toLowerCase().includes(q)));
+ const pages=Math.max(1,Math.ceil(list.length/12));page=Math.min(page,pages-1);
+ results.replaceChildren();
+ for(const a of list.slice(page*12,page*12+12)){
+  const b=document.createElement('button');b.textContent=a.label;b.setAttribute('aria-pressed',String(a===selected));b.onclick=()=>openScene(a);results.append(b)
+ }
+ el('page').textContent=list.length?(page+1)+' / '+pages:'没有匹配动作';el('prev').disabled=page===0;el('next').disabled=page+1>=pages;
+}
+role.onchange=search.oninput=()=>{page=0;resetSelection();render()};
+el('prev').onclick=()=>{page--;render()};el('next').onclick=()=>{page++;render()};
+el('step').onclick=()=>{playing=false;schedule();frame=(frame+1)%96;draw()};
+el('toggle').onclick=()=>{playing=!playing;schedule()};
+document.addEventListener('visibilitychange',schedule);motion.onchange=()=>{playing=loaded&&!motion.matches;schedule()};
+render();
+</script></body></html>

@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "keepwork-mcp"
-version = "0.2.82"
+version = "0.2.83"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -823,6 +823,7 @@ dependencies = [
  "futures-util",
  "gethostname",
  "http-body-util",
+ "keepwork-mcp-protocol",
  "percent-encoding",
  "portable-pty",
  "rand 0.9.5",
@@ -837,6 +838,24 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "keepwork-mcp-mobile"
+version = "0.1.0"
+dependencies = [
+ "keepwork-mcp-protocol",
+ "regex",
+ "rustix",
+ "serde_json",
+]
+
+[[package]]
+name = "keepwork-mcp-protocol"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde_json",
 ]
 
 [[package]]

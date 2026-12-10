@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/keepwork-mcp"]
+members = ["crates/keepwork-mcp", "crates/keepwork-mcp-mobile", "crates/keepwork-mcp-protocol"]
+default-members = ["crates/keepwork-mcp"]
 
 [workspace.package]
 edition = "2021"

@@ -38,7 +38,11 @@ python3 scripts/setup-android-sdk.py
 scripts/build-android.sh
 ```
 
-Android plugin **8.9.2**, Gradle **8.11.1**, Kotlin **2.2.10**, JDK **17**; development minimum API **26**, compile/target API **35**, application ID `com.keepwork.aipet.dev`, versionCode **4**. These are development pins, not a statement of current Play submission eligibility. Production identifiers, signing, target SDK/store qualification remain release gates.
+Android plugin **8.9.2**, Gradle **8.11.1**, Kotlin **2.2.10**, JDK **17**; development minimum API **26**, compile/target API **35**, application ID `com.keepwork.aipet.dev`, versionCode **5**. These are development pins, not a statement of current Play submission eligibility. Production identifiers, signing, target SDK/store qualification remain release gates.
+
+Version 0.1.0-dev.6 includes the offline work-animation gallery. Open **Work animation gallery** at the top of the home screen to browse nine characters with 100 six-second animations each, with 96 frames played at 16 fps. The gallery content is in Chinese. Android Back or the native Back button returns to the previous screen.
+
+Gradle prepares the bundled gallery with the repository's `scripts/prepare-ai-pet-work-gallery.cjs` before packaging. The default output is in `app/build/generated/work-gallery/`. To reuse a dedicated gallery cache, pass `-PworkGalleryDir=/absolute/path/to/gallery-cache` to the build script. The exporter verifies the source artwork and uses cwebp (libwebp) to prepare compact 128-pixel frames for phones.
 
 The build entry point runs core scenarios, debug packaging and Android lint, checks prerequisites, and prints the APK path on success. Tool downloads are separate from the build. Optional emulator setup and runtime evidence are described in [native validation](docs/native-validation.md).
 
@@ -77,3 +81,11 @@ The shared `contracts/ai-pet/fixtures/voice-lifecycle-scenarios.json` is consume
 - Real microphone, production-qualified foreground service and cross-app overlay/input behavior, echo cancellation, audio routes, lock/background OS scheduling, interruption latency/power, process-death recovery and permissions: not implemented/device-gated. The shell uses fake resources and ends them on Activity destruction; it is not evidence of native continuous voice.
 - Login/recovery, official licensed catalog/assets, history sync/migration/deletion, remote authority/fencing, usage settlement, store billing, regional and six-language service quality: external-gated.
 - No production deployment, signing, distribution, real-account copy, microphone use or consumer service connection occurred.
+
+### KeepWork Extension 移动版
+
+`:cloud` 构建 ARM64 Android 8+ 的 KeepWork Extension。包名为 `com.keepwork.mobile`，只声明联网权限。原生工作区和内置 KeepWork Chat 共用应用私有目录。创建、读取、编辑与列举文件经过产品 `apps/aichat-rust/src-tauri` 的移动入口与嵌入式 Rust MCP。聊天页面通过发往指定 HTTPS 顶层来源的 WebMessagePort 使用工具，文档导航会关闭旧端口。
+
+动作目录随包安装，点击工作名称后才下载对应图集。客户端校验 SHA-256 后写入系统缓存，按最近使用时间淘汰，容量上限 96 MiB。系统清理缓存后再次点击会重新下载。
+
+在现有 JDK 17、Gradle 8.11.1、Android SDK 35 构建环境中安装 NDK 27.2.12479018 和 Rust 的 aarch64-linux-android 标准库目标，再执行 `scripts/build-cloud.sh`。输出为 `cloud/build/outputs/apk/debug/cloud-debug.apk`。

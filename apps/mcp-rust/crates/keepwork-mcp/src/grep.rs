@@ -1,6 +1,7 @@
 //! `grep_files` (mirrors `src/core/grep.ts`): ripgrep when available, a
 //! loop-aware walker otherwise.
 
+use keepwork_mcp_protocol::glob_to_regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
@@ -111,37 +112,6 @@ fn has_ripgrep() -> bool {
 
 fn relative(root: &Path, path: &Path) -> String {
     paths::relative_to_root(&root.to_string_lossy(), path)
-}
-
-fn glob_to_regex(glob: &str) -> Option<regex::Regex> {
-    let trimmed = glob.trim();
-    if trimmed.is_empty() || trimmed == "**/*" || trimmed == "*" {
-        return None;
-    }
-    let mut out = String::from("^");
-    let mut chars = trimmed.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '*' => {
-                if chars.peek() == Some(&'*') {
-                    chars.next();
-                    out.push_str(".*");
-                } else {
-                    out.push_str("[^/\\\\]*");
-                }
-            }
-            '.' | '+' | '^' | '$' | '{' | '}' | '(' | ')' | '[' | ']' | '\\' | '|' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('$');
-    regex::RegexBuilder::new(&out)
-        .case_insensitive(true)
-        .build()
-        .ok()
 }
 
 fn grep_with_rg(

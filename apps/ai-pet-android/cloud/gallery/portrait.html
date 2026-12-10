@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src __CACHE_ORIGIN__; base-uri 'none'; form-action 'none'">
+<title>工作动作图册</title>
+<style>
+:root{color-scheme:light;--ink:#172f29;--muted:#52655e;--green:#204c42;--paper:#f8f7f2;--line:#d7ded6;--accent:#e2eee4;font:16px/1.45 Roboto,system-ui,sans-serif;color:var(--ink);background:var(--paper)}
+*{box-sizing:border-box}body{margin:0}main{max-width:40rem;margin:auto;padding:1rem clamp(.8rem,4vw,1.5rem) 1.25rem}h1{font-size:1.6rem;line-height:1.25;margin:0 0 .8rem;font-weight:700}
+button,select,input{font:inherit;color:inherit;min-height:46px}button,select{cursor:pointer}input,select{width:100%;border:1px solid var(--line);background:white;border-radius:12px;padding:.65rem .8rem}select{font-weight:600}
+label{display:block;font-size:.85rem;color:var(--muted);margin-bottom:.25rem}
+.search{margin:.65rem 0}.search input{padding-left:2.45rem;background:white}.search{position:relative}.search::before{content:"";position:absolute;pointer-events:none;left:.9rem;top:calc(50% - .44rem);border:1.7px solid var(--muted);border-radius:50%;width:.68rem;height:.68rem}.search::after{content:"";position:absolute;pointer-events:none;left:1.62rem;top:calc(50% + .26rem);width:.4rem;height:2px;background:var(--muted);transform:rotate(45deg)}
+button{border:1px solid var(--line);background:white;border-radius:12px;padding:.5rem .7rem}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #397362;outline-offset:1px}
+#filters{display:flex;gap:.35rem;flex-wrap:wrap}#filters button{border-radius:99px;font-size:.9rem}button[aria-pressed=true]{background:var(--green);color:white;border-color:var(--green)}
+#count{font-size:.86rem;color:var(--muted);margin:.9rem 0 .45rem}
+#results{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}
+#results button{text-align:start;min-height:50px;overflow-wrap:anywhere;font-weight:500}
+#viewer{margin:0 0 .85rem;background:#e8efe7;border:1px solid #ccdacc;border-radius:16px;padding:.8rem;scroll-margin:.6rem}
+.preview{display:flex;gap:.85rem;align-items:center;flex-wrap:wrap}#sprite{width:clamp(88px,26vw,140px);aspect-ratio:1;background-size:1200% 800%;background-repeat:no-repeat;flex:none}
+.details{flex:1;min-width:min(9rem,100%)}#caption{font-size:1.07rem;margin:0;overflow-wrap:anywhere}#status{margin:.25rem 0;font-size:.85rem;color:var(--muted)}#controls{display:flex;gap:.4rem;flex-wrap:wrap}.pages{display:flex;justify-content:space-between;align-items:center;gap:.3rem;margin-top:.85rem}.pages span{color:var(--muted);font-variant-numeric:tabular-nums}button:disabled{opacity:.48}button:active:enabled{filter:brightness(.94)}[hidden]{display:none!important}
+@media(max-width:270px){#results{grid-template-columns:1fr}.pages{flex-wrap:wrap}}
+</style>
+</head>
+<body><main>
+<h1>工作动作图册</h1>
+<label for="role">浏览角色</label><select id="role"></select>
+<div class="search"><input type="search" id="search" aria-label="搜索动作" placeholder="搜索动作或关键词" enterkeyhint="search"></div>
+<figure id="viewer" hidden>
+<div class="preview"><div id="sprite" role="img" hidden></div><div class="details"><h2 id="caption"></h2><p id="status" role="status"></p><div id="controls" hidden><button id="toggle">暂停</button><button id="step">下一帧</button></div><button id="retry" hidden>重试下载</button></div></div>
+</figure>
+<div id="filters" role="group" aria-label="动作类别"><button data-kind="all" aria-pressed="true">全部</button><button data-kind="special" aria-pressed="false">角色专长</button><button data-kind="shared" aria-pressed="false">通用动作</button></div>
+<p id="count" role="status"></p><div id="results" aria-label="动作列表"></div>
+<nav class="pages" id="pager" aria-label="动作分页"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></nav>
+</main>
+<script type="application/json" id="catalog">__SCENE_DATA__</script>
+<script>
+const data = JSON.parse(document.getElementById('catalog').textContent);
+const el = id => document.getElementById(id);
+const role = el('role'), search = el('search'), results = el('results');
+const motion = matchMedia('(prefers-reduced-motion: reduce)');
+const sharedCount = __SHARED_COUNT__, pageSize = 12;
+let filter = 'all', page = 0, selected = null, ticket = 0;
+let frame = 0, start = 0, timer, playing = false, loaded = false;
+
+function draw() {
+  el('sprite').style.backgroundPosition = (frame % 12 * 100 / 11) + '% ' + (Math.floor(frame / 12) * 100 / 7) + '%';
+}
+function schedule() {
+  clearInterval(timer);
+  el('toggle').textContent = playing ? '暂停' : '播放';
+  if (playing && !document.hidden && loaded) {
+    start = performance.now() - frame * 62.5;
+    timer = setInterval(() => {
+      frame = Math.floor((performance.now() - start) * 16 / 1000) % 96;
+      draw();
+    }, 32);
+  }
+}
+function resetScene() {
+  ticket++;
+  selected = null;
+  playing = loaded = false;
+  schedule();
+  el('viewer').hidden = el('sprite').hidden = el('controls').hidden = true;
+  el('retry').hidden = true;
+  el('sprite').style.backgroundImage = 'none';
+}
+function openScene(action) {
+  resetScene();
+  const revision = ticket;
+  selected = action;
+  for (const b of results.children) b.setAttribute('aria-pressed', String(b.dataset.id === action.id));
+  el('viewer').hidden = false;
+  el('caption').textContent = action.label;
+  el('status').textContent = '正在读取动画…';
+  el('viewer').scrollIntoView({block:'nearest'});
+  const image = new Image();
+  const url = '__CACHE_ORIGIN__/scenes/' + action.hash + '.webp';
+  image.onerror = () => {
+    if (revision !== ticket) return;
+    el('status').textContent = '暂时无法读取动画，请检查网络后重试。';
+    el('retry').hidden = false;
+  };
+  image.onload = () => {
+    if (revision !== ticket) return;
+    if (image.naturalWidth !== 1536 || image.naturalHeight !== 1024) return image.onerror();
+    el('sprite').style.backgroundImage = 'url("' + url + '")';
+    el('sprite').setAttribute('aria-label', action.label);
+    el('sprite').hidden = el('controls').hidden = false;
+    el('status').textContent = '6 秒 · 16 帧/秒';
+    frame = 0;
+    draw();
+    loaded = true;
+    playing = !motion.matches;
+    schedule();
+  };
+  image.src = url;
+}
+function render() {
+  const query = search.value.trim().toLowerCase();
+  const list = data[role.value].actions.filter((a, index) => {
+    if (filter === 'special' && index < sharedCount || filter === 'shared' && index >= sharedCount) return false;
+    return [a.id, a.label, ...a.cues].some(t => t.toLowerCase().includes(query));
+  });
+  const pages = Math.max(1, Math.ceil(list.length / pageSize));
+  page = Math.min(page, pages - 1);
+  results.replaceChildren();
+  for (const action of list.slice(page * pageSize, (page + 1) * pageSize)) {
+    const button = document.createElement('button');
+    button.textContent = action.label;
+    button.dataset.id = action.id;
+    button.setAttribute('aria-pressed', String(action === selected));
+    button.onclick = () => openScene(action);
+    results.append(button);
+  }
+  el('count').textContent = list.length ? list.length + ' 个动作' : '没有匹配动作，试试其他关键词。';
+  el('page').textContent = (page + 1) + ' / ' + pages;
+  el('prev').disabled = page === 0;
+  el('next').disabled = page === pages - 1;
+  el('pager').hidden = pages <= 1;
+  for (const b of el('filters').children) b.setAttribute('aria-pressed', String(filter === b.dataset.kind));
+}
+function changeRole(id) {
+  if (!Object.prototype.hasOwnProperty.call(data, id)) return;
+  role.value = id;
+  page = 0;
+  search.value = '';
+  filter = 'all';
+  resetScene();
+  render();
+}
+for (const [id, info] of Object.entries(data)) role.add(new Option(info.name, id));
+window.selectCompanion = changeRole;
+role.onchange = () => changeRole(role.value);
+search.oninput = () => { page = 0; render(); };
+for (const b of el('filters').children) b.onclick = () => { filter = b.dataset.kind; page = 0; render(); };
+function movePage(offset) {
+  page += offset;
+  render();
+  el('count').scrollIntoView({block:'start'});
+}
+el('prev').onclick = () => movePage(-1);
+el('next').onclick = () => movePage(1);
+el('step').onclick = () => { playing = false; schedule(); frame = (frame + 1) % 96; draw(); };
+el('toggle').onclick = () => { playing = !playing; schedule(); };
+el('retry').onclick = () => { if (selected) openScene(selected); };
+document.addEventListener('visibilitychange', schedule);
+motion.onchange = () => { playing = loaded && !motion.matches; schedule(); };
+changeRole(new URLSearchParams(location.search).get('role') || role.value);
+if (!results.children.length) changeRole(role.value);
+</script></body></html>

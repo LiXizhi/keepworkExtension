@@ -1,0 +1,232 @@
+'use strict';
+
+const http = require('node:http');
+const { readMcpToken } = require('./config.cjs');
+
+const TRUSTED_ORIGIN = 'https://keepwork.com';
+
+class McpUpstreamError extends Error {
+    constructor(message, { status = 502, code = 'UPSTREAM_ERROR', acceptanceUnknown = false } = {}) {
+        super(message);
+        this.name = 'McpUpstreamError';
+        this.status = status;
+        this.code = code;
+        this.acceptanceUnknown = Boolean(acceptanceUnknown);
+    }
+}
+
+class McpClient {
+    constructor(config) {
+        this.config = config;
+        this.baseUrl = new URL(config.mcpUrl);
+    }
+
+    _headers(extra = {}) {
+        const headers = {
+            Origin: TRUSTED_ORIGIN,
+            'X-Agent-Owner': this.config.agentOwnerKey,
+            ...extra,
+        };
+        const token = readMcpToken(this.config);
+        if (token) {
+            headers.Authorization = `Bearer ${token}`;
+        }
+        return headers;
+    }
+
+    requestJson(method, reqPath, body = undefined, timeoutMs = 30000) {
+        return new Promise((resolve, reject) => {
+            const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
+            const headers = this._headers(
+                payload
+                    ? { 'Content-Type': 'application/json', 'Content-Length': String(payload.length) }
+                    : {}
+            );
+            const req = http.request(
+                {
+                    protocol: this.baseUrl.protocol,
+                    hostname: this.baseUrl.hostname,
+                    port: this.baseUrl.port,
+                    method,
+                    path: reqPath,
+                    headers,
+                },
+                (res) => {
+                    const chunks = [];
+                    let total = 0;
+                    res.on('data', (chunk) => {
+                        total += chunk.length;
+                        if (total > 8 * 1024 * 1024) {
+                            req.destroy(new Error('Upstream response exceeded 8 MiB'));
+                            return;
+                        }
+                        chunks.push(chunk);
+                    });
+                    res.on('end', () => {
+                        const raw = Buffer.concat(chunks).toString('utf8');
+                        let parsed = null;
+                        if (raw) {
+                            try {
+                                parsed = JSON.parse(raw);
+                            } catch {
+                                parsed = null;
+                            }
+                        }
+                        const status = res.statusCode || 502;
+                        if (status >= 200 && status < 300) {
+                            resolve(parsed ?? {});
+                            return;
+                        }
+                        const msg = (parsed && parsed.error) || `Upstream HTTP ${status}`;
+                        const code = (parsed && parsed.code) || (status === 401 || status === 403 ? 'MCP_AUTH_ERROR' : 'UPSTREAM_ERROR');
+                        reject(new McpUpstreamError(String(msg), {
+                            status,
+                            code: String(code),
+                            acceptanceUnknown: Boolean(parsed && parsed.acceptanceUnknown),
+                        }));
+                    });
+                }
+            );
+            req.setTimeout(timeoutMs, () => {
+                req.destroy(new McpUpstreamError('keepwork-mcp request timed out', {
+                    status: 504,
+                    code: 'UPSTREAM_TIMEOUT',
+                    acceptanceUnknown: method === 'POST',
+                }));
+            });
+            req.on('error', (err) => {
+                if (err instanceof McpUpstreamError) {
+                    reject(err);
+                    return;
+                }
+                const offline = err && (err.code === 'ECONNREFUSED' || err.code === 'ECONNRESET' || err.code === 'ENOENT');
+                reject(new McpUpstreamError(
+                    offline ? 'keepwork-mcp daemon is offline on 127.0.0.1' : (err.message || 'Upstream connection failed'),
+                    {
+                        status: offline ? 503 : 502,
+                        code: offline ? 'DAEMON_OFFLINE' : 'UPSTREAM_ERROR',
+                        acceptanceUnknown: !offline && method === 'POST',
+                    }
+                ));
+            });
+            if (payload) req.write(payload);
+            req.end();
+        });
+    }
+
+    async health() {
+        try {
+            const data = await this.requestJson('GET', '/health', undefined, 2500);
+            return { online: true, data };
+        } catch (err) {
+            return { online: false, error: err.message, code: err.code || 'DAEMON_OFFLINE' };
+        }
+    }
+
+    backends({ probe = 'executable', backend = '', refresh = false } = {}) {
+        const params = new URLSearchParams();
+        if (probe && !backend) params.set('probe', probe);
+        if (backend) params.set('backend', backend);
+        if (refresh) params.set('refresh', '1');
+        const qs = params.toString();
+        return this.requestJson('GET', `/agents/backends${qs ? `?${qs}` : ''}`, undefined, backend ? 35000 : 10000);
+    }
+
+    listSessions(cursor = 0) {
+        return this.requestJson('GET', `/agents/sessions?cursor=${encodeURIComponent(String(cursor))}`);
+    }
+
+    createSession(payload) {
+        return this.requestJson('POST', '/agents/sessions', payload, 35000);
+    }
+
+    getSession(id) {
+        return this.requestJson('GET', `/agents/sessions/${encodeURIComponent(id)}`);
+    }
+
+    sendTurn(id, payload) {
+        return this.requestJson('POST', `/agents/sessions/${encodeURIComponent(id)}/turns`, payload, 35000);
+    }
+
+    interruptSession(id) {
+        return this.requestJson('POST', `/agents/sessions/${encodeURIComponent(id)}/interrupt`, {}, 15000);
+    }
+
+    respondSession(id, payload) {
+        return this.requestJson('POST', `/agents/sessions/${encodeURIComponent(id)}/respond`, payload, 15000);
+    }
+
+    openEventStream(id, { onSnapshot, onHeartbeat, onError, onClose }) {
+        const req = http.request(
+            {
+                protocol: this.baseUrl.protocol,
+                hostname: this.baseUrl.hostname,
+                port: this.baseUrl.port,
+                method: 'GET',
+                path: `/agents/sessions/${encodeURIComponent(id)}/events`,
+                headers: this._headers({ Accept: 'application/x-ndjson' }),
+            },
+            (res) => {
+                const status = res.statusCode || 502;
+                if (status < 200 || status >= 300) {
+                    const chunks = [];
+                    res.on('data', (c) => chunks.push(c));
+                    res.on('end', () => {
+                        let msg = `Upstream stream HTTP ${status}`;
+                        try {
+                            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                            if (parsed && parsed.error) msg = String(parsed.error);
+                        } catch { /* ignore */ }
+                        onError?.(new McpUpstreamError(msg, { status }));
+                    });
+                    return;
+                }
+                let buffer = '';
+                res.setEncoding('utf8');
+                res.on('data', (chunk) => {
+                    buffer += chunk;
+                    if (buffer.length > 8 * 1024 * 1024) {
+                        req.destroy(new Error('Upstream event line too large'));
+                        return;
+                    }
+                    let idx;
+                    while ((idx = buffer.indexOf('\n')) !== -1) {
+                        const line = buffer.slice(0, idx).trim();
+                        buffer = buffer.slice(idx + 1);
+                        if (!line) {
+                            onHeartbeat?.();
+                            continue;
+                        }
+                        try {
+                            const packet = JSON.parse(line);
+                            onSnapshot?.(packet);
+                        } catch {
+                            // Ignore malformed upstream frame rather than crashing stream.
+                        }
+                    }
+                });
+                res.on('end', () => onClose?.());
+                res.on('error', (err) => onError?.(err));
+            }
+        );
+        req.on('error', (err) => {
+            const offline = err && (err.code === 'ECONNREFUSED' || err.code === 'ENOENT');
+            onError?.(new McpUpstreamError(
+                offline ? 'keepwork-mcp daemon is offline on 127.0.0.1' : (err.message || 'Stream error'),
+                { status: offline ? 503 : 502, code: offline ? 'DAEMON_OFFLINE' : 'UPSTREAM_ERROR' }
+            ));
+        });
+        req.end();
+        return () => {
+            try {
+                req.destroy();
+            } catch { /* ignore */ }
+        };
+    }
+}
+
+module.exports = {
+    TRUSTED_ORIGIN,
+    McpUpstreamError,
+    McpClient,
+};

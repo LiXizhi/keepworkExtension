@@ -1,0 +1,2323 @@
+{
+  "base": [
+    {
+      "id": "coding",
+      "label": "编写代码"
+    },
+    {
+      "id": "debugging",
+      "label": "排查故障"
+    },
+    {
+      "id": "testing",
+      "label": "运行测试"
+    },
+    {
+      "id": "review",
+      "label": "代码审查"
+    },
+    {
+      "id": "architecture",
+      "label": "架构设计"
+    },
+    {
+      "id": "deployment",
+      "label": "发布部署"
+    },
+    {
+      "id": "painting",
+      "label": "绘画"
+    },
+    {
+      "id": "composing",
+      "label": "谱曲"
+    },
+    {
+      "id": "research",
+      "label": "研究阅读"
+    },
+    {
+      "id": "woodworking",
+      "label": "木工制作"
+    },
+    {
+      "id": "writing",
+      "label": "文章写作"
+    },
+    {
+      "id": "editing",
+      "label": "文稿校订"
+    },
+    {
+      "id": "translation",
+      "label": "翻译"
+    },
+    {
+      "id": "analysis",
+      "label": "数据分析"
+    },
+    {
+      "id": "spreadsheet",
+      "label": "电子表格"
+    },
+    {
+      "id": "slides",
+      "label": "制作演示"
+    },
+    {
+      "id": "video",
+      "label": "视频剪辑"
+    },
+    {
+      "id": "planning",
+      "label": "项目规划"
+    },
+    {
+      "id": "design",
+      "label": "界面设计"
+    },
+    {
+      "id": "math",
+      "label": "数学推导"
+    }
+  ],
+  "common": [
+    {
+      "id": "refactoring",
+      "label": "代码重构",
+      "cues": [
+        "重构",
+        "refactor"
+      ],
+      "motion": "rearranging interlocking blocks of code on a refactoring board"
+    },
+    {
+      "id": "profiling",
+      "label": "性能剖析",
+      "cues": [
+        "性能分析",
+        "性能瓶颈",
+        "performance profiling"
+      ],
+      "motion": "tracing a spiky timing graph with a stopwatch"
+    },
+    {
+      "id": "database-query",
+      "label": "数据库查询",
+      "cues": [
+        "写 SQL",
+        "查询数据库",
+        "sql query"
+      ],
+      "motion": "placing a query card into a cylindrical database terminal"
+    },
+    {
+      "id": "data-migration",
+      "label": "数据迁移",
+      "cues": [
+        "迁移数据",
+        "migrate data"
+      ],
+      "motion": "transferring a stack of data tiles between two disk drives"
+    },
+    {
+      "id": "api-documentation",
+      "label": "接口文档",
+      "cues": [
+        "API 文档",
+        "API documentation"
+      ],
+      "motion": "annotating an API reference binder with colored endpoint tabs"
+    },
+    {
+      "id": "version-control",
+      "label": "版本管理",
+      "cues": [
+        "合并分支",
+        "版本控制",
+        "git merge"
+      ],
+      "motion": "merging two colored branch ribbons onto a commit board"
+    },
+    {
+      "id": "packaging",
+      "label": "软件打包",
+      "cues": [
+        "打包应用",
+        "software packaging"
+      ],
+      "motion": "placing a tiny application tile in an open shipping box and sealing it"
+    },
+    {
+      "id": "accessibility",
+      "label": "无障碍检查",
+      "cues": [
+        "无障碍",
+        "accessibility audit"
+      ],
+      "motion": "checking contrast swatches beside a large accessible-controls panel"
+    },
+    {
+      "id": "interface-prototype",
+      "label": "交互原型",
+      "cues": [
+        "交互原型",
+        "clickable prototype"
+      ],
+      "motion": "linking paper phone screens with curved arrow stickers"
+    },
+    {
+      "id": "localization",
+      "label": "软件本地化",
+      "cues": [
+        "本地化",
+        "localize the app"
+      ],
+      "motion": "swapping language cards in a miniature phone interface"
+    },
+    {
+      "id": "data-cleaning",
+      "label": "数据清洗",
+      "cues": [
+        "清洗数据",
+        "clean the data"
+      ],
+      "motion": "sifting mismatched data tiles through a sorting tray"
+    },
+    {
+      "id": "deduplication",
+      "label": "重复项清理",
+      "cues": [
+        "去重",
+        "remove duplicates"
+      ],
+      "motion": "matching two identical record cards then filing one"
+    },
+    {
+      "id": "data-labeling",
+      "label": "数据标注",
+      "cues": [
+        "标注数据",
+        "数据打标",
+        "data labeling"
+      ],
+      "motion": "attaching colored labels to picture cards"
+    },
+    {
+      "id": "survey-design",
+      "label": "问卷设计",
+      "cues": [
+        "设计问卷",
+        "问卷调查",
+        "design a survey"
+      ],
+      "motion": "arranging multiple-choice question cards on a survey clipboard"
+    },
+    {
+      "id": "interview-outline",
+      "label": "访谈提纲",
+      "cues": [
+        "访谈提纲",
+        "interview guide"
+      ],
+      "motion": "setting a microphone beside a ring of interview question cards"
+    },
+    {
+      "id": "fact-checking",
+      "label": "事实核查",
+      "cues": [
+        "事实核查",
+        "核实事实",
+        "fact check"
+      ],
+      "motion": "cross-checking two source clippings and stamping a check mark"
+    },
+    {
+      "id": "citation",
+      "label": "引文整理",
+      "cues": [
+        "参考文献",
+        "引用格式",
+        "format citations"
+      ],
+      "motion": "slipping numbered citation tabs into a bibliography book"
+    },
+    {
+      "id": "mind-mapping",
+      "label": "思维导图",
+      "cues": [
+        "思维导图",
+        "mind map"
+      ],
+      "motion": "branching colorful idea cards out from the middle of a corkboard"
+    },
+    {
+      "id": "summarizing",
+      "label": "提炼摘要",
+      "cues": [
+        "提炼要点",
+        "写摘要",
+        "summarize"
+      ],
+      "motion": "folding a long document into a small summary card"
+    },
+    {
+      "id": "minutes",
+      "label": "会议纪要",
+      "cues": [
+        "会议纪要",
+        "meeting minutes"
+      ],
+      "motion": "taking meeting notes beside a tabletop conference speaker"
+    },
+    {
+      "id": "email",
+      "label": "撰写邮件",
+      "cues": [
+        "写邮件",
+        "write an email"
+      ],
+      "motion": "sliding a written note into a blue envelope and sealing it"
+    },
+    {
+      "id": "resume",
+      "label": "简历制作",
+      "cues": [
+        "简历",
+        "resume writing"
+      ],
+      "motion": "placing a portrait tile and experience strips on a resume sheet"
+    },
+    {
+      "id": "cover-letter",
+      "label": "求职信",
+      "cues": [
+        "求职信",
+        "cover letter"
+      ],
+      "motion": "signing a job application letter beside a small briefcase"
+    },
+    {
+      "id": "copywriting",
+      "label": "广告文案",
+      "cues": [
+        "广告语",
+        "广告文案",
+        "ad copy"
+      ],
+      "motion": "arranging punchy headline tiles beside a bright megaphone"
+    },
+    {
+      "id": "storyboard",
+      "label": "分镜脚本",
+      "cues": [
+        "分镜",
+        "storyboard"
+      ],
+      "motion": "sketching a sequence of three storyboard panels with arrows"
+    },
+    {
+      "id": "scriptwriting",
+      "label": "剧本创作",
+      "cues": [
+        "写剧本",
+        "screenplay"
+      ],
+      "motion": "turning a screenplay page and marking stage directions"
+    },
+    {
+      "id": "character-design",
+      "label": "角色设定",
+      "cues": [
+        "角色设定",
+        "character sheet"
+      ],
+      "motion": "sketching a character turnaround next to costume swatches"
+    },
+    {
+      "id": "comic",
+      "label": "漫画创作",
+      "cues": [
+        "画漫画",
+        "comic strip"
+      ],
+      "motion": "inking a speech balloon over an illustrated comic panel"
+    },
+    {
+      "id": "logo",
+      "label": "标志设计",
+      "cues": [
+        "设计标志",
+        "设计logo",
+        "logo design"
+      ],
+      "motion": "tracing a geometric logo with a compass on graph paper"
+    },
+    {
+      "id": "typography",
+      "label": "字体设计",
+      "cues": [
+        "字体设计",
+        "设计字形",
+        "type design"
+      ],
+      "motion": "adjusting the large serif on a letterform with a stylus"
+    },
+    {
+      "id": "photography",
+      "label": "摄影布光",
+      "cues": [
+        "摄影布光",
+        "摄影灯",
+        "lighting setup"
+      ],
+      "motion": "adjusting a miniature studio lamp and camera around a still life"
+    },
+    {
+      "id": "retouching",
+      "label": "照片修图",
+      "cues": [
+        "修图",
+        "照片修饰",
+        "photo retouch"
+      ],
+      "motion": "brushing dust spots away on a split before-after photo screen"
+    },
+    {
+      "id": "color-grading",
+      "label": "影像调色",
+      "cues": [
+        "视频调色",
+        "color grading"
+      ],
+      "motion": "turning color wheels beneath a cinematic frame monitor"
+    },
+    {
+      "id": "animation",
+      "label": "关键帧动画",
+      "cues": [
+        "关键帧",
+        "制作动画",
+        "keyframe animation"
+      ],
+      "motion": "moving a poseable figure between onion-skin animation guides"
+    },
+    {
+      "id": "subtitles",
+      "label": "字幕制作",
+      "cues": [
+        "字幕",
+        "caption the video"
+      ],
+      "motion": "lining up subtitle strips beneath film frames on a timeline"
+    },
+    {
+      "id": "podcast",
+      "label": "播客制作",
+      "cues": [
+        "播客",
+        "podcast"
+      ],
+      "motion": "speaking into a broadcast microphone and adjusting headphones"
+    },
+    {
+      "id": "transcription",
+      "label": "音频转写",
+      "cues": [
+        "录音转文字",
+        "音频转写",
+        "transcribe"
+      ],
+      "motion": "listening through headphones while typing a transcript by a waveform"
+    },
+    {
+      "id": "audio-mixing",
+      "label": "音频混音",
+      "cues": [
+        "混音",
+        "mix audio"
+      ],
+      "motion": "riding two sliders on a small audio mixing console"
+    },
+    {
+      "id": "sound-effects",
+      "label": "拟音制作",
+      "cues": [
+        "拟音",
+        "音效制作",
+        "foley"
+      ],
+      "motion": "shaking a little rainstick beside a recording microphone"
+    },
+    {
+      "id": "mapmaking",
+      "label": "地图绘制",
+      "cues": [
+        "绘制地图",
+        "绘制路线图",
+        "cartography"
+      ],
+      "motion": "drawing a river and setting a compass rose on a paper map"
+    },
+    {
+      "id": "travel",
+      "label": "行程安排",
+      "cues": [
+        "旅行攻略",
+        "安排行程",
+        "trip itinerary"
+      ],
+      "motion": "pinning a route between landmarks beside a packed suitcase"
+    },
+    {
+      "id": "budget",
+      "label": "预算编制",
+      "cues": [
+        "编预算",
+        "预算表",
+        "budget planning"
+      ],
+      "motion": "dividing coins among labeled budgeting envelopes"
+    },
+    {
+      "id": "bookkeeping",
+      "label": "记账核算",
+      "cues": [
+        "记账",
+        "bookkeeping"
+      ],
+      "motion": "entering receipts into a blue ledger with a desk calculator"
+    },
+    {
+      "id": "inventory",
+      "label": "库存盘点",
+      "cues": [
+        "库存",
+        "盘点货物",
+        "inventory count"
+      ],
+      "motion": "counting color-coded boxes on a little shelf with a tally counter"
+    },
+    {
+      "id": "scheduling",
+      "label": "日历排程",
+      "cues": [
+        "日历排程",
+        "安排日程",
+        "calendar scheduling"
+      ],
+      "motion": "moving appointment magnets on a desk calendar"
+    },
+    {
+      "id": "kanban",
+      "label": "看板管理",
+      "cues": [
+        "看板",
+        "kanban"
+      ],
+      "motion": "moving a task note across three columns on a project board"
+    },
+    {
+      "id": "prioritization",
+      "label": "优先级排序",
+      "cues": [
+        "排优先级",
+        "任务优先级",
+        "prioritize tasks"
+      ],
+      "motion": "stacking colored priority flags from urgent to later"
+    },
+    {
+      "id": "brainstorming",
+      "label": "创意发想",
+      "cues": [
+        "头脑风暴",
+        "brainstorm"
+      ],
+      "motion": "pinning a lightbulb sketch among colorful idea notes"
+    },
+    {
+      "id": "tutoring",
+      "label": "辅导讲解",
+      "cues": [
+        "辅导作业",
+        "tutor me"
+      ],
+      "motion": "teaching with a pointer at a small worked-example board"
+    },
+    {
+      "id": "flashcards",
+      "label": "记忆卡片",
+      "cues": [
+        "记忆卡",
+        "闪卡",
+        "flashcards"
+      ],
+      "motion": "flipping an illustrated flashcard from question to answer"
+    },
+    {
+      "id": "quiz",
+      "label": "出题测验",
+      "cues": [
+        "出题",
+        "出试卷",
+        "make a quiz"
+      ],
+      "motion": "setting quiz cards and circling an answer on a test sheet"
+    },
+    {
+      "id": "lesson-plan",
+      "label": "课程教案",
+      "cues": [
+        "教案",
+        "lesson plan"
+      ],
+      "motion": "arranging lesson materials along a three-step teaching board"
+    },
+    {
+      "id": "cooking",
+      "label": "食谱开发",
+      "cues": [
+        "食谱",
+        "菜谱",
+        "recipe"
+      ],
+      "motion": "stirring a small pot while consulting a recipe card"
+    },
+    {
+      "id": "gardening",
+      "label": "园艺规划",
+      "cues": [
+        "园艺",
+        "种植计划",
+        "garden plan"
+      ],
+      "motion": "placing seedlings in a model garden bed and checking a planting chart"
+    },
+    {
+      "id": "sewing",
+      "label": "服装裁剪",
+      "cues": [
+        "裁剪布料",
+        "服装打版",
+        "sewing pattern"
+      ],
+      "motion": "cutting patterned cloth with dressmaking shears"
+    },
+    {
+      "id": "interior",
+      "label": "室内布局",
+      "cues": [
+        "室内布局",
+        "室内设计",
+        "room layout"
+      ],
+      "motion": "rearranging miniature furniture on a floor-plan mat"
+    },
+    {
+      "id": "modeling",
+      "label": "立体建模",
+      "cues": [
+        "三维建模",
+        "3D建模",
+        "3d modeling"
+      ],
+      "motion": "rotating a wireframe teapot on a modeling tablet with a stylus"
+    },
+    {
+      "id": "printing",
+      "label": "三维打印",
+      "cues": [
+        "3D打印",
+        "三维打印",
+        "3d printing"
+      ],
+      "motion": "adjusting a compact 3D printer as a tiny vase emerges"
+    },
+    {
+      "id": "origami",
+      "label": "折纸设计",
+      "cues": [
+        "折纸",
+        "origami"
+      ],
+      "motion": "folding a square of colored paper into a crane"
+    },
+    {
+      "id": "infographic",
+      "label": "信息图制作",
+      "cues": [
+        "信息图",
+        "infographic"
+      ],
+      "motion": "placing icons and arrows along a tall visual explainer board"
+    }
+  ],
+  "roles": {
+    "claude": {
+      "focus": "语言与出版",
+      "actions": [
+        {
+          "id": "verse-scansion",
+          "label": "诗歌格律",
+          "cues": [
+            "标出诗的重音",
+            "scan the meter"
+          ],
+          "motion": "Beat a small baton over alternating long and short syllable tiles"
+        },
+        {
+          "id": "fiction-dialogue",
+          "label": "小说对白",
+          "cues": [
+            "改人物对白",
+            "revise character dialogue"
+          ],
+          "motion": "Move two paper puppets toward alternating speech balloons on a miniature stage"
+        },
+        {
+          "id": "plot-weaving",
+          "label": "情节编织",
+          "cues": [
+            "梳理故事线",
+            "weave story arcs"
+          ],
+          "motion": "Weave three colorful plot ribbons between story milestone pins"
+        },
+        {
+          "id": "narrative-viewpoint",
+          "label": "叙述视角转换",
+          "cues": [
+            "切换叙述人称",
+            "shift narrative viewpoint"
+          ],
+          "motion": "Swap first and third-person narrator masks above the same illustrated story scene"
+        },
+        {
+          "id": "chapter-order",
+          "label": "章节编排",
+          "cues": [
+            "重排章节",
+            "reorder the chapters"
+          ],
+          "motion": "Slide large numbered chapter dividers into a half-open bound book"
+        },
+        {
+          "id": "book-blurb",
+          "label": "封底荐语",
+          "cues": [
+            "写封底文案",
+            "draft a book blurb"
+          ],
+          "motion": "Fit a gold blurb slip into the back jacket of a hardcover book"
+        },
+        {
+          "id": "headline-crafting",
+          "label": "标题打磨",
+          "cues": [
+            "起文章标题",
+            "craft a headline"
+          ],
+          "motion": "Align oversized headline type blocks in a small composing stick"
+        },
+        {
+          "id": "style-sheet",
+          "label": "编辑体例",
+          "cues": [
+            "整理体例表",
+            "create an editorial style sheet"
+          ],
+          "motion": "Match a row of punctuation stamps against a striped style sheet"
+        },
+        {
+          "id": "footnote-editing",
+          "label": "脚注编校",
+          "cues": [
+            "检查脚注",
+            "check the footnotes"
+          ],
+          "motion": "Connect a numbered note flag at the bottom margin to its matching page marker"
+        },
+        {
+          "id": "book-indexing",
+          "label": "书末索引",
+          "cues": [
+            "编主题索引",
+            "compile a book index"
+          ],
+          "motion": "Sort alphabetical index tabs into the back of a thick book"
+        },
+        {
+          "id": "idiom-adaptation",
+          "label": "习语转写",
+          "cues": [
+            "改写习语",
+            "adapt an idiom"
+          ],
+          "motion": "Rotate a wheel of illustrated idioms until two equivalent pictures align"
+        },
+        {
+          "id": "rhyme-finding",
+          "label": "押韵选词",
+          "cues": [
+            "给歌词押韵",
+            "find rhyming words"
+          ],
+          "motion": "Drop matching sound tiles in pairs into two rhyme baskets"
+        },
+        {
+          "id": "copy-condensing",
+          "label": "文案精简",
+          "cues": [
+            "压缩文案",
+            "condense the copy"
+          ],
+          "motion": "Fold a long accordion manuscript down to a single small card"
+        },
+        {
+          "id": "parallel-corpus",
+          "label": "双语对齐",
+          "cues": [
+            "对齐双语语料",
+            "align parallel texts"
+          ],
+          "motion": "Pull two parallel strips of bilingual lines until matching color bands meet"
+        },
+        {
+          "id": "proof-marks",
+          "label": "校样批注",
+          "cues": [
+            "标校样符号",
+            "mark page proofs"
+          ],
+          "motion": "Circle a misplaced printed letter with a red pencil and insert a caret"
+        },
+        {
+          "id": "bookbinding-layout",
+          "label": "书帖拼版",
+          "cues": [
+            "做书籍拼版",
+            "impose book pages"
+          ],
+          "motion": "Fold a numbered printer signature and check the resulting booklet order"
+        },
+        {
+          "id": "subtext-reading",
+          "label": "潜台词解读",
+          "cues": [
+            "解读潜台词",
+            "interpret the subtext"
+          ],
+          "motion": "Lift a translucent speech bubble to reveal a hidden heart-shaped note beneath"
+        },
+        {
+          "id": "literary-metaphor",
+          "label": "比喻创作",
+          "cues": [
+            "想几个比喻",
+            "create a metaphor"
+          ],
+          "motion": "Pair a moon cutout with a silver-coin cutout on a comparison stand"
+        },
+        {
+          "id": "serial-cliffhanger",
+          "label": "连载悬念",
+          "cues": [
+            "设计章末悬念",
+            "write a cliffhanger"
+          ],
+          "motion": "Pin a question-mark token to the torn edge of a final chapter card"
+        },
+        {
+          "id": "reader-letter",
+          "label": "读者回信",
+          "cues": [
+            "回复读者来信",
+            "answer reader mail"
+          ],
+          "motion": "Extract a decorated letter and slip a handwritten reply into its envelope"
+        }
+      ]
+    },
+    "gpt": {
+      "focus": "教学与创客实践",
+      "actions": [
+        {
+          "id": "field-trip-kit",
+          "label": "实地考察任务包",
+          "cues": [
+            "设计自然考察任务包",
+            "prepare a field trip kit"
+          ],
+          "motion": "Fit a hand lens, specimen card and map into a small field satchel"
+        },
+        {
+          "id": "paper-weaving",
+          "label": "纸带编织",
+          "cues": [
+            "教纸带编织",
+            "teach paper weaving"
+          ],
+          "motion": "Thread contrasting paper strips over and under a woven paper mat"
+        },
+        {
+          "id": "rubric-building",
+          "label": "评分量规",
+          "cues": [
+            "制定评分标准",
+            "build a grading rubric"
+          ],
+          "motion": "Place star tokens into a multilevel grading grid on a clipboard"
+        },
+        {
+          "id": "solar-oven",
+          "label": "太阳能烤箱模型",
+          "cues": [
+            "做太阳能烤箱模型",
+            "build a solar oven model"
+          ],
+          "motion": "Tilt a foil reflector over a tiny cardboard solar oven and check its thermometer"
+        },
+        {
+          "id": "phonics-coaching",
+          "label": "拼读教学",
+          "cues": [
+            "教自然拼读",
+            "teach phonics"
+          ],
+          "motion": "Push separate letter cubes together and point at the combined sound"
+        },
+        {
+          "id": "fraction-model",
+          "label": "分数教具",
+          "cues": [
+            "演示分数加法",
+            "demonstrate fractions"
+          ],
+          "motion": "Fit two colored fraction wedges into a round teaching disk"
+        },
+        {
+          "id": "abacus-coaching",
+          "label": "珠算教学",
+          "cues": [
+            "教我珠算",
+            "teach abacus arithmetic"
+          ],
+          "motion": "Slide large abacus beads upward with alternating fingertips"
+        },
+        {
+          "id": "spaced-review",
+          "label": "间隔复习",
+          "cues": [
+            "安排间隔复习",
+            "schedule spaced repetition"
+          ],
+          "motion": "Move a memory card through a row of dated review boxes"
+        },
+        {
+          "id": "kaleidoscope",
+          "label": "万花筒制作",
+          "cues": [
+            "做简易万花筒",
+            "build a kaleidoscope"
+          ],
+          "motion": "Rotate a translucent bead chamber on a handmade kaleidoscope against the light"
+        },
+        {
+          "id": "paper-circuit",
+          "label": "纸电路制作",
+          "cues": [
+            "做纸电路",
+            "make a paper circuit"
+          ],
+          "motion": "Press a copper tape trace on a greeting card until its tiny LED lights"
+        },
+        {
+          "id": "gear-train",
+          "label": "齿轮教具",
+          "cues": [
+            "制作齿轮模型",
+            "build a gear train"
+          ],
+          "motion": "Turn a crank and watch three interlocking colored gears rotate"
+        },
+        {
+          "id": "lever-demo",
+          "label": "杠杆实验",
+          "cues": [
+            "演示杠杆原理",
+            "demonstrate a lever"
+          ],
+          "motion": "Move a fulcrum under a wooden ruler and lift a small block"
+        },
+        {
+          "id": "bridge-model",
+          "label": "桥梁模型",
+          "cues": [
+            "搭模型桥",
+            "build a model bridge"
+          ],
+          "motion": "Add a craft stick triangle to the span of a miniature truss bridge"
+        },
+        {
+          "id": "pulley-demo",
+          "label": "滑轮教具",
+          "cues": [
+            "演示滑轮组",
+            "demonstrate pulleys"
+          ],
+          "motion": "Pull a cord through two model pulleys to raise a toy bucket"
+        },
+        {
+          "id": "sundial-making",
+          "label": "日晷制作",
+          "cues": [
+            "做一个日晷",
+            "make a sundial"
+          ],
+          "motion": "Set a triangular gnomon on a round dial and point at its shadow"
+        },
+        {
+          "id": "robot-assembly",
+          "label": "教育机器人拼装",
+          "cues": [
+            "组装教学机器人",
+            "assemble a classroom robot"
+          ],
+          "motion": "Snap a wheel onto a small smiling wheeled robot and spin it"
+        },
+        {
+          "id": "foam-prototype",
+          "label": "泡棉模型",
+          "cues": [
+            "制作泡棉样机",
+            "make a foam prototype"
+          ],
+          "motion": "Press colored foam pieces into a handheld mockup and inspect its fit"
+        },
+        {
+          "id": "marble-run",
+          "label": "滚珠轨道",
+          "cues": [
+            "搭滚珠轨道",
+            "build a marble run"
+          ],
+          "motion": "Set a marble at the top of a curved cardboard chute and release it"
+        },
+        {
+          "id": "clay-teaching",
+          "label": "黏土塑形",
+          "cues": [
+            "教黏土造型",
+            "teach clay modeling"
+          ],
+          "motion": "Roll a clay coil and shape it into a tiny cup with both hands"
+        },
+        {
+          "id": "sewing-sampler",
+          "label": "基础针法",
+          "cues": [
+            "教基础缝纫",
+            "teach basic stitching"
+          ],
+          "motion": "Pull contrasting yarn through oversized holes in a felt sampler"
+        }
+      ]
+    },
+    "gemini": {
+      "focus": "视觉艺术与空间设计",
+      "actions": [
+        {
+          "id": "palette-study",
+          "label": "配色色谱",
+          "cues": [
+            "搭配主色辅色",
+            "build a color palette"
+          ],
+          "motion": "Rotate a painter's color wheel and pick swatches that line up"
+        },
+        {
+          "id": "perspective-grid",
+          "label": "透视网格",
+          "cues": [
+            "画透视辅助线",
+            "construct a perspective grid"
+          ],
+          "motion": "Stretch converging strings across a drawing board toward one vanishing point"
+        },
+        {
+          "id": "tapestry-layout",
+          "label": "挂毯图样",
+          "cues": [
+            "设计挂毯图样",
+            "design a tapestry pattern"
+          ],
+          "motion": "Pass a colored yarn shuttle through a miniature loom following a hanging pattern swatch"
+        },
+        {
+          "id": "stained-glass",
+          "label": "彩窗拼接",
+          "cues": [
+            "设计彩色玻璃窗",
+            "design a stained glass window"
+          ],
+          "motion": "Fit jewel-colored pane pieces inside a miniature arched window frame"
+        },
+        {
+          "id": "wheel-pottery",
+          "label": "拉坯造型",
+          "cues": [
+            "设计拉坯器形",
+            "shape a wheel thrown pot"
+          ],
+          "motion": "Draw a spinning clay vessel upward between wet fingers at a small pottery wheel"
+        },
+        {
+          "id": "camera-framing",
+          "label": "镜头构图",
+          "cues": [
+            "调整摄影构图",
+            "compose a camera shot"
+          ],
+          "motion": "Hold a viewfinder frame around a toy landscape and shift its crop"
+        },
+        {
+          "id": "silhouette-study",
+          "label": "剪影造型",
+          "cues": [
+            "设计角色剪影",
+            "design character silhouettes"
+          ],
+          "motion": "Arrange dark paper silhouettes on a light board and compare their outlines"
+        },
+        {
+          "id": "material-swatches",
+          "label": "材质搭配",
+          "cues": [
+            "搭配室内材质",
+            "pair material swatches"
+          ],
+          "motion": "Fan out wood, stone and cloth sample tiles on a ring"
+        },
+        {
+          "id": "texture-painting",
+          "label": "纹理绘制",
+          "cues": [
+            "画无缝纹理",
+            "paint seamless textures"
+          ],
+          "motion": "Press a patterned roller across a repeating texture tile"
+        },
+        {
+          "id": "voxel-sculpt",
+          "label": "体素雕塑",
+          "cues": [
+            "制作体素模型",
+            "sculpt a voxel model"
+          ],
+          "motion": "Stack colorful cubes on a turntable to form a tiny voxel tree"
+        },
+        {
+          "id": "isometric-scene",
+          "label": "等距场景",
+          "cues": [
+            "画等距场景",
+            "draw an isometric scene"
+          ],
+          "motion": "Position a miniature house on a diamond grid using a triangular ruler"
+        },
+        {
+          "id": "optical-illusion",
+          "label": "视错觉图形",
+          "cues": [
+            "设计视错觉图案",
+            "create an optical illusion"
+          ],
+          "motion": "Rotate a striped spiral disk above a stationary concentric pattern"
+        },
+        {
+          "id": "pictogram-design",
+          "label": "图形符号",
+          "cues": [
+            "设计图形符号",
+            "design pictograms"
+          ],
+          "motion": "Fit simple geometric pieces into a wayfinding pictogram tile"
+        },
+        {
+          "id": "collage-making",
+          "label": "拼贴构成",
+          "cues": [
+            "做艺术拼贴",
+            "make a collage"
+          ],
+          "motion": "Arrange torn colored paper and press a collage piece flat with a roller"
+        },
+        {
+          "id": "tile-mosaic",
+          "label": "马赛克拼图",
+          "cues": [
+            "设计马赛克图案",
+            "design a tile mosaic"
+          ],
+          "motion": "Lay small colored squares into a floral mosaic tray"
+        },
+        {
+          "id": "packaging-net",
+          "label": "包装展开图",
+          "cues": [
+            "绘制包装刀版",
+            "draft a packaging dieline"
+          ],
+          "motion": "Fold a flat carton net along its scored edges into a small box"
+        },
+        {
+          "id": "gallery-hanging",
+          "label": "展墙排布",
+          "cues": [
+            "布置展览挂画",
+            "plan a gallery hang"
+          ],
+          "motion": "Move miniature framed paintings along a gallery wall model"
+        },
+        {
+          "id": "costume-draping",
+          "label": "服装立裁",
+          "cues": [
+            "做服装立裁",
+            "drape a costume"
+          ],
+          "motion": "Pin a bright pleat onto a tabletop dress form and smooth the fabric"
+        },
+        {
+          "id": "stencil-making",
+          "label": "镂版印刷",
+          "cues": [
+            "设计镂空印版",
+            "make a stencil print"
+          ],
+          "motion": "Dab bright ink through a star-shaped stencil then lift the sheet to reveal the print"
+        },
+        {
+          "id": "anamorphic-art",
+          "label": "变形透视画",
+          "cues": [
+            "画变形透视",
+            "draw anamorphic art"
+          ],
+          "motion": "Turn a mirrored cylinder on a warped picture to reveal the upright image"
+        }
+      ]
+    },
+    "grok": {
+      "focus": "天文观察与科学传播",
+      "actions": [
+        {
+          "id": "constellation-map",
+          "label": "星座制图",
+          "cues": [
+            "绘制星座图",
+            "map a constellation"
+          ],
+          "motion": "Link bright star pins with golden thread across a dark circular star chart"
+        },
+        {
+          "id": "moon-phases",
+          "label": "月相演示",
+          "cues": [
+            "解释月相",
+            "demonstrate moon phases"
+          ],
+          "motion": "Rotate a half-lit moon sphere around a small Earth under a lamp"
+        },
+        {
+          "id": "eclipse-model",
+          "label": "日月食演示",
+          "cues": [
+            "模拟日月食",
+            "model an eclipse"
+          ],
+          "motion": "Align moon and Earth spheres in the beam from a model sun"
+        },
+        {
+          "id": "planet-orbits",
+          "label": "行星轨道",
+          "cues": [
+            "模拟行星公转",
+            "model planetary orbits"
+          ],
+          "motion": "Crank a colorful desktop orrery and follow an orbiting sphere"
+        },
+        {
+          "id": "meteor-watch",
+          "label": "流星观测",
+          "cues": [
+            "制定流星雨观测计划",
+            "plan a meteor watch"
+          ],
+          "motion": "Tilt a star chart toward a shower of streaking meteor tokens and tally marks"
+        },
+        {
+          "id": "telescope-setup",
+          "label": "望远镜调校",
+          "cues": [
+            "调校天文望远镜",
+            "align a telescope"
+          ],
+          "motion": "Turn the focus knob on a short telescope and center a star in its finder"
+        },
+        {
+          "id": "sky-calendar",
+          "label": "天象日历",
+          "cues": [
+            "整理天象日期",
+            "build a sky calendar"
+          ],
+          "motion": "Place moon and comet markers onto squares of an astronomical calendar"
+        },
+        {
+          "id": "sky-brightness",
+          "label": "光污染评估",
+          "cues": [
+            "评估夜空亮度",
+            "assess sky brightness"
+          ],
+          "motion": "Compare a night-sky sample to a stepped strip of dark-sky brightness swatches"
+        },
+        {
+          "id": "spectral-lines",
+          "label": "光谱辨认",
+          "cues": [
+            "辨认光谱线",
+            "identify spectral lines"
+          ],
+          "motion": "Slide a rainbow spectrum strip under a ruler of dark absorption lines"
+        },
+        {
+          "id": "stellar-lifecycle",
+          "label": "恒星演化",
+          "cues": [
+            "讲解恒星生命周期",
+            "explain stellar evolution"
+          ],
+          "motion": "Arrange yellow, red and white star spheres along an evolution diagram"
+        },
+        {
+          "id": "crater-survey",
+          "label": "陨石坑测绘",
+          "cues": [
+            "测量月面环形山",
+            "survey lunar craters"
+          ],
+          "motion": "Measure a crater on a lunar relief tile with a miniature caliper"
+        },
+        {
+          "id": "comet-tail",
+          "label": "彗尾示意",
+          "cues": [
+            "解释彗尾方向",
+            "explain comet tails"
+          ],
+          "motion": "Point a lamp at a model comet and direct its ribbon tail away from the light"
+        },
+        {
+          "id": "season-model",
+          "label": "四季成因",
+          "cues": [
+            "演示四季变化",
+            "demonstrate seasonal tilt"
+          ],
+          "motion": "Carry a tilted globe around a model sun while keeping its axis parallel"
+        },
+        {
+          "id": "tidal-model",
+          "label": "潮汐模型",
+          "cues": [
+            "讲解潮汐成因",
+            "explain ocean tides"
+          ],
+          "motion": "Slide two blue tidal bulges around a globe beside a model moon"
+        },
+        {
+          "id": "time-zone-globe",
+          "label": "地球时区",
+          "cues": [
+            "讲解地球时区",
+            "demonstrate time zones"
+          ],
+          "motion": "Turn a striped globe beneath an arc of tiny clock faces"
+        },
+        {
+          "id": "science-exhibit",
+          "label": "科普展项",
+          "cues": [
+            "设计科普展品",
+            "design a science exhibit"
+          ],
+          "motion": "Pull a bright demonstration lever and place an explanation card on an exhibit stand"
+        },
+        {
+          "id": "scale-solar-system",
+          "label": "太阳系比例尺",
+          "cues": [
+            "搭建比例太阳系",
+            "build a scale solar system"
+          ],
+          "motion": "Space tiny planet beads along an extended measuring tape"
+        },
+        {
+          "id": "meteorite-catalog",
+          "label": "陨石标本",
+          "cues": [
+            "整理陨石样品",
+            "catalog meteorite samples"
+          ],
+          "motion": "Rotate a pitted meteorite and attach its sample tag inside a display tray"
+        },
+        {
+          "id": "planetarium-show",
+          "label": "天象厅讲解",
+          "cues": [
+            "编排天象厅节目",
+            "script a planetarium show"
+          ],
+          "motion": "Adjust a domed star projector and sweep a pointer along its illuminated constellations"
+        },
+        {
+          "id": "horizon-compass",
+          "label": "地平坐标",
+          "cues": [
+            "讲解地平坐标",
+            "demonstrate horizon coordinates"
+          ],
+          "motion": "Pivot an altitude arm over a circular compass rose toward a star marker"
+        }
+      ]
+    },
+    "qwen": {
+      "focus": "商品经营与商贸运营",
+      "actions": [
+        {
+          "id": "sku-mapping",
+          "label": "商品规格建档",
+          "cues": [
+            "整理商品 SKU",
+            "map product variants"
+          ],
+          "motion": "Sort three sizes of the same product into labeled variant cubbies"
+        },
+        {
+          "id": "shelf-planogram",
+          "label": "货架陈列",
+          "cues": [
+            "做货架陈列图",
+            "build a shelf planogram"
+          ],
+          "motion": "Arrange colorful miniature boxes into aligned rows on a model store shelf"
+        },
+        {
+          "id": "barcode-layout",
+          "label": "条码版面设计",
+          "cues": [
+            "制作商品条码标签",
+            "lay out a barcode label"
+          ],
+          "motion": "Arrange black stripe strips on a label and check its quiet margins with a guide"
+        },
+        {
+          "id": "reorder-planning",
+          "label": "补货计算",
+          "cues": [
+            "计算补货量",
+            "plan replenishment"
+          ],
+          "motion": "Move stock tokens above a reorder line on a small inventory board"
+        },
+        {
+          "id": "price-tagging",
+          "label": "零售价签",
+          "cues": [
+            "制作商品价签",
+            "create price tags"
+          ],
+          "motion": "Feed blank tags into a handheld pricing stamp and attach one to a product"
+        },
+        {
+          "id": "product-bundling",
+          "label": "组合装策划",
+          "cues": [
+            "设计商品组合装",
+            "build a product bundle"
+          ],
+          "motion": "Nest complementary products together in a ribboned bundle tray"
+        },
+        {
+          "id": "product-listing",
+          "label": "商品上架",
+          "cues": [
+            "编写上架资料",
+            "prepare a product listing"
+          ],
+          "motion": "Place a sample item beside its photo and insert specification cards into a listing board"
+        },
+        {
+          "id": "retail-window",
+          "label": "店铺橱窗",
+          "cues": [
+            "设计店铺橱窗",
+            "design a store window"
+          ],
+          "motion": "Arrange tiny display pedestals and a spotlight inside a shop-window frame"
+        },
+        {
+          "id": "coupon-rules",
+          "label": "优惠券配置",
+          "cues": [
+            "设置优惠券门槛",
+            "configure coupon rules"
+          ],
+          "motion": "Punch a coupon and slide its value tile against a minimum-order ruler"
+        },
+        {
+          "id": "funnel-audit",
+          "label": "转化漏斗",
+          "cues": [
+            "分析转化漏斗",
+            "analyze the conversion funnel"
+          ],
+          "motion": "Drop colored marbles through a transparent tiered sales funnel and count the exits"
+        },
+        {
+          "id": "order-picking",
+          "label": "订单拣货",
+          "cues": [
+            "规划拣货路线",
+            "plan order picking"
+          ],
+          "motion": "Follow a pick list and lift matching items from numbered bins into a basket"
+        },
+        {
+          "id": "parcel-packing",
+          "label": "包裹打包",
+          "cues": [
+            "设计发货包装",
+            "plan parcel packing"
+          ],
+          "motion": "Place protective paper around a product and fold parcel flaps shut"
+        },
+        {
+          "id": "shipping-quotes",
+          "label": "运费比价",
+          "cues": [
+            "比较物流报价",
+            "compare shipping quotes"
+          ],
+          "motion": "Weigh a parcel on a postage scale and compare two rate cards"
+        },
+        {
+          "id": "return-sorting",
+          "label": "退货分拣",
+          "cues": [
+            "分类退货商品",
+            "sort product returns"
+          ],
+          "motion": "Inspect a returned package and route it into one of two marked bins"
+        },
+        {
+          "id": "supplier-scorecard",
+          "label": "供应商评分",
+          "cues": [
+            "评估供应商表现",
+            "score suppliers"
+          ],
+          "motion": "Compare sample kits and place rating tokens into a supplier scorecard"
+        },
+        {
+          "id": "product-assortment",
+          "label": "商品选品",
+          "cues": [
+            "为店铺选品",
+            "curate a product assortment"
+          ],
+          "motion": "Choose miniature products from a sample case for a display assortment"
+        },
+        {
+          "id": "size-guide",
+          "label": "商品尺码表",
+          "cues": [
+            "制作商品尺码表",
+            "prepare a product size guide"
+          ],
+          "motion": "Wrap a tape around a miniature dress form and transfer its measure to a size chart"
+        },
+        {
+          "id": "sales-territory",
+          "label": "销售区域划分",
+          "cues": [
+            "划分销售区域",
+            "map sales territories"
+          ],
+          "motion": "Pin color-coded territory flags to separate areas of a regional sales map"
+        },
+        {
+          "id": "stock-rotation",
+          "label": "库龄管理",
+          "cues": [
+            "整理临期库存",
+            "rotate aging stock"
+          ],
+          "motion": "Move date-tagged boxes from the rear of a shelf to the front"
+        },
+        {
+          "id": "trade-booth",
+          "label": "展位布置",
+          "cues": [
+            "设计展销展位",
+            "design a trade booth"
+          ],
+          "motion": "Position a sample stand and hanging banner inside a miniature trade-show booth"
+        }
+      ]
+    },
+    "kimi": {
+      "focus": "档案整理与馆藏研究",
+      "actions": [
+        {
+          "id": "archive-accession",
+          "label": "档案接收",
+          "cues": [
+            "为档案编号入藏",
+            "accession a collection"
+          ],
+          "motion": "Stamp an accession number on an archive folder and enter it in a ledger"
+        },
+        {
+          "id": "finding-aid",
+          "label": "档案检索指南",
+          "cues": [
+            "编制档案检索指南",
+            "write a finding aid"
+          ],
+          "motion": "Place nested series dividers into an archive box beside a fold-out guide"
+        },
+        {
+          "id": "shelf-classification",
+          "label": "图书分类上架",
+          "cues": [
+            "给图书排架",
+            "classify library books"
+          ],
+          "motion": "Check a spine label and slide the matching volume between shelf guides"
+        },
+        {
+          "id": "rare-book-cradle",
+          "label": "古籍展阅",
+          "cues": [
+            "设计古籍展阅方案",
+            "display a rare book"
+          ],
+          "motion": "Set a fragile volume in a padded book cradle and turn a page with a soft support"
+        },
+        {
+          "id": "watermark-study",
+          "label": "纸张水印辨识",
+          "cues": [
+            "鉴别纸张水印",
+            "identify paper watermarks"
+          ],
+          "motion": "Hold a sheet above a light panel until its watermark silhouette appears"
+        },
+        {
+          "id": "manuscript-collation",
+          "label": "手稿版本比勘",
+          "cues": [
+            "比对手稿异文",
+            "collate manuscript variants"
+          ],
+          "motion": "Align two handwritten leaves beneath a double-window comparison frame"
+        },
+        {
+          "id": "provenance-tracing",
+          "label": "藏品来源追溯",
+          "cues": [
+            "查藏品流传记录",
+            "trace collection provenance"
+          ],
+          "motion": "Connect ownership stamps on a timeline with matching provenance tags"
+        },
+        {
+          "id": "photo-dating",
+          "label": "老照片断代",
+          "cues": [
+            "给老照片断代",
+            "date archival photographs"
+          ],
+          "motion": "Compare a sepia print against a dated picture reference wheel"
+        },
+        {
+          "id": "microfilm-reading",
+          "label": "缩微胶片检索",
+          "cues": [
+            "查缩微胶片",
+            "search microfilm"
+          ],
+          "motion": "Wind a microfilm reel until a newspaper page fills the reader screen"
+        },
+        {
+          "id": "negative-sleeving",
+          "label": "底片编目",
+          "cues": [
+            "给摄影底片编号",
+            "catalog photographic negatives"
+          ],
+          "motion": "Slip a numbered negative strip into a transparent archival sleeve"
+        },
+        {
+          "id": "letter-transcription",
+          "label": "书信誊录",
+          "cues": [
+            "誊录历史书信",
+            "transcribe archival letters"
+          ],
+          "motion": "Follow a handwritten letter with a reading guide and copy one line onto a clean sheet"
+        },
+        {
+          "id": "map-georeferencing",
+          "label": "古地图配准",
+          "cues": [
+            "配准历史地图",
+            "georeference historical maps"
+          ],
+          "motion": "Align a transparent modern map with matching landmarks on an old folded map"
+        },
+        {
+          "id": "oral-history",
+          "label": "口述史整理",
+          "cues": [
+            "整理口述史访谈",
+            "organize oral histories"
+          ],
+          "motion": "Cue a tape recorder and attach a speaker card to a transcript folder"
+        },
+        {
+          "id": "periodical-run",
+          "label": "期刊合订",
+          "cues": [
+            "整理连续期刊",
+            "collate periodical issues"
+          ],
+          "motion": "Arrange dated magazine issues in order and fasten an archive binder"
+        },
+        {
+          "id": "exhibit-caption",
+          "label": "馆藏展签",
+          "cues": [
+            "写藏品展签",
+            "write museum labels"
+          ],
+          "motion": "Set a caption card on a tiny stand beside an artifact under glass"
+        },
+        {
+          "id": "collection-inventory",
+          "label": "馆藏清册",
+          "cues": [
+            "编制馆藏清册",
+            "inventory museum holdings"
+          ],
+          "motion": "Tick off numbered artifacts in a compartmented tray against an inventory ledger"
+        },
+        {
+          "id": "reading-bibliography",
+          "label": "主题书目",
+          "cues": [
+            "编一份主题书单",
+            "assemble a reading bibliography"
+          ],
+          "motion": "Choose books from a cart and file their title cards into a subject rack"
+        },
+        {
+          "id": "archive-redaction",
+          "label": "档案遮盖",
+          "cues": [
+            "遮盖档案隐私信息",
+            "redact archive copies"
+          ],
+          "motion": "Place opaque privacy strips over marked lines on a duplicate archival sheet"
+        },
+        {
+          "id": "binding-condition",
+          "label": "装帧状况检查",
+          "cues": [
+            "检查古书装帧",
+            "assess binding condition"
+          ],
+          "motion": "Use a magnifier to inspect a cracked book hinge and attach a condition tag"
+        },
+        {
+          "id": "ephemera-sorting",
+          "label": "印刷小品归档",
+          "cues": [
+            "整理老票据",
+            "archive printed ephemera"
+          ],
+          "motion": "Sort colorful ticket stubs and postcards into labeled album pockets"
+        }
+      ]
+    },
+    "glm": {
+      "focus": "知识表示与信息结构",
+      "actions": [
+        {
+          "id": "ontology-tree",
+          "label": "本体建模",
+          "cues": [
+            "构建领域本体",
+            "build a domain ontology"
+          ],
+          "motion": "Branch smaller concept tiles under a parent tile on a tree-shaped board"
+        },
+        {
+          "id": "entity-linking",
+          "label": "实体链接",
+          "cues": [
+            "把指称链接到实体",
+            "link named entities"
+          ],
+          "motion": "Clip two mention tags to the same illustrated entity card with a bright cord"
+        },
+        {
+          "id": "relation-triples",
+          "label": "关系三元组",
+          "cues": [
+            "提取关系三元组",
+            "extract relation triples"
+          ],
+          "motion": "Connect a subject cube and object cube with an arrow-shaped predicate block"
+        },
+        {
+          "id": "taxonomy-merge",
+          "label": "分类体系合并",
+          "cues": [
+            "合并分类目录",
+            "merge taxonomies"
+          ],
+          "motion": "Interlock two branching color-coded category trees at their matching nodes"
+        },
+        {
+          "id": "knowledge-provenance",
+          "label": "知识出处标引",
+          "cues": [
+            "为知识条目标出处",
+            "annotate knowledge provenance"
+          ],
+          "motion": "Clip a source-document tag to a fact tile with a visible chain"
+        },
+        {
+          "id": "glossary-definition",
+          "label": "术语释义",
+          "cues": [
+            "编制术语释义",
+            "define glossary terms"
+          ],
+          "motion": "Pair term cards with illustrated definitions inside a flip glossary"
+        },
+        {
+          "id": "synonym-ring",
+          "label": "同义词归并",
+          "cues": [
+            "归并同义词",
+            "group synonymous terms"
+          ],
+          "motion": "Thread several differently printed synonym tags onto one metal ring"
+        },
+        {
+          "id": "query-expansion",
+          "label": "检索式扩展",
+          "cues": [
+            "扩展检索表达式",
+            "expand a search query"
+          ],
+          "motion": "Unfold a query card into a fan of related search terms"
+        },
+        {
+          "id": "faceted-search",
+          "label": "分面检索",
+          "cues": [
+            "设计分面筛选",
+            "design faceted search"
+          ],
+          "motion": "Slide color and shape filter panels over a tray of sample records"
+        },
+        {
+          "id": "schema-alignment",
+          "label": "字段映射",
+          "cues": [
+            "映射两个表的字段",
+            "align schema fields"
+          ],
+          "motion": "Bridge matching fields on two vertical schema boards with colored strips"
+        },
+        {
+          "id": "rule-inference",
+          "label": "规则推演",
+          "cues": [
+            "演示规则推理",
+            "demonstrate rule inference"
+          ],
+          "motion": "Tip an IF tile into a line of rule dominoes ending at a conclusion flag"
+        },
+        {
+          "id": "semantic-cluster",
+          "label": "语义聚类",
+          "cues": [
+            "做文本语义聚类",
+            "cluster text by meaning"
+          ],
+          "motion": "Group similarly colored word magnets into distinct circles on a metal board"
+        },
+        {
+          "id": "intent-labeling",
+          "label": "意图标注",
+          "cues": [
+            "标注用户意图",
+            "label query intents"
+          ],
+          "motion": "Stamp intent symbols onto speech-bubble cards and sort them into trays"
+        },
+        {
+          "id": "coreference-chain",
+          "label": "指代消解",
+          "cues": [
+            "消解代词指代",
+            "resolve pronoun references"
+          ],
+          "motion": "Tie pronoun flags to matching character cards along a sentence ribbon"
+        },
+        {
+          "id": "document-chunking",
+          "label": "文档分块",
+          "cues": [
+            "划分检索文档块",
+            "chunk documents for retrieval"
+          ],
+          "motion": "Separate a long document ribbon into overlapping colored sections with movable dividers"
+        },
+        {
+          "id": "retrieval-ranking",
+          "label": "检索排序",
+          "cues": [
+            "给检索结果排序",
+            "rank retrieval results"
+          ],
+          "motion": "Rearrange result cards on a stepped podium beneath a search lens"
+        },
+        {
+          "id": "knowledge-coverage",
+          "label": "知识覆盖检查",
+          "cues": [
+            "检查知识库覆盖率",
+            "check knowledge coverage"
+          ],
+          "motion": "Place colored tiles across a topic grid and circle an uncovered square"
+        },
+        {
+          "id": "versioned-facts",
+          "label": "知识时效标记",
+          "cues": [
+            "给事实标记有效时段",
+            "date time-sensitive facts"
+          ],
+          "motion": "Clip start and end date markers around a fact card on a sliding timeline"
+        },
+        {
+          "id": "data-dictionary",
+          "label": "数据字典",
+          "cues": [
+            "编制数据字典",
+            "compile a data dictionary"
+          ],
+          "motion": "Insert field-name cards and type symbols into a tabbed data dictionary"
+        },
+        {
+          "id": "controlled-vocabulary",
+          "label": "受控词表",
+          "cues": [
+            "建立受控词表",
+            "build a controlled vocabulary"
+          ],
+          "motion": "Pick a preferred label from competing word tags and stamp its authority card"
+        }
+      ]
+    },
+    "minimax": {
+      "focus": "音乐制作与舞台表演",
+      "actions": [
+        {
+          "id": "drum-pattern",
+          "label": "鼓型编排",
+          "cues": [
+            "编一段鼓型",
+            "program a drum pattern"
+          ],
+          "motion": "Tap an alternating rhythm on a small four-pad drum machine"
+        },
+        {
+          "id": "bass-line",
+          "label": "贝斯走向",
+          "cues": [
+            "写贝斯线",
+            "write a bass line"
+          ],
+          "motion": "Pluck the low strings of a small electric bass and move along the fretboard"
+        },
+        {
+          "id": "chord-voicing",
+          "label": "和弦配置",
+          "cues": [
+            "编和弦转位",
+            "voice a chord progression"
+          ],
+          "motion": "Shift colored chord markers between neighboring keys on a small keyboard"
+        },
+        {
+          "id": "melody-harmonizing",
+          "label": "旋律配和声",
+          "cues": [
+            "给旋律配和声",
+            "harmonize a melody"
+          ],
+          "motion": "Stack colored harmony notes under a melody strip on a magnetic staff"
+        },
+        {
+          "id": "lyric-timing",
+          "label": "歌词对拍",
+          "cues": [
+            "把歌词对齐节拍",
+            "sync lyrics to the beat"
+          ],
+          "motion": "Slide word tiles beneath beat marks on a long lyric ruler"
+        },
+        {
+          "id": "score-engraving",
+          "label": "乐谱排印",
+          "cues": [
+            "排印五线谱",
+            "engrave a musical score"
+          ],
+          "motion": "Press neat note-head stamps into an evenly ruled sheet of staff paper"
+        },
+        {
+          "id": "tempo-mapping",
+          "label": "速度曲线",
+          "cues": [
+            "制作速度轨",
+            "map tempo changes"
+          ],
+          "motion": "Adjust a metronome weight and move tempo markers along a score"
+        },
+        {
+          "id": "bowing-pattern",
+          "label": "弓法编排",
+          "cues": [
+            "编排小提琴弓法",
+            "plan violin bowing"
+          ],
+          "motion": "Alternate short and long bow strokes on a miniature violin above a bow-marked score"
+        },
+        {
+          "id": "vocal-comping",
+          "label": "人声选段",
+          "cues": [
+            "拼接最佳人声",
+            "comp vocal takes"
+          ],
+          "motion": "Select matching colored vocal waveform slices on stacked take lanes"
+        },
+        {
+          "id": "stereo-panning",
+          "label": "立体声声像",
+          "cues": [
+            "调整声像位置",
+            "pan the stereo mix"
+          ],
+          "motion": "Sweep a pan knob between two small studio speakers"
+        },
+        {
+          "id": "equalizer-tuning",
+          "label": "均衡器调节",
+          "cues": [
+            "调节音频均衡器",
+            "tune the equalizer"
+          ],
+          "motion": "Slide frequency-band faders up and down on a bright equalizer panel"
+        },
+        {
+          "id": "loop-pedal",
+          "label": "循环踏板编演",
+          "cues": [
+            "编排循环踏板演出",
+            "arrange a loop pedal performance"
+          ],
+          "motion": "Tap a loop pedal after a ukulele strum and layer another phrase as its light cycles"
+        },
+        {
+          "id": "voiceover-read",
+          "label": "旁白演绎",
+          "cues": [
+            "录制旁白",
+            "record a voiceover"
+          ],
+          "motion": "Turn a narration script page beside a microphone with a round pop filter"
+        },
+        {
+          "id": "acoustic-treatment",
+          "label": "录音空间布置",
+          "cues": [
+            "布置录音吸音板",
+            "plan acoustic treatment"
+          ],
+          "motion": "Fit ridged acoustic foam tiles around a miniature recording booth"
+        },
+        {
+          "id": "stage-blocking",
+          "label": "舞台走位",
+          "cues": [
+            "安排舞台走位",
+            "plan stage blocking"
+          ],
+          "motion": "Move tiny performer figures between taped marks on a model stage"
+        },
+        {
+          "id": "dance-counts",
+          "label": "舞步编排",
+          "cues": [
+            "编八拍舞步",
+            "choreograph dance counts"
+          ],
+          "motion": "Step between colorful floor markers while counting a dance phrase with one hand"
+        },
+        {
+          "id": "lighting-cues",
+          "label": "舞台灯光提示",
+          "cues": [
+            "编排舞台灯光提示",
+            "program lighting cues"
+          ],
+          "motion": "Raise a lighting fader and switch between colored beams on a tiny stage"
+        },
+        {
+          "id": "puppet-show",
+          "label": "木偶表演",
+          "cues": [
+            "排练木偶戏",
+            "stage a puppet show"
+          ],
+          "motion": "Manipulate a string marionette from a wooden crossbar over a toy stage"
+        },
+        {
+          "id": "concert-setlist",
+          "label": "演出曲序",
+          "cues": [
+            "安排演出歌单",
+            "sequence a concert setlist"
+          ],
+          "motion": "Slide song cards into a setlist rail and mark the encore with a star"
+        },
+        {
+          "id": "instrument-tuning",
+          "label": "乐器调音",
+          "cues": [
+            "给弦乐器调音",
+            "tune a string instrument"
+          ],
+          "motion": "Pluck a string and turn its tuning peg as a tuner needle centers"
+        }
+      ]
+    },
+    "deepseek": {
+      "focus": "数学建模与工程推演",
+      "actions": [
+        {
+          "id": "graph-routing",
+          "label": "图上最短路径",
+          "cues": [
+            "求最短路径",
+            "find the shortest path"
+          ],
+          "motion": "Trace a path between nodes on a weighted network using a colored cord"
+        },
+        {
+          "id": "matrix-factorization",
+          "label": "矩阵分解",
+          "cues": [
+            "演示矩阵分解",
+            "demonstrate matrix factorization"
+          ],
+          "motion": "Split a colored matrix tile board into two smaller factor grids"
+        },
+        {
+          "id": "fourier-synthesis",
+          "label": "傅里叶合成",
+          "cues": [
+            "叠加谐波",
+            "synthesize Fourier harmonics"
+          ],
+          "motion": "Stack translucent sinusoid strips beneath a combined waveform"
+        },
+        {
+          "id": "monte-carlo",
+          "label": "蒙特卡洛估算",
+          "cues": [
+            "做蒙特卡洛模拟",
+            "run a Monte Carlo simulation"
+          ],
+          "motion": "Scatter bright dot counters across a circle inscribed in a square and tally them"
+        },
+        {
+          "id": "curve-fitting",
+          "label": "曲线拟合",
+          "cues": [
+            "拟合数据曲线",
+            "fit a regression curve"
+          ],
+          "motion": "Bend a flexible spline through plotted data pins on a grid board"
+        },
+        {
+          "id": "gradient-descent",
+          "label": "梯度下降",
+          "cues": [
+            "演示梯度下降",
+            "demonstrate gradient descent"
+          ],
+          "motion": "Move a bead down successive marked steps on a bowl-shaped surface model"
+        },
+        {
+          "id": "constraint-solver",
+          "label": "约束求解",
+          "cues": [
+            "求解约束条件",
+            "solve constraint problems"
+          ],
+          "motion": "Fit interlocking variable tiles into slots marked with constraint symbols"
+        },
+        {
+          "id": "queue-model",
+          "label": "排队模型",
+          "cues": [
+            "模拟排队系统",
+            "model a service queue"
+          ],
+          "motion": "Move colored counters along a queue lane toward two service gates"
+        },
+        {
+          "id": "load-diagram",
+          "label": "受力图",
+          "cues": [
+            "画自由体受力图",
+            "draw a free body diagram"
+          ],
+          "motion": "Attach directional force arrows to a suspended block on a teaching frame"
+        },
+        {
+          "id": "thermal-model",
+          "label": "热传导建模",
+          "cues": [
+            "模拟热传导",
+            "model heat conduction"
+          ],
+          "motion": "Slide a red-to-blue temperature strip along a finned heat sink model"
+        },
+        {
+          "id": "truss-analysis",
+          "label": "桁架受力分析",
+          "cues": [
+            "计算桁架内力",
+            "analyze truss forces"
+          ],
+          "motion": "Hang a weight from a model truss and identify tension members with colored clips"
+        },
+        {
+          "id": "dimensional-analysis",
+          "label": "量纲分析",
+          "cues": [
+            "检查物理量纲",
+            "check dimensional consistency"
+          ],
+          "motion": "Cancel matching unit tiles on opposite sides of a small balance beam"
+        },
+        {
+          "id": "tolerance-stack",
+          "label": "公差叠加",
+          "cues": [
+            "计算装配公差",
+            "calculate a tolerance stack"
+          ],
+          "motion": "Stack precision spacers against a gauge and measure the combined height"
+        },
+        {
+          "id": "gear-ratio",
+          "label": "传动比计算",
+          "cues": [
+            "计算齿轮比",
+            "calculate a gear ratio"
+          ],
+          "motion": "Count colored tooth markers on meshed gears and compare their turns"
+        },
+        {
+          "id": "mesh-refinement",
+          "label": "有限元网格",
+          "cues": [
+            "细化有限元网格",
+            "refine a finite element mesh"
+          ],
+          "motion": "Subdivide large triangles on a model bracket using smaller mesh tiles"
+        },
+        {
+          "id": "signal-filter",
+          "label": "信号滤波",
+          "cues": [
+            "设计信号滤波器",
+            "design a signal filter"
+          ],
+          "motion": "Turn a filter dial until a jagged trace on a small oscilloscope smooths out"
+        },
+        {
+          "id": "sampling-theorem",
+          "label": "采样演示",
+          "cues": [
+            "解释采样定理",
+            "demonstrate signal sampling"
+          ],
+          "motion": "Place evenly spaced sample pegs along a smooth waveform ribbon"
+        },
+        {
+          "id": "sensitivity-study",
+          "label": "灵敏度分析",
+          "cues": [
+            "做参数灵敏度分析",
+            "perform sensitivity analysis"
+          ],
+          "motion": "Vary one large parameter dial and compare the spread of three chart needles"
+        },
+        {
+          "id": "numerical-integration",
+          "label": "数值积分",
+          "cues": [
+            "用梯形法求积分",
+            "approximate a definite integral"
+          ],
+          "motion": "Fill the area under a cardboard curve with narrow trapezoid tiles"
+        },
+        {
+          "id": "optimization-frontier",
+          "label": "帕累托前沿",
+          "cues": [
+            "绘制帕累托前沿",
+            "plot a Pareto frontier"
+          ],
+          "motion": "Connect the boundary of a colored scatter plot with a flexible cord"
+        }
+      ]
+    }
+  }
+}

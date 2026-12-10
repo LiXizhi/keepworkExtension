@@ -1,0 +1,23 @@
+{
+  "name": "@keepwork/mobile-relay",
+  "version": "0.2.5",
+  "private": true,
+  "description": "Personal loopback relay exposing keepwork-mcp /agents/* and live-summary streams to Android/iOS AI Pet clients over Tailscale HTTPS or pinned LAN TLS.",
+  "main": "src/server.cjs",
+  "bin": {
+    "keepwork-mobile-relay": "src/cli.cjs"
+  },
+  "scripts": {
+    "init": "node src/cli.cjs init --lan-tls",
+    "start": "node src/cli.cjs start --lan-tls",
+    "pair": "node src/cli.cjs pair",
+    "autostart:install": "node src/cli.cjs autostart install",
+    "autostart:status": "node src/cli.cjs autostart status",
+    "autostart:uninstall": "node src/cli.cjs autostart uninstall",
+    "status": "node src/cli.cjs status",
+    "test": "node --test tests/relay.test.cjs tests/pet-assets.test.cjs tests/lanPairing.test.cjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

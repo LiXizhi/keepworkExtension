@@ -1,0 +1,888 @@
+package com.keepwork.mobile;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.text.method.PasswordTransformationMethod;
+import android.view.Gravity;
+import android.view.View;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import static com.keepwork.mobile.PhoneUi.GREEN;
+import static com.keepwork.mobile.PhoneUi.INK;
+import static com.keepwork.mobile.PhoneUi.MINT;
+import static com.keepwork.mobile.PhoneUi.MUTED;
+import static com.keepwork.mobile.PhoneUi.PAPER;
+import static com.keepwork.mobile.PhoneUi.WHITE;
+import static com.keepwork.mobile.PhoneUi.button;
+import static com.keepwork.mobile.PhoneUi.dp;
+import static com.keepwork.mobile.PhoneUi.pad;
+import static com.keepwork.mobile.PhoneUi.surface;
+import static com.keepwork.mobile.PhoneUi.text;
+
+/**
+ * Owns the idle standby timer, unified PetOverlayService launch/stop controls,
+ * and the personal mobile-relay host pairing dialog.
+ */
+final class PetStandby {
+    static final int PET_SIZE_DP = 112;
+    static final int REQ_NOTIFICATIONS = 901;
+
+    private final Activity owner;
+    private final FrameLayout root;
+    private final WorkingPet pet;
+    private final Runnable chat;
+    private final SharedPreferences prefs;
+    private final RelayStore relayStore;
+    private final Handler timer = new Handler(Looper.getMainLooper());
+    private final ExecutorService tester = Executors.newSingleThreadExecutor();
+    private final Runnable timeout = this::enter;
+    private PetAnimView local;
+    private boolean pendingOverlayStart;
+    private boolean pendingOverlayPermissionReturn;
+
+    PetStandby(Activity owner, FrameLayout root, WorkingPet pet, Runnable chat) {
+        this.owner = owner;
+        this.root = root;
+        this.pet = pet;
+        this.chat = chat;
+        this.prefs = owner.getSharedPreferences("working-pet", Activity.MODE_PRIVATE);
+        this.relayStore = new RelayStore(owner);
+    }
+
+    void arm(boolean active) {
+        timer.removeCallbacks(timeout);
+        int minutes = prefs.getInt("standby-minutes", 1);
+        if (active && local == null && !PetOverlayService.isRunning() && minutes > 0) {
+            timer.postDelayed(timeout, minutes * 60_000L);
+        }
+    }
+
+    /** Explicitly starts or stops the draggable cross-app AI Pet overlay service. */
+    void toggleOverlay() {
+        if (PetOverlayService.isRunning()) {
+            pendingOverlayStart = false;
+            pendingOverlayPermissionReturn = false;
+            PetOverlayService.stop(owner);
+            Toast.makeText(owner, "已停止悬浮桌宠", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!Settings.canDrawOverlays(owner)) {
+            requestOverlayPermission(true);
+            return;
+        }
+        continueOverlayStart();
+    }
+
+    private void continueOverlayStart() {
+        if (!Settings.canDrawOverlays(owner)) return;
+        if (Build.VERSION.SDK_INT >= 33
+                && owner.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                && !prefs.getBoolean("asked-post-notifications", false)) {
+            prefs.edit().putBoolean("asked-post-notifications", true).apply();
+            pendingOverlayStart = true;
+            owner.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
+            return;
+        }
+        launchOverlayService(false);
+    }
+
+    void onPermissionsResult(int requestCode, int[] grantResults) {
+        if (requestCode != REQ_NOTIFICATIONS) return;
+        if (pendingOverlayStart) {
+            pendingOverlayStart = false;
+            // Android 13-15 allows specialUse foreground overlay service even without POST_NOTIFICATIONS;
+            // keep starting the overlay as long as SYSTEM_ALERT_WINDOW is granted.
+            if (Settings.canDrawOverlays(owner)) launchOverlayService(false);
+        }
+    }
+
+    private void launchOverlayService(boolean backgroundAfter) {
+        String roleId = pet.role().isEmpty() ? "gpt" : pet.role();
+        if (PetOverlayService.start(owner, roleId, false)) {
+            String msg = PetOverlayService.notificationsAllowed(owner)
+                    ? "悬浮桌宠已开启，轻点展开控制台，长按切角色"
+                    : "悬浮桌宠已开启（通知未授权，可在展开面板或主界面关闭）";
+            Toast.makeText(owner, msg, Toast.LENGTH_SHORT).show();
+            if (backgroundAfter) owner.moveTaskToBack(true);
+        }
+    }
+
+    private void requestOverlayPermission(boolean startOnReturn) {
+        new AlertDialog.Builder(owner)
+                .setTitle("需要悬浮窗权限")
+                .setMessage("允许「显示在其他应用的上层」后，Feiyu 桌宠可常驻浮在任意 App 上方，随时给电脑上的 Codex / Antigravity 派活。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("去开启", (d, w) -> {
+                    pendingOverlayPermissionReturn = startOnReturn;
+                    try {
+                        owner.startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:" + owner.getPackageName())));
+                    } catch (ActivityNotFoundException e) {
+                        pendingOverlayPermissionReturn = false;
+                        Toast.makeText(owner, "请在系统设置中开启悬浮窗权限", Toast.LENGTH_LONG).show();
+                    }
+                })
+                .show();
+    }
+
+    void settings() {
+        ScrollView scroll = new ScrollView(owner);
+        LinearLayout panel = new LinearLayout(owner);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        pad(panel, 22, 10);
+        scroll.addView(panel);
+
+        TextView hint = text(owner, "无操作多少分钟后自动待命？输入 0 可关闭。", 14, INK, false);
+        panel.addView(hint);
+        EditText minutes = new EditText(owner);
+        minutes.setContentDescription("待命分钟数");
+        minutes.setInputType(InputType.TYPE_CLASS_NUMBER);
+        minutes.setSingleLine();
+        minutes.setText(String.valueOf(prefs.getInt("standby-minutes", 1)));
+        minutes.setSelectAllOnFocus(true);
+        panel.addView(minutes);
+
+        Button overlayBtn = button(owner,
+                PetOverlayService.isRunning() ? "停止常驻悬浮桌宠" : "立即开启常驻悬浮桌宠",
+                MINT, GREEN, false);
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1, -2);
+        btnLp.topMargin = dp(owner, 10);
+        panel.addView(overlayBtn, btnLp);
+
+        if (!Settings.canDrawOverlays(owner)) {
+            Button allow = button(owner, "授予悬浮窗权限", WHITE, GREEN, true);
+            panel.addView(allow, btnLp);
+            allow.setOnClickListener(v -> requestOverlayPermission(false));
+        }
+
+        // Phase 2: Cloud animation cache & mirror management
+        SceneCache cache = pet.cache();
+        TextView animHeading = text(owner, "云端动画与缓存管理（零安装包膨胀）", 15, INK, true);
+        LinearLayout.LayoutParams secLp = new LinearLayout.LayoutParams(-1, -2);
+        secLp.topMargin = dp(owner, 16);
+        panel.addView(animHeading, secLp);
+
+        TextView statsView = text(owner, "", 12, MUTED, false);
+        panel.addView(statsView, btnLp);
+
+        Runnable refreshStats = () -> {
+            if (cache == null) {
+                statsView.setText("缓存服务未就绪");
+                return;
+            }
+            SceneCache.CacheStats st = cache.stats();
+            double mb = (st.pinnedBytes + st.sceneBytes) / (1024.0 * 1024.0);
+            statsView.setText(String.format(java.util.Locale.CHINA,
+                    "当前来源：%s\n清单版本：%s\n已缓存：核心动作 %d 个 · 工作场景 %d 个 · 共 %.2f MB",
+                    st.sourceLabel, st.manifestVersion, st.pinnedCount, st.sceneCount, mb));
+        };
+        refreshStats.run();
+
+        CheckBox wifiOnlyBox = new CheckBox(owner);
+        wifiOnlyBox.setText("仅 Wi-Fi 自动预下载高频工作动作（基础 7 态允许流量）");
+        wifiOnlyBox.setTextSize(13);
+        wifiOnlyBox.setTextColor(INK);
+        if (cache != null) wifiOnlyBox.setChecked(cache.manifest().isWifiOnlyPrefetch());
+        panel.addView(wifiOnlyBox, btnLp);
+
+        TextView mirrorLabel = text(owner, "自定义云端动画镜像地址（可选，仅限 https://）", 12, MUTED, true);
+        panel.addView(mirrorLabel, btnLp);
+        EditText mirrorInput = styledInput("例如 https://cdn.keepwork.com/pet/v2/sha256",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        if (cache != null) mirrorInput.setText(cache.manifest().customCdnBase());
+        panel.addView(mirrorInput);
+
+        TextView prefetchStatus = text(owner, "", 12, GREEN, false);
+        prefetchStatus.setVisibility(View.GONE);
+        panel.addView(prefetchStatus, btnLp);
+
+        Button prefetchBtn = button(owner, "立即预下载当前角色常用动画", GREEN, WHITE, false);
+        panel.addView(prefetchBtn, btnLp);
+
+        LinearLayout actionRow = new LinearLayout(owner);
+        panel.addView(actionRow, btnLp);
+        Button refreshManifestBtn = button(owner, "刷新云端清单", WHITE, GREEN, true);
+        Button clearCacheBtn = button(owner, "清理场景缓存", WHITE, 0xFFB91C1C, true);
+        actionRow.addView(refreshManifestBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams gapLp = new LinearLayout.LayoutParams(0, -2, 1);
+        gapLp.setMarginStart(dp(owner, 8));
+        actionRow.addView(clearCacheBtn, gapLp);
+
+        AlertDialog dialog = new AlertDialog.Builder(owner).setTitle("待命、悬浮窗与动画缓存").setView(scroll)
+                .setNegativeButton("取消", null).setPositiveButton("保存", null).create();
+        overlayBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            toggleOverlay();
+        });
+        prefetchBtn.setOnClickListener(v -> {
+            if (cache == null) return;
+            String currentRole = pet.role().isEmpty() ? "gpt" : pet.role();
+            prefetchBtn.setEnabled(false);
+            prefetchStatus.setVisibility(View.VISIBLE);
+            prefetchStatus.setText("正在拉取当前角色基础动作与高频工作场景…");
+            cache.prefetchRolePack(currentRole, (done, total, msg) -> owner.runOnUiThread(() -> {
+                prefetchStatus.setText(msg);
+                if (done >= total) {
+                    prefetchBtn.setEnabled(true);
+                    refreshStats.run();
+                }
+            }));
+        });
+        refreshManifestBtn.setOnClickListener(v -> {
+            if (cache == null) return;
+            refreshManifestBtn.setEnabled(false);
+            prefetchStatus.setVisibility(View.VISIBLE);
+            prefetchStatus.setText("正在同步云端/中继动作清单…");
+            cache.refreshManifestAsync(pet.role(), () -> owner.runOnUiThread(() -> {
+                refreshManifestBtn.setEnabled(true);
+                refreshStats.run();
+                prefetchStatus.setText("动作清单已检查更新");
+            }));
+        });
+        clearCacheBtn.setOnClickListener(v -> {
+            if (cache == null) return;
+            cache.clearScenes();
+            refreshStats.run();
+            Toast.makeText(owner, "已清理工作场景缓存（基础动作保留）", Toast.LENGTH_SHORT).show();
+        });
+
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                int value = Integer.parseInt(minutes.getText().toString().trim());
+                if (value < 0) throw new NumberFormatException();
+                if (cache != null) {
+                    cache.manifest().setWifiOnlyPrefetch(wifiOnlyBox.isChecked());
+                    if (!cache.manifest().setCustomCdnBase(mirrorInput.getText().toString())) {
+                        mirrorInput.setError("请输入合法的 https:// 地址或留空");
+                        return;
+                    }
+                }
+                prefs.edit().putInt("standby-minutes", value).apply();
+                dialog.dismiss();
+                arm(owner.hasWindowFocus());
+            } catch (NumberFormatException e) {
+                minutes.setError("请输入有效的整分钟数");
+            }
+        }));
+        dialog.show();
+    }
+
+    /** Personal mobile-relay pairing UI supporting same-Wi-Fi 6-digit discovery and Tailscale HTTPS hosts. */
+    void remoteSettings() {
+        ScrollView scroll = new ScrollView(owner);
+        LinearLayout panel = new LinearLayout(owner);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        pad(panel, 20, 10);
+        scroll.addView(panel);
+
+        LinearLayout.LayoutParams top8 = new LinearLayout.LayoutParams(-1, -2);
+        top8.topMargin = dp(owner, 8);
+        LinearLayout.LayoutParams top12 = new LinearLayout.LayoutParams(-1, -2);
+        top12.topMargin = dp(owner, 12);
+
+        // Section 1: Zero-Tailscale same-Wi-Fi auto-discovery + 6-digit pinned TLS pairing
+        LinearLayout lanCard = new LinearLayout(owner);
+        lanCard.setOrientation(LinearLayout.VERTICAL);
+        lanCard.setBackground(surface(owner, MINT, 14, false));
+        pad(lanCard, 12, 10);
+        lanCard.addView(text(owner, "同一 Wi-Fi 附近 Mac（免 Tailscale 自动发现）", 14, GREEN, true));
+        lanCard.addView(text(owner,
+                "无需 Tailscale、无需开 Mac 终端：点选附近 Mac，在 Mac 桌面弹窗点一下「允许连接」即可自动直连（SHA-256 证书固定加密）。",
+                12, INK, false));
+        TextView lanStatus = text(owner, "正在扫描同一 Wi-Fi 下的 Mac…", 12, MUTED, false);
+        lanCard.addView(lanStatus, top8);
+        LinearLayout discoveredList = new LinearLayout(owner);
+        discoveredList.setOrientation(LinearLayout.VERTICAL);
+        lanCard.addView(discoveredList, top8);
+        panel.addView(lanCard);
+
+        LinearLayout savedList = new LinearLayout(owner);
+        savedList.setOrientation(LinearLayout.VERTICAL);
+        panel.addView(savedList, top12);
+
+        panel.addView(text(owner, "手动配置 / Tailscale 远程地址（可选）", 14, INK, true), top12);
+        TextView help = text(owner,
+                "异地访问或使用 Tailscale 时，填入 https://*.ts.net:8443 与配对 Token；同一 Wi-Fi 配对的电脑也会自动回填在下方。",
+                12, MUTED, false);
+        panel.addView(help);
+
+        final String[] editingId = {null};
+        EditText labelInput = styledInput("电脑名称（例如 MacBook Air）", InputType.TYPE_CLASS_TEXT);
+        EditText urlInput = styledInput("https://marks-macbook-air-1.tail117efd.ts.net:8443", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText tokenInput = styledInput("配对 Token（64位十六进制）", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        TextView pinBadge = text(owner, "", 11, GREEN, false);
+        pinBadge.setVisibility(View.GONE);
+        TextView probeResult = text(owner, "", 12, MUTED, false);
+        probeResult.setVisibility(View.GONE);
+
+        final Runnable[] rebuildHostListRef = new Runnable[1];
+        final Button[] saveBtnRef = new Button[1];
+
+        java.util.function.Consumer<RelayStore.HostProfile> populateForm = (RelayStore.HostProfile h) -> {
+            if (h == null) {
+                editingId[0] = null;
+                labelInput.setText("");
+                urlInput.setText("");
+                tokenInput.setText("");
+                pinBadge.setVisibility(View.GONE);
+                return;
+            }
+            editingId[0] = h.id;
+            labelInput.setText(h.label);
+            urlInput.setText(h.baseUrl);
+            tokenInput.setText(h.token);
+            if (h.isPinnedLan()) {
+                pinBadge.setText("🔒 已启用 Wi-Fi 证书固定（SHA-256: " + h.shortPin() + "）");
+                pinBadge.setVisibility(View.VISIBLE);
+            } else {
+                pinBadge.setVisibility(View.GONE);
+            }
+        };
+
+        populateForm.accept(relayStore.activeHost());
+
+        Runnable rebuildHostList = new Runnable() {
+            @Override public void run() {
+                savedList.removeAllViews();
+                List<RelayStore.HostProfile> hosts = relayStore.hosts();
+                RelayStore.HostProfile current = relayStore.activeHost();
+                if (hosts.isEmpty()) return;
+                savedList.addView(text(owner, "已保存的电脑（轻点切换，长按删除）", 12, MUTED, true));
+                for (RelayStore.HostProfile h : hosts) {
+                    boolean chosen = current != null && h.id.equals(current.id);
+                    String tag = h.isPinnedLan() ? "[Wi-Fi直连] " : "[HTTPS] ";
+                    Button row = button(owner, (chosen ? "✓ " : "") + tag + h.label + " · " + h.maskedToken(),
+                            chosen ? MINT : PAPER, chosen ? GREEN : INK, !chosen);
+                    row.setOnClickListener(v -> {
+                        relayStore.setActiveHost(h.id);
+                        populateForm.accept(h);
+                        PetOverlayService.refreshConfig(owner);
+                        run();
+                    });
+                    row.setOnLongClickListener(v -> {
+                        relayStore.removeHost(h.id);
+                        if (h.id.equals(editingId[0])) {
+                            populateForm.accept(null);
+                        }
+                        PetOverlayService.refreshConfig(owner);
+                        run();
+                        return true;
+                    });
+                    savedList.addView(row, top8);
+                }
+                Button addNew = button(owner, "+ 新增另一台电脑", WHITE, GREEN, true);
+                addNew.setOnClickListener(v -> {
+                    populateForm.accept(null);
+                    probeResult.setVisibility(View.GONE);
+                });
+                savedList.addView(addNew, top8);
+            }
+        };
+        rebuildHostListRef[0] = rebuildHostList;
+        rebuildHostList.run();
+
+        panel.addView(text(owner, "主机名称", 12, MUTED, true), top8);
+        panel.addView(labelInput);
+        panel.addView(text(owner, "中继地址（仅限 https://）", 12, MUTED, true), top8);
+        panel.addView(urlInput);
+        panel.addView(pinBadge, top8);
+        panel.addView(text(owner, "配对 Token", 12, MUTED, true), top8);
+        panel.addView(tokenInput);
+        panel.addView(probeResult, top8);
+
+        LanDiscovery discovery = new LanDiscovery(owner, new LanDiscovery.Listener() {
+            @Override public void onHostsChanged(List<LanDiscovery.DiscoveredMac> hosts) {
+                discoveredList.removeAllViews();
+                if (hosts.isEmpty()) return;
+                for (LanDiscovery.DiscoveredMac mac : hosts) {
+                    RelayStore.HostProfile existing = relayStore.findByDeviceId(mac.deviceId);
+                    boolean alreadyPaired = existing != null && mac.certSha256.equals(existing.certSha256);
+                    if (alreadyPaired) {
+                        RelayStore.HostProfile refreshed = relayStore.updateLanUrlForDevice(
+                                mac.deviceId, mac.httpsUrl(), mac.certSha256);
+                        if (refreshed != null) existing = refreshed;
+                    }
+                    final RelayStore.HostProfile pairedProfile = existing;
+                    String btnLabel = alreadyPaired
+                            ? ("📶 " + mac.hostName + " (" + mac.ip + ") · 已配对（点此 Wi-Fi 直连）")
+                            : ("📶 " + mac.hostName + " (" + mac.ip + ") · 一键请求配对");
+                    Button macBtn = button(owner, btnLabel,
+                            alreadyPaired ? WHITE : GREEN,
+                            alreadyPaired ? GREEN : WHITE,
+                            alreadyPaired);
+                    macBtn.setOnClickListener(v -> {
+                        if (alreadyPaired && pairedProfile != null) {
+                            relayStore.setActiveHost(pairedProfile.id);
+                            populateForm.accept(pairedProfile);
+                            rebuildHostList.run();
+                            PetOverlayService.refreshConfig(owner);
+                            runHandshakeProbe(pairedProfile, probeResult, saveBtnRef[0]);
+                        } else {
+                            showInteractivePairDialog(mac, paired -> {
+                                populateForm.accept(paired);
+                                rebuildHostList.run();
+                                PetOverlayService.refreshConfig(owner);
+                                runHandshakeProbe(paired, probeResult, saveBtnRef[0]);
+                            });
+                        }
+                    });
+                    discoveredList.addView(macBtn, top8);
+                }
+            }
+
+            @Override public void onStatus(String message) {
+                lanStatus.setText(message);
+            }
+        });
+
+        AlertDialog dialog = new AlertDialog.Builder(owner)
+                .setTitle("远程电脑（Wi-Fi 直连 / Tailscale）")
+                .setView(scroll)
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("测试连接并保存", null)
+                .create();
+
+        dialog.setOnShowListener(d -> {
+            discovery.start();
+            Button saveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            saveBtnRef[0] = saveBtn;
+            saveBtn.setOnClickListener(v -> {
+                String label = labelInput.getText().toString().trim();
+                String url = urlInput.getText().toString().trim();
+                String token = tokenInput.getText().toString().trim();
+                RelayStore.HostProfile candidate;
+                try {
+                    candidate = relayStore.saveHost(editingId[0], label, url, token);
+                    populateForm.accept(candidate);
+                } catch (IllegalArgumentException e) {
+                    probeResult.setText("配置错误：" + e.getMessage());
+                    probeResult.setTextColor(0xFFB91C1C);
+                    probeResult.setVisibility(View.VISIBLE);
+                    return;
+                }
+                rebuildHostList.run();
+                PetOverlayService.refreshConfig(owner);
+                runHandshakeProbe(candidate, probeResult, saveBtn);
+            });
+        });
+        dialog.setOnDismissListener(d -> discovery.stop());
+        dialog.show();
+    }
+
+    /** AirDrop-style zero-terminal Wi-Fi pairing: triggers native Mac approval popup and polls once approved. */
+    private void showInteractivePairDialog(LanDiscovery.DiscoveredMac mac,
+                                           java.util.function.Consumer<RelayStore.HostProfile> onPaired) {
+        LinearLayout box = new LinearLayout(owner);
+        box.setOrientation(LinearLayout.VERTICAL);
+        pad(box, 20, 12);
+
+        box.addView(text(owner, "局域网地址：" + mac.httpsUrl(), 12, INK, false));
+        box.addView(text(owner, "证书指纹：" + mac.shortPin(), 12, GREEN, false));
+
+        LinearLayout.LayoutParams top10 = new LinearLayout.LayoutParams(-1, -2);
+        top10.topMargin = dp(owner, 10);
+
+        LinearLayout codeCard = new LinearLayout(owner);
+        codeCard.setOrientation(LinearLayout.VERTICAL);
+        codeCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        codeCard.setBackground(surface(owner, MINT, 14, false));
+        pad(codeCard, 12, 14);
+        codeCard.addView(text(owner, "6 位安全核对码", 12, MUTED, true));
+        TextView codeDisplay = text(owner, "••• •••", 30, GREEN, true);
+        codeDisplay.setGravity(Gravity.CENTER);
+        codeCard.addView(codeDisplay);
+        box.addView(codeCard, top10);
+
+        TextView statusText = text(owner, "正在向 Mac 发送配对请求…", 13, INK, false);
+        box.addView(statusText, top10);
+
+        Button fallbackBtn = button(owner, "改用 6 位码手动配对（备选）", WHITE, MUTED, true);
+        box.addView(fallbackBtn, top10);
+
+        AlertDialog pairDialog = new AlertDialog.Builder(owner)
+                .setTitle("一键配对 · " + mac.hostName)
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("重新发送请求", null)
+                .create();
+
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final String[] activeReqId = {""};
+        final String[] activeSecret = {""};
+        final Thread[] pollThreadRef = {null};
+
+        Runnable cancelPendingOnMac = () -> {
+            String rid = activeReqId[0];
+            String sec = activeSecret[0];
+            activeReqId[0] = "";
+            activeSecret[0] = "";
+            if (!rid.isEmpty() && !sec.isEmpty()) {
+                tester.execute(() -> RelayClient.cancelInteractivePairing(mac.httpsUrl(), mac.certSha256, rid, sec));
+            }
+        };
+
+        final Runnable[] startRequestRef = new Runnable[1];
+        startRequestRef[0] = () -> {
+            Button retryBtn = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            if (retryBtn != null) retryBtn.setEnabled(false);
+            codeDisplay.setText("••• •••");
+            statusText.setText("正在向 " + mac.hostName + " 发送一键配对请求…");
+            statusText.setTextColor(MUTED);
+
+            Thread worker = new Thread(() -> {
+                try {
+                    String deviceLabel = (Build.MANUFACTURER == null ? "" : (Build.MANUFACTURER + " "))
+                            + (Build.MODEL == null ? "Android" : Build.MODEL);
+                    RelayClient.PairRequestResult req = RelayClient.requestInteractivePairing(
+                            mac.httpsUrl(), mac.certSha256, deviceLabel.trim());
+                    if (closed.get()) {
+                        RelayClient.cancelInteractivePairing(mac.httpsUrl(), mac.certSha256, req.requestId, req.claimSecret);
+                        return;
+                    }
+                    activeReqId[0] = req.requestId;
+                    activeSecret[0] = req.claimSecret;
+                    owner.runOnUiThread(() -> {
+                        if (closed.get()) return;
+                        codeDisplay.setText(req.formattedVerifyCode());
+                        statusText.setText("Mac 桌面已弹出授权窗，请核对上方 6 位码并点击「允许连接」（剩余 "
+                                + req.expiresInSeconds + " 秒）");
+                        statusText.setTextColor(INK);
+                    });
+
+                    while (!closed.get()) {
+                        try {
+                            Thread.sleep(1100L);
+                        } catch (InterruptedException ie) {
+                            return;
+                        }
+                        if (closed.get()) return;
+                        RelayClient.PairPollResult poll = RelayClient.pollInteractivePairing(
+                                mac.httpsUrl(), mac.certSha256, req.requestId, req.claimSecret);
+                        if ("pending".equals(poll.status)) {
+                            int left = poll.remainingSeconds;
+                            owner.runOnUiThread(() -> {
+                                if (!closed.get() && left > 0) {
+                                    statusText.setText("Mac 桌面已弹出授权窗，请核对上方 6 位码并点击「允许连接」（剩余 "
+                                            + left + " 秒）");
+                                }
+                            });
+                            continue;
+                        }
+                        activeReqId[0] = "";
+                        activeSecret[0] = "";
+                        if ("approved".equals(poll.status) && poll.pairResult != null) {
+                            RelayClient.PairResult r = poll.pairResult;
+                            String displayName = r.hostName.isEmpty() ? mac.hostName : r.hostName;
+                            String devId = r.deviceId.isEmpty() ? mac.deviceId : r.deviceId;
+                            RelayStore.HostProfile saved = relayStore.savePairedHost(
+                                    displayName, mac.httpsUrl(), r.pairingToken, r.certSha256, devId, r.tailscaleUrl);
+                            owner.runOnUiThread(() -> {
+                                if (closed.get()) return;
+                                closed.set(true);
+                                pairDialog.dismiss();
+                                Toast.makeText(owner, "Wi-Fi 一键配对成功：" + saved.label, Toast.LENGTH_SHORT).show();
+                                onPaired.accept(saved);
+                            });
+                            return;
+                        }
+                        String msg = (poll.error == null || poll.error.isEmpty())
+                                ? "Mac 端未通过本次配对请求"
+                                : poll.error;
+                        owner.runOnUiThread(() -> {
+                            if (closed.get()) return;
+                            statusText.setText(msg);
+                            statusText.setTextColor(0xFFB91C1C);
+                            Button rb = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                            if (rb != null) rb.setEnabled(true);
+                        });
+                        return;
+                    }
+                } catch (RelayClient.RelayException re) {
+                    if (closed.get()) return;
+                    if (re.statusCode == 501 || "INTERACTIVE_PAIR_UNAVAILABLE".equals(re.code)) {
+                        owner.runOnUiThread(() -> {
+                            if (closed.get()) return;
+                            closed.set(true);
+                            pairDialog.dismiss();
+                            Toast.makeText(owner, "当前主机不支持弹窗授权，已切换 6 位码配对", Toast.LENGTH_SHORT).show();
+                            showSixDigitPairDialog(mac, onPaired);
+                        });
+                        return;
+                    }
+                    owner.runOnUiThread(() -> {
+                        if (closed.get()) return;
+                        statusText.setText("配对失败：" + re.getMessage());
+                        statusText.setTextColor(0xFFB91C1C);
+                        Button rb = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                        if (rb != null) rb.setEnabled(true);
+                    });
+                } catch (Exception e) {
+                    if (closed.get()) return;
+                    owner.runOnUiThread(() -> {
+                        if (closed.get()) return;
+                        statusText.setText("连接中断：" + (e.getMessage() == null ? "请确认手机与 Mac 在同一 Wi-Fi" : e.getMessage()));
+                        statusText.setTextColor(0xFFB91C1C);
+                        Button rb = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                        if (rb != null) rb.setEnabled(true);
+                    });
+                }
+            }, "kw-pair-poll");
+            worker.setDaemon(true);
+            pollThreadRef[0] = worker;
+            worker.start();
+        };
+
+        fallbackBtn.setOnClickListener(v -> {
+            closed.set(true);
+            if (pollThreadRef[0] != null) pollThreadRef[0].interrupt();
+            cancelPendingOnMac.run();
+            pairDialog.dismiss();
+            showSixDigitPairDialog(mac, onPaired);
+        });
+
+        pairDialog.setOnShowListener(d -> {
+            Button retryBtn = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            retryBtn.setOnClickListener(v -> {
+                if (pollThreadRef[0] != null) pollThreadRef[0].interrupt();
+                cancelPendingOnMac.run();
+                startRequestRef[0].run();
+            });
+            startRequestRef[0].run();
+        });
+
+        pairDialog.setOnDismissListener(d -> {
+            closed.set(true);
+            if (pollThreadRef[0] != null) pollThreadRef[0].interrupt();
+            cancelPendingOnMac.run();
+        });
+
+        pairDialog.show();
+    }
+
+    private void showSixDigitPairDialog(LanDiscovery.DiscoveredMac mac,
+                                        java.util.function.Consumer<RelayStore.HostProfile> onPaired) {
+        LinearLayout box = new LinearLayout(owner);
+        box.setOrientation(LinearLayout.VERTICAL);
+        pad(box, 20, 10);
+
+        box.addView(text(owner, "局域网地址：" + mac.httpsUrl(), 12, INK, false));
+        box.addView(text(owner, "证书指纹：" + mac.shortPin(), 12, GREEN, false));
+        LinearLayout.LayoutParams top8 = new LinearLayout.LayoutParams(-1, -2);
+        top8.topMargin = dp(owner, 8);
+        box.addView(text(owner,
+                "在 Mac 终端执行：\nnode apps/mobile-relay/src/cli.cjs pair\n然后输入显示的 6 位数字配对码（2 分钟内一次有效）：",
+                12, MUTED, false), top8);
+
+        EditText codeInput = styledInput("例如 482913", InputType.TYPE_CLASS_NUMBER);
+        codeInput.setGravity(Gravity.CENTER);
+        codeInput.setTextSize(22);
+        codeInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
+        box.addView(codeInput, top8);
+
+        TextView pairStatus = text(owner, "", 12, MUTED, false);
+        pairStatus.setVisibility(View.GONE);
+        box.addView(pairStatus, top8);
+
+        AlertDialog pairDialog = new AlertDialog.Builder(owner)
+                .setTitle("Wi-Fi 直连配对 · " + mac.hostName)
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("立即配对并连接", null)
+                .create();
+
+        pairDialog.setOnShowListener(d -> {
+            Button okBtn = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            okBtn.setOnClickListener(v -> {
+                String code = codeInput.getText().toString().replaceAll("\\s+", "");
+                if (!code.matches("\\d{6}")) {
+                    codeInput.setError("请输入 6 位数字");
+                    return;
+                }
+                okBtn.setEnabled(false);
+                pairStatus.setText("正在通过 SHA-256 固定证书 TLS 验证 6 位码…");
+                pairStatus.setTextColor(MUTED);
+                pairStatus.setVisibility(View.VISIBLE);
+
+                tester.execute(() -> {
+                    try {
+                        RelayClient.PairResult result = RelayClient.claimPairing(
+                                mac.httpsUrl(), mac.certSha256, code, Build.MODEL);
+                        String displayName = result.hostName.isEmpty() ? mac.hostName : result.hostName;
+                        String devId = result.deviceId.isEmpty() ? mac.deviceId : result.deviceId;
+                        RelayStore.HostProfile saved = relayStore.savePairedHost(
+                                displayName,
+                                mac.httpsUrl(),
+                                result.pairingToken,
+                                result.certSha256,
+                                devId,
+                                result.tailscaleUrl);
+                        owner.runOnUiThread(() -> {
+                            pairDialog.dismiss();
+                            Toast.makeText(owner, "Wi-Fi 配对成功：" + saved.label, Toast.LENGTH_SHORT).show();
+                            onPaired.accept(saved);
+                        });
+                    } catch (Exception e) {
+                        owner.runOnUiThread(() -> {
+                            okBtn.setEnabled(true);
+                            pairStatus.setText("配对失败：" + (e.getMessage() == null ? "请确认手机与 Mac 在同一 Wi-Fi" : e.getMessage()));
+                            pairStatus.setTextColor(0xFFB91C1C);
+                        });
+                    }
+                });
+            });
+        });
+        pairDialog.show();
+    }
+
+    private void runHandshakeProbe(RelayStore.HostProfile candidate, TextView probeResult, Button saveBtn) {
+        if (saveBtn != null) saveBtn.setEnabled(false);
+        probeResult.setText("已保存，正在测试连接 " + candidate.label + "…");
+        probeResult.setTextColor(MUTED);
+        probeResult.setVisibility(View.VISIBLE);
+
+        tester.execute(() -> {
+            try {
+                RelayClient.Handshake hs = RelayClient.handshake(candidate);
+                StringBuilder sb = new StringBuilder();
+                sb.append("连接成功 · 主机：").append(hs.hostName);
+                sb.append(candidate.isPinnedLan() ? "（Wi-Fi 直连 · 证书固定）" : "（HTTPS）");
+                sb.append("\nkeepwork-mcp：").append(hs.daemonOnline
+                        ? ("在线 (" + hs.daemonEngine + " " + hs.daemonVersion + ")")
+                        : ("未启动 (" + hs.daemonError + ")"));
+                sb.append("\n可用引擎：");
+                List<String> avail = hs.availableBackendIds();
+                if (avail.isEmpty()) {
+                    sb.append("无（请检查电脑上 codex / agy / claude 安装）");
+                } else {
+                    for (int i = 0; i < avail.size(); i++) {
+                        if (i > 0) sb.append("、");
+                        sb.append(RelayStore.backendDisplayName(avail.get(i)));
+                    }
+                }
+                if (hs.backends.containsKey("gemini")) {
+                    RelayClient.BackendInfo agy = hs.backends.get("gemini");
+                    if (agy != null && !agy.available) {
+                        sb.append("\n提示：Antigravity (agy) 当前未安装在这台电脑上");
+                    }
+                }
+                sb.append("\n白名单工作区：");
+                if (hs.workspaces.isEmpty()) {
+                    sb.append("未配置");
+                } else {
+                    for (int i = 0; i < hs.workspaces.size(); i++) {
+                        if (i > 0) sb.append("、");
+                        sb.append(hs.workspaces.get(i).name);
+                    }
+                }
+                if (hs.supportsPetAssets) {
+                    sb.append("\n云端动画：本机中继实时加速已就绪");
+                    if (pet.cache() != null) pet.cache().prefetchRole(pet.role());
+                }
+                owner.runOnUiThread(() -> {
+                    if (saveBtn != null) saveBtn.setEnabled(true);
+                    probeResult.setText(sb.toString());
+                    probeResult.setTextColor(GREEN);
+                });
+            } catch (Exception e) {
+                owner.runOnUiThread(() -> {
+                    if (saveBtn != null) saveBtn.setEnabled(true);
+                    probeResult.setText("已保存但连接失败：" + (e.getMessage() == null ? "请确认网络连通且 mobile-relay 正在运行" : e.getMessage()));
+                    probeResult.setTextColor(0xFFB91C1C);
+                });
+            }
+        });
+    }
+
+    private EditText styledInput(String hint, int inputType) {
+        EditText edit = new EditText(owner);
+        edit.setHint(hint);
+        edit.setInputType(inputType);
+        edit.setSingleLine(true);
+        if ((inputType & InputType.TYPE_TEXT_VARIATION_PASSWORD) == InputType.TYPE_TEXT_VARIATION_PASSWORD) {
+            edit.setTransformationMethod(PasswordTransformationMethod.getInstance());
+        }
+        edit.setTextSize(14);
+        edit.setTextColor(INK);
+        edit.setHintTextColor(MUTED);
+        edit.setBackground(surface(owner, WHITE, 10, true));
+        pad(edit, 10, 8);
+        return edit;
+    }
+
+    private void enter() {
+        CompanionPicker.Role role = CompanionPicker.Role.find(pet.role());
+        if (role == null || !owner.hasWindowFocus() || owner.isFinishing()) return;
+        InputMethodManager imm = owner.getSystemService(InputMethodManager.class);
+        if (imm != null) imm.hideSoftInputFromWindow(root.getWindowToken(), 0);
+        if (Settings.canDrawOverlays(owner)) {
+            if (PetOverlayService.start(owner, role.id, false)) {
+                owner.moveTaskToBack(true);
+                return;
+            }
+        }
+        PetAnimView standbyPet = new PetAnimView(owner, pet.cache());
+        standbyPet.setRole(role.id);
+        standbyPet.setState(PetState.SLEEPING);
+        standbyPet.setContentDescription("与" + role.name + "聊天");
+        standbyPet.setFocusable(true);
+        int size = dp(owner, PET_SIZE_DP);
+        local = standbyPet;
+        root.getChildAt(0).setVisibility(View.GONE);
+        standbyPet.setOnClickListener(v -> restoreLocal());
+        root.addView(standbyPet, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
+    }
+
+    boolean restoreLocal() {
+        if (local == null) return false;
+        local.destroy();
+        root.removeView(local);
+        local = null;
+        root.getChildAt(0).setVisibility(View.VISIBLE);
+        chat.run();
+        arm(owner.hasWindowFocus());
+        return true;
+    }
+
+    void foreground() {
+        // Keep persistent PetOverlayService alive if the user explicitly enabled it.
+        if (pendingOverlayPermissionReturn) {
+            pendingOverlayPermissionReturn = false;
+            if (Settings.canDrawOverlays(owner) && !PetOverlayService.isRunning()) {
+                continueOverlayStart();
+            }
+        }
+    }
+
+    void close() {
+        timer.removeCallbacks(timeout);
+        if (local != null) {
+            local.destroy();
+            local = null;
+        }
+        tester.shutdownNow();
+    }
+}

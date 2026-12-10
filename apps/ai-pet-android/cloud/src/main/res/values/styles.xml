@@ -1,0 +1,21 @@
+<resources>
+    <color name="keepwork_blue">#0081ba</color>
+    <style name="PhoneTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">#20594B</item>
+        <item name="android:windowBackground">#F8F7F2</item>
+        <item name="android:statusBarColor">#F8F7F2</item>
+        <item name="android:navigationBarColor">#F8F7F2</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <style name="VoiceSheetTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">#20594B</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.42</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

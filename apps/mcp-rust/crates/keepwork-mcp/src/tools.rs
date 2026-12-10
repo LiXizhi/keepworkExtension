@@ -1,6 +1,7 @@
 //! MCP tool registry. Schemas and descriptions are byte-identical to the Node
 //! daemon (`src/mcp/server.ts`); `tools/list` order follows the Node server.
 
+use keepwork_mcp_protocol::text_result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -105,13 +106,6 @@ pub fn list() -> Vec<Value> {
             "execution": { "taskSupport": "forbidden" },
         }),
     ]
-}
-
-fn text_result(text: &str, is_error: bool) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": is_error,
-    })
 }
 
 /// Dispatch one `tools/call`. Unknown tools answer as a tool error, not a

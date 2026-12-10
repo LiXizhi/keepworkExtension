@@ -1,6 +1,6 @@
 [package]
 name = "aichat-rust"
-version = "0.2.191"
+version = "0.2.196"
 description = "KeepWork 第二大脑 (AIChat Desktop) — Rust + Tauri 2 native desktop application"
 authors = ["Keepwork"]
 edition = "2021"
@@ -68,7 +68,11 @@ cc = "1"
 dunce = "1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
-[dependencies]
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+keepwork-mobile-core = { path = "../../ai-pet-mobile-rust" }
+keepwork-mcp-mobile = { path = "../../mcp-rust/crates/keepwork-mcp-mobile" }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png", "unstable", "macos-private-api"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
