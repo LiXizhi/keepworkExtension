@@ -121,8 +121,8 @@ function Invoke-WindowChat($packet) {
                 if ($foreground -ne $handle -and $foreground -ne [IntPtr]::Zero) {
                     [WxWindow]::ActivateWindow($foreground,$handle)
                 }
-                if (!$visible) { [void][WxWindow]::ShowWindowAsync($handle,0) }
-                elseif ($minimized) { [void][WxWindow]::ShowWindowAsync($handle,7) }
+                # Do not hide or minimize WeChat after a send. The user wants a
+                # restored window to stay open.
             }
         } catch {
             # Desktop cleanup must not replace a verified send receipt or read result.

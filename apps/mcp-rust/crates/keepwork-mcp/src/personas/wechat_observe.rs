@@ -10,9 +10,11 @@ use windows::Win32::{
 
 pub(super) fn snapshot(input: &Value) -> Result<Value, PersonaError> {
     let unavailable = || PersonaError::bad("无法核对当前微信会话的消息控件");
+    let private = input["action"] == "observe-private-state";
     let recipient = input["recipient"]
         .as_str()
         .filter(|s| !s.is_empty())
+        .or(if private { Some("") } else { None })
         .ok_or_else(unavailable)?;
     let hwnd = input["window"]["hwnd"]
         .as_str()
@@ -24,8 +26,10 @@ pub(super) fn snapshot(input: &Value) -> Result<Value, PersonaError> {
             .ok()
             .map_err(|_| unavailable())?;
         let hwnd = HWND(hwnd as *mut _);
-        let result = if input["action"] == "observe-group-notice" {
-            read_group_notice(hwnd, pid, recipient)
+        let result = if private {
+            read_private_state(hwnd, pid, &input["contacts"])
+        } else if input["action"] == "observe-group-notice" {
+            read_group_notice(hwnd, pid, recipient, input["nickname"].as_str())
         } else {
             read_snapshot(hwnd, pid, recipient)
         };
@@ -37,10 +41,116 @@ pub(super) fn snapshot(input: &Value) -> Result<Value, PersonaError> {
         .ok_or_else(unavailable)
 }
 
+fn private_row(label: &str, recipient: &str) -> Option<Value> {
+    let rest = label.strip_prefix(recipient)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut unread = false;
+    for line in rest.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(line, "置顶" | "置顶聊天" | "Pinned" | "Pinned chat") {
+            continue;
+        }
+        let mut text = line;
+        if let Some((count, tail)) = line.strip_prefix('[').and_then(|s| s.split_once("条]")) {
+            if count.parse::<u32>().is_ok_and(|n| n > 0) {
+                unread = true;
+                text = tail.trim();
+                if text.is_empty() {
+                    continue;
+                }
+            }
+        }
+        return (text.chars().count() <= 1000).then(|| json!({"preview":text,"unread":unread}));
+    }
+    None
+}
+
+// Inspect only configured session rows. A preview is evidence of a change,
+// never authority to reply until the actual incoming bubble is verified.
+unsafe fn read_private_state(
+    hwnd: HWND,
+    pid: u64,
+    contacts: &Value,
+) -> windows::core::Result<Option<Value>> {
+    use std::collections::{HashMap, HashSet};
+    let Some(names) = contacts
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 50)
+    else {
+        return Ok(None);
+    };
+    let targets: HashSet<&str> = names.iter().filter_map(Value::as_str).collect();
+    let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+    automation.SetConnectionTimeout(1500)?;
+    automation.SetTransactionTimeout(2000)?;
+    let root = automation.ElementFromHandle(hwnd)?;
+    if root.CurrentProcessId()? as u64 != pid {
+        return Ok(None);
+    }
+    let walker = automation.RawViewWalker()?;
+    let mut stack = vec![root];
+    let mut rows = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut opened = None;
+    let mut count = 0;
+    while let Some(e) = stack.pop() {
+        count += 1;
+        if count > 1000 {
+            return Ok(None);
+        }
+        let id = e.CurrentAutomationId()?.to_string();
+        if e.CurrentProcessId()? as u64 != pid {
+            continue;
+        }
+        if let Some(name) = id.strip_prefix("session_item_") {
+            if targets.contains(name)
+                && !e.CurrentIsOffscreen()?.as_bool()
+                && e.CurrentControlType()? == UIA_ListItemControlTypeId
+            {
+                if seen.insert(name.to_owned()) {
+                    if let Some(row) = private_row(&e.CurrentName()?.to_string(), name) {
+                        rows.insert(name.to_owned(), row);
+                    }
+                } else {
+                    rows.remove(name);
+                }
+            }
+            continue;
+        }
+        if id == "chat_message_list" {
+            continue;
+        }
+        if id.ends_with(".current_chat_name_label")
+            && !e.CurrentIsOffscreen()?.as_bool()
+            && e.CurrentControlType()? == UIA_TextControlTypeId
+        {
+            let name = e.CurrentName()?.to_string();
+            if opened.replace(name).is_some() {
+                return Ok(None);
+            }
+        }
+        let mut child = walker.GetFirstChildElement(&e);
+        while let Ok(el) = child {
+            child = walker.GetNextSiblingElement(&el);
+            stack.push(el);
+        }
+    }
+    let opened = opened.filter(|name| targets.contains(name.as_str()));
+    let snapshot = match opened.as_deref() {
+        Some(name) => read_snapshot(hwnd, pid, name)?,
+        None => None,
+    };
+    Ok(Some(
+        json!({"verified":true,"opened":opened,"rows":rows,"snapshot":snapshot}),
+    ))
+}
+
 unsafe fn read_group_notice(
     hwnd: HWND,
     pid: u64,
     recipient: &str,
+    nickname: Option<&str>,
 ) -> windows::core::Result<Option<Value>> {
     let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
     automation.SetConnectionTimeout(1500)?;
@@ -93,13 +203,46 @@ unsafe fn read_group_notice(
     if row.CurrentAutomationId()? != target_id.as_str() || row.CurrentIsOffscreen()?.as_bool() {
         return Ok(None);
     }
-    let mention_badge = group_mention_badge(&name, recipient);
-    let mention_preview = mention_badge
-        .filter(|count| *count <= 20)
-        .and_then(|_| mention_preview(&name, recipient));
-    Ok(Some(
-        json!({"verified":true,"recipient":recipient,"groupMentionBadge":mention_badge,"mentionPreview":mention_preview,"noticeKey":mention_preview.map(|_| name.as_str()),"groupOpen":group_open}),
-    ))
+    Ok(Some(group_notice_from_row(
+        &name, recipient, group_open, nickname,
+    )))
+}
+
+pub(in crate::personas) fn group_notice_from_row(
+    name: &str,
+    recipient: &str,
+    group_open: bool,
+    nickname: Option<&str>,
+) -> Value {
+    let mention_badge = group_mention_badge(name, recipient);
+    let preview = group_row_preview(name, recipient);
+    let mention_preview = mention_badge.filter(|count| *count <= 20).and(preview);
+    let mut notice = json!({"verified":true,"recipient":recipient,"groupMentionBadge":mention_badge,"mentionPreview":mention_preview.map(|(_,body)| body),"mentionSender":mention_preview.and_then(|(sender,_)| sender),"noticeKey":mention_preview.map(|_| name),"groupOpen":group_open});
+    if let (false, None, Some(nickname), Some((Some(sender), body))) =
+        (group_open, mention_badge, nickname, preview)
+    {
+        if mentions_nickname(body, nickname) {
+            notice["nicknameMention"] = json!({"sender":sender,"text":body});
+            notice["rowUnread"] =
+                json!(group_row_content(name, recipient).is_some_and(|(count, _)| count.is_some()));
+        }
+    }
+    notice
+}
+
+fn mentions_nickname(body: &str, nickname: &str) -> bool {
+    !nickname.is_empty()
+        && body.match_indices(['@', '＠']).any(|(index, marker)| {
+            // Exclude email/user identifiers and longer nicknames with a common prefix.
+            let embedded = body[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            !embedded
+                && body[index + marker.len()..]
+                    .strip_prefix(nickname)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
 }
 
 unsafe fn read_snapshot(
@@ -179,13 +322,18 @@ unsafe fn read_snapshot(
     if header.CurrentName()? != recipient {
         return Ok(None);
     }
-    let mention_badge = if duplicate_session {
-        None
-    } else {
+    let session = session.filter(|_| !duplicate_session);
+    let session_label = || {
         session
-            .and_then(|element| element.CurrentName().ok())
-            .and_then(|name| group_mention_badge(&name.to_string(), recipient))
+            .as_ref()?
+            .CurrentName()
+            .ok()
+            .map(|name| name.to_string())
     };
+    let label = session_label();
+    let mention_badge = label
+        .as_deref()
+        .and_then(|row| group_mention_badge(row, recipient));
     let transcript_id = runtime_id(&transcript)?;
     let mut bubble_ids = Vec::new();
     let mut directions = Vec::new();
@@ -224,61 +372,85 @@ unsafe fn read_snapshot(
     if header.CurrentName()? != recipient || transcript_id != runtime_id(&transcript)? {
         return Ok(None);
     }
+    let latest_sender = if group_title && label.is_some() && label == session_label() {
+        label
+            .as_deref()
+            .and_then(|row| latest_group_sender(row, recipient, questions.last()?.as_deref()?))
+    } else {
+        None
+    };
     Ok(Some(
-        json!({"verified":true,"recipient":recipient,"transcriptId":transcript_id,"bubbleIds":bubble_ids,"directions":directions,"questions":questions,"groupMentionBadge":mention_badge,"isGroup":group_title}),
+        json!({"verified":true,"recipient":recipient,"transcriptId":transcript_id,"bubbleIds":bubble_ids,"directions":directions,"questions":questions,"groupMentionBadge":mention_badge,"isGroup":group_title,"latestSender":latest_sender}),
     ))
 }
 
-// Session rows put `[有人@我]` on its own line or at the start of the sender
-// line. The preview used to identify the bubble is the message after the
-// sender prefix, not the badge itself.
-fn mention_preview<'a>(name: &'a str, recipient: &str) -> Option<&'a str> {
-    let lines: Vec<&str> = name
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if lines.first().copied() != Some(recipient) {
+// Only the first preview line of the exact session row can attribute a bubble.
+// WeChat may put the unread count and mention badge on separate lines.
+fn group_row_content<'a>(row: &'a str, recipient: &str) -> Option<(Option<u32>, &'a str)> {
+    let rest = row.strip_prefix(recipient)?;
+    if !rest.starts_with(char::is_whitespace) {
         return None;
     }
-    let raw = lines
-        .iter()
-        .copied()
-        .find_map(|line| {
-            let rest = line.strip_prefix("[有人@我]")?.trim();
-            (!rest.is_empty()).then_some(rest)
-        })
-        .or_else(|| {
-            lines
-                .iter()
-                .position(|line| *line == "[有人@我]")
-                .and_then(|index| lines.get(index + 1).copied())
-        })?;
-    let body = raw
-        .split_once(": ")
-        .or_else(|| raw.split_once('：'))
-        .map(|(_, text)| text.trim())
-        .filter(|text| !text.is_empty())
-        .unwrap_or(raw);
-    (body.chars().count() <= 1_000).then_some(body)
+    let mut raw = rest.trim_start();
+    if let Some((pin, tail)) = raw.split_once('\n') {
+        if matches!(pin.trim(), "置顶" | "置顶聊天" | "Pinned" | "Pinned chat") {
+            raw = tail.trim_start();
+        }
+    }
+    if let Some((count, tail)) = raw.strip_prefix('[').and_then(|s| s.split_once("条]")) {
+        if let Some(count) = count.parse::<u32>().ok().filter(|&n| n > 0) {
+            return Some((Some(count), tail.trim_start()));
+        }
+    }
+    Some((None, raw))
+}
+
+fn group_row_preview<'a>(row: &'a str, recipient: &str) -> Option<(Option<&'a str>, &'a str)> {
+    let (_, raw) = group_row_content(row, recipient)?;
+    let raw = raw
+        .strip_prefix("[有人@我]")
+        .unwrap_or(raw)
+        .trim_start()
+        .lines()
+        .next()?
+        .trim();
+    let parts = raw.find([':', '：']).and_then(|index| {
+        let (name, tail) = raw.split_at(index);
+        let body = tail
+            .strip_prefix(": ")
+            .or_else(|| tail.strip_prefix('：'))?
+            .trim();
+        (!body.is_empty()).then_some((name.trim(), body))
+    });
+    let (sender, body) = match parts {
+        Some((name, text)) => {
+            let clock = name.len() <= 2
+                && text.len() == 2
+                && name.parse::<u8>().is_ok_and(|hour| hour < 24)
+                && text.parse::<u8>().is_ok_and(|minute| minute < 60);
+            let sender = (!name.is_empty()
+                && !clock
+                && name.encode_utf16().count() <= 100
+                && !name.starts_with(['[', '@', '＠'])
+                && !name.chars().any(char::is_control))
+            .then_some(name);
+            (sender, text)
+        }
+        None => (None, raw),
+    };
+    (!body.is_empty() && body.chars().count() <= 1_000).then_some((sender, body))
+}
+
+fn latest_group_sender<'a>(row: &'a str, recipient: &str, question: &str) -> Option<&'a str> {
+    let (sender, body) = group_row_preview(row, recipient)?;
+    sender.filter(|_| super::super::wechat::group_preview_matches(body, question))
 }
 
 // WeChat surfaces this as a conversation-level summary. The badge is
 // diagnostic evidence only: it does not identify an individual bubble.
 fn group_mention_badge(row: &str, recipient: &str) -> Option<u32> {
-    let after_name = row.strip_prefix(recipient)?;
-    if !after_name.chars().next().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    let (count, rest) = after_name
-        .trim_start()
-        .strip_prefix('[')?
-        .split_once("条]")?;
-    let count: u32 = count.parse().ok()?;
-    if count == 0 || !rest.trim_start().starts_with("[有人@我]") {
-        return None;
-    }
-    Some(count)
+    let (count, rest) = group_row_content(row, recipient)?;
+    count.filter(|_| rest.starts_with("[有人@我]"))
 }
 
 unsafe fn runtime_id(element: &IUIAutomationElement) -> windows::core::Result<Vec<i32>> {
@@ -397,7 +569,28 @@ fn direction(left: usize, right: usize) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{direction, group_mention_badge, mention_preview};
+    use super::{direction, group_mention_badge, group_row_preview, latest_group_sender};
+
+    #[test]
+    fn nickname_mentions_are_bound_to_the_exact_group_and_sender_prefixed_body() {
+        for (row, matches) in [
+            ("群\n[1条]\n甲: @小林 问题\n22:30", true),
+            ("群\n置顶\n甲：问题 ＠小林\u{2005}请看", true),
+            ("群\n甲: 问题 @小林", true),
+            ("群\n甲: 普通消息", false),
+            ("群\n甲: @小林子 问题", false),
+            ("群\n甲: a@小林 问题", false),
+            ("群\n@小林: 问题", false),
+            ("群\n@小林 问题", false),
+            ("群副本\n[1条]\n甲: @小林 问题", false),
+        ] {
+            let notice = super::group_notice_from_row(row, "群", false, Some("小林"));
+            assert_eq!(notice["nicknameMention"].is_object(), matches, "{row}");
+            assert!(
+                super::group_notice_from_row(row, "群", false, None)["nicknameMention"].is_null()
+            );
+        }
+    }
 
     #[test]
     fn recognizes_wechat_group_badge_only_in_the_expected_row_envelope() {
@@ -423,21 +616,45 @@ mod tests {
     #[test]
     fn reads_mention_preview_from_either_session_row_layout() {
         assert_eq!(
-            mention_preview("测试\n[1条]\n[有人@我]\n小陈: 测试正文", "测试"),
-            Some("测试正文")
+            group_row_preview("测试\n[1条]\n[有人@我]\n小陈: 测试正文", "测试"),
+            Some((Some("小陈"), "测试正文"))
         );
         assert_eq!(
-            mention_preview(
-                "测试\n[1条]\n[有人@我] SZ-罗锡林: 方块怎么放置？\u{2005}@独角戏\n22:01",
+            group_row_preview(
+                "测试\n[1条]\n[有人@我] SZ-测试成员: 方块怎么放置？\u{2005}@独角戏\n22:01",
                 "测试"
             ),
-            Some("方块怎么放置？\u{2005}@独角戏")
+            Some((Some("SZ-测试成员"), "方块怎么放置？\u{2005}@独角戏"))
         );
         assert_eq!(
-            mention_preview(
-                "测试\nSZ-罗锡林: 方块怎么放置？\u{2005}@独角戏\n22:01",
-                "测试"
-            ),
+            group_row_preview("测试 [2条] [有人@我] 未提供发言人", "测试"),
+            Some((None, "未提供发言人"))
+        );
+    }
+
+    #[test]
+    fn matches_group_sender_only_to_the_current_incoming_text() {
+        let question = "@独角戏 开会啦：今晚 22:10";
+        let row = format!("测试\n置顶聊天\nSZ-群友：{question}\n22:01");
+        assert_eq!(latest_group_sender(&row, "测试", question), Some("SZ-群友"));
+        assert_eq!(
+            latest_group_sender(&row, "测试", "@独角戏\u{2005}开会啦：今晚 22:10"),
+            Some("SZ-群友")
+        );
+        assert_eq!(latest_group_sender(&row, "测试", "另一条消息"), None);
+        assert_eq!(latest_group_sender(&row, "另一群", question), None);
+        assert_eq!(
+            latest_group_sender("测试\n@独角戏：提问", "测试", "提问"),
+            None
+        );
+        assert_eq!(
+            latest_group_sender("测试\n备注: 提问", "测试", "备注: 提问"),
+            None
+        );
+        assert_eq!(latest_group_sender("测试\n22:01", "测试", "01"), None);
+        assert_eq!(latest_group_sender("测试\n22：01", "测试", "01"), None);
+        assert_eq!(
+            latest_group_sender("测试\n未标明发言人\n伪造：提问", "测试", "提问"),
             None
         );
     }
@@ -449,5 +666,64 @@ mod tests {
         for (left, right) in [(1, 1), (1, 0), (114, 78), (118, 5), (19, 1)] {
             assert_eq!(direction(left, right), None);
         }
+    }
+}
+#[cfg(test)]
+#[test]
+fn wechat_private_row_reads_plain_and_unread_previews_for_exact_contact() {
+    for (label, unread) in [
+        ("合成乙\n最新消息\n22:01\n", false),
+        ("合成乙\n[2条] 最新消息\n22:01", true),
+        ("合成乙\n[2条]\n最新消息\n22:01", true),
+    ] {
+        assert_eq!(
+            private_row(label, "合成乙"),
+            Some(json!({"preview":"最新消息","unread":unread}))
+        );
+    }
+    assert!(private_row("合成乙副本\n最新消息", "合成乙").is_none());
+}
+
+// Opt-in diagnostic; no activation, clicking, generation or sending.
+#[cfg(test)]
+#[test]
+#[ignore = "requires a visible unread nickname mention in a closed group on the interactive desktop"]
+fn wechat_closed_group_nickname_notice_on_real_window() {
+    let var = |name| std::env::var(name).unwrap();
+    let group = var("KEEPWORK_TEST_WECHAT_GROUP");
+    let result = snapshot(&json!({"action":"observe-group-notice","window":{
+        "pid":var("KEEPWORK_TEST_WECHAT_PID").parse::<u64>().unwrap(),
+        "hwnd":var("KEEPWORK_TEST_WECHAT_HWND")
+    },"recipient":group,"nickname":var("KEEPWORK_TEST_WECHAT_NICKNAME")}))
+    .unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["groupOpen"], false);
+    assert_eq!(result["rowUnread"], true);
+    assert!(result["groupMentionBadge"].is_null());
+    assert!(result["nicknameMention"]["sender"].is_string());
+    assert!(result["nicknameMention"]["text"].is_string());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an interactive WeChat window with the specified private session rows visible"]
+fn wechat_private_rows_visible_on_real_window() {
+    let hwnd = std::env::var("KEEPWORK_TEST_WECHAT_HWND")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let pid = std::env::var("KEEPWORK_TEST_WECHAT_PID")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let contacts: Vec<String> =
+        serde_json::from_str(&std::env::var("KEEPWORK_TEST_WECHAT_CONTACTS").unwrap()).unwrap();
+    assert!(!contacts.is_empty());
+    let result = snapshot(&json!({"action":"observe-private-state","window":{"pid":pid,"hwnd":hwnd.to_string()},"contacts":contacts})).unwrap();
+    assert_eq!(result["verified"], true);
+    for name in contacts {
+        assert!(result["rows"][name]["preview"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()));
     }
 }
