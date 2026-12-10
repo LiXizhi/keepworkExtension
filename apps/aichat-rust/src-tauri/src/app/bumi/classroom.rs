@@ -468,7 +468,8 @@ pub(super) async fn step(
         }
         if let Some(grant) = &pet_route {
             pet_route::active(core, &grant.id, &id)?;
-            grant.verify(window.app_handle(), core)?;
+            grant.verify(window.app_handle())?;
+            grant.verify_camera(core)?;
             remote_input::verify_pet_step_idle(core)?;
         } else if let Some(capture) = capture {
             if let Some(voice_id) = route_voice {
@@ -566,9 +567,9 @@ async fn run_pulse(
     Ok(stopped)
 }
 
-pub(super) async fn pet_forward_step(app: &AppHandle, core: &Control) -> Result<(), String> {
+pub(super) async fn pet_forward_step(app: &AppHandle, core: &Control, context: &str) -> Result<(), String> {
     let link = live_bumi_link().ok_or("请先连接 Bumi 机器人。")?;
-    forward_step(app, core, &link, None).await
+    forward_step(app, core, &link, None, Some(context)).await
 }
 
 pub(super) async fn remote_forward_step(
@@ -577,7 +578,7 @@ pub(super) async fn remote_forward_step(
     link: &BumiLink,
     turn: &remote_input::BackgroundStep,
 ) -> Result<(), String> {
-    forward_step(app, core, link, Some(turn)).await
+    forward_step(app, core, link, Some(turn), None).await
 }
 
 async fn forward_step(
@@ -585,6 +586,7 @@ async fn forward_step(
     core: &Control,
     link: &BumiLink,
     turn: Option<&remote_input::BackgroundStep>,
+    context: Option<&str>,
 ) -> Result<(), String> {
     super::super::membership::require(app)?;
     let mut bluetooth = core
@@ -621,9 +623,7 @@ async fn forward_step(
         if let Some(turn) = turn {
             return turn.verify(core, link);
         }
-        if core.robot_camera.lock().unwrap().pet_connection() != Some(link.id.as_str()) {
-            return Err("Bumi 视频连接已改变。".into());
-        }
+        pet_route::verify_pet_context(app, context.ok_or("桌宠对话已切换。")?)?;
         remote_input::verify_pet_step_idle(core)
     };
     let mut cancelled = owner.clone();

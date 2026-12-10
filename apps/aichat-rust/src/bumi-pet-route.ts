@@ -27,8 +27,8 @@ interface PetRouteControls {
   refresh(): Promise<unknown>;
   ready(): boolean;
   canStart(): boolean;
-  openCamera(): Promise<void>;
-  releaseCamera(): void;
+  openCamera(owner?: symbol): Promise<void>;
+  releaseCamera(owner: symbol): void;
   cameraReady(): boolean;
   start(task: EmbodiedTask, connection: string, owner?: PetNavigation): Promise<void>;
   stop(id?: string): void;
@@ -57,7 +57,7 @@ export function bindPetBumiRoute(controls: PetRouteControls) {
     }
     if (!target || !connection) return;
     if (id) {
-      // Native binds this one-use grant to the pet camera and original robot.
+      // Native binds this one-use grant to the conversation and original robot.
       if (acknowledging.has(id) || active?.id === id) return;
       acknowledging.add(id);
       try { await controls.acknowledge(id); } catch { acknowledging.delete(id); return; }
@@ -76,11 +76,12 @@ export function bindPetBumiRoute(controls: PetRouteControls) {
       report("请确认 Bumi 已连接并停稳，再重新发送行走口令。", true);
       return;
     }
+    const cameraOwner = id ? Symbol() : undefined;
     const request = { id, cancel(reason: string) {
       if (active !== request) return;
       active = undefined;
       if (!started) report(reason, true);
-      if (id && document.hidden) void Promise.resolve().then(() => { if (!active) controls.releaseCamera(); });
+      if (cameraOwner) controls.releaseCamera(cameraOwner);
     } };
     active = request;
     const current = () => active === request && connection === controls.connection() && (!!id || !document.hidden);
@@ -99,7 +100,7 @@ export function bindPetBumiRoute(controls: PetRouteControls) {
       if (!id && !(await waitFor(() => document.hasFocus()))) throw new Error("请在 Bumi 控制窗口就绪后重新发送口令。");
       let timer: number | undefined;
       try {
-        await Promise.race([controls.openCamera(), new Promise<never>((_, reject) => {
+        await Promise.race([controls.openCamera(cameraOwner), new Promise<never>((_, reject) => {
           timer = window.setTimeout(() => reject(new Error("开启 Bumi 内置摄像头超时，请检查图传连接。")), Math.max(0, deadline - Date.now()));
         })]);
       } finally { window.clearTimeout(timer); }
@@ -114,7 +115,7 @@ export function bindPetBumiRoute(controls: PetRouteControls) {
     } finally {
       if (active === request) {
         active = undefined;
-        if (id && document.hidden) controls.releaseCamera();
+        if (cameraOwner) controls.releaseCamera(cameraOwner);
       }
     }
   });

@@ -1969,7 +1969,7 @@ petRoutes = bindPetBumiRoute({
   refresh: () => request({ operation: "status" }),
   ready: () => confirmedGait(snapshot, "walk"),
   canStart: () => !classroom && !classroomClosing && !(remote && !remote.automatic) && !pending && !moving() && !motionBusy && !stopQueued && !motionFailed && !teaching() && !voiceInput.active(),
-  openCamera: () => vision.openExternalCamera(ROBOT_CAMERA_ID),
+  openCamera: owner => vision.openExternalCamera(ROBOT_CAMERA_ID, owner),
   releaseCamera: vision.releaseRobotCamera,
   cameraReady: () => vision.externalCameraReady(ROBOT_CAMERA_ID),
   start: (task, petConnection, pet) => startClassroom({ singleFrameWalk: task, petConnection, pet }),

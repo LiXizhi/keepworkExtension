@@ -104,10 +104,21 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
     await page.evaluate(() => window.dispatchEvent(new Event("aichat:pet-hidden")));
     assert.equal(await page.locator("#bumi-step-status").isVisible(), false);
     await page.evaluate(() => window.dispatchEvent(new Event("aichat:pet-shown")));
-    await draft.fill("小布米，走到灭火器的旁边");
-    await send.click();
-    await page.waitForFunction(() => document.getElementById("error").textContent.includes("请先打开桌宠"));
-    assert.deepEqual(await page.evaluate(() => window.petRoutes), []);
+    async function sendRobotCommand(text, payload) {
+      const count = await page.evaluate(() => window.petRoutes.length);
+      await draft.fill(text);
+      await send.click();
+      await page.waitForFunction(count =>
+        window.petRoutes.length === count + 1 && document.getElementById("draft").value === "", count);
+      assert.deepEqual(await page.evaluate(() => window.petRoutes.at(-1)), { context: "persona:test", ...payload });
+      assert.equal(await page.evaluate(() => window.chatSends), 0);
+    }
+    await sendRobotCommand("小布米，走到灭火器的旁边", { target: "灭火器" });
+    await sendRobotCommand("小布米，向前走一步。", { forwardStep: true });
+    await sendRobotCommand("小布米，停下来", { stop: true });
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+    assert.equal(await preview.isVisible(), false);
+    assert.deepEqual(await page.evaluate(() => window.cameraCalls), []);
     await toggle.click();
     assert.equal(await toggle.getAttribute("aria-pressed"), "true");
     await preview.waitFor({ state: "visible" });
@@ -151,9 +162,7 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
     assert.ok(mirrored.x >= 122 && mirrored.x + mirrored.width <= 1000);
     assert.equal(await picture.evaluate(img => img.naturalWidth), 64);
     assert.equal(await page.evaluate(() => window.cameraCalls.length), 1);
-    await send.click();
-    await page.waitForFunction(() => window.petRoutes.length === 1 && document.getElementById("draft").value === "");
-    assert.deepEqual(await page.evaluate(() => window.petRoutes), [{ context: "persona:test", target: "灭火器" }]);
+    await sendRobotCommand("小布米，走到灭火器的旁边", { target: "灭火器" });
     const routeStop = page.getByRole("button", { name: "停止导航" });
     const routeStatus = (petRouteId, message, done) => page.evaluate(detail =>
       window.dispatchEvent(new CustomEvent("aichat:bumi-route-status", { detail, cancelable: true })),
@@ -168,11 +177,9 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
     await routeStatus("route-1", "已停止导航。", true);
     assert.equal(await routeStop.isVisible(), false);
     assert.equal(await page.locator("#bumi-step-status").innerText(), "已停止导航。");
-    await draft.fill("小布米，向前走一步。");
-    await send.click();
-    await page.waitForFunction(() => window.petRoutes.length === 3 && document.getElementById("draft").value === "");
-    assert.deepEqual(await page.evaluate(() => window.petRoutes.at(-1)), { context: "persona:test", forwardStep: true });
+    await sendRobotCommand("小布米，向前走一步。", { forwardStep: true });
     assert.equal(await page.locator("#bumi-step-status").innerText(), "已发送向前点动和停止指令，请查看视频或现场确认实际动作。");
+    await sendRobotCommand("小布米，停下来", { stop: true });
     await page.evaluate(() => { window.rejectStep = true; });
     await draft.fill("小布米，向前走一步。");
     await send.click();
@@ -180,6 +187,9 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
     assert.equal(await draft.inputValue(), "小布米，向前走一步。");
     assert.equal(await page.locator("#bumi-step-status").isVisible(), false);
     assert.equal(await page.evaluate(() => window.chatSends), 0);
+    assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+    assert.equal(await picture.isVisible(), true);
+    assert.equal(await page.evaluate(() => window.cameraCalls.length), 1);
 
     await page.evaluate(() => window.dispatchEvent(new Event("aichat:pet-hidden")));
     assert.equal(await preview.isVisible(), false);
@@ -201,14 +211,12 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
     }, frame);
     assert.equal(await picture.getAttribute("src"), null);
     assert.deepEqual(await page.evaluate(() => window.cameraCalls.slice(3)), [{ enabled: false, id: reopened.id }]);
-    await draft.fill("小布米，停下来");
-    await send.click();
-    await page.waitForFunction(() => window.petRoutes.length === 5 && document.getElementById("draft").value === "");
-    assert.deepEqual(await page.evaluate(() => window.petRoutes.at(-1)), { context: "persona:test", stop: true });
+    await sendRobotCommand("小布米，停下来", { stop: true });
+    const routeCount = await page.evaluate(() => window.petRoutes.length);
     await draft.fill("小布米，你觉得灭火器放在哪里比较好？");
     await send.click();
     await page.waitForFunction(() => window.chatSends === 1);
-    assert.equal(await page.evaluate(() => window.petRoutes.length), 5);
+    assert.equal(await page.evaluate(() => window.petRoutes.length), routeCount);
     await page.reload();
     await toggle.waitFor({ state: "visible" });
     assert.equal(await toggle.getAttribute("aria-pressed"), "false");

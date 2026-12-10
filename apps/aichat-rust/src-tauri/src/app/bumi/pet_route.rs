@@ -1,16 +1,15 @@
 use super::{classroom, local_page, remote_feedback, trusted_page, AppCore, Control, LABEL};
 use crate::remote_voice::buttons::directions::{live_bumi_link, BumiLink};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tokio::sync::oneshot;
 
 pub(super) type VoiceGuard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
-const LOST: &str = "桌宠、摄像头或机器人连接已改变，本次导航已取消。";
+const LOST: &str = "桌宠会话或机器人连接已改变，本次导航已取消。";
 const EXPIRED: &str = "本次桌宠导航已结束，请重新发送目的地。";
-// One visual plan and at most ten pulses. A hung renderer cannot leave the
-// camera authorizing future work after that bounded task should have ended.
+// Bound authorization to one visual plan and its movement pulses.
 const ROUTE_LIFETIME: Duration = Duration::from_secs(120);
 
 enum Phase {
@@ -28,45 +27,51 @@ pub(super) struct Grant {
     pub(super) id: String,
     context: String,
     link: BumiLink,
-    preview: Weak<()>,
     voice: Option<VoiceGuard>,
     revoked: AtomicBool,
     until: Instant,
 }
 
 impl Grant {
-    pub(super) fn verify(&self, app: &AppHandle, core: &Control) -> Result<(), String> {
+    pub(super) fn verify_camera(&self, core: &Control) -> Result<(), String> {
+        if !core.robot_camera.lock().unwrap().control_connected(&self.link.id) {
+            return Err("Bumi 机载摄像头已断开，本次导航已取消。".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify(&self, app: &AppHandle) -> Result<(), String> {
         super::super::membership::require(app)?;
         if Instant::now() >= self.until {
             return Err(EXPIRED.into());
         }
-        let pet = app.get_webview_window("pet").ok_or(LOST)?;
-        let state = app.state::<Arc<AppCore>>();
-        let snapshot = state.pet.snapshot();
-        if state.quitting.load(Ordering::Acquire)
-            || self.revoked.load(Ordering::Acquire)
-            || !self.link.is_live()
-            || snapshot["context"].as_str() != Some(&self.context)
-            || !snapshot["permission"].is_null()
-            || !snapshot["exitPrompt"].is_null()
-            || !super::super::pet_host::pet_is_active(&pet).unwrap_or(false)
-            || !pet
-                .url()
-                .is_ok_and(|url| url.path() == "/pet.html" && local_page(&url))
-            || !core
-                .robot_camera
-                .lock()
-                .unwrap()
-                .pet_subscription()
-                .is_some_and(|(link, viewer)| link == self.link.id && viewer.ptr_eq(&self.preview))
-        {
+        if self.revoked.load(Ordering::Acquire) || !self.link.is_live() {
             return Err(LOST.into());
         }
+        verify_pet_context(app, &self.context)?;
         if let Some(check) = &self.voice {
             check()?;
         }
         Ok(())
     }
+}
+
+pub(super) fn verify_pet_context(app: &AppHandle, context: &str) -> Result<(), String> {
+    let pet = app.get_webview_window("pet").ok_or(LOST)?;
+    let state = app.state::<Arc<AppCore>>();
+    let snapshot = state.pet.snapshot();
+    if state.quitting.load(Ordering::Acquire)
+        || snapshot["context"].as_str() != Some(context)
+        || !snapshot["permission"].is_null()
+        || !snapshot["exitPrompt"].is_null()
+        || !super::super::pet_host::pet_is_active(&pet).unwrap_or(false)
+        || !pet
+            .url()
+            .is_ok_and(|url| url.path() == "/pet.html" && local_page(&url))
+    {
+        return Err(LOST.into());
+    }
+    Ok(())
 }
 
 impl Phase {
@@ -125,14 +130,6 @@ async fn dispatch(
     }
     let core = app.state::<Arc<Control>>().inner().clone();
     let link = live_bumi_link().ok_or("请先连接 Bumi 机器人。")?;
-    let preview = core
-        .robot_camera
-        .lock()
-        .unwrap()
-        .pet_subscription()
-        .filter(|(connection, _)| *connection == link.id)
-        .map(|(_, viewer)| viewer)
-        .ok_or("请先打开桌宠的 Bumi 视频，并确认 Wi-Fi 已连接。")?;
     let window = app.get_webview_window(LABEL).ok_or(EXPIRED)?;
     if !window
         .url()
@@ -151,12 +148,11 @@ async fn dispatch(
         id: uuid::Uuid::new_v4().to_string(),
         link,
         context,
-        preview,
         voice,
         revoked: AtomicBool::new(false),
         until: Instant::now() + ROUTE_LIFETIME,
     });
-    grant.verify(app, &core)?;
+    grant.verify(app)?;
     let (ack, received) = oneshot::channel();
     {
         let mut grants = core.pet_routes.lock().unwrap();
@@ -188,7 +184,7 @@ async fn dispatch(
             if core.pet_routes.lock().unwrap().find(&grant.id).is_err() {
                 return;
             }
-            if let Err(reason) = grant.verify(&app, &core) {
+            if let Err(reason) = grant.verify(&app) {
                 finish(&app, &core, &grant.id, &reason, true);
                 return;
             }
@@ -199,7 +195,7 @@ async fn dispatch(
 
 pub(super) fn acknowledge(app: &AppHandle, core: &Control, id: &str) -> Result<(), String> {
     let grant = Arc::clone(&core.pet_routes.lock().unwrap().find(id)?.0);
-    grant.verify(app, core)?;
+    grant.verify(app)?;
     core.pet_routes.lock().unwrap().find(id)?.1.acknowledge()
 }
 
@@ -214,7 +210,8 @@ pub(super) fn claim(
     if grant.link.id != connection {
         return Err(LOST.into());
     }
-    grant.verify(app, core)?;
+    grant.verify(app)?;
+    grant.verify_camera(core)?;
     core.pet_routes.lock().unwrap().find(id)?.1.claim(task)?;
     Ok(grant)
 }
@@ -262,7 +259,7 @@ pub(super) fn status(
         return Err("无效的导航状态。".into());
     }
     let grant = Arc::clone(&core.pet_routes.lock().unwrap().find(id)?.0);
-    if let Err(reason) = grant.verify(app, core) {
+    if let Err(reason) = grant.verify(app) {
         finish(app, core, id, &reason, true);
         return Err(reason);
     }

@@ -1332,11 +1332,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (route) {
       if (petRouteSending) return;
       clearStepStatus();
-      if (!("stop" in route) && !bumiCamera.isEnabled()) {
-        localError = "请先打开桌宠的 Bumi 视频，再发送行走口令。";
-        $("error").textContent = localError;
-        return;
-      }
       petRouteSending = true;
       try {
         if (await action("bumi-route", route) && context === state.context && draftEl.value === text) {

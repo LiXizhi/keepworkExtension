@@ -183,7 +183,6 @@ export function installPetBumiCamera(onLayout: () => void) {
   });
 
   return {
-    isEnabled: () => enabled,
     position(left: number, top: number, petSize: number) {
       anchor = { left, top, petSize };
       layout();

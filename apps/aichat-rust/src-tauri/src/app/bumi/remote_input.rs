@@ -548,16 +548,9 @@ fn bind_capture_voice(
         (capture.cancel.subscribe(), capture.voice_turn.begin(step)?, !foreground && capture.background, key_revision)
     };
     let link = link.clone();
-    // A delayed transcript may only navigate from the pet view that was open
-    // when recording began, even if the same robot reconnects in the meantime.
-    let pet_origin = if background_at_press {
-        let preview = core.robot_camera.lock().unwrap().pet_subscription()
-            .filter(|(connection, _)| *connection == link.id).map(|(_, viewer)| viewer);
-        preview.and_then(|viewer| {
-            let context = app.state::<Arc<super::AppCore>>().pet.snapshot()["context"].as_str()?.to_owned();
-            Some((viewer, context))
-        })
-    } else { None };
+    // Bind delayed destination recognition to the conversation at recording time.
+    let pet_context = app.state::<Arc<super::AppCore>>().pet.snapshot()["context"]
+        .as_str().map(str::to_owned);
     #[cfg(windows)]
     let source = source.to_owned();
     #[cfg(not(windows))]
@@ -617,15 +610,15 @@ fn bind_capture_voice(
                 let app = window.app_handle().clone();
                 drop(sessions);
                 let destination = destination.map(str::to_owned);
-                let origin = pet_origin.clone();
+                let context_at_press = pet_context.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(target) = destination {
                         let weak = Arc::downgrade(&core);
                         let state = Arc::downgrade(app.state::<Arc<super::AppCore>>().inner());
                         let guard = Arc::new(move || {
-                            let (viewer, context) = origin.as_ref().ok_or("请先打开桌宠的 Bumi 视频，再说出目的地。")?;
-                            if viewer.upgrade().is_none() || !state.upgrade().is_some_and(|s| s.pet.snapshot()["context"].as_str() == Some(context.as_str())) {
-                                return Err("录音后桌宠会话或视频已切换，请重新说出目的地。".into());
+                            let context = context_at_press.as_deref().ok_or("桌宠对话已切换。")?;
+                            if !state.upgrade().is_some_and(|s| s.pet.snapshot()["context"].as_str() == Some(context)) {
+                                return Err("录音后桌宠会话已切换，请重新说出目的地。".into());
                             }
                             let core = weak.upgrade().ok_or(EXPIRED_VOICE)?;
                             token.verify(&core, &link)

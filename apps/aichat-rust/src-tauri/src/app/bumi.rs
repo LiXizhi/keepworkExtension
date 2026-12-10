@@ -716,8 +716,9 @@ pub(super) async fn pet_route(
         if forward_step && !stop {
             let control = Arc::clone(control.inner());
             let app = app.clone();
+            let context = context.ok_or("桌宠对话已切换。")?.to_owned();
             return tauri::async_runtime::spawn(async move {
-                classroom::pet_forward_step(&app, &control).await
+                classroom::pet_forward_step(&app, &control, &context).await
             }).await.map_err(|error| error.to_string())?;
         }
         if !stop {

@@ -48,8 +48,6 @@ enum Viewer {
 struct Subscription {
     id: Option<String>,
     frames: Channel<RobotCameraMessage>,
-    // Native identity changes even if a reopened webview reuses its stream id.
-    lifetime: Arc<()>,
 }
 
 struct ActiveSession {
@@ -60,16 +58,12 @@ struct ActiveSession {
 }
 
 impl RobotCamera {
-    #[cfg(any(target_os = "macos", windows, test))]
-    pub(super) fn pet_subscription(&self) -> Option<(&str, std::sync::Weak<()>)> {
-        let connection = self.pet_connection()?;
-        let viewer = self.active.as_ref()?.viewers.get(&Viewer::Pet)?;
-        Some((connection, Arc::downgrade(&viewer.lifetime)))
-    }
-    pub(super) fn pet_connection(&self) -> Option<&str> {
-        let active = self.active.as_ref()?;
-        (!*active.stop.borrow() && active.viewers.contains_key(&Viewer::Pet))
-            .then_some(active.connection.as_str())
+    pub(super) fn control_connected(&self, connection: &str) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active.connection == connection
+                && !*active.stop.borrow()
+                && active.viewers.contains_key(&Viewer::Control)
+        })
     }
 
     fn stop_viewer(&mut self, viewer: Viewer, id: Option<&str>) {
@@ -385,7 +379,7 @@ pub(in crate::app) async fn bumi_robot_camera(
                 let mut camera = control.robot_camera.lock().unwrap();
                 if let Some(active) = &mut camera.active {
                     if active.connection == link.id && !*active.stop.borrow() {
-                        active.viewers.insert(viewer, Subscription { id, frames, lifetime: Arc::new(()) });
+                        active.viewers.insert(viewer, Subscription { id, frames });
                         return Ok("udp-image");
                     }
                     active.stop.send_replace(true);
@@ -397,7 +391,7 @@ pub(in crate::app) async fn bumi_robot_camera(
                     let (stop, cancelled) = watch::channel(false);
                     camera.active = Some(ActiveSession {
                         connection: link.id,
-                        viewers: HashMap::from([(viewer, Subscription { id, frames, lifetime: Arc::new(()) })]),
+                        viewers: HashMap::from([(viewer, Subscription { id, frames })]),
                         stop,
                         finished,
                     });
@@ -462,7 +456,6 @@ mod tests {
         let pet_frames = Arc::new(Mutex::new(0));
         let console_frames = Arc::new(Mutex::new(0));
         let subscription = |id: &str, received: Arc<Mutex<usize>>| Subscription {
-            lifetime: Arc::new(()),
             id: Some(id.into()),
             frames: Channel::new(move |_| {
                 *received.lock().unwrap() += 1;
@@ -491,20 +484,15 @@ mod tests {
         };
         camera.stop_viewer(Viewer::Control, Some("previous-console"));
         assert!(camera.publish(frame.clone()).is_ok());
+        assert!(camera.control_connected("robot"));
+        assert!(!camera.control_connected("old-robot"));
         camera.stop_control();
+        assert!(!camera.control_connected("robot"));
         assert!(!*cancelled.borrow());
         assert!(camera.publish(frame.clone()).is_ok());
         assert_eq!(*pet_frames.lock().unwrap(), 2);
         assert_eq!(*console_frames.lock().unwrap(), 1);
-        let (_, previous) = camera.pet_subscription().unwrap();
-        camera.active.as_mut().unwrap().viewers.insert(
-            Viewer::Pet, subscription("pet", Arc::clone(&pet_frames)),
-        );
-        let (_, replacement) = camera.pet_subscription().unwrap();
-        assert!(!replacement.ptr_eq(&previous));
-        assert!(previous.upgrade().is_none(), "reopening the same camera invalidates the prior navigation grant");
         camera.stop_viewer(Viewer::Pet, Some("pet"));
-        assert!(camera.pet_subscription().is_none());
         assert!(*cancelled.borrow());
         assert!(camera.publish(frame).is_err());
     }

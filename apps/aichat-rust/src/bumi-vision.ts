@@ -424,8 +424,8 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   if (!toggleBtn || !video || !overlay || !statusEl) {
     return {
       stop: (_reason?: string) => {},
-      openExternalCamera: async (_deviceId: string) => {},
-      releaseRobotCamera: () => {},
+      openExternalCamera: async (_deviceId: string, _owner?: symbol) => {},
+      releaseRobotCamera: (_owner: symbol) => {},
       isActive: () => false,
       isReady: () => false,
       externalCameraReady: (_deviceId: string) => false,
@@ -485,6 +485,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   let robotCameraLabel = "";
   let boxSerial = 0;
   let boxSession = 0;
+  let routeCameraOwner: symbol | undefined;
   let boxSize = "";
   let deviceListGeneration = 0;
   const boxWaiters = new Set<() => void>();
@@ -989,6 +990,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   function stop(reason = "摄像头已关闭。") {
     pendingStart = null;
     boxSession++;
+    routeCameraOwner = undefined;
     classroom?.release(reason);
     calibratedStream = null;
     window.clearInterval(timer);
@@ -1384,16 +1386,17 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   hostWindow.__keepworkRobotCameraNotify = applyRobotCamera;
   applyRobotCamera(hostWindow.__keepworkRobotCamera?.current?.() ?? null);
 
-  async function openExternalCamera(deviceId: string) {
+  async function openExternalCamera(deviceId: string, owner?: symbol) {
     // Local camera enumeration may wait indefinitely for a visible document.
     // A pet route already owns a specific Wi-Fi camera.
-    if (deviceId === ROBOT_CAMERA_ID && bridge.petRouteActive?.()) {
-      if (!robotCameraLabel) throw new Error("请先通过 Wi-Fi 连接 Bumi 机器人并打开桌宠视频。");
+    if (deviceId === ROBOT_CAMERA_ID && owner) {
+      if (!robotCameraLabel) throw new Error("请先通过 Wi-Fi 连接 Bumi 机器人。");
       if (activeExternalCameraId === deviceId && (stream || pendingStart)) return;
       if (stream || pendingStart) stop("正在切换到 Bumi 内置摄像头…");
       if (deviceSelect) deviceSelect.value = deviceId;
       const attempt = Symbol();
       pendingStart = attempt;
+      routeCameraOwner = owner;
       await startRobotCamera(attempt);
       return;
     }
@@ -1413,7 +1416,9 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   syncUi();
   setStatus("摄像头尚未开启。");
 
-  const releaseRobotCamera = () => { if (activeExternalCameraId === ROBOT_CAMERA_ID) stop(); };
+  const releaseRobotCamera = (owner: symbol) => {
+    if (routeCameraOwner === owner) stop();
+  };
   return { stop, openExternalCamera, releaseRobotCamera, clearSnapshot, resetTracking, refreshTarget, acquireClassroomCamera, inspectTarget, readConfidenceThreshold, syncConfidenceField, syncSearchView,
     syncWalkContinue, walkContinueEnabled, syncRoutePlan, routePlanEnabled,
     externalCameraReady: (deviceId: string) => activeExternalCameraId === deviceId && cameraOpen(),

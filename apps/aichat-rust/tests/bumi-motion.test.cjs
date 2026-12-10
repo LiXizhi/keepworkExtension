@@ -3408,10 +3408,10 @@ test("a pet stop discards a late plan from the built-in camera", async t => {
 
 const petRouteId = "14da60ca-4edc-46d1-ba2d-5148bf9c6b72";
 
-async function hiddenPetRoute(t, pulseDirections, snapshot = {}, options = {}) {
+async function hiddenPetRoute(t, pulseDirections, snapshot = {}, options = {}, manualCamera = false) {
   const acknowledged = new Set();
   const ui = await renderer(t, {
-    hiddenAtStart: true,
+    hiddenAtStart: !manualCamera,
     initial: {
       ...executableRouteCapabilities, sceneVisionVersion: 1, visionVersion: 2, connectionId: "test-link",
       transport: "wifi", walkMode: true, locomotionMode: "walk", status: 2, gaitConfirmed: true, ...snapshot,
@@ -3427,18 +3427,26 @@ async function hiddenPetRoute(t, pulseDirections, snapshot = {}, options = {}) {
   });
   const camera = { label: "Bumi 内置摄像头" };
   let frame;
+  let opens = 0;
+  let closes = 0;
   ui.window.__keepworkRobotCamera = {
     current: () => camera,
     async open(onFrame) {
+      opens++;
       frame = onFrame;
       if (!options.delayedCamera) onFrame("initial-robot-frame");
-      return () => {};
+      return () => { closes++; };
     },
   };
   ui.window.__keepworkRobotCameraNotify(camera);
   await settle();
+  if (manualCamera) {
+    ui.document.getElementById("vision-device").value = "bumi-robot";
+    await click(ui, "vision-toggle");
+  }
   return {
     ...ui,
+    cameraCalls: () => ({ opens, closes }),
     send(overrides = {}) {
       ui.window.fire("bumi:pet-route", { detail: { target: "灭火器", connection: "test-link", petRouteId, ...overrides } });
     },
@@ -3479,7 +3487,27 @@ test("a hidden pet destination route takes a new robot frame and dispatches its 
   const statuses = ui.requests("petRouteStatus").filter(req => req.petRouteId === petRouteId);
   assert.ok(statuses.some(req => !req.done && req.message));
   assert.equal(statuses.at(-1).done, true);
+  assert.deepEqual(ui.cameraCalls(), { opens: 1, closes: 1 });
   assert.ok(ui.document.hidden && !ui.document.hasFocus());
+});
+
+test("pet navigation reuses a user-opened robot camera and leaves it running", async t => {
+  const ui = await hiddenPetRoute(t, () => pulsePlan({ direction: "forward", count: 1 }), {}, {
+    mediaDevices: { enumerateDevices: async () => [] },
+  }, true);
+  assert.deepEqual(ui.cameraCalls(), { opens: 1, closes: 0 });
+  ui.send();
+  await ui.advance(200);
+  ui.document.hidden = true;
+  ui.document.fire("visibilitychange");
+  ui.freshFrame();
+  await ui.advance(4000);
+  assert.equal(ui.requests("locateVision").length, 1);
+  assert.equal(ui.requests("classroomStep").length, 1);
+  assert.equal(ui.requests("petRouteStatus").at(-1).done, true);
+  assert.deepEqual(ui.cameraCalls(), { opens: 1, closes: 0 });
+  await click(ui, "vision-toggle");
+  assert.deepEqual(ui.cameraCalls(), { opens: 1, closes: 1 });
 });
 
 for (const interruption of ["pet stop", "robot disconnect", "camera loss"]) {
