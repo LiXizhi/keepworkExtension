@@ -531,6 +531,8 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     scene_walk_path_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    walk_path_reference_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     automatic_walk_clearance_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     walk_floor_scale_version: Option<u8>,
@@ -548,6 +550,8 @@ pub(super) struct Snapshot {
     single_frame_directions_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     single_frame_pulse_directions_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    single_frame_forward_count_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scene_spoken_choice: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -631,6 +635,7 @@ impl Snapshot {
             scene_vision_version: Some(1),
             scene_confidence_version: Some(1),
             scene_walk_path_version: Some(1),
+            walk_path_reference_version: Some(1),
             automatic_walk_clearance_version: Some(1),
             walk_floor_scale_version: Some(1),
             scene_inspection_version: Some(1),
@@ -640,6 +645,7 @@ impl Snapshot {
             single_frame_estimated_step_version: Some(1),
             single_frame_directions_version: Some(1),
             single_frame_pulse_directions_version: Some(1),
+            single_frame_forward_count_version: Some(1),
             scene_spoken_choice: Some(true),
             classroom_pulse_version: Some(1),
             teach_version: Some(1),
@@ -703,6 +709,7 @@ pub(super) async fn pet_route(
     app: &AppHandle,
     target: Option<&str>,
     forward_step: bool,
+    forward_steps: Option<u64>,
     stop: bool,
     context: Option<&str>,
 ) -> Result<(), String> {
@@ -722,12 +729,12 @@ pub(super) async fn pet_route(
             }).await.map_err(|error| error.to_string())?;
         }
         if !stop {
-            return pet_route::handoff(app, target.unwrap_or_default(), context.ok_or("桌宠对话已切换。")?).await;
+            return pet_route::handoff(app, target, forward_steps, context.ok_or("桌宠对话已切换。")?).await;
         }
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     if !stop {
-        let _ = (target, forward_step, context);
+        let _ = (target, forward_step, forward_steps, context);
         return Err(UNSUPPORTED.into());
     }
     let window = app.get_webview_window(LABEL).ok_or("Bumi 控制窗口尚未就绪。")?;
@@ -1284,6 +1291,7 @@ pub(super) async fn bumi_control(
                 scene_vision_version: None,
                 scene_confidence_version: None,
                 scene_walk_path_version: None,
+                walk_path_reference_version: None,
                 automatic_walk_clearance_version: None,
                 walk_floor_scale_version: None,
                 scene_inspection_version: None,
@@ -1293,6 +1301,7 @@ pub(super) async fn bumi_control(
                 single_frame_estimated_step_version: None,
                 single_frame_directions_version: None,
                 single_frame_pulse_directions_version: None,
+                single_frame_forward_count_version: None,
                 scene_spoken_choice: None,
                 classroom_pulse_version: None,
                 teach_version: None,

@@ -639,7 +639,10 @@ pub fn run() {
             }
             #[cfg(target_os = "windows")]
             {
-                main_builder = main_builder.decorations(false)
+                // Keep WebView2's HTML drag events and File objects for the chat composer.
+                main_builder = main_builder
+                    .disable_drag_drop_handler()
+                    .decorations(false)
                     .icon(Image::from_bytes(include_bytes!("../../icons/titlebar-k.png"))?)?;
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]

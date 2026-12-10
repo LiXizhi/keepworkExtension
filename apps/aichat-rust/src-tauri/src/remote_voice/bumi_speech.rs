@@ -145,8 +145,21 @@ pub(crate) fn addressed_destination(text: &str) -> Option<&str> {
     Some(target)
 }
 
+pub(crate) fn addressed_forward_steps(text: &str) -> Option<u64> {
+    let phrase = imperative(without_address(text)?);
+    let amount = ["向前走", "往前走", "向前", "往前", "前进"].iter()
+        .find_map(|prefix| phrase.strip_prefix(prefix))?
+        .strip_suffix('步')?;
+    let count = match amount {
+        "二" | "两" => 2, "三" | "散" => 3, "四" => 4, "五" => 5,
+        "六" => 6, "七" => 7, "八" => 8, "九" => 9, "十" => 10,
+        value => value.parse().ok()?,
+    };
+    (2..=10).contains(&count).then_some(count)
+}
+
 pub(crate) fn needs_motion_feedback(text: &str) -> bool {
-    is_addressed_forward_step(text) || addressed_destination(text).is_some()
+    is_addressed_forward_step(text) || addressed_forward_steps(text).is_some() || addressed_destination(text).is_some()
 }
 
 #[cfg(test)]

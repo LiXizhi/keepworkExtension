@@ -3510,6 +3510,26 @@ test("pet navigation reuses a user-opened robot camera and leaves it running", a
   assert.deepEqual(ui.cameraCalls(), { opens: 1, closes: 1 });
 });
 
+for (const reply of ["clear", "blocked", "wrong count", "turn"]) {
+  test(`a hidden pet forward count uses one photo and handles a ${reply} plan`, async t => {
+    const ui = await hiddenPetRoute(t, () => reply === "blocked"
+      ? { directions: [], directionSteps: [], pulseDirections: [], reason: "通路中有椅腿" }
+      : pulsePlan({ direction: reply === "turn" ? "left" : "forward", count: reply === "wrong count" ? 2 : 3 }),
+    { singleFrameForwardCountVersion: 1 });
+    ui.send({ target: undefined, forwardSteps: 3 });
+    await ui.advance(200);
+    ui.freshFrame();
+    await ui.advance(6000);
+    const frames = ui.requests("locateVision");
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].searchView, "dominant");
+    assert.equal(frames[0].inspection.forwardSteps, 3);
+    assert.deepEqual(ui.requests("classroomStep").map(({ action, sequence }) => [action, sequence]),
+      reply === "clear" ? [["forward", 1], ["forward", 2], ["forward", 3]] : []);
+    assert.equal(ui.requests("petRouteStatus").at(-1).done, true);
+  });
+}
+
 for (const interruption of ["pet stop", "robot disconnect", "camera loss"]) {
   test(`a hidden pet destination route discards the late plan after ${interruption}`, async t => {
     let resolvePlan;

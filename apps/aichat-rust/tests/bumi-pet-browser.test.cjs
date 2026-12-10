@@ -115,6 +115,7 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
     }
     await sendRobotCommand("小布米，走到灭火器的旁边", { target: "灭火器" });
     await sendRobotCommand("小布米，向前走一步。", { forwardStep: true });
+    await sendRobotCommand("小布米，向前走三步。", { forwardSteps: 3 });
     await sendRobotCommand("小布米，停下来", { stop: true });
     assert.equal(await toggle.getAttribute("aria-pressed"), "false");
     assert.equal(await preview.isVisible(), false);
@@ -163,6 +164,7 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
     assert.equal(await picture.evaluate(img => img.naturalWidth), 64);
     assert.equal(await page.evaluate(() => window.cameraCalls.length), 1);
     await sendRobotCommand("小布米，走到灭火器的旁边", { target: "灭火器" });
+    await sendRobotCommand("小布米向前走三步。", { forwardSteps: 3 });
     const routeStop = page.getByRole("button", { name: "停止导航" });
     const routeStatus = (petRouteId, message, done) => page.evaluate(detail =>
       window.dispatchEvent(new CustomEvent("aichat:bumi-route-status", { detail, cancelable: true })),

@@ -138,6 +138,7 @@ interface RouteContext {
   cache: ReturnType<typeof createRoutePreviewCache>;
   link: string;
   spokenInstruction?: string;
+  forwardSteps?: number;
   petRoute?: boolean;
 }
 interface PreviewContext extends RouteContext {
@@ -181,13 +182,14 @@ function readPulsePlan(reply?: PulseReply, estimated = false): PulsePlan {
 }
 
 const isForwardView = (camera: ClassroomCamera) => camera.source === "forward" || readSearchView() === "dominant";
-async function photographDirections(camera: ClassroomCamera, target: string, forwardView: boolean, spokenInstruction?: string): Promise<PulsePhoto> {
+async function photographDirections(camera: ClassroomCamera, target: string, forwardView: boolean, options?: Pick<RouteContext, "spokenInstruction" | "forwardSteps">): Promise<PulsePhoto> {
   const { imageDataUrl, capturedAt } = await runWorkspaceCmd({ cmd: "takeCameraScreenshot" }, { camera });
   if (!camera.isCurrent()) throw new Error("本次规划已取消。");
   const { visionPose } = await invoke<{ visionPose?: PulseReply }>("bumi_control", {
     request: { operation: "locateVision", imageDataUrl,
       inspection: {
-        ...(spokenInstruction === undefined ? { target } : { spokenInstruction }),
+        ...(options?.forwardSteps !== undefined ? { forwardSteps: options.forwardSteps }
+          : options?.spokenInstruction !== undefined ? { spokenInstruction: options.spokenInstruction } : { target }),
         directionsOnly: true, pulseDirections: true, calibratedFloor: false,
       },
       ...(forwardView ? { searchView: "dominant" } : {}),
@@ -195,7 +197,7 @@ async function photographDirections(camera: ClassroomCamera, target: string, for
   });
   if (!camera.isCurrent() || isForwardView(camera) !== forwardView) throw new Error("摄像头或寻找视角已变化。");
   camera.showInputFrame(imageDataUrl, capturedAt);
-  return { plan: readPulsePlan(visionPose, spokenInstruction !== undefined), capturedAt, imageDataUrl };
+  return { plan: readPulsePlan(visionPose, options?.spokenInstruction !== undefined || options?.forwardSteps !== undefined), capturedAt, imageDataUrl };
 }
 
 export async function planDirections(camera: ClassroomCamera, target: string, context?: PreviewContext): Promise<string> {
@@ -217,18 +219,22 @@ export async function executeSingleFrameRoute(current: () => ClassroomFrameSourc
   if (!camera) throw new Error("请先开启摄像头。");
   const forwardView = isForwardView(camera);
   let photo: PulsePhoto | undefined;
-  if (context.spokenInstruction === undefined) photo = context.cache.take(target, context.link, profile, forwardView);
+  if (context.spokenInstruction === undefined && context.forwardSteps === undefined) photo = context.cache.take(target, context.link, profile, forwardView);
   else context.cache.clear();
   if (photo) {
     camera.showInputFrame(photo.imageDataUrl, photo.capturedAt);
   } else {
     say("正在用当前照片规划走法…");
-    photo = await photographDirections(camera, target, forwardView, context.spokenInstruction);
+    photo = await photographDirections(camera, target, forwardView, context);
   }
   current();
   const { plan, capturedAt } = photo;
   if (!usableMotionFrame(capturedAt, Date.now())) throw new Error("单图走法已过期，请重新规划。");
   if (plan.noRoute) throw new Error(plan.summary);
+  if (context.forwardSteps !== undefined && (plan.segments.length !== 1
+      || plan.segments[0].direction !== "forward" || plan.segments[0].count !== context.forwardSteps)) {
+    throw new Error("单图规划未确认完整的直行步数，本次行走已取消。");
+  }
   if (!plan.segments.length) return context.spokenInstruction === undefined
     ? "单图估计已在目标旁。" : "按单图估算，当前位置已接近停靠位置。";
   const total = plan.segments.reduce((sum, part) => sum + part.count, 0);

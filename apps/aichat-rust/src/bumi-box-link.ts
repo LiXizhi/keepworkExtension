@@ -443,13 +443,13 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
     busy = "bleProvision";
     update("正在通过蓝牙发送 Wi-Fi 设置，并等待盒子确认联网…");
     const request: Request = { operation: "bleProvision", deviceId: target.id, ssid: bleSsid.value, password: blePassword.value };
-    blePassword.value = "";
-    reusedWifiSsid = "";
     try {
       await boxLink<null>(request);
       if (current !== generation) return;
       ble.open = false;
       bleSsid.value = "";
+      blePassword.value = "";
+      reusedWifiSsid = "";
       bleWifiEdited = false;
       showBleDevices([]);
       showDevices([]);

@@ -86,6 +86,7 @@ struct InspectionQuery {
     target: String,
     #[serde(default)]
     spoken_instruction: Option<String>,
+    forward_steps: Option<u8>,
     calibrated_floor: bool,
     #[serde(default)]
     directions_only: bool,
@@ -194,6 +195,7 @@ struct WalkPathQuery {
     /// Ground point marked on the previous dominant-view frame, in normalized image coordinates.
     #[serde(default)]
     prior_anchor: Option<FloorPoint>,
+    prior_image_data_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -278,6 +280,14 @@ impl LocateInput {
 
     fn validate(&self) -> Result<(), String> {
         validate_image_data_url(&self.image_data_url)?;
+        if let Some(walk) = &self.walk_path {
+            if let Some(reference) = &walk.prior_image_data_url {
+                if !self.is_dominant() || walk.prior_anchor.is_none() {
+                    return Err("对照画面需要主导视角和上一帧地面参照点。".into());
+                }
+                validate_image_data_url(reference)?;
+            }
+        }
         if !matches!(self.grid_size, 5 | 10) {
             return Err("场地网格只支持 5×5 或 10×10。".into());
         }
@@ -303,6 +313,13 @@ impl LocateInput {
             return Err("单图点动需要同时请求走法。".into());
         }
         if let Some(query) = &self.inspection {
+            if let Some(count) = query.forward_steps {
+                if !(2..=10).contains(&count) || !query.pulse_directions || !self.is_dominant()
+                    || !query.target.is_empty() || query.spoken_instruction.is_some()
+                {
+                    return Err("单图定步数需要机载前摄和 2 到 10 个直行点动。".into());
+                }
+            }
             if let Some(instruction) = &query.spoken_instruction {
                 if !query.pulse_directions
                     || !query.target.is_empty()
@@ -426,7 +443,7 @@ impl LocateInput {
             .as_ref()
             .or(self.single_frame_route.as_ref().map(|query| &query.target))
             .or(self.target_name.as_ref())
-            .or(self.inspection.as_ref().filter(|query| query.spoken_instruction.is_none()).map(|query| &query.target))
+            .or(self.inspection.as_ref().filter(|query| query.spoken_instruction.is_none() && query.forward_steps.is_none()).map(|query| &query.target))
         {
             if name.trim().is_empty()
                 || name.chars().count() > 80
@@ -479,6 +496,9 @@ fn dominant_prompt(input: &LocateInput) -> Option<String> {
                 "headingPoint 是从 robot 朝画面下方、沿即将后退方向的另一个地面点",
             ),
         };
+        let comparison = if walk.prior_image_data_url.is_some() {
+            "第一张是上一帧，第二张是当前帧。先在第一张找坐标所指的地面特征，再在第二张定位同一物理点。只用第二张判断当前通路和输出坐标。"
+        } else { "" };
         let prior = match &walk.prior_anchor {
             Some(point) => format!(
                 "上一帧地面参照点为 {{\"x\":{:.3},\"y\":{:.3}}}。robot 必须还是这个点；认不出就给 null，不要改标别的点。",
@@ -488,7 +508,7 @@ fn dominant_prompt(input: &LocateInput) -> Option<String> {
                 .into(),
         };
         return Some(format!(
-            "{intro}{prior}{toward}，与 robot 要能分开。检查机身{direction}，地面参照点只用于核对位移，通路从机身处起算。{clearance}clearConfidence 为 0 到 1。robot 与 headingPoint 用 {{\"x\":0到1,\"y\":0到1,\"confidence\":0到1}}。用 JSON 返回 robot、headingPoint、clear、clearConfidence、reason 及上述测距和定位字段。",
+            "{intro}{comparison}{prior}{toward}，与 robot 要能分开。检查机身{direction}，地面参照点只用于核对位移，通路从机身处起算。{clearance}clearConfidence 为 0 到 1。robot 与 headingPoint 用 {{\"x\":0到1,\"y\":0到1,\"confidence\":0到1}}。用 JSON 返回 robot、headingPoint、clear、clearConfidence、reason 及上述测距和定位字段。",
             intro = intro,
             prior = prior,
             toward = toward,
@@ -1032,25 +1052,28 @@ fn parse_walk_path_view(
             floor_size_m: None,
             step_m: (!needs_distance).then_some(0.15),
             prior_anchor: None,
+            prior_image_data_url: None,
         },
     )
 }
 
 async fn request_frame_markers(
     image: &str,
+    reference: Option<&str>,
     prompt: &str,
     token: &str,
     url: &str,
     timeout: Duration,
     max_tokens: usize,
 ) -> Result<(String, ResponseTiming), String> {
+    let mut content = vec![serde_json::json!({ "type": "text", "text": prompt })];
+    for frame in reference.into_iter().chain(std::iter::once(image)) {
+        content.push(serde_json::json!({ "type": "image_url", "image_url": { "url": frame } }));
+    }
     let body = serde_json::json!({
         "model": "keepwork-pro", "stream": true, "reasoning": false,
         "max_tokens": max_tokens,
-        "messages": [{ "role": "user", "content": [
-            { "type": "text", "text": prompt },
-            { "type": "image_url", "image_url": { "url": image } }
-        ] }]
+        "messages": [{ "role": "user", "content": content }]
     });
     request_model(token, url, &body, timeout, "视觉定位").await
 }
@@ -1067,6 +1090,7 @@ async fn request_pose(input: LocateInput, token: &str, url: &str) -> Result<Visi
     };
     let (text, timing) = request_frame_markers(
         &input.image_data_url,
+        input.walk_path.as_ref().and_then(|walk| walk.prior_image_data_url.as_deref()),
         &build_prompt(&input),
         token,
         url,
@@ -1088,7 +1112,9 @@ async fn request_pose(input: LocateInput, token: &str, url: &str) -> Result<Visi
         parse_walk_path(&text, input.is_dominant(), walk)
     } else if let Some(query) = &input.inspection {
         if query.pulse_directions {
-            if query.spoken_instruction.is_some() {
+            if let Some(count) = query.forward_steps {
+                directions::parse_forward_pulses(&text, count)
+            } else if query.spoken_instruction.is_some() {
                 directions::parse_spoken_pulses(&text)
             } else {
                 directions::parse_pulses(&text)

@@ -19,6 +19,7 @@ interface ClassroomCameraSource {
 export interface ClassroomFrameSource extends ClassroomCameraSource {
   calibration: EmbodiedCalibration;
   automaticWalkClearance: boolean;
+  walkPathReference: boolean;
   walkFloorScale: boolean;
   supportsSearchView: boolean;
   frames: number;
@@ -252,7 +253,7 @@ interface WalkPath extends WalkPose {
   issueKind?: WalkIssueMarker["kind"] | "uncertain";
   issuePoint?: WalkIssueMarker["point"];
 }
-interface WalkFrame extends WalkPath { capturedAt: number; frameId: number }
+interface WalkFrame extends WalkPath { capturedAt: number; frameId: number; referenceImage?: string }
 
 export async function observeWalkPath(current: () => ClassroomFrameSource, direction: CountedWalk["direction"],
   previous?: WalkFrame, needsAnotherStep = true): Promise<WalkFrame> {
@@ -285,6 +286,8 @@ export async function observeWalkPath(current: () => ClassroomFrameSource, direc
           direction, ...(stepM !== undefined ? { stepM } : {}), calibratedFloor: dominant ? false : camera.calibrated,
           ...(floorSizeM ? { floorSizeM } : {}),
           ...(dominant && previous ? { priorAnchor: { x: previous.robot.x, y: previous.robot.y } } : {}),
+          ...(dominant && run.walkPathReference && previous?.referenceImage
+            ? { priorImageDataUrl: previous.referenceImage } : {}),
         },
         ...(dominant ? { searchView: "dominant" } : {}),
       } });
@@ -308,7 +311,8 @@ export async function observeWalkPath(current: () => ClassroomFrameSource, direc
     current();
     if (dominant) camera.showInputFrame(imageDataUrl, capturedAt);
     else camera.showInspection("", { robot: path.robot, headingPoint: path.headingPoint, capturedAt }, imageDataUrl);
-    return { ...path, capturedAt, frameId: ++run.frames };
+    return { ...path, capturedAt, frameId: ++run.frames,
+      ...(dominant && run.walkPathReference ? { referenceImage: imageDataUrl } : {}) };
   } catch (cause) {
     camera.clearObservation();
     throw cause;

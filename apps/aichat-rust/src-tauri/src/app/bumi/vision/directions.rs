@@ -32,6 +32,11 @@ pub(super) fn prompt(query: &InspectionQuery, dominant: bool) -> String {
     } else {
         "这是固定摄像头画面。小布米是白色圆头、胸前有橙色饰板的双足机器人。按它胸口和脚尖的朝向区分它的左右。"
     };
+    if let Some(count) = query.forward_steps {
+        return format!(
+            "{view}仅用当前照片核对沿机器人当前朝向连续前进 {count} 次点动的整段地面。每次参考约 {NOMINAL_FORWARD_STEP_M} 米。须确认机身宽度、沿途和终点有余量，地面连续可见且没有障碍、台阶或落差。不要转向、绕行或缩短步数。若整段通路可确认，返回 JSON：{{\"status\":\"ready\",\"pathClear\":true,\"segments\":[{{\"direction\":\"forward\",\"count\":{count}}}]}}。否则返回 status 为 unknown、空 segments 和简短中文 reason。"
+        );
+    }
     if let Some(instruction) = &query.spoken_instruction {
         let transcript = serde_json::json!(instruction);
         return format!(
@@ -72,14 +77,18 @@ pub(super) fn prompt(query: &InspectionQuery, dominant: bool) -> String {
 }
 
 pub(super) fn parse_pulses(raw: &str) -> Result<VisionPose, String> {
-    parse_pulse_reply(raw, false)
+    parse_pulse_reply(raw, false, None)
 }
 
 pub(super) fn parse_spoken_pulses(raw: &str) -> Result<VisionPose, String> {
-    parse_pulse_reply(raw, true)
+    parse_pulse_reply(raw, true, None)
 }
 
-fn parse_pulse_reply(raw: &str, spoken: bool) -> Result<VisionPose, String> {
+pub(super) fn parse_forward_pulses(raw: &str, count: u8) -> Result<VisionPose, String> {
+    parse_pulse_reply(raw, false, Some(count))
+}
+
+fn parse_pulse_reply(raw: &str, spoken: bool, forward_steps: Option<u8>) -> Result<VisionPose, String> {
     #[derive(Deserialize, PartialEq)]
     #[serde(rename_all = "lowercase")]
     enum Status {
@@ -113,7 +122,10 @@ fn parse_pulse_reply(raw: &str, spoken: bool) -> Result<VisionPose, String> {
     let reply: Reply = serde_json::from_str(object).map_err(|_| invalid)?;
     let valid_status = match reply.status {
         Status::Ready => {
-            if spoken {
+            if let Some(count) = forward_steps {
+                reply.path_clear && matches!(reply.segments.as_slice(), [part]
+                    if part.direction == Direction::Forward && part.count == count)
+            } else if spoken {
                 reply.explicit_navigation && !reply.segments.is_empty()
             } else {
                 reply.stationary_target == Some(true)
@@ -121,11 +133,11 @@ fn parse_pulse_reply(raw: &str, spoken: bool) -> Result<VisionPose, String> {
                     && reply.segments.last().is_some_and(|s| s.direction == Direction::Forward)
             }
         }
-        Status::Arrived => reply.segments.is_empty()
+        Status::Arrived => forward_steps.is_none() && reply.segments.is_empty()
             && if spoken { reply.explicit_navigation } else { reply.stationary_target == Some(true) },
         Status::Unknown => reply.segments.is_empty(),
     };
-    if !valid_status || (!spoken && reply.stationary_target.is_none())
+    if !valid_status || (!spoken && forward_steps.is_none() && reply.stationary_target.is_none())
         || reply.segments.len() > MAX_DIRECTIONS
     {
         return Err(invalid.into());
@@ -137,7 +149,7 @@ fn parse_pulse_reply(raw: &str, spoken: bool) -> Result<VisionPose, String> {
     for part in reply.segments {
         total += usize::from(part.count);
         let supported = match part.direction {
-            Direction::Forward => spoken || part.distance_m.is_some_and(|m| {
+            Direction::Forward => forward_steps.is_some() || spoken || part.distance_m.is_some_and(|m| {
                 let estimated_steps = (m + 1e-9) / NOMINAL_FORWARD_STEP_M;
                 estimated_steps.floor() == f64::from(part.count)
             }),
@@ -220,6 +232,22 @@ mod tests {
     use super::*;
     use crate::app::bumi::vision::{build_prompt, LocateInput, READ_ONLY_TIMEOUT};
     use serde_json::json;
+
+    #[test]
+    fn counted_forward_plan_requires_clearance_and_exact_count() {
+        let ready = serde_json::json!({
+            "status": "ready", "pathClear": true,
+            "segments": [{"direction": "forward", "count": 3}]
+        });
+        assert!(parse_forward_pulses(&ready.to_string(), 3).is_ok());
+        assert!(parse_forward_pulses(&ready.to_string(), 2).is_err());
+        let mut blocked = ready.clone();
+        blocked["pathClear"] = false.into();
+        assert!(parse_forward_pulses(&blocked.to_string(), 3).is_err());
+        let mut turn = ready;
+        turn["segments"][0]["direction"] = "left".into();
+        assert!(parse_forward_pulses(&turn.to_string(), 3).is_err());
+    }
 
     #[test]
     fn spoken_route_passes_the_whole_transcript_and_asks_for_an_estimate() {

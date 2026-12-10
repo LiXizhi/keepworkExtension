@@ -26,6 +26,7 @@ pub(super) struct Grants {
 pub(super) struct Grant {
     pub(super) id: String,
     context: String,
+    pub(super) forward_steps: Option<u64>,
     link: BumiLink,
     voice: Option<VoiceGuard>,
     revoked: AtomicBool,
@@ -103,29 +104,34 @@ impl Grants {
     }
 }
 
-pub(super) async fn handoff_for_voice(app: &AppHandle, target: &str, voice: VoiceGuard) {
+pub(super) async fn handoff_for_voice(app: &AppHandle, target: Option<&str>, forward_steps: Option<u64>, voice: VoiceGuard) {
     let mut issued = false;
-    if let Err(reason) = dispatch(app, target, None, Some(voice), &mut issued).await {
+    if let Err(reason) = dispatch(app, target, forward_steps, None, Some(voice), &mut issued).await {
         if !issued {
             remote_feedback::pet_route_status(app, "", &reason, true);
         }
     }
 }
 
-pub(super) async fn handoff(app: &AppHandle, target: &str, context: &str) -> Result<(), String> {
+pub(super) async fn handoff(app: &AppHandle, target: Option<&str>, forward_steps: Option<u64>, context: &str) -> Result<(), String> {
     let mut issued = false;
-    dispatch(app, target, Some(context), None, &mut issued).await
+    dispatch(app, target, forward_steps, Some(context), None, &mut issued).await
 }
 
 async fn dispatch(
     app: &AppHandle,
-    target: &str,
+    target: Option<&str>,
+    forward_steps: Option<u64>,
     expected_context: Option<&str>,
     voice: Option<VoiceGuard>,
     issued: &mut bool,
 ) -> Result<(), String> {
-    let target = target.trim();
-    if target.is_empty() || target.chars().count() > 64 || target.chars().any(char::is_control) {
+    let target = target.map(str::trim);
+    if !match (target, forward_steps) {
+        (Some(target), None) => !target.is_empty() && target.chars().count() <= 64 && !target.chars().any(char::is_control),
+        (None, Some(count)) => (2..=10).contains(&count),
+        _ => false,
+    } {
         return Err("请输入明确的 Bumi 导航目标。".into());
     }
     let core = app.state::<Arc<Control>>().inner().clone();
@@ -148,6 +154,7 @@ async fn dispatch(
         id: uuid::Uuid::new_v4().to_string(),
         link,
         context,
+        forward_steps,
         voice,
         revoked: AtomicBool::new(false),
         until: Instant::now() + ROUTE_LIFETIME,
@@ -163,7 +170,7 @@ async fn dispatch(
         *issued = true;
     }
     remote_feedback::pet_route_status(app, &grant.id, "正在准备 Bumi 机载摄像头…", false);
-    let detail = serde_json::json!({ "target": target, "connection": grant.link.id, "petRouteId": grant.id });
+    let detail = serde_json::json!({ "target": target, "forwardSteps": forward_steps, "connection": grant.link.id, "petRouteId": grant.id });
     let dispatched = window.eval(format!(
         "window.dispatchEvent(new CustomEvent('bumi:pet-route', {{detail: {detail}}}))"
     ));

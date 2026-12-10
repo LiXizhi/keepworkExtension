@@ -64,6 +64,7 @@ export interface Snapshot {
   guidedMotionVersion?: number;
   sceneWalkPathVersion?: number;
   automaticWalkClearanceVersion?: number;
+  walkPathReferenceVersion?: number;
   walkFloorScaleVersion?: number;
   walkIntentVersion?: number;
   sceneVisionVersion?: number;
@@ -75,6 +76,7 @@ export interface Snapshot {
   singleFrameRouteVersion?: number;
   singleFrameEstimatedStepVersion?: number;
   singleFramePulseDirectionsVersion?: number;
+  singleFrameForwardCountVersion?: number;
   classroomPulseVersion?: number;
   sceneSpokenChoice?: boolean;
   teachVersion?: number;

@@ -25,7 +25,7 @@ pub(in super::super) async fn locate_classroom_robot(
         _ = lifetime.changed() => Err("虚拟教室已关闭。".into()),
         result = async {
             let token = current_login(app).await?;
-            let (text, _) = request_frame_markers(image, PROMPT, &token, CHAT_URL, READ_ONLY_TIMEOUT, 256).await?;
+            let (text, _) = request_frame_markers(image, None, PROMPT, &token, CHAT_URL, READ_ONLY_TIMEOUT, 256).await?;
             Ok(inspection_markers(&read_markers_json(&text)?))
         } => result,
     }

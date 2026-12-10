@@ -1,14 +1,16 @@
-import { parseEmbodiedTask, type EmbodiedTask } from "./bumi-embodied";
+import { parseEmbodiedTask, type CountedWalk, type EmbodiedTask } from "./bumi-embodied";
 import { commandSentence, isStopCommand, parseSpokenSteps } from "./bumi-voice-commands";
 
-type PetRoute = { target: string } | { forwardStep: true } | { stop: true };
+type PetRoute = { target: string } | { forwardStep: true } | { stop: true } | { forwardSteps: number };
 
 export function parsePetBumiRoute(raw: string): PetRoute | undefined {
   if (raw.length > 120 || /[\r\n]/u.test(raw)) return;
   const sentence = /^(?:请\s*)?(?:小布米|布米|Bumi)[，,\s]*(.+)$/iu.exec(raw.trim())?.[1];
   if (!sentence) return;
   if (isStopCommand(sentence.trim().replace(/[。！!.]+$/u, ""))) return { stop: true };
-  if (parseSpokenSteps(commandSentence(sentence)).step === "forward") return { forwardStep: true };
+  const { step, walk } = parseSpokenSteps(commandSentence(sentence));
+  if (step === "forward") return { forwardStep: true };
+  if (walk?.direction === "forward") return { forwardSteps: walk.count };
   if (!/^(?:走到|走去|前往).+(?:旁边|身旁|旁|附近)[。！!.]*$/u.test(sentence)) return;
   const task = parseEmbodiedTask(sentence);
   if (task?.mode === "approach" && !task.gesture && task.standOffM === undefined) {
@@ -30,7 +32,7 @@ interface PetRouteControls {
   openCamera(owner?: symbol): Promise<void>;
   releaseCamera(owner: symbol): void;
   cameraReady(): boolean;
-  start(task: EmbodiedTask, connection: string, owner?: PetNavigation): Promise<void>;
+  start(task: EmbodiedTask | CountedWalk, connection: string, owner?: PetNavigation): Promise<void>;
   stop(id?: string): void;
   note(message: string): void;
   acknowledge(id: string): Promise<unknown>;
@@ -47,7 +49,7 @@ export function bindPetBumiRoute(controls: PetRouteControls) {
   };
   window.addEventListener("pagehide", () => cancel("控制页面已关闭。"));
   window.addEventListener("bumi:pet-route", async event => {
-    const detail = (event as CustomEvent<{ target?: string; connection?: string; stop?: boolean; petRouteId?: string }>).detail;
+    const detail = (event as CustomEvent<{ target?: string; connection?: string; stop?: boolean; petRouteId?: string; forwardSteps?: number }>).detail;
     if (!detail) return;
     const { target, connection, petRouteId: id } = detail;
     if (detail.stop === true) {
@@ -55,7 +57,12 @@ export function bindPetBumiRoute(controls: PetRouteControls) {
       if (!id || id === active?.id) controls.stop(id);
       return;
     }
-    if (!target || !connection) return;
+    if (!connection) return;
+    const count = detail.forwardSteps ?? 0;
+    const task = target && !count ? { mode: "approach" as const, target }
+      : id && Number.isInteger(count) && count >= 2 && count <= 10
+        ? { direction: "forward" as const, count } : undefined;
+    if (!task) return;
     if (id) {
       // Native binds this one-use grant to the conversation and original robot.
       if (acknowledging.has(id) || active?.id === id) return;
@@ -109,7 +116,7 @@ export function bindPetBumiRoute(controls: PetRouteControls) {
         throw new Error("机器人控制状态已改变，请停稳后重新发送行走口令。");
       }
       started = true;
-      await controls.start({ mode: "approach", target }, connection, id ? { id, current, report } : undefined);
+      await controls.start(task, connection, id ? { id, current, report } : undefined);
     } catch (error) {
       report(error instanceof Error ? error.message : String(error), true);
     } finally {

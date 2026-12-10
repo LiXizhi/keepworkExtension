@@ -589,10 +589,11 @@ fn bind_capture_voice(
             return Err(EXPIRED.into());
         }
         if let Ok(text) = outcome {
-            let destination = crate::remote_voice::bumi_speech::addressed_destination(text)
-                .filter(|_| background_at_press && capture.voice_turn.scope == VoiceScope::Legacy);
+            let background_route = background_at_press && capture.voice_turn.scope == VoiceScope::Legacy;
+            let destination = crate::remote_voice::bumi_speech::addressed_destination(text).filter(|_| background_route);
+            let forward_steps = crate::remote_voice::bumi_speech::addressed_forward_steps(text).filter(|_| background_route);
             let forward = capture.voice_turn.take_background_forward(revision, background_at_press, text);
-            if forward || (destination.is_some() && capture.voice_turn.consume(revision)) {
+            if forward || ((destination.is_some() || forward_steps.is_some()) && capture.voice_turn.consume(revision)) {
                 if !forward { capture.voice_turn.scope = VoiceScope::BackgroundDestination; }
                 let token = BackgroundStep {
                     capture: capture.id,
@@ -612,7 +613,7 @@ fn bind_capture_voice(
                 let destination = destination.map(str::to_owned);
                 let context_at_press = pet_context.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Some(target) = destination {
+                    if destination.is_some() || forward_steps.is_some() {
                         let weak = Arc::downgrade(&core);
                         let state = Arc::downgrade(app.state::<Arc<super::AppCore>>().inner());
                         let guard = Arc::new(move || {
@@ -623,7 +624,7 @@ fn bind_capture_voice(
                             let core = weak.upgrade().ok_or(EXPIRED_VOICE)?;
                             token.verify(&core, &link)
                         });
-                        super::pet_route::handoff_for_voice(&app, &target, guard).await;
+                        super::pet_route::handoff_for_voice(&app, destination.as_deref(), forward_steps, guard).await;
                         return;
                     }
                     let result = super::classroom::remote_forward_step(&app, &core, &link, &token).await;

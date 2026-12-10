@@ -535,13 +535,17 @@ test("box provisioning is hidden on old or unknown native capabilities while LAN
 
 test("BluFi provisions the selected box and waits for explicit LAN selection after confirmation", async () => {
   let confirmWifi;
+  let rejectWifi;
   let firstConnect = true;
   const ui = loadRenderer(({ operation }) => {
     if (operation === "status") return {
       bleProvisionVersion: 1, extraField: true, last: { ip: routerBox.ip, id: routerBox.id },
     };
     if (operation === "bleScan") return [bleBox, otherBleBox];
-    if (operation === "bleProvision") return new Promise(resolve => { confirmWifi = resolve; });
+    if (operation === "bleProvision") return new Promise((resolve, reject) => {
+      confirmWifi = resolve;
+      rejectWifi = reject;
+    });
     if (operation === "scan") return [routerBox];
     if (operation === "connect") {
       if (firstConnect) {
@@ -569,13 +573,25 @@ test("BluFi provisions the selected box and waits for explicit LAN selection aft
   assert.deepEqual(ui.calls.at(-1), {
     operation: "bleProvision", deviceId: otherBleBox.id, ssid: "  教室 Wi-Fi  ", password: " test password ",
   });
-  assert.equal(ui.field("ble-password").value, "");
+  const provisionRequest = ui.calls.at(-1);
+  assert.equal(ui.field("ble-password").value, " test password ");
+  assert.equal(ui.field("ble-password").disabled, true);
   assert.equal(ui.field("scan").disabled, true);
   assert.equal(ui.calls.some(call => call.operation === "scan"), false);
 
+  rejectWifi("盒子未能连接 Wi-Fi。");
+  await settle();
+  assert.match(ui.field("status").textContent, /未能连接/);
+  assert.equal(ui.field("ble-password").value, " test password ");
+  assert.equal(ui.field("ble-password").disabled, false);
+  assert.equal(ui.field("ble-provision").disabled, false);
+  await ui.fire("ble-form", "submit");
+  assert.deepEqual(ui.calls.at(-1), provisionRequest);
+
   confirmWifi(null);
   await settle();
-  assert.deepEqual(ui.calls.map(call => call.operation), ["status", "connect", "bleScan", "bleProvision", "scan"]);
+  assert.equal(ui.field("ble-password").value, "");
+  assert.deepEqual(ui.calls.map(call => call.operation), ["status", "connect", "bleScan", "bleProvision", "bleProvision", "scan"]);
   assert.equal(ui.field("devices").hidden, false);
   assert.equal(ui.field("ip").value, "");
   assert.equal(ui.field("picker").value, "");

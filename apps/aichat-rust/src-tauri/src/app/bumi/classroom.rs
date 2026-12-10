@@ -435,6 +435,8 @@ pub(super) async fn step(
         if !bluetooth.owned_by(&lifetime)
             || !pet_route::permits_step(task.pet_route.as_ref().map(|g| g.id.as_str()),
                 pet_route_id, sequence, action, snapshot.gait_confirmed)
+            || task.pet_route.as_ref().and_then(|grant| grant.forward_steps)
+                .is_some_and(|count| u64::from(sequence) > count || !matches!(action, Action::Forward))
             || task.sequence.checked_add(1) != Some(sequence)
             || snapshot.connection_id.as_deref() != Some(&task.connection)
             || snapshot.moving

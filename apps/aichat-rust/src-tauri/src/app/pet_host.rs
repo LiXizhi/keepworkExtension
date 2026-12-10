@@ -1441,7 +1441,7 @@ pub(super) async fn desktop_pet_action(
             }
             let forward_step = args["forwardStep"] == true;
             let stop = args["stop"] == true;
-            super::bumi::pet_route(&app, args["target"].as_str(), forward_step, stop, args["context"].as_str()).await?;
+            super::bumi::pet_route(&app, args["target"].as_str(), forward_step, args["forwardSteps"].as_u64(), stop, args["context"].as_str()).await?;
             #[cfg(any(target_os = "macos", windows))]
             if forward_step && !stop {
                 return Ok(json!({ "ok": true, "stepMessage": super::bumi::remote_feedback::STEP_SENT }));

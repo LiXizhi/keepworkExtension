@@ -9,6 +9,11 @@ const execute = promisify(execFile);
 const appRoot = path.resolve(__dirname, '..');
 const read = relative => fs.readFileSync(path.join(appRoot, relative), 'utf8');
 
+test('Windows main webview leaves file drops to WebView2 for the HTML composer', () => {
+  const startup = read('src-tauri/src/app/startup.rs');
+  assert.match(startup, /#\[cfg\(target_os = "windows"\)\]\s*\{[^{}]*main_builder = main_builder\s*\.disable_drag_drop_handler\(\)[^{}]*\}[\s\S]*?let main_win = main_builder\.build\(\)/);
+});
+
 test('startup attaches native controls to main without a second window or remote IPC permission', () => {
   const native = read('src-tauri/src/app/native_startup.rs');
   assert.match(native, /get_window\("main"\)/);

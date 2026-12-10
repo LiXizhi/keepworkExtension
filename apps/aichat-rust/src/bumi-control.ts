@@ -334,8 +334,8 @@ const embodied = createEmbodiedController({
   pulse: classroomAction, gesture: classroomAction, greet: () => classroomAction("greet"),
   say: classroomNote, stop: classroomStop, ended: releaseClassroom,
 });
-async function startClassroom(command: EmbodiedTask | { singleFrameWalk: EmbodiedTask; spokenInstruction?: string; petConnection?: string; pet?: ClassroomRun["pet"] } | CountedWalk | SpokenWalkIntent | EmbodiedDirection | "wave" | "greet" | "trialForward", session?: RemoteSession, voiceId?: number, chat?: ChatTask) {
-  const pet = typeof command === "object" && "singleFrameWalk" in command ? command.pet : undefined;
+async function startClassroom(command: EmbodiedTask | { singleFrameWalk: EmbodiedTask; spokenInstruction?: string; petConnection?: string; pet?: ClassroomRun["pet"] } | { countedPetWalk: CountedWalk; petConnection: string; pet: ClassroomRun["pet"] } | CountedWalk | SpokenWalkIntent | EmbodiedDirection | "wave" | "greet" | "trialForward", session?: RemoteSession, voiceId?: number, chat?: ChatTask) {
+  const pet = typeof command === "object" && "pet" in command ? command.pet : undefined;
   function declined(message: string) {
     if (pet) { pet.report(message, true); return; }
     classroomNote(message);
@@ -343,11 +343,13 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
   }
   const intent = typeof command === "object" && "walkText" in command ? command : undefined;
   const routeWalk = typeof command === "object" && "singleFrameWalk" in command;
-  const normalized = routeWalk ? command.singleFrameWalk : command === "trialForward" ? "forward" : command;
+  const countedPetWalk = typeof command === "object" && "countedPetWalk" in command;
+  const normalized = routeWalk ? command.singleFrameWalk : countedPetWalk ? command.countedPetWalk : command === "trialForward" ? "forward" : command;
   const task = typeof normalized === "object" && "walkText" in normalized
     ? (normalized.expected.count === 1 ? normalized.expected.direction : normalized.expected) : normalized;
   if (intent && snapshot.walkIntentVersion !== 1) { declined("当前桌面不支持 AI 理解步数，请直接说“向前走三步”或“向后走两步”。"); return; }
-  if (typeof task === "object" && "count" in task && snapshot.sceneWalkPathVersion !== 1) { declined("当前桌面宿主不支持逐步观察通路，请分次发出单步指令。"); return; }
+  if (countedPetWalk && snapshot.singleFrameForwardCountVersion !== 1) { declined("当前桌面宿主不支持单图定步数行走。"); return; }
+  if (!countedPetWalk && typeof task === "object" && "count" in task && snapshot.sceneWalkPathVersion !== 1) { declined("当前桌面宿主不支持逐步观察通路，请分次发出单步指令。"); return; }
   const directionsOnly = !routeWalk && typeof task === "object" && "target" in task && task.mode === "approach" && !task.gesture
     && vision.routePlanEnabled();
   const standOffM = typeof task === "object" && "target" in task ? task.standOffM : undefined;
@@ -359,10 +361,10 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
       declined(`单图无法可靠核对 ${standOffM} 米的停靠距离。请标定固定摄像头、实测步幅，再关闭「单图规划」逐步观察。`); return;
     }
   }
-  const petConnection = routeWalk ? command.petConnection : undefined;
+  const petConnection = routeWalk || countedPetWalk ? command.petConnection : undefined;
   if (routeWalk && (!supportsRouteWalk(snapshot) || (!petConnection && !vision.routePlanEnabled()))) { declined("当前未启用单图行走。"); return; }
   if (petConnection && (snapshot.connectionId !== petConnection || !vision.externalCameraReady(ROBOT_CAMERA_ID))) { declined("Bumi 连接或内置摄像头已改变。"); return; }
-  const pulseDirections = (routeWalk || directionsOnly) && supportsRouteWalk(snapshot);
+  const pulseDirections = countedPetWalk || ((routeWalk || directionsOnly) && supportsRouteWalk(snapshot));
   if (directionsOnly && !pulseDirections && snapshot.singleFrameDirectionsVersion !== 1) { declined("当前桌面不支持单图指路。"); return; }
   if (!directionsOnly && !routeWalk && snapshot.sceneVisionVersion !== 1) { declined("当前桌面宿主没有课堂目标跟随能力。"); return; }
   if (!directionsOnly && (!snapshot.connectionId || !snapshot.connected || !confirmedGait(snapshot, "walk"))) {
@@ -386,6 +388,7 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
   const run: ClassroomRun = { id: connectionPageId + "-" + ++nextClassroomId, link: snapshot.connectionId ?? "", directionsOnly,
     session, chat, pet, interpreting: !!intent, calibration: readCalibration(false),
     automaticWalkClearance: snapshot.automaticWalkClearanceVersion === 1,
+    walkPathReference: snapshot.walkPathReferenceVersion === 1,
     walkFloorScale: snapshot.walkFloorScaleVersion === 1, supportsSearchView: snapshot.searchViewVersion === 1,
     frames: 0, sequence: 0 };
   const released = !pet && !session && remote?.automatic ? endRemote("课堂任务进行中。", true) : undefined;
@@ -471,6 +474,13 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
     await run.begin;
     run.begin = undefined;
     currentClassroom(run);
+    if (countedPetWalk) {
+      const note = await executeSingleFrameRoute(() => currentClassroom(run), "",
+        (direction, checkRoute) => classroomAction(direction, run, checkRoute), classroomNote, profile.pulseProfile,
+        { cache: routePreview, link: run.link, forwardSteps: command.countedPetWalk.count, petRoute: true });
+      await complete(note);
+      return;
+    }
     if (typeof task === "object" && "target" in task) {
       if (routeWalk) {
         const currentRouteRun = () => {
@@ -1972,7 +1982,9 @@ petRoutes = bindPetBumiRoute({
   openCamera: owner => vision.openExternalCamera(ROBOT_CAMERA_ID, owner),
   releaseCamera: vision.releaseRobotCamera,
   cameraReady: () => vision.externalCameraReady(ROBOT_CAMERA_ID),
-  start: (task, petConnection, pet) => startClassroom({ singleFrameWalk: task, petConnection, pet }),
+  start: (task, petConnection, pet) => startClassroom("count" in task
+    ? { countedPetWalk: task, petConnection, pet }
+    : { singleFrameWalk: task, petConnection, pet }),
   stop: id => {
     if (!id) { stopAllInput(true); return; }
     petRoutes?.cancel();
