@@ -8,6 +8,20 @@ const root = path.resolve(__dirname, '../assets/ainiang');
 const ids = ['claude','gpt','gemini','grok','qwen','kimi','glm','minimax','deepseek'];
 const states = ['idle','happy','listening','thinking','speaking','sleeping','error'];
 const json = p => JSON.parse(fs.readFileSync(p, 'utf8'));
+const workCatalog = require('../assets/work-catalog.json');
+function loadRendererImport(name) {
+  assert.equal(name, '../assets/work-catalog.json');
+  return { default: workCatalog };
+}
+const workPrompts = {
+  coding: '帮我写代码实现登录功能', debugging: '调试这个报错', testing: '补充单元测试',
+  review: '审查代码并指出问题', architecture: '设计系统架构', deployment: '部署服务到生产环境',
+  painting: '画一幅水彩画', composing: '为这首歌谱曲', research: '阅读论文并梳理研究结果',
+  woodworking: '帮我做木工，设计一张椅子', writing: '写一篇文章', editing: '润色这段文字',
+  translation: '翻译成英语', analysis: '分析数据并找出销售趋势', spreadsheet: '制作 Excel 表格',
+  slides: '制作演示文稿', video: '剪辑视频', planning: '制定项目计划',
+  design: '设计一个应用界面', math: '解方程并列出步骤',
+};
 function inspectPng(base, file, width, height) {
   assert.match(file.path, /^[a-z]+\.png$/);
   const p = path.join(base, file.path);
@@ -15,6 +29,10 @@ function inspectPng(base, file, width, height) {
   const bytes = fs.readFileSync(p);
   assert.equal(bytes.length, file.bytes);
   assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'), file.sha256);
+  inspectPixels(bytes, width, height);
+  return bytes.length;
+}
+function inspectPixels(bytes, width, height, inspectRow) {
   assert.deepEqual([...bytes.subarray(0,8)], [137,80,78,71,13,10,26,10]);
   assert.equal(bytes.readUInt32BE(16), width);
   assert.equal(bytes.readUInt32BE(20), height);
@@ -40,10 +58,10 @@ function inspectPng(base, file, width, height) {
       row[x]=(raw[offset+1+x]+predictor)&255;
     }
     for(let x=3;x<row.length;x+=4){transparent ||= row[x]===0;visible ||= row[x]>0;}
+    inspectRow?.(row);
     previous=row;
   }
   assert.ok(transparent && visible, 'sprite must contain transparent and visible pixels');
-  return bytes.length;
 }
 test('bundled experiment contains exactly nine authorized video-derived characters and seven states', () => {
   const catalog=json(path.join(root,'catalog.json'));
@@ -79,6 +97,96 @@ test('bundled experiment contains exactly nine authorized video-derived characte
   assert.ok(!fs.readdirSync(root).some(f=>/portrait/i.test(f)));
 });
 
+function inspectWebP(bytes, width = 1024, height = 256, fileSize = bytes.length) {
+  assert.equal(bytes.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(bytes.readUInt32LE(4) + 8, fileSize);
+  assert.equal(bytes.toString('ascii', 8, 12), 'WEBP');
+  // Both extended lossy-alpha and simple lossless-alpha WebP can encode an RGBA strip.
+  const type = bytes.toString('ascii', 12, 16);
+  if (type === 'VP8L') {
+    assert.equal(bytes[20], 0x2f);
+    const header = bytes.readUInt32LE(21);
+    assert.equal((header & 0x3fff) + 1, width);
+    assert.equal(((header >>> 14) & 0x3fff) + 1, height);
+    assert.equal((header >>> 28) & 1, 1, 'lossless alpha');
+  } else {
+    assert.equal(type, 'VP8X');
+    assert.equal(bytes.readUInt32LE(16), 10);
+    assert.equal(bytes[20] & 0x12, 0x10, 'static image with alpha');
+    assert.equal(bytes.readUIntLE(24, 3) + 1, width);
+    assert.equal(bytes.readUIntLE(27, 3) + 1, height);
+  }
+}
+
+test('each character ships 100 transparent four-frame work strips matching the offline catalogue', () => {
+  const workRoot = path.join(root, '../work-actions');
+  assert.equal(workCatalog.base.length, 20);
+  assert.deepEqual(workCatalog.base.map(a => a.id).sort(), Object.keys(workPrompts).sort());
+  assert.equal(workCatalog.common.length, 60);
+  assert.deepEqual(Object.keys(workCatalog.roles).sort(), [...ids].sort());
+  const html = fs.readFileSync(path.resolve(__dirname, '../docs/work-actions.html'), 'utf8');
+  const embedded = html.match(/<script[^>]*\bid="work-catalog"[^>]*>([\s\S]*?)<\/script>/);
+  assert.ok(embedded, 'the local gallery must contain the catalogue for offline viewing');
+  assert.deepEqual(JSON.parse(embedded[1]), workCatalog);
+  const sheets = new Set();
+  for (const id of ids) {
+    const base = path.join(workRoot, id);
+    assert.equal(workCatalog.roles[id].actions.length, 20, id);
+    const actions = [...workCatalog.base, ...workCatalog.common, ...workCatalog.roles[id].actions];
+    const slugs = actions.map(entry => entry.id);
+    assert.equal(new Set(slugs).size, 100, id);
+    const files = slugs.map(slug => slug + (Object.hasOwn(workPrompts, slug) ? '.png' : '.webp'));
+    assert.deepEqual(fs.readdirSync(base).sort(), [...files].sort());
+    for (const file of files) {
+      const label = id + '/' + file;
+      const bytes = fs.readFileSync(path.join(base, file));
+      const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+      assert.ok(!sheets.has(digest), label + ' duplicates another work strip');
+      sheets.add(digest);
+      if (file.endsWith('.webp')) {
+        inspectWebP(bytes);
+        continue;
+      }
+      const frames = Array.from({ length: 4 }, () => ({
+        hash: crypto.createHash('sha256'), visible: false, transparent: false,
+      }));
+      inspectPixels(bytes, 1024, 256, row => {
+        for (const [index, frame] of frames.entries()) {
+          const pixels = row.subarray(index * 1024, (index + 1) * 1024);
+          frame.hash.update(pixels);
+          for (let alpha = 3; alpha < pixels.length; alpha += 4) {
+            frame.visible ||= pixels[alpha] >= 16;
+            frame.transparent ||= pixels[alpha] === 0;
+          }
+        }
+      });
+      assert.ok(frames.every(frame => frame.visible && frame.transparent), label);
+      const hashes = frames.map(frame => frame.hash.digest('hex'));
+      assert.equal(new Set(hashes).size, 4, label + ' repeated a frame');
+      assert.ok(!sheets.has(hashes.join('')), label + ' duplicates another work sheet');
+      sheets.add(hashes.join(''));
+    }
+  }
+});
+
+test('long work scenes match their approved 12 by 8 atlas and offline gallery entry', () => {
+  const { verifyWorkScenes } = require('../scripts/check-ainiang-assets.cjs');
+  const approved = verifyWorkScenes();
+  const html = fs.readFileSync(path.resolve(__dirname, '../docs/work-actions.html'), 'utf8');
+  const embedded = html.match(/<script id="work-scenes" type="application\/json">([\s\S]*?)<\/script>/);
+  assert.deepEqual(JSON.parse(embedded[1]), approved.map(name => name.slice(0, -5)));
+  for (const name of approved) {
+    const descriptor = fs.openSync(path.resolve(__dirname, '../assets/work-scenes', name), 'r');
+    try {
+      const header = Buffer.alloc(30);
+      assert.equal(fs.readSync(descriptor, header), header.length);
+      inspectWebP(header, 3072, 2048, fs.fstatSync(descriptor).size);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+  }
+});
+
 test('renderer rejects unapproved selections and cancels animation on hide, reduced motion and disposal', () => {
   const ts=require('typescript'), vm=require('node:vm');
   let source=fs.readFileSync(path.join(__dirname,'../src/ainiangPet.ts'),'utf8');
@@ -92,7 +200,7 @@ test('renderer rejects unapproved selections and cancels animation on hide, redu
   const motion={matches:false,addEventListener:(k,v)=>motionEvents[k]=v,removeEventListener:k=>delete motionEvents[k]};
   const document={hidden:false,addEventListener:(k,v)=>documentEvents[k]=v,removeEventListener:k=>delete documentEvents[k]};
   const window={matchMedia:()=>motion,setTimeout:fn=>{timers.set(++seq,fn);return seq;},clearTimeout:id=>timers.delete(id),addEventListener:(k,v)=>windowEvents[k]=v,removeEventListener:k=>delete windowEvents[k]};
-  const context={exports:{},registry,imageRegistry:images,document,window,performance:{now:()=>now},Image:class {set src(v){this.url=v;pending.push(this);}}};
+  const context={exports:{},require:loadRendererImport,registry,imageRegistry:images,document,window,performance:{now:()=>now},Image:class {set src(v){this.url=v;pending.push(this);}}};
   vm.runInNewContext(ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,context);
   const api=context.exports, styles={}, classes=new Set();
   // Native-resolution rectangular atlas must keep the old square-padded geometry.
@@ -121,6 +229,82 @@ test('renderer rejects unapproved selections and cancels animation on hide, redu
   now+=500;{const [id,fn]=timers.entries().next().value;timers.delete(id);fn();}
   assert.equal(gridStyles.backgroundPosition,'0% calc(var(--pet-pixels, 112px) * -0.25)');
   grid.dispose();now=1000;pending.length=0;
+
+  for (const [slug, prompt] of Object.entries(workPrompts)) {
+    assert.equal(api.classifyPetWork(prompt), slug, prompt);
+  }
+  for (const id of ids) {
+    const available = [...workCatalog.base, ...workCatalog.common, ...workCatalog.roles[id].actions];
+    for (const action of available) {
+      assert.equal(api.classifyPetWork(action.label, id), action.id, id + ': ' + action.label);
+      for (const cue of action.cues || []) {
+        assert.equal(api.classifyPetWork(cue, id), action.id, id + ': ' + cue);
+      }
+    }
+    const foreign = ids.flatMap(other => workCatalog.roles[other].actions)
+      .find(action => !available.some(present => present.id === action.id));
+    assert.ok(foreign, id + ' needs a role-specific catalogue');
+    assert.notEqual(api.classifyPetWork(foreign.label, id), foreign.id);
+  }
+  const workState = { effectiveAppearance: 'ainiang:gpt', busy: true,
+    messages: [{role:'user', text:workPrompts.coding}, {role:'assistant', text:'ok'},
+      {role:'user', text:workPrompts.painting}] };
+  const workStyles = {};
+  const work = api.createAiniangRenderer({classList:{add(){},remove(){}}}, (k,v) => workStyles[k]=v);
+  const paintUrl = '/bundled/work-actions/gpt/painting.png';
+  images['../assets/work-actions/gpt/painting.png'] = paintUrl;
+  const workUpdate = snapshot => {
+    const previousLoads = pending.length;
+    work.update(snapshot);
+    if (pending.length > previousLoads) pending.at(-1).onload();
+    return workStyles.backgroundImage;
+  };
+  assert.ok(workUpdate(workState).includes(paintUrl));
+  assert.equal(workStyles.backgroundSize, '184% 46%');
+  assert.equal(workStyles.backgroundPosition, '-32.1428571429% 55.5555555556%');
+  now += 240;
+  { const [id, fn] = timers.entries().next().value; timers.delete(id); fn(); }
+  assert.notEqual(workStyles.backgroundPosition, '-32.1428571429% 55.5555555556%');
+  assert.match(workUpdate({...workState,phoneState:'speaking'}), /gpt\/speaking\.png/);
+  assert.match(workUpdate({...workState,error:'offline'}), /gpt\/error\.png/);
+  assert.match(workUpdate({...workState,busy:false}), /gpt\/idle\.png/);
+  for (const id of ['gpt', 'claude']) {
+    const personal = workCatalog.roles[id].actions[0];
+    for (const action of [workCatalog.common[0], personal]) {
+      const asset = id + '/' + action.id + '.webp';
+      images['../assets/work-actions/' + asset] = '/bundled/work-actions/' + asset;
+      const snapshot = { ...workState, effectiveAppearance: 'ainiang:' + id,
+        messages: [{role:'user', text:action.label}] };
+      assert.ok(workUpdate(snapshot).includes('/bundled/work-actions/' + asset), asset);
+    }
+  }
+  assert.match(workUpdate({...workState,messages:[...workState.messages, {role:'user',text:'嗯，好吧'}]}), /gpt\/thinking\.png/);
+  assert.match(workUpdate({...workState,messages:[{role:'user',text:workPrompts.composing}]}), /gpt\/thinking\.png/);
+  work.update(workState);
+  motion.matches = true; motionEvents.change(); pending.at(-1).onload();
+  assert.ok(workStyles.backgroundImage.includes(paintUrl));
+  assert.equal(timers.size, 0);
+  // Exercise a row change, the last cell, and wrap exactly at six seconds.
+  const scene = '/bundled/work-scenes/gpt/painting.webp';
+  images['../assets/work-scenes/gpt/painting.webp'] = scene;
+  workUpdate({...workState,busy:false});
+  motion.matches = false;
+  assert.ok(workUpdate(workState).includes(scene));
+  assert.equal(workStyles.backgroundSize, '552% 368%');
+  const sceneStart = now;
+  const firstPosition = workStyles.backgroundPosition;
+  const tickAt = elapsed => {
+    now = sceneStart + elapsed;
+    const [id, fn] = timers.entries().next().value;
+    timers.delete(id);
+    fn();
+    return workStyles.backgroundPosition;
+  };
+  assert.equal(tickAt(12 * 62.5).split(' ')[0], firstPosition.split(' ')[0]);
+  assert.notEqual(workStyles.backgroundPosition, firstPosition);
+  assert.notEqual(tickAt(95 * 62.5), firstPosition);
+  assert.equal(tickAt(6000), firstPosition);
+  work.dispose(); motion.matches = false; now = 1000; pending.length = 0;
 
   const cases=[
     [{error:'failed',phoneState:'speaking',busy:true,dictating:true},'error'],
@@ -248,7 +432,7 @@ test('AI Niang body mask follows decoded alpha and animation frames, with fail-c
     });return canvas;
   }};
   const window={matchMedia:()=>motion,setTimeout:fn=>{timers.set(++timerId,fn);return timerId;},clearTimeout:id=>timers.delete(id),addEventListener:(k,v)=>windowEvents[k]=v,removeEventListener:k=>delete windowEvents[k]};
-  const context={exports:{},registry,imageRegistry:images,document,window,performance:{now:()=>now},Image};
+  const context={exports:{},require:loadRendererImport,registry,imageRegistry:images,document,window,performance:{now:()=>now},Image};
   vm.runInNewContext(ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,context);
   const api=context.exports, styles={};
   const renderer=api.createAiniangRenderer({classList:{add(){},remove(){}}},(k,v)=>styles[k]=v,()=>changed++);

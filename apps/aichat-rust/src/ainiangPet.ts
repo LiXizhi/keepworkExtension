@@ -1,10 +1,12 @@
 /// <reference types="vite/client" />
+import catalogData from '../assets/work-catalog.json';
+
 const manifests = import.meta.glob('../assets/ainiang/*/manifest.json', { eager: true, import: 'default' }) as Record<string, Manifest>;
-const images = import.meta.glob('../assets/ainiang/*/*.png', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
+const images = import.meta.glob(['../assets/ainiang/*/*.png', '../assets/work-actions/*/*.{png,webp}', '../assets/work-scenes/*/*.webp'], { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
 export const ainiangIds = ['claude', 'gpt', 'gemini', 'grok', 'qwen', 'kimi', 'glm', 'minimax', 'deepseek'] as const;
 type Pose = 'idle' | 'happy' | 'listening' | 'thinking' | 'speaking' | 'sleeping' | 'error';
 interface Manifest { width: number; height: number; poster: { path: string }; poses: Record<Pose, { file: { path: string }; frameCount: number; frameDurationMs: number; columns?: number }> }
-interface Snapshot { effectiveAppearance?: string; preferences?: { appearance?: string }; error?: string; phoneError?: string; dictating?: boolean; busy?: boolean; phoneState?: string; remoteDialogue?: { state?: string } | null; voice?: { active?: boolean; state?: string; muted?: boolean }; petSpeech?: { state?: string } | null; reply?: { thinking?: boolean } | null }
+interface Snapshot { messages?: Array<{ role?: string; text?: string; content?: string }>; effectiveAppearance?: string; preferences?: { appearance?: string }; error?: string; phoneError?: string; dictating?: boolean; busy?: boolean; phoneState?: string; remoteDialogue?: { state?: string } | null; voice?: { active?: boolean; state?: string; muted?: boolean }; petSpeech?: { state?: string } | null; reply?: { thinking?: boolean } | null }
 export function ainiangId(appearance?: string): string | undefined { return ainiangIds.find(id => appearance === `ainiang:${id}`); }
 const appearanceNames: Record<string, string> = {
   claude: '圣女果 · Claude', gpt: '小龙女 · GPT', gemini: '哈基米 · Gemini',
@@ -23,9 +25,88 @@ export function ainiangPose(state: Snapshot): Pose {
   if (state.dictating || (phase === 'listening' && !state.voice?.muted)) return 'listening';
   return 'idle';
 }
+// Match specific deliverables before generic code, design, analysis and writing terms.
+const workPatterns: ReadonlyArray<readonly [string, RegExp]> = [
+  ['translation', /翻译|译成|译为|译文|中译英|英译中|\btranslat(?:e|ing|ion)\b/i],
+  ['review', /代码审[查核阅]|审[查核阅].{0,8}(?:代码|PR)|\b(?:code review|review(?:ing)? (?:this |the |my )?(?:code|pr|pull request|diff))\b/i],
+  ['debugging', /调试|排[查错]|修复|修[理改].{0,4}(?:故障|bug)|报错|\b(?:debug(?:ging)?|troubleshoot(?:ing)?|fix(?:ing)? (?:a |this |the )?(?:crash|bug|error))\b/i],
+  ['testing', /测试|单测|\b(?:tests?|testing|qa checks?)\b/i],
+  ['architecture', /架构|系统设计|数据库设计|\b(?:architecture|architectural|system design)\b/i],
+  ['deployment', /部署|持续集成|上线发布|发布上线|\b(?:deploy(?:ment|ing)?|ci\/cd|release pipeline)\b/i],
+  ['woodworking', /木工|木作|木雕|木匠|刨木|\b(?:woodwork(?:ing)?|carpentry|joinery)\b/i],
+  ['composing', /谱曲|作曲|编曲|写歌|乐谱|旋律|\b(?:compos(?:e|ing) (?:a |some )?(?:song|music|melody)|music composition|songwriting|sheet music|melody)\b/i],
+  ['painting', /画画|绘画|插画|画图|绘制|画一|水彩|素描|\b(?:paint(?:ing)?|draw(?:ing)?|illustrat(?:e|ion)|sketch)\b/i],
+  ['video', /剪辑|视频|分镜|\b(?:video|storyboard|film edit)\b/i],
+  ['slides', /幻灯片|演示文稿|演示稿|\b(?:pptx?|slides?|slide deck|presentation)\b/i],
+  ['spreadsheet', /电子表格|表格|工作簿|透视表|\b(?:spreadsheets?|excel|xlsx|pivot table)\b/i],
+  ['math', /数学|解题|求导|积分|方程|几何证明|\b(?:math(?:ematics)?|equations?|calculus|integral|algebra)\b/i],
+  ['editing', /润色|校对|改写|修订文稿|\b(?:proofread(?:ing)?|copyedit(?:ing)?|rewrite|edit(?:ing)? (?:this |the |my )?(?:draft|text|article|essay))\b/i],
+  ['research', /研究|阅读|调研|文献|查阅|查资料|\b(?:research(?:ing)?|literature review|read(?:ing)?)\b/i],
+  ['planning', /计划|规划|排期|日程|\b(?:plan(?:ning)?|schedule|itinerary|roadmap)\b/i],
+  ['coding', /编程|编码|代码|敲键盘|(?:写|实现|开发).{0,10}(?:程序|脚本|函数|接口|功能|应用)|\b(?:code|coding|programming|implement|script|function|python|javascript|typescript)\b/i],
+  ['analysis', /分析|统计|\b(?:analy[sz](?:e|ing)|analysis|statistics)\b/i],
+  ['design', /设计|原型|排版|\b(?:design(?:ing)?|prototype|wireframe|layout)\b/i],
+  ['writing', /写作|撰写|写.{0,8}(?:文章|邮件|文案|故事|报告|小说)|\b(?:write|writing|draft(?:ing)?|copywriting)\b/i],
+];
+interface WorkAction { id: string; label: string; cues?: string[] }
+const catalog: {
+  base: WorkAction[];
+  common: WorkAction[];
+  roles: Record<string, { actions: WorkAction[] }>;
+} = catalogData;
+
+function normalizedCue(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/[-_\s]+/g, ' ')
+    .replace(/([\u3400-\u9fff]) (?=[a-z0-9])/g, '$1').replace(/([a-z0-9]) (?=[\u3400-\u9fff])/g, '$1').trim();
+}
+
+function cueIndex(actions: WorkAction[]) {
+  return actions.flatMap(({ id, label, cues }) =>
+    [...new Set([label, id, ...(cues ?? [])].map(normalizedCue))].filter(Boolean).map(cue => {
+      const literal = cue.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const start = /^[a-z0-9]/.test(cue) ? '\\b' : '';
+      const end = /[a-z0-9]$/.test(cue) ? '\\b' : '';
+      return { id, cue, matches: new RegExp(start + literal + end) };
+    })
+  );
+}
+
+// Long concrete phrases win over shorter overlapping terms. Stable ordering
+// gives the current character precedence when two categories share a cue.
+const baseWorkIds = new Set(catalog.base.map(action => action.id));
+const sharedCues = cueIndex([...catalog.common, ...catalog.base]);
+const bySpecificity = (a: { cue: string }, b: { cue: string }) => b.cue.length - a.cue.length;
+sharedCues.sort(bySpecificity);
+const characterCues = new Map(Object.entries(catalog.roles).map(([role, { actions }]) =>
+  [role, [...cueIndex(actions), ...sharedCues].sort(bySpecificity)] as const
+));
+export function classifyPetWork(text: string, characterId?: string): string | undefined {
+  const prompt = normalizedCue(text);
+  if (!prompt) return undefined;
+  const candidates = characterCues.get(characterId ?? '') ?? sharedCues;
+  return candidates.find(({ matches }) => matches.test(prompt))?.id ??
+    workPatterns.find(([, pattern]) => pattern.test(text))?.[0];
+}
+
+function latestUserPrompt(state: Snapshot): string {
+  const messages = state.messages ?? [];
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role === 'user') return message.text ?? message.content ?? '';
+  }
+  return '';
+}
 export function ainiangFrame(elapsed: number, count: number, duration: number): number { return Math.floor(Math.max(0, elapsed) / duration) % count; }
 export interface PetAlphaMask { width: number; height: number; bits: string }
 interface BodyBounds { left: number; top: number; width: number; height: number }
+// Video-derived posters occupy 41–43% of the square, centered near (50%, 53%).
+// Work art fills up to 236px of a 256px tile; preserve its native pixels for zoom.
+const workFrameBounds: BodyBounds = { left: 0.27, top: 0.30, width: 0.46, height: 0.46 };
+function frameBounds(width: number, height: number): BodyBounds {
+  const side = Math.max(width, height);
+  const w = width / side, h = height / side;
+  return { left: (1 - w) / 2, top: (1 - h) / 2, width: w, height: h };
+}
 interface HitShape { mask: PetAlphaMask; bounds: BodyBounds }
 export function maskContains(mask: PetAlphaMask, x: number, y: number): boolean {
   if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= 1 || y >= 1) return false;
@@ -35,19 +116,19 @@ export function maskContains(mask: PetAlphaMask, x: number, y: number): boolean 
 
 // Decode only bundled, already-verified images. A bounded mask keeps transparent
 // pixels out of native hit testing without changing artwork size or quality.
-function decodeShapes(image: HTMLImageElement, width: number, height: number, columns: number, count: number): Array<HitShape | null> {
+function decodeShapes(image: HTMLImageElement, width: number, height: number, columns: number, count: number, bounds: BodyBounds): Array<HitShape | null> {
   try {
-    const size = Math.min(256, Math.max(width, height));
+    // At 16 fps a 128-square alpha mask bounds decode and native IPC costs.
+    const size = Math.min(count >= 96 ? 128 : 256, Math.max(width, height));
     if (!Number.isInteger(size) || size < 1) return [];
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = size;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return [];
-    const scale = size / Math.max(width, height), w = width * scale, h = height * scale;
     return Array.from({ length: count }, (_, frame) => {
       ctx.clearRect(0, 0, size, size);
       ctx.drawImage(image, (frame % columns) * width, Math.floor(frame / columns) * height, width, height,
-        (size - w) / 2, (size - h) / 2, w, h);
+        bounds.left * size, bounds.top * size, bounds.width * size, bounds.height * size);
       const data = ctx.getImageData(0, 0, size, size).data;
       const bytes = new Uint8Array(Math.ceil(size * size / 8));
       let left = size, top = size, right = 0, bottom = 0;
@@ -71,6 +152,7 @@ export function createAiniangRenderer(art: HTMLElement, setStyle: (key: 'backgro
   let key = '', disposed = false;
   let nativeHidden = (window as Window & { __aichatPetHidden?: boolean }).__aichatPetHidden === true;
   let current: Snapshot = {};
+  let lastWork: { id: string; prompt: string; action?: string } | undefined;
   let shape: HitShape | null = null, anchor: BodyBounds | undefined, anchorId = '';
   let posterBounds: BodyBounds | undefined, crop: BodyBounds | undefined;
   const unionBounds = (bounds: Array<BodyBounds | undefined>): BodyBounds | undefined => {
@@ -83,10 +165,10 @@ export function createAiniangRenderer(art: HTMLElement, setStyle: (key: 'backgro
       height: Math.max(...visible.map(value => value.top + value.height)) - top };
   };
   const shapes = new Map<string, Array<HitShape | null>>();
-  const decoded = (url: string, image: HTMLImageElement, width: number, height: number, columns: number, count: number) => {
+  const decoded = (url: string, image: HTMLImageElement, width: number, height: number, columns: number, count: number, bounds = frameBounds(width, height)) => {
     const cached = shapes.get(url);
     if (cached) return cached;
-    const result = decodeShapes(image, width, height, columns, count);
+    const result = decodeShapes(image, width, height, columns, count, bounds);
     if (shapes.size >= 8) shapes.delete(shapes.keys().next().value!);
     shapes.set(url, result);
     return result;
@@ -101,7 +183,15 @@ export function createAiniangRenderer(art: HTMLElement, setStyle: (key: 'backgro
     const manifest = id && manifests[`../assets/ainiang/${id}/manifest.json`];
     if (!id || !manifest || disposed) { stop(); key = ''; anchor = undefined; anchorId = ''; posterBounds = crop = undefined; publish(null); art.classList.remove('ainiang-art'); setStyle('clipPath', ''); return false; }
     const pose = ainiangPose(state);
-    const next = `${id}:${pose}:${document.hidden || nativeHidden}:${motion.matches}`;
+    const prompt = pose === 'thinking' ? latestUserPrompt(state) : '';
+    if (!prompt) lastWork = undefined;
+    else if (lastWork?.id !== id || lastWork.prompt !== prompt) {
+      lastWork = { id, prompt, action: classifyPetWork(prompt, id) };
+    }
+    const work = lastWork?.action;
+    const sceneUrl = work && images[`../assets/work-scenes/${id}/${work}.webp`];
+    const workUrl = sceneUrl || (work && images[`../assets/work-actions/${id}/${work}.${baseWorkIds.has(work) ? 'png' : 'webp'}`]);
+    const next = `${id}:${workUrl ? work : pose}:${document.hidden || nativeHidden}:${motion.matches}`;
     if (next === key) return true;
     stop(); key = next; art.classList.add('ainiang-art');
     if (anchorId !== id) { anchorId = id; anchor = undefined; posterBounds = undefined; }
@@ -124,18 +214,20 @@ export function createAiniangRenderer(art: HTMLElement, setStyle: (key: 'backgro
       };
       preview.src = poster;
     }
-    if (motion.matches) return true;
-    const strip = manifest.poses[pose];
-    const url = strip && asset(id, strip.file.path);
+    if (motion.matches && !workUrl) return true;
+    const poseStrip = manifest.poses[pose];
+    const strip = sceneUrl ? { frameCount: 96, columns: 12, frameDurationMs: 1000 / 16 } : workUrl ? { frameCount: 4, columns: 4, frameDurationMs: 240 } : poseStrip;
+    const url = workUrl || (poseStrip && asset(id, poseStrip.file.path));
     if (!url || !Number.isInteger(strip.frameCount) || strip.frameCount < 1 || !Number.isFinite(strip.frameDurationMs) || strip.frameDurationMs < 16) return true;
     const columns = strip.columns ?? strip.frameCount;
     if (!Number.isInteger(columns) || columns < 1 || columns > strip.frameCount) return true;
     const rows = Math.ceil(strip.frameCount / columns);
-    const width = manifest.width || 1, height = manifest.height || 1;
-    const frameWidth = Math.min(1, width / height), frameHeight = Math.min(1, height / width);
-    const position = (index: number, count: number, size: number) => {
+    const width = workUrl ? 256 : manifest.width || 1, height = workUrl ? 256 : manifest.height || 1;
+    const bounds = workUrl ? workFrameBounds : frameBounds(width, height);
+    const { width: frameWidth, height: frameHeight } = bounds;
+    const position = (index: number, count: number, size: number, start: number) => {
       const span = 1 - count * size;
-      const offset = (1 - size) / 2 - index * size;
+      const offset = start - index * size;
       return span === 0 && offset !== 0
         ? `calc(var(--pet-pixels, 112px) * ${offset})`
         : `${span === 0 ? 0 : Number((offset / span * 100).toFixed(10))}%`;
@@ -143,7 +235,7 @@ export function createAiniangRenderer(art: HTMLElement, setStyle: (key: 'backgro
     const preload = new Image();
     preload.onload = () => {
       if (ticket !== generation || disposed) return;
-      const frames = onShapeChanged ? decoded(url, preload, width, height, columns, strip.frameCount) : [];
+      const frames = onShapeChanged ? decoded(url, preload, width, height, columns, strip.frameCount, bounds) : [];
       crop = unionBounds([posterBounds, ...frames.map(frame => frame?.bounds)]);
       animated = true;
       const started = performance.now();
@@ -153,10 +245,16 @@ export function createAiniangRenderer(art: HTMLElement, setStyle: (key: 'backgro
         setStyle('backgroundImage', `url(${JSON.stringify(url)})`);
         setStyle('backgroundSize', `${columns * frameWidth * 100}% ${rows * frameHeight * 100}%`);
         // Clip adjacent atlas rows/columns while preserving the original square-padded footprint.
-        setStyle('clipPath', `inset(${(1 - frameHeight) * 50}% ${(1 - frameWidth) * 50}%)`);
-        setStyle('backgroundPosition', `${position(frame % columns, columns, frameWidth)} ${position(Math.floor(frame / columns), rows, frameHeight)}`);
+        setStyle('clipPath', workUrl
+          ? `inset(${bounds.top * 100}% ${bounds.left * 100}% ${(1 - bounds.top - frameHeight) * 100}% ${bounds.left * 100}%)`
+          : `inset(${(1 - frameHeight) * 50}% ${(1 - frameWidth) * 50}%)`);
+        setStyle('backgroundPosition', `${position(frame % columns, columns, frameWidth, bounds.left)} ${position(Math.floor(frame / columns), rows, frameHeight, bounds.top)}`);
         if (onShapeChanged) publish(frames[frame] || null);
-        timer = window.setTimeout(tick, strip.frameDurationMs);
+        if (!motion.matches) {
+          const elapsed = performance.now() - started;
+          const nextFrame = Math.floor(elapsed / strip.frameDurationMs) + 1;
+          timer = window.setTimeout(tick, Math.ceil(nextFrame * strip.frameDurationMs - elapsed));
+        }
       };
       tick();
     };

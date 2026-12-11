@@ -67,11 +67,71 @@ function verifyAiniangAssets(root = defaultRoot, { nowMs = Date.now() } = {}) {
   return { characters: ids, bytes, usage: evidence.usage, sourceCommit: evidence.sourceCommit };
 }
 
-module.exports = { verifyAiniangAssets };
+
+// Generated work sheets have separate provenance from the video-derived poses.
+// Bind both filenames and bytes so Vite includes exactly the inspected sheets.
+function verifyWorkActions(root = path.resolve(__dirname, '../assets/work-actions')) {
+  const entries = [];
+  const catalog = JSON.parse(readFile(path.dirname(root), 'work-catalog.json', 512 * 1024));
+  const ids = Object.keys(evidence.characters).sort();
+  const pngActions = new Set(catalog.base.map(entry => entry.id));
+  const matches = (a, b) => JSON.stringify(a.slice().sort()) === JSON.stringify(b.slice().sort());
+  insist(matches(Object.keys(catalog.roles), ids) && matches(fs.readdirSync(root), ids), 'work-characters');
+  insist(catalog.base.length === 20 && catalog.common.length === 60, 'work-common-count');
+  for (const id of ids) {
+    const directory = path.join(root, id);
+    insist(fs.lstatSync(directory).isDirectory(), 'work-directory');
+    const personal = catalog.roles[id].actions;
+    const actions = [...catalog.base, ...catalog.common, ...personal].map(entry => entry.id);
+    insist(personal.length === 20 && new Set(actions).size === 100, 'work-action-count');
+    insist(actions.every(action => /^[a-z][a-z0-9-]*$/.test(action)), 'work-action-id');
+    const files = fs.readdirSync(directory).sort();
+    insist(matches(files, actions.map(action => action + (pngActions.has(action) ? '.png' : '.webp'))), 'work-filenames');
+    for (const file of files) {
+      const relative = id + '/' + file;
+      entries.push(relative + ' ' + hash(readFile(root, relative, 2 * 1024 * 1024)) + '\n');
+    }
+  }
+  const sha256 = hash(entries.join(''));
+  insist(sha256 === '5dcb3ea4bdf2e47392a94a6916f58bb4543045866a17c1d6977788539ecabc9e', 'work-sheet-binding');
+  return { characters: ids.length, strips: entries.length, sha256 };
+}
+
+// The production atlas is a fixed 12 × 8 grid of 256 px poses. Its approved
+// bytes and catalogue key are verified before a desktop or mobile build.
+function verifyWorkScenes() {
+  const root = path.resolve(__dirname, '../assets/work-scenes');
+  const catalog = require('../assets/work-catalog.json');
+  const pins = require('./work-scene-digests.json');
+  const scenes = [];
+  if (fs.existsSync(root)) {
+    insist(!fs.lstatSync(root).isSymbolicLink(), 'work-scenes-directory');
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      insist(entry.isDirectory() && Object.hasOwn(catalog.roles, entry.name), 'work-scenes-character');
+    }
+  }
+  for (const [id, role] of Object.entries(catalog.roles)) {
+    const actions = new Set([...catalog.base, ...catalog.common, ...role.actions].map(a => a.id));
+    const dir = path.join(root, id);
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.webp'))) {
+      const key = id + '/' + name;
+      insist(actions.has(name.slice(0, -5)) && Object.hasOwn(pins, key), 'work-scene-id:' + key);
+      insist(hash(readFile(root, key, 32 * 1024 * 1024)) === pins[key], 'work-scene-binding:' + key);
+      scenes.push(key);
+    }
+  }
+  insist(scenes.length === Object.keys(pins).length, 'missing-work-scenes');
+  return scenes.sort();
+}
+
+module.exports = { verifyAiniangAssets, verifyWorkActions, verifyWorkScenes };
 if (require.main === module) {
   try {
     const args = process.argv.slice(2);
     insist(args.length === 0 || (args.length === 2 && args[0] === '--root'), 'arguments');
-    console.log(JSON.stringify(verifyAiniangAssets(args[1]), null, 2));
+    const result = verifyAiniangAssets(args[1]);
+    if (!args.length) result.workActions = verifyWorkActions();
+    console.log(JSON.stringify(result, null, 2));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

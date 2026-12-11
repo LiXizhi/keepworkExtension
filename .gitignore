@@ -21,5 +21,8 @@ release-manifest.json
 .tmp/
 .test-runtime/
 temp/
+.DS_Store
 
 apps/pet-companion/runtime-staging/
+apps/aichat-rust/assets/work-actions/
+apps/aichat-rust/assets/work-scenes/
