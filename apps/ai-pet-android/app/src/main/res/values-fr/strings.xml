@@ -49,4 +49,6 @@
     <string name="notification_body">Expérience de développement · sans micro · appuyez sur Arrêter</string>
     <string name="notification_stop">Arrêter la superposition</string>
     <string name="overlay_description">Compagnon flottant de développement. Touchez pour retirer ; faites glisser pour déplacer.</string>
+    <string name="work_gallery">Galerie des animations de travail</string>
+    <string name="gallery_back">Retour</string>
 </resources>

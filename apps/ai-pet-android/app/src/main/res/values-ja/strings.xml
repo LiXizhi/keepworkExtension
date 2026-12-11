@@ -49,4 +49,6 @@
     <string name="notification_body">開発実験・マイクなし・停止で終了</string>
     <string name="notification_stop">フローティング表示を停止</string>
     <string name="overlay_description">開発ペットのフローティング表示。タップで終了、ドラッグで移動。</string>
+    <string name="work_gallery">作業アニメーション集</string>
+    <string name="gallery_back">戻る</string>
 </resources>

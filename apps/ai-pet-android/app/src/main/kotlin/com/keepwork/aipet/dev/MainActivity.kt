@@ -54,6 +54,10 @@ class MainActivity : Activity() {
             text = getString(R.string.intro, packageManager.getPackageInfo(packageName, 0).versionName)
             textSize = 20f
         })
+        panel.addView(Button(this).apply {
+            setText(R.string.work_gallery)
+            setOnClickListener { startActivity(Intent(this@MainActivity, WorkGalleryActivity::class.java)) }
+        })
         val languages = DevLanguage.preference(this)
         panel.addView(TextView(this).apply { setText(R.string.language); labelFor = R.id.language_picker })
         panel.addView(Spinner(this).apply {

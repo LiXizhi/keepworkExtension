@@ -49,4 +49,6 @@
     <string name="notification_body">开发实验 · 无麦克风 · 点击停止即可移除</string>
     <string name="notification_stop">停止悬浮窗</string>
     <string name="overlay_description">开发宠物悬浮窗。点击移除，拖动移动。</string>
+    <string name="work_gallery">工作动作图册</string>
+    <string name="gallery_back">返回</string>
 </resources>

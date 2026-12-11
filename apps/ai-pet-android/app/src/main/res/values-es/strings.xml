@@ -49,4 +49,6 @@
     <string name="notification_body">Experimento · sin micrófono · pulsa Detener para quitar</string>
     <string name="notification_stop">Detener ventana</string>
     <string name="overlay_description">Mascota flotante de desarrollo. Toca para quitar; arrastra para mover.</string>
+    <string name="work_gallery">Galería de animaciones de trabajo</string>
+    <string name="gallery_back">Volver</string>
 </resources>

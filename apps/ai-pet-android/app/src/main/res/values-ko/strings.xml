@@ -49,4 +49,6 @@
     <string name="notification_body">개발 실험 · 마이크 없음 · 중지를 눌러 제거</string>
     <string name="notification_stop">플로팅 창 중지</string>
     <string name="overlay_description">개발 펫 플로팅 창. 탭하여 제거하고 드래그하여 이동하세요.</string>
+    <string name="work_gallery">작업 애니메이션 모음</string>
+    <string name="gallery_back">뒤로</string>
 </resources>

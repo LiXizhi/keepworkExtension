@@ -10,6 +10,7 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Development-only user-started synthetic draggable cross-app pet overlay with persistent Stop notification; no audio or network; store qualification pending." />
         </service>
+        <activity android:name=".WorkGalleryActivity" android:exported="false" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

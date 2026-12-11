@@ -49,4 +49,6 @@
     <string name="notification_body">Development experiment · no microphone · tap Stop to remove</string>
     <string name="notification_stop">Stop overlay</string>
     <string name="overlay_description">Development pet overlay. Tap to remove; drag to move.</string>
+    <string name="work_gallery">Work animation gallery</string>
+    <string name="gallery_back">Back</string>
 </resources>
