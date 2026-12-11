@@ -1,4 +1,5 @@
-use super::Failure;
+use super::{operation, Failure};
+use tokio::sync::watch;
 use crate::remote_voice::VoiceDevice;
 use btleplug::api::Peripheral as _;
 use btleplug::platform::{Peripheral, PeripheralId};
@@ -75,4 +76,45 @@ pub(super) fn merge_discovered_devices(
             .then(a.id.cmp(&b.id))
     });
     merged
+}
+
+pub(super) async fn describe(
+    peripherals: Vec<Peripheral>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Vec<VoiceDevice>, Failure> {
+    let mut devices = Vec::new();
+    for peripheral in unique(peripherals).into_iter().take(256) {
+        let name = operation(cancel, peripheral.properties(), 3)
+            .await?
+            .and_then(|properties| properties.local_name)
+            .unwrap_or_else(|| "小米遥控器".into());
+        devices.push(VoiceDevice {
+            id: peripheral.id().to_string(),
+            name: name.chars().take(120).collect(),
+            connected: operation(cancel, peripheral.is_connected(), 3).await?,
+            paired: None,
+        });
+    }
+    devices.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    Ok(devices)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn choose(
+    peripherals: Vec<Peripheral>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Option<Peripheral>, Failure> {
+    let mut peripherals = unique(peripherals);
+    if peripherals.len() > 1 {
+        return Err(Failure {
+            message: "发现多个遥控器，请选择要使用的设备。".into(),
+            retry: false,
+            devices: Some(describe(peripherals, cancel).await?),
+            incomplete_atvv: false,
+            gatt_access_denied: false,
+            unreachable: false,
+            state: None,
+        });
+    }
+    Ok(peripherals.pop())
 }
