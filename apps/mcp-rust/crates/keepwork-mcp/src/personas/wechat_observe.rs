@@ -31,7 +31,10 @@ pub(super) fn snapshot(input: &Value) -> Result<Value, PersonaError> {
         } else if input["action"] == "observe-group-notice" {
             read_group_notice(hwnd, pid, recipient, input["nickname"].as_str())
         } else {
-            read_snapshot(hwnd, pid, recipient)
+            let hash = (input["action"] == "verify-group-preview")
+                .then(|| input["previewHash"].as_str())
+                .flatten();
+            read_snapshot(hwnd, pid, recipient, hash)
         };
         CoUninitialize();
         result
@@ -173,7 +176,7 @@ unsafe fn read_private_state(
     }
     let opened = opened.filter(|name| targets.contains(name.as_str()));
     let snapshot = match opened.as_deref() {
-        Some(name) => read_snapshot(hwnd, pid, name)?,
+        Some(name) => read_snapshot(hwnd, pid, name, None)?,
         None => None,
     };
     Ok(Some(
@@ -284,6 +287,7 @@ unsafe fn read_snapshot(
     hwnd: HWND,
     pid: u64,
     recipient: &str,
+    notice_hash: Option<&str>,
 ) -> windows::core::Result<Option<Value>> {
     let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
     automation.SetConnectionTimeout(1500)?;
@@ -313,7 +317,7 @@ unsafe fn read_snapshot(
             .to_string();
         if id.ends_with(".current_chat_count_label")
             && element.CurrentProcessId()? as u64 == pid
-            && !element.CurrentIsOffscreen()?.as_bool()
+            && (notice_hash.is_some() || !element.CurrentIsOffscreen()?.as_bool())
             && element.CurrentControlType()? == UIA_TextControlTypeId
         {
             let text = element.CurrentName()?.to_string();
@@ -324,14 +328,14 @@ unsafe fn read_snapshot(
         }
         if id == session_id
             && element.CurrentProcessId()? as u64 == pid
-            && !element.CurrentIsOffscreen()?.as_bool()
+            && (notice_hash.is_some() || !element.CurrentIsOffscreen()?.as_bool())
             && element.CurrentControlType()? == UIA_ListItemControlTypeId
         {
             duplicate_session |= session.replace(element.clone()).is_some();
         }
         if (id == header_id || id == "chat_message_list")
             && element.CurrentProcessId()? as u64 == pid
-            && !element.CurrentIsOffscreen()?.as_bool()
+            && (notice_hash.is_some() || !element.CurrentIsOffscreen()?.as_bool())
         {
             let kind = element.CurrentControlType()?;
             let slot = if id == header_id && kind == UIA_TextControlTypeId {
@@ -366,6 +370,32 @@ unsafe fn read_snapshot(
             .map(|name| name.to_string())
     };
     let label = session_label();
+    if let Some(hash) = notice_hash {
+        let Some(row) = label else { return Ok(None) };
+        if !group_title || transcript.CurrentClassName()? != "mmui::RecyclerListView" {
+            return Ok(None);
+        }
+        let last = walker.GetLastChildElement(&transcript)?;
+        if last.CurrentProcessId()? as u64 != pid
+            || last.CurrentControlType()? != UIA_ListItemControlTypeId
+            || last.CurrentClassName()? != "mmui::ChatTextItemView"
+            || !last
+                .CurrentAutomationId()?
+                .to_string()
+                .ends_with("chat_bubble_item_view")
+        {
+            return Ok(None);
+        }
+        let bubble = last.CurrentName()?.to_string();
+        // The exact one-unread row and matching sender preview establish
+        // incoming direction even while the desktop avatar pixels are unavailable.
+        let confirmed = ordinary_group_preview(recipient, &row, &bubble, hash)
+            && session_label().as_ref() == Some(&row)
+            && header.CurrentName()? == recipient
+            && runtime_id(&last)? == runtime_id(&walker.GetLastChildElement(&transcript)?)?
+            && last.CurrentName()?.to_string() == bubble;
+        return Ok(Some(json!({"ordinaryGroupNotice":confirmed})));
+    }
     let mention_badge = label
         .as_deref()
         .and_then(|row| group_mention_badge(row, recipient));
@@ -417,6 +447,68 @@ unsafe fn read_snapshot(
     Ok(Some(
         json!({"verified":true,"recipient":recipient,"transcriptId":transcript_id,"bubbleIds":bubble_ids,"directions":directions,"questions":questions,"groupMentionBadge":mention_badge,"isGroup":group_title,"latestSender":latest_sender}),
     ))
+}
+
+fn ordinary_group_preview(recipient: &str, row: &str, bubble: &str, hash: &str) -> bool {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let Some((Some(1), content)) = group_row_content(row, recipient) else {
+        return false;
+    };
+    let Some((Some(sender), text)) = group_row_preview(row, recipient) else {
+        return false;
+    };
+    let lowered = content.to_lowercase();
+    if bubble != text
+        || text.len() > 4000
+        || text.contains(['@', '＠', '…', '[', ']', '\r', '\n'])
+        || text.contains("...")
+        || content.contains(['@', '＠'])
+        || [
+            "提到了你",
+            "提及了你",
+            "mentioned you",
+            "mentioned everyone",
+        ]
+        .iter()
+        .any(|s| lowered.contains(*s))
+    {
+        return false;
+    }
+    let matches = |preview: &str| {
+        let mut digest = Sha256::new();
+        digest.update(b"group-preview\0\0");
+        digest.update(preview.as_bytes());
+        base64::engine::general_purpose::STANDARD.encode(digest.finalize()) == hash
+    };
+    matches(text) || matches(&format!("{sender}: {text}")) || matches(&format!("{sender}：{text}"))
+}
+
+#[cfg(test)]
+#[test]
+fn wechat_unrelated_group_requires_one_exact_incoming_message_and_full_popup() {
+    let hash = "/Nhu18IT+8T+y9Lp2XfzFTrLWUO7PcSwD/Zt3j0OOcM=";
+    let row = "工作群\n[1条]\n小陈: 午饭见\n12:01";
+    assert!(ordinary_group_preview("工作群", row, "午饭见", hash));
+    assert!(!ordinary_group_preview("群", row, "午饭见", hash));
+    assert!(!ordinary_group_preview("工作群", row, "过期消息", hash));
+    assert!(!ordinary_group_preview(
+        "工作群",
+        row,
+        "午饭见",
+        "different popup"
+    ));
+    for altered in [
+        row.replace("[1条]", "[2条]"),
+        row.replace("[1条]", ""),
+        row.replace("小陈:", "[有人@我] 小陈:"),
+        row.replace("小陈:", "其他人:"),
+        row.replace("小陈: ", ""),
+        row.replace("午饭见", "午饭见…"),
+    ] {
+        assert!(!ordinary_group_preview("工作群", &altered, "午饭见", hash));
+    }
 }
 
 // Only the first preview line of the exact session row can attribute a bubble.

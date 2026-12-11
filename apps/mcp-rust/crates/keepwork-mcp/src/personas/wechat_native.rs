@@ -168,6 +168,11 @@ try {
             let check = json!({"action":"observe-window","window":input["window"]});
             let before = request_script(&check).await?;
             if before["windowHidden"] == true {
+                // In the background every path that can open a chat must first pass
+                // the same notification gate, even if a minimized session tree is readable.
+                if input["background"] == true {
+                    return verify_hidden_group_alerts(&input, &check, before).await;
+                }
                 // The session tree is often missing while minimized. Try it once
                 // without showing the window; a miss returns the cheap probe.
                 let hidden_input = input.clone();
@@ -183,13 +188,7 @@ try {
                         return Ok(value);
                     }
                 }
-                return Ok(json!({
-                    "verified": false,
-                    "windowHidden": true,
-                    "recipient": input["recipient"],
-                    "title": before["title"],
-                    "popupText": before["popupText"],
-                }));
+                return Ok(before);
             }
             if before["verified"] != true {
                 return Err(PersonaError::bad(WINDOW_FAILED));
@@ -211,6 +210,72 @@ try {
             return Ok(snapshot);
         }
         request_script(&input).await
+    }
+
+    #[cfg(not(target_vendor = "win7"))]
+    async fn verify_hidden_group_alerts(
+        input: &Value,
+        check: &Value,
+        before: Value,
+    ) -> Result<Value, PersonaError> {
+        let (Some(notices), Some(groups)) = (
+            before["notifications"].as_array(),
+            input["configuredGroups"].as_array(),
+        ) else {
+            return Ok(before);
+        };
+        let candidates: Vec<_> = notices
+            .iter()
+            .filter(|n| {
+                n["kind"] == "group"
+                    && n["mention"] == "unknown"
+                    && n["requiresAttention"] != true
+                    && n["previewHash"].as_str().is_some_and(|s| s.len() == 44)
+                    && n["key"].is_string()
+                    && groups.contains(&n["conversation"])
+                    && notices
+                        .iter()
+                        .filter(|other| other["conversation"] == n["conversation"])
+                        .count()
+                        == 1
+            })
+            .take(8)
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Ok(before);
+        }
+        let window = input["window"].clone();
+        let confirmed = tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter(|n| {
+                    let probe = json!({"action":"verify-group-preview","window":window,
+                    "recipient":n["conversation"],"previewHash":n["previewHash"]});
+                    super::observe::snapshot(&probe)
+                        .is_ok_and(|snapshot| snapshot["ordinaryGroupNotice"] == true)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        if confirmed.is_empty() {
+            return Ok(before);
+        }
+        // Re-resolve the signed window grant and recheck each individual
+        // balloon. An expired or replaced toast cannot clear a newer alert.
+        let mut after = request_script(check).await?;
+        if after["windowHidden"] != true {
+            return Ok(before);
+        }
+        if let Some(notices) = after["notifications"].as_array_mut() {
+            for n in notices.iter_mut() {
+                if confirmed.contains(n) {
+                    n["mention"] = json!("none");
+                }
+            }
+        }
+        Ok(after)
     }
 
     async fn request_script(input: &Value) -> Result<Value, PersonaError> {

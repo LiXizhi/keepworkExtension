@@ -564,6 +564,8 @@ pub(crate) fn knowledge_context(root: &str, config: &MessageConfig, question: &s
             &mut bytes,
             root,
             0,
+            500,
+            &[],
         );
     }
     candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -576,6 +578,188 @@ pub(crate) fn knowledge_context(root: &str, config: &MessageConfig, question: &s
         .chars()
         .take(18_000)
         .collect()
+}
+
+/// `exclude` means `paths` are private. An empty list then searches the brain,
+/// with credential directories always skipped. Missing mode stays an allowlist.
+pub(crate) fn scoped_knowledge_context(
+    root: &str,
+    paths: &[String],
+    mode: &str,
+    question: &str,
+) -> String {
+    if mode != "exclude" {
+        return knowledge_context(
+            root,
+            &MessageConfig {
+                knowledge: paths.to_vec(),
+                ..Default::default()
+            },
+            question,
+        );
+    }
+    let directories = public_root_directories(root, paths);
+    let mut config = MessageConfig {
+        knowledge: directories,
+        ..Default::default()
+    };
+    // Reuse the allowlist walker, but visit curated notes before the file cap.
+    config
+        .knowledge
+        .sort_by(|a, b| wiki_rank(a).cmp(&wiki_rank(b)).then(a.cmp(b)));
+    knowledge_context_limited(root, &config, question, 1_500, paths)
+}
+
+fn wiki_rank(path: &str) -> u8 {
+    if path == "_wiki" || path.starts_with("_wiki/") {
+        0
+    } else {
+        1
+    }
+}
+
+fn public_root_directories(root: &str, excluded: &[String]) -> Vec<String> {
+    let Ok(base) = std::fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut directories = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            || regex_is_match(r"(?i)^(account|credentials|secrets)$", &name)
+            || !entry.path().is_dir()
+            || path_excluded(root, &entry.path(), excluded)
+        {
+            continue;
+        }
+        directories.push(name);
+    }
+    directories
+}
+
+fn path_excluded(root: &str, path: &Path, excluded: &[String]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let Ok(base) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(relative) = path.strip_prefix(&base) else {
+        return false;
+    };
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let compare = |value: &str| {
+        let value = value.replace('\\', "/");
+        if cfg!(windows) {
+            value.to_lowercase()
+        } else {
+            value
+        }
+    };
+    let relative = compare(&relative);
+    excluded.iter().any(|item| {
+        let item = compare(item);
+        relative == item
+            || relative
+                .strip_prefix(&item)
+                .is_some_and(|tail| tail.starts_with('/'))
+    })
+}
+
+fn knowledge_context_limited(
+    root: &str,
+    config: &MessageConfig,
+    question: &str,
+    limit: usize,
+    excluded: &[String],
+) -> String {
+    let terms = knowledge_terms(question);
+    let mut candidates: Vec<(String, String, usize)> = Vec::new();
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for relative in &config.knowledge {
+        let Ok(parts) = safe_relative(relative) else {
+            continue;
+        };
+        let Ok(base) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        let mut directory = base;
+        for part in &parts {
+            directory = directory.join(part);
+        }
+        if !directory.is_dir() {
+            continue;
+        }
+        visit_knowledge(
+            &directory,
+            &terms,
+            &mut candidates,
+            &mut count,
+            &mut bytes,
+            root,
+            0,
+            limit,
+            excluded,
+        );
+    }
+    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    candidates
+        .into_iter()
+        .take(6)
+        .map(|(name, text, _)| format!("来源：{name}\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .chars()
+        .take(18_000)
+        .collect()
+}
+
+fn knowledge_terms(question: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for word in question
+        .to_lowercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+    {
+        if word.chars().count() >= 2 && !terms.iter().any(|t| t == word) {
+            terms.push(word.to_string());
+        }
+    }
+    let lower: Vec<char> = question.to_lowercase().chars().collect();
+    let mut index = 0usize;
+    while index < lower.len() {
+        let ch = lower[index] as u32;
+        if !(0x3400..=0x9fff).contains(&ch) {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        while end < lower.len() && (0x3400..=0x9fff).contains(&(lower[end] as u32)) {
+            end += 1;
+        }
+        for start in index..end {
+            for len in 2..=4 {
+                if start + len > end || terms.len() >= 80 {
+                    continue;
+                }
+                if overlaps_question_word(&lower, start, len) || terms.len() >= 80 {
+                    continue;
+                }
+                let term: String = lower[start..start + len].iter().collect();
+                if !terms.contains(&term) {
+                    terms.push(term);
+                }
+            }
+        }
+        index = end;
+    }
+    terms
 }
 
 fn overlaps_question_word(chars: &[char], start: usize, len: usize) -> bool {
@@ -605,8 +789,10 @@ pub(crate) fn visit_knowledge(
     bytes: &mut usize,
     root: &str,
     depth: usize,
+    limit: usize,
+    excluded: &[String],
 ) {
-    if depth > 12 || *count >= 500 || *bytes > 4_000_000 {
+    if depth > 12 || *count >= limit || *bytes > 4_000_000 || path_excluded(root, dir, excluded) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -616,7 +802,7 @@ pub(crate) fn visit_knowledge(
         return;
     };
     for entry in entries.flatten() {
-        if *count >= 500 || *bytes > 4_000_000 {
+        if *count >= limit || *bytes > 4_000_000 {
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -629,8 +815,28 @@ pub(crate) fn visit_knowledge(
             continue;
         }
         let path = entry.path();
+        let Ok(canonical) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        let Ok(relative) = canonical.strip_prefix(&base) else {
+            continue;
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if safe_relative(&relative).is_err() || path_excluded(root, &canonical, excluded) {
+            continue;
+        }
         if path.is_dir() {
-            visit_knowledge(&path, terms, candidates, count, bytes, root, depth + 1);
+            visit_knowledge(
+                &path,
+                terms,
+                candidates,
+                count,
+                bytes,
+                root,
+                depth + 1,
+                limit,
+                excluded,
+            );
             continue;
         }
         if !path.is_file() || !regex_is_match(r"(?i)\.(md|txt)$", &name) {
@@ -645,10 +851,6 @@ pub(crate) fn visit_knowledge(
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let relative = path
-            .strip_prefix(&base)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| name.clone());
         let mut start = 0usize;
         while start < text.len() {
             if !text.is_char_boundary(start) {
@@ -852,5 +1054,38 @@ mod knowledge_rank_tests {
             "{text}"
         );
         assert!(text.contains("活动模型"));
+    }
+
+    #[test]
+    fn exclude_mode_searches_the_brain_and_skips_a_private_directory() {
+        let root = std::env::temp_dir().join(format!("kw-exclude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("_wiki")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join("_wiki").join("public.md"), "机关的作用是开关。").unwrap();
+        std::fs::write(
+            root.join("notes").join("hidden.md"),
+            "机关的作用是内部报价。",
+        )
+        .unwrap();
+        std::fs::write(root.join("secrets").join("secret.md"), "机关的作用是密码。").unwrap();
+        let open = super::scoped_knowledge_context(
+            root.to_str().unwrap(),
+            &[],
+            "exclude",
+            "机关的作用是什么",
+        );
+        let closed = super::scoped_knowledge_context(
+            root.to_str().unwrap(),
+            &["notes".into()],
+            "exclude",
+            "机关的作用是什么",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(open.contains("开关"));
+        assert!(open.contains("内部报价"));
+        assert!(!open.contains("密码"));
+        assert!(closed.contains("开关"));
+        assert!(!closed.contains("内部报价"));
     }
 }

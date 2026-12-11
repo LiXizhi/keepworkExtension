@@ -117,6 +117,15 @@ struct Mock {
 impl Mock {
     fn reply(&mut self, packet: &Value) -> Value {
         self.calls.push(packet.clone());
+        if matches!(
+            packet["action"].as_str(),
+            Some("observe-group-notice" | "observe-private-state" | "observe-chat")
+        ) && !self.woken
+        {
+            if let Some(hidden) = &self.hidden_probe {
+                return hidden.clone();
+            }
+        }
         match packet["action"].as_str().unwrap() {
             "select" => self.selection.clone(),
             "read" => self.snapshot.clone(),
@@ -127,13 +136,6 @@ impl Mock {
             }),
             "open-private-chat" => json!({"verified":true,"recipient":packet["recipient"]}),
             "observe-group-notice" => {
-                if packet["background"] == true {
-                    if let Some(hidden) = self.hidden_probe.clone() {
-                        if !self.woken {
-                            return hidden;
-                        }
-                    }
-                }
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 if let Some(row) = self.group_notice.as_ref().and_then(Value::as_str) {
                     return wechat_native::group_notice_from_row(row, packet["recipient"].as_str().unwrap(), false, packet["nickname"].as_str());
@@ -227,6 +229,55 @@ impl Fixture {
         self.action(json!({"action":"connect-windows","sendGrantVersion":1}))
             .await
             .unwrap()
+    }
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    async fn hidden_poll_fixture() -> Self {
+        let f = Self::new();
+        f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+        f.mock.lock().unwrap().private_state = Some(json!({"verified":true,"rows":{}}));
+        f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+            .await
+            .unwrap();
+        f.action(json!({"action":"set-auto-reply","settings":{
+            "enabled":true,"contacts":["测试联系人"],"groups":["测试群"],"knowledge":["public"],
+            "backgroundDrafts":true,"backgroundSend":true
+        }}))
+        .await
+        .unwrap();
+        f.mock.lock().unwrap().calls.clear();
+        f
+    }
+
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    async fn poll_hidden_without_question(&self, recipient: &str, mut probe: Value) -> usize {
+        probe["verified"] = json!(false);
+        probe["windowHidden"] = json!(true);
+        {
+            let mut mock = self.mock.lock().unwrap();
+            mock.hidden_probe = Some(probe);
+            mock.woken = false;
+        }
+        assert!(
+            !self
+                .service
+                .background_tick(
+                    "owner",
+                    "persona",
+                    recipient,
+                    || true,
+                    |_| async { panic!("an external alert alone cannot generate a reply") }
+                )
+                .await
+        );
+        let mock = self.mock.lock().unwrap();
+        assert!(mock.calls.iter().all(|call| !matches!(
+            call["action"].as_str(),
+            Some("open-private-chat" | "open-group-chat" | "send")
+        )));
+        mock.calls
+            .iter()
+            .filter(|call| call["action"] == "wake-window")
+            .count()
     }
     async fn send(&self, modern: bool) -> Result<String, PersonaError> {
         self.service
@@ -1443,79 +1494,37 @@ async fn group_background_reply_answers_mention_already_visible_when_rules_are_s
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
 #[tokio::test]
-async fn hidden_group_poll_reads_once_then_waits() {
-    let f = Fixture::new();
-    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
-    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+async fn hidden_poll_without_a_message_stays_quiet_until_manual_check() {
+    let f = Fixture::hidden_poll_fixture().await;
+    for (target, title) in [
+        ("测试群", "微信"),
+        ("测试联系人", "WeChat"),
+        ("测试群", "文件传输助手"),
+        ("测试联系人", ""),
+    ] {
+        let probe = json!({"title":title,"popupText":"","attentionId":0});
+        assert_eq!(f.poll_hidden_without_question(target, probe).await, 0);
+    }
+    let result = f
+        .action(json!({"action":"check-group-notice","recipient":"测试群"}))
         .await
         .unwrap();
-    f.action(json!({"action":"set-auto-reply","settings":{
-        "enabled":true,"contacts":[],"groups":["测试群"],"knowledge":["public"],
-        "backgroundDrafts":true,"backgroundSend":true
-    }}))
-    .await
-    .unwrap();
-    f.mock.lock().unwrap().hidden_probe = Some(json!({
-        "verified":false,"windowHidden":true,"title":"微信","popupText":""
-    }));
-    f.mock.lock().unwrap().group_notice = Some(json!({"verified":true,"recipient":"测试群"}));
-    assert!(
-        !f.service
-            .background_tick(
-                "owner",
-                "persona",
-                "测试群",
-                || true,
-                |_| async { panic!("a hidden read with no mention must not call the model") }
-            )
-            .await
-    );
+    assert_eq!(result["verified"], true);
     assert_eq!(
         f.mock
             .lock()
             .unwrap()
             .calls
             .iter()
-            .filter(|call| call["action"] == "wake-window")
+            .filter(|c| c["action"] == "wake-window")
             .count(),
         1
     );
-    f.mock.lock().unwrap().woken = false;
-    assert!(
-        !f.service
-            .background_tick(
-                "owner",
-                "persona",
-                "测试群",
-                || true,
-                |_| async {
-                    panic!("the same hidden window must not be opened again within a minute")
-                }
-            )
-            .await
-    );
-    assert_eq!(
-        f.mock
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .filter(|call| call["action"] == "wake-window")
-            .count(),
-        1
-    );
-    assert!(f
-        .mock
-        .lock()
-        .unwrap()
-        .calls
-        .iter()
-        .all(|call| call["action"] != "open-group-chat"));
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
 #[tokio::test]
-async fn hidden_group_popup_wakes_once_then_replies() {
+async fn hidden_group_popup_wakes_once_then_generates_a_draft() {
     let f = Fixture::new();
     f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
     f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
@@ -1531,7 +1540,7 @@ async fn hidden_group_popup_wakes_once_then_replies() {
         let mut mock = f.mock.lock().unwrap();
         mock.hidden_probe = Some(json!({
             "verified":false,"windowHidden":true,"title":"微信",
-            "popupText":"测试群\n[有人@我] 小陈: 托盘里的问题"
+            "notifications":[{"conversation":"测试群","kind":"group","mention":"self","text":"托盘里的问题"}]
         }));
         mock.group_notice = Some(json!({
             "verified":true,"recipient":"测试群","groupMentionBadge":1,
@@ -1556,6 +1565,18 @@ async fn hidden_group_popup_wakes_once_then_replies() {
             )
             .await
     );
+    f.mock.lock().unwrap().woken = false;
+    assert!(
+        !f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "测试群",
+                || true,
+                |_| async { panic!("a persistent popup must not generate another draft") },
+            )
+            .await
+    );
     let calls = f.mock.lock().unwrap().calls.clone();
     assert_eq!(
         calls
@@ -1569,84 +1590,69 @@ async fn hidden_group_popup_wakes_once_then_replies() {
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
 #[tokio::test]
-async fn hidden_title_change_wakes_once_and_a_repeat_does_not() {
-    let f = Fixture::new();
-    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
-    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
-        .await
-        .unwrap();
-    f.action(json!({"action":"set-auto-reply","settings":{
-        "enabled":true,"contacts":[],"groups":["测试群"],"knowledge":["public"],
-        "backgroundDrafts":true,"backgroundSend":false
-    }}))
-    .await
-    .unwrap();
-    f.mock.lock().unwrap().hidden_probe = Some(json!({
-        "verified":false,"windowHidden":true,"title":"微信","popupText":""
-    }));
-    f.mock.lock().unwrap().group_notice = Some(json!({
-        "verified":true,"recipient":"测试群"
-    }));
-    assert!(
-        !f.service
-            .background_tick(
-                "owner",
-                "persona",
-                "测试群",
-                || true,
-                |_| async { panic!("the first hidden read has no mention yet") }
-            )
-            .await
-    );
-    f.mock.lock().unwrap().woken = false;
-    f.mock.lock().unwrap().hidden_probe = Some(json!({
-        "verified":false,"windowHidden":true,"title":"微信(1)","popupText":""
-    }));
-    assert!(
-        !f.service
-            .background_tick(
-                "owner",
-                "persona",
-                "测试群",
-                || true,
-                |_| async {
-                    panic!("a title change without a verified mention does not call the model")
-                }
-            )
-            .await
-    );
-    assert_eq!(
-        f.mock
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .filter(|call| call["action"] == "wake-window")
-            .count(),
-        2
-    );
-    f.mock.lock().unwrap().woken = false;
-    assert!(
-        !f.service
-            .background_tick(
-                "owner",
-                "persona",
-                "测试群",
-                || true,
-                |_| async { panic!("the same hidden title must not wake again") }
-            )
-            .await
-    );
-    assert_eq!(
-        f.mock
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .filter(|call| call["action"] == "wake-window")
-            .count(),
-        2
-    );
+async fn hidden_attention_is_consumed_once_across_all_background_targets() {
+    let f = Fixture::hidden_poll_fixture().await;
+    for (target, alert, wakes) in [
+        ("测试群", 1, 1),
+        ("测试联系人", 1, 1),
+        ("测试群", 0, 1),
+        ("测试群", 2, 2),
+        ("测试联系人", 2, 2),
+    ] {
+        assert_eq!(
+            f.poll_hidden_without_question(target, json!({"attentionId":alert}))
+                .await,
+            wakes
+        );
+    }
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn hidden_notifications_use_all_rules_and_suppress_only_proven_unrelated_alerts() {
+    let f = Fixture::hidden_poll_fixture().await;
+    let unrelated = json!({"conversation":"其他会话","kind":"private","mention":"none"});
+    let group_without_mention = json!({"conversation":"测试群","kind":"group","mention":"none"});
+    let known_contact = json!({"conversation":"测试联系人","kind":"private","mention":"none"});
+    let unknown = json!({"kind":"unknown","mention":"unknown"});
+    for (sequence, notices, wakes) in [
+        (1, json!([unrelated, group_without_mention]), 0),
+        (2, json!([unrelated, unknown]), 1),
+        (3, json!([unrelated, known_contact]), 2),
+    ] {
+        let probe = json!({"attentionId":sequence,"notifications":notices});
+        assert_eq!(f.poll_hidden_without_question("测试群", probe).await, wakes);
+    }
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn hidden_hover_history_neither_wakes_alone_nor_suppresses_an_anonymous_flash() {
+    let f = Fixture::hidden_poll_fixture().await;
+    let known = json!({"conversation":"测试联系人","kind":"private","requiresAttention":true});
+    let unrelated = json!({"conversation":"其他会话","kind":"private","requiresAttention":true});
+    for (alert, history, wakes) in [
+        (0, json!([known]), 0),
+        (0, json!([unrelated]), 0),
+        (1, json!([unrelated]), 1),
+        (1, json!([unrelated]), 1),
+    ] {
+        let probe = json!({"attentionId":alert,"notifications":history});
+        assert_eq!(f.poll_hidden_without_question("测试群", probe).await, wakes);
+    }
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn hidden_flash_and_popup_for_the_same_message_wake_once_in_either_order() {
+    let popup =
+        json!({"key":"message-1","conversation":"测试联系人","kind":"private","mention":"none"});
+    for first in [json!({"attentionId":1}), json!({"notifications":[popup]})] {
+        let f = Fixture::hidden_poll_fixture().await;
+        assert_eq!(f.poll_hidden_without_question("测试群", first).await, 1);
+        let both = json!({"attentionId":1,"notifications":[popup]});
+        assert_eq!(f.poll_hidden_without_question("测试联系人", both).await, 1);
+    }
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]

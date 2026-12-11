@@ -686,30 +686,94 @@ function Read-ChatWindow($packet) {
     throw 'chat-changed'
 }
 ${wechatWindowSend}
-function Get-HiddenWindowProbe($grant, $handle) {
-    $title=[WxWindow]::WindowText($handle)
-    if ($title.Length -gt 200) { $title=$title.Substring(0,200) }
-    $chunks=New-Object System.Collections.Generic.List[string]
-    foreach ($popup in [WxWindow]::ProcessWindows([int]$grant.pid)) {
-        if ($popup -eq $handle) { continue }
-        $class=[WxWindow]::ClassName($popup)
-        $tool=$class -match '^Qt\d+QWindowToolSaveBits$'
-        if (!$tool -and ![WxWindow]::IsWindowVisible($popup)) { continue }
-        if ($class -match 'IME|MSCTFIME|SystemMessageWindow|WxTrayIconMessageWindow|PowerMessageWindow') { continue }
-        $text=[WxWindow]::WindowText($popup)
-        if ([string]::IsNullOrWhiteSpace($text) -or $text -in @('Weixin','WeChat','微信')) {
-            try { $text=[Windows.Automation.AutomationElement]::FromHandle($popup).Current.Name } catch { $text='' }
+function Get-WechatNoticeKey([string]$source, [string]$caption, [string]$body) {
+    $digest=[Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes=[Text.Encoding]::UTF8.GetBytes($source+[char]0+$caption+[char]0+$body)
+        return [Convert]::ToBase64String($digest.ComputeHash($bytes))
+    } finally { $digest.Dispose() }
+}
+
+function Test-CompleteNoticeName([string]$name) {
+    return ($name.Length -gt 0 -and $name.Length -le 128 -and
+        $name -notmatch '[\r\n\x00-\x1F]|…|\.\.\.|\[\d+条\]|[（(]\d+\+?[)）]$')
+}
+
+function Get-BalloonNotice([string]$caption, [string]$body, [string]$source) {
+    # Only the balloon's actual caption can identify a conversation. The text
+    # of a message can itself contain names, labels and arbitrary line breaks.
+    $conversation=''; $kind='unknown'; $mention='unknown'
+    if ($caption -match '^(群聊|私聊|联系人|Group chat|Private chat|Contact)\s*[:：]\s*([^\r\n]+)\z') {
+        $label=$Matches[1]
+        $candidate=$Matches[2].Trim()
+        if (Test-CompleteNoticeName $candidate) {
+            $conversation=$candidate
+            $kind=if ($label -in '群聊','Group chat') { 'group' } else { 'private' }
         }
-        if ([string]::IsNullOrWhiteSpace($text)) { continue }
-        $text=$text.Trim()
-        if ($text -in @('Weixin','WeChat','微信','Default IME','MSCTFIME UI')) { continue }
-        if ($text.Length -gt 300) { $text=$text.Substring(0,300) }
-        $chunks.Add($text)
-        if ($chunks.Count -ge 8) { break }
+    } elseif ($caption -notmatch '^(?:新消息|你(?:有|收到)一条新消息|New message)\z') {
+        return
     }
-    $popupText=[string]::Join([string][char]10, $chunks)
-    if ($popupText.Length -gt 2000) { $popupText=$popupText.Substring(0,2000) }
-    return @{title=$title;popupText=$popupText}
+    if ($kind -eq 'group' -and $body -match '^\s*\[有人@我\]') { $mention='self' }
+    $notice=@{conversation=$conversation;kind=$kind;mention=$mention;key=(Get-WechatNoticeKey $source $caption $body)}
+    # A single plain preview can be compared to a separately verified native
+    # group message. A digest keeps the popup body inside this process.
+    if ($kind -eq 'group' -and $mention -eq 'unknown' -and $body.Length -gt 0 -and $body.Length -le 1000 -and
+        $body -notmatch '[\r\n@＠…\[\]]|\.\.\.') {
+        $notice.previewHash=Get-WechatNoticeKey 'group-preview' '' $body
+    }
+    return $notice
+}
+
+function Get-HoverNotices($panel, [int]$processId) {
+    $ae=[Windows.Automation.AutomationElement]
+    $cells=$panel.FindAll('Descendants',(Property-Is $ae::ClassNameProperty 'mmui::UnreadMessageHoverViewCell'))
+    foreach ($cell in $cells) {
+        $c=$cell.Current
+        if ($c.ProcessId -ne $processId -or $c.IsOffscreen) { continue }
+        $name=''
+        $names=@($cell.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition) | Where-Object {
+            $_.Current.ProcessId -eq $processId -and !$_.Current.IsOffscreen -and
+                $_.Current.AutomationId -cmatch '(?:^|\.)unread_hover_session_name$'
+        })
+        if ($names.Count -eq 1) {
+            $candidate=([string]$names[0].Current.Name).Trim()
+            if (Test-CompleteNoticeName $candidate) { $name=$candidate }
+        }
+        # Hover can expose yesterday's unread messages. These rows can guide
+        # an existing alert but cannot, on their own, start a new wake episode.
+        @{conversation=$name;kind='unknown';mention='unknown';requiresAttention=$true;key=(Get-WechatNoticeKey 'hover' $name '')}
+    }
+}
+
+function Get-HiddenWindowProbe($grant, $handle) {
+    $ae=[Windows.Automation.AutomationElement]
+    $processId=[int]$grant.pid
+    $notices=New-Object System.Collections.Generic.List[object]
+    foreach ($popup in [WxWindow]::ProcessWindows($processId)) {
+        if ($popup -eq $handle -or ![WxWindow]::IsWindowVisible($popup)) { continue }
+        if ([WxWindow]::ClassName($popup) -cnotmatch '^(Qt\d+QWindow(?:Tool|ToolTip)SaveBits|QBalloonTip|mmui::UnreadMessageHoverWindow)$') { continue }
+        try {
+            $root=$ae::FromHandle($popup)
+            if ($root.Current.ProcessId -ne $processId -or $root.Current.IsOffscreen) { continue }
+            $panel=$root
+            if ($panel.Current.ClassName -cne 'mmui::UnreadMessageHoverWindow') {
+                $panel=$root.FindFirst('Descendants',(Property-Is $ae::ClassNameProperty 'mmui::UnreadMessageHoverWindow'))
+            }
+            if ($panel -and $panel.Current.ProcessId -eq $processId) {
+                foreach ($row in Get-HoverNotices $panel $processId) {
+                    if ($notices.Count -lt 32) { $notices.Add($row) }
+                }
+            } elseif ($root.Current.ClassName -ceq 'QBalloonTip') {
+                $caption=[WxWindow]::WindowText($popup)
+                $labels=@($root.FindAll('Descendants',(Property-Is $ae::ControlTypeProperty ([Windows.Automation.ControlType]::Text))) |
+                    Where-Object { $_.Current.ProcessId -eq $processId -and !$_.Current.IsOffscreen } |
+                    ForEach-Object { $_.Current.Name } | Where-Object { $_ -cne $caption } | Select-Object -First 2)
+                $notice=Get-BalloonNotice $caption ([string]::Join([string][char]10,$labels)) ([string]$popup.ToInt64())
+                if ($notice) { $notices.Add($notice) }
+            }
+        } catch { continue } # A disappearing toast is normal.
+    }
+    return @{notifications=$notices.ToArray()}
 }
 try {
     if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead }
@@ -718,14 +782,12 @@ try {
         $handle=Resolve-Grant $request.window
         if (!$handle) { throw 'gone' }
         if ($request.window.chatReadVersion -ne 1) { throw 'chat-permission' }
-        # A hidden or minimized window has no readable session list. Do not show
-        # it on the polling path. Callers wake only after a notification or title
-        # change, and that wake is not reversed.
+        # Looking for a notification must never activate the window or tray.
         $hidden=![WxWindow]::IsWindowVisible($handle)
         $minimized=[WxWindow]::IsIconic($handle)
         if ($hidden -or $minimized) {
             $probe=Get-HiddenWindowProbe $request.window $handle
-            $value=@{verified=$false;windowHidden=$true;title=$probe.title;popupText=$probe.popupText}
+            $value=@{verified=$false;windowHidden=$true;notifications=$probe.notifications}
         } else {
             $value=@{verified=$true;wokenFromTray=$false;wokenFromMinimized=$false}
         }

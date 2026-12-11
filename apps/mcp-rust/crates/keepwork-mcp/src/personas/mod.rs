@@ -71,20 +71,30 @@ pub(crate) const IDENTITY_RULES: &str =
 /// Read-only IM refresh for owners who used the circle API in this process.
 #[cfg(all(windows, not(target_vendor = "win7")))]
 pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(12));
+    let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cursor = 0;
+    let mut next_poll = tokio::time::Instant::now();
     loop {
         interval.tick().await;
+        let now = tokio::time::Instant::now();
+        if now < next_poll && !state.personas.wechat.attention_pending() {
+            continue;
+        }
+        next_poll = now + Duration::from_secs(12);
         let Some((owner, id, contacts)) = state.personas.wechat.background_targets() else {
             continue;
         };
         if contacts.is_empty() || state.presence.owner_client(&owner).is_none() {
             continue;
         }
-        let recipient = &contacts[cursor % contacts.len()];
-        cursor = cursor.wrapping_add(1);
         let store = &state.personas;
+        let priority = store.wechat.next_alert_target(&owner, &id);
+        let recipient = priority.as_ref().unwrap_or_else(|| {
+            let recipient = &contacts[cursor % contacts.len()];
+            cursor = cursor.wrapping_add(1);
+            recipient
+        });
         if store.wechat.background_tick(
             &owner, &id, recipient,
             || store.contains_persona(&owner, &id),

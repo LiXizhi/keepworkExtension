@@ -14,6 +14,43 @@ const firstWindow = {hwnd:'2033', pid:1234, started:'1'};
 const replacementWindow = {hwnd:'2033', pid:1234, started:'2'};
 const sampleRows = [{name:'Fixture contact', preview:'Fixture preview', time:'12:30', pinned:false}];
 
+test('hidden WeChat notifications only attribute complete names from a balloon caption', {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
+    const start = wechatWindowScript.indexOf('function Get-WechatNoticeKey(');
+    const end = wechatWindowScript.indexOf('function Get-HoverNotices(', start);
+    assert.ok(start >= 0 && end > start);
+    const fixture = wechatWindowScript.slice(start, end) + `
+        $ErrorActionPreference='Stop'
+        $result=@(
+            Get-BalloonNotice '群聊：工具群' '[有人@我] 测试正文' '100'
+            Get-BalloonNotice '群聊：工作群' '小陈: 午饭见' '105'
+            Get-BalloonNotice '群聊：工具群' '小陈: 内容截断…' '100'
+            Get-BalloonNotice '群聊：工具…' '测试正文' '100'
+            Get-BalloonNotice '联系人：小陈' '群聊：另一个群' '101'
+            Get-BalloonNotice '新消息' '联系人：小陈' '102'
+            Get-BalloonNotice '微信' '群聊：工具群' '103'
+            Get-BalloonNotice '设置' '来自非通知窗' '104'
+            Get-BalloonNotice '群聊：工具群' '[有人@我] 测试正文' '100'
+        )
+        ConvertTo-Json -Compress -InputObject $result
+    `;
+    const bootstrap = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);' +
+        '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+    const shell = path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const output = require('node:child_process').execFileSync(shell,['-NoProfile','-NonInteractive','-Command',bootstrap],
+        {input:fixture, encoding:'utf8', timeout:15000, windowsHide:true});
+    const notices = JSON.parse(output);
+    assert.deepEqual(notices.map(n => [n.conversation,n.kind,n.mention]), [
+        ['工具群','group','self'], ['工作群','group','unknown'], ['工具群','group','unknown'], ['','unknown','unknown'],
+        ['小陈','private','unknown'], ['','unknown','unknown'], ['工具群','group','self'],
+    ]);
+    assert.equal(notices[0].key,notices[6].key);
+    assert.equal(notices[1].previewHash, '/Nhu18IT+8T+y9Lp2XfzFTrLWUO7PcSwD/Zt3j0OOcM=');
+    assert.equal(notices[2].previewHash, undefined);
+    assert.notEqual(notices[0].key,notices[2].key);
+    assert.doesNotMatch(output,/测试正文|午饭见|另一个群|非通知窗/);
+});
+
 function windowsFixture(t, previousBinding) {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wechat-windows-'));
     t.after(() => fs.rmSync(home, {recursive:true, force:true}));

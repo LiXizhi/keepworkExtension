@@ -8,6 +8,14 @@ use std::sync::{Mutex, MutexGuard};
 use tokio::sync::oneshot;
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_alerts.rs"]
+mod alerts;
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_attention.rs"]
+mod attention;
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
 #[path = "wechat_private.rs"]
 mod private;
 
@@ -81,6 +89,10 @@ struct AutoReplySettings {
     group_nicknames: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     knowledge: Vec<String>,
+    /// `allow` keeps the historical public-directory list. `exclude` treats
+    /// `knowledge` as private paths; an empty list means the rest of the brain.
+    #[serde(default)]
+    knowledge_mode: String,
     #[serde(default)]
     background_drafts: bool,
     #[serde(default)]
@@ -94,7 +106,10 @@ struct AutoReplySettings {
 impl AutoReplySettings {
     fn from_request(input: &Value) -> Result<Self, PersonaError> {
         let invalid = || PersonaError::bad("请提供有效的微信自动回复会话名单");
-        let settings: Self = serde_json::from_value(input.clone()).map_err(|_| invalid())?;
+        let mut settings: Self = serde_json::from_value(input.clone()).map_err(|_| invalid())?;
+        if settings.knowledge_mode.is_empty() {
+            settings.knowledge_mode = "allow".into();
+        }
         for names in [&settings.contacts, &settings.groups, &settings.knowledge] {
             let unique: std::collections::HashSet<_> = names.iter().collect();
             if names.len() > 50
@@ -128,11 +143,13 @@ impl AutoReplySettings {
         {
             return Err(PersonaError::bad("同一个微信会话不能同时列为私聊和群聊"));
         }
+        if settings.knowledge_mode != "allow" && settings.knowledge_mode != "exclude" {
+            return Err(invalid());
+        }
         if settings.background_send
             && (!settings.enabled
                 || !settings.background_drafts
-                || (settings.contacts.is_empty() && settings.groups.is_empty())
-                || settings.knowledge.is_empty())
+                || (settings.contacts.is_empty() && settings.groups.is_empty()))
         {
             return Err(invalid());
         }
@@ -307,6 +324,7 @@ struct GroupReplyTarget {
 pub(super) struct DraftInputs {
     pub(super) question: String,
     pub(super) knowledge: Vec<String>,
+    pub(super) knowledge_mode: String,
     group: Option<GroupReplyTarget>,
 }
 
@@ -335,9 +353,7 @@ struct Binding {
     #[cfg(all(windows, not(target_vendor = "win7")))]
     group_return_targets: std::collections::HashMap<String, String>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
-    hidden_window_title: Option<String>,
-    #[cfg(all(windows, not(target_vendor = "win7")))]
-    hidden_read_at: Option<i64>,
+    alerts: alerts::HiddenAlerts,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     background_drafts: std::collections::HashMap<String, Value>,
 }
@@ -400,7 +416,20 @@ struct Operation<'a> {
 }
 
 impl Operation<'_> {
-    async fn call(&mut self, packet: Value, canceled_error: &str) -> Result<Value, PersonaError> {
+    async fn call(
+        &mut self,
+        mut packet: Value,
+        canceled_error: &str,
+    ) -> Result<Value, PersonaError> {
+        if packet["background"] == true
+            && packet["action"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("observe-"))
+        {
+            if let Some(binding) = self.service.lock().binding.as_ref() {
+                packet["configuredGroups"] = json!(binding.auto_reply.groups);
+            }
+        }
         tokio::select! {
             biased;
             _ = &mut self.canceled => Err(PersonaError::bad(canceled_error)),
@@ -533,6 +562,7 @@ impl PersonaWechat {
             view["windowsAutoReplyDraftVersion"] = json!(1);
             view["windowsAutoReplyBackgroundDraftVersion"] = json!(1);
             view["windowsAutoReplyBackgroundSendVersion"] = json!(1);
+            view["windowsAutoReplyPublicBrainVersion"] = json!(1);
             view["windowsQuietHiddenCheckVersion"] = json!(1);
         }
         if let Some(binding) = &state.binding {
@@ -589,7 +619,6 @@ impl PersonaWechat {
         let rules = &binding.auto_reply;
         if !rules.enabled
             || !rules.background_drafts
-            || rules.knowledge.is_empty()
             || binding.snapshot.expired
             || binding.window.chat_read_version != Some(1)
         {
@@ -769,51 +798,47 @@ impl PersonaWechat {
         true
     }
 
-    /// Tray and minimized windows have no readable session list, and WeChat's
-    /// toast is gone by the time a later poll runs. Read once immediately, then
-    /// at most once a minute, unless a notification or title change arrives.
     #[cfg(all(windows, not(target_vendor = "win7")))]
-    fn consume_hidden_wake(
-        &self,
-        owner: &str,
-        id: &str,
-        recipient: &str,
-        notice: &Value,
-        group: bool,
-    ) -> bool {
-        const HIDDEN_REREAD_MS: i64 = 60_000;
-        let popup = notice["popupText"].as_str().unwrap_or("").trim();
-        let title = notice["title"].as_str().unwrap_or("").trim();
-        let popup_hit = !popup.is_empty()
-            && popup.contains(recipient)
-            && (!group || popup.contains("有人@我") || popup.contains('@') || popup.contains('＠'));
+    fn consume_hidden_wake(&self, owner: &str, id: &str, recipient: &str, notice: &Value) -> bool {
         let mut state = self.lock();
-        let Some(binding) = state
-            .binding
-            .as_mut()
-            .filter(|binding| binding.belongs_to(owner, id))
-        else {
+        let Some(b) = state.binding.as_mut().filter(|b| b.belongs_to(owner, id)) else {
             return false;
         };
-        let title_changed = match binding.hidden_window_title.as_deref() {
-            None => {
-                binding.hidden_window_title = Some(title.to_owned());
-                false
-            }
-            Some(old) if old == title => false,
-            Some(_) => {
-                binding.hidden_window_title = Some(title.to_owned());
-                true
-            }
-        };
-        let due = binding
-            .hidden_read_at
-            .is_none_or(|at| now_ms().saturating_sub(at) >= HIDDEN_REREAD_MS);
-        let wake = popup_hit || title_changed || due;
-        if wake {
-            binding.hidden_read_at = Some(now_ms());
+        b.auto_reply.enabled
+            && b.auto_reply.background_drafts
+            && b.window.chat_read_version == Some(1)
+            && b.alerts.consume(notice, &b.auto_reply, recipient)
+    }
+
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    pub(super) fn attention_pending(&self) -> bool {
+        self.lock()
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.alerts.pending())
+    }
+
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    pub(super) fn next_alert_target(&self, owner: &str, id: &str) -> Option<String> {
+        self.lock()
+            .binding
+            .as_mut()
+            .filter(|b| b.belongs_to(owner, id))?
+            .alerts
+            .next_targets
+            .pop_front()
+    }
+
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    fn observed_visible(&self, owner: &str, id: &str) {
+        if let Some(binding) = self
+            .lock()
+            .binding
+            .as_mut()
+            .filter(|b| b.belongs_to(owner, id))
+        {
+            binding.alerts.mark_visible();
         }
-        wake
     }
 
     #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -843,8 +868,8 @@ impl PersonaWechat {
         };
         let probe = json!({"action":"observe-group-notice","window":window,"recipient":recipient,"nickname":nickname,"background":true});
         let mut notice = operation.call(probe.clone(), CHANGED).await?;
-        if notice["windowHidden"] == true && notice["verified"] != true {
-            if !self.consume_hidden_wake(owner, id, recipient, &notice, true) {
+        if notice["windowHidden"] == true {
+            if !self.consume_hidden_wake(owner, id, recipient, &notice) {
                 return Ok(false);
             }
             let woken = operation
@@ -854,6 +879,8 @@ impl PersonaWechat {
                 return Ok(false);
             }
             notice = operation.call(probe, CHANGED).await?;
+        } else if notice["verified"] == true {
+            self.observed_visible(owner, id);
         }
         if notice["verified"] != true || notice["recipient"] != recipient {
             return Ok(false);
@@ -1002,7 +1029,7 @@ impl PersonaWechat {
         };
         let opened = operation
             .call(
-                json!({"action":"open-group-chat","window":window,"recipient":recipient}),
+                json!({"action":"open-group-chat","window":window,"recipient":recipient,"background":true}),
                 CHANGED,
             )
             .await;
@@ -1217,6 +1244,7 @@ impl PersonaWechat {
         Ok(DraftInputs {
             question,
             knowledge: binding.auto_reply.knowledge.clone(),
+            knowledge_mode: binding.auto_reply.knowledge_mode.clone(),
             group,
         })
     }
@@ -1308,13 +1336,15 @@ impl PersonaWechat {
                 };
                 let mut result = operation
                     .call(
-                        json!({"action":"observe-chat","window":window,"recipient":recipient}),
+                        json!({"action":"observe-chat","window":window,"recipient":recipient,"background":input["background"] == true}),
                         CHANGED,
                     )
                     .await?;
-                if result["windowHidden"] == true && result["verified"] != true {
+                if result["windowHidden"] == true
+                    && (input["background"] == true || result["verified"] != true)
+                {
                     let wake = if input["background"] == true {
-                        self.consume_hidden_wake(owner, id, recipient, &result, false)
+                        self.consume_hidden_wake(owner, id, recipient, &result)
                     } else {
                         true
                     };
@@ -1331,12 +1361,13 @@ impl PersonaWechat {
                         .await?;
                     result = operation
                         .call(
-                            json!({"action":"observe-chat","window":window,"recipient":recipient}),
+                            json!({"action":"observe-chat","window":window,"recipient":recipient,"background":input["background"] == true}),
                             CHANGED,
                         )
                         .await?;
                 }
-                if input["background"] == true {
+                if input["background"] == true && result["verified"] == true {
+                    self.observed_visible(owner, id);
                     let mut state = self.lock();
                     Self::note_wake(&mut state, &result);
                 }
@@ -1545,6 +1576,9 @@ impl PersonaWechat {
                 binding.auto_reply = settings;
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 {
+                    binding
+                        .alerts
+                        .configure(&binding.window, &binding.auto_reply);
                     binding.auto_reply_snapshots = open_snapshots;
                     binding.private_rows = private_rows;
                     binding.private_pending.clear();
@@ -1658,12 +1692,15 @@ impl PersonaWechat {
             return Err(PersonaError::bad(CHANGED));
         }
         self.ensure_native(&mut state)?;
-        let auto_reply = state
+        if let Some(binding) = state
             .binding
             .as_mut()
             .filter(|binding| !select && binding.belongs_to(owner, id) && !snapshot.expired)
-            .map(|binding| std::mem::take(&mut binding.auto_reply))
-            .unwrap_or_default();
+        {
+            binding.snapshot = snapshot;
+            binding.checked = now_ms();
+            return Ok(self.view_locked(&mut state, owner, id));
+        }
         state.binding = Some(Binding {
             owner: owner.into(),
             id: id.into(),
@@ -1671,7 +1708,7 @@ impl PersonaWechat {
             snapshot,
             checked: now_ms(),
             recent_recipient: None,
-            auto_reply,
+            auto_reply: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             auto_reply_snapshots: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -1689,9 +1726,7 @@ impl PersonaWechat {
             #[cfg(all(windows, not(target_vendor = "win7")))]
             group_return_targets: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
-            hidden_window_title: None,
-            #[cfg(all(windows, not(target_vendor = "win7")))]
-            hidden_read_at: None,
+            alerts: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             background_drafts: Default::default(),
         });
@@ -1862,7 +1897,7 @@ impl PersonaWechat {
             return Ok(false);
         }
         let receipt = operation.call(
-            json!({"action":"send","window":window,"recipient":recipient,"text":text,"stayInChat":true}),
+            json!({"action":"send","window":window,"recipient":recipient,"text":text,"stayInChat":true,"background":true}),
             UNKNOWN_SEND,
         ).await?;
         if receipt["verified"] != true

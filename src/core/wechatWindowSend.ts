@@ -64,6 +64,10 @@ function Get-SendRoot($grant) {
 function Enter-SendWindow($grant, [bool]$allowListFocus=$false) {
     $handle=Resolve-Grant $grant
     if (!$handle) { throw 'gone' }
+    # Only wake-window may restore a background window. The user can minimize
+    # again while a draft is being generated or between observing and opening.
+    if ($request.background -eq $true -and
+        (![WxWindow]::IsWindowVisible($handle) -or [WxWindow]::IsIconic($handle))) { throw 'chat-changed' }
     $foreground=[WxWindow]::GetForegroundWindow()
     if (![WxWindow]::IsWindowVisible($handle)) {
         if (!(Open-WechatTrayWindow $grant)) { throw 'window-in-tray' }

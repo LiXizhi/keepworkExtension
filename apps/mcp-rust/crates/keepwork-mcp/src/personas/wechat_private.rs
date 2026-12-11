@@ -95,17 +95,20 @@ impl PersonaWechat {
             let w = b.window.clone();
             (self.begin(&mut state, owner, id, true), w)
         };
-        let probe = json!({"action":"observe-private-state","window":window,"contacts":[name],"recipient":name});
+        let probe = json!({"action":"observe-private-state","window":window,"contacts":[name],"recipient":name,"background":true});
         let mut v = op.call(probe.clone(), CHANGED).await?;
-        if v["verified"] != true
-            && v["windowHidden"] == true
-            && self.consume_hidden_wake(owner, id, name, &v, false)
-            && op
-                .call(json!({"action":"wake-window","window":window}), CHANGED)
-                .await?["verified"]
-                == true
-        {
+        if v["windowHidden"] == true {
+            if !self.consume_hidden_wake(owner, id, name, &v)
+                || op
+                    .call(json!({"action":"wake-window","window":window}), CHANGED)
+                    .await?["verified"]
+                    != true
+            {
+                return Ok(false);
+            }
             v = op.call(probe, CHANGED).await?;
+        } else if v["verified"] == true {
+            self.observed_visible(owner, id);
         }
         if v["verified"] != true {
             return Ok(false);
@@ -154,7 +157,7 @@ impl PersonaWechat {
             }
             let reply = op
                 .call(
-                    json!({"action":"open-private-chat","window":window,"recipient":name}),
+                    json!({"action":"open-private-chat","window":window,"recipient":name,"background":true}),
                     CHANGED,
                 )
                 .await?;
