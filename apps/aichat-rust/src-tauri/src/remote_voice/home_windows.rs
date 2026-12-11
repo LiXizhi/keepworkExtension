@@ -43,8 +43,23 @@ static KEY_SUPPRESS_UNTIL_MS: [AtomicU64; VK_TABLE_LEN] =
     [const { AtomicU64::new(0) }; VK_TABLE_LEN];
 static RAW_TV_STAMP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PET_OK_WINDOW: AtomicUsize = AtomicUsize::new(0);
-static MAIN_OK_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static MAIN_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static PET_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static DEMO_OWNS_OK: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn demo_owns_ok() -> bool {
+    DEMO_OWNS_OK.load(Ordering::Acquire)
+}
+
+pub(crate) async fn narration_enter_allowed(event_ms: Option<u64>) -> bool {
+    if !demo_owns_ok() && !super::buttons::directions::owns_background_remote() { return true; }
+    let Some(event_ms) = event_ms else { return false; };
+    // A classroom or robot owns its remote's OK. Only a known ordinary
+    // keyboard can control narration alongside that capture.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    keyboard_enter_at(&mut PET_ENTER_MAKES.lock().unwrap(), event_ms)
+}
+
 // Match WebView2's event time, not the next IPC request. A toolbar Enter,
 // IME composition or repeat need not invoke the draft's submit handler.
 static PET_ENTER_MAKES: Mutex<VecDeque<(u64, bool)>> = Mutex::new(VecDeque::new());
@@ -56,6 +71,22 @@ pub(crate) fn set_pet_window(pet: HWND) {
 
 pub(crate) fn clear_pet_enter_makes() {
     PET_ENTER_MAKES.lock().unwrap().clear();
+}
+
+pub(crate) fn set_main_window(main: HWND) {
+    MAIN_WINDOW.store(main as usize, Ordering::Release);
+}
+
+fn owns_foreground_window(foreground: usize, main: usize, pet: usize) -> bool {
+    foreground != 0 && (foreground == main || foreground == pet)
+}
+
+pub(crate) fn chat_is_foreground() -> bool {
+    owns_foreground_window(
+        unsafe { GetForegroundWindow() } as usize,
+        MAIN_WINDOW.load(Ordering::Acquire),
+        PET_WINDOW.load(Ordering::Acquire),
+    )
 }
 
 pub(super) fn pet_is_foreground() -> bool {
@@ -100,8 +131,8 @@ pub(super) fn pet_enter_needs_source() -> bool {
 }
 
 pub(crate) async fn keyboard_enter_allowed(event_ms: u64) -> bool {
-    if !pet_enter_needs_source() || !has_unique_remote() { return true; }
     if !pet_is_foreground() { return false; }
+    if !pet_enter_needs_source() || !has_unique_remote() { return true; }
     // Allow the independent Raw Input pump to observe the make. Unknown or
     // ambiguous provenance cannot submit a draft.
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -143,8 +174,19 @@ pub(crate) fn smoke_pet_enter_decision() -> Option<bool> {
     }
 }
 
-pub(crate) fn set_pet_voice_ok(pet: HWND, main: HWND) {
-    MAIN_OK_WINDOW.store(main as usize, Ordering::Release);
+#[cfg(feature = "dev-bins")]
+pub(crate) fn smoke_narration_remote_ok_queued() -> bool {
+    let mut presses = RemotePresses::default();
+    presses.choice = SourceChoice::Unique {
+        handles: vec![1], physical: "fixture".into(), label: "fixture".into(),
+    };
+    let now = Instant::now();
+    presses.input_edge(1, VK_RETURN, false, now, false);
+    presses.input_edge(1, VK_RETURN, true, now, false);
+    presses.ok_released.is_some()
+}
+
+pub(crate) fn set_pet_voice_ok(pet: HWND) {
     PET_OK_WINDOW.store(pet as usize, Ordering::Release);
 }
 
@@ -152,7 +194,7 @@ pub(super) fn pet_owns_ok() -> bool {
     let pet = PET_OK_WINDOW.load(Ordering::Acquire) as HWND;
     !pet.is_null() && unsafe {
         IsWindowVisible(pet) != 0 && IsIconic(pet) == 0
-            && GetForegroundWindow() as usize != MAIN_OK_WINDOW.load(Ordering::Acquire)
+            && GetForegroundWindow() == pet
     }
 }
 
@@ -184,7 +226,7 @@ pub(super) fn is_dpad_vk(vk: u16) -> bool {
     matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN)
 }
 
-static RAW_DPAD_STAMPS: [[AtomicU64; 2]; 256] =
+static RAW_KEY_STAMPS: [[AtomicU64; 2]; 256] =
     [const { [const { AtomicU64::new(0) }; 2] }; 256];
 
 fn is_observed_remote_vk(vk: u16) -> bool {
@@ -244,7 +286,7 @@ fn record_remote_key(vk: u16, release: bool, stamp: u32) {
         return;
     }
     if is_dpad_vk(vk) {
-        RAW_DPAD_STAMPS[vk as usize][usize::from(release)]
+        RAW_KEY_STAMPS[vk as usize][usize::from(release)]
             .store(u64::from(stamp) + 1, Ordering::Release);
         if let Some(signal) = raw_input_signal() {
             unsafe { SetEvent(signal) };
@@ -345,7 +387,7 @@ pub(super) fn clear_menu_suppression() {
     for stamp in &RAW_TV_STAMP {
         stamp.store(0, Ordering::Release);
     }
-    for stamps in &RAW_DPAD_STAMPS {
+    for stamps in &RAW_KEY_STAMPS {
         for stamp in stamps {
             stamp.store(0, Ordering::Release);
         }
@@ -394,10 +436,10 @@ pub(super) fn should_suppress_tv_edge(stamp: u32, release: bool) -> bool {
         )
 }
 
-pub(super) fn should_suppress_dpad_edge(vk: u16, stamp: u32, release: bool) -> bool {
+pub(super) fn should_suppress_remote_edge(vk: u16, stamp: u32, release: bool) -> bool {
     has_unique_remote()
         && wait_for_raw_edge(
-            &RAW_DPAD_STAMPS[vk as usize][usize::from(release)],
+            &RAW_KEY_STAMPS[vk as usize][usize::from(release)],
             stamp,
             Instant::now() + Duration::from_millis(RAW_KEY_WAIT_MS),
         )
@@ -650,7 +692,17 @@ impl RemotePresses {
         changed && record_activity(pressed_remote_keys(|vk| self.visual_held.contains(&vk)))
     }
 
+    fn input_edge(&mut self, device: usize, key: u16, release: bool, now: Instant, claimed: bool) -> bool {
+        let skip_ok = key == VK_RETURN && (claimed || super::reply_keys_windows::armed() || !chat_is_foreground());
+        self.observe_edge(device, key, release, now, skip_ok)
+    }
+
+    #[cfg(test)]
     fn edge(&mut self, device: usize, key: u16, release: bool, now: Instant) -> bool {
+        self.observe_edge(device, key, release, now, super::reply_keys_windows::armed())
+    }
+
+    fn observe_edge(&mut self, device: usize, key: u16, release: bool, now: Instant, skip_ok: bool) -> bool {
         if !self.has_handle(device) || !is_observed_remote_vk(key) {
             return false;
         }
@@ -686,7 +738,9 @@ impl RemotePresses {
                         .is_some_and(|down| now.saturating_duration_since(down) < SHORT_PRESS);
                 }
             } else if !self.visual_held.contains(&key) {
-                self.ok_down = !self.demo_mode;
+                // Bind to the initial make. A key pressed in another app or
+                // claimed by narration cannot send a draft on release.
+                self.ok_down = !self.demo_mode && !skip_ok;
                 self.focus_ok_down = (self.ok_down && super::native_input::focus_key_mode()
                     && pet_is_foreground() && !super::buttons::directions::owns_background_remote())
                     .then_some(now);
@@ -993,7 +1047,9 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
     }
     let remote = presses.has_handle(header.hDevice as usize);
     let pet_keyboard = pet_is_foreground() && pet_enter_needs_source();
-    if !remote && !pet_keyboard { return; }
+    let narration_keyboard = super::reply_keys_windows::armed() && chat_is_foreground()
+        && (demo_owns_ok() || super::buttons::directions::owns_background_remote());
+    if !remote && !pet_keyboard && !narration_keyboard { return; }
     let mut input = RAWINPUT::default();
     size = size_of::<RAWINPUT>() as u32;
     let got = GetRawInputData(
@@ -1008,7 +1064,7 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
     }
     let key = input.data.keyboard;
     let release = key.Flags & RI_KEY_BREAK as u16 != 0;
-    if pet_keyboard && key.VKey == VK_RETURN && !release {
+    if (pet_keyboard || narration_keyboard) && key.VKey == VK_RETURN && !release {
         remember_pet_enter(GetMessageTime() as u32, remote);
     }
     // Only the focused pet compares a keyboard Enter against remote OK.
@@ -1025,7 +1081,8 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
     );
     record_remote_key(vk, release, GetMessageTime() as u32);
     let before = presses.pending.len();
-    let _ = presses.edge(header.hDevice as usize, vk, release, Instant::now());
+    let claimed = vk == VK_RETURN && !release && super::reply_keys_windows::owned_raw_make(GetMessageTime() as u32);
+    presses.input_edge(header.hDevice as usize, vk, release, Instant::now(), claimed);
     if vk == VK_HOME {
         crate::remote_voice::trace_home(
             "raw-home",
@@ -1212,6 +1269,7 @@ impl HomeListener {
     }
 
     pub(super) fn set_demo_mode(&self, active: bool) {
+        DEMO_OWNS_OK.store(active, Ordering::Release);
         if let Ok(mut monitor) = MONITOR.lock() {
             monitor.presses.set_demo_mode(active);
         }
@@ -1258,6 +1316,7 @@ impl HomeListener {
 
 impl Drop for HomeListener {
     fn drop(&mut self) {
+        DEMO_OWNS_OK.store(false, Ordering::Release);
         clear_menu_suppression();
         let standalone = if let Ok(mut monitor) = MONITOR.lock() {
             monitor.presses = RemotePresses::default();
@@ -1301,6 +1360,21 @@ pub(super) fn suppression_test() -> SuppressionTest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_main_and_pet_foreground_can_queue_a_chat_ok() {
+        let now = Instant::now();
+        for (foreground, expected) in [(0, false), (1, true), (2, true), (3, false)] {
+            let ours = owns_foreground_window(foreground, 1, 2);
+            let mut presses = RemotePresses::default();
+            presses.select(unique(11), false, false);
+            presses.observe_edge(11, VK_RETURN, false, now, !ours);
+            // A foreground change before break cannot claim a previously external make.
+            presses.observe_edge(11, VK_RETURN, true, now, false);
+            assert_eq!(presses.ok_released.is_some(), expected);
+        }
+        assert!(!owns_foreground_window(0, 0, 0));
+    }
 
     #[test]
     fn sink_stop_restores_the_host_registration_and_preserves_newer_owners() {
@@ -1680,19 +1754,19 @@ mod tests {
     }
 
     #[test]
-    fn dpad_hook_matches_the_remote_key_stamp_and_edge() {
+    fn dpad_keys_require_a_matching_remote_key_stamp_and_edge() {
         let _guard = suppression_test();
         UNIQUE_REMOTE.store(true, Ordering::Release);
         for vk in [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN] {
             record_remote_key(vk, false, 100);
-            let press = &RAW_DPAD_STAMPS[vk as usize][0];
-            let release = &RAW_DPAD_STAMPS[vk as usize][1];
+            let press = &RAW_KEY_STAMPS[vk as usize][0];
+            let release = &RAW_KEY_STAMPS[vk as usize][1];
             assert!(!wait_for_raw_edge(press, 101, Instant::now()));
             assert!(!wait_for_raw_edge(release, 100, Instant::now()));
-            assert!(should_suppress_dpad_edge(vk, 100, false));
+            assert!(should_suppress_remote_edge(vk, 100, false));
             assert!(!wait_for_raw_edge(press, 100, Instant::now()));
             record_remote_key(vk, true, 102);
-            assert!(should_suppress_dpad_edge(vk, 102, true));
+            assert!(should_suppress_remote_edge(vk, 102, true));
         }
     }
 

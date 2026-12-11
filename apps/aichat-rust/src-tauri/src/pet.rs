@@ -1042,6 +1042,14 @@ impl PetController {
         }
     }
 
+    pub fn collapse_editor(&self) -> Option<Value> {
+        if !std::mem::take(&mut *self.expanded.lock().ok()?) {
+            return None;
+        }
+        self.clear_hit_regions();
+        Some(self.snapshot())
+    }
+
     pub fn set_expanded(&self, value: bool) -> Value {
         self.clear_hit_regions();
         if let Ok(mut exp) = self.expanded.lock() {

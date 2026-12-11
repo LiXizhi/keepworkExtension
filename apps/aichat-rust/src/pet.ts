@@ -147,6 +147,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
 (() => {
   installPetAudioCapture();
   const api = ensureDesktopPetBridge();
+  const windowsDesktop = isTauri() && /Windows/i.test(navigator.userAgent);
+  let explicitlyHidden = false;
   const $ = <T extends HTMLElement = HTMLElement>(id: string): T =>
     document.getElementById(id) as T;
 
@@ -192,6 +194,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   let pinnedReply = false;
   let handoffPrompt = "";
   let paused = false;
+  let narrationKeys: { context: string; owner: string } | undefined;
   let narration: ReturnType<typeof startPetNarration> = null;
   let presentationTimer = 0;
   let presentationSequence = 0;
@@ -431,6 +434,17 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       ? (speech?.state === "paused" || paused ? "点击继续朗读" : "点击暂停朗读")
       : mainNarration ? "点击暂停或继续朗读" : "点击打开桌面查看完整回复";
     reply.setAttribute("aria-label", [reply.textContent, reply.title].filter(Boolean).join("，"));
+    const owner = speech ? (["speaking", "paused"].includes(speech.state) ? `shared:${speech.requestId}` : undefined)
+      : narration ? `local:${presentationSequence}` : mainNarration;
+    const keys = owner && state.context && !explicitlyHidden && (windowsDesktop || !document.hidden) && !$("bubble").hidden && textVisible
+      ? { context: state.context, owner } : undefined;
+    if (keys?.owner !== narrationKeys?.owner || keys?.context !== narrationKeys?.context) {
+      const claim = keys || narrationKeys;
+      narrationKeys = keys;
+      if (claim && windowsDesktop) {
+        void api.action("reply-narration-keys", { ...claim, eligible: !!keys }).catch(() => {});
+      }
+    }
     scheduleHitRegions();
   }
 
@@ -558,7 +572,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
         !state.exitPrompt && !state.permission && !callPhase() && state.ready && !state.dictating) return;
     // The main WebView can occlude the enabled pet. An explicit native hide
     // still dismisses its presentation through aichat:pet-hidden.
-    if ((document.hidden && !turn?.mainVoiceHandoff) || state.exitPrompt || state.permission || callPhase() ||
+    const occludedPlayback = windowsDesktop && (turn || narration || mainReplyNarration());
+    if (explicitlyHidden || (document.hidden && !turn?.mainVoiceHandoff && !occludedPlayback) || state.exitPrompt || state.permission || callPhase() ||
         (turn?.streaming && state.petStreamingSpeechVersion !== 1) ||
         ((turn || narration) && (!state.ready || state.voice?.active || state.dictating))) {
       dismissPresentation();
@@ -630,8 +645,12 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   function render(raw: Record<string, unknown> | null): void {
     let next = (raw || {}) as PetSnapshot;
     if (!next || next.version !== 1) return;
-    if (activeRemotePress && next.hitRegionsEpoch !== undefined &&
-        next.hitRegionsEpoch < (state.hitRegionsEpoch ?? 0)) return;
+    if (next.hitRegionsEpoch !== undefined && next.hitRegionsEpoch < (state.hitRegionsEpoch ?? 0)) {
+      if (activeRemotePress) return;
+      // A pending input acknowledgement can predate a native window switch.
+      next = { ...next, expanded: state.expanded, hitRegionsEpoch: state.hitRegionsEpoch };
+    }
+    if (next.context !== state.context || next.expanded) blurredHoldPress = 0;
     const staleDrag = pointer && typeof next.dragId === "number" && next.dragId !== pointer.dragId;
     if (staleDrag) {
       // The native thread may have queued a last snapshot before this press.
@@ -699,7 +718,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     $("badge").hidden = !!callPhase() ||
       !(state.busy || state.attention || state.error || localError);
 
-    if (!edits && !unsynced) draftEl.value = state.draft || "";
+    const draft = state.draft || "";
+    if (!edits && !unsynced && draftEl.value !== draft) draftEl.value = draft;
     draftEl.disabled = !!state.richDraft || !!state.dictating;
     draftEl.classList.toggle("dictating", !!state.dictating);
 
@@ -1048,6 +1068,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   const preview = $("remote-voice-preview");
   let lastRemotePress = 0;
   let activeRemotePress = 0;
+  let blurredHoldPress = 0;
   let holdDraft: { revision: number; text: string } | undefined;
   type HoldDraft = { press: number; revision: number; context?: string; text: string; offlineBase?: string; syncing?: boolean };
   let autoSendDraft: HoldDraft | undefined;
@@ -1205,12 +1226,26 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       return;
     }
     if (document.activeElement !== draftEl) draftEl.focus({ preventScroll: true });
-    if (document.activeElement === draftEl) event.preventDefault();
+    // Windows confirms keyboard ownership separately once the newly shown WebView has focus.
+    if (document.activeElement === draftEl || (id !== undefined && isTauri() && /Windows/i.test(navigator.userAgent))) {
+      event.preventDefault();
+    }
+  });
+  window.addEventListener("aichat:remote-voice-focus-check", (event) => {
+    const detail = (event as CustomEvent<{ press: number; context: string; ready: boolean }>).detail;
+    if (!activeRemotePress || detail?.press !== activeRemotePress || detail.context !== state.context ||
+        panel.hidden || draftEl.disabled || state.permission || state.exitPrompt || callPhase()) return;
+    event.preventDefault(); // This is still the same press and editor.
+    if (document.hasFocus()) {
+      if (document.activeElement === document.body) draftEl.focus({ preventScroll: true });
+      detail.ready = document.activeElement === draftEl;
+    }
   });
   window.addEventListener("aichat:remote-voice-edit", (event) => {
     const detail = (event as CustomEvent<{ press: number; context: string; action: string; text: string }>).detail;
     if (!activeRemotePress || detail?.press !== activeRemotePress || detail.context !== state.context ||
-        (document.hidden && !backgroundRemotePress) || panel.hidden || draftEl.disabled || state.permission || state.exitPrompt ||
+        (document.hidden && !backgroundRemotePress) ||
+        (panel.hidden && (blurredHoldPress !== detail.press || detail.action !== "insert")) || draftEl.disabled || state.permission || state.exitPrompt ||
         state.remoteDialogue?.state || state.richDraft || state.dictating) return;
     if (detail.action === "submit") {
       const send = $<HTMLButtonElement>("send");
@@ -1286,7 +1321,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (!candidate) return;
     const current = () => pendingHoldSend === candidate && lastRemotePress === candidate.press && !activeRemotePress &&
       draftRevision === candidate.revision && !!candidate.context && state.context === candidate.context &&
-      draftEl.value === candidate.text && !panel.hidden && !state.busy && !state.permission &&
+      draftEl.value === candidate.text && (!panel.hidden || blurredHoldPress === candidate.press) && !state.busy && !state.permission &&
       !state.exitPrompt && !callPhase() && !state.dictating && !state.richDraft;
     if (!current()) { pendingHoldSend = undefined; return; }
     if (candidate.syncing || !state.ready) return;
@@ -1373,12 +1408,15 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       context?: string;
       voiceDraftOnly?: boolean;
       narrationOnly?: boolean;
+      owner?: string;
     }>).detail;
     const context = detail?.context;
-    if (!context || context !== state.context || (document.hidden && !detail?.voiceDraftOnly) ||
+    const ownsNarration = windowsDesktop && detail?.narrationOnly && !!detail.owner && detail.owner === narrationKeys?.owner;
+    if (!context || context !== state.context || explicitlyHidden || (document.hidden && !detail?.voiceDraftOnly && !ownsNarration) ||
         state.permission || state.exitPrompt ||
         activeRemotePress || callPhase()) return;
-    if (controlNarration(false) || detail.narrationOnly || draftEl.disabled) return;
+    if (detail.owner !== undefined && detail.owner !== narrationKeys?.owner) return;
+    if (controlNarration() || detail.narrationOnly || draftEl.disabled) return;
     if (detail?.voiceDraftOnly && !isRemoteVoiceDraft()) return;
     if (!draftEl.value.trim()) {
       // A prompt or conversation change can supersede this press in the host.
@@ -1555,25 +1593,24 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     void api.action("open");
   };
 
-  // A physical OK during playback owns this press, including repeats while the
-  // pause acknowledgement is pending. Only the visible reply control resumes.
-  function controlNarration(toggle: boolean): boolean {
+  function controlNarration(): boolean {
     const turn = waiting;
     const speech = currentSpeech();
     if (turn && speech && !["ended", "unavailable"].includes(speech.state)) {
-      if (turn.speechControlPending || (!toggle && speech.state === "paused")) return true;
+      if (turn.speechControlPending) return true;
       turn.speechControlPending = true;
       const name = speech.state === "paused" ? "resume-speech" : "pause-speech";
       void action(name, { speechRequestId: speech.requestId }, () => waiting === turn)
         .finally(() => { turn.speechControlPending = false; });
     } else if (narration) {
-      if (!toggle && paused) return true;
       paused = !paused;
       if (paused) narration.pause();
       else narration.resume();
       paintBubble();
     } else {
-      return false;
+      const token = mainReplyNarration();
+      if (!token) return false;
+      void action("toggle-reply-narration", { token }, () => token === mainReplyNarration());
     }
     return true;
   }
@@ -1581,11 +1618,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   function activateReply(): void {
     if (document.hidden || !state.context || state.permission || state.exitPrompt || callPhase() ||
         $("bubble").hidden || $("reply").hidden) return;
-    if (controlNarration(true)) return;
-    const token = mainReplyNarration();
-    if (token) {
-      void action("toggle-reply-narration", { token }, () => token === mainReplyNarration());
-    } else if (!window.getSelection()?.toString()) {
+    if (controlNarration()) return;
+    if (!window.getSelection()?.toString()) {
       void api.action("open");
     }
   }
@@ -1594,8 +1628,23 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (event.target === $("bubble") || event.target === $("handoff-prompt")) activateReply();
   };
   $("reply").onclick = activateReply;
+  window.addEventListener("keydown", async (event) => {
+    if (!narrationKeys || event.key !== "Enter" || !event.isTrusted || event.isComposing ||
+        event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || !document.hasFocus()) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.repeat) return;
+    const claim = narrationKeys;
+    if (isTauri() && /Windows/i.test(navigator.userAgent)) {
+      const eventMs = Math.round(performance.timeOrigin + event.timeStamp);
+      const decision = await api.action("keyboard-enter", { eventMs }).catch(() => undefined);
+      if (!decision?.allowed) return;
+    }
+    if (claim === narrationKeys && document.hasFocus()) controlNarration();
+  }, true);
   $("reply").onkeydown = (event) => {
-    if (event.key === "Enter" || event.key === " ") {
+    if ((event.key === "Enter" || event.key === " ") && !event.isComposing &&
+        !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
       event.preventDefault();
       if (!event.repeat) activateReply();
     }
@@ -1632,6 +1681,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   };
   $("phone-error").onclick = () => { void api.action("open"); };
   const petHidden = () => {
+    blurredHoldPress = 0;
     pendingHoldSend = undefined;
     if (!state.ready) paintComposerStatus();
     remoteVoiceDraft = undefined;
@@ -1639,7 +1689,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (activeRemotePress) finishRemotePress();
     dismissPresentation();
   };
-  window.addEventListener("aichat:pet-hidden", petHidden);
+  window.addEventListener("aichat:pet-hidden", () => { explicitlyHidden = true; petHidden(); });
+  window.addEventListener("aichat:pet-shown", () => { explicitlyHidden = false; });
   window.addEventListener("pagehide", petHidden);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
@@ -1933,7 +1984,14 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   document.addEventListener("pointercancel", releasePointerHold, true);
   window.addEventListener("blur", releasePointerHold);
 
-  api.subscribe(render);
+  api.subscribe(snapshot => {
+    if (snapshot.collapsedOnBlur === true && snapshot.context === state.context &&
+        typeof snapshot.hitRegionsEpoch === "number" && snapshot.hitRegionsEpoch >= (state.hitRegionsEpoch ?? 0)) {
+      // Let the dictation that started in this editor finish after a window switch.
+      blurredHoldPress = activeRemotePress || pendingHoldSend?.press || 0;
+    }
+    render(snapshot);
+  });
   void api.action("state").then(initial => {
     if (!state.version) render(initial);
   });

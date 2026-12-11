@@ -21,6 +21,9 @@ mod gestures;
 #[cfg(windows)]
 #[path = "remote_voice/home_windows.rs"]
 pub mod home_windows;
+#[cfg(windows)]
+#[path = "remote_voice/reply_keys_windows.rs"]
+pub(crate) mod reply_keys_windows;
 #[path = "remote_voice/native_input.rs"]
 pub mod native_input;
 #[path = "remote_voice/paired.rs"]
@@ -329,6 +332,13 @@ pub(crate) mod windows_smoke {
             self.owner
                 .as_ref()
                 .is_some_and(|owner| owner.pet_delivery.is_some())
+        }
+
+        /// Simulate the first decoded audio chunk on this press's bound target.
+        pub(crate) fn first_audio_feedback(&self) -> Result<(), String> {
+            let owner = self.owner.as_ref().ok_or("Missing smoke recording target")?;
+            (owner.notify)(RecordingPhase::Recording);
+            Ok(())
         }
 
         pub(crate) fn hold_pet_acknowledgement(
@@ -1317,10 +1327,12 @@ impl RemoteVoice {
             Ok(paired::Probe::Waiting) => {
                 inner.snapshot.state = "waiting-paired".into();
                 inner.snapshot.error.clear();
+                inner.snapshot.devices.clear();
             }
             Ok(paired::Probe::Retry(message)) => {
                 inner.snapshot.state = "waiting-paired".into();
                 inner.snapshot.error = message;
+                inner.snapshot.devices.clear();
             }
             Ok(paired::Probe::NeedsPermission(message)) => {
                 inner.snapshot.state = "needs-permission".into();
@@ -1330,6 +1342,12 @@ impl RemoteVoice {
             Ok(paired::Probe::NeedsBluetoothPermission) => {
                 inner.snapshot.state = "needs-permission".into();
                 inner.snapshot.error = "已检测到遥控器。请在 Keepwork 位于前台时允许系统蓝牙授权；授权后将自动继续连接。".into();
+                return true;
+            }
+            Ok(paired::Probe::WaitingForWake(devices)) => {
+                inner.snapshot.state = "waiting-selection".into();
+                inner.snapshot.devices = devices;
+                inner.snapshot.error = paired::MULTIPLE_IDLE.into();
                 return true;
             }
             Ok(paired::Probe::NeedsSelection(devices)) => {
@@ -1344,6 +1362,7 @@ impl RemoteVoice {
                 if runtime_config.device.is_empty() {
                     runtime_config.device = device;
                 }
+                inner.snapshot.devices.clear();
                 inner.automatic.explicit_start();
                 if let Err(error) = self.launch_locked(&mut inner, runtime_config, false, false) {
                     inner.automatic.block();

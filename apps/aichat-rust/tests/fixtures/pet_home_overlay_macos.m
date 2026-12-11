@@ -164,13 +164,10 @@ static int testOverlay(NSString *executable, NSString *mode, NSString *dir) {
                 return 1;
             }
             bool robotOwned = press % 2 != 0;
-            if (!keepwork_pet_queue_ok(42, robotOwned) || !waitFor(1, ^{ return (BOOL)(deliveredOK == press + 1); }) ||
-                lastRobotOwned != robotOwned ||
-                foreground() != peer.processIdentifier) {
-                fprintf(stderr, "Visible overlay did not consume exactly one OK without activating.\n");
+            if (keepwork_pet_queue_ok(42, robotOwned) || deliveredOK != 0 || foreground() != peer.processIdentifier) {
+                fprintf(stderr, "The pet claimed OK while the external editor was active.\n");
                 return 1;
             }
-            if (!keepwork_pet_queue_ok(42, true)) return 1; // Hide before this callback is dispatched.
             if (press == 1) [pet orderOut:nil]; // Normal Tauri hide precedes native style restoration.
             keepwork_pet_overlay_finish((__bridge void *)pet, press == 0);
             if (!waitFor(1, ^{
@@ -181,8 +178,14 @@ static int testOverlay(NSString *executable, NSString *mode, NSString *dir) {
                 fprintf(stderr, "Dismissing the fixture pet altered focus, restored chat, or left overlay flags.\n");
                 return 1;
             }
-            if (keepwork_pet_queue_ok(42, false) || deliveredOK != press + 1) return 1;
+            if (keepwork_pet_queue_ok(42, false) || deliveredOK != 0) return 1;
         }
+        [chat makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        [pet orderFrontRegardless];
+        if (!waitFor(2, ^{ return (BOOL)(NSApp.active && pet.visible); })) return 1;
+        keepwork_pet_watch_ok((__bridge void *)pet, petOK);
+        if (!keepwork_pet_queue_ok(42, false) || !waitFor(1, ^{ return (BOOL)(deliveredOK == 1); }) || lastRobotOwned) return 1;
         printf("passed %s: foreground retained, pet above editor on active Space, chat hidden, two show/hide cycles\n",
                mode.UTF8String);
         result = 0;

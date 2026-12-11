@@ -296,3 +296,24 @@ fn primary_button_is_up_without_a_held_click() {
         "idle primary button must read as up, or every drag frame will end immediately"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn main_narration_can_own_enter_with_the_editor_open_and_no_pet_claim() {
+    let mut state = json!({
+        "context":"chat-1", "expanded":true, "remoteNarrationToken":"reply:one"
+    });
+    assert_eq!(super::main_reply_key_owner(&state), Some(("chat-1", "reply:one")));
+    for (key, blocked) in [
+        ("petSpeech", json!({"requestId":"one","state":"speaking"})),
+        ("permission", json!({})), ("exitPrompt", json!({})),
+        ("phoneState", json!("listening")), ("remoteDialogue", json!({})),
+        ("voice", json!({"active":true})), ("dictating", json!(true)),
+        ("remoteNarrationToken", json!("call-token")), ("context", json!("")),
+    ] {
+        let saved = state[key].clone();
+        state[key] = blocked;
+        assert!(super::main_reply_key_owner(&state).is_none(), "{key}");
+        state[key] = saved;
+    }
+}

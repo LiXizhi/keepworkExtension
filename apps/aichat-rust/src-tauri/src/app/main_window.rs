@@ -15,6 +15,9 @@ use tauri::{webview::PageLoadEvent, AppHandle, Manager, WebviewWindow};
 
 // Protect both editable WebViews if AppKit supplies the Home function character
 // without a device identity that the native event tap can verify.
+#[cfg(windows)]
+pub(super) const HOME_TEXT_GUARD: &str = concat!(include_str!("home_text_guard.js"), "\n", include_str!("reply_key_guard.js"));
+#[cfg(not(windows))]
 pub(super) const HOME_TEXT_GUARD: &str = include_str!("home_text_guard.js");
 
 pub(super) fn handle_main_page_load(
@@ -367,9 +370,15 @@ pub(super) fn observe_main_minimize(main: &WebviewWindow) -> Result<(), String> 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn observe_main_minimize(main: &WebviewWindow) -> Result<(), String> {
     let window = main.clone();
+    #[cfg(windows)]
+    crate::remote_voice::home_windows::set_main_window(main.hwnd().map_err(|e| e.to_string())?.0);
     observe_main_focus(main);
     // Tao reports both Win32 WM_SIZE and GTK iconification via Resized.
     main.on_window_event(move |event| {
+        #[cfg(windows)]
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            crate::remote_voice::home_windows::set_main_window(std::ptr::null_mut());
+        }
         if !matches!(event, tauri::WindowEvent::Resized(_))
             || !window.is_minimized().unwrap_or(false)
         {

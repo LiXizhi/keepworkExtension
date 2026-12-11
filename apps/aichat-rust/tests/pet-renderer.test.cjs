@@ -756,7 +756,7 @@ test("Windows pet waits for keyboard Enter provenance before sending from the dr
   }
 });
 
-test("Windows remote OK pauses a busy narrated reply with the composer closed", async () => {
+test("Windows remote OK pauses and resumes a busy narrated reply with the composer closed", async () => {
   const { pet } = await sharedPet();
   const ok = context => pet.windowEvent("aichat:remote-ok", { detail: { context, voiceDraftOnly: true } });
   pet.publish({ expanded: false, busy: true, draft: "", petSpeech: sharedSpeech("speaking", "讲解内容") });
@@ -770,11 +770,9 @@ test("Windows remote OK pauses a busy narrated reply with the composer closed", 
   ok("session:fixture");
   await settle();
   assert.deepEqual(pet.calls.filter(call => ["pause-speech", "resume-speech", "open", "send", "stop"].includes(call.name))
-    .map(call => call.name), ["send", "pause-speech"]);
+    .map(call => call.name), ["send", "pause-speech", "resume-speech"]);
   assert.equal(pet.calls.find(call => call.name === "pause-speech").args.speechRequestId, "pet-turn-1");
-  pet.element("reply").click();
-  await settle();
-  assert.equal(pet.calls.at(-1).name, "resume-speech");
+  assert.equal(pet.calls.at(-1).args.speechRequestId, "pet-turn-1");
 });
 
 test("Windows remote OK in the foreground chat pauses the pet's local speech", async () => {
@@ -789,15 +787,75 @@ test("Windows remote OK in the foreground chat pauses the pet's local speech", a
     detail: { context: "session:fixture", voiceDraftOnly: true, narrationOnly: true },
   });
   ok();
-  ok();
   assert.deepEqual(speech.actions, ["pause"]);
   assert.equal(pet.element("reply").hidden, false);
-  pet.element("reply").click();
+  ok();
   assert.deepEqual(speech.actions, ["pause", "resume"]);
   speech.finish();
   ok();
   await settle();
   assert.deepEqual(pet.calls.map(call => call.name), ["send"]);
+});
+
+test("foreground AIChat can pause an occluded Windows pet reply until the pet is explicitly hidden", async () => {
+  const speech = speechBrowser();
+  const pet = await renderer(petTurn(), { speech, windowsNative: true });
+  await beginPetTurn(pet);
+  pet.handle(() => null);
+  pet.publish(finalPetReply("Keep reading this reply."));
+  const claim = pet.calls.find(call => call.name === "reply-narration-keys" && call.args.eligible).args;
+  pet.setHidden(true); // WebView2 occlusion while the main chat is active
+  const ok = owner => pet.windowEvent("aichat:remote-ok", { detail: { context: claim.context, owner, narrationOnly: true } });
+  ok("local:stale");
+  ok(claim.owner);
+  ok(claim.owner);
+  assert.deepEqual(speech.actions, ["pause", "resume"]);
+  pet.windowEvent("aichat:pet-hidden");
+  assert.equal(pet.calls.filter(call => call.name === "reply-narration-keys").at(-1).args.eligible, false);
+  ok(claim.owner);
+  assert.deepEqual(speech.actions, ["pause", "resume", "cancel"]);
+});
+
+test("plain keyboard Enter toggles the collapsed reply from outside the reply element", async () => {
+  const speech = speechBrowser();
+  const pet = await renderer(petTurn(), { speech, windowsNative: true });
+  await beginPetTurn(pet);
+  let allow = true;
+  pet.handle(name => name === "keyboard-enter" ? { allowed: allow } : null);
+  pet.publish(finalPetReply("First sentence."));
+  const claim = pet.calls.find(call => call.name === "reply-narration-keys")?.args;
+  assert.equal(claim?.eligible, true);
+  assert.match(claim.owner, /^local:/);
+  const enter = (extra = {}) => pet.windowEvent("keydown", { key: "Enter", isTrusted: true, timeStamp: 1,
+    stopImmediatePropagation() {}, ...extra });
+  const ok = owner => pet.windowEvent("aichat:remote-ok", { detail: { context: claim.context, owner, narrationOnly: true } });
+  enter();
+  enter({ repeat: true });
+  enter({ shiftKey: true });
+  enter({ isComposing: true });
+  await settle();
+  assert.deepEqual(speech.actions, ["pause"]);
+  allow = false;
+  enter(); // The native remote owns this Enter.
+  await settle();
+  ok("local:old");
+  assert.deepEqual(speech.actions, ["pause"]);
+  ok(claim.owner);
+  assert.deepEqual(speech.actions, ["pause", "resume"]);
+  allow = true;
+  enter();
+  await settle();
+  enter();
+  await settle();
+  assert.deepEqual(speech.actions, ["pause", "resume", "pause", "resume"]);
+  speech.finish();
+  assert.deepEqual(pet.calls.filter(call => call.name === "reply-narration-keys").map(call => call.args),
+    [claim, { ...claim, eligible: false }]);
+  ok(claim.owner);
+  enter();
+  await settle();
+  assert.equal(pet.calls.filter(call => call.name === "send").length, 1);
+  assert.equal(pet.element("panel").hidden, true);
 });
 
 test("shared pet speech binds pre-ack snapshots to the originating request and ignores foreign IDs", async () => {
@@ -1343,7 +1401,7 @@ test("pending narrated speech claims remote OK even when the editor is empty", a
   pet.publish({ busy: false, draft: "", petSpeech: sharedSpeech("paused") });
   remoteOK(pet, "session:fixture");
   await settle();
-  assert.deepEqual(pet.calls.map(call => call.name), ["send", "pause-speech"]);
+  assert.deepEqual(pet.calls.map(call => call.name), ["send", "pause-speech", "resume-speech"]);
   assert.equal(pet.element("panel").hidden, true);
 });
 
@@ -1422,6 +1480,37 @@ test("hold auto-send submits the confirmed draft once when enabled, including an
     pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
     await settle();
     assert.equal(pet.calls.filter(call => call.name === "send").length, expected);
+  }
+});
+
+test("a pending draft acknowledgement cannot reopen the editor after a window switch", async () => {
+  const initial = snapshot({ ready: true, expanded: true, hitRegionsEpoch: 4 });
+  const pet = await renderer(initial);
+  let acknowledge;
+  pet.handle(name => name === "input" ? new Promise(resolve => { acknowledge = resolve; }) : null);
+  pet.input("unfinished");
+  await settle();
+  pet.publish({ expanded: false, collapsedOnBlur: true, hitRegionsEpoch: 5 });
+  acknowledge({ ...initial, draft: "unfinished" });
+  await settle();
+  assert.equal(pet.element("panel").hidden, true);
+  assert.equal(pet.element("draft").value, "unfinished");
+});
+
+test("only focus-loss collapse lets an existing hold finish in the hidden draft", async () => {
+  for (const collapsedOnBlur of [false, true]) {
+    const initial = snapshot({ ready: true, expanded: true, draft: "existing" });
+    const pet = await renderer(initial);
+    const input = pet.element("draft");
+    input.setRangeText = text => { input.value += text; };
+    assert.equal(remoteVoiceFocus(pet, { press: 31, snapshot: initial, autoSendAfterHold: true }), true);
+    pet.publish({ expanded: false, hitRegionsEpoch: 2, collapsedOnBlur });
+    assert.equal(pet.element("panel").hidden, true);
+    assert.equal(remoteEdit(pet, 31, "insert", " transcript"), collapsedOnBlur);
+    pet.windowEvent("aichat:remote-voice-auto-send", { detail: 31 });
+    pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
+    await settle();
+    assert.equal(pet.calls.filter(call => call.name === "send").length, Number(collapsedOnBlur));
   }
 });
 
@@ -2136,6 +2225,30 @@ test("remote PTT opens and focuses the editable pet draft without changing its t
     assert.equal(pet.focusedId(), "open", "updates after the press must not reclaim focus");
     assert.deepEqual(pet.calls, [], "native PTT must not start webpage dictation, sync or send a draft");
   }
+});
+
+test("only the current remote hold can confirm the reopened Windows editor", async () => {
+  const initial = snapshot({ ready: true, expanded: false, draft: "unfinished" });
+  const pet = await renderer(initial, { windowsNative: true });
+  const check = (press, context = initial.context) => {
+    const detail = { press, context, ready: false };
+    let bound = false;
+    pet.windowEvent("aichat:remote-voice-focus-check", { detail, preventDefault() { bound = true; } });
+    return { bound, ready: detail.ready };
+  };
+  const focus = press => remoteVoiceFocus(pet, { press, snapshot: { ...initial, expanded: true } });
+  assert.equal(focus(1), true);
+  assert.deepEqual(check(1), { bound: true, ready: true });
+  pet.element("send").focus();
+  assert.deepEqual(check(1), { bound: true, ready: false });
+  assert.equal(pet.focusedId(), "send");
+  assert.equal(focus(2), true);
+  assert.deepEqual(check(1), { bound: false, ready: false });
+  assert.deepEqual(check(2, "other"), { bound: false, ready: false });
+  pet.publish({ expanded: false, collapsedOnBlur: true, hitRegionsEpoch: 2 });
+  assert.deepEqual(check(2), { bound: false, ready: false });
+  assert.equal(pet.element("panel").hidden, true);
+  assert.equal(pet.element("draft").value, "unfinished");
 });
 
 test("a single tap opens the pet draft without entering recording", async () => {

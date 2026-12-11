@@ -658,6 +658,27 @@ fn discovered_devices_merge_paired_sleeping_and_scanned_remotes_without_duplicat
 
 #[cfg(target_os = "windows")]
 #[test]
+fn windows_connected_only_inventory_stays_unpaired_after_a_duplicate_advertisement() {
+    let connected = VoiceDevice {
+        id: "AA:BB:CC:DD:EE:01".into(),
+        name: "RC003".into(),
+        paired: Some(false),
+        connected: true,
+    };
+    let advertisement = VoiceDevice {
+        id: connected.id.to_lowercase(),
+        name: "小米遥控器".into(),
+        paired: None,
+        connected: false,
+    };
+    assert_eq!(
+        merge_discovered_devices(vec![connected.clone()], vec![advertisement]),
+        vec![connected]
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn windows_fresh_scan_uses_advertisement_events_and_preserves_their_device_ids() {
     use btleplug::api::BDAddr;
 

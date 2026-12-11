@@ -35,6 +35,27 @@
     presentation.petSpeech = { requestId: report.requestId, state: 'ended', text: '已回答' };
     await publish();
   };
+  report.startNarration = async () => {
+    report.narrationInputEnters = 0;
+    report.narrationAcks = 0;
+    presentation.busy = false;
+    presentation.reply = { requestId: report.requestId, text: '已回答', thinking: false };
+    presentation.petSpeech = { requestId: report.requestId, state: 'speaking', text: '已回答' };
+    await publish();
+  };
+  report.mainOnlyNarration = async active => {
+    presentation = { context: 'narration-main-only', target: 'chat', messages: [],
+      remoteNarrationToken: active ? 'reply:smoke-main' : null };
+    await publish();
+  };
+  addEventListener('aichat:remote-narration-ok', event => {
+    if (event.detail?.token === 'reply:smoke-main' && presentation?.remoteNarrationToken === event.detail.token)
+      report.mainToggles = (report.mainToggles || 0) + 1;
+  });
+  chatInput.addEventListener('keydown', event => {
+    if (event.isTrusted && event.key === 'Enter' && report.narrationInputEnters !== undefined)
+      ++report.narrationInputEnters;
+  });
   chatInput.addEventListener('input', event => {
     if (event.isTrusted) report.inserts++;
   });
@@ -80,6 +101,14 @@
     if (detail.event !== 'pet-command') return;
     const command = detail.payload;
     report.commands.push(command.action);
+    if (['pause-speech', 'resume-speech'].includes(command.action)) {
+      const ok = command.speechRequestId === report.requestId;
+      if (ok) presentation.petSpeech.state = command.action === 'pause-speech' ? 'paused' : 'speaking';
+      publish().then(() => invoke('desktop_pet_result', { result: { requestId: command.requestId, ok } }))
+        .then(() => { if (ok) ++report.narrationAcks; })
+        .catch(error => report.errors.push(String(error)));
+      return;
+    }
     if (command.action === 'send') {
       (report.sent ||= []).push(draft);
       if (presentation) {

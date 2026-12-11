@@ -300,6 +300,15 @@ static void home_does_not_type_into_the_foreground_app(void) {
         atomic_store(&tap.enabled, true);
         CFRelease(home);
 
+        CGEventRef f5 = fixtureCreateKeyboardEvent(NULL, kVK_F5, down);
+        fixtureSender = 7;
+        assert(voiceKey(NULL, type, f5, &tap) == f5);
+        fixtureSender = 0;
+        assert(voiceKey(NULL, type, f5, &tap) == f5);
+        fixtureSender = 42;
+        assert(voiceKey(NULL, type, f5, &tap) == NULL);
+        CFRelease(f5);
+
         CGEventRef ordinary = fixtureCreateKeyboardEvent(NULL, 0, down);
         assert(voiceKey(NULL, type, ordinary, &tap) == ordinary);
         CFRelease(ordinary);

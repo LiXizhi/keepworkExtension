@@ -141,19 +141,18 @@ impl NativeInput {
         })
     }
 
-    /// Arm device-scoped remote button guards and reserve F5 for the active session
-    /// so pressing the remote voice key while scanning/reconnecting never reloads the page.
+    /// Arm device-scoped remote button guards while scanning or reconnecting.
     pub fn enable_remote_buttons(&self) -> Result<(), String> {
         #[cfg(windows)]
         {
             let _gate = self.gate.lock().map_err(|_| "系统输入状态不可用")?;
-            self.platform.enable_menu_guard()?;
+            self.platform.start()?;
             self.back_enabled.store(true, Ordering::Release);
         }
         Ok(())
     }
 
-    /// Reserve F5 only after the native ATVV session is ready.
+    /// Enable input delivery once the ATVV session is ready.
     pub fn start(&self) -> Result<(), String> {
         let _gate = self.gate.lock().map_err(|_| "系统输入状态不可用")?;
         if self.enabled.load(Ordering::Acquire) {
@@ -169,7 +168,7 @@ impl NativeInput {
         self.enabled.load(Ordering::Acquire)
     }
 
-    /// Keep F5 and remote button guards active across reconnects until the user stops.
+    /// Keep remote button guards active across reconnects until the user stops.
     pub fn disarm_ptt(&self) {
         #[cfg(windows)]
         {
@@ -314,7 +313,7 @@ mod platform {
             }
             Err(match result {
                 1 | 2 => permission_error(result).into(),
-                3 => "另一个遥控器语音会话正在使用 F5".into(),
+                3 => "另一个遥控器语音会话正在使用遥控器按键".into(),
                 _ => "无法启动系统语音键监听，请检查辅助功能和输入监控权限".into(),
             })
         }
@@ -394,7 +393,6 @@ mod platform {
         LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_QUIT,
     };
 
-    static RESERVED: AtomicBool = AtomicBool::new(false);
     static MENU_GUARD: AtomicBool = AtomicBool::new(false);
     static CLAIMED: AtomicBool = AtomicBool::new(false);
     static HOOK_DPAD: AtomicBool = AtomicBool::new(true);
@@ -445,13 +443,20 @@ mod platform {
     }
 
     unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        thread_local! {
-            static PET_OK_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
         if code >= 0 && lparam != 0 {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-            if RESERVED.load(Ordering::Acquire) && kb.vkCode == VK_F5 as u32 {
+            // Record also generates F5. Reserve the shortcut for the lifetime
+            // of the remote input guard; the Bluetooth gesture opens the composer.
+            if kb.vkCode == u32::from(VK_F5) && MENU_GUARD.load(Ordering::Acquire) {
                 return 1;
+            }
+            if kb.vkCode == u32::from(VK_RETURN) && super::super::reply_keys_windows::armed()
+                && !super::super::buttons::directions::owns_background_remote()
+                && !super::super::home_windows::demo_owns_ok() {
+                if kb.flags & LLKHF_UP == 0 && super::super::home_windows::chat_is_foreground() {
+                    super::super::reply_keys_windows::note_make(kb.time);
+                }
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
             }
             if MENU_GUARD.load(Ordering::Acquire) && super::super::home_windows::pet_enter_needs_source()
                 && kb.vkCode == VK_RETURN as u32 && kb.flags & LLKHF_UP == 0
@@ -461,29 +466,6 @@ mod platform {
                 && !super::super::buttons::directions::owns_background_remote()
             {
                 super::super::home_windows::remember_pet_enter(kb.time, false);
-            }
-            if MENU_GUARD.load(Ordering::Acquire)
-                && kb.vkCode == VK_RETURN as u32
-                && kb.flags & LLKHF_INJECTED == 0
-                && PET_OK_DOWN.with(|held| {
-                    use super::super::{buttons, home_windows};
-                    let release = kb.flags & LLKHF_UP != 0;
-                    let already_owned = held.get();
-                    let claim = !release
-                        && !focus_key_mode()
-                        && !home_windows::pet_is_foreground()
-                        && !buttons::directions::owns_background_remote()
-                        && GetAsyncKeyState(i32::from(VK_RETURN)) >= 0
-                        && home_windows::pet_owns_ok();
-                    // Windows can call the low-level hook before the Raw Input
-                    // observer sees the key. Reserve Return before delivery.
-                    // Only the selected remote's Raw Input can trigger send.
-                    let consume = already_owned || claim;
-                    held.set(consume && !release);
-                    consume
-                })
-            {
-                return 1;
             }
             let tv_scan = super::super::home_windows::is_tv_scan_code(
                 kb.scanCode,
@@ -510,12 +492,18 @@ mod platform {
                     })
             {
                 let release = kb.flags & LLKHF_UP != 0;
-                let suppress = if tv_scan {
+                let external_ok = vk == VK_RETURN
+                    && !super::super::home_windows::chat_is_foreground()
+                    && !super::super::buttons::directions::owns_background_remote()
+                    && !super::super::home_windows::demo_owns_ok();
+                let suppress = if external_ok {
+                    false
+                } else if tv_scan {
                     super::super::home_windows::should_suppress_tv_edge(kb.time, release)
                 } else if vk == VK_BROWSER_BACK && super::super::home_windows::has_unique_remote() {
                     true
                 } else if hook_dpad {
-                    super::super::home_windows::should_suppress_dpad_edge(vk, kb.time, release)
+                    super::super::home_windows::should_suppress_remote_edge(vk, kb.time, release)
                 } else if release {
                     super::super::home_windows::take_key_keyup_suppression(vk)
                 } else {
@@ -606,20 +594,17 @@ mod platform {
                 hook: Mutex::new(None),
             })
         }
-        fn ensure_hook(&self, reserve_f5: bool) -> Result<(), String> {
+        pub fn start(&self) -> Result<(), String> {
             let mut guard = self.hook.lock().map_err(|_| "语音键状态不可用")?;
             if guard.is_some() {
                 MENU_GUARD.store(true, Ordering::Release);
-                if reserve_f5 {
-                    RESERVED.store(true, Ordering::Release);
-                }
                 return Ok(());
             }
             if CLAIMED
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
-                return Err("另一个遥控器语音会话正在使用 F5".into());
+                return Err("另一个遥控器语音会话正在使用遥控器按键".into());
             }
             let cancelled = Arc::new(AtomicBool::new(false));
             let cancel_thread = Arc::clone(&cancelled);
@@ -643,9 +628,6 @@ mod platform {
                     return;
                 }
                 MENU_GUARD.store(true, Ordering::Release);
-                if reserve_f5 {
-                    RESERVED.store(true, Ordering::Release);
-                }
                 let _ = sender.send(Ok(GetCurrentThreadId()));
                 #[cfg(feature = "tv-probe")]
                 eprintln!("TV HOOK READY");
@@ -657,7 +639,6 @@ mod platform {
                 }
                 #[cfg(feature = "tv-probe")]
                 eprintln!("TV HOOK EXIT");
-                RESERVED.store(false, Ordering::Release);
                 MENU_GUARD.store(false, Ordering::Release);
                 UnhookWindowsHookEx(hook);
                 CLAIMED.store(false, Ordering::Release);
@@ -673,7 +654,6 @@ mod platform {
                 }
                 _ => {
                     cancelled.store(true, Ordering::Release);
-                    RESERVED.store(false, Ordering::Release);
                     MENU_GUARD.store(false, Ordering::Release);
                     let thread_id = startup_thread_id.load(Ordering::Acquire);
                     if thread_id != 0 {
@@ -685,19 +665,8 @@ mod platform {
                 }
             }
         }
-        pub fn enable_menu_guard(&self) -> Result<(), String> {
-            self.ensure_hook(true)
-        }
-        pub fn start(&self) -> Result<(), String> {
-            self.ensure_hook(true)
-        }
-        #[allow(dead_code)]
-        pub fn release_f5(&self) {
-            RESERVED.store(false, Ordering::Release);
-        }
         pub fn stop(&self) {
             super::super::home_windows::clear_menu_suppression();
-            RESERVED.store(false, Ordering::Release);
             MENU_GUARD.store(false, Ordering::Release);
             if let Ok(mut guard) = self.hook.lock() {
                 if let Some(hook) = guard.take() {

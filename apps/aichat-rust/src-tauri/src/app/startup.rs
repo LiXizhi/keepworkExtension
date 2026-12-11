@@ -604,6 +604,11 @@ pub fn run() {
                 // Finished can arrive after the new page has published its pet
                 // snapshot, so it must leave that state intact.
                 if payload.event() == PageLoadEvent::Started {
+                    #[cfg(windows)]
+                    {
+                        crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
+                        crate::remote_voice::reply_keys_windows::clear_main();
+                    }
                     core_for_page_load.pet_camera_view.lock().unwrap().take();
                     core_for_page_load.remote_voice.dialogue.exit("navigation");
                     super::remote_phone_view::sync(window.app_handle());

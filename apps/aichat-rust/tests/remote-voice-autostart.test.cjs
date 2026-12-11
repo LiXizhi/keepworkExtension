@@ -62,7 +62,7 @@ test('paired-device admission probes never perform discovery, connection, or key
   assert.ok(source.includes('select_paired'), 'multiple/unknown candidates are handled before starting voice');
 });
 
-test('Windows pairing inventory requests the pairing state it checks before auto-start', () => {
+test('Windows startup inventory includes paired and connected endpoints and reads both states', () => {
   const source = read('src-tauri/src/remote_voice/paired.rs');
   const windows = source.match(/#\[cfg\(target_os = "windows"\)\]\s*mod platform \{([\s\S]*?)\n\}/)?.[1];
   assert.ok(windows, 'expected the Windows pairing inventory');
@@ -70,7 +70,9 @@ test('Windows pairing inventory requests the pairing state it checks before auto
   assert.ok(requested, 'expected additional properties for the Windows BLE inventory query');
   assert.match(requested, /"System\.Devices\.Aep\.IsPaired"/,
     'Pairing().IsPaired() can report false on paired endpoints when the query omits IsPaired');
+  assert.match(requested, /"System\.Devices\.Aep\.IsConnected"/);
   assert.match(windows, /GetDeviceSelectorFromPairingState\(true\)/);
+  assert.match(windows, /GetDeviceSelectorFromConnectionStatus\(\s*(?:[\w:]+::)?BluetoothConnectionStatus::Connected/);
 });
 
 test('automatic monitoring starts after core initialization and shutdown revokes both watcher and input', () => {

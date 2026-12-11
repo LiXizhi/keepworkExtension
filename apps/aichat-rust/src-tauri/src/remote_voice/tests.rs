@@ -270,6 +270,34 @@ fn ambiguous_inventory_offers_choices_without_input_or_persisting_a_default() {
 }
 
 #[test]
+fn idle_choices_keep_automatic_detection_open_until_the_inventory_changes() {
+    let voice = Arc::new(RemoteVoice::new(Path::new("unused-idle-remotes-fixture")));
+    let revision = voice
+        .inner
+        .lock()
+        .unwrap()
+        .automatic
+        .ticket(true, false)
+        .unwrap();
+    let mut devices = selection_fixture();
+    for device in &mut devices {
+        device.paired = Some(true);
+        device.connected = false;
+    }
+    assert!(voice.apply_auto_probe(revision, Ok(paired::Probe::WaitingForWake(devices.clone()))));
+    assert_eq!(voice.snapshot().devices, devices);
+    assert_eq!(voice.snapshot().error, paired::MULTIPLE_IDLE);
+    assert_no_native_session(&voice);
+    assert_eq!(
+        voice.inner.lock().unwrap().automatic.ticket(true, false),
+        Some(revision)
+    );
+    assert!(!voice.apply_auto_probe(revision, Ok(paired::Probe::Waiting)));
+    assert_eq!(voice.snapshot().state, "waiting-paired");
+    assert!(voice.snapshot().devices.is_empty());
+}
+
+#[test]
 fn completed_empty_discovery_offers_manual_pairing_only_on_windows() {
     let profile = auto_profile("empty-discovery");
     let voice = RemoteVoice::new(&profile);

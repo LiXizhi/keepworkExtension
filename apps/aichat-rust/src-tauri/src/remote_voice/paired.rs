@@ -179,20 +179,23 @@ fn device_choices(candidates: Vec<PairedRemote>) -> Result<Vec<VoiceDevice>, Str
         .collect())
 }
 
-/// Address-only macOS pairing evidence keeps polling until a remote wakes.
-/// Real connection identifiers can be offered without guessing a target.
+/// Several idle remotes keep the startup probe polling until one wakes.
+/// Known connection identifiers can also be offered for manual selection.
 fn select_or_wait(
     candidates: Vec<PairedRemote>,
     config_device: &str,
 ) -> Result<Result<Option<String>, Probe>, String> {
     match select_paired(candidates.clone(), config_device) {
-        Err(message) if message == MULTIPLE_IDLE || message == MULTIPLE_CONNECTED => {
+        Err(message) if message == MULTIPLE_IDLE => {
             let devices = device_choices(candidates)?;
-            if message == MULTIPLE_IDLE && devices.is_empty() {
+            if devices.is_empty() {
                 Ok(Err(Probe::Retry(message)))
             } else {
-                Ok(Err(Probe::NeedsSelection(devices)))
+                Ok(Err(Probe::WaitingForWake(devices)))
             }
+        }
+        Err(message) if message == MULTIPLE_CONNECTED => {
+            Ok(Err(Probe::NeedsSelection(device_choices(candidates)?)))
         }
         selected => selected.map(Ok),
     }
@@ -206,6 +209,7 @@ pub(super) enum Probe {
     NeedsPermission(&'static str),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     NeedsBluetoothPermission,
+    WaitingForWake(Vec<VoiceDevice>),
     NeedsSelection(Vec<VoiceDevice>),
     Available(String),
 }
@@ -559,35 +563,107 @@ mod platform {
             InventoryError::Temporary("系统蓝牙设备列表暂不可用，将自动重试。".into())
         }
     }
+    pub(super) fn saved_remote_candidate(
+        requested: &str,
+        candidate: PairedRemote,
+    ) -> Option<PairedRemote> {
+        let eligible = (candidate.paired || candidate.connected)
+            && known_remote_name(&candidate.name)
+            && candidate.identifier.as_deref() == Some(requested);
+        eligible.then_some(candidate)
+    }
+
+    fn endpoint_remote(
+        device: &DeviceInformation,
+        requested: Option<&str>,
+    ) -> Result<Option<PairedRemote>, InventoryError> {
+        let name = device.Name().map_err(error)?.to_string();
+        if !known_remote_name(&name) {
+            return Ok(None);
+        }
+        let properties = device.Properties().map_err(error)?;
+        let connected = properties
+            .Lookup(&HSTRING::from("System.Devices.Aep.IsConnected"))
+            .ok()
+            .and_then(|v| v.cast::<IPropertyValue>().ok())
+            .and_then(|v| v.GetBoolean().ok())
+            .unwrap_or(false);
+        let paired = device.Pairing().map_err(error)?.IsPaired().map_err(error)?;
+        if !paired && !connected {
+            return Ok(None);
+        }
+        let address = properties
+            .Lookup(&HSTRING::from("System.Devices.Aep.DeviceAddress"))
+            .ok()
+            .and_then(|v| v.cast::<IPropertyValue>().ok())
+            .and_then(|v| v.GetString().ok())
+            .and_then(|v| canonical_mac(&v.to_string()));
+        if requested.zip(address.as_deref()).is_some_and(|(expected, actual)| expected != actual) {
+            return Err("系统配对记录与指定蓝牙地址不一致，请手动检查设备设置。".into());
+        }
+        let identifier = address.or_else(|| requested.map(str::to_owned));
+        let hardware_key = match &identifier {
+            Some(mac) => format!("mac:{mac}"),
+            None => format!("windows:{}", device.Id().map_err(error)?),
+        };
+        Ok(Some(PairedRemote {
+            name,
+            identifier,
+            hardware_key: Some(hardware_key),
+            paired,
+            connected,
+            hardware_supported: false,
+        }))
+    }
+
+    async fn lookup_saved(address: u64, requested: &str) -> Result<Option<PairedRemote>, InventoryError> {
+        let endpoint = super::windows_pairing_endpoint::saved_endpoint(address).await.map_err(error)?;
+        let Some(endpoint) = endpoint else { return Ok(None); };
+        // The shortcut requires the address Windows reported for this endpoint.
+        Ok(endpoint_remote(&endpoint, None)?.and_then(|record| saved_remote_candidate(requested, record)))
+    }
+
     pub(super) async fn candidates(config: &str) -> Result<Vec<PairedRemote>, InventoryError> {
         let requested = if config.trim().is_empty() {
             None
         } else {
             Some(canonical_mac(config).ok_or("Windows 遥控器设备 ID 必须是有效的蓝牙 MAC 地址。")?)
         };
-        let mut selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)
-            .map_err(error)?
-            .to_string();
+        let mut address_filter = None;
         if let Some(address) = &requested {
             let value = u64::from_str_radix(&address.replace(':', ""), 16)
                 .map_err(|_| "蓝牙地址格式无效。")?;
-            let address_selector =
-                BluetoothLEDevice::GetDeviceSelectorFromBluetoothAddress(value).map_err(error)?;
-            selector = format!("({selector}) AND ({address_selector})");
+            match lookup_saved(value, address).await {
+                Ok(Some(remote)) => return Ok(vec![remote]),
+                Err(denied @ InventoryError::Blocked(_)) => return Err(denied),
+                Ok(None) | Err(InventoryError::Temporary(_)) => {}
+            }
+            address_filter = Some(BluetoothLEDevice::GetDeviceSelectorFromBluetoothAddress(value).map_err(error)?);
         }
+
+        let bonded = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).map_err(error)?;
+        let connected = BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(
+            windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected,
+        ).map_err(error)?;
+        let known = format!("({bonded}) OR ({connected})");
+        let selector = match address_filter {
+            Some(filter) => format!("({known}) AND ({filter})"),
+            None => known,
+        };
         let query = {
             // IIterable is not Send. Release it before suspending so the
             // paired-device monitor can run on Tauri's multithreaded runtime.
             let properties: windows_collections::IIterable<HSTRING> = vec![
                 HSTRING::from("System.Devices.Aep.DeviceAddress"),
                 HSTRING::from("System.Devices.Aep.IsConnected"),
-                // Pairing().IsPaired() reads this property even for a paired-only query.
+                // Report pairing and connection independently; Windows may publish them at different times.
                 HSTRING::from("System.Devices.Aep.IsPaired"),
             ]
             .into();
-            DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(
+            DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
                 &HSTRING::from(selector),
                 &properties,
+                windows::Devices::Enumeration::DeviceInformationKind::AssociationEndpoint,
             )
             .map_err(error)?
         };
@@ -605,43 +681,9 @@ mod platform {
         let mut candidates = Vec::new();
         for index in 0..count {
             let device = devices.GetAt(index).map_err(error)?;
-            let name = device.Name().map_err(error)?.to_string();
-            if !known_remote_name(&name) {
-                continue;
+            if let Some(candidate) = endpoint_remote(&device, requested.as_deref())? {
+                candidates.push(candidate);
             }
-            if !device.Pairing().map_err(error)?.IsPaired().map_err(error)? {
-                continue;
-            }
-            let properties = device.Properties().map_err(error)?;
-            let address = properties
-                .Lookup(&HSTRING::from("System.Devices.Aep.DeviceAddress"))
-                .ok()
-                .and_then(|value| value.cast::<IPropertyValue>().ok())
-                .and_then(|value| value.GetString().ok())
-                .and_then(|value| canonical_mac(&value.to_string()));
-            if address.is_some() && requested.is_some() && address != requested {
-                return Err("系统配对记录与指定蓝牙地址不一致，请手动检查设备设置。".into());
-            }
-            let identifier = address.or_else(|| requested.clone());
-            let connected = properties
-                .Lookup(&HSTRING::from("System.Devices.Aep.IsConnected"))
-                .ok()
-                .and_then(|value| value.cast::<IPropertyValue>().ok())
-                .and_then(|value| value.GetBoolean().ok())
-                .unwrap_or(false);
-            let hardware_key = if let Some(address) = &identifier {
-                Some(format!("mac:{address}"))
-            } else {
-                Some(format!("windows:{}", device.Id().map_err(error)?))
-            };
-            candidates.push(PairedRemote {
-                name,
-                identifier,
-                hardware_key,
-                paired: true,
-                connected,
-                hardware_supported: false,
-            });
         }
         Ok(candidates)
     }
@@ -871,6 +913,49 @@ mod tests {
             hardware_key: hardware.map(str::to_string),
             paired: true,
             ..Default::default()
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_saved_remote_admits_exact_paired_or_connected_xiaomi_at_startup() {
+        let requested = "AA:BB:CC:DD:EE:01";
+        for (paired, connected) in [(true, false), (false, true), (true, true)] {
+            let mut candidate = remote(Some(requested), None);
+            candidate.name = "小米蓝牙语音遥控器".into();
+            candidate.paired = paired;
+            candidate.connected = connected;
+            let exact = platform::saved_remote_candidate(requested, candidate)
+                .expect("an exact known remote needs no full inventory");
+            assert_eq!((exact.paired, exact.connected), (paired, connected));
+            let displayed = device_choices(vec![exact.clone()]).unwrap();
+            assert_eq!(displayed[0].paired, Some(paired));
+            assert_eq!(displayed[0].connected, connected);
+            assert_eq!(
+                select_or_wait(vec![exact], requested).unwrap(),
+                Ok(Some(requested.to_owned()))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_saved_remote_requires_identity_and_os_evidence_before_skipping_inventory() {
+        let requested = "AA:BB:CC:DD:EE:01";
+        for (id, name, paired, connected) in [
+            (Some(requested), "RC003", false, false),
+            (Some("AA:BB:CC:DD:EE:02"), "RC003", true, true),
+            (None, "RC003", true, true),
+            (Some(requested), "RC003 Keyboard", true, true),
+            (Some(requested), "", true, true),
+        ] {
+            let mut candidate = remote(id, None);
+            candidate.name = name.to_owned();
+            candidate.paired = paired;
+            candidate.connected = connected;
+            assert!(
+                platform::saved_remote_candidate(requested, candidate).is_none(),
+                "cached endpoint with {id:?}, {name:?}, paired={paired}, connected={connected} must fall back"
+            );
         }
     }
     #[cfg(target_os = "macos")]
@@ -1155,6 +1240,19 @@ mod tests {
         );
     }
     #[test]
+    fn startup_rechecks_remotes_with_known_addresses_until_one_is_connected() {
+        let mut first = remote(Some("AA:BB:CC:DD:EE:01"), None);
+        let second = remote(Some("AA:BB:CC:DD:EE:02"), None);
+        let initial = select_or_wait(vec![first.clone(), second.clone()], "").unwrap();
+        assert!(matches!(initial, Err(Probe::WaitingForWake(_))));
+
+        first.connected = true;
+        assert_eq!(
+            select_or_wait(vec![second, first], "").unwrap(),
+            Ok(Some("AA:BB:CC:DD:EE:01".into()))
+        );
+    }
+    #[test]
     fn explicit_id_selects_only_a_verified_pair_and_never_another_remote() {
         let candidates = vec![
             remote(Some("AA:BB:CC:DD:EE:01"), None),
@@ -1209,7 +1307,7 @@ mod tests {
             remote(Some("AA:BB:CC:DD:EE:02"), None),
         ];
         assert!(
-            matches!(select_or_wait(candidates, "").unwrap(), Err(Probe::NeedsSelection(devices)) if devices.len() == 2)
+            matches!(select_or_wait(candidates, "").unwrap(), Err(Probe::WaitingForWake(devices)) if devices.len() == 2)
         );
         let mut first = remote(None, Some("mac:AA:BB:CC:DD:EE:01"));
         first.connected = true;

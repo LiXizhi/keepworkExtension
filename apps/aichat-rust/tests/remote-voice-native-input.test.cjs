@@ -141,6 +141,47 @@ test('Home navigation cannot insert its function glyph into desktop text fields'
   assert.equal(insert('\uF729'), true);
 });
 
+test('foreground narration claims one plain Enter and preserves modifier and IME input', () => {
+  const vm = require('node:vm');
+  const script = fs.readFileSync(path.join(__dirname, '../src-tauri/src/app/reply_key_guard.js'), 'utf8');
+  const calls = [];
+  const window = new EventTarget();
+  window.top = window;
+  window.__TAURI_INTERNALS__ = { invoke: async (command, { name, args }) => {
+    calls.push([command, name, args.context, args.owner]);
+  } };
+  let focused = true;
+  vm.runInNewContext(script, { window, document: { hasFocus: () => focused }, performance });
+  let composerKeys = 0;
+  window.addEventListener('keydown', () => composerKeys++);
+  const emit = (type, properties = {}, trusted = true) => {
+    const event = Object.assign(new Event(type, { cancelable: true }), { key: 'Enter', code: 'Enter' }, properties);
+    Object.defineProperty(event, 'isTrusted', { value: trusted });
+    return window.dispatchEvent(event);
+  };
+  const offer = detail => window.dispatchEvent(Object.assign(new Event('aichat:narration-key-offer'), { detail }));
+  assert.equal(emit('keydown'), true);
+  offer({ context: 'chat-1', owner: 'reply:one' });
+  for (const input of [{ shiftKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true },
+    { isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+    assert.equal(emit('keydown', input), true);
+  }
+  assert.equal(emit('keydown', {}, false), true);
+  focused = false;
+  assert.equal(emit('keydown'), true);
+  focused = true;
+  assert.equal(composerKeys, 10);
+  assert.equal(emit('keydown'), false);
+  assert.equal(emit('keydown', { repeat: true }), false);
+  offer(null);
+  assert.equal(emit('keydown', { repeat: true }), false);
+  assert.equal(emit('keyup'), false);
+  assert.equal(composerKeys, 10, 'the composer received no part of the claimed press');
+  assert.deepEqual(calls, [['desktop_pet_action', 'reply-narration-enter', 'chat-1', 'reply:one']]);
+  assert.equal(emit('keydown'), true);
+  assert.equal(composerKeys, 11);
+});
+
 test('physical Back resolves the pet before invoking a single native clear', () => {
   const source = fs.readFileSync(path.join(__dirname, '../src-tauri/src/remote_voice.rs'), 'utf8');
   const body = source.split('    fn clear(&self, generation: u64)')[1].split('    fn input_result')[0];

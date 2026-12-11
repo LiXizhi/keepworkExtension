@@ -24,14 +24,14 @@ bool keepwork_pet_is_presented(void *window) {
 }
 
 // Only the main queue reads AppKit. The event tap can decide immediately whether
-// to let the remote's native Return through, even for a nonactivating overlay.
+// to let the remote's native Return through while another application is active.
 static __weak NSWindow *okPet;
 static _Atomic uint64_t okPresentation;
 static void (*petOKAction)(uint64_t, bool);
 
 static void updatePetOKVisibility(void) {
     uint64_t epoch = atomic_load(&okPresentation);
-    bool visible = keepwork_pet_is_presented((__bridge void *)okPet);
+    bool visible = NSApp.active && keepwork_pet_is_presented((__bridge void *)okPet);
     if ((epoch & 1) != visible) atomic_fetch_add(&okPresentation, 1);
 }
 
@@ -55,7 +55,8 @@ void keepwork_pet_watch_ok(void *window, void (*action)(uint64_t, bool)) {
                 updatePetOKVisibility();
             }];
         }
-        for (NSString *name in @[NSApplicationDidHideNotification, NSApplicationDidUnhideNotification]) {
+        for (NSString *name in @[NSApplicationDidHideNotification, NSApplicationDidUnhideNotification,
+                                 NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification]) {
             [center addObserverForName:name object:NSApp queue:NSOperationQueue.mainQueue
                 usingBlock:^(__unused NSNotification *n) { updatePetOKVisibility(); }];
         }

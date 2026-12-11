@@ -49,13 +49,7 @@ pub(super) fn merge_discovered_devices(
     paired: Vec<VoiceDevice>,
     scanned: Vec<VoiceDevice>,
 ) -> Vec<VoiceDevice> {
-    let mut merged: Vec<VoiceDevice> = paired
-        .into_iter()
-        .map(|mut device| {
-            device.paired = Some(true);
-            device
-        })
-        .collect();
+    let mut merged = paired;
     for mut device in scanned {
         if let Some(existing) = merged
             .iter_mut()

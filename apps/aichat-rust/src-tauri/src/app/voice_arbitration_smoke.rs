@@ -37,6 +37,9 @@ use tauri::{
     WindowEvent,
 };
 
+#[path = "voice_arbitration_smoke_narration.rs"]
+mod narration_keys;
+
 struct Fixture {
     origin: String,
     stop: Arc<AtomicBool>,
@@ -1051,14 +1054,80 @@ async fn open_pet_with_recorder_tap(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-async fn check_pet_keyboard_focus(app: &AppHandle) -> Result<(), String> {
+async fn check_tap_close_hold(
+    app: &AppHandle,
+    editor_focused: impl Fn() -> bool,
+) -> Result<(), String> {
+    recorder_single_tap(app)?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !editor_focused() {
+        if Instant::now() >= deadline {
+            return Err("The short tap did not return keyboard focus to the editor".into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if ui(app, |_, core| Ok(core.pet.snapshot()["expanded"].clone())).await? != false {
+        return Err("The short tap returned focus without closing the pet composer".into());
+    }
+    // WebView2 can acquire native keyboard focus before its document reports focus.
+    // Delay only that observation on this reopening; every later check uses real focus.
+    evaluate(app, "pet", r#"(() => {
+        const realFocus = document.hasFocus.bind(document);
+        const trace = window.__tapHold = { delays: 0, presses: [], audio: [] };
+        let until;
+        document.hasFocus = () => {
+            if (!realFocus()) return false;
+            until ??= performance.now() + 100;
+            if (performance.now() >= until) return true;
+            ++trace.delays;
+            return false;
+        };
+        addEventListener('aichat:remote-voice-focus', e => {
+            if (e.detail?.press) trace.presses.push(e.detail.press);
+        });
+        addEventListener('aichat:remote-voice-recording', e => trace.audio.push(e.detail));
+        return true;
+    })()"#).await?;
+
+    let mut hold = bind(app, true, "first-hold-after-recorder-tap-closed-pet").await?;
+    hold.first_audio_feedback()?;
+    hold.confirm().await?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let view = evaluate(app, "pet", r#"(() => {
+            const indicator = document.getElementById('remote-voice-indicator');
+            const {delays, presses, audio} = window.__tapHold;
+            return {delays, presses, audio, visible: !document.getElementById('panel').hidden,
+                focused: document.hasFocus() && document.activeElement.id === 'draft',
+                recording: !indicator.hidden && indicator.dataset.icon === 'record'};
+        })()"#).await?;
+        if view["visible"] == true && view["focused"] == true && view["recording"] == true
+            && view["delays"].as_u64().unwrap_or(0) > 0
+            && view["audio"].as_array().is_some_and(|ids| ids.len() == 1)
+            && view["presses"] == view["audio"]
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("The first hold after a closing tap did not visibly record with keyboard focus: {view}"));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    deliver(app, &mut hold, " after tap", true, "transcript-from-the-same-reopened-hold").await?;
+    drop(hold);
+    expect_pet(app, "Pet focus regression after tap", "first hold retained draft and transcript").await?;
+    wait_value(app, "window.__VOICE_SMOKE__.sent ?? []", json!([]), "draft mode did not auto-send").await?;
+    Ok(())
+}
+
+async fn check_pet_keyboard_focus(app: &AppHandle, tap_close_hold: bool) -> Result<(), String> {
     use crate::remote_voice::WindowsKeyMode;
     use windows_sys::Win32::{
         System::Threading::CREATE_NO_WINDOW,
         UI::{
-            Input::KeyboardAndMouse::VK_RETURN,
+            Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_F5, VK_F6, VK_RETURN},
             WindowsAndMessaging::{
-                GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+                GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW, GetWindowThreadProcessId,
                 GA_ROOT, GUITHREADINFO,
             },
         },
@@ -1082,6 +1151,13 @@ async fn check_pet_keyboard_focus(app: &AppHandle) -> Result<(), String> {
             $inputBox.Multiline = $true
             $inputBox.Dock = 'Fill'
             $form.Controls.Add($inputBox)
+            $inputBox.Add_KeyDown({ param($sender, $e)
+                if ($e.KeyCode -eq [Windows.Forms.Keys]::F5) { $form.Text += ' down' }
+            })
+            $inputBox.Add_KeyUp({ param($sender, $e)
+                if ($e.KeyCode -eq [Windows.Forms.Keys]::F5) { $form.Text += ' up' }
+                if ($e.KeyCode -eq [Windows.Forms.Keys]::F6) { $form.Text += ' done' }
+            })
             $form.Add_Shown({ $form.Activate(); $inputBox.Focus() })
             [Windows.Forms.Application]::Run($form)
         "#,
@@ -1114,6 +1190,55 @@ async fn check_pet_keyboard_focus(app: &AppHandle) -> Result<(), String> {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
+    {
+        let native = crate::remote_voice::native_input::NativeInput::new()?;
+        let mut expected = String::from("Remote voice regression editor");
+        for phase in ["idle", "scanning", "ready", "reconnecting", "stopped"] {
+            match phase {
+                "scanning" => native.enable_remote_buttons()?,
+                "ready" => native.start()?,
+                "reconnecting" => native.disarm_ptt(),
+                "stopped" => native.stop(),
+                _ => {}
+            }
+            if editor_keyboard_target() != Some(original_editor_control) {
+                return Err("External editor lost keyboard focus before F5".into());
+            }
+            // Wait for the editor between edges so Windows cannot coalesce the two key-downs.
+            for (flags, edge) in [(0, " down"), (0, " down"), (KEYEVENTF_KEYUP, " up")] {
+                let keys = [(VK_F5, flags), (VK_F6, 0), (VK_F6, KEYEVENTF_KEYUP)]
+                    .map(|(vk, flags)| INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 { ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: if vk == VK_F5 { 0x3f } else { 0x40 },
+                            dwFlags: flags,
+                            ..Default::default()
+                        } },
+                    });
+                if unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) } != keys.len() as u32 {
+                    return Err("Windows did not accept the fixture F5/F6 input".into());
+                }
+                if matches!(phase, "idle" | "stopped") {
+                    expected.push_str(edge);
+                }
+                expected.push_str(" done");
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let mut title = [0u16; 160];
+                    let root = unsafe { GetAncestor(original_editor_control as _, GA_ROOT) };
+                    let len = unsafe { GetWindowTextW(root, title.as_mut_ptr(), title.len() as i32) };
+                    let observed = String::from_utf16_lossy(&title[..len as usize]);
+                    if observed == expected { break; }
+                    if Instant::now() >= deadline {
+                        return Err(format!("Unexpected external editor key events during {phase}: expected {expected:?}, saw {observed:?}"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        println!("voice-arbitration-smoke: external F5 blocked during scanning, ready and reconnecting; normal F5 restored on stop");
+    }
     let voice = app.state::<Arc<AppCore>>().remote_voice.clone();
     voice.set_windows_key_mode(WindowsKeyMode::Hook)?;
     let mut background = bind(app, true, "long-hold-focuses-pet-from-external-editor").await?;
@@ -1144,6 +1269,11 @@ async fn check_pet_keyboard_focus(app: &AppHandle) -> Result<(), String> {
     drop(background);
 
     voice.set_windows_key_mode(WindowsKeyMode::Focus)?;
+    if tap_close_hold {
+        return check_tap_close_hold(app, || {
+            editor_keyboard_target() == Some(original_editor_control)
+        }).await;
+    }
     ui(app, |app, _| {
         if !pet_host::dismiss_focused_pet_chat(app) { return Err("Could not return to the fixture editor".into()); }
         Ok(())
@@ -1158,9 +1288,32 @@ async fn check_pet_keyboard_focus(app: &AppHandle) -> Result<(), String> {
         });
         return true;
     })()"#).await?;
-    for dismiss_with in ["recorder", "ok"] {
+    for dismiss_with in ["switch-app", "recorder", "ok"] {
         open_pet_with_recorder_tap(app).await?;
-        if dismiss_with == "recorder" {
+        if dismiss_with == "switch-app" {
+            // Moving between controls inside this foreground WebView also blurs the textarea.
+            evaluate(app, "pet", "document.getElementById('send').focus(); true").await?;
+            if evaluate(app, "pet", "!document.getElementById('panel').hidden && document.hasFocus() && document.activeElement.id === 'send'").await? != true {
+                return Err("Moving focus inside the pet closed the composer".into());
+            }
+            evaluate(app, "pet", "const draft = document.getElementById('draft'); draft.focus(); draft.setSelectionRange(1, 5, 'backward'); true").await?;
+            // Switch the actual foreground HWND, as when the user clicks back into WPS.
+            // No pet dismissal command is sent, and the new window must keep the keyboard.
+            ui(app, move |_, _| {
+                let editor = unsafe { GetAncestor(original_editor_control as _, GA_ROOT) };
+                if !main_window::activate_remote_window(editor) {
+                    return Err("Could not activate the external editor fixture".into());
+                }
+                Ok(())
+            }).await?;
+        } else if dismiss_with == "recorder" {
+            let selection = evaluate(app, "pet", r#"(() => {
+                const draft = document.getElementById('draft');
+                return [draft.selectionStart, draft.selectionEnd, draft.selectionDirection];
+            })()"#).await?;
+            if selection != json!([1, 5, "backward"]) {
+                return Err(format!("Reopening the pet after switching applications lost the selected text: {selection}"));
+            }
             recorder_single_tap(app)?;
         } else {
             // Observe the decision returned to the real DOM handler. Wait for
@@ -1418,12 +1571,14 @@ async fn exercise(
         "real bundled pet ready",
     )
     .await?;
-    if std::env::args().any(|arg| arg == "--pet-keyboard-focus") {
-        check_pet_keyboard_focus(&app).await?;
+    let tap_close_hold = std::env::args().any(|arg| arg == "--tap-close-hold");
+    if tap_close_hold || std::env::args().any(|arg| arg == "--pet-keyboard-focus") {
+        check_pet_keyboard_focus(&app, tap_close_hold).await?;
         println!("voice-arbitration-smoke: OK (external editor to pet WebView2 keyboard focus)");
         return Ok(());
     }
-    let present_voice_reply = std::env::args().any(|arg| arg == "--main-pet-reply");
+    let exercise_narration_keys = std::env::args().any(|arg| arg == "--narration-keys");
+    let present_voice_reply = exercise_narration_keys || std::env::args().any(|arg| arg == "--main-pet-reply");
     if present_voice_reply || std::env::args().any(|arg| arg == "--hold-auto-send") {
         collapse_pet_composer(&app, "collapsed before the main composer hold").await?;
         present(&app, true).await?;
@@ -1482,6 +1637,11 @@ async fn exercise(
             while evaluate(&app, "pet", "document.getElementById('handoff-prompt').textContent").await? != "你：发送到主窗口" {
                 if Instant::now() >= deadline { return Err("Missing spoken prompt during thinking".into()); }
                 tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if exercise_narration_keys {
+                narration_keys::check(&app).await?;
+                println!("voice-arbitration-smoke: OK (foreground AIChat and pet narration keys, external editor passthrough)");
+                return Ok(());
             }
             evaluate(&app, "main", "window.__VOICE_SMOKE__.finishVoiceReply(); true").await?;
             let deadline = Instant::now() + Duration::from_secs(4);
