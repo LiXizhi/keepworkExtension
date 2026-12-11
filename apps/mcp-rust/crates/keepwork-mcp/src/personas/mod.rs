@@ -21,6 +21,8 @@ mod util;
 mod view;
 mod wechat;
 mod wechat_command;
+#[cfg(all(windows, not(target_vendor = "win7")))]
+mod wechat_identity;
 mod wechat_native;
 mod wechat_tools;
 
@@ -73,7 +75,8 @@ pub(crate) const IDENTITY_RULES: &str =
 pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut cursor = 0;
+    let mut cursor: usize = 0;
+    let mut prefer_focused = true;
     let mut next_poll = tokio::time::Instant::now();
     loop {
         interval.tick().await;
@@ -90,18 +93,25 @@ pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
         }
         let store = &state.personas;
         let priority = store.wechat.next_alert_target(&owner, &id);
-        let recipient = priority.as_ref().unwrap_or_else(|| {
-            let recipient = &contacts[cursor % contacts.len()];
-            cursor = cursor.wrapping_add(1);
-            recipient
+        let recipient = priority.unwrap_or_else(|| {
+            let focused = prefer_focused
+                .then(|| store.wechat.focused_private(&owner, &id))
+                .flatten();
+            prefer_focused = !prefer_focused;
+            focused.unwrap_or_else(|| {
+                let name = contacts[cursor % contacts.len()].clone();
+                cursor = cursor.wrapping_add(1);
+                name
+            })
         });
         if store.wechat.background_tick(
-            &owner, &id, recipient,
+            &owner, &id, &recipient,
             || store.contains_persona(&owner, &id),
             |question| {
                 let state = state.as_ref();
                 let owner = owner.as_str();
                 let id = id.as_str();
+                let recipient = recipient.clone();
                 async move {
                     let input = json!({"recipient":recipient,"background":true,"expectedQuestion":question});
                     http::generate_wechat_draft(state, owner, id, &input).await

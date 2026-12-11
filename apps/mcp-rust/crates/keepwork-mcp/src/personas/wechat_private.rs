@@ -128,6 +128,9 @@ impl PersonaWechat {
             b.private_scanned = true;
         }
         let opened = v["opened"] == name;
+        if opened {
+            self.remember_recipient(owner, id, name);
+        }
         let r = row(&v, name);
         let fresh = {
             let state = self.lock();
@@ -194,12 +197,25 @@ impl PersonaWechat {
         let Some(i) = s.bubble_ids.len().checked_sub(1) else {
             return Ok(false);
         };
-        if s.directions[i].is_none() {
-            return Ok(false);
-        }
         let already_seen = previous.is_some_and(|old| {
             old.transcript_id == s.transcript_id && old.bubble_ids.contains(&s.bubble_ids[i])
         });
+        let latest_text = s.questions[i].as_deref().map(str::trim).filter(|text| !text.is_empty());
+        let own_reply = latest_text.is_some_and(|text| {
+            text.starts_with("【分身代答】") || text.starts_with("【AI 代答】")
+        });
+        let direction = s.directions[i].as_deref();
+        // The list control can be rebuilt while this chat stays open, so a new
+        // incoming line is not always reported as new_incoming. Answer it anyway.
+        let open_followup = opened
+            && previous.is_some()
+            && !already_seen
+            && !own_reply
+            && latest_text.is_some()
+            && direction != Some("outgoing");
+        if direction.is_none() && !open_followup {
+            return Ok(false);
+        }
         // If another inbound arrived while the conversation was opening, its
         // current, changed row preview supersedes the earlier pending preview.
         let expected = r
@@ -207,22 +223,23 @@ impl PersonaWechat {
             .filter(|_| fresh)
             .map(|r| r.preview.as_str())
             .or_else(|| b.private_pending.get(name).map(String::as_str));
-        let latest_text = s.questions[i].as_deref();
         let matches_notice =
             expected.is_some_and(|p| latest_text.is_some_and(|text| preview_matches(p, text)));
         let ordinary_incoming = !b.private_pending.contains_key(name)
             && s.new_incoming(previous).is_some_and(|ids| ids.contains(&i));
         let question = latest_text
-            .filter(|text| {
-                !text.trim().is_empty()
-                    && !already_seen
-                    && s.directions[i].as_deref() == Some("incoming")
-                    && (ordinary_incoming || matches_notice)
+            .filter(|_| {
+                !already_seen
+                    && !own_reply
+                    && (open_followup
+                        || ((ordinary_incoming || matches_notice)
+                            && direction == Some("incoming")))
             })
             .map(str::to_owned);
         // A newly opened transcript may still be loading. Preserve evidence until
         // its preview matches. Never turn a mismatched historical line into a reply.
         if b.private_pending.contains_key(name)
+            && !open_followup
             && s.directions[i].as_deref() == Some("incoming")
             && !matches_notice
         {

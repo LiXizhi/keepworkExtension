@@ -515,6 +515,19 @@ impl PersonaWechat {
         self.view_locked(&mut self.lock(), owner, id)
     }
 
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    pub(super) fn focused_private(&self, owner: &str, id: &str) -> Option<String> {
+        let state = self.lock();
+        let binding = state.binding.as_ref().filter(|b| b.belongs_to(owner, id))?;
+        let name = binding.recent_recipient.clone()?;
+        binding
+            .auto_reply
+            .contacts
+            .iter()
+            .any(|contact| contact == &name)
+            .then_some(name)
+    }
+
     pub(super) fn recent_recipient(&self, owner: &str, id: &str) -> Option<String> {
         let mut state = self.lock();
         self.connected_window(&mut state, owner, id)

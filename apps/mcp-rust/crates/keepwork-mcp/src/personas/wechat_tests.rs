@@ -8,6 +8,120 @@ struct Gate {
     release: Receiver<()>,
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn identity_drafts_use_the_selected_profile_and_only_search_for_the_other_subject() {
+    use super::super::{http::generate_wechat_draft, model::MODEL_FIXTURE, AppState, PersonaStore};
+    use crate::identity::Identity;
+    use crate::presence::RememberClientInput;
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("wx-identity-{}", uuid::Uuid::new_v4()));
+    let brain = dir.join("brain");
+    std::fs::create_dir_all(brain.join("public")).unwrap();
+    std::fs::write(brain.join("public/papa.md"), "帕帕是帕拉卡的 AI 对话助手。").unwrap();
+    let mut state = AppState::new_at(
+        8089,
+        brain.clone(),
+        false,
+        String::new(),
+        Identity::from_env(Some("standalone".into()), None),
+        dir.join("state"),
+    );
+    let f = Fixture::hidden_poll_fixture().await;
+    let mut personas = PersonaStore::open(dir.join("personas"));
+    Arc::get_mut(&mut personas).unwrap().wechat = Arc::try_unwrap(f.service).ok().unwrap();
+    state.personas = personas;
+    let origin = "https://keepwork.com";
+    let owner_key = "a".repeat(32);
+    let owner = format!("{:x}", Sha256::digest(format!("{origin}\0{owner_key}")));
+    state
+        .presence
+        .remember_client(&RememberClientInput {
+            session_id: "fixture",
+            url: "https://keepwork.com/chat",
+            token: "fixture",
+            base_url: None,
+            owner: Some(&owner_key),
+            origin,
+            handler: false,
+            brain_root: None,
+            default_executor: None,
+        })
+        .unwrap();
+    let recipient = "测试联系人";
+    for (id, display_name, portrait, expected_name) in [
+        (
+            "one",
+            "小青",
+            "你叫小禾。",
+            "我叫小禾，是这个微信号主人的 AI 分身。",
+        ),
+        ("two", "小白", "", "我叫小白，是这个微信号主人的 AI 分身。"),
+        (
+            "one",
+            "我的分身",
+            "",
+            "你可以叫我「分身」。我是这个微信号主人的 AI 分身。",
+        ),
+    ] {
+        state
+            .personas
+            .upsert(
+                &state.presence,
+                &owner,
+                &json!({"id":id,"name":display_name,"prompt":portrait,"root":brain}),
+            )
+            .unwrap();
+        for question in [
+            "你叫什么名字？",
+            "帕帕是谁？",
+            "你知道帕帕叫什么名字吗？",
+            "你是谁，顺便介绍一下帕帕",
+        ] {
+            {
+                let mut wx = state.personas.wechat.lock();
+                let binding = wx.binding.as_mut().unwrap();
+                binding.id = id.to_string();
+                binding.owner = owner.clone();
+                binding
+                    .reply_questions
+                    .insert(recipient.into(), question.into());
+            }
+            let input = json!({"recipient":recipient,"expectedQuestion":question});
+            let draft = MODEL_FIXTURE.scope(|payload| {
+                let data: Value = serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap()).unwrap();
+                assert!(matches!(data["question"].as_str(), Some("帕帕是谁？" | "你知道帕帕叫什么名字吗？" | "介绍一下帕帕")));
+                assert!(data["sources"].as_str().unwrap().contains("帕帕是帕拉卡的 AI 对话助手"));
+                let result = if data.get("web").is_some() {
+                    json!({"status":"draft","text":"【AI 代答】帕帕是帕拉卡的 AI 对话助手。来源：public/papa.md"})
+                } else {
+                    json!({"lookup":false})
+                };
+                json!({"result":result.to_string()})
+            }, generate_wechat_draft(&state, &owner, id, &input)).await.unwrap();
+            assert_eq!(draft["status"], "draft");
+            let text = draft["text"].as_str().unwrap();
+            let wiki = "帕帕是帕拉卡的 AI 对话助手。来源：public/papa.md";
+            let expected = match question {
+                "你叫什么名字？" => expected_name.to_owned(),
+                "你是谁，顺便介绍一下帕帕" => {
+                    let lead = match display_name {
+                        "小青" => "我叫小禾，是",
+                        "小白" => "我叫小白，是",
+                        _ => "我是",
+                    };
+                    format!("{lead}这个微信号主人的 AI 分身，平时帮忙整理信息、回复消息。\n{wiki}")
+                }
+                _ => wiki.to_owned(),
+            };
+            assert_eq!(text, format!("【分身代答】{expected}"));
+        }
+    }
+    drop(state);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn manual_wechat_model_tools_reach_only_the_authorized_conversation() {
     use super::super::{model::MODEL_FIXTURE, store::RunSpec, wechat_tools::Task, AichatClient};
@@ -1819,6 +1933,49 @@ async fn wechat_private_unread_requires_latest_verified_incoming_text() {
             .iter()
             .any(|p| p["action"] == "send"));
     }
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn open_private_chat_answers_a_new_line_without_a_fresh_row() {
+    let f = Fixture::new();
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    f.action(json!({"action":"connect-windows","chatReadVersion":1,"sendGrantVersion":1}))
+        .await
+        .unwrap();
+    let old = json!({"verified":true,"recipient":"甲","transcriptId":[9],"bubbleIds":[[1]],"directions":["incoming"],"questions":["旧问题"],"isGroup":false});
+    f.mock.lock().unwrap().private_state = Some(json!({
+        "verified": true,
+        "opened": "甲",
+        "rows": {"甲": {"preview": "旧问题", "unread": false}},
+        "snapshot": old
+    }));
+    f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":["甲"],"groups":[],"knowledge":["public"],"backgroundDrafts":true,"backgroundSend":true}})).await.unwrap();
+    let snap = json!({"verified":true,"recipient":"甲","transcriptId":[10],"bubbleIds":[[8]],"directions":[null],"questions":["你叫什么名字？"],"isGroup":false});
+    {
+        let mut m = f.mock.lock().unwrap();
+        m.private_state = Some(json!({
+            "verified": true,
+            "opened": "甲",
+            "rows": {"甲": {"preview": "旧问题", "unread": false}},
+            "snapshot": snap
+        }));
+        m.send_receipt = Some(json!({"verified":true,"recipient":"甲","text":"答"}));
+    }
+    assert!(
+        f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "甲",
+                || true,
+                |q| async move {
+                    assert_eq!(q, "你叫什么名字？");
+                    Ok(json!({"status":"draft","text":"答"}))
+                }
+            )
+            .await
+    );
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]

@@ -419,7 +419,9 @@ unsafe fn read_snapshot(
                 .CurrentBoundingRectangle()
                 .ok()
                 .and_then(|row| avatar_direction(hwnd, row));
-            let question = if direction == Some("incoming")
+            // Keep the text when the avatar side cannot be classified. An already
+            // open private chat still has to answer that new bubble.
+            let question = if direction != Some("outgoing")
                 && element.CurrentClassName()? == "mmui::ChatTextItemView"
             {
                 let text = element.CurrentName()?.to_string();
