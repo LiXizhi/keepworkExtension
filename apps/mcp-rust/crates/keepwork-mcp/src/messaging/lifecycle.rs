@@ -3,6 +3,38 @@
 use super::*;
 use super::{cli::*, dingtalk::*, feishu::*, inbox::*, policy::*, service::*};
 
+fn write_binding_rules(
+    root: &str,
+    directory: &str,
+    config: &Value,
+    prompt: &str,
+    keep_existing: bool,
+) -> Result<(), MessageError> {
+    let mut relative = PathBuf::new();
+    for part in directory.split('/') {
+        relative.push(part);
+        let dir = Path::new(root).join(&relative);
+        if dir.exists() {
+            confined(root, &relative.to_string_lossy())?;
+        } else {
+            std::fs::create_dir(&dir).map_err(|_| MessageError::bad("无法创建消息技能目录"))?;
+        }
+    }
+    let config = serde_json::to_string_pretty(config).unwrap_or_else(|_| "{}".into()) + "\n";
+    for (name, data) in [("config.json", config.as_str()), ("SKILL.md", prompt)] {
+        let relative = format!("{directory}/{name}");
+        let file = Path::new(root).join(&relative);
+        if file.exists() {
+            confined(root, &relative)?;
+            if keep_existing {
+                continue;
+            }
+        }
+        write_private_file(&file, data)?;
+    }
+    Ok(())
+}
+
 impl MessagingService {
     pub(crate) fn assert_exists(inner: &Inner, id: &str) -> Result<(), MessageError> {
         if inner.runs.contains_key(id) {
@@ -187,6 +219,25 @@ impl MessagingService {
         })
     }
 
+    fn binding_rules_dir(
+        inner: &Inner,
+        root: &str,
+        id: &str,
+        preferred: String,
+        new_channel: Option<&str>,
+    ) -> String {
+        if inner.runs.values().any(|run| {
+            run.binding.root == root
+                && run.binding.id != id
+                && (run.binding.rules_dir.as_deref().unwrap_or(RULE_DIR) == preferred
+                    || new_channel == Some(run.binding.channel.as_str()))
+        }) {
+            format!("{RULE_DIR}/bindings/{id}")
+        } else {
+            preferred
+        }
+    }
+
     pub fn bind_agent(
         &self,
         owner: &str,
@@ -200,7 +251,7 @@ impl MessagingService {
         let mut inner = self.lock();
         let run = inner
             .runs
-            .get_mut(id)
+            .get(id)
             .ok_or_else(|| MessageError::bad("Messaging configuration not found"))?;
         if let (Some(existing_owner), Some(existing_agent)) = (
             &run.binding.agent_owner.clone(),
@@ -235,7 +286,7 @@ impl MessagingService {
                 binding_snapshot.rules_dir.as_deref(),
             )
             .or_else(|_| rules_defaults(&binding_snapshot.root))?;
-            let directory = format!(
+            let preferred = format!(
                 "{}/agents/{}{}",
                 RULE_DIR,
                 agent_id,
@@ -245,27 +296,12 @@ impl MessagingService {
                     ""
                 }
             );
-            let mut dir = PathBuf::from(&binding_snapshot.root);
-            for part in directory.split('/') {
-                dir.push(part);
-                if !dir.exists() {
-                    std::fs::create_dir_all(&dir)
-                        .map_err(|_| MessageError::bad("无法创建消息技能目录"))?;
-                }
-            }
-            let config_text = serde_json::to_string_pretty(
-                &serde_json::to_value(&config).unwrap_or(default_config()),
-            )
-            .unwrap_or_else(|_| "{}".into());
-            for (name, data) in [("config.json", config_text), ("SKILL.md", prompt)] {
-                let file = dir.join(name);
-                if !file.exists() {
-                    std::fs::write(&file, data)
-                        .map_err(|_| MessageError::bad("无法写入消息技能目录"))?;
-                }
-            }
-            run.binding.rules_dir = Some(directory);
+            let directory =
+                Self::binding_rules_dir(&inner, &binding_snapshot.root, id, preferred, None);
+            write_binding_rules(&binding_snapshot.root, &directory, &config, &prompt, true)?;
+            inner.runs.get_mut(id).unwrap().binding.rules_dir = Some(directory);
         }
+        let run = inner.runs.get_mut(id).unwrap();
         run.binding.agent_owner = Some(owner.to_string());
         run.binding.agent_id = Some(agent_id.to_string());
         let owners = self.persist_run_and_notify(&mut inner, id);
@@ -463,7 +499,7 @@ impl MessagingService {
             next_retry_at: None,
             starting: false,
             queues: HashMap::new(),
-            active: HashSet::new(),
+            active: HashMap::new(),
             receipts: Vec::new(),
             seen: Vec::new(),
             last_poll_at: None,
@@ -545,41 +581,14 @@ impl MessagingService {
         } else {
             RULE_DIR.to_string()
         };
-        let rules_dir = inner
+        let preferred = inner
             .runs
             .get(&id)
             .and_then(|run| run.binding.rules_dir.clone())
-            .unwrap_or_else(|| directory.clone());
-        // Check every existing ancestor before creating a missing skill directory.
-        let mut dir = PathBuf::from(&root);
-        for part in rules_dir.split('/') {
-            dir.push(part);
-            if dir.exists() {
-                let relative = dir
-                    .strip_prefix(&root)
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                confined(&root, &relative)?;
-            } else {
-                std::fs::create_dir_all(&dir)
-                    .map_err(|_| MessageError::bad("无法创建消息技能目录"))?;
-            }
-        }
-        let config_text = serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".into());
-        for (name, data) in [
-            ("config.json", format!("{config_text}\n")),
-            ("SKILL.md", prompt.to_string()),
-        ] {
-            let file = dir.join(name);
-            if file.exists() {
-                let relative = file
-                    .strip_prefix(&root)
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                confined(&root, &relative)?;
-            }
-            write_private_file(&file, &data)?;
-        }
+            .unwrap_or(directory);
+        let new_channel = (!inner.runs.contains_key(&id)).then_some(channel);
+        let rules_dir = Self::binding_rules_dir(inner, &root, &id, preferred, new_channel);
+        write_binding_rules(&root, &rules_dir, &config, prompt, false)?;
         if !inner.runs.contains_key(&id) {
             let binding = Binding {
                 channel: channel.to_string(),
@@ -590,16 +599,13 @@ impl MessagingService {
                 agent_owner: None,
                 agent_id: None,
                 peers: Vec::new(),
-                rules_dir: if channel == "feishu" {
-                    Some(directory)
-                } else {
-                    None
-                },
+                rules_dir: None,
                 agent_prompt: None,
             };
             inner.runs.insert(id.clone(), Self::new_runtime(binding));
         }
         if let Some(run) = inner.runs.get_mut(&id) {
+            run.binding.rules_dir = (rules_dir != RULE_DIR).then_some(rules_dir);
             run.history.clear();
         }
         self.persist_run_and_notify(inner, &id);
@@ -915,6 +921,14 @@ impl MessagingService {
                 }
                 self.persist_bindings(&inner);
                 return Err(MessageError::occupied(conflict));
+            }
+            let binding = &inner.runs[id].binding;
+            let current = binding.rules_dir.as_deref().unwrap_or(RULE_DIR);
+            let directory = Self::binding_rules_dir(&inner, &root, id, current.to_string(), None);
+            if directory != current {
+                let (config, prompt) = read_rules_raw(&root, Some(current))?;
+                write_binding_rules(&root, &directory, &config, &prompt, false)?;
+                inner.runs.get_mut(id).unwrap().binding.rules_dir = Some(directory);
             }
             let (generation, previous) = if let Some(run) = inner.runs.get_mut(id) {
                 run.generation = run.generation.wrapping_add(1);

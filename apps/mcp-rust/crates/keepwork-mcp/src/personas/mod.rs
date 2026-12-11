@@ -32,7 +32,7 @@ pub use store::PersonaStore;
 pub use util::next_persona_run;
 
 pub(crate) use local_tools::LocalToolEnv;
-pub(crate) use model::keepwork_answer;
+pub(crate) use model::{keepwork_answer, AnswerFormat, MODEL_AT_CAPACITY};
 
 pub(crate) use crate::http::{json_response, AppState};
 pub(crate) use crate::messaging::{MessageError, MessagingService};

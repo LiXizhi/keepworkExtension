@@ -200,7 +200,10 @@ impl PersonaWechat {
         let already_seen = previous.is_some_and(|old| {
             old.transcript_id == s.transcript_id && old.bubble_ids.contains(&s.bubble_ids[i])
         });
-        let latest_text = s.questions[i].as_deref().map(str::trim).filter(|text| !text.is_empty());
+        let latest_text = s.questions[i]
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
         let own_reply = latest_text.is_some_and(|text| {
             text.starts_with("【分身代答】") || text.starts_with("【AI 代答】")
         });
@@ -232,8 +235,7 @@ impl PersonaWechat {
                 !already_seen
                     && !own_reply
                     && (open_followup
-                        || ((ordinary_incoming || matches_notice)
-                            && direction == Some("incoming")))
+                        || ((ordinary_incoming || matches_notice) && direction == Some("incoming")))
             })
             .map(str::to_owned);
         // A newly opened transcript may still be loading. Preserve evidence until

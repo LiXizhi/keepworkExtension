@@ -625,7 +625,7 @@ pub(crate) async fn dingtalk_conversation(
         ]);
         args
     };
-    let base = if target.kind == "direct" {
+    let mut base = if target.kind == "direct" {
         vec![
             "+chat-messages".to_string(),
             "--open-dingtalk-id".to_string(),
@@ -638,6 +638,15 @@ pub(crate) async fn dingtalk_conversation(
             target.conversation.clone(),
         ]
     };
+    // Include new events even when the DingTalk clock leads the computer.
+    // Recompute this bound for the pre-send read to include later replies.
+    let end =
+        chrono::DateTime::from_timestamp_millis(now_ms().max(target.time).saturating_add(60_000))
+            .ok_or_else(|| MessageError::bad("Invalid DingTalk message time"))?;
+    base.extend([
+        "--end".into(),
+        end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    ]);
     let mut rows = {
         let result = dingtalk_call_checked(root, &read(base)).await?;
         validate_message_list(&result)?;
@@ -672,28 +681,36 @@ pub(crate) async fn dingtalk_conversation(
             rows.extend(messages.iter().cloned());
         }
     }
+    conversation_messages(
+        &rows,
+        target,
+        conversation.as_deref(),
+        user_id,
+        open_id,
+        self_open_id,
+    )
+}
+
+pub(super) fn conversation_messages(
+    rows: &[Value],
+    target: &Incoming,
+    conversation: Option<&str>,
+    user_id: &str,
+    open_id: &str,
+    self_open_id: &str,
+) -> Result<Vec<Incoming>, MessageError> {
     let mut messages: HashMap<String, Incoming> = HashMap::new();
-    for row in &rows {
-        let raw_time = row["createTime"].as_i64().or_else(|| {
-            row["createTime"]
-                .as_str()
-                .and_then(|t| t.parse::<i64>().ok())
-        });
-        let time = raw_time.map(parse_message_time);
-        let Some(time) = time else {
-            return Err(MessageError::bad("钉钉消息缺少身份或时间"));
-        };
+    for row in rows {
+        let time = super::refresh::message_time(&row["createTime"])
+            .ok_or_else(|| MessageError::bad("钉钉消息缺少身份或时间"))?;
         let (Some(message_id), Some(sender_id)) = (
             row["messageId"].as_str().map(str::to_string),
             row["senderId"].as_str().map(str::to_string),
         ) else {
             return Err(MessageError::bad("钉钉消息缺少身份或时间"));
         };
-        if time <= 0 {
-            return Err(MessageError::bad("钉钉消息缺少身份或时间"));
-        }
         if let Some(row_conversation) = row["conversationId"].as_str() {
-            if conversation.is_some() && row_conversation != conversation.as_deref().unwrap_or("") {
+            if conversation.is_some_and(|conversation| row_conversation != conversation) {
                 return Err(MessageError::bad("钉钉会话上下文不匹配"));
             }
         }
@@ -835,11 +852,8 @@ pub(crate) async fn dingtalk_groups(
     let args = if query.is_empty() {
         vec![
             "chat".to_string(),
-            "+chat-list".to_string(),
-            "--types".into(),
-            "group".into(),
-            "--page-size".into(),
-            "50".into(),
+            "+my-groups".into(),
+            "--page-all".into(),
             "--profile".into(),
             profile.to_string(),
             "-f".into(),
@@ -862,8 +876,31 @@ pub(crate) async fn dingtalk_groups(
     let result = dingtalk_call_checked(root, &args).await?;
     let mut groups: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    walk_group_ids(&result, &mut groups, &mut seen);
-    groups.truncate(50);
+    if query.is_empty() {
+        let rows = result["groups"]
+            .as_array()
+            .filter(|_| result["complete"] != false && result["hasMore"] != true)
+            .ok_or_else(|| {
+                MessageError::bad(
+                    "Could not load the full DingTalk group list. Search by group name.",
+                )
+            })?;
+        for row in rows {
+            let id = row["conversationId"]
+                .as_str()
+                .or_else(|| row["openConversationId"].as_str());
+            if let Some(id) = id.filter(|id| !id.is_empty() && seen.insert((*id).to_string())) {
+                let name = row["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(id);
+                groups.push(json!({ "id": id, "name": name }));
+            }
+        }
+    } else {
+        walk_group_ids(&result, &mut groups, &mut seen);
+        groups.truncate(50);
+    }
     Ok(json!({ "groups": groups }))
 }
 
@@ -1083,11 +1120,9 @@ pub fn incoming_from_event(event: &Value) -> Option<Incoming> {
     if content.trim().is_empty() {
         return None;
     }
-    let raw_time = event
-        .get("create_time")
-        .or_else(|| event.get("event_time"))
-        .or_else(|| event.get("timestamp"))?;
-    let time = parse_message_time_value(raw_time)?;
+    let time = ["create_time", "event_time", "timestamp"]
+        .iter()
+        .find_map(|key| super::refresh::message_time(&event[*key]))?;
     let id = event["message_id"]
         .as_str()
         .or_else(|| event["event_id"].as_str())?;

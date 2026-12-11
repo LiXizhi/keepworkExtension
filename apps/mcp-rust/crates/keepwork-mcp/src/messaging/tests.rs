@@ -1,11 +1,132 @@
 use super::*;
 use super::{dingtalk::*, feishu::*, lifecycle::*, policy::*};
 
+#[test]
+fn dingtalk_conversation_reads_dws_wall_time_and_legacy_timestamps() {
+    let target = message("m1", "group", "hello", "mention");
+    let expected = 1_704_164_645_000_i64;
+    let mut row =
+        json!({"messageId":"m1","senderId":"peer","conversationId":"group","text":"hello"});
+    for time in [
+        json!("2024-01-02 11:04:05"),
+        json!("2024-01-02T03:04:05Z"),
+        json!(expected),
+        json!("1704164645"),
+    ] {
+        row["createTime"] = time;
+        let result = conversation_messages(
+            std::slice::from_ref(&row),
+            &target,
+            Some("group"),
+            "me",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(result[0].id, target.id);
+        assert_eq!(result[0].time, expected);
+    }
+    row["createTime"] = json!("invalid");
+    assert!(conversation_messages(&[row], &target, Some("group"), "me", "", "").is_err());
+}
+
+#[test]
+fn dingtalk_mention_uses_first_valid_dws_event_time() {
+    let mut event = json!({
+        "type": "user_im_message_receive_at", "message_id": "m1", "conversation_id": "group",
+        "sender_open_dingtalk_id": "peer", "content": "hello",
+        "create_time": "2024-01-02 11:04:05", "event_time": "1704164646", "timestamp": 1704164647
+    });
+    assert_eq!(incoming_from_event(&event).unwrap().time, 1_704_164_645_000);
+    event["create_time"] = json!("invalid");
+    assert_eq!(incoming_from_event(&event).unwrap().time, 1_704_164_646_000);
+    event["event_time"] = json!(0);
+    assert_eq!(incoming_from_event(&event).unwrap().time, 1_704_164_647_000);
+    event["timestamp"] = Value::Null;
+    assert!(incoming_from_event(&event).is_none());
+}
+
 #[tokio::test]
 async fn listener_ready_survives_a_large_stderr_read() {
     let burst = format!("[event] ready\n{}", "diagnostic output\n".repeat(600));
     let mut stderr = burst.as_bytes();
     wait_listener_ready(&mut stderr).await.unwrap();
+}
+
+#[tokio::test]
+async fn dingtalk_visibility_retry_only_rechecks_successful_missing_live_messages() {
+    use std::{cell::Cell, future::ready, time::Duration};
+    let delays = [Duration::ZERO; 2];
+    let mut target = message("new-event", "group", "question", "group");
+    let mut reads = 0;
+    let visible = super::inbox::read_dingtalk_snapshot(
+        &target,
+        &delays,
+        || false,
+        || {
+            reads += 1;
+            ready(Ok(if reads == 3 {
+                vec![target.clone()]
+            } else {
+                vec![]
+            }))
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(visible[0].id, target.id);
+    assert_eq!(reads, 3);
+
+    reads = 0;
+    let checks = Cell::new(0);
+    let cancelled = super::inbox::read_dingtalk_snapshot(
+        &target,
+        &delays,
+        || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        },
+        || {
+            reads += 1;
+            ready(Ok(vec![]))
+        },
+    )
+    .await
+    .unwrap();
+    assert!(cancelled.is_none());
+    assert_eq!(reads, 1);
+
+    reads = 0;
+    let failed = super::inbox::read_dingtalk_snapshot(
+        &target,
+        &delays,
+        || false,
+        || {
+            reads += 1;
+            ready(Err(MessageError::bad("incomplete history")))
+        },
+    )
+    .await;
+    assert!(failed.is_err());
+    assert_eq!(reads, 1);
+
+    target.recovered = true;
+    reads = 0;
+    let missing = super::inbox::read_dingtalk_snapshot(
+        &target,
+        &delays,
+        || false,
+        || {
+            reads += 1;
+            ready(Ok(vec![]))
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(missing.is_empty());
+    assert_eq!(reads, 1);
 }
 
 #[tokio::test]
@@ -389,6 +510,53 @@ impl Drop for LifecycleFixture {
         self.service.lock().closed = true;
         let _ = std::fs::remove_dir_all(&self.home);
     }
+}
+
+#[test]
+fn dingtalk_org_rules_remain_separate_when_bound_to_one_persona() {
+    let f = LifecycleFixture::new();
+    f.service.lock().runs.clear();
+    let brain = f.home.join("brain");
+    let save = |profile: &str, group: &str| {
+        let mut config = default_config();
+        config["groups"] = json!([group]);
+        f.service
+            .http_configure(&json!({
+                "root": brain, "profile": profile, "config": config, "prompt": group,
+            }))
+            .unwrap()
+    };
+    let first = save("a:user", "first-group");
+    let second = save("b:user", "second-group");
+    let root = first["root"].as_str().unwrap();
+    let a = first["id"].as_str().unwrap();
+    let b = second["id"].as_str().unwrap();
+    assert_eq!(read_rules(root, None).unwrap().1, "first-group");
+    let first = f.service.bind_agent("owner", "agent", a, false).unwrap();
+    let second = f.service.bind_agent("owner", "agent", b, false).unwrap();
+    assert_ne!(first["rulesDir"], second["rulesDir"]);
+    assert_eq!(first["rulesDir"], format!("{RULE_DIR}/agents/agent"));
+    assert_eq!(
+        read_rules(root, second["rulesDir"].as_str())
+            .unwrap()
+            .0
+            .groups,
+        ["second-group"]
+    );
+
+    // Old versions persisted the same agent directory for several bindings.
+    f.service.lock().runs.get_mut(b).unwrap().binding.rules_dir =
+        first["rulesDir"].as_str().map(String::from);
+    let saved = save("b:user", "edited-group");
+    assert_ne!(saved["rulesDir"], first["rulesDir"]);
+    assert_eq!(
+        read_rules(root, saved["rulesDir"].as_str()).unwrap().1,
+        "edited-group"
+    );
+    assert_eq!(
+        read_rules(root, first["rulesDir"].as_str()).unwrap().1,
+        "first-group"
+    );
 }
 
 #[test]
@@ -943,4 +1111,46 @@ exit /b 1\r\n";
     assert!(root.join(".sub-cleared").exists());
     assert_eq!(f.service.view("binding").unwrap()["status"], "listening");
     f.service.close().await;
+}
+#[tokio::test]
+async fn dingtalk_default_model_falls_back_only_on_capacity_before_delivery() {
+    use crate::personas::{AnswerFormat, MODEL_AT_CAPACITY};
+    for (channel, model, failure, cancelled, should_fallback) in [
+        ("dingtalk", None, MODEL_AT_CAPACITY, false, true),
+        (
+            "dingtalk",
+            Some("keepwork-pro"),
+            MODEL_AT_CAPACITY,
+            false,
+            false,
+        ),
+        ("dingtalk", None, MODEL_AT_CAPACITY, true, false),
+        ("dingtalk", None, "需要重新登录 AIChat", false, false),
+        ("feishu", None, MODEL_AT_CAPACITY, false, false),
+    ] {
+        let mut attempts = Vec::new();
+        let result = super::inbox::generate_reply(
+            channel,
+            model,
+            || cancelled,
+            |name, format| {
+                assert_eq!(matches!(format, AnswerFormat::Json), channel == "dingtalk");
+                let fallback = name == "keepwork-flash";
+                attempts.push(name);
+                std::future::ready(if fallback {
+                    Ok("你好！".into())
+                } else {
+                    Err(failure.into())
+                })
+            },
+        )
+        .await;
+        if should_fallback {
+            assert_eq!(attempts, ["keepwork-pro", "keepwork-flash"]);
+            assert_eq!(result.unwrap(), "你好！");
+        } else {
+            assert_eq!(attempts, ["keepwork-pro"]);
+            assert_eq!(result.unwrap_err(), failure);
+        }
+    }
 }

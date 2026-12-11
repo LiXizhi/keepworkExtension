@@ -56,7 +56,18 @@ fn main() {
         ("event", "status") => {
             r#"{"identity":{"corpId":"corp1","userId":"user1","openDingTalkId":"oid-1"},"bus":{"live":{"consumers":[]}},"subscriptions":[]}"#
         }
-        ("chat", "+chat-list" | "+chat-search") => {
+        ("chat", "+my-groups") => {
+            let mut rows: Vec<_> = (1..=50)
+                .map(|i| format!(r#"{{"conversationId":"cid{i}","name":"Group {i}"}}"#))
+                .collect();
+            if args.iter().any(|arg| arg == "--page-all") {
+                rows.push(r#"{"conversationId":"cidNew","name":"\"A-朋友圈\"","type":"INTERNAL_GROUP"}"#.into());
+                rows.push(r#"{"conversationId":"cidNew","name":"duplicate"}"#.into());
+            }
+            println!(r#"{{"groups":[{}],"complete":true,"hasMore":false}}"#, rows.join(","));
+            return;
+        }
+        ("chat", "+chat-search") => {
             r#"[{"openConversationId":"cidG1","name":"研发群"},{"openConversationId":"cidG2","name":"客服群"}]"#
         }
         ("event", "consume") => {

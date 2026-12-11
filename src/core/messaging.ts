@@ -5,6 +5,7 @@ import { anyAichatClient, latestAichatClient, latestAichatBrainRoot } from './ai
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { configValue, confined, defaultMessageConfig, DEFAULT_PROMPT, digestMessage, incoming, Incoming, knowledgeContext, knowledgeDirectory, MessageConfig, readRules, RULE_DIR, trigger, conversationContext, automatedText } from './messagingPolicy';
 import { FeishuDelivery, feishuIdentity, pollFeishu, feishuConversation, feishuGroups, feishuNickname, setFeishuNickname, feishuGroupName, feishuSenderName } from './messagingFeishu';
 import { DingTalkDelivery, DwsError, dws, listenDws, loginDws, dingtalkConversation, dingtalkNickname, setDingtalkNickname, dingtalkGroupName, dingtalkSenderName, parseDingTalkContacts, deliverDingTalkContact } from './messagingDingtalk';
@@ -18,6 +19,22 @@ import { runTerminal } from './terminal';
 import { clearDingtalkRedPoint } from './messagingRead';
 
 interface Binding { channel?: 'dingtalk' | 'feishu'; id: string; root: string; profile: string; enabled: boolean; agentOwner?: string; agentId?: string; peers?: {owner:string;agentId:string}[]; rulesDir?: string; agentPrompt?: string }
+function writeBindingRules(root: string, directory: string, config: MessageConfig, prompt: string, keepExisting = false) {
+    let dir = root;
+    for (const part of directory.split('/')) {
+        dir = path.join(dir, part);
+        if (fs.existsSync(dir)) confined(root, path.relative(root, dir));
+        else fs.mkdirSync(dir);
+    }
+    for (const [name, data] of [['config.json', JSON.stringify(config, null, 2) + '\n'], ['SKILL.md', prompt]]) {
+        const file = path.join(dir, name);
+        if (fs.existsSync(file)) {
+            confined(root, path.relative(root, file));
+            if (keepExisting) continue;
+        }
+        fs.writeFileSync(file, data, {mode: 0o600});
+    }
+}
 type InboxMessage = Incoming & { direction: string; state?: string; image?: ReplyImageMetadata; error?: string; remoteTaskId?: string; remoteMessageId?: string; remoteConversationId?: string; remoteEvent?: boolean };
 interface Receipt { id: string; time: number; state: string; reason?: string; executor?: string; model?: string; server?: 'cli' | 'client' | 'headless'; card?: string; workKey?: string }
 interface RecentMessage { binding: string; channel: string; persona: string; profile: string; conversation: string; sender: string; direction: string; kind: string; relevant: boolean; text: string; reply: string; receipt: Receipt }
@@ -441,7 +458,7 @@ export class MessagingService {
     async agentGroups(owner:string, agentId:string, binding:string, query:string) {
         this.assertAgentBinding(owner,agentId,binding);
         const b=this.get(binding).binding;
-        return b.channel==='feishu' ? feishuGroups(b.root,b.profile,query) : this.groups(b.root,b.profile,query);
+        return b.channel==='feishu' ? feishuGroups(b.root,b.profile,query) : (await this.groups(b.root,b.profile,query)).slice(0,50);
     }
     async searchDingTalkContacts(owner:string, agentId:string, binding:string, query:string) {
         this.assertAgentBinding(owner,agentId,binding);
@@ -537,6 +554,15 @@ export class MessagingService {
         requireActive();this.persist(r);
         return {status:more?'syncing':'current',since:sync.state.since,imported};
     }
+    private bindingRulesDir(root: string, id: string, preferred: string, newChannel?: Channel) {
+        for (const {binding} of this.runs.values()) {
+            if (binding.root !== root || binding.id === id) continue;
+            if ((binding.rulesDir || RULE_DIR) === preferred || newChannel === (binding.channel || 'dingtalk')) {
+                return RULE_DIR + '/bindings/' + id;
+            }
+        }
+        return preferred;
+    }
     bindAgent(owner:string,agentId:string,id:string,shareRoot=false){
         const r=this.get(id);
         if(!/^[\w-]{1,160}$/.test(agentId))throw Error('Invalid Agent ID');
@@ -546,7 +572,13 @@ export class MessagingService {
             if(!r.binding.peers?.some(p=>p.owner===owner&&p.agentId===agentId)) (r.binding.peers ||= []).push({owner,agentId});
             this.persist(r);return this.view(id);
         }
-        if(!r.binding.agentId){const rules=this.rules(id);const directory=RULE_DIR+'/agents/'+agentId+(r.binding.channel==='feishu'?'/feishu':'');let dir=r.binding.root;for(const part of directory.split('/')){dir=path.join(dir,part);if(fs.existsSync(dir))confined(r.binding.root,path.relative(r.binding.root,dir));else fs.mkdirSync(dir);}for(const [name,data] of [['config.json',JSON.stringify(rules.config,null,2)],['SKILL.md',rules.prompt]]){const file=path.join(dir,name);if(!fs.existsSync(file))fs.writeFileSync(file,data,{mode:0o600});else confined(r.binding.root,path.relative(r.binding.root,file));}r.binding.rulesDir=directory;}
+        if (!r.binding.agentId) {
+            const rules = this.rules(id);
+            const preferred = RULE_DIR + '/agents/' + agentId + (r.binding.channel === 'feishu' ? '/feishu' : '');
+            const directory = this.bindingRulesDir(r.binding.root, id, preferred);
+            writeBindingRules(r.binding.root, directory, rules.config, rules.prompt, true);
+            r.binding.rulesDir = directory;
+        }
         r.binding.agentOwner=owner;r.binding.agentId=agentId;this.persist(r);return this.view(id);}
     setAgentPrompt(owner:string,agentId:string,prompt:string){for(const r of this.runs.values())if(r.binding.agentOwner===owner&&r.binding.agentId===agentId){r.binding.agentPrompt=prompt;this.persist(r);}}
     detachAgent(owner:string,agentId:string){
@@ -855,13 +887,11 @@ export class MessagingService {
         for (const dir of config.knowledge) knowledgeDirectory(root,dir);
         const id = createHash('sha256').update(root + '\0' + (input.channel==='feishu'?'feishu:':'') + input.profile).digest('hex').slice(0,32);
         let r = this.runs.get(id); if (r) this.stop(id);
-        // Check every existing ancestor before creating a missing skill directory.
-        let dir = root; for (const part of (r?.binding.rulesDir||(input.channel==='feishu'?RULE_DIR+'/feishu':RULE_DIR)).split('/')) { dir = path.join(dir, part); if (fs.existsSync(dir)) confined(root, path.relative(root, dir)); else fs.mkdirSync(dir); }
-        for (const [name, data] of [['config.json', JSON.stringify(config, null, 2) + '\n'], ['SKILL.md', input.prompt]] as const) {
-            const file = path.join(dir, name); if (fs.existsSync(file)) confined(root, path.relative(root,file));
-            fs.writeFileSync(file, data, { mode: 0o600 });
-        }
-        if (!r) r = this.add({ id, root, profile: input.profile, enabled: false, ...(input.channel==='feishu'?{channel:input.channel,rulesDir:RULE_DIR+'/feishu'}:{}) });
+        const preferred = r?.binding.rulesDir || (channel === 'feishu' ? RULE_DIR + '/feishu' : RULE_DIR);
+        const directory = this.bindingRulesDir(root, id, preferred, r ? undefined : channel);
+        writeBindingRules(root, directory, config, input.prompt);
+        if (!r) r = this.add({ id, root, profile: input.profile, enabled: false, ...(channel === 'feishu' ? {channel} : {}) });
+        if (directory !== RULE_DIR) r.binding.rulesDir = directory;
         r.history.clear(); this.persist(r); return this.view(id);
     }
     async loginAgent(owner: string, agentId: string, root: string, prompt: string) {
@@ -939,9 +969,19 @@ export class MessagingService {
         if (!/^[^\s,:]+:[^\s,:]+$/.test(profile)) throw new Error('Select a stable corpId:userId profile');
         if (query.length > 200) throw new Error('Group query too long');
         root = this.claimChannel('dingtalk', root);
-        const args = query ? ['chat','+chat-search','--query',query,'--limit','50'] : ['chat','+chat-list','--types','group','--page-size','50'];
+        const args = query ? ['chat','+chat-search','--query',query,'--limit','50'] : ['chat','+my-groups','--page-all'];
         const result = await dws([...args,'--profile',profile,'-f','json'],root);
         const groups = new Map<string,{id:string;name:string}>();
+        if (!query) {
+            if (!Array.isArray(result.groups) || result.complete === false || result.hasMore === true) {
+                throw new Error('Could not load the full DingTalk group list. Search by group name.');
+            }
+            for (const row of result.groups) {
+                const id = row?.conversationId || row?.openConversationId;
+                if (typeof id === 'string' && id && !groups.has(id)) groups.set(id, {id, name: row.name || id});
+            }
+            return [...groups.values()];
+        }
         const walk = (v: any) => { if (!v || typeof v !== 'object') return; const id = v.openConversationId || v.open_conversation_id || v.conversation_id; if (typeof id === 'string') groups.set(id,{id,name:String(v.name || v.title || v.conversationName || id)}); else for (const child of Object.values(v)) walk(child); };
         walk(result); return [...groups.values()].slice(0,50);
     }
@@ -953,6 +993,13 @@ export class MessagingService {
             throw new ChannelOccupiedError(r.binding.channel || 'dingtalk', other.binding.root, r.binding.root);
         if (r.starting) return r.starting;
         if (r.status === 'listening') return;
+        const current = r.binding.rulesDir || RULE_DIR;
+        const directory = this.bindingRulesDir(r.binding.root, id, current);
+        if (directory !== current) {
+            const rules = this.rules(id);
+            writeBindingRules(r.binding.root, directory, rules.config, rules.prompt);
+            r.binding.rulesDir = directory;
+        }
         clearTimeout(r.retry); r.retry = undefined; r.nextRetryAt = undefined;
         r.binding.enabled = true; this.persist(r);
         r.starting = this.startRun(r, clearStaleSubscriptions).finally(() => { r.starting = undefined; }); return r.starting;
@@ -1276,12 +1323,31 @@ export class MessagingService {
             const scope = createHash('sha256').update(JSON.stringify(config)+prompt+agentPrompt+(agent?agent.owner+'\0'+agent.id:'')).digest('hex');
             const historyKey = scope + '\0' + message.conversation + '\0' + message.sender;
             const readConversation = r.binding.channel==='feishu' ? feishuConversation : (root:string,profile:string,target:Incoming,abort?:AbortSignal)=>dingtalkConversation(root,profile,target,abort,dws,r.self);
-            const snapshot = await readConversation(r.binding.root,r.binding.profile,message,signal);
+            const bindingOwner = r.binding.agentOwner, bindingAgent = r.binding.agentId;
+            const requireCurrent = () => {
+                if (signal.aborted || this.closed || !this.canRun(r) || !this.gatewayAllowed(r) ||
+                    this.box(r.binding.id).paused.includes(message.conversation) ||
+                    r.binding.agentOwner !== bindingOwner || r.binding.agentId !== bindingAgent) throw Error('Cancelled');
+            };
+            let snapshot = await readConversation(r.binding.root,r.binding.profile,message,signal);
             const fingerprint = (rows: Incoming[]) => JSON.stringify(rows);
             const humanReplied = () => this.box(r.binding.id).messages.some(m=>m.conversation===message.conversation && m.sender===r.self && !m.automated && m.time>=message.time && m.id!==message.id);
+            if (r.binding.channel !== 'feishu' && !message.recovered) {
+                for (const ms of [1000, 3000]) {
+                    requireCurrent();
+                    if (snapshot.some(row => row.id === message.id) || humanReplied()) break;
+                    await delay(ms, undefined, {signal});
+                    requireCurrent();
+                    snapshot = await readConversation(r.binding.root,r.binding.profile,message,signal);
+                }
+                requireCurrent();
+            }
             const silence = (reason: string) => { receipt.state='ignored';receipt.reason=reason; };
             if(snapshot && !snapshot.some(m=>m.id===message.id)) { silence('原消息不可见或已撤回，保持沉默');return; }
-            if(snapshot && (humanReplied() || (message.recovered && snapshot.some(m=>m.id!==message.id&&m.time>=message.time&&(m.sender===r.self||m.automated))))) { silence('本人已回复，保持沉默');return; }
+            const alreadyAnswered = snapshot?.some(row => row.id !== message.id && row.time >= message.time &&
+                (message.recovered ? row.sender === r.self || row.automated :
+                    r.binding.channel !== 'feishu' && row.sender === r.self && !row.automated));
+            if(snapshot && (humanReplied() || alreadyAnswered)) { silence('本人已回复，保持沉默');return; }
             const question = snapshot?.find(m=>m.id===message.id)?.text || message.text;
             const groupWork=!!agent&&message.kind!=='direct'&&!!agent.messaging?.groups.some(g=>g.id===message.conversation&&g.account===r.binding.profile&&g.channel===(r.binding.channel||'dingtalk'));
             const input: AnswerInput = { brain: path.basename(r.binding.root), ...(agent ? {restricted:true,...(groupWork?{groupWork:true,root:r.binding.root,tools:messagingRoleTools}: {})} : {root:r.binding.root,tools:messagingBrainTools}), prompt: agentPrompt+'\n'+prompt, question, knowledge: knowledgeContext(r.binding.root,config,question), history: snapshot ? conversationContext(snapshot,r.self) : r.history.get(historyKey) || [] };
@@ -1348,7 +1414,7 @@ export class MessagingService {
                 if(humanReplied() || fingerprint(latest)!==fingerprint(snapshot)) { silence('聊天已更新，取消过时回复');return; }
             }
             if(agent)await this.refreshNickname(r,message.conversation);
-            if(signal.aborted||!this.canRun(r)||this.closed)throw Error('Cancelled');
+            requireCurrent();
             const current = this.rules(r.binding.id);
             if (JSON.stringify(current.config) !== JSON.stringify(config) || current.prompt !== prompt || (!agent && (r.binding.agentPrompt||'') !== agentPrompt) || (agent && (JSON.stringify(currentAgent())!==agentVersion || agentBrainInstructions(agent.root,agent.prompt)!==instructions))) throw new Error('Rules changed during execution; answer withheld');
             if(this.box(r.binding.id).paused.includes(message.conversation))throw Error('会话已由本人接管');

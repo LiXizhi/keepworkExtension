@@ -121,6 +121,10 @@ pub(crate) fn history_of(messages: &[Value]) -> Vec<(String, String)> {
 }
 
 pub(crate) fn resolve_model(row: &Value) -> String {
+    configured_model(row).unwrap_or("keepwork-pro").to_string()
+}
+
+pub(super) fn configured_model(row: &Value) -> Option<&str> {
     let executor = row["executor"].as_str().unwrap_or("auto");
     let backend = if executor == "auto" {
         row["preference"]["backend"].as_str().unwrap_or("keepwork")
@@ -128,21 +132,18 @@ pub(crate) fn resolve_model(row: &Value) -> String {
         executor
     };
     if backend != "keepwork" {
-        return "keepwork-pro".into();
+        return None;
     }
     let model = row["model"].as_str().unwrap_or("").trim();
     if !model.is_empty() {
-        return model.to_string();
+        return Some(model);
     }
     let preferred = if row["preference"]["backend"] == "keepwork" {
         row["preference"]["model"].as_str().unwrap_or("").trim()
     } else {
         ""
     };
-    if !preferred.is_empty() {
-        return preferred.to_string();
-    }
-    "keepwork-pro".into()
+    (!preferred.is_empty()).then_some(preferred)
 }
 
 pub(crate) fn classify_failure(message: &str) -> (String, Option<String>) {

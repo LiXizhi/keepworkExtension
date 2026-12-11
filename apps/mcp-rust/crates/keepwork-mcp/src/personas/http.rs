@@ -374,6 +374,7 @@ pub(super) async fn generate_wechat_draft(
         Vec::new(),
         message,
         "keepwork-flash".into(),
+        super::AnswerFormat::Stream,
     )
     .await
     .map_err(|error| {
@@ -420,6 +421,7 @@ pub(super) async fn generate_wechat_draft(
                     Vec::new(),
                     message,
                     "keepwork-flash".into(),
+                    super::AnswerFormat::Stream,
                 )
                 .await
                 {
@@ -557,6 +559,7 @@ async fn lookup_query(
         Vec::new(),
         message,
         "keepwork-flash".into(),
+        super::AnswerFormat::Stream,
     )
     .await
     .ok()?;

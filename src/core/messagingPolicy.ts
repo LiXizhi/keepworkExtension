@@ -45,6 +45,15 @@ export function readRules(root: string, directory = RULE_DIR) {
     return { config, prompt };
 }
 export interface Incoming { recovered?: boolean; id: string; conversation: string; sender: string; text: string; time: number; kind: 'direct' | 'mention' | 'group'; automated?: boolean; thread?: string; mentionedSelf?: boolean }
+// DWS history uses China-local wall time even when the daemon runs in another timezone.
+export function dingtalkMessageTime(raw: unknown): number {
+    if (typeof raw === 'number' || (typeof raw === 'string' && /^-?\d+$/.test(raw))) {
+        const time = Number(raw);
+        return time < 1e12 ? time * 1000 : time;
+    }
+    if (typeof raw !== 'string') return NaN;
+    return Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(raw) ? raw.replace(' ', 'T') + '+08:00' : raw);
+}
 export function automatedSender(event: any): boolean {
     return [event?.sender_type, event?.senderType, event?.sender?.sender_type, event?.sender?.type]
         .some(value => typeof value === 'string' && /^(app|bot|robot)$/i.test(value));
@@ -56,11 +65,10 @@ export function incoming(event: any): Incoming | null {
     const type = event?.type || event?.event_type;
     const kind = type === 'user_im_message_receive_at' ? 'mention' : /^user_im_message_receive_o2o(?:_all)?$/.test(type) ? 'direct' : /^user_im_message_receive_group(?:_all)?$/.test(type) ? 'group' : null;
     if (!kind || typeof event.content !== 'string' || !event.content.trim()) return null;
-    const raw = event.create_time || event.event_time || event.timestamp;
-    let time = typeof raw === 'number' || /^\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
-    if (time > 0 && time < 1e12) time *= 1000;
+    const time = [event.create_time, event.event_time, event.timestamp]
+        .map(dingtalkMessageTime).find(value => Number.isFinite(value) && value > 0);
     const id = event.message_id || event.event_id;
-    if (!id || !event.sender_open_dingtalk_id || (kind !== 'direct' && !event.conversation_id) || !Number.isFinite(time)) return null;
+    if (!id || !event.sender_open_dingtalk_id || (kind !== 'direct' && !event.conversation_id) || time === undefined) return null;
     return { id: String(id), conversation: String(event.conversation_id || event.sender_open_dingtalk_id), sender: String(event.sender_open_dingtalk_id), text: event.content.slice(0, 16000), time, kind,
         automated: automatedSender(event) || automatedText(event.content) || /^(interactivecard|card)$/i.test(event.msg_type || event.message_type || '') };
 }

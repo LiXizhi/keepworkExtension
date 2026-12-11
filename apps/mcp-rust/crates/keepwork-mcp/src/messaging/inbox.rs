@@ -9,6 +9,62 @@ pub(crate) enum IncomingDecision {
     SaveQueue,
 }
 
+pub(super) async fn generate_reply<F>(
+    channel: &str,
+    model: Option<&str>,
+    cancelled: impl Fn() -> bool,
+    mut generate: impl FnMut(String, crate::personas::AnswerFormat) -> F,
+) -> Result<String, String>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    use crate::personas::{AnswerFormat, MODEL_AT_CAPACITY};
+    let format = if channel == "dingtalk" {
+        AnswerFormat::Json
+    } else {
+        AnswerFormat::Stream
+    };
+    let answer = generate(model.unwrap_or("keepwork-pro").into(), format).await;
+    if channel == "dingtalk"
+        && model.is_none()
+        && answer
+            .as_ref()
+            .err()
+            .is_some_and(|error| error == MODEL_AT_CAPACITY)
+        && !cancelled()
+    {
+        return generate("keepwork-flash".into(), format).await;
+    }
+    answer
+}
+
+pub(super) async fn read_dingtalk_snapshot<F, R>(
+    message: &Incoming,
+    delays: &[std::time::Duration],
+    cancelled: impl Fn() -> bool,
+    mut read: R,
+) -> Result<Option<Vec<Incoming>>, MessageError>
+where
+    R: FnMut() -> F,
+    F: std::future::Future<Output = Result<Vec<Incoming>, MessageError>>,
+{
+    let mut rows = read().await?;
+    for delay in delays {
+        if message.recovered || rows.iter().any(|row| row.id == message.id) {
+            break;
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        tokio::time::sleep(*delay).await;
+        if cancelled() {
+            return Ok(None);
+        }
+        rows = read().await?;
+    }
+    Ok(Some(rows))
+}
+
 pub(crate) fn trim_inbox(box_: &mut InboxStore) {
     if box_.messages.len() > 1000 {
         let drop_from = box_.messages.len() - 1000;
@@ -292,9 +348,10 @@ impl MessagingService {
 
     pub async fn pump_now(self: &Arc<Self>, binding_id: &str) {
         while let Some((conversation, job)) = self.claim_next_job(binding_id).await {
+            let receipt_id = job.receipt_id.clone();
             self.execute_job(binding_id, conversation.clone(), job)
                 .await;
-            self.finish_job(binding_id, &conversation);
+            self.finish_job(binding_id, &conversation, &receipt_id);
             self.save_all(binding_id);
         }
     }
@@ -312,7 +369,7 @@ impl MessagingService {
         }
         let mut pick: Option<(String, i64)> = None;
         for (conversation, queue) in &run.queues {
-            if queue.is_empty() || run.active.contains(conversation) {
+            if queue.is_empty() || run.active.contains_key(conversation) {
                 continue;
             }
             let times = inner
@@ -329,7 +386,8 @@ impl MessagingService {
         let conversation = pick?.0;
         let queue = run.queues.get_mut(&conversation)?;
         let job = queue.pop_front()?;
-        run.active.insert(conversation.clone());
+        run.active
+            .insert(conversation.clone(), job.receipt_id.clone());
         if let Some(receipt) = run
             .receipts
             .iter_mut()
@@ -343,12 +401,15 @@ impl MessagingService {
         Some((conversation, job))
     }
 
-    pub(crate) fn finish_job(&self, binding_id: &str, conversation: &str) {
+    pub(crate) fn finish_job(&self, binding_id: &str, conversation: &str, receipt_id: &str) {
         let mut guard = self.lock();
         let inner: &mut Inner = &mut guard;
         let Some(run) = inner.runs.get_mut(binding_id) else {
             return;
         };
+        if run.active.get(conversation).map(String::as_str) != Some(receipt_id) {
+            return;
+        }
         run.active.remove(conversation);
         let times = inner
             .inbox
@@ -415,12 +476,15 @@ impl MessagingService {
     ) {
         let message = job.message;
         let receipt_id = job.receipt_id;
-        let (channel, root, profile, self_id, agent_owner, agent_id, binding_prompt) = {
+        let (channel, root, rules_dir, profile, self_id, agent_owner, agent_id, binding_prompt) = {
             let mut guard = self.lock();
             let inner: &mut Inner = &mut guard;
             let Some(run) = inner.runs.get_mut(binding_id) else {
                 return;
             };
+            if run.active.get(&conversation) != Some(&receipt_id) {
+                return;
+            }
             if let Some(receipt) = run
                 .receipts
                 .iter_mut()
@@ -441,6 +505,7 @@ impl MessagingService {
             (
                 run.binding.channel.clone(),
                 run.binding.root.clone(),
+                run.binding.rules_dir.clone(),
                 run.binding.profile.clone(),
                 run.self_id.clone(),
                 run.binding.agent_owner.clone(),
@@ -449,20 +514,30 @@ impl MessagingService {
             )
         };
         self.save_all(binding_id);
-        let is_paused = {
+        let cancelled = || {
             let inner = self.lock();
-            inner
+            let owned = inner.runs.get(binding_id).is_some_and(|run| {
+                run.binding.enabled
+                    && run.active.get(&conversation) == Some(&receipt_id)
+                    && run.binding.agent_owner == agent_owner
+                    && run.binding.agent_id == agent_id
+            });
+            let paused = inner
                 .inbox
                 .get(binding_id)
                 .map(|box_| box_.paused.contains(&conversation))
-                .unwrap_or(false)
+                .unwrap_or(false);
+            let stale = inner.closed || !owned || paused;
+            drop(inner);
+            if stale {
+                self.set_receipt(binding_id, &receipt_id, "cancelled", Some("消息任务已取消"));
+            }
+            stale
         };
-        if is_paused {
-            self.finish_job(binding_id, &conversation);
-            self.save_all(binding_id);
+        if cancelled() {
             return;
         }
-        let (config, prompt) = match read_rules(&root, None) {
+        let (config, prompt) = match read_rules(&root, rules_dir.as_deref()) {
             Ok(rules) => rules,
             Err(_) => {
                 let parsed: Value = default_config();
@@ -471,12 +546,27 @@ impl MessagingService {
             }
         };
         let snapshot = if channel == "feishu" {
-            feishu_conversation(&root, &profile, &message).await
+            feishu_conversation(&root, &profile, &message)
+                .await
+                .map(Some)
         } else {
-            dingtalk_conversation(&root, &profile, &message, &self_id).await
+            read_dingtalk_snapshot(
+                &message,
+                &[
+                    std::time::Duration::from_secs(1),
+                    std::time::Duration::from_secs(3),
+                ],
+                &cancelled,
+                || dingtalk_conversation(&root, &profile, &message, &self_id),
+            )
+            .await
         };
+        if cancelled() {
+            return;
+        }
         let snapshot = match snapshot {
-            Ok(rows) => rows,
+            Ok(Some(rows)) => rows,
+            Ok(None) => return,
             Err(error) => {
                 self.set_receipt(binding_id, &receipt_id, "error", Some(&error.message));
                 let mut inner = self.lock();
@@ -484,8 +574,6 @@ impl MessagingService {
                     run.error = error.message.clone();
                 }
                 drop(inner);
-                self.finish_job(binding_id, &conversation);
-                self.save_all(binding_id);
                 return;
             }
         };
@@ -496,8 +584,6 @@ impl MessagingService {
                 "ignored",
                 Some("原消息不可见或已撤回，保持沉默"),
             );
-            self.finish_job(binding_id, &conversation);
-            self.save_all(binding_id);
             return;
         }
         let human_replied = |rows: &[Incoming]| {
@@ -523,8 +609,6 @@ impl MessagingService {
                 "ignored",
                 Some("本人已回复，保持沉默"),
             );
-            self.finish_job(binding_id, &conversation);
-            self.save_all(binding_id);
             return;
         }
         let question = snapshot
@@ -547,8 +631,6 @@ impl MessagingService {
                 ),
                 Err(message) => {
                     self.fail_job(binding_id, &receipt_id, &message);
-                    self.finish_job(binding_id, &conversation);
-                    self.save_all(binding_id);
                     return;
                 }
             },
@@ -559,29 +641,23 @@ impl MessagingService {
         } else {
             format!("{agent_prompt}\n{prompt}")
         };
-        let (owner_hash, model) = match (&agent_owner, persona.as_ref()) {
-            (Some(owner), Some(profile)) => (Some(owner.clone()), profile.model.clone()),
-            (Some(owner), None) => (Some(owner.clone()), "keepwork-pro".to_string()),
-            _ => (None, "keepwork-pro".to_string()),
-        };
-        let Some(owner_hash) = owner_hash else {
+        let model = persona
+            .as_ref()
+            .and_then(|profile| profile.model.as_deref());
+        let Some(owner_hash) = agent_owner.as_ref() else {
             self.fail_job(
                 binding_id,
                 &receipt_id,
                 "Message channel has no agent binding",
             );
-            self.finish_job(binding_id, &conversation);
-            self.save_all(binding_id);
             return;
         };
         let Some(client) = self
             .presence
-            .owner_client(&owner_hash)
+            .owner_client(owner_hash)
             .filter(|client| !client.token.is_empty())
         else {
             self.fail_job(binding_id, &receipt_id, "需要登录 AIChat");
-            self.finish_job(binding_id, &conversation);
-            self.save_all(binding_id);
             return;
         };
         let history_key = sha256_hex(&[
@@ -616,27 +692,29 @@ impl MessagingService {
         } else {
             conversation_context(&snapshot, &self_id)
         };
-        let answer = crate::personas::keepwork_answer(
-            client.clone(),
-            system,
-            turn_history.clone(),
-            question.clone(),
-            model,
-        )
+        let answer = generate_reply(&channel, model, &cancelled, |model, format| {
+            crate::personas::keepwork_answer(
+                client.clone(),
+                system.clone(),
+                turn_history.clone(),
+                question.clone(),
+                model,
+                format,
+            )
+        })
         .await;
+        if cancelled() {
+            return;
+        }
         let answer = match answer {
             Ok(answer) => answer,
             Err(error) => {
                 self.fail_job(binding_id, &receipt_id, &error);
-                self.finish_job(binding_id, &conversation);
-                self.save_all(binding_id);
                 return;
             }
         };
         if regex_is_match(r"^(?:【[^【】]*】\s*)?\(\.\.\.\)$", answer.trim()) {
             self.set_receipt(binding_id, &receipt_id, "ignored", Some("模型判断无需回复"));
-            self.finish_job(binding_id, &conversation);
-            self.save_all(binding_id);
             return;
         }
         let recheck = if channel == "feishu" {
@@ -666,8 +744,6 @@ impl MessagingService {
                         "ignored",
                         Some("聊天已更新，取消过时回复"),
                     );
-                    self.finish_job(binding_id, &conversation);
-                    self.save_all(binding_id);
                     return;
                 }
             }
@@ -680,17 +756,18 @@ impl MessagingService {
                     "ignored",
                     Some("聊天已更新，取消过时回复"),
                 );
-                self.finish_job(binding_id, &conversation);
-                self.save_all(binding_id);
                 return;
             }
         }
-        let (live_config, live_prompt) = match read_rules(&root, None) {
+        let live_rules_dir = self
+            .lock()
+            .runs
+            .get(binding_id)
+            .and_then(|r| r.binding.rules_dir.clone());
+        let (live_config, live_prompt) = match read_rules(&root, live_rules_dir.as_deref()) {
             Ok(rules) => rules,
             Err(_) => {
                 self.fail_job(binding_id, &receipt_id, "Messaging rules unreadable");
-                self.finish_job(binding_id, &conversation);
-                self.save_all(binding_id);
                 return;
             }
         };
@@ -702,27 +779,9 @@ impl MessagingService {
                 &receipt_id,
                 "Rules changed during execution; answer withheld",
             );
-            self.finish_job(binding_id, &conversation);
-            self.save_all(binding_id);
             return;
         }
-        let paused_now = {
-            let inner = self.lock();
-            inner
-                .inbox
-                .get(binding_id)
-                .map(|box_| box_.paused.contains(&conversation))
-                .unwrap_or(false)
-        };
-        if paused_now {
-            self.set_receipt(
-                binding_id,
-                &receipt_id,
-                "cancelled",
-                Some("会话已由本人接管"),
-            );
-            self.finish_job(binding_id, &conversation);
-            self.save_all(binding_id);
+        if cancelled() {
             return;
         }
         let text = if answer.starts_with("【AI 代答】") {
@@ -776,8 +835,6 @@ impl MessagingService {
                 self.fail_job(binding_id, &receipt_id, &error.message);
             }
         }
-        self.finish_job(binding_id, &conversation);
-        self.save_all(binding_id);
     }
 
     pub(crate) fn fail_job(&self, binding_id: &str, receipt_id: &str, reason: &str) {
@@ -1137,6 +1194,7 @@ impl MessagingService {
                     box_.paused.push(conversation.to_string());
                 }
                 if let Some(run) = inner.runs.get_mut(id) {
+                    run.active.remove(conversation);
                     if let Some(queue) = run.queues.remove(conversation) {
                         for job in queue {
                             if let Some(receipt) = run
@@ -1228,6 +1286,7 @@ impl MessagingService {
                 box_.paused.push(conversation.to_string());
             }
             if let Some(run) = inner.runs.get_mut(id) {
+                run.active.remove(conversation);
                 if let Some(queue) = run.queues.remove(conversation) {
                     for job in queue {
                         if let Some(receipt) = run
@@ -1277,9 +1336,6 @@ impl MessagingService {
             dingtalk_send(&root, &profile, &message, request_id, text).await
         };
         let mut inner = self.lock();
-        if let Some(run) = inner.runs.get_mut(id) {
-            run.active.insert(conversation.to_string());
-        }
         let state = match delivery {
             Ok(()) => "sent",
             Err(_) => "unknown",
@@ -1290,11 +1346,6 @@ impl MessagingService {
             if row["id"].as_str() == Some(request_id) {
                 row["state"] = json!(state);
             }
-        }
-        // Node frees the takeover only implicitly via resume; this slice
-        // keeps the conversation paused until the user resumes it.
-        if let Some(run) = inner.runs.get_mut(id) {
-            run.active.remove(conversation);
         }
         let owners = self.persist_run_and_notify(&mut inner, id);
         self.save_inbox(&inner);
@@ -1345,12 +1396,13 @@ impl MessagingService {
                 run.binding.profile.clone(),
             )
         };
-        let groups = if channel == "feishu" {
+        let mut groups = if channel == "feishu" {
             feishu_groups(&root, &profile, query).await?
         } else {
             dingtalk_groups(&root, &profile, query).await?
         };
-        if let Some(rows) = groups["groups"].as_array() {
+        if let Some(rows) = groups["groups"].as_array_mut() {
+            rows.truncate(50);
             let mut inner = self.lock();
             for row in rows {
                 if let Some(key) = row["id"].as_str() {

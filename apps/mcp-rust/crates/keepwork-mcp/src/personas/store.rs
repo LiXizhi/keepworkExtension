@@ -224,7 +224,7 @@ impl PersonaStore {
         Some(ModelReply {
             name: row["name"].as_str().unwrap_or("").to_string(),
             prompt: row["prompt"].as_str().unwrap_or("").to_string(),
-            model: resolve_model(row),
+            model: configured_model(row).map(str::to_owned),
         })
     }
 

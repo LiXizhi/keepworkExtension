@@ -207,10 +207,14 @@ and HTML escaping (`scripts/messaging.test.cjs`, `scripts/dashboard.test.cjs`).
 | GET | `/messaging/config?root=…` | Bindings, current Skill/config and defaults; existing manual rules preserved |
 | POST | `/messaging/config` | `{root,profile,config,prompt}`; save and pause listener |
 | POST | `/messaging/profiles` | `{root}`; credential-free DWS account identifiers |
-| POST | `/messaging/groups` | `{root,profile,query?}`; one bounded page of group identifiers/names |
+| POST | `/messaging/groups` | `{root,profile,query?}`; browse joined DingTalk groups across pages, or return up to 50 group identifiers/names for a name search |
 | GET | `/messaging/status` | Listener state and recent metadata-only receipts |
 | GET | `/messaging/events` | Live SSE state snapshots; no message bodies |
 | POST | `/messaging/start`, `/messaging/stop` | `{id}`; enable/disable the owned binding |
+
+Each account binding has its own reply rules, including when two organizations use the same persona.
+If older bindings share a rules directory, saving or starting one gives it a separate directory.
+Starting copies the rules currently on disk. Saving uses the submitted rules for that account.
 
 The no-argument MCP `listen_dingtalk_messages` starts only bindings already enabled in the UI.
 The worker HTML at `/messaging/worker#<capability>` strips its fragment immediately.

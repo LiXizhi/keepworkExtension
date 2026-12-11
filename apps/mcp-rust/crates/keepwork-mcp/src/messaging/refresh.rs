@@ -85,8 +85,11 @@ fn wall_time(time: i64) -> Result<String, MessageError> {
         .ok_or_else(|| MessageError::bad("Invalid DingTalk history time"))
 }
 
-fn message_time(value: &Value) -> Option<i64> {
-    let time = if let Some(time) = value.as_i64() {
+pub(super) fn message_time(value: &Value) -> Option<i64> {
+    let numeric = value
+        .as_i64()
+        .or_else(|| value.as_str()?.parse::<i64>().ok());
+    let time = if let Some(time) = numeric {
         if time < 1_000_000_000_000 {
             time.checked_mul(1000)?
         } else {

@@ -39,10 +39,9 @@ before(async () => {
     '--crate-name', 'messaging_cli_fixture', '--edition=2021', '-o', dws,
   ], { cwd: cliDir, timeout: 60_000 });
   fs.copyFileSync(dws, lark);
-  // A terminal's npm shim can work while the daemon cannot find a native
-  // executable beside it. The fixture has only the package vendor binary.
+  // Pin the fake CLI for channel operations even on machines with DWS installed.
   rust = await h.startRust({ env: {
-    KEEPWORK_DWS_PATH: '', KEEPWORK_LARK_PATH: lark, KEEPWORK_CLI_BIN: '',
+    KEEPWORK_DWS_PATH: dws, KEEPWORK_LARK_PATH: lark, KEEPWORK_CLI_BIN: '',
     APPDATA: path.join(cliDir, 'appdata'),
     PATH: bin, Path: bin, npm_config_prefix: '', NPM_CONFIG_PREFIX: '',
     KEEPWORK_FIXTURE_REQUIRE_NO_CONSOLE: '1',
@@ -281,7 +280,11 @@ test('messaging profiles and groups project CLI output into identifier-only rows
 
   const groups = await messaging(ownerA, 'POST', '/groups', { root: rootDir, profile: 'corp1:user1' });
   assert.equal(groups.status, 200, JSON.stringify(groups.json));
-  assert.deepEqual(groups.json.groups, [
+  assert.equal(groups.json.groups.length, 51);
+  assert.deepEqual(groups.json.groups.at(-1), { id: 'cidNew', name: '"A-朋友圈"' });
+  const search = await messaging(ownerA, 'POST', '/groups', { root: rootDir, profile: 'corp1:user1', query: '群' });
+  assert.equal(search.status, 200);
+  assert.deepEqual(search.json.groups, [
     { id: 'cidG1', name: '研发群' },
     { id: 'cidG2', name: '客服群' },
   ]);

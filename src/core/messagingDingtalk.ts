@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
-import { Incoming, MessageConfig, splitReply, automatedSender, automatedText } from './messagingPolicy';
+import { Incoming, MessageConfig, splitReply, automatedSender, automatedText, dingtalkMessageTime } from './messagingPolicy';
 import { cliSearchDirs, globalModuleDirs, cliChildEnv } from './cliPaths';
 
 export function resolveDws(): string {
@@ -117,19 +117,22 @@ export async function dingtalkConversation(root: string, profile: string, target
             (result.complete===false && result.hasMore!==true))throw Error('钉钉会话上下文读取不完整');
         return result.messages;
     };
-    const rows = await read(['+chat-messages',...(target.kind==='direct' ? ['--open-dingtalk-id',target.sender] : ['--group',target.conversation])]);
+    // DWS defaults the end of the read to this computer's clock. A new event
+    // and subsequent human replies can have a later DingTalk server timestamp.
+    const end = new Date(Math.max(Date.now(), target.time || 0) + 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const rows = await read(['+chat-messages',...(target.kind==='direct' ? ['--open-dingtalk-id',target.sender] : ['--group',target.conversation]),'--end',end]);
     const thread=target.thread || rows.find((row:any)=>row.messageId===target.id)?.threadId;
     const conversation=rows.find((row:any)=>row.messageId===target.id)?.conversationId;
     if(thread)rows.push(...await read(['+thread-replies','--group',conversation || target.conversation,'--thread-id',thread]));
     const messages=new Map<string,Incoming>();
     for(const row of rows) {
-        const numeric=Number(row.createTime),time=Number.isFinite(numeric)?numeric:Date.parse(row.createTime);
+        const time=dingtalkMessageTime(row.createTime);
         if(typeof row.messageId!=='string' || typeof row.senderId!=='string' || !Number.isFinite(time) || time<=0)throw Error('钉钉消息缺少身份或时间');
         if(conversation && row.conversationId && row.conversationId!==conversation)throw Error('钉钉会话上下文不匹配');
         const text=typeof row.text==='string'?row.text:'[非文本消息]';
         messages.set(row.messageId,{id:row.messageId,conversation:target.conversation,
             sender:row.senderId===identity.user_id?(identity.open_dingtalk_id||self||row.senderId):row.senderId,
-            time:time<1e12?time*1000:time,text,kind:target.kind,thread:row.threadId || undefined,
+            time,text,kind:target.kind,thread:row.threadId || undefined,
             automated:automatedSender(row)||automatedText(text)});
     }
     return [...messages.values()].sort((a,b)=>a.time-b.time || a.id.localeCompare(b.id));

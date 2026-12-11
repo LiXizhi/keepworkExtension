@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import { dws } from './messagingDingtalk';
-import { Incoming, automatedText } from './messagingPolicy';
+import { Incoming, automatedText, dingtalkMessageTime } from './messagingPolicy';
 
 // The event status endpoint on some DWS versions omits the personal open ID.
 // Resolve the authenticated stable user ID; never infer identity from a name.
@@ -29,9 +29,7 @@ export function historyPage(value: any, self: string, userId: string): { message
         if (typeof chat.singleChat !== 'boolean' || !Array.isArray(chat.messages)) throw Error('钉钉历史会话格式无法识别');
         for (const row of chat.messages) {
             const conversation = row.openConversationId || chat.openConversationId;
-            const raw = row.createTime;
-            const time = typeof raw === 'number' ? (raw < 1e12 ? raw * 1000 : raw)
-                : Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(raw) ? raw.replace(' ','T') + '+08:00' : raw);
+            const time = dingtalkMessageTime(row.createTime);
             if (!row.openMessageId || !conversation || !row.senderOpenDingTalkId || !Number.isFinite(time) || time <= 0)
                 throw Error('钉钉历史消息缺少身份或时间，保留补收位置');
             const text = typeof row.content === 'string' && row.content.trim() ? row.content : '[非文本消息]';

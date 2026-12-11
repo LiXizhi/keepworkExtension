@@ -22,12 +22,13 @@ function load(name, mocks = {}) {
 }
 const policy = load('messagingPolicy');
 const message = (id='1', conversation='dm', sender='sender') => ({type:'user_im_message_receive_o2o_all',message_id:id,conversation_id:conversation,sender_open_dingtalk_id:sender,content:'课程怎么学习',create_time:Date.now()+1000});
-function fixture(t, channel = 'dingtalk') {
+function fixture(t, channel = 'dingtalk', historyDelay) {
     const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'keepwork-messaging-test-'))); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
     const root=path.join(dir,'brain');fs.mkdirSync(path.join(root,'public'),{recursive:true});fs.writeFileSync(path.join(root,'public','lesson.md'),'课程学习计划：先读教材，再练习。');
     const historyCalls=[]; const logins=[], exits=[], events=[], sent=[], cards=[], updates=[], pending=[]; let historyResponse={success:true,result:{conversationMessagesList:[],hasMore:false}}; let remoteRows=null, contextError=false, answerText='课程学习答案'; let conflict=false, failure=false, active=0, max=0, connectionFailures=0, statusChecks=0, deferAbort=false, sendHook;
     class BeforeSubmission extends Error {}
     const serviceModule=load('messaging',{
+        ...(historyDelay ? {'node:timers/promises':{setTimeout:historyDelay}} : {}),
         './messagingFeishu':{feishuContext:load('messagingFeishu').feishuContext,feishuConversation:async(_r,_p,target)=>{if(contextError)throw Error('history unavailable');return structuredClone(remoteRows || [target]);},feishuIdentity:async()=>({id:'corp:user',self:'owner'}),pollFeishu:async(_r,_p,_f,event)=>{events.push(event);return()=>{};},FeishuDelivery:class{async create(){cards.push('created');return 'test-card';}async send(...args){sent.push(args);}}},
         './aichatPresence':{latestAichatClient:()=>null,latestAichatBrainRoot:()=>root},
         './messagingDingtalk':{dingtalkConversation:async(_r,_p,target)=>{if(contextError)throw Error('history unavailable');return structuredClone(remoteRows || [target]);},loginDws:async(root,profile)=>{logins.push({root,profile});},dws:async(args)=>{if(args[0]==='chat'&&args[1]==='message'&&args[2]==='list-all'){historyCalls.push(args);return typeof historyResponse==='function'?historyResponse(args):historyResponse;}statusChecks++;if(connectionFailures-->0)throw Error('temporary connection reset');if(args[0]==='profile')return {currentProfile:'corp:user',profiles:[{corpId:'corp',userId:'user'}]};return {identity:{corp_id:'corp',user_id:'user',open_dingtalk_id:'owner'},bus:{live:{consumers:conflict?[{}]:[]}}};},listenDws:async(_r,_p,_c,event,exit)=>{events.push(event);exits.push(exit);return()=>{};},DingTalkDelivery:class{async create(){cards.push('created');return 'test-card';}async update(...args){updates.push(args);}async send(...args){sent.push(args);await sendHook?.();}}},
@@ -39,6 +40,26 @@ function fixture(t, channel = 'dingtalk') {
     return {historyCalls,set historyResponse(v){historyResponse=v;},set remoteRows(v){remoteRows=v;},set contextError(v){contextError=v;},set answerText(v){answerText=v;},set deferAbort(v){deferAbort=v;},set sendHook(v){sendHook=v;},service,createService,binding,root,events,exits,logins,sent,pending,updates,cards,get statusChecks(){return statusChecks;},set connectionFailures(v){connectionFailures=v;},get max(){return max;},set conflict(v){conflict=v;},set failure(v){failure=v;}};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('DingTalk settings browse joined groups beyond the first page for the selected profile', async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'kp-joined-groups-')));
+    t.after(() => fs.rmSync(root,{recursive:true,force:true}));
+    const rows = Array.from({length:50},(_,i)=>({conversationId:'id-'+i,name:'Group '+i}));
+    rows.push({conversationId:'new-id',name:'"A-朋友圈"'},{conversationId:'new-id',name:'duplicate'});
+    let complete = true;
+    const {MessagingService} = load('messaging', {'./messagingDingtalk': {dws: async (args, cwd) => {
+        assert.equal(cwd, root);
+        assert.deepEqual(args,['chat','+my-groups','--page-all','--profile','other:user','-f','json']);
+        return {groups:rows,complete,hasMore:!complete};
+    }}});
+    const service = new MessagingService(path.join(root,'state'),8089);
+    t.after(() => service.close());
+    const groups = await service.groups(root,'other:user','');
+    assert.equal(groups.length,51);
+    assert.deepEqual(groups.at(-1),{id:'new-id',name:'"A-朋友圈"'});
+    complete = false;
+    await assert.rejects(service.groups(root,'other:user',''),/Search by group name/);
+});
 
 test('dashboard messages track processing and replies in memory only, newest first and capped at 500',async t=>{
     const f=fixture(t);await f.service.start(f.binding.id);
@@ -433,6 +454,39 @@ test('same brain keeps independent Agent public reply rules',t=>{
     const two=f.service.configure({root:f.root,profile:'corp:other',config:{...policy.defaultMessageConfig(),knowledge:[]},prompt:'two'});f.service.bindAgent('owner','two',two.id);
     assert.equal(f.service.rules(f.binding.id).prompt,'one');assert.deepEqual(f.service.rules(f.binding.id).config.keywords,['姓名']);
     assert.equal(f.service.rules(two.id).prompt,'two');assert.deepEqual(f.service.rules(two.id).config.knowledge,[]);
+});
+
+test('DingTalk organizations keep separate rules before and after binding the same persona', t => {
+    const f = fixture(t);
+    const input = {root:f.root, profile:'another:user', config:{...policy.defaultMessageConfig(), groups:['new-group']}, prompt:'another org'};
+    const second = f.service.configure(input);
+    assert.equal(f.service.rules(f.binding.id).prompt, policy.DEFAULT_PROMPT);
+    const first = f.service.bindAgent('owner','agent',f.binding.id);
+    const bound = f.service.bindAgent('owner','agent',second.id);
+    assert.equal(first.rulesDir, policy.RULE_DIR + '/agents/agent');
+    assert.notEqual(bound.rulesDir, first.rulesDir);
+    const restarted = f.createService();
+    assert.deepEqual(restarted.rules(second.id).config.groups,['new-group']);
+    assert.equal(restarted.rules(second.id).prompt, input.prompt);
+    assert.deepEqual(restarted.rules(first.id).config.groups,[]);
+});
+
+test('starting a legacy shared binding copies its current rules before later edits', async t => {
+    const f = fixture(t);
+    const first = f.service.bindAgent('owner','agent',f.binding.id);
+    const other = f.service.configure({root:f.root, profile:'other:user', config:policy.defaultMessageConfig(), prompt:'other'});
+    f.service.bindAgent('owner','agent',other.id);
+    f.service.close();
+    const file = path.join(path.dirname(f.root),'state','bindings.json');
+    const rows = JSON.parse(fs.readFileSync(file,'utf8'));
+    rows.find(row => row.id === other.id).rulesDir = first.rulesDir;
+    fs.writeFileSync(file,JSON.stringify(rows));
+    const restarted = f.createService();
+    await restarted.start(first.id);
+    assert.notEqual(restarted.view(first.id).rulesDir, restarted.view(other.id).rulesDir);
+    assert.deepEqual(restarted.rules(first.id), restarted.rules(other.id));
+    restarted.configure({root:f.root, profile:'corp:user', config:policy.defaultMessageConfig(), prompt:'edited'});
+    assert.equal(restarted.rules(other.id).prompt, policy.DEFAULT_PROMPT);
 });
 
 test('owner worker capability grants only declared tools and deduplicates calls',async()=>{
@@ -850,17 +904,78 @@ for(const mode of ['silent','human','peer','edit','failure','unchanged'])test('D
  if(mode==='human'||mode==='peer')f.remoteRows=[own,target,{...target,id:'new',sender:mode==='human'?'owner':'other',text:'回答完毕',time:now+2}];
  f.pending[0].end();await tick();await tick();assert.equal(f.sent.length,mode==='unchanged'?1:0);
 });
+for (const mode of ['indexed', 'recalled', 'stop', 'read-error', 'human-reply']) test('DingTalk fresh history gap: ' + mode, async t => {
+ const waits = [];
+ const f = fixture(t, 'dingtalk', async ms => {
+    waits.push(ms);
+    if (mode === 'stop') f.service.stop(f.binding.id);
+    if (mode === 'read-error') f.contextError = true;
+    if (waits.length === 2 && mode !== 'recalled') f.remoteRows = mode === 'human-reply' ?
+        [target, {...target, id:'human', sender:'owner', time:target.time + 1000}] : [target];
+ });
+ await f.service.start(f.binding.id);
+ const event = message('fresh');
+ const target = policy.incoming(event);
+ f.remoteRows = [];
+ f.events[0](event);
+ await tick();
+ assert.deepEqual(waits, mode === 'stop' || mode === 'read-error' ? [1000] : [1000,3000]);
+ assert.equal(f.pending.length, mode === 'indexed' ? 1 : 0);
+ if (mode === 'indexed') {
+    f.remoteRows = []; // Recall after generation must still suppress the send.
+    f.pending[0].end();
+    await tick();
+    assert.equal(waits.length, 2);
+ }
+ assert.equal(f.sent.length, 0);
+});
+
 test('DingTalk reader verifies identity, normalizes own userId, deduplicates threads and rejects partial reads',async()=>{
  const {dingtalkConversation}=load('messagingDingtalk');const calls=[];let fail=false,identityChanged=false;
  const row=(id,sender,time,extra={})=>({messageId:id,senderId:sender,createTime:time,text:id,conversationId:'cid',...extra});
  const call=async args=>{calls.push(args);if(args[0]==='event')return {identity:{corp_id:'corp',user_id:identityChanged?'other':'user',open_dingtalk_id:'owner'}};
   return {contractVersion:'im.message-list.v1',complete:false,hasMore:true,failures:fail?[{error:'fixture'}]:[],messages:args.includes('+thread-replies')?[row('reply','user',3000)]:[row('target','peer',2000,{threadId:'thread'}),row('own','user',1000),row('bot','bot',1500,{senderType:'bot'})]};};
- const target={id:'target',conversation:'dm',sender:'peer',kind:'direct'};
+ const target={id:'target',conversation:'dm',sender:'peer',kind:'direct',time:Date.now()+33000};
  const rows=await dingtalkConversation('.','corp:user',target,undefined,call);
  assert.deepEqual(rows.map(m=>m.id),['own','bot','target','reply']);assert.equal(rows[0].sender,'owner');assert.equal(rows[1].automated,true);
  assert.ok(calls[1].includes('--open-dingtalk-id'));assert.ok(calls[2].includes('cid'));assert.ok(calls.every(args=>args.includes('corp:user')));
+ const end = calls[1].indexOf('--end');
+ assert.ok(end > 0 && Date.parse(calls[1][end+1]) >= target.time + 59000);
+ assert.ok(!calls[2].includes('--end'));
  fail=true;await assert.rejects(dingtalkConversation('.','corp:user',target,undefined,call),/不完整/);
  fail=false;identityChanged=true;const count=calls.length;await assert.rejects(dingtalkConversation('.','corp:user',target,undefined,call),/identity/);assert.equal(calls.length,count+1);
+});
+
+test('DingTalk conversation timestamps use China wall time for DWS group history', async () => {
+    const { dingtalkConversation } = load('messagingDingtalk');
+    const target = { id: 'm1', conversation: 'group', sender: 'peer', kind: 'mention' };
+    const row = { messageId: 'm1', conversationId: 'group', senderId: 'peer', text: 'hello' };
+    const call = async args => args[0] === 'event'
+        ? { identity: { corp_id: 'corp', user_id: 'me' } }
+        : { contractVersion: 'im.message-list.v1', complete: true, messages: [row] };
+    const expected = Date.UTC(2024, 0, 2, 3, 4, 5);
+    const read = () => dingtalkConversation('.', 'corp:me', target, undefined, call);
+    for (const time of ['2024-01-02 11:04:05', '2024-01-02T03:04:05Z', expected, '1704164645']) {
+        row.createTime = time;
+        const [result] = await read();
+        assert.equal(result.id, target.id);
+        assert.equal(result.time, expected);
+    }
+    row.createTime = 'invalid';
+    await assert.rejects(read(), /缺少身份或时间/);
+});
+
+test('DingTalk mention uses the first valid DWS event time', () => {
+    const { incoming } = load('messagingPolicy');
+    const event = { ...message('m1'), type: 'user_im_message_receive_at',
+        create_time: '2024-01-02 11:04:05', event_time: '1704164646', timestamp: 1704164647 };
+    assert.equal(incoming(event).time, Date.UTC(2024, 0, 2, 3, 4, 5));
+    event.create_time = 'invalid';
+    assert.equal(incoming(event).time, 1704164646000);
+    event.event_time = 0;
+    assert.equal(incoming(event).time, 1704164647000);
+    event.timestamp = null;
+    assert.equal(incoming(event), null);
 });
 
 
