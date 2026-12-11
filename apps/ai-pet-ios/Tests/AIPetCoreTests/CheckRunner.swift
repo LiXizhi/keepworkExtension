@@ -32,6 +32,7 @@ struct CheckFailure: Error, CustomStringConvertible {
         let shared = SharedScenarioTests()
         let disk = FileWidgetStorageTests()
         let presentation = PresentationTests()
+        let relaySync = RelaySyncTests()
         let checks: [(String, () throws -> Void)] = [
             ("six language resources", presentation.resourceCoverage),
             ("persisted preference and widget isolation", presentation.preferenceAndWidgetIsolation),
@@ -59,7 +60,11 @@ struct CheckFailure: Error, CustomStringConvertible {
             ("corrupt and oversized snapshots", disk.corruptOversizedAndUnsupportedDataFailClosed),
             ("failed deletion and retry", disk.failedDeletionIsVisibleAndBlocksPublicationUntilRetry),
             ("symlink isolation", disk.symlinkDoesNotReadWriteOrRemoveItsTarget),
-            ("safe widget links", disk.linksCannotSupplyAccountOrStartVoice)
+            ("safe widget links", disk.linksCannotSupplyAccountOrStartVoice),
+            ("relay https validation and masking", relaySync.httpsValidationAndTokenMasking),
+            ("relay lenient decoding and legacy compat", relaySync.lenientProtocolDecodingAndLegacyCompat),
+            ("dynamic island projection privacy and dedup", relaySync.dynamicIslandProjectionPrivacyBudgetAndDeduplication),
+            ("continuous voice policy invariants", relaySync.continuousVoicePolicyInvariants)
         ]
         var failures: [String] = []
         for (name, run) in checks {

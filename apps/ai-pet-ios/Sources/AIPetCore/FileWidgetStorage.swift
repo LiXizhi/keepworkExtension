@@ -89,10 +89,10 @@ public enum SnapshotStorageError: Error, Equatable {
 /// Deep links contain no conversation/account identity. The host resolves the current
 /// authorized snapshot after opening; a link can never start voice or select an account.
 public enum WidgetLink {
-    public static let preview = URL(string: "aipet-development://preview")!
+    public static let preview = URL(string: "keepwork-extension://preview")!
     public static func accepts(_ url: URL) -> Bool {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
-        return components.scheme == "aipet-development" && components.host == "preview" &&
+        return components.scheme == "keepwork-extension" && components.host == "preview" &&
             components.user == nil && components.password == nil && components.port == nil &&
             components.path.isEmpty && components.query == nil && components.fragment == nil
     }

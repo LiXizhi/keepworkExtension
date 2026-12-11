@@ -1,0 +1,251 @@
+import SwiftUI
+import ActivityKit
+import AIPetCore
+
+@MainActor
+final class PetCompanionModel: ObservableObject {
+    @Published var activity: Activity<PetActivityAttributes>?
+    @Published var status = "开启一段专注时光，让小伴陪着你。"
+    @Published var busy = false
+    @Published var messages: [String] = []
+
+    func restore() async {
+        let hadActivity = activity != nil || Activity<PetActivityAttributes>.activities.contains { !$0.attributes.isStandby && !$0.attributes.isRemoteTask }
+        for item in Activity<PetActivityAttributes>.activities where !item.attributes.isStandby && !item.attributes.isRemoteTask {
+            if item.content.state.endsAt <= Date() || item.content.state.ended {
+                await item.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+        activity = Activity<PetActivityAttributes>.activities.first {
+            !$0.attributes.isStandby && !$0.attributes.isRemoteTask && $0.activityState == .active && $0.content.state.endsAt > Date()
+        }
+        if activity != nil {
+            status = "陪伴已开启。回到主屏幕查看灵动岛，锁屏查看陪伴卡片。"
+        } else if hadActivity {
+            status = "这段陪伴已结束，随时可以再来。"
+        }
+    }
+
+    func start(minutes: Int) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        await restore()
+        guard activity == nil else { return }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            status = "实时活动未开启。可在系统设置中允许，或直接进入宠物聊天。"
+            return
+        }
+        let now = Date()
+        let state = PetActivityAttributes.ContentState(startedAt: now, endsAt: now.addingTimeInterval(Double(minutes * 60)), ended: false)
+        do {
+            activity = try Activity.request(
+                attributes: PetActivityAttributes(petID: "dev-pet", sessionID: UUID().uuidString),
+                content: ActivityContent(state: state, staleDate: state.endsAt), pushType: nil)
+            status = "陪伴已开启。回到主屏幕查看灵动岛，锁屏查看陪伴卡片。"
+        } catch {
+            status = "暂时无法开启实时活动：\(error.localizedDescription)"
+        }
+    }
+
+    func stop() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        for item in Activity<PetActivityAttributes>.activities where !item.attributes.isStandby && !item.attributes.isRemoteTask {
+            var state = item.content.state
+            state.ended = true
+            await item.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate)
+        }
+        activity = nil
+        status = "这段陪伴已结束，随时可以再来。"
+    }
+}
+
+struct PetCompanionView: View {
+    @Binding var pendingLink: URL?
+    @ObservedObject var relay: RemoteRelayCoordinator
+    @StateObject private var model = PetCompanionModel()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var minutes = 25
+    private enum Sheet: String, Identifiable { case chat, remote, tools, gallery; var id: String { rawValue } }
+    @State private var sheet: Sheet?
+    @State private var linkWarning = false
+    private let ink = Color(red: 0.15, green: 0.23, blue: 0.22)
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    HStack {
+                        Label("Keepwork", systemImage: "sparkle").font(.headline)
+                        Spacer()
+
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("把陪伴，\n放在离你最近的地方。").font(.system(size: 32, weight: .bold, design: .rounded))
+                        Text("小伴 · 你的专注搭子").foregroundStyle(.secondary)
+                    }
+                    DeveloperPetView(pose: .happy, mouth: 0, locale: .simplifiedChinese)
+                        .frame(width: 360, height: 360).frame(maxWidth: .infinity)
+                        .background(.white.opacity(0.65), in: RoundedRectangle(cornerRadius: 32))
+                    Button { sheet = .remote } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Label("远程电脑 & 灵动岛同步", systemImage: "desktopcomputer")
+                                        .font(.headline)
+                                    if let count = relay.snapshot?.pending.count, count > 0 {
+                                        Text("⚠ \(count)")
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.orange.opacity(0.2), in: Capsule())
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                Text(relay.activeHost == nil
+                                     ? "配对 Tailscale 中继，派活给 Codex / Antigravity 并同步灵动岛"
+                                     : "\(relay.activeHost?.label ?? "") · \(FeiyuRole.displayName(relay.roleID)) · \(relay.liveActivityActive ? "灵动岛同步中" : relay.statusMessage)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.headline)
+                        }
+                        .padding(18)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 22))
+                    }
+                    .accessibilityIdentifier("open-remote-console")
+                    VStack(alignment: .leading, spacing: 16) {
+                        Label("陪你专注一会儿", systemImage: "leaf.fill").font(.title3.bold())
+                        Picker("陪伴时长", selection: $minutes) {
+                            Text("25 分钟").tag(25)
+                            Text("50 分钟").tag(50)
+                        }.pickerStyle(.segmented).disabled(model.activity != nil)
+                        if let activity = model.activity {
+                            HStack {
+                                Text("陪伴中")
+                                Spacer()
+                                Text(timerInterval: activity.content.state.startedAt...activity.content.state.endsAt, countsDown: true)
+                                    .monospacedDigit().frame(width: 80)
+                            }.font(.headline)
+                            Button("结束陪伴") { Task { await model.stop() } }
+                                .buttonStyle(.bordered).accessibilityIdentifier("end-companion")
+                        } else {
+                            Button { Task { await model.start(minutes: minutes) } } label: {
+                                Label("开启灵动岛陪伴", systemImage: "sparkles").foregroundStyle(.white).frame(maxWidth: .infinity).padding(.vertical, 8)
+                            }.buttonStyle(.borderedProminent).accessibilityIdentifier("start-companion")
+                        }
+                        Text(model.status).font(.footnote).foregroundStyle(.secondary)
+                    }.padding(20).background(.white, in: RoundedRectangle(cornerRadius: 24))
+                    Button { sheet = .chat } label: {
+                        HStack {
+                            Label("和小伴聊聊", systemImage: "bubble.left.and.bubble.right.fill")
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                        }.font(.headline).padding(20).background(ink.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+                    }.accessibilityIdentifier("open-pet-chat")
+                    Text("从灵动岛或锁屏卡片轻点回来，即可聊天。\n当前对话为本地脚本演示，不使用麦克风或联网。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button { sheet = .gallery } label: {
+                        Label("工作动作图册", systemImage: "rectangle.stack")
+                            .font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(20).background(.white, in: RoundedRectangle(cornerRadius: 20))
+                    }.accessibilityIdentifier("open-work-gallery")
+                    Button("开发工具 · \(Development.version)") { sheet = .tools }.font(.caption)
+                }.padding(24)
+            }
+            .background(Color(red: 0.93, green: 0.96, blue: 0.92))
+            .foregroundStyle(ink).tint(ink)
+            .sheet(item: $sheet) { destination in
+                switch destination {
+                case .chat: PetChatView(model: model)
+                case .remote: RemoteAgentView(relay: relay)
+                case .tools: DevelopmentView()
+                case .gallery: WorkGalleryView()
+                }
+            }
+            .alert("无法打开此链接", isPresented: $linkWarning) { Button("好", role: .cancel) {} } message: { Text("请从 AI Pet 实时活动进入聊天或远程控制台。") }
+            .task(id: pendingLink) {
+                guard let url = pendingLink else { return }
+                pendingLink = nil
+                if url.absoluteString == PetActivityAttributes.chatURL.absoluteString {
+                    sheet = .chat
+                } else if url.absoluteString == PetActivityAttributes.remoteTaskURL.absoluteString
+                            || url.absoluteString == PetActivityAttributes.approvalURL.absoluteString {
+                    sheet = .remote
+                } else if WidgetLink.accepts(url) {
+                    sheet = .tools
+                } else { linkWarning = true }
+            }
+            .task(id: scenePhase) {
+                if scenePhase == .active { await model.restore() }
+            }
+            .task(id: model.activity?.id) {
+                guard let activity = model.activity else { return }
+                for await state in activity.activityStateUpdates {
+                    if Task.isCancelled { return }
+                    if state == .ended || state == .dismissed || state == .stale {
+                        await model.restore()
+                    }
+                }
+            }
+            .task(id: model.activity?.content.state.endsAt) {
+                guard let deadline = model.activity?.content.state.endsAt else { return }
+                // Suspended apps reconcile on return; WidgetKit displays stale completion meanwhile.
+                do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+                catch { return }
+                await model.restore()
+            }
+        }
+        .disabled(model.busy)
+    }
+}
+
+private struct PetChatView: View {
+    @ObservedObject var model: PetCompanionModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = ""
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Label("本地模拟对话 · 未接入 AI 服务", systemImage: "leaf").font(.caption).foregroundStyle(.secondary).padding()
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            DeveloperPetView(pose: .happy, mouth: 0, locale: .simplifiedChinese).frame(height: 200).frame(maxWidth: .infinity)
+                            bubble("我在呢。今天想先完成哪一件小事？", user: false)
+                            ForEach(Array(model.messages.enumerated()), id: \.offset) { index, text in
+                                bubble(text, user: index.isMultiple(of: 2)).id(index)
+                            }
+                        }.padding()
+                    }.onChange(of: model.messages.count) { _, count in proxy.scrollTo(count - 1, anchor: .bottom) }
+                }
+                HStack {
+                    TextField("和小伴说点什么…", text: $draft, axis: .vertical).lineLimit(1...4).textFieldStyle(.roundedBorder).accessibilityIdentifier("chat-input")
+                    Button("发送", action: send).disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).accessibilityIdentifier("send-chat")
+                }.padding().background(.bar)
+            }
+            .navigationTitle("小伴 · 宠物聊天").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+    }
+    private func bubble(_ text: String, user: Bool) -> some View {
+        HStack {
+            if user { Spacer(minLength: 40) }
+            Text(text).padding(14).background(user ? Color.green.opacity(0.16) : Color.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 18))
+            if !user { Spacer(minLength: 40) }
+        }
+    }
+    private func send() {
+        let text = String(draft.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1000))
+        guard !text.isEmpty else { return }
+        model.messages.append(text)
+        model.messages.append("（模拟回复）我陪着你。先把目标拆成一个小步骤，做完之后再来告诉我吧。")
+        draft = ""
+    }
+}

@@ -1,7 +1,16 @@
-# AI Pet iOS — offline development foundation
+# KeepWork Extension for iPhone
 
-Independent development component **0.1.0-dev.4**, policy contract `ios-offline-policy-v1`.
-No real account, backend, microphone, provider, billing or licensed catalog is connected.
+The iOS application builds and links `apps/aichat-rust/src-tauri` and stores its workspace in the app's Documents/KeepWork directory. The workspace tab lists files, opens them for editing and saves content using the mobile Rust MCP tools. KeepWork Chat uses the same root through its main-frame WebKit JSON-RPC bridge. AI Pet provides the companion and the on-demand cloud gallery with a 64 MiB verified cache.
+
+Version 0.1.0-dev.11 supports iOS 17 and later. Building requires Node.js, Cargo and the Rust targets for the chosen SDK and architectures. Physical installations require signing the application and Widget. The simulator distribution is for an Apple Silicon Mac running Xcode.
+
+AI Pet also includes a personal remote-agent console (`keepwork-mobile-relay/v1` over strict `https://`, Bearer token stored in Keychain only) with foreground continuous voice input (`SFSpeechRecognizer` + `AVAudioEngine`, released immediately on backgrounding/interruption) and ActivityKit Dynamic Island / Lock Screen live status synchronization (`/v1/live-summary/events`, strictly bounded ≤ 1 KiB with no raw transcripts, paths, or credentials).
+
+Settings accepts an idle timeout in whole minutes (default 1, 0 disables standby). When the foreground app becomes idle, a pet covers its interface. Tap the pet to open KeepWork Chat. With Live Activities enabled, the pet is also available from the Lock Screen and compatible Dynamic Islands after the user leaves the app. iOS controls backgrounding and system-surface dimensions.
+
+## Dev.4 offline foundation and validation
+
+The **0.1.0-dev.4** companion foundation used policy contract `ios-offline-policy-v1`. Its local demo handled its own scripted conversation, microphone simulator and Widget state.
 The Swift package has no external dependencies or cross-app imports.
 
 Current presentation verification and walkthrough: [SLICE4-VALIDATION.md](SLICE4-VALIDATION.md).

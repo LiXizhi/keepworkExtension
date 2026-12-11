@@ -1,0 +1,175 @@
+import Foundation
+import AIPetCore
+
+@MainActor
+struct RelaySyncTests {
+    func httpsValidationAndTokenMasking() throws {
+        try expect(RelayURLValidator.normalizeHTTPS("https://marks-macbook-air-1.tail117efd.ts.net:8443/")?.absoluteString
+                   == "https://marks-macbook-air-1.tail117efd.ts.net:8443")
+        try expect(RelayURLValidator.normalizeHTTPS("http://127.0.0.1:8091") == nil)
+        try expect(RelayURLValidator.normalizeHTTPS("https://user:pass@example.ts.net:8443") == nil)
+        try expect(RelayURLValidator.normalizeHTTPS("https://example.ts.net:8443?token=abc") == nil)
+        try expect(RelayURLValidator.normalizeHTTPS("   ") == nil)
+        try expect(RelayURLValidator.maskedToken("abcdef1234567890") == "••••7890")
+        try expect(RelayURLValidator.maskedToken("short") == "••••")
+    }
+
+    func lenientProtocolDecodingAndLegacyCompat() throws {
+        // Older Phase 1 handshake lacking liveSummary / voiceTurns must decode cleanly.
+        let legacyHandshake = """
+        {
+          "protocolVersion": 1,
+          "relayVersion": "0.1.0",
+          "hostName": "marks-mac",
+          "daemonOnline": true,
+          "daemonEngine": "rust",
+          "daemonVersion": "0.2.83",
+          "capabilities": { "approvals": true, "interrupt": true, "streaming": true },
+          "workspaces": [{ "id": "kw", "name": "keepworkExtension", "exists": true }],
+          "roleRoutes": { "gpt": { "backend": "codex" }, "glm": { "backend": null } },
+          "backends": {
+            "codex": { "name": "Codex", "available": true, "protocolSupported": true },
+            "gemini": { "name": "Antigravity CLI", "available": false, "protocolSupported": true, "error": "agy not found" }
+          },
+          "futureAdditiveField": 42
+        }
+        """
+        let hs = try JSONDecoder().decode(RelayHandshake.self, from: Data(legacyHandshake.utf8))
+        try expect(hs.daemonOnline)
+        try expect(hs.capabilities.approvals)
+        try expect(!hs.capabilities.liveSummary)
+        try expect(!hs.capabilities.voiceTurns)
+        try expect(hs.availableBackendIDs == ["codex"])
+        try expect(hs.roleDefaultBackends["gpt"] == "codex")
+        try expect(hs.roleDefaultBackends["glm"] == nil)
+
+        // Phase 2 live summary with unknown additive fields decodes cleanly.
+        let liveJson = """
+        {
+          "protocolVersion": 1,
+          "hostName": "marks-macbook-air-1",
+          "daemonOnline": true,
+          "updatedAt": 1796654000000,
+          "activeSessionCount": 1,
+          "pendingApprovalTotal": 2,
+          "focus": {
+            "sessionId": "sess_1",
+            "roleId": "gpt",
+            "roleName": "小龙女",
+            "backend": "codex",
+            "backendLabel": "Codex",
+            "workspaceId": "kw",
+            "workspaceName": "keepworkExtension",
+            "phase": "waitingApproval",
+            "status": "waiting",
+            "action": "testing",
+            "headline": "允许执行终端命令？",
+            "pendingCount": 2,
+            "inputMode": "voice",
+            "startedAt": 1796653900000,
+            "updatedAt": 1796654000000
+          }
+        }
+        """
+        let summary = try JSONDecoder().decode(RelayLiveSummary.self, from: Data(liveJson.utf8))
+        try expect(summary.daemonOnline)
+        try expect(summary.pendingApprovalTotal == 2)
+        try expect(summary.focus?.phase == .waitingApproval)
+        try expect(summary.focus?.inputMode == "voice")
+    }
+
+    func dynamicIslandProjectionPrivacyBudgetAndDeduplication() throws {
+        let now = Date(timeIntervalSince1970: 1_796_654_000)
+        // Attempt to inject a long raw filesystem path and token into headline; projection must redact.
+        let unsafeFocus = RelayLiveFocus(
+            sessionId: "sess_secret",
+            roleId: "gemini",
+            roleName: "哈基米" + String(repeating: "长", count: 40),
+            backend: "gemini",
+            backendLabel: "Antigravity",
+            workspaceId: "kw",
+            workspaceName: "keepworkExtension",
+            phase: .running,
+            status: "running",
+            action: "coding",
+            headline: "cat /Users/mark/.keepwork-mcp/token Bearer abcdef123456",
+            pendingCount: 99,
+            inputMode: "voice",
+            startedAt: 1_796_653_900_000,
+            updatedAt: 1_796_654_000_000
+        )
+        let summary = RelayLiveSummary(
+            hostName: "marks-mac",
+            daemonOnline: true,
+            updatedAt: 1_796_654_000_000,
+            activeSessionCount: 1,
+            pendingApprovalTotal: 99,
+            focus: unsafeFocus
+        )
+        let proj = RemoteActivityProjection.from(summary: summary, voiceListening: false, now: now)
+        try expect(proj.roleName.count <= 24)
+        try expect(proj.pendingApprovalCount == 9)
+        try expect(proj.statusHeadline == RemoteTaskPhase.running.defaultHeadline)
+        let encoded = try JSONEncoder().encode(proj)
+        let encodedText = String(decoding: encoded, as: UTF8.self)
+        try expect(encoded.count <= RemoteActivityProjection.maxPayloadBytes)
+        try expect(!encodedText.contains("/Users/mark"))
+        try expect(!encodedText.contains("Bearer"))
+
+        // Deduplication skips semantically identical timestamps, triggers on phase change.
+        let sameLater = RemoteActivityProjection.from(summary: summary, voiceListening: false, now: now.addingTimeInterval(5))
+        try expect(!RemoteActivityProjection.shouldUpdate(previous: proj, next: sameLater))
+
+        let offlineSummary = RelayLiveSummary(hostName: "marks-mac", daemonOnline: false)
+        let offlineProj = RemoteActivityProjection.from(summary: offlineSummary, now: now.addingTimeInterval(10))
+        try expect(offlineProj.phase == .offline)
+        try expect(RemoteActivityProjection.shouldUpdate(previous: proj, next: offlineProj))
+    }
+
+    func continuousVoicePolicyInvariants() throws {
+        var policy = ContinuousVoicePolicy(continuousMode: true, autoSendMode: false)
+
+        // Cannot start in background or without permission.
+        try expect(!policy.startByUser(permissionGranted: true, recognizerAvailable: true, isForeground: false))
+        try expect(policy.state == .paused(.backgrounded))
+        try expect(!policy.startByUser(permissionGranted: false, recognizerAvailable: true, isForeground: true))
+        try expect(policy.state == .paused(.permissionRevoked))
+
+        // Explicit foreground start succeeds.
+        try expect(policy.startByUser(permissionGranted: true, recognizerAvailable: true, isForeground: true))
+        try expect(policy.state == .listening)
+
+        // Continuous append accumulates multi-turn utterances and keeps listening.
+        let r1 = policy.acceptFinalUtterance("先跑一下单元测试", canDispatchNow: true)
+        try expect(r1 == .appendAndContinue(draft: "先跑一下单元测试"))
+        let r2 = policy.acceptFinalUtterance("再总结失败的原因", canDispatchNow: true)
+        try expect(r2 == .appendAndContinue(draft: "先跑一下单元测试\n再总结失败的原因"))
+
+        // Silence retries are strictly bounded.
+        try expect(policy.recordSilenceTimeout())
+        try expect(policy.recordSilenceTimeout())
+        try expect(!policy.recordSilenceTimeout())
+        try expect(policy.state == .paused(.silenceLimit))
+
+        // Auto-send mode schedules dispatch when remote is ready, falls back to append when busy.
+        policy.clearDraft()
+        policy.autoSendMode = true
+        try expect(policy.startByUser(permissionGranted: true, recognizerAvailable: true, isForeground: true))
+        let busy = policy.acceptFinalUtterance("帮我看日志", canDispatchNow: false)
+        try expect(busy == .appendAndContinue(draft: "帮我看日志"))
+        let ready = policy.acceptFinalUtterance("现在发送", canDispatchNow: true)
+        try expect(ready == .scheduleAutoSend(draft: "帮我看日志\n现在发送"))
+
+        // Backgrounding and interruptions pause immediately; recovery signals NEVER auto-resume.
+        policy.handleSceneInactive()
+        try expect(policy.state == .paused(.backgrounded))
+        policy.handleRecoverySignal()
+        try expect(policy.state == .paused(.backgrounded))
+
+        try expect(policy.startByUser(permissionGranted: true, recognizerAvailable: true, isForeground: true))
+        policy.handleInterruption(.audioInterruption)
+        try expect(policy.state == .paused(.audioInterruption))
+        policy.handleRecoverySignal()
+        try expect(policy.state == .paused(.audioInterruption))
+    }
+}

@@ -2,11 +2,10 @@ import SwiftUI
 import AIPetCore
 import WidgetKit
 
-/// Offline shell: contains no audio implementation, service client, or credentials.
 @main
 struct AIPetDevelopmentApp: App {
     var body: some Scene {
-        WindowGroup { DevelopmentView() }
+        WindowGroup { KeepWorkExtensionHome() }
     }
 }
 
@@ -61,7 +60,7 @@ struct DevelopmentView: View {
                 }
                 Section(copy(.pet)) {
                     DeveloperPetView(pose: pose, mouth: DemoPresentation.mouthOpening(mouth, pose: pose, sceneActive: scenePhase == .active, reduceMotion: reduceMotion, visible: visible), locale: locale)
-                        .frame(height: 160)
+                        .frame(height: 320)
                         .animation(DemoPresentation.allowsMotion(reduceMotion: reduceMotion, sceneActive: scenePhase == .active, visible: visible) ? .easeInOut(duration: 0.18) : nil, value: pose)
                     Text(copy(.petNote))
                     Picker(copy(.pose), selection: $pose) {

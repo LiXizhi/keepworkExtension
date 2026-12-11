@@ -8,7 +8,7 @@ artifact="$derived_data/Build/Products/Debug-iphonesimulator/AIPetDevelopment.ap
 runtime="${AIPET_SIM_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-26-5}"
 device_type="${AIPET_SIM_DEVICE_TYPE:-com.apple.CoreSimulator.SimDeviceType.iPhone-17}"
 device_set="$app_root/.cache/smoke-devices"
-bundle=com.example.keepwork.aipet.dev
+bundle=com.keepwork.extension.mobile
 [[ -d "$artifact/PlugIns/AIPetDevelopmentWidget.appex" ]] || {
   echo 'ERROR: build the app and embedded Widget Extension first.' >&2; exit 2;
 }
@@ -38,8 +38,8 @@ bounded 180 xcrun simctl --set "$device_set" launch "$device" "$bundle"
 sleep 3
 bounded 180 xcrun simctl --set "$device_set" spawn "$device" launchctl list | grep -F "$bundle"
 bounded 180 xcrun simctl --set "$device_set" io "$device" screenshot "$app_root/.cache/simulator-launch.png"
-bounded 180 xcrun simctl --set "$device_set" openurl "$device" 'aipet-development://preview'
-bounded 180 xcrun simctl --set "$device_set" openurl "$device" 'aipet-development://preview?account=synthetic-other'
+bounded 180 xcrun simctl --set "$device_set" openurl "$device" 'keepwork-extension://preview'
+bounded 180 xcrun simctl --set "$device_set" openurl "$device" 'keepwork-extension://preview?account=synthetic-other'
 sleep 2
 bounded 180 xcrun simctl --set "$device_set" spawn "$device" launchctl list | grep -F "$bundle"
 bounded 180 xcrun simctl --set "$device_set" io "$device" screenshot "$app_root/.cache/simulator-unsupported-link.png"

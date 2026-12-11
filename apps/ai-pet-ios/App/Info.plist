@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>aipet-development</string></array></dict></array>
+<key>NSSupportsLiveActivities</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>用于前台连续语音输入任务给远程电脑上的 AI 助手，切到后台会自动停止收音。</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>用于将你说出的语音实时转为文字任务，仅在你点击开始说话时启用。</string>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>keepwork-extension</string></array></dict></array>
 <key>AIPetDevelopmentVersion</key><string>$(AIPET_DEVELOPMENT_VERSION)</string>
 <key>AIPetDevelopmentAppGroup</key><string>$(AIPET_APP_GROUP)</string>
 </dict></plist>

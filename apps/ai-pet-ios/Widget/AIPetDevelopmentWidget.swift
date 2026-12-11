@@ -23,7 +23,14 @@ struct PreviewProvider: TimelineProvider {
     }
 }
 
-@main struct AIPetDevelopmentWidget: Widget {
+@main struct AIPetDevelopmentWidgets: WidgetBundle {
+    var body: some Widget {
+        AIPetDevelopmentWidget()
+        PetLiveActivity()
+    }
+}
+
+struct AIPetDevelopmentWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: DevelopmentWidgetBridge.kind, provider: PreviewProvider()) { entry in
             VStack(alignment: .leading) {

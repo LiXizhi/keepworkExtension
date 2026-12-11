@@ -132,9 +132,9 @@ import AIPetCore
 
     func linksCannotSupplyAccountOrStartVoice() throws {
         try expect(WidgetLink.accepts(WidgetLink.preview))
-        for value in ["https://preview", "aipet-development://voice", "aipet-development://preview?account=other",
-                      "aipet-development://preview/path", "aipet-development://user@preview", "aipet-development://preview#voice",
-                      "aipet-development://preview:80"] {
+        for value in ["https://preview", "keepwork-extension://voice", "keepwork-extension://preview?account=other",
+                      "keepwork-extension://preview/path", "keepwork-extension://user@preview", "keepwork-extension://preview#voice",
+                      "keepwork-extension://preview:80"] {
             try expect(!WidgetLink.accepts(try require(URL(string: value))))
         }
     }
