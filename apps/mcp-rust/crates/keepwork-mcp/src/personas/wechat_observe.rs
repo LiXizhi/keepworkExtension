@@ -393,7 +393,7 @@ unsafe fn read_snapshot(
             && session_label().as_ref() == Some(&row)
             && header.CurrentName()? == recipient
             && runtime_id(&last)? == runtime_id(&walker.GetLastChildElement(&transcript)?)?
-            && last.CurrentName()?.to_string() == bubble;
+            && last.CurrentName()? == bubble.as_str();
         return Ok(Some(json!({"ordinaryGroupNotice":confirmed})));
     }
     let mention_badge = label

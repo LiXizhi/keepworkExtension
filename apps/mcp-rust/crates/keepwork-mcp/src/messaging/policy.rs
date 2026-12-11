@@ -530,9 +530,7 @@ pub(crate) fn knowledge_context(root: &str, config: &MessageConfig, question: &s
         index = end;
     }
 
-    let mut candidates: Vec<(String, String, usize)> = Vec::new();
-    let mut count = 0usize;
-    let mut bytes = 0usize;
+    let mut scan = KnowledgeScan::default();
     for relative in &config.knowledge {
         let Ok(parts) = safe_relative(relative) else {
             continue;
@@ -556,20 +554,11 @@ pub(crate) fn knowledge_context(root: &str, config: &MessageConfig, question: &s
         let Ok(directory) = std::fs::canonicalize(&directory) else {
             continue;
         };
-        visit_knowledge(
-            &directory,
-            &terms,
-            &mut candidates,
-            &mut count,
-            &mut bytes,
-            root,
-            0,
-            500,
-            &[],
-        );
+        visit_knowledge(&directory, &terms, &mut scan, root, 0, 500, &[]);
     }
-    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    candidates
+    scan.candidates
+        .sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    scan.candidates
         .into_iter()
         .take(6)
         .map(|(name, text, _)| format!("来源：{name}\n{text}"))
@@ -680,9 +669,7 @@ fn knowledge_context_limited(
     excluded: &[String],
 ) -> String {
     let terms = knowledge_terms(question);
-    let mut candidates: Vec<(String, String, usize)> = Vec::new();
-    let mut count = 0usize;
-    let mut bytes = 0usize;
+    let mut scan = KnowledgeScan::default();
     for relative in &config.knowledge {
         let Ok(parts) = safe_relative(relative) else {
             continue;
@@ -697,20 +684,11 @@ fn knowledge_context_limited(
         if !directory.is_dir() {
             continue;
         }
-        visit_knowledge(
-            &directory,
-            &terms,
-            &mut candidates,
-            &mut count,
-            &mut bytes,
-            root,
-            0,
-            limit,
-            excluded,
-        );
+        visit_knowledge(&directory, &terms, &mut scan, root, 0, limit, excluded);
     }
-    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    candidates
+    scan.candidates
+        .sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    scan.candidates
         .into_iter()
         .take(6)
         .map(|(name, text, _)| format!("来源：{name}\n{text}"))
@@ -781,18 +759,27 @@ fn overlaps_question_word(chars: &[char], start: usize, len: usize) -> bool {
     false
 }
 
-pub(crate) fn visit_knowledge(
+#[derive(Default)]
+struct KnowledgeScan {
+    candidates: Vec<(String, String, usize)>,
+    count: usize,
+    bytes: usize,
+}
+
+fn visit_knowledge(
     dir: &Path,
     terms: &[String],
-    candidates: &mut Vec<(String, String, usize)>,
-    count: &mut usize,
-    bytes: &mut usize,
+    scan: &mut KnowledgeScan,
     root: &str,
     depth: usize,
     limit: usize,
     excluded: &[String],
 ) {
-    if depth > 12 || *count >= limit || *bytes > 4_000_000 || path_excluded(root, dir, excluded) {
+    if depth > 12
+        || scan.count >= limit
+        || scan.bytes > 4_000_000
+        || path_excluded(root, dir, excluded)
+    {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -802,7 +789,7 @@ pub(crate) fn visit_knowledge(
         return;
     };
     for entry in entries.flatten() {
-        if *count >= limit || *bytes > 4_000_000 {
+        if scan.count >= limit || scan.bytes > 4_000_000 {
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -826,17 +813,7 @@ pub(crate) fn visit_knowledge(
             continue;
         }
         if path.is_dir() {
-            visit_knowledge(
-                &path,
-                terms,
-                candidates,
-                count,
-                bytes,
-                root,
-                depth + 1,
-                limit,
-                excluded,
-            );
+            visit_knowledge(&path, terms, scan, root, depth + 1, limit, excluded);
             continue;
         }
         if !path.is_file() || !regex_is_match(r"(?i)\.(md|txt)$", &name) {
@@ -846,8 +823,8 @@ pub(crate) fn visit_knowledge(
         if size > 256_000 {
             continue;
         }
-        *count += 1;
-        *bytes += size as usize;
+        scan.count += 1;
+        scan.bytes += size as usize;
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -881,7 +858,8 @@ pub(crate) fn visit_knowledge(
                     .map(|term| term.chars().count())
                     .sum::<usize>();
             if score > 0 {
-                candidates.push((relative.clone(), chunk.to_string(), score));
+                scan.candidates
+                    .push((relative.clone(), chunk.to_string(), score));
             }
             let mut next = (start + 3000).min(text.len());
             while next < text.len() && !text.is_char_boundary(next) {
