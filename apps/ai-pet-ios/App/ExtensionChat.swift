@@ -26,10 +26,15 @@ private struct ExtensionChatWebView: UIViewRepresentable {
         guard let bridgeURL, let script = try? String(contentsOf: bridgeURL, encoding: .utf8) else {
             let view = WKWebView(); view.loadHTMLString("缺少 KeepWork Chat 连接脚本。",baseURL:nil); return view
         }
+        let surfaceFilterURL = Bundle.main.url(forResource: "chatSurfaceFilter", withExtension: "js")
+        guard let surfaceFilterURL, let surfaceFilterScript = try? String(contentsOf: surfaceFilterURL, encoding: .utf8) else {
+            let view = WKWebView(); view.loadHTMLString("缺少 KeepWork Chat 界面过滤脚本。",baseURL:nil); return view
+        }
         let inputWorld = WKContentWorld.world(name: "KeepWorkStandby")
         controller.add(context.coordinator, contentWorld: inputWorld, name: "standbyInput")
         let inputScript = "document.addEventListener('input', e => { if (e.isTrusted) window.webkit.messageHandlers.standbyInput.postMessage(null) }, true)"
         controller.addUserScript(WKUserScript(source: inputScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: inputWorld))
+        controller.addUserScript(WKUserScript(source: surfaceFilterScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         controller.addScriptMessageHandler(context.coordinator, contentWorld: .page, name: "keepworkMobileRpc")
         let view = WKWebView(frame: .zero, configuration: config)

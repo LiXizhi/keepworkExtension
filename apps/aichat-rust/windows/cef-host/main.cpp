@@ -30,6 +30,7 @@
 #include "pet_transport.h"
 #include "folder_dialog.h"
 #include "folder_script.h"
+#include "surface_filter_script.h"
 #include "pet_chat_state.h"
 #include "remote_voice_controller.h"
 #include "include/cef_jsdialog_handler.h"
@@ -196,6 +197,7 @@ class RendererApp final : public CefApp, public CefRenderProcessHandler {
     context->GetGlobal()->SetValue("__keepworkChromeColors",
       CefV8Value::CreateFunction("reportChromeColors", new ThemeReporter), V8_PROPERTY_ATTRIBUTE_DONTENUM);
     frame->ExecuteJavaScript(keepwork_cef::kChromeThemeScript, frame->GetURL(), 0);
+    frame->ExecuteJavaScript(keepwork_cef::kChatSurfaceFilterScript, frame->GetURL(), 0);
     if (keepwork_cef::PetFrame(browser, frame)) {
       const auto previous = documents_.find(browser->GetIdentifier());
       if (previous != documents_.end()) previous->second->Dispose();

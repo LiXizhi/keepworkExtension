@@ -18,7 +18,7 @@ final class ChatWorkspaceBridge {
     private final WorkingPet pet;
     private final Runnable interaction;
     private final File root;
-    private final String script, surface;
+    private final String script, surface, surfaceFilter;
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private WebMessagePort port;
     private int generation;
@@ -28,6 +28,7 @@ final class ChatWorkspaceBridge {
         this.pet=pet;this.view=view; root=new File(context.getFilesDir(),"workspace");
         script=asset(context,"mobileMcpBridge.js");
         surface=asset(context,"mobileChatSurface.js");
+        surfaceFilter=asset(context,"chatSurfaceFilter.js");
     }
     private static String asset(Context context,String name){
         try(InputStream in=context.getAssets().open(name); ByteArrayOutputStream out=new ByteArrayOutputStream()) {
@@ -51,6 +52,7 @@ final class ChatWorkspaceBridge {
         String nonce=UUID.randomUUID().toString();
         String bootstrap="(()=>{if(top!==self||location.origin!=='https://keepwork.com'||!['/chat','/chat/'].includes(location.pathname))return;"
             +surface+"\n"
+            +surfaceFilter+"\n"
             +"let pending=new Map(),n=0,port;const receive=e=>{if(e.data!=='"+nonce+"'||!e.ports[0])return;"
             +"removeEventListener('message',receive);port=e.ports[0];port.onmessage=ev=>{const v=JSON.parse(ev.data),entry=pending.get(v.seq);"
             +"if(entry){pending.delete(v.seq);entry(v.response)}};"

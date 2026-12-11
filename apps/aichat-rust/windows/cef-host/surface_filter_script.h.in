@@ -1,0 +1,5 @@
+#pragma once
+namespace keepwork_cef {
+// Shared chat surface filter removing video, image, and expert entries.
+inline constexpr char kChatSurfaceFilterScript[] = R"KW_SURFACE_FILTER(@KEEPWORK_CHAT_SURFACE_FILTER_SCRIPT@)KW_SURFACE_FILTER";
+}

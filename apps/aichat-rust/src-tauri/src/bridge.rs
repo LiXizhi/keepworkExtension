@@ -55,6 +55,7 @@ pub fn build_main_window_init_script_with_launch_capability(
         include_str!("../../src/localMcpFetch.js").replacen("export function", "function", 1);
 
     let pet_model = include_str!("../../src/petModel.js").replacen("export function", "function", 1);
+    let chat_surface_filter = include_str!("../../src/chatSurfaceFilter.js");
 
     format!(
         r#"(() => {{
@@ -69,6 +70,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   installLocalMcpFetch(bootstrap);
   installPageTheme(bootstrap.entryUrl);
   window.__AICHAT_DESKTOP_BOOTSTRAP__ = bootstrap;
+  {chat_surface_filter}
 
   // Native desktop chrome should not be text-selectable. Inputs, the composer
   // and ordinary/persona messages stay selectable for native copy/paste.
@@ -535,6 +537,14 @@ mod tests {
         assert!(script.contains("defaultBrainFolder"));
         assert!(script.contains("checkUpdates"));
         assert!(script.contains("installUpdate"));
+        assert!(script.contains("kw-chat-surface-filter-style"));
+        assert!(script.contains(r#"[data-nav="video"]"#));
+        assert!(script.contains(r#"[data-nav="image"]"#));
+        assert!(script.contains(r#"[data-nav="experts"]"#));
+        assert!(script.contains("#chatExpertBtn"));
+        assert!(script.contains("#experienceSkillBtn"));
+        assert!(script.contains("aichat:open-experts"));
+        assert!(script.contains("aichat:pick-expert"));
     }
 
     #[test]

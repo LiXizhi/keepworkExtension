@@ -17,6 +17,7 @@ const themeSource = fs.readFileSync(path.join(appRoot, "src/chromeTheme.js"), "u
 const pageThemeSource = fs.readFileSync(path.join(appRoot, "src/pageTheme.js"), "utf8").replace("export function", "function");
 const petModelSource = fs.readFileSync(path.join(appRoot, "src/petModel.js"), "utf8").replace("export function", "function");
 const localMcpSource = fs.readFileSync(path.join(appRoot, "src/localMcpFetch.js"), "utf8").replace("export function", "function");
+const chatSurfaceFilterSource = fs.readFileSync(path.join(appRoot, "src/chatSurfaceFilter.js"), "utf8");
 
 // Model composed event bubbling across a CLOSED shadow root: listeners inside
 // see the real target; host/document/window listeners see only the host. A
@@ -202,9 +203,10 @@ function renderer(implementation, platform = "darwin", subframe = false, menuErr
     context.exports.mountDesktopTitlebar(bootstrap);
   } else {
     const javascript = rawBridge.replaceAll("{{", "{").replaceAll("}}", "}")
-      .replace("{bootstrap}", JSON.stringify(bootstrap)).replace("{menu_chrome}", menuSource)
-      .replace("{chrome_theme}", themeSource).replace("{page_theme}", pageThemeSource)
-      .replace("{local_mcp_fetch}", localMcpSource).replace("{pet_model}", petModelSource);
+      .replace("{bootstrap}", () => JSON.stringify(bootstrap)).replace("{menu_chrome}", () => menuSource)
+      .replace("{chrome_theme}", () => themeSource).replace("{page_theme}", () => pageThemeSource)
+      .replace("{local_mcp_fetch}", () => localMcpSource).replace("{pet_model}", () => petModelSource)
+      .replace("{chat_surface_filter}", () => chatSurfaceFilterSource);
     const launchJavascript = javascript.replace("{launch_capability}", JSON.stringify(config.launchCapability ?? "fixture-launch-token"));
     vm.runInNewContext(launchJavascript, context);
   }

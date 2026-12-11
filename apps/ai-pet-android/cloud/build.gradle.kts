@@ -11,6 +11,7 @@ val compileRust by tasks.registering(Exec::class) {
 val bridgeAssets = layout.buildDirectory.dir("generated/extension-bridge")
 val prepareBridge by tasks.registering(Sync::class) {
     from(rootProject.file("../aichat-rust/src/mobileMcpBridge.js"))
+    from(rootProject.file("../aichat-rust/src/chatSurfaceFilter.js"))
     into(bridgeAssets)
 }
 android {
@@ -24,8 +25,8 @@ android {
             ?: listOf("arm64-v8a")
         ndk { abiFilters += requestedAbis }
         targetSdk = 35
-        versionCode = 14
-        versionName = "0.2.207"
+        versionCode = 15
+        versionName = "0.2.208"
     }
     signingConfigs {
         getByName("debug") { storeFile = rootProject.file(".toolchains/dev-debug.keystore") }
