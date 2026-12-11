@@ -13,28 +13,40 @@
   <main aria-label="虚拟教室">
     <div class="classroom-workspace">
       <aside id="block-editor" aria-label="图形化编程" hidden>
-        <header><h2>图形化编程</h2><button type="button" id="blocks-close" aria-label="关闭积木区">×</button></header>
+        <header class="blocks-toolbar">
+          <h2>图形化编程</h2>
+          <div class="blocks-actions">
+            <button type="button" id="blocks-run">▶ 运行</button>
+            <button type="button" id="blocks-stop" disabled>■ 停止</button>
+            <button type="button" id="blocks-close" aria-label="关闭积木区">×</button>
+          </div>
+        </header>
         <fieldset id="blocks-controls">
-          <legend>积木库</legend>
-          <div id="blocks-palette"></div>
-          <label>重复次数 <input id="blocks-repeat" type="number" required min="1" max="5" value="1"></label>
           <label>运行目标
             <select id="blocks-target">
               <option value="virtual">仅虚拟</option>
               <option value="twin" disabled>虚实联动</option>
             </select>
           </label>
+          <p id="blocks-device"></p>
         </fieldset>
-        <div class="blocks-script">
-          <h3>点击运行时</h3>
-          <ol id="blocks-sequence" aria-label="按顺序执行的积木"></ol>
-          <p id="blocks-empty">点击或拖入积木，按从上到下的顺序运行。</p>
+        <div class="blocks-workbench">
+          <nav class="blocks-categories" aria-label="积木分类">
+            <button type="button" id="blocks-motion" data-category="motion" aria-controls="blocks-palette" aria-pressed="true">运动</button>
+            <button type="button" id="blocks-flow" data-category="flow" aria-controls="blocks-palette" aria-pressed="false">控制</button>
+          </nav>
+          <section class="blocks-library" aria-label="积木库">
+            <h3 id="blocks-category">运动</h3>
+            <div id="blocks-palette"></div>
+          </section>
+          <div class="blocks-script" role="region" aria-label="拼搭画布">
+            <div class="block-piece blocks-event">▶ 点击运行时</div>
+            <label class="block-piece blocks-loop">重复 <input id="blocks-repeat" aria-label="重复次数" type="number" required min="1" max="5" value="1"> 次</label>
+            <ol id="blocks-sequence" aria-label="按顺序执行的积木"></ol>
+            <p id="blocks-empty">把积木拖到这里，也可以点击积木添加。</p>
+            <div class="blocks-loop-end" aria-hidden="true"></div>
+          </div>
         </div>
-        <div class="blocks-actions">
-          <button type="button" id="blocks-run">▶ 运行</button>
-          <button type="button" id="blocks-stop" disabled>■ 停止</button>
-        </div>
-        <p id="blocks-device"></p>
         <p id="blocks-status" role="status"></p>
       </aside>
       <div id="simulator-stage"></div>

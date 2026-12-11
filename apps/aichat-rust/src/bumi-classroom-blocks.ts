@@ -3,9 +3,20 @@ import type { RemoteMotion } from "./bumi-control-types";
 const blocks = {
   forward: "前进", backward: "后退", turnLeft: "左转", turnRight: "右转", wait: "等待",
 } as const;
+const blockIcons = { forward: "↑", backward: "↓", turnLeft: "↶", turnRight: "↷", wait: "◷" } as const;
 type Block = keyof typeof blocks;
 type Motion = Exclude<Block, "wait"> & RemoteMotion;
+type DraggedBlock = { block: Block } | { index: number };
+interface BlockDrag {
+  item: DraggedBlock;
+  block: Block;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  preview?: HTMLElement;
+}
 const maxBlocks = 16;
+const blockDurationMs = 400;
 const storageKey = "keepwork.bumi-classroom.blocks.v1";
 
 export function bindClassroomBlocks(host: {
@@ -20,6 +31,9 @@ export function bindClassroomBlocks(host: {
   const open = document.querySelector<HTMLButtonElement>("#blocks-open")!;
   const close = document.querySelector<HTMLButtonElement>("#blocks-close")!;
   const palette = document.getElementById("blocks-palette")!;
+  const categoryTitle = document.getElementById("blocks-category")!;
+  const motionCategory = document.getElementById("blocks-motion")!;
+  const flowCategory = document.getElementById("blocks-flow")!;
   const sequence = document.getElementById("blocks-sequence")!;
   const empty = document.getElementById("blocks-empty")!;
   const controls = document.querySelector<HTMLFieldSetElement>("#blocks-controls")!;
@@ -37,7 +51,9 @@ export function bindClassroomBlocks(host: {
   let connection: number | undefined;
   let runEpoch: number | undefined;
   let cancelMessage = "";
-  let dragged: { block: Block } | { index: number } | undefined;
+  let dropMarker: HTMLElement | undefined;
+  let drag: BlockDrag | undefined;
+  let suppressPointerClick = false;
 
   function isBlock(value: unknown): value is Block {
     return typeof value === "string" && Object.prototype.hasOwnProperty.call(blocks, value);
@@ -70,7 +86,7 @@ export function bindClassroomBlocks(host: {
     const [block] = program.splice(from, 1);
     program.splice(to, 0, block!);
     save();
-    sequence.children[to]?.querySelector<HTMLButtonElement>("button")?.focus();
+    sequence.children[to]?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
   }
 
   function save() {
@@ -79,57 +95,147 @@ export function bindClassroomBlocks(host: {
     render();
   }
 
+  function decorate(item: HTMLElement, block: Block) {
+    item.className = "block-piece";
+    item.dataset.block = block;
+    const label = document.createElement("span");
+    label.textContent = blockIcons[block] + " " + blocks[block];
+    const duration = document.createElement("span");
+    duration.className = "block-duration";
+    duration.textContent = blockDurationMs / 1000 + " 秒";
+    item.replaceChildren(label, duration);
+  }
+
+  function selectCategory(next: "motion" | "flow") {
+    categoryTitle.textContent = next === "motion" ? "运动" : "控制";
+    motionCategory.setAttribute("aria-pressed", String(next === "motion"));
+    flowCategory.setAttribute("aria-pressed", String(next === "flow"));
+    for (const item of palette.querySelectorAll<HTMLButtonElement>("button")) {
+      item.hidden = item.dataset.category !== next;
+    }
+  }
+
   function render() {
-    controls.disabled = Boolean(running);
+    controls.disabled = repeat.disabled = Boolean(running);
     run.disabled = Boolean(running) || !host.ready() || !program.length || !repeat.validity.valid ||
       (target.value === "twin" && connection === undefined);
     stop.disabled = !running || running.signal.aborted;
     empty.hidden = program.length > 0;
-    for (const item of palette.querySelectorAll("button")) item.disabled = program.length >= maxBlocks;
+    for (const item of palette.querySelectorAll("button")) item.disabled = Boolean(running) || program.length >= maxBlocks;
     sequence.replaceChildren(...program.map((block, index) => {
       const row = document.createElement("li");
       row.dataset.block = block;
-      row.draggable = !running;
       if (active === index) row.setAttribute("aria-current", "step");
-      const label = document.createElement("span");
-      label.textContent = blocks[block];
+      const piece = document.createElement("div");
+      decorate(piece, block);
+      const tools = document.createElement("div");
+      tools.className = "block-tools";
       const earlier = button("↑", () => move(index, index - 1), "上移" + blocks[block]);
       const later = button("↓", () => move(index, index + 1), "下移" + blocks[block]);
       const remove = button("×", () => { program.splice(index, 1); save(); }, "移除" + blocks[block]);
       earlier.disabled = Boolean(running) || index === 0;
       later.disabled = Boolean(running) || index === program.length - 1;
       remove.disabled = Boolean(running);
-      row.append(label, earlier, later, remove);
-      row.addEventListener("dragstart", event => startDrag(event, { index }));
+      tools.append(earlier, later, remove);
+      row.append(piece, tools);
+      piece.addEventListener("pointerdown", event => startDrag(event, { index }, block));
       return row;
     }));
   }
 
-  function startDrag(event: DragEvent, item: NonNullable<typeof dragged>) {
-    if (running || !event.dataTransfer) { event.preventDefault(); return; }
-    dragged = item;
-    event.dataTransfer.setData("text/plain", "Bumi");
+  function startDrag(event: PointerEvent, item: DraggedBlock, block: Block) {
+    if (running || drag || !event.isPrimary || event.button !== 0) return;
+    drag = { item, block, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY };
   }
 
   for (const [block, label] of Object.entries(blocks) as [Block, string][]) {
     const item = button(label, () => add(block));
-    item.dataset.block = block;
-    item.draggable = true;
-    item.addEventListener("dragstart", event => startDrag(event, { block }));
+    decorate(item, block);
+    item.dataset.category = block === "wait" ? "flow" : "motion";
+    item.addEventListener("pointerdown", event => startDrag(event, { block }, block));
     palette.append(item);
   }
-  document.addEventListener("dragend", () => { dragged = undefined; });
+  motionCategory.addEventListener("click", () => selectCategory("motion"));
+  flowCategory.addEventListener("click", () => selectCategory("flow"));
+  selectCategory("motion");
+
   const script = sequence.parentElement!;
-  script.addEventListener("dragover", event => { if (dragged && !running) event.preventDefault(); });
-  script.addEventListener("drop", event => {
-    if (!dragged || running) return;
+  function markDrop(marker?: HTMLElement) {
+    if (dropMarker === marker) return;
+    if (dropMarker) delete dropMarker.dataset.dropBefore;
+    dropMarker = marker;
+    if (marker) marker.dataset.dropBefore = "true";
+  }
+
+  function insertionPoint({ clientX, clientY }: PointerEvent): number | undefined {
+    const { left, right, top, bottom } = script.getBoundingClientRect();
+    if (clientX < left || clientX >= right || clientY < top || clientY >= bottom) return;
+    const rows = Array.from(sequence.children);
+    const next = rows.findIndex(row => {
+      const rect = row.getBoundingClientRect();
+      return clientY < rect.top + rect.height / 2;
+    });
+    return next === -1 ? rows.length : next;
+  }
+
+  function clearDrag() {
+    if (!drag) return;
+    const { preview, pointerId } = drag;
+    drag = undefined;
+    preview?.remove();
+    markDrop();
+    delete script.dataset.dragOver;
+    if (preview && panel.hasPointerCapture(pointerId)) panel.releasePointerCapture(pointerId);
+  }
+
+  // The desktop webview can intercept native HTML drag-and-drop. Track the
+  // pointer here so the editor handles mouse, pen and touch inside the page.
+  document.addEventListener("pointerdown", event => {
+    if (event.isPrimary) suppressPointerClick = false;
+  }, true);
+  panel.addEventListener("click", event => {
+    if (!suppressPointerClick || !event.detail) return;
     event.preventDefault();
-    const row = (event.target as Element).closest("li");
-    const at = row ? Array.from(sequence.children).indexOf(row) : program.length;
-    if ("block" in dragged) add(dragged.block, at);
-    else move(dragged.index, Math.min(at, program.length - 1));
-    dragged = undefined;
+    event.stopImmediatePropagation();
+  }, true);
+  document.addEventListener("pointermove", event => {
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.preview) {
+      if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 6) return;
+      panel.setPointerCapture(event.pointerId);
+      drag.preview = document.createElement("div");
+      decorate(drag.preview, drag.block);
+      drag.preview.classList.add("block-drag-preview");
+      drag.preview.setAttribute("aria-hidden", "true");
+      panel.append(drag.preview);
+      suppressPointerClick = true;
+    }
+    drag.preview.style.transform = `translate(${event.clientX + 10}px, ${event.clientY + 10}px)`;
+    const at = insertionPoint(event);
+    if (at === undefined || running) {
+      markDrop();
+      delete script.dataset.dragOver;
+    } else {
+      script.dataset.dragOver = "true";
+      markDrop(at === program.length ? (program.length ? sequence : empty) : sequence.children[at] as HTMLElement);
+    }
   });
+  document.addEventListener("pointerup", event => {
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const { item, preview } = drag;
+    const at = preview ? insertionPoint(event) : undefined;
+    clearDrag();
+    if (at === undefined || running) return;
+    if ("block" in item) add(item.block, at);
+    else move(item.index, at - Number(at > item.index));
+  });
+  document.addEventListener("pointercancel", event => {
+    if (drag?.pointerId === event.pointerId) clearDrag();
+  });
+  panel.addEventListener("lostpointercapture", event => {
+    if (event.target === panel && drag?.pointerId === event.pointerId) clearDrag();
+  });
+  window.addEventListener("blur", clearDrag);
 
   function cancel(message = "积木已停止。") {
     if (!running || running.signal.aborted) return;
@@ -148,13 +254,14 @@ export function bindClassroomBlocks(host: {
         signal.removeEventListener("abort", done);
         resolve();
       };
-      const timer = window.setTimeout(done, 400);
+      const timer = window.setTimeout(done, blockDurationMs);
       signal.addEventListener("abort", done, { once: true });
     });
   }
 
   run.addEventListener("click", async event => {
     if (!event.isTrusted || run.disabled || running || !repeat.reportValidity()) return;
+    clearDrag();
     const controller = new AbortController();
     const { signal } = controller;
     const times = repeat.valueAsNumber;
@@ -171,6 +278,7 @@ export function bindClassroomBlocks(host: {
           if (signal.aborted) break;
           active = index;
           render();
+          sequence.children[index]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
           if (block === "wait") {
             await delay(signal);
           } else if (runEpoch !== undefined) {
@@ -198,7 +306,10 @@ export function bindClassroomBlocks(host: {
   });
 
   function toggle(show: boolean) {
-    if (!show) cancel();
+    if (!show) {
+      clearDrag();
+      cancel();
+    }
     panel.hidden = !show;
     open.setAttribute("aria-expanded", String(show));
     (show ? close : open).focus();
@@ -212,7 +323,8 @@ export function bindClassroomBlocks(host: {
   panel.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       event.stopPropagation();
-      if (running) cancel();
+      if (drag) clearDrag();
+      else if (running) cancel();
       else toggle(false);
     }
     if (event.code === "KeyB") event.stopPropagation();
@@ -223,6 +335,7 @@ export function bindClassroomBlocks(host: {
   return {
     cancel,
     render,
+    get isOpen() { return !panel.hidden; },
     get running() { return Boolean(running); },
     get virtualRun() { return Boolean(running) && runEpoch === undefined; },
     connection(epoch?: number, name?: string | null) {

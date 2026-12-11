@@ -521,7 +521,7 @@ function loadFailed(note: string) {
   status.textContent = note;
   cloudStatus.textContent = "教室未加载，暂时无法使用云布局。";
   retry.hidden = false;
-  retry.focus();
+  if (!blocks.isOpen) retry.focus();
 }
 
 function loadFrame() {
@@ -933,7 +933,7 @@ window.addEventListener("message", event => {
       updateSyncButtons();
       void refreshCloudLayouts().catch(() => {});
       status.textContent = keyboardHelp;
-      frame.focus({ preventScroll: true });
+      if (!blocks.isOpen) frame.focus({ preventScroll: true });
       void refreshTwin();
       tryRemote();
       break;

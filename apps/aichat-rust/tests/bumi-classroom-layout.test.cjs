@@ -58,7 +58,7 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
         location.assign("/closed");
       }
     ` });
-    if (["src/bumi-simulator.ts", "src/bumi-workspace", "src/bumi-start-camera", "src/bumi-vision", "src/bumi-embodied"].includes(name)) {
+    if (["src/bumi-simulator.ts", "src/bumi-classroom-blocks", "src/bumi-workspace", "src/bumi-start-camera", "src/bumi-vision", "src/bumi-embodied"].includes(name)) {
       const ts = require("typescript");
       const source = (await readFile(path.join(app, name.endsWith(".ts") ? name : name + ".ts"), "utf8"))
         .replace('"@tauri-apps/api/core"', '"/tauri-core.js"');
@@ -161,6 +161,52 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
 
   return { page, errors, openClassroom };
 }
+
+test("classroom blocks snap into one aligned stack and reorder by pointer", browserOptions, async t => {
+  const { page } = await prepareClassroom(t);
+  await page.goto(origin + "/bumi-classroom.html");
+  await page.locator("#blocks-open").click();
+  const canvas = await page.locator(".blocks-script").boundingBox();
+  const rows = page.locator("#blocks-sequence li");
+  const order = () => rows.evaluateAll(items => items.map(row => row.dataset.block));
+  async function drag(source, x, y) {
+    const box = await source.boundingBox();
+    await page.mouse.move(box.x + 15, box.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(x, y, { steps: 10 });
+    assert.equal(await page.locator(".block-drag-preview").count(), 1);
+    await page.mouse.up();
+  }
+  await drag(page.locator("#blocks-palette [data-block=forward]"), canvas.x + 80, canvas.y + 180);
+  const first = await rows.first().boundingBox();
+  await drag(page.locator("#blocks-palette [data-block=backward]"), canvas.x + 100, first.y + 2);
+  assert.deepEqual(await order(), ["backward", "forward"]);
+  await drag(rows.first().locator(".block-piece"), canvas.x + 100, canvas.y + 240);
+  assert.deepEqual(await order(), ["forward", "backward"]);
+  await drag(page.locator("#blocks-palette [data-block=turnLeft]"), canvas.x - 5, canvas.y + 180);
+  assert.deepEqual(await order(), ["forward", "backward"]);
+  assert.equal(await page.locator(".block-drag-preview").count(), 0);
+  const stack = await page.locator(".blocks-script").evaluate(el => {
+    const rect = selector => el.querySelector(selector).getBoundingClientRect();
+    const event = rect(".blocks-event"), loop = rect(".blocks-loop"), end = rect(".blocks-loop-end");
+    const [first, second] = Array.from(el.querySelectorAll("#blocks-sequence .block-piece"), node => node.getBoundingClientRect());
+    return [loop.x - event.x, loop.y - event.bottom, first.y - loop.bottom,
+      second.x - first.x, second.y - first.bottom, end.x - loop.x, end.y - second.bottom];
+  });
+  assert.deepEqual(stack, [0, 0, 0, 0, 0, 0, 0]);
+
+  const event = await page.locator(".blocks-event").boundingBox();
+  const tools = await rows.last().locator(".block-tools").boundingBox();
+  await page.mouse.move(event.x + 25, event.y + 15);
+  await page.mouse.down();
+  await page.mouse.move(tools.x + 15, tools.y + 5, { steps: 10 });
+  await page.mouse.up();
+  assert.equal(await page.evaluate(() => window.getSelection().toString()), "");
+  const repeat = page.locator("#blocks-repeat");
+  assert.equal(await repeat.evaluate(input => getComputedStyle(input).userSelect), "text");
+  await repeat.fill("2");
+  assert.equal(await repeat.inputValue(), "2");
+});
 
 test("classroom viewport stays stable while the Xiaomi remote retries", browserOptions, async t => {
   const { page, openClassroom } = await prepareClassroom(t);

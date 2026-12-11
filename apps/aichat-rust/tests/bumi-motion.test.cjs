@@ -6830,7 +6830,7 @@ test("classroom blocks run locally by default and cancel the active twin step on
   });
   const exports = {};
   vm.runInNewContext(compileRenderer("bumi-classroom-blocks"), {
-    exports, document, window: { setTimeout, clearTimeout }, AbortController,
+    exports, document, window: Object.assign(new Control(), { setTimeout, clearTimeout }), AbortController,
   });
   const virtual = [];
   const physical = [];
@@ -6852,7 +6852,12 @@ test("classroom blocks run locally by default and cancel the active twin step on
     Object.defineProperty(event, "isTrusted", { value: true });
     get("run").dispatchEvent(event);
   };
-  get("palette").children[0].click();
+  const palette = get("palette").children;
+  assert.equal(palette.filter(block => !block.hidden).length, 4);
+  get("flow").click();
+  assert.deepEqual(palette.filter(block => !block.hidden).map(block => block.dataset.block), ["wait"]);
+  get("motion").click();
+  palette[0].click();
   start();
   await settle();
   assert.deepEqual(virtual, ["forward"]);

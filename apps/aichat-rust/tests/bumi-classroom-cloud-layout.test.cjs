@@ -135,7 +135,7 @@ async function prepare(t, { legacyHost = false, failCourseStyleOnce = false } = 
       try { return route.fulfill({ contentType: types[path.extname(name)], body: await readFile(path.join(aichat, name.slice(7))) }); }
       catch { return route.fulfill({ status: 404, body: "Missing AIChat fixture" }); }
     }
-    if (["src/bumi-simulator.ts", "src/bumi-workspace", "src/bumi-start-camera", "src/bumi-vision", "src/bumi-embodied"].includes(name)) {
+    if (["src/bumi-simulator.ts", "src/bumi-classroom-blocks", "src/bumi-workspace", "src/bumi-start-camera", "src/bumi-vision", "src/bumi-embodied"].includes(name)) {
       const source = (await readFile(path.join(app, name.endsWith(".ts") ? name : name + ".ts"), "utf8"))
         .replace('"@tauri-apps/api/core"', '"/tauri-core.js"');
       const { outputText } = ts.transpileModule(source, {
