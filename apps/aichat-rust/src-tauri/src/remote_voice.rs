@@ -43,7 +43,7 @@ use tokio::sync::watch;
 
 pub(crate) type RecordingFocus = Result<Option<tokio::sync::oneshot::Receiver<bool>>, String>;
 pub(crate) enum RecordingPhase {
-    FinalDraft,
+    AutoSendDraft,
     Recording,
     Preview(String),
     Transcribing,
@@ -136,24 +136,27 @@ impl VoiceTarget {
 }
 type BumiTargetCallback = dyn Fn(Instant, &str, bool) -> VoiceTarget + Send + Sync;
 type RecordingFocusCallback = dyn Fn() -> RecordingTarget + Send + Sync;
-type ComposerFocusCallback = dyn Fn(u64) -> RecordingFocus + Send + Sync;
+type SingleTapCallback = dyn Fn() -> Option<gestures::SingleTapAction> + Send + Sync;
+type ComposerFocusCallback = dyn Fn(u64, bool) -> RecordingFocus + Send + Sync;
 
 #[derive(Debug, PartialEq)]
 #[allow(dead_code)]
 pub(crate) enum ComposerDelivery {
     NotApplicable,
     Inserted,
+    Submitted,
 }
 pub(crate) type ComposerDeliveryRequest =
     Result<Option<tokio::sync::oneshot::Receiver<Result<ComposerDelivery, String>>>, String>;
 type ComposerDeliveryCallback =
-    dyn Fn(u64, Option<u64>, &str) -> ComposerDeliveryRequest + Send + Sync;
+    dyn Fn(u64, Option<u64>, &str, bool) -> ComposerDeliveryRequest + Send + Sync;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VoiceConfig {
     pub device: String,
     pub auto_start: bool,
+    pub auto_send_after_hold: bool,
     pub robot_voice_commands: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_key_mode: Option<WindowsKeyMode>,
@@ -171,6 +174,7 @@ impl Default for VoiceConfig {
         Self {
             device: String::new(),
             auto_start: true,
+            auto_send_after_hold: false,
             robot_voice_commands: false,
             windows_key_mode: None,
         }
@@ -400,12 +404,13 @@ pub struct RemoteVoice {
     main_window: watch::Sender<MainWindowVoiceState>,
     auto_events: watch::Sender<()>,
     recording_focus: std::sync::OnceLock<Box<RecordingFocusCallback>>,
+    single_tap: std::sync::OnceLock<Box<SingleTapCallback>>,
     bumi_target: std::sync::OnceLock<Box<BumiTargetCallback>>,
     bumi_step_error: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
     composer_focus: std::sync::OnceLock<Box<ComposerFocusCallback>>,
     composer_delivery: std::sync::OnceLock<Box<ComposerDeliveryCallback>>,
     #[cfg(windows)]
-    ok_pressed: std::sync::OnceLock<Box<dyn Fn(u64, Instant, bool) + Send + Sync>>,
+    ok_pressed: std::sync::OnceLock<Box<dyn Fn(u64, Instant, bool, bool) + Send + Sync>>,
     home_pressed: std::sync::OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
     back_route: std::sync::OnceLock<Box<dyn Fn(u64) -> Result<BackRoute, String> + Send + Sync>>,
     key_activity_callback: std::sync::OnceLock<Box<dyn Fn(RemoteKeyActivity, Option<(u64, Instant)>) + Send + Sync>>,
@@ -473,6 +478,7 @@ impl RemoteVoice {
             demo_mode,
             main_window,
             recording_focus: std::sync::OnceLock::new(),
+            single_tap: std::sync::OnceLock::new(),
             bumi_target: std::sync::OnceLock::new(),
             bumi_step_error: std::sync::OnceLock::new(),
             composer_focus: std::sync::OnceLock::new(),
@@ -576,6 +582,17 @@ impl RemoteVoice {
     ) {
         let _ = self.recording_focus.set(Box::new(callback));
     }
+    #[cfg(windows)]
+    pub(crate) fn set_single_tap(&self, callback: impl Fn() -> Option<gestures::SingleTapAction> + Send + Sync + 'static) {
+        let _ = self.single_tap.set(Box::new(callback));
+    }
+
+    pub(crate) fn prepare_single_tap(&self, generation: u64) -> Option<gestures::SingleTapAction> {
+        if !self.input_allowed(generation, Instant::now()) {
+            return None;
+        }
+        self.single_tap.get()?()
+    }
     pub(crate) fn set_bumi_target(
         &self,
         callback: impl Fn(Instant, &str, bool) -> VoiceTarget + Send + Sync + 'static,
@@ -604,7 +621,7 @@ impl RemoteVoice {
     }
     pub(crate) fn set_composer_focus(
         &self,
-        callback: impl Fn(u64) -> RecordingFocus + Send + Sync + 'static,
+        callback: impl Fn(u64, bool) -> RecordingFocus + Send + Sync + 'static,
     ) {
         let _ = self.composer_focus.set(Box::new(callback));
     }
@@ -677,12 +694,12 @@ impl RemoteVoice {
     }
     pub(crate) fn set_composer_delivery(
         &self,
-        callback: impl Fn(u64, Option<u64>, &str) -> ComposerDeliveryRequest + Send + Sync + 'static,
+        callback: impl Fn(u64, Option<u64>, &str, bool) -> ComposerDeliveryRequest + Send + Sync + 'static,
     ) {
         let _ = self.composer_delivery.set(Box::new(callback));
     }
     #[cfg(windows)]
-    pub(crate) fn set_ok_pressed(&self, callback: impl Fn(u64, Instant, bool) + Send + Sync + 'static) {
+    pub(crate) fn set_ok_pressed(&self, callback: impl Fn(u64, Instant, bool, bool) + Send + Sync + 'static) {
         let _ = self.ok_pressed.set(Box::new(callback));
     }
     pub(crate) fn set_home_pressed(&self, callback: impl Fn(u64) + Send + Sync + 'static) {
@@ -713,13 +730,13 @@ impl RemoteVoice {
         }
         active
     }
-    fn prepare_composer(&self, window_revision: Option<u64>) -> RecordingFocus {
+    fn prepare_composer(&self, window_revision: Option<u64>, hold_started: bool) -> RecordingFocus {
         if self.demo_mode.borrow().active {
             return Err("演示图解正在使用遥控器。".into());
         }
         self.composer_focus
             .get()
-            .map_or(Ok(None), |callback| callback(window_revision.unwrap_or(0)))
+            .map_or(Ok(None), |callback| callback(window_revision.unwrap_or(0), hold_started))
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn prepare_recording_focus(&self, generation: u64) -> RecordingTarget {
@@ -730,7 +747,7 @@ impl RemoteVoice {
         let window = self.main_window_voice_state();
         if window.foreground {
             let revision = window.revision;
-            let ready = self.prepare_composer(Some(revision))?;
+            let ready = self.prepare_composer(Some(revision), true)?;
             let mut feedback = focus_highlight::start();
             feedback.focus = ready;
             feedback.window_revision = Some(revision);
@@ -862,6 +879,9 @@ impl RemoteVoice {
         toolbar_attempt: bool,
     ) -> Result<(), String> {
         config.windows_key_mode = inner.snapshot.config.windows_key_mode;
+        // This preference has its own settings command; starting with a
+        // legacy or stale config must not overwrite the saved choice.
+        config.auto_send_after_hold = inner.snapshot.config.auto_send_after_hold;
         let native = Arc::new(NativeInput::new()?);
         if save {
             atomic_json_write(&self.config_path, &config)?;
@@ -1033,6 +1053,22 @@ impl RemoteVoice {
         atomic_json_write(&self.config_path, &config)?;
         inner.snapshot.config = config;
         native_input::set_windows_key_mode(mode);
+        Ok(Self::snapshot_locked(&inner))
+    }
+
+    pub(crate) fn auto_send_after_hold(&self) -> bool {
+        cfg!(windows) && self.inner.lock().unwrap().snapshot.config.auto_send_after_hold
+    }
+
+    pub fn set_auto_send_after_hold(&self, enabled: bool) -> Result<VoiceSnapshot, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.automatic.shutdown {
+            return Err("客户端正在退出。".into());
+        }
+        let mut config = inner.snapshot.config.clone();
+        config.auto_send_after_hold = enabled;
+        atomic_json_write(&self.config_path, &config)?;
+        inner.snapshot.config = config;
         Ok(Self::snapshot_locked(&inner))
     }
 
@@ -1428,6 +1464,7 @@ impl RemoteVoice {
         window_revision: Option<u64>,
         text: &str,
         complete: bool,
+        auto_send: bool,
     ) -> Result<Option<Delivery>, String> {
         if !self.composer_delivery_allowed(generation, window_revision) || text.trim().is_empty() {
             return Ok(Some(Delivery::Cancelled));
@@ -1456,7 +1493,7 @@ impl RemoteVoice {
             }
         }
         // Never hold the voice mutex while the UI resolves/edits its composer.
-        let Some(ack) = callback(generation, window_revision, text)? else {
+        let Some(ack) = callback(generation, window_revision, text, auto_send)? else {
             return if window_revision.is_some() {
                 Err("聊天输入框无法接收文字，请检查输入框后重试。".into())
             } else {
@@ -1479,6 +1516,7 @@ impl RemoteVoice {
             return Ok(Some(Delivery::Cancelled));
         }
         match result {
+            Ok(Ok(Ok(ComposerDelivery::Submitted))) => Ok(Some(Delivery::Submitted)),
             Ok(Ok(Ok(ComposerDelivery::Inserted))) => Ok(Some(Delivery::Pasted)),
             Ok(Ok(Ok(ComposerDelivery::NotApplicable))) => Ok(None),
             Ok(Ok(Err(error))) => Err(error),
@@ -1506,6 +1544,11 @@ impl RemoteVoice {
         if !self.input_target_current(generation, owner) {
             return false;
         }
+        // Mixed chat/robot dictation keeps command words literal. Partial ASR never submits.
+        let auto_send = (complete || !native_fallback) && self.auto_send_after_hold()
+            && owner.and_then(|target| target.window_revision).is_some()
+            && !text.trim().is_empty()
+            && !native_input::is_clear_command(text) && !native_input::is_submit_command(text);
         if let Some(edit) = owner.and_then(|target| target.pet_delivery.as_ref()) {
             {
                 let mut inner = self.inner.lock().unwrap();
@@ -1575,9 +1618,9 @@ impl RemoteVoice {
             }
             Self::input_result(&mut inner.snapshot, Ok(outcome));
             drop(inner);
-            if complete && outcome == Delivery::Pasted {
+            if auto_send && outcome == Delivery::Pasted {
                 if let Some(owner) = owner {
-                    (owner.notify)(RecordingPhase::FinalDraft);
+                    (owner.notify)(RecordingPhase::AutoSendDraft);
                 }
             }
             return outcome == Delivery::Pasted;
@@ -1588,6 +1631,7 @@ impl RemoteVoice {
                 owner.and_then(|target| target.window_revision),
                 text,
                 complete,
+                auto_send,
             )
             .await
         {
@@ -1651,12 +1695,12 @@ impl RemoteVoice {
                     None
                 }
             };
-            if let Some(at) = ok_at {
+            if let Some((at, dismiss)) = ok_at {
                 if self.input_allowed(generation, at) {
                     if let Some(callback) = self.ok_pressed.get() {
                         // The robot still receives the original key. Only the
                         // narration action may also observe it.
-                        callback(generation, at, buttons::directions::owns_background_remote());
+                        callback(generation, at, buttons::directions::owns_background_remote(), dismiss);
                     }
                 }
             }

@@ -958,6 +958,10 @@ impl PetController {
         if args.get("context").and_then(Value::as_str) != Some(context.as_str()) {
             return Err("会话已改变，请打开 AIChat 检查。".to_string());
         }
+        if action == "send" && args.get("expectedDraft").is_some() &&
+            (args["expectedDraft"] != page.raw["draft"] || page.raw["busy"] == true) {
+            return Err("桌宠草稿已改变，未自动发送。".into());
+        }
         if matches!(action, "pause-speech" | "resume-speech" | "cancel-speech")
             && (!supports_streaming_speech(&page.raw)
                 || page.speech_request.is_none()

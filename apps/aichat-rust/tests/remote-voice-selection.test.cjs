@@ -107,6 +107,11 @@ async function renderer(initial = snapshot(), responses = {}) {
     element.checked = /\schecked(?:\s|$)/.test(attributes);
     elements.set(id, element);
   }
+  // The guide reads its initial pairing instructions from the HTML.
+  for (const id of ['remote-key-title', 'remote-key-desc']) {
+    elements.get(id).textContent = html.match(new RegExp('id="' + id + '">([^<]+)</'))[1];
+  }
+  elements.get('remote-key-card').dataset.tone = /id="remote-key-card"[^>]*data-tone="([^"]+)"/.exec(html)[1];
   for (const match of html.matchAll(/<select\b[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/select>/g)) {
     const select = elements.get(match[1]);
     for (const optionMatch of match[2].matchAll(/<option\b[^>]*\bvalue="([^"]*)"[^>]*>([^<]*)<\/option>/g)) {
@@ -248,6 +253,52 @@ test('native key activity highlights exactly the pressed diagram keys and releas
   assert.equal(view.hotspot('home').classList.contains('is-pressed'), true, 'stale snapshots cannot undo a newer release');
   assert.equal(view.hotspot('tv').classList.contains('is-pressed'), false);
   await view.emitKeys({ revision: ++revision, pressedKeys: [] });
+});
+
+test('the default key guide follows the active voice connection even with an empty or stale device list', async () => {
+  const connected = state => snapshot({ state, running: true, devices: [], device: '' });
+  const view = await renderer(connected('ready'));
+  const guide = view.get('remote-guide');
+  const card = view.get('remote-key-card');
+  const title = view.get('remote-key-title');
+  const desc = view.get('remote-key-desc');
+  const voice = view.hotspot('voice');
+  const assertConnected = () => {
+    assert.equal(title.textContent, '遥控器已连接');
+    assert.match(desc.textContent, /长按语音键/);
+    assert.equal(card.dataset.tone, 'connected');
+    assert.equal(voice.classList.contains('is-active'), true);
+    assert.equal(guide['data-connected'], '');
+  };
+  assertConnected();
+  for (const state of ['preparing-microphone', 'recording', 'transcribing', 'ready']) {
+    await view.poll(connected(state));
+    assertConnected();
+  }
+  await view.poll(snapshot({ state: 'reconnecting', running: true, devices: [deviceA] }));
+  assert.equal(title.textContent, '蓝牙配对');
+  assert.equal(card.dataset.tone, 'pairing');
+  assert.equal(voice.classList.contains('is-active'), false);
+  assert.equal(guide['data-connected'], undefined);
+  await view.poll(connected('ready'));
+  assertConnected();
+});
+
+test('polling preserves a manual guide choice until it is unpinned', async () => {
+  const view = await renderer(snapshot({ devices: [] }));
+  const home = view.hotspot('home');
+  const title = view.get('remote-key-title');
+  home.click();
+  const homeTitle = title.textContent;
+  assert.match(homeTitle, /主页键/);
+  for (const state of ['ready', 'recording', 'reconnecting', 'ready']) {
+    await view.poll(snapshot({ state, running: true, devices: [] }));
+    assert.equal(title.textContent, homeTitle);
+    assert.equal(home.classList.contains('is-active'), true);
+  }
+  home.click();
+  assert.equal(title.textContent, '遥控器已连接');
+  assert.equal(view.hotspot('voice').classList.contains('is-active'), true);
 });
 
 test('legacy direction-pad activity uses a group highlight and honors current releases', async () => {
@@ -637,4 +688,34 @@ test('Windows key mode saves one choice at a time and restores the saved value o
   const withoutMode = await renderer();
   assert.equal(withoutMode.get('windows-key-mode-option').hidden, true);
   assert.equal(withoutMode.get('windows-key-mode').disabled, true);
+});
+
+test('long-hold auto-send is opt-in beside the voice key and can be changed while connected', async () => {
+  assert.match(read('remote-voice.html'), /<li><kbd>语音键<\/kbd>(?:(?!<\/li>)[\s\S])*id="auto-send-after-hold"/);
+  const config = { device: deviceA.id, autoStart: true, windowsKeyMode: 'focus', autoSendAfterHold: false };
+  const initial = snapshot({ config, running: true, state: 'ready' });
+  const view = await renderer(initial, {
+    remote_voice_set_auto_send_after_hold({ enabled }) {
+      if (!enabled) throw new Error('save failed');
+      return { ...initial, config: { ...config, autoSendAfterHold: enabled } };
+    },
+  });
+  const checkbox = view.get('auto-send-after-hold');
+  assert.equal(view.get('auto-send-option').hidden, false);
+  assert.equal(checkbox.checked, false);
+  assert.equal(checkbox.disabled, false);
+  checkbox.checked = true;
+  checkbox.fire('change');
+  await settle();
+  assert.equal(checkbox.checked, true);
+  checkbox.checked = false;
+  checkbox.fire('change');
+  await settle();
+  assert.equal(checkbox.checked, true);
+  assert.match(view.get('error').textContent, /save failed/);
+  assert.deepEqual(view.calls.filter(call => call.command === 'remote_voice_set_auto_send_after_hold')
+    .map(call => call.args), [{ enabled: true }, { enabled: false }]);
+  const legacy = await renderer(snapshot({ config: { device: '', autoStart: true, windowsKeyMode: 'focus' } }));
+  assert.equal(legacy.get('auto-send-option').hidden, true);
+  assert.equal(legacy.get('auto-send-after-hold').disabled, true);
 });

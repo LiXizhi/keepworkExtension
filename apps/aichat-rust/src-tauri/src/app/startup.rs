@@ -430,6 +430,11 @@ pub fn run() {
             let dialogue_app = app_handle.clone();
             core_for_setup.remote_voice.dialogue.install(move |background| super::remote_dialogue::surface(&dialogue_app, background));
             let pet_app = app_handle.clone();
+            #[cfg(windows)]
+            {
+                let tap_app = app_handle.clone();
+                core_for_setup.remote_voice.set_single_tap(move || super::pet_host::prepare_pet_single_tap(&tap_app));
+            }
             core_for_setup.remote_voice.set_recording_focus(move || {
                 super::pet_host::focus_pet_for_remote_voice(&pet_app)
             });
@@ -490,13 +495,13 @@ pub fn run() {
             #[cfg(windows)]
             {
                 let ok_app = app_handle.clone();
-                core_for_setup.remote_voice.set_ok_pressed(move |generation, pressed, robot_owned| {
+                core_for_setup.remote_voice.set_ok_pressed(move |generation, pressed, robot_owned, dismiss| {
                     let handle = ok_app.clone();
                     let _ = main_window::run_on_window_thread(&ok_app, move || {
                         if pressed.elapsed() < Duration::from_secs(1)
                             && handle.state::<Arc<AppCore>>().remote_voice.input_allowed(generation, pressed)
                         {
-                            let _ = super::pet_host::route_pet_ok(&handle, robot_owned);
+                            let _ = super::pet_host::route_windows_pet_ok(&handle, robot_owned, dismiss);
                         }
                     });
                 });
@@ -515,12 +520,12 @@ pub fn run() {
                 });
             });
             let composer_app = app_handle.clone();
-            core_for_setup.remote_voice.set_composer_focus(move |window_revision| {
-                super::remote_voice_host::prepare_main_composer(&composer_app, window_revision)
+            core_for_setup.remote_voice.set_composer_focus(move |window_revision, hold_started| {
+                super::remote_voice_host::prepare_main_composer(&composer_app, window_revision, hold_started)
             });
             let delivery_app = app_handle.clone();
-            core_for_setup.remote_voice.set_composer_delivery(move |generation, window_revision, text| {
-                super::remote_voice_host::deliver_main_composer(&delivery_app, generation, window_revision, text)
+            core_for_setup.remote_voice.set_composer_delivery(move |generation, window_revision, text, auto_send| {
+                super::remote_voice_host::deliver_main_composer(&delivery_app, generation, window_revision, text, auto_send)
             });
             let voice_app = app_handle.clone();
             let voice_foreground_app = app_handle.clone();
@@ -815,6 +820,7 @@ pub fn run() {
             super::launch::desktop_get_launch_intent,
             super::launch::desktop_acknowledge_launch_intent,
             pet_host::desktop_publish_pet_state,
+            pet_host::desktop_remote_voice_handoff,
             pet_host::desktop_pet_result,
             pet_audio_host::desktop_pet_audio,
             pet_audio_host::desktop_pet_audio_event,
@@ -851,6 +857,7 @@ pub fn run() {
             super::remote_voice_host::remote_voice_stop,
             super::remote_voice_host::remote_voice_begin_input,
             super::remote_voice_host::remote_voice_set_auto_start,
+            super::remote_voice_host::remote_voice_set_auto_send_after_hold,
             super::remote_voice_host::remote_voice_set_windows_key_mode,
             super::remote_voice_host::remote_voice_refresh_devices,
         ])

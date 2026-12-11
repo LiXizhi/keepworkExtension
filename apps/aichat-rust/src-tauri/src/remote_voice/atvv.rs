@@ -180,8 +180,36 @@ pub enum Action {
     State(&'static str),
     Recognize { samples: Vec<i16> },
 }
+
+// Some firmware needs MIC_OPEN to report a release; other firmware streams
+// audio before MIC_OPEN. Retain the short encoded prefix without constructing
+// a decoder or speech request until the physical press qualifies as a hold.
+struct PendingHold {
+    deadline: Instant,
+    acknowledged: bool,
+    packets: Vec<PendingPacket>,
+    bytes: usize,
+}
+
+enum PendingPacket {
+    Control(Vec<u8>),
+    Audio(Vec<u8>),
+}
+
+impl PendingHold {
+    fn push(&mut self, data: &[u8], packet: fn(Vec<u8>) -> PendingPacket) -> Result<(), String> {
+        if self.packets.len() >= 1024 || data.len() > 256 * 1024 - self.bytes {
+            return Err("等待长按期间遥控器数据积压，请重新按住语音键。".into());
+        }
+        self.bytes += data.len();
+        self.packets.push(packet(data.to_vec()));
+        Ok(())
+    }
+}
+
 pub struct Ptt {
     caps: Caps,
+    pending_hold: Option<PendingHold>,
     capture: Option<(AudioBuffer, Instant)>,
     stream: u8,
     open_pending: Option<Instant>,
@@ -192,6 +220,7 @@ impl Ptt {
     pub fn new(caps: Caps) -> Self {
         Self {
             caps,
+            pending_hold: None,
             capture: None,
             stream: 0,
             open_pending: None,
@@ -199,8 +228,61 @@ impl Ptt {
             busy: false,
         }
     }
+    pub(super) fn wait_for_hold(&mut self, deadline: Instant) {
+        if self.pending_hold.is_none()
+            && !self.busy
+            && !self.discarding
+            && self.capture.is_none()
+            && self.open_pending.is_none()
+        {
+            self.pending_hold = Some(PendingHold {
+                deadline,
+                acknowledged: false,
+                packets: Vec::new(),
+                bytes: 0,
+            });
+        }
+    }
+    pub(super) fn hold_deadline(&self) -> Option<Instant> {
+        self.pending_hold.as_ref().map(|pending| pending.deadline)
+    }
+    /// On qualification return whether a stream-start has already arrived.
+    pub(super) fn confirm_hold(&mut self, now: Instant) -> Result<Option<bool>, String> {
+        if self.hold_deadline().is_none_or(|deadline| now < deadline) {
+            return Ok(None);
+        }
+        let hold = self.pending_hold.take().unwrap();
+        if hold.acknowledged {
+            self.open_pending = Some(Instant::now());
+        }
+        for packet in hold.packets {
+            match packet {
+                PendingPacket::Control(data) => {
+                    self.control(&data)?;
+                }
+                PendingPacket::Audio(data) => self.audio(&data)?,
+            }
+        }
+        Ok(Some(self.capture.is_some()))
+    }
     pub fn control(&mut self, data: &[u8]) -> Result<Vec<Action>, String> {
         if data.is_empty() || data.len() > 256 {
+            return Ok(vec![]);
+        }
+        if let Some(hold) = self.pending_hold.as_mut() {
+            match data[0] {
+                0x08 | 0x10 if !hold.acknowledged => {
+                    hold.acknowledged = true;
+                    return Ok(vec![Action::AcknowledgePress(self.caps.mic_open())]);
+                }
+                0x04 | 0x11 => {
+                    // Autonomous stream-start also means this press no longer needs MIC_OPEN.
+                    hold.acknowledged = true;
+                    hold.push(data, PendingPacket::Control)?;
+                }
+                0x0a | 0x12 => hold.push(data, PendingPacket::Control)?,
+                _ => {}
+            }
             return Ok(vec![]);
         }
         match data[0] {
@@ -277,6 +359,9 @@ impl Ptt {
         }
     }
     pub fn audio(&mut self, data: &[u8]) -> Result<(), String> {
+        if let Some(hold) = &mut self.pending_hold {
+            return hold.push(data, PendingPacket::Audio);
+        }
         if let Some((capture, _)) = &mut self.capture {
             capture.append(data)?;
         }
@@ -307,7 +392,9 @@ impl Ptt {
     /// Cancel this utterance without MIC_CLOSE (which breaks Notify on some
     /// firmware). If PTT is held, ignore its tail until the physical release.
     pub fn cancel_current(&mut self) {
-        self.discarding |= self.capture.is_some() || self.open_pending.is_some();
+        self.discarding |= self.pending_hold.take().is_some()
+            || self.capture.is_some()
+            || self.open_pending.is_some();
         self.capture = None;
         self.open_pending = None;
         self.busy = false;
@@ -335,6 +422,7 @@ impl Ptt {
         }
     }
     pub fn abort(&mut self) -> Vec<u8> {
+        self.pending_hold = None;
         self.capture = None;
         self.open_pending = None;
         self.discarding = false;

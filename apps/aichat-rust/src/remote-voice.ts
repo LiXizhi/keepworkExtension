@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 type WindowsKeyMode = "focus" | "hook";
-interface Config { device: string; autoStart: boolean; robotVoiceCommands?: boolean; windowsKeyMode?: WindowsKeyMode }
+interface Config { device: string; autoStart: boolean; autoSendAfterHold?: boolean; robotVoiceCommands?: boolean; windowsKeyMode?: WindowsKeyMode }
 interface ButtonStatus { supported: boolean; ready: boolean; homeReady?: boolean; clearKey?: string; device: string; error: string }
 interface Device { id: string; name: string; connected: boolean; paired?: boolean }
 interface Snapshot { supported: boolean; running: boolean; state: string; error: string; device: string; config: Config; devices?: Device[]; buttons?: ButtonStatus; autoPaused?: boolean; diagnostic?: string; keyRevision?: number; pressedKeys?: string[] }
@@ -50,12 +50,18 @@ const labels: Record<string, string> = {
   "no-audio": "未收到遥控器音频 · 请再次按住语音键说话",
   "audio-too-short": "录音太短 · 请按住语音键，说完再松手",
   "silent-audio": "录音音量过低 · 请靠近遥控器麦克风再试",
-  recording: "正在听写 · 松手后输入", transcribing: "正在等待最终文字 · 完成后再按 OK",
-  pasted: "文字已输入 · 可按 OK 发送", submitted: "已发送回车指令", cleared: "已发送清空指令 · 当前录音/识别已取消",
+  recording: "正在听写 · 松手后输入", transcribing: "正在等待最终文字",
+  pasted: "文字已输入", submitted: "已发送回车指令", cleared: "已发送清空指令 · 当前录音/识别已取消",
   "cloud-error": "Keepwork 语音识别中断 · 请查看原因后重新按键",
   busy: "正在识别上一段 · 本次录音未接收", "input-blocked": "当前输入操作未执行",
   reconnecting: "蓝牙已断开，正在重连", error: "语音输入遇到错误",
 };
+// Device inventory is scanned separately and can still be empty during dictation.
+const connectedVoicePhases = new Set([
+  "ready", "preparing-microphone", "recording", "recording-limit", "transcribing", "busy",
+  "pasted", "submitted", "cleared", "input-blocked", "no-audio", "audio-too-short",
+  "silent-audio", "audio-error", "cloud-error",
+]);
 let dirty = false;
 let pending = false;
 let actionError = "";
@@ -112,6 +118,7 @@ function renderDevices(next: Snapshot, replaceConfig: boolean) {
 }
 function render(next: Snapshot, replaceConfig = false) {
   snapshot = next;
+  updateGuideConnection?.(next.running && connectedVoicePhases.has(next.state));
   const status = document.getElementById("status")!;
   text("status", next.state === "stopped" && next.autoPaused ? "本次已停止 · 点击启动可恢复" : labels[next.state] || next.state);
   status.dataset.state = next.state;
@@ -132,6 +139,10 @@ function render(next: Snapshot, replaceConfig = false) {
   }
   input("auto-start").checked = next.config.autoStart !== false;
   input("auto-start").disabled = !next.supported || pending;
+  const autoSendAvailable = typeof next.config.autoSendAfterHold === "boolean" && !!next.config.windowsKeyMode;
+  document.getElementById("auto-send-option")!.hidden = !autoSendAvailable;
+  input("auto-send-after-hold").checked = next.config.autoSendAfterHold === true;
+  input("auto-send-after-hold").disabled = !autoSendAvailable || !next.supported || pending;
   button("start").disabled = !next.supported || next.running || pending || choiceMissing || (next.state === "waiting-selection" && !config().device);
   button("start").hidden = next.running;
   button("begin").hidden = !next.running;
@@ -139,6 +150,9 @@ function render(next: Snapshot, replaceConfig = false) {
   button("stop").disabled = pending || !next.supported || (!next.running && !["sleeping", "pairing", "reconnecting"].includes(next.state) && (next.config.autoStart === false || next.autoPaused === true));
   document.getElementById("connected-device")!.textContent = next.device ? "当前蓝牙设备：" + next.device : "";
   const keys = next.buttons;
+  text("ok-help", next.config.windowsKeyMode === "focus"
+    ? "收起已聚焦的桌宠对话框，返回上一个窗口"
+    : "听写完成后按 OK 发送");
   text("home-help", keys?.homeReady
     ? "切换桌宠和聊天窗口"
     : "连接一只 RC003 后可用");
@@ -150,10 +164,12 @@ function render(next: Snapshot, replaceConfig = false) {
   text("key-status", keys?.error || "");
   applyKeyActivity({ revision: next.keyRevision ?? 0, pressedKeys: next.pressedKeys ?? [] });
 }
-async function action(command: "remote_voice_start" | "remote_voice_stop" | "remote_voice_begin_input" | "remote_voice_set_auto_start" | "remote_voice_refresh_devices" | "remote_voice_set_windows_key_mode") {
+async function action(
+  command: "remote_voice_start" | "remote_voice_stop" | "remote_voice_begin_input" | "remote_voice_set_auto_start"
+    | "remote_voice_set_auto_send_after_hold" | "remote_voice_refresh_devices" | "remote_voice_set_windows_key_mode",
+  args: Record<string, unknown> = {},
+) {
   if (demoMode || pending || (command === "remote_voice_start" && (choiceMissing || (snapshot?.state === "waiting-selection" && !config().device)))) return;
-  const enabled = input("auto-start").checked;
-  const mode = windowsKeyMode?.value;
   actionRevision++;
   actionError = "";
   pending = true;
@@ -162,7 +178,7 @@ async function action(command: "remote_voice_start" | "remote_voice_stop" | "rem
     if (command === "remote_voice_begin_input") {
       await invoke(command);
     } else {
-      const next = await invoke<Snapshot>(command, command === "remote_voice_start" ? { config: config() } : command === "remote_voice_set_auto_start" ? { enabled } : command === "remote_voice_set_windows_key_mode" ? { mode } : {});
+      const next = await invoke<Snapshot>(command, command === "remote_voice_start" ? { config: config() } : args);
       const replaceConfig = command === "remote_voice_stop" || (command === "remote_voice_start" && next.state !== "needs-permission");
       if (replaceConfig) dirty = false;
       render(next, replaceConfig);
@@ -187,8 +203,9 @@ picker.onchange = () => {
 };
 button("connect-device").onclick = () => { if (selectedDevice) void action("remote_voice_start"); };
 button("refresh-devices").onclick = () => void action("remote_voice_refresh_devices");
-if (windowsKeyMode) windowsKeyMode.onchange = () => void action("remote_voice_set_windows_key_mode");
-input("auto-start").onchange = () => void action("remote_voice_set_auto_start");
+if (windowsKeyMode) windowsKeyMode.onchange = () => void action("remote_voice_set_windows_key_mode", { mode: windowsKeyMode.value });
+input("auto-start").onchange = () => void action("remote_voice_set_auto_start", { enabled: input("auto-start").checked });
+input("auto-send-after-hold").onchange = () => void action("remote_voice_set_auto_send_after_hold", { enabled: input("auto-send-after-hold").checked });
 button("start").onclick = () => void action("remote_voice_start");
 button("stop").onclick = () => void action("remote_voice_stop");
 button("begin").onclick = () => void action("remote_voice_begin_input");
@@ -203,7 +220,6 @@ async function refresh() {
   }
   window.setTimeout(() => void refresh(), 300);
 }
-const initialStatus = refresh();
 window.addEventListener("aichat:device-connect", () => {
   void initialStatus.then(() => {
     if (!snapshot?.supported || snapshot.running || demoMode || pending) return;
@@ -212,7 +228,7 @@ window.addEventListener("aichat:device-connect", () => {
   });
 });
 
-interface KeyGuide { title: string; desc: string; tone?: "pairing" | "primary" }
+interface KeyGuide { title: string; desc: string; tone?: "pairing" | "primary" | "connected" }
 const keyGuides: Record<string, KeyGuide> = {
   power: { title: "电源键", desc: "红外开关电视。遥控器直接发给电视的指令在演示中仍然有效。" },
   voice: { title: "语音键", desc: "按住说话，松手输入。双击开始或结束实时通话，朗读时短按打断。", tone: "primary" },
@@ -220,7 +236,7 @@ const keyGuides: Record<string, KeyGuide> = {
   down: { title: "下方向键", desc: "向下移动或选择。" },
   left: { title: "左方向键", desc: "向左移动或选择。" },
   right: { title: "右方向键", desc: "向右移动或选择。" },
-  ok: { title: "OK 键", desc: "确认选择，听写完成后按 OK 发送。" },
+  ok: { title: "OK 键", desc: "确认选择。Windows 聚焦模式下，轻按可收起已聚焦的桌宠对话框并返回上一个窗口。其他模式下，听写完成后按 OK 发送。" },
   back: { title: "返回键", desc: "Mac 上短按清空输入并取消识别。Windows 请用 TV 键。" },
   volume: { title: "音量键", desc: "调节电脑音量。" },
   home: { title: "主页键（小房子图标）", desc: "短按切换桌宠和聊天窗口（关闭桌宠时最小化/还原）。与菜单键（三条横线图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
@@ -384,9 +400,15 @@ function initRemoteGuide() {
   guideHotspots = hotspots;
   syncPressedHotspots();
   const pairing: KeyGuide = { title: title.textContent || "", desc: desc.textContent || "", tone: "pairing" };
+  const connectedVoice: KeyGuide = {
+    title: "遥控器已连接", desc: "长按语音键说话，说完松开。双击语音键可开始或结束实时通话。", tone: "connected",
+  };
+  let connected = false;
   let pinned = "";
-  const apply = (key: string) => {
-    const info = keyGuides[key] || pairing;
+  let preview = "";
+  const apply = () => {
+    const key = preview || pinned || (connected ? "voice" : "pairing");
+    const info = connected && key === "voice" ? connectedVoice : keyGuides[key] || pairing;
     card.dataset.tone = info.tone || "default";
     title.textContent = info.title;
     desc.textContent = info.desc;
@@ -399,9 +421,11 @@ function initRemoteGuide() {
     const releasePointer = (event: PointerEvent) => {
       if (pointerPressedKeys.delete(event.pointerId)) syncPressedHotspots();
     };
-    spot.addEventListener("mouseenter", () => apply(key));
-    spot.addEventListener("focus", () => apply(key));
-    spot.addEventListener("mouseleave", () => apply(pinned || "pairing"));
+    const previewKey = () => { preview = key; apply(); };
+    const endPreview = () => { if (preview === key) preview = ""; apply(); };
+    spot.addEventListener("mouseenter", previewKey);
+    spot.addEventListener("focus", previewKey);
+    spot.addEventListener("mouseleave", endPreview);
     spot.addEventListener("blur", () => {
       if (!demoMode) {
         for (const [id, pressed] of keyboardPressedKeys) {
@@ -409,11 +433,12 @@ function initRemoteGuide() {
         }
       }
       syncPressedHotspots();
-      apply(pinned || "pairing");
+      endPreview();
     });
     spot.addEventListener("click", () => {
       pinned = pinned === key ? "" : key;
-      apply(pinned || "pairing");
+      preview = "";
+      apply();
     });
     spot.addEventListener("pointerdown", event => {
       if (event.button !== 0) return;
@@ -436,6 +461,15 @@ function initRemoteGuide() {
     });
   }
   initDemoMode(guide, hotspots);
+  return (next: boolean) => {
+    if (connected === next) return;
+    connected = next;
+    if (connected && pinned === "pairing") pinned = "";
+    if (connected && preview === "pairing") preview = "";
+    guide.toggleAttribute("data-connected", connected);
+    apply();
+  };
 }
-initRemoteGuide();
+const updateGuideConnection = initRemoteGuide();
+const initialStatus = refresh();
 void listen<KeyActivity>("aichat-desktop:remote-voice-keys", event => applyKeyActivity(event.payload), { target: "remote-voice" }).catch(() => {});

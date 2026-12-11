@@ -362,6 +362,8 @@ mod platform {
 
 #[cfg(windows)]
 pub(super) use platform::set_windows_key_mode;
+#[cfg(windows)]
+pub(super) use platform::focus_key_mode;
 
 #[cfg(windows)]
 mod platform {
@@ -398,7 +400,12 @@ mod platform {
     static HOOK_DPAD: AtomicBool = AtomicBool::new(true);
 
     pub(crate) fn set_windows_key_mode(mode: super::super::WindowsKeyMode) {
+        super::super::home_windows::clear_pet_enter_makes();
         HOOK_DPAD.store(mode == super::super::WindowsKeyMode::Hook, Ordering::Release);
+    }
+
+    pub(crate) fn focus_key_mode() -> bool {
+        !HOOK_DPAD.load(Ordering::Acquire)
     }
 
     thread_local! {
@@ -446,6 +453,15 @@ mod platform {
             if RESERVED.load(Ordering::Acquire) && kb.vkCode == VK_F5 as u32 {
                 return 1;
             }
+            if MENU_GUARD.load(Ordering::Acquire) && super::super::home_windows::pet_enter_needs_source()
+                && kb.vkCode == VK_RETURN as u32 && kb.flags & LLKHF_UP == 0
+                && kb.flags & LLKHF_INJECTED != 0
+                && super::super::home_windows::has_unique_remote()
+                && super::super::home_windows::pet_is_foreground()
+                && !super::super::buttons::directions::owns_background_remote()
+            {
+                super::super::home_windows::remember_pet_enter(kb.time, false);
+            }
             if MENU_GUARD.load(Ordering::Acquire)
                 && kb.vkCode == VK_RETURN as u32
                 && kb.flags & LLKHF_INJECTED == 0
@@ -454,6 +470,8 @@ mod platform {
                     let release = kb.flags & LLKHF_UP != 0;
                     let already_owned = held.get();
                     let claim = !release
+                        && !focus_key_mode()
+                        && !home_windows::pet_is_foreground()
                         && !buttons::directions::owns_background_remote()
                         && GetAsyncKeyState(i32::from(VK_RETURN)) >= 0
                         && home_windows::pet_owns_ok();

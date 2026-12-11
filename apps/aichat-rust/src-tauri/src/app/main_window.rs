@@ -418,69 +418,63 @@ pub(super) fn run_on_window_thread<F: FnOnce() + Send + 'static>(
     app.run_on_main_thread(action)
 }
 
+/// Called on the window thread for a user-initiated remote button press.
+/// Background BLE and raw input do not grant foreground activation rights.
+#[cfg(windows)]
+pub(super) fn activate_remote_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, std::ptr::null_mut())
+        };
+        let current_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0
+            && current_thread != foreground_thread
+            && AttachThreadInput(current_thread, foreground_thread, 1) != 0;
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            SetActiveWindow(hwnd);
+        }
+        if attached {
+            AttachThreadInput(current_thread, foreground_thread, 0);
+        }
+        GetForegroundWindow() == hwnd
+    }
+}
+
 fn focus_presented_main(window: &WebviewWindow, remote_home: bool) -> bool {
     #[cfg(windows)]
     if remote_home {
-        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
             SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SWP_SHOWWINDOW,
         };
         if let Ok(hwnd) = window.hwnd() {
-            // WM_INPUT reaches the background process without transferring
-            // Windows foreground rights. Attach briefly to the foreground
-            // thread (no synthetic keystrokes) so Home reliably restores and
-            // focuses chat; fall back to surfacing above non-topmost apps
-            // when UIPI blocks attachment.
-            return unsafe {
-                if SetForegroundWindow(hwnd.0) != 0 {
-                    return true;
-                }
-                let fg = GetForegroundWindow();
-                let fg_tid = if !fg.is_null() {
-                    GetWindowThreadProcessId(fg, std::ptr::null_mut())
-                } else {
-                    0
-                };
-                let cur_tid = GetCurrentThreadId();
-                let attached = fg_tid != 0
-                    && fg_tid != cur_tid
-                    && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
-                BringWindowToTop(hwnd.0);
-                let focused =
-                    SetForegroundWindow(hwnd.0) != 0 || GetForegroundWindow() == hwnd.0;
-                if focused {
-                    SetActiveWindow(hwnd.0);
-                }
-                if attached {
-                    AttachThreadInput(cur_tid, fg_tid, 0);
-                }
-                if focused {
-                    true
-                } else {
-                    SetWindowPos(
-                        hwnd.0,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                    );
-                    SetWindowPos(
-                        hwnd.0,
-                        HWND_NOTOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                    );
-                    false
-                }
-            };
+            if activate_remote_window(hwnd.0) {
+                return true;
+            }
+            // Home still surfaces the main window when activation was denied.
+            unsafe {
+                let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                SetWindowPos(hwnd.0, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                SetWindowPos(hwnd.0, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            }
+            return false;
         }
     }
     let _ = remote_home;

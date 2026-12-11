@@ -21,7 +21,7 @@
       </div>
       <label id="windows-key-mode-option" hidden>Windows 按键冲突
         <select id="windows-key-mode" disabled>
-          <option value="focus">轻按语音键，聚焦桌宠对话输入框</option>
+          <option value="focus">轻按语音键，打开或收起桌宠对话框</option>
           <option value="hook">Hook 拦截遥控器上下左右和确定键</option>
         </select>
       </label>
@@ -43,8 +43,11 @@
       </details>
 
       <ul class="controls" aria-label="常用按键">
-        <li><kbd>语音键</kbd><span>单击打断播放，长按听写，双击通话</span></li>
-        <li><kbd>OK 键</kbd><span>听写完成后按 OK 发送</span></li>
+        <li><kbd>语音键</kbd><div class="voice-key-options">
+          <span>单击打断播放，长按听写，双击通话</span>
+          <label id="auto-send-option" class="auto-option" hidden><input id="auto-send-after-hold" type="checkbox" disabled> 长按录音后直接发送</label>
+        </div></li>
+        <li><kbd>OK 键</kbd><span id="ok-help">听写完成后按 OK 发送</span></li>
         <li><kbd id="clear-key">清除键</kbd><span id="clear-help">检测中…</span></li>
         <li><kbd>主页键</kbd><span id="home-help">检测中…</span></li>
       </ul>
@@ -62,7 +65,7 @@
         <p>先断开遥控器与电视或盒子的连接。Windows 上，点“启动语音输入”并同时长按遥控器的主页键和菜单键 3～5 秒即可开始配对。macOS 上请先在系统蓝牙设置中配对。</p>
         <p>切换遥控器前请先停止输入。“停止”暂停本次运行，关闭自动开启也会停止输入。点“开始输入”返回 AIChat 输入框，关闭设置后仍可从托盘管理。</p>
         <p>macOS 首次连接需允许蓝牙访问。点“启动语音输入”可按提示授权辅助功能和输入监控。睡眠后请按键唤醒遥控器，等到就绪再说话。</p>
-        <p>按住语音键时，音频会传到 Keepwork 云端识别，每次最多 10 分钟。客户端不保存录音。普通口述会粘贴到当前光标并替换剪贴板，不会自动按回车。请先松开键盘修饰键。就绪期间 F5 由听写占用。</p>
+        <p>按住语音键时，音频会传到 Keepwork 云端识别，每次最多 10 分钟。客户端不保存录音。普通口述默认只输入文字，不会自动按回车。在 Windows 上，可勾选「长按录音后直接发送」，让桌宠或 AIChat 对话框在识别完成后发送。其他应用仍按普通听写处理，粘贴到当前光标时会替换剪贴板。请先松开键盘修饰键。就绪期间 F5 由听写占用。</p>
         <p>整句说“清除提示词”可清空输入框，说“发送提示词”可发送回车。口令文字不会填入，也不改动剪贴板。桌宠中连续短按清除键可依次清空、收起、隐藏。Mac 桌宠可见且识别到遥控器时，OK 发送桌宠草稿；其他情况按当前应用的回车规则处理。</p>
         <p>双击语音键开始或结束实时通话，通话使用电脑麦克风。朗读时短按语音键可打断。</p>
       </details>
@@ -89,11 +92,13 @@
                 <path d="M0 1 A1 1 0 0 1 1 0 V.469 A.531 .531 0 0 0 .469 1 Z"/>
               </clipPath>
             </defs>
-            <rect x="22" y="360" width="84" height="162" rx="22" class="pairing-box"/>
-            <line x1="64" y1="522" x2="64" y2="554" class="pairing-arrow"/>
-            <rect x="14" y="554" width="189" height="60" rx="12" class="pairing-tag-bg"/>
-            <text x="108.5" y="579" class="pairing-tag-title">同时长按 3～5 秒</text>
-            <text x="108.5" y="601" class="pairing-tag-sub">进入蓝牙配对模式</text>
+            <g class="pairing-annotation">
+              <rect x="22" y="360" width="84" height="162" rx="22" class="pairing-box"/>
+              <line x1="64" y1="522" x2="64" y2="554" class="pairing-arrow"/>
+              <rect x="14" y="554" width="189" height="60" rx="12" class="pairing-tag-bg"/>
+              <text x="108.5" y="579" class="pairing-tag-title">同时长按 3～5 秒</text>
+              <text x="108.5" y="601" class="pairing-tag-sub">进入蓝牙配对模式</text>
+            </g>
           </svg>
 
           <button type="button" class="remote-hotspot hotspot-power" data-key="power" aria-label="电源键">

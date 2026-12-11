@@ -16,15 +16,34 @@
   let dictating = false;
   let receivedAudio = 0;
   let draft = '';
+  let presentation;
+  report.enableVoicePresentation = async () => {
+    // Old pages could split emoji while clipping reply previews for the pet.
+    presentation = { petReplyPresentationVersion: 1, petStreamingSpeechVersion: 1,
+      messages: [{ role: 'assistant', content: '😀😀'.slice(0, 3) }] };
+    document.addEventListener('aichat:remote-voice-main-send', event => {
+      event.preventDefault();
+      draft = chatInput.value;
+      publish().then(() => invoke('desktop_remote_voice_handoff', event.detail))
+        .catch(error => report.errors.push(String(error)));
+    });
+    await publish();
+  };
+  report.finishVoiceReply = async () => {
+    presentation.busy = false;
+    presentation.reply = { requestId: report.requestId, text: '已回答', thinking: false };
+    presentation.petSpeech = { requestId: report.requestId, state: 'ended', text: '已回答' };
+    await publish();
+  };
   chatInput.addEventListener('input', event => {
     if (event.isTrusted) report.inserts++;
   });
   const publish = () => {
     report.dictating = dictating;
-    return invoke('desktop_publish_pet_state', {
-      state: { iframePetInput: !!document.querySelector("iframe"), ready: true, context, target: 'session', petDictationAudioVersion: 1, dictating, draft },
-      document: window.__AICHAT_PET_AUDIO_DOCUMENT__
-    });
+    const state = { iframePetInput: !!document.querySelector("iframe"), ready: true, context,
+      target: 'session', petDictationAudioVersion: 1, dictating, draft, ...presentation };
+    if (presentation) return window.aichatDesktop.publishPetState(state);
+    return invoke('desktop_publish_pet_state', { state, document: window.__AICHAT_PET_AUDIO_DOCUMENT__ });
   };
   const recognize = async text => {
     draft = text;
@@ -63,7 +82,14 @@
     report.commands.push(command.action);
     if (command.action === 'send') {
       (report.sent ||= []).push(draft);
-      invoke('desktop_pet_result', { result: { requestId: command.requestId, ok: true } })
+      if (presentation) {
+        report.requestId = command.requestId;
+        draft = chatInput.value = '';
+        presentation.busy = true;
+        presentation.petSpeech = { requestId: command.requestId, state: 'waiting' };
+        void publish();
+      }
+      invoke('desktop_pet_result', { result: { requestId: command.requestId, ok: true, ...(presentation && { data: { requestId: command.requestId } }) } })
         .catch(error => report.errors.push(String(error)));
       return;
     }

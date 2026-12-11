@@ -125,6 +125,21 @@ pub fn build_main_window_init_script_with_launch_capability(
   }};
 
   const petListeners = new Set();
+  // Older pages slice UTF-16 previews at code-unit boundaries. WebView2 can
+  // stringify an unpaired surrogate, but Rust rejects the entire IPC payload.
+  function petWireValue(value) {{
+    if (typeof value === "string") return value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+    if (!value || typeof value !== "object") return value;
+    let result = value;
+    for (const key of Object.keys(value)) {{
+      const next = petWireValue(value[key]);
+      if (next !== value[key]) {{
+        if (result === value) result = Array.isArray(value) ? value.slice() : {{ ...value }};
+        result[key] = next;
+      }}
+    }}
+    return result;
+  }}
   const petAudioListeners = new Set();
   const petAudioDocument = globalThis.crypto?.randomUUID?.() || "";
   Object.defineProperty(window, "__AICHAT_PET_AUDIO_DOCUMENT__", {{ value: petAudioDocument }});
@@ -192,6 +207,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     floatingPet: true,
     petReplyPresentationVersion: 1,
     iframePetSendVersion: 1,
+    remoteVoicePetSendVersion: 1,
     petStreamingSpeechVersion: 1,
     petSpeechProgressVersion: 1,
     ...(["darwin", "win32"].includes(bootstrap.platform) ? {{ remoteNarrationPauseVersion: 1 }} : {{}}),
@@ -253,7 +269,8 @@ pub fn build_main_window_init_script_with_launch_capability(
         classroomLayoutResult: (result) => invoke("bumi_classroom_layout_result", {{ result: result || {{}} }}),
       }} : {{}}),
       closeRemoteDialogue: (id) => invoke("remote_voice_dialogue_closed", {{ id }}),
-      publishPetState: (state, options) => invoke("desktop_publish_pet_state", {{ state: state || {{}}, document: petAudioDocument, handoff: options?.handoff === true }}),
+      publishPetState: (state, options) => invoke("desktop_publish_pet_state", {{ state: petWireValue(state || {{}}), document: petAudioDocument, handoff: options?.handoff === true }}),
+      handoffRemoteVoice: (context, text) => invoke("desktop_remote_voice_handoff", {{ context, text }}),
       petResult: (result) => invoke("desktop_pet_result", {{ result: result || {{}} }}),
       petAudio: (op, id, seq) => invoke("desktop_pet_audio", {{ op: String(op || ""), id: String(id || ""), ...(seq == null ? {{}} : {{ seq }}), document: petAudioDocument }}),
       onPetAudio: (cb) => {{

@@ -44,6 +44,75 @@ static KEY_SUPPRESS_UNTIL_MS: [AtomicU64; VK_TABLE_LEN] =
 static RAW_TV_STAMP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PET_OK_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static MAIN_OK_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static PET_WINDOW: AtomicUsize = AtomicUsize::new(0);
+// Match WebView2's event time, not the next IPC request. A toolbar Enter,
+// IME composition or repeat need not invoke the draft's submit handler.
+static PET_ENTER_MAKES: Mutex<VecDeque<(u64, bool)>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn set_pet_window(pet: HWND) {
+    PET_WINDOW.store(pet as usize, Ordering::Release);
+    clear_pet_enter_makes();
+}
+
+pub(crate) fn clear_pet_enter_makes() {
+    PET_ENTER_MAKES.lock().unwrap().clear();
+}
+
+pub(super) fn pet_is_foreground() -> bool {
+    let pet = PET_WINDOW.load(Ordering::Acquire);
+    pet != 0 && unsafe { GetForegroundWindow() as usize == pet }
+}
+
+pub(super) fn remember_pet_enter(stamp: u32, remote: bool) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else { return };
+    // Raw Input and the hook expose the system message tick, which can
+    // precede observation if either message pump was busy.
+    let lag = (unsafe { GetTickCount() }.wrapping_sub(stamp) as i32).max(0) as u32;
+    let millis = (now.as_millis() as u64).saturating_sub(u64::from(lag));
+    let mut makes = PET_ENTER_MAKES.lock().unwrap();
+    if makes.len() == 64 { makes.pop_front(); }
+    makes.push_back((millis, remote));
+}
+
+fn keyboard_enter_at(makes: &mut VecDeque<(u64, bool)>, event_ms: u64) -> bool {
+    // Windows message ticks are coarse. A remote edge in the matching tick
+    // interval vetoes submission even if a second keyboard also pressed Enter.
+    if makes.iter().any(|(at, remote)| *remote && at.abs_diff(event_ms) <= 32) {
+        return false;
+    }
+    let keyboard = makes.iter().enumerate()
+        .filter_map(|(index, (at, remote))| {
+            let distance = at.abs_diff(event_ms);
+            (!remote && distance <= 32).then_some((distance, index))
+        })
+        .min();
+    if let Some((_, index)) = keyboard {
+        makes.remove(index);
+        return true;
+    }
+    false
+}
+
+pub(super) fn pet_enter_needs_source() -> bool {
+    super::native_input::focus_key_mode() || (pet_is_foreground() && pet_owns_ok())
+}
+
+pub(crate) async fn keyboard_enter_allowed(event_ms: u64) -> bool {
+    if !pet_enter_needs_source() || !has_unique_remote() { return true; }
+    if !pet_is_foreground() { return false; }
+    // Allow the independent Raw Input pump to observe the make. Unknown or
+    // ambiguous provenance cannot submit a draft.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let allowed = pet_is_foreground() && pet_enter_needs_source()
+        && keyboard_enter_at(&mut PET_ENTER_MAKES.lock().unwrap(), event_ms);
+    #[cfg(feature = "dev-bins")]
+    let _ = SMOKE_ENTER_DECISION.compare_exchange(
+        1, if allowed { 3 } else { 2 }, Ordering::AcqRel, Ordering::Acquire,
+    );
+    allowed
+}
 #[cfg(test)]
 static RAW_KEY_WAIT_TEST: Mutex<Option<mpsc::SyncSender<()>>> = Mutex::new(None);
 #[cfg(test)]
@@ -51,6 +120,27 @@ static SUPPRESSION_TEST: Mutex<()> = Mutex::new(());
 
 pub(super) fn has_unique_remote() -> bool {
     UNIQUE_REMOTE.load(Ordering::Acquire)
+}
+
+/// Supply the Raw Input edge corresponding to the isolated smoke window's
+/// posted key. The fixture has its own process and never opens an HID device.
+#[cfg(feature = "dev-bins")]
+pub(crate) fn smoke_pet_enter_make(remote: bool) {
+    SMOKE_ENTER_DECISION.store(1, Ordering::Release);
+    UNIQUE_REMOTE.store(true, Ordering::Release);
+    remember_pet_enter(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() }, remote);
+}
+
+#[cfg(feature = "dev-bins")]
+static SMOKE_ENTER_DECISION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "dev-bins")]
+pub(crate) fn smoke_pet_enter_decision() -> Option<bool> {
+    match SMOKE_ENTER_DECISION.load(Ordering::Acquire) {
+        2 => Some(false),
+        3 => Some(true),
+        _ => None,
+    }
 }
 
 pub(crate) fn set_pet_voice_ok(pet: HWND, main: HWND) {
@@ -250,6 +340,7 @@ fn note_remote_menu_at(release: bool, now_ms: u64) {
 }
 
 pub(super) fn clear_menu_suppression() {
+    PET_ENTER_MAKES.lock().unwrap().clear();
     UNIQUE_REMOTE.store(false, Ordering::Release);
     for stamp in &RAW_TV_STAMP {
         stamp.store(0, Ordering::Release);
@@ -438,6 +529,8 @@ struct RemotePresses {
     home: KeyEdge,
     clear: KeyEdge,
     ok_down: bool,
+    focus_ok_down: Option<Instant>,
+    dismiss_on_release: bool,
     ok_released: Option<Instant>,
     expired_clear: bool,
     pending: VecDeque<(RemoteButton, Instant)>,
@@ -488,6 +581,8 @@ impl RemotePresses {
                 discard: false,
             },
             ok_down: false,
+            focus_ok_down: None,
+            dismiss_on_release: false,
             ok_released: None,
             expired_clear: false,
             pending: VecDeque::new(),
@@ -587,9 +682,14 @@ impl RemotePresses {
             if release {
                 if std::mem::take(&mut self.ok_down) && !self.demo_mode {
                     self.ok_released = Some(now);
+                    self.dismiss_on_release = self.focus_ok_down.take()
+                        .is_some_and(|down| now.saturating_duration_since(down) < SHORT_PRESS);
                 }
             } else if !self.visual_held.contains(&key) {
                 self.ok_down = !self.demo_mode;
+                self.focus_ok_down = (self.ok_down && super::native_input::focus_key_mode()
+                    && pet_is_foreground() && !super::buttons::directions::owns_background_remote())
+                    .then_some(now);
             }
         }
         self.visual_edge(key, release);
@@ -681,6 +781,8 @@ impl RemotePresses {
         if self.demo_mode != active {
             self.demo_mode = active;
             self.ok_down = false;
+            self.focus_ok_down = None;
+            self.dismiss_on_release = false;
             self.ok_released = None;
             self.pending.clear();
             self.expired_clear = false;
@@ -886,10 +988,12 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
         header_size,
     ) != header_size
         || header.dwType != RIM_TYPEKEYBOARD
-        || !presses.has_handle(header.hDevice as usize)
     {
-        return; // Leave all other keyboards' input bodies unread.
+        return;
     }
+    let remote = presses.has_handle(header.hDevice as usize);
+    let pet_keyboard = pet_is_foreground() && pet_enter_needs_source();
+    if !remote && !pet_keyboard { return; }
     let mut input = RAWINPUT::default();
     size = size_of::<RAWINPUT>() as u32;
     let got = GetRawInputData(
@@ -904,6 +1008,12 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
     }
     let key = input.data.keyboard;
     let release = key.Flags & RI_KEY_BREAK as u16 != 0;
+    if pet_keyboard && key.VKey == VK_RETURN && !release {
+        remember_pet_enter(GetMessageTime() as u32, remote);
+    }
+    // Only the focused pet compares a keyboard Enter against remote OK.
+    // Other hardware never participates in remote control or key logging.
+    if !remote { return; }
     #[cfg(feature = "tv-probe")]
     if key.VKey == VK_OEM_3 && u32::from(key.MakeCode) != TV_SCAN_CODE {
         eprintln!("TV RAW OEM_3 scan=0x{:x} flags=0x{:x}", key.MakeCode, key.Flags);
@@ -1089,8 +1199,10 @@ impl HomeListener {
             .is_ok_and(|mut monitor| monitor.presses.poll(RemoteButton::Home, Instant::now()))
     }
 
-    pub(super) fn take_ok(&self) -> Option<Instant> {
-        MONITOR.lock().ok()?.presses.ok_released.take()
+    pub(super) fn take_ok(&self) -> Option<(Instant, bool)> {
+        let mut monitor = MONITOR.lock().ok()?;
+        let release = monitor.presses.ok_released.take()?;
+        Some((release, std::mem::take(&mut monitor.presses.dismiss_on_release)))
     }
 
     pub(super) fn poll_clear(&self) -> bool {
@@ -1556,6 +1668,15 @@ mod tests {
         presses.select(unique(2), false, false);
         presses.edge(2, VK_RETURN, true, now);
         assert_eq!(presses.ok_released.take(), None);
+    }
+
+    #[test]
+    fn focused_pet_enter_requires_matching_keyboard_input_and_never_reuses_it() {
+        let mut makes = VecDeque::from([(1000, false), (1100, true), (1110, false)]);
+        assert!(keyboard_enter_at(&mut makes, 1002));
+        assert!(!keyboard_enter_at(&mut makes, 1002), "a consumed keyboard make is not reusable");
+        assert!(!keyboard_enter_at(&mut makes, 1105), "remote and keyboard in the same tick");
+        assert!(!keyboard_enter_at(&mut makes, 1300), "unknown event or stale evidence");
     }
 
     #[test]

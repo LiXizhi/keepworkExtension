@@ -985,10 +985,14 @@ type MainAcknowledgementGate = Arc<Mutex<Option<Arc<AcknowledgementGate>>>>;
 /// Send the key only to the named fixture window's focused WebView2 child. Native
 /// accelerator handling runs before a renderer can observe DOM key events.
 async fn post_webview_key(app: &AppHandle, label: &'static str, key: u16) -> Result<(), String> {
+    post_fixture_key(app, label, key, None).await
+}
+
+async fn post_fixture_key(app: &AppHandle, label: &'static str, key: u16, remote_enter: Option<bool>) -> Result<(), String> {
     use windows_sys::Win32::UI::{
         Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX},
         WindowsAndMessaging::{
-            GetAncestor, GetGUIThreadInfo, PostMessageW, GA_ROOT, GUITHREADINFO, WM_KEYDOWN,
+            GetAncestor, GetForegroundWindow, GetGUIThreadInfo, PostMessageW, GA_ROOT, GUITHREADINFO, WM_KEYDOWN,
             WM_KEYUP,
         },
     };
@@ -1000,7 +1004,7 @@ async fn post_webview_key(app: &AppHandle, label: &'static str, key: u16) -> Res
                 cbSize: size_of::<GUITHREADINFO>() as u32,
                 ..Default::default()
             };
-            if GetGUIThreadInfo(0, &mut info) == 0
+            if GetForegroundWindow() != root || GetGUIThreadInfo(0, &mut info) == 0
                 || info.hwndFocus.is_null()
                 || info.hwndFocus == root
                 || GetAncestor(info.hwndFocus, GA_ROOT) != root
@@ -1009,6 +1013,9 @@ async fn post_webview_key(app: &AppHandle, label: &'static str, key: u16) -> Res
             }
             let scan = MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC_EX);
             let bits = 1 | ((scan & 0xff) << 16) | if scan >> 8 == 0xe0 { 1 << 24 } else { 0 };
+            if let Some(remote) = remote_enter {
+                crate::remote_voice::home_windows::smoke_pet_enter_make(remote);
+            }
             for (message, flags) in [(WM_KEYDOWN, bits), (WM_KEYUP, bits | 0xc000_0000)] {
                 if PostMessageW(info.hwndFocus, message, key as usize, flags as isize) == 0 {
                     return Err(std::io::Error::last_os_error().to_string());
@@ -1018,6 +1025,205 @@ async fn post_webview_key(app: &AppHandle, label: &'static str, key: u16) -> Res
         Ok(())
     })
     .await
+}
+
+fn recorder_single_tap(app: &AppHandle) -> Result<(), String> {
+    let voice = app.state::<Arc<AppCore>>().remote_voice.clone();
+    let generation = voice.active_generation().ok_or("Missing remote voice generation")?;
+    let action = voice.prepare_single_tap(generation).ok_or("Missing pet single-tap action at key down")?;
+    action();
+    Ok(())
+}
+
+async fn open_pet_with_recorder_tap(app: &AppHandle) -> Result<(), String> {
+    recorder_single_tap(app)?;
+    expect_pet(app, "Pet focus regression", "opening tap preserves draft").await?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while evaluate(app, "pet", "!document.getElementById('panel').classList.contains('remote-recording') && !document.getElementById('send').disabled").await? != true {
+        if Instant::now() >= deadline {
+            return Err("Pet draft did not become ready to send after the voice-button tap".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if evaluate(app, "pet", "document.hasFocus() && document.activeElement === document.getElementById('draft')").await? != true {
+        return Err("Focus mode acknowledged a pet draft without keyboard focus".into());
+    }
+    Ok(())
+}
+
+async fn check_pet_keyboard_focus(app: &AppHandle) -> Result<(), String> {
+    use crate::remote_voice::WindowsKeyMode;
+    use windows_sys::Win32::{
+        System::Threading::CREATE_NO_WINDOW,
+        UI::{
+            Input::KeyboardAndMouse::VK_RETURN,
+            WindowsAndMessaging::{
+                GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+                GA_ROOT, GUITHREADINFO,
+            },
+        },
+    };
+
+    collapse_pet_composer(app, "collapsed before the external-editor hold").await?;
+    let initial_draft = evaluate(app, "pet", "document.getElementById('draft').value").await?;
+    // The separate process gives the editor its own input queue, like WPS.
+    // Kill only this fixture on exit, including when an assertion fails.
+    let mut editor = tokio::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-Command",
+            r#"
+            Add-Type -AssemblyName System.Windows.Forms
+            $form = New-Object Windows.Forms.Form
+            $form.Text = 'Remote voice regression editor'
+            $inputBox = New-Object Windows.Forms.TextBox
+            $inputBox.Multiline = $true
+            $inputBox.Dock = 'Fill'
+            $form.Controls.Add($inputBox)
+            $form.Add_Shown({ $form.Activate(); $inputBox.Focus() })
+            [Windows.Forms.Application]::Run($form)
+        "#,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let editor_pid = editor.id().ok_or("Missing external editor process")?;
+    let editor_keyboard_target = || unsafe {
+        let mut pid = 0;
+        let root = GetForegroundWindow();
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetWindowThreadProcessId(root, &mut pid);
+        (pid == editor_pid && GetGUIThreadInfo(0, &mut info) != 0
+            && !info.hwndFocus.is_null() && info.hwndFocus != root
+            && GetAncestor(info.hwndFocus, GA_ROOT) == root)
+            .then_some(info.hwndFocus as usize)
+    };
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let original_editor_control = loop {
+        if let Some(target) = editor_keyboard_target() {
+            break target;
+        }
+        if editor.try_wait().map_err(|e| e.to_string())?.is_some() || Instant::now() >= deadline {
+            return Err("External fixture editor did not become foreground".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let voice = app.state::<Arc<AppCore>>().remote_voice.clone();
+    voice.set_windows_key_mode(WindowsKeyMode::Hook)?;
+    let mut background = bind(app, true, "long-hold-focuses-pet-from-external-editor").await?;
+    background.confirm().await?;
+    let before_transcript = evaluate(app, "pet", r#"(() => {
+        const panel = document.getElementById('panel'), draft = document.getElementById('draft');
+        const bounds = draft.getBoundingClientRect();
+        return {
+            visible: !panel.hidden && bounds.width > 0 && bounds.height > 0,
+            focused: document.hasFocus() && document.activeElement === draft,
+            text: draft.value,
+        };
+    })()"#).await?;
+    if before_transcript != json!({"visible":true, "focused":true, "text":initial_draft}) {
+        return Err(format!("The held voice key must show the pet draft before recognition delivers text: {before_transcript}"));
+    }
+    deliver(
+        app,
+        &mut background,
+        "Pet focus regression",
+        true,
+        "prepare-existing-pet-draft",
+    )
+    .await?;
+    if evaluate(app, "pet", "document.hasFocus() && document.activeElement.id === 'draft'").await? != true {
+        return Err("A long recording hold did not focus the pet draft".into());
+    }
+    drop(background);
+
+    voice.set_windows_key_mode(WindowsKeyMode::Focus)?;
+    ui(app, |app, _| {
+        if !pet_host::dismiss_focused_pet_chat(app) { return Err("Could not return to the fixture editor".into()); }
+        Ok(())
+    }).await?;
+    evaluate(app, "pet", r#"(() => {
+        window.recordingEventsDuringTaps = 0;
+        for (const type of ['recording','end','no-audio','transcribing']) {
+            addEventListener('aichat:remote-voice-' + type, () => ++window.recordingEventsDuringTaps);
+        }
+        addEventListener('aichat:remote-voice-focus', event => {
+            if (event.detail?.press != null) ++window.recordingEventsDuringTaps;
+        });
+        return true;
+    })()"#).await?;
+    for dismiss_with in ["recorder", "ok"] {
+        open_pet_with_recorder_tap(app).await?;
+        if dismiss_with == "recorder" {
+            recorder_single_tap(app)?;
+        } else {
+            // Observe the decision returned to the real DOM handler. Wait for
+            // it before simulating the device's short release and restoring focus.
+            post_fixture_key(app, "pet", VK_RETURN, Some(true)).await?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while crate::remote_voice::home_windows::smoke_pet_enter_decision() != Some(false) {
+                if Instant::now() >= deadline {
+                    return Err("Remote Enter make was not rejected by the pet's native keyboard classifier".into());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            expect_pet(app, "Pet focus regression", "remote make did not send or dismiss").await?;
+            ui(app, |app, _| {
+                if !pet_host::route_windows_pet_ok(app, false, true)? {
+                    return Err("Focused pet declined the remote OK".into());
+                }
+                Ok(())
+            }).await?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let hidden = evaluate(app, "pet", "document.getElementById('panel').hidden").await?;
+            if hidden == true && editor_keyboard_target() == Some(original_editor_control) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("{dismiss_with} did not dismiss chat and restore editor keyboard focus: hidden={hidden}"));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        expect_pet_draft(app, "Pet focus regression", "dismissal retained unsent draft").await?;
+        wait_value(app, "window.__VOICE_SMOKE__.sent ?? []", json!([]), "dismissal did not send").await?;
+    }
+    // Repeat from the foreground AIChat WebView after the editor round trip.
+    present(app, true).await?;
+    evaluate(app, "main", "chatInput.focus(); true").await?;
+    open_pet_with_recorder_tap(app).await?;
+    recorder_single_tap(app)?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let hidden = evaluate(app, "pet", "document.getElementById('panel').hidden").await?;
+        let focused = main_value(app, "document.hasFocus() && document.activeElement === chatInput").await?;
+        if hidden == true && focused == true { break; }
+        if Instant::now() >= deadline {
+            return Err(format!("Second recorder tap did not restore the main composer: hidden={hidden}, focused={focused}"));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    wait_value(app, "window.__VOICE_SMOKE__.sent ?? []", json!([]), "AIChat tap round trip did not submit").await?;
+    open_pet_with_recorder_tap(app).await?;
+    if evaluate(app, "pet", "window.recordingEventsDuringTaps").await? != 0 {
+        return Err("A short recording-button tap flashed the pet recording UI".into());
+    }
+    post_fixture_key(app, "pet", VK_RETURN, Some(false)).await?;
+    wait_value(
+        app,
+        "window.__VOICE_SMOKE__.sent",
+        json!(["Pet focus regression"]),
+        "one Enter submits the pet draft",
+    )
+    .await?;
+    Ok(())
 }
 
 async fn check_pet_refresh_keys(
@@ -1095,12 +1301,10 @@ async fn check_pet_refresh_keys(
 }
 
 async fn exercise_remote_pet(app: &AppHandle) -> Result<(), String> {
-    let before = window_state(app).await?;
     let mut press = bind(app, true, "hidden-main-pet-owner").await?;
     press.confirm().await?;
-    let after = window_state(app).await?;
-    if before["petFocused"] == false && after["petFocused"] == true {
-        return Err(format!("Remote voice activated the pet window: {after}"));
+    if evaluate(app, "pet", "document.hasFocus() && document.activeElement.id === 'draft'").await? != true {
+        return Err("The pet editor did not take keyboard focus on hold".into());
     }
     deliver(
         app,
@@ -1126,10 +1330,6 @@ async fn exercise_remote_pet(app: &AppHandle) -> Result<(), String> {
     )
     .await?;
     drop(press);
-    let after = window_state(app).await?;
-    if before["petFocused"] == false && after["petFocused"] == true {
-        return Err(format!("Remote voice delivery activated the pet window: {after}"));
-    }
     if media(app).await?["requests"] != 0 {
         return Err("Synthetic remote press unexpectedly opened pet media".into());
     }
@@ -1218,6 +1418,91 @@ async fn exercise(
         "real bundled pet ready",
     )
     .await?;
+    if std::env::args().any(|arg| arg == "--pet-keyboard-focus") {
+        check_pet_keyboard_focus(&app).await?;
+        println!("voice-arbitration-smoke: OK (external editor to pet WebView2 keyboard focus)");
+        return Ok(());
+    }
+    let present_voice_reply = std::env::args().any(|arg| arg == "--main-pet-reply");
+    if present_voice_reply || std::env::args().any(|arg| arg == "--hold-auto-send") {
+        collapse_pet_composer(&app, "collapsed before the main composer hold").await?;
+        present(&app, true).await?;
+        evaluate(&app, "main", r#"(() => {
+            window.chatSubmissions = [];
+            const button = document.createElement('button');
+            button.id = 'chatSendBtn';
+            button.type = 'button';
+            button.textContent = '发送';
+            button.onclick = () => window.chatSubmissions.push(chatInput.value);
+            chatInput.after(button);
+            chatInput.focus();
+            return true;
+        })()"#).await?;
+        let mut main = bind(&app, false, "hold-in-active-main").await?;
+        main.confirm().await?;
+        let held_panel = evaluate(&app, "pet", r#"(() => {
+            const panel = document.getElementById('panel'), draft = document.getElementById('draft');
+            const bounds = draft.getBoundingClientRect();
+            return !panel.hidden && bounds.width > 0 && bounds.height > 0 && !document.hasFocus();
+        })()"#).await?;
+        if held_panel != true {
+            return Err("The held voice key must show the pet input before a main-window transcript, while leaving keyboard focus in AIChat".into());
+        }
+        expect_main(&app, "", "foreground-main-keeps-empty-focused-draft-during-hold").await?;
+        deliver(&app, &mut main, "手动发送", true, "main-draft-by-default").await?;
+        drop(main);
+        expect_main(&app, "手动发送", "manual-main-draft").await?;
+        wait_value(&app, "window.chatSubmissions", json!([]), "default-keeps-draft").await?;
+        evaluate(&app, "main", "chatInput.value = ''; chatInput.focus(); true").await?;
+
+        if present_voice_reply {
+            let script = crate::bridge::build_main_window_init_script("win32", "");
+            app.get_webview_window("main").ok_or("Missing main window")?.eval(script)
+                .map_err(|error| error.to_string())?;
+            evaluate(&app, "main", "window.__VOICE_SMOKE__.enableVoicePresentation(); true").await?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while app.state::<Arc<AppCore>>().pet.snapshot()["petReplyPresentationVersion"] != 1 {
+                if Instant::now() >= deadline { return Err("Main page did not negotiate pet presentation".into()); }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if app.state::<Arc<AppCore>>().pet.snapshot()["messages"][0]["text"] != "😀�" {
+                return Err("A clipped emoji prevented the pet from receiving the conversation preview".into());
+            }
+        }
+        app.state::<Arc<AppCore>>().remote_voice.set_auto_send_after_hold(true)?;
+        let mut main = bind(&app, false, "auto-send-active-main").await?;
+        main.confirm().await?;
+        deliver(&app, &mut main, "发送到主窗口", false, "auto-send-main").await?;
+        drop(main);
+        if present_voice_reply {
+            wait_value(&app, "window.__VOICE_SMOKE__.sent", json!(["发送到主窗口"]), "pet-sent-main-draft-once").await?;
+            wait_value(&app, "window.chatSubmissions", json!([]), "main-click-not-replayed").await?;
+            wait_value(&app, "document.hasFocus() && document.activeElement === chatInput", json!(true), "main-kept-focus").await?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while evaluate(&app, "pet", "document.getElementById('handoff-prompt').textContent").await? != "你：发送到主窗口" {
+                if Instant::now() >= deadline { return Err("Missing spoken prompt during thinking".into()); }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            evaluate(&app, "main", "window.__VOICE_SMOKE__.finishVoiceReply(); true").await?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while evaluate(&app, "pet", "document.getElementById('thinking').hidden && document.getElementById('reply').textContent.includes('已回答')").await? != true {
+                if Instant::now() >= deadline { return Err("The pet did not finish the spoken turn".into()); }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            println!("voice-arbitration-smoke: OK (foreground voice hold shows the question and settled pet reply)");
+            return Ok(());
+        }
+        wait_value(&app, "window.chatSubmissions", json!(["发送到主窗口"]), "main-sent-once").await?;
+
+        present(&app, false).await?;
+        let mut pet = bind(&app, true, "auto-send-focused-pet").await?;
+        pet.confirm().await?;
+        deliver(&app, &mut pet, "发送到桌宠", true, "auto-send-pet").await?;
+        drop(pet);
+        wait_value(&app, "window.__VOICE_SMOKE__.sent", json!(["发送到桌宠"]), "pet-sent-once").await?;
+        println!("voice-arbitration-smoke: OK (hold keeps draft by default and auto-sends to its bound editor)");
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--iframe-pet-input") {
         present(&app, true).await?;
         evaluate(&app, "main", "window.__VOICE_SMOKE__.openTool(); true").await?;
@@ -1792,22 +2077,25 @@ pub fn run_voice_arbitration_smoke(
                     .parse()
                     .map_err(|e: url::ParseError| e.to_string())?;
                 let pet_app = handle.clone();
+                let tap_app = handle.clone();
+                setup_core.remote_voice.set_single_tap(move || pet_host::prepare_pet_single_tap(&tap_app));
                 setup_core
                     .remote_voice
                     .set_recording_focus(move || pet_host::focus_pet_for_remote_voice(&pet_app));
                 let composer_app = handle.clone();
-                setup_core.remote_voice.set_composer_focus(move |revision| {
-                    super::remote_voice_host::prepare_main_composer(&composer_app, revision)
+                setup_core.remote_voice.set_composer_focus(move |revision, hold_started| {
+                    super::remote_voice_host::prepare_main_composer(&composer_app, revision, hold_started)
                 });
                 let delivery_app = handle.clone();
                 setup_core
                     .remote_voice
-                    .set_composer_delivery(move |generation, revision, text| {
+                    .set_composer_delivery(move |generation, revision, text, auto_send| {
                         let delivery = super::remote_voice_host::deliver_main_composer(
                             &delivery_app,
                             generation,
                             revision,
                             text,
+                            auto_send,
                         );
                         let gate = delivery_acknowledgement.lock().unwrap().clone();
                         match (delivery, gate) {
@@ -1883,6 +2171,7 @@ pub fn run_voice_arbitration_smoke(
             })
             .invoke_handler(tauri::generate_handler![
                 pet_host::desktop_publish_pet_state,
+                pet_host::desktop_remote_voice_handoff,
                 pet_host::desktop_pet_result,
                 pet_audio_host::desktop_pet_audio,
                 pet_audio_host::desktop_pet_audio_event,

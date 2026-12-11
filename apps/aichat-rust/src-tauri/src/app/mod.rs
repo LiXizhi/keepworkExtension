@@ -12,6 +12,8 @@ mod membership;
 mod native_startup;
 mod pet_approval;
 mod pet_audio_host;
+#[cfg(windows)]
+mod pet_focus_windows;
 #[cfg(target_os = "macos")]
 mod pet_home_overlay;
 mod pet_host;

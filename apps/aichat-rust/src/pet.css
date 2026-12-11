@@ -94,6 +94,7 @@ header { display: flex; align-items: center; justify-content: flex-end; }
 #reply table { display: block; border-collapse: collapse; }
 #reply :is(th, td) { border: 1px solid #bed5c7; padding: 2px 5px; }
 #reply.speech-control { user-select: none; }
+#reply-narration-status { margin-bottom: 4px; color: #36664d; font-size: 12px; }
 #reply:focus-visible { outline: 2px solid #3b875b; }
 #options { display: flex; flex-wrap: wrap; gap: 6px; max-height: 90px; overflow-y: auto; margin-top: 8px; }
 #options:empty { display: none; }

@@ -1167,6 +1167,7 @@ fn handle_record_control(
     gesture: &mut RecordGesture,
     ptt: &mut Ptt,
     recognition: &mut Option<Recognition>,
+    press_tap: &mut Option<super::gestures::SingleTapAction>,
 ) -> Result<Vec<Action>, String> {
     match target {
         VoiceTarget::Desktop => {}
@@ -1177,6 +1178,11 @@ fn handle_record_control(
         VoiceTarget::Bumi(_) | VoiceTarget::ChatAndBumi(_) => {
             // Two short robot commands must never become a desktop double-tap.
             *gesture = RecordGesture::default();
+            if matches!(data, [0x08 | 0x10, ..] | [0x04 | 0x11, _, 2, _, ..]) && data.len() <= 256 {
+                ptt.wait_for_hold(now + super::gestures::HOLD_DELAY);
+            } else if matches!(data.first(), Some(0x00 | 0x13)) && ptt.hold_deadline().is_some() {
+                ptt.cancel_current();
+            }
             return ptt.control(data);
         }
     }
@@ -1191,17 +1197,21 @@ fn handle_record_control(
             }
             Press::Second => {
                 cancel_utterance(ptt, recognition);
-                // Still capture this hold in case it is not a tap.
+                ptt.wait_for_hold(now + super::gestures::HOLD_DELAY);
             }
-            Press::Dictate => dialogue.interrupt(),
+            Press::Dictate => {
+                dialogue.interrupt();
+                gesture.single_tap = press_tap.take();
+                ptt.wait_for_hold(now + super::gestures::HOLD_DELAY);
+            }
             Press::Duplicate => {}
         },
         Edge::Up(Release::Tap) => {
-            // The down edge already interrupted playback. Discard the short
-            // capture, including any ready ASR result, and consume its release.
+            // Discard the temporary firmware packets and consume the release.
+            let was_recognizing = recognition.is_some();
             cancel_utterance(ptt, recognition);
             ptt.control(data)?;
-            return Ok(vec![Action::State("ready")]);
+            return Ok(if was_recognizing { vec![Action::State("ready")] } else { vec![] });
         }
         Edge::Up(Release::Enter) => {
             cancel_utterance(ptt, recognition);
@@ -1210,6 +1220,50 @@ fn handle_record_control(
         _ => {}
     }
     ptt.control(data)
+}
+
+fn start_hold_recognition(
+    service: &RemoteVoice,
+    target: &VoiceTarget,
+    generation: u64,
+    cancel: &watch::Receiver<bool>,
+    speech: &std::sync::Arc<asr::SpeechConnection>,
+) -> Recognition {
+    let mixed = matches!(target, VoiceTarget::ChatAndBumi(_))
+        .then(|| service.prepare_recording_focus(generation));
+    Recognition::start(
+        service,
+        target,
+        mixed,
+        || service.prepare_recording_focus(generation),
+        cancel.clone(),
+        speech.clone(),
+    )
+}
+
+fn begin_confirmed_hold(
+    now: Instant,
+    service: &RemoteVoice,
+    target: &VoiceTarget,
+    generation: u64,
+    ptt: &mut Ptt,
+    recognition: &mut Option<Recognition>,
+    cancel: &watch::Receiver<bool>,
+    speech: &std::sync::Arc<asr::SpeechConnection>,
+) -> Result<(), Failure> {
+    let Some(stream_started) = ptt.confirm_hold(now).map_err(|reason| Failure::temporary(&reason))? else {
+        return Ok(());
+    };
+    let mut job = start_hold_recognition(service, target, generation, cancel, speech);
+    job.stream_started = stream_started;
+    service.update(generation, "preparing-microphone", "", None);
+    while let Some(pcm) = ptt.take_chunk() {
+        if job.enqueue(pcm) {
+            service.update(generation, "recording", "", None);
+        }
+    }
+    *recognition = Some(job);
+    Ok(())
 }
 
 /// Windows ATVV channel operations live in a WinRT session on the system GATT cache.
@@ -1461,7 +1515,7 @@ async fn connection(
     // Subscribe and negotiate. A Windows remote may bring its link up only briefly per
     // key press, so wait for such a window and repeat the handshake at the next one.
     let mut short_links = 0u32;
-    let mut startup_target = None;
+    let mut press_tap = None;
     let mut voice_target = VoiceTarget::Desktop;
     let mut startup_press_bound = false;
     let negotiated = loop {
@@ -1489,7 +1543,7 @@ async fn connection(
             _ = cancelled(&mut stop) => return Ok(()),
             changed = desktop_owner_changed(&mut main_window_changes, || follows_desktop.load(Ordering::Relaxed)) => {
                 if changed.is_err() { return Ok(()); }
-                startup_target.take();
+                press_tap.take();
                 startup_press_bound = false;
                 voice_target = VoiceTarget::Desktop;
                 service.update(generation, "ready", "", None);
@@ -1500,25 +1554,20 @@ async fn connection(
                 startup_press_bound = true;
                 voice_target = service.voice_target_at(at, &voice_source);
                 follows_desktop.store(follows_desktop_focus(&voice_target, None), Ordering::Relaxed);
-                if !matches!(voice_target, VoiceTarget::Blocked) {
-                    service.update(generation, "preparing-microphone", "", None);
-                }
-                if matches!(voice_target, VoiceTarget::ChatAndBumi(_)) ||
-                    (matches!(voice_target, VoiceTarget::Desktop) && !service.dialogue.active()) {
-                    startup_target = Some(service.prepare_recording_focus(generation));
+                if matches!(voice_target, VoiceTarget::Desktop) && !service.dialogue.active() {
+                    press_tap = service.prepare_single_tap(generation);
                 }
             })) => result,
         };
         match negotiation {
             Ok((caps, backlog)) => {
                 timings.negotiate = negotiated.elapsed();
-                break (caps, backlog, notifications, startup_target, voice_target, startup_press_bound, setup_mode);
+                break (caps, backlog, notifications, voice_target, startup_press_bound, setup_mode);
             }
             Err(error) => {
-                if let Some(Ok(Some(owner))) = &startup_target { (owner.notify)(RecordingPhase::NoAudio); }
                 if error.retry && transport.keeps_session_across_link_loss() {
                     // A fresh physical press must re-read the window owner after reconnecting.
-                    startup_target.take();
+                    press_tap.take();
                     startup_press_bound = false;
                     voice_target = VoiceTarget::Desktop;
                     // The link dropped mid-handshake; the next key press brings it back.
@@ -1550,15 +1599,14 @@ async fn connection(
             }
         }
     };
-    let (caps, mut backlog, mut notifications, mut startup_target, mut voice_target, mut startup_press_bound, setup_mode) = negotiated;
+    let (caps, mut backlog, mut notifications, mut voice_target, mut startup_press_bound, setup_mode) = negotiated;
     *LAST_VALIDATED.lock().unwrap() = Some(device_id.clone());
     if let Err(message) = service.arm(generation) {
-        if let Some(Ok(Some(owner))) = &startup_target { (owner.notify)(RecordingPhase::NoAudio); }
         return Err(Failure::permanent(&message));
     }
     // A usable connection retains the normal background reconnection policy.
     *initial_retries = None;
-    service.complete_connection(generation, &voice_source, startup_target.is_none());
+    service.complete_connection(generation, &voice_source, true);
     service.set_diagnostic(generation, report(timings, &device_id.to_string(), &services, &chars, note.as_deref()));
     eprintln!("[remote-voice] ready | {}", timings.line());
     let mut ptt = Ptt::new(caps);
@@ -1585,7 +1633,7 @@ async fn connection(
         let latest_mode = *demo_changes.borrow_and_update();
         if latest_mode != demo_mode {
             demo_mode = latest_mode;
-            let had_target = startup_target.take().is_some();
+            let had_target = press_tap.take().is_some();
             let was_recognizing = recognition.is_some();
             startup_press_bound = false;
             voice_target = VoiceTarget::Desktop;
@@ -1602,13 +1650,15 @@ async fn connection(
         }
         if service.poll_clear(generation) {
             cleared_at = Some(Instant::now());
-            startup_target.take();
+            press_tap.take();
             gesture = RecordGesture::default();
             cancel_utterance(&mut ptt, &mut recognition);
             service.clear(generation);
         }
         let mut stop = cancel.clone();
         let follows_desktop = follows_desktop_focus(&voice_target, recognition.as_ref());
+        let hold_deadline = ptt.hold_deadline();
+        let single_tap_deadline = gesture.single_tap_deadline();
         tokio::select! {
             biased;
             _=cancelled(&mut stop)=>return Ok(()),
@@ -1619,7 +1669,7 @@ async fn connection(
                 // A single physical press may have been prepared during GATT
                 // negotiation. Invalidate its target and binding as well as
                 // the active recognition; the next press must arbitrate again.
-                startup_target.take();
+                press_tap.take();
                 startup_press_bound = false;
                 voice_target = VoiceTarget::Desktop;
                 gesture = RecordGesture::default();
@@ -1653,14 +1703,13 @@ async fn connection(
                         .await
                     }).await;
                     if restored {
-                        service.update(generation, if startup_target.is_some() { "preparing-microphone" } else { "ready" }, "", None);
+                        service.update(generation, "ready", "", None);
                     } else {
                         service.update(generation, "reconnecting", "遥控器已唤醒，正在恢复语音通道；请松开后重新按住语音键。", None);
                     }
                 } else {
                     cancel_utterance(&mut ptt, &mut recognition);
-                    if let Some(Ok(Some(owner))) = &startup_target { (owner.notify)(RecordingPhase::NoAudio); }
-                    startup_target.take();
+                    press_tap.take();
                     startup_press_bound = false;
                     voice_target = VoiceTarget::Desktop;
                     gesture = RecordGesture::default();
@@ -1683,7 +1732,7 @@ async fn connection(
             _=heartbeat.tick()=>{
                 if service.poll_clear(generation) {
                     cleared_at = Some(Instant::now());
-                    startup_target.take();
+                    press_tap.take();
                     gesture = RecordGesture::default();
                     cancel_utterance(&mut ptt,&mut recognition);
                     service.clear(generation);
@@ -1716,6 +1765,11 @@ async fn connection(
             } => {
                 let TimedNotification { packet: notification, at } = received?;
                 let discard_demo = demo_press || service.demo_mode.borrow().blocks(at);
+                // The notification reader timestamps events before they queue. A short
+                // buffered press stays a tap even when processed after the deadline.
+                if !discard_demo && hold_deadline.is_some_and(|deadline| at >= deadline) {
+                    begin_confirmed_hold(at, service, &voice_target, generation, &mut ptt, &mut recognition, cancel, &speech)?;
+                }
                 if notification.uuid == CONTROL {
                     let edge = match notification.value.as_slice() {
                         [0x08 | 0x10, ..] | [0x04 | 0x11, _, 2, _, ..] => Some(true),
@@ -1725,10 +1779,11 @@ async fn connection(
                     if let Some(pressed) = edge {
                         if pressed && !voice_pressed {
                             if !std::mem::take(&mut startup_press_bound) {
-                                startup_target.take();
+                                press_tap = None;
                                 voice_target = if discard_demo { VoiceTarget::Desktop } else { service.voice_target_at(at, &voice_source) };
-                                if matches!(voice_target, VoiceTarget::ChatAndBumi(_)) {
-                                    startup_target = Some(service.prepare_recording_focus(generation));
+                                if matches!(voice_target, VoiceTarget::Desktop)
+                                    && !discard_demo && !service.dialogue.active() {
+                                    press_tap = service.prepare_single_tap(generation);
                                 }
                             }
                             if matches!(voice_target, VoiceTarget::Blocked) {
@@ -1747,7 +1802,7 @@ async fn connection(
                         ptt.discard_buffered_control(&notification.value)
                     } else {
                         handle_record_control(&notification.value, at, &service.dialogue, &voice_target,
-                            &mut gesture, &mut ptt, &mut recognition)
+                            &mut gesture, &mut ptt, &mut recognition, &mut press_tap)
                     }
                 } else if notification.uuid==AUDIO { ptt.audio(&notification.value).map(|_|vec![]) } else { Ok(vec![]) };
                 let actions=match actions {
@@ -1791,48 +1846,20 @@ async fn connection(
                 }
                 for action in actions {
                     match action {
-                        Action::AcknowledgePress(data) => {
+                        Action::AcknowledgePress(data) | Action::OpenMic(data) => {
                             notifications.drain_available(&mut backlog)?;
                             if !backlog.mic_open_obsolete() { write(&transport, &tx, &data, cancel).await?; }
                         }
-                        Action::OpenMic(data)=>{
-                            // MIC_OPEN is the earliest accepted key-down indication. Signal the pet
-                            // before waiting for its GATT response or the first audio packet.
-                            service.update(generation, "preparing-microphone", "", None);
-                            let mut job = Recognition::start(
-                                service, &voice_target, startup_target.take(),
-                                || service.prepare_recording_focus(generation),
-                                cancel.clone(), speech.clone());
-                            notifications.drain_available(&mut backlog)?;
-                            if backlog.mic_open_obsolete() {
-                                recognition = Some(job);
-                                continue;
-                            }
-                            // Poll both immediately. The WebSocket handshake must not delay MIC_OPEN,
-                            // and the GATT write acknowledgement must not delay the handshake.
-                            let mic = write(&transport, &tx, &data, cancel);
-                            tokio::pin!(mic);
-                            tokio::select! {
-                                result = job.work.as_mut() => {
-                                    job.set_result(result);
-                                    let (state, error) = job.live_status("preparing-microphone");
-                                    service.update(generation, state, error, None);
-                                    mic.await?;
-                                }
-                                result = &mut mic => { result?; }
-                            }
-                            recognition = Some(job);
-                        }
                         Action::State(state)=>{
                             if state == "recording" {
-                                if recognition.as_ref().is_some_and(|job| job.stream_started) {
+                                let Some(job) = recognition.as_mut() else {
+                                    ptt.cancel_current();
+                                    continue;
+                                };
+                                if job.stream_started {
                                     // ATVV ignores duplicate stream IDs. A new ID supersedes all earlier work.
-                                    recognition = None;
+                                    *job = start_hold_recognition(service, &voice_target, generation, cancel, &speech);
                                 }
-                                let job = recognition.get_or_insert_with(|| Recognition::start(
-                                    service, &voice_target, startup_target.take(),
-                                    || service.prepare_recording_focus(generation),
-                                    cancel.clone(), speech.clone()));
                                 job.stream_started = true;
                                 let (state, error) = job.live_status("preparing-microphone");
                                 service.update(generation, state, error, None);
@@ -1861,6 +1888,22 @@ async fn connection(
                 }
             },
 
+            _ = async {
+                if let Some(deadline) = hold_deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => begin_confirmed_hold(Instant::now(), service, &voice_target, generation, &mut ptt, &mut recognition, cancel, &speech)?,
+
+            // Process queued, timestamped key edges before confirming a single tap.
+            _ = async {
+                if let Some(deadline) = single_tap_deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => gesture.finish_single_tap(Instant::now()),
         }
         if !gesture.defer_result(Instant::now()) && recognition.as_ref().is_some_and(|job| job.released && job.result.is_some()) {
             let started = Instant::now();
@@ -1895,7 +1938,7 @@ async fn connection(
                     biased;
                     _=cancelled(&mut stop)=>return Ok(()),
                     ready=confirm_composer(
-                        service.prepare_composer(owner.and_then(|target| target.window_revision)),
+                        service.prepare_composer(owner.and_then(|target| target.window_revision), false),
                         service.recording_window(owner),
                     )=>ready,
                 };
@@ -1903,7 +1946,7 @@ async fn connection(
             }
             if service.poll_clear(generation) {
                 cleared_at = Some(Instant::now());
-                startup_target.take();
+                press_tap.take();
                 gesture = RecordGesture::default();
                 cancel_utterance(&mut ptt, &mut recognition);
                 service.clear(generation);

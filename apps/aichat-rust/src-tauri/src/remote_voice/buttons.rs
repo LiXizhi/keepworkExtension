@@ -227,7 +227,7 @@ impl Buttons {
     }
 
     #[cfg(windows)]
-    pub(super) fn take_ok(&self) -> Option<std::time::Instant> {
+    pub(super) fn take_ok(&self) -> Option<(std::time::Instant, bool)> {
         self.listener.lock().ok()?.as_ref()?.take_ok()
     }
 

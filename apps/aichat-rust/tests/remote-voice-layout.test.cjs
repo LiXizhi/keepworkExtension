@@ -128,6 +128,22 @@ test('remote voice actions fit the initial viewport at the native default and mi
   }
 });
 
+test('the Windows auto-send checkbox fits beside the voice-key guide and wraps on narrow windows', browserOptions, async t => {
+  const state = { ...stopped, config: { ...stopped.config, windowsKeyMode: 'focus', autoSendAfterHold: false } };
+  const page = await remoteVoicePage(t, () => state);
+  await page.setViewportSize({ width: 940, height: 740 });
+  await page.goto('https://remote.test/remote-voice.html');
+  const checkbox = page.getByRole('checkbox', { name: '长按录音后直接发送' });
+  await checkbox.waitFor();
+  assert.equal(await checkbox.isChecked(), false);
+  const hintBox = await page.locator('.voice-key-options span').boundingBox();
+  const checkBox = await checkbox.boundingBox();
+  assert.ok(checkBox.x >= hintBox.x + hintBox.width);
+  assert.ok(checkBox.y < hintBox.y + hintBox.height && checkBox.y + checkBox.height > hintBox.y);
+  await page.setViewportSize({ width: 680, height: 520 });
+  assert.ok(await page.locator('.voice-key-options').evaluate(el => el.scrollWidth <= el.clientWidth));
+});
+
 test('diagram demo intercepts mouse and keyboard actions until exit', browserOptions, async t => {
   let state = stopped;
   const actions = [];

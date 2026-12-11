@@ -74,13 +74,17 @@ async fn mixed_press_selects_one_recipient_and_never_retargets_a_draft() {
         capture.lock().unwrap().push(result.unwrap().to_owned());
         Ok(())
     })));
-    let press = |target| {
-        let edits = edits.clone();
+    let deliveries = edits.clone();
+    let focus_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let focus_calls = focus_count.clone();
+    service.set_recording_focus(move || {
+        focus_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let edits = deliveries.clone();
         let (send, ack) = tokio::sync::oneshot::channel();
         send.send(true).unwrap();
         let owner = RecordingFeedback {
             focus: Some(ack),
-            window_revision: Some(service.main_window_voice_state().revision),
+            window_revision: None,
             pet_delivery: Some(Box::new(move |action, text| {
                 assert_eq!(action, "insert");
                 edits.lock().unwrap().push(text.to_owned());
@@ -90,14 +94,24 @@ async fn mixed_press_selects_one_recipient_and_never_retargets_a_draft() {
             })),
             notify: Box::new(|_| {}),
         };
-        Recognition::start(
-            &service,
-            target,
-            Some(Ok(Some(owner))),
-            || panic!("late binding"),
-            receiver.clone(),
-            Arc::new(asr::SpeechConnection::default()),
-        )
+        Ok(Some(owner))
+    });
+    let press = |target: &VoiceTarget| {
+        let mut ptt = Ptt::new(Caps { version: 0x100, frame_size: 120 });
+        let mut gesture = RecordGesture::default();
+        let mut job = None;
+        let now = Instant::now();
+        let before = focus_count.load(std::sync::atomic::Ordering::Relaxed);
+        handle_record_control(&[8], now, &service.dialogue, target, &mut gesture, &mut ptt, &mut job, &mut None).unwrap();
+        let speech = Arc::new(asr::SpeechConnection::default());
+        begin_confirmed_hold(now + Duration::from_millis(299), &service, target, 1,
+            &mut ptt, &mut job, &receiver, &speech).unwrap();
+        assert!(job.is_none());
+        assert_eq!(focus_count.load(std::sync::atomic::Ordering::Relaxed), before);
+        begin_confirmed_hold(now + Duration::from_millis(300), &service, target, 1,
+            &mut ptt, &mut job, &receiver, &speech).unwrap();
+        assert_eq!(focus_count.load(std::sync::atomic::Ordering::Relaxed), before + 1);
+        job.unwrap()
     };
     let weather = Ok("今天深圳的天气多少度？".into());
     assert!(press(&target).finish_mixed(&service, 1, &weather).await);
@@ -217,15 +231,16 @@ async fn mixed_press_inserts_literal_text_in_the_bound_main_composer() {
     let revision = service.main_window_voice_state().revision;
     let edits = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = edits.clone();
-    service.set_composer_delivery(move |_, bound, text| {
+    service.inner.lock().unwrap().snapshot.config.auto_send_after_hold = true;
+    service.set_composer_delivery(move |_, bound, text, auto_send| {
         assert_eq!(bound, Some(revision));
-        recorded.lock().unwrap().push(text.to_owned());
+        recorded.lock().unwrap().push((text.to_owned(), auto_send));
         let (send, ack) = tokio::sync::oneshot::channel();
         send.send(Ok(ComposerDelivery::Inserted)).unwrap();
         Ok(Some(ack))
     });
     let target = VoiceTarget::ChatAndBumi(Some(Arc::new(|_| panic!("dictation reached robot"))));
-    for (ready, text) in [(true, "今天深圳的天气多少度？"), (false, "输入框已切换")]
+    for (ready, text) in [(true, "今天深圳的天气多少度？"), (true, "清除提示词"), (false, "输入框已切换")]
     {
         let (send, ack) = tokio::sync::oneshot::channel();
         send.send(ready).unwrap();
@@ -245,7 +260,7 @@ async fn mixed_press_inserts_literal_text_in_the_bound_main_composer() {
         );
         assert!(job.finish_mixed(&service, 1, &Ok(text.into())).await);
     }
-    assert_eq!(*edits.lock().unwrap(), ["今天深圳的天气多少度？"]);
+    assert_eq!(*edits.lock().unwrap(), [("今天深圳的天气多少度？".into(), cfg!(windows)), ("清除提示词".into(), false)]);
 }
 
 #[tokio::test]
@@ -308,7 +323,7 @@ async fn key_down_opens_one_stream_which_receives_all_pcm_and_finishes_only_on_r
         notify: Box::new(move |phase| {
             ui.lock().unwrap().push(match phase {
                 RecordingPhase::Recording => "record".into(),
-                RecordingPhase::FinalDraft => "final-draft".into(),
+                RecordingPhase::AutoSendDraft => "final-draft".into(),
                 RecordingPhase::NoAudio => "no-audio".into(),
                 RecordingPhase::Preview(text) => text,
                 RecordingPhase::Transcribing => "waiting".into(),

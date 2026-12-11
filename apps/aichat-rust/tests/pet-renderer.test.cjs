@@ -23,7 +23,7 @@ const snapshot = (extra = {}) => ({
   ...extra,
 });
 
-async function renderer(initial = snapshot(), { speech, readiness = () => "" } = {}) {
+async function renderer(initial = snapshot(), { speech, readiness = () => "", windowsNative = false, startupState } = {}) {
   const elements = new Map();
   const documentListeners = new Map();
   const windowListeners = new Map();
@@ -68,6 +68,7 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "" } =
     disconnect() { this.observed.clear(); }
   }
   const document = {
+    hasFocus() { return !this.hidden; },
     hidden: false,
     visibilityState: "visible",
     querySelectorAll: () => [],
@@ -132,7 +133,7 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "" } =
   const api = {
     subscribe(callback) { publish = callback; },
     async action(name, args = {}) {
-      if (name === "state") return current;
+      if (name === "state") return startupState ?? current;
       if (name === "remote-voice-readiness") return { readiness: readiness() };
       if (name === "hit-regions") { regionCalls.push(JSON.parse(JSON.stringify(args))); return { ok: true }; }
       if (name === "pointer-hold") { pointerHolds.push(JSON.parse(JSON.stringify(args))); return { ok: true }; }
@@ -164,10 +165,11 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "" } =
     exports: {},
     require(name) {
       if (name === "@tauri-apps/api/core") return {
-        isTauri: () => false,
+        isTauri: () => windowsNative,
         async invoke(command, args) { nativeCalls.push({ command, args: JSON.parse(JSON.stringify(args)) }); },
       };
       if (name === "./petAudio") return { installPetAudioCapture() {} };
+      if (windowsNative && name === "./petBumiCamera") return { installPetBumiCamera() {} };
       if (name === "markdown-it") return require(name);
       if (!name.startsWith("./")) return {};
       if (!modules.has(name)) {
@@ -183,7 +185,9 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "" } =
     },
     window, setTimeout, clearTimeout, Date, ...speech?.browser,
     document, NodeFilter: { SHOW_TEXT: 4 },
-    performance: { now: () => performance.now() + elapsed },
+    navigator: { userAgent: windowsNative ? "Windows NT 10.0" : "" },
+    HTMLButtonElement: class { static [Symbol.hasInstance](target) { return target?.id === "send"; } },
+    performance: { timeOrigin: performance.timeOrigin, now: () => performance.now() + elapsed },
     ResizeObserver,
     getComputedStyle: element => ({ display: visible(element) ? "block" : "none", visibility: "visible" }),
     requestAnimationFrame(callback) { const id = ++frameId; frames.set(id, callback); return id; },
@@ -726,6 +730,30 @@ test("shared pet speech displays live prose before the final reply and controls 
   assert.equal(pet.element("bubble").hidden, false);
   assert.equal(pet.element("reply").textContent, more);
   assert.deepEqual(system.utterances, [], "shared SDK speech must never be replayed through the system voice");
+});
+
+test("Windows pet waits for keyboard Enter provenance before sending from the draft or toolbar", async () => {
+  for (const id of ["draft", "send"]) {
+    const pet = await renderer(snapshot({ ready: true, expanded: true, draft: "Keep this draft" }), { windowsNative: true });
+    const target = pet.element(id);
+    target.focus();
+    let allowed = false;
+    pet.handle(async name => name === "keyboard-enter" ? { allowed } : {});
+    const enter = () => {
+      let cancelled = false;
+      pet.element("panel").fire("keydown", { target, key: "Enter", isTrusted: true, timeStamp: 125,
+        preventDefault() { cancelled = true; }, stopImmediatePropagation() {} });
+      assert.equal(cancelled, true);
+    };
+    enter();
+    await settle();
+    assert.equal(pet.calls.some(call => call.name === "send"), false);
+    assert.equal(pet.element("draft").value, "Keep this draft");
+    allowed = true;
+    enter();
+    await settle();
+    assert.equal(pet.calls.filter(call => call.name === "send").length, 1);
+  }
 });
 
 test("Windows remote OK pauses a busy narrated reply with the composer closed", async () => {
@@ -1380,20 +1408,201 @@ test("remote OK sends a completed voice draft once without reopening the focused
   ]);
 });
 
-test("fullscreen presentation sends only a confirmed final voice draft into an empty composer", async () => {
-  for (const [draft, final, expected] of [["", true, 1], ["existing", true, 0], ["", false, 0]]) {
+test("hold auto-send submits the confirmed draft once when enabled, including an existing draft", async () => {
+  for (const [draft, enabled, final, expected] of [["", true, true, 1], ["existing", true, true, 1], ["", false, true, 0], ["", true, false, 0]]) {
     const initial = snapshot({ ready: true, expanded: true, draft });
     const pet = await renderer(initial);
     const input = pet.element("draft");
     input.setRangeText = text => { input.value += text; };
-    assert.equal(remoteVoiceFocus(pet, { press: 31, snapshot: initial, background: true }), true);
+    assert.equal(remoteVoiceFocus(pet, { press: 31, snapshot: initial, background: true, autoSendAfterHold: enabled }), true);
     assert.equal(remoteEdit(pet, 31, "insert", "voice transcript"), true);
-    if (final) pet.windowEvent("aichat:remote-voice-presentation-send", { detail: 31 });
+    if (final) pet.windowEvent("aichat:remote-voice-auto-send", { detail: 31 });
     assert.equal(pet.calls.filter(call => call.name === "send").length, 0);
     pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
     pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
     await settle();
     assert.equal(pet.calls.filter(call => call.name === "send").length, expected);
+  }
+});
+
+test("a changed pet draft remains editable after release with auto-send enabled", async () => {
+  for (const when of ["before transcript", "after transcript"]) {
+    const initial = snapshot({ ready: true, expanded: true, draft: "original" });
+    const pet = await renderer(initial);
+    const input = pet.element("draft");
+    input.setRangeText = text => { input.value += text; };
+    assert.equal(remoteVoiceFocus(pet, { press: 32, snapshot: initial, autoSendAfterHold: true }), true);
+    const change = () => { input.value += " edit"; input.fire("input"); };
+    if (when === "before transcript") change();
+    assert.equal(remoteEdit(pet, 32, "insert", " transcript"), true);
+    if (when === "after transcript") change();
+    pet.windowEvent("aichat:remote-voice-auto-send", { detail: 32 });
+    pet.windowEvent("aichat:remote-voice-end", { detail: 32 });
+    await settle();
+    assert.equal(pet.calls.filter(call => call.name === "send").length, 0, when);
+    assert.match(input.value, /edit/);
+  }
+});
+
+for (const source of ["pet", "main"]) {
+  test(`auto-sent ${source} dictation keeps the question through thinking and switches to its own speech`, async () => {
+    const question = "Can you hear me?";
+    const initial = sharedTurn({ expanded: true, draft: source === "main" ? question : "" });
+    const pet = await renderer(initial);
+    let sendCount = 0;
+    pet.handle((name, args) => {
+      if (name === "input") return { ...initial, draft: args.text };
+      if (name === "send") return { ...initial, expanded: false, draft: "", sentRequestId: "pet-turn-" + ++sendCount };
+      return null;
+    });
+    const mainSend = snapshot => {
+      let accepted = false;
+      pet.windowEvent("aichat:remote-voice-main-send", { detail: snapshot, preventDefault() { accepted = true; } });
+      return accepted;
+    };
+    if (source === "pet") {
+      const input = pet.element("draft");
+      input.setRangeText = text => { input.value += text; };
+      assert.equal(remoteVoiceFocus(pet, { press: 31, snapshot: initial, autoSendAfterHold: true }), true);
+      assert.equal(remoteEdit(pet, 31, "insert", question, initial.context), true);
+      pet.windowEvent("aichat:remote-voice-auto-send", { detail: 31 });
+      pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
+    } else {
+      pet.setHidden(true); // Main WebView2 occludes the pet without an explicit hide.
+      assert.equal(mainSend({ ...initial, context: "superseded chat" }), false);
+      assert.equal(mainSend(initial), true);
+      assert.equal(mainSend(initial), false);
+    }
+    await settle();
+    assert.equal(sendCount, 1);
+    const sent = pet.calls.find(call => call.name === "send");
+    assert.equal(sent.args.expectedDraft, question);
+    if (source === "main") assert.equal(sent.args.remoteVoiceHandoff, true);
+    const prompt = pet.element("handoff-prompt");
+    assert.equal(prompt.textContent, "你：" + question);
+    pet.publish({ expanded: false, draft: "", busy: true, petSpeech: sharedSpeech("waiting", "Buffered answer") });
+    assert.equal(prompt.hidden, false);
+    assert.equal(pet.element("reply").hidden, true);
+    assert.equal(pet.element("reply-narration-status").hidden, true);
+    pet.publish({ petSpeech: sharedSpeech("speaking", "Other conversation", "foreign") });
+    assert.equal(prompt.hidden, false);
+    pet.publish({ petSpeech: sharedSpeech("speaking", "Yes, I can.") });
+    if (source === "main") pet.setHidden(false);
+    assert.equal(prompt.hidden, true);
+    assert.equal(pet.element("thinking").hidden, true);
+    assert.equal(pet.element("reply").textContent, "Yes, I can.");
+    assert.match(pet.element("reply").title, /暂停/);
+    assert.equal(pet.element("reply-narration-status").textContent, "正在朗读");
+    pet.publish({ petSpeech: sharedSpeech("paused", "Yes, I can.") });
+    assert.equal(pet.element("reply-narration-status").textContent, "朗读已暂停");
+    pet.publish({ ...finalPetReply("Yes, I can hear you."), petSpeech: sharedSpeech("speaking", "Yes, I can hear you.") });
+    assert.equal(pet.element("send-label").textContent, "发送");
+    assert.equal(pet.element("reply").textContent, "Yes, I can hear you.");
+    const next = { ...initial, draft: "Next question" };
+    pet.publish(next);
+    assert.equal(mainSend(next), true, "a completed reply may still be playing");
+    await settle();
+    assert.equal(sendCount, 2);
+    pet.publish({ ...next, draft: "", busy: false, reply: { requestId: "pet-turn-2", text: "Written answer" },
+      petSpeech: sharedSpeech("unavailable", "", "pet-turn-2") });
+    assert.equal(prompt.hidden, true);
+    assert.equal(pet.element("reply").textContent, "Written answer");
+    assert.equal(pet.element("reply-narration-status").hidden, true);
+  });
+}
+
+test("a late send acknowledgement cannot restore the busy status after the matching final reply", async () => {
+  const initial = sharedTurn({ draft: "Voice question" });
+  const pet = await renderer(initial);
+  let acknowledge;
+  pet.handle(() => new Promise(resolve => { acknowledge = resolve; }));
+  pet.windowEvent("aichat:remote-voice-main-send", { detail: initial, preventDefault() {} });
+  await settle();
+  pet.publish({ ...finalPetReply("Done"), petSpeech: sharedSpeech("ended", "Done") });
+  acknowledge({ ...initial, draft: "", expanded: false, busy: true, sentRequestId: "pet-turn-1" });
+  await settle();
+  assert.equal(pet.element("send-label").textContent, "发送");
+  assert.doesNotMatch(pet.element("status").textContent, /正在回复/);
+  assert.equal(pet.element("reply").textContent, "Done");
+  assert.equal(pet.element("thinking").hidden, true);
+});
+
+test("a delayed startup snapshot cannot mark a published completed conversation busy again", async () => {
+  let release;
+  const startupState = new Promise(resolve => { release = resolve; });
+  const pet = await renderer(snapshot(), { startupState });
+  const done = petTurn({ expanded: false, draft: "", busy: false, reply: { text: "Done" } });
+  pet.publish(done);
+  release({ ...done, busy: true, reply: { thinking: true, text: "" } });
+  await settle();
+  assert.equal(pet.element("send-label").textContent, "发送");
+  assert.doesNotMatch(pet.element("status").textContent, /正在回复/);
+});
+
+test("a confirmed offline hold synchronizes its unchanged draft once when the same conversation becomes ready", async () => {
+  for (const outcome of ["ready", "edited", "host changed", "switched", "hidden", "write failed"]) {
+    const initial = sharedTurn({ expanded: true, draft: "Hello ", ready: false });
+    const pet = await renderer(initial);
+    pet.element("draft").setRangeText = text => { pet.element("draft").value += text; };
+    remoteVoiceFocus(pet, { press: 31, snapshot: initial, autoSendAfterHold: true });
+    remoteEdit(pet, 31, "insert", "again", initial.context);
+    assert.match(pet.element("status").textContent, /连接后点击发送/);
+    pet.windowEvent("aichat:remote-voice-auto-send", { detail: 31 });
+    pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
+    assert.match(pet.element("status").textContent, /口述已保留，重新连接此会话后会自动发送/);
+    assert.doesNotMatch(pet.element("status").textContent, /连接后点击发送/);
+    await settle();
+    const mutations = () => pet.calls.filter(call => ["input", "send"].includes(call.name));
+    assert.deepEqual(mutations(), []);
+    assert.equal(pet.element("draft").value, "Hello again");
+    if (outcome === "edited") pet.input("hand edited");
+    if (outcome === "hidden") pet.windowEvent("aichat:pet-hidden");
+    if (outcome === "edited" || outcome === "hidden") {
+      assert.match(pet.element("status").textContent, /连接后点击发送/);
+      assert.doesNotMatch(pet.element("status").textContent, /后会自动发送/);
+    }
+    if (outcome === "write failed") pet.handle(() => { throw Error("connection lost"); });
+    const ready = { ready: true, attention: "",
+      ...(outcome === "switched" && { context: "session:other", draft: "Other chat" }),
+      ...(outcome === "host changed" && { draft: "edited in AIChat" }) };
+    pet.publish(ready);
+    pet.publish(ready);
+    await settle();
+    pet.publish(ready);
+    await settle();
+    assert.deepEqual(mutations().map(call => call.name),
+      outcome === "ready" ? ["input", "send"] : outcome === "write failed" ? ["input"] : [], outcome);
+    if (outcome === "ready") assert.equal(mutations()[1].args.expectedDraft, "Hello again");
+    if (outcome === "switched") assert.equal(pet.element("draft").value, "Other chat");
+  }
+});
+
+test("reconnect submits previously confirmed text but never replays an uncertain online edit", async () => {
+  for (const acknowledged of [true, false]) {
+    const initial = petTurn({ expanded: true, draft: "" });
+    const pet = await renderer(initial);
+    const question = "Spoken while online";
+    pet.handle((name, args) => {
+      if (name === "input") {
+        if (!acknowledged) throw Error("no acknowledgement");
+        return { ...initial, draft: args.text };
+      }
+      if (name === "send") return { ...initial, expanded: false, draft: "", sentRequestId: "pet-turn-1" };
+      return null;
+    });
+    pet.element("draft").setRangeText = text => { pet.element("draft").value += text; };
+    remoteVoiceFocus(pet, { press: 31, snapshot: initial, autoSendAfterHold: true });
+    remoteEdit(pet, 31, "insert", question, initial.context);
+    await settle();
+    pet.publish({ ready: false, draft: question });
+    pet.windowEvent("aichat:remote-voice-auto-send", { detail: 31 });
+    pet.windowEvent("aichat:remote-voice-end", { detail: 31 });
+    assert.equal(pet.element("status").textContent.includes("后会自动发送"), acknowledged);
+    await settle();
+    pet.publish({ ready: true, draft: question });
+    await settle();
+    assert.deepEqual(pet.calls.filter(c => ["send", "input"].includes(c.name)).map(c => c.name),
+      acknowledged ? ["input", "send"] : ["input"]);
   }
 });
 
@@ -1929,7 +2138,17 @@ test("remote PTT opens and focuses the editable pet draft without changing its t
   }
 });
 
-test("PTT shows the red recording state immediately and clears it synchronously on release", async () => {
+test("a single tap opens the pet draft without entering recording", async () => {
+  const initial = snapshot({ expanded: false, draft: "保留草稿" });
+  const pet = await renderer(initial);
+  assert.equal(remoteVoiceFocus(pet, { snapshot: { ...initial, expanded: true } }), true);
+  assert.equal(pet.focusedId(), "draft");
+  assert.equal(pet.element("panel").classList.contains("remote-recording"), false);
+  assert.equal(pet.element("remote-voice-indicator").hidden, true);
+  assert.equal(pet.element("draft").value, "保留草稿");
+});
+
+test("a confirmed PTT hold shows the recording state and clears it synchronously on release", async () => {
   const pet = await renderer(snapshot({ expanded: false, ready: false, draft: "已有的文字" }));
   const panel = pet.element("panel");
   const status = pet.element("remote-voice-indicator");

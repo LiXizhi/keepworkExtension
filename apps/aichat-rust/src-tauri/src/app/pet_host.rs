@@ -333,6 +333,30 @@ pub(super) fn pet_is_active(pet: &WebviewWindow) -> tauri::Result<bool> {
     }
 }
 
+/// Collapse only the foreground conversation. The draft and pet sprite remain available.
+#[cfg(windows)]
+pub(super) fn dismiss_focused_pet_chat(app: &AppHandle) -> bool {
+    let core = app.state::<Arc<AppCore>>();
+    let Some(pet) = app.get_webview_window("pet") else { return false };
+    let Ok(hwnd) = pet.hwnd() else { return false };
+    let snapshot = core.pet.snapshot();
+    if core.remote_voice.windows_key_mode() != crate::remote_voice::WindowsKeyMode::Focus
+        || snapshot["expanded"] != true
+        || !snapshot["permission"].is_null()
+        || !snapshot["exitPrompt"].is_null()
+        || !snapshot["phoneState"].is_null()
+        || !snapshot["remoteDialogue"].is_null()
+        || core.remote_voice.dialogue.active()
+        || !super::remote_voice_host::window_owns_keyboard(hwnd.0)
+    {
+        return false;
+    }
+    let collapsed = core.pet.set_expanded(false);
+    let _ = app.emit("aichat-desktop:pet-state", &collapsed);
+    super::pet_focus_windows::return_focus(hwnd.0);
+    true
+}
+
 fn pet_back_context_matches(snapshot: &Value, context: &Value) -> bool {
     context.is_string()
         && snapshot["context"] == *context
@@ -401,6 +425,18 @@ pub(super) fn restore_pet_on_remote_key(app: &AppHandle) {
         #[cfg(all(feature = "dev-bins", windows))]
         None,
     );
+}
+
+#[cfg(windows)]
+pub(super) fn route_windows_pet_ok(app: &AppHandle, robot_owned: bool, dismiss: bool) -> Result<bool, String> {
+    if !robot_owned && dismiss {
+        // A release that started as dismiss must not become send after a
+        // focus change or reconnect.
+        return Ok(dismiss_focused_pet_chat(app));
+    }
+    let focus_mode = app.state::<Arc<AppCore>>().remote_voice.windows_key_mode()
+        == crate::remote_voice::WindowsKeyMode::Focus;
+    route_pet_ok(app, robot_owned || focus_mode)
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -522,7 +558,7 @@ fn watch_pet_ok(window: &WebviewWindow) {
 /// Other applications keep the ordinary current-focus dictation behavior.
 #[cfg(not(windows))]
 pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
-    focus_pet_for_remote_voice_on_window_thread(app)
+    focus_pet_for_remote_voice_on_window_thread(app, true)
 }
 
 #[cfg(windows)]
@@ -533,7 +569,7 @@ pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
     let pressed = std::time::Instant::now();
     super::main_window::run_on_window_thread(app, move || {
         if pressed.elapsed() < timeout {
-            let _ = send.send(focus_pet_for_remote_voice_on_window_thread(&handle));
+            let _ = send.send(focus_pet_for_remote_voice_on_window_thread(&handle, true));
         }
     })
     .map_err(|_| "无法打开桌宠输入框。")?;
@@ -542,7 +578,60 @@ pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
         .map_err(|_| "无法打开桌宠输入框。")?
 }
 
-fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarget {
+/// Bind the quiet single-tap toggle to the window and conversation at key-down.
+#[cfg(windows)]
+pub(super) fn prepare_pet_single_tap(app: &AppHandle) -> Option<Box<dyn FnOnce() + Send + Sync>> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use crate::remote_voice::WindowsKeyMode;
+    let core = app.state::<Arc<AppCore>>();
+    let generation = core.remote_voice.active_generation()?;
+    let pressed = std::time::Instant::now();
+    if core.remote_voice.windows_key_mode() != WindowsKeyMode::Focus
+        || !core.settings().pet_visible || core.pet_visibility.temporarily_hidden() {
+        return None;
+    }
+    let foreground = unsafe { GetForegroundWindow() } as usize;
+    let before = core.pet.snapshot();
+    let context = before["context"].clone();
+    let expanded = before["expanded"] == true;
+    let app = app.clone();
+    Some(Box::new(move || {
+        let handle = app.clone();
+        let _ = super::main_window::run_on_window_thread(&app, move || {
+            let core = handle.state::<Arc<AppCore>>();
+            let current = core.pet.snapshot();
+            if !core.remote_voice.input_allowed(generation, pressed)
+                || unsafe { GetForegroundWindow() } as usize != foreground
+                || core.remote_voice.windows_key_mode() != WindowsKeyMode::Focus
+                || current["context"] != context || current["expanded"] != expanded
+                || core.remote_voice.dialogue.active() || !current["phoneState"].is_null()
+                || !current["remoteDialogue"].is_null() {
+                return;
+            }
+            if !dismiss_focused_pet_chat(&handle) {
+                let _ = focus_pet_for_remote_voice_on_window_thread(&handle, false);
+            }
+        });
+    }))
+}
+
+/// Present the editor without moving the keyboard or binding a second dictation target.
+pub(super) fn reveal_pet_editor_for_main_hold(app: &AppHandle) {
+    let core = app.state::<Arc<AppCore>>();
+    if !core.settings().pet_visible || core.pet_visibility.temporarily_hidden()
+        || !app.get_webview_window("pet").is_some_and(|pet| pet_is_active(&pet).unwrap_or(false))
+    {
+        return;
+    }
+    let snap = core.pet.snapshot();
+    if snap["expanded"] == true || !snap["exitPrompt"].is_null() || !snap["permission"].is_null()
+        || !snap["phoneState"].is_null() || !snap["remoteDialogue"].is_null() {
+        return;
+    }
+    let _ = app.emit("aichat-desktop:pet-state", core.pet.set_expanded(true));
+}
+
+fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool) -> RecordingTarget {
     static NEXT_PRESS: AtomicU64 = AtomicU64::new(1);
     const UNAVAILABLE: &str = "无法聚焦桌宠输入框，请打开桌宠聊天后重新录音。";
     let Some(pet) = app.get_webview_window("pet") else {
@@ -553,7 +642,7 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
     }
 
     let core = app.state::<Arc<AppCore>>();
-    if super::main_window::main_window_voice_foreground(app) && core.pet.snapshot()["iframePetInput"] != true {
+    if recording && super::main_window::main_window_voice_foreground(app) && core.pet.snapshot()["iframePetInput"] != true {
         super::main_window::sync_main_window_voice_state(app, &core);
         return Err("主窗口已显示，请重新按住语音键使用对话输入框。".into());
     }
@@ -587,18 +676,27 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
     {
         return Err("桌宠输入框当前不可编辑，请先完成当前操作再录音。".into());
     }
+    let context = snap["context"].clone();
+    let expanded = if snap["expanded"] == true {
+        snap
+    } else {
+        // Opening the panel does not depend on the WebView's keyboard-focus acknowledgement.
+        let expanded = core.pet.set_expanded(true);
+        let _ = app.emit("aichat-desktop:pet-state", &expanded);
+        expanded
+    };
     #[cfg(windows)]
-    let background =
-        core.remote_voice.windows_key_mode() == crate::remote_voice::WindowsKeyMode::Hook;
+    let background = recording && super::main_window::main_window_voice_foreground(app);
     #[cfg(not(windows))]
     let background = false;
     #[cfg(windows)]
+    let pet_hwnd = pet.hwnd().map_err(|_| UNAVAILABLE)?.0 as usize;
+    #[cfg(windows)]
     if !background {
-        unsafe {
-            use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-            SetForegroundWindow(pet.hwnd().map_err(|_| UNAVAILABLE)?.0);
+        super::pet_focus_windows::remember_foreground(pet_hwnd as _);
+        if !super::main_window::activate_remote_window(pet_hwnd as _) {
+            return Err(UNAVAILABLE.into());
         }
-        pet.set_focus().map_err(|_| UNAVAILABLE)?;
         app.get_webview("pet")
             .ok_or(UNAVAILABLE)?
             .set_focus()
@@ -618,32 +716,40 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
                 .map_err(|_| UNAVAILABLE)?;
         }
     }
-    let context = snap["context"].clone();
-    let expanded = if snap["expanded"] == true {
-        snap
-    } else {
-        core.pet.set_expanded(true)
-    };
+    if !recording {
+        // With no recording ID the renderer only opens and focuses the draft.
+        let detail = json!({"snapshot": expanded});
+        pet.eval(format!("if (window === window.top && location.href === {preview_url}) window.dispatchEvent(new CustomEvent('aichat:remote-voice-focus', {{detail:{detail},cancelable:true}}))"))
+            .map_err(|_| UNAVAILABLE)?;
+        return Ok(None);
+    }
     let (reply, focused) = tokio::sync::oneshot::channel();
     let reply = std::sync::Mutex::new(Some(reply));
     let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
-    let focus_detail = json!({"press": press, "snapshot": expanded, "background": background});
+    #[cfg(windows)]
+    let remote_ok_draft = background || core.remote_voice.windows_key_mode() == crate::remote_voice::WindowsKeyMode::Hook;
+    #[cfg(not(windows))]
+    let remote_ok_draft = false;
+    let focus_detail = json!({"press": press, "snapshot": expanded, "background": background, "remoteOkDraft": remote_ok_draft, "autoSendAfterHold": core.remote_voice.auto_send_after_hold()});
+    // Except for main-window iframe dictation, the pet must own the real keyboard.
+    let require_document_focus = cfg!(windows) && !background;
     cancel_pet_speech(app, &core);
     pet.eval_with_callback(
-        format!("window === window.top && location.href === {preview_url} && !window.dispatchEvent(new CustomEvent('aichat:remote-voice-focus', {{detail:{focus_detail}, cancelable:true}}))"),
+        format!("window === window.top && location.href === {preview_url} && (!{require_document_focus} || document.hasFocus()) && !window.dispatchEvent(new CustomEvent('aichat:remote-voice-focus', {{detail:{focus_detail}, cancelable:true}}))"),
         move |result| {
             if let Some(reply) = reply.lock().unwrap().take() {
-                let _ = reply.send(result == "true");
+                let accepted = result == "true";
+                #[cfg(windows)]
+                let accepted = accepted && (background || super::remote_voice_host::window_owns_keyboard(pet_hwnd as _));
+                let _ = reply.send(accepted);
             }
         },
     ).map_err(|_| UNAVAILABLE)?;
-    #[cfg(windows)]
-    let presentation = fullscreen_presentation();
     let target = pet.clone();
     let target_url = preview_url.clone();
     #[cfg(windows)]
     let ok_windows = (
-        pet.hwnd().map_err(|_| UNAVAILABLE)?.0 as usize,
+        pet_hwnd,
         if expanded["iframePetInput"] == true {
             0
         } else {
@@ -662,7 +768,7 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
             let (ack, result) = tokio::sync::oneshot::channel();
             let ack = std::sync::Mutex::new(Some(ack));
             #[cfg(windows)]
-            let arm_ok = action == "insert";
+            let arm_ok = remote_ok_draft && action == "insert";
             target.eval_with_callback(format!(
                 "window === window.top && location.href === {target_url} && !window.dispatchEvent(new CustomEvent('aichat:remote-voice-edit', {{detail:{detail}, cancelable:true}}))"
             ), move |value| {
@@ -681,15 +787,7 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
         })),
         notify: Box::new(move |phase| {
             let event = match phase {
-                RecordingPhase::FinalDraft => {
-                    #[cfg(windows)]
-                    if presentation.is_some() && fullscreen_presentation() == presentation {
-                        let _ = pet.eval(format!(
-                            "if (window === window.top && location.href === {preview_url}) window.dispatchEvent(new CustomEvent('aichat:remote-voice-presentation-send', {{detail:{press}}}));"
-                        ));
-                    }
-                    return;
-                }
+                RecordingPhase::AutoSendDraft => "aichat:remote-voice-auto-send",
                 RecordingPhase::Preview(text) => {
                     // Only the original local pet page can receive the ephemeral caption.
                     let detail =
@@ -707,51 +805,6 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
             ));
         }),
     }))
-}
-
-#[cfg(windows)]
-fn fullscreen_presentation() -> Option<(usize, u32)> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, RECT},
-        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
-        System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
-        UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
-        },
-    };
-    unsafe {
-        let window = GetForegroundWindow();
-        let mut rect = RECT::default();
-        if window.is_null() || IsZoomed(window) != 0 || GetWindowRect(window, &mut rect) == 0 {
-            return None;
-        }
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
-            return None;
-        }
-        let screen = info.rcMonitor;
-        if rect.left != screen.left || rect.top != screen.top ||
-            rect.right != screen.right || rect.bottom != screen.bottom {
-            return None;
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, &mut pid);
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let mut path = [0; 1024];
-        let mut len = path.len() as u32;
-        let found = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
-        CloseHandle(process);
-        if found == 0 {
-            return None;
-        }
-        let path = String::from_utf16_lossy(&path[..len as usize]);
-        let exe = path.rsplit('\\').next()?.to_ascii_lowercase();
-        matches!(exe.as_str(), "wpp.exe" | "powerpnt.exe").then_some((window as usize, pid))
-    }
 }
 
 pub fn ensure_pet_window(app: &AppHandle, core: &Arc<AppCore>, show_now: bool) {
@@ -980,7 +1033,17 @@ fn create_pet_window(
         .build()
     {
         #[cfg(windows)]
-        super::startup::install_remote_accelerator_guard(&builder);
+        {
+            if let Ok(hwnd) = builder.hwnd() {
+                super::pet_focus_windows::observe(hwnd.0);
+            }
+        {
+            super::startup::install_remote_accelerator_guard(&builder);
+            if let Ok(hwnd) = builder.hwnd() {
+                crate::remote_voice::home_windows::set_pet_window(hwnd.0);
+            }
+        }
+        }
         if pet_canvas::sync_pet_canvas(&builder, area).is_ok() {
             core.pet.note_canvas(area);
         }
@@ -994,8 +1057,12 @@ fn create_pet_window(
         builder.on_window_event(move |event| {
             if matches!(event, WindowEvent::Focused(false) | WindowEvent::Destroyed) {
                 controller.set_pointer_hold(false);
+                #[cfg(windows)]
+                crate::remote_voice::home_windows::clear_pet_enter_makes();
             }
             if matches!(event, WindowEvent::Destroyed) {
+                #[cfg(windows)]
+                crate::remote_voice::home_windows::set_pet_window(std::ptr::null_mut());
                 super::bumi::robot_camera::stop_pet(&audio_app);
                 if let Some(identity) = audio.stop(None) {
                     notify_pet_audio_stopped(&audio_app, identity, "宠物窗口已关闭", false);
@@ -1090,6 +1157,35 @@ pub(super) fn desktop_publish_pet_state(
         broadcast_pet_state(&app, &state_mgr);
     }
     Ok(true)
+}
+
+#[tauri::command]
+pub(super) async fn desktop_remote_voice_handoff(
+    app: AppHandle, window: WebviewWindow, state: tauri::State<'_, Arc<AppCore>>,
+    context: String, text: String,
+) -> Result<bool, String> {
+    verify_main_sender(&window, &state)?;
+    let snapshot = state.pet.snapshot();
+    let pet = app.get_webview_window("pet").ok_or("桌宠当前不可用。")?;
+    if !super::main_window::main_window_is_foreground(&window)
+        || !state.settings().pet_visible || state.pet_visibility.temporarily_hidden()
+        || !pet_is_active(&pet).unwrap_or(false) || text.trim().is_empty()
+        || snapshot["context"] != context || snapshot["draft"] != text
+        || snapshot["petReplyPresentationVersion"] != 1 || snapshot["ready"] != true
+        || snapshot["busy"] == true || snapshot["richDraft"] == true || snapshot["dictating"] == true
+    {
+        return Err("桌宠或草稿状态已改变，请检查草稿。".into());
+    }
+    let (ack, result) = tokio::sync::oneshot::channel();
+    let ack = std::sync::Mutex::new(Some(ack));
+    pet.eval_with_callback(format!("!window.dispatchEvent(new CustomEvent('aichat:remote-voice-main-send', {{detail:{snapshot},cancelable:true}}))"), move |value| {
+        if let Some(ack) = ack.lock().unwrap().take() { let _ = ack.send(value == "true"); }
+    }).map_err(|error| error.to_string())?;
+    match tokio::time::timeout(std::time::Duration::from_secs(2), result).await {
+        Ok(Ok(true)) => Ok(true),
+        Ok(Ok(false)) => Err("桌宠正在处理其他操作，请检查草稿。".into()),
+        _ => Err("未收到桌宠确认，请检查会话。".into()),
+    }
 }
 
 #[tauri::command]
@@ -1515,6 +1611,14 @@ pub(super) async fn desktop_pet_action(
     verify_pet_sender(&window, &state)?;
     match name.as_str() {
         "state" => Ok(state.pet.snapshot()),
+        #[cfg(windows)]
+        "keyboard-enter" => {
+            let allow = match args["eventMs"].as_u64() {
+                Some(ms) => crate::remote_voice::home_windows::keyboard_enter_allowed(ms).await,
+                None => false,
+            };
+            Ok(json!({ "allowed": allow }))
+        }
         "remote-voice-ok" => {
             #[cfg(windows)]
             {

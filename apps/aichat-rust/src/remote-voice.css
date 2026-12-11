@@ -15,6 +15,8 @@
   --alert-soft: #fff2ef;
   --alert-border: #f3b5ab;
   --alert-text: #8c2319;
+  --connected-text: #24693f;
+  --connected-soft: #e4f1e9;
   --tooltip-bg: rgba(24, 30, 41, 0.92);
 }
 :root[data-theme="light"] { color-scheme: light; }
@@ -35,6 +37,8 @@
   --alert-soft: #3d2423;
   --alert-border: #87413c;
   --alert-text: #ffc2b8;
+  --connected-text: #a4d9b5;
+  --connected-soft: #253f32;
   --tooltip-bg: rgba(15, 19, 27, 0.95);
 }
 * { box-sizing: border-box; }
@@ -66,6 +70,9 @@ p { margin: 10px 0; }
 .controls li { display: flex; align-items: baseline; gap: 10px; }
 kbd { min-width: 64px; text-align: center; padding: 1px 6px; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; background: var(--surface); font: inherit; font-size: var(--desktop-text-small); font-weight: var(--desktop-weight-heading); }
 .controls span { font-size: var(--desktop-text-small); }
+.voice-key-options { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; }
+.voice-key-options .auto-option { margin: 0; font-size: var(--desktop-text-small); }
+.auto-option[hidden] { display: none; }
 .hint { color: var(--text-muted); font-size: var(--desktop-text-small); overflow-wrap: anywhere; }
 .hint:empty { display: none; }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
@@ -142,6 +149,13 @@ summary { font-weight: var(--desktop-weight-heading); cursor: pointer; color: va
   border-left-color: var(--primary);
 }
 .key-detail-card strong { display: block; margin-bottom: 3px; font-size: 14px; }
+.key-detail-card[data-tone="connected"] {
+  background: var(--connected-soft);
+  color: var(--connected-text);
+  border-color: #74ae88;
+  border-left-color: var(--connected-text);
+}
+.remote-guide-pane[data-connected] :is(.pairing-annotation, .hotspot-pairing) { display: none; }
 .key-detail-card[data-tone="pairing"] { color: var(--alert-text); }
 .key-detail-card[data-tone="primary"] { color: var(--primary-text); }
 .key-detail-card p {
@@ -221,6 +235,11 @@ summary { font-weight: var(--desktop-weight-heading); cursor: pointer; color: va
 }
 .hotspot-voice {
   border-color: rgba(40, 99, 212, 0.45);
+}
+.remote-guide-pane[data-connected]:not([data-demo]) .hotspot-voice.is-active:not(.is-pressed) {
+  border-color: var(--connected-text);
+  background: rgba(49, 145, 81, 0.17);
+  box-shadow: 0 0 0 3px rgba(49, 145, 81, 0.25);
 }
 .remote-guide-pane:not([data-demo]) .hotspot-home:hover,
 .remote-guide-pane:not([data-demo]) .hotspot-menu:hover,
@@ -374,6 +393,8 @@ summary { font-weight: var(--desktop-weight-heading); cursor: pointer; color: va
     --alert-soft: #3d2423;
     --alert-border: #87413c;
     --alert-text: #ffc2b8;
+    --connected-text: #a4d9b5;
+    --connected-soft: #253f32;
     --tooltip-bg: rgba(15, 19, 27, 0.95);
   }
   :root:not([data-theme="light"]) input,

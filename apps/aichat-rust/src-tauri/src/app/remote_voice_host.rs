@@ -132,6 +132,10 @@ fn prepare_main_composer_current(
     }) {
         return Ok(None);
     }
+    let bind = include_str!("remote_voice_hold_composer.js");
+    let auto_send = bound_to_main && core.remote_voice.auto_send_after_hold();
+    let context = core.pet.snapshot()["context"].clone();
+    let prepare = format!("(() => {{ const ready = ({PREPARE_COMPOSER}); ({bind})(ready && {auto_send}, {context}); return ready; }})()");
     let (send, receive) = tokio::sync::oneshot::channel();
     let document = main.clone();
     main.with_webview(move |view| {
@@ -145,7 +149,7 @@ fn prepare_main_composer_current(
             ComposerOwner::Other if bound_to_main => { let _ = send.send(false); return; }
             ComposerOwner::Other => { let _ = send.send(true); return; }
             ComposerOwner::Blocked => { let _ = send.send(false); return; }
-            ComposerOwner::Document => PREPARE_COMPOSER.to_owned(),
+            ComposerOwner::Document => prepare.clone(),
             ComposerOwner::Restored => {
                 tauri::async_runtime::spawn(async move {
                     // Native first-responder changes reach the WebKit content process asynchronously.
@@ -155,7 +159,7 @@ fn prepare_main_composer_current(
                         if !super::main_window::main_window_is_foreground(&document) { let _ = send.send(!bound_to_main); return; }
                         let (reply, state) = tokio::sync::oneshot::channel();
                         let reply = std::sync::Mutex::new(Some(reply));
-                        let script = format!("document.hasFocus() ? ({PREPARE_COMPOSER}) : null");
+                        let script = format!("document.hasFocus() ? ({prepare}) : null");
                         if document.eval_with_callback(script, move |result| {
                             if let Some(reply) = reply.lock().unwrap().take() {
                                 let _ = reply.send(result);
@@ -185,7 +189,7 @@ fn prepare_main_composer_current(
                 return;
             }
             #[cfg(not(target_os = "macos"))]
-            ComposerOwner::CheckDocument => format!("!document.hasFocus() || ({PREPARE_COMPOSER})"),
+            ComposerOwner::CheckDocument => format!("!document.hasFocus() || ({prepare})"),
         };
         if !recording_window_current(&window) {
             let _ = send.send(false);
@@ -203,7 +207,7 @@ fn prepare_main_composer_current(
     Ok(Some(receive))
 }
 
-pub(super) fn prepare_main_composer(app: &AppHandle, window_revision: u64) -> RecordingFocus {
+pub(super) fn prepare_main_composer(app: &AppHandle, window_revision: u64, hold_started: bool) -> RecordingFocus {
     if window_revision == 0 {
         return prepare_main_composer_current(app, false, None);
     }
@@ -211,6 +215,15 @@ pub(super) fn prepare_main_composer(app: &AppHandle, window_revision: u64) -> Re
     let window = voice.main_window_recording_window(window_revision);
     if window.is_none() {
         return Ok(Some(closed_focus_ack()));
+    }
+    if hold_started {
+        let handle = app.clone();
+        let owner = window.clone();
+        let _ = super::main_window::run_on_window_thread(app, move || {
+            if recording_window_current(&owner) && super::main_window::main_window_voice_foreground(&handle) {
+                super::pet_host::reveal_pet_editor_for_main_hold(&handle);
+            }
+        });
     }
     prepare_main_composer_current(app, true, window)
 }
@@ -222,6 +235,7 @@ pub(super) fn deliver_main_composer(
     generation: u64,
     window_revision: Option<u64>,
     text: &str,
+    auto_send: bool,
 ) -> crate::remote_voice::ComposerDeliveryRequest {
     #[cfg(any(target_os = "macos", windows))]
     {
@@ -233,13 +247,14 @@ pub(super) fn deliver_main_composer(
             app,
             text,
             bound_to_main,
+            auto_send,
             Arc::new(move || voice.composer_delivery_allowed(generation, window_revision)),
             window,
         )
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = (generation, text);
+        let _ = (generation, text, auto_send);
         if window_revision.is_some() {
             // A main-window press already focused this composer. An unavailable
             // DOM delivery acknowledgement must not paste into the next window.
@@ -257,7 +272,7 @@ pub(super) fn deliver_main_composer_smoke(
 ) -> crate::remote_voice::ComposerDeliveryRequest {
     // The isolated private-profile smoke has no BLE or cloud session. All UI,
     // origin, modifier, edit and acknowledgement checks remain production code.
-    deliver_main_composer_current(app, text, false, Arc::new(|| true), None)
+    deliver_main_composer_current(app, text, false, false, Arc::new(|| true), None)
 }
 
 #[cfg(target_os = "macos")]
@@ -339,6 +354,7 @@ fn deliver_main_composer_current(
     app: &AppHandle,
     text: &str,
     bound_to_main: bool,
+    auto_send: bool,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     window: Option<RecordingWindow>,
 ) -> crate::remote_voice::ComposerDeliveryRequest {
@@ -379,7 +395,12 @@ fn deliver_main_composer_current(
         std::process::id(),
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     );
-    let request = serde_json::json!({"id":id,"page":url.as_str(),"expires":expires,"text":text});
+    let pet_state = core.pet.snapshot();
+    let present_on_pet = auto_send && bound_to_main && pet_state["petReplyPresentationVersion"] == 1
+        && core.settings().pet_visible && !core.pet_visibility.temporarily_hidden()
+        && app.get_webview_window("pet").is_some_and(|pet| super::pet_host::pet_is_active(&pet).unwrap_or(false));
+    let request = serde_json::json!({"id":id,"page":url.as_str(),"expires":expires,"text":text,
+        "webView2":cfg!(windows), "autoSend":auto_send && bound_to_main, "presentOnPet":present_on_pet, "context":pet_state["context"]});
     let verify = serde_json::json!({"id":id,"page":url.as_str(),"expires":expires});
     let script = format!("({INSERT})({request})");
     let verify_script = format!(
@@ -390,6 +411,7 @@ fn deliver_main_composer_current(
                 const record = window.__keepworkComposerDeliveryV1.get(request.id);
                 if (!record.notified) {{
                     record.notified = true;
+                    if (record.submitHold?.()) return 2;
                     record.editor.dispatchEvent(new Event('aichat:remote-composer-input'));
                 }}
             }}
@@ -464,28 +486,28 @@ fn deliver_main_composer_current(
                     _ => return Err("当前聊天输入框拒绝写入，未重试粘贴。".into()),
                 }
                 // Allow input handlers, microtasks and the next render turn to
-                // publish the draft before a second, strictly read-only check.
+                // publish the draft before verifying it and applying optional submission.
                 tokio::select! {
                     biased;
                     _ = recording_window_changed(&mut window) => return Err(UNKNOWN.into()),
                     _ = tokio::time::sleep(Duration::from_millis(16)) => {},
                 }
-                if evaluate_composer_delivery(
+                let verified = evaluate_composer_delivery(
                     &document,
                     verify_script,
                     started,
                     current.clone(),
                     window.clone(),
                 )
-                .await?
-                    != "1"
-                {
-                    return Err(UNKNOWN.to_owned());
-                }
+                .await?;
                 if !current() || !recording_window_current(&window) {
                     return Err(UNKNOWN.to_owned());
                 }
-                Ok(ComposerDelivery::Inserted)
+                match verified.as_str() {
+                    "1" => Ok(ComposerDelivery::Inserted),
+                    "2" => Ok(ComposerDelivery::Submitted),
+                    _ => Err(UNKNOWN.to_owned()),
+                }
             }
             .await;
             let _ = send.send(outcome);
@@ -514,7 +536,14 @@ fn delivery_document_owned(view: &tauri::webview::PlatformWebview) -> bool {
         if controller.ParentWindow(&mut parent).is_err() {
             return false;
         }
-        let root = GetAncestor(parent.0, GA_ROOT);
+        window_owns_keyboard(GetAncestor(parent.0, GA_ROOT))
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn window_owns_keyboard(root: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
         if root.is_null() || GetForegroundWindow() != root {
             return false;
         }
@@ -871,6 +900,22 @@ pub(super) fn remote_voice_set_auto_start(
         state.membership.access().require()?;
     }
     state.remote_voice.set_auto_start(enabled)
+}
+
+#[tauri::command]
+pub(super) fn remote_voice_set_auto_send_after_hold(
+    window: WebviewWindow,
+    state: tauri::State<'_, Arc<AppCore>>,
+    enabled: bool,
+) -> Result<VoiceSnapshot, String> {
+    verify(&window)?;
+    if enabled {
+        state.membership.access().require()?;
+    }
+    #[cfg(windows)]
+    return state.remote_voice.set_auto_send_after_hold(enabled);
+    #[cfg(not(windows))]
+    Err("此设置仅适用于 Windows。".into())
 }
 
 #[tauri::command]

@@ -427,6 +427,36 @@ fn selected_target_persists_through_preference_changes_restart_and_wake() {
 }
 
 #[test]
+fn hold_auto_send_defaults_off_and_persists_without_interrupting_the_session() {
+    let profile = auto_profile("hold-auto-send");
+    let path = profile.join("remote-voice/config.json");
+    assert!(!VoiceConfig::default().auto_send_after_hold);
+    std::fs::write(&path, r#"{"device":"legacy-device","autoStart":false}"#).unwrap();
+    let voice = RemoteVoice::new(&profile);
+    assert!(!voice.snapshot().config.auto_send_after_hold);
+    let (cancel, stop) = watch::channel(false);
+    {
+        let mut inner = voice.inner.lock().unwrap();
+        inner.snapshot.running = true;
+        inner.snapshot.state = "ready".into();
+        inner.generation = 1;
+        inner.cancel = Some(cancel);
+    }
+    let enabled = voice.set_auto_send_after_hold(true).unwrap();
+    assert!(enabled.running && enabled.config.auto_send_after_hold);
+    assert!(!*stop.borrow());
+    assert_eq!(voice.auto_send_after_hold(), cfg!(windows));
+    let reopened = RemoteVoice::new(&profile);
+    assert!(reopened.snapshot().config.auto_send_after_hold);
+    assert_eq!(reopened.snapshot().config.device, "legacy-device");
+    assert!(!reopened.snapshot().config.auto_start);
+    reopened.set_auto_send_after_hold(false).unwrap();
+    assert!(!RemoteVoice::new(&profile).snapshot().config.auto_send_after_hold);
+    drop((voice, reopened));
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
 fn automatic_start_defaults_true_for_new_and_valid_legacy_configs_but_preserves_explicit_false() {
     assert!(VoiceConfig::default().auto_start);
     for (json, expected) in [
@@ -761,7 +791,7 @@ async fn main_composer_acknowledges_literal_text_without_native_paste_or_holding
     assert_eq!(owner.window_revision, Some(1));
     let edits = Arc::new(Mutex::new(Vec::new()));
     let recorded = edits.clone();
-    voice.set_composer_delivery(move |generation, window_revision, text| {
+    voice.set_composer_delivery(move |generation, window_revision, text, _| {
         assert_eq!(window_revision, Some(1));
         let current = weak.upgrade().unwrap();
         assert!(
@@ -790,7 +820,7 @@ async fn main_composer_acknowledges_literal_text_without_native_paste_or_holding
     for text in ["发送提示词。", "清除提示词"] {
         assert_eq!(
             voice
-                .deliver_composer_text(1, Some(1), text, true)
+                .deliver_composer_text(1, Some(1), text, true, false)
                 .await
                 .unwrap(),
             None
@@ -811,7 +841,7 @@ async fn main_composer_acknowledges_literal_text_without_native_paste_or_holding
 async fn only_an_explicitly_untouched_composer_can_decline_to_native_delivery() {
     for synchronous in [true, false] {
         let (voice, _stop, profile) = active_voice_before_sleep(true);
-        voice.set_composer_delivery(move |_, _, _| {
+        voice.set_composer_delivery(move |_, _, _, _| {
             if synchronous {
                 return Ok(None);
             }
@@ -821,7 +851,7 @@ async fn only_an_explicitly_untouched_composer_can_decline_to_native_delivery() 
         });
         assert_eq!(
             voice
-                .deliver_composer_text(1, None, "literal", true)
+                .deliver_composer_text(1, None, "literal", true, false)
                 .await
                 .unwrap(),
             None
@@ -836,7 +866,7 @@ async fn rejected_dropped_and_timed_out_composer_edits_never_fall_back_or_report
         let (voice, _stop, profile) = active_voice_before_sleep(true);
         let held = Arc::new(Mutex::new(None));
         let pending = held.clone();
-        voice.set_composer_delivery(move |_, _, _| {
+        voice.set_composer_delivery(move |_, _, _, _| {
             if mode == 0 {
                 return Err("主聊天已切换".into());
             }
@@ -872,12 +902,12 @@ async fn cancelling_a_composer_request_preserves_stop_and_never_falls_back() {
     let (voice, _stop, profile) = active_voice_before_sleep(true);
     let pending = Arc::new(Mutex::new(None));
     let slot = pending.clone();
-    voice.set_composer_delivery(move |_, _, _| {
+    voice.set_composer_delivery(move |_, _, _, _| {
         let (send, ack) = tokio::sync::oneshot::channel();
         *slot.lock().unwrap() = Some(send);
         Ok(Some(ack))
     });
-    let edit = voice.deliver_composer_text(1, None, "cancelled", true);
+    let edit = voice.deliver_composer_text(1, None, "cancelled", true, false);
     let cancel = async {
         tokio::task::yield_now().await;
         voice.stop();
@@ -900,10 +930,17 @@ async fn pet_final_edits_use_the_press_owner_including_partial_commands_and_reje
     let (voice, _stop, profile) = active_voice_before_sleep(true);
     let edits = Arc::new(Mutex::new(Vec::new()));
     let recorded = edits.clone();
+    voice.inner.lock().unwrap().snapshot.config.auto_send_after_hold = true;
+    let auto_sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = auto_sends.clone();
     let owner = RecordingFeedback {
         focus: None,
         window_revision: Some(voice.main_window_voice_state().revision),
-        notify: Box::new(|_| {}),
+        notify: Box::new(move |phase| {
+            if matches!(phase, RecordingPhase::AutoSendDraft) {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }),
         pet_delivery: Some(Box::new(move |action, text| {
             recorded
                 .lock()
@@ -938,6 +975,7 @@ async fn pet_final_edits_use_the_press_owner_including_partial_commands_and_reje
         .deliver_recognition(1, Some(&owner), "late", true)
         .await;
     assert_eq!(edits.lock().unwrap().len(), 5);
+    assert_eq!(auto_sends.load(std::sync::atomic::Ordering::Relaxed), usize::from(cfg!(windows)));
     std::fs::remove_dir_all(profile).unwrap();
 }
 
@@ -968,7 +1006,7 @@ fn each_press_rebinds_after_switching_away_from_and_back_to_visible_main() {
     let (voice, _stop, profile) = active_voice_before_sleep(true);
     let targets = Arc::new(Mutex::new(Vec::new()));
     let recorded = targets.clone();
-    voice.set_composer_focus(move |revision| {
+    voice.set_composer_focus(move |revision, _hold_started| {
         recorded.lock().unwrap().push(format!("main:{revision}"));
         let (ready, focus) = tokio::sync::oneshot::channel();
         ready.send(true).unwrap();
@@ -1033,7 +1071,7 @@ async fn assert_window_switch_cancels_late_edit_acknowledgements(visible: bool) 
         let slot = pending.clone();
         let recorded = edits.clone();
         let current_voice = Arc::downgrade(&voice);
-        voice.set_composer_delivery(move |generation, window_revision, text| {
+        voice.set_composer_delivery(move |generation, window_revision, text, _| {
             let current = current_voice.upgrade().unwrap();
             assert!(current.main_window_visible(), "visible={visible}");
             assert!(
@@ -1167,14 +1205,14 @@ async fn switching_from_keepwork_to_other_app_routes_remote_voice_delivery_to_pe
     let pet_edits = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
 
     let focus_log = main_focus_calls.clone();
-    voice.set_composer_focus(move |revision| {
+    voice.set_composer_focus(move |revision, _hold_started| {
         focus_log.lock().unwrap().push(revision);
         let (send, receive) = tokio::sync::oneshot::channel();
         let _ = send.send(true);
         Ok(Some(receive))
     });
     let main_log = main_edits.clone();
-    voice.set_composer_delivery(move |_, _, text| {
+    voice.set_composer_delivery(move |_, _, text, _| {
         main_log.lock().unwrap().push(text.to_string());
         let (send, receive) = tokio::sync::oneshot::channel();
         let _ = send.send(Ok(ComposerDelivery::Inserted));

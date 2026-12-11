@@ -1,4 +1,4 @@
-// One ordinary editor operation. Only a later read-only verification may acknowledge it.
+// One ordinary editor operation. A later verification acknowledges it before an optional bound send.
 ((request) => {
   if (window !== window.top || !document.hasFocus() || location.href !== request.page ||
       Date.now() > request.expires || typeof request.id !== "string" ||
@@ -50,6 +50,8 @@
     Date.now() <= request.expires && document.activeElement === editor && editor.isConnected && editable(editor) &&
     !dialogs().some(dialog => visible(dialog) && !dialog.contains(editor));
   if (!current()) return -1;
+  const hold = request.autoSend ? window.__keepworkRemoteHoldV1 : null;
+  if (hold && !hold.claim(editor, request.context)) return -1;
   const control = editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement;
   const placeholder = !control && editor.childNodes.length === 1 && editor.firstChild.nodeName === 'BR';
   // Match AIChat's text-only value adapter, preserving inline file-reference chips.
@@ -118,9 +120,16 @@
   const trustedInputs = [];
   const ordinaryTypes = new Set(['insertText', 'insertParagraph', 'insertLineBreak', 'insertFromPaste', 'insertHTML']);
   const ordinaryInputs = () => trustedInputs.length > 0 && trustedInputs.every(type => ordinaryTypes.has(type));
-  const observed = event => { if (event.target === editor && event.isTrusted) trustedInputs.push(event.inputType || ''); };
+  let insertingHtml = false;
+  const observed = event => {
+    if (event.target !== editor || !event.isTrusted) return;
+    // WebView2 leaves inputType empty for the synchronous native insertHTML edit.
+    const nativeHtml = request.webView2 && insertingHtml && event instanceof InputEvent && event.inputType === '';
+    trustedInputs.push(nativeHtml ? 'insertHTML' : event.inputType || '');
+  };
   editor.addEventListener('input', observed, true);
   const record = { editor, check: () => current() && ordinaryInputs() && readDom() === expected && readModel() === expected, done: false };
+  if (hold) record.submitHold = () => current() && readDom() === expected && readModel() === expected && hold.submit(request.presentOnPet);
   while (operations.size >= 16) operations.delete(operations.keys().next().value);
   operations.set(request.id, record);
   setTimeout(() => { if (operations.get(request.id) === record) operations.delete(request.id); }, 1200);
@@ -151,8 +160,10 @@
     // Parse only escaped text, retaining literal LF as AIChat's paste handler does.
     const escaped = text.replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
     // A paste edit also avoids macOS typing substitutions such as smart quotes.
+    insertingHtml = true;
     inserted = document.execCommand('insertHTML', false, escaped);
   } finally {
+    insertingHtml = false;
     editor.removeEventListener('input', observed, true);
     if (placeholder && sentinel && current() && editor.childNodes.length === 1 && editor.firstChild === sentinel &&
         sentinel.nodeType === Node.TEXT_NODE && sentinel.data === '\u200b' && editor.value === '') {

@@ -1802,6 +1802,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                 super::screenshot::desktop_get_screenshot_permission,
                 super::screenshot::desktop_set_screenshot_permission,
                 pet_host::desktop_publish_pet_state,
+                pet_host::desktop_remote_voice_handoff,
                 super::pet_approval::desktop_return_to_pet_after_approval,
                 super::pet_approval::desktop_reveal_pet_approval,
                 super::remote_phone_view::desktop_present_pet_camera,

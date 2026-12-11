@@ -151,11 +151,13 @@ test('remote Home round-trip returns from pet mode to main window on both macOS 
     main.indexOf('fn focus_presented_main('),
     main.indexOf('pub(super) fn sync_window_presentation('),
   );
-  assert.match(focus, /AttachThreadInput\(cur_tid, fg_tid, 1\)/);
-  assert.match(focus, /AttachThreadInput\(cur_tid, fg_tid, 0\)/);
-  assert.match(focus, /BringWindowToTop\(hwnd\.0\)/);
-  assert.match(focus, /SetForegroundWindow\(hwnd\.0\)/);
-  assert.match(focus, /SetActiveWindow\(hwnd\.0\)/);
+  const activation = main.slice(main.indexOf('fn activate_remote_window('), main.indexOf('fn focus_presented_main('));
+  assert.match(focus, /activate_remote_window\(hwnd\.0\)/);
+  assert.match(activation, /AttachThreadInput\(current_thread, foreground_thread, 1\)/);
+  assert.match(activation, /AttachThreadInput\(current_thread, foreground_thread, 0\)/);
+  assert.match(activation, /BringWindowToTop\(hwnd\)/);
+  assert.match(activation, /SetForegroundWindow\(hwnd\)/);
+  assert.match(activation, /SetActiveWindow\(hwnd\)/);
   assert.match(focus, /HWND_TOPMOST[\s\S]*HWND_NOTOPMOST/);
-  assert.doesNotMatch(focus, /SendInput/);
+  assert.doesNotMatch(activation + focus, /SendInput/);
 });

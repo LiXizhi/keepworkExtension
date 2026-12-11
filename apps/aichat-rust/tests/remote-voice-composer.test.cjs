@@ -7,6 +7,41 @@ const path = require("node:path");
 const { promisify } = require("node:util");
 const execute = promisify(execFile);
 
+test("a main-chat hold submits its same foreground draft once and respects edits, session changes, and busy state", async () => {
+  const source = await fs.readFile(path.join(__dirname, "../src-tauri/src/app/remote_voice_hold_composer.js"), "utf8");
+  for (const scenario of ["final", "pet accepts", "older page", "edited", "session change", "context mismatch", "blur", "busy", "disabled"]) {
+    const editor = Object.assign(new EventTarget(), { id: "chatInput", value: "draft" });
+    let clicks = 0;
+    const button = { isConnected: true, getClientRects: () => [{}], matches: () => scenario === "busy",
+      closest: () => null, click: () => { clicks++; } };
+    const document = Object.assign(new EventTarget(), { activeElement: editor, hasFocus: () => true,
+      getElementById: id => id === "chatSendBtn" ? button : null });
+    const window = {}; window.top = window;
+    let petRequests = 0;
+    if (scenario === "pet accepts") document.addEventListener("aichat:remote-voice-main-send", event => {
+      assert.equal(event.detail.context, "original");
+      assert.equal(event.detail.text, editor.value);
+      petRequests++;
+      event.preventDefault();
+    });
+    const bind = require("node:vm").runInNewContext(source, {
+      window, document, AbortController, CustomEvent, getComputedStyle: () => ({ visibility: "visible" }),
+    });
+    bind(scenario !== "disabled", "original");
+    const hold = window.__keepworkRemoteHoldV1;
+    if (scenario === "disabled") { assert.equal(hold, undefined); continue; }
+    if (scenario === "edited") { editor.value = "new draft"; editor.dispatchEvent(new Event("input")); }
+    if (scenario === "session change") document.dispatchEvent(new Event("aichat:composer-session-change"));
+    if (scenario === "blur") editor.dispatchEvent(new Event("blur"));
+    const claimed = hold.claim(editor, scenario === "context mismatch" ? "other" : "original");
+    assert.equal(claimed, ["final", "pet accepts", "older page", "busy"].includes(scenario), scenario);
+    assert.equal(hold.submit(["pet accepts", "older page"].includes(scenario)), ["final", "pet accepts", "older page"].includes(scenario), scenario);
+    assert.equal(hold.submit(), false, scenario);
+    assert.equal(clicks, ["final", "older page"].includes(scenario) ? 1 : 0, scenario);
+    assert.equal(petRequests, scenario === "pet accepts" ? 1 : 0);
+  }
+});
+
 // This function runs in the real WebKit document, with no access to the user's
 // clipboard. insertText exercises native editing after the routing decision.
 function checkComposerRoute(prepare) {

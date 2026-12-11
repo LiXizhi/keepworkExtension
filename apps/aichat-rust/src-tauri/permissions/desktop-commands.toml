@@ -21,6 +21,7 @@ commands.allow = [
   "desktop_get_screenshot_permission",
   "desktop_set_screenshot_permission",
   "desktop_publish_pet_state",
+  "desktop_remote_voice_handoff",
   "desktop_pet_result",
   "desktop_pet_audio",
   "desktop_pet_audio_event",
@@ -63,6 +64,7 @@ commands.allow = [
   "remote_voice_stop",
   "remote_voice_begin_input",
   "remote_voice_set_auto_start",
+  "remote_voice_set_auto_send_after_hold",
   "remote_voice_set_windows_key_mode",
   "remote_voice_refresh_devices",
 ]
