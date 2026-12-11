@@ -459,34 +459,96 @@ private struct RemoteHostSettingsSheet: View {
     @ObservedObject var relay: RemoteRelayCoordinator
     @Environment(\.dismiss) private var dismiss
 
+    @StateObject private var discovery = LanDiscoveryIOS()
     @State private var editingID: String?
     @State private var label: String = ""
     @State private var url: String = ""
     @State private var token: String = ""
+    @State private var activePinBadge: String = ""
     @State private var testing = false
     @State private var resultText: String = ""
     @State private var resultIsError = false
+    @State private var pairingMac: LanDiscoveryIOS.DiscoveredMac?
+    @State private var manualPairMac: LanDiscoveryIOS.DiscoveredMac?
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("无需 Tailscale、无需开 Mac 终端：点选附近 Mac，在 Mac 桌面弹窗点一下「允许连接」即可自动直连（SHA-256 证书固定加密）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Image(systemName: discovery.hosts.isEmpty ? "wifi" : "wifi.circle.fill")
+                                .foregroundStyle(.teal)
+                            Text(discovery.statusMessage)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(discovery.hosts.isEmpty ? Color.secondary : Color.teal)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    ForEach(discovery.hosts) { mac in
+                        let existing = relay.store.findByDeviceId(mac.deviceId)
+                        let alreadyPaired = existing != nil && existing?.normalizedPin == mac.certSha256
+                        Button {
+                            if alreadyPaired {
+                                let updated = relay.refreshPairedLanURLIfMatched(mac) ?? existing!
+                                populate(from: updated)
+                                relay.selectHost(updated.id)
+                                Task { await testHost(updated) }
+                            } else {
+                                pairingMac = mac
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: alreadyPaired ? "checkmark.seal.fill" : "macbook")
+                                    .foregroundStyle(.teal)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mac.hostName)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text("\(mac.ip):\(mac.port) · \(alreadyPaired ? "已配对（点此 Wi-Fi 直连）" : "点此一键请求配对")")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(alreadyPaired ? "直连" : "一键配对")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(alreadyPaired ? Color.teal.opacity(0.14) : Color.teal, in: Capsule())
+                                    .foregroundStyle(alreadyPaired ? Color.teal : Color.white)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } header: {
+                    Text("同一 Wi-Fi 附近 Mac（免 Tailscale 自动发现）")
+                }
+
                 if !relay.hosts.isEmpty {
                     Section("已保存的电脑") {
                         ForEach(relay.hosts) { host in
                             HStack {
                                 Button {
-                                    editingID = host.id
-                                    label = host.label
-                                    url = host.baseURLString
-                                    token = relay.store.token(for: host.id)
+                                    populate(from: host)
                                     relay.selectHost(host.id)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text((host.id == relay.activeHost?.id ? "✓ " : "") + host.label)
+                                        let tag = host.isPinnedLan ? "[Wi-Fi直连] " : "[HTTPS] "
+                                        Text((host.id == relay.activeHost?.id ? "✓ " : "") + tag + host.label)
                                             .font(.subheadline.weight(.medium))
                                         Text(host.baseURLString)
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
+                                        if host.isPinnedLan {
+                                            Text("🔒 证书固定 SHA-256: \(host.shortPin)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.teal)
+                                        }
                                     }
                                 }
                                 .buttonStyle(.plain)
@@ -494,7 +556,7 @@ private struct RemoteHostSettingsSheet: View {
                                 Button(role: .destructive) {
                                     relay.removeHost(id: host.id)
                                     if editingID == host.id {
-                                        editingID = nil; label = ""; url = ""; token = ""
+                                        clearForm()
                                     }
                                 } label: {
                                     Image(systemName: "trash")
@@ -502,17 +564,23 @@ private struct RemoteHostSettingsSheet: View {
                             }
                         }
                         Button("+ 新增另一台电脑") {
-                            editingID = nil; label = ""; url = ""; token = ""; resultText = ""
+                            clearForm()
+                            resultText = ""
                         }
                     }
                 }
 
-                Section("Tailscale HTTPS 中继配置") {
+                Section("手动配置 / Tailscale 远程地址（可选）") {
                     TextField("主机名称（例如 MacBook Air）", text: $label)
                     TextField("https://marks-macbook-air-1.tail117efd.ts.net:8443", text: $url)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    if !activePinBadge.isEmpty {
+                        Label("已启用 Wi-Fi 证书固定（SHA-256: \(activePinBadge)）", systemImage: "lock.shield.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.teal)
+                    }
                     SecureField("配对 Token（仅保存在 iOS Keychain）", text: $token)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -535,7 +603,7 @@ private struct RemoteHostSettingsSheet: View {
                     }
                 }
             }
-            .navigationTitle("远程电脑配对")
+            .navigationTitle("远程电脑（Wi-Fi / Tailscale）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -544,12 +612,83 @@ private struct RemoteHostSettingsSheet: View {
             }
             .onAppear {
                 if let active = relay.activeHost {
-                    editingID = active.id
-                    label = active.label
-                    url = active.baseURLString
-                    token = relay.store.token(for: active.id)
+                    populate(from: active)
+                }
+                discovery.start()
+            }
+            .onDisappear {
+                discovery.stop()
+            }
+            .onChange(of: discovery.hosts) { _, found in
+                for mac in found {
+                    _ = relay.refreshPairedLanURLIfMatched(mac)
                 }
             }
+            .sheet(item: $pairingMac) { mac in
+                InteractivePairSheet(
+                    mac: mac,
+                    relay: relay,
+                    onPaired: { saved, hs in
+                        populate(from: saved)
+                        applySuccessResult(host: saved, hs: hs)
+                    },
+                    onSwitchToManualCode: {
+                        pairingMac = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            manualPairMac = mac
+                        }
+                    }
+                )
+            }
+            .sheet(item: $manualPairMac) { mac in
+                SixDigitPairSheet(mac: mac, relay: relay) { saved, hs in
+                    populate(from: saved)
+                    applySuccessResult(host: saved, hs: hs)
+                }
+            }
+        }
+    }
+
+    private func populate(from host: RelayHostProfile) {
+        editingID = host.id
+        label = host.label
+        url = host.baseURLString
+        token = relay.store.token(for: host.id)
+        activePinBadge = host.shortPin
+    }
+
+    private func clearForm() {
+        editingID = nil
+        label = ""
+        url = ""
+        token = ""
+        activePinBadge = ""
+    }
+
+    private func applySuccessResult(host: RelayHostProfile, hs: RelayHandshake) {
+        let backends = hs.availableBackendIDs.map(FeiyuRole.backendDisplayName).joined(separator: "、")
+        let workspaces = hs.workspaces.map(\.name).joined(separator: "、")
+        resultIsError = false
+        resultText = """
+        连接成功 · 主机：\(hs.hostName)\(host.isPinnedLan ? "（Wi-Fi 直连 · 证书固定）" : "（HTTPS）")
+        keepwork-mcp：\(hs.daemonOnline ? "在线 (\(hs.daemonEngine) \(hs.daemonVersion))" : "未运行")
+        可用引擎：\(backends.isEmpty ? "无" : backends)
+        白名单工作区：\(workspaces.isEmpty ? "未配置" : workspaces)
+        灵动岛跨设备摘要流：\(hs.capabilities.liveSummary ? "支持" : "旧版中继（仅本机同步）")
+        """
+    }
+
+    private func testHost(_ host: RelayHostProfile) async {
+        testing = true
+        defer { testing = false }
+        let savedToken = relay.store.token(for: host.id)
+        do {
+            let hs = try await RelayHTTPClient.handshake(host: host, token: savedToken)
+            await relay.refreshHandshake()
+            applySuccessResult(host: host, hs: hs)
+        } catch {
+            resultIsError = true
+            resultText = "连接失败：\(error.localizedDescription)"
         }
     }
 
@@ -558,20 +697,279 @@ private struct RemoteHostSettingsSheet: View {
         defer { testing = false }
         do {
             let hs = try await relay.saveHost(existingID: editingID, label: label, baseURL: url, token: token)
-            editingID = relay.activeHost?.id
-            let backends = hs.availableBackendIDs.map(FeiyuRole.backendDisplayName).joined(separator: "、")
-            let workspaces = hs.workspaces.map(\.name).joined(separator: "、")
-            resultIsError = false
-            resultText = """
-            连接成功 · 主机：\(hs.hostName)
-            keepwork-mcp：\(hs.daemonOnline ? "在线 (\(hs.daemonEngine) \(hs.daemonVersion))" : "未运行")
-            可用引擎：\(backends.isEmpty ? "无" : backends)
-            白名单工作区：\(workspaces.isEmpty ? "未配置" : workspaces)
-            灵动岛跨设备摘要流：\(hs.capabilities.liveSummary ? "支持" : "旧版中继（仅本机同步）")
-            """
+            if let active = relay.activeHost {
+                populate(from: active)
+                applySuccessResult(host: active, hs: hs)
+            }
         } catch {
             resultIsError = true
             resultText = "连接失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+private struct InteractivePairSheet: View {
+    let mac: LanDiscoveryIOS.DiscoveredMac
+    @ObservedObject var relay: RemoteRelayCoordinator
+    let onPaired: (RelayHostProfile, RelayHandshake) -> Void
+    let onSwitchToManualCode: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var verifyCode: String = "••• •••"
+    @State private var statusText: String = "正在向 Mac 发送一键配对请求…"
+    @State private var isError = false
+    @State private var canRetry = false
+    @State private var activeRequestID: String = ""
+    @State private var activeClaimSecret: String = ""
+    @State private var pollTask: Task<Void, Never>?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("局域网地址：\(mac.httpsURLString)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("证书指纹：\(mac.shortPin)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.teal)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(spacing: 6) {
+                    Text("6 位安全核对码")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(verifyCode)
+                        .font(.system(size: 36, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.teal)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 20)
+                .background(Color.teal.opacity(0.1), in: RoundedRectangle(cornerRadius: 16))
+
+                Text(statusText)
+                    .font(.subheadline)
+                    .foregroundStyle(isError ? Color.red : Color.primary)
+                    .multilineTextAlignment(.center)
+
+                if canRetry {
+                    Button("重新发送配对请求") {
+                        startPairingFlow()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
+                }
+
+                Button("改用 6 位码手动配对（备选）") {
+                    cancelAndSwitchManual()
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+                Spacer()
+            }
+            .padding(20)
+            .navigationTitle("一键配对 · \(mac.hostName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        cancelPending()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear { startPairingFlow() }
+            .onDisappear { cancelPending() }
+        }
+    }
+
+    private func startPairingFlow() {
+        cancelPending()
+        verifyCode = "••• •••"
+        statusText = "正在向 \(mac.hostName) 发送一键配对请求…"
+        isError = false
+        canRetry = false
+        let clientName = UIDevice.current.name.isEmpty ? "iPhone" : UIDevice.current.name
+
+        pollTask = Task {
+            do {
+                let req = try await RelayHTTPClient.requestInteractivePairing(
+                    lanURL: mac.httpsURLString,
+                    expectedCertSha256: mac.certSha256,
+                    clientName: clientName
+                )
+                guard !Task.isCancelled else {
+                    await RelayHTTPClient.cancelInteractivePairing(
+                        lanURL: mac.httpsURLString,
+                        expectedCertSha256: mac.certSha256,
+                        requestID: req.requestId,
+                        claimSecret: req.claimSecret
+                    )
+                    return
+                }
+                activeRequestID = req.requestId
+                activeClaimSecret = req.claimSecret
+                verifyCode = req.formattedVerifyCode
+                statusText = "Mac 桌面已弹出授权窗，请核对上方 6 位码并点击「允许连接」（剩余 \(req.expiresInSeconds) 秒）"
+
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(1100))
+                    guard !Task.isCancelled else { return }
+                    let poll = try await RelayHTTPClient.pollInteractivePairing(
+                        lanURL: mac.httpsURLString,
+                        expectedCertSha256: mac.certSha256,
+                        requestID: req.requestId,
+                        claimSecret: req.claimSecret
+                    )
+                    if poll.status == "pending" {
+                        if poll.remainingSeconds > 0 {
+                            statusText = "Mac 桌面已弹出授权窗，请核对上方 6 位码并点击「允许连接」（剩余 \(poll.remainingSeconds) 秒）"
+                        }
+                        continue
+                    }
+                    activeRequestID = ""
+                    activeClaimSecret = ""
+                    if poll.status == "approved", let approved = poll.approved {
+                        statusText = "已获 Mac 授权，正在建立加密连接…"
+                        let hostLabel = approved.hostName.isEmpty ? mac.hostName : approved.hostName
+                        let devID = approved.deviceId.isEmpty ? mac.deviceId : approved.deviceId
+                        let hs = try await relay.savePairedHost(
+                            label: hostLabel,
+                            baseURL: mac.httpsURLString,
+                            token: approved.pairingToken,
+                            certSha256: approved.certSha256,
+                            deviceId: devID,
+                            fallbackURLString: approved.tailscaleURL
+                        )
+                        if let saved = relay.activeHost {
+                            onPaired(saved, hs)
+                        }
+                        dismiss()
+                        return
+                    }
+                    isError = true
+                    canRetry = true
+                    statusText = poll.error.isEmpty ? "Mac 端未通过本次配对请求" : poll.error
+                    return
+                }
+            } catch let relayErr as RelayError {
+                guard !Task.isCancelled else { return }
+                if relayErr.statusCode == 501 || relayErr.code == "INTERACTIVE_PAIR_UNAVAILABLE" {
+                    onSwitchToManualCode()
+                    return
+                }
+                isError = true
+                canRetry = true
+                statusText = "配对失败：\(relayErr.message)"
+            } catch {
+                guard !Task.isCancelled else { return }
+                isError = true
+                canRetry = true
+                statusText = "连接中断：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func cancelPending() {
+        pollTask?.cancel()
+        pollTask = nil
+        let rid = activeRequestID
+        let secret = activeClaimSecret
+        activeRequestID = ""
+        activeClaimSecret = ""
+        if !rid.isEmpty && !secret.isEmpty {
+            let url = mac.httpsURLString
+            let pin = mac.certSha256
+            Task.detached {
+                await RelayHTTPClient.cancelInteractivePairing(lanURL: url, expectedCertSha256: pin, requestID: rid, claimSecret: secret)
+            }
+        }
+    }
+
+    private func cancelAndSwitchManual() {
+        cancelPending()
+        onSwitchToManualCode()
+    }
+}
+
+private struct SixDigitPairSheet: View {
+    let mac: LanDiscoveryIOS.DiscoveredMac
+    @ObservedObject var relay: RemoteRelayCoordinator
+    let onPaired: (RelayHostProfile, RelayHandshake) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var code: String = ""
+    @State private var submitting = false
+    @State private var errorText: String = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("目标 Mac") {
+                    Text(mac.hostName).font(.subheadline.weight(.semibold))
+                    Text(mac.httpsURLString).font(.caption).foregroundStyle(.secondary)
+                    Text("🔒 SHA-256: \(mac.shortPin)").font(.caption.monospaced()).foregroundStyle(.teal)
+                }
+                Section("在 Mac 终端运行 mobile-relay pair 后输入 6 位码") {
+                    TextField("6 位数字配对码", text: $code)
+                        .keyboardType(.numberPad)
+                        .font(.title2.monospacedDigit())
+                    Button {
+                        Task { await claim() }
+                    } label: {
+                        HStack {
+                            Text(submitting ? "正在校验…" : "立即配对并连接")
+                            if submitting { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(submitting || code.filter(\.isNumber).count != 6)
+                }
+                if !errorText.isEmpty {
+                    Section {
+                        Text(errorText).font(.footnote).foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("6 位码配对")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func claim() async {
+        submitting = true
+        errorText = ""
+        defer { submitting = false }
+        let clientName = UIDevice.current.name.isEmpty ? "iPhone" : UIDevice.current.name
+        do {
+            let approved = try await RelayHTTPClient.claimPairing(
+                lanURL: mac.httpsURLString,
+                expectedCertSha256: mac.certSha256,
+                code: code,
+                clientName: clientName
+            )
+            let hostLabel = approved.hostName.isEmpty ? mac.hostName : approved.hostName
+            let devID = approved.deviceId.isEmpty ? mac.deviceId : approved.deviceId
+            let hs = try await relay.savePairedHost(
+                label: hostLabel,
+                baseURL: mac.httpsURLString,
+                token: approved.pairingToken,
+                certSha256: approved.certSha256,
+                deviceId: devID,
+                fallbackURLString: approved.tailscaleURL
+            )
+            if let saved = relay.activeHost {
+                onPaired(saved, hs)
+            }
+            dismiss()
+        } catch {
+            errorText = "配对失败：\(error.localizedDescription)"
         }
     }
 }

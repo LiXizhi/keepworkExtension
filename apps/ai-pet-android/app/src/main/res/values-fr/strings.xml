@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Compagnon IA hors ligne</string>
+    <string name="app_name">白饭军团</string>
     <string name="intro">Compagnon IA · %1$s\nSimulateur de développement hors ligne\nSans compte, micro, service IA ni achats. Créature géométrique originale.</string>
     <string name="language">Langue de l’interface</string>
     <string name="language_failed">Impossible d’enregistrer la langue. Réessayez.</string>
@@ -51,4 +51,8 @@
     <string name="overlay_description">Compagnon flottant de développement. Touchez pour retirer ; faites glisser pour déplacer.</string>
     <string name="work_gallery">Galerie des animations de travail</string>
     <string name="gallery_back">Retour</string>
+    <string name="app_icon_heading">Expression de l’icône</string>
+    <string name="app_icon_apply">Changer l’icône</string>
+    <string name="app_icon_switched">Icône changée en %1$s</string>
+    <string name="app_icon_failed">Impossible de changer l’icône</string>
 </resources>

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">AIペット オフライン開発版</string>
+    <string name="app_name">白饭军团</string>
     <string name="intro">AIペット · %1$s\nオフライン開発シミュレーター\nログイン・マイク・AIサービス・購入なし。独自の幾何学ペット。</string>
     <string name="language">表示言語</string>
     <string name="language_failed">言語を保存できませんでした。再試行してください。</string>
@@ -51,4 +51,8 @@
     <string name="overlay_description">開発ペットのフローティング表示。タップで終了、ドラッグで移動。</string>
     <string name="work_gallery">作業アニメーション集</string>
     <string name="gallery_back">戻る</string>
+    <string name="app_icon_heading">アプリアイコン表情</string>
+    <string name="app_icon_apply">アイコンを切り替える</string>
+    <string name="app_icon_switched">アイコンを「%1$s」に変更しました</string>
+    <string name="app_icon_failed">アイコンを切り替えられませんでした</string>
 </resources>

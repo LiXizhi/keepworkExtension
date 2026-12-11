@@ -5,4 +5,5 @@
     <item name="language_picker" type="id"/><item name="pose_picker" type="id"/>
     <item name="pet_preview" type="id"/><item name="mouth_level" type="id"/>
     <item name="reduce_motion" type="id"/><item name="preview_visible" type="id"/>
+    <item name="app_icon_picker" type="id"/>
 </resources>

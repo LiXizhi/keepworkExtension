@@ -33,6 +33,7 @@ struct CheckFailure: Error, CustomStringConvertible {
         let disk = FileWidgetStorageTests()
         let presentation = PresentationTests()
         let relaySync = RelaySyncTests()
+        let appIcon = AppIconCatalogTests()
         let checks: [(String, () throws -> Void)] = [
             ("six language resources", presentation.resourceCoverage),
             ("persisted preference and widget isolation", presentation.preferenceAndWidgetIsolation),
@@ -64,7 +65,8 @@ struct CheckFailure: Error, CustomStringConvertible {
             ("relay https validation and masking", relaySync.httpsValidationAndTokenMasking),
             ("relay lenient decoding and legacy compat", relaySync.lenientProtocolDecodingAndLegacyCompat),
             ("dynamic island projection privacy and dedup", relaySync.dynamicIslandProjectionPrivacyBudgetAndDeduplication),
-            ("continuous voice policy invariants", relaySync.continuousVoicePolicyInvariants)
+            ("continuous voice policy invariants", relaySync.continuousVoicePolicyInvariants),
+            ("app icon remote schedule and forward compat", appIcon.resolvesScheduleAndIgnoresUnknownFutureIds)
         ]
         var failures: [String] = []
         for (name, run) in checks {

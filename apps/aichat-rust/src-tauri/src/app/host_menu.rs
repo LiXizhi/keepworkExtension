@@ -10,19 +10,19 @@ use super::pet_host::{ensure_pet_window, hide_pet_window};
 use super::platform::open_in_system_browser;
 use super::state::AppCore;
 use super::updates_window::{broadcast_update_status, open_updates_window};
+use crate::app_icon::{self, AppIconPreset, RemoteFetchOutcome};
 use crate::menu::{canonical_host_command, is_allowed_page_command};
 use crate::pet_menu;
 use crate::runtime::MCP_PORT;
 use crate::APP_VERSION;
+use chrono::Utc;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
-use tauri::menu::Submenu;
 use tauri::{
     image::Image,
-    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
     AppHandle, Manager,
 };
@@ -312,6 +312,48 @@ pub(super) fn setup_native_menu_and_tray(
     let sep2 = PredefinedMenuItem::separator(app)?;
     let sep4 = PredefinedMenuItem::separator(app)?;
 
+    let icon_settings = core.settings();
+    let icon_auto_item = CheckMenuItem::with_id(
+        app,
+        "app-icon:auto",
+        "跟随官网定期切换",
+        true,
+        icon_settings.app_icon_mode != "manual",
+        None::<&str>,
+    )?;
+    let icon_sync_item = MenuItem::with_id(
+        app,
+        "app-icon:sync",
+        "立即同步官网表情",
+        true,
+        None::<&str>,
+    )?;
+    let icon_sep = PredefinedMenuItem::separator(app)?;
+    let active_icon_preset =
+        AppIconPreset::from_id(&icon_settings.app_icon_id).unwrap_or(AppIconPreset::Default);
+    let mut preset_items = Vec::with_capacity(AppIconPreset::ALL.len());
+    for preset in AppIconPreset::ALL {
+        preset_items.push(CheckMenuItem::with_id(
+            app,
+            format!("app-icon:preset:{}", preset.id()),
+            preset.label(),
+            true,
+            *preset == active_icon_preset,
+            None::<&str>,
+        )?);
+    }
+    let mut icon_submenu_refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> =
+        vec![&icon_auto_item, &icon_sync_item, &icon_sep];
+    for item in &preset_items {
+        icon_submenu_refs.push(item);
+    }
+    let app_icon_sub = Submenu::with_items(
+        app,
+        "应用图标（大肥鱼表情）",
+        true,
+        &icon_submenu_refs,
+    )?;
+
     let tray_menu = Menu::with_items(
         app,
         &[
@@ -322,6 +364,7 @@ pub(super) fn setup_native_menu_and_tray(
             &sep4,
             &open_folder,
             &toggle_pet,
+            &app_icon_sub,
             &toggle_startup,
             &sep1,
             &mcp_dashboard,
@@ -336,21 +379,22 @@ pub(super) fn setup_native_menu_and_tray(
     #[cfg(target_os = "macos")]
     setup_mac_native_menu(app, core, "zh-CN")?;
 
-    #[cfg(target_os = "windows")]
-    let tray_icon_bytes: &[u8] = include_bytes!("../../icons/titlebar-k.png");
-    #[cfg(not(target_os = "windows"))]
-    let tray_icon_bytes: &[u8] = include_bytes!("../../icons/32x32.png");
-    let icon = Image::from_bytes(tray_icon_bytes)
+    let initial_icon_bytes = active_icon_preset.png_bytes();
+    let icon = Image::from_bytes(initial_icon_bytes)
         .unwrap_or_else(|_| app.default_window_icon().cloned().unwrap());
 
     let core_for_menu = Arc::clone(core);
     let _tray = TrayIconBuilder::with_id("main-tray")
         .icon(icon)
-        .tooltip("KeepWork 第二大脑")
+        .tooltip("白饭军团")
         .menu(&tray_menu)
         .on_menu_event(move |app_handle, event| {
             let id = event.id().as_ref().to_string();
             if id.starts_with(pet_menu::PREFIX) {
+                return;
+            }
+            if let Some(action) = id.strip_prefix(app_icon::MENU_PREFIX) {
+                handle_app_icon_menu(app_handle, &core_for_menu, action);
                 return;
             }
             if id == "tray:open-chat" {
@@ -454,13 +498,13 @@ pub(super) fn setup_mac_native_menu(
 
     let app_sub = Submenu::with_items(
         app,
-        "Keepwork",
+        "白饭军团",
         true,
         &[
             &mac_check_updates,
             &mac_version,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::hide(app, Some(mac_menu_text(language, "隐藏 Keepwork")))?,
+            &PredefinedMenuItem::hide(app, Some(mac_menu_text(language, "隐藏 白饭军团")))?,
             &PredefinedMenuItem::hide_others(app, Some(mac_menu_text(language, "隐藏其他")))?,
             &PredefinedMenuItem::show_all(app, Some(mac_menu_text(language, "全部显示")))?,
             &PredefinedMenuItem::separator(app)?,
@@ -619,11 +663,55 @@ pub(super) fn setup_mac_native_menu(
     Ok(())
 }
 
+fn handle_app_icon_menu(app: &AppHandle, core: &Arc<AppCore>, action: &str) {
+    if let Some(preset_id) = action.strip_prefix("preset:") {
+        if let Some(preset) = AppIconPreset::from_id(preset_id) {
+            core.update_settings(|s| {
+                s.app_icon_mode = "manual".to_string();
+                s.app_icon_id = preset.id().to_string();
+            });
+            app_icon::apply_runtime_icon(app, preset);
+        }
+        return;
+    }
+    if action == "auto" {
+        let next_auto = core.settings().app_icon_mode == "manual";
+        core.update_settings(|s| {
+            s.app_icon_mode = if next_auto {
+                "auto".to_string()
+            } else {
+                "manual".to_string()
+            };
+        });
+        if !next_auto {
+            return;
+        }
+    }
+    if action == "auto" || action == "sync" {
+        let app_clone = app.clone();
+        let core_clone = Arc::clone(core);
+        tauri::async_runtime::spawn(async move {
+            let url = app_icon::effective_remote_config_url();
+            if let Ok(RemoteFetchOutcome::Updated { config, .. }) =
+                app_icon::fetch_remote_config(&url, None, false).await
+            {
+                if let Some(preset) = config.resolve_preset(Utc::now()) {
+                    core_clone.update_settings(|s| {
+                        s.app_icon_mode = "auto".to_string();
+                        s.app_icon_id = preset.id().to_string();
+                    });
+                    app_icon::apply_runtime_icon(&app_clone, preset);
+                }
+            }
+        });
+    }
+}
+
 fn show_host_error(app: &AppHandle, message: &str) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     app.dialog()
         .message(message)
-        .title("Keepwork")
+        .title("白饭军团")
         .kind(MessageDialogKind::Error)
         .blocking_show();
 }

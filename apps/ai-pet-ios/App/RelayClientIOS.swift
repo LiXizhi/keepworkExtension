@@ -1,4 +1,5 @@
 import ActivityKit
+import CryptoKit
 import Foundation
 import Security
 import SwiftUI
@@ -9,6 +10,39 @@ struct RelayHostProfile: Identifiable, Codable, Equatable, Sendable {
     let id: String
     var label: String
     var baseURLString: String
+    var certSha256: String?
+    var deviceId: String?
+    var fallbackURLString: String?
+
+    init(id: String, label: String, baseURLString: String,
+         certSha256: String? = nil, deviceId: String? = nil, fallbackURLString: String? = nil) {
+        self.id = id
+        self.label = label
+        self.baseURLString = baseURLString
+        let cleanPin = RelayURLValidator.normalizeSHA256(certSha256)
+        self.certSha256 = cleanPin.isEmpty ? nil : cleanPin
+        let cleanDev = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.deviceId = cleanDev.isEmpty ? nil : cleanDev
+        if let rawFallback = fallbackURLString, let normalized = RelayURLValidator.normalizeHTTPS(rawFallback) {
+            self.fallbackURLString = normalized.absoluteString
+        } else {
+            self.fallbackURLString = nil
+        }
+    }
+
+    var normalizedPin: String {
+        RelayURLValidator.normalizeSHA256(certSha256)
+    }
+
+    var isPinnedLan: Bool {
+        normalizedPin.count == 64
+    }
+
+    var shortPin: String {
+        let pin = normalizedPin
+        guard pin.count == 64 else { return "" }
+        return "\(pin.prefix(8))…\(pin.suffix(6))"
+    }
 }
 
 struct RelayError: LocalizedError, Sendable {
@@ -102,6 +136,33 @@ final class RelayHostStore {
         guard let normalized = RelayURLValidator.normalizeHTTPS(baseURL) else {
             throw RelayError(message: "请输入合法的 https:// 中继地址（不允许明文 http 或内嵌凭据）", statusCode: 0, code: "INVALID_URL", acceptanceUnknown: false)
         }
+        var preservedPin: String?
+        var preservedDeviceId: String?
+        var preservedFallback: String?
+        if let existingID, !existingID.isEmpty,
+           let existing = loadHosts().first(where: { $0.id == existingID }),
+           existing.baseURLString == normalized.absoluteString {
+            preservedPin = existing.certSha256
+            preservedDeviceId = existing.deviceId
+            preservedFallback = existing.fallbackURLString
+        }
+        return try saveHostWithPin(
+            existingID: existingID,
+            label: label,
+            baseURL: normalized.absoluteString,
+            token: token,
+            certSha256: preservedPin,
+            deviceId: preservedDeviceId,
+            fallbackURLString: preservedFallback
+        )
+    }
+
+    @discardableResult
+    func saveHostWithPin(existingID: String?, label: String, baseURL: String, token: String,
+                         certSha256: String?, deviceId: String?, fallbackURLString: String?) throws -> RelayHostProfile {
+        guard let normalized = RelayURLValidator.normalizeHTTPS(baseURL) else {
+            throw RelayError(message: "请输入合法的 https:// 中继地址（不允许明文 http 或内嵌凭据）", statusCode: 0, code: "INVALID_URL", acceptanceUnknown: false)
+        }
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleanToken.count >= 24 else {
             throw RelayError(message: "配对 Token 长度至少 24 位", statusCode: 0, code: "INVALID_TOKEN", acceptanceUnknown: false)
@@ -111,7 +172,10 @@ final class RelayHostStore {
         let profile = RelayHostProfile(
             id: id,
             label: cleanLabel.isEmpty ? (normalized.host ?? "远程电脑") : cleanLabel,
-            baseURLString: normalized.absoluteString
+            baseURLString: normalized.absoluteString,
+            certSha256: certSha256,
+            deviceId: deviceId,
+            fallbackURLString: fallbackURLString
         )
         var all = loadHosts()
         if let idx = all.firstIndex(where: { $0.id == id }) {
@@ -122,6 +186,55 @@ final class RelayHostStore {
         persistHosts(all, activeID: id)
         RelayKeychain.save(cleanToken, account: id)
         return profile
+    }
+
+    func findByDeviceId(_ deviceId: String) -> RelayHostProfile? {
+        let clean = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return loadHosts().first { $0.deviceId == clean }
+    }
+
+    @discardableResult
+    func savePairedHost(label: String, baseURL: String, token: String,
+                        certSha256: String, deviceId: String, fallbackURLString: String?) throws -> RelayHostProfile {
+        let cleanPin = RelayURLValidator.normalizeSHA256(certSha256)
+        guard !cleanPin.isEmpty else {
+            throw RelayError(message: "缺少合法的 Mac 证书指纹", statusCode: 0, code: "INVALID_CERT_PIN", acceptanceUnknown: false)
+        }
+        let existingID = findByDeviceId(deviceId)?.id
+        return try saveHostWithPin(
+            existingID: existingID,
+            label: label,
+            baseURL: baseURL,
+            token: token,
+            certSha256: cleanPin,
+            deviceId: deviceId,
+            fallbackURLString: fallbackURLString
+        )
+    }
+
+    /// Refreshes a paired Mac's DHCP LAN IP only when both deviceId and pinned certSha256 match.
+    @discardableResult
+    func updateLanURL(deviceId: String, newBaseURL: String, certSha256: String) -> RelayHostProfile? {
+        let cleanDev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPin = RelayURLValidator.normalizeSHA256(certSha256)
+        guard !cleanDev.isEmpty, !cleanPin.isEmpty,
+              let normalized = RelayURLValidator.normalizeHTTPS(newBaseURL) else {
+            return nil
+        }
+        var all = loadHosts()
+        guard let idx = all.firstIndex(where: { $0.deviceId == cleanDev && $0.normalizedPin == cleanPin }) else {
+            return nil
+        }
+        if all[idx].baseURLString == normalized.absoluteString {
+            return all[idx]
+        }
+        var updated = all[idx]
+        updated.baseURLString = normalized.absoluteString
+        all[idx] = updated
+        let currentActive = defaults.string(forKey: activeHostKey) ?? ""
+        persistHosts(all, activeID: currentActive.isEmpty ? updated.id : currentActive)
+        return updated
     }
 
     func removeHost(id: String) {
@@ -217,6 +330,131 @@ private final class RelayNoRedirectDelegate: NSObject, URLSessionTaskDelegate, S
     }
 }
 
+/// Strict leaf-certificate SHA-256 pinning delegate for same-Wi-Fi self-signed LAN TLS.
+/// Validates certificate validity dates + constant-time SHA-256 match and never falls back to TrustAll.
+private final class PinnedLanSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, Sendable {
+    let expectedPin: String
+
+    init(expectedPin: String) {
+        self.expectedPin = RelayURLValidator.normalizeSHA256(expectedPin)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let serverTrust = challenge.protectionSpace.serverTrust,
+              expectedPin.count == 64 else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        guard let chain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
+              let leaf = chain.first else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        // Validate X.509 structure and expiration dates using the leaf as the sole trusted anchor.
+        let basicPolicy = SecPolicyCreateBasicX509()
+        SecTrustSetPolicies(serverTrust, basicPolicy)
+        SecTrustSetAnchorCertificates(serverTrust, [leaf] as CFArray)
+        SecTrustSetAnchorCertificatesOnly(serverTrust, true)
+        var trustError: CFError?
+        guard SecTrustEvaluateWithError(serverTrust, &trustError) else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let derData = SecCertificateCopyData(leaf) as Data
+        let digest = SHA256.hash(data: derData)
+        let actualHex = digest.map { String(format: "%02x", $0) }.joined()
+        guard RelayURLValidator.constantTimeEquals(actualHex, expectedPin) else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: serverTrust))
+    }
+}
+
+private final class PinnedSessionPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var normal: [String: URLSession] = [:]
+    private var streaming: [String: URLSession] = [:]
+
+    func session(for pin: String, isStream: Bool) -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if isStream, let existing = streaming[pin] { return existing }
+        if !isStream, let existing = normal[pin] { return existing }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.timeoutIntervalForRequest = isStream ? 45 : 35
+        cfg.timeoutIntervalForResource = isStream ? 60 * 60 : 300
+        let created = URLSession(configuration: cfg, delegate: PinnedLanSessionDelegate(expectedPin: pin), delegateQueue: nil)
+        if isStream {
+            streaming[pin] = created
+        } else {
+            normal[pin] = created
+        }
+        return created
+    }
+}
+
+struct PairRequestResult: Sendable {
+    let requestId: String
+    let claimSecret: String
+    let verifyCode: String
+    let expiresInSeconds: Int
+    let deviceId: String
+    let hostName: String
+
+    var formattedVerifyCode: String {
+        guard verifyCode.count == 6 else { return verifyCode }
+        return "\(verifyCode.prefix(3)) \(verifyCode.suffix(3))"
+    }
+}
+
+struct PairApprovedResult: Sendable {
+    let deviceId: String
+    let hostName: String
+    let pairingToken: String
+    let certSha256: String
+    let lanURL: String
+    let tailscaleURL: String
+}
+
+struct PairPollResult: Sendable {
+    let status: String
+    let remainingSeconds: Int
+    let error: String
+    let approved: PairApprovedResult?
+}
+
+private struct PairRequestPayload: Decodable {
+    let requestId: String?
+    let claimSecret: String?
+    let verifyCode: String?
+    let expiresInSeconds: Int?
+    let deviceId: String?
+    let hostName: String?
+}
+
+private struct PairOutcomePayload: Decodable {
+    let status: String?
+    let remainingSeconds: Int?
+    let error: String?
+    let ok: Bool?
+    let deviceId: String?
+    let hostName: String?
+    let pairingToken: String?
+    let certSha256: String?
+    let lanUrl: String?
+    let tailscaleUrl: String?
+}
+
 private struct RelayErrorPayload: Decodable {
     let error: String?
     let code: String?
@@ -255,6 +493,145 @@ enum RelayHTTPClient {
         cfg.timeoutIntervalForResource = 60 * 60
         return URLSession(configuration: cfg, delegate: RelayNoRedirectDelegate(), delegateQueue: nil)
     }()
+
+    private static let pinnedPool = PinnedSessionPool()
+
+    private static func urlSession(for host: RelayHostProfile, streaming: Bool) -> URLSession {
+        if host.isPinnedLan {
+            return pinnedPool.session(for: host.normalizedPin, isStream: streaming)
+        }
+        return streaming ? streamSession : session
+    }
+
+    static func requestInteractivePairing(lanURL: String, expectedCertSha256: String,
+                                          clientName: String) async throws -> PairRequestResult {
+        let data = try await postPinnedJSON(
+            lanURL: lanURL,
+            expectedCertSha256: expectedCertSha256,
+            path: "/v1/pair/request",
+            body: ["clientName": clientName]
+        )
+        let parsed = try JSONDecoder().decode(PairRequestPayload.self, from: data)
+        let reqID = (parsed.requestId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = (parsed.claimSecret ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = (parsed.verifyCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reqID.isEmpty, !secret.isEmpty, code.count == 6, code.allSatisfy(\.isNumber) else {
+            throw RelayError(message: "Mac 返回的弹窗配对信息无效", statusCode: 200, code: "INVALID_RESPONSE", acceptanceUnknown: false)
+        }
+        return PairRequestResult(
+            requestId: reqID,
+            claimSecret: secret,
+            verifyCode: code,
+            expiresInSeconds: parsed.expiresInSeconds ?? 60,
+            deviceId: (parsed.deviceId ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            hostName: (parsed.hostName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    static func pollInteractivePairing(lanURL: String, expectedCertSha256: String,
+                                       requestID: String, claimSecret: String) async throws -> PairPollResult {
+        let pin = RelayURLValidator.normalizeSHA256(expectedCertSha256)
+        let data = try await postPinnedJSON(
+            lanURL: lanURL,
+            expectedCertSha256: pin,
+            path: "/v1/pair/poll",
+            body: ["requestId": requestID, "claimSecret": claimSecret]
+        )
+        let parsed = try JSONDecoder().decode(PairOutcomePayload.self, from: data)
+        let status = (parsed.status ?? "pending").trimmingCharacters(in: .whitespacesAndNewlines)
+        if status == "approved" {
+            let approved = try parseApprovedResult(parsed, fallbackLanURL: lanURL, expectedPin: pin)
+            return PairPollResult(status: "approved", remainingSeconds: 0, error: "", approved: approved)
+        }
+        return PairPollResult(
+            status: status,
+            remainingSeconds: parsed.remainingSeconds ?? 0,
+            error: parsed.error ?? "",
+            approved: nil
+        )
+    }
+
+    static func cancelInteractivePairing(lanURL: String, expectedCertSha256: String,
+                                         requestID: String, claimSecret: String) async {
+        guard !requestID.isEmpty, !claimSecret.isEmpty else { return }
+        _ = try? await postPinnedJSON(
+            lanURL: lanURL,
+            expectedCertSha256: expectedCertSha256,
+            path: "/v1/pair/cancel",
+            body: ["requestId": requestID, "claimSecret": claimSecret]
+        )
+    }
+
+    static func claimPairing(lanURL: String, expectedCertSha256: String,
+                             code: String, clientName: String) async throws -> PairApprovedResult {
+        let pin = RelayURLValidator.normalizeSHA256(expectedCertSha256)
+        let cleanCode = code.filter(\.isNumber)
+        guard cleanCode.count == 6 else {
+            throw RelayError(message: "请输入 6 位数字配对码", statusCode: 0, code: "INVALID_PAIRING_CODE", acceptanceUnknown: false)
+        }
+        let data = try await postPinnedJSON(
+            lanURL: lanURL,
+            expectedCertSha256: pin,
+            path: "/v1/pair/claim",
+            body: ["code": cleanCode, "clientName": clientName]
+        )
+        let parsed = try JSONDecoder().decode(PairOutcomePayload.self, from: data)
+        return try parseApprovedResult(parsed, fallbackLanURL: lanURL, expectedPin: pin)
+    }
+
+    private static func parseApprovedResult(_ parsed: PairOutcomePayload, fallbackLanURL: String, expectedPin: String) throws -> PairApprovedResult {
+        let token = (parsed.pairingToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard token.count >= 24 else {
+            throw RelayError(message: "Mac 返回的配对凭证无效", statusCode: 200, code: "INVALID_RESPONSE", acceptanceUnknown: false)
+        }
+        let returnedPin = RelayURLValidator.normalizeSHA256(parsed.certSha256)
+        if !returnedPin.isEmpty && !RelayURLValidator.constantTimeEquals(returnedPin, expectedPin) {
+            throw RelayError(message: "Mac 证书指纹不一致，已中止配对", statusCode: 200, code: "CERT_PIN_MISMATCH", acceptanceUnknown: false)
+        }
+        let finalLan = RelayURLValidator.normalizeHTTPS(parsed.lanUrl ?? "")?.absoluteString ?? fallbackLanURL
+        let tsURL = RelayURLValidator.normalizeHTTPS(parsed.tailscaleUrl ?? "")?.absoluteString ?? ""
+        return PairApprovedResult(
+            deviceId: (parsed.deviceId ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            hostName: (parsed.hostName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            pairingToken: token,
+            certSha256: expectedPin,
+            lanURL: finalLan,
+            tailscaleURL: tsURL
+        )
+    }
+
+    private static func postPinnedJSON(lanURL: String, expectedCertSha256: String,
+                                       path: String, body: [String: Any]) async throws -> Data {
+        guard let base = RelayURLValidator.normalizeHTTPS(lanURL),
+              let fullURL = URL(string: base.absoluteString + path),
+              fullURL.scheme?.lowercased() == "https" else {
+            throw RelayError(message: "仅支持 https:// 局域网地址", statusCode: 0, code: "INVALID_URL", acceptanceUnknown: false)
+        }
+        let pin = RelayURLValidator.normalizeSHA256(expectedCertSha256)
+        guard pin.count == 64 else {
+            throw RelayError(message: "缺少合法的 Mac 证书指纹，拒绝不安全连接", statusCode: 0, code: "INVALID_CERT_PIN", acceptanceUnknown: false)
+        }
+        var req = URLRequest(url: fullURL)
+        req.httpMethod = "POST"
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let client = pinnedPool.session(for: pin, isStream: false)
+        let (data, response) = try await client.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw RelayError(message: "无效响应", statusCode: 0, code: "BAD_RESPONSE", acceptanceUnknown: false)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let errObj = try? JSONDecoder().decode(RelayErrorPayload.self, from: data)
+            throw RelayError(
+                message: errObj?.error ?? "配对失败 HTTP \(http.statusCode)",
+                statusCode: http.statusCode,
+                code: errObj?.code ?? "",
+                acceptanceUnknown: false
+            )
+        }
+        return data
+    }
 
     static func handshake(host: RelayHostProfile, token: String) async throws -> RelayHandshake {
         let data = try await request(host: host, token: token, method: "GET", path: "/v1/handshake?probe=executable", body: nil)
@@ -320,7 +697,7 @@ enum RelayHTTPClient {
         while !Task.isCancelled {
             do {
                 let req = try buildRequest(host: host, token: token, method: "GET", path: "/v1/sessions/\(encodedID)/events", body: nil, acceptNDJSON: true)
-                let (bytes, response) = try await streamSession.bytes(for: req)
+                let (bytes, response) = try await urlSession(for: host, streaming: true).bytes(for: req)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 if !(200..<300).contains(http.statusCode) {
                     await onError("状态流 HTTP \(http.statusCode)")
@@ -362,7 +739,7 @@ enum RelayHTTPClient {
         while !Task.isCancelled {
             do {
                 let req = try buildRequest(host: host, token: token, method: "GET", path: "/v1/live-summary/events", body: nil, acceptNDJSON: true)
-                let (bytes, response) = try await streamSession.bytes(for: req)
+                let (bytes, response) = try await urlSession(for: host, streaming: true).bytes(for: req)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 if http.statusCode == 404 {
                     // Graceful cross-version downgrade when talking to a Phase 1 relay (v0.1.0).
@@ -422,7 +799,7 @@ enum RelayHTTPClient {
     private static func request(host: RelayHostProfile, token: String, method: String,
                                 path: String, body: [String: Any]?) async throws -> Data {
         let req = try buildRequest(host: host, token: token, method: method, path: path, body: body)
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await urlSession(for: host, streaming: false).data(for: req)
         guard let http = response as? HTTPURLResponse else {
             throw RelayError(message: "无效响应", statusCode: 0, code: "BAD_RESPONSE", acceptanceUnknown: false)
         }
@@ -590,6 +967,35 @@ final class RemoteRelayCoordinator: ObservableObject {
         let hs = try await RelayHTTPClient.handshake(host: profile, token: token)
         applyHandshake(hs)
         return hs
+    }
+
+    func savePairedHost(label: String, baseURL: String, token: String,
+                        certSha256: String, deviceId: String, fallbackURLString: String?) async throws -> RelayHandshake {
+        let profile = try store.savePairedHost(
+            label: label,
+            baseURL: baseURL,
+            token: token,
+            certSha256: certSha256,
+            deviceId: deviceId,
+            fallbackURLString: fallbackURLString
+        )
+        hosts = store.loadHosts()
+        activeHost = profile
+        let hs = try await RelayHTTPClient.handshake(host: profile, token: token)
+        applyHandshake(hs)
+        return hs
+    }
+
+    @discardableResult
+    func refreshPairedLanURLIfMatched(_ mac: LanDiscoveryIOS.DiscoveredMac) -> RelayHostProfile? {
+        guard let updated = store.updateLanURL(deviceId: mac.deviceId, newBaseURL: mac.httpsURLString, certSha256: mac.certSha256) else {
+            return nil
+        }
+        hosts = store.loadHosts()
+        if activeHost?.id == updated.id {
+            activeHost = updated
+        }
+        return updated
     }
 
     func removeHost(id: String) {
@@ -760,7 +1166,7 @@ final class RemoteRelayCoordinator: ObservableObject {
                 liveActivityEnabled = false
                 store.islandSyncEnabled = false
                 liveActivityActive = false
-                liveActivityNote = "系统「实时活动」未开启，请在 iOS 设置 → KeepWork Extension 中允许。"
+                liveActivityNote = "系统「实时活动」未开启，请在 iOS 设置 → 白饭军团 中允许。"
                 return
             }
             liveActivityNote = "灵动岛同步已开启，回到主屏幕或锁屏即可查看远程任务进度与审批状态。"

@@ -189,7 +189,31 @@ function createPetAssetStore(options = {}) {
     }
 
     const inFlight = new Map();
+    const maxConcurrentTranscodes = Math.max(1, Number(options.maxConcurrentTranscodes || 2));
+    let activeTranscodes = 0;
+    const transcodeQueue = [];
     let manifestVersionCounter = 1;
+
+    function runTranscodeJob(fn) {
+        return new Promise((resolve, reject) => {
+            const start = () => {
+                activeTranscodes += 1;
+                Promise.resolve()
+                    .then(fn)
+                    .then(resolve, reject)
+                    .finally(() => {
+                        activeTranscodes -= 1;
+                        const next = transcodeQueue.shift();
+                        if (next) next();
+                    });
+            };
+            if (activeTranscodes < maxConcurrentTranscodes) {
+                start();
+            } else {
+                transcodeQueue.push(start);
+            }
+        });
+    }
 
     function isAvailable() {
         return Boolean(catalog && assetsRoot && fs.existsSync(path.join(assetsRoot, 'ainiang')));
@@ -218,50 +242,55 @@ function createPetAssetStore(options = {}) {
     }
 
     async function transcodeSprite({ sourcePath, columns, rows, frameCount, srcW, srcH, targetSize, frameStep, durationFn, quality }) {
-        const scale = Math.min(targetSize / srcW, targetSize / srcH);
-        const scaledW = Math.max(1, Math.round(srcW * scale));
-        const scaledH = Math.max(1, Math.round(srcH * scale));
-        const sheetW = scaledW * columns;
-        const sheetH = scaledH * rows;
-        const expected = sheetW * sheetH * 4;
+        return runTranscodeJob(async () => {
+            const scale = Math.min(targetSize / srcW, targetSize / srcH);
+            const scaledW = Math.max(1, Math.round(srcW * scale));
+            const scaledH = Math.max(1, Math.round(srcH * scale));
+            const sheetW = scaledW * columns;
+            const sheetH = scaledH * rows;
+            const expected = sheetW * sheetH * 4;
 
-        const { stdout: rgba } = await execFileAsync(
-            ffmpegBin,
-            ['-v', 'error', '-i', sourcePath, '-vf', `scale=${sheetW}:${sheetH}:flags=lanczos`, '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'],
-            { encoding: 'buffer', maxBuffer: expected + 1024 * 1024 },
-        );
-        if (rgba.length !== expected) {
-            throw new Error(`Unexpected decoded RGBA length (${rgba.length} != ${expected})`);
-        }
-
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kw-relay-anim-'));
-        try {
-            const args = ['-loop', '0', '-min_size', '-lossy', '-q', String(quality), '-m', '4'];
-            let emitted = 0;
-            for (let idx = 0; idx < frameCount; idx += frameStep) {
-                const col = idx % columns;
-                const row = Math.floor(idx / columns);
-                const tile = extractTileRgba(rgba, sheetW, col * scaledW, row * scaledH, scaledW, scaledH, targetSize);
-                const pngPath = path.join(tmpDir, `f${String(emitted).padStart(3, '0')}.png`);
-                fs.writeFileSync(pngPath, encodeRgbaPng(tile, targetSize, targetSize));
-                args.push('-d', String(durationFn(emitted)), pngPath);
-                emitted += 1;
+            const { stdout: rgba } = await execFileAsync(
+                ffmpegBin,
+                ['-v', 'error', '-i', sourcePath, '-vf', `scale=${sheetW}:${sheetH}:flags=lanczos`, '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'],
+                { encoding: 'buffer', maxBuffer: expected + 1024 * 1024 },
+            );
+            if (rgba.length !== expected) {
+                throw new Error(`Unexpected decoded RGBA length (${rgba.length} != ${expected})`);
             }
-            const outPath = path.join(tmpDir, 'out.webp');
-            args.push('-o', outPath);
-            await execFileAsync(img2webpBin, args, { maxBuffer: 4 * 1024 * 1024 });
 
-            const bytes = fs.readFileSync(outPath);
-            const info = inspectWebp(bytes);
-            if (!info.valid || !info.animated || info.width !== targetSize || info.height !== targetSize) {
-                throw new Error(`Invalid animated WebP output for ${sourcePath}`);
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kw-relay-anim-'));
+            try {
+                const args = ['-loop', '0', '-min_size', '-lossy', '-q', String(quality), '-m', '4'];
+                let emitted = 0;
+                for (let idx = 0; idx < frameCount; idx += frameStep) {
+                    const col = idx % columns;
+                    const row = Math.floor(idx / columns);
+                    const tile = extractTileRgba(rgba, sheetW, col * scaledW, row * scaledH, scaledW, scaledH, targetSize);
+                    const pngPath = path.join(tmpDir, `f${String(emitted).padStart(3, '0')}.png`);
+                    fs.writeFileSync(pngPath, encodeRgbaPng(tile, targetSize, targetSize));
+                    args.push('-d', String(durationFn(emitted)), pngPath);
+                    emitted += 1;
+                    if (emitted % 4 === 0) {
+                        await new Promise((resolve) => setImmediate(resolve));
+                    }
+                }
+                const outPath = path.join(tmpDir, 'out.webp');
+                args.push('-o', outPath);
+                await execFileAsync(img2webpBin, args, { maxBuffer: 4 * 1024 * 1024 });
+
+                const bytes = fs.readFileSync(outPath);
+                const info = inspectWebp(bytes);
+                if (!info.valid || !info.animated || info.width !== targetSize || info.height !== targetSize) {
+                    throw new Error(`Invalid animated WebP output for ${sourcePath}`);
+                }
+                const hash = sha256Hex(bytes);
+                const filePath = writeCachedWebp(hash, bytes);
+                return { hash, bytes, size: bytes.length, width: info.width, height: info.height, frames: emitted, filePath };
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
             }
-            const hash = sha256Hex(bytes);
-            const filePath = writeCachedWebp(hash, bytes);
-            return { hash, bytes, size: bytes.length, width: info.width, height: info.height, frames: emitted, filePath };
-        } finally {
-            fs.rmSync(tmpDir, { recursive: true, force: true });
-        }
+        });
     }
 
     function singleFlight(key, fn) {
@@ -410,7 +439,7 @@ function createPetAssetStore(options = {}) {
         if (!assetsRoot) return null;
         const sourcePath = path.join(assetsRoot, 'work-scenes', info.roleId, `${info.actionId}.webp`);
         if (!fs.existsSync(sourcePath)) return null;
-        return singleFlight(`legacy:${legacyHash}`, async () => {
+        return singleFlight(`legacy:${legacyHash}`, () => runTranscodeJob(async () => {
             const tmp = path.join(os.tmpdir(), `kw-legacy-${crypto.randomUUID()}.webp`);
             try {
                 await execFileAsync(cwebpBin, ['-quiet', '-q', '88', '-alpha_q', '95', '-m', '4', '-resize', '1536', '1024', sourcePath, '-o', tmp]);
@@ -421,7 +450,7 @@ function createPetAssetStore(options = {}) {
             } finally {
                 fs.rmSync(tmp, { force: true });
             }
-        });
+        }));
     }
 
     async function ensureAssetByHash(hash) {

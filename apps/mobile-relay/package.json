@@ -1,6 +1,6 @@
 {
   "name": "@keepwork/mobile-relay",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": true,
   "description": "Personal loopback relay exposing keepwork-mcp /agents/* and live-summary streams to Android/iOS AI Pet clients over Tailscale HTTPS or pinned LAN TLS.",
   "main": "src/server.cjs",

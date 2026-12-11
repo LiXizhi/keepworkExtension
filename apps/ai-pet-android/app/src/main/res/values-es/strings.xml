@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Mascota IA sin conexión</string>
+    <string name="app_name">白饭军团</string>
     <string name="intro">Mascota IA · %1$s\nSimulador de desarrollo sin conexión\nSin cuenta, micrófono, servicio IA ni compras. Mascota geométrica original.</string>
     <string name="language">Idioma de la interfaz</string>
     <string name="language_failed">No se pudo guardar el idioma. Reinténtalo.</string>
@@ -51,4 +51,8 @@
     <string name="overlay_description">Mascota flotante de desarrollo. Toca para quitar; arrastra para mover.</string>
     <string name="work_gallery">Galería de animaciones de trabajo</string>
     <string name="gallery_back">Volver</string>
+    <string name="app_icon_heading">Expresión del icono</string>
+    <string name="app_icon_apply">Cambiar icono de inicio</string>
+    <string name="app_icon_switched">Icono cambiado a %1$s</string>
+    <string name="app_icon_failed">No se pudo cambiar el icono</string>
 </resources>

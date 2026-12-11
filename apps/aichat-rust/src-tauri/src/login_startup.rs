@@ -15,10 +15,22 @@ pub struct DesktopSettings {
     pub open_at_login: Option<bool>,
     #[serde(default)]
     pub onboarding_offered: bool,
+    #[serde(default = "default_icon_mode")]
+    pub app_icon_mode: String,
+    #[serde(default = "default_icon_id")]
+    pub app_icon_id: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_icon_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_icon_id() -> String {
+    "default".to_string()
 }
 
 impl Default for DesktopSettings {
@@ -27,6 +39,8 @@ impl Default for DesktopSettings {
             pet_visible: true,
             open_at_login: None,
             onboarding_offered: false,
+            app_icon_mode: default_icon_mode(),
+            app_icon_id: default_icon_id(),
         }
     }
 }

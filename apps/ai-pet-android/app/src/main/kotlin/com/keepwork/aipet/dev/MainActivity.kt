@@ -58,6 +58,29 @@ class MainActivity : Activity() {
             setText(R.string.work_gallery)
             setOnClickListener { startActivity(Intent(this@MainActivity, WorkGalleryActivity::class.java)) }
         })
+        panel.addView(TextView(this).apply { setText(R.string.app_icon_heading); labelFor = R.id.app_icon_picker })
+        val iconPresets = AppIconManager.Preset.entries
+        val iconSpinner = Spinner(this).apply {
+            id = R.id.app_icon_picker
+            minimumHeight = (48 * resources.displayMetrics.density).toInt()
+            contentDescription = getString(R.string.app_icon_heading)
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, iconPresets.map { it.label })
+            setSelection(iconPresets.indexOf(AppIconManager.activePreset(this@MainActivity)).coerceAtLeast(0))
+        }
+        panel.addView(iconSpinner)
+        panel.addView(Button(this).apply {
+            setText(R.string.app_icon_apply)
+            minimumHeight = (48 * resources.displayMetrics.density).toInt()
+            setOnClickListener {
+                val chosen = iconPresets[iconSpinner.selectedItemPosition.coerceIn(0, iconPresets.lastIndex)]
+                val ok = AppIconManager.applyPreset(this@MainActivity, chosen)
+                Toast.makeText(
+                    this@MainActivity,
+                    if (ok) getString(R.string.app_icon_switched, chosen.label) else getString(R.string.app_icon_failed),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        })
         val languages = DevLanguage.preference(this)
         panel.addView(TextView(this).apply { setText(R.string.language); labelFor = R.id.language_picker })
         panel.addView(Spinner(this).apply {

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">AI 宠物离线开发版</string>
+    <string name="app_name">白饭军团</string>
     <string name="intro">AI 宠物 · %1$s\n离线开发模拟器\n无登录、麦克风、AI 服务或购买。原创几何开发宠物。</string>
     <string name="language">界面语言</string>
     <string name="language_failed">无法保存语言，请重试。</string>
@@ -51,4 +51,8 @@
     <string name="overlay_description">开发宠物悬浮窗。点击移除，拖动移动。</string>
     <string name="work_gallery">工作动作图册</string>
     <string name="gallery_back">返回</string>
+    <string name="app_icon_heading">应用图标（大肥鱼表情）</string>
+    <string name="app_icon_apply">切换桌面图标</string>
+    <string name="app_icon_switched">已切换桌面图标为「%1$s」</string>
+    <string name="app_icon_failed">切换桌面图标失败，请稍后重试</string>
 </resources>

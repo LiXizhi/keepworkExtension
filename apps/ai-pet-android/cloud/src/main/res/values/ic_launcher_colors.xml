@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="icon_bg_default">#FFFFFF</color>
+    <color name="icon_bg_happy">#FFF7F5</color>
+    <color name="icon_bg_thinking">#F2F7FF</color>
+    <color name="icon_bg_sleeping">#F6F3FF</color>
+    <color name="icon_bg_cake">#FFFBF0</color>
+    <color name="icon_bg_determined">#F0FAFF</color>
+</resources>

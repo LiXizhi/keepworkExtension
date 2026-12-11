@@ -15,6 +15,7 @@ pub fn mac_menu_text<'a>(language: &str, text: &'a str) -> &'a str {
         "打开本地 MCP 面板" => "Open local MCP dashboard",
         "重启本地 MCP 服务" => "Restart local MCP service",
         "隐藏 Keepwork" => "Hide Keepwork",
+        "隐藏 白饭军团" => "Hide 白饭军团",
         "隐藏其他" => "Hide Others",
         "全部显示" => "Show All",
         "文件" => "File",

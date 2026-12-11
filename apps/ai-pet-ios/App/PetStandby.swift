@@ -1,10 +1,14 @@
 import ActivityKit
+import AIPetCore
 import SwiftUI
 import UIKit.UIGestureRecognizerSubclass
 
 struct StandbySettings: View {
     @Binding var minutes: Int
     @State private var input = ""
+    @State private var remoteURLInput = ""
+    @State private var urlInvalid = false
+    @ObservedObject private var iconManager = AppIconManager.shared
 
     var body: some View {
         NavigationStack {
@@ -24,9 +28,50 @@ struct StandbySettings: View {
                     Text("默认 1 分钟，设为 0 可关闭。待命时屏幕仅显示小伴，点按进入 Chat。允许实时活动后，手动回到主屏幕或锁屏，也可从灵动岛或锁屏卡片进入 Chat。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+
+                Section("应用图标（大肥鱼表情轮换）") {
+                    Toggle("跟随官网远程配置定期自动换表情", isOn: $iconManager.autoSyncEnabled)
+                    ForEach(AppIconPreset.allCases) { preset in
+                        Button {
+                            Task { await iconManager.selectManual(preset) }
+                        } label: {
+                            HStack {
+                                Text(preset.label).foregroundStyle(.primary)
+                                Spacer()
+                                if iconManager.activePreset == preset {
+                                    Image(systemName: "checkmark").foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                    }
+                    TextField(AppIconManager.defaultRemoteConfigURL, text: $remoteURLInput)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button(iconManager.syncing ? "正在同步官网表情…" : "立即同步官网表情") {
+                        if iconManager.saveCustomRemoteURL(remoteURLInput) {
+                            urlInvalid = false
+                            iconManager.autoSyncEnabled = true
+                            Task { await iconManager.syncRemoteIfNeeded(force: true) }
+                        } else {
+                            urlInvalid = true
+                        }
+                    }
+                    .disabled(iconManager.syncing)
+                    if urlInvalid {
+                        Text("远程配置地址必须使用 https:// 或留空。").font(.footnote).foregroundStyle(.red)
+                    }
+                    if !iconManager.lastStatus.isEmpty {
+                        Text(iconManager.lastStatus).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
             }
             .navigationTitle("设置")
-            .onAppear { input = String(minutes) }
+            .onAppear {
+                input = String(minutes)
+                remoteURLInput = iconManager.customRemoteURL
+                iconManager.refreshActiveState()
+            }
         }
     }
 }

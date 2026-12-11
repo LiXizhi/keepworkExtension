@@ -329,6 +329,11 @@ public final class MainActivity extends Activity {
         if (workspace != null) workspace.syncOverlayButton();
         if (pet != null) pet.visibleToUser(true);
         rearmStandby();
+        AppIconManager.syncRemoteAsync(this, false, null);
+    }
+    @Override protected void onStop() {
+        super.onStop();
+        AppIconManager.applyPendingIfNeeded(this);
     }
     @Override protected void onDestroy() {
         if (standby != null) standby.close();

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">AI Pet Offline Dev</string>
+    <string name="app_name">白饭军团</string>
     <string name="intro">AI Pet · %1$s\nOffline development simulator\nNo login, microphone, AI service or purchases. Original geometric developer pet.</string>
     <string name="language">Interface language</string>
     <string name="language_failed">Could not save language. Try again.</string>
@@ -51,4 +51,8 @@
     <string name="overlay_description">Development pet overlay. Tap to remove; drag to move.</string>
     <string name="work_gallery">Work animation gallery</string>
     <string name="gallery_back">Back</string>
+    <string name="app_icon_heading">App icon expression</string>
+    <string name="app_icon_apply">Switch launcher icon</string>
+    <string name="app_icon_switched">Switched launcher icon to %1$s</string>
+    <string name="app_icon_failed">Could not switch launcher icon</string>
 </resources>

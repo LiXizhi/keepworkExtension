@@ -661,12 +661,20 @@ pub fn run() {
                 let _ = core_bg.local_model_supervisor.ensure_started(false).await;
                 broadcast_update_status(&app_bg, &core_bg);
 
-                // Initial update check after 15s, then every 6 hours
+                // Initial update & remote app-icon check after 15s, then every 6 hours
                 let app_upd = app_bg.clone();
                 let core_upd = Arc::clone(&core_bg);
+                let persisted_icon = crate::app_icon::AppIconPreset::from_id(
+                    &core_upd.settings().app_icon_id,
+                )
+                .unwrap_or(crate::app_icon::AppIconPreset::Default);
+                if persisted_icon != crate::app_icon::AppIconPreset::Default {
+                    crate::app_icon::apply_runtime_icon(&app_upd, persisted_icon);
+                }
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(15)).await;
                     let mut notified_desktop_version = String::new();
+                    let mut remote_icon_etag: Option<String> = None;
                     loop {
                         let (snap, newly_staged) =
                             core_upd.updates.check_all(&core_upd.mcp_supervisor).await;
@@ -686,12 +694,35 @@ pub fn run() {
                             let _ = app_upd
                                 .notification()
                                 .builder()
-                                .title("Keepwork 桌面应用更新已就绪")
+                                .title("白饭军团 桌面应用更新已就绪")
                                 .body("新版本已下载并校验完成，完全退出时将自动安装，也可在「检查更新」中重启并更新。")
                                 .show();
                             notified_desktop_version = snap.desktop.latest_version;
                         }
                         broadcast_update_status(&app_upd, &core_upd);
+
+                        if core_upd.settings().app_icon_mode != "manual" {
+                            let url = crate::app_icon::effective_remote_config_url();
+                            if let Ok(crate::app_icon::RemoteFetchOutcome::Updated { config, etag }) =
+                                crate::app_icon::fetch_remote_config(
+                                    &url,
+                                    remote_icon_etag.as_deref(),
+                                    false,
+                                )
+                                .await
+                            {
+                                if etag.is_some() {
+                                    remote_icon_etag = etag;
+                                }
+                                if let Some(preset) = config.resolve_preset(chrono::Utc::now()) {
+                                    core_upd.update_settings(|s| {
+                                        s.app_icon_id = preset.id().to_string();
+                                    });
+                                    crate::app_icon::apply_runtime_icon(&app_upd, preset);
+                                }
+                            }
+                        }
+
                         tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
                     }
                 });

@@ -1,3 +1,4 @@
+pub mod app_icon;
 pub mod brain_folder;
 pub mod bridge;
 pub mod browser_surface_policy;

@@ -50,6 +50,7 @@ fn main() {
             .file("src/local_mcp_macos.m")
             .file("src/browser_surface_macos.m")
             .file("src/app/native_startup_macos.m")
+            .file("src/app/app_icon_macos.m")
             .file("src/app/main_minimize_macos.m")
             .file("src/app/pet_overlay_macos.m")
             .file("src/app/remote_phone_macos.m")
@@ -64,6 +65,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/local_mcp_macos.m");
         println!("cargo:rerun-if-changed=src/browser_surface_macos.m");
         println!("cargo:rerun-if-changed=src/app/native_startup_macos.m");
+        println!("cargo:rerun-if-changed=src/app/app_icon_macos.m");
         println!("cargo:rerun-if-changed=src/app/main_minimize_macos.m");
         println!("cargo:rerun-if-changed=src/app/pet_overlay_macos.m");
         println!("cargo:rerun-if-changed=src/app/remote_phone_macos.m");

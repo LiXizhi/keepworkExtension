@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "appName": "白饭军团",
+  "defaultPreset": "default",
+  "remoteConfigUrl": "https://cdn.keepwork.com/keepwork/baifan/app-icon.json",
+  "presets": [
+    {
+      "id": "default",
+      "label": "糖醋大厨（默认）",
+      "shortLabel": "糖醋大厨",
+      "source": "expressions/default.png",
+      "background": "#FFFFFF",
+      "foregroundScale": 0.66,
+      "androidAlias": ".LauncherDefault",
+      "androidMipmap": "ic_launcher_default",
+      "iosAssetName": "AppIcon",
+      "iosAlternateName": null,
+      "desktopIcon": "expressions/default.png"
+    },
+    {
+      "id": "happy",
+      "label": "开心送花",
+      "shortLabel": "开心送花",
+      "source": "expressions/happy.png",
+      "background": "#FFF7F5",
+      "foregroundScale": 0.65,
+      "androidAlias": ".LauncherHappy",
+      "androidMipmap": "ic_launcher_happy",
+      "iosAssetName": "AppIconHappy",
+      "iosAlternateName": "AppIconHappy",
+      "desktopIcon": "expressions/happy.png"
+    },
+    {
+      "id": "thinking",
+      "label": "认真搬砖",
+      "shortLabel": "认真搬砖",
+      "source": "expressions/thinking.png",
+      "background": "#F2F7FF",
+      "foregroundScale": 0.65,
+      "androidAlias": ".LauncherThinking",
+      "androidMipmap": "ic_launcher_thinking",
+      "iosAssetName": "AppIconThinking",
+      "iosAlternateName": "AppIconThinking",
+      "desktopIcon": "expressions/thinking.png"
+    },
+    {
+      "id": "sleeping",
+      "label": "摸鱼打盹",
+      "shortLabel": "摸鱼打盹",
+      "source": "expressions/sleeping.png",
+      "background": "#F6F3FF",
+      "foregroundScale": 0.65,
+      "androidAlias": ".LauncherSleeping",
+      "androidMipmap": "ic_launcher_sleeping",
+      "iosAssetName": "AppIconSleeping",
+      "iosAlternateName": "AppIconSleeping",
+      "desktopIcon": "expressions/sleeping.png"
+    },
+    {
+      "id": "cake",
+      "label": "干饭吃蛋糕",
+      "shortLabel": "干饭吃蛋糕",
+      "source": "expressions/cake.png",
+      "background": "#FFFBF0",
+      "foregroundScale": 0.65,
+      "androidAlias": ".LauncherCake",
+      "androidMipmap": "ic_launcher_cake",
+      "iosAssetName": "AppIconCake",
+      "iosAlternateName": "AppIconCake",
+      "desktopIcon": "expressions/cake.png"
+    },
+    {
+      "id": "determined",
+      "label": "加油鼓劲",
+      "shortLabel": "加油鼓劲",
+      "source": "expressions/determined.png",
+      "background": "#F0FAFF",
+      "foregroundScale": 0.65,
+      "androidAlias": ".LauncherDetermined",
+      "androidMipmap": "ic_launcher_determined",
+      "iosAssetName": "AppIconDetermined",
+      "iosAlternateName": "AppIconDetermined",
+      "desktopIcon": "expressions/determined.png"
+    }
+  ]
+}

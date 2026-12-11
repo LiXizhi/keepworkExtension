@@ -5,6 +5,70 @@
 <key>NSMicrophoneUsageDescription</key><string>用于前台连续语音输入任务给远程电脑上的 AI 助手，切到后台会自动停止收音。</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>用于将你说出的语音实时转为文字任务，仅在你点击开始说话时启用。</string>
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>keepwork-extension</string></array></dict></array>
+<key>CFBundleIcons</key><dict>
+  <key>CFBundlePrimaryIcon</key><dict>
+    <key>CFBundleIconFiles</key><array>
+      <string>AppIcon60x60</string>
+      <string>AppIcon1024x1024</string>
+    </array>
+    <key>UIPrerenderedIcon</key><false/>
+  </dict>
+  <key>CFBundleAlternateIcons</key><dict>
+    <key>AppIconHappy</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconHappy60x60</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+    <key>AppIconThinking</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconThinking60x60</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+    <key>AppIconSleeping</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconSleeping60x60</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+    <key>AppIconCake</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconCake60x60</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+    <key>AppIconDetermined</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconDetermined60x60</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+  </dict>
+</dict>
+<key>CFBundleIcons~ipad</key><dict>
+  <key>CFBundlePrimaryIcon</key><dict>
+    <key>CFBundleIconFiles</key><array>
+      <string>AppIcon60x60</string>
+      <string>AppIcon76x76</string>
+      <string>AppIcon83.5x83.5</string>
+      <string>AppIcon1024x1024</string>
+    </array>
+    <key>UIPrerenderedIcon</key><false/>
+  </dict>
+  <key>CFBundleAlternateIcons</key><dict>
+    <key>AppIconHappy</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconHappy60x60</string><string>AppIconHappy76x76</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+    <key>AppIconThinking</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconThinking60x60</string><string>AppIconThinking76x76</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+    <key>AppIconSleeping</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconSleeping60x60</string><string>AppIconSleeping76x76</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+    <key>AppIconCake</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconCake60x60</string><string>AppIconCake76x76</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+    <key>AppIconDetermined</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIconDetermined60x60</string><string>AppIconDetermined76x76</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+  </dict>
+</dict>
 <key>AIPetDevelopmentVersion</key><string>$(AIPET_DEVELOPMENT_VERSION)</string>
 <key>AIPetDevelopmentAppGroup</key><string>$(AIPET_APP_GROUP)</string>
 </dict></plist>

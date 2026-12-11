@@ -12,6 +12,22 @@ struct RelaySyncTests {
         try expect(RelayURLValidator.normalizeHTTPS("   ") == nil)
         try expect(RelayURLValidator.maskedToken("abcdef1234567890") == "••••7890")
         try expect(RelayURLValidator.maskedToken("short") == "••••")
+
+        let rawPin = "58:F1:A3:1D:D6:B6:23:0D:1C:9B:11:E3:B6:25:27:A3:17:38:40:2B:AE:43:9B:AE:0A:79:BD:9C:78:53:4F:68"
+        let normalizedPin = RelayURLValidator.normalizeSHA256(rawPin)
+        try expect(normalizedPin == "58f1a31dd6b6230d1c9b11e3b62527a31738402bae439bae0a79bd9c78534f68")
+        try expect(RelayURLValidator.normalizeSHA256("not-a-pin").isEmpty)
+        try expect(RelayURLValidator.constantTimeEquals(normalizedPin, normalizedPin))
+        try expect(!RelayURLValidator.constantTimeEquals(normalizedPin, String(repeating: "0", count: 64)))
+
+        try expect(RelayURLValidator.isPrivateLanIPv4("192.168.1.12"))
+        try expect(RelayURLValidator.isPrivateLanIPv4("10.0.0.8"))
+        try expect(RelayURLValidator.isPrivateLanIPv4("172.16.0.1"))
+        try expect(RelayURLValidator.isPrivateLanIPv4("172.31.255.254"))
+        try expect(!RelayURLValidator.isPrivateLanIPv4("0.0.0.0"))
+        try expect(!RelayURLValidator.isPrivateLanIPv4("8.8.8.8"))
+        try expect(!RelayURLValidator.isPrivateLanIPv4("127.0.0.1"))
+        try expect(!RelayURLValidator.isPrivateLanIPv4("172.32.0.1"))
     }
 
     func lenientProtocolDecodingAndLegacyCompat() throws {

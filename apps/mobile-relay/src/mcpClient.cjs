@@ -114,13 +114,24 @@ class McpClient {
         });
     }
 
-    async health() {
-        try {
-            const data = await this.requestJson('GET', '/health', undefined, 2500);
-            return { online: true, data };
-        } catch (err) {
-            return { online: false, error: err.message, code: err.code || 'DAEMON_OFFLINE' };
+    async health({ timeoutMs = 5000, retries = 1 } = {}) {
+        let lastErr = null;
+        for (let attempt = 0; attempt <= retries; attempt += 1) {
+            try {
+                const data = await this.requestJson('GET', '/health', undefined, timeoutMs);
+                return { online: true, data };
+            } catch (err) {
+                lastErr = err;
+                const retryable = err && (err.code === 'UPSTREAM_TIMEOUT' || err.code === 'UPSTREAM_ERROR');
+                if (!retryable || attempt >= retries) break;
+                await new Promise((resolve) => setTimeout(resolve, 250));
+            }
         }
+        return {
+            online: false,
+            error: lastErr ? lastErr.message : 'keepwork-mcp daemon is offline on 127.0.0.1',
+            code: (lastErr && lastErr.code) || 'DAEMON_OFFLINE',
+        };
     }
 
     backends({ probe = 'executable', backend = '', refresh = false } = {}) {

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">AI 펫 오프라인 개발</string>
+    <string name="app_name">白饭军团</string>
     <string name="intro">AI 펫 · %1$s\n오프라인 개발 시뮬레이터\n로그인, 마이크, AI 서비스, 구매 없음. 독창적인 기하학 개발 펫.</string>
     <string name="language">인터페이스 언어</string>
     <string name="language_failed">언어를 저장하지 못했습니다. 다시 시도하세요.</string>
@@ -51,4 +51,8 @@
     <string name="overlay_description">개발 펫 플로팅 창. 탭하여 제거하고 드래그하여 이동하세요.</string>
     <string name="work_gallery">작업 애니메이션 모음</string>
     <string name="gallery_back">뒤로</string>
+    <string name="app_icon_heading">앱 아이콘 표정</string>
+    <string name="app_icon_apply">홈 아이콘 변경</string>
+    <string name="app_icon_switched">아이콘을 %1$s(으)로 변경했습니다</string>
+    <string name="app_icon_failed">아이콘을 변경하지 못했습니다</string>
 </resources>

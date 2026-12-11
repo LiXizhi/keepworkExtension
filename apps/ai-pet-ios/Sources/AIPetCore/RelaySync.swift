@@ -23,6 +23,46 @@ public enum RelayURLValidator {
         guard clean.count > 6 else { return "••••" }
         return "••••" + clean.suffix(4)
     }
+
+    /// Normalizes a 64-character hex SHA-256 certificate fingerprint; returns empty string if invalid.
+    public static func normalizeSHA256(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let cleaned = raw
+            .replacingOccurrences(of: ":", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard cleaned.count == 64 else { return "" }
+        for scalar in cleaned.unicodeScalars {
+            let v = scalar.value
+            let isHex = (v >= 48 && v <= 57) || (v >= 97 && v <= 102)
+            if !isHex { return "" }
+        }
+        return cleaned
+    }
+
+    /// Returns true only for RFC1918 private LAN IPv4 addresses (10/8, 172.16/12, 192.168/16).
+    public static func isPrivateLanIPv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let nums = parts.compactMap { Int($0) }
+        guard nums.count == 4, nums.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { return false }
+        let (a, b) = (nums[0], nums[1])
+        if a == 10 { return true }
+        if a == 172 && b >= 16 && b <= 31 { return true }
+        return a == 192 && b == 168
+    }
+
+    public static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ba = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ba.count == bb.count, !ba.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ba.count {
+            diff |= ba[i] ^ bb[i]
+        }
+        return diff == 0
+    }
 }
 
 public struct FeiyuRole: Identifiable, Equatable, Hashable, Sendable {
@@ -111,19 +151,24 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
     public let imageTurns: Bool
     public let liveSummary: Bool
     public let voiceTurns: Bool
+    public let lanPairing: Bool
+    public let lanInteractivePair: Bool
 
     public init(approvals: Bool = false, interrupt: Bool = false, streaming: Bool = false,
-                imageTurns: Bool = false, liveSummary: Bool = false, voiceTurns: Bool = false) {
+                imageTurns: Bool = false, liveSummary: Bool = false, voiceTurns: Bool = false,
+                lanPairing: Bool = false, lanInteractivePair: Bool = false) {
         self.approvals = approvals
         self.interrupt = interrupt
         self.streaming = streaming
         self.imageTurns = imageTurns
         self.liveSummary = liveSummary
         self.voiceTurns = voiceTurns
+        self.lanPairing = lanPairing
+        self.lanInteractivePair = lanInteractivePair
     }
 
     private enum CodingKeys: String, CodingKey {
-        case approvals, interrupt, streaming, imageTurns, liveSummary, voiceTurns
+        case approvals, interrupt, streaming, imageTurns, liveSummary, voiceTurns, lanPairing, lanInteractivePair
     }
 
     public init(from decoder: Decoder) throws {
@@ -134,6 +179,8 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
         imageTurns = try c.decodeIfPresent(Bool.self, forKey: .imageTurns) ?? false
         liveSummary = try c.decodeIfPresent(Bool.self, forKey: .liveSummary) ?? false
         voiceTurns = try c.decodeIfPresent(Bool.self, forKey: .voiceTurns) ?? false
+        lanPairing = try c.decodeIfPresent(Bool.self, forKey: .lanPairing) ?? false
+        lanInteractivePair = try c.decodeIfPresent(Bool.self, forKey: .lanInteractivePair) ?? false
     }
 }
 

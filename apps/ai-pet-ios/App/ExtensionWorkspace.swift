@@ -72,6 +72,9 @@ struct KeepWorkExtensionHome: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             standby.active = phase == .active
             relay.handleScenePhaseChanged(phase)
+            if phase == .active {
+                Task { await AppIconManager.shared.syncRemoteIfNeeded(force: false) }
+            }
         }
         .onOpenURL { url in
             if url == PetActivityAttributes.standbyURL {
@@ -122,7 +125,7 @@ private struct WorkspaceView: View {
                     }
                 }
             }
-            .navigationTitle("KeepWork Extension")
+            .navigationTitle("白饭军团")
             .toolbar { Button { editor = EditorItem(name: "", initial: "", folder: folder) } label: { Label("新建文件", systemImage: "square.and.pencil") }.accessibilityIdentifier("create-file") }
             .task { await refresh() }.onAppear { Task { await refresh() } }
             .onChange(of: phase) { _, value in if value == .active { Task { await refresh() } } }

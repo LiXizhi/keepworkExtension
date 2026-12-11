@@ -17,8 +17,8 @@ android {
         applicationId = "com.keepwork.aipet.dev"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.1.0-dev.6"
+        versionCode = 7
+        versionName = "0.1.0-dev.7"
     }
     signingConfigs {
         getByName("debug") { storeFile = rootProject.file(".toolchains/dev-debug.keystore") }

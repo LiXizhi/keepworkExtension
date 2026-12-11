@@ -66,8 +66,8 @@ test("versions across package.json, Cargo.toml, Cargo.lock, and tauri.conf.json 
     "Cargo.lock must match the app version"
   );
   assert.equal(tauriConf.identifier, "com.keepwork.aichat-desktop");
-  assert.equal(tauriConf.productName, "Keepwork");
-  assert.equal(tauriWinConf.productName, "Keepwork");
+  assert.equal(tauriConf.productName, "白饭军团");
+  assert.equal(tauriWinConf.productName, "白饭军团");
 });
 
 test("maintained desktop sources stay within 2000 lines per module", () => {
@@ -234,7 +234,7 @@ test("macOS Info.plist and entitlements include microphone permission for voice/
     "utf8"
   );
   assert.match(infoPlist, /NSMicrophoneUsageDescription/);
-  assert.match(infoPlist, /<string>Keepwork<\/string>/);
+  assert.match(infoPlist, /<string>白饭军团<\/string>/);
   assert.match(entitlements, /com\.apple\.security\.device\.audio-input/);
 });
 

@@ -422,7 +422,7 @@ public final class PetOverlayService extends Service {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT);
         petParams.gravity = Gravity.TOP | Gravity.START;
-        petParams.setTitle("KeepWork AI Pet");
+        petParams.setTitle("白饭军团 AI 桌宠");
 
         petView = new OverlayPetView(uiContext, sceneCache);
         petView.setRole(roleId);
@@ -533,7 +533,7 @@ public final class PetOverlayService extends Service {
         lp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
         lp.y = dp(uiContext, 24);
         lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
-        lp.setTitle("KeepWork AI Pet Panel");
+        lp.setTitle("白饭军团面板");
         panelView.setOnTouchListener((v, ev) -> {
             if (ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
                 panelView.hideIme();

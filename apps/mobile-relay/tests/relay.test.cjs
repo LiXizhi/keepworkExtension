@@ -608,3 +608,43 @@ test('live-summary NDJSON stream and voice inputMode synchronize across devices'
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('McpClient.health retries once on transient timeout before reporting daemon offline', async () => {
+    const { McpClient } = require('../src/mcpClient.cjs');
+    let attempts = 0;
+    const srv = http.createServer((req, res) => {
+        if (req.url === '/health') {
+            attempts += 1;
+            if (attempts === 1) {
+                // Simulate a momentary CPU-starved timeout on the first probe.
+                setTimeout(() => {
+                    if (!res.writableEnded) {
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ ok: true, runtimeEngine: 'node' }));
+                    }
+                }, 400);
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, runtimeEngine: 'node', runtimeVersion: '0.1.72' }));
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const { port } = srv.address();
+    try {
+        const client = new McpClient({
+            mcpUrl: `http://127.0.0.1:${port}`,
+            mcpTokenPath: '',
+            agentOwnerKey: 'test-owner',
+        });
+        const result = await client.health({ timeoutMs: 120, retries: 1 });
+        assert.equal(result.online, true);
+        assert.equal(result.data.runtimeVersion, '0.1.72');
+        assert.equal(attempts, 2);
+    } finally {
+        await new Promise((resolve) => srv.close(resolve));
+    }
+});

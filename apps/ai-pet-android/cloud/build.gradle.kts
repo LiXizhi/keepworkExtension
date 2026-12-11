@@ -24,8 +24,8 @@ android {
             ?: listOf("arm64-v8a")
         ndk { abiFilters += requestedAbis }
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.2.206"
+        versionCode = 14
+        versionName = "0.2.207"
     }
     signingConfigs {
         getByName("debug") { storeFile = rootProject.file(".toolchains/dev-debug.keystore") }

@@ -18,12 +18,14 @@ import android.text.method.PasswordTransformationMethod;
 import android.view.Gravity;
 import android.view.View;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.List;
@@ -232,8 +234,75 @@ final class PetStandby {
         gapLp.setMarginStart(dp(owner, 8));
         actionRow.addView(clearCacheBtn, gapLp);
 
-        AlertDialog dialog = new AlertDialog.Builder(owner).setTitle("待命、悬浮窗与动画缓存").setView(scroll)
+        // Bundled 大肥鱼 multi-expression app icon switcher (manual + official website remote rotation)
+        TextView iconHeading = text(owner, "应用图标（大肥鱼表情轮换）", 15, INK, true);
+        panel.addView(iconHeading, secLp);
+        TextView iconStatusView = text(owner, AppIconManager.statusSummary(owner), 12, MUTED, false);
+        panel.addView(iconStatusView, btnLp);
+
+        CheckBox autoIconBox = new CheckBox(owner);
+        autoIconBox.setText("跟随官网远程配置定期自动换表情（退后台后无感切换）");
+        autoIconBox.setTextSize(13);
+        autoIconBox.setTextColor(INK);
+        autoIconBox.setChecked(AppIconManager.isAutoSyncEnabled(owner));
+        panel.addView(autoIconBox, btnLp);
+
+        AppIconManager.Preset[] iconPresets = AppIconManager.Preset.values();
+        String[] iconLabels = new String[iconPresets.length];
+        AppIconManager.Preset currentIcon = AppIconManager.activePreset(owner);
+        int selectedIconIndex = 0;
+        for (int i = 0; i < iconPresets.length; i++) {
+            iconLabels[i] = iconPresets[i].label;
+            if (iconPresets[i] == currentIcon) selectedIconIndex = i;
+        }
+        Spinner iconSpinner = new Spinner(owner);
+        iconSpinner.setContentDescription("选择大肥鱼图标表情");
+        iconSpinner.setAdapter(new ArrayAdapter<>(owner, android.R.layout.simple_spinner_dropdown_item, iconLabels));
+        iconSpinner.setSelection(selectedIconIndex);
+        panel.addView(iconSpinner, btnLp);
+
+        LinearLayout iconActionRow = new LinearLayout(owner);
+        panel.addView(iconActionRow, btnLp);
+        Button applyIconBtn = button(owner, "立即切换所选表情", GREEN, WHITE, false);
+        Button syncIconBtn = button(owner, "立即同步官网表情", WHITE, GREEN, true);
+        iconActionRow.addView(applyIconBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        iconActionRow.addView(syncIconBtn, gapLp);
+
+        TextView iconUrlLabel = text(owner, "官网远程表情配置地址（可选，默认官方 CDN，仅限 https://）", 12, MUTED, true);
+        panel.addView(iconUrlLabel, btnLp);
+        EditText iconUrlInput = styledInput(AppIconManager.DEFAULT_REMOTE_CONFIG_URL,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        iconUrlInput.setText(AppIconManager.customRemoteConfigUrl(owner));
+        panel.addView(iconUrlInput);
+
+        AlertDialog dialog = new AlertDialog.Builder(owner).setTitle("待命、悬浮窗与图标设置").setView(scroll)
                 .setNegativeButton("取消", null).setPositiveButton("保存", null).create();
+        applyIconBtn.setOnClickListener(v -> {
+            int idx = iconSpinner.getSelectedItemPosition();
+            if (idx < 0 || idx >= iconPresets.length) return;
+            AppIconManager.Preset chosen = iconPresets[idx];
+            boolean ok = AppIconManager.selectManual(owner, chosen);
+            autoIconBox.setChecked(false);
+            iconStatusView.setText(AppIconManager.statusSummary(owner));
+            Toast.makeText(owner,
+                    ok ? "已切换桌面图标为「" + chosen.label + "」，桌面将在数秒内刷新"
+                            : "切换桌面图标失败，请稍后重试",
+                    Toast.LENGTH_LONG).show();
+        });
+        syncIconBtn.setOnClickListener(v -> {
+            if (!AppIconManager.setCustomRemoteConfigUrl(owner, iconUrlInput.getText().toString())) {
+                iconUrlInput.setError("请输入合法的 https:// 地址或留空");
+                return;
+            }
+            AppIconManager.setAutoSyncEnabled(owner, true);
+            autoIconBox.setChecked(true);
+            syncIconBtn.setEnabled(false);
+            iconStatusView.setText("正在拉取官网大肥鱼表情配置…");
+            AppIconManager.syncRemoteAsync(owner, true, () -> owner.runOnUiThread(() -> {
+                syncIconBtn.setEnabled(true);
+                iconStatusView.setText(AppIconManager.statusSummary(owner));
+            }));
+        });
         overlayBtn.setOnClickListener(v -> {
             dialog.dismiss();
             toggleOverlay();
@@ -281,6 +350,11 @@ final class PetStandby {
                         return;
                     }
                 }
+                if (!AppIconManager.setCustomRemoteConfigUrl(owner, iconUrlInput.getText().toString())) {
+                    iconUrlInput.setError("请输入合法的 https:// 地址或留空");
+                    return;
+                }
+                AppIconManager.setAutoSyncEnabled(owner, autoIconBox.isChecked());
                 prefs.edit().putInt("standby-minutes", value).apply();
                 dialog.dismiss();
                 arm(owner.hasWindowFocus());

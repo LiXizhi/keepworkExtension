@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "activeIcon": "default",
+  "campaign": "2026-12-baifan-launch",
+  "updatedAt": "2026-12-11T08:00:00Z",
+  "schedule": [
+    {
+      "id": "cake",
+      "startAt": "2026-12-24T00:00:00+08:00",
+      "endAt": "2026-12-26T23:59:59+08:00"
+    },
+    {
+      "id": "happy",
+      "startAt": "2027-01-01T00:00:00+08:00",
+      "endAt": "2027-01-03T23:59:59+08:00"
+    }
+  ]
+}
