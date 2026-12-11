@@ -502,6 +502,7 @@ fn owner_decision(question: &str) -> bool {
     .any(|item| question.contains(item))
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 async fn lookup_query(
     client: &super::AichatClient,
     question: &str,
