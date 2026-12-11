@@ -165,7 +165,7 @@ test('cursors count UTF-16 units for CJK, emoji and partial escapes', async () =
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ data: 'echo 你好😀\\033' }),
     });
-    await waitForOutput(engine.base, id, '你好');
+    await waitForOutput(engine.base, id, '你好😀');
     const replay = await json(`${engine.base}/terminal/sessions/${id}/output?cursor=0`);
     await fetch(`${engine.base}/terminal/sessions/${id}`, { method: 'DELETE' });
     return {

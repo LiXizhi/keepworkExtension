@@ -468,6 +468,7 @@ fn local_public_reply(question: &str) -> Option<String> {
     None
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 fn bare_question(question: &str) -> String {
     let text = question.trim();
     let rest = text
@@ -481,6 +482,7 @@ fn bare_question(question: &str) -> String {
         .to_string()
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 fn owner_decision(question: &str) -> bool {
     [
         "付款",
@@ -522,6 +524,7 @@ async fn lookup_query(
     model_lookup_query(&reply)
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 fn usable_model_reply(reply: &str) -> Option<String> {
     let text = reply.trim();
     if text.is_empty() {
@@ -552,6 +555,7 @@ fn usable_model_reply(reply: &str) -> Option<String> {
     Some(mark_reply(body))
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 fn mark_reply(text: &str) -> String {
     let marker = "【分身代答】";
     let mut body = text.trim();
@@ -564,6 +568,7 @@ fn mark_reply(text: &str) -> String {
     format!("{marker}{body}")
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 fn draft_from_web(web: &str) -> Option<String> {
     let line = web.lines().find(|line| !line.trim().is_empty())?;
     let text: String = line.trim().chars().take(120).collect();
@@ -573,6 +578,7 @@ fn draft_from_web(web: &str) -> Option<String> {
     Some(format!("【分身代答】根据联网结果：{text}"))
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 fn model_lookup_query(reply: &str) -> Option<String> {
     let text = reply.trim();
     let body = text
@@ -592,6 +598,7 @@ fn model_lookup_query(reply: &str) -> Option<String> {
     Some(query.to_string())
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 fn format_search(value: &Value) -> String {
     let Some(results) = value["results"].as_array() else {
         return String::new();
@@ -611,6 +618,7 @@ fn format_search(value: &Value) -> String {
         .join("\n")
 }
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 fn wechat_draft_prompt(
     question: &str,
     sources: &str,

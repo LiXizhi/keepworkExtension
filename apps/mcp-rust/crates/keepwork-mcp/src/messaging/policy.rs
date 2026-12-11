@@ -571,6 +571,7 @@ pub(crate) fn knowledge_context(root: &str, config: &MessageConfig, question: &s
 
 /// `exclude` means `paths` are private. An empty list then searches the brain,
 /// with credential directories always skipped. Missing mode stays an allowlist.
+#[cfg(any(test, all(windows, not(target_vendor = "win7"))))]
 pub(crate) fn scoped_knowledge_context(
     root: &str,
     paths: &[String],
@@ -599,6 +600,7 @@ pub(crate) fn scoped_knowledge_context(
     knowledge_context_limited(root, &config, question, 1_500, paths)
 }
 
+#[cfg(any(test, all(windows, not(target_vendor = "win7"))))]
 fn wiki_rank(path: &str) -> u8 {
     if path == "_wiki" || path.starts_with("_wiki/") {
         0
@@ -607,6 +609,7 @@ fn wiki_rank(path: &str) -> u8 {
     }
 }
 
+#[cfg(any(test, all(windows, not(target_vendor = "win7"))))]
 fn public_root_directories(root: &str, excluded: &[String]) -> Vec<String> {
     let Ok(base) = std::fs::canonicalize(root) else {
         return Vec::new();
@@ -661,6 +664,7 @@ fn path_excluded(root: &str, path: &Path, excluded: &[String]) -> bool {
     })
 }
 
+#[cfg(any(test, all(windows, not(target_vendor = "win7"))))]
 fn knowledge_context_limited(
     root: &str,
     config: &MessageConfig,
@@ -699,6 +703,7 @@ fn knowledge_context_limited(
         .collect()
 }
 
+#[cfg(any(test, all(windows, not(target_vendor = "win7"))))]
 fn knowledge_terms(question: &str) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     for word in question
