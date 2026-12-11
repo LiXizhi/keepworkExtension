@@ -19,6 +19,12 @@
         <button id="begin" type="button" title="返回 AIChat 输入框" hidden disabled>开始输入</button>
         <button id="stop" type="button" disabled>停止</button>
       </div>
+      <label id="windows-key-mode-option" hidden>Windows 按键冲突
+        <select id="windows-key-mode" disabled>
+          <option value="focus">轻按语音键，聚焦桌宠对话输入框</option>
+          <option value="hook">Hook 拦截遥控器上下左右和确定键</option>
+        </select>
+      </label>
       <label class="auto-option"><input id="auto-start" type="checkbox" checked disabled> 配对后自动开启</label>
 
       <section id="device-selection" aria-label="选择遥控器">

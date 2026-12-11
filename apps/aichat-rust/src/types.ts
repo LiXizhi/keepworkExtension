@@ -15,6 +15,8 @@ export interface DesktopCapabilities {
   readonly bumiClassroomVersion?: 1;
   readonly bumiBoxReadAloudVersion?: 1;
   readonly bumiBoxReadAloudStreamVersion?: 1;
+  readonly bumiBoxSpeechGestureVersion?: 1;
+  readonly bumiBoxMicrophoneVersion?: 1;
   readonly bumiCountedWalkVersion?: 1;
   readonly bumiWalkIntentVersion?: 1;
   readonly petApprovalRevealVersion?: 1;
@@ -47,9 +49,11 @@ export interface BumiClassroomResult {
   capturedAt?: number;
 }
 
+export type BumiBoxMicrophoneEvent = { samples: number[] } | { error: string };
+
 export type BumiBoxReadAloudRequest =
   | { operation: "status"; sessionId: string }
-  | { operation: "play"; sessionId: string; samples: number[] }
+  | { operation: "play"; sessionId: string; samples: number[]; speechGesture?: boolean }
   | { operation: "streamStart"; sessionId: string }
   | { operation: "streamChunk"; sessionId: string; samples: number[] }
   | { operation: "streamFinish"; sessionId: string }
@@ -170,6 +174,7 @@ export interface AIChatDesktopBridge {
   reportStartupSignIn(signedIn: boolean): Promise<boolean>;
   closeRemoteDialogue?(id: string): Promise<boolean>;
   bumiClassroom?(request: BumiClassroomRequest): Promise<BumiClassroomResult>;
+  startBumiBoxMicrophone?(onEvent: (event: BumiBoxMicrophoneEvent) => void): Promise<{ stop(): Promise<void> } | null>;
   bumiBoxReadAloud?(request: BumiBoxReadAloudRequest): Promise<BumiBoxReadAloudResult>;
   captureScreenshot?(): Promise<DesktopScreenshot>;
   getScreenshotPermission?(): Promise<ScreenshotPermission>;

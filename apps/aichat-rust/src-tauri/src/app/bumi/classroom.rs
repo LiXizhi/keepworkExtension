@@ -149,6 +149,10 @@ impl Sessions {
     }
 }
 
+pub(super) fn active(core: &Control) -> bool {
+    core.classroom.lock().unwrap().active.is_some()
+}
+
 pub(super) fn end(core: &Control, id: Option<&str>) {
     if id.is_none() { pet_route::revoke(core); }
     let mut sessions = core.classroom.lock().unwrap();

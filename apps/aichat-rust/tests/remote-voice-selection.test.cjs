@@ -606,3 +606,35 @@ test('selecting an unpaired Windows remote after refresh starts pairing the chos
     { command: 'remote_voice_stop', args: {} },
   ]);
 });
+
+test('Windows key mode saves one choice at a time and restores the saved value on failure', async () => {
+  const config = { device: deviceA.id, autoStart: true, windowsKeyMode: 'hook' };
+  const initial = snapshot({ config, running: true, state: 'ready' });
+  const view = await renderer(initial, {
+    remote_voice_set_windows_key_mode({ mode }) {
+      if (mode === 'hook') throw new Error('preference write failed');
+      return { ...initial, config: { ...config, windowsKeyMode: mode } };
+    },
+  });
+  const select = view.get('windows-key-mode');
+  assert.equal(view.get('windows-key-mode-option').hidden, false);
+  assert.equal(select.disabled, false);
+  assert.equal(select.value, 'hook');
+
+  select.value = 'focus';
+  select.fire('change');
+  await settle();
+  assert.equal(select.value, 'focus');
+
+  select.value = 'hook';
+  select.fire('change');
+  await settle();
+  assert.equal(select.value, 'focus');
+  assert.match(view.get('error').textContent, /preference write failed/);
+  assert.deepEqual(view.calls.filter(call => call.command === 'remote_voice_set_windows_key_mode')
+    .map(call => call.args), [{ mode: 'focus' }, { mode: 'hook' }]);
+
+  const withoutMode = await renderer();
+  assert.equal(withoutMode.get('windows-key-mode-option').hidden, true);
+  assert.equal(withoutMode.get('windows-key-mode').disabled, true);
+});

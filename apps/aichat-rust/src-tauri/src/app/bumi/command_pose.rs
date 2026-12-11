@@ -14,7 +14,7 @@ const FULL_SCALE_YAW_RAD_PER_SEC: f64 = 1.0;
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct CommandPose {
-    epoch: u64,
+    pub(super) epoch: u64,
     x: f64,
     z: f64,
     yaw: f64,

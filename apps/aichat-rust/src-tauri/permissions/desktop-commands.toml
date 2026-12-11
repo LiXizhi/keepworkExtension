@@ -5,6 +5,7 @@ commands.allow = [
   "desktop_browser_surface",
   "desktop_bumi_classroom",
   "bumi_box_read_aloud",
+  "bumi_box_microphone",
   "bumi_classroom_layout_result",
   "desktop_page_connection_status",
   "desktop_retry_page_connection",
@@ -62,6 +63,7 @@ commands.allow = [
   "remote_voice_stop",
   "remote_voice_begin_input",
   "remote_voice_set_auto_start",
+  "remote_voice_set_windows_key_mode",
   "remote_voice_refresh_devices",
 ]
 
@@ -78,4 +80,4 @@ commands.allow = ["bumi_robot_camera"]
 [[permission]]
 identifier = "allow-bumi-classroom"
 description = "Allows the bundled virtual classroom to handle simulator inputs, capture the TV image and close its window."
-commands.allow = ["bumi_simulator_close", "bumi_simulator_layout", "bumi_simulator_locate", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_remote_input"]
+commands.allow = ["bumi_simulator_close", "bumi_simulator_layout", "bumi_simulator_locate", "bumi_simulator_menu", "bumi_simulator_screenshot", "bumi_simulator_twin", "bumi_simulator_program", "bumi_remote_input"]

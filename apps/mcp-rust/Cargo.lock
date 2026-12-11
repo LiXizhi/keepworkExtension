@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "keepwork-mcp"
-version = "0.2.194"
+version = "0.2.195"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -852,6 +852,7 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

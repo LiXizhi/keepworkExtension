@@ -587,8 +587,23 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
     {
         return Err("桌宠输入框当前不可编辑，请先完成当前操作再录音。".into());
     }
-    // Windows dictation writes through the pet DOM, so it needs no native activation.
-    // Activating the transparent desktop-sized window can cover the foreground app.
+    #[cfg(windows)]
+    let background =
+        core.remote_voice.windows_key_mode() == crate::remote_voice::WindowsKeyMode::Hook;
+    #[cfg(not(windows))]
+    let background = false;
+    #[cfg(windows)]
+    if !background {
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+            SetForegroundWindow(pet.hwnd().map_err(|_| UNAVAILABLE)?.0);
+        }
+        pet.set_focus().map_err(|_| UNAVAILABLE)?;
+        app.get_webview("pet")
+            .ok_or(UNAVAILABLE)?
+            .set_focus()
+            .map_err(|_| UNAVAILABLE)?;
+    }
     #[cfg(not(windows))]
     {
         #[cfg(target_os = "macos")]
@@ -612,7 +627,7 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle) -> RecordingTarg
     let (reply, focused) = tokio::sync::oneshot::channel();
     let reply = std::sync::Mutex::new(Some(reply));
     let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
-    let focus_detail = json!({"press": press, "snapshot": expanded, "background": cfg!(windows)});
+    let focus_detail = json!({"press": press, "snapshot": expanded, "background": background});
     cancel_pet_speech(app, &core);
     pet.eval_with_callback(
         format!("window === window.top && location.href === {preview_url} && !window.dispatchEvent(new CustomEvent('aichat:remote-voice-focus', {{detail:{focus_detail}, cancelable:true}}))"),

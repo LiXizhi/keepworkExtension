@@ -89,3 +89,46 @@ button:hover { border-color: currentColor; }
 }
 #sync-setup { position: absolute; bottom: 100%; right: 0; white-space: nowrap; z-index: 1; }
 #sync-status { width: 100%; margin: 0; font-size: .875rem; }
+.classroom-workspace {
+  display: flex;
+  gap: 10px;
+  min-height: 0;
+  min-width: 0;
+}
+#simulator-stage { flex: 1; min-width: 0; }
+#block-editor {
+  box-sizing: border-box;
+  flex: 0 0 min(330px, 47%);
+  min-width: 0;
+  overflow: auto;
+  padding: 14px;
+  border: 1px solid #ad791d80;
+  border-radius: 12px;
+  background: Canvas;
+}
+#block-editor header, #block-editor label, .blocks-actions, #blocks-palette, #blocks-sequence li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#block-editor header, #block-editor label { justify-content: space-between; }
+#block-editor h2, #block-editor h3 { margin: 0; font-size: 1rem; }
+#block-editor fieldset { margin: 12px 0; padding: 8px; border: 1px solid GrayText; border-radius: 8px; min-width: 0; }
+#block-editor label { margin-top: 8px; flex-wrap: wrap; }
+#blocks-palette { flex-wrap: wrap; }
+#blocks-repeat { width: 4em; }
+#blocks-open, #blocks-run, .blocks-script h3 { background: #f2ae37; color: #291900; border-color: #bc801c; }
+.blocks-script { margin-block: 10px; border: 1px dashed GrayText; border-radius: 8px; padding: 8px; }
+.blocks-script h3 { display: inline-block; padding: 6px 10px; border-radius: 12px 12px 4px 4px; }
+#blocks-sequence { display: grid; gap: 4px; padding: 0; margin: 5px 0; }
+#blocks-palette [data-block], #blocks-sequence li { background: #2465bd; color: white; border: 1px solid #174786; border-radius: 6px; }
+#blocks-palette [data-block="wait"], #blocks-sequence [data-block="wait"] { background: #7b418d; border-color: #563060; }
+#blocks-sequence li { padding: 3px 4px 3px 8px; }
+#blocks-sequence li span { flex: 1; }
+#blocks-sequence li button { padding: 2px 5px; }
+#blocks-sequence li[aria-current="step"] { outline: 3px solid #faaf27; outline-offset: 1px; }
+#block-editor p { margin: 8px 0 0; font-size: .85rem; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .classroom-workspace:has(#block-editor:not([hidden])) { flex-direction: column-reverse; }
+  #block-editor { flex-basis: 55%; }
+}

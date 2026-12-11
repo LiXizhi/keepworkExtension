@@ -178,6 +178,10 @@
     const message = event.data;
     if (message?.bumiSimulator === "twin-state") {
       simulator.setTwinState(message.state);
+    } else if (message?.bumiSimulator === "program-motion") {
+      simulator.stopInput();
+      if (!menu.hidden) toggle.click();
+      if (!simulator.editingLayout && !simulator.calibrating) simulator.setRemoteMotion(message.motion);
     } else if (message?.bumiSimulator === "screenshot" && message.jpeg instanceof ArrayBuffer) {
       showScreenshot(message.jpeg);
     } else if (message?.bumiSimulator === "remote") {

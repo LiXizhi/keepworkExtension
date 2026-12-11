@@ -873,6 +873,23 @@ pub(super) fn remote_voice_set_auto_start(
     state.remote_voice.set_auto_start(enabled)
 }
 
+#[tauri::command]
+pub(super) fn remote_voice_set_windows_key_mode(
+    window: WebviewWindow,
+    state: tauri::State<'_, Arc<AppCore>>,
+    mode: crate::remote_voice::WindowsKeyMode,
+) -> Result<VoiceSnapshot, String> {
+    verify(&window)?;
+    state.membership.access().require()?;
+    #[cfg(windows)]
+    return state.remote_voice.set_windows_key_mode(mode);
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+        Err("此设置仅适用于 Windows。".into())
+    }
+}
+
 /// Explicit settings action: bring the chat back without replaying a key or
 /// attempting to restore a previously observed application/selection.
 #[tauri::command]

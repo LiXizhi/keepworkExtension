@@ -121,6 +121,53 @@ pub(super) use wifi_auto::start_wifi_discovery;
 pub(super) use wifi_auto::wifi_reconnect_matches;
 
 impl Bluetooth {
+    pub(super) async fn speech_gesture(
+        &mut self,
+        control: &Control,
+        audio: &watch::Receiver<()>,
+    ) {
+        let Some(mut owner) = self.owner.clone() else {
+            return;
+        };
+        let Some(connection) = self.connection.as_mut() else {
+            return;
+        };
+        let idle = || {
+            !audio.has_changed().unwrap_or(true)
+                && super::remote_input::current_capture(control).is_none()
+                && !super::classroom::active(control)
+        };
+        if connection.moving
+            || connection.teach_recording
+            || connection.locomotion_mode.is_some()
+            || !idle()
+        {
+            return;
+        }
+        let mut pending = audio.clone();
+        tokio::select! {
+            biased;
+            _ = pending.changed() => return,
+            result = connection.send(Command::Status, &mut owner, None, None) => {
+                if result.is_err() { return; }
+            }
+        }
+        if connection.status != Some(1) || !idle() {
+            return;
+        }
+        let command = if uuid::Uuid::new_v4().as_bytes()[0] & 1 == 0 {
+            Command::Wave
+        } else {
+            Command::Cheer
+        };
+        // The write is a one-shot firmware action. Never retry an uncertain write.
+        tokio::select! {
+            biased;
+            _ = pending.changed() => {}
+            _ = connection.send(command, &mut owner, None, None) => {}
+        }
+    }
+
     pub(super) async fn request(
         &mut self,
         app: &AppHandle,

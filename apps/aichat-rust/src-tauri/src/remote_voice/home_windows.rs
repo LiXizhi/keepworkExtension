@@ -72,7 +72,7 @@ fn monotonic_ms() -> u64 {
 }
 
 /// Virtual keys on the RC003 that must not trigger global OS/browser actions
-/// while Keepwork owns remote voice input. `VK_RETURN` (OK) stays native.
+/// while Keepwork owns remote voice input. The Hook mode also handles the D-pad and OK.
 pub(super) fn is_suppressed_remote_vk(vk: u16) -> bool {
     matches!(
         vk,
@@ -89,6 +89,13 @@ pub(super) fn is_suppressed_remote_vk(vk: u16) -> bool {
             | VK_VOLUME_UP
     )
 }
+
+pub(super) fn is_dpad_vk(vk: u16) -> bool {
+    matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN)
+}
+
+static RAW_DPAD_STAMPS: [[AtomicU64; 2]; 256] =
+    [const { [const { AtomicU64::new(0) }; 2] }; 256];
 
 fn is_observed_remote_vk(vk: u16) -> bool {
     is_suppressed_remote_vk(vk) || matches!(vk, VK_OEM_3 | VK_RETURN)
@@ -146,6 +153,13 @@ fn record_remote_key(vk: u16, release: bool, stamp: u32) {
     if !is_observed_remote_vk(vk) {
         return;
     }
+    if is_dpad_vk(vk) {
+        RAW_DPAD_STAMPS[vk as usize][usize::from(release)]
+            .store(u64::from(stamp) + 1, Ordering::Release);
+        if let Some(signal) = raw_input_signal() {
+            unsafe { SetEvent(signal) };
+        }
+    }
     if vk != VK_OEM_3 {
         note_remote_key_at(vk, release, monotonic_ms());
         return;
@@ -160,13 +174,17 @@ fn record_remote_key(vk: u16, release: bool, stamp: u32) {
     }
 }
 
-fn take_tv_edge(stamp: u32, release: bool) -> bool {
-    RAW_TV_STAMP[usize::from(release)]
-        .compare_exchange(u64::from(stamp) + 1, 0, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+#[cfg(test)]
+fn wait_for_tv_edge(stamp: u32, release: bool, deadline: Instant) -> bool {
+    wait_for_raw_edge(&RAW_TV_STAMP[usize::from(release)], stamp, deadline)
 }
 
-fn wait_for_tv_edge(stamp: u32, release: bool, deadline: Instant) -> bool {
+fn wait_for_raw_edge(stamp_slot: &AtomicU64, stamp: u32, deadline: Instant) -> bool {
+    let take = || {
+        stamp_slot
+            .compare_exchange(u64::from(stamp) + 1, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    };
     let Some(signal) = raw_input_signal() else {
         return false;
     };
@@ -174,7 +192,7 @@ fn wait_for_tv_edge(stamp: u32, release: bool, deadline: Instant) -> bool {
         if !has_unique_remote() {
             return false;
         }
-        if take_tv_edge(stamp, release) {
+        if take() {
             return true;
         }
         let now = Instant::now();
@@ -188,7 +206,7 @@ fn wait_for_tv_edge(stamp: u32, release: bool, deadline: Instant) -> bool {
         unsafe {
             ResetEvent(signal);
         }
-        if has_unique_remote() && take_tv_edge(stamp, release) {
+        if has_unique_remote() && take() {
             return true;
         }
         let remaining = deadline.saturating_duration_since(now);
@@ -236,6 +254,11 @@ pub(super) fn clear_menu_suppression() {
     for stamp in &RAW_TV_STAMP {
         stamp.store(0, Ordering::Release);
     }
+    for stamps in &RAW_DPAD_STAMPS {
+        for stamp in stamps {
+            stamp.store(0, Ordering::Release);
+        }
+    }
     for idx in 0..VK_TABLE_LEN {
         KEY_HELD[idx].store(false, Ordering::Release);
         KEY_SUPPRESS_UNTIL_MS[idx].store(0, Ordering::Release);
@@ -273,9 +296,18 @@ pub(super) fn should_suppress_tv_edge(stamp: u32, release: bool) -> bool {
     // Verify this exact edge even when the remote key is held. A regular
     // keyboard shares the scan code and may be pressed or released in between.
     has_unique_remote()
-        && wait_for_tv_edge(
+        && wait_for_raw_edge(
+            &RAW_TV_STAMP[usize::from(release)],
             stamp,
-            release,
+            Instant::now() + Duration::from_millis(RAW_KEY_WAIT_MS),
+        )
+}
+
+pub(super) fn should_suppress_dpad_edge(vk: u16, stamp: u32, release: bool) -> bool {
+    has_unique_remote()
+        && wait_for_raw_edge(
+            &RAW_DPAD_STAMPS[vk as usize][usize::from(release)],
+            stamp,
             Instant::now() + Duration::from_millis(RAW_KEY_WAIT_MS),
         )
 }
@@ -1524,6 +1556,23 @@ mod tests {
         presses.select(unique(2), false, false);
         presses.edge(2, VK_RETURN, true, now);
         assert_eq!(presses.ok_released.take(), None);
+    }
+
+    #[test]
+    fn dpad_hook_matches_the_remote_key_stamp_and_edge() {
+        let _guard = suppression_test();
+        UNIQUE_REMOTE.store(true, Ordering::Release);
+        for vk in [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN] {
+            record_remote_key(vk, false, 100);
+            let press = &RAW_DPAD_STAMPS[vk as usize][0];
+            let release = &RAW_DPAD_STAMPS[vk as usize][1];
+            assert!(!wait_for_raw_edge(press, 101, Instant::now()));
+            assert!(!wait_for_raw_edge(release, 100, Instant::now()));
+            assert!(should_suppress_dpad_edge(vk, 100, false));
+            assert!(!wait_for_raw_edge(press, 100, Instant::now()));
+            record_remote_key(vk, true, 102);
+            assert!(should_suppress_dpad_edge(vk, 102, true));
+        }
     }
 
     #[test]

@@ -11,8 +11,36 @@
 </head>
 <body>
   <main aria-label="虚拟教室">
-    <div id="simulator-stage"></div>
+    <div class="classroom-workspace">
+      <aside id="block-editor" aria-label="图形化编程" hidden>
+        <header><h2>图形化编程</h2><button type="button" id="blocks-close" aria-label="关闭积木区">×</button></header>
+        <fieldset id="blocks-controls">
+          <legend>积木库</legend>
+          <div id="blocks-palette"></div>
+          <label>重复次数 <input id="blocks-repeat" type="number" required min="1" max="5" value="1"></label>
+          <label>运行目标
+            <select id="blocks-target">
+              <option value="virtual">仅虚拟</option>
+              <option value="twin" disabled>虚实联动</option>
+            </select>
+          </label>
+        </fieldset>
+        <div class="blocks-script">
+          <h3>点击运行时</h3>
+          <ol id="blocks-sequence" aria-label="按顺序执行的积木"></ol>
+          <p id="blocks-empty">点击或拖入积木，按从上到下的顺序运行。</p>
+        </div>
+        <div class="blocks-actions">
+          <button type="button" id="blocks-run">▶ 运行</button>
+          <button type="button" id="blocks-stop" disabled>■ 停止</button>
+        </div>
+        <p id="blocks-device"></p>
+        <p id="blocks-status" role="status"></p>
+      </aside>
+      <div id="simulator-stage"></div>
+    </div>
     <footer>
+      <button type="button" id="blocks-open" aria-controls="block-editor" aria-expanded="false">图形化编程</button>
       <button type="button" id="sync-baseline" title="固化当前虚拟位姿与摄像头测得的物理位姿（快捷键 B）" disabled>固化基准 <kbd>B</kbd></button>
       <button type="button" id="sync-simulator" title="用固定摄像头同步 Bumi 的位置和朝向" disabled>同步并建基准</button>
       <details id="sync-options">

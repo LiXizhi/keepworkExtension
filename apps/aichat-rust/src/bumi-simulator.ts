@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { bindClassroomBlocks } from "./bumi-classroom-blocks";
 import type { RemoteMotion } from "./bumi-control-types";
 import { bleStatusLabels, remoteActions } from "./bumi-workspace";
 import { cameraReferenceFingerprint, captureStartPose, syncStartPose } from "./bumi-start-camera";
@@ -99,6 +100,25 @@ interface TwinSnapshot {
   telemetryError?: string;
 }
 
+const blocks = bindClassroomBlocks({
+  ready: () => frameReady && !leaving && !closePending && !calibrating && !editingLayout &&
+    !syncOperation && !cloudBusy && !document.hidden && document.hasFocus(),
+  prepare: async () => {
+    await stopRemote("");
+    await opening;
+    send("program-motion", { motion: null });
+  },
+  changed: () => {
+    stage.inert = blocks.running;
+    updateSyncButtons();
+    updateCloudControls();
+    if (!blocks.running) scheduleRemote();
+  },
+  virtual: motion => send("program-motion", { motion }),
+  physical: (step, motion, epoch) => invoke<void>("bumi_simulator_program", { step, motion, epoch }),
+  nextStep: () => ++nextId,
+});
+
 function telemetryInteger(value: unknown, min: number, max: number) {
   return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max ? value : null;
 }
@@ -143,6 +163,8 @@ async function refreshTwin() {
     syncOperation.controller.abort();
   }
   lastCommandPose = commandPose;
+  const programSupported = document.documentElement.dataset.programSupported === "true";
+  blocks.connection(programSupported ? commandPose?.epoch : undefined, device?.deviceName);
   const state = {
     available,
     ...(error && { error }),
@@ -150,7 +172,7 @@ async function refreshTwin() {
     battery: telemetryInteger(device?.battery, 0, 100),
     status,
     statusLabel: status === null ? null : bleStatusLabels[status] ?? null,
-    ...(commandPose && { commandPose }),
+    ...(commandPose && !blocks.virtualRun && { commandPose }),
     ...(device?.telemetryError && { telemetryError: device.telemetryError }),
   };
   const serialized = JSON.stringify(state);
@@ -261,12 +283,13 @@ function presentCloudIndex(index: CloudLayoutIndex) {
 }
 
 function updateCloudControls() {
-  const available = cloudReady && frameReady && !leaving && !calibrating && !editingLayout;
+  const available = cloudReady && frameReady && !leaving && !calibrating && !editingLayout && !blocks.running;
   cloudSelect.disabled = !available || cloudBusy || cloudSelect.options.length < 2;
   cloudName.disabled = !available || cloudBusy;
   cloudSave.disabled = !available || cloudBusy;
   cloudRefresh.disabled = !available || cloudBusy;
   cloudPanel.dataset.busy = String(cloudBusy);
+  blocks.render();
 }
 
 function resetCloudLayouts() {
@@ -460,6 +483,8 @@ function stopRemote(note: string) {
 }
 
 function removeFrame() {
+  blocks.cancel();
+  blocks.connection();
   calibrating = false;
   editingLayout = false;
   resetCloudLayouts();
@@ -481,6 +506,7 @@ function removeFrame() {
 async function close() {
   if (closePending || leaving) return;
   closePending = true;
+  blocks.cancel();
   try {
     await invoke("bumi_simulator_close");
   } catch (cause) {
@@ -580,7 +606,7 @@ async function startRemote() {
 }
 
 function canCaptureRemote() {
-  return !leaving && !calibrating && frameReady && document.documentElement.dataset.remoteSupported === "true" &&
+  return !leaving && !calibrating && !blocks.running && frameReady && document.documentElement.dataset.remoteSupported === "true" &&
     !capture && !document.hidden && document.hasFocus();
 }
 
@@ -609,7 +635,8 @@ closeButton.addEventListener("click", close);
 document.addEventListener("contextmenu", event => event.preventDefault(), true);
 
 function updateSyncButtons() {
-  syncButton.disabled = baselineButton.disabled = setupButton.disabled = !frameReady || calibrating || Boolean(syncOperation);
+  syncButton.disabled = baselineButton.disabled = setupButton.disabled = !frameReady || calibrating || blocks.running || Boolean(syncOperation);
+  blocks.render();
   baselineButton.setAttribute("aria-pressed", String(Boolean(twinBaseline)));
   syncButton.textContent = twinBaseline ? "同步增量" : "同步并建基准";
   syncButton.title = twinBaseline
@@ -655,7 +682,7 @@ function restoreBaseline(layout: unknown, room: { roomWidth: number; roomDepth: 
 }
 
 function startSync(event: Event, setup: boolean, baseline = false) {
-  if (!event.isTrusted || !frameReady || calibrating || syncOperation || leaving || document.hidden) return;
+  if (!event.isTrusted || !frameReady || blocks.running || calibrating || syncOperation || leaving || document.hidden) return;
   if (lastCommandPose?.moving) {
     showSyncStatus("真机仍在接收运动指令，请松手并等它站稳后再同步。");
     return;
@@ -811,12 +838,15 @@ window.addEventListener("message", event => {
   }
   if (event.data?.bumiSimulator === "layout-editing" && frameReady) {
     editingLayout = event.data.active === true;
+    if (editingLayout) blocks.cancel();
+    blocks.render();
     updateCloudControls();
     return;
   }
   if (event.data?.bumiSimulator === "calibration-active" && frameReady) {
     calibrating = event.data.active === true;
     if (calibrating) {
+      blocks.cancel();
       screenshotGeneration++;
       updateCloudControls();
       void stopRemote("");
@@ -935,18 +965,25 @@ window.addEventListener("keydown", event => {
   }
   if (event.key === "Escape") {
     event.preventDefault();
-    void close();
+    if (blocks.running) blocks.cancel();
+    else void close();
   }
   if (capture && (event.key === "Enter" || arrowCodes.has(event.code))) event.preventDefault();
 });
 window.addEventListener("blur", () => {
   // Moving focus into the embedded classroom can also blur the parent window.
   window.setTimeout(() => {
-    if (!document.hasFocus()) stopRemote("窗口已失去焦点。返回后会自动恢复遥控。");
+    if (!document.hasFocus()) {
+      blocks.cancel("教室失去焦点，积木已停止。");
+      stopRemote("窗口已失去焦点。返回后会自动恢复遥控。");
+    }
+    blocks.render();
   }, 0);
 });
 document.addEventListener("visibilitychange", () => {
+  blocks.render();
   if (document.hidden) {
+    blocks.cancel("教室已隐藏，积木已停止。");
     cameraCapture?.controller.abort();
     syncOperation?.controller.abort();
     pauseTwin();
@@ -956,7 +993,7 @@ document.addEventListener("visibilitychange", () => {
     tryRemote();
   }
 });
-window.addEventListener("focus", tryRemote);
+window.addEventListener("focus", () => { blocks.render(); tryRemote(); });
 window.addEventListener("pagehide", () => {
   leaving = true;
   void stopRemote("");

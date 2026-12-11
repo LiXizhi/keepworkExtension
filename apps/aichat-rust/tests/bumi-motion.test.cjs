@@ -653,6 +653,9 @@ function simulatorRenderer(t, {
       constructor(text, value) { this.textContent = text; this.value = value; }
     },
     require(name) {
+      if (name === "./bumi-classroom-blocks") {
+        return { bindClassroomBlocks: () => ({ render() {}, cancel() {}, connection() {} }) };
+      }
       if (name === "./bumi-start-camera") {
         return { captureStartPose() { throw new Error("No camera in the native input fixture"); } };
       }
@@ -6808,4 +6811,68 @@ test("legacy hosts without walkContinueVersion hide the walk-continue toggle and
   await legacyUi.say("向前走一步");
   await legacyUi.tick(700);
   assert.deepEqual(legacyUi.classroomRequests.map(r => r.operation), ["beginClassroom", "classroomStep", "endClassroom"]);
+});
+
+test("classroom blocks run locally by default and cancel the active twin step on disconnect", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ids = new Map(Array.from(read("bumi-classroom.html").matchAll(/\bid="(blocks-[^"]+|block-editor)"/g),
+    ([, id]) => [id, new Control()]));
+  const get = id => ids.get("blocks-" + id);
+  get("target").append(new Control(), new Control());
+  get("target").value = "virtual";
+  Object.assign(get("repeat"), { valueAsNumber: 1, validity: { valid: true }, reportValidity: () => true });
+  get("palette").querySelectorAll = () => get("palette").children;
+  new Control().append(get("sequence"));
+  const document = Object.assign(new Control(), {
+    getElementById: id => ids.get(id),
+    querySelector: selector => ids.get(selector.slice(1)),
+    createElement: () => new Control(),
+  });
+  const exports = {};
+  vm.runInNewContext(compileRenderer("bumi-classroom-blocks"), {
+    exports, document, window: { setTimeout, clearTimeout }, AbortController,
+  });
+  const virtual = [];
+  const physical = [];
+  let finish;
+  const editor = exports.bindClassroomBlocks({
+    ready: () => true,
+    prepare: async () => {},
+    changed() {},
+    virtual: motion => virtual.push(motion),
+    physical(step, motion, epoch) {
+      physical.push({ step, motion, epoch });
+      if (motion) return new Promise(resolve => { finish = resolve; });
+      return Promise.resolve();
+    },
+    nextStep: () => 1,
+  });
+  const start = () => {
+    const event = new Event("click");
+    Object.defineProperty(event, "isTrusted", { value: true });
+    get("run").dispatchEvent(event);
+  };
+  get("palette").children[0].click();
+  start();
+  await settle();
+  assert.deepEqual(virtual, ["forward"]);
+  t.mock.timers.tick(400);
+  await settle();
+  assert.equal(editor.running, false);
+  assert.equal(virtual.at(-1), null);
+  assert.deepEqual(physical, []);
+  get("palette").children[2].click();
+  editor.connection(42, "Bumi");
+  get("target").value = "twin";
+  get("target").fire("change");
+  start();
+  await settle();
+  assert.deepEqual(physical, [{ step: 1, motion: "forward", epoch: 42 }]);
+  editor.connection();
+  assert.deepEqual(physical.at(-1), { step: 1, motion: null, epoch: undefined });
+  finish();
+  await settle();
+  assert.equal(physical.length, 2);
+  assert.equal(editor.running, false);
+  assert.match(get("status").textContent, /已停止/);
 });

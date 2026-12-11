@@ -460,7 +460,7 @@ impl LocateInput {
     }
 }
 
-fn validate_image_data_url(raw: &str) -> Result<(), String> {
+pub(super) fn validate_image_data_url(raw: &str) -> Result<(), String> {
     if raw.len() > MAX_IMAGE_DATA_URL_LEN {
         return Err("摄像头采样图像超出大小上限。".into());
     }
@@ -1057,7 +1057,7 @@ fn parse_walk_path_view(
     )
 }
 
-async fn request_frame_markers(
+pub(super) async fn request_frame_markers(
     image: &str,
     reference: Option<&str>,
     prompt: &str,

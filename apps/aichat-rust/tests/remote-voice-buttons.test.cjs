@@ -60,7 +60,9 @@ test('Home and Back/TV are independent device-scoped controls and the HID reader
   assert.match(input, /home_windows::is_tv_scan_code\(\s*kb\.scanCode,\s*kb\.flags & LLKHF_EXTENDED != 0,/);
   assert.match(input, /home_windows::should_suppress_tv_edge\(kb\.time, release\)/);
   assert.match(input, /home_windows::should_suppress_key_keydown\(vk\)/);
-  assert.match(windows, /RAW_TV_STAMP\[usize::from\(release\)\]\s*\.compare_exchange\(u64::from\(stamp\) \+ 1, 0,/);
+  assert.match(windows, /wait_for_raw_edge\(\s*&RAW_TV_STAMP\[usize::from\(release\)\],\s*stamp,/);
+  assert.match(windows, /stamp_slot\s*\.compare_exchange\(\s*u64::from\(stamp\) \+ 1,\s*0,/);
+  assert.match(input, /home_windows::should_suppress_dpad_edge\(vk, kb\.time, release\)/);
   assert.match(windows, /record_remote_key\(vk, release, GetMessageTime\(\) as u32\)/);
   assert.ok(source.includes('清除提示词'));
   assert.ok(input.includes('is_command(text, "清除提示词")'));

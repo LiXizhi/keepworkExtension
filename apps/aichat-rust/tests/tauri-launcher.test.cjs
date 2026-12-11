@@ -174,6 +174,10 @@ for (const args of [['--verbose', 'dev'], ['-vv', 'dev'], ['dev', '--', '--help'
 function dependencyFixture(t, installStatus = '0') {
   const appRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aichat desktop deps '));
   t.after(() => fs.rmSync(appRoot, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(appRoot, 'package.json'), JSON.stringify({
+    dependencies: { 'markdown-it': '^14.3.3' },
+    devDependencies: { '@tauri-apps/cli': '^2', vite: '^5.4.0' },
+  }));
   const bin = path.join(appRoot, 'bin');
   fs.mkdirSync(bin);
   const installer = path.join(bin, 'install.cjs');
@@ -187,6 +191,8 @@ function dependencyFixture(t, installStatus = '0') {
     fs.writeFileSync('node_modules/@tauri-apps/cli/tauri.cjs', '');
     fs.mkdirSync('node_modules/vite', { recursive: true });
     fs.writeFileSync('node_modules/vite/package.json', '{}');
+    fs.mkdirSync('node_modules/markdown-it', { recursive: true });
+    fs.writeFileSync('node_modules/markdown-it/package.json', '{}');
   `);
   const windows = process.platform === 'win32';
   fs.writeFileSync(path.join(bin, windows ? 'pnpm.cmd' : 'pnpm'), windows
@@ -208,7 +214,8 @@ function dependencyFixture(t, installStatus = '0') {
   delete f.options.prepareDesktopDependencies;
   const entry = path.join(appRoot, 'node_modules', '@tauri-apps', 'cli', 'tauri.cjs');
   const vite = path.join(appRoot, 'node_modules', 'vite', 'package.json');
-  return { ...f, appRoot, entry, vite, installLog };
+  const markdown = path.join(appRoot, 'node_modules', 'markdown-it', 'package.json');
+  return { ...f, appRoot, entry, vite, markdown, installLog };
 }
 
 test('development installs missing app dependencies before preparing Rust and reuses them on restart', async t => {
@@ -217,7 +224,7 @@ test('development installs missing app dependencies before preparing Rust and re
   const expectedInstall = { cwd: fs.realpathSync(f.appRoot), args: ['install', '--frozen-lockfile', '--prod=false'] };
   const readInstalls = () => fs.readFileSync(f.installLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   f.options.prepareRustRuntime = () => {
-    assert.ok(fs.existsSync(f.entry) && fs.existsSync(f.vite));
+    assert.ok(fs.existsSync(f.entry) && fs.existsSync(f.vite) && fs.existsSync(f.markdown));
     f.calls.push('rust');
     return f.rustRoot;
   };
@@ -238,7 +245,11 @@ test('development installs missing app dependencies before preparing Rust and re
   fs.unlinkSync(f.vite);
   assert.equal(await launch(args, f.options), 0);
   assert.deepEqual(readInstalls(), [expectedInstall, expectedInstall]);
-  assert.deepEqual(f.calls, ['rust', 'tauri', 'rust', 'tauri', 'rust', 'tauri']);
+
+  fs.unlinkSync(f.markdown);
+  assert.equal(await launch(args, f.options), 0);
+  assert.deepEqual(readInstalls(), [expectedInstall, expectedInstall, expectedInstall]);
+  assert.deepEqual(f.calls, ['rust', 'tauri', 'rust', 'tauri', 'rust', 'tauri', 'rust', 'tauri']);
 });
 
 test('a dependency install failure reports the remedy before preparing the runtime', async t => {

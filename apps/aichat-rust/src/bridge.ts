@@ -1,8 +1,9 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AIChatDesktopBridge,
   BrainFolderResult,
+  BumiBoxMicrophoneEvent,
   BumiBoxReadAloudRequest,
   BumiBoxReadAloudResult,
   BumiClassroomRequest,
@@ -92,7 +93,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     petSpeechProgressVersion: 1,
     ...(["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform ?? "") ? { remoteNarrationPauseVersion: 1 as const } : {}),
     startupSignIn: true,
-    ...(launchEnabled && ["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { desktopScreenshotVersion: 1 as const, bumiClassroomVersion: 1 as const, bumiBoxReadAloudVersion: 1 as const, bumiBoxReadAloudStreamVersion: 1 as const, bumiCountedWalkVersion: 1 as const, bumiWalkIntentVersion: 1 as const } : {}),
+    ...(launchEnabled && ["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { desktopScreenshotVersion: 1 as const, bumiClassroomVersion: 1 as const, bumiBoxReadAloudVersion: 1 as const, bumiBoxReadAloudStreamVersion: 1 as const, bumiBoxSpeechGestureVersion: 1 as const, bumiBoxMicrophoneVersion: 1 as const, bumiCountedWalkVersion: 1 as const, bumiWalkIntentVersion: 1 as const } : {}),
     ...(launchEnabled && window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "darwin" ? { petCameraPresentationVersion: 1 as const } : {}),
     ...(launchEnabled ? { launchIntents: true as const, petApprovalRevealVersion: 1 as const, petApprovalReturnVersion: 1 as const } : {}),
     ...(["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { browserSurfaceVersion: 1 as const, remoteDialogueVersion: 1 as const, remotePhoneVersion: 1 as const, remotePhoneCaptionVersion: 1 as const, remotePhoneActivityVersion: 1 as const } : {}),
@@ -172,6 +173,23 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
         const result = await invokeLaunch<BumiClassroomResult>("desktop_bumi_classroom", { request });
         if (!launchLive) throw new Error("Classroom document is no longer active");
         return result;
+      },
+    } : {}),
+    ...(capabilities.bumiBoxMicrophoneVersion === 1 ? {
+      async startBumiBoxMicrophone(onEvent: (event: BumiBoxMicrophoneEvent) => void) {
+        const sessionId = crypto.randomUUID();
+        const events = new Channel<BumiBoxMicrophoneEvent>();
+        events.onmessage = onEvent;
+        const started = await invokeLaunch<boolean>("bumi_box_microphone", { sessionId, events });
+        if (!started) return null;
+        let stopping: Promise<void> | undefined;
+        return {
+          stop() {
+            events.onmessage = () => {};
+            stopping ??= invokeLaunch<boolean>("bumi_box_microphone", { sessionId }).then(() => {});
+            return stopping;
+          },
+        };
       },
     } : {}),
     ...(capabilities.bumiBoxReadAloudVersion === 1 ? {

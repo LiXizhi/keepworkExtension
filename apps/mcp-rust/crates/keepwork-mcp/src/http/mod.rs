@@ -18,6 +18,8 @@ use crate::shell::ShellRunner;
 use crate::terminal::TerminalManager;
 use crate::{ENGINE, RUNTIME_PRODUCT, SERVER_NAME, SERVER_VERSION};
 
+mod bumi;
+
 pub struct AppState {
     pub port: u16,
     pub root: PathBuf,
@@ -502,6 +504,8 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, mut req: Request) -> R
     let headers = req.headers().clone();
 
     match (method.as_str(), path.as_str()) {
+        ("POST", "/private/bumi/v1/control") => bumi::forward(req, false).await,
+        ("POST", "/private/bumi/v1/vision") => bumi::forward(req, true).await,
         ("GET", "/") | ("GET", "/dashboard") => crate::dashboard::serve_dashboard(),
         ("GET", "/dashboard/skills/keepwork-mcp-assistant/SKILL.md") => {
             crate::dashboard::serve_skill(

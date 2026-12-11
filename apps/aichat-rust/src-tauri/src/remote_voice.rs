@@ -155,13 +155,24 @@ pub struct VoiceConfig {
     pub device: String,
     pub auto_start: bool,
     pub robot_voice_commands: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_key_mode: Option<WindowsKeyMode>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowsKeyMode {
+    Focus,
+    #[default]
+    Hook,
+}
+
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             device: String::new(),
             auto_start: true,
             robot_voice_commands: false,
+            windows_key_mode: None,
         }
     }
 }
@@ -430,7 +441,7 @@ impl RemoteVoice {
         let config_path = profile.join("remote-voice/config.json");
         // Missing preferences opt into the requested paired-device default.
         // A damaged/unreadable file cannot silently undo a saved opt-out.
-        let (config, error) = match std::fs::read(&config_path) {
+        let (mut config, error) = match std::fs::read(&config_path) {
             Ok(bytes) => match serde_json::from_slice::<VoiceConfig>(&bytes) {
                 Ok(config) => (config, String::new()),
                 Err(_) => (
@@ -452,6 +463,7 @@ impl RemoteVoice {
                 "无法读取遥控器配置，自动开启已暂停。请检查配置文件权限。".into(),
             ),
         };
+        config.windows_key_mode = cfg!(windows).then(|| config.windows_key_mode.unwrap_or_default());
         let (auto_events, _) = watch::channel(());
         let (demo_mode, _) = watch::channel(DemoMode::default());
         let (main_window, _) = watch::channel(MainWindowVoiceState::default());
@@ -845,10 +857,11 @@ impl RemoteVoice {
     fn launch_locked(
         self: &Arc<Self>,
         inner: &mut Inner,
-        config: VoiceConfig,
+        mut config: VoiceConfig,
         save: bool,
         toolbar_attempt: bool,
     ) -> Result<(), String> {
+        config.windows_key_mode = inner.snapshot.config.windows_key_mode;
         let native = Arc::new(NativeInput::new()?);
         if save {
             atomic_json_write(&self.config_path, &config)?;
@@ -867,6 +880,7 @@ impl RemoteVoice {
         inner.snapshot.diagnostic.clear();
         #[cfg(windows)]
         {
+            native_input::set_windows_key_mode(config.windows_key_mode.unwrap_or_default());
             let _ = inner.buttons.start();
             let guard_error = native.enable_remote_buttons().err();
             inner.buttons.set_guard_error(guard_error.as_deref());
@@ -997,6 +1011,31 @@ impl RemoteVoice {
         };
         self.publish_key_activity(activity, None);
     }
+    #[cfg(windows)]
+    pub(crate) fn windows_key_mode(&self) -> WindowsKeyMode {
+        self.inner
+            .lock()
+            .unwrap()
+            .snapshot
+            .config
+            .windows_key_mode
+            .unwrap_or_default()
+    }
+
+    #[cfg(windows)]
+    pub fn set_windows_key_mode(&self, mode: WindowsKeyMode) -> Result<VoiceSnapshot, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.automatic.shutdown {
+            return Err("客户端正在退出。".into());
+        }
+        let mut config = inner.snapshot.config.clone();
+        config.windows_key_mode = Some(mode);
+        atomic_json_write(&self.config_path, &config)?;
+        inner.snapshot.config = config;
+        native_input::set_windows_key_mode(mode);
+        Ok(Self::snapshot_locked(&inner))
+    }
+
     pub fn set_auto_start(&self, enabled: bool) -> Result<VoiceSnapshot, String> {
         let (snapshot, activity) = {
             let mut inner = self.inner.lock().unwrap();

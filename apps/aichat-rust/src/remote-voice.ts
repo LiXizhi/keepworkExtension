@@ -1,7 +1,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-interface Config { device: string; autoStart: boolean; robotVoiceCommands?: boolean }
+type WindowsKeyMode = "focus" | "hook";
+interface Config { device: string; autoStart: boolean; robotVoiceCommands?: boolean; windowsKeyMode?: WindowsKeyMode }
 interface ButtonStatus { supported: boolean; ready: boolean; homeReady?: boolean; clearKey?: string; device: string; error: string }
 interface Device { id: string; name: string; connected: boolean; paired?: boolean }
 interface Snapshot { supported: boolean; running: boolean; state: string; error: string; device: string; config: Config; devices?: Device[]; buttons?: ButtonStatus; autoPaused?: boolean; diagnostic?: string; keyRevision?: number; pressedKeys?: string[] }
@@ -64,6 +65,7 @@ let selectedDevice = "";
 let deviceList = "";
 let choiceMissing = false;
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
+const windowsKeyMode = document.getElementById("windows-key-mode") as HTMLSelectElement | null;
 function config(): Config {
   const config: Config = { device: input("device").value.trim(), autoStart: input("auto-start").checked };
   if (typeof snapshot?.config.robotVoiceCommands === "boolean") config.robotVoiceCommands = input("robot-voice").checked;
@@ -122,6 +124,12 @@ function render(next: Snapshot, replaceConfig = false) {
   if (replaceConfig) choiceMissing = false;
   renderDevices(next, replaceConfig);
   (document.getElementById("configuration") as HTMLFieldSetElement).disabled = next.running || pending;
+  if (windowsKeyMode) {
+    const mode = next.config.windowsKeyMode;
+    document.getElementById("windows-key-mode-option")!.hidden = !mode;
+    windowsKeyMode.disabled = !mode || pending;
+    if (mode) windowsKeyMode.value = mode;
+  }
   input("auto-start").checked = next.config.autoStart !== false;
   input("auto-start").disabled = !next.supported || pending;
   button("start").disabled = !next.supported || next.running || pending || choiceMissing || (next.state === "waiting-selection" && !config().device);
@@ -142,9 +150,10 @@ function render(next: Snapshot, replaceConfig = false) {
   text("key-status", keys?.error || "");
   applyKeyActivity({ revision: next.keyRevision ?? 0, pressedKeys: next.pressedKeys ?? [] });
 }
-async function action(command: "remote_voice_start" | "remote_voice_stop" | "remote_voice_begin_input" | "remote_voice_set_auto_start" | "remote_voice_refresh_devices") {
+async function action(command: "remote_voice_start" | "remote_voice_stop" | "remote_voice_begin_input" | "remote_voice_set_auto_start" | "remote_voice_refresh_devices" | "remote_voice_set_windows_key_mode") {
   if (demoMode || pending || (command === "remote_voice_start" && (choiceMissing || (snapshot?.state === "waiting-selection" && !config().device)))) return;
   const enabled = input("auto-start").checked;
+  const mode = windowsKeyMode?.value;
   actionRevision++;
   actionError = "";
   pending = true;
@@ -153,7 +162,7 @@ async function action(command: "remote_voice_start" | "remote_voice_stop" | "rem
     if (command === "remote_voice_begin_input") {
       await invoke(command);
     } else {
-      const next = await invoke<Snapshot>(command, command === "remote_voice_start" ? { config: config() } : command === "remote_voice_set_auto_start" ? { enabled } : {});
+      const next = await invoke<Snapshot>(command, command === "remote_voice_start" ? { config: config() } : command === "remote_voice_set_auto_start" ? { enabled } : command === "remote_voice_set_windows_key_mode" ? { mode } : {});
       const replaceConfig = command === "remote_voice_stop" || (command === "remote_voice_start" && next.state !== "needs-permission");
       if (replaceConfig) dirty = false;
       render(next, replaceConfig);
@@ -178,6 +187,7 @@ picker.onchange = () => {
 };
 button("connect-device").onclick = () => { if (selectedDevice) void action("remote_voice_start"); };
 button("refresh-devices").onclick = () => void action("remote_voice_refresh_devices");
+if (windowsKeyMode) windowsKeyMode.onchange = () => void action("remote_voice_set_windows_key_mode");
 input("auto-start").onchange = () => void action("remote_voice_set_auto_start");
 button("start").onclick = () => void action("remote_voice_start");
 button("stop").onclick = () => void action("remote_voice_stop");

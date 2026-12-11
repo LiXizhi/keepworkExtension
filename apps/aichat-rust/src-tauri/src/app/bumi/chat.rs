@@ -73,8 +73,8 @@ impl ClassroomRequest {
 }
 
 struct Pending {
-    origin: String,
-    document: String,
+    main_document: Option<(String, String)>,
+    owner: String,
     command: Option<ClassroomRequest>,
     result: oneshot::Sender<Value>,
 }
@@ -83,6 +83,7 @@ struct Pending {
 pub(super) struct Bridge {
     connection: Option<String>,
     stop_only: Option<String>,
+    grant: Option<Uuid>,
     pending: HashMap<String, Pending>,
 }
 
@@ -111,7 +112,7 @@ pub(crate) fn invalidate_main(app: &tauri::AppHandle) {
         };
         enabled
     };
-    super::box_link::audio::invalidate_read_aloud(&control);
+    super::box_link::audio::invalidate_main_audio(&control);
     if enabled {
         let _ = app.emit_to(LABEL, "bumi:classroom-revoked", ());
     }
@@ -150,7 +151,35 @@ pub(crate) async fn desktop_bumi_classroom(
             return Err("主聊天页面已切换。".into());
         }
     }
-    let Some(bumi) = window.app_handle().get_webview_window(LABEL) else {
+    let result = dispatch(
+        window.app_handle(),
+        &control,
+        Some((document.clone(), origin.clone())),
+        document.clone(),
+        None,
+        request,
+    )
+    .await?;
+    if !state
+        .launch_intents
+        .lock()
+        .unwrap()
+        .current_document(&document, &origin)
+    {
+        return Err("主聊天页面已切换。".into());
+    }
+    Ok(result)
+}
+
+async fn dispatch(
+    app: &tauri::AppHandle,
+    control: &Control,
+    main_document: Option<(String, String)>,
+    owner: String,
+    private_grant: Option<Uuid>,
+    request: ClassroomRequest,
+) -> Result<Value, String> {
+    let Some(bumi) = app.get_webview_window(LABEL) else {
         return Ok(unavailable(
             "请在桌面「视图 → Bumi 机器人」中连接并允许主聊天使用本次连接。",
         ));
@@ -166,7 +195,11 @@ pub(crate) async fn desktop_bumi_classroom(
     let (reply, receipt) = oneshot::channel();
     {
         let mut chat = control.chat.lock().unwrap();
-        let emergency = request.emergency_stop() && chat.stop_only.is_some();
+        if private_grant.is_some() && chat.grant != private_grant {
+            return Ok(unavailable("本次 Bumi 控制授权已结束。"));
+        }
+        let emergency =
+            main_document.is_some() && request.emergency_stop() && chat.stop_only.is_some();
         if chat.connection.is_none() && !emergency {
             return Ok(unavailable(
                 "请在已连接的 Bumi 控制窗口允许主聊天使用本次连接。",
@@ -178,8 +211,8 @@ pub(crate) async fn desktop_bumi_classroom(
         chat.pending.insert(
             ticket.clone(),
             Pending {
-                origin: origin.clone(),
-                document: document.clone(),
+                main_document,
+                owner,
                 command: Some(request),
                 result: reply,
             },
@@ -194,19 +227,10 @@ pub(crate) async fn desktop_bumi_classroom(
     }
     bumi.emit_to(LABEL, "bumi:classroom-request", ticket)
         .map_err(|e| e.to_string())?;
-    let result = tokio::time::timeout(Duration::from_secs(15), receipt)
+    tokio::time::timeout(Duration::from_secs(15), receipt)
         .await
         .map_err(|_| "未收到 Bumi 窗口回执。请按原任务 ID 查询状态，勿重复提交。")?
-        .map_err(|_| "本次控制授权已结束。")?;
-    if !state
-        .launch_intents
-        .lock()
-        .unwrap()
-        .current_document(&document, &origin)
-    {
-        return Err("主聊天页面已切换。".into());
-    }
-    Ok(result)
+        .map_err(|_| "本次控制授权已结束。".into())
 }
 
 #[derive(Deserialize)]
@@ -269,6 +293,7 @@ pub(crate) async fn bumi_chat_handoff(
                 }
                 *control.chat.lock().unwrap() = Bridge {
                     connection: Some(connection),
+                    grant: Some(Uuid::new_v4()),
                     ..Default::default()
                 };
             }
@@ -329,11 +354,16 @@ pub(crate) async fn bumi_chat_handoff(
                 .or_else(|| bridge.stop_only.clone())
                 .ok_or("控制授权已撤销。")?;
             let pending = bridge.pending.get_mut(&ticket).ok_or("请求已过期。")?;
-            if !state
-                .launch_intents
-                .lock()
-                .unwrap()
-                .current_document(&pending.document, &pending.origin)
+            if pending
+                .main_document
+                .as_ref()
+                .is_some_and(|(document, origin)| {
+                    !state
+                        .launch_intents
+                        .lock()
+                        .unwrap()
+                        .current_document(document, origin)
+                })
             {
                 return Err("主聊天页面已切换。".into());
             }
@@ -342,7 +372,7 @@ pub(crate) async fn bumi_chat_handoff(
                 return Err("控制授权已撤销。".into());
             }
             return Ok(
-                json!({"request":request, "document":pending.document, "connection":connection}),
+                json!({"request":request, "document":pending.owner, "connection":connection}),
             );
         }
         Handoff::Reply { ticket, result } => {
@@ -356,6 +386,12 @@ pub(crate) async fn bumi_chat_handoff(
     }
     Ok(Value::Null)
 }
+
+#[cfg(any(target_os = "macos", windows))]
+#[path = "private_api.rs"]
+mod private_api;
+#[cfg(any(target_os = "macos", windows))]
+pub(in crate::app) use private_api::start_private_listener;
 
 #[cfg(test)]
 mod tests {

@@ -435,6 +435,7 @@ pub fn run() {
             });
             #[cfg(any(target_os = "macos", windows))]
             {
+                super::bumi::chat::start_private_listener(&app_handle);
                 let bumi_app = app_handle.clone();
                 let feedback_app = app_handle.clone();
                 core_for_setup.remote_voice.set_bumi_step_error(move |reason| {
@@ -783,6 +784,7 @@ pub fn run() {
             super::bumi::simulator::bumi_simulator_screenshot,
             super::bumi::simulator::bumi_simulator_locate,
             super::bumi::simulator::bumi_simulator_twin,
+            super::bumi::simulator::bumi_simulator_program,
             super::bumi::simulator_menu::bumi_simulator_menu,
             super::bumi::simulator_layout::bumi_simulator_layout,
             super::bumi::simulator_layout::bumi_classroom_layout_result,
@@ -791,6 +793,7 @@ pub fn run() {
             super::bumi::robot_camera::bumi_robot_camera,
             super::bumi::box_link::audio::bumi_box_audio,
             super::bumi::box_link::audio::bumi_box_read_aloud,
+            super::bumi::box_link::audio::bumi_box_microphone,
             super::bumi::box_link::audio::bumi_box_save_recording,
             super::bumi::chat::desktop_bumi_classroom,
             super::bumi::chat::bumi_chat_handoff,
@@ -848,6 +851,7 @@ pub fn run() {
             super::remote_voice_host::remote_voice_stop,
             super::remote_voice_host::remote_voice_begin_input,
             super::remote_voice_host::remote_voice_set_auto_start,
+            super::remote_voice_host::remote_voice_set_windows_key_mode,
             super::remote_voice_host::remote_voice_refresh_devices,
         ])
         .build(tauri::generate_context!())

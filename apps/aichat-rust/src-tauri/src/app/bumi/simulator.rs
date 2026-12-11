@@ -18,6 +18,8 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 pub(super) struct Session {
     pub(super) id: u64,
     pub(super) lifetime: watch::Sender<()>,
+    program: watch::Sender<()>,
+    program_step: u64,
 }
 
 pub(super) fn trusted_page(label: &str, url: &Url) -> bool {
@@ -55,6 +57,7 @@ fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
         "const setupClassroom = () => {{
             {}
             document.documentElement.dataset.remoteSupported = '{}';
+            document.documentElement.dataset.programSupported = document.documentElement.dataset.remoteSupported;
         }};
         if (document.documentElement) setupClassroom();
         else document.addEventListener('DOMContentLoaded', setupClassroom, {{ once: true }});",
@@ -88,6 +91,8 @@ fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
     *control.simulator.lock().unwrap() = Some(Session {
         id,
         lifetime: sender,
+        program: watch::channel(()).0,
+        program_step: 0,
     });
     if core.pet.start_bumi_simulator(id) {
         broadcast_pet_appearance(app, &core.pet.snapshot());
@@ -136,6 +141,15 @@ fn show_and_focus(window: &WebviewWindow) -> tauri::Result<()> {
 }
 
 fn pause_input(app: &AppHandle, control: &Control, id: u64, lifetime: &watch::Receiver<()>) {
+    if let Some(session) = control
+        .simulator
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|s| s.id == id)
+    {
+        session.program.send_replace(());
+    }
     #[cfg(any(target_os = "macos", windows))]
     control.remote.lock().unwrap().revoke_window(lifetime);
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -143,6 +157,118 @@ fn pause_input(app: &AppHandle, control: &Control, id: u64, lifetime: &watch::Re
 
     if app.state::<Arc<AppCore>>().pet.owns_bumi_simulator(id) {
         simulator_menu::dismiss(app);
+    }
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::app) enum ProgramMotion {
+    Forward,
+    Backward,
+    TurnLeft,
+    TurnRight,
+}
+
+#[tauri::command]
+pub(in crate::app) async fn bumi_simulator_program(
+    window: WebviewWindow,
+    step: u64,
+    motion: Option<ProgramMotion>,
+    epoch: Option<u64>,
+) -> Result<(), String> {
+    if !window
+        .url()
+        .is_ok_and(|url| trusted_page(window.label(), &url))
+    {
+        return Err("只能在虚拟教室运行积木。".into());
+    }
+    let control = window.state::<Arc<Control>>();
+    let Some(motion) = motion else {
+        if let Some(session) = control.simulator.lock().unwrap().as_mut() {
+            if step >= session.program_step {
+                session.program_step = step;
+                session.program.send_replace(());
+            }
+        }
+        return Ok(());
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (motion, epoch);
+        Err(super::UNSUPPORTED.into())
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        use super::bluetooth::RemoteWrite;
+        use crate::remote_voice::buttons::directions::Motion;
+        use std::time::{Duration, Instant};
+
+        super::super::membership::require(window.app_handle())?;
+        // Subscribe before checking focus so a concurrent blur revokes the step.
+        let mut cancelled = {
+            let mut sessions = control.simulator.lock().unwrap();
+            let session = sessions
+                .as_mut()
+                .filter(|s| step > s.program_step)
+                .ok_or("积木已停止。")?;
+            session.program_step = step;
+            session.program.subscribe()
+        };
+        if !window.is_focused().unwrap_or(false) || !window.is_visible().unwrap_or(false) {
+            return Err("请在前台教室运行积木。".into());
+        }
+        let mut bluetooth = control
+            .bluetooth
+            .try_lock()
+            .map_err(|_| "机器人正在处理其他操作。")?;
+        let link = {
+            let twin = control.twin.lock().unwrap();
+            let source = twin
+                .as_ref()
+                .filter(|s| {
+                    s.link.is_live()
+                        && Some(s.drive.lock().unwrap().sample(Instant::now()).epoch) == epoch
+                })
+                .ok_or("真机连接已变化，请重新运行。")?;
+            source.link.clone()
+        };
+        if super::classroom::active(&control) || !matches!(cancelled.has_changed(), Ok(false)) {
+            return Err("请先结束当前课堂任务，再运行积木。".into());
+        }
+        let direction = match motion {
+            ProgramMotion::Forward => Motion::Forward,
+            ProgramMotion::Backward => Motion::Backward,
+            ProgramMotion::TurnLeft => Motion::TurnLeft,
+            ProgramMotion::TurnRight => Motion::TurnRight,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => Err("积木已停止。".into()),
+            result = tokio::time::timeout_at(deadline, bluetooth.write_remote_motion(
+                window.app_handle(), &link.window, &link, step, direction,
+                super::Command::REMOTE_AXIS_MAX, false,
+            )) => result.unwrap_or_else(|_| Err("真机移动写入超时。".into())),
+        };
+        let result = match result {
+            Ok(RemoteWrite::Blocked(reason)) => return Err(reason.into()),
+            Ok(RemoteWrite::Sent) => {
+                tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => Err("积木已停止。".into()),
+                    _ = tokio::time::sleep_until(deadline) => Ok(()),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let stopped = bluetooth
+            .stop_remote_with_monitor(&link.window, step, Some(window.app_handle()))
+            .await;
+        match stopped {
+            Ok(false) if result.is_err() => result,
+            Ok(true) => result,
+            _ => Err("真机停止状态未确认，请现场检查机器人。".into()),
+        }
     }
 }
 

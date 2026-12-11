@@ -74,7 +74,7 @@ input, select, button { font: inherit; border: 1px solid var(--border-input); bo
 input, select { width: 100%; background: var(--surface); color: inherit; min-width: 0; }
 button { max-width: 100%; cursor: pointer; background: var(--surface); color: inherit; }
 button:disabled { opacity: .5; cursor: default; }
-button[hidden] { display: none; }
+button[hidden], #windows-key-mode-option[hidden] { display: none; }
 button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
 .device-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
 #device-selection { margin: 12px 0; }

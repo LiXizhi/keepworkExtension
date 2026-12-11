@@ -361,6 +361,9 @@ mod platform {
 }
 
 #[cfg(windows)]
+pub(super) use platform::set_windows_key_mode;
+
+#[cfg(windows)]
 mod platform {
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -392,6 +395,11 @@ mod platform {
     static RESERVED: AtomicBool = AtomicBool::new(false);
     static MENU_GUARD: AtomicBool = AtomicBool::new(false);
     static CLAIMED: AtomicBool = AtomicBool::new(false);
+    static HOOK_DPAD: AtomicBool = AtomicBool::new(true);
+
+    pub(crate) fn set_windows_key_mode(mode: super::super::WindowsKeyMode) {
+        HOOK_DPAD.store(mode == super::super::WindowsKeyMode::Hook, Ordering::Release);
+    }
 
     thread_local! {
         // Only the Bumi control keys below use these slots. Starting a new hook
@@ -469,20 +477,27 @@ mod platform {
             {
                 eprintln!("TV HOOK OEM_3 scan=0x{:x} flags=0x{:x}", kb.scanCode, kb.flags);
             }
+            let vk = kb.vkCode as u16;
+            let dpad = kb.vkCode < 256 && super::super::home_windows::is_dpad_vk(vk);
+            let hook_dpad = dpad && HOOK_DPAD.load(Ordering::Acquire);
             if MENU_GUARD.load(Ordering::Acquire)
                 && kb.vkCode < 256
                 && kb.flags & LLKHF_INJECTED == 0
                 && (tv_scan
-                    || super::super::home_windows::is_suppressed_remote_vk(kb.vkCode as u16)
-                    || (kb.vkCode == VK_RETURN as u32
-                        && super::super::buttons::directions::owns_background_remote()))
+                    || if dpad {
+                        hook_dpad
+                            || super::super::buttons::directions::owns_background_remote()
+                    } else {
+                        super::super::home_windows::is_suppressed_remote_vk(vk)
+                    })
             {
-                let vk = kb.vkCode as u16;
                 let release = kb.flags & LLKHF_UP != 0;
                 let suppress = if tv_scan {
                     super::super::home_windows::should_suppress_tv_edge(kb.time, release)
                 } else if vk == VK_BROWSER_BACK && super::super::home_windows::has_unique_remote() {
                     true
+                } else if hook_dpad {
+                    super::super::home_windows::should_suppress_dpad_edge(vk, kb.time, release)
                 } else if release {
                     super::super::home_windows::take_key_keyup_suppression(vk)
                 } else {

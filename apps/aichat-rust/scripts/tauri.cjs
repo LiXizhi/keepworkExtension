@@ -149,22 +149,31 @@ function findTauriEntry(appRoot) {
 }
 
 function prepareDesktopDependencies(appRoot, env, development) {
-  const viteManifest = path.join(appRoot, 'node_modules', 'vite', 'package.json');
   const installHint = `Run \`${INSTALL_DESKTOP_DEPS}\` in ${appRoot} and retry.`;
   let entry = findTauriEntry(appRoot);
-  if (development && (!entry || !fs.existsSync(viteManifest))) {
-    process.stdout.write('[tauri-dev] Installing desktop dependencies from pnpm-lock.yaml...\n');
-    try {
-      execSync(INSTALL_DESKTOP_DEPS, { cwd: appRoot, env, stdio: 'inherit' });
-    } catch (error) {
-      throw new Error(`Desktop dependency installation failed: ${error.message}. ${installHint}`, { cause: error });
-    }
-    entry = findTauriEntry(appRoot);
-    if (!entry || !fs.existsSync(viteManifest)) {
-      throw new Error(`Desktop dependency installation did not provide the Tauri CLI and Vite. ${installHint}`);
-    }
+  if (!development) {
+    if (!entry) throw new Error(`Missing the desktop Tauri CLI. ${installHint}`);
+    return entry;
   }
-  if (!entry) throw new Error(`Missing the desktop Tauri CLI. ${installHint}`);
+
+  const { dependencies, devDependencies } = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
+  const packageNames = Object.keys({ ...dependencies, ...devDependencies });
+  const missingPackages = () => packageNames.filter(name =>
+    !fs.existsSync(path.join(appRoot, 'node_modules', name, 'package.json')));
+
+  if (entry && missingPackages().length === 0) return entry;
+
+  process.stdout.write('[tauri-dev] Installing desktop dependencies from pnpm-lock.yaml...\n');
+  try {
+    execSync(INSTALL_DESKTOP_DEPS, { cwd: appRoot, env, stdio: 'inherit' });
+  } catch (error) {
+    throw new Error(`Desktop dependency installation failed: ${error.message}. ${installHint}`, { cause: error });
+  }
+
+  entry = findTauriEntry(appRoot);
+  const missing = missingPackages();
+  if (missing.length) throw new Error(`Desktop dependencies still missing after installation: ${missing.join(', ')}. ${installHint}`);
+  if (!entry) throw new Error(`Missing the desktop Tauri CLI after installation. ${installHint}`);
   return entry;
 }
 

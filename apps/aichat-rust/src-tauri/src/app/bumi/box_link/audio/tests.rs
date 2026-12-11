@@ -127,7 +127,7 @@ async fn file_playback_sends_framed_pcm_to_the_box() {
         .collect::<Vec<_>>();
     let playing =
         tokio::spawn(
-            async move { play_file(&worker, &Some(sender), pcm, &mut cancelled).await },
+            async move { play_file(&worker, &Some(sender), pcm, &mut cancelled, false).await },
         );
     for index in 0..2_u16 {
         let Some(Message::Binary(frame)) = receive.recv().await else {
@@ -175,7 +175,7 @@ async fn physical_box_reads_without_opening_the_console() {
         .collect();
     assert!(control.window.lock().unwrap().is_none());
     super::super::connect_for_read_aloud(&control).await.unwrap();
-    let reply = play_read_aloud(&control, uuid::Uuid::new_v4(), samples).await.unwrap();
+    let reply = play_read_aloud(&control, uuid::Uuid::new_v4(), samples, false).await.unwrap();
     control.box_link.lock().unwrap().disconnect();
     assert_eq!(reply.status, "completed", "{}", reply.message);
 }
@@ -420,7 +420,7 @@ async fn read_aloud_waits_for_the_final_box_receipt_before_completing() {
     }
     let worker = Arc::clone(&control);
     let playing = tokio::spawn(async move {
-        play_file(&worker, &Some(sender), vec![0; 640], &mut cancelled).await
+        play_file(&worker, &Some(sender), vec![0; 640], &mut cancelled, false).await
     });
     assert!(matches!(receive.recv().await, Some(Message::Binary(_))));
     assert!(matches!(receive.recv().await, Some(Message::Text(message)) if message.contains("pcm_play_stop")));
@@ -522,7 +522,7 @@ async fn read_aloud_receipt_timeout_releases_the_audio_lease() {
     let (control, mut cancelled, receipt, _id) = reading_control();
     let worker = Arc::clone(&control);
     let playing = tokio::spawn(async move {
-        play_file(&worker, &Some(sender), vec![0; 640], &mut cancelled).await
+        play_file(&worker, &Some(sender), vec![0; 640], &mut cancelled, false).await
     });
     assert!(matches!(receive.recv().await, Some(Message::Binary(_))));
     assert!(matches!(receive.recv().await, Some(Message::Text(_))));
@@ -545,7 +545,7 @@ async fn file_playback_stops_sending_when_cancelled() {
     let (control, mut cancelled) = playing_control();
     let worker = Arc::clone(&control);
     let playing = tokio::spawn(async move {
-        play_file(&worker, &Some(sender), vec![0; 1280], &mut cancelled).await
+        play_file(&worker, &Some(sender), vec![0; 1280], &mut cancelled, false).await
     });
     assert!(matches!(receive.recv().await, Some(Message::Binary(frame)) if frame.len() == 648));
     control.box_link.lock().unwrap().audio.cancel(None);
@@ -711,5 +711,49 @@ async fn stop_frames_bypass_the_closed_outgoing_channel() {
         json!({"t":"audio","op":"pcm_stop"})
     );
     sending.await.unwrap();
+    assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
+}
+
+#[test]
+fn classroom_microphone_streams_resampled_pcm_and_revokes_only_the_owner() {
+    let control = Arc::new(Control::default());
+    let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&emitted);
+    let (ready, mut started) = oneshot::channel();
+    let id = uuid::Uuid::new_v4();
+    let (socket, mut outgoing) = mpsc::channel(8);
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.socket = Some(socket);
+        let _operation = begin_recording(&mut link).unwrap();
+        link.audio.microphone = Some(ClassroomMicrophone {
+            id,
+            events: Channel::new(move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(json) = body else {
+                    panic!("expected a JSON microphone event");
+                };
+                captured.lock().unwrap().push(serde_json::from_str::<Value>(&json).unwrap());
+                Ok(())
+            }),
+            ready: Some(ready),
+            weight: 0,
+            sum: 0,
+        });
+    }
+    assert!(outgoing.try_recv().unwrap().into_text().unwrap().contains("pcm_start"));
+    received(&control, json!({"t":"audio","op":"pcm_ack","rate":48_000}));
+    assert_eq!(started.try_recv().unwrap(), Ok(()));
+    let frame = |sample: i16| pack_frame(&sample.to_le_bytes(), 0, 0, 0x05);
+    for sample in [300, 600, 900] {
+        received_bytes(&control, &frame(sample));
+    }
+    assert_eq!(*emitted.lock().unwrap(), vec![json!({"samples": [600]})]);
+    assert!(control.box_link.lock().unwrap().audio.pcm.is_empty());
+    stop_classroom_microphone(&control, Some(uuid::Uuid::new_v4())).unwrap();
+    assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Capturing);
+    stop_classroom_microphone(&control, Some(id)).unwrap();
+    assert!(outgoing.try_recv().unwrap().into_text().unwrap().contains("pcm_stop"));
+    received_bytes(&control, &frame(100));
+    assert_eq!(emitted.lock().unwrap().len(), 1);
     assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
 }
