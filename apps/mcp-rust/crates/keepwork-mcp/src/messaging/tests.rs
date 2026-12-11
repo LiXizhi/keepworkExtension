@@ -1114,9 +1114,10 @@ exit /b 1\r\n";
 }
 #[tokio::test]
 async fn dingtalk_default_model_falls_back_only_on_capacity_before_delivery() {
-    use crate::personas::{AnswerFormat, MODEL_AT_CAPACITY};
+    use crate::personas::{AnswerFormat, MODEL_AT_CAPACITY, MODEL_TOOL_MARKUP};
     for (channel, model, failure, cancelled, should_fallback) in [
         ("dingtalk", None, MODEL_AT_CAPACITY, false, true),
+        ("dingtalk", None, MODEL_TOOL_MARKUP, false, true),
         (
             "dingtalk",
             Some("keepwork-pro"),

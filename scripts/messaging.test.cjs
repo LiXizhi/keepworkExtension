@@ -41,6 +41,19 @@ function fixture(t, channel = 'dingtalk', historyDelay) {
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
+test('DingTalk direct auto-reply supplies the local date and withholds internal tool markup', async t => {
+    const f = fixture(t);
+    await f.service.start(f.binding.id);
+    f.answerText = '今天是星期五。<iquest_tool_call>bash';
+    f.events[0]({...message('tool-output'),content:'今天星期几'});
+    await tick();
+    assert.match(f.pending[0].input.prompt, /系统日期.*星期/);
+    f.pending[0].end();
+    await tick();
+    assert.equal(f.sent.length, 0);
+    assert.match(f.service.view(f.binding.id).recent[0].reason, /未返回可发送的正文/);
+});
+
 test('DingTalk settings browse joined groups beyond the first page for the selected profile', async t => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'kp-joined-groups-')));
     t.after(() => fs.rmSync(root,{recursive:true,force:true}));

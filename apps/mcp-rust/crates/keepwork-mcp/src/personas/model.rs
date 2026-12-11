@@ -17,6 +17,7 @@ pub(crate) struct ModelReply {
 }
 
 pub(crate) const MODEL_AT_CAPACITY: &str = "当前模型服务繁忙，暂时无法生成回复";
+pub(crate) const MODEL_TOOL_MARKUP: &str = "模型未返回可发送的正文";
 
 /// One tool call accumulated from a streamed model turn.
 #[derive(Debug, Clone)]
@@ -383,6 +384,14 @@ pub(crate) fn parse_model_output(content_type: &str, body: &str) -> Result<Strin
     if turn.content.trim().is_empty() {
         return Err("执行器未返回答案".into());
     }
+    static TOOL_MARKUP: OnceLock<Regex> = OnceLock::new();
+    let pattern = TOOL_MARKUP.get_or_init(|| {
+        Regex::new(r"(?i)<\s*/?\s*(?:iquest_tool_call|tool_calls?|function_call|arg_key|arg_value)\b|<\s*/?｜｜DSML｜｜")
+            .expect("static tool markup pattern")
+    });
+    if pattern.is_match(&turn.content) {
+        return Err(MODEL_TOOL_MARKUP.into());
+    }
     Ok(turn.content)
 }
 
@@ -727,6 +736,23 @@ mod tests {
         }
         assert!(
             parse_model_output("text/event-stream", "data: {\"result\":\"partial\"}\n\n").is_err()
+        );
+    }
+
+    #[test]
+    fn plain_text_answer_rejects_internal_tool_markup_even_with_surrounding_prose() {
+        let body = json!({
+            "result": "今天是星期五。<iquest_tool_call>bash<arg_key>arguments</arg_key>"
+        })
+        .to_string();
+        assert_eq!(
+            parse_model_output("application/json", &body).unwrap_err(),
+            MODEL_TOOL_MARKUP
+        );
+        let clean = json!({"result":"今天是星期五。"}).to_string();
+        assert_eq!(
+            parse_model_output("application/json", &clean).unwrap(),
+            "今天是星期五。"
         );
     }
 
