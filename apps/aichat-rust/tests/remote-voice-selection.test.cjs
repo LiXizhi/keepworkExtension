@@ -671,6 +671,11 @@ test('Windows key mode saves one choice at a time and restores the saved value o
   assert.equal(view.get('windows-key-mode-option').hidden, false);
   assert.equal(select.disabled, false);
   assert.equal(select.value, 'hook');
+  assert.deepEqual(select.options.map(option => option.value), ['focus', 'hook']);
+  const hookLabel = select.options[select.selectedIndex].textContent;
+  for (const key of ['遥控器', '键盘', '方向键', 'Enter']) {
+    assert.ok(hookLabel.includes(key), `Hook option should identify ${key}`);
+  }
 
   select.value = 'focus';
   select.fire('change');

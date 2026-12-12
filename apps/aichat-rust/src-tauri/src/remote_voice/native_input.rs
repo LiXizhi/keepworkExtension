@@ -413,6 +413,59 @@ mod platform {
             const { std::cell::RefCell::new([None; 256]) };
     }
 
+    // A press claimed in Hook stays claimed through its break, even if the
+    // user switches to Focus while holding it. Keep only these five controls.
+    thread_local! {
+        static EXCLUSIVE_KEYS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ExclusiveEdge {
+        Pass,
+        FirstMake,
+        Consume,
+    }
+
+    fn dpad_mask(vk: u16) -> u8 {
+        match vk {
+            VK_UP => 1,
+            VK_DOWN => 2,
+            VK_LEFT => 4,
+            VK_RIGHT => 8,
+            VK_RETURN => 16,
+            _ => 0,
+        }
+    }
+
+    fn exclusive_dpad_edge(
+        held: &std::cell::Cell<u8>,
+        mask: u8,
+        active: bool,
+        release: bool,
+        already_down: bool,
+    ) -> ExclusiveEdge {
+        let was_claimed = held.get() & mask != 0;
+        if release {
+            held.set(held.get() & !mask);
+            // A previously forwarded make must receive its break. Otherwise
+            // the OS can keep moving the slideshow after capture has ended.
+            if was_claimed || (active && !already_down) {
+                ExclusiveEdge::Consume
+            } else {
+                ExclusiveEdge::Pass
+            }
+        } else if was_claimed {
+            ExclusiveEdge::Consume
+        } else if !active {
+            ExclusiveEdge::Pass
+        } else if already_down {
+            ExclusiveEdge::Consume
+        } else {
+            held.set(held.get() | mask);
+            ExclusiveEdge::FirstMake
+        }
+    }
+
     fn paired_control_edge(
         suppressed_make: &mut Option<bool>,
         release: bool,
@@ -427,6 +480,10 @@ mod platform {
         let suppress = source_matches && !down_in_windows && *suppressed_make != Some(false);
         *suppressed_make = Some(suppress);
         suppress
+    }
+
+    fn modifiers_held() -> bool {
+        [0x10, 0x11, 0x12, 0x5B, 0x5C].iter().any(|key| unsafe { GetAsyncKeyState(*key) } < 0)
     }
 
     fn keyboard_event(vk: u16, up: bool) -> INPUT {
@@ -449,6 +506,34 @@ mod platform {
             // of the remote input guard; the Bluetooth gesture opens the composer.
             if kb.vkCode == u32::from(VK_F5) && MENU_GUARD.load(Ordering::Acquire) {
                 return 1;
+            }
+            let vk = kb.vkCode as u16;
+            // Windows virtual-key codes are in 1..=254.
+            let dpad = dpad_mask(vk);
+            if dpad != 0 {
+                let exclusive = MENU_GUARD.load(Ordering::Acquire) && HOOK_DPAD.load(Ordering::Acquire);
+                let edge = EXCLUSIVE_KEYS.with(|held| exclusive_dpad_edge(
+                    held, dpad, exclusive, kb.flags & LLKHF_UP != 0,
+                    GetAsyncKeyState(i32::from(vk)) < 0,
+                ));
+                if edge != ExclusiveEdge::Pass {
+                    // The normal WebView key will not arrive. Route one plain
+                    // foreground Enter to the existing, context-bound owner.
+                    // Robot movement always requires the selected device's raw event.
+                    if vk == VK_RETURN && edge == ExclusiveEdge::FirstMake
+                        && super::super::reply_keys_windows::armed()
+                        && super::super::home_windows::chat_is_foreground()
+                        && !super::super::home_windows::demo_owns_ok()
+                        && !super::super::buttons::directions::owns_background_remote()
+                        && !modifiers_held()
+                    {
+                        super::super::reply_keys_windows::note_make(kb.time);
+                        if let Some((context, owner)) = super::super::reply_keys_windows::offer() {
+                            super::super::reply_keys_windows::dispatch(&context, &owner);
+                        }
+                    }
+                    return 1;
+                }
             }
             if kb.vkCode == u32::from(VK_RETURN) && super::super::reply_keys_windows::armed()
                 && !super::super::buttons::directions::owns_background_remote()
@@ -477,16 +562,12 @@ mod platform {
             {
                 eprintln!("TV HOOK OEM_3 scan=0x{:x} flags=0x{:x}", kb.scanCode, kb.flags);
             }
-            let vk = kb.vkCode as u16;
-            let dpad = kb.vkCode < 256 && super::super::home_windows::is_dpad_vk(vk);
-            let hook_dpad = dpad && HOOK_DPAD.load(Ordering::Acquire);
             if MENU_GUARD.load(Ordering::Acquire)
                 && kb.vkCode < 256
                 && kb.flags & LLKHF_INJECTED == 0
                 && (tv_scan
-                    || if dpad {
-                        hook_dpad
-                            || super::super::buttons::directions::owns_background_remote()
+                    || if dpad != 0 {
+                        super::super::buttons::directions::owns_background_remote()
                     } else {
                         super::super::home_windows::is_suppressed_remote_vk(vk)
                     })
@@ -502,8 +583,6 @@ mod platform {
                     super::super::home_windows::should_suppress_tv_edge(kb.time, release)
                 } else if vk == VK_BROWSER_BACK && super::super::home_windows::has_unique_remote() {
                     true
-                } else if hook_dpad {
-                    super::super::home_windows::should_suppress_remote_edge(vk, kb.time, release)
                 } else if release {
                     super::super::home_windows::take_key_keyup_suppression(vk)
                 } else {
@@ -550,7 +629,40 @@ mod platform {
 
     #[cfg(test)]
     mod control_edge_tests {
-        use super::paired_control_edge;
+        use super::{dpad_mask, exclusive_dpad_edge, paired_control_edge, ExclusiveEdge, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
+        use std::cell::Cell;
+
+        #[test]
+        fn hook_claims_the_first_make_repeats_and_break_of_all_five_keys() {
+            use ExclusiveEdge::{Consume, FirstMake, Pass};
+            let held = Cell::new(0);
+            for vk in [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_RETURN].map(dpad_mask) {
+                assert_eq!(exclusive_dpad_edge(&held, vk, false, false, false), Pass);
+                assert_eq!(exclusive_dpad_edge(&held, vk, true, false, false), FirstMake);
+                assert_eq!(exclusive_dpad_edge(&held, vk, true, false, false), Consume);
+            }
+            for vk in [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_RETURN].map(dpad_mask) {
+                assert_eq!(exclusive_dpad_edge(&held, vk, true, true, false), Consume);
+                assert_eq!(exclusive_dpad_edge(&held, vk, false, false, false), Pass);
+            }
+            assert_eq!(dpad_mask(0x41), 0);
+            assert_eq!(dpad_mask(0x70), 0);
+        }
+
+        #[test]
+        fn switching_modes_mid_press_preserves_the_original_break() {
+            use ExclusiveEdge::{Consume, FirstMake, Pass};
+            let held = Cell::new(0);
+            let vk = dpad_mask(VK_RETURN);
+            assert_eq!(exclusive_dpad_edge(&held, vk, true, false, false), FirstMake);
+            assert_eq!(exclusive_dpad_edge(&held, vk, false, false, false), Consume);
+            assert_eq!(exclusive_dpad_edge(&held, vk, false, true, false), Consume);
+            assert_eq!(exclusive_dpad_edge(&held, vk, false, false, false), Pass);
+            // The OS already has a make; suppress its repeat but release it normally.
+            assert_eq!(exclusive_dpad_edge(&held, vk, true, false, true), Consume);
+            assert_eq!(exclusive_dpad_edge(&held, vk, true, true, true), Pass);
+            assert_eq!(exclusive_dpad_edge(&held, vk, true, false, false), FirstMake);
+        }
 
         #[test]
         fn late_raw_menu_make_cannot_strand_the_key_down_in_windows() {
@@ -666,10 +778,10 @@ mod platform {
             }
         }
         pub fn stop(&self) {
-            super::super::home_windows::clear_menu_suppression();
-            MENU_GUARD.store(false, Ordering::Release);
             if let Ok(mut guard) = self.hook.lock() {
                 if let Some(hook) = guard.take() {
+                    MENU_GUARD.store(false, Ordering::Release);
+                    super::super::home_windows::clear_menu_suppression();
                     hook.cancelled.store(true, Ordering::Release);
                     unsafe {
                         PostThreadMessageW(hook.thread_id, WM_QUIT, 0, 0);
@@ -679,9 +791,7 @@ mod platform {
             }
         }
         pub fn modifiers_down(&self) -> bool {
-            [0x10, 0x11, 0x12, 0x5B, 0x5C]
-                .iter()
-                .any(|key| unsafe { GetAsyncKeyState(*key) } < 0)
+            modifiers_held()
         }
         pub fn copy(&self, text: &str) -> Result<(), String> {
             let value: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
@@ -771,6 +881,9 @@ mod platform {
             Ok(())
         }
         pub fn submit(&self) -> Result<(), String> {
+            if MENU_GUARD.load(Ordering::Acquire) && HOOK_DPAD.load(Ordering::Acquire) {
+                return Err("Hook 模式已接管回车；要向当前应用发送回车，请切回聚焦模式。".into());
+            }
             let keys = [
                 keyboard_event(VK_RETURN, false),
                 keyboard_event(VK_RETURN, true),

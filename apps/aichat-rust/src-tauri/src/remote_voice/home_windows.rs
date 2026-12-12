@@ -222,13 +222,6 @@ pub(super) fn is_suppressed_remote_vk(vk: u16) -> bool {
     )
 }
 
-pub(super) fn is_dpad_vk(vk: u16) -> bool {
-    matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN)
-}
-
-static RAW_KEY_STAMPS: [[AtomicU64; 2]; 256] =
-    [const { [const { AtomicU64::new(0) }; 2] }; 256];
-
 fn is_observed_remote_vk(vk: u16) -> bool {
     is_suppressed_remote_vk(vk) || matches!(vk, VK_OEM_3 | VK_RETURN)
 }
@@ -284,13 +277,6 @@ fn raw_input_signal() -> Option<HANDLE> {
 fn record_remote_key(vk: u16, release: bool, stamp: u32) {
     if !is_observed_remote_vk(vk) {
         return;
-    }
-    if is_dpad_vk(vk) {
-        RAW_KEY_STAMPS[vk as usize][usize::from(release)]
-            .store(u64::from(stamp) + 1, Ordering::Release);
-        if let Some(signal) = raw_input_signal() {
-            unsafe { SetEvent(signal) };
-        }
     }
     if vk != VK_OEM_3 {
         note_remote_key_at(vk, release, monotonic_ms());
@@ -387,11 +373,6 @@ pub(super) fn clear_menu_suppression() {
     for stamp in &RAW_TV_STAMP {
         stamp.store(0, Ordering::Release);
     }
-    for stamps in &RAW_KEY_STAMPS {
-        for stamp in stamps {
-            stamp.store(0, Ordering::Release);
-        }
-    }
     for idx in 0..VK_TABLE_LEN {
         KEY_HELD[idx].store(false, Ordering::Release);
         KEY_SUPPRESS_UNTIL_MS[idx].store(0, Ordering::Release);
@@ -431,15 +412,6 @@ pub(super) fn should_suppress_tv_edge(stamp: u32, release: bool) -> bool {
     has_unique_remote()
         && wait_for_raw_edge(
             &RAW_TV_STAMP[usize::from(release)],
-            stamp,
-            Instant::now() + Duration::from_millis(RAW_KEY_WAIT_MS),
-        )
-}
-
-pub(super) fn should_suppress_remote_edge(vk: u16, stamp: u32, release: bool) -> bool {
-    has_unique_remote()
-        && wait_for_raw_edge(
-            &RAW_KEY_STAMPS[vk as usize][usize::from(release)],
             stamp,
             Instant::now() + Duration::from_millis(RAW_KEY_WAIT_MS),
         )
@@ -1751,23 +1723,6 @@ mod tests {
         assert!(!keyboard_enter_at(&mut makes, 1002), "a consumed keyboard make is not reusable");
         assert!(!keyboard_enter_at(&mut makes, 1105), "remote and keyboard in the same tick");
         assert!(!keyboard_enter_at(&mut makes, 1300), "unknown event or stale evidence");
-    }
-
-    #[test]
-    fn dpad_keys_require_a_matching_remote_key_stamp_and_edge() {
-        let _guard = suppression_test();
-        UNIQUE_REMOTE.store(true, Ordering::Release);
-        for vk in [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN] {
-            record_remote_key(vk, false, 100);
-            let press = &RAW_KEY_STAMPS[vk as usize][0];
-            let release = &RAW_KEY_STAMPS[vk as usize][1];
-            assert!(!wait_for_raw_edge(press, 101, Instant::now()));
-            assert!(!wait_for_raw_edge(release, 100, Instant::now()));
-            assert!(should_suppress_remote_edge(vk, 100, false));
-            assert!(!wait_for_raw_edge(press, 100, Instant::now()));
-            record_remote_key(vk, true, 102);
-            assert!(should_suppress_remote_edge(vk, 102, true));
-        }
     }
 
     #[test]

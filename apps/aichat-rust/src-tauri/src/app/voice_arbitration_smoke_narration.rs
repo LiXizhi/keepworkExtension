@@ -1,5 +1,7 @@
 //! Exercises narration with real Windows input targeted only at isolated fixture windows.
-use super::{evaluate, ui, wait_value};
+use super::{evaluate, ui, wait_value, AppCore};
+use crate::remote_voice::{native_input::NativeInput, WindowsKeyMode};
+use std::sync::Arc;
 use serde_json::json;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -45,10 +47,14 @@ fn editor_count(pid: u32) -> Option<u32> {
 }
 
 fn enter(hwnd: usize) -> Result<(), String> {
+    enter_edges(hwnd, &[0, KEYEVENTF_KEYUP])
+}
+
+fn enter_edges(hwnd: usize, flags: &[u32]) -> Result<(), String> {
     if !super::super::remote_voice_host::window_owns_keyboard(hwnd as _) {
         return Err("The intended fixture window no longer owns the keyboard".into());
     }
-    let keys = [0, KEYEVENTF_KEYUP].map(|flags| INPUT {
+    let keys: Vec<_> = flags.iter().map(|&flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -59,8 +65,9 @@ fn enter(hwnd: usize) -> Result<(), String> {
                 dwExtraInfo: 0,
             },
         },
-    });
-    if unsafe { SendInput(2, keys.as_ptr(), std::mem::size_of::<INPUT>() as i32) } != 2 {
+    }).collect();
+    let count = keys.len() as u32;
+    if unsafe { SendInput(count, keys.as_ptr(), std::mem::size_of::<INPUT>() as i32) } != count {
         return Err("Windows did not accept the fixture Enter make and break".into());
     }
     Ok(())
@@ -236,7 +243,11 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     if !crate::remote_voice::home_windows::chat_is_foreground() {
         return Err("The narration host does not recognize its own foreground main HWND".into());
     }
-    enter(main)?;
+    let voice = app.state::<Arc<AppCore>>().remote_voice.clone();
+    let native = NativeInput::new()?;
+    voice.set_windows_key_mode(WindowsKeyMode::Hook)?;
+    native.start()?;
+    enter_edges(main, &[0, 0, KEYEVENTF_KEYUP])?;
     if !crate::remote_voice::reply_keys_windows::armed() {
         return Err(
             "Native claim disappeared while sending Enter to the foreground main HWND".into(),
@@ -261,7 +272,7 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     let pet = activate(app, "pet").await?;
     occlude_pet_document(app, false).await?;
     wait_badge(app, "正在朗读").await?;
-    enter(pet)?;
+    enter_edges(pet, &[0, 0, KEYEVENTF_KEYUP])?;
     wait_value(
         app,
         "window.__VOICE_SMOKE__.narrationAcks",
@@ -280,6 +291,7 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     .await?;
     wait_badge(app, "正在朗读").await?;
 
+    voice.set_windows_key_mode(WindowsKeyMode::Focus)?;
     activate_editor(app, editor_hwnd, pid, 1).await?;
     enter(editor_hwnd)?;
     wait_editor(pid, 2).await?;
@@ -330,7 +342,8 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     if evaluate(app, "pet", "!document.getElementById('bubble').hidden").await? == true {
         return Err("The main-only fixture unexpectedly retained a pet reply bubble".into());
     }
-    enter(main)?;
+    voice.set_windows_key_mode(WindowsKeyMode::Hook)?;
+    enter_edges(main, &[0, 0, KEYEVENTF_KEYUP])?;
     wait_value(
         app,
         "window.__VOICE_SMOKE__.mainToggles",
@@ -355,6 +368,7 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     )
     .await?;
     wait_for_owner(false).await?;
+    native.stop();
     evaluate(app, "main", "chatInput.focus(); true").await?;
     enter(main)?;
     wait_value(

@@ -1,5 +1,16 @@
 # `apps/aichat-rust` 验证与冒烟测试清单
 
+## 2026-12-12 Windows Hook 模式与 WPS 放映（0.2.567）
+
+在 WPS 演示 12.1.0.30321 中放映临时七页课件。每次从第 4 页开始，向放映窗口输入一个方向键或 Enter，通过 WPS 的 `SlideShowWindow.View.CurrentShowPosition` 读取实际页码。隔离测试进程使用桌面端的真实 Windows 键盘钩子、按键模式设置和停止方法。
+
+| 输入 | 0.2.566 Hook | 0.2.567 Hook | 切回聚焦模式 | 停止遥控后 |
+| --- | --- | --- | --- | --- |
+| ↑ 或 ← | 3 | 4 | 3 | 3 |
+| ↓、→ 或 Enter | 5 | 4 | 5 | 5 |
+
+测试使用 Windows 软件生成的键盘事件，未手按实体 RC003，未连接机器人。
+
 ## 2026-12-04 Windows 中 Bumi 经典蓝牙已连接但 BLE 未发现（0.2.449）
 
 - 回归入口：`node --test tests/bumi-control.test.cjs`（5 项通过）。 Rust 定向测试 `cargo test --manifest-path src-tauri/Cargo.toml --lib --offline --locked app::bumi::bluetooth` 通过 13 项，跳过 2 项实机测试。验证 Windows 用当前连接的 NTX BLE 记录补充扫描，仍在连接时校验控制 GATT 的写入和通知特征。经典蓝牙记录只用于空扫描的诊断。
