@@ -736,7 +736,13 @@ pub fn run() {
                 // The in-window native loading layer can paint while MCP initializes.
                 // Keep the daemon's first attempt before chat's first /health
                 // probe; an unavailable optional runtime still permits chat.
-                let _ = core_bg.mcp_supervisor.ensure_started(true).await;
+                let mcp = core_bg.mcp_supervisor.ensure_started(true).await;
+                if cfg!(windows) && matches!(mcp.state.as_str(), "running" | "attached") {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        super::bumi_bridge::enable_on_launch(&core_bg.mcp_home),
+                    ).await;
+                }
                 let app_for_entry = app_bg.clone();
                 let core_for_entry = Arc::clone(&core_bg);
                 let _ = app_bg.run_on_main_thread(move || {
@@ -842,6 +848,7 @@ pub fn run() {
             commands::desktop_terminal,
             commands::desktop_status,
             commands::desktop_classroom_device_status,
+            commands::desktop_bumi_bridge,
             commands::desktop_bumi_connection,
             commands::desktop_remote_voice_connection,
             updates_window::desktop_check_updates,

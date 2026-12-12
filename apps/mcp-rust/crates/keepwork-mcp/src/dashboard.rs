@@ -66,6 +66,33 @@ pub fn api_docs(state: &AppState) -> Response {
     };
     let mut endpoints = json!([
         {
+            "group": "Bumi",
+            "method": "POST",
+            "path": "/npl/webparacraft/local-api/bumi-reading",
+            "description": "Windows Rust MCP classroom reader. Probe without a device or read battery/status from a connected NTXB. No pairing or movement.",
+            "auth": guarded,
+            "parameters": "Allowed classroom Origin and X-Bumi-Reading: health, battery or status. Only battery/status take X-Bumi-Device.",
+            "example": format!("From an allowed classroom: fetch('{base}/npl/webparacraft/local-api/bumi-reading', {{method:'POST',headers:{{'X-Bumi-Reading':'health'}}}})")
+        },
+        {
+            "group": "Admin",
+            "method": "GET",
+            "path": "/admin/bumi-npl-ble-bridge",
+            "description": "Get the local reader name, support, status, port and URL.",
+            "auth": guarded,
+            "parameters": "Native desktop only. X-Keepwork-Desktop: 1, no browser Origin.",
+            "example": "Use View in the Bumi toolbar."
+        },
+        {
+            "group": "Admin",
+            "method": "POST",
+            "path": "/admin/bumi-npl-ble-bridge",
+            "description": "Enable or disable the NPL reader independently of MCP.",
+            "auth": guarded,
+            "parameters": "Native desktop only. X-Keepwork-Desktop: 1, no browser Origin. JSON boolean field running.",
+            "example": "Use Start or Stop in the Bumi toolbar."
+        },
+        {
             "group": "Service",
             "method": "GET",
             "path": "/health",

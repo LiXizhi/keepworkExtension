@@ -33,6 +33,20 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
       color: var(--chrome-text, #1a1a2e); font-size: 13px; cursor: default;
       -webkit-app-region: no-drag;
     }
+    .classroom-device-status[data-bridge="true"] { width: 304px; }
+    .classroom-bridge {
+      display: flex; gap: 5px; align-items: center; margin-top: 9px; padding-top: 8px;
+      border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+    }
+    .classroom-bridge[hidden], .classroom-bridge-error[hidden] { display: none; }
+    .classroom-bridge-name { display: flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; margin-inline-end: auto; }
+    .classroom-bridge-name::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #949baa; }
+    .classroom-bridge-name[data-state="running"]::before { background: #249464; }
+    .classroom-bridge-name[data-state="error"]::before { background: #d48d20; }
+    .classroom-bridge button { background: var(--chrome-pill, #e2e6ef); min-width: 44px; font-size: 12px; }
+    .classroom-bridge button:hover { background: var(--chrome-hover, #d6ddeb); }
+    .classroom-bridge button:disabled { opacity: .6; cursor: default; }
+    .classroom-bridge-error { margin-top: 5px; font-size: 12px; color: var(--chrome-address, #4a4a5a); }
     .classroom-device-status-title { font-weight: 600; margin-bottom: 4px; }
     .classroom-device-status-detail { color: var(--chrome-address, #4a4a5a); }
     .classroom-device-status-names {
@@ -173,7 +187,25 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
   const panelActionError = document.createElement("div");
   panelActionError.className = "classroom-device-action-error";
   panelActionError.setAttribute("role", "alert");
-  panel.append(panelTitle, panelStatus, panelAction, devicePicker, panelConnect, panelSettings, panelActionError);
+  const bridgeName = "bumi-mcp-npl-ble-bridge";
+  const bridgeRow = document.createElement("div");
+  bridgeRow.className = "classroom-bridge";
+  bridgeRow.setAttribute("role", "group");
+  bridgeRow.setAttribute("aria-label", bridgeName);
+  const bridgeLabel = document.createElement("span");
+  bridgeLabel.className = "classroom-bridge-name";
+  bridgeLabel.textContent = bridgeName;
+  const bridgeToggle = document.createElement("button");
+  bridgeToggle.type = "button";
+  bridgeToggle.className = "classroom-bridge-toggle";
+  const bridgeView = document.createElement("button");
+  bridgeView.type = "button";
+  bridgeView.className = "classroom-bridge-view";
+  bridgeRow.append(bridgeLabel, bridgeToggle, bridgeView);
+  const bridgeError = document.createElement("div");
+  bridgeError.className = "classroom-bridge-error";
+  bridgeError.setAttribute("role", "status");
+  panel.append(panelTitle, panelStatus, panelAction, devicePicker, bridgeRow, bridgeError, panelConnect, panelSettings, panelActionError);
 
   const localized = pair => pair[english ? 1 : 0];
   const deviceState = key => {
@@ -209,6 +241,68 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     }
     devicePicker.value = devices.some(device => device.id === previous) ? previous : "";
   };
+  let bridgeRunning;
+  let bridgeFailure;
+  let bridgeOperation;
+  const bridgeErrors = {
+    offline: ["无法连接本机 MCP，请检查服务是否运行。", "Cannot reach local MCP. Check that it is running."],
+    unsupported: ["当前 MCP 不支持桥接，请更新 Windows 版 Rust MCP。", "Update Rust MCP for Windows to use this bridge."],
+    auth: ["无法验证 MCP 身份，请检查配对设置。", "Check MCP pairing settings."],
+    unavailable: ["桥接服务状态暂不可用，请稍后重试。", "Bridge status unavailable. Try again shortly."],
+  };
+  const renderBridge = () => {
+    const visible = selected?.key === "bumiConnected" && access === "granted" && preferRobotWifi;
+    panel.dataset.bridge = String(visible);
+    bridgeRow.hidden = !visible;
+    bridgeError.hidden = !visible || !bridgeFailure;
+    if (!visible) {
+      bridgeOperation = bridgeRunning = bridgeFailure = undefined;
+      return;
+    }
+    const known = typeof bridgeRunning === "boolean";
+    const state = bridgeFailure ? "error" : !known ? "checking" : bridgeRunning ? "running" : "stopped";
+    const label = bridgeFailure || (!known ? ["正在检查服务", "Checking service"] :
+      bridgeRunning ? ["运行中", "Running"] : ["已停止", "Stopped"]);
+    bridgeLabel.dataset.state = state;
+    describe(bridgeLabel, bridgeName + " · " + localized(label));
+    setText(bridgeError, bridgeFailure ? localized(bridgeFailure) : "");
+    setText(bridgeToggle, state === "checking" ? "…" : localized(bridgeRunning ? ["停止", "Stop"] : ["启动", "Start"]));
+    setText(bridgeView, localized(["查看", "View"]));
+    describe(bridgeToggle, bridgeToggle.textContent + " " + bridgeName);
+    describe(bridgeView, localized(["查看桥接服务详情", "View bridge details"]));
+    const busy = !!bridgeOperation && bridgeOperation.action !== "status";
+    bridgeToggle.disabled = !known || busy;
+    bridgeView.disabled = busy;
+  };
+  const runBridge = async action => {
+    if (!active || selected?.key !== "bumiConnected" || access !== "granted" || !preferRobotWifi) return;
+    // A user action may supersede a pending poll. Ignore the superseded response.
+    if (bridgeOperation && (bridgeOperation.action !== "status" || action === "status")) return;
+    const operation = { action };
+    bridgeOperation = operation;
+    if (action !== "status") renderBridge();
+    try {
+      const info = await invoke("desktop_bumi_bridge", { token: deviceConnectToken, action, english });
+      if (operation !== bridgeOperation) return;
+      if (info?.name !== bridgeName || info.supported !== true || typeof info.running !== "boolean") throw "unsupported";
+      bridgeRunning = info.running;
+      bridgeFailure = undefined;
+    } catch (error) {
+      if (operation !== bridgeOperation) return;
+      bridgeRunning = undefined;
+      bridgeFailure = Object.hasOwn(bridgeErrors, error) ? bridgeErrors[error] : bridgeErrors.unavailable;
+    } finally {
+      if (operation === bridgeOperation) {
+        bridgeOperation = undefined;
+        renderBridge();
+      }
+    }
+  };
+  bridgeToggle.addEventListener("click", () => {
+    if (!bridgeToggle.disabled) void runBridge(bridgeRunning ? "stop" : "start");
+  });
+  bridgeView.addEventListener("click", () => void runBridge("view"));
+
   const remoteConnectionLabels = {
     searching: ["正在搜索小米遥控器… 请按键唤醒遥控器。", "Searching for a Xiaomi remote… Press a button to wake it."],
     connecting: ["正在连接遥控器…", "Connecting to the remote…"],
@@ -242,6 +336,7 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
 
     if (!selected) return;
     setText(panelTitle, localized(selected.title));
+    renderBridge();
     if (!granted || !selected.key) {
       setText(panelDetail, accessLabel || localized(["请再次点击打开虚拟教室。", "Click again to open Virtual Classroom."]));
       setText(panelNames, "");
@@ -308,6 +403,7 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     selected.element.removeAttribute("aria-controls");
     selected = undefined;
     panelGeneration++;
+    bridgeOperation = bridgeRunning = bridgeFailure = undefined;
     awaitingStatus = false;
     panelOpenFailed = false;
     robotError = undefined;
@@ -450,7 +546,10 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
     }
     if (!active) return;
     render();
-    if (!document.hidden) timer = setTimeout(refresh, 3000);
+    if (!document.hidden) {
+      void runBridge("status");
+      timer = setTimeout(refresh, 3000);
+    }
   };
 
   classroom.addEventListener("click", async () => {

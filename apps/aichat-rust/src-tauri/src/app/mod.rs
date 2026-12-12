@@ -2,6 +2,7 @@
 //! of Tauri window and command wiring.
 
 mod browser_surface;
+mod bumi_bridge;
 mod commands;
 mod events;
 mod host_menu;
