@@ -270,7 +270,7 @@ function keyGuides(windows: boolean, intercept: boolean): Record<string, KeyGuid
     menu: { title: "菜单键（三条横线图标）", desc: windows
       ? "打开小布米动作菜单，上下选择，OK 先停再执行，TV 返回。与主页键同按 3～5 秒配对。"
       : "小布米遥控时打开动作菜单。与主页键（小房子图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
-    tv: windows ? { title: "TV 键（代替返回键）", desc: backSteps + "。通话时挂断，菜单中返回。收起互动后翻页。", tone: "primary" }
+    tv: windows ? { title: "TV 键（代替返回键）", desc: backAction + "菜单中返回。收起互动后翻页。", tone: "primary" }
       : { title: "TV 键", desc: "Mac 上此键不执行返回。请按方向盘下方的返回键。" },
   };
 }

@@ -670,6 +670,8 @@ test('Windows TV and Mac Back share the same steps in the list and diagram', asy
     view.hotspot(windows ? 'tv' : 'back').click();
     assert.match(view.get('remote-key-desc').textContent, steps);
     assert.match(view.get('remote-key-desc').textContent, /通话时挂断/);
+    assert.match(view.get('remote-key-desc').textContent, /400 毫秒.*听写时取消/);
+    if (windows) assert.match(view.get('remote-key-desc').textContent, /菜单中返回.*收起互动后翻页/);
     view.hotspot(windows ? 'back' : 'tv').click();
     assert.match(view.get('remote-key-desc').textContent, windows ? /Windows 无法读取.*TV 键/ : /Mac.*返回键/);
     view.hotspot('voice').click();
