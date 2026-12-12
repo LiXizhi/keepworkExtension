@@ -1188,6 +1188,36 @@ function remoteBack(pet, context = "persona:alice") {
   pet.windowEvent("aichat:remote-back", { detail: { context } });
 }
 
+test("one Windows TV press collapses an empty editor despite WebView2 occlusion, never a hidden pet", async () => {
+  const pet = await renderer(snapshot({ ready: true }), { windowsNative: true });
+  pet.setHidden(true);
+  pet.windowEvent("aichat:pet-hidden", {});
+  remoteBack(pet);
+  await settle();
+  assert.deepEqual(pet.calls, []);
+  pet.windowEvent("aichat:pet-shown", {});
+  remoteBack(pet);
+  await settle();
+  assert.equal(pet.element("panel").hidden, true);
+  assert.deepEqual(pet.calls, [{ name: "expand", args: { expanded: false, context: "persona:alice" } }]);
+});
+
+test("Windows TV collapses an empty editor without waiting for a pending draft update", async () => {
+  const pet = await renderer(snapshot({ ready: true, draft: "old" }), { windowsNative: true });
+  let acknowledge;
+  pet.handle(name => name === "input" ? new Promise(resolve => { acknowledge = resolve; }) :
+    snapshot({ ready: true, expanded: false }));
+  pet.input("");
+  await settle();
+  remoteBack(pet);
+  await settle();
+  assert.equal(pet.element("panel").hidden, true);
+  assert.deepEqual(pet.calls.map(c => c.name), ["input", "expand"]);
+  acknowledge(snapshot({ ready: true, expanded: true }));
+  await settle();
+  assert.equal(pet.element("panel").hidden, true);
+});
+
 test("remote Back clears all visible text and collapses the empty composer", async () => {
   const pet = await renderer(snapshot({ ready: true, draft: "  " }));
   for (let i = 0; i < 3; i++) remoteBack(pet);

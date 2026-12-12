@@ -397,6 +397,16 @@ impl PetAudioRelay {
             .unwrap_or(false)
     }
 
+    /// Only the pet renderer that already claimed a live microphone start
+    /// may present or finish its permission request.
+    #[cfg(windows)]
+    pub fn microphone_permission_owner(&self) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        let lease = state.lease.as_ref()?;
+        (lease.phase == Phase::Starting && lease.claimed && lease.created.elapsed() < START_TIMEOUT)
+            .then(|| lease.id.clone())
+    }
+
     pub fn expired_reason(&self, id: &str) -> Option<&'static str> {
         let state = self.state.lock().ok()?;
         let lease = state.lease.as_ref().filter(|lease| lease.id == id)?;
@@ -600,7 +610,11 @@ mod tests {
         assert!(relay
             .event(&id, "owner", &json!({"type":"active"}))
             .is_err());
+        #[cfg(windows)]
+        assert!(relay.microphone_permission_owner().is_none());
         relay.event(&id, "owner", &json!({"type":"claim"})).unwrap();
+        #[cfg(windows)]
+        assert_eq!(relay.microphone_permission_owner().as_deref(), Some(id.as_str()));
         assert!(relay.event(&id, "owner", &json!({"type":"claim"})).is_err());
         relay
             .event(
@@ -610,6 +624,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ready.try_recv().unwrap(), Ok(()));
+        #[cfg(windows)]
+        assert!(relay.microphone_permission_owner().is_none());
         let mut active = relay.activate(&id, "owner").unwrap();
         assert!(active.try_recv().is_err());
         assert!(relay

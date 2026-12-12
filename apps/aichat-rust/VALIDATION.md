@@ -1,5 +1,25 @@
 # `apps/aichat-rust` 验证与冒烟测试清单
 
+## 2026-12-12 小米遥控器返回操作与分平台按键说明（0.2.570 开发版）
+
+修复前，模拟 WebView2 遮挡和草稿清空回执延迟的两个用例均未能在一次 TV 操作后收起空面板。修复后，Windows 的 `voice-arbitration-smoke.exe --pet-visibility-only` 在真实 WebView2 中模拟遮挡并通过原生返回路由，确认一次按键后面板和宿主均已收起。带草稿时依次清空、收起，双按隐藏和恢复也通过。
+
+TypeScript 检查通过。桌宠、遥控器、布局与架构相关测试 189 项通过，跳过 1 项 macOS 原生测试。通过 Edge 加载两种平台的模拟配置，核对左侧按键说明、热点提示、拦截开关及 940 × 740 窗口布局。本轮没有使用实体 RC003、Mac 真机或 WPS 放映。验收步骤见[按键操作手册](docs/remote-control-keys.md)。
+
+## 2026-12-12 Windows 后台朗读暂停与继续（0.2.569 开发版）
+
+通过 `voice-arbitration-smoke.exe --narration-keys` 验证。独立编辑器持有键盘焦点时，0.2.568 的桌宠收到测试回车后仍显示「正在朗读」。0.2.569 勾选按键拦截后，模拟长按回车只暂停一次，再按遥控器 OK 恢复朗读。主窗口单独朗读时也能在后台切换。编辑器始终保持焦点，收到的回车数没有增加，AIChat 草稿未发送。取消勾选后，编辑器正常收到回车和 OK。
+
+测试使用真实 Windows 键盘钩子、WebView2 和独立编辑器，通过系统注入按键并模拟遥控器原始输入。网页测试程序记录朗读状态和切换次数。
+
+## 2026-12-12 Windows 麦克风授权与桌宠通话（0.2.568 开发版）
+
+在真实 WebView2 中使用隔离配置和虚拟麦克风验证。AIChat 主窗口隐藏时，受信任页面首次请求录音即可取得音轨，窗口保持隐藏，浏览器配置中没有新增永久授权。已保存的拒绝返回 `NotAllowedError`，已保存的允许可取得音轨。同源嵌入页面仍等待浏览器授权。桌宠通过有效录音请求取得音频，主页面收到 PCM，停止后再次发起无对应录音的请求会被拒绝。
+
+复测可运行 `voice-arbitration-smoke.exe`，分别传入 `--microphone-permission`、`--pet-microphone-permission`、`--iframe-microphone-permission`。Edge 的网页通话回归使用模拟 SDK 验证授权等待时挂断、立即重拨，以及旧请求迟到时的清理。以上测试未使用实体遥控器录音。
+
+运行 `voice-arbitration-smoke.exe --pet-keyboard-focus`，分别勾选和取消 Windows 方向键、回车拦截。从独立编辑器轻按语音键，桌宠输入框取得键盘焦点，再次轻按返回编辑器；两种设置都保留草稿，轻按过程没有开始录音。测试通过原生按键处理入口模拟遥控器动作，并读取实际 Windows 和 WebView2 焦点。
+
 ## 2026-12-12 Windows Hook 模式与 WPS 放映（0.2.567）
 
 在 WPS 演示 12.1.0.30321 中放映临时七页课件。每次从第 4 页开始，向放映窗口输入一个方向键或 Enter，通过 WPS 的 `SlideShowWindow.View.CurrentShowPosition` 读取实际页码。隔离测试进程使用桌面端的真实 Windows 键盘钩子、按键模式设置和停止方法。

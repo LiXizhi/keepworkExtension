@@ -668,6 +668,8 @@ pub fn run() {
                 error
             });
             let main_win = main_win?;
+            #[cfg(windows)]
+            super::microphone_permission_windows::install(&main_win);
             super::membership::monitor(app_handle.clone(), Arc::clone(&core_for_setup));
             #[cfg(windows)]
             install_remote_accelerator_guard(&main_win);

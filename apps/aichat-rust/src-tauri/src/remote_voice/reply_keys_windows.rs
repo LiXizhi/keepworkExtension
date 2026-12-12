@@ -1,4 +1,4 @@
-//! Foreground WebView Enter ownership. Raw Input observes the same remote OK
+//! Narration Enter ownership. Raw Input observes the same remote OK
 //! separately and must not also dispatch a draft action at release.
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -56,6 +56,12 @@ fn publish(state: std::sync::MutexGuard<'_, State>) {
 
 pub(crate) fn armed() -> bool {
     ARMED.load(Ordering::Acquire)
+}
+
+// Recheck on the UI thread. Stopping the remote or unchecking interception
+// while a background Enter is queued must revoke its permission to toggle.
+pub(crate) fn can_control_narration() -> bool {
+    super::native_input::exclusive_keys_active() || super::home_windows::chat_is_foreground()
 }
 
 pub(crate) fn offer() -> Option<(String, String)> {

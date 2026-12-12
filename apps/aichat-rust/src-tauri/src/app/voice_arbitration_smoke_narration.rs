@@ -12,7 +12,7 @@ use windows_sys::Win32::{
             SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_RETURN,
         },
         WindowsAndMessaging::{
-            GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW,
+            FindWindowW, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW,
             GetWindowThreadProcessId, GA_ROOT, GUITHREADINFO,
         },
     },
@@ -110,7 +110,7 @@ async fn occlude_pet_document(app: &AppHandle, hidden: bool) -> Result<(), Strin
 fn remote_ok(hwnd: usize) -> Result<(), String> {
     // RC003 sends ordinary Return plus a selected device's Raw Input make/break.
     enter(hwnd)?;
-    if crate::remote_voice::home_windows::smoke_narration_remote_ok_queued() {
+    if crate::remote_voice::home_windows::smoke_remote_ok_release().is_some() {
         return Err("A selected remote OK queued a duplicate playback action".into());
     }
     Ok(())
@@ -215,13 +215,25 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
         .spawn()
         .map_err(|error| error.to_string())?;
     let pid = editor.id().ok_or("No external fixture editor process")?;
-    wait_editor(pid, 0).await?;
-    let editor_hwnd = unsafe { GetForegroundWindow() } as usize;
-    let mut actual_pid = 0;
-    unsafe { GetWindowThreadProcessId(editor_hwnd as _, &mut actual_pid) };
-    if actual_pid != pid {
-        return Err("External fixture editor lost foreground focus".into());
-    }
+    // Windows can refuse focus to a newly launched background process. Activate
+    // only our own editor and confirm its child has focus before sending keys.
+    let title: Vec<u16> = "Narration fixture Enter 0\0".encode_utf16().collect();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let editor_hwnd = loop {
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        let mut owner = 0;
+        if !hwnd.is_null() {
+            unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        }
+        if owner == pid {
+            break hwnd as usize;
+        }
+        if Instant::now() >= deadline {
+            return Err("External fixture editor did not appear".into());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    activate_editor(app, editor_hwnd, pid, 0).await?;
     enter(editor_hwnd)?;
     wait_editor(pid, 1).await?;
 
@@ -291,8 +303,16 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     .await?;
     wait_badge(app, "正在朗读").await?;
 
-    voice.set_windows_key_mode(WindowsKeyMode::Focus)?;
     activate_editor(app, editor_hwnd, pid, 1).await?;
+    // Like a slideshow, the foreground editor must neither receive Enter nor
+    // lose focus when the global hook controls a background reply.
+    enter_edges(editor_hwnd, &[0, 0, KEYEVENTF_KEYUP])?;
+    wait_badge(app, "朗读已暂停").await?;
+    wait_editor(pid, 1).await?;
+    remote_ok(editor_hwnd)?;
+    wait_badge(app, "正在朗读").await?;
+    wait_editor(pid, 1).await?;
+    voice.set_windows_key_mode(WindowsKeyMode::Focus)?;
     enter(editor_hwnd)?;
     wait_editor(pid, 2).await?;
     remote_ok(editor_hwnd)?;
@@ -308,6 +328,8 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
         app,
         "window.__VOICE_SMOKE__.commands.filter(c => ['pause-speech','resume-speech'].includes(c))",
         serde_json::json!([
+            "pause-speech",
+            "resume-speech",
             "pause-speech",
             "resume-speech",
             "pause-speech",
@@ -327,7 +349,7 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     .await?;
     wait_badge(app, "").await?;
     wait_for_owner(false).await?;
-    if !crate::remote_voice::home_windows::smoke_narration_remote_ok_queued() {
+    if crate::remote_voice::home_windows::smoke_remote_ok_release().is_none() {
         return Err("Normal remote OK routing did not resume after speech ended".into());
     }
 
@@ -359,6 +381,13 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
         "main-only remote OK",
     )
     .await?;
+    activate_editor(app, editor_hwnd, pid, 3).await?;
+    remote_ok(editor_hwnd)?;
+    wait_value(app, "window.__VOICE_SMOKE__.mainToggles", json!(3), "background main-only OK paused").await?;
+    enter_edges(editor_hwnd, &[0, 0, KEYEVENTF_KEYUP])?;
+    wait_value(app, "window.__VOICE_SMOKE__.mainToggles", json!(4), "background main-only Enter resumed once").await?;
+    wait_editor(pid, 3).await?;
+    activate(app, "main").await?;
     wait_value(app, "[chatInput.value, window.__VOICE_SMOKE__.narrationInputEnters, window.chatSubmissions, window.__VOICE_SMOKE__.sent]",
         json!(["unsent draft", 0, [], ["发送到主窗口"]]), "narration keys never reached the active composer").await?;
     evaluate(

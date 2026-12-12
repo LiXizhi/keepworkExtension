@@ -71,7 +71,7 @@ let selectedDevice = "";
 let deviceList = "";
 let choiceMissing = false;
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
-const windowsKeyMode = document.getElementById("windows-key-mode") as HTMLSelectElement | null;
+const blockWindowsKeys = input("block-windows-keys");
 function config(): Config {
   const config: Config = { device: input("device").value.trim(), autoStart: input("auto-start").checked };
   if (typeof snapshot?.config.robotVoiceCommands === "boolean") config.robotVoiceCommands = input("robot-voice").checked;
@@ -118,7 +118,6 @@ function renderDevices(next: Snapshot, replaceConfig: boolean) {
 }
 function render(next: Snapshot, replaceConfig = false) {
   snapshot = next;
-  updateGuideConnection?.(next.running && connectedVoicePhases.has(next.state));
   const status = document.getElementById("status")!;
   text("status", next.state === "stopped" && next.autoPaused ? "本次已停止 · 点击启动可恢复" : labels[next.state] || next.state);
   status.dataset.state = next.state;
@@ -131,15 +130,14 @@ function render(next: Snapshot, replaceConfig = false) {
   if (replaceConfig) choiceMissing = false;
   renderDevices(next, replaceConfig);
   (document.getElementById("configuration") as HTMLFieldSetElement).disabled = next.running || pending;
-  if (windowsKeyMode) {
-    const mode = next.config.windowsKeyMode;
-    document.getElementById("windows-key-mode-option")!.hidden = !mode;
-    windowsKeyMode.disabled = !mode || pending;
-    if (mode) windowsKeyMode.value = mode;
-  }
+  const { windowsKeyMode } = next.config;
+  const hasWindowsKeys = windowsKeyMode === "hook" || windowsKeyMode === "focus";
+  document.getElementById("windows-key-mode-option")!.hidden = !hasWindowsKeys;
+  blockWindowsKeys.disabled = !hasWindowsKeys || !next.supported || pending;
+  blockWindowsKeys.checked = windowsKeyMode === "hook";
   input("auto-start").checked = next.config.autoStart !== false;
   input("auto-start").disabled = !next.supported || pending;
-  const autoSendAvailable = typeof next.config.autoSendAfterHold === "boolean" && !!next.config.windowsKeyMode;
+  const autoSendAvailable = typeof next.config.autoSendAfterHold === "boolean" && hasWindowsKeys;
   document.getElementById("auto-send-option")!.hidden = !autoSendAvailable;
   input("auto-send-after-hold").checked = next.config.autoSendAfterHold === true;
   input("auto-send-after-hold").disabled = !autoSendAvailable || !next.supported || pending;
@@ -150,17 +148,27 @@ function render(next: Snapshot, replaceConfig = false) {
   button("stop").disabled = pending || !next.supported || (!next.running && !["sleeping", "pairing", "reconnecting"].includes(next.state) && (next.config.autoStart === false || next.autoPaused === true));
   document.getElementById("connected-device")!.textContent = next.device ? "当前蓝牙设备：" + next.device : "";
   const keys = next.buttons;
-  text("ok-help", next.config.windowsKeyMode === "focus"
-    ? "收起已聚焦的桌宠对话框，返回上一个窗口"
-    : "听写完成后按 OK 发送");
+  const windows = hasWindowsKeys || keys?.clearKey === "TV 键";
+  const intercept = blockWindowsKeys.checked && next.running;
+  updateGuide?.(next.running && connectedVoicePhases.has(next.state), windows, intercept);
+  text("voice-key-help", voiceHelp(windows));
+  text("ok-help", okHelp(windows, intercept));
+  text("direction-help", directionHelp(windows, intercept));
   text("home-help", keys?.homeReady
     ? "切换桌宠和聊天窗口"
     : "连接一只 RC003 后可用");
-  const clearKeyLabel = keys?.ready ? (keys.clearKey || "返回键") : "语音口令";
-  document.getElementById("clear-key")!.textContent = clearKeyLabel;
-  document.getElementById("clear-help")!.textContent = keys?.ready
-    ? "清空输入并取消听写"
-    : "说“清除提示词”清空输入";
+  const backKey = windows ? "TV 键" : "返回键";
+  text("clear-key", backKey);
+  text("clear-help", keys?.ready
+    ? (windows ? "代替返回键。" : "") + backSteps
+    : "按键未就绪，可说“清除提示词”清空输入");
+  text("pairing-help", pairingHelp(windows));
+  text("platform-help", windows
+    ? "监听期间键盘 F5 始终被拦截。勾选方向键和回车拦截后，WPS 放映也收不到这五个键。取消勾选恢复这五个键，停止监听还会恢复 F5。长按录音后直接发送仅适用于桌宠和 AIChat。"
+    : "首次连接请允许蓝牙访问，并按提示授权辅助功能和输入监控。普通键盘的 F5 和方向键仍由前台应用处理。");
+  text("back-help", (windows ? "Windows 无法读取小米遥控器的返回键，请用 TV 键代替。" : "Mac 请用返回键，TV 键不执行返回。") +
+    "短按可取消听写，通话时优先挂断。桌宠有草稿时先清空，已空时按一次收起。收起后 400 毫秒内连按两次" +
+    backKey + "可临时隐藏桌宠，再双按可恢复。关闭桌宠后，短按可清空当前聚焦的普通文本框。");
   text("key-status", keys?.error || "");
   applyKeyActivity({ revision: next.keyRevision ?? 0, pressedKeys: next.pressedKeys ?? [] });
 }
@@ -203,7 +211,7 @@ picker.onchange = () => {
 };
 button("connect-device").onclick = () => { if (selectedDevice) void action("remote_voice_start"); };
 button("refresh-devices").onclick = () => void action("remote_voice_refresh_devices");
-if (windowsKeyMode) windowsKeyMode.onchange = () => void action("remote_voice_set_windows_key_mode", { mode: windowsKeyMode.value });
+blockWindowsKeys.onchange = () => void action("remote_voice_set_windows_key_mode", { mode: blockWindowsKeys.checked ? "hook" : "focus" });
 input("auto-start").onchange = () => void action("remote_voice_set_auto_start", { enabled: input("auto-start").checked });
 input("auto-send-after-hold").onchange = () => void action("remote_voice_set_auto_send_after_hold", { enabled: input("auto-send-after-hold").checked });
 button("start").onclick = () => void action("remote_voice_start");
@@ -229,20 +237,41 @@ window.addEventListener("aichat:device-connect", () => {
 });
 
 interface KeyGuide { title: string; desc: string; tone?: "pairing" | "primary" | "connected" }
-const keyGuides: Record<string, KeyGuide> = {
-  power: { title: "电源键", desc: "红外开关电视。遥控器直接发给电视的指令在演示中仍然有效。" },
-  voice: { title: "语音键", desc: "按住说话，松手输入。双击开始或结束实时通话，朗读时短按打断。", tone: "primary" },
-  up: { title: "上方向键", desc: "向上移动或选择。" },
-  down: { title: "下方向键", desc: "向下移动或选择。" },
-  left: { title: "左方向键", desc: "向左移动或选择。" },
-  right: { title: "右方向键", desc: "向右移动或选择。" },
-  ok: { title: "OK 键", desc: "确认选择。Windows 聚焦模式下，轻按可收起已聚焦的桌宠对话框并返回上一个窗口。其他模式下，听写完成后按 OK 发送。" },
-  back: { title: "返回键", desc: "Mac 上短按清空输入并取消识别。Windows 请用 TV 键。" },
-  volume: { title: "音量键", desc: "调节电脑音量。" },
-  home: { title: "主页键（小房子图标）", desc: "短按切换桌宠和聊天窗口（关闭桌宠时最小化/还原）。与菜单键（三条横线图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
-  menu: { title: "菜单键（三条横线图标）", desc: "小布米遥控时打开动作菜单。与主页键（小房子图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
-  tv: { title: "TV 键", desc: "Windows 上短按清空草稿、收起空输入框或临时隐藏桌宠，通话时退出；也可清空外部应用的普通文本框。", tone: "primary" },
-};
+const backSteps = "有草稿先清空，空框按一次收起，收起后双按隐藏或恢复";
+const voiceHelp = (windows: boolean) => windows
+  ? "轻按聚焦或收起桌宠输入框，长按听写，双击通话"
+  : "单击打断播放，长按听写，双击通话";
+const okHelp = (windows: boolean, intercept: boolean) => intercept
+  ? "朗读时按 OK 或回车暂停、继续，听写后按 OK 发送"
+  : windows ? "朗读时暂停或继续，听写后发送，输入框聚焦时可收起"
+    : "朗读时暂停或继续，有草稿时发送，空框时展开或收起";
+const directionHelp = (windows: boolean, intercept: boolean) => intercept
+  ? "已拦截遥控器和键盘的上下左右，WPS 放映不会翻页"
+  : windows ? "未拦截，WPS 放映按原有规则翻页" : "由前台应用处理，小布米接管时控制机器人";
+const pairingHelp = (windows: boolean) => windows
+  ? "点“启动语音输入”，同时长按主页键和菜单键 3～5 秒进行配对。"
+  : "同时长按主页键和菜单键 3～5 秒，在 Mac 蓝牙设置中配对。";
+function keyGuides(windows: boolean, intercept: boolean): Record<string, KeyGuide> {
+  const backAction = backSteps + "。双按间隔不超过 400 毫秒。听写时取消，通话时挂断。";
+  const direction = directionHelp(windows, intercept);
+  return {
+    pairing: { title: "蓝牙配对", desc: pairingHelp(windows), tone: "pairing" },
+    power: { title: "电源键", desc: "红外开关电视。遥控器直接发给电视的指令在演示中仍然有效。" },
+    voice: { title: "语音键", desc: voiceHelp(windows) + "。朗读时轻按可打断。", tone: "primary" },
+    up: { title: "上方向键", desc: direction },
+    down: { title: "下方向键", desc: direction },
+    left: { title: "左方向键", desc: direction },
+    right: { title: "右方向键", desc: direction },
+    ok: { title: "OK 键", desc: okHelp(windows, intercept) + (intercept ? "。WPS 放映时也可控制朗读。" : "。") },
+    back: windows ? { title: "返回键", desc: "Windows 无法读取此键。请按右下角的 TV 键返回。" }
+      : { title: "返回键", desc: backAction, tone: "primary" },
+    volume: { title: "音量键", desc: "调节电脑音量。" },
+    home: { title: "主页键（小房子图标）", desc: "短按切换桌宠和聊天窗口（关闭桌宠时最小化/还原）。与菜单键（三条横线图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
+    menu: { title: "菜单键（三条横线图标）", desc: "小布米遥控时打开动作菜单。与主页键（小房子图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
+    tv: windows ? { title: "TV 键（代替返回键）", desc: backAction, tone: "primary" }
+      : { title: "TV 键", desc: "Mac 上此键不执行返回。请按方向盘下方的返回键。" },
+  };
+}
 
 const activationKey = (event: KeyboardEvent) => event.key === " " || event.key === "Enter";
 const keyId = (event: KeyboardEvent) => event.code || event.key;
@@ -399,16 +428,16 @@ function initRemoteGuide() {
   if (!hotspots.length) return;
   guideHotspots = hotspots;
   syncPressedHotspots();
-  const pairing: KeyGuide = { title: title.textContent || "", desc: desc.textContent || "", tone: "pairing" };
-  const connectedVoice: KeyGuide = {
-    title: "遥控器已连接", desc: "长按语音键说话，说完松开。双击语音键可开始或结束实时通话。", tone: "connected",
-  };
+  let guides = keyGuides(false, false);
+  let guideMode = "";
   let connected = false;
   let pinned = "";
   let preview = "";
   const apply = () => {
     const key = preview || pinned || (connected ? "voice" : "pairing");
-    const info = connected && key === "voice" ? connectedVoice : keyGuides[key] || pairing;
+    const info = connected && key === "voice" && !preview && !pinned ? {
+      title: "遥控器已连接", desc: "长按语音键说话，松手输入。双击开始或结束通话。", tone: "connected",
+    } : guides[key] || guides.pairing;
     card.dataset.tone = info.tone || "default";
     title.textContent = info.title;
     desc.textContent = info.desc;
@@ -461,8 +490,11 @@ function initRemoteGuide() {
     });
   }
   initDemoMode(guide, hotspots);
-  return (next: boolean) => {
-    if (connected === next) return;
+  return (next: boolean, windows: boolean, intercept: boolean) => {
+    const mode = windows ? (intercept ? "hook" : "focus") : "mac";
+    if (connected === next && guideMode === mode) return;
+    guideMode = mode;
+    guides = keyGuides(windows, intercept);
     connected = next;
     if (connected && pinned === "pairing") pinned = "";
     if (connected && preview === "pairing") preview = "";
@@ -470,6 +502,6 @@ function initRemoteGuide() {
     apply();
   };
 }
-const updateGuideConnection = initRemoteGuide();
+const updateGuide = initRemoteGuide();
 const initialStatus = refresh();
 void listen<KeyActivity>("aichat-desktop:remote-voice-keys", event => applyKeyActivity(event.payload), { target: "remote-voice" }).catch(() => {});

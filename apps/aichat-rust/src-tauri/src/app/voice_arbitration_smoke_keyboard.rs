@@ -65,7 +65,7 @@ async fn open_pet_with_recorder_tap(app: &AppHandle) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     if evaluate(app, "pet", "document.hasFocus() && document.activeElement === document.getElementById('draft')").await? != true {
-        return Err("Focus mode acknowledged a pet draft without keyboard focus".into());
+        return Err("A voice-button tap opened the pet draft without keyboard focus".into());
     }
     Ok(())
 }
@@ -284,7 +284,14 @@ pub(super) async fn check_pet_keyboard_focus(app: &AppHandle, tap_close_hold: bo
     }
     drop(background);
 
-    voice.set_windows_key_mode(WindowsKeyMode::Focus)?;
+    // A bound transcription owns OK in either setting. The checked box only
+    // changes what Windows delivers to other applications.
+    for mode in [WindowsKeyMode::Hook, WindowsKeyMode::Focus] {
+        voice.set_windows_key_mode(mode)?;
+        if crate::remote_voice::home_windows::smoke_remote_ok_release() != Some(false) {
+            return Err(format!("A remote OK cannot confirm the transcribed draft with {mode:?}"));
+        }
+    }
     if tap_close_hold {
         return check_tap_close_hold(app, || {
             editor_keyboard_target() == Some(original_editor_control)
@@ -304,7 +311,13 @@ pub(super) async fn check_pet_keyboard_focus(app: &AppHandle, tap_close_hold: bo
         });
         return true;
     })()"#).await?;
-    for dismiss_with in ["switch-app", "recorder", "ok"] {
+    for (mode, dismiss_with) in [
+        (WindowsKeyMode::Hook, "switch-app"),
+        (WindowsKeyMode::Hook, "recorder"),
+        (WindowsKeyMode::Focus, "recorder"),
+        (WindowsKeyMode::Focus, "ok"),
+    ] {
+        voice.set_windows_key_mode(mode)?;
         open_pet_with_recorder_tap(app).await?;
         if dismiss_with == "switch-app" {
             // Moving between controls inside this foreground WebView also blurs the textarea.
@@ -332,6 +345,13 @@ pub(super) async fn check_pet_keyboard_focus(app: &AppHandle, tap_close_hold: bo
             }
             recorder_single_tap(app)?;
         } else {
+            // A manual edit ends voice-draft OK ownership.
+            evaluate(app, "pet", "const draft = document.getElementById('draft'); draft.dispatchEvent(new Event('input', {bubbles:true})); true").await?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while crate::remote_voice::home_windows::smoke_remote_ok_release() != Some(true) {
+                if Instant::now() >= deadline { return Err("Idle pet did not own short OK dismissal".into()); }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             // Observe the decision returned to the real DOM handler. Wait for
             // it before simulating the device's short release and restoring focus.
             post_fixture_key(app, "pet", VK_RETURN, Some(true)).await?;
@@ -367,6 +387,7 @@ pub(super) async fn check_pet_keyboard_focus(app: &AppHandle, tap_close_hold: bo
     // Repeat from the foreground AIChat WebView after the editor round trip.
     present(app, true).await?;
     evaluate(app, "main", "chatInput.focus(); true").await?;
+    voice.set_windows_key_mode(WindowsKeyMode::Hook)?;
     open_pet_with_recorder_tap(app).await?;
     recorder_single_tap(app)?;
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -384,6 +405,7 @@ pub(super) async fn check_pet_keyboard_focus(app: &AppHandle, tap_close_hold: bo
     if evaluate(app, "pet", "window.recordingEventsDuringTaps").await? != 0 {
         return Err("A short recording-button tap flashed the pet recording UI".into());
     }
+    voice.set_windows_key_mode(WindowsKeyMode::Focus)?;
     post_fixture_key(app, "pet", VK_RETURN, Some(false)).await?;
     wait_value(
         app,

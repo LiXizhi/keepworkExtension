@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import MarkdownIt from "markdown-it";
 import type { DesktopPetBridge } from "./types";
 import { installPetAudioCapture } from "./petAudio";
+import { installPetBack } from "./petBack";
 import { petSpokenText, startPetNarration, type PetSpeechProgress } from "./petNarration";
 import { indexReplyText } from "./petReplyScroll";
 import { installPetBumiCamera } from "./petBumiCamera";
@@ -954,7 +955,9 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
         // The reply can be published before the send acknowledgement returns.
         // An older busy snapshot must not put a completed conversation back into generation.
         const alreadyFinished = turn?.requestId && !state.busy && turn.earlyReplies.has(turn.requestId);
-        render(alreadyFinished ? state as unknown as Record<string, unknown> : next);
+        // A draft acknowledgement can predate a local collapse. It does not own panel visibility.
+        const result = name === "input" && windowsDesktop && !expanded ? { ...next, expanded: false } : next;
+        render(alreadyFinished ? state as unknown as Record<string, unknown> : result);
       }
       if (name === "bumi-route" && args.forwardStep === true) showStepStatus(next?.stepMessage);
       return true;
@@ -1430,31 +1433,25 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (!send.disabled) void sendDraft(detail.voiceDraftOnly === true);
   });
 
-  let backPresses: Promise<void> = Promise.resolve();
-  window.addEventListener("aichat:remote-back", (event) => {
-    const context = (event as CustomEvent<{ context: string }>).detail?.context;
-    if (!context || context !== state.context || document.hidden || state.exitPrompt || state.permission) return;
-    const received = performance.now();
-    const current = () => performance.now() - received < 1000 && context === state.context &&
-      !document.hidden && !state.exitPrompt && !state.permission;
-    event.preventDefault();
-    backPresses = backPresses.then(async () => {
-      if (!current()) return;
-      if (!panel.hidden && !draftEl.disabled) {
-        if (draftEl.value !== "") {
-          draftEl.value = "";
-          await syncDraftEdit();
-        } else if (state.ready && state.draft && unsynced) {
-          // The host still owns text after a failed clear. An explicit Back
-          // can retry the empty edit before advancing to the next step.
-          await syncDraftEdit();
-        } else {
-          await action("expand", { expanded: false }, () => current() && !panel.hidden &&
-            !draftEl.disabled && draftEl.value === "");
-        }
+  installPetBack(
+    () => !explicitlyHidden && (windowsDesktop || !document.hidden) &&
+      !state.exitPrompt && !state.permission && !callPhase() ? state.context : undefined,
+    async (context, current) => {
+      if (panel.hidden || draftEl.disabled) return;
+      // Retry a failed clear before advancing. A Windows edit still in flight
+      // can finish after collapse without reopening the panel.
+      const retry = state.ready && state.draft && unsynced && !(windowsDesktop && edits);
+      if (draftEl.value !== "" || retry) {
+        draftEl.value = "";
+        await syncDraftEdit();
+      } else if (windowsDesktop) {
+        await expand(false, context).catch(() => api.action("state").then(render)).catch(() => {});
+      } else {
+        await action("expand", { expanded: false }, () => current() && !panel.hidden &&
+          !draftEl.disabled && draftEl.value === "");
       }
-    });
-  });
+    },
+  );
 
   if (isTauri() && /Windows/i.test(navigator.userAgent)) {
     panel.addEventListener("keydown", async (event) => {

@@ -1042,17 +1042,6 @@ impl RemoteVoice {
         self.publish_key_activity(activity, None);
     }
     #[cfg(windows)]
-    pub(crate) fn windows_key_mode(&self) -> WindowsKeyMode {
-        self.inner
-            .lock()
-            .unwrap()
-            .snapshot
-            .config
-            .windows_key_mode
-            .unwrap_or_default()
-    }
-
-    #[cfg(windows)]
     pub fn set_windows_key_mode(&self, mode: WindowsKeyMode) -> Result<VoiceSnapshot, String> {
         let mut inner = self.inner.lock().unwrap();
         if inner.automatic.shutdown {

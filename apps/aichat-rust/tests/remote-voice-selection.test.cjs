@@ -658,7 +658,28 @@ test('selecting an unpaired Windows remote after refresh starts pairing the chos
   ]);
 });
 
-test('Windows key mode saves one choice at a time and restores the saved value on failure', async () => {
+test('Windows TV and Mac Back share the same steps in the list and diagram', async () => {
+  for (const windows of [true, false]) {
+    const config = { device: deviceA.id, autoStart: true, ...(windows ? { windowsKeyMode: 'focus' } : {}) };
+    const view = await renderer(snapshot({ running: true, state: 'ready', config, buttons: { ready: true } }));
+    assert.equal(view.get('clear-key').textContent, windows ? 'TV 键' : '返回键');
+    const steps = /有草稿先清空，空框按一次收起，收起后双按隐藏或恢复/;
+    assert.match(view.get('clear-help').textContent, steps);
+    assert.match(view.get('back-help').textContent, /400 毫秒/);
+    assert.match(view.get('pairing-help').textContent, windows ? /启动语音输入/ : /Mac 蓝牙设置/);
+    view.hotspot(windows ? 'tv' : 'back').click();
+    assert.match(view.get('remote-key-desc').textContent, steps);
+    assert.match(view.get('remote-key-desc').textContent, /通话时挂断/);
+    view.hotspot(windows ? 'back' : 'tv').click();
+    assert.match(view.get('remote-key-desc').textContent, windows ? /Windows 无法读取.*TV 键/ : /Mac.*返回键/);
+    view.hotspot('voice').click();
+    assert.equal(view.get('remote-key-desc').textContent.includes('聚焦'), windows);
+    await view.poll(snapshot({ config, buttons: { ready: false } }));
+    assert.match(view.get('clear-help').textContent, /未就绪.*清除提示词/);
+  }
+});
+
+test('Windows interception checkbox maps saved preferences and leaves the single-tap action available', async () => {
   const config = { device: deviceA.id, autoStart: true, windowsKeyMode: 'hook' };
   const initial = snapshot({ config, running: true, state: 'ready' });
   const view = await renderer(initial, {
@@ -667,32 +688,37 @@ test('Windows key mode saves one choice at a time and restores the saved value o
       return { ...initial, config: { ...config, windowsKeyMode: mode } };
     },
   });
-  const select = view.get('windows-key-mode');
+  const checkbox = view.get('block-windows-keys');
   assert.equal(view.get('windows-key-mode-option').hidden, false);
-  assert.equal(select.disabled, false);
-  assert.equal(select.value, 'hook');
-  assert.deepEqual(select.options.map(option => option.value), ['focus', 'hook']);
-  const hookLabel = select.options[select.selectedIndex].textContent;
-  for (const key of ['遥控器', '键盘', '方向键', 'Enter']) {
-    assert.ok(hookLabel.includes(key), `Hook option should identify ${key}`);
-  }
+  assert.match(read('remote-voice.html'), /id="block-windows-keys" type="checkbox"/);
+  assert.equal(checkbox.disabled, false);
+  assert.equal(checkbox.checked, true);
+  const tapHelp = view.get('voice-key-help').textContent;
+  assert.match(tapHelp, /轻按聚焦/);
+  assert.match(view.get('ok-help').textContent, /回车暂停、继续/);
+  view.hotspot('right').click();
+  assert.match(view.get('remote-key-desc').textContent, /WPS 放映不会翻页/);
 
-  select.value = 'focus';
-  select.fire('change');
+  checkbox.checked = false;
+  checkbox.fire('change');
   await settle();
-  assert.equal(select.value, 'focus');
+  assert.equal(checkbox.checked, false);
+  assert.equal(view.get('voice-key-help').textContent, tapHelp);
+  assert.doesNotMatch(view.get('ok-help').textContent, /回车暂停、继续/);
+  assert.match(view.get('remote-key-desc').textContent, /未拦截/);
+  assert.equal(view.get('remote-key-desc').textContent, view.get('direction-help').textContent);
 
-  select.value = 'hook';
-  select.fire('change');
+  checkbox.checked = true;
+  checkbox.fire('change');
   await settle();
-  assert.equal(select.value, 'focus');
+  assert.equal(checkbox.checked, false);
   assert.match(view.get('error').textContent, /preference write failed/);
   assert.deepEqual(view.calls.filter(call => call.command === 'remote_voice_set_windows_key_mode')
     .map(call => call.args), [{ mode: 'focus' }, { mode: 'hook' }]);
 
   const withoutMode = await renderer();
   assert.equal(withoutMode.get('windows-key-mode-option').hidden, true);
-  assert.equal(withoutMode.get('windows-key-mode').disabled, true);
+  assert.equal(withoutMode.get('block-windows-keys').disabled, true);
 });
 
 test('long-hold auto-send is opt-in beside the voice key and can be changed while connected', async () => {

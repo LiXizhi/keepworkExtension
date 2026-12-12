@@ -128,6 +128,23 @@ test('remote voice actions fit the initial viewport at the native default and mi
   }
 });
 
+test('Windows TV and Mac Back fit the settings list and key guide without clipping', browserOptions, async t => {
+  let state;
+  const page = await remoteVoicePage(t, () => state);
+  await page.setViewportSize({ width: 940, height: 740 });
+  for (const windows of [true, false]) {
+    state = { ...stopped, state: 'ready', running: true, buttons: { ready: true, homeReady: true },
+      config: { ...stopped.config, ...(windows ? { windowsKeyMode: 'hook', autoSendAfterHold: false } : {}) } };
+    await page.goto('https://remote.test/remote-voice.html');
+    await page.locator('#status[data-state="ready"]').waitFor();
+    await page.locator('[data-key="' + (windows ? 'tv' : 'back') + '"]').click();
+    assert.equal(await page.locator('#clear-key').innerText(), windows ? 'TV 键' : '返回键');
+    assert.match(await page.locator('#remote-key-desc').innerText(), /空框按一次收起/);
+    assert.ok(await page.locator('#remote-key-card').evaluate(el => el.scrollHeight <= el.clientHeight));
+    assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight));
+  }
+});
+
 test('the Windows auto-send checkbox fits beside the voice-key guide and wraps on narrow windows', browserOptions, async t => {
   const state = { ...stopped, config: { ...stopped.config, windowsKeyMode: 'focus', autoSendAfterHold: false } };
   const page = await remoteVoicePage(t, () => state);

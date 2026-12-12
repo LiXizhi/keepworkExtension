@@ -287,8 +287,7 @@ pub(super) fn dismiss_focused_pet_chat(app: &AppHandle) -> bool {
     let Some(pet) = app.get_webview_window("pet") else { return false };
     let Ok(hwnd) = pet.hwnd() else { return false };
     let snapshot = core.pet.snapshot();
-    if core.remote_voice.windows_key_mode() != crate::remote_voice::WindowsKeyMode::Focus
-        || snapshot["expanded"] != true
+    if snapshot["expanded"] != true
         || !snapshot["permission"].is_null()
         || !snapshot["exitPrompt"].is_null()
         || !snapshot["phoneState"].is_null()
@@ -383,9 +382,7 @@ pub(super) fn route_windows_pet_ok(app: &AppHandle, robot_owned: bool, dismiss: 
         // focus change or reconnect.
         return Ok(dismiss_focused_pet_chat(app));
     }
-    let focus_mode = app.state::<Arc<AppCore>>().remote_voice.windows_key_mode()
-        == crate::remote_voice::WindowsKeyMode::Focus;
-    route_pet_ok(app, robot_owned || focus_mode)
+    route_pet_ok(app, robot_owned)
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -522,7 +519,7 @@ fn sync_reply_keys(app: &AppHandle, snapshot: &Value) {
             tauri::async_runtime::spawn(async move {
                 let handle = app.clone();
                 let _ = super::main_window::run_on_window_thread(&handle, move || {
-                    if !crate::remote_voice::home_windows::chat_is_foreground() || !keys::main_matches(&ctx, &key) { return; }
+                    if !keys::can_control_narration() || !keys::main_matches(&ctx, &key) { return; }
                     let core = app.state::<Arc<AppCore>>();
                     let state = core.pet.snapshot();
                     if !core.remote_voice.dialogue.active() && main_reply_key_owner(&state) == Some((&ctx, &key)) {
@@ -559,7 +556,7 @@ async fn set_reply_keys(app: &AppHandle, args: &Value) -> Result<Value, String> 
             let ctx = context.clone();
             let key = owner.clone();
             keys::arm(false, context, owner, move || {
-                // Recheck the pressed reply and foreground after the WebView IPC.
+                // Recheck the pressed reply and keyboard ownership after WebView IPC.
                 let pet = pet.clone();
                 let app = app.clone();
                 let ctx = ctx.clone();
@@ -567,7 +564,7 @@ async fn set_reply_keys(app: &AppHandle, args: &Value) -> Result<Value, String> 
                 tauri::async_runtime::spawn(async move {
                     let handle = app.clone();
                     let _ = super::main_window::run_on_window_thread(&handle, move || {
-                        if !crate::remote_voice::home_windows::chat_is_foreground()
+                        if !keys::can_control_narration()
                             || !keys::matches(&ctx, &key) || !pet_is_active(&pet).unwrap_or(false)
                             || !reply_key_owner_valid(&app.state::<Arc<AppCore>>().pet.snapshot(), &ctx, &key)
                             || verify_pet_sender(&pet, &app.state::<Arc<AppCore>>()).is_err() { return; }
@@ -675,12 +672,10 @@ pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
 #[cfg(windows)]
 pub(super) fn prepare_pet_single_tap(app: &AppHandle) -> Option<Box<dyn FnOnce() + Send + Sync>> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    use crate::remote_voice::WindowsKeyMode;
     let core = app.state::<Arc<AppCore>>();
     let generation = core.remote_voice.active_generation()?;
     let pressed = std::time::Instant::now();
-    if core.remote_voice.windows_key_mode() != WindowsKeyMode::Focus
-        || !core.settings().pet_visible || core.pet_visibility.temporarily_hidden() {
+    if !core.settings().pet_visible || core.pet_visibility.temporarily_hidden() {
         return None;
     }
     let foreground = unsafe { GetForegroundWindow() } as usize;
@@ -695,7 +690,6 @@ pub(super) fn prepare_pet_single_tap(app: &AppHandle) -> Option<Box<dyn FnOnce()
             let current = core.pet.snapshot();
             if !core.remote_voice.input_allowed(generation, pressed)
                 || unsafe { GetForegroundWindow() } as usize != foreground
-                || core.remote_voice.windows_key_mode() != WindowsKeyMode::Focus
                 || current["context"] != context || current["expanded"] != expanded
                 || core.remote_voice.dialogue.active() || !current["phoneState"].is_null()
                 || !current["remoteDialogue"].is_null() {
@@ -819,10 +813,7 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool)
     let (reply, focused) = tokio::sync::oneshot::channel();
     let reply = std::sync::Mutex::new(Some(reply));
     let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
-    #[cfg(windows)]
-    let remote_ok_draft = background || core.remote_voice.windows_key_mode() == crate::remote_voice::WindowsKeyMode::Hook;
-    #[cfg(not(windows))]
-    let remote_ok_draft = false;
+    let remote_ok_draft = cfg!(windows);
     let focus_detail = json!({"press": press, "snapshot": expanded, "background": background, "remoteOkDraft": remote_ok_draft, "autoSendAfterHold": core.remote_voice.auto_send_after_hold()});
     // Bind now so that even the first audio packet reaches this press while the WebView gains focus.
     cancel_pet_speech(app, &core);
@@ -1096,14 +1087,16 @@ fn create_pet_window(
     });
     #[cfg(all(feature = "dev-bins", windows))]
     let builder = if let Some(directory) = smoke_data_directory {
-        builder
-            .incognito(true)
-            .data_directory(directory)
-            .initialization_script_for_all_frames(format!(
+        let builder = builder.incognito(true).data_directory(directory);
+        if std::env::args().any(|arg| arg == "--pet-microphone-permission") {
+            builder
+        } else {
+            builder.initialization_script_for_all_frames(format!(
                 "{}\n{}",
                 include_str!("voice_arbitration_smoke_pet.js"),
                 super::main_window::HOME_TEXT_GUARD
             ))
+        }
     } else {
         builder
     };
@@ -1130,6 +1123,7 @@ fn create_pet_window(
             }
         {
             super::startup::install_remote_accelerator_guard(&builder);
+            super::microphone_permission_windows::install(&builder);
             if let Ok(hwnd) = builder.hwnd() {
                 crate::remote_voice::home_windows::set_pet_window(hwnd.0);
             }
@@ -1814,6 +1808,20 @@ pub(super) async fn desktop_pet_action(
             }
             let snap = state.pet.set_expanded(expanded);
             broadcast_pet_state(&app, &state);
+            #[cfg(windows)]
+            if !expanded && args.get("context").is_some() {
+                // Remote TV should release the keyboard just like a voice tap.
+                // Do not steal focus if the user has already switched windows.
+                let core = state.inner().clone();
+                let _ = app.run_on_main_thread(move || {
+                    let current = core.pet.snapshot();
+                    if current["expanded"] == false && pet_back_context_matches(&current, &args["context"]) {
+                        if let Ok(hwnd) = window.hwnd() {
+                            super::pet_focus_windows::return_focus(hwnd.0);
+                        }
+                    }
+                });
+            }
             Ok(snap)
         }
         "hide-temporarily" => {

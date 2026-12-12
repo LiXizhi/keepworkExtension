@@ -41,6 +41,8 @@ use tauri::{
 mod narration_keys;
 #[path = "voice_arbitration_smoke_keyboard.rs"]
 mod keyboard;
+#[path = "voice_arbitration_smoke_permission.rs"]
+mod microphone_permission;
 use keyboard::{check_pet_keyboard_focus, check_pet_refresh_keys, post_webview_key};
 
 struct Fixture {
@@ -1065,6 +1067,15 @@ async fn exercise(
         Ok(entry)
     })
     .await?;
+    if std::env::args().any(|arg| arg == "--microphone-permission") {
+        return microphone_permission::exercise(&app).await;
+    }
+    if std::env::args().any(|arg| arg == "--pet-microphone-permission") {
+        return microphone_permission::exercise_pet(&app).await;
+    }
+    if std::env::args().any(|arg| arg == "--iframe-microphone-permission") {
+        return microphone_permission::exercise_frame(&app).await;
+    }
     present(&app, true).await?;
     for (visible, label) in [
         (false, "home-to-pet"),
@@ -1584,6 +1595,26 @@ async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     open_pet_composer(app).await?;
+    #[cfg(windows)]
+    {
+        expect_pet_draft(app, "", "empty-before-tv").await?;
+        evaluate(app, "pet", "Object.defineProperty(document,'hidden',{value:true,configurable:true}).hidden").await?;
+        ui(app, |app, _| pet_host::route_remote_back(app, Instant::now()).map(|_| ())).await?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let collapsed = ui(app, |_, core| Ok(core.pet.snapshot()["expanded"] == false)).await?;
+            if collapsed && evaluate(app, "pet", "document.getElementById('panel').hidden && window.__VOICE_SMOKE_BACKS__ === 1").await? == true {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("A single TV press did not collapse the empty pet editor".into());
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        evaluate(app, "pet", "delete document.hidden; window.__VOICE_SMOKE_BACKS__ = 0").await?;
+        println!("{}", json!({"case":"single-tv-collapses-empty-occluded-editor"}));
+        open_pet_composer(app).await?;
+    }
     let draft = "双击返回保留的桌宠草稿";
     evaluate(
         app,
@@ -1833,6 +1864,7 @@ pub fn run_voice_arbitration_smoke(
                         .build()
                         .map_err(|e| e.to_string())?;
                 super::startup::install_remote_accelerator_guard(&main);
+                super::microphone_permission_windows::install(&main);
                 main_window::observe_main_minimize(&main)?;
                 let close_app = handle.clone();
                 let close_core = Arc::clone(&setup_core);

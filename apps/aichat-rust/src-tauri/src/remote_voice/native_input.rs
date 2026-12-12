@@ -362,7 +362,7 @@ mod platform {
 #[cfg(windows)]
 pub(super) use platform::set_windows_key_mode;
 #[cfg(windows)]
-pub(super) use platform::focus_key_mode;
+pub(crate) use platform::exclusive_keys_active;
 
 #[cfg(windows)]
 mod platform {
@@ -397,13 +397,13 @@ mod platform {
     static CLAIMED: AtomicBool = AtomicBool::new(false);
     static HOOK_DPAD: AtomicBool = AtomicBool::new(true);
 
+    pub(crate) fn exclusive_keys_active() -> bool {
+        MENU_GUARD.load(Ordering::Acquire) && HOOK_DPAD.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_windows_key_mode(mode: super::super::WindowsKeyMode) {
         super::super::home_windows::clear_pet_enter_makes();
         HOOK_DPAD.store(mode == super::super::WindowsKeyMode::Hook, Ordering::Release);
-    }
-
-    pub(crate) fn focus_key_mode() -> bool {
-        !HOOK_DPAD.load(Ordering::Acquire)
     }
 
     thread_local! {
@@ -511,18 +511,15 @@ mod platform {
             // Windows virtual-key codes are in 1..=254.
             let dpad = dpad_mask(vk);
             if dpad != 0 {
-                let exclusive = MENU_GUARD.load(Ordering::Acquire) && HOOK_DPAD.load(Ordering::Acquire);
                 let edge = EXCLUSIVE_KEYS.with(|held| exclusive_dpad_edge(
-                    held, dpad, exclusive, kb.flags & LLKHF_UP != 0,
+                    held, dpad, exclusive_keys_active(), kb.flags & LLKHF_UP != 0,
                     GetAsyncKeyState(i32::from(vk)) < 0,
                 ));
                 if edge != ExclusiveEdge::Pass {
-                    // The normal WebView key will not arrive. Route one plain
-                    // foreground Enter to the existing, context-bound owner.
-                    // Robot movement always requires the selected device's raw event.
+                    // An exclusive Enter belongs to the current narration even
+                    // when a slideshow has focus. Never forward it to a draft.
                     if vk == VK_RETURN && edge == ExclusiveEdge::FirstMake
                         && super::super::reply_keys_windows::armed()
-                        && super::super::home_windows::chat_is_foreground()
                         && !super::super::home_windows::demo_owns_ok()
                         && !super::super::buttons::directions::owns_background_remote()
                         && !modifiers_held()
@@ -543,7 +540,7 @@ mod platform {
                 }
                 return CallNextHookEx(null_mut(), code, wparam, lparam);
             }
-            if MENU_GUARD.load(Ordering::Acquire) && super::super::home_windows::pet_enter_needs_source()
+            if MENU_GUARD.load(Ordering::Acquire)
                 && kb.vkCode == VK_RETURN as u32 && kb.flags & LLKHF_UP == 0
                 && kb.flags & LLKHF_INJECTED != 0
                 && super::super::home_windows::has_unique_remote()
@@ -881,8 +878,8 @@ mod platform {
             Ok(())
         }
         pub fn submit(&self) -> Result<(), String> {
-            if MENU_GUARD.load(Ordering::Acquire) && HOOK_DPAD.load(Ordering::Acquire) {
-                return Err("Hook 模式已接管回车；要向当前应用发送回车，请切回聚焦模式。".into());
+            if exclusive_keys_active() {
+                return Err("已拦截 Windows 回车键。请先在遥控器设置中取消拦截，再向当前应用发送回车。".into());
             }
             let keys = [
                 keyboard_event(VK_RETURN, false),

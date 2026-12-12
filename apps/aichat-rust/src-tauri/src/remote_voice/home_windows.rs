@@ -126,17 +126,13 @@ fn keyboard_enter_at(makes: &mut VecDeque<(u64, bool)>, event_ms: u64) -> bool {
     false
 }
 
-pub(super) fn pet_enter_needs_source() -> bool {
-    super::native_input::focus_key_mode() || (pet_is_foreground() && pet_owns_ok())
-}
-
 pub(crate) async fn keyboard_enter_allowed(event_ms: u64) -> bool {
     if !pet_is_foreground() { return false; }
-    if !pet_enter_needs_source() || !has_unique_remote() { return true; }
+    if !has_unique_remote() { return true; }
     // Allow the independent Raw Input pump to observe the make. Unknown or
     // ambiguous provenance cannot submit a draft.
     tokio::time::sleep(Duration::from_millis(40)).await;
-    let allowed = pet_is_foreground() && pet_enter_needs_source()
+    let allowed = pet_is_foreground()
         && keyboard_enter_at(&mut PET_ENTER_MAKES.lock().unwrap(), event_ms);
     #[cfg(feature = "dev-bins")]
     let _ = SMOKE_ENTER_DECISION.compare_exchange(
@@ -175,7 +171,7 @@ pub(crate) fn smoke_pet_enter_decision() -> Option<bool> {
 }
 
 #[cfg(feature = "dev-bins")]
-pub(crate) fn smoke_narration_remote_ok_queued() -> bool {
+pub(crate) fn smoke_remote_ok_release() -> Option<bool> {
     let mut presses = RemotePresses::default();
     presses.choice = SourceChoice::Unique {
         handles: vec![1], physical: "fixture".into(), label: "fixture".into(),
@@ -183,7 +179,7 @@ pub(crate) fn smoke_narration_remote_ok_queued() -> bool {
     let now = Instant::now();
     presses.input_edge(1, VK_RETURN, false, now, false);
     presses.input_edge(1, VK_RETURN, true, now, false);
-    presses.ok_released.is_some()
+    presses.ok_released.map(|_| presses.dismiss_on_release)
 }
 
 pub(crate) fn set_pet_voice_ok(pet: HWND) {
@@ -713,8 +709,8 @@ impl RemotePresses {
                 // Bind to the initial make. A key pressed in another app or
                 // claimed by narration cannot send a draft on release.
                 self.ok_down = !self.demo_mode && !skip_ok;
-                self.focus_ok_down = (self.ok_down && super::native_input::focus_key_mode()
-                    && pet_is_foreground() && !super::buttons::directions::owns_background_remote())
+                self.focus_ok_down = (self.ok_down && pet_is_foreground() && !pet_owns_ok()
+                    && !super::buttons::directions::owns_background_remote())
                     .then_some(now);
             }
         }
@@ -1018,7 +1014,7 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
         return;
     }
     let remote = presses.has_handle(header.hDevice as usize);
-    let pet_keyboard = pet_is_foreground() && pet_enter_needs_source();
+    let pet_keyboard = pet_is_foreground();
     let narration_keyboard = super::reply_keys_windows::armed() && chat_is_foreground()
         && (demo_owns_ok() || super::buttons::directions::owns_background_remote());
     if !remote && !pet_keyboard && !narration_keyboard { return; }

@@ -19,11 +19,9 @@
         <button id="begin" type="button" title="返回 AIChat 输入框" hidden disabled>开始输入</button>
         <button id="stop" type="button" disabled>停止</button>
       </div>
-      <label id="windows-key-mode-option" hidden>Windows 按键冲突
-        <select id="windows-key-mode" disabled>
-          <option value="focus">轻按语音键，打开或收起桌宠对话框</option>
-          <option value="hook">Hook 独占遥控器和键盘的方向键、确定键（Enter）</option>
-        </select>
+      <label id="windows-key-mode-option" class="auto-option" hidden>
+        <input id="block-windows-keys" type="checkbox" disabled>
+        在 Windows 中拦截遥控器和键盘的方向键、回车（OK）
       </label>
       <label class="auto-option"><input id="auto-start" type="checkbox" checked disabled> 配对后自动开启</label>
 
@@ -44,11 +42,12 @@
 
       <ul class="controls" aria-label="常用按键">
         <li><kbd>语音键</kbd><div class="voice-key-options">
-          <span>单击打断播放，长按听写，双击通话</span>
+          <span id="voice-key-help">单击打断播放，长按听写，双击通话</span>
           <label id="auto-send-option" class="auto-option" hidden><input id="auto-send-after-hold" type="checkbox" disabled> 长按录音后直接发送</label>
         </div></li>
         <li><kbd>OK 键</kbd><span id="ok-help">听写完成后按 OK 发送</span></li>
         <li><kbd id="clear-key">清除键</kbd><span id="clear-help">检测中…</span></li>
+        <li><kbd>方向键</kbd><span id="direction-help">检测中…</span></li>
         <li><kbd>主页键</kbd><span id="home-help">检测中…</span></li>
       </ul>
       <p id="key-status" class="hint" role="status" aria-live="polite"></p>
@@ -62,11 +61,12 @@
         </fieldset>
         <p id="selected-device" class="hint"></p>
         <p id="connected-device" class="hint"></p>
-        <p>先断开遥控器与电视或盒子的连接。Windows 上，点“启动语音输入”并同时长按遥控器的主页键和菜单键 3～5 秒即可开始配对。macOS 上请先在系统蓝牙设置中配对。</p>
+        <p>先断开遥控器与电视或盒子的连接。<span id="pairing-help"></span>睡眠后请按键唤醒遥控器，等到就绪再说话。</p>
         <p>切换遥控器前请先停止输入。“停止”暂停本次运行，关闭自动开启也会停止输入。点“开始输入”返回 AIChat 输入框，关闭设置后仍可从托盘管理。</p>
-        <p>macOS 首次连接需允许蓝牙访问。点“启动语音输入”可按提示授权辅助功能和输入监控。睡眠后请按键唤醒遥控器，等到就绪再说话。</p>
-        <p>按住语音键时，音频会传到 Keepwork 云端识别，每次最多 10 分钟。客户端不保存录音。普通口述默认只输入文字，不会自动按回车。在 Windows 上，可勾选「长按录音后直接发送」，让桌宠或 AIChat 对话框在识别完成后发送。其他应用仍按普通听写处理，粘贴到当前光标时会替换剪贴板。请先松开键盘修饰键。语音键就绪后，轻按可打开或收起桌宠输入框。Windows 遥控器按键监听开启期间，键盘 F5 也会被屏蔽；停止语音输入后即可恢复。</p>
-        <p>整句说“清除提示词”可清空输入框，说“发送提示词”可发送回车。口令文字不会填入，也不改动剪贴板。桌宠中连续短按清除键可依次清空、收起、隐藏。Mac 桌宠可见且识别到遥控器时，OK 发送桌宠草稿；其他情况按当前应用的回车规则处理。</p>
+        <p id="platform-help"></p>
+        <p id="back-help"></p>
+        <p>按住语音键时，音频会传到 Keepwork 云端识别，每次最多 10 分钟。客户端不保存录音。普通口述默认只输入文字，不会自动按回车。粘贴到其他应用当前光标时会替换剪贴板。请先松开键盘修饰键。</p>
+        <p>整句说“清除提示词”可清空输入框，说“发送提示词”可发送回车。口令文字不会填入，也不改动剪贴板。</p>
         <p>双击语音键开始或结束实时通话，通话使用电脑麦克风。朗读时短按语音键可打断。</p>
       </details>
     </main>
@@ -79,7 +79,7 @@
       </div>
       <section id="remote-key-card" class="key-detail-card" data-tone="pairing" aria-live="polite">
         <strong id="remote-key-title">蓝牙配对</strong>
-        <p id="remote-key-desc">同时长按主页键（小房子图标）+ 菜单键（三条横线图标）3～5 秒进入配对模式。Windows 可在此窗口启动配对，macOS 请在系统蓝牙设置中配对。</p>
+        <p id="remote-key-desc">同时长按主页键和菜单键 3～5 秒。</p>
       </section>
 
       <div class="remote-stage">

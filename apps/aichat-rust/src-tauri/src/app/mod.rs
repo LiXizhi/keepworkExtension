@@ -9,6 +9,8 @@ mod launch;
 mod main_window;
 mod markdown_export;
 mod membership;
+#[cfg(windows)]
+mod microphone_permission_windows;
 mod native_startup;
 mod pet_approval;
 mod pet_audio_host;
