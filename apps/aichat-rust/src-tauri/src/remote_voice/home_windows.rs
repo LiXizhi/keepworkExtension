@@ -52,7 +52,7 @@ pub(super) fn demo_owns_ok() -> bool {
 }
 
 pub(crate) async fn narration_enter_allowed(event_ms: Option<u64>) -> bool {
-    if !demo_owns_ok() && !super::buttons::directions::owns_background_remote() { return true; }
+    if !demo_owns_ok() && !super::teacher_keys::menu_open() { return true; }
     let Some(event_ms) = event_ms else { return false; };
     // A classroom or robot owns its remote's OK. Only a known ordinary
     // keyboard can control narration alongside that capture.
@@ -94,14 +94,18 @@ pub(super) fn pet_is_foreground() -> bool {
     pet != 0 && unsafe { GetForegroundWindow() as usize == pet }
 }
 
-pub(super) fn remember_pet_enter(stamp: u32, remote: bool) {
+fn message_millis(stamp: u32) -> Option<u64> {
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::System::SystemInformation::GetTickCount;
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else { return };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     // Raw Input and the hook expose the system message tick, which can
     // precede observation if either message pump was busy.
     let lag = (unsafe { GetTickCount() }.wrapping_sub(stamp) as i32).max(0) as u32;
-    let millis = (now.as_millis() as u64).saturating_sub(u64::from(lag));
+    Some((now.as_millis() as u64).saturating_sub(u64::from(lag)))
+}
+
+pub(super) fn remember_pet_enter(stamp: u32, remote: bool) {
+    let Some(millis) = message_millis(stamp) else { return };
     let mut makes = PET_ENTER_MAKES.lock().unwrap();
     if makes.len() == 64 { makes.pop_front(); }
     makes.push_back((millis, remote));
@@ -543,7 +547,11 @@ struct RemotePresses {
     dismiss_on_release: bool,
     ok_released: Option<Instant>,
     expired_clear: bool,
-    pending: VecDeque<(RemoteButton, Instant)>,
+    // Carry the TV make through the release queue. A second tap can already
+    // be down when the worker processes the first one.
+    pending: VecDeque<(RemoteButton, Instant, Option<u64>)>,
+    tv_make_ms: Option<u64>,
+    dispatched_tv_ms: Option<u64>,
     demo_mode: bool,
     visual_held: HashSet<u16>,
     raw_held: HashSet<(usize, u16)>,
@@ -596,6 +604,8 @@ impl RemotePresses {
             ok_released: None,
             expired_clear: false,
             pending: VecDeque::new(),
+            tv_make_ms: None,
+            dispatched_tv_ms: None,
             demo_mode: self.demo_mode,
             visual_held: HashSet::new(),
             raw_held: HashSet::new(),
@@ -661,7 +671,7 @@ impl RemotePresses {
     }
 
     fn input_edge(&mut self, device: usize, key: u16, release: bool, now: Instant, claimed: bool) -> bool {
-        let skip_ok = key == VK_RETURN && (claimed || super::reply_keys_windows::armed() || !chat_is_foreground());
+        let skip_ok = key == VK_RETURN && (super::teacher_keys::menu_open() || claimed || super::reply_keys_windows::armed() || !chat_is_foreground());
         self.observe_edge(device, key, release, now, skip_ok)
     }
 
@@ -710,7 +720,7 @@ impl RemotePresses {
                 // claimed by narration cannot send a draft on release.
                 self.ok_down = !self.demo_mode && !skip_ok;
                 self.focus_ok_down = (self.ok_down && pet_is_foreground() && !pet_owns_ok()
-                    && !super::buttons::directions::owns_background_remote())
+                    && !super::teacher_keys::menu_open())
                     .then_some(now);
             }
         }
@@ -741,7 +751,8 @@ impl RemotePresses {
             {
                 self.expire(now);
                 if self.pending.len() < 64 {
-                    self.pending.push_back((button, now));
+                    let make = if button == RemoteButton::Clear { self.tv_make_ms.take() } else { None };
+                    self.pending.push_back((button, now, make));
                 }
                 if button == RemoteButton::Clear {
                     self.expired_clear = false;
@@ -763,11 +774,11 @@ impl RemotePresses {
     }
 
     fn expire(&mut self, now: Instant) {
-        while self.pending.front().is_some_and(|(_, time)| {
+        while self.pending.front().is_some_and(|(_, time, _)| {
             now.checked_duration_since(*time)
                 .is_none_or(|elapsed| elapsed >= SHORT_PRESS)
         }) {
-            if let Some((button, _)) = self.pending.pop_front() {
+            if let Some((button, _, _)) = self.pending.pop_front() {
                 if button == RemoteButton::Clear && self.button_armed(RemoteButton::Clear) {
                     self.expired_clear = true;
                 }
@@ -781,7 +792,7 @@ impl RemotePresses {
             return false;
         }
         self.expire(now);
-        while let Some(&(front, _)) = self.pending.front() {
+        while let Some(&(front, _, make)) = self.pending.front() {
             let armed = self.button_armed(front);
             if armed && front != wanted {
                 // Preserve physical release order between Clear and Home so
@@ -792,6 +803,7 @@ impl RemotePresses {
             if armed && front == wanted {
                 if wanted == RemoteButton::Clear {
                     self.expired_clear = false;
+                    self.dispatched_tv_ms = make;
                 }
                 return true;
             }
@@ -1047,10 +1059,20 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
         u32::from(key.MakeCode),
         key.Flags & (RI_KEY_E0 | RI_KEY_E1) as u16 != 0,
     );
+    if vk == VK_RETURN && !release && !presses.raw_key_held(vk) {
+        super::teacher_keys::enter(GetMessageTime() as u32, key.Flags & RI_KEY_E0 as u16 != 0, false, true);
+    }
     record_remote_key(vk, release, GetMessageTime() as u32);
+    if vk == VK_OEM_3 && !release && !presses.raw_key_held(vk) {
+        presses.tv_make_ms = message_millis(GetMessageTime() as u32);
+    }
     let before = presses.pending.len();
     let claimed = vk == VK_RETURN && !release && super::reply_keys_windows::owned_raw_make(GetMessageTime() as u32);
     presses.input_edge(header.hDevice as usize, vk, release, Instant::now(), claimed);
+    if vk == VK_OEM_3 {
+        crate::remote_voice::trace_home("raw-tv",
+            format_args!("release={release} queued={} pet_focus={pet_keyboard}", presses.pending.len() > before));
+    }
     if vk == VK_HOME {
         crate::remote_voice::trace_home(
             "raw-home",
@@ -1205,6 +1227,38 @@ fn spawn_standalone_sink() -> Result<StandaloneSink, String> {
 pub fn install() {}
 
 pub struct HomeListener(());
+
+// The worker waits for the window-thread route before polling another button.
+pub(crate) fn take_tv_make_ms() -> Option<u64> {
+    MONITOR.lock().ok()?.presses.dispatched_tv_ms.take()
+}
+
+pub(crate) fn pet_tv_held(event_ms: u64) -> bool {
+    MONITOR.lock().is_ok_and(|monitor| {
+        let presses = &monitor.presses;
+        presses.clear.down.is_some() && !presses.clear.discard && !presses.demo_mode
+            && presses.tv_make_ms.is_some_and(|at| at.abs_diff(event_ms) <= 32)
+    })
+}
+
+#[cfg(feature = "dev-bins")]
+pub(crate) fn smoke_tv_edge(release: bool) -> Result<(), String> {
+    let mut monitor = MONITOR.lock().unwrap();
+    if monitor.standalone.is_some() { return Err("TV fixture requires an isolated listener".into()); }
+    let presses = &mut monitor.presses;
+    if !release {
+        presses.choice = SourceChoice::Unique {
+            handles: vec![1], physical: "fixture".into(), label: "fixture".into(),
+        };
+        presses.tv_make_ms = message_millis(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() });
+    }
+    let key = remote_key(VK_OEM_3, 0x29, false);
+    presses.input_edge(1, key, release, Instant::now(), false);
+    if release && !presses.poll(RemoteButton::Clear, Instant::now()) {
+        return Err("Selected RC003 did not queue TV".into());
+    }
+    Ok(())
+}
 
 impl HomeListener {
     pub fn start() -> Result<Self, String> {

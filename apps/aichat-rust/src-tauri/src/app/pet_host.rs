@@ -41,7 +41,10 @@ extern "system" {
 pub(super) fn broadcast_pet_state(app: &AppHandle, core: &AppCore) {
     let snap = core.pet.snapshot();
     #[cfg(windows)]
-    sync_reply_keys(app, &snap);
+    {
+        crate::remote_voice::teacher_keys::blocked(!snap["permission"].is_null() || !snap["exitPrompt"].is_null());
+        sync_reply_keys(app, &snap);
+    }
     let _ = app.emit("aichat-desktop:pet-state", &snap);
 }
 
@@ -335,6 +338,25 @@ pub(super) fn route_remote_back(
             .transpose()
             .map_err(|e| e.to_string())?
             .unwrap_or(false);
+    #[cfg(windows)]
+    crate::remote_voice::trace_home("tv-route", format_args!("expanded={} empty={} collapsed={collapsed}",
+        snapshot["expanded"], snapshot["draft"].as_str().unwrap_or("").is_empty()));
+    #[cfg(windows)]
+    {
+        use crate::remote_voice::{teacher_keys as keys, buttons::directions};
+        if keys::menu_open() {
+            directions::clear_teacher_controls();
+            keys::menu(app,None,vec![]);
+            return Ok(PetBackDisposition::Handled);
+        }
+        if (collapsed || !enabled || core.pet_visibility.temporarily_hidden())
+            && keys::is_active() && pet_back_context_matches(&snapshot, &snapshot["context"]) {
+            keys::dismiss();
+            core.pet_visibility.present();
+            broadcast_pet_state(app,&core);
+            return Ok(PetBackDisposition::Handled);
+        }
+    }
     match core.pet_visibility.route_back(pressed, enabled, collapsed) {
         PetBackRoute::Unhandled => route_pet_button(app, "aichat:remote-back", false).map(|handled| {
             if handled {
@@ -377,6 +399,8 @@ pub(super) fn restore_pet_on_remote_key(app: &AppHandle) {
 pub(super) fn route_windows_pet_ok(app: &AppHandle, robot_owned: bool, dismiss: bool) -> Result<bool, String> {
     // A previously queued release does not acquire a new narration claim.
     if !crate::remote_voice::home_windows::chat_is_foreground() || crate::remote_voice::reply_keys_windows::armed() { return Ok(false); }
+    // A live Bluetooth connection alone must not veto the ordinary OK route.
+    let robot_owned = robot_owned && crate::remote_voice::teacher_keys::menu_open();
     if !robot_owned && dismiss {
         // A release that started as dismiss must not become send after a
         // focus change or reconnect.
@@ -427,10 +451,15 @@ fn route_pet_button(app: &AppHandle, event: &'static str, narration_only: bool) 
     )?;
     let snapshot = core.pet.snapshot();
     if snapshot["permission"].is_null() && snapshot["exitPrompt"].is_null() {
+        #[cfg(windows)]
+        let tv_make_ms = (event == "aichat:remote-back").then(crate::remote_voice::home_windows::take_tv_make_ms).flatten();
+        #[cfg(not(windows))]
+        let tv_make_ms: Option<u64> = None;
         let detail = json!({
             "context": snapshot["context"],
             "voiceDraftOnly": cfg!(windows),
             "narrationOnly": narration_only,
+            "tvMakeMs": tv_make_ms,
         });
         let page = json!(url.as_str());
         pet.eval(format!("if (window === window.top && location.href === {page}) window.dispatchEvent(new CustomEvent('{event}', {{detail:{detail},cancelable:true}}))"))
@@ -763,6 +792,8 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool)
     {
         return Err("桌宠输入框当前不可编辑，请先完成当前操作再录音。".into());
     }
+    #[cfg(windows)]
+    crate::remote_voice::teacher_keys::activate();
     let context = snap["context"].clone();
     let expanded = if snap["expanded"] == true {
         snap
@@ -1202,8 +1233,29 @@ pub(super) fn desktop_publish_pet_state(
     let supports_audio =
         incoming["ready"].as_bool() == Some(true) && (dictation_audio || persona_audio);
     let previous_phone = state_mgr.pet.active_phone_id();
-    let previous_pet_input = state_mgr.pet.snapshot()["iframePetInput"] == true;
+    let previous_teacher = state_mgr.pet.snapshot();
+    let previous_pet_input = previous_teacher["iframePetInput"] == true;
+    #[cfg(windows)]
+    let editing = incoming["classroomEditing"] == true;
     let snapshot = state_mgr.pet.update_raw_state(incoming);
+    #[cfg(windows)]
+    {
+        use crate::remote_voice::teacher_keys as keys;
+        if previous_teacher["context"] != snapshot["context"]
+            || previous_teacher["classroomTeaching"] == true && snapshot["classroomTeaching"] != true {
+            keys::dismiss();
+        }
+        keys::main_edit(editing);
+        // Only a fresh human action in the foreground can reclaim keys after TV.
+        // Reply updates, timers and re-publishing the same state do not count.
+        let requested = snapshot["classroomTeaching"] == true
+            && snapshot["classroomInteractionRequested"].as_u64().unwrap_or_default()
+                > previous_teacher["classroomInteractionRequested"].as_u64().unwrap_or_default()
+            && super::main_window::main_window_is_foreground(&window);
+        if requested || (previous_teacher["phoneState"].is_null() && !snapshot["phoneState"].is_null()) {
+            keys::activate();
+        }
+    }
     #[cfg(windows)]
     sync_reply_keys(&app, &snapshot);
     if previous_pet_input != (snapshot["iframePetInput"] == true) {
@@ -1639,6 +1691,8 @@ pub(super) fn stop_legacy_media_on_main_hidden(app: &AppHandle, core: &AppCore) 
 }
 
 pub(super) fn finish_pet_hide(app: &AppHandle, core: &AppCore) {
+    #[cfg(windows)]
+    crate::remote_voice::teacher_keys::dismiss();
     stop_pet_audio(app, core, None, "宠物已隐藏", false);
     core.pet.cancel_exit_prompt();
     stop_legacy_media_on_main_hidden(app, core);
@@ -1720,8 +1774,40 @@ pub(super) async fn desktop_pet_action(
     verify_pet_sender(&window, &state)?;
     match name.as_str() {
         "state" => Ok(state.pet.snapshot()),
+        "open-bumi" => {
+            super::host_menu::execute_host_command(&app,&state,"bumi-control",false).await?;
+            Ok(state.pet.snapshot())
+        }
+        #[cfg(windows)]
+        "teacher-stop" => {
+            if !crate::remote_voice::teacher_keys::request_stop() {
+                return Err("小布米未连接，请现场核对。".into());
+            }
+            crate::remote_voice::buttons::directions::clear_teacher_controls();
+            Ok(state.pet.snapshot())
+        }
+        #[cfg(windows)]
+        "teacher-interaction" => {
+            use crate::remote_voice::teacher_keys as keys;
+            if !pet_back_context_matches(&state.pet.snapshot(), &args["context"]) || !pet_is_active(&window).unwrap_or(false) {
+                return Err("桌宠状态已改变。".into());
+            }
+            if let Some(editing)=args["editing"].as_bool(){keys::pet_edit(editing);}
+            match args["active"].as_bool(){
+                Some(true)=>keys::activate(),
+                Some(false)=>keys::dismiss(),
+                None=>{}
+            }
+            broadcast_pet_state(&app, &state);
+            Ok(state.pet.snapshot())
+        }
         #[cfg(windows)]
         "reply-narration-keys" => set_reply_keys(&app, &args).await,
+        #[cfg(windows)]
+        "tv-held" => {
+            let held = args["eventMs"].as_u64().is_some_and(crate::remote_voice::home_windows::pet_tv_held);
+            Ok(json!({ "held": held }))
+        }
         #[cfg(windows)]
         "keyboard-enter" => {
             let allow = match args["eventMs"].as_u64() {
@@ -1806,7 +1892,13 @@ pub(super) async fn desktop_pet_action(
                     return Err("桌宠状态已改变。".into());
                 }
             }
+            #[cfg(windows)]
+            if expanded {crate::remote_voice::teacher_keys::activate();}
             let snap = state.pet.set_expanded(expanded);
+            #[cfg(windows)]
+            if !expanded && args.get("context").is_some() {
+                crate::remote_voice::trace_home("tv-collapse", format_args!("expanded={}", snap["expanded"]));
+            }
             broadcast_pet_state(&app, &state);
             #[cfg(windows)]
             if !expanded && args.get("context").is_some() {

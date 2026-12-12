@@ -4,6 +4,7 @@ import MarkdownIt from "markdown-it";
 import type { DesktopPetBridge } from "./types";
 import { installPetAudioCapture } from "./petAudio";
 import { installPetBack } from "./petBack";
+import { installPetClassroom, type TeacherKeys } from "./petClassroom";
 import { petSpokenText, startPetNarration, type PetSpeechProgress } from "./petNarration";
 import { indexReplyText } from "./petReplyScroll";
 import { installPetBumiCamera } from "./petBumiCamera";
@@ -108,6 +109,8 @@ interface PetSnapshot {
   permission?: PetPermissionPrompt | null;
   classroomRecording?: { enabled?: boolean; phase?: string; error?: string } | null;
   compactVoice?: boolean;
+  classroomTeaching?: boolean;
+  teacherKeys?: TeacherKeys;
 }
 
 function ensureDesktopPetBridge(): DesktopPetBridge {
@@ -446,6 +449,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
         void api.action("reply-narration-keys", { ...claim, eligible: !!keys }).catch(() => {});
       }
     }
+    classroom.render();
     scheduleHitRegions();
   }
 
@@ -618,8 +622,9 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       // An idle snapshot carries the last assistant message from the conversation.
       // Opening a draft (including a remote paste) is not a new assistant turn.
       const hasDraft = !!state.draft || unsynced || !!state.dictating || !!activeRemotePress;
+      const dismissedLesson = state.classroomTeaching && pinnedReply && state.teacherKeys?.active === false;
       if (state.busy && !previousReplyBusy) resetReplyScroll = true;
-      if (restored || expanded || hasDraft) {
+      if (restored || dismissedLesson || (expanded && !(state.classroomTeaching && narrationKeys)) || hasDraft) {
         if (shownReply) showReply(null, false);
       } else if (state.busy && reply?.thinking) {
         if (!pinnedReply && (signature !== previousReply || !previousReplyBusy)) showReply(reply, false);
@@ -681,7 +686,9 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (!callPhase(next) || next.context !== state.context || next.remoteDialogue?.id !== state.remoteDialogue?.id) {
       pendingHangup = null;
     }
+    const returnedToSlides = state.teacherKeys?.active && next.teacherKeys?.active === false && next.context === state.context;
     state = next;
+    if (returnedToSlides) dismissPresentation();
     if (typeof next.expanded === "boolean") {
       if (!next.expanded) optimisticCollapse = false;
       expanded = next.expanded && !optimisticCollapse;
@@ -982,7 +989,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (waiting) waiting.reopen = false;
     const opening = value && !expanded;
     expanded = value;
-    if (opening && shownReply) dismissPresentation();
+    if (opening && shownReply && !(state.classroomTeaching && narrationKeys)) dismissPresentation();
     if (opening && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
       jelly?.cancel();
       const amount = Math.min(0.12, 14 / (state.petPixels || 112));
@@ -1010,6 +1017,34 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
 
   const draftEl = $<HTMLTextAreaElement>("draft");
   const panel = $("panel");
+  const classroom = installPetClassroom(api, {
+    state: () => state,
+    editing: () => !panel.hidden && !callPhase() && !activeRemotePress && !state.dictating &&
+      (!!draftEl.value || !!state.richDraft),
+    canSubmit: () => !panel.hidden && !activeRemotePress && !callPhase() && !edits && !unsynced && !choosing,
+    playback: () => {
+      const playback = currentSpeech()?.state;
+      if (playback === "paused" || (narration && paused)) return "paused";
+      if (playback === "speaking" || narration || mainReplyNarration()) return "playing";
+      return undefined;
+    },
+    togglePlayback: controlNarration,
+    onError: message => { $("error").textContent = localError = message; },
+    async submit(prompt) {
+      const { context } = state;
+      const revision = draftRevision;
+      const current = () => context === state.context && revision === draftRevision &&
+        !activeRemotePress && !callPhase() && !edits && !unsynced && !choosing &&
+        !state.richDraft && !state.dictating && !state.permission && !state.exitPrompt && !state.busy &&
+        !!state.classroomTeaching;
+      if (!await action("input", { text: prompt, expectedDraft: "" }, () => current() && !state.draft && !draftEl.value)) return false;
+      if (!current() || state.draft !== prompt || panel.hidden) return false;
+      const accepted = await action("send", { expectedDraft: prompt });
+      // Ending a lesson is local. It has no assistant turn to wait for.
+      if (accepted && prompt === "下课" && context === state.context) dismissPresentation();
+      return accepted;
+    },
+  });
   const stepStatus = $("bumi-step-status");
   let stepStatusTimer = 0;
   function clearStepStatus() {
@@ -1221,6 +1256,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       scheduleHitRegions();
     }
     if (panel.hidden || draftEl.disabled) return;
+    classroom.interaction(true);
     if (id !== undefined && typeof detail === "object" && detail.autoSendAfterHold)
       holdDraft = { revision: draftRevision, text: draftEl.value };
     // Windows delivers edits directly to this press's draft, even when another control has focus.
@@ -1363,6 +1399,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     preview.textContent = "";
     panel.classList.remove("remote-recording");
     syncRemoteVoiceOk(wasBackground);
+    classroom.render();
   }
   async function syncDraftEdit(): Promise<void> {
     pendingHoldSend = undefined;
@@ -1434,23 +1471,32 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   });
 
   installPetBack(
+    draftEl,
     () => !explicitlyHidden && (windowsDesktop || !document.hidden) &&
       !state.exitPrompt && !state.permission && !callPhase() ? state.context : undefined,
-    async (context, current) => {
+    async (context, current, tvEcho) => {
       if (panel.hidden || draftEl.disabled) return;
+      const closeInteraction = async () => {
+        if (!current()) return;
+        if (state.teacherKeys?.active) classroom.interaction(false);
+        await expand(false, context).catch(() => api.action("state").then(render)).catch(() => {});
+      };
       // Retry a failed clear before advancing. A Windows edit still in flight
       // can finish after collapse without reopening the panel.
       const retry = state.ready && state.draft && unsynced && !(windowsDesktop && edits);
       if (draftEl.value !== "" || retry) {
         draftEl.value = "";
-        await syncDraftEdit();
+        const cleared = syncDraftEdit();
+        if (windowsDesktop && tvEcho) await closeInteraction();
+        await cleared;
       } else if (windowsDesktop) {
-        await expand(false, context).catch(() => api.action("state").then(render)).catch(() => {});
+        await closeInteraction();
       } else {
         await action("expand", { expanded: false }, () => current() && !panel.hidden &&
           !draftEl.disabled && draftEl.value === "");
       }
     },
+    windowsDesktop ? async eventMs => (await api.action("tv-held", { eventMs }))?.held === true : undefined,
   );
 
   if (isTauri() && /Windows/i.test(navigator.userAgent)) {
@@ -1572,6 +1618,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
 
   for (const name of ["dictation", "call", "mute"]) {
     $(name).onclick = () => {
+      if (name !== "mute" && !state.voice?.active && !state.dictating) classroom.interaction(true);
       void action(name);
     };
   }
@@ -1698,7 +1745,9 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   });
 
   $("collapse").onclick = () => {
-    void expand(false);
+    const release = state.teacherKeys?.active;
+    if (release) classroom.interaction(false);
+    void expand(false, release ? state.context : undefined);
   };
 
   $("exit-cancel").onclick = () => {
@@ -1939,7 +1988,10 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       if (precededByTap && !state.exitPrompt && !state.permission) void api.action("open");
     } else {
       firstTap = event.detail === 1;
-      if (firstTap) void expand(!expanded);
+      if (firstTap) {
+        if (!expanded && !callPhase()) classroom.interaction(true);
+        void expand(!expanded);
+      }
     }
   });
 
@@ -1981,6 +2033,12 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   document.addEventListener("pointercancel", releasePointerHold, true);
   window.addEventListener("blur", releasePointerHold);
 
+  window.addEventListener("aichat:classroom-ready", event => {
+    if ((event as CustomEvent).detail === state.context && state.ready && state.classroomTeaching &&
+        !state.permission && !state.exitPrompt && !state.richDraft && !state.dictating && $("open").onclick) {
+      event.preventDefault();
+    }
+  });
   api.subscribe(snapshot => {
     if (snapshot.collapsedOnBlur === true && snapshot.context === state.context &&
         typeof snapshot.hitRegionsEpoch === "number" && snapshot.hitRegionsEpoch >= (state.hitRegionsEpoch ?? 0)) {

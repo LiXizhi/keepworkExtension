@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AIChatDesktopBridge,
+  ClassroomStatus,
   BrainFolderResult,
   BumiBoxMicrophoneEvent,
   BumiBoxReadAloudRequest,
@@ -88,6 +89,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     desktopBrainFolderVersion: 1,
     gitSetup: true,
     floatingPet: true,
+    ...(launchEnabled && window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "win32" ? { classroomTeacherVersion: 1 as const } : {}),
     petReplyPresentationVersion: 1,
     petStreamingSpeechVersion: 1,
     petSpeechProgressVersion: 1,
@@ -101,6 +103,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
   });
 
   const petListeners = new Set<(payload: Record<string, unknown>) => void>();
+  const classroomListeners = new Set<(status: ClassroomStatus) => void>();
   const launchListeners = new Set<() => void>();
   let launchLive = launchEnabled;
   window.addEventListener("pagehide", () => { launchLive = false; launchListeners.clear(); }, { once: true });
@@ -114,6 +117,10 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
   window.addEventListener("__aichat_desktop_event__", ((event: CustomEvent) => {
     if (event.detail?.event === "launch-intent" && launchLive) {
       for (const cb of launchListeners) { try { cb(); } catch {} }
+      return;
+    }
+    if (event.detail?.event === "classroom-status" && launchLive) {
+      for (const cb of classroomListeners) { try { cb(event.detail.payload); } catch {} }
       return;
     }
     if (event.detail?.event !== "browser-surface") return;
@@ -165,6 +172,16 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
   const bridge: AIChatDesktopBridge = Object.freeze({
     version: 1,
     capabilities,
+    ...(capabilities.classroomTeacherVersion === 1 ? {
+      getClassroomStatus: () => invokeLaunch<ClassroomStatus>("desktop_teacher_session", { operation: "status" }),
+      enterClassroomPetMode: () => invokeLaunch<boolean>("desktop_teacher_session", { operation: "enter" }),
+      openClassroomDevice: (operation: "remote-voice" | "bumi-control") =>
+        ["remote-voice","bumi-control"].includes(operation) ? invokeLaunch<boolean>("desktop_teacher_session", { operation }) : Promise.resolve(false),
+      onClassroomStatusChanged(callback: (status: ClassroomStatus) => void) {
+        classroomListeners.add(callback);
+        return () => { classroomListeners.delete(callback); };
+      },
+    } : {}),
     ...(capabilities.petCameraPresentationVersion === 1 ? {
       presentPetCamera: (active: boolean): Promise<boolean> => invokeLaunch("desktop_present_pet_camera", { active }),
     } : {}),

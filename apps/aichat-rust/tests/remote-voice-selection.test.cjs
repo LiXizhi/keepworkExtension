@@ -696,8 +696,12 @@ test('Windows interception checkbox maps saved preferences and leaves the single
   const tapHelp = view.get('voice-key-help').textContent;
   assert.match(tapHelp, /轻按聚焦/);
   assert.match(view.get('ok-help').textContent, /回车暂停、继续/);
+  assert.match(view.get('ok-help').textContent, /小布米.*先停步/);
+  view.hotspot('menu').click();
+  assert.match(view.get('remote-key-desc').textContent, /上下选择.*OK 先停再执行.*TV 返回/);
   view.hotspot('right').click();
   assert.match(view.get('remote-key-desc').textContent, /WPS 放映不会翻页/);
+  assert.match(view.get('remote-key-desc').textContent, /绿色图标.*TV 收起后翻页/);
 
   checkbox.checked = false;
   checkbox.fire('change');

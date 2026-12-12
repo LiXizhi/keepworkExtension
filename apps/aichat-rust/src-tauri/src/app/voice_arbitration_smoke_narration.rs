@@ -258,6 +258,7 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     let voice = app.state::<Arc<AppCore>>().remote_voice.clone();
     let native = NativeInput::new()?;
     voice.set_windows_key_mode(WindowsKeyMode::Hook)?;
+    crate::remote_voice::teacher_keys::activate();
     native.start()?;
     enter_edges(main, &[0, 0, KEYEVENTF_KEYUP])?;
     if !crate::remote_voice::reply_keys_windows::armed() {
@@ -312,6 +313,11 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     remote_ok(editor_hwnd)?;
     wait_badge(app, "正在朗读").await?;
     wait_editor(pid, 1).await?;
+    crate::remote_voice::teacher_keys::dismiss();
+    if crate::remote_voice::native_input::exclusive_keys_active() {
+        return Err("TV did not release slideshow keys".into());
+    }
+    crate::remote_voice::teacher_keys::activate();
     voice.set_windows_key_mode(WindowsKeyMode::Focus)?;
     enter(editor_hwnd)?;
     wait_editor(pid, 2).await?;

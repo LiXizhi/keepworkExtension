@@ -64,6 +64,17 @@ pub(super) fn present_robot_menu(
     actions: Option<Arc<[super::TeachAction]>>,
 ) {
     let handle = app.clone();
+    #[cfg(windows)]
+    crate::remote_voice::teacher_keys::menu(
+        app,
+        selection,
+        actions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|a| a.name.clone())
+            .collect(),
+    );
     // A hidden or busy chat renderer must never delay remote input or BLE stops.
     let _ = super::super::main_window::run_on_window_thread(app, move || {
         let core = handle.state::<Arc<AppCore>>();

@@ -193,6 +193,9 @@ async function launch(argv, options = {}) {
   }
   const entry = (options.prepareDesktopDependencies || prepareDesktopDependencies)(appRoot, env, invocation.development);
   if (invocation.development) {
+    (options.maintainDebugCache || require('./debug-cache.cjs').maintainDebugCache)({
+      root: path.join(appRoot, 'src-tauri'), env,
+    });
     const custom = env.AICHAT_MCP_BUNDLED_DIR || env.AICHAT_MCP_RUNTIME_DIR;
     if (custom) {
       const directory = path.resolve(appRoot, custom);

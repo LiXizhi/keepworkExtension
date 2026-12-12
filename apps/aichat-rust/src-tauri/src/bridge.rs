@@ -124,6 +124,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     return Promise.reject(new Error("Tauri IPC is unavailable in this context"));
   }};
 
+  const classroomListeners = new Set();
   const petListeners = new Set();
   // Older pages slice UTF-16 previews at code-unit boundaries. WebView2 can
   // stringify an unpaired surrogate, but Rust rejects the entire IPC payload.
@@ -183,6 +184,8 @@ pub fn build_main_window_init_script_with_launch_capability(
       }}
     }} else if (detail.event === "bumi-action-menu" && chatPage) {{
       if (presentChatBumiActions(detail.payload, detail.source === "robot" ? "robot" : "simulator")) e.preventDefault();
+    }} else if (detail.event === "classroom-status" && launchLive) {{
+      for (const cb of classroomListeners) {{ try {{ cb(detail.payload); }} catch {{}} }}
     }} else if (detail.event === "pet-command") {{
       for (const cb of petListeners) {{ try {{ cb(detail.payload); }} catch {{}} }}
     }} else if (detail.event === "pet-audio") {{
@@ -205,6 +208,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     desktopBrainFolderVersion: 1,
     gitSetup: true,
     floatingPet: true,
+    ...(launchEnabled && bootstrap.platform === "win32" ? {{ classroomTeacherVersion: 1 }} : {{}}),
     petReplyPresentationVersion: 1,
     iframePetSendVersion: 1,
     remoteVoicePetSendVersion: 1,
@@ -225,6 +229,16 @@ pub fn build_main_window_init_script_with_launch_capability(
     const bridge = Object.freeze({{
       version: 1,
       capabilities,
+      ...(capabilities.classroomTeacherVersion === 1 ? {{
+        getClassroomStatus: () => invokeLaunch("desktop_teacher_session", {{ operation: "status" }}),
+        enterClassroomPetMode: () => invokeLaunch("desktop_teacher_session", {{ operation: "enter" }}),
+        openClassroomDevice: (operation) => ["remote-voice","bumi-control"].includes(operation)
+          ? invokeLaunch("desktop_teacher_session", {{ operation }}) : Promise.resolve(false),
+        onClassroomStatusChanged(callback) {{
+          classroomListeners.add(callback);
+          return () => classroomListeners.delete(callback);
+        }},
+      }} : {{}}),
       ...(capabilities.petCameraPresentationVersion === 1 ? {{
         presentPetCamera: (active) => invokeLaunch("desktop_present_pet_camera", {{ active }}),
       }} : {{}}),

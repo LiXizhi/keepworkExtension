@@ -45,6 +45,8 @@ pub(crate) struct DirectionEvent {
     native_stopped: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     menu_stopped: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    native_confirm: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     strafe_report: Option<String>,
     sampled_at: u64,
@@ -360,6 +362,28 @@ impl Sessions {
         } else {
             &mut self.active
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn teacher_owns(&self, capture_id: u64, link: &BumiLink) -> bool {
+        self.active.as_ref().is_some_and(|capture| {
+            capture.id == capture_id
+                && capture.drive
+                && capture.classroom_keys
+                && !*capture.cancel.borrow()
+                && capture.link.as_ref().is_some_and(|owner| owner.id == link.id)
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn interrupt_teacher(&mut self, link: &BumiLink) -> Option<u64> {
+        let active = self.active.as_mut()?;
+        if active.link.as_ref()?.id != link.id {
+            return None;
+        }
+        active.voice_turn.state = VoiceState::Rejected;
+        active.motion = MotionDelivery::default();
+        Some(active.id)
     }
 
     fn simulator_listening(&self) -> bool {
@@ -842,6 +866,21 @@ pub(super) fn cancel_drive(control: &Control, capture_id: u64) {
 }
 
 #[cfg(any(target_os = "macos", windows))]
+fn teacher_permits(state: &Directions) -> bool {
+    #[cfg(windows)]
+    {
+        use crate::remote_voice::teacher_keys;
+        teacher_keys::drive_allowed() && teacher_keys::stop_ready()
+            && state.teacher_epoch == teacher_keys::stop_revision()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        true
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn verify_direction(
     window: &WebviewWindow,
     control: &Control,
@@ -862,7 +901,9 @@ pub(super) fn verify_direction(
             {
                 if let Some(reader) = &capture.reader {
                     let state = reader.state()?;
-                    let permitted = if capture.classroom_keys {
+                    let permitted = if !teacher_permits(&state) {
+                        false
+                    } else if capture.classroom_keys {
                         let motion = direction.motion();
                         let now = Instant::now();
                         match motion {
@@ -911,6 +952,7 @@ fn event(keys: Vec<String>, age: Duration, error: Option<String>) -> DirectionEv
         follows_command_pose: false,
         native_stopped: false,
         menu_stopped: false,
+        native_confirm: false,
         strafe_report: None,
         sampled_at: epoch.saturating_sub(age).as_millis() as u64,
         error,
@@ -1181,6 +1223,7 @@ pub(crate) async fn bumi_remote_input(
             initial.strafe = state
                 .lateral_mode()
                 .or_else(|| menu_switch.then_some(false));
+            initial.native_confirm = cfg!(windows) && drive && !simulation;
             initial.motion = normalized_keys.then_some(None);
             initial.menu_index = normalized_keys.then_some(state.menu_index());
             initial.parallel_robot = simulation && owns_background_remote();
@@ -1230,6 +1273,12 @@ pub(crate) async fn bumi_remote_input(
                                 let menu_held = |state: &Directions| state.keys.iter().any(|key| key == "menu");
                                 menu_press = menu_held(&next) && !menu_held(&state);
                             }
+                            #[cfg(windows)]
+                            if drive && !simulation && classroom_keys && age < STALE {
+                                if let Some(link) = &link {
+                                    super::teacher::confirm_selection(window.app_handle(), link, capture_id, &state, &next, Arc::clone(&reader));
+                                }
+                            }
                             state = next;
                             must_stop = state.keys.first().is_none_or(|key| !state.permits(key));
                             if !simulation && !state.keys.is_empty() {
@@ -1265,8 +1314,9 @@ pub(crate) async fn bumi_remote_input(
                     break "遥控器已断开或来源发生变化。";
                 };
                 last = Instant::now();
-                let motion = state.motion_at(last);
-                let pulse = state.strafe_pulse(last);
+                let enabled = simulation || !drive || teacher_permits(&state);
+                let motion = state.motion_at(last).filter(|_| enabled);
+                let pulse = state.strafe_pulse(last).filter(|_| enabled);
                 let mut motion_ended = false;
                 let stop_previous = core
                     .remote
@@ -1354,7 +1404,7 @@ pub(crate) async fn bumi_remote_input(
                             if !*cancelled.borrow()
                                 && (background || focused(&window))
                                 && running(&window)
-                                && reader.state().is_ok_and(|state| drive.matches(&state, now))
+                                && reader.state().is_ok_and(|state| teacher_permits(&state) && drive.matches(&state, now))
                             {
                                 match bluetooth
                                     .write_remote_motion(
@@ -1430,6 +1480,7 @@ pub(crate) async fn bumi_remote_input(
                 sample.follows_command_pose = sample.parallel_robot;
                 sample.native_stopped = (native_motion || native_strafe) && motion_ended;
                 sample.menu_stopped = menu_stopped;
+                sample.native_confirm = cfg!(windows) && drive && !simulation;
                 if channel.send(sample).is_err() && !native_motion {
                     break "方向键接收通道已断开。";
                 }

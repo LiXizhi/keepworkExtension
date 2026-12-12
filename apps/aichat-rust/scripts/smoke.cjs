@@ -16,6 +16,7 @@ const smokeBins = [
 const buildBins = process.platform === "darwin" ? [...smokeBins, "startup-smoke"] : smokeBins;
 // Build one cohort first. Repeated `cargo run` can pick up different source
 // edits and wait for unrelated builds between each domain suite.
+require('./debug-cache.cjs').maintainDebugCache();
 process.stdout.write("[smoke] Building all smoke binaries...\n");
 const artifacts = execFileSync("cargo", [
   "build", "--offline", "--manifest-path", manifestPath, "--features", "dev-bins",

@@ -517,6 +517,17 @@ impl Bluetooth {
                         }
                     }
                 }
+                // Applies to the professional console, chat and classroom
+                // steps as well as remote input. Reads and zero remain usable.
+                #[cfg(windows)]
+                if !crate::remote_voice::teacher_keys::stop_ready()
+                    && (command.motion_active() == Some(true)
+                        || matches!(command, Command::Dance | Command::Wave | Command::Handshake
+                            | Command::Cheer | Command::StandUp | Command::StandToFall
+                            | Command::Walk | Command::Run | Command::PlayTeach { .. } | Command::StartTeach))
+                {
+                    return Err("停止指令尚未确认，请先确认机器人已停稳。".into());
+                }
                 if let Some(session) = voice_session {
                     connection
                         .send_voice_action(command, &mut lifetime, monitor, session, verify_remote)
@@ -1018,6 +1029,52 @@ impl Bluetooth {
     ) -> Result<bool, String> {
         self.stop_with_monitor(lifetime, app, |c| c.motion_owner == Some(capture_id))
             .await
+    }
+
+    #[cfg(windows)]
+    pub(super) fn teacher_gait_ready(&self) -> bool {
+        self.connection.as_ref().is_some_and(|c|
+            c.gait_confirmed && !c.teach_recording && !c.link_lost.load(Ordering::Acquire))
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn teacher_action(
+        &mut self,
+        app: &AppHandle,
+        link: &BumiLink,
+        command: Command,
+        verify: impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.owned_by(&link.window) {
+            return Err(CLOSED.into());
+        }
+        let connection = self.connection.as_mut().filter(|c| c.id == link.id).ok_or(DISCONNECTED)?;
+        if connection.moving || connection.teach_recording {
+            return Err("请确认机器人已停稳并退出示教录制。".into());
+        }
+        if let Command::PlayTeach { id } = &command {
+            if !connection.teach_actions.borrow().iter().any(|a| a.id == *id) {
+                return Err("自定义动作已改变，请重新选择。".into());
+            }
+        }
+        // A status query cannot hold the link while another stop is pending.
+        let mut lifetime = link.window.clone();
+        let monitor = (self.listener.as_ref().is_some_and(|l| l.active.load(Ordering::Relaxed))
+            || self.wifi_monitor.load(Ordering::Relaxed)).then_some(app);
+        {
+            let read = connection.read_gait_status(&mut lifetime, monitor, false, &verify);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    result = &mut read => { result?; break; }
+                    _ = sleep(Duration::from_millis(20)) => verify()?,
+                }
+            }
+        }
+        ensure_ready_for_posture(connection.status)?;
+        verify()?;
+        connection.voice_posture_owner = None;
+        connection.send(command, &mut lifetime, monitor, None).await
     }
 
     pub(super) async fn stop_for_menu(

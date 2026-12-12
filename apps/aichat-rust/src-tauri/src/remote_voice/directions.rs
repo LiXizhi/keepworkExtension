@@ -73,7 +73,9 @@ static BUMI_CONNECTIONS: Mutex<BumiConnections> = Mutex::new(BumiConnections {
 });
 
 pub(crate) fn set_bumi_link(link: BumiLink) {
-    BUMI_CONNECTIONS.lock().unwrap().bluetooth = Some(link);
+    BUMI_CONNECTIONS.lock().unwrap().bluetooth = Some(link.clone());
+    #[cfg(windows)]
+    crate::remote_voice::teacher_keys::link_changed(&link);
 }
 
 pub(crate) fn open_bumi_simulator(window: watch::Receiver<()>, id: u64) {
@@ -165,6 +167,7 @@ struct ClassroomKeys {
     horizontal: Option<Horizontal>,
     lateral: bool,
     menu_changes_lateral: bool,
+    dedicated_menu: bool,
     menu_pressed: Option<Instant>,
     menu_index: Option<usize>,
     teach_actions: Option<Arc<[TeachAction]>>,
@@ -179,7 +182,11 @@ impl ClassroomKeys {
             self.menu_pressed = None;
             return;
         }
-        if self.menu_changes_lateral && key == Some("menu") && self.menu_index.is_none() {
+        if self.menu_changes_lateral
+            && !self.dedicated_menu
+            && key == Some("menu")
+            && self.menu_index.is_none()
+        {
             self.menu_pressed = Some(now);
             self.horizontal = None;
             return;
@@ -279,6 +286,14 @@ pub(crate) struct Directions {
     classroom: Option<ClassroomKeys>,
     conflicted: bool,
     revoked: bool,
+    // A fresh make must follow any stop or loss of control. Never turn
+    // a held slide key into a robot movement when the teacher opens the pet.
+    #[cfg(windows)]
+    teacher_blocked: bool,
+    #[cfg(windows)]
+    teacher_managed: bool,
+    #[cfg(windows)]
+    pub(crate) teacher_epoch: u64,
 }
 
 impl Directions {
@@ -296,6 +311,7 @@ impl Directions {
                 horizontal: None,
                 lateral: false,
                 menu_changes_lateral: false,
+                dedicated_menu: false,
                 menu_pressed: None,
                 menu_index: None,
                 teach_actions: None,
@@ -348,6 +364,67 @@ impl Directions {
             && self.keys.len() == 1
             && self.keys[0] == direction
             && !matches!(direction, "menu" | "ok" | "back")
+    }
+
+    #[cfg(windows)]
+    fn cancel_teacher_keys(&mut self, held: bool) -> bool {
+        self.teacher_blocked = held;
+        let changed = !self.keys.is_empty()
+            || self.classroom.as_ref().is_some_and(|c| {
+                c.horizontal.is_some() || c.menu_pressed.is_some() || c.menu_index.is_some()
+            });
+        if changed {
+            self.keys.clear();
+            self.conflicted = false;
+            if let Some(c) = &mut self.classroom {
+                c.horizontal = None;
+                c.menu_pressed = None;
+                c.menu_index = None;
+                c.teach_actions = None;
+            }
+            self.revision += 1;
+        }
+        changed
+    }
+
+    #[cfg(windows)]
+    fn teacher_edge(
+        &mut self,
+        keys: &[String],
+        now: Instant,
+        active: bool,
+        ready: bool,
+        epoch: u64,
+    ) -> bool {
+        let held = keys.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                "up" | "down" | "left" | "right" | "menu" | "ok" | "back"
+            )
+        });
+        // OK starts a STOP before the corresponding Raw Input report. The
+        // selection may be read on this edge, but cannot execute until the
+        // *same* stop succeeds. Other controls must be fully released first.
+        let confirm = keys == ["ok"] && (self.keys.is_empty() || self.keys == ["ok"]);
+        if !active
+            || self.teacher_blocked
+            || (!confirm && (!ready || (self.teacher_epoch != epoch && !self.keys.is_empty())))
+        {
+            return self.cancel_teacher_keys(held);
+        }
+        if self.teacher_epoch != epoch
+            && !confirm
+            && (self.next_motion_deadline(now).is_some() || self.motion_at(now).is_some())
+        {
+            return self.cancel_teacher_keys(held);
+        }
+        self.teacher_epoch = epoch;
+        // The Windows teacher's menu button always opens the action list.
+        // Turn/strafe remains selectable in the control window.
+        if let Some(c) = &mut self.classroom {
+            c.dedicated_menu = true;
+        }
+        self.update_at(keys, now)
     }
 
     fn set_lateral(&mut self, lateral: bool) -> bool {
@@ -422,10 +499,14 @@ impl Feeds {
         let mut menu_owned = false;
         // Paired feeds must interpret the same buttons as the same actions.
         let simulator = self.simulator.upgrade();
-        let paired_mode = self
-            .robot
-            .upgrade()
-            .is_some_and(|robot| robot.state.lock().unwrap().lateral_mode().is_some());
+        let (paired_mode, dedicated_menu) = self.robot.upgrade().map_or((false, false), |robot| {
+            let state = robot.state.lock().unwrap();
+            #[cfg(windows)]
+            let dedicated_menu = state.teacher_managed;
+            #[cfg(not(windows))]
+            let dedicated_menu = false;
+            (state.lateral_mode().is_some(), dedicated_menu)
+        });
         for feed in self.live() {
             let mut state = feed.state.lock().unwrap();
             if state.simulation {
@@ -435,6 +516,7 @@ impl Feeds {
                         classroom.menu_pressed = None;
                     }
                     classroom.menu_changes_lateral = paired_mode;
+                    classroom.dedicated_menu = dedicated_menu;
                 }
             }
             if simulator.is_none() && keys == ["menu"] && state.keys.is_empty() {
@@ -454,7 +536,22 @@ impl Feeds {
                         });
                 }
             }
-            if state.update_at(keys, now) {
+            #[cfg(windows)]
+            let changed = if !state.simulation && feed.link.is_some() && state.teacher_managed {
+                use crate::remote_voice::teacher_keys;
+                state.teacher_edge(
+                    keys,
+                    now,
+                    teacher_keys::drive_allowed(),
+                    teacher_keys::stop_ready(),
+                    teacher_keys::stop_revision(),
+                )
+            } else {
+                state.update_at(keys, now)
+            };
+            #[cfg(not(windows))]
+            let changed = state.update_at(keys, now);
+            if changed {
                 let _ = feed.sender.send((now, state.clone()));
             }
             menu_owned |= (state.menu_switch || state.simulation || state.classroom.is_some())
@@ -517,6 +614,17 @@ pub(in super::super) fn source_changed() {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn clear_teacher_controls() {
+    if let Some(feed) = ACTIVE.lock().unwrap().robot.upgrade() {
+        let mut state = feed.state.lock().unwrap();
+        let held = state.teacher_blocked || !state.keys.is_empty();
+        if state.cancel_teacher_keys(held) {
+            let _ = feed.sender.send((Instant::now(), state.clone()));
+        }
+    }
+}
+
 pub(crate) fn owns_background_remote() -> bool {
     ACTIVE.lock().unwrap().robot.upgrade().is_some_and(|feed| {
         let state = feed.state.lock().unwrap();
@@ -566,6 +674,10 @@ impl DirectionReader {
         if let (Some(classroom), Some(lateral)) = (&mut state.classroom, lateral) {
             classroom.menu_changes_lateral = true;
             classroom.lateral = lateral;
+        }
+        #[cfg(windows)]
+        {
+            state.teacher_managed = !simulation && link.is_some();
         }
         let feed = Arc::new(Feed {
             state: Mutex::new(state),
@@ -641,6 +753,56 @@ mod tests {
 
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn classroom_does_not_borrow_a_held_slide_key_or_resume_after_stop() {
+        let mut state = Directions::for_capture(false, false, true, true);
+        let now = Instant::now();
+        let up = keys(&["up"]);
+        // WPS had the make. Opening the pet cannot start a held movement.
+        assert!(!state.teacher_edge(&up, now, false, true, 1));
+        assert!(!state.teacher_edge(&up, now, true, true, 1));
+        assert!(state.motion_at(now).is_none());
+        state.teacher_edge(&[], now, true, true, 1);
+        assert!(state.teacher_edge(&up, now, true, true, 1));
+        assert_eq!(state.motion_at(now), Some(Motion::Forward));
+        // Keyboard Enter has stopped the robot without a remote release.
+        assert!(state.teacher_edge(&up, now, true, true, 2));
+        assert!(state.motion_at(now).is_none());
+        assert!(!state.teacher_edge(&up, now, true, true, 2));
+        state.teacher_edge(&[], now, true, true, 2);
+        assert!(state.teacher_edge(&up, now, true, true, 2));
+        assert_eq!(state.motion_at(now), Some(Motion::Forward));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tv_discards_pending_turn_and_only_fresh_menu_ok_can_confirm() {
+        let mut state = Directions::for_capture(false, false, true, true);
+        state.classroom.as_mut().unwrap().menu_changes_lateral = true;
+        let now = Instant::now();
+        state.teacher_edge(&keys(&["left"]), now, true, true, 1);
+        state.teacher_edge(&[], now, true, true, 1);
+        assert!(state.next_motion_deadline(now).is_some());
+        assert!(state.cancel_teacher_keys(false));
+        assert!(state.motion_at(now + DOUBLE_PRESS).is_none());
+        for key in ["menu", "down"] {
+            state.teacher_edge(&keys(&[key]), now, true, true, 2);
+            state.teacher_edge(&[], now, true, true, 2);
+        }
+        assert_eq!(state.menu_index(), Some(1));
+        assert!(state.teacher_edge(&keys(&["ok"]), now, true, false, 3));
+        assert_eq!(state.menu_index(), None);
+        assert_eq!(state.teacher_epoch, 3);
+        assert!(!state.teacher_edge(&keys(&["ok"]), now, true, true, 3));
+        state.teacher_edge(&[], now, true, true, 3);
+        // A key pressed during a failed/pending stop must be released too.
+        let down = keys(&["down"]);
+        assert!(!state.teacher_edge(&down, now, true, false, 4));
+        assert!(!state.teacher_edge(&down, now, true, true, 4));
+        assert!(state.motion_at(now).is_none());
     }
 
     #[test]

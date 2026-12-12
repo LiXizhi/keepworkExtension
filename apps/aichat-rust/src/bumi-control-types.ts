@@ -172,6 +172,7 @@ export interface RemoteSample {
   menuTeachActions?: TeachAction[];
   nativeStopped?: boolean;
   menuStopped?: boolean;
+  nativeConfirm?: boolean;
   strafeReport?: string;
   voiceCommand?: string;
   voiceError?: string;
@@ -185,6 +186,7 @@ export interface RemoteSample {
 }
 export interface RemoteSession {
   id: number;
+  nativeConfirm?: boolean;
   drive: boolean;
   automatic: boolean;
   menuSwitch: boolean;

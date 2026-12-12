@@ -50,7 +50,7 @@ export function renderRemoteControls(snapshot: Snapshot, remote: RemoteSession |
   report.hidden = !remote?.strafeReport;
   text("remote-strafe-report", remote?.strafeReport ?? "");
   const lateralRemote = !!remote && lateralSupported && lateral;
-  text("remote-help", remote?.classroomKeys ? remoteClassroomHelp(lateralRemote, lateralSupported) : "RC003 可用方向键移动，按住语音键说话，松开执行。");
+  text("remote-help", remote?.classroomKeys ? remoteClassroomHelp(lateralRemote, lateralSupported, remote.nativeConfirm) : "RC003 可用方向键移动，按住语音键说话，松开执行。");
   syncRemoteMenu("remote-action-menu", remote?.automatic ? remote.menuIndex : null,
     remote?.automatic ? remote.menuTeachActions : undefined);
   return { remoteStatus, lateralRemote };

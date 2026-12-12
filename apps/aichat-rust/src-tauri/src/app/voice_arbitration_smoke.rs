@@ -1118,6 +1118,9 @@ async fn exercise(
     )
     .await?;
     let tap_close_hold = std::env::args().any(|arg| arg == "--tap-close-hold");
+    if std::env::args().any(|arg| arg == "--tv-editor") {
+        return keyboard::check_tv_editor(&app).await;
+    }
     if tap_close_hold || std::env::args().any(|arg| arg == "--pet-keyboard-focus") {
         check_pet_keyboard_focus(&app, tap_close_hold).await?;
         println!("voice-arbitration-smoke: OK (external editor to pet WebView2 keyboard focus)");

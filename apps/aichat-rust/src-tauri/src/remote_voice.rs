@@ -22,6 +22,9 @@ mod gestures;
 #[path = "remote_voice/home_windows.rs"]
 pub mod home_windows;
 #[cfg(windows)]
+#[path = "remote_voice/teacher_keys.rs"]
+pub(crate) mod teacher_keys;
+#[cfg(windows)]
 #[path = "remote_voice/reply_keys_windows.rs"]
 pub(crate) mod reply_keys_windows;
 #[path = "remote_voice/native_input.rs"]
@@ -260,6 +263,12 @@ pub(crate) mod windows_smoke {
     use super::*;
     use std::sync::Arc;
     use tokio::sync::oneshot;
+
+    pub(crate) fn tv_release(voice: &RemoteVoice) -> Result<(), String> {
+        home_windows::smoke_tv_edge(true)?;
+        voice.clear(voice.active_generation().ok_or("Missing TV fixture generation")?);
+        Ok(())
+    }
 
     /// Hold an actual production edit acknowledgement at the fixture boundary.
     /// Dropping the wrapped receiver still cancels the production wait immediately.
@@ -536,6 +545,10 @@ impl RemoteVoice {
     pub fn snapshot(&self) -> VoiceSnapshot {
         let inner = self.inner.lock().unwrap();
         Self::snapshot_locked(&inner)
+    }
+    #[cfg(windows)]
+    pub(crate) fn teacher_ready(&self) -> bool {
+        self.toolbar_status().state == "connected"
     }
     pub(crate) fn toolbar_status(&self) -> ToolbarStatus {
         let inner = self.inner.lock().unwrap();
@@ -1708,7 +1721,7 @@ impl RemoteVoice {
                     if let Some(callback) = self.ok_pressed.get() {
                         // The robot still receives the original key. Only the
                         // narration action may also observe it.
-                        callback(generation, at, buttons::directions::owns_background_remote(), dismiss);
+                        callback(generation, at, teacher_keys::menu_open(), dismiss);
                     }
                 }
             }

@@ -87,6 +87,34 @@ pub(super) struct Bridge {
     pending: HashMap<String, Pending>,
 }
 
+#[cfg(windows)]
+impl Bridge {
+    // A ticket awaiting its WebView must not become a new walk after OK.
+    // Keep the connection grant, status queries and independent stops intact.
+    pub(super) fn cancel_unclaimed_movement(&mut self, connection: &str) {
+        if self.connection.as_deref() != Some(connection) {
+            return;
+        }
+        let tickets: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(ticket, pending)| {
+                pending.command.as_ref().and_then(|command| {
+                    matches!(command.operation, Operation::Start | Operation::Clarify)
+                        .then(|| ticket.clone())
+                })
+            })
+            .collect();
+        for ticket in tickets {
+            if let Some(pending) = self.pending.remove(&ticket) {
+                let _ = pending
+                    .result
+                    .send(unavailable("已请求停止，尚未开始的课堂动作已取消。"));
+            }
+        }
+    }
+}
+
 struct Guard<'a>(&'a Mutex<Bridge>, String);
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
@@ -396,6 +424,34 @@ pub(in crate::app) use private_api::start_private_listener;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn teacher_stop_revokes_only_unclaimed_motion_on_the_same_connection() {
+        let mut chat = Bridge {
+            connection: Some("live".into()),
+            ..Bridge::default()
+        };
+        for op in ["start", "clarify", "status", "stop", "observe"] {
+            let request = serde_json::from_value(json!({"operation":op})).unwrap();
+            chat.pending.insert(
+                op.into(),
+                Pending {
+                    main_document: None,
+                    owner: "teacher".into(),
+                    command: Some(request),
+                    result: oneshot::channel().0,
+                },
+            );
+        }
+        chat.cancel_unclaimed_movement("old");
+        assert_eq!(chat.pending.len(), 5);
+        chat.cancel_unclaimed_movement("live");
+        assert_eq!(chat.pending.len(), 3);
+        assert!(!chat.pending.contains_key("start"));
+        assert!(!chat.pending.contains_key("clarify"));
+        assert_eq!(chat.connection.as_deref(), Some("live"));
+    }
+
     #[test]
     fn only_bounded_typed_requests_with_valid_task_ids_are_allowed() {
         for (json, valid) in [

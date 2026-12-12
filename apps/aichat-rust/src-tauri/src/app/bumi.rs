@@ -10,6 +10,10 @@ use url::Url;
 
 #[cfg(any(target_os = "macos", windows))]
 mod bluetooth;
+#[cfg(windows)]
+mod teacher;
+#[cfg(windows)]
+pub(super) use teacher::{teacher_gait_ready, teacher_stop};
 pub(super) mod box_link;
 pub(super) mod chat;
 #[cfg(any(target_os = "macos", windows))]
@@ -924,7 +928,15 @@ fn open_on_window_thread(
             }
             #[cfg(any(target_os = "macos", windows))]
             let event_window = window.clone();
+            #[cfg(windows)]
+            crate::remote_voice::teacher_keys::console(window.is_focused().unwrap_or(false));
             window.on_window_event(move |event| {
+                #[cfg(windows)]
+                match event {
+                    WindowEvent::Focused(active) => crate::remote_voice::teacher_keys::console(*active),
+                    WindowEvent::Destroyed => crate::remote_voice::teacher_keys::console(false),
+                    _ => {}
+                }
                 #[cfg(any(target_os = "macos", windows))]
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let quitting = event_window
@@ -937,6 +949,8 @@ fn open_on_window_thread(
                         && event_window.hide().is_ok()
                     {
                         api.prevent_close();
+                        #[cfg(windows)]
+                        crate::remote_voice::teacher_keys::console(false);
                         control.remote.lock().unwrap().revoke_foreground(&closed);
                         control.robot_camera.lock().unwrap().stop_control();
                         let _ = event_window

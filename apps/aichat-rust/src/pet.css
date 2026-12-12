@@ -342,3 +342,46 @@ body.dragging #art{filter:none}
 #dialogue-icon svg { width: 20px; height: 20px; }
 #dialogue-icon:hover:enabled { background: #b91c1c; }
 #dialogue-icon:disabled { opacity: 1; cursor: default; }
+
+/* Both anchors already belong to the native pointer regions. */
+#teacher-tv {
+  position: absolute; bottom: 0; left: 0; padding: 3px 6px; pointer-events: none;
+  border-radius: 9px; color: white; background: #203853ec; white-space: nowrap;
+  font: 600 12px/1.2 system-ui,sans-serif; box-shadow: 0 2px 6px #102e2440;
+}
+#pet:has(#teacher-drive:not([hidden])) #teacher-tv { bottom: auto; top: 0; }
+#teacher-drive {
+  position: absolute; right: 0; bottom: 10px; display: grid; place-items: center;
+  width: clamp(26px, calc(var(--pet-pixels,112px) * .36), 42px); aspect-ratio: 1;
+  color: #08744f; background: #edfff8; border: 1px solid #86d9b4;
+  border-radius: 50%; box-shadow: 0 2px 7px #102e2440;
+}
+#teacher-drive-slot #teacher-drive { position: static; width: 32px; margin-right: 4px; }
+#teacher-drive[data-warning="true"] { background: #ffefd8; color: #a34406; border-color: #e9b573; }
+#teacher-drive svg { width: 92%; }
+#teacher-drive[data-direction="up"] [data-key="up"],
+#teacher-drive[data-direction="down"] [data-key="down"],
+#teacher-drive[data-direction="left"] [data-key="left"],
+#teacher-drive[data-direction="right"] [data-key="right"] { fill: #dc4600; }
+#teacher-tools { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 5px; }
+#teacher-tools button { min-height: 38px; font-size: var(--desktop-text-body); padding: 5px; }
+#teacher-explain { background: #18684c; color: white; }
+#teacher-explain:hover { background: #11523b; }
+#teacher-device { display: flex; gap: 4px; }
+#teacher-device button { flex: 1; padding-inline: 1px; }
+#teacher-stop { color: white; background: #b5281d; font-weight: 600; }
+#teacher-stop:hover { background: #891e17; }
+#teacher-end { color: #912d25; background: #fff0ea; }
+#teacher-end:hover { background: #fbded2; }
+#panel:has(#teacher-tools:not([hidden])) #draft { height: 52px; }
+#panel.remote-voice-station #teacher-tools { display: none; }
+#teacher-menu {
+  pointer-events: none; background: #f8fffcfa; border: 1px solid #aed4be;
+  display: grid; gap: 6px; padding: 10px 12px; border-radius: 16px;
+  box-shadow: 0 3px 8px #0002; color: #1c4232; font-size: var(--desktop-text-body);
+}
+#stack:has(#teacher-menu:not([hidden])) > :is(#bubble,#panel,#dialogue-caption,#compact-status) { display: none; }
+#teacher-menu header { justify-content: space-between; }
+#teacher-menu small, #teacher-choice-position { color: #4e645b; font-size: var(--desktop-text-small); }
+#teacher-choices > div { padding: 5px 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-radius: 8px; }
+#teacher-choices > .selected { color: white; background: #18684c; font-weight: 600; }

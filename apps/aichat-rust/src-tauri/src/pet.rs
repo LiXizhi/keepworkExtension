@@ -548,6 +548,10 @@ pub fn sanitize_pet_state(
             snapshot["remoteNarrationProgress"] = progress;
         }
     }
+    snapshot["classroomTeaching"] = Value::Bool(raw["classroomTeaching"] == true);
+    snapshot["classroomInteractionRequested"] = json!(raw["classroomInteractionRequested"].as_u64().unwrap_or_default());
+    #[cfg(windows)]
+    { snapshot["teacherKeys"] = crate::remote_voice::teacher_keys::snapshot(); }
     snapshot["iframePetInput"] = Value::Bool(raw["iframePetInput"].as_bool().unwrap_or(false));
     snapshot
 }
@@ -958,7 +962,7 @@ impl PetController {
         if args.get("context").and_then(Value::as_str) != Some(context.as_str()) {
             return Err("会话已改变，请打开 AIChat 检查。".to_string());
         }
-        if action == "send" && args.get("expectedDraft").is_some() &&
+        if matches!(action, "send" | "input") && args.get("expectedDraft").is_some() &&
             (args["expectedDraft"] != page.raw["draft"] || page.raw["busy"] == true) {
             return Err("桌宠草稿已改变，未自动发送。".into());
         }

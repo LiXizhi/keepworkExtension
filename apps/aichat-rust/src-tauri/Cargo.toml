@@ -1,6 +1,6 @@
 [package]
 name = "aichat-rust"
-version = "0.2.570"
+version = "0.2.576"
 description = "KeepWork 第二大脑 (AIChat Desktop) — Rust + Tauri 2 native desktop application"
 authors = ["Keepwork"]
 edition = "2021"
@@ -8,7 +8,9 @@ default-run = "Keepwork"
 
 [lib]
 name = "aichat_rust_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop binaries link the Rust library directly. Avoid archiving every
+# dependency again in native static and dynamic libraries on each version bump.
+crate-type = ["rlib"]
 doctest = false
 
 [features]
@@ -122,6 +124,12 @@ webview2-com = "0.39.1"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Accessibility", "Devices_Bluetooth", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Enumeration", "Foundation", "Storage_Streams", "Networking_Connectivity", "Networking_NetworkOperators"] }
 windows-collections = "0.3"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Devices_HumanInterfaceDevice", "Win32_Storage_FileSystem", "Win32_Security", "Win32_UI_Controls", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader"] }
+
+[profile.dev.package.aichat-rust]
+# Tests inherit this profile. Keep source locations without full debug data
+# or a separate incremental object cache for each version of the app.
+debug = "line-tables-only"
+incremental = false
 
 [profile.dev.package."*"]
 debug = "line-tables-only"

@@ -12,7 +12,7 @@ async fn post_fixture_key(app: &AppHandle, label: &'static str, key: u16, remote
         Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX},
         WindowsAndMessaging::{
             GetAncestor, GetForegroundWindow, GetGUIThreadInfo, PostMessageW, GA_ROOT, GUITHREADINFO, WM_KEYDOWN,
-            WM_KEYUP,
+            WM_KEYUP, WM_CHAR,
         },
     };
     ui(app, move |app, _| {
@@ -29,6 +29,15 @@ async fn post_fixture_key(app: &AppHandle, label: &'static str, key: u16, remote
                 || GetAncestor(info.hwndFocus, GA_ROOT) != root
             {
                 return Err(format!("The fixture {label} WebView does not own keyboard focus"));
+            }
+            if key == '·' as u16 && label == "pet" {
+                // A Chinese IME can commit text without an identifiable DOM keydown.
+                for _ in 0..3 {
+                    if PostMessageW(info.hwndFocus, WM_CHAR, key as usize, 1 | (0x29 << 16)) == 0 {
+                        return Err(std::io::Error::last_os_error().to_string());
+                    }
+                }
+                return Ok(());
             }
             let scan = MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC_EX);
             let bits = 1 | ((scan & 0xff) << 16) | if scan >> 8 == 0xe0 { 1 << 24 } else { 0 };
@@ -51,6 +60,76 @@ fn recorder_single_tap(app: &AppHandle) -> Result<(), String> {
     let generation = voice.active_generation().ok_or("Missing remote voice generation")?;
     let action = voice.prepare_single_tap(generation).ok_or("Missing pet single-tap action at key down")?;
     action();
+    Ok(())
+}
+
+pub(super) async fn check_tv_editor(app: &AppHandle) -> Result<(), String> {
+    use crate::remote_voice::home_windows::smoke_tv_edge;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_OEM_3, VK_OEM_COMMA};
+    let handle = app.clone();
+    let voice = app.state::<Arc<AppCore>>().remote_voice.clone();
+    voice.set_back_route(move |generation| {
+        let pressed = Instant::now();
+        let service = handle.state::<Arc<AppCore>>().remote_voice.clone();
+        super::super::remote_voice_host::route_back(&handle, pressed, move || service.input_allowed(generation, pressed))
+    });
+    drop(bind(app, false, "seed-tv-session").await?);
+    present(app, false).await?;
+    for (existing_dots, echo) in [
+        (true, None),
+        (false, None),
+        (false, Some((VK_OEM_3, "`"))),
+        (false, Some((VK_OEM_COMMA, ","))),
+        (false, Some(('·' as u16, "···"))),
+    ] {
+        recorder_single_tap(app)?;
+        expect_pet(app, "", "TV starts with empty focused pet").await?;
+        if evaluate(app, "pet", "document.hasFocus() && document.activeElement.id === 'draft'").await? != true {
+            return Err("TV fixture missing editor focus".into());
+        }
+        if existing_dots {
+            post_webview_key(app, "pet", '·' as u16).await?;
+            expect_pet(app, "···", "middle dots already present before TV").await?;
+            // This press must work outside the keyboard echo matching interval.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        if let Some((_, "···")) = echo {
+            evaluate(app, "pet", "window.dotCount = 0; document.getElementById('draft').addEventListener('input', e => { if (e.isTrusted && e.data === '·') window.dotCount++; }); true").await?;
+        }
+        smoke_tv_edge(false)?;
+        if let Some((key, text)) = echo {
+            // Reproduce Windows delivering TV's keyboard character before release.
+            post_webview_key(app, "pet", key).await?;
+            if text == "···" {
+                let deadline = Instant::now() + Duration::from_millis(850);
+                while evaluate(app, "pet", "window.dotCount === 3 && !document.getElementById('draft').value").await? != true {
+                    if Instant::now() >= deadline {
+                        let seen = evaluate(app, "pet", "({seen:window.dotCount, length:document.getElementById('draft').value.length})").await?;
+                        return Err(format!("TV middle dots were not removed during hold: {seen}"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            } else {
+                expect_pet(app, text, "TV character reached WebView2").await?;
+            }
+        }
+        let service = voice.clone();
+        tokio::task::spawn_blocking(move || windows_smoke::tv_release(&service)).await.map_err(|e| e.to_string())??;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = evaluate(app, "pet", "({hidden:document.getElementById('panel').hidden,empty:!document.getElementById('draft').value})").await?;
+            let native = app.state::<Arc<AppCore>>().pet.snapshot();
+            if state["hidden"] == true && state["empty"] == true && native["expanded"] == false && native["draft"] == "" {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("TV did not collapse empty editor: echo={echo:?} state={state}"));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        println!("{}", json!({"case":"TV collapses focused editor","existingDots":existing_dots,
+            "characterDelivered":echo.is_some(),"echo":echo.map(|(_, text)| text)}));
+    }
     Ok(())
 }
 

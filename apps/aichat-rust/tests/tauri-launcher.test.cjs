@@ -11,6 +11,7 @@ function fixture(env = {}) {
   const options = {
     env, appRoot: path.resolve(__dirname, '..'),
     prepareDesktopDependencies: () => 'fixture-tauri.cjs',
+    maintainDebugCache: () => {},
     prepareNodeRuntime: () => { calls.push({ action: 'prepare-node' }); return nodeRoot; },
     prepareRustRuntime: () => { calls.push({ action: 'prepare-rust' }); return rustRoot; },
     validateNodeRuntime: () => { calls.push({ action: 'validate-node' }); },
@@ -22,7 +23,10 @@ function fixture(env = {}) {
 
 test('ordinary desktop development prepares Rust MCP before starting Tauri', async () => {
   const f = fixture({ PATH: '/test/path', AICHAT_DESKTOP_LOCAL_SOURCE: '1' });
+  let checks = 0;
+  f.options.maintainDebugCache = () => { checks++; };
   assert.equal(await launch(['dev', '--no-watch'], f.options), 0);
+  assert.equal(checks, 1);
   assert.equal(f.calls[0].action, 'prepare-rust');
   assert.equal(f.calls.some(call => call.action === 'prepare-node'), false);
   const started = f.calls.at(-1);
@@ -39,6 +43,7 @@ test('ordinary desktop development prepares Rust MCP before starting Tauri', asy
 for (const args of [['--help'], ['dev', '--help'], ['dev', '-h'], ['dev', '-V'], ['build', '--target', 'aarch64-apple-darwin'], ['info']]) {
   test(`Tauri ${args.join(' ')} passes through without staging or selecting a runtime`, async () => {
     const f = fixture({ EXISTING: 'preserved' });
+    f.options.maintainDebugCache = () => assert.fail('unexpected cache maintenance');
     assert.equal(await launch(args, f.options), 0);
     assert.equal(f.calls.length, 1);
     assert.deepEqual(f.calls[0], { action: 'tauri', args, env: { EXISTING: 'preserved' } });

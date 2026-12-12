@@ -91,6 +91,33 @@ for (const implementation of ['injected', 'typescript']) {
     assert.equal(fixture.calls.length, callsBeforePagehide);
   });
 
+  test(`${implementation} Windows classroom controls are scoped to a live trusted main document`, async () => {
+    const create = platform => implementation === 'injected'
+      ? renderer('rust', platform, false, false, { crypto, entryUrl })
+      : typescriptBridge({ platform });
+    const fixture = create('win32');
+    const bridge = fixture.window.aichatDesktop;
+    assert.equal(bridge.capabilities.classroomTeacherVersion, 1);
+    assert.equal(create('darwin').window.aichatDesktop.enterClassroomPetMode, undefined);
+    await bridge.getClassroomStatus();
+    await bridge.enterClassroomPetMode();
+    await bridge.openClassroomDevice('remote-voice');
+    await bridge.openClassroomDevice('bumi-control');
+    assert.equal(await bridge.openClassroomDevice('quit'), false);
+    assert.deepEqual(fixture.calls.filter(c => c.command === 'desktop_teacher_session')
+      .map(c => [c.args.document, c.args.operation]), ['status', 'enter', 'remote-voice', 'bumi-control'].map(x => [documentId,x]));
+    const seen = [];
+    const dispose = bridge.onClassroomStatusChanged(status => seen.push(status.active));
+    const detail = { event: 'classroom-status', payload: { active: true } };
+    const emit = () => implementation === 'injected'
+      ? fixture.fire(fixture.window, '__aichat_desktop_event__', { detail }) : fixture.fire(detail);
+    emit(); dispose(); emit();
+    assert.deepEqual(seen, [true]);
+    if (implementation === 'injected') fixture.fire(fixture.window, 'pagehide');
+    else fixture.pagehide();
+    await assert.rejects(bridge.enterClassroomPetMode(), /no longer active/);
+  });
+
   test(`${implementation} classroom commands belong to the current trusted document`, async () => {
     const fixture = implementation === 'injected'
       ? renderer('rust', 'darwin', false, false, { crypto, entryUrl })

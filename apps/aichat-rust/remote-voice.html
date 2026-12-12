@@ -19,10 +19,6 @@
         <button id="begin" type="button" title="返回 AIChat 输入框" hidden disabled>开始输入</button>
         <button id="stop" type="button" disabled>停止</button>
       </div>
-      <label id="windows-key-mode-option" class="auto-option" hidden>
-        <input id="block-windows-keys" type="checkbox" disabled>
-        在 Windows 中拦截遥控器和键盘的方向键、回车（OK）
-      </label>
       <label class="auto-option"><input id="auto-start" type="checkbox" checked disabled> 配对后自动开启</label>
 
       <section id="device-selection" aria-label="选择遥控器">
@@ -52,7 +48,11 @@
       </ul>
       <p id="key-status" class="hint" role="status" aria-live="polite"></p>
       <details>
-        <summary>设备与使用说明</summary>
+        <summary>高级设置与使用说明</summary>
+        <label id="windows-key-mode-option" class="auto-option" hidden>
+          <input id="block-windows-keys" type="checkbox" disabled>
+          与 AI 互动时接管遥控器和键盘的方向键、回车（OK）
+        </label>
         <fieldset id="configuration">
           <label><input id="robot-voice" type="checkbox" aria-describedby="robot-voice-help"> 连接小布米时，将录音键用于机器人口令</label>
           <p class="hint" id="robot-voice-help">控制台在后台时，可说“小布米，向前走一步”控制机器人，也可直接说“停止”。在聊天框或桌宠里说普通内容，会写入草稿。</p>
@@ -73,7 +73,7 @@
 
     <aside id="remote-guide" class="remote-guide-pane" aria-label="遥控器按键图" tabindex="-1">
       <div class="guide-header">
-        <h2>按键图解</h2>
+        <h2>按键图解与练习</h2>
         <button id="remote-demo-toggle" type="button" aria-describedby="remote-demo-help">进入演示</button>
         <p id="remote-demo-help" class="guide-subtitle" role="status">点选按键查看用法</p>
       </div>

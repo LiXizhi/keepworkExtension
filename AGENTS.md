@@ -95,6 +95,10 @@ Root is a private shared-runtime package; manifests, entry points, tests, and bu
 
 ## Common workflows
 
+### Rust desktop debug builds (`apps/aichat-rust`)
+
+For direct Cargo builds and tests of the desktop app, run `node apps/aichat-rust/scripts/debug-cache.cjs` from the repo root before a build session. The desktop dev launcher, `pnpm check` and `pnpm smoke` already do this. At 12 GiB of app build output it asks Cargo to clean this package's dev artifacts, including debug executables. Set `AICHAT_KEEP_DEBUG_CACHE=1` when retaining binaries for debugging. Preserve `target/dev-mcp-runtime` and release builds.
+
 ### Rust desktop release tags (`apps/aichat-rust`)
 
 - **Standing (2026-11-13)**: New `apps/aichat-rust` releases use standard `v<major>.<minor>.<patch>` tags (e.g. `v0.2.112`) matching all 4 manifests. Never create new `aichat-rust-v*` tags; preserve historical `aichat-rust-v*` tags/Releases/URLs and legacy rerun support (never rename/delete/recreate). Applies only to `apps/aichat-rust` (extension keeps `keepwork-v*`).

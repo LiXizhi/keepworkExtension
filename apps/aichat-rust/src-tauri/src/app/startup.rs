@@ -466,6 +466,8 @@ pub fn run() {
             }
             let key_activity_app = app_handle.clone();
             core_for_setup.remote_voice.set_key_activity_callback(move |activity, non_back_press| {
+                #[cfg(windows)]
+                crate::remote_voice::teacher_keys::direction(activity.pressed_keys.first().map(String::as_str));
                 if let Some((generation, pressed)) = non_back_press {
                     let handle = key_activity_app.clone();
                     let _ = main_window::run_on_window_thread(&key_activity_app, move || {
@@ -484,6 +486,8 @@ pub fn run() {
             });
             #[cfg(windows)]
             crate::remote_voice::home_windows::install();
+            #[cfg(windows)]
+            super::teacher::install(&app_handle);
             let back_app = app_handle.clone();
             core_for_setup.remote_voice.set_back_route(move |generation| {
                 let pressed = std::time::Instant::now();
@@ -614,6 +618,8 @@ pub fn run() {
                     super::remote_phone_view::sync(window.app_handle());
                     core_for_page_load.pet_approval_return.lock().unwrap().take();
                     core_for_page_load.launch_intents.lock().unwrap().invalidate_document();
+                    #[cfg(windows)]
+                    crate::remote_voice::teacher_keys::dismiss();
                     super::bumi::chat::invalidate_main(window.app_handle());
                     #[cfg(any(target_os = "macos", windows))]
                     super::browser_surface::reset(&window);
@@ -827,6 +833,7 @@ pub fn run() {
             super::launch::desktop_get_launch_intent,
             super::launch::desktop_acknowledge_launch_intent,
             pet_host::desktop_publish_pet_state,
+            super::teacher::desktop_teacher_session,
             pet_host::desktop_remote_voice_handoff,
             pet_host::desktop_pet_result,
             pet_audio_host::desktop_pet_audio,

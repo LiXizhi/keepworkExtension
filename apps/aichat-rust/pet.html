@@ -46,6 +46,11 @@
     <output id="dialogue-caption" aria-live="off" hidden></output>
     <output id="dialogue-status" role="status" aria-live="polite" aria-atomic="true" hidden></output>
     <output id="compact-status" aria-label="语音状态" hidden></output>
+    <section id="teacher-menu" aria-label="小布米动作" hidden>
+      <header><strong>小布米动作</strong><span id="teacher-choice-position"></span></header>
+      <div id="teacher-choices" aria-live="polite"></div>
+      <small>↑↓ 选择　OK 先停再执行　TV 返回</small>
+    </section>
     <section id="panel" hidden>
       <header>
         <div id="target" role="group" aria-labelledby="target-title">
@@ -55,6 +60,7 @@
           </svg>
           <span class="target-text"><span id="target-title">AIChat</span><span id="target-detail"></span></span>
         </div>
+        <span id="teacher-drive-slot"></span>
         <span id="remote-voice-indicator" role="status" aria-atomic="true" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -78,6 +84,17 @@
           <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true"><path d="m3 3 6 6m0-6-6 6"/></svg>
         </button>
       </header>
+      <div id="teacher-tools" role="group" aria-label="课堂操作" hidden>
+        <button type="button" id="teacher-explain">讲解这页</button>
+        <button type="button" id="teacher-question">提个问题</button>
+        <button type="button" id="teacher-roleplay">小布米互动</button>
+        <button type="button" id="teacher-playback">暂停讲解</button>
+        <div id="teacher-device">
+          <button type="button" id="teacher-robot">机器人</button>
+          <button type="button" id="teacher-stop" hidden>停步</button>
+        </div>
+        <button type="button" id="teacher-end">下课</button>
+      </div>
       <div id="status"></div>
       <div id="error"></div>
       <div id="bumi-step-status" role="status" hidden></div>
@@ -119,6 +136,16 @@
   <button id="pet" type="button" title="单击聊天 · 双击打开桌面 · 右键设置 · 拖动移动">
     <span id="art">🐉</span>
     <span id="badge" hidden>●</span>
+    <span id="teacher-tv" hidden>TV 收起</span>
+    <span id="teacher-drive" role="img" hidden>
+      <svg viewBox="0 0 32 32" aria-hidden="true" fill="currentColor">
+        <path data-key="up" d="m16 1-4 5h8Z"/><path data-key="down" d="m16 31 4-5h-8Z"/>
+        <path data-key="left" d="m1 16 5-4v8Z"/><path data-key="right" d="m31 16-5 4v-8Z"/>
+        <rect x="8" y="9" width="16" height="14" rx="6"/>
+        <rect x="10" y="12" width="12" height="8" rx="4" fill="white"/>
+        <path d="M14 15v2m4-2v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+    </span>
   </button>
   <button id="dialogue-icon" type="button" title="挂断通话" aria-label="挂断通话" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 13a13 13 0 0 1 18 0l-1.5 3.5-4-1 .1-3a12 12 0 0 0-7.2 0l.1 3-4 1L3 13Z"/></svg>

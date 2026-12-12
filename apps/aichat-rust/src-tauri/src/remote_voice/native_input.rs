@@ -362,7 +362,7 @@ mod platform {
 #[cfg(windows)]
 pub(super) use platform::set_windows_key_mode;
 #[cfg(windows)]
-pub(crate) use platform::exclusive_keys_active;
+pub(crate) use platform::{exclusive_keys_active, robot_listener};
 
 #[cfg(windows)]
 mod platform {
@@ -399,11 +399,14 @@ mod platform {
 
     pub(crate) fn exclusive_keys_active() -> bool {
         MENU_GUARD.load(Ordering::Acquire) && HOOK_DPAD.load(Ordering::Acquire)
+            && (super::super::teacher_keys::capture_keys() || super::super::home_windows::demo_owns_ok())
     }
 
     pub(crate) fn set_windows_key_mode(mode: super::super::WindowsKeyMode) {
         super::super::home_windows::clear_pet_enter_makes();
-        HOOK_DPAD.store(mode == super::super::WindowsKeyMode::Hook, Ordering::Release);
+        let hook = mode == super::super::WindowsKeyMode::Hook;
+        HOOK_DPAD.store(hook, Ordering::Release);
+        super::super::teacher_keys::guard_changed(hook && MENU_GUARD.load(Ordering::Acquire));
     }
 
     thread_local! {
@@ -502,6 +505,9 @@ mod platform {
     unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && lparam != 0 {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if kb.vkCode == u32::from(VK_RETURN) && kb.flags & LLKHF_INJECTED == 0 {
+                super::super::teacher_keys::enter(kb.time, kb.flags & LLKHF_EXTENDED != 0, kb.flags & LLKHF_UP != 0, false);
+            }
             // Record also generates F5. Reserve the shortcut for the lifetime
             // of the remote input guard; the Bluetooth gesture opens the composer.
             if kb.vkCode == u32::from(VK_F5) && MENU_GUARD.load(Ordering::Acquire) {
@@ -510,9 +516,15 @@ mod platform {
             let vk = kb.vkCode as u16;
             // Windows virtual-key codes are in 1..=254.
             let dpad = dpad_mask(vk);
+            let robot = dpad != 0 && super::super::teacher_keys::drive_allowed()
+                && super::super::buttons::directions::owns_background_remote();
+            let menu = super::super::teacher_keys::menu_open();
+            let exclusive = dpad != 0 && exclusive_keys_active()
+                && (!super::super::home_windows::chat_is_foreground()
+                    || super::super::home_windows::demo_owns_ok() || menu);
             if dpad != 0 {
                 let edge = EXCLUSIVE_KEYS.with(|held| exclusive_dpad_edge(
-                    held, dpad, exclusive_keys_active(), kb.flags & LLKHF_UP != 0,
+                    held, dpad, exclusive, kb.flags & LLKHF_UP != 0,
                     GetAsyncKeyState(i32::from(vk)) < 0,
                 ));
                 if edge != ExclusiveEdge::Pass {
@@ -521,7 +533,7 @@ mod platform {
                     if vk == VK_RETURN && edge == ExclusiveEdge::FirstMake
                         && super::super::reply_keys_windows::armed()
                         && !super::super::home_windows::demo_owns_ok()
-                        && !super::super::buttons::directions::owns_background_remote()
+                        && !menu
                         && !modifiers_held()
                     {
                         super::super::reply_keys_windows::note_make(kb.time);
@@ -532,8 +544,11 @@ mod platform {
                     return 1;
                 }
             }
+            if !MENU_GUARD.load(Ordering::Acquire) {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
             if kb.vkCode == u32::from(VK_RETURN) && super::super::reply_keys_windows::armed()
-                && !super::super::buttons::directions::owns_background_remote()
+                && !menu
                 && !super::super::home_windows::demo_owns_ok() {
                 if kb.flags & LLKHF_UP == 0 && super::super::home_windows::chat_is_foreground() {
                     super::super::reply_keys_windows::note_make(kb.time);
@@ -545,7 +560,7 @@ mod platform {
                 && kb.flags & LLKHF_INJECTED != 0
                 && super::super::home_windows::has_unique_remote()
                 && super::super::home_windows::pet_is_foreground()
-                && !super::super::buttons::directions::owns_background_remote()
+                && !menu
             {
                 super::super::home_windows::remember_pet_enter(kb.time, false);
             }
@@ -564,7 +579,7 @@ mod platform {
                 && kb.flags & LLKHF_INJECTED == 0
                 && (tv_scan
                     || if dpad != 0 {
-                        super::super::buttons::directions::owns_background_remote()
+                        robot && (vk != VK_RETURN || menu)
                     } else {
                         super::super::home_windows::is_suppressed_remote_vk(vk)
                     })
@@ -572,7 +587,7 @@ mod platform {
                 let release = kb.flags & LLKHF_UP != 0;
                 let external_ok = vk == VK_RETURN
                     && !super::super::home_windows::chat_is_foreground()
-                    && !super::super::buttons::directions::owns_background_remote()
+                    && !menu
                     && !super::super::home_windows::demo_owns_ok();
                 let suppress = if external_ok {
                     false
@@ -693,22 +708,39 @@ mod platform {
         cancelled: Arc<AtomicBool>,
         thread: JoinHandle<()>,
     }
-    pub struct Input {
-        hook: Mutex<Option<Hook>>,
+    // The stop listener can outlive dictation. It only observes physical Enter
+    // when the ordinary remote guard is off, without changing application keys.
+    static SHARED: Mutex<Option<Hook>> = Mutex::new(None);
+    static ROBOT_LISTENER: AtomicBool = AtomicBool::new(false);
+    pub struct Input { started: AtomicBool }
+
+    pub(crate) fn robot_listener(connected: bool) -> Result<(), String> {
+        let mut guard = SHARED.lock().map_err(|_| "按键监听不可用")?;
+        if connected {
+            Input::ensure_hook(&mut guard)?;
+        }
+        ROBOT_LISTENER.store(connected, Ordering::Release);
+        Input::release_unused(&mut guard);
+        Ok(())
     }
 
     impl Input {
         pub fn new() -> Result<Self, String> {
-            Ok(Self {
-                hook: Mutex::new(None),
-            })
+            Ok(Self { started: AtomicBool::new(false) })
         }
         pub fn start(&self) -> Result<(), String> {
-            let mut guard = self.hook.lock().map_err(|_| "语音键状态不可用")?;
-            if guard.is_some() {
-                MENU_GUARD.store(true, Ordering::Release);
-                return Ok(());
+            let mut guard = SHARED.lock().map_err(|_| "语音键状态不可用")?;
+            if MENU_GUARD.load(Ordering::Acquire) && !self.started.load(Ordering::Acquire) {
+                return Err("另一个遥控器语音会话正在使用遥控器按键".into());
             }
+            Self::ensure_hook(&mut guard)?;
+            self.started.store(true, Ordering::Release);
+            MENU_GUARD.store(true, Ordering::Release);
+            super::super::teacher_keys::guard_changed(HOOK_DPAD.load(Ordering::Acquire));
+            Ok(())
+        }
+        fn ensure_hook(guard: &mut Option<Hook>) -> Result<(), String> {
+            if guard.is_some() { return Ok(()); }
             if CLAIMED
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
@@ -736,7 +768,6 @@ mod platform {
                     CLAIMED.store(false, Ordering::Release);
                     return;
                 }
-                MENU_GUARD.store(true, Ordering::Release);
                 let _ = sender.send(Ok(GetCurrentThreadId()));
                 #[cfg(feature = "tv-probe")]
                 eprintln!("TV HOOK READY");
@@ -775,10 +806,18 @@ mod platform {
             }
         }
         pub fn stop(&self) {
-            if let Ok(mut guard) = self.hook.lock() {
-                if let Some(hook) = guard.take() {
+            if let Ok(mut guard) = SHARED.lock() {
+                if self.started.swap(false, Ordering::AcqRel) {
                     MENU_GUARD.store(false, Ordering::Release);
+                    super::super::teacher_keys::guard_changed(false);
                     super::super::home_windows::clear_menu_suppression();
+                    Self::release_unused(&mut guard);
+                }
+            }
+        }
+        fn release_unused(guard: &mut Option<Hook>) {
+            if !MENU_GUARD.load(Ordering::Acquire) && !ROBOT_LISTENER.load(Ordering::Acquire) {
+                if let Some(hook) = guard.take() {
                     hook.cancelled.store(true, Ordering::Release);
                     unsafe {
                         PostThreadMessageW(hook.thread_id, WM_QUIT, 0, 0);

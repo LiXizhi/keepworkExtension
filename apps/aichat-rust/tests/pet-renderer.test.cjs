@@ -104,11 +104,13 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "", wi
           setAttribute(key, value) { this[key] = value; },
           addEventListener(type, callback) { addListener(listeners, type, callback); },
           replaceChildren(...children) { this.children = children; },
+          appendChild(child) { child.parentElement = this; },
           setPointerCapture(id) { captures.push(id); },
           releasePointerCapture(id) { releasedCaptures.push(id); },
           focus() { document.activeElement = this; },
           click() { if (!this.disabled) return this.onclick?.({ preventDefault() {}, stopPropagation() {} }); },
           fire(type, event = {}) { return dispatch(listeners, type, { target: this, ...event }); },
+          dispatchEvent(event) { return this.fire(event.type, event); },
           getBoundingClientRect() {
             return { ...this.rect, x: this.rect.left, y: this.rect.top,
               right: this.rect.left + this.rect.width, bottom: this.rect.top + this.rect.height };
@@ -183,7 +185,7 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "", wi
       }
       return modules.get(name);
     },
-    window, setTimeout, clearTimeout, Date, ...speech?.browser,
+    window, setTimeout, clearTimeout, Date, Event, ...speech?.browser,
     document, NodeFilter: { SHOW_TEXT: 4 },
     navigator: { userAgent: windowsNative ? "Windows NT 10.0" : "" },
     HTMLButtonElement: class { static [Symbol.hasInstance](target) { return target?.id === "send"; } },
@@ -243,6 +245,174 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "", wi
     },
   };
 }
+
+const classroomKeys = { active: true, robot: true, canDrive: true, warning: false, menuIndex: null };
+const classroomState = (overrides = {}) => snapshot({
+  target: "session", context: "classroom-one", ready: true, classroomTeaching: true, attention: "",
+  teacherKeys: classroomKeys, ...overrides,
+});
+
+test("handoff requires a responsive classroom in the same context and a usable return control", async () => {
+  const pet = await renderer(classroomState(), { windowsNative: true });
+  function ready(detail) {
+    let accepted = false;
+    pet.windowEvent("aichat:classroom-ready", { detail, preventDefault() { accepted = true; } });
+    return accepted;
+  }
+  assert.equal(ready("previous"), false);
+  assert.equal(ready("classroom-one"), true);
+  pet.publish({ permission: {id:"p"} });
+  assert.equal(ready("classroom-one"), false);
+  pet.publish({ permission: null, teacherKeys: { ...classroomKeys, capturing: true, robot: false } });
+  assert.equal(pet.element("teacher-tv").hidden, false);
+  pet.publish({ teacherKeys: { ...classroomKeys, capturing: false } });
+  assert.equal(pet.element("teacher-tv").hidden, true);
+  pet.element("open").onclick = undefined;
+  assert.equal(ready("classroom-one"), false);
+});
+
+test("classroom control persists through caption changes, waiting and WPS occlusion until TV", async () => {
+  const pet = await renderer(classroomState({ expanded: false }), { windowsNative: true });
+  const badge = pet.element("teacher-drive");
+  for (const phoneState of ["listening", "thinking", "speaking", "paused", ""]) {
+    pet.publish({ phoneState });
+    assert.equal(badge.hidden, false);
+  }
+  pet.publish({ reply: { text: "请同学们举手。" } });
+  pet.publish({ reply: null });
+  pet.advanceClock(60000);
+  pet.setHidden(true);
+  pet.publish({ teacherKeys: { ...classroomKeys, direction: "left" } });
+  assert.equal(badge.dataset.direction, "left");
+  assert.equal(badge.hidden, false);
+  assert.equal(pet.calls.some(c => c.args.active !== undefined), false);
+  pet.setHidden(false);
+  pet.publish({ teacherKeys: { ...classroomKeys, active: false } });
+  pet.publish({ reply: { text: "迟到的回复" } });
+  assert.equal(badge.hidden, true);
+  assert.equal(pet.element("bubble").hidden, true);
+  assert.equal(pet.calls.some(c => c.args.active === true), false);
+});
+
+test("native robot menu beside pet follows current selection without executing an action", async () => {
+  const pet = await renderer(classroomState({ expanded: false }), { windowsNative: true });
+  const menu = pet.element("teacher-menu");
+  const selected = () => pet.element("teacher-choices").children.find(row => row.className === "selected").textContent;
+  pet.publish({ teacherKeys: { ...classroomKeys, menuIndex: 1 }, phoneState: "speaking" });
+  assert.equal(menu.hidden, false);
+  assert.equal(selected(), "挥手");
+  pet.publish({ teacherKeys: { ...classroomKeys, menuIndex: 4, teachActions: ["课堂示范"] } });
+  assert.equal(selected(), "课堂示范");
+  pet.publish({ teacherKeys: { ...classroomKeys, warning: true } });
+  assert.equal(menu.hidden, true);
+  assert.equal(pet.element("teacher-drive").dataset.warning, "true");
+  assert.equal(pet.calls.some(c => c.name === "send"), false);
+});
+
+test("the classroom stop button works during a busy turn without touching the draft", async () => {
+  const pet = await renderer(classroomState({ draft: "上课笔记", busy: true }), { windowsNative: true });
+  const stop = pet.element("teacher-stop");
+  assert.equal(stop.hidden, false);
+  stop.click();
+  assert.equal(pet.calls.at(-1).name, "teacher-stop");
+  assert.equal(pet.element("draft").value, "上课笔记");
+  pet.publish({ teacherKeys: { ...classroomKeys, robot: false, canDrive: false } });
+  assert.equal(stop.hidden, true);
+});
+
+test("classroom shortcuts preserve drafts and send only the selected prompt to the active lesson", async () => {
+  const pet = await renderer(classroomState({ draft: "保留这条草稿" }), { windowsNative: true });
+  assert.equal(pet.element("teacher-tools").hidden, false);
+  assert.equal(pet.element("teacher-roleplay").disabled, true);
+  assert.equal(pet.element("teacher-drive").hidden, true);
+  pet.element("teacher-roleplay").click();
+  assert.equal(pet.calls.some(c => c.name === "send"), false);
+  pet.input("");
+  await settle();
+  await pet.element("teacher-roleplay").click();
+  const sent = pet.calls.filter(c => c.name === "send");
+  assert.equal(sent.length, 1);
+  assert.equal(pet.calls.find(c => c.name === "input" && c.args.text).args.expectedDraft, "");
+  assert.match(sent[0].args.expectedDraft, /看当前屏幕.*小布米角色.*等我继续/);
+  assert.equal(sent[0].args.context, "classroom-one");
+  pet.publish({ classroomTeaching: false });
+  assert.equal(pet.element("teacher-tools").hidden, true);
+});
+
+test("classroom shortcuts never submit after concurrent teacher edits or when permission is pending", async () => {
+  const pet = await renderer(classroomState(), { windowsNative: true });
+  let acknowledge;
+  pet.handle((name, args) => {
+    if (name === "input" && args.text === "讲解这页") return new Promise(resolve => { acknowledge = resolve; });
+    return classroomState({ draft: args.text || "" });
+  });
+  const shortcut = pet.element("teacher-explain").click();
+  await settle();
+  pet.input("先说一个例子");
+  acknowledge(classroomState({ draft: "讲解这页" }));
+  await shortcut;
+  await settle();
+  assert.equal(pet.element("draft").value, "先说一个例子");
+  pet.publish({ permission: { id:"q", client:"课堂" }, draft: "" });
+  assert.equal(pet.element("teacher-tools").hidden, true);
+  pet.element("teacher-end").click();
+  await settle();
+  assert.equal(pet.calls.some(c => c.name === "send" || c.name === "open"), false);
+});
+
+test("classroom panel and sprite share one control indicator and end class opens the main window", async () => {
+  const pet = await renderer(classroomState(), { windowsNative: true });
+  const badge = pet.element("teacher-drive");
+  assert.equal(badge.parentElement.id, "teacher-drive-slot");
+  pet.element("teacher-robot").click();
+  assert.equal(pet.calls.at(-1).name, "open-bumi");
+  pet.publish({ teacherKeys: { ...classroomKeys, canDrive: false } });
+  assert.equal(badge.hidden, true);
+  pet.publish({ teacherKeys: classroomKeys, phoneState: "speaking" });
+  assert.equal(badge.parentElement.id, "pet");
+  pet.publish({ phoneState: "" });
+  await pet.element("teacher-end").click();
+  assert.equal(pet.calls.find(c => c.name === "send").args.expectedDraft, "下课");
+  assert.equal(pet.calls.at(-1).name, "open");
+});
+
+test("classroom panel keeps active narration available until deliberately closed", async () => {
+  const pet = await renderer(classroomState({ expanded: false }), { windowsNative: true });
+  pet.publish({ busy:true, reply:{ thinking:true, text:"正在思考" } });
+  pet.publish({ busy:false, reply:{ text:"我们来想一想" }, remoteNarrationToken:"reply:lesson" });
+  pet.publish({ expanded:true });
+  assert.equal(pet.element("bubble").hidden, false);
+  pet.element("teacher-playback").click();
+  await settle();
+  assert.equal(pet.calls.find(c => c.name === "toggle-reply-narration").args.token, "reply:lesson");
+  pet.element("collapse").click();
+  assert.equal(pet.calls.find(c => c.name === "teacher-interaction" && c.args.active === false).args.context, "classroom-one");
+});
+
+test("Windows TV clears a classroom draft, then explicitly yields control in a separate press", async () => {
+  const pet = await renderer(classroomState({ draft: "先清空" }), { windowsNative: true });
+  const tv = () => pet.windowEvent("aichat:remote-back", { detail: { context: "classroom-one" } });
+  const releases = () => pet.calls.filter(c => c.name === "teacher-interaction" && c.args.active === false);
+  tv();
+  await settle();
+  assert.equal(pet.element("draft").value, "");
+  assert.equal(releases().length, 0);
+  tv();
+  await settle();
+  assert.equal(releases().length, 1);
+  assert.equal(pet.element("panel").hidden, true);
+});
+
+test("classroom IME editing and queued acknowledgements never re-arm an inactive classroom", async () => {
+  const pet = await renderer(classroomState(), { windowsNative: true });
+  pet.element("draft").fire("compositionstart");
+  assert.equal(pet.calls.at(-1).args.editing, true);
+  pet.publish({ teacherKeys: { ...classroomKeys, active: false } });
+  pet.element("draft").fire("compositionend");
+  pet.input("草稿");
+  await settle();
+  assert.equal(pet.calls.some(c => c.args.active === true), false);
+});
 
 function speechBrowser() {
   const utterances = [];
@@ -1187,6 +1357,100 @@ test("IME composition and Shift+Enter never submit the draft", async () => {
 function remoteBack(pet, context = "persona:alice") {
   pet.windowEvent("aichat:remote-back", { detail: { context } });
 }
+
+test("Windows TV clears and collapses a dot-only draft without any key or timing metadata", async () => {
+  for (const [draft, windowsNative, closes] of [
+    ["·", true, true], ["·".repeat(24), true, true], ["·text·", true, false],
+    ["·· ·", true, false], ["···", false, false],
+  ]) {
+    const pet = await renderer(snapshot({ ready: true, draft }), { windowsNative });
+    remoteBack(pet);
+    await settle();
+    assert.equal(pet.element("draft").value, "");
+    assert.equal(pet.element("panel").hidden, closes, draft);
+    assert.deepEqual(pet.calls.map(call => call.name).sort(), closes ? ["expand", "input"] : ["input"]);
+  }
+});
+
+test("Windows TV recognizes middle dots and matching keyboard echoes", async () => {
+  for (const { code, key, inserted = key, initial = "", offset = 10, closes } of [
+    { code: "Backquote", key: "Process", inserted: "·", closes: true },
+    { code: "Backquote", key: "`", inserted: "···", closes: true },
+    { code: "Backquote", key: "Process", initial: "·", inserted: "·", closes: true },
+    { code: "Backquote", key: "Process", inserted: "··a", closes: false },
+    { code: "Comma", key: ",", closes: true },
+    { code: "Backquote", key: "`", closes: true },
+    { code: "Backquote", key: "`", inserted: ",", closes: true },
+    { code: "Comma", key: ",", inserted: "，", closes: true },
+    { code: "Backquote", key: "Process", inserted: "，", closes: true },
+    { code: "Backquote", key: "`", offset: 600, closes: false },
+    { code: "Comma", key: ",", offset: 600, closes: false },
+    { code: "Comma", key: ",", initial: ",", closes: false },
+    { code: "Comma", key: ",", inserted: "a", closes: false },
+    { code: "Comma", key: ",", inserted: ",more", closes: false },
+    { code: "Backquote", key: "`", initial: "real", closes: false },
+  ]) {
+    const pet = await renderer(snapshot({ ready: true, draft: initial }), { windowsNative: true });
+    const field = pet.element("draft");
+    field.fire("keydown", { code, key, timeStamp: 150, isTrusted: true });
+    pet.input(initial + inserted);
+    await settle();
+    assert.equal(field.value, initial + inserted, "keyboard punctuation alone is ordinary text");
+    assert.equal(pet.element("panel").hidden, false);
+    pet.windowEvent("aichat:remote-back", { detail: {
+      context: "persona:alice", tvMakeMs: Math.round(performance.timeOrigin + 150 + offset),
+    } });
+    await settle();
+    assert.equal(field.value, "");
+    assert.equal(pet.element("panel").hidden, closes, JSON.stringify({ code, key, inserted, initial, offset }));
+  }
+});
+
+test("Windows TV closes a middle-dot-only draft regardless of how the dots arrived", async () => {
+  for (const mode of ["repeat", "composition", "no keydown", "keyboard", "paste"]) {
+    const pet = await renderer(snapshot({ ready: true }), { windowsNative: true });
+    const field = pet.element("draft");
+    for (let i = 0; i < 18; i++) {
+      const event = { isTrusted: true, timeStamp: 150 + i * 30, isComposing: mode === "composition" };
+      if (mode !== "no keydown" && mode !== "paste") {
+        field.fire("keydown", { ...event, code: "Backquote", key: "Process", repeat: i > 0 });
+      }
+      field.fire("beforeinput", { ...event, data: "·", inputType: mode === "paste" ? "insertFromPaste" :
+        event.isComposing ? "insertCompositionText" : "insertText" });
+      pet.input(field.value + "·");
+    }
+    await settle();
+    assert.equal(field.value, "·".repeat(18), "punctuation alone must never trigger Back");
+    pet.windowEvent("aichat:remote-back", { detail: {
+      context: "persona:alice", tvMakeMs: Math.round(performance.timeOrigin + (mode === "keyboard" ? 900 : 150)),
+    } });
+    await settle();
+    assert.equal(field.value, "");
+    assert.equal(pet.element("panel").hidden, true, mode);
+  }
+});
+
+test("a verified TV hold removes dots without closing, and late checks cannot erase edits", async () => {
+  for (const mode of ["held", "keyboard", "changed", "switched"]) {
+    const pet = await renderer(snapshot({ ready: true }), { windowsNative: true });
+    const field = pet.element("draft");
+    let respond;
+    pet.handle((name, args) => name === "tv-held" ? new Promise(resolve => { respond = resolve; }) :
+      snapshot({ ready: true, draft: args.text }));
+    const event = { isTrusted: true, timeStamp: 150, inputType: "insertText", data: "·" };
+    field.fire("beforeinput", event);
+    field.value = "·";
+    field.fire("input", event);
+    await settle();
+    if (mode === "changed") pet.input("·my edit");
+    if (mode === "switched") pet.publish({ context: "persona:bob", draft: "·" });
+    respond({ held: mode !== "keyboard" });
+    await settle();
+    assert.equal(field.value, mode === "changed" ? "·my edit" : mode === "held" ? "" : "·", mode);
+    assert.equal(pet.element("panel").hidden, false);
+    if (mode === "held") assert.equal(pet.calls.at(-1).args.text, "");
+  }
+});
 
 test("one Windows TV press collapses an empty editor despite WebView2 occlusion, never a hidden pet", async () => {
   const pet = await renderer(snapshot({ ready: true }), { windowsNative: true });

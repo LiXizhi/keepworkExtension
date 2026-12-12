@@ -12,6 +12,7 @@ export interface DesktopCapabilities {
   readonly petCameraPresentationVersion?: 1;
   readonly petApprovalReturnVersion?: 1;
   readonly desktopScreenshotVersion?: 1;
+  readonly classroomTeacherVersion?: 1;
   readonly bumiClassroomVersion?: 1;
   readonly bumiBoxReadAloudVersion?: 1;
   readonly bumiBoxReadAloudStreamVersion?: 1;
@@ -163,7 +164,22 @@ export interface PageConnectionSnapshot {
   error: string;
 }
 
+export interface ClassroomStatus {
+  access: string;
+  active: boolean;
+  remote: boolean;
+  robot: boolean;
+  box: boolean;
+  canDrive: boolean;
+  warning: boolean;
+  direction?: string;
+}
+
 export interface AIChatDesktopBridge {
+  getClassroomStatus?(): Promise<ClassroomStatus>;
+  onClassroomStatusChanged?(callback: (status: ClassroomStatus) => void): () => void;
+  enterClassroomPetMode?(): Promise<boolean>;
+  openClassroomDevice?(device: "remote-voice" | "bumi-control"): Promise<boolean>;
   browserSurface(op: string, args?: Record<string, unknown>): Promise<unknown>;
   onBrowserSurface(callback: (payload: Record<string, unknown>) => void): () => void;
   readonly version: 1;

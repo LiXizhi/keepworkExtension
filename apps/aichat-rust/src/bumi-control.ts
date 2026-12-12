@@ -1067,6 +1067,7 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
     return;
   }
   session.lastSample = sample.sampledAt;
+  if (sample.nativeConfirm) session.nativeConfirm = true;
   if (typeof sample.strafeReport === "string") session.strafeReport = sample.strafeReport;
   if (remoteSupportsLateralMode(session) && typeof sample.strafe === "boolean" && !remoteLateralPending) {
     stickHorizontal.restore(sample.strafe);
@@ -1161,15 +1162,18 @@ function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, pre
     } else {
       session.allowMotion = false;
       const key = sample.keys[0];
+      // The Windows host handles OK at make, including when this WebView is
+      // hidden. Never replay the selection or substitute a default wave.
+      if (key === "ok" && session.nativeConfirm) { render(); return; }
       const action = key === "ok" ? (priorSelection === null ? "wave" :
         remoteActions[priorSelection] ?? priorTeachActions?.[priorSelection - remoteActions.length]) : undefined;
       const singlePress = drivingHere(session) && previous === "" && sample.keys.length === 1;
       if (sample.keys.includes("menu") && !previous?.split("+").includes("menu") && drivingHere(session)) {
         session.blocked ||= !singlePress;
         remoteNote = !singlePress ? "已请求停止移动。请松开全部按键。" :
-          session.menuIndex === null ? (remoteSupportsLateralMode(session) && priorSelection === null
+          session.menuIndex === null ? (!session.nativeConfirm && remoteSupportsLateralMode(session) && priorSelection === null
             ? "短按菜单键切换转向或侧移，长按后松开打开动作菜单。" : "动作菜单已关闭。")
-          : "上下选择，按确认执行，再按菜单关闭。";
+          : session.nativeConfirm ? "上下选择，按 OK 先停再执行，再按菜单键关闭。" : "上下选择，按确认执行，再按菜单关闭。";
         stopRemoteGreeting();
         stopAllInput(true, "已按下菜单键，停止当前动作。", session, sample.menuStopped === true);
         render();
@@ -1237,6 +1241,37 @@ async function runRemoteAction(session: RemoteSession, action: Gesture | TeachAc
     if (remote === session) render();
   }
 }
+
+// The native stop never waits on this listener. Clear pending UI work so a
+// held stick, delayed ASR result or timer cannot restart the previous motion.
+let teacherRevision = 0;
+if (preferWifi) void listen<{ connectionId: string; revision: number; kind: string; note: string }>(
+  "bumi:teacher-control", ({ payload }) => {
+    if (snapshot.connectionId !== payload.connectionId || payload.revision < teacherRevision) return;
+    teacherRevision = payload.revision;
+    if (payload.kind === "stop") {
+      window.clearInterval(refreshTimer);
+      motionRemote = undefined;
+      desiredMotion = sentMotion = zeroMotion();
+      stick.reset();
+      if (remote) remote.pendingVoice = undefined;
+      stopAllInput(true, payload.note, remote ?? undefined, true);
+    } else if (payload.kind === "written") {
+      snapshot.moving = false;
+      if (remote) remote.nativeMoving = remote.stopping = false;
+      motionFailed = false;
+    } else if (payload.kind === "failed") {
+      motionFailed = true;
+      error = payload.note;
+    } else if (payload.kind === "action") {
+      snapshot.walkMode = false;
+      snapshot.locomotionMode = null;
+      snapshot.gaitConfirmed = false;
+      if (remote) remote.gaitReady = false;
+    }
+    remoteNote = operation = payload.note;
+    render();
+  }, { target: "bumi-control" }).catch(cause => { error = String(cause); render(); });
 
 function watchRobotDisconnect() {
   // Keep watching the BLE connection even if a failed write closes remote

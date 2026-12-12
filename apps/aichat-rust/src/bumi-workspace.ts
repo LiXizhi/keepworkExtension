@@ -24,10 +24,11 @@ export function syncRemoteMenu(id: string, selection: number | null, actions: Te
   }
 }
 
-export function remoteClassroomHelp(lateral: boolean, menuChangesLateral = false) {
+export function remoteClassroomHelp(lateral: boolean, menuChangesLateral = false, nativeConfirm = false) {
   const motion = lateral
     ? "上、下键控制前后，按住左、右键侧移，松开即停。"
     : "上、下键控制前后，左右单击或长按转向，双击侧移。";
+  if (nativeConfirm) return motion + "按 OK 或回车停止。按菜单键打开动作列表，上下选择，再按 OK 先停再执行。";
   return motion + (menuChangesLateral
     ? "短按菜单键切换转向或侧移，长按后松开打开动作菜单。"
     : "菜单键选择动作，确认键执行。");
@@ -56,7 +57,7 @@ export function createRemoteShield() {
     text("remote-shield-close", remotePaused ? "返回控制面板" : "关闭遥控");
     text("remote-shield-help", remote?.ready && !remote.gaitReady
       ? "保持此窗口在前台。按住语音键说指令，松开后执行。"
-      : remote?.classroomKeys ? remoteClassroomHelp(lateral) : "保持此窗口在前台。按住方向键移动或转向，松开即请求停止。");
+      : remote?.classroomKeys ? remoteClassroomHelp(lateral, false, remote.nativeConfirm) : "保持此窗口在前台。按住方向键移动或转向，松开即请求停止。");
     syncRemoteMenu("remote-shield-actions", active ? remote?.menuIndex ?? null : null,
       active ? remote?.menuTeachActions : undefined);
     document.getElementById("remote-shield-help")!.hidden = remotePaused;
