@@ -42,20 +42,24 @@ export function createBumiConnection(options: ConnectionOptions) {
   async function readConnectedRobot() {
     if (!state.snapshot.connected || state.disconnecting) return;
     const name = state.snapshot.connected.name || "Bumi";
-    await request(
-      { operation: "send", command: { action: "battery" } },
-      `已连接 ${name}。电量已更新。`,
-      `已连接 ${name}。正在查询电量和状态…`,
-    );
-    const batteryError = state.error;
-    if (!state.snapshot.connected || state.disconnecting) return;
-    if (confirmedWalk()) return;
+    const link = state.snapshot.connectionId;
+    let batteryError = "";
+    if (state.snapshot.battery == null) {
+      await request(
+        { operation: "send", command: { action: "battery" } },
+        `已连接 ${name}。电量已更新。`,
+        `已连接 ${name}。正在查询电量和状态…`,
+      );
+      batteryError = state.error;
+    }
+    if (!state.snapshot.connected || state.snapshot.connectionId !== link || state.disconnecting || remoteDriving()) return;
+    if (confirmedWalk() && state.snapshot.status != null) return;
     await request(
       { operation: "send", command: { action: "status" } },
       batteryError ? `已连接 ${name}。状态已更新。` : `已连接 ${name}。电量和状态已更新。`,
       `已连接 ${name}。正在查询状态…`,
     );
-    if (!batteryError || !state.snapshot.connected || state.disconnecting) return;
+    if (!batteryError || !state.snapshot.connected || state.snapshot.connectionId !== link || state.disconnecting) return;
     if (state.error) {
       state.error = `${batteryError} ${state.error}`;
       render();

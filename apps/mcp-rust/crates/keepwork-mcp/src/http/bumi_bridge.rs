@@ -1,0 +1,205 @@
+//! The NPL reader is part of the existing MCP router, not a second server.
+//! Only the native desktop can change its lifetime. The browser can probe it
+//! and request a battery/status frame for an already connected NTXB.
+use super::{authorize, json_response, AppState};
+use axum::{
+    extract::Request,
+    http::{header, HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::watch;
+
+#[cfg(all(windows, not(any(target_vendor = "win7", feature = "win7-compat"))))]
+mod windows;
+#[cfg(all(windows, not(any(target_vendor = "win7", feature = "win7-compat"))))]
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+const NAME: &str = "bumi-mcp-npl-ble-bridge";
+const SUPPORTED: bool = cfg!(all(
+    windows,
+    not(any(target_vendor = "win7", feature = "win7-compat"))
+));
+pub(super) const PATH: &str = "/npl/webparacraft/local-api/bumi-reading";
+pub(super) const ADMIN: &str = "/admin/bumi-npl-ble-bridge";
+
+pub(super) struct Bridge {
+    running: watch::Sender<bool>,
+    #[cfg(all(windows, not(any(target_vendor = "win7", feature = "win7-compat"))))]
+    slot: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Bridge {
+    pub(super) fn new() -> Self {
+        Self {
+            running: watch::channel(SUPPORTED).0,
+            #[cfg(all(windows, not(any(target_vendor = "win7", feature = "win7-compat"))))]
+            slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
+
+fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(key).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn local_host(headers: &HeaderMap, port: u16) -> bool {
+    single(headers, "host").is_some_and(|host| {
+        host == format!("127.0.0.1:{port}") || (port == 80 && host == "127.0.0.1")
+    })
+}
+
+pub(super) fn classroom(headers: &HeaderMap) -> bool {
+    let Some(origin) = single(headers, "origin") else {
+        return false;
+    };
+    if matches!(
+        origin,
+        "http://127.0.0.1:8088" | "http://127.0.0.1:8090" | "https://keepwork.com"
+    ) {
+        return true;
+    }
+    origin
+        .strip_prefix("https://")
+        .and_then(|s| s.strip_suffix(".keepwork.com"))
+        .is_some_and(|sub| {
+            sub.split('.').all(|label| {
+                !label.is_empty()
+                    && label.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                    })
+            })
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Switch {
+    running: bool,
+}
+
+pub(super) async fn admin(state: &AppState, req: Request) -> Response {
+    let headers = req.headers();
+    if !local_host(headers, state.port)
+        || req.uri().query().is_some()
+        || headers.contains_key(header::ORIGIN)
+        || headers.contains_key("sec-fetch-site")
+        || single(headers, "x-keepwork-desktop") != Some("1")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let bridge = &state.bumi_bridge;
+    if req.method() == Method::POST {
+        let Ok(body) = axum::body::to_bytes(req.into_body(), 128).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        let Ok(command) = serde_json::from_slice::<Switch>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if command.running && !SUPPORTED {
+            return StatusCode::NOT_IMPLEMENTED.into_response();
+        }
+        // A stop invalidates in-flight readers even if a start follows immediately.
+        bridge.running.send_if_modified(|old| {
+            let changed = *old != command.running;
+            *old = command.running;
+            changed
+        });
+    }
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "name":NAME, "running":*bridge.running.borrow(), "supported":SUPPORTED,
+            "url":format!("http://127.0.0.1:{}{PATH}",state.port), "port":state.port,
+        }),
+    )
+}
+
+pub(super) async fn read(state: &AppState, headers: &HeaderMap) -> Response {
+    if !local_host(headers, state.port) || !classroom(headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(denied) = authorize(state, headers, &Default::default()) {
+        return denied;
+    }
+    if !SUPPORTED {
+        return StatusCode::NOT_IMPLEMENTED.into_response();
+    }
+    let bridge = &state.bumi_bridge;
+    let running = bridge.running.subscribe();
+    if !*running.borrow() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "bumi-mcp-npl-ble-bridge/stopped",
+        )
+            .into_response();
+    }
+    let kind = single(headers, "x-bumi-reading");
+    if kind == Some("health") && !headers.contains_key("x-bumi-device") {
+        return "bumi-mcp-npl-ble-bridge/1".into_response();
+    }
+    #[cfg(all(windows, not(any(target_vendor = "win7", feature = "win7-compat"))))]
+    {
+        let Some(name) = single(headers, "x-bumi-device").filter(|s| valid_name(s)) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let query = match kind {
+            Some("battery") => Query::Battery,
+            Some("status") => Query::Status,
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        match windows::read(name.to_owned(), query, running, bridge.slot.clone()).await {
+            Ok(frame) => frame
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                .into_response(),
+            Err(status) => status.into_response(),
+        }
+    }
+    #[cfg(not(all(windows, not(any(target_vendor = "win7", feature = "win7-compat")))))]
+    StatusCode::NOT_IMPLEMENTED.into_response()
+}
+
+#[cfg(all(windows, not(any(target_vendor = "win7", feature = "win7-compat"))))]
+fn valid_name(name: &str) -> bool {
+    name.strip_prefix("NTXB").is_some_and(|suffix| {
+        (1..=60).contains(&suffix.len())
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+#[cfg(all(windows, not(any(target_vendor = "win7", feature = "win7-compat"))))]
+#[derive(Clone, Copy)]
+enum Query {
+    Battery,
+    Status,
+}
+
+#[cfg(all(windows, not(any(target_vendor = "win7", feature = "win7-compat"))))]
+impl Query {
+    fn request(self) -> [u8; 5] {
+        let opcode = match self {
+            Self::Battery => 0x22,
+            Self::Status => 0x31,
+        };
+        [0x55, 0xaa, 5, opcode, 5]
+    }
+
+    fn accepts(self, frame: &[u8]) -> bool {
+        let n = frame.len();
+        (6..=255).contains(&n)
+            && frame[..2] == [0x55, 0xaa]
+            && frame[2] as usize == n
+            && frame[n - 1] as usize == n
+            && match self {
+                Self::Battery => frame[3] == 0x26 && frame[4] <= 100,
+                Self::Status => frame[3] == 0x51 && n == 6,
+            }
+    }
+}

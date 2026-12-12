@@ -164,6 +164,88 @@ for (const implementation of ["typescript", "rust-init-script"]) {
   const robotA = { id: "nearby-a", name: "Bumi A" };
   const robotB = { id: "nearby-b", name: "Bumi B" };
 
+  test(`${implementation}: Windows Bumi bridge reports state, handles clicks during a poll, and preserves a manual stop`, async () => {
+    const status = { access: "granted", bumiConnected: false };
+    const info = { name: "bumi-mcp-npl-ble-bridge", supported: true, running: true };
+    let delayedPoll;
+    let delay = false;
+    const bar = renderer(implementation, "win32", false, false, {
+      classroomToolbar: true,
+      async invoke(command, args) {
+        if (command === "desktop_classroom_device_status") return status;
+        if (command !== "desktop_bumi_bridge") return true;
+        if (args.action === "status" && delay) return new Promise(resolve => { delayedPoll = resolve; });
+        if (args.action === "stop") info.running = false;
+        if (args.action === "start") info.running = true;
+        return { ...info };
+      },
+      setTimeout() {},
+      clearTimeout() {},
+    });
+    const actions = () => bar.calls.filter(call => call.command === "desktop_bumi_bridge").map(call => call.args);
+    await flush();
+    assert.deepEqual(actions(), [], "no bridge polls when closed");
+    bar.fire(bar.element('[data-device="bumiConnected"]'), "click");
+    await flush();
+    const label = bar.element(".classroom-bridge-name");
+    const toggle = bar.element(".classroom-bridge-toggle");
+    const view = bar.element(".classroom-bridge-view");
+    assert.equal(label.textContent, info.name);
+    assert.equal(label.dataset.state, "running");
+    assert.equal(toggle.textContent, "停止");
+    assert.equal(view.textContent, "查看");
+    assert.deepEqual(actions(), [{ token, action: "status", english: false }]);
+
+    delay = true;
+    bar.fire(bar.window, "focus");
+    await flush();
+    bar.fire(toggle, "click");
+    bar.fire(toggle, "click");
+    assert.equal(toggle.disabled, true);
+    await flush();
+    delayedPoll({ ...info, running: true });
+    delay = false;
+    await flush();
+    assert.equal(label.dataset.state, "stopped");
+    assert.equal(toggle.textContent, "启动");
+    assert.equal(toggle.disabled, false);
+    bar.fire(bar.window, "focus");
+    await flush();
+    assert.equal(label.dataset.state, "stopped");
+    bar.document.documentElement.lang = "en";
+    bar.mutation(bar.document.documentElement, "lang");
+    assert.equal(toggle.textContent, "Start");
+    assert.equal(view.textContent, "View");
+    bar.fire(view, "click");
+    await flush();
+    assert.deepEqual(actions().at(-1), { token, action: "view", english: true });
+    bar.fire(toggle, "click");
+    await flush();
+    assert.equal(toggle.textContent, "Stop");
+    assert.deepEqual(actions().map(call => call.action), ["status", "status", "stop", "status", "view", "start"]);
+
+    status.access = "unavailable";
+    bar.fire(bar.window, "focus");
+    await flush();
+    assert.equal(bar.element(".classroom-bridge").hidden, true);
+    bar.fire(view, "click");
+    assert.equal(actions().length, 6);
+  });
+
+  test(`${implementation}: an older MCP keeps Windows Wi-Fi setup available and the bridge out of the remote panel`, async () => {
+    const { bar, connect, menuCalls } = await openRobotPopover(() => assert.fail("unexpected BLE"), "win32");
+    assert.equal(bar.element(".classroom-bridge-toggle").disabled, true);
+    assert.equal(bar.element(".classroom-bridge-view").disabled, false);
+    assert.match(bar.element(".classroom-bridge-error").textContent, /更新 Windows 版 Rust MCP/);
+    bar.fire(connect, "click");
+    await flush();
+    assert.deepEqual(menuCalls(), [{ id: "bumi-control", connectDevice: token }]);
+    bar.fire(bar.element('[data-device="xiaomiRemoteConnected"]'), "click");
+    await flush();
+    assert.equal(bar.element(".classroom-bridge").hidden, true);
+    assert.equal(bar.calls.filter(call => call.command === "desktop_bumi_bridge").length, 1);
+  });
+
   async function openRobotPopover(handleConnection, platform = "darwin") {
     const status = { access: "granted", xiaomiRemoteConnected: true, bumiConnected: false };
     const bar = renderer(implementation, platform, false, false, {

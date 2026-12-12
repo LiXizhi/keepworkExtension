@@ -447,6 +447,17 @@ impl Bluetooth {
                     let _ = connection
                         .send(Command::TeachList, &mut lifetime, None, None)
                         .await;
+                    // The toolbar and RC003 can take over as soon as we publish
+                    // the link. After that an automatic query could stop motion.
+                    // Only prefetch on a responsive link, with a short deadline.
+                    #[cfg(windows)]
+                    if connection.status.is_some() && !connection.link_lost.load(Ordering::Acquire) {
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            connection.send(Command::Battery, &mut lifetime, None, None),
+                        )
+                        .await;
+                    }
                 }
                 if owner.has_changed().is_err() || lifetime.has_changed().is_err() {
                     self.connection = Some(connection);
@@ -1498,6 +1509,8 @@ async fn open_gatt(
 ) -> Result<(Characteristic, WriteType, Option<Notifications>), String> {
     during(lifetime, 35, async {
         connect_peripheral_with_retry(peripheral).await?;
+        #[cfg(windows)]
+        windows_discovery::enable_duplicate_cccds(peripheral.address().into()).await?;
         peripheral.discover_services().await.map_err(ble_error)?;
         let characteristics = peripheral.characteristics();
         let incompatible = "这个设备未提供 Bumi 控制所需的蓝牙服务。";

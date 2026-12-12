@@ -126,7 +126,7 @@ NTXB 设备广播较稀疏，实测曾在扫描第 17 秒才首次出现。因�
 3. 连接并发现服务；
 4. 校验服务、写入特征和通知特征；
 5. 优先使用 Write With Response，否则使用 Write Without Response；
-6. 订阅通知特征；
+6. 订阅通知特征。部分 NTXB 的通知特征有两个同名 CCCD，常规订阅只开启其中一个。Windows 桌面端会在 btleplug 独占服务前通过 WinRT 检查各个句柄，仅为未开启通知的项补上 Notify 位。单个 CCCD 仍使用常规订阅。桌面蓝牙直连不依赖本机 MCP 服务；
 7. 建立当前窗口拥有的连接会话。
 
 macOS 的蓝牙用途说明位于 `apps/aichat-rust/src-tauri/Info.plist`。修改权限或能力配置后，需要重启正在运行的开发桌面壳；Vite 页面热更新不会重新加载原生 ACL。
@@ -320,7 +320,7 @@ pnpm typecheck
 pnpm build
 ```
 
-现场只有一台可用 Bumi 时，可在新的测试进程中验证首次发现、GATT 连接和通知订阅。用例读取一帧电量回包后断开本次会话。
+现场只有一台可用 Bumi 时，可在新的测试进程中验证首次发现、GATT 连接和通知订阅。可设置环境变量 `BUMI_TEST_NAME` 限定完整设备名。用例只查询电量和状态，检查两条回包后断开本次会话，跳过步态初始化。
 
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml --lib live_bumi_first_connection -- --ignored --nocapture

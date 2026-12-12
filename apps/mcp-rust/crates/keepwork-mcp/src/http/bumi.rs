@@ -158,7 +158,7 @@ async fn forward_configured(
             socket.write_all(&client).await.ok()?;
             socket.read_exact(&mut host).await.ok()?;
             socket.read_exact(&mut tag).await.ok()?;
-            verify(auth(&host_key, b"hello", &client, &host, b""), &tag).then_some(())
+            verify(auth(host_key, b"hello", &client, &host, b""), &tag).then_some(())
         };
         tokio::time::timeout(Duration::from_secs(2), handshake)
             .await
@@ -166,7 +166,7 @@ async fn forward_configured(
         socket.write_u32(payload.len() as u32).await.ok()?;
         socket.write_all(payload.as_bytes()).await.ok()?;
         socket
-            .write_all(auth(&host_key, b"request", &client, &host, payload.as_bytes()).as_ref())
+            .write_all(auth(host_key, b"request", &client, &host, payload.as_bytes()).as_ref())
             .await
             .ok()?;
         let len = socket.read_u32().await.ok()? as usize;
@@ -176,7 +176,7 @@ async fn forward_configured(
         let mut data = vec![0; len];
         socket.read_exact(&mut data).await.ok()?;
         socket.read_exact(&mut tag).await.ok()?;
-        if !verify(auth(&host_key, b"response", &client, &host, &data), &tag) {
+        if !verify(auth(host_key, b"response", &client, &host, &data), &tag) {
             return None;
         }
         serde_json::from_slice::<Value>(&data).ok()

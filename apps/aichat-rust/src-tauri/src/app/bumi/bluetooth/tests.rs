@@ -513,27 +513,29 @@ async fn live_bumi_first_connection() {
     let devices = scan(adapter, &mut lifetime).await.unwrap();
     assert_eq!(devices.len(), 1, "expected exactly one Bumi");
     let (device, peripheral, _) = devices.into_iter().next().unwrap();
+    if let Ok(name) = std::env::var("BUMI_TEST_NAME") {
+        assert_eq!(device.name, name, "refusing to connect to a different Bumi");
+    }
     // Confirm a working GATT session without selecting a gait or moving the robot.
-    let result: Result<Reading, String> = async {
-        let (tx, write_type, notifications) = open_gatt(&peripheral, &mut lifetime).await?;
-        let notifications = notifications.ok_or("no notification stream")?;
-        let frame = protocol::frame(Command::Battery)?;
-        during(
-            &mut lifetime,
-            3,
-            peripheral.write(&tx, &frame, write_type).map(map_error),
-        )
-        .await?;
-        query_reading(notifications, &Command::Battery, &mut lifetime).await
+    let result: Result<(), String> = async {
+        let (tx, write_type, _observer) = open_gatt(&peripheral, &mut lifetime).await?;
+        for command in [Command::Battery, Command::Status] {
+            let notifications = peripheral.notifications().await.map_err(ble_error)?;
+            let frame = protocol::frame(command.clone())?;
+            during(
+                &mut lifetime,
+                3,
+                peripheral.write(&tx, &frame, write_type).map(map_error),
+            )
+            .await?;
+            let reading = query_reading(notifications, &command, &mut lifetime).await?;
+            println!("{}: {reading:?}", device.name);
+        }
+        Ok(())
     }
     .await;
     disconnect(&peripheral).await;
-    let reading = result.unwrap();
-    assert!(matches!(reading, Reading::Battery(_)));
-    println!(
-        "First connection to {} confirmed by {reading:?}",
-        device.name
-    );
+    result.unwrap();
 }
 
 #[cfg(windows)]
@@ -555,7 +557,7 @@ async fn live_bumi_classic_only_reports_missing_control_link() {
 }
 
 /// Diagnose Windows notification delivery without moving the robot: report
-/// the CCCD value btleplug wrote, then compare replies to `Status` (0x22)
+/// the current CCCD value, then compare replies to `Status` (0x31)
 /// with btleplug's subscription and with an explicit Notify CCCD.
 #[cfg(windows)]
 #[tokio::test]

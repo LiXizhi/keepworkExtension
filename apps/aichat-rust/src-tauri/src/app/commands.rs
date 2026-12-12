@@ -250,6 +250,41 @@ pub(super) async fn desktop_classroom_device_status(
 }
 
 #[tauri::command]
+pub(super) async fn desktop_bumi_bridge(
+    window: WebviewWindow,
+    state: tauri::State<'_, Arc<AppCore>>,
+    token: String,
+    action: super::bumi_bridge::Action,
+    english: bool,
+) -> Result<super::bumi_bridge::Info, String> {
+    use super::bumi_bridge;
+    use tauri_plugin_dialog::DialogExt;
+
+    let verify = || {
+        verify_main_sender(&window, &state)?;
+        verify_device_connect_sender(&window, &state, &token)
+    };
+    verify()?;
+    state
+        .membership
+        .refresh(window.app_handle(), &state)
+        .await
+        .require()?;
+    verify()?;
+    let reply = bumi_bridge::control(&state.mcp_home, action).await;
+    if action == bumi_bridge::Action::View {
+        verify()?;
+        state.membership.access().require()?;
+        window
+            .dialog()
+            .message(bumi_bridge::details(&reply, english))
+            .title(if english { "Bumi Bluetooth Bridge" } else { "Bumi 蓝牙桥接服务" })
+            .show(|_| {});
+    }
+    reply.map_err(String::from)
+}
+
+#[tauri::command]
 pub(super) async fn desktop_bumi_connection(
     window: WebviewWindow,
     state: tauri::State<'_, Arc<AppCore>>,

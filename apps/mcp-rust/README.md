@@ -49,6 +49,22 @@ not a Linux runtime product. See the maintained
 [release skill](../../.github/skills/rust-release/SKILL.md) for the complete
 publication, verification and merge-to-main procedure.
 
+## Bumi classroom over Bluetooth
+
+The standard Windows runtime includes `bumi-mcp-npl-ble-bridge` on the existing
+MCP HTTP port (default 8089). The Rust desktop enables it on launch. Use the
+Bumi menu above Connect Robot to stop, start or inspect the reader. Stopping
+it cancels outstanding reads and leaves MCP and the standalone reader alone.
+
+The Web/WASM classroom posts to `/npl/webparacraft/local-api/bumi-reading`.
+The `X-Bumi-Reading: health` probe returns `bumi-mcp-npl-ble-bridge/1` without
+accessing hardware. A stopped reader returns 503. Unsupported builds, including
+Win7 compatibility builds, return 501. Only `battery` and `status` queries
+for an already connected, uniquely named NTXB device are supported. Pairing
+and motion remain in Web Bluetooth. The reader requires an allowed classroom
+origin and respects MCP authentication. The browser can select the standalone
+reader on port 18090 if it cannot authenticate to MCP.
+
 ## Native CLI sessions
 
 The Rust daemon now implements `/agents/backends`, executable-only inventory,

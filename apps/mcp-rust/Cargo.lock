@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "keepwork-mcp"
-version = "0.2.195"
+version = "0.2.196"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -864,6 +864,7 @@ dependencies = [
  "url",
  "uuid",
  "windows",
+ "windows-future",
 ]
 
 [[package]]

@@ -19,8 +19,10 @@ use crate::terminal::TerminalManager;
 use crate::{ENGINE, RUNTIME_PRODUCT, SERVER_NAME, SERVER_VERSION};
 
 mod bumi;
+mod bumi_bridge;
 
 pub struct AppState {
+    bumi_bridge: bumi_bridge::Bridge,
     pub port: u16,
     pub root: PathBuf,
     pub require_auth: bool,
@@ -101,6 +103,7 @@ impl AppState {
             token,
             started_at,
             identity,
+            bumi_bridge: bumi_bridge::Bridge::new(),
             sessions: Mutex::new(SessionStore::default()),
             terminals: TerminalManager::default(),
             shell,
@@ -285,12 +288,38 @@ pub async fn cors_layer(req: Request, next: Next) -> Response {
         .map(|value| value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
+    let reader = normalize_path(req.uri().path()) == bumi_bridge::PATH;
+    if reader
+        && (!bumi_bridge::classroom(req.headers())
+            || (req.method() == Method::OPTIONS
+                && req
+                    .headers()
+                    .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+                    .and_then(|m| m.to_str().ok())
+                    != Some("POST")))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let mut response = if req.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
     } else {
         next.run(req).await
     };
     apply_cors(&mut response, &origin, private_network);
+    if reader {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "X-Bumi-Device, X-Bumi-Reading, Authorization"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            "POST".parse().unwrap(),
+        );
+        headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
     response
 }
 
@@ -504,6 +533,7 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, mut req: Request) -> R
     let headers = req.headers().clone();
 
     match (method.as_str(), path.as_str()) {
+        ("POST", bumi_bridge::PATH) => bumi_bridge::read(&state, &headers).await,
         ("POST", "/private/bumi/v1/control") => bumi::forward(req, false).await,
         ("POST", "/private/bumi/v1/vision") => bumi::forward(req, true).await,
         ("GET", "/") | ("GET", "/dashboard") => crate::dashboard::serve_dashboard(),
@@ -635,6 +665,7 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, mut req: Request) -> R
                 return denied;
             }
             let mut resp = match (method.as_str(), path) {
+                ("GET" | "POST", bumi_bridge::ADMIN) => bumi_bridge::admin(&state, req).await,
                 ("GET", "/admin/status") => admin_status(&state),
                 ("GET", "/admin/history") => {
                     let offset = query.get("offset").and_then(|v| v.parse::<usize>().ok());
