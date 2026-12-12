@@ -1,4 +1,4 @@
-import type { Motion, RemoteSession, Snapshot, TeachAction } from "./bumi-control-types";
+import type { Motion, PostureAction, RemoteSession, Snapshot, TeachAction } from "./bumi-control-types";
 
 export function button(id: string) { return document.getElementById(id) as HTMLButtonElement; }
 export const remoteActions = ["dance", "wave", "handshake", "cheer"] as const;
@@ -492,3 +492,53 @@ export const commandLabels: Record<string, string> = {
 export const bleStatusLabels: Record<number, string> = {
   0: "未启动", 1: "准备", 2: "行走", 3: "全身行走", 26: "保护", 30: "失能",
 };
+
+export function bindControlButtons(
+  actionButtons: HTMLButtonElement[], queryButtons: HTMLButtonElement[], moveButtons: HTMLButtonElement[],
+  { sendPostureCommand, query, move, stop }: {
+    sendPostureCommand(action: PostureAction): void;
+    query(action: "battery" | "status"): void;
+    move(direction: string): void;
+    stop(): void;
+  },
+) {
+  button("walk-mode").addEventListener("click", () => sendPostureCommand("walk"));
+  button("run-mode").addEventListener("click", () => sendPostureCommand("run"));
+  for (const control of actionButtons) {
+    control.addEventListener("click", () => {
+      const action = control.dataset.command!;
+      if (action === "standUp" && !window.confirm("请确认 Bumi 已开机并正面朝上平躺，四肢自然放在腰部两侧、双腿伸直；地面平坦不打滑，脚底无异物，周围 3m × 3m 内没有杂物或行人。\n\n确定执行一键起身吗？")) return;
+      if (action === "standToFall" && !window.confirm("请确认 Bumi 当前处于站立姿态，地面平坦不打滑，周围没有杂物或行人。收纳完成后需要立即将机器人扶稳并坐于地面。\n\n确定执行一键收纳吗？")) return;
+      sendPostureCommand(action as PostureAction);
+    });
+  }
+  for (const control of queryButtons) {
+    control.addEventListener("click", () => {
+      const action = control.dataset.query as "battery" | "status";
+      query(action);
+    });
+  }
+  for (const control of moveButtons) {
+    const start = () => {
+      if (!control.disabled) move(control.dataset.move!);
+    };
+    control.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      control.setPointerCapture(event.pointerId);
+      start();
+    });
+    for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) control.addEventListener(event, stop);
+    control.addEventListener("keydown", event => {
+      if ((event.key === " " || event.key === "Enter") && !event.repeat) {
+        event.preventDefault();
+        start();
+      }
+    });
+    control.addEventListener("keyup", event => {
+      if (event.key === " " || event.key === "Enter") stop();
+    });
+    control.addEventListener("blur", stop);
+    control.addEventListener("contextmenu", event => event.preventDefault());
+  }
+}

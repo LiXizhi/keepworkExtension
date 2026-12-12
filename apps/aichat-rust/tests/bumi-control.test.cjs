@@ -98,6 +98,8 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   assert.ok(bluetooth.includes("sleep(Duration::from_secs(SCAN_WINDOW_SECONDS))"));
   const html = read("bumi-control.html");
   const renderer = read("src/bumi-control.ts");
+  const bindings = read("src/bumi-workspace.ts");
+  assert.match(renderer, /bindControlButtons\(actionButtons, queryButtons, moveButtons/);
   const classroomPage = read("bumi-classroom.html");
   assert.match(html, /名称以 NTX 开头/);
   assert.match(html, /frame-src 'none'/);
@@ -117,9 +119,9 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   assert.ok(html.includes('data-command="standUp" disabled'));
   assert.ok(html.includes('data-command="standToFall" disabled'));
   assert.match(html, /一键收纳/);
-  assert.match(renderer, /action === "standToFall" && !window\.confirm/);
+  assert.match(bindings, /action === "standToFall" && !window\.confirm/);
   assert.match(html, /3m × 3m/);
-  assert.match(renderer, /action === "standUp" && !window\.confirm/);
+  assert.match(bindings, /action === "standUp" && !window\.confirm/);
   for (const direction of ["forward", "backward", "left", "right"]) {
     assert.ok(html.includes(`data-move="${direction}"`));
   }
@@ -168,7 +170,7 @@ test("Bumi control is available from every desktop menu and packaged as a local 
   assert.match(bluetooth, /Request::Listen \{ enabled \}/);
   assert.match(bluetooth, /app\.emit_to\(super::LABEL, "bumi:message"/);
   assert.match(bluetooth, /size\.min\(1024\)/);
-  assert.match(renderer, /"pointerup", "pointercancel", "lostpointercapture"/);
+  assert.match(bindings, /"pointerup", "pointercancel", "lostpointercapture"/);
   assert.match(renderer, /window\.addEventListener\("blur"/);
   assert.match(renderer, /window\.addEventListener\("pagehide"/);
   assert.match(renderer, /action: "move", vx: 0, vyaw: 0/);

@@ -1,5 +1,5 @@
 import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
-import { arrowDirections, bindManualSpeed, bindManualStick, bindSectionShortcuts, bindStickHorizontal, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, renderConnectionPanel, stopRemoteGreeting, text } from "./bumi-workspace";
+import { arrowDirections, bindControlButtons, bindManualSpeed, bindManualStick, bindSectionShortcuts, bindStickHorizontal, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, renderConnectionPanel, stopRemoteGreeting, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision, ROBOT_CAMERA_ID } from "./bumi-vision";
@@ -1886,8 +1886,6 @@ button("listen-toggle").addEventListener("click", () => {
   const enabled = !bluetoothLog.active;
   void request({ operation: "listen", enabled }, enabled ? "蓝牙消息监听已开启。" : "蓝牙消息监听已停止。");
 });
-button("walk-mode").addEventListener("click", () => sendPostureCommand("walk"));
-button("run-mode").addEventListener("click", () => sendPostureCommand("run"));
 button("disconnect").addEventListener("click", () => {
   if (disconnecting) return;
   disconnecting = true;
@@ -1902,44 +1900,13 @@ button("disconnect").addEventListener("click", () => {
   };
   void disconnect();
 });
-for (const control of actionButtons) {
-  control.addEventListener("click", () => {
-    const action = control.dataset.command!;
-    if (action === "standUp" && !window.confirm("请确认 Bumi 已开机并正面朝上平躺，四肢自然放在腰部两侧、双腿伸直；地面平坦不打滑，脚底无异物，周围 3m × 3m 内没有杂物或行人。\n\n确定执行一键起身吗？")) return;
-    if (action === "standToFall" && !window.confirm("请确认 Bumi 当前处于站立姿态，地面平坦不打滑，周围没有杂物或行人。收纳完成后需要立即将机器人扶稳并坐于地面。\n\n确定执行一键收纳吗？")) return;
-    sendPostureCommand(action as PostureAction);
-  });
-}
-for (const control of queryButtons) {
-  control.addEventListener("click", () => {
-    const action = control.dataset.query as "battery" | "status";
-    void request({ operation: "send", command: { action } }, commandLabels[action]);
-  });
-}
-for (const control of moveButtons) {
-  const start = () => {
-    if (!control.disabled) setMotion(stick.step(control.dataset.move!));
-  };
-  const stop = () => { if (!motionRemote && (!remote || remote.automatic)) setMotion(zeroMotion()); };
-  control.addEventListener("pointerdown", event => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    control.setPointerCapture(event.pointerId);
-    start();
-  });
-  for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) control.addEventListener(event, stop);
-  control.addEventListener("keydown", event => {
-    if ((event.key === " " || event.key === "Enter") && !event.repeat) {
-      event.preventDefault();
-      start();
-    }
-  });
-  control.addEventListener("keyup", event => {
-    if (event.key === " " || event.key === "Enter") stop();
-  });
-  control.addEventListener("blur", stop);
-  control.addEventListener("contextmenu", event => event.preventDefault());
-}
+bindControlButtons(actionButtons, queryButtons, moveButtons, {
+  sendPostureCommand,
+  query: action => { void request({ operation: "send", command: { action } }, commandLabels[action]); },
+  move: direction => setMotion(stick.step(direction)),
+  stop: () => { if (!motionRemote && (!remote || remote.automatic)) setMotion(zeroMotion()); },
+});
+
 function stopAllInput(force = false, note = "已请求停止移动。", keepRemote?: RemoteSession, nativeStopped = false) {
   petRoutes?.cancel(note);
   routePreview.clear();

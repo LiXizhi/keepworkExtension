@@ -37,7 +37,7 @@ test("Desktop Pet visibility is independent of Client presentation and focus", (
   assert.match(presentation, /sync_pet_visibility\(&handle, &core\)/);
 
   const host = read("src-tauri/src/app/pet_host.rs");
-  const sync = host.slice(host.indexOf("fn sync_pet_visibility("), host.indexOf("// Windows visibility", host.indexOf("fn sync_pet_visibility(")));
+  const sync = host.slice(host.indexOf("fn sync_pet_visibility("), host.indexOf("pub(super) enum PetPresentation", host.indexOf("fn sync_pet_visibility(")));
   assert.match(sync, /core\.settings\(\)\.pet_visible/);
   assert.match(sync, /PetPresentation::NonActivating/);
   const ensure = host.slice(host.indexOf("pub fn ensure_pet_window("), host.indexOf("pub(super) fn sync_pet_visibility("));
@@ -83,7 +83,7 @@ test("A remote Back hide outlives leaving the chat and is undone by returning to
 
 test("Double Back toggles a collapsed pet and other remote keys restore it without changing its saved preference", () => {
   const host = read("src-tauri/src/app/pet_host.rs");
-  const sync = host.slice(host.indexOf("fn sync_pet_visibility("), host.indexOf("// Windows visibility", host.indexOf("fn sync_pet_visibility(")));
+  const sync = host.slice(host.indexOf("fn sync_pet_visibility("), host.indexOf("pub(super) enum PetPresentation", host.indexOf("fn sync_pet_visibility(")));
   assert.match(sync, /pet_visibility\.temporarily_hidden\(\)\s*\{\s*return;/);
   assert.match(sync, /!core\.settings\(\)\.pet_visible\s*\{\s*core\.pet_visibility\.present\(\);/);
 
