@@ -1982,6 +1982,31 @@ test("the Windows secondary BLE button still connects directly", async t => {
   assert.equal(ui.document.getElementById("wifi-panel").open, false);
 });
 
+test("Windows BLE displays native readings on connect and can refresh both manually", async t => {
+  const ui = await renderer(t, {
+    platform: "Win32",
+    initial: { connected: null, devices: [], wifiControlVersion: 1 },
+    scanDevices: [{ id: "only-bumi", name: "Bumi", rssi: -40 }],
+    connectSnapshot: { transport: "ble", connectionId: "ble-1", battery: 0, status: 2,
+      walkMode: true, locomotionMode: "walk", gaitConfirmed: true },
+    readBattery: () => 28, robotStatus: 1,
+  });
+  await click(ui, "connect-ble");
+  assert.equal(ui.document.getElementById("battery").textContent, "0%");
+  assert.equal(ui.document.getElementById("robot-status").textContent, "行走（2）");
+  assert.deepEqual(ui.actions, []);
+  for (const action of ["battery", "status"]) {
+    const control = ui.document.querySelectorAll("[data-query]").find(item => item.dataset.query === action);
+    assert.equal(control.disabled, false);
+    control.click();
+    await settle();
+  }
+  assert.deepEqual(ui.actions, ["battery", "status"]);
+  assert.equal(ui.document.getElementById("battery").textContent, "28%");
+  assert.equal(ui.document.getElementById("robot-status").textContent, "准备（1）");
+  assert.deepEqual(ui.moves, []);
+});
+
 test("the macOS panel primary button uses BLE even with Wi-Fi support", async t => {
   const ui = await renderer(t, {
     platform: "MacIntel",

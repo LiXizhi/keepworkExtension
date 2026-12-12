@@ -11,9 +11,86 @@ use windows::Devices::Bluetooth::{
 };
 use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationCollection};
 use windows::Foundation::{IPropertyValue, TypedEventHandler};
-use windows::Storage::Streams::DataReader;
+use windows::Storage::Streams::{ByteOrder, DataReader, DataWriter};
 
 const ADDRESS: &str = "System.Devices.Aep.DeviceAddress";
+const CCCD: GUID = GUID::from_u128(0x00002902_0000_1000_8000_00805f9b34fb);
+
+fn notification_update(flags: u16) -> Option<u16> {
+    (flags & 1 == 0).then_some(flags | 1)
+}
+
+#[test]
+fn duplicate_cccd_enables_only_missing_notify_bits() {
+    // NTXB after WinRT subscribes: handle 26 is off, handle 27 is on.
+    assert_eq!([0, 1].map(notification_update), [Some(1), None]);
+    assert_eq!([1, 0].map(notification_update), [None, Some(1)]);
+    assert_eq!([2, 3].map(notification_update), [Some(3), None]);
+}
+
+/// Some NTXB devices have two 0x2902 descriptors on the same RX characteristic.
+/// btleplug indexes descriptors by UUID, losing the distinct attribute handles.
+/// Prime the duplicate descriptors before btleplug takes exclusive service access.
+/// Its normal subscription still owns the ValueChanged handler for this connection.
+pub(super) async fn enable_duplicate_cccds(address: u64) -> Result<(), String> {
+    let link = ControlLink::open(address, super::SERVICE, super::NOTIFY).await?;
+    let result = link
+        .characteristic
+        .GetDescriptorsForUuidAsync(CCCD)
+        .map_err(gatt_error)?
+        .await
+        .map_err(gatt_error)?;
+    check_cccd_status(result.Status().map_err(gatt_error)?)?;
+    let descriptors = {
+        let list = result.Descriptors().map_err(gatt_error)?;
+        let count = list.Size().map_err(gatt_error)?;
+        if count < 2 || !link.properties()?.0 {
+            return Ok(());
+        }
+        (0..count)
+            .map(|i| list.GetAt(i))
+            .collect::<windows::core::Result<Vec<_>>>()
+            .map_err(gatt_error)?
+    };
+    link.write_cccd(Some(Subscription::Notify)).await?;
+    for descriptor in descriptors {
+        let result = descriptor
+            .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
+            .map_err(gatt_error)?
+            .await
+            .map_err(gatt_error)?;
+        check_cccd_status(result.Status().map_err(gatt_error)?)?;
+        let reader =
+            DataReader::FromBuffer(&result.Value().map_err(gatt_error)?).map_err(gatt_error)?;
+        reader
+            .SetByteOrder(ByteOrder::LittleEndian)
+            .map_err(gatt_error)?;
+        let bits = reader.ReadUInt16().map_err(gatt_error)?;
+        #[cfg(test)]
+        println!("CCCD {:?} before repair: {bits}", descriptor.AttributeHandle());
+        if let Some(update) = notification_update(bits) {
+            let writer = DataWriter::new().map_err(gatt_error)?;
+            writer
+                .SetByteOrder(ByteOrder::LittleEndian)
+                .map_err(gatt_error)?;
+            writer.WriteUInt16(update).map_err(gatt_error)?;
+            let write = descriptor
+                .WriteValueAsync(&writer.DetachBuffer().map_err(gatt_error)?)
+                .map_err(gatt_error)?;
+            let status = write.await.map_err(gatt_error)?;
+            check_cccd_status(status)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_cccd_status(status: GattCommunicationStatus) -> Result<(), String> {
+    if status == GattCommunicationStatus::Success {
+        Ok(())
+    } else {
+        Err(format!("无法启用 Bumi 蓝牙回包通知（{status:?}），请重新连接。"))
+    }
+}
 
 pub(super) const CLASSIC_ONLY: &str = "Windows 显示 Bumi 的经典蓝牙已连接，但未发现机器人控制所需的低功耗蓝牙（BLE）。请断开其他电脑或手机上的 Bumi 控制连接，再试一次。";
 
@@ -135,13 +212,16 @@ impl ControlLink {
                 last = format!("Windows 无法读取 Bumi 控制服务（{:?}）", services.Status());
                 continue;
             }
-            let list = services.Services().map_err(gatt_error)?;
-            let count = list.Size().map_err(gatt_error)?;
-            if count == 0 {
+            let found_services = {
+                let list = services.Services().map_err(gatt_error)?;
+                (0..list.Size().map_err(gatt_error)?)
+                    .filter_map(|i| list.GetAt(i).ok())
+                    .collect::<Vec<_>>()
+            };
+            if found_services.is_empty() {
                 last = format!("Windows 未返回 Bumi 控制服务（{mode:?}）");
             }
-            for index in 0..count {
-                let Ok(found) = list.GetAt(index) else { continue };
+            for found in found_services {
                 let result = match found
                     .GetCharacteristicsForUuidWithCacheModeAsync(guid(notify), mode)
                 {
@@ -186,7 +266,6 @@ impl ControlLink {
         data: &[u8],
     ) -> Result<(), String> {
         use windows::Devices::Bluetooth::GenericAttributeProfile::GattWriteOption;
-        use windows::Storage::Streams::DataWriter;
         let result = self
             ._service
             .GetCharacteristicsForUuidWithCacheModeAsync(guid(uuid), BluetoothCacheMode::Cached)
