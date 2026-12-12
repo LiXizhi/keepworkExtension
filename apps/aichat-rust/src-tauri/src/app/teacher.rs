@@ -6,26 +6,9 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, WebviewWindow};
 #[cfg(windows)]
 use {
-    crate::remote_voice::{
-        buttons::directions::{self, BumiLink},
-        teacher_keys as keys,
-    },
-    std::sync::OnceLock,
+    crate::remote_voice::{buttons::directions, teacher_keys as keys},
     std::time::Duration,
 };
-
-#[cfg(windows)]
-static STOPS: OnceLock<tokio::sync::mpsc::UnboundedSender<(BumiLink, u64)>> = OnceLock::new();
-
-#[cfg(windows)]
-pub(crate) fn dispatch_stop(link: BumiLink, revision: u64) {
-    if STOPS
-        .get()
-        .is_none_or(|sender| sender.send((link, revision)).is_err())
-    {
-        keys::stop_completed(revision, false);
-    }
-}
 
 #[cfg(windows)]
 fn status(app: &AppHandle, core: &AppCore) -> Value {
@@ -50,10 +33,9 @@ fn status(app: &AppHandle, core: &AppCore) -> Value {
 
 #[cfg(windows)]
 pub(super) fn install(app: &AppHandle) {
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    if STOPS.set(sender).is_err() {
+    let Some(mut receiver) = keys::take_stop_receiver() else {
         return;
-    }
+    };
     let stop_app = app.clone();
     tauri::async_runtime::spawn(async move {
         while let Some((link, revision)) = receiver.recv().await {

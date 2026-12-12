@@ -5,8 +5,6 @@ mod browser_surface;
 mod bumi_bridge;
 mod commands;
 mod teacher;
-#[cfg(windows)]
-pub(crate) use teacher::dispatch_stop;
 mod events;
 mod host_menu;
 mod launch;

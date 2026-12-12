@@ -346,7 +346,7 @@ pub(super) fn route_remote_back(
         use crate::remote_voice::{teacher_keys as keys, buttons::directions};
         if keys::menu_open() {
             directions::clear_teacher_controls();
-            keys::menu(app,None,vec![]);
+            keys::menu(None, vec![]);
             return Ok(PetBackDisposition::Handled);
         }
         if (collapsed || !enabled || core.pet_visibility.temporarily_hidden())

@@ -66,7 +66,6 @@ pub(super) fn present_robot_menu(
     let handle = app.clone();
     #[cfg(windows)]
     crate::remote_voice::teacher_keys::menu(
-        app,
         selection,
         actions
             .as_deref()

@@ -4,8 +4,9 @@ use super::buttons::directions::{self, BumiLink};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::SeqCst},
-    Mutex,
+    Mutex, OnceLock,
 };
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 const ACTIVE: u8 = 1;
 const PET_EDIT: u8 = 2;
@@ -52,7 +53,7 @@ pub(crate) fn capture_keys() -> bool {
 pub(crate) fn menu_open() -> bool {
     MENU_OPEN.load(SeqCst)
 }
-pub(crate) fn menu(_app: &tauri::AppHandle, index: Option<usize>, names: Vec<String>) {
+pub(crate) fn menu(index: Option<usize>, names: Vec<String>) {
     let mut menu = MENU.lock().unwrap();
     let index = index.filter(|_| drive_allowed());
     MENU_OPEN.store(index.is_some(), SeqCst);
@@ -100,10 +101,25 @@ pub(crate) fn stop_completed(revision: u64, ok: bool) {
 pub(crate) fn stop_ready() -> bool {
     COMPLETED.load(SeqCst) == stop_revision()
 }
+// Only the desktop host consumes these events. The standalone dictation
+// companion shares the input code without linking Tauri or the robot host.
+static STOPS: OnceLock<UnboundedSender<(BumiLink, u64)>> = OnceLock::new();
+
+pub(crate) fn take_stop_receiver() -> Option<UnboundedReceiver<(BumiLink, u64)>> {
+    let (sender, receiver) = unbounded_channel();
+    STOPS.set(sender).ok()?;
+    Some(receiver)
+}
+
 pub(crate) fn request_stop() -> bool {
     if let Some(link) = directions::live_bumi_link() {
         let revision = STOP.fetch_add(1, SeqCst) + 1;
-        crate::app::dispatch_stop(link, revision);
+        if STOPS
+            .get()
+            .is_none_or(|sender| sender.send((link, revision)).is_err())
+        {
+            stop_completed(revision, false);
+        }
         true
     } else {
         false
