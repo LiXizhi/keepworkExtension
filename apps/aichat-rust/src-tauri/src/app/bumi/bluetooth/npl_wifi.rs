@@ -1,4 +1,4 @@
-//! Local Web/WASM classrooms attach to the desktop's existing Wi-Fi connection.
+//! Web/WASM classrooms attach to the desktop's existing Wi-Fi connection.
 //! The loopback peer is Rust MCP. No robot address or pairing secret crosses into NPL.
 use super::*;
 use crate::app::{
@@ -167,6 +167,27 @@ impl Bluetooth {
     }
 }
 
+// Match the MCP classroom policy again before creating a desktop control lease.
+fn wifi_classroom(origin: &str) -> bool {
+    if matches!(
+        origin,
+        "http://127.0.0.1:8088" | "http://127.0.0.1:8090" | "https://keepwork.com"
+    ) {
+        return true;
+    }
+    origin
+        .strip_prefix("https://")
+        .and_then(|s| s.strip_suffix(".keepwork.com"))
+        .is_some_and(|sub| {
+            sub.split('.').all(|label| {
+                !label.is_empty()
+                    && label.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                    })
+            })
+        })
+}
+
 async fn dispatch(app: &AppHandle, link: &BumiLink, op: Operation) -> Result<Value, &'static str> {
     let control = app.state::<Arc<Control>>();
     let mut radio = control.bluetooth.try_lock().map_err(|_| BUSY)?;
@@ -180,10 +201,7 @@ async fn dispatch(app: &AppHandle, link: &BumiLink, op: Operation) -> Result<Val
     }
     let (origin, session) = match &op {
         Operation::Connect { origin } => {
-            if !matches!(
-                origin.as_str(),
-                "http://127.0.0.1:8090" | "http://127.0.0.1:8088"
-            ) {
+            if !wifi_classroom(origin) {
                 return Err("denied");
             }
             membership::require(app).map_err(|_| "membership")?;
@@ -383,6 +401,22 @@ mod tests {
                 json!({"cmd":"move","data":{"vx":vx,"vy":0.0,"vyaw":turn}})
             );
         }
+    }
+
+    #[test]
+    fn wifi_classroom_checks_scheme_and_domain_boundaries() {
+        assert!(wifi_classroom("http://127.0.0.1:8090"));
+        assert!(wifi_classroom("http://127.0.0.1:8088"));
+        assert!(wifi_classroom("https://emscripten.keepwork.com"));
+        assert!(wifi_classroom("https://keepwork.com"));
+        assert!(wifi_classroom("https://webparacraft.keepwork.com"));
+        assert!(wifi_classroom("https://a.b.keepwork.com"));
+        assert!(!wifi_classroom("https://notkeepwork.com"));
+        assert!(!wifi_classroom("https://keepwork.com.example.org"));
+        assert!(!wifi_classroom("https://a..keepwork.com"));
+        assert!(!wifi_classroom("http://127.0.0.1:8091"));
+        assert!(!wifi_classroom("http://emscripten.keepwork.com"));
+        assert!(!wifi_classroom("https://emscripten.keepwork.com:8443"));
     }
 
     #[test]

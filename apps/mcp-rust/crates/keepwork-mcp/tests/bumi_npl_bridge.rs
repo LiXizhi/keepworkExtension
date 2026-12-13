@@ -261,7 +261,7 @@ async fn reader_rejects_arbitrary_commands_and_invalid_device_names() {
 }
 
 #[tokio::test]
-async fn wifi_only_accepts_local_classrooms_and_honours_auth() {
+async fn wifi_accepts_local_and_hosted_classrooms_and_honours_auth() {
     let route = "/npl/webparacraft/local-api/bumi-wifi";
     let probe = |origin: &str| {
         request("POST", route)
@@ -270,8 +270,35 @@ async fn wifi_only_accepts_local_classrooms_and_honours_auth() {
     };
     let local = "http://127.0.0.1:8090";
     let (_home, app) = fixture(false);
-    for origin in [local, "http://127.0.0.1:8088"] {
+    let hosted = "https://emscripten.keepwork.com";
+    let preflight = |origin: &str| {
+        request("OPTIONS", route)
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "content-type,x-bumi-reading",
+            )
+            .header("Access-Control-Request-Private-Network", "true")
+    };
+    for origin in [
+        local,
+        "http://127.0.0.1:8088",
+        hosted,
+        "https://keepwork.com",
+        "https://webparacraft.keepwork.com",
+        "https://a.b.keepwork.com",
+    ] {
+        let (code, headers, _) = send(&app, preflight(origin), "").await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+        assert_eq!(headers["access-control-allow-private-network"], "true");
+        let allowed = headers[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap();
+        assert!(allowed.contains("X-Bumi-Reading") && allowed.contains("Content-Type"));
         let (code, headers, body) = send(&app, probe(origin), "").await;
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         if SUPPORTED {
             assert_eq!(code, StatusCode::OK);
@@ -280,22 +307,24 @@ async fn wifi_only_accepts_local_classrooms_and_honours_auth() {
             assert_eq!(code, StatusCode::NOT_IMPLEMENTED);
         }
     }
-    for origin in ["https://keepwork.com", "http://127.0.0.1:8091", "null"] {
+    for origin in [
+        "https://notkeepwork.com",
+        "https://a..keepwork.com",
+        "http://emscripten.keepwork.com",
+        "https://emscripten.keepwork.com:8443",
+        "https://emscripten.keepwork.com.example.org",
+        "http://127.0.0.1:8091",
+        "null",
+    ] {
+        assert_eq!(
+            send(&app, preflight(origin), "").await.0,
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(send(&app, probe(origin), "").await.0, StatusCode::FORBIDDEN);
     }
-    let cors = request("OPTIONS", route)
-        .header(header::ORIGIN, local)
-        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST");
-    let (code, headers, _) = send(&app, cors, "").await;
-    assert_eq!(code, StatusCode::NO_CONTENT);
-    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], local);
-    assert!(headers[header::ACCESS_CONTROL_ALLOW_HEADERS]
-        .to_str()
-        .unwrap()
-        .contains("X-Bumi-Reading"));
     if SUPPORTED {
         let invalid = request("POST", route)
-            .header(header::ORIGIN, local)
+            .header(header::ORIGIN, hosted)
             .header("X-Bumi-Reading", "wifi")
             .header(header::CONTENT_TYPE, "application/json");
         assert_eq!(
@@ -306,6 +335,10 @@ async fn wifi_only_accepts_local_classrooms_and_honours_auth() {
         );
     }
     let (_secure, secured) = fixture(true);
+    assert_eq!(
+        send(&secured, probe(hosted), "").await.0,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         send(&secured, probe(local), "").await.0,
         StatusCode::UNAUTHORIZED

@@ -68,7 +68,7 @@ bash apps/aichat-rust/scripts/bumi-edu-speak.sh /path/to/noetix_sdk_bumi '大家
 
 ### Bumi 机器人 Wi-Fi 课堂连接
 
-在「Bumi 机器人」中通过 Wi-Fi 连接小布米。本机 Web/WASM 课堂的「蓝牙」和「NPL 编程」默认选择 `bumi-mcp-npl-wifi-bridge`。点击「连接mcp wifi」后，课堂通过本机 MCP 的 `/npl/webparacraft/local-api/bumi-wifi` 复用桌面端连接，可直接使用电量和状态查询、摇杆、动作和 NPL 真机示例。每次只允许一个课堂连接。断开课堂会保留桌面端的真机连接。
+在「Bumi 机器人」中通过 Wi-Fi 连接小布米。支持本机 127.0.0.1 的 8088、8090 课堂，也支持 keepwork.com 及其所有子域名的 HTTPS 课堂（默认端口）。浏览器首次询问本地网络访问权限时，请允许该课堂站点访问。Web/WASM 课堂的「蓝牙」和「NPL 编程」默认选择 `bumi-mcp-npl-wifi-bridge`。点击「连接mcp wifi」后，课堂通过本机 MCP 的 `/npl/webparacraft/local-api/bumi-wifi` 复用桌面端连接，可直接使用电量和状态查询、摇杆、动作和 NPL 真机示例。每次只允许一个课堂连接。断开课堂会保留桌面端的真机连接。
 
 连接本身不会触发课堂动作。运行移动示例前，请确认真机站稳并留出活动空间。课堂中的「停车」仅停止课堂发起的移动，关节保持供电。蓝牙桥接菜单只管理下方的蓝牙读取服务。
 

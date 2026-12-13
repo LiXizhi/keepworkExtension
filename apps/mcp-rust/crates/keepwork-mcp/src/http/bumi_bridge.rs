@@ -206,19 +206,12 @@ impl Query {
 
 pub(super) const WIFI: &str = "/npl/webparacraft/local-api/bumi-wifi";
 
-pub(super) fn local_classroom(headers: &HeaderMap) -> bool {
-    matches!(
-        single(headers, "origin"),
-        Some("http://127.0.0.1:8088" | "http://127.0.0.1:8090")
-    )
-}
-
 // Wi-Fi is a separate control surface. Never forward a device IP, arbitrary
 // desktop operation, credentials or a browser-selected host/port.
 pub(super) async fn wifi(state: &AppState, req: Request) -> Response {
     let headers = req.headers();
     if !local_host(headers, state.port)
-        || !local_classroom(headers)
+        || !classroom(headers)
         || req.uri().query().is_some()
         || headers.contains_key("x-bumi-device")
     {

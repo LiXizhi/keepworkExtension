@@ -292,8 +292,7 @@ pub async fn cors_layer(req: Request, next: Next) -> Response {
     let wifi = path == bumi_bridge::WIFI;
     let reader = wifi || path == bumi_bridge::PATH;
     if reader
-        && ((wifi && !bumi_bridge::local_classroom(req.headers()))
-            || !bumi_bridge::classroom(req.headers())
+        && (!bumi_bridge::classroom(req.headers())
             || (req.method() == Method::OPTIONS
                 && req
                     .headers()
