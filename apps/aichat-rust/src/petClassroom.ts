@@ -7,6 +7,7 @@ export interface TeacherKeys {
   canDrive: boolean;
   robotStatus?: number | null;
   gaitConfirmed?: boolean;
+  gesturePending?: boolean;
   warning: boolean;
   direction?: "up" | "down" | "left" | "right";
   menuIndex: number | null;
@@ -30,6 +31,7 @@ interface Lesson {
 
 function gaitLabel(keys: TeacherKeys) {
   if (keys.warning) return "核对停步";
+  if (keys.gesturePending && [1, 2, 3].includes(keys.robotStatus ?? -1)) return "恢复中";
   switch (keys.robotStatus) {
     case 0: return "未起身";
     case 1: return "已起身";

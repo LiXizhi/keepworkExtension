@@ -352,6 +352,13 @@ test("visible Bumi shows live gait and the action menu without taking chat focus
   pet.publish({ teacherKeys: { ...keys, robotStatus: 2, gaitConfirmed: false } });
   assert.equal(pet.element("teacher-gait").textContent, "行走未就绪");
   assert.equal(badge.dataset.ready, "false");
+  for (const robotStatus of [2, 1, 3]) {
+    pet.publish({ teacherKeys: { ...keys, robotStatus, gesturePending: true } });
+    assert.equal(pet.element("teacher-gait").textContent, "恢复中");
+    assert.equal(badge.dataset.ready, "false");
+  }
+  pet.publish({ teacherKeys: { ...keys, robotStatus: 26, gesturePending: true } });
+  assert.equal(pet.element("teacher-gait").textContent, "保护中");
   for (const [robotStatus, label] of [[2, "行走"], [3, "全身行走"]]) {
     pet.publish({ teacherKeys: { ...keys, robotStatus, gaitConfirmed: true, canDrive: true } });
     assert.equal(menu.hidden, true);

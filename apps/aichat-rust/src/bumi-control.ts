@@ -555,10 +555,10 @@ function handleSceneTask(phrase: string, session?: RemoteSession, voiceId?: numb
 const pulseSettings = createPulseSettings();
 const conversationMotion = bindConversationMotion(preferWifi, receiveNativeMotion, next => {
   if (leaving || disconnecting || snapshot.connectionId !== next.connectionId || motionFailed) return;
-  const { status, gaitConfirmed, locomotionMode, walkMode } = next;
-  acceptSnapshot({ ...snapshot, status, gaitConfirmed, locomotionMode, walkMode });
+  acceptSnapshot({ ...snapshot, status: next.status, gaitConfirmed: next.gaitConfirmed,
+    locomotionMode: next.locomotionMode, walkMode: next.walkMode });
   render();
-});
+}, ticket => void sendPostureCommand("wave", undefined, ticket));
 const postureMonitor = createPostureMonitor();
 
 function acceptSnapshot(next: Snapshot) {
@@ -581,7 +581,7 @@ function acceptSnapshot(next: Snapshot) {
   }
 }
 
-function moving() { return snapshot.moving || !!remote?.nativeMoving || !isZero(desiredMotion) || stick.active || !!heldLeg || !!stoppingLeg; }
+function moving(ignoreNativeSample = false) { return snapshot.moving || (!ignoreNativeSample && !!remote?.nativeMoving) || !isZero(desiredMotion) || stick.active || !!heldLeg || !!stoppingLeg; }
 function teaching() { return snapshot.teachRecording === true; }
 function clearTeachTimer() {
   window.clearInterval(teachTimer);
@@ -1496,7 +1496,7 @@ button("remote-diagnose").addEventListener("click", () => {
 });
 button("remote-toggle").addEventListener("click", () => void startRemote(true));
 
-async function request(request: Request, success = "", activity = "", confirmingGait?: LocomotionMode) {
+async function request(request: Request, success = "", activity = "", confirmingGait?: LocomotionMode, menuTicket?: number) {
   if (pending || (disconnecting && request.operation !== "disconnect")) return;
   const link = snapshot.connectionId;
   if (request.operation === "send" && request.command.action === "battery") batteryRefresh.queried();
@@ -1506,7 +1506,7 @@ async function request(request: Request, success = "", activity = "", confirming
   render();
   try {
     if (request.operation === "listen" && request.enabled) await bluetoothLog.register();
-    acceptSnapshot(await invoke<Snapshot>("bumi_control", { request }));
+    acceptSnapshot(await invoke<Snapshot>("bumi_control", menuTicket ? { request, menuTicket } : { request }));
     if (confirmingGait && link && snapshot.connectionId === link && requestedMode(snapshot) === confirmingGait &&
         snapshot.gaitConfirmed === false && snapshot.status === 1) {
       // Some firmware reports Ready while the requested gait is taking effect.
@@ -1609,8 +1609,10 @@ async function settledHandshake(session?: RemoteSession, voiceId?: number) {
   }
 }
 
-async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSession) {
-  if (pending || disconnecting || moving() || motionFailed || teaching() || namingTeach || !snapshot.connected) return;
+async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSession, menuTicket?: number) {
+  // A native ticket follows a confirmed stop. Late samples of the old capture must not veto it.
+  const nativeWave = !!menuTicket && !!remote?.nativeMotion && remote.connectionId === snapshot.connectionId;
+  if (pending || disconnecting || moving(nativeWave) || motionFailed || teaching() || namingTeach || !snapshot.connected) return;
   if (postureMonitor.action() || (action === "run" && snapshot.locomotionMode === undefined)) return;
   const gait = action === "walk" || action === "run" ? action : null;
   const session = fromRemote ?? (gait && remote?.automatic && remote.held === "" && !remote.blocked && drivingHere(remote) ? remote : null);
@@ -1619,21 +1621,18 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
   if (session) {
     if (!drivingHere(session) || (session.held !== "" && !(fromRemote && session.held === "ok")) || session.blocked) return;
     session.gaitReady = false;
-  } else if (remote?.automatic && gait) {
-    if (remote.held) return;
-    // A delayed WebView sample cannot authorize a remote command. Release its
-    // native owner before handling the operator's independent screen action.
+  } else if ((remote?.automatic && gait) || (remote && menuTicket)) {
+    if (remote.held && !nativeWave) return;
     pending = true;
-    const released = await endRemote("正在切换步态，等待遥控会话释放。", true);
+    const released = await endRemote("正在等待遥控会话释放。", true);
     pending = false;
-    if (!released || leaving || disconnecting || !snapshot.connected || snapshot.connectionId !== link) {
-      if (!released) gaitError = "未能确认原遥控会话已释放，本次未发送步态指令。";
+    if (!released || leaving || disconnecting || moving() || motionFailed || !snapshot.connected || snapshot.connectionId !== link) {
+      if (!released) gaitError = "未能确认原遥控会话已释放，本次未发送指令。";
       render();
       return;
     }
   } else if (remote) endRemote("步态或姿态已切换，请重新开启遥控。");
   vision.resetTracking();
-  // A failed write can leave the robot's gait unknown. Require a fresh selection.
   snapshot.walkMode = false;
   if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
   if (action === "standUp" || action === "standToFall") {
@@ -1641,7 +1640,8 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
     if (confirmed && snapshot.connectionId === link) void tryAutomaticRemote();
     return confirmed;
   }
-  await request({ operation: "send", command: { action }, ...(gait && link ? { connectionId: link } : {}) }, commandLabels[action]);
+  await request({ operation: "send", command: { action }, ...((gait || menuTicket) && link ? { connectionId: link } : {}) }, commandLabels[action], "", undefined, menuTicket);
+  if (menuTicket && snapshot.connectionId === link) void tryAutomaticRemote();
   if (!gait) return !error;
   if (error && snapshot.connectionId === link) { gaitError = `步态指令失败。${error}`; render(); }
   if (snapshot.remoteAutoRoute !== true || error || !snapshot.connected || snapshot.connectionId !== link ||

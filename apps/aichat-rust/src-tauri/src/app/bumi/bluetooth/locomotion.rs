@@ -1,4 +1,7 @@
 use super::{Command, LocomotionMode, CLOSED, PERMISSION};
+use std::time::Instant;
+#[cfg(any(windows, test))]
+use std::time::Duration;
 use tokio::sync::watch;
 
 pub(super) fn check_teach_recording(recording: bool, command: &Command) -> Result<(), &'static str> {
@@ -136,36 +139,34 @@ impl super::Connection {
     }
 
     #[cfg(any(windows, test))]
-    pub(super) async fn send_menu_command(
+    pub(super) async fn check_menu_status(
         &mut self,
-        command: Command,
         lifetime: &mut watch::Receiver<()>,
         monitor: Option<&super::AppHandle>,
         verify: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
-        use tokio::time::{sleep, Duration};
-        // The console writes an isolated wave. Keep the menu's fresh posture
-        // check, but separate it from the wave instead of writing back-to-back.
-        let wave = matches!(command, Command::Wave);
-        {
-            let preflight = async {
-                self.read_gait_status(lifetime, monitor, false, &verify).await?;
-                if self.status == Some(0) { return Err("小布米还没起身，请先起身。".to_owned()); }
-                ensure_ready_for_posture(self.status)?;
-                if wave {
-                    sleep(Duration::from_millis(250)).await;
-                }
-                Ok::<(), String>(())
-            };
-            tokio::pin!(preflight);
-            loop {
-                tokio::select! {
-                    result = &mut preflight => { result?; break; }
-                    _ = sleep(Duration::from_millis(20)) => verify()?,
-                }
+        let preflight = async {
+            self.read_gait_status(lifetime, monitor, false, &verify).await?;
+            if self.status == Some(0) { return Err("小布米还没起身，请先起身。".to_owned()); }
+            ensure_ready_for_posture(self.status)
+        };
+        tokio::pin!(preflight);
+        loop {
+            tokio::select! {
+                result = &mut preflight => return result,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => verify()?,
             }
         }
-        self.send_operator_command(command, lifetime, monitor, None, verify).await
+    }
+
+    pub(super) fn finish_drive(&mut self) {
+        // A menu sends zero even if already stationary. Only the first
+        // successful zero after actual drive input starts the settling time.
+        if self.moving {
+            self.last_walk_end = Some(Instant::now());
+        }
+        self.moving = false;
+        self.motion_owner = None;
     }
 
     pub(super) fn invalidate_gesture(&mut self, command: &Command) {
@@ -187,6 +188,7 @@ impl super::Connection {
         if self.pending_gesture.is_some() && !self.teach_recording && !self.moving {
             if observed.is_some() {
                 self.locomotion_mode = observed;
+                self.last_walk_end = Some(Instant::now());
                 self.pending_gesture = None;
             } else if matches!(status, 0 | 26 | 30) {
                 self.pending_gesture = None;
@@ -196,8 +198,21 @@ impl super::Connection {
     }
 }
 
+// Same settling allowance as the console handshake. Time spent choosing
+// the menu entry counts. Never hold the transport lock during the wait.
+#[cfg(any(windows, test))]
+fn settle_remaining(end: Option<Instant>, now: Instant) -> Duration {
+    end.map_or(Duration::ZERO, |end| Duration::from_millis(700)
+        .saturating_sub(now.saturating_duration_since(end)))
+}
+
 #[cfg(windows)]
 impl super::Bluetooth {
+    pub(in crate::app::bumi) fn wave_settle_remaining(&self, link: &super::BumiLink) -> Result<Duration, String> {
+        self.check_menu_owner(link)?;
+        Ok(settle_remaining(self.connection.as_ref().and_then(|c| c.last_walk_end), Instant::now()))
+    }
+
     pub(in crate::app::bumi) fn mark_gesture(&mut self) -> Option<std::time::Instant> {
         let connection = self.connection.as_mut()?;
         connection.pending_gesture = Some(std::time::Instant::now());
@@ -236,5 +251,18 @@ impl super::Bluetooth {
             }
         }
         current().then_some(c.pending_gesture.is_none())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_wait_for_the_remaining_part_of_a_recent_walk() {
+        let now = Instant::now();
+        assert_eq!(settle_remaining(None, now), Duration::ZERO);
+        assert_eq!(settle_remaining(Some(now), now + Duration::from_millis(520)), Duration::from_millis(180));
+        assert_eq!(settle_remaining(Some(now), now + Duration::from_secs(1)), Duration::ZERO);
     }
 }

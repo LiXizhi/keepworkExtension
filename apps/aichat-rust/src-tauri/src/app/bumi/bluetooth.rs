@@ -98,6 +98,7 @@ struct Connection {
     cancel_link_monitor: watch::Sender<()>,
     transport: LinkTransport,
     last_motion_write: Option<Instant>,
+    last_walk_end: Option<Instant>,
     drive_estimate: Arc<std::sync::Mutex<super::command_pose::DriveEstimate>>,
     battery: Option<u8>,
     status: Option<i8>,
@@ -833,6 +834,7 @@ impl Bluetooth {
             cancel_link_monitor,
             transport: LinkTransport::Wifi { tcp },
             last_motion_write: None,
+            last_walk_end: None,
             drive_estimate: Default::default(),
             battery: None,
             status: None,
@@ -1056,12 +1058,23 @@ impl Bluetooth {
     }
 
     #[cfg(windows)]
-    pub(super) fn teacher_gait(&self, latest: Option<i8>) -> (Option<i8>, bool) {
-        let Some(c) = self.connection.as_ref() else { return (None, false) };
+    pub(super) fn teacher_gait(&self, latest: Option<i8>) -> (Option<i8>, bool, bool) {
+        let Some(c) = self.connection.as_ref() else { return (None, false, false) };
         let status = latest.or(c.status);
         let ready = c.gait_confirmed && status == c.status && !c.teach_recording
             && !c.link_lost.load(Ordering::Acquire);
-        (status, ready)
+        let recovering = c.pending_gesture.is_some_and(|stamp| stamp.elapsed() < Duration::from_secs(12));
+        (status, ready, recovering)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn check_menu_owner(&self, link: &BumiLink) -> Result<(), String> {
+        if !self.owned_by(&link.window) { return Err(CLOSED.into()); }
+        let connection = self.connection.as_ref().filter(|c| c.id == link.id).ok_or(DISCONNECTED)?;
+        if connection.moving || connection.teach_recording {
+            return Err("请先停止移动或结束示教录制。".into());
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -1069,18 +1082,19 @@ impl Bluetooth {
         &mut self,
         app: &AppHandle,
         link: &BumiLink,
-        command: Command,
+        command: Option<Command>,
         verify: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
-        if !self.owned_by(&link.window) { return Err(CLOSED.into()); }
-        let connection = self.connection.as_mut().filter(|c| c.id == link.id).ok_or(DISCONNECTED)?;
-        if connection.moving || connection.teach_recording {
-            return Err("请先停止移动或结束示教录制。".into());
-        }
+        self.check_menu_owner(link)?;
+        let connection = self.connection.as_mut().ok_or(DISCONNECTED)?;
         let mut lifetime = link.window.clone();
         let monitor = (self.listener.as_ref().is_some_and(|l| l.active.load(Ordering::Relaxed))
             || self.wifi_monitor.load(Ordering::Relaxed)).then_some(app);
-        connection.send_menu_command(command, &mut lifetime, monitor, verify).await
+        connection.check_menu_status(&mut lifetime, monitor, &verify).await?;
+        if let Some(command) = command {
+            connection.send_operator_command(command, &mut lifetime, monitor, None, verify).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn stop_for_menu(
@@ -1547,6 +1561,7 @@ async fn connect(
                         write_type,
                     },
                     last_motion_write: None,
+                    last_walk_end: None,
                     drive_estimate: Default::default(),
                     battery: None,
                     status: None,
@@ -1732,8 +1747,7 @@ impl Connection {
         if self.moving && motion_active.is_none() {
             self.write_command(&Command::STOP, lifetime, monitor)
                 .await?;
-            self.moving = false;
-            self.motion_owner = None;
+            self.finish_drive();
         }
         self.invalidate_gesture(&command);
         let selected = prepare_locomotion_mode(&mut self.locomotion_mode, &command)?;
@@ -1811,8 +1825,7 @@ impl Connection {
             _ => {}
         }
         if motion_active == Some(false) {
-            self.moving = false;
-            self.motion_owner = None;
+            self.finish_drive();
         }
 
         if let Some(notifications) = &mut ble_notifications {

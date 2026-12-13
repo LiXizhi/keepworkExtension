@@ -116,7 +116,7 @@ static CONNECTION: Mutex<()> = Mutex::new(());
 static DIRECTION: AtomicU8 = AtomicU8::new(0);
 static ROBOT: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
-static GAIT: Mutex<(Option<i8>, bool)> = Mutex::new((None, false));
+static GAIT: Mutex<(Option<i8>, bool, bool)> = Mutex::new((None, false, false));
 static STOP_LISTENER: AtomicBool = AtomicBool::new(false);
 
 fn interactive(flags: u8) -> bool {
@@ -230,7 +230,7 @@ pub(crate) fn direction(key: Option<&str>) {
 }
 pub(crate) fn snapshot() -> Value {
     let robot = ROBOT.load(SeqCst);
-    let (status, gait_confirmed) = *GAIT.lock().unwrap();
+    let (status, gait_confirmed, recovering) = *GAIT.lock().unwrap();
     let menu = MENU.lock().unwrap();
     let warning = robot
         && (!STOP_LISTENER.load(SeqCst)
@@ -244,7 +244,7 @@ pub(crate) fn snapshot() -> Value {
     };
     let flags = FLAGS.load(SeqCst);
     json!({"active":is_active(),"capturing":interactive(flags) && flags & GUARD_OFF == 0,"robot":robot,"canDrive":can_drive,"warning":warning,
-        "robotStatus":status,"gaitConfirmed":gait_confirmed,
+        "robotStatus":status,"gaitConfirmed":gait_confirmed,"gesturePending":recovering,
         "direction":arrow,"quickMenu":true,"menuIndex":menu.0,"teachActions":menu.1.iter().map(|a| &a.name).collect::<Vec<_>>()})
 }
 pub(crate) fn stop_revision() -> u64 {
@@ -297,7 +297,7 @@ pub(crate) fn link_changed(link: &BumiLink) {
         return;
     }
     READY.store(false, SeqCst);
-    *GAIT.lock().unwrap() = (None, false);
+    *GAIT.lock().unwrap() = (None, false, false);
     menu(None, vec![]);
     ROBOT.store(true, SeqCst);
     let revision = STOP.fetch_add(1, SeqCst) + 1;
@@ -311,11 +311,11 @@ pub(crate) fn link_changed(link: &BumiLink) {
 pub(crate) fn robot_visible(visible: bool) {
     transition(ROBOT_VISIBLE, if visible { ROBOT_VISIBLE } else { 0 });
 }
-pub(crate) fn update_robot(connected: bool, remote: bool, gait: Option<(Option<i8>, bool)>) {
+pub(crate) fn update_robot(connected: bool, remote: bool, gait: Option<(Option<i8>, bool, bool)>) {
     let _guard = CONNECTION.lock().unwrap();
     if !connected && directions::live_bumi_link().is_none() && ROBOT.swap(false, SeqCst) {
         READY.store(false, SeqCst);
-        *GAIT.lock().unwrap() = (None, false);
+        *GAIT.lock().unwrap() = (None, false, false);
         STOP_LISTENER.store(false, SeqCst);
         let _ = super::native_input::robot_listener(false);
         direction(None);

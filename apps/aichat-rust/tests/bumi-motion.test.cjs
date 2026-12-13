@@ -1488,11 +1488,11 @@ for (const source of ["action library", "pet menu"]) {
       report("stop", 9);
       report("written", 9);
       sample(["ok"]);
-      sample([]);
       await settle();
       assert.deepEqual(ui.commandRequests, [], "the native confirmation must not also run the old OK action");
       report("menu-wave", 9, 21);
       report("menu-wave", 9, 21);
+      sample([]);
     } else {
       const wave = ui.document.querySelectorAll("[data-command]").find(item => item.dataset.command === "wave");
       assert.equal(wave.disabled, false);
@@ -1515,8 +1515,49 @@ for (const source of ["action library", "pet menu"]) {
     assert.equal(ui.captures.length, 2);
     assert.notEqual(ui.captures[1].captureId, original.captureId);
     assert.equal(ui.captures[1].background, true);
+    assert.equal(ui.forward.disabled, true, "a previous status 2 must not authorize movement after waving");
+    report("stop", 10);
+    report("written", 10);
+    await settle();
+    assert.equal(ui.forward.disabled, true, "a stop alone does not establish a gait");
+    Object.assign(ui.robotSnapshot, { status: 2, locomotionMode: "walk", walkMode: true, gaitConfirmed: true });
+    report("gait", 10);
+    await settle();
+    assert.equal(ui.forward.disabled, false, "a fresh gait after OK restores control without selecting a mode");
+    assert.equal(ui.document.getElementById("movement-title").textContent, "普通行走");
+    assert.deepEqual(ui.actions, ["wave"]);
     assert.deepEqual(ui.moves, []);
     assert.deepEqual(ui.guidanceRequests, []);
+  });
+}
+
+for (const delayed of [false, true]) {
+  test("Windows first menu wave after walking ignores a stale native " + (delayed ? "motion sample" : "held key"), async t => {
+    const { ui, report } = await windowsWaveConsole(t, true);
+    const [old] = ui.captures;
+    pushClassroomKeys(old, ["up"], "forward");
+    report("stop", 10);
+    report("written", 10);
+    if (delayed) pushClassroomKeys(old, ["up"], "forward");
+    report("menu-wave", 10, 31);
+    await settle();
+    assert.deepEqual(ui.actions, ["wave"], "a renderer cache cannot override the native stop and menu confirmation");
+    assert.deepEqual(ui.captureStops, [old.captureId]);
+    assert.equal(ui.captures.length, 2, "rearm immediately, without a one-second retry timer");
+    pushClassroomKeys(old, [], null, null, true);
+    Object.assign(ui.robotSnapshot, { status: 2, locomotionMode: "walk", walkMode: true, gaitConfirmed: true });
+    report("gait", 10);
+    await settle();
+    assert.equal(ui.forward.disabled, false);
+    const next = ui.captures[1];
+    pushClassroomKeys(next);
+    report("stop", 11);
+    report("written", 11);
+    report("menu-wave", 11, 32);
+    await settle();
+    assert.deepEqual(ui.actions, ["wave", "wave"]);
+    assert.deepEqual(ui.menuTickets, [31, 32]);
+    assert.deepEqual(ui.moves, []);
   });
 }
 

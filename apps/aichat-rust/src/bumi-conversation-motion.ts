@@ -8,7 +8,7 @@ function label(level: number) {
 }
 
 export function bindConversationMotion(windows: boolean, report: (kind: string, note?: string) => void,
-  syncGait: (next: Snapshot) => void) {
+  syncGait: (next: Snapshot) => void, menuWave: (ticket: number) => void) {
   const slider = document.getElementById("conversation-motion") as HTMLInputElement;
   const output = document.getElementById("conversation-motion-value")!;
   const status = document.getElementById("conversation-motion-status")!;
@@ -17,7 +17,7 @@ export function bindConversationMotion(windows: boolean, report: (kind: string, 
   let writing = false, subscribed = false, ready = false, busy = false;
   let kind = "", error = "";
   slider.disabled = true;
-  let teacherRevision = 0, generation = 0;
+  let teacherRevision = 0, generation = 0, lastWave = 0;
   async function readGait(id: string, expected: number) {
     try {
       // Read the native snapshot. Do not send a second command to the robot.
@@ -30,9 +30,18 @@ export function bindConversationMotion(windows: boolean, report: (kind: string, 
       }
     }
   }
-  if (windows) void listen<{ connectionId: string; revision: number; kind: string; note: string }>(
+  if (windows) void listen<{ connectionId: string; revision: number; kind: string; note: string; ticket?: number }>(
     "bumi:teacher-control", ({ payload }) => {
       if (!link || link !== payload.connectionId || payload.revision < teacherRevision) return;
+      if (payload.kind === "menu-wave") {
+        const ticket = payload.ticket;
+        if (ticket === undefined || !Number.isSafeInteger(ticket) || ticket <= lastWave) return;
+        lastWave = ticket;
+        teacherRevision = payload.revision;
+        generation++;
+        menuWave(ticket);
+        return;
+      }
       teacherRevision = payload.revision;
       generation++;
       if (payload.kind !== "gait") report(payload.kind, payload.note);

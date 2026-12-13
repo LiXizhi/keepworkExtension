@@ -151,6 +151,8 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
         let mut steps = steps;
         let gestures = initial == [2];
         if gestures {
+            // Forward -> release -> menu zero -> one wave on the first selection.
+            steps.extend([("move", None), ("move", None), ("move", None), ("get_status", Some(2))]);
             // Console wave, then a menu wave that is cancelled before writing.
             steps.extend([("motion", None), ("get_status", Some(2))]);
             for code in [2, 3, 0] {
@@ -161,7 +163,7 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut console_wave = None;
-            let mut last_status = None;
+            let mut first_move = true;
             for (command, status) in steps {
                 let frame = read_tcp_frame(&mut socket).await.unwrap();
                 let request: Value = serde_json::from_slice(&frame.payload).unwrap();
@@ -170,19 +172,18 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
                     assert_eq!(request["data"]["motion_id"], "wave_hand");
                     if let Some(ref expected) = console_wave {
                         assert_eq!(&request, expected);
-                        assert!(tokio::time::Instant::now().duration_since(last_status.unwrap())
-                            >= Duration::from_millis(200));
                     } else {
                         console_wave = Some(request.clone());
                     }
                 }
                 if command == "move" {
                     for axis in ["vx", "vy", "vyaw"] {
-                        assert_eq!(request["data"][axis].as_f64(), Some(0.0));
+                        let value = request["data"][axis].as_f64().unwrap();
+                        if first_move && axis == "vx" { assert!(value > 0.0); } else { assert_eq!(value, 0.0); }
                     }
+                    first_move = false;
                 }
                 if let Some(status) = status {
-                    last_status = Some(tokio::time::Instant::now());
                     let (packet, _) =
                         encode_tcp_json(&json!({"cmd": "status", "data": {"status": status}}))
                             .unwrap();
@@ -219,6 +220,7 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
             cancel_link_monitor: watch::Sender::new(()),
             transport: LinkTransport::Wifi { tcp },
             last_motion_write: None,
+            last_walk_end: None,
             drive_estimate: Default::default(),
             battery: None,
             status: None,
@@ -243,15 +245,20 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
         );
         assert!(!connection.moving);
         if gestures {
+            connection.send(Command::Move { vx: 64, vy: 0, vyaw: 0 }, &mut lifetime, None, Some(1)).await.unwrap();
+            connection.send(Command::STOP, &mut lifetime, None, None).await.unwrap();
+            let stopped = connection.last_walk_end.unwrap();
+            connection.send(Command::STOP, &mut lifetime, None, None).await.unwrap();
+            assert_eq!(connection.last_walk_end, Some(stopped));
+            connection.check_menu_status(&mut lifetime, None, || Ok(())).await.unwrap();
             let button: Command = serde_json::from_value(json!({"action":"wave"})).unwrap();
             connection.send_operator_command(button, &mut lifetime, None, None, || Ok(())).await.unwrap();
-            let start = tokio::time::Instant::now();
-            let cancelled = connection.send_menu_command(Command::Wave, &mut lifetime, None, || {
-                if start.elapsed() >= Duration::from_millis(40) { Err("stop".into()) } else { Ok(()) }
-            }).await;
+            connection.check_menu_status(&mut lifetime, None, || Ok(())).await.unwrap();
+            let cancelled = connection.send_operator_command(Command::Wave, &mut lifetime, None, None, || Err("stop".into())).await;
             assert_eq!(cancelled, Err("stop".to_owned()));
             for mode in [Some(LocomotionMode::Walk), Some(LocomotionMode::Run), None] {
-                connection.send_menu_command(Command::Wave, &mut lifetime, None, || Ok(())).await.unwrap();
+                connection.check_menu_status(&mut lifetime, None, || Ok(())).await.unwrap();
+                connection.send_operator_command(Command::Wave, &mut lifetime, None, None, || Ok(())).await.unwrap();
                 connection.pending_gesture = Some(std::time::Instant::now());
                 connection.send(Command::STOP, &mut lifetime, None, None).await.unwrap();
                 // The stale pre-wave status and the zero write cannot authorize movement.
