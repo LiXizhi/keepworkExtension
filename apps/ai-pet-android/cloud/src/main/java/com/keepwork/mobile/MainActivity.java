@@ -191,7 +191,7 @@ public final class MainActivity extends Activity {
         chatPage.addView(chat);
         chat.setVisibility(View.INVISIBLE);
         chatLoading = new ProgressBar(this);
-        chatLoading.setContentDescription("正在连接聊天");
+        chatLoading.setContentDescription("正在连接" + BuildConfig.BRAND_DISPLAY_NAME);
         chatPage.addView(chatLoading, new FrameLayout.LayoutParams(dp(this, 32), dp(this, 32), Gravity.CENTER));
         WebSettings settings = chat.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -204,7 +204,7 @@ public final class MainActivity extends Activity {
         chatError.setGravity(Gravity.CENTER);
         chatError.setBackgroundColor(PAPER);
         pad(chatError, 24, 16);
-        chatError.addView(text(this, "暂时无法连接聊天", 21, INK, true));
+        chatError.addView(text(this, "暂时无法连接" + BuildConfig.BRAND_DISPLAY_NAME, 21, INK, true));
         TextView hint = text(this, "检查网络后可以重新连接。", 15, MUTED, false);
         pad(hint, 0, 12);
         chatError.addView(hint);

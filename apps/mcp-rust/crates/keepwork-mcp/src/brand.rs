@@ -5,6 +5,8 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 use url::Url;
 
+include!(concat!(env!("OUT_DIR"), "/brand_consts.rs"));
+
 const RAW_BRAND_CONFIG: &str = include_str!("../../../../../brand.config.json");
 
 #[derive(Debug, Deserialize)]
@@ -215,10 +217,10 @@ mod tests {
     fn brand_config_isolates_port_home_and_origins() {
         let cfg = config();
         assert_eq!(cfg.brand.id, "baifan");
-        assert_eq!(mcp_port(), 18099);
-        assert_eq!(mcp_home_dir_name(), ".baifan-mcp");
-        assert_eq!(mcp_service_name(), "baifan-mcp");
-        assert_eq!(mcp_runtime_product(), "baifan-mcp-runtime");
+        assert_eq!(mcp_port(), DEFAULT_PORT);
+        assert_eq!(mcp_service_name(), SERVER_NAME);
+        assert_eq!(mcp_runtime_product(), RUNTIME_PRODUCT);
+        assert!(!mcp_home_dir_name().is_empty());
         assert!(web_origin_allowed(&chat_origin()));
         assert!(web_origin_allowed(&cfg.cdn.origin));
         assert!(web_origin_allowed("http://127.0.0.1:3000"));

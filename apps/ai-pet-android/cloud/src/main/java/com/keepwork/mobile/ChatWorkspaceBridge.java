@@ -61,7 +61,10 @@ final class ChatWorkspaceBridge {
             + "pathname:" + JSONObject.quote(expectedPathNoSlash) + ","
             + "mcpPort:" + BuildConfig.MCP_PORT + ","
             + "serviceName:" + JSONObject.quote(BuildConfig.MCP_SERVICE_NAME) + ","
-            + "runtimeProduct:" + JSONObject.quote(BuildConfig.MCP_RUNTIME_PRODUCT)
+            + "runtimeProduct:" + JSONObject.quote(BuildConfig.MCP_RUNTIME_PRODUCT) + ","
+            + "displayName:" + JSONObject.quote(BuildConfig.BRAND_DISPLAY_NAME) + ","
+            + "displayNameEn:" + JSONObject.quote(BuildConfig.BRAND_DISPLAY_NAME_EN) + ","
+            + "hideOriginInUi:" + BuildConfig.HIDE_ORIGIN_IN_UI
             + "};";
         String bootstrap="(()=>{if(top!==self||location.origin!=="+JSONObject.quote(BuildConfig.CHAT_ORIGIN)
             +"||location.pathname.replace(/\\/$/,'')!=="+JSONObject.quote(expectedPathNoSlash)+")return;"

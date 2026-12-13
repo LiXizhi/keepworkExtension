@@ -44,7 +44,7 @@ struct StandbySettings: View {
                             }
                         }
                     }
-                    TextField(AppIconManager.defaultRemoteConfigURL, text: $remoteURLInput)
+                    TextField("留空默认使用官方配置（仅限 https://）", text: $remoteURLInput)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()

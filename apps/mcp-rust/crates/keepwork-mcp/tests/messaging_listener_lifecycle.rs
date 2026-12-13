@@ -572,7 +572,9 @@ async fn daemon_shutdown_fixture(admin_stop: bool) {
     let f = Fixture::new();
     f.service.close().await;
     let fixture_profile = f.home.join("daemon-profile");
-    let messaging_home = fixture_profile.join(".baifan-mcp/messaging-v1");
+    let messaging_home = fixture_profile
+        .join(keepwork_mcp::brand::mcp_home_dir_name())
+        .join("messaging-v1");
     std::fs::create_dir_all(&messaging_home).unwrap();
     let mut bindings: Value =
         serde_json::from_slice(&std::fs::read(f.home.join("messaging/bindings.json")).unwrap())

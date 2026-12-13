@@ -33,6 +33,14 @@ fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
     None
 }
 
+fn extract_json_u16_field(raw: &str, key: &str) -> Option<u16> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = raw[start..].trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u16>().ok()
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     let now = std::time::SystemTime::now()
@@ -72,12 +80,30 @@ fn main() {
     for name in ["Cargo.toml", "Cargo.lock"] {
         entries.push((format!("workspace/{name}"), workspace.join(name)));
     }
-    let mut runtime_product = "baifan-mcp-runtime".to_string();
+    let mut runtime_product = "keepwork-mcp-runtime".to_string();
+    let mut service_name = "keepwork-mcp".to_string();
+    let mut mcp_port: u16 = 8089;
+    let mut model_protocol = "keepwork".to_string();
     if repo_brand.is_file() {
         if let Ok(raw) = std::fs::read_to_string(&repo_brand) {
             if let Some(product) = extract_json_string_field(&raw, "mcpRuntimeProduct") {
                 if !product.trim().is_empty() {
                     runtime_product = product;
+                }
+            }
+            if let Some(name) = extract_json_string_field(&raw, "mcpServiceName") {
+                if !name.trim().is_empty() {
+                    service_name = name;
+                }
+            }
+            if let Some(port) = extract_json_u16_field(&raw, "mcpPort") {
+                if port >= 1024 {
+                    mcp_port = port;
+                }
+            }
+            if let Some(proto) = extract_json_string_field(&raw, "modelProtocol") {
+                if !proto.trim().is_empty() {
+                    model_protocol = proto;
                 }
             }
         }
@@ -142,14 +168,19 @@ fn main() {
         ""
     };
     let document = format!(
-        "{{\"marker\":\"keepwork-mcp-build-v1\",\"product\":\"{}\",\"engine\":\"rust\",\"version\":\"{}\",\"commit\":\"{}\",\"target\":\"{}\",\"sourceHash\":\"{}\",{}\"builtAtUnix\":{},\"builtAtSource\":\"{}\",\"capabilities\":{{\"agentSessionApi\":\"v1\",\"agentInventoryApi\":\"v1\",\"agentContextApi\":\"v1\",\"agentModeApi\":\"v1\",\"agentImageTurnApi\":\"v1\",\"modelProtocol\":\"openai\"}},\"endMarker\":\"keepwork-mcp-build-end\"}}",
+        "{{\"marker\":\"keepwork-mcp-build-v1\",\"product\":\"{}\",\"engine\":\"rust\",\"version\":\"{}\",\"commit\":\"{}\",\"target\":\"{}\",\"sourceHash\":\"{}\",{}\"builtAtUnix\":{},\"builtAtSource\":\"{}\",\"capabilities\":{{\"agentSessionApi\":\"v1\",\"agentInventoryApi\":\"v1\",\"agentContextApi\":\"v1\",\"agentModeApi\":\"v1\",\"agentImageTurnApi\":\"v1\",\"modelProtocol\":\"{}\"}},\"endMarker\":\"keepwork-mcp-build-end\"}}",
         runtime_product,
         std::env::var("CARGO_PKG_VERSION").unwrap(), commit.unwrap_or_default(),
-        target, source_hash, variant, built_at_unix, built_at_source
+        target, source_hash, variant, built_at_unix, built_at_source, model_protocol
     );
-    std::fs::write(
-        Path::new(&std::env::var("OUT_DIR").unwrap()).join("build-info.json"),
-        document,
-    )
-    .expect("write build identity");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("build-info.json"), document).expect("write build identity");
+    let brand_consts = format!(
+        "// Auto-generated from brand.config.json — do not hand-edit.\n\
+         pub const SERVER_NAME: &str = {service_name:?};\n\
+         pub const RUNTIME_PRODUCT: &str = {runtime_product:?};\n\
+         pub const DEFAULT_PORT: u16 = {mcp_port};\n"
+    );
+    std::fs::write(out_dir.join("brand_consts.rs"), brand_consts)
+        .expect("write mcp brand constants");
 }

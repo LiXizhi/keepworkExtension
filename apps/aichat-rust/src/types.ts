@@ -84,7 +84,7 @@ export interface UpdateComponentStatus {
   owner?: string;
   latestVersion: string;
   publishedAt: string;
-  state: "idle" | "checking" | "downloading" | "ready" | "up-to-date" | "error";
+  state: "idle" | "checking" | "downloading" | "ready" | "up-to-date" | "disabled" | "error";
   progress: number | null;
   canApply: boolean;
   stale: boolean;
@@ -173,6 +173,10 @@ export interface UpdatesWindowBridge {
 declare global {
   const __BAIFAN_ENTRY_URL__: string;
   const __BAIFAN_MCP_PORT__: number;
+  const __BAIFAN_DISPLAY_NAME__: string;
+  const __BAIFAN_DISPLAY_NAME_EN__: string;
+  const __BAIFAN_HIDE_ORIGIN__: boolean;
+  const __BAIFAN_DESKTOP_AUTO_UPDATE__: boolean;
   interface Window {
     __AICHAT_PAGE_CONNECTION__?: {
       status(): Promise<DesktopStatus>;
@@ -190,6 +194,9 @@ declare global {
       entryUrl?: string;
       defaultEntryUrl?: string;
       mcpPort?: number;
+      brandDisplayName?: string;
+      brandDisplayNameEn?: string;
+      hideOriginInUi?: boolean;
     };
   }
 }

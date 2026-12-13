@@ -8,7 +8,7 @@ export function mountDesktopMenus({ host, shadow, left, invoke, menus, nativeMen
   const labels = { file: "File", edit: "Edit", view: "View", help: "Help",
     "new-chat": "New chat", "open-folder": "Open folder…", reload: "Reload", "check-updates": "Check for updates…", "toggle-login": "Launch at login", quit: "Quit",
     undo: "Undo", redo: "Redo", cut: "Cut", copy: "Copy", paste: "Paste", "select-all": "Select all", "remote-voice": "Remote voice input…",
-    "experience-simple": "Simple mode", "experience-professional": "Professional mode", "theme-light": "Light appearance", "theme-dark": "Dark appearance", "toggle-sidebar": "Chat history", "toggle-files": "Files", "zoom-in": "Zoom in", "zoom-out": "Zoom out", "zoom-reset": "Actual size", fullscreen: "Full screen", "open-settings": "Settings", "mcp-status": "View status…", "mcp-dashboard": "Open Dashboard", "mcp-restart": "Restart Keepwork MCP", "open-browser": "Open in browser", "local-source": "Use local source server…", "published-site": "Use online server" };
+    "experience-simple": "Simple mode", "experience-professional": "Professional mode", "theme-light": "Light appearance", "theme-dark": "Dark appearance", "toggle-sidebar": "Chat history", "toggle-files": "Files", "zoom-in": "Zoom in", "zoom-out": "Zoom out", "zoom-reset": "Actual size", fullscreen: "Full screen", "open-settings": "Settings", "mcp-status": "View status…", "mcp-dashboard": "Open Dashboard", "mcp-restart": "Restart local MCP", "open-browser": "Open in browser", "local-source": "Use local source server…", "published-site": "Use online server" };
   const translate = (id, text) => !english() ? text : labels[id] || (id === "menu-info:version" ? text.replace("桌面版本", "Desktop version") : id === "menu-info:update-error" ? text.replace("更新失败：", "Update failed: ") : text);
   let requestedLanguage = "", appliedLanguage = "", syncingLanguage = false;
   const syncNativeMenu = () => {
@@ -27,8 +27,17 @@ export function mountDesktopMenus({ host, shadow, left, invoke, menus, nativeMen
   const updateChrome = () => {
     syncNativeMenu();
     for (const button of buttons) button.textContent = translate(button.dataset.menuId, menus.find(menu => menu.id === button.dataset.menuId)?.label || "");
+    const bootstrap = window.__AICHAT_DESKTOP_BOOTSTRAP__;
+    const brandZh = bootstrap?.brandDisplayName || "白饭军团";
+    const brandEn = bootstrap?.brandDisplayNameEn || "Baifan";
     const title = shadow.querySelector(".title");
-    if (title) title.textContent = english() ? "KeepWork Second Brain" : "KeepWork 第二大脑";
+    if (title) title.textContent = english() ? brandEn : brandZh;
+    const address = shadow.querySelector(".address");
+    if (address && bootstrap?.hideOriginInUi !== false) {
+      const h = window.location?.host || "";
+      const isLocal = h === "127.0.0.1" || h.startsWith("127.0.0.1:") || h === "localhost" || h.startsWith("localhost:");
+      if (!isLocal) address.textContent = english() ? `${brandEn} Workspace` : `${brandZh} · 在线工作台`;
+    }
     const translations = { ".address": ["在默认浏览器中打开", "Open in default browser"], ".refresh": ["刷新页面", "Reload page"], '[data-window-action="minimize"]': ["最小化", "Minimize"], '[data-window-action="toggle-maximize"]': ["最大化或还原", "Maximize or restore"], '[data-window-action="close"]': ["关闭", "Close"] };
     for (const [selector, pair] of Object.entries(translations)) { const element = shadow.querySelector(selector); if (element) { element.title = pair[english() ? 1 : 0]; if (selector !== ".address") element.setAttribute("aria-label", element.title); } }
   };

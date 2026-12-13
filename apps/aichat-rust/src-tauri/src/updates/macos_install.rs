@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BUNDLE_ID: &str = "com.keepwork.aichat-desktop";
+const BUNDLE_ID: &str = crate::brand::DESKTOP_IDENTIFIER;
 const PREFIX: &str = ".keepwork-update-";
 const HELPER: &str = include_str!("macos_install.sh");
 
@@ -81,7 +81,7 @@ fn installed_bundle(executable: &Path) -> Result<PathBuf, String> {
         || contents.file_name().is_none_or(|p| p != "Contents")
         || bundle.extension().is_none_or(|p| p != "app")
     {
-        return Err("请先将 Keepwork 安装到可写的应用目录，再使用自动更新".into());
+        return Err("请先将白饭军团安装到可写的应用目录，再使用自动更新".into());
     }
     if bundle.starts_with("/Volumes")
         || bundle
@@ -89,7 +89,7 @@ fn installed_bundle(executable: &Path) -> Result<PathBuf, String> {
             .any(|part| part.as_os_str() == "AppTranslocation")
     {
         return Err(
-            "请先将 Keepwork 从磁盘映像拖入应用程序目录，然后重新打开以启用自动更新".into(),
+            "请先将白饭军团从磁盘映像拖入应用程序目录，然后重新打开以启用自动更新".into(),
         );
     }
     let info = bundle_info(bundle)?;
@@ -147,7 +147,7 @@ fn launch_for_bundle(
         .mode(0o700)
         .create(&transaction)
         .map_err(|e| {
-            format!("无法写入应用所在目录，请将 Keepwork 移到当前用户可写的应用目录：{e}")
+            format!("无法写入应用所在目录，请将白饭军团移到当前用户可写的应用目录：{e}")
         })?;
     let result = stage_and_spawn(
         package,

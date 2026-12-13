@@ -42,7 +42,7 @@ class PetChatPanel {
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) { Destroy(); return false; }
     window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, type.lpszClassName,
-      L"Keepwork 宠物对话", WS_POPUP | WS_CLIPCHILDREN,
+      L"白饭军团 宠物对话", WS_POPUP | WS_CLIPCHILDREN,
       0, 0, 360, 360, nullptr, nullptr, instance, this);
     if (!window_) { Destroy(); return false; }
     dpi_ = WindowDpi();

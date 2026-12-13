@@ -220,6 +220,8 @@ fn menu_context(state: &AppCore) -> MenuContextState {
         .unwrap_or_else(|_| ENTRY.to_string());
     let update_label = if !mcp.pending_version.trim().is_empty() {
         "MCP 更新将在退出并重新打开后生效".to_string()
+    } else if updates.desktop.state == "disabled" {
+        "桌面更新：手动下载（自动覆盖已禁用）".to_string()
     } else {
         format!("桌面更新：{}", updates.desktop.state)
     };

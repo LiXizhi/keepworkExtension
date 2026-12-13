@@ -183,7 +183,7 @@ pub fn api_docs(state: &AppState) -> Response {
 
 const DASHBOARD_HTML: &str = r###"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Keepwork local MCP</title>
+<title>__BRAND_DISPLAY_NAME__ · 本地 MCP</title>
 <style>
 :root{color-scheme:light dark;font-family:"Segoe UI",sans-serif;color:light-dark(#242424,#ccc);background:light-dark(#fafafa,#1f1f1f)}
 *{box-sizing:border-box}body{margin:0;padding:0;display:grid;grid-template-columns:220px minmax(0,1fr);min-height:100vh;font-size:13px;line-height:1.6;background:light-dark(#fafafa,#1f1f1f)}
@@ -206,7 +206,7 @@ body.chat-view main{padding:0;max-width:none;height:100dvh;display:flex;flex-dir
 body.chat-view #view-title,body.chat-view #notice:empty{display:none}body.chat-view #view-chat{flex:1;min-height:0}
 #chat-frame{display:block;width:100%;height:100%;border:0;background:white}
 </style></head><body>
-<aside><div class="brand">Keepwork<br>local MCP (Rust)</div><nav class="tree" aria-label="Dashboard navigation">
+<aside><div class="brand">__BRAND_DISPLAY_NAME__<br>本地 MCP (Rust)</div><nav class="tree" aria-label="Dashboard navigation">
 <a href="#overview">Overview / 概览</a><a href="#history">History</a><a href="#clients">Clients</a><a href="#personas">Personas / 分身</a><a href="#chat">AI 对话</a>
 <details open><summary>Developer</summary><a href="#api-docs">API docs</a><a href="#tools-skills">Tools &amp; skills</a></details>
 </nav></aside><main>
@@ -223,7 +223,7 @@ body.chat-view #view-title,body.chat-view #notice:empty{display:none}body.chat-v
 <div class="pager"><button id="prev" disabled>Newer</button><span id="range">0 of 0</span><button id="next" disabled>Older</button></div></section>
 <section class="view" id="view-api-docs" hidden><p>HTTP APIs, authentication, parameters and JavaScript fetch examples.</p><label for="api-filter">Filter APIs</label><input id="api-filter" type="search" placeholder="Method, path, or description"><div id="api-docs"></div></section>
 <section class="view" id="view-tools-skills" hidden><p>Built-in MCP tool calls and input schemas.</p><label for="catalog-filter">Filter tools</label><input id="catalog-filter" type="search" placeholder="Name or description"><div id="tools-skills"></div></section>
-<section class="view" id="view-chat" hidden><iframe id="chat-frame" title="Keepwork MCP AI 对话" referrerpolicy="no-referrer" allow="clipboard-write"></iframe></section>
+<section class="view" id="view-chat" hidden><iframe id="chat-frame" title="__BRAND_DISPLAY_NAME__ AI 对话" referrerpolicy="no-referrer" allow="clipboard-write"></iframe></section>
 </main>
 <script>
 const byId = id => document.getElementById(id);
@@ -323,7 +323,7 @@ async function refresh() {
     const status = await request('/admin/status');
     metadata(serverMetadata(status));
     const clientRows = (status.clients || []).map(c => [c.sessionId.slice(0, 8), c.origin, c.connectedAt, c.lastSeenAt, c.callCount]);
-    for (const t of ['clients', 'overview-clients']) table(t, ['Session', 'Origin', 'Connected', 'Last seen', 'Calls'], clientRows, 'No connected AIChat sessions.');
+    for (const t of ['clients', 'overview-clients']) table(t, ['Session', 'Origin', 'Connected', 'Last seen', 'Calls'], clientRows, 'No connected sessions.');
     if (requestedView === 'personas') {
       const data = await request('/admin/personas');
       renderPersonas(data);
@@ -358,7 +358,7 @@ byId('copy').onclick = async () => { try { await navigator.clipboard.writeText(l
 byId('prev').onclick = () => { if (!busy) { offset = Math.max(0, offset - limit); refresh(); } };
 byId('next').onclick = () => { if (!busy) { offset += limit; refresh(); } };
 byId('stop').onclick = async () => {
-  if (!confirm('Stop Keepwork MCP? Connected clients will disconnect.')) return;
+  if (!confirm('Stop __BRAND_DISPLAY_NAME__ local MCP? Connected clients will disconnect.')) return;
   stopped = true; byId('stop').disabled = true;
   try { await request('/admin/stop', 'POST'); metadata({ Status: 'Stopped' }); byId('notice').textContent = 'Service stopped.'; }
   catch (e) { stopped = false; byId('stop').disabled = false; byId('notice').textContent = e.message; }

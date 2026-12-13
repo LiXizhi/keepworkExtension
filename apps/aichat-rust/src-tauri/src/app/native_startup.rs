@@ -529,7 +529,7 @@ mod platform {
             };
             let title = child(
                 "STATIC",
-                "KeepWork 第二大脑",
+                crate::brand::DISPLAY_NAME,
                 SS_CENTER as u32,
                 TITLE,
                 [0, 0, 320, 26],
@@ -644,7 +644,7 @@ mod platform {
                 wide(if failed {
                     "暂时无法打开工作台"
                 } else {
-                    "KeepWork 第二大脑"
+                    crate::brand::DISPLAY_NAME
                 })
                 .as_ptr(),
             );
@@ -736,7 +736,7 @@ mod platform {
         let caption = gtk::EventBox::new();
         let caption_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         caption_row.set_size_request(-1, 34);
-        let title = gtk::Label::new(Some("KeepWork 第二大脑"));
+        let title = gtk::Label::new(Some(crate::brand::DISPLAY_NAME));
         title.set_margin_start(12);
         caption_row.pack_start(&title, false, false, 0);
         let minimize = gtk::Button::with_label("—");
@@ -819,9 +819,12 @@ mod platform {
         .scale_simple(48, 48, gtk::gdk_pixbuf::InterpType::Bilinear)
         .ok_or("Cannot scale native startup icon")?;
         let icon = gtk::Image::from_pixbuf(Some(&pixbuf));
-        let title = gtk::Label::new(Some("KeepWork 第二大脑"));
+        let title = gtk::Label::new(Some(crate::brand::DISPLAY_NAME));
         title.set_widget_name("startup-title");
-        title.set_markup("<span size='large' weight='semibold'>KeepWork 第二大脑</span>");
+        title.set_markup(&format!(
+            "<span size='large' weight='semibold'>{}</span>",
+            crate::brand::DISPLAY_NAME
+        ));
         title.set_xalign(0.0);
         let summary = gtk::Label::new(Some("正在准备工作台…"));
         summary.set_widget_name("startup-summary");

@@ -577,7 +577,7 @@ pub fn sanitize_pet_state(
             "bgPos": bg_pos,
         },
         "target": raw.get("target").and_then(|v| v.as_str()).unwrap_or("session"),
-        "title": raw.get("title").and_then(|v| v.as_str()).map(|s| truncate_str(s, 120)).unwrap_or_else(|| "AIChat".to_string()),
+        "title": raw.get("title").and_then(|v| v.as_str()).map(|s| truncate_str(s, 120)).unwrap_or_else(|| crate::brand::DISPLAY_NAME.to_string()),
         "folder": raw.get("folder").and_then(|v| v.as_str()).map(|s| truncate_str(s, 260)).unwrap_or_default(),
         "skill": raw.get("skill").and_then(|v| v.as_str()).map(|s| truncate_str(s, 80)).unwrap_or_default(),
         "canSwitchTarget": raw.get("canSwitchTarget").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -714,7 +714,7 @@ impl PetPageState {
     fn cancel_pending(&mut self) {
         self.speech_request = None;
         for (_, sender) in self.pending.drain() {
-            let _ = sender.send(Err("会话已改变，请打开 AIChat 检查。".to_string()));
+            let _ = sender.send(Err("会话已改变，请打开白饭军团检查。".to_string()));
         }
     }
 }
@@ -1075,7 +1075,7 @@ impl PetController {
         let mut page = self.page_state.lock().map_err(|e| e.to_string())?;
         let context = pet_context(&page.raw);
         if args.get("context").and_then(Value::as_str) != Some(context.as_str()) {
-            return Err("会话已改变，请打开 AIChat 检查。".to_string());
+            return Err("会话已改变，请打开白饭军团检查。".to_string());
         }
         if matches!(action, "pause-speech" | "resume-speech" | "cancel-speech")
             && (!supports_streaming_speech(&page.raw) || page.speech_request.is_none()
@@ -1090,7 +1090,7 @@ impl PetController {
             .unwrap_or(false)
             && !matches!(action, "exit-info" | "toggle-target" | "hide" | "cancel-speech")
         {
-            return Err("请先在 AIChat 中连接本机服务和第二大脑，草稿已保留。".to_string());
+            return Err("请先在白饭军团中连接本机服务和工作区，草稿已保留。".to_string());
         }
         if page.pending.len() >= 32 {
             return Err("宠物操作过多，请稍候。".to_string());
@@ -1129,7 +1129,7 @@ impl PetController {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(|s| truncate_str(s, 300))
-                .unwrap_or_else(|| "AIChat 未确认操作，草稿已保留。".to_string()))
+                .unwrap_or_else(|| "白饭军团未确认操作，草稿已保留。".to_string()))
         };
         let _ = sender.send(reply);
         true
@@ -1148,7 +1148,7 @@ impl PetController {
                     page.pending.remove(request_id);
                 }
                 // Do not replay: a timed-out mutation may already have run.
-                Err("AIChat 未确认操作，请打开主窗口检查结果。".to_string())
+                Err("白饭军团未确认操作，请打开主窗口检查结果。".to_string())
             }
         }
     }
@@ -1469,7 +1469,7 @@ where
                     let client = msg
                         .get("client")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("Keepwork MCP");
+                        .unwrap_or("本地 MCP 服务");
                     let choice = handler(id, client);
                     let reply = json!({
                         "type": "response",

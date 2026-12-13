@@ -55,6 +55,8 @@ function describeComponentStatus(item: UpdateComponentStatus): string {
     parts.push(`正在下载更新${pct}…`);
   } else if (item.state === "ready") {
     parts.push(item.id === "desktop" ? "已下载，完全退出时自动安装" : "已下载，可以更新");
+  } else if (item.state === "disabled") {
+    parts.push("当前过渡版本已禁用桌面端自动覆盖更新，请手动下载新版；本地 MCP 服务仍支持自动更新");
   } else if (item.state === "up-to-date") {
     parts.push("当前无需更新");
   } else if (item.state === "error") {
@@ -95,7 +97,7 @@ function renderCard(
   if (item.id === "mcp" && item.owner && item.owner !== "desktop") {
     addRow("正在运行", `${item.runningVersion || item.installedVersion || "未知"}（${item.owner}）`);
   }
-  addRow("远端最新版本", item.latestVersion || "未知");
+  addRow("远端最新版本", item.state === "disabled" ? "需手动下载" : item.latestVersion || "未知");
   addRow(dateLabel, item.publishedAt || "—");
   section.appendChild(dl);
 
@@ -116,7 +118,7 @@ function renderCard(
 
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.textContent = buttonLabel;
+  btn.textContent = item.state === "disabled" ? "已暂停自动更新" : buttonLabel;
   btn.disabled = !item.canApply;
   btn.addEventListener("click", onApply);
 

@@ -48,7 +48,7 @@
 namespace {
 
 constexpr char kEntry[] = "https://keepwork.com/chat";
-constexpr wchar_t kTitle[] = L"Keepwork";
+constexpr wchar_t kTitle[] = L"白饭军团";
 
 struct Options {
   std::wstring profile;

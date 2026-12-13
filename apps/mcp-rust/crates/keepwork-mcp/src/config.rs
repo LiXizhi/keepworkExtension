@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_PORT: u16 = 18099;
+pub const DEFAULT_PORT: u16 = crate::brand::DEFAULT_PORT;
 pub const BIND_HOST: &str = "127.0.0.1";
 pub const DEFAULT_WORKSPACE_SLOT: &str = "default";
 pub const FS_API: &str = "workspace";
@@ -149,7 +149,7 @@ pub fn read_config_file() -> ConfigFile {
         .unwrap_or_default()
 }
 
-/// `--port` > `BAIFAN_MCP_PORT` > `KEEPWORK_MCP_PORT` > `config.json.port` > brand default (`18099`).
+/// `--port` > `BAIFAN_MCP_PORT` > `KEEPWORK_MCP_PORT` > `config.json.port` > brand default (`brand.config.json`).
 pub fn resolve_port(override_port: Option<u16>) -> u16 {
     if let Some(port) = override_port.filter(|port| *port > 0) {
         return port;

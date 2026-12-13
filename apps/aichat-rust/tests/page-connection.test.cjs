@@ -693,11 +693,14 @@ test("page disposal cancels backoff, ignores online, and ignores a late startup 
   assert.deepEqual(starting.themeEvents, []);
 });
 
-test("connection diagnostics show a safe origin and distinguish local entry from the MCP service", async () => {
-  const page = await connectionPage();
-  assert.match(page.element("detail").textContent, /https:\/\/keepwork\.com/);
+test("connection diagnostics hide raw remote origin and distinguish local entry from the MCP service", async () => {
+  const page = await connectionPage({
+    status: desktopStatus({ error: "无法连接 https://keepwork.com/chat，请稍后重试。" }),
+  });
+  assert.match(page.element("detail").textContent, /服务通道：白饭军团在线工作台/);
+  assert.doesNotMatch(page.element("detail").textContent, /keepwork\.com/i);
   assert.match(page.element("detail").textContent, /本机服务：运行中（8089）/);
-  assert.match(page.element("headline").textContent, /暂时无法打开/);
+  assert.match(page.element("headline").textContent, /暂时无法打开白饭军团/);
   assert.doesNotMatch(page.element("detail").textContent, /secret-query-value|private-fragment|token=/);
   const local = await connectionPage({ status: desktopStatus({ localEntry: true, entryOrigin: "http://127.0.0.1:3001" }) });
   assert.match(local.element("summary").textContent, /本地页面服务/);

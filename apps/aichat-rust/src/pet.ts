@@ -446,7 +446,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     phoneIcon.hidden = !showCall;
     phoneIcon.disabled = !!pendingHangup || phoneState === "stopping";
     phoneIcon.dataset.state = phoneState;
-    phoneIcon.title = hangupAction() === "open" ? "打开 AIChat 结束通话" : "挂断通话";
+    phoneIcon.title = hangupAction() === "open" ? "打开白饭军团结束通话" : "挂断通话";
     phoneIcon.setAttribute("aria-label", phoneIcon.title);
 
     // Older phone snapshots fold discussion into listening. The active voice
@@ -475,7 +475,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     const errorButton = $("phone-error");
     const collapsedError = !expanded && !phoneState && state.phoneError;
     errorButton.hidden = !collapsedError;
-    errorButton.textContent = collapsedError ? `${collapsedError} · 打开 AIChat` : "";
+    errorButton.textContent = collapsedError ? `${collapsedError} · 打开白饭军团` : "";
     $("bubble").hidden = !!state.exitPrompt || !!state.permission || !!phoneState ||
       !(collapsedError || thinking || textVisible);
     $("bubble").classList.toggle("thinking", thinking);
@@ -732,7 +732,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     document.body.style.setProperty("--pet-pixels", `${state.petPixels || 112}px`);
     $("pet").title = `${ainiangAppearanceName(state.effectiveAppearance ?? state.preferences?.appearance) || pet.name || "宠物"}${localError ? ` · ${localError}` : ""} · 单击聊天 · 双击打开桌面 · 右键设置 · 拖动移动`;
 
-    const title = state.target === "persona" ? state.title || "我的分身" : `会话 · ${state.title || "AIChat"}`;
+    const title = state.target === "persona" ? state.title || "我的分身" : `会话 · ${state.title || "白饭军团"}`;
     $("target-title").textContent = title;
     const folderName = (state.folder || "").split(/[\\/]/).filter(Boolean).pop() || state.folder || "";
     $("target-detail").textContent =
@@ -764,7 +764,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     callBtn.classList.toggle("alternate-action", !!state.voice?.active);
     $("call-label").textContent = state.voice?.active ? "结束通话" : "通话";
     callBtn.dataset.hint =
-      state.voice?.active ? "结束通话" : state.canCall ? "实时语音对话" : "请在 AIChat 中选择实时语音模型";
+      state.voice?.active ? "结束通话" : state.canCall ? "实时语音对话" : "请在白饭军团中选择实时语音模型";
     callBtn.disabled = !state.ready || (!state.canCall && !state.voice?.active) || !!state.dictating;
 
     const muteBtn = $<HTMLButtonElement>("mute");
@@ -776,7 +776,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     $("status").textContent =
       state.attention ||
       (state.richDraft
-        ? "含附件或文件引用，请在 AIChat 中编辑。"
+        ? "含附件或文件引用，请在白饭军团中编辑。"
         : state.voice?.active
           ? `语音：${state.voice.muted ? "已静音" : callStatusLabels.get(state.voice.state || "") || "通话中"}`
           : state.busy
@@ -862,8 +862,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       $("bubble").hidden = true;
       $("panel").hidden = true;
       $("exit-summary").textContent = exit.sharedRuntime
-        ? "将完全关闭 AIChat。由其他程序提供的本机服务会继续运行，但依赖 AIChat 的分身回复会中断。"
-        : "将完全关闭 AIChat 和它启动的本机服务。以下分身将暂停运行，已启用渠道将无法自动回复，直到重新启动：";
+        ? "将完全关闭白饭军团。由其他程序提供的本机服务会继续运行，但依赖白饭军团的分身回复会中断。"
+        : "将完全关闭白饭军团和它启动的本机服务。以下分身将暂停运行，已启用渠道将无法自动回复，直到重新启动：";
       $("exit-personas").replaceChildren(
         ...(exit.personas || []).map((persona) => {
           const item = document.createElement("li");
@@ -943,7 +943,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       if (turn && waiting !== turn) return false;
       if (context !== state.context) throw new Error("会话已改变，请重试");
       if (["input", "send"].includes(name) && !state.ready) {
-        throw new Error("请先在 AIChat 中连接本机服务和第二大脑，草稿已保留。");
+        throw new Error("请先在白饭军团中连接本机服务和工作区，草稿已保留。");
       }
       const next = await api.action(name, { ...args, context });
       if (turn?.streaming && waiting !== turn && typeof next?.sentRequestId === "string") {

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost tauri://localhost">
-  <title>检查更新</title>
+  <title>检查更新 · 白饭军团</title>
   <link rel="stylesheet" href="/src/updates.css">
 </head>
 <body>
@@ -16,7 +16,7 @@
     <button id="check" type="button">再次检查</button>
   </header>
   <main id="components"></main>
-  <footer>关闭此窗口不会取消后台下载。桌面应用会在完全退出时自动覆盖安装；也可选择重启并更新。</footer>
+  <footer>关闭此窗口不会取消后台下载。本地 MCP 服务支持自动更新；桌面应用在未启用独立发布通道时不会自动覆盖当前版本，请手动下载新版安装包。</footer>
   <script type="module" src="/src/updates.ts"></script>
 </body>
 </html>

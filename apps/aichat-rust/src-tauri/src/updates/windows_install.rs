@@ -5,7 +5,7 @@ use std::path::Path;
 pub(super) fn validate_install(executable: &Path) -> Result<(), String> {
     let directory = executable.parent().ok_or("安装目录无效")?;
     if !directory.join("uninstall.exe").is_file() {
-        return Err("请先安装 Keepwork；开发版或便携版不支持自动覆盖安装".into());
+        return Err("请先安装白饭军团；开发版或便携版不支持自动覆盖安装".into());
     }
     if executable
         .file_name()
@@ -28,7 +28,7 @@ pub(super) fn parameters(
         .and_then(|v| v.to_str())
         .ok_or("应用路径无效")?;
     if !["keepwork.exe", "aichat-rust.exe"].contains(&name.to_ascii_lowercase().as_str()) {
-        return Err("只有已安装的 Keepwork 桌面应用可以自动更新".into());
+        return Err("只有已安装的白饭军团桌面应用可以自动更新".into());
     }
     crate::installer_stop::parse_parent_identity(parent)?;
     let directory = executable

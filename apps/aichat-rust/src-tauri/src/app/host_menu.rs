@@ -120,7 +120,7 @@ async fn show_mcp_status(app: &AppHandle, core: &Arc<AppCore>) -> Result<(), Str
     let open_dashboard = app
         .dialog()
         .message(lines.join("\n"))
-        .title("Keepwork MCP 状态")
+        .title(format!("{} · 本地 MCP 状态", crate::brand::DISPLAY_NAME))
         .buttons(MessageDialogButtons::OkCancelCustom(
             "打开 Dashboard".to_string(),
             "关闭".to_string(),

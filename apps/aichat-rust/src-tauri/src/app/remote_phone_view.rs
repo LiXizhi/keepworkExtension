@@ -55,8 +55,8 @@ pub(super) fn sync(app: &AppHandle) {
                     use tauri_plugin_dialog::DialogExt;
                     handle
                         .dialog()
-                        .message("请打开 AIChat 主窗口以使用通话麦克风。")
-                        .title("AIChat")
+                        .message("请打开白饭军团主窗口以使用通话麦克风。")
+                        .title(crate::brand::DISPLAY_NAME)
                         .show(|_| {});
                 }
             });

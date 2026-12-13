@@ -949,7 +949,7 @@ mod tests {
             "http://127.0.0.1:{}",
             crate::brand::mcp_port()
         )));
-        assert!(!origin_allowed("https://keepwork.com"));
+        assert!(!origin_allowed("https://untrusted.example"));
         assert!(!origin_allowed("https://evil.example"));
         assert!(!origin_allowed("http://127.0.0.1.evil.com"));
     }

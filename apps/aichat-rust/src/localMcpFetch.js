@@ -6,7 +6,7 @@ export function installLocalMcpFetch({ platform, entryUrl, defaultEntryUrl, mcpP
   const handler = window.webkit?.messageHandlers?.keepworkLocalMcp;
   if (typeof handler?.postMessage !== "function") return false;
   const configuredDefault = defaultEntryUrl || window.__AICHAT_DESKTOP_BOOTSTRAP__?.defaultEntryUrl || entryUrl;
-  const targetPort = String(mcpPort || window.__AICHAT_DESKTOP_BOOTSTRAP__?.mcpPort || 18099);
+  const targetPort = String(mcpPort || window.__AICHAT_DESKTOP_BOOTSTRAP__?.mcpPort || 8089);
   const trusted = (raw) => {
     try {
       const page = new URL(window.location.href), entry = new URL(raw);

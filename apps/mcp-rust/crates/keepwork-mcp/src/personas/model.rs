@@ -888,15 +888,29 @@ mod tests {
     }
 
     #[test]
-    fn model_payload_uses_standard_openai_tools_contract_by_default() {
+    fn model_payload_matches_configured_and_explicit_protocols() {
         let tools = vec![json!({"type":"function","function":{"name":"run_terminal"}})];
-        let payload = model_payload(
+        let default_payload = model_payload(
             "default".into(),
             vec![json!({"role":"user","content":"hi"})],
             Some(tools.clone()),
         );
-        assert!(payload.get("tools").is_some());
-        assert!(payload.get("localTools").is_none());
+        if crate::brand::model_protocol().eq_ignore_ascii_case("keepwork") {
+            assert!(default_payload.get("localTools").is_some());
+            assert!(default_payload.get("tools").is_none());
+        } else {
+            assert!(default_payload.get("tools").is_some());
+            assert!(default_payload.get("localTools").is_none());
+        }
+
+        let openai = model_payload_with_protocol(
+            "default".into(),
+            vec![json!({"role":"user","content":"hi"})],
+            Some(tools.clone()),
+            "openai",
+        );
+        assert!(openai.get("tools").is_some());
+        assert!(openai.get("localTools").is_none());
 
         let legacy = model_payload_with_protocol(
             "default".into(),

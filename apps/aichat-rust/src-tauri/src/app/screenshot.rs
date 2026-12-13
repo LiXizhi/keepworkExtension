@@ -129,7 +129,7 @@ async fn consent(caller: &Caller, setting: bool) -> Result<bool, String> {
         .app
         .dialog()
         .message(message)
-        .title("Keepwork · 主屏幕截图授权")
+        .title(format!("{} · 主屏幕截图授权", crate::brand::DISPLAY_NAME))
         .buttons(buttons)
         .show_with_result(move |choice| {
             let _ = send.send(choice);
@@ -266,7 +266,7 @@ fn capture() -> Result<Shot, String> {
     let (mut length, mut width, mut height) = (0, 0, 0);
     match unsafe { keepwork_capture_primary(jpeg.as_mut_ptr(),jpeg.len(),&mut length,&mut width,&mut height) } {
         0 if length<=jpeg.len() => { jpeg.truncate(length); Ok(Shot{width,height,jpeg}) }
-        1 => Err("请在 macOS 系统设置 → 隐私与安全性 → 屏幕与系统录音中允许 Keepwork 截图，然后重新打开应用。".into()),
+        1 => Err("请在 macOS 系统设置 → 隐私与安全性 → 屏幕与系统录音中允许白饭军团截图，然后重新打开应用。".into()),
         2 => Err("主屏幕截图超过 3 MiB 或尺寸过大。".into()),
         3 => Err("等待 macOS 截屏超时，请重试。".into()),
         _ => Err("macOS 未返回有效的主屏幕截图。请检查屏幕录制权限。".into()),

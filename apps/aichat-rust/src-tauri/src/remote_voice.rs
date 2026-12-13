@@ -438,7 +438,7 @@ impl RemoteVoice {
             }
             Ok(paired::Probe::NeedsBluetoothPermission) => {
                 inner.snapshot.state = "needs-permission".into();
-                inner.snapshot.error = "已检测到遥控器。请在 Keepwork 位于前台时允许系统蓝牙授权；授权后将自动继续连接。".into();
+                inner.snapshot.error = "已检测到遥控器。请在白饭军团位于前台时允许系统蓝牙授权；授权后将自动继续连接。".into();
                 return true;
             }
             Ok(paired::Probe::Available(device)) => {

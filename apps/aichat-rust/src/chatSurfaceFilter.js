@@ -1,7 +1,8 @@
-// Shared surface filter for KeepWork Chat across Desktop (Tauri / CEF),
-// Android, and iOS clients. Removes all video, image-generation, and expert
-// buttons, menus, shortcuts, modals, settings rows, and route entries while
-// keeping chat, workspaces, second brain, and ordinary tools intact.
+// Shared surface filter & Baifan web branding layer across Desktop (Tauri / CEF),
+// Android, and iOS clients. Removes video, image-generation, and expert entries,
+// rebrands chrome text/titles to the configured brand display name, and hides raw
+// remote origin labels when configured, while keeping chat, messages, workspaces,
+// second brain, auth flows, and ordinary tools intact.
 (() => {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   if (window !== window.top || window.__AICHAT_PAGE_CONNECTION__) return;
@@ -65,11 +66,105 @@
 
   const STYLE_ID = 'kw-chat-surface-filter-style';
   const EXCLUDED_ATTR = 'data-kw-surface-excluded';
+  const BRAND_HIDDEN_ATTR = 'data-kw-brand-hidden';
   const EMPTY_OVERFLOW_ATTR = 'data-kw-surface-empty';
   const EXCLUDED_SCENARIOS = new Set(['image', 'video', 'experts']);
   const EXCLUDED_ROUTE_KEYS = ['scenario', 'nav', 'tab'];
   const EXCLUDED_SETTINGS_IDS = ['gsDesktopMediaNotifications', 'gsMaxConcurrentImageGeneration'];
   const CONTENT_SELECTOR = '.chat-msg-bubble,.md-body,[contenteditable=true],.persona-message';
+  const BRAND_PROTECTED_SELECTOR = [
+    CONTENT_SELECTOR,
+    '.chat-msg-list',
+    '#chatMessages',
+    '#spaceList',
+    '#experienceRecentList',
+    '.conversation-pins',
+    '#spaceHistoryModal',
+    '#keepwork-desktop-titlebar',
+    'input',
+    'textarea',
+    'select',
+    'option',
+    'pre',
+    'code',
+    'script',
+    'style',
+    'noscript',
+    '[data-kw-brand-skip]',
+  ].join(',');
+
+  const desktopCfg = window.__AICHAT_DESKTOP_BOOTSTRAP__ || null;
+  const mobileCfg = window.__BAIFAN_MOBILE_BRIDGE__ || null;
+  const BRAND_DISPLAY_NAME = String(
+    desktopCfg?.brandDisplayName || mobileCfg?.displayName || '白饭军团',
+  ).trim() || '白饭军团';
+  const BRAND_DISPLAY_NAME_EN = String(
+    desktopCfg?.brandDisplayNameEn || mobileCfg?.displayNameEn || 'Baifan',
+  ).trim() || 'Baifan';
+  const HIDE_ORIGIN_IN_UI = desktopCfg?.hideOriginInUi !== undefined
+    ? Boolean(desktopCfg.hideOriginInUi)
+    : (mobileCfg?.hideOriginInUi !== undefined ? Boolean(mobileCfg.hideOriginInUi) : true);
+
+  const escapeRegExp = value => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const currentHostRaw = String(window.location?.hostname || '').trim().toLowerCase();
+  const isLoopbackHost = currentHostRaw === '127.0.0.1'
+    || currentHostRaw === 'localhost'
+    || currentHostRaw === '::1'
+    || currentHostRaw === '[::1]';
+  const REMOTE_HOST = !isLoopbackHost && currentHostRaw
+    ? currentHostRaw.replace(/^www\./, '')
+    : '';
+  const REMOTE_URL_RE = REMOTE_HOST
+    ? new RegExp(`https?:\\/\\/(?:[a-z0-9-]+\\.)*${escapeRegExp(REMOTE_HOST)}(?:\\/[^\\s"'<>)]*)?`, 'gi')
+    : null;
+  const REMOTE_HOST_RE = REMOTE_HOST
+    ? new RegExp(`(^|[^A-Za-z0-9_.-])(?:[a-z0-9-]+\\.)*${escapeRegExp(REMOTE_HOST)}(?![A-Za-z0-9_.-])`, 'gi')
+    : null;
+  const AUTH_HREF_RE = /(?:^|[/?&#])(?:login|signin|sign-in|oauth|auth|register|signup|sso|account)(?:$|[/?&#=_-])/i;
+  const AUTH_TEXT_RE = /登录|注册|sign\s*in|log\s*in|oauth/i;
+
+  const replaceBrandText = raw => {
+    if (typeof raw !== 'string' || !raw) return raw;
+    let next = raw
+      .replace(/keepwork\s*第二大脑/gi, BRAND_DISPLAY_NAME)
+      .replace(/keepwork\s*second\s*brain/gi, BRAND_DISPLAY_NAME_EN)
+      .replace(/keepwork\s*(?:aichat|ai\s*chat|ai(?![A-Za-z0-9_.-]))/gi, BRAND_DISPLAY_NAME)
+      .replace(/(^|[^A-Za-z0-9_.-])(?:keepwork|aichat)(?![A-Za-z0-9_.-])/gi, (_, lead) => `${lead}${BRAND_DISPLAY_NAME}`);
+    if (HIDE_ORIGIN_IN_UI && REMOTE_URL_RE && REMOTE_HOST_RE) {
+      next = next
+        .replace(REMOTE_URL_RE, BRAND_DISPLAY_NAME)
+        .replace(REMOTE_HOST_RE, (_, lead) => `${lead}${BRAND_DISPLAY_NAME}`);
+    }
+    return next;
+  };
+
+  const isAuthActionLink = el => {
+    if (!el) return false;
+    if (el.closest?.('.login-modal,.auth-modal,[data-auth]')) return true;
+    const href = String(el.getAttribute?.('href') || '');
+    const text = String(el.textContent || '');
+    return AUTH_HREF_RE.test(href) || AUTH_TEXT_RE.test(text);
+  };
+
+  const isHiddenOriginLink = el => {
+    if (!HIDE_ORIGIN_IN_UI || !REMOTE_HOST) return false;
+    if (!el || el.nodeType !== 1 || !el.matches?.('a[href]')) return false;
+    if (el.closest?.(BRAND_PROTECTED_SELECTOR)) return false;
+    if (isAuthActionLink(el)) return false;
+    const rawText = String(el.textContent || '').trim().toLowerCase();
+    const rawTitle = String(el.getAttribute('title') || '').trim().toLowerCase();
+    if (rawText.includes(REMOTE_HOST) || rawTitle.includes(REMOTE_HOST)) return true;
+    try {
+      const target = new URL(el.getAttribute('href') || '', window.location.href);
+      const targetHost = target.hostname.toLowerCase().replace(/^www\./, '');
+      const isRootExternal = targetHost === REMOTE_HOST
+        && (target.pathname === '/' || target.pathname === '')
+        && el.getAttribute('target') === '_blank';
+      return isRootExternal;
+    } catch {
+      return false;
+    }
+  };
 
   const DIRECT_SELECTORS = [
     '[data-nav="image"]',
@@ -108,6 +203,7 @@
     '[data-history-item^="image:"]',
     '[data-history-item^="video:"]',
     `[${EXCLUDED_ATTR}]`,
+    `[${BRAND_HIDDEN_ATTR}]`,
     `#experienceNavigationMore[${EMPTY_OVERFLOW_ATTR}]`,
   ];
 
@@ -218,6 +314,17 @@
 
   let lastBounceAt = 0;
   let scheduled = false;
+  let headObserved = false;
+
+  const ensureHeadTitleObserver = () => {
+    if (headObserved || !document.head || typeof MutationObserver !== 'function') return;
+    headObserved = true;
+    new MutationObserver(syncBrandTitle).observe(document.head, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+  };
 
   const bounceToChatIfNeeded = () => {
     const excludedPanes = ['paneImage', 'paneVideo', 'paneExperts']
@@ -248,8 +355,58 @@
     }
   };
 
+  const syncBrandTitle = () => {
+    ensureHeadTitleObserver();
+    if (typeof document.title !== 'string' || !document.title) return;
+    const nextTitle = replaceBrandText(document.title);
+    if (nextTitle !== document.title) {
+      document.title = nextTitle;
+    }
+  };
+
+  const syncBrandChrome = () => {
+    syncBrandTitle();
+    if (!document.body) return;
+
+    if (typeof document.querySelectorAll === 'function') {
+      document.querySelectorAll('a[href]').forEach(link => {
+        const hideOrigin = isHiddenOriginLink(link);
+        if (hideOrigin !== link.hasAttribute(BRAND_HIDDEN_ATTR)) {
+          link.toggleAttribute(BRAND_HIDDEN_ATTR, hideOrigin);
+        }
+      });
+
+      document.querySelectorAll('input[placeholder],textarea[placeholder]').forEach(field => {
+        if (field.closest?.(CONTENT_SELECTOR)) return;
+        const placeholder = field.getAttribute('placeholder');
+        if (!placeholder) return;
+        const nextPlaceholder = replaceBrandText(placeholder);
+        if (nextPlaceholder !== placeholder) {
+          field.setAttribute('placeholder', nextPlaceholder);
+        }
+      });
+    }
+
+    if (typeof document.createTreeWalker === 'function') {
+      const walker = document.createTreeWalker(document.body, 4);
+      let node;
+      while ((node = walker.nextNode())) {
+        const raw = node.nodeValue;
+        if (!raw || !raw.trim()) continue;
+        const parent = node.parentElement;
+        if (!parent || parent.closest?.(BRAND_PROTECTED_SELECTOR)) continue;
+        if (parent.closest?.(`[${BRAND_HIDDEN_ATTR}]`)) continue;
+        const next = replaceBrandText(raw);
+        if (next !== raw) {
+          node.nodeValue = next;
+        }
+      }
+    }
+  };
+
   const syncSurface = () => {
     mountStyle();
+    syncBrandChrome();
 
     for (const id of EXCLUDED_SETTINGS_IDS) {
       const control = document.getElementById(id);
@@ -337,6 +494,7 @@
 
   sanitizeLocation();
   mountStyle();
+  syncBrandTitle();
 
   document.addEventListener('aichat:open-experts', blockCustomEvent, true);
   document.addEventListener('aichat:pick-expert', blockCustomEvent, true);
@@ -354,13 +512,14 @@
       childList: true,
       attributes: true,
       attributeFilter: [
-        'class', 'hidden', 'href',
+        'class', 'hidden', 'href', 'placeholder',
         'data-nav', 'data-experience-nav', 'data-experience-pane',
         'data-context-add', 'data-session-add', 'data-expert-shortcut',
         'data-recent-scenario', 'data-space-conv-sc', 'data-scenario',
         'data-history-item', 'data-session-skill-tab', 'data-session-setting',
       ],
     });
+    ensureHeadTitleObserver();
   }
 
   if (document.readyState === 'loading') {

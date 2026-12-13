@@ -147,7 +147,7 @@ function renderer(implementation, platform = "darwin", subframe = false, menuErr
   document.parentNode = window;
   window.top = subframe ? {} : window;
   if (config.shell) window.__AICHAT_PAGE_CONNECTION__ = {};
-  window.location = { host: "localhost:57175", pathname: "/", href: "http://localhost:57175/", origin: "http://localhost:57175" };
+  window.location = config.location || { host: "localhost:57175", pathname: "/", href: "http://localhost:57175/", origin: "http://localhost:57175" };
   window.innerWidth = 1280;
   window.innerHeight = 900;
   const media = new Target();

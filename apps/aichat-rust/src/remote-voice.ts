@@ -21,7 +21,7 @@ const labels: Record<string, string> = {
   "silent-audio": "录音音量过低 · 请靠近遥控器麦克风再试",
   recording: "正在听写 · 松手后输入", transcribing: "正在等待最终文字 · 完成后再按 OK",
   pasted: "文字已输入 · 可按 OK 发送", submitted: "已发送回车指令", cleared: "已发送清空指令 · 当前录音/识别已取消",
-  "cloud-error": "Keepwork 语音识别中断 · 请查看原因后重新按键",
+  "cloud-error": "云端语音识别中断 · 请查看原因后重新按键",
   busy: "正在识别上一段 · 本次录音未接收", "input-blocked": "当前输入操作未执行",
   reconnecting: "蓝牙已断开，正在重连", error: "语音输入遇到错误",
 };

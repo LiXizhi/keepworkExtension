@@ -74,7 +74,13 @@ function validateBrandConfig(raw) {
   const brand = raw.brand || {};
   assertNonEmptyString(brand.id, 'brand.id');
   assertNonEmptyString(brand.displayName, 'brand.displayName');
+  if (brand.displayNameEn !== undefined) {
+    assertNonEmptyString(brand.displayNameEn, 'brand.displayNameEn');
+  }
   assertNonEmptyString(brand.trayTitle, 'brand.trayTitle');
+  if (brand.hideOriginInUi !== undefined && typeof brand.hideOriginInUi !== 'boolean') {
+    throw new Error('brand.config.json: "brand.hideOriginInUi" must be a boolean');
+  }
   assertNonEmptyString(brand.desktopIdentifier, 'brand.desktopIdentifier');
   assertNonEmptyString(brand.androidApplicationId, 'brand.androidApplicationId');
   assertNonEmptyString(brand.iosBundleId, 'brand.iosBundleId');
@@ -136,11 +142,25 @@ function validateBrandConfig(raw) {
   assertHttpsUrl(cdn.origin, 'cdn.origin', { allowPath: false });
   assertHttpsUrl(cdn.desktopFeedBase, 'cdn.desktopFeedBase');
   assertHttpsUrl(cdn.mcpRustFeedBase, 'cdn.mcpRustFeedBase');
+  assertHttpsUrl(cdn.mcpNodeFeedBase, 'cdn.mcpNodeFeedBase');
   assertHttpsUrl(cdn.appIconConfigUrl, 'cdn.appIconConfigUrl');
   assertHttpsUrl(cdn.xtermBaseUrl, 'cdn.xtermBaseUrl');
   assertHttpsUrl(cdn.petAssetsManifestUrl, 'cdn.petAssetsManifestUrl');
   if (typeof cdn.petAssetsPublicKeySpki !== 'string') {
     throw new Error('brand.config.json: "cdn.petAssetsPublicKeySpki" must be a string');
+  }
+
+  const updates = raw.updates || {};
+  if (typeof updates.desktopAutoUpdateEnabled !== 'boolean') {
+    throw new Error('brand.config.json: "updates.desktopAutoUpdateEnabled" must be a boolean');
+  }
+  if (updates.desktopManualDownloadUrl !== undefined) {
+    if (typeof updates.desktopManualDownloadUrl !== 'string') {
+      throw new Error('brand.config.json: "updates.desktopManualDownloadUrl" must be a string');
+    }
+    if (updates.desktopManualDownloadUrl.trim()) {
+      assertHttpsUrl(updates.desktopManualDownloadUrl, 'updates.desktopManualDownloadUrl');
+    }
   }
 
   const speech = raw.speech || {};

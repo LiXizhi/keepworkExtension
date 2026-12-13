@@ -1456,15 +1456,18 @@ async fn legacy_node_health_without_engine_starts_only_as_our_live_child() {
     let executable = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
     let bundle = root.join("bundle");
     fs::create_dir_all(bundle.join("bin")).unwrap();
-    fs::copy(
-        executable,
-        bundle.join(if cfg!(windows) {
-            "bin/node.exe"
-        } else {
-            "bin/node"
-        }),
-    )
-    .unwrap();
+    #[cfg(windows)]
+    {
+        fs::copy(&executable, bundle.join("bin/node.exe")).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = bundle.join("bin/node");
+        let escaped = executable.to_string_lossy().replace('\'', "'\\''");
+        fs::write(&wrapper, format!("#!/bin/sh\nexec '{escaped}' \"$@\"\n")).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     fs::write(bundle.join("entry.cjs"), format!(
         "require('node:http').createServer((req,res)=>res.end(JSON.stringify({{name:'{svc}',pid:process.pid,hostKind:'rust-node-runtime'}}))).listen({port},'127.0.0.1');",
         svc = crate::brand::MCP_SERVICE_NAME

@@ -3,7 +3,9 @@
   "brand": {
     "id": "baifan",
     "displayName": "白饭军团",
+    "displayNameEn": "Baifan",
     "trayTitle": "白饭军团",
+    "hideOriginInUi": true,
     "desktopIdentifier": "com.baifan.desktop",
     "androidApplicationId": "com.baifan.mobile",
     "iosBundleId": "com.baifan.mobile",
@@ -32,34 +34,39 @@
     ]
   },
   "api": {
-    "defaultBaseUrl": "https://api.baifan.app/v1",
+    "defaultBaseUrl": "https://api.keepwork.com/core/v0",
     "allowedOrigins": [
-      "https://api.baifan.app",
-      "https://api.keepwork.com"
+      "https://api.keepwork.com",
+      "https://api.baifan.app"
     ],
-    "defaultModel": "default",
-    "modelProtocol": "openai"
+    "defaultModel": "keepwork-pro",
+    "modelProtocol": "keepwork"
   },
   "cdn": {
     "origin": "https://cdn.keepwork.com",
-    "desktopFeedBase": "https://cdn.baifan.app/baifan/desktop",
-    "mcpRustFeedBase": "https://cdn.baifan.app/baifan/mcp-rs",
-    "appIconConfigUrl": "https://cdn.baifan.app/baifan/app-icon.json",
+    "desktopFeedBase": "https://cdn.keepwork.com/keepwork/aichat-rust",
+    "mcpRustFeedBase": "https://cdn.keepwork.com/keepwork/mcp-stable-rs",
+    "mcpNodeFeedBase": "https://cdn.keepwork.com/keepwork/mcp-stable",
+    "appIconConfigUrl": "https://cdn.keepwork.com/keepwork/baifan/app-icon.json",
     "xtermBaseUrl": "https://cdn.keepwork.com/apps/aichat/vendor/xterm/",
-    "petAssetsManifestUrl": "https://cdn.baifan.app/baifan/pet-assets/manifest.v2.json",
+    "petAssetsManifestUrl": "https://cdn.keepwork.com/pet/v2/manifest.v2.json",
     "petAssetsPublicKeySpki": ""
+  },
+  "updates": {
+    "desktopAutoUpdateEnabled": false,
+    "desktopManualDownloadUrl": ""
   },
   "speech": {
     "endpoint": "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000"
   },
   "local": {
-    "mcpPort": 18099,
-    "localModelPort": 18199,
-    "mcpHomeDirName": ".baifan-mcp",
-    "mcpServiceName": "baifan-mcp",
-    "mcpRuntimeProduct": "baifan-mcp-runtime",
+    "mcpPort": 8089,
+    "localModelPort": 18089,
+    "mcpHomeDirName": ".keepwork-mcp",
+    "mcpServiceName": "keepwork-mcp",
+    "mcpRuntimeProduct": "keepwork-mcp-runtime",
     "desktopClientProduct": "baifan-desktop",
-    "localModelServiceName": "baifan-local-model",
+    "localModelServiceName": "keepwork-local-model",
     "mdnsServiceType": "_baifan-relay._tcp",
     "relayLaunchdLabel": "com.baifan.mobile-relay",
     "mcpLaunchdLabel": "com.baifan.mcp-daemon",

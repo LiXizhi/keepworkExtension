@@ -6,6 +6,8 @@ struct BrandConfig: Sendable {
     static let shared: BrandConfig = BrandConfig.load()
 
     let displayName: String
+    let displayNameEn: String
+    let hideOriginInUi: Bool
     let urlScheme: String
     let chatURL: URL
     let chatOrigin: String
@@ -22,6 +24,8 @@ struct BrandConfig: Sendable {
     private struct RawRoot: Decodable {
         struct Brand: Decodable {
             let displayName: String?
+            let displayNameEn: String?
+            let hideOriginInUi: Bool?
             let urlScheme: String?
         }
         struct Web: Decodable {
@@ -54,6 +58,10 @@ struct BrandConfig: Sendable {
         let displayName = raw?.brand?.displayName
             ?? (info["CFBundleDisplayName"] as? String)
             ?? "白饭军团"
+        let displayNameEn = raw?.brand?.displayNameEn
+            ?? "Baifan"
+        let hideOriginInUi = raw?.brand?.hideOriginInUi
+            ?? true
         let urlScheme = raw?.brand?.urlScheme
             ?? "baifan"
         let chatEntryRaw = raw?.web?.chatEntryUrl
@@ -77,19 +85,21 @@ struct BrandConfig: Sendable {
             ?? "_baifan-relay._tcp"
         let mcpPort = raw?.local?.mcpPort
             ?? (info["BaifanMcpPort"] as? Int)
-            ?? 18099
+            ?? 8089
         let mcpServiceName = raw?.local?.mcpServiceName
             ?? (info["BaifanMcpServiceName"] as? String)
-            ?? "baifan-mcp"
+            ?? "keepwork-mcp"
         let mcpRuntimeProduct = raw?.local?.mcpRuntimeProduct
             ?? (info["BaifanMcpRuntimeProduct"] as? String)
-            ?? "baifan-mcp-runtime"
+            ?? "keepwork-mcp-runtime"
         let iosKeychainService = raw?.local?.iosKeychainService
             ?? (info["BaifanKeychainService"] as? String)
             ?? "com.baifan.mobile.relay-token"
 
         return BrandConfig(
             displayName: displayName,
+            displayNameEn: displayNameEn,
+            hideOriginInUi: hideOriginInUi,
             urlScheme: urlScheme,
             chatURL: chatURL,
             chatOrigin: chatOrigin,
@@ -116,6 +126,9 @@ struct BrandConfig: Sendable {
             "mcpPort": mcpPort,
             "serviceName": mcpServiceName,
             "runtimeProduct": mcpRuntimeProduct,
+            "displayName": displayName,
+            "displayNameEn": displayNameEn,
+            "hideOriginInUi": hideOriginInUi,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let json = String(data: data, encoding: .utf8) else {

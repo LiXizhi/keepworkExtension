@@ -20,12 +20,12 @@ pub fn parse_parent_identity(value: &str) -> Result<(u32, u64), String> {
 fn windows_error(context: &str, error: std::io::Error) -> String {
     let reason = match error.raw_os_error() {
         Some(2 | 3) => "程序文件或安装目录不存在，请重新运行完整安装包".to_string(),
-        Some(5) => "拒绝访问，可能是应用以管理员身份运行或受到系统保护；请从托盘完全退出 Keepwork，或以管理员身份重试安装/卸载".to_string(),
+        Some(5) => "拒绝访问，可能是应用以管理员身份运行或受到系统保护；请从托盘完全退出白饭军团，或以管理员身份重试安装/卸载".to_string(),
         Some(6) => "进程句柄无效，请重试安装/卸载".to_string(),
-        Some(32 | 33) => "程序文件被其他进程占用，请完全退出 Keepwork 后重试".to_string(),
+        Some(32 | 33) => "程序文件被其他进程占用，请完全退出白饭军团后重试".to_string(),
         Some(87) => "进程已退出或进程参数无效，请重试安装/卸载".to_string(),
-        Some(299) => "无法完整读取进程信息，请完全退出 Keepwork 后重试".to_string(),
-        _ => format!("{error}；请完全退出 Keepwork 后重试"),
+        Some(299) => "无法完整读取进程信息，请完全退出白饭军团后重试".to_string(),
+        _ => format!("{error}；请完全退出白饭军团后重试"),
     };
     format!(
         "{context}：{reason}（Windows 错误 {}）",
@@ -156,7 +156,7 @@ mod desktop {
             ));
         }
         if status != WAIT_OBJECT_0 {
-            return Err(format!("Keepwork 在 60 秒内未退出（进程号 {pid}）；请从托盘完全退出应用后重试，更新包已保留"));
+            return Err(format!("白饭军团在 60 秒内未退出（进程号 {pid}）；请从托盘完全退出应用后重试，更新包已保留"));
         }
         Ok(())
     }
@@ -319,7 +319,7 @@ mod desktop {
                     if stop {
                         terminate(&process, &path, pid, name)?;
                     } else {
-                        return Err(format!("{name} 仍在此安装目录中运行（进程号 {pid}）；请从托盘完全退出 Keepwork 后重试"));
+                        return Err(format!("{name} 仍在此安装目录中运行（进程号 {pid}）；请从托盘完全退出白饭军团后重试"));
                     }
                 }
             }

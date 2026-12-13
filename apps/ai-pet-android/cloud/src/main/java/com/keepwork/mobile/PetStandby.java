@@ -213,7 +213,7 @@ final class PetStandby {
 
         TextView mirrorLabel = text(owner, "自定义云端动画镜像地址（可选，仅限 https://）", 12, MUTED, true);
         panel.addView(mirrorLabel, btnLp);
-        EditText mirrorInput = styledInput("例如 " + BuildConfig.CDN_ORIGIN + "/baifan/pet-assets/sha256",
+        EditText mirrorInput = styledInput("留空默认使用官方节点（例如 https://cdn.example.com/pet/sha256）",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         if (cache != null) mirrorInput.setText(cache.manifest().customCdnBase());
         panel.addView(mirrorInput);
@@ -268,9 +268,9 @@ final class PetStandby {
         iconActionRow.addView(applyIconBtn, new LinearLayout.LayoutParams(0, -2, 1));
         iconActionRow.addView(syncIconBtn, gapLp);
 
-        TextView iconUrlLabel = text(owner, "官网远程表情配置地址（可选，默认官方 CDN，仅限 https://）", 12, MUTED, true);
+        TextView iconUrlLabel = text(owner, "官网远程表情配置地址（可选，默认官方配置，仅限 https://）", 12, MUTED, true);
         panel.addView(iconUrlLabel, btnLp);
-        EditText iconUrlInput = styledInput(AppIconManager.DEFAULT_REMOTE_CONFIG_URL,
+        EditText iconUrlInput = styledInput("留空默认使用官方配置（仅限 https://）",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         iconUrlInput.setText(AppIconManager.customRemoteConfigUrl(owner));
         panel.addView(iconUrlInput);
@@ -844,7 +844,7 @@ final class PetStandby {
                 StringBuilder sb = new StringBuilder();
                 sb.append("连接成功 · 主机：").append(hs.hostName);
                 sb.append(candidate.isPinnedLan() ? "（Wi-Fi 直连 · 证书固定）" : "（HTTPS）");
-                sb.append("\n" + BuildConfig.MCP_SERVICE_NAME + "：").append(hs.daemonOnline
+                sb.append("\n本地 MCP 服务：").append(hs.daemonOnline
                         ? ("在线 (" + hs.daemonEngine + " " + hs.daemonVersion + ")")
                         : ("未启动 (" + hs.daemonError + ")"));
                 sb.append("\n可用引擎：");

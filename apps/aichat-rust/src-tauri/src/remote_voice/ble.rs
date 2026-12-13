@@ -45,7 +45,7 @@ impl Failure {
 fn bluetooth_error(error: btleplug::Error) -> Failure {
     match error {
         btleplug::Error::PermissionDenied => {
-            Failure::permanent("系统拒绝了蓝牙访问，请在系统设置允许 Keepwork 使用蓝牙后重试。")
+            Failure::permanent("系统拒绝了蓝牙访问，请在系统设置允许白饭军团使用蓝牙后重试。")
         }
         btleplug::Error::NoAdapterAvailable => Failure::temporary(NO_ADAPTER),
         other => {
@@ -60,7 +60,7 @@ fn bluetooth_error(error: btleplug::Error) -> Failure {
             .iter()
             .any(|s| message.contains(s))
             {
-                Failure::permanent("蓝牙访问被系统拒绝，请检查 Keepwork 蓝牙权限后重试。")
+                Failure::permanent("蓝牙访问被系统拒绝，请检查白饭军团蓝牙权限后重试。")
             } else {
                 Failure::temporary("遥控器连接中断或蓝牙操作失败，请检查配对并按键唤醒遥控器。")
             }
@@ -470,7 +470,7 @@ async fn recognize_for_focus(
 async fn confirm_composer(focus: RecordingFocus) -> Result<(), RecognitionError> {
     if let Some(ack) = focus.map_err(RecognitionError::Focus)? {
         if !matches!(timeout(Duration::from_secs(1), ack).await, Ok(Ok(true))) {
-            return Err(RecognitionError::Focus("AIChat 当前没有可用的输入框，请打开聊天输入框后重试。".into()));
+            return Err(RecognitionError::Focus("白饭军团当前没有可用的输入框，请打开聊天输入框后重试。".into()));
         }
     }
     Ok(())

@@ -32,6 +32,9 @@ val mcpPort = (localSection["mcpPort"] as Number).toInt()
 val mcpServiceName = localSection["mcpServiceName"] as String
 val mcpRuntimeProduct = localSection["mcpRuntimeProduct"] as String
 val androidAppId = brandSection["androidApplicationId"] as String
+val brandDisplayName = brandSection["displayName"] as String
+val brandDisplayNameEn = (brandSection["displayNameEn"] as? String) ?: "Baifan"
+val hideOriginInUi = (brandSection["hideOriginInUi"] as? Boolean) ?: true
 
 val gallery = layout.buildDirectory.dir("generated/cloud-gallery")
 val jni = layout.buildDirectory.dir("generated/cloud-jni")
@@ -61,8 +64,11 @@ android {
             ?: listOf("arm64-v8a")
         ndk { abiFilters += requestedAbis }
         targetSdk = 35
-        versionCode = 17
-        versionName = "0.2.210"
+        versionCode = 18
+        versionName = "0.2.211"
+        buildConfigField("String", "BRAND_DISPLAY_NAME", buildConfigStr(brandDisplayName))
+        buildConfigField("String", "BRAND_DISPLAY_NAME_EN", buildConfigStr(brandDisplayNameEn))
+        buildConfigField("boolean", "HIDE_ORIGIN_IN_UI", hideOriginInUi.toString())
         buildConfigField("String", "CHAT_URL", buildConfigStr(chatEntryUrl))
         buildConfigField("String", "CHAT_ORIGIN", buildConfigStr(chatOrigin))
         buildConfigField("String", "CHAT_AUTHORITY", buildConfigStr(chatAuthority))

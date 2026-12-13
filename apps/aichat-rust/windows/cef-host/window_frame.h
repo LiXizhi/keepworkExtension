@@ -42,7 +42,7 @@ class WindowFrame {
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     type.hIcon = LoadIconW(Module(), MAKEINTRESOURCEW(101));
     if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
-    return CreateWindowExW(WS_EX_APPWINDOW, type.lpszClassName, L"Keepwork",
+    return CreateWindowExW(WS_EX_APPWINDOW, type.lpszClassName, L"白饭军团",
       WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 80, 80, 1360, 900,
       nullptr, nullptr, type.hInstance, this) != nullptr;
   }
@@ -213,7 +213,7 @@ class WindowFrame {
         item(Command::check_updates, L"检查更新…");
       }
       separator();
-      item(Command::about, L"关于 Keepwork");
+      item(Command::about, L"关于 白饭军团");
     }
   }
   void PaintMenuHeadings() const {
@@ -362,7 +362,7 @@ class WindowFrame {
     if (pet_.Show()) { lifecycle_.SetPetVisible(true); return; }
     Show();
     MessageBoxW(window_, L"桌面宠物暂时无法显示，聊天窗口已保留。请从托盘重新打开，或完全退出后重试。",
-      L"Keepwork", MB_OK | MB_ICONWARNING);
+      L"白饭军团", MB_OK | MB_ICONWARNING);
   }
   void TogglePetChat() {
     if (pet_chat_.visible()) HidePetChat();
@@ -390,7 +390,7 @@ class WindowFrame {
       AppendMenuW(menu, MF_STRING, 7, L"重启本地 MCP");
       AppendMenuW(menu, MF_STRING, 8, L"检查更新…");
     }
-    AppendMenuW(menu, MF_STRING, 3, L"关于 Keepwork");
+    AppendMenuW(menu, MF_STRING, 3, L"关于 白饭军团");
     const auto version = std::wstring(L"版本 ") + kHostVersion;
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, version.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -497,7 +497,7 @@ class WindowFrame {
       RECT rect = item.rcItem; InflateRect(&rect, -Layout().Scale(8), 0);
       const auto old_font = SelectObject(item.hDC, Font());
       SetBkMode(item.hDC, TRANSPARENT); SetTextColor(item.hDC, NativeColor(Blend(text_color, theme_.background, 76)));
-      DrawTextW(item.hDC, L"keepwork.com/chat", -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+      DrawTextW(item.hDC, L"白饭军团 · 在线工作台", -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
       SelectObject(item.hDC, old_font); return;
     }
     if (item.CtlID >= 100 && item.CtlID <= 103) {
@@ -600,7 +600,7 @@ class WindowFrame {
           reinterpret_cast<HMENU>(static_cast<INT_PTR>(100 + i)), Module(), nullptr);
           self->RegisterControl(self->menus_[i], menus[i]);
         }
-        const wchar_t* toolbar[] = {L"在默认浏览器中打开 keepwork.com/chat", L"刷新页面"};
+        const wchar_t* toolbar[] = {L"在默认浏览器中打开", L"刷新页面"};
         for (int i = 0; i < 2; ++i) {
           self->toolbar_[i] = CreateWindowW(L"BUTTON", toolbar[i], WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(200 + i)), Module(), nullptr);
@@ -705,7 +705,7 @@ class WindowFrame {
         if (!title.Empty()) {
           rect = {title.left, title.top, title.right, title.bottom};
           SelectObject(context, self->TitleFont());
-          DrawTextW(context, L"KeepWork 第二大脑", -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+          DrawTextW(context, L"白饭军团", -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
         SelectObject(context, old); EndPaint(window, &paint); return 0;
       }

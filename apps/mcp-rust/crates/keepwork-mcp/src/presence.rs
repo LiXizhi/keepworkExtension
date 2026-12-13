@@ -592,8 +592,11 @@ mod tests {
         assert!(presence_origin_allowed(&chat_origin));
         assert!(presence_origin_allowed(cdn_origin));
         assert!(presence_origin_allowed("http://localhost:3000"));
-        assert!(presence_origin_allowed("http://127.0.0.1:18099"));
-        assert!(!presence_origin_allowed("https://keepwork.com"));
+        assert!(presence_origin_allowed(&format!(
+            "http://127.0.0.1:{}",
+            crate::brand::mcp_port()
+        )));
+        assert!(!presence_origin_allowed("https://untrusted.example"));
         assert!(!presence_origin_allowed("https://evil.example"));
         assert!(!presence_origin_allowed(&chat_origin.replace("https://", "http://")));
         assert!(!presence_origin_allowed(&format!("{chat_origin}/sub")));

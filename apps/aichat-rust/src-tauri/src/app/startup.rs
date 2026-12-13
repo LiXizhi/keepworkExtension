@@ -49,11 +49,16 @@ use tauri::{
 };
 
 fn local_source_startup_warning(error: &str, fallback_entry: &str) -> String {
-    let origin = url::Url::parse(fallback_entry)
-        .map(|url| url.origin().ascii_serialization())
-        .unwrap_or_else(|_| "配置的备用页面".to_string());
+    let target_desc = if crate::brand::HIDE_ORIGIN_IN_UI {
+        format!("{}在线工作台", crate::brand::DISPLAY_NAME)
+    } else {
+        let origin = url::Url::parse(fallback_entry)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|_| "配置的备用页面".to_string());
+        format!("配置的备用页面（{origin}）")
+    };
     format!(
-        "本地源码服务未启动，已打开配置的备用页面（{origin}）。此页面与本地页面地址不同，原本地记录未搬迁。\n\n原因：{error}\n\n请检查源码目录或处理端口冲突后，通过“使用本地源码服务器…”重试。"
+        "本地源码服务未启动，已打开{target_desc}。此页面与本地页面地址不同，原本地记录未搬迁。\n\n原因：{error}\n\n请检查源码目录或处理端口冲突后，通过“使用本地源码服务器…”重试。"
     )
 }
 
@@ -683,7 +688,7 @@ pub fn run() {
                             let _ = app_upd
                                 .notification()
                                 .builder()
-                                .title("Keepwork MCP 更新已就绪")
+                                .title("本地 MCP 更新已就绪")
                                 .body("本地 MCP 服务新版本已下载完成，可在「检查更新」窗口或下次重启后生效。")
                                 .show();
                         }
@@ -941,7 +946,12 @@ mod local_source_startup_tests {
             "https://user:secret@keepwork.com/chat?token=private-token#private-fragment",
         );
         assert!(notice.contains(error));
-        assert!(notice.contains("https://keepwork.com"));
+        if crate::brand::HIDE_ORIGIN_IN_UI {
+            assert!(notice.contains(crate::brand::DISPLAY_NAME));
+            assert!(!notice.contains("keepwork.com"));
+        } else {
+            assert!(notice.contains("https://keepwork.com"));
+        }
         assert!(notice.contains("地址不同"));
         assert!(notice.contains("原本地记录未搬迁"));
         assert!(notice.contains("重试"));

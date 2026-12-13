@@ -139,7 +139,7 @@ bool keepwork_startup_install(void *rawWindow, void *context,
     view.iconView.layer.cornerRadius = 10;
     view.iconView.layer.masksToBounds = YES;
     [view addSubview:view.iconView];
-    view.titleLabel = KeepworkStartupLabel(@"KeepWork 第二大脑", 17, NSFontWeightSemibold, NSZeroRect);
+    view.titleLabel = KeepworkStartupLabel(@"白饭军团", 17, NSFontWeightSemibold, NSZeroRect);
     [view addSubview:view.titleLabel];
     view.summaryLabel = KeepworkStartupLabel(@"正在准备工作台…", 12, NSFontWeightRegular, NSZeroRect);
     view.summaryLabel.textColor = NSColor.secondaryLabelColor;

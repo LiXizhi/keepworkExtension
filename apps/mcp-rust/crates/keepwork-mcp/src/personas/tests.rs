@@ -236,8 +236,11 @@ fn chat_url_stays_on_configured_api_origin() {
     assert!(chat_completions_url("", "openai")
         .unwrap()
         .ends_with("/chat/completions"));
+    assert!(chat_completions_url(base, "keepwork")
+        .unwrap()
+        .ends_with("/gpt/chat"));
     assert!(chat_completions_url(&base.replace("https://", "http://"), "openai").is_err());
-    assert!(chat_completions_url("https://api.keepwork.com/core/v0", "openai").is_err());
+    assert!(chat_completions_url("https://untrusted.example/core/v0", "keepwork").is_err());
     assert!(chat_completions_url("https://evil.example/v1", "openai").is_err());
 }
 

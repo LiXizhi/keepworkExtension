@@ -6,7 +6,7 @@
 // narrow native transport keeps the public page and its existing MCP identity.
 // It never changes WebKit security preferences or reads its cookie store.
 #ifndef BAIFAN_LOCAL_MCP_DEFAULT_PORT
-#define BAIFAN_LOCAL_MCP_DEFAULT_PORT 18099
+#define BAIFAN_LOCAL_MCP_DEFAULT_PORT 8089
 #endif
 #ifndef KEEPWORK_LOCAL_MCP_TEST_PORT
 #define KEEPWORK_LOCAL_MCP_TEST_PORT BAIFAN_LOCAL_MCP_DEFAULT_PORT

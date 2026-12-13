@@ -33,6 +33,10 @@ export default defineConfig({
   define: {
     __BAIFAN_ENTRY_URL__: JSON.stringify(brand.web.chatEntryUrl),
     __BAIFAN_MCP_PORT__: JSON.stringify(brand.local.mcpPort),
+    __BAIFAN_DISPLAY_NAME__: JSON.stringify(brand.brand.displayName),
+    __BAIFAN_DISPLAY_NAME_EN__: JSON.stringify(brand.brand.displayNameEn || "Baifan"),
+    __BAIFAN_HIDE_ORIGIN__: JSON.stringify(brand.brand.hideOriginInUi !== false),
+    __BAIFAN_DESKTOP_AUTO_UPDATE__: JSON.stringify(Boolean(brand.updates?.desktopAutoUpdateEnabled)),
   },
   server: { host: "127.0.0.1", port: 1430, strictPort: true },
   plugins: [lightBundlePlugin, devServer.devIdentityPlugin(__dirname)],

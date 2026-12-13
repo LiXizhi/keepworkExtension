@@ -45,6 +45,9 @@ pub fn build_main_window_init_script_with_launch_capability(
         "entryUrl": entry,
         "defaultEntryUrl": brand_entry,
         "mcpPort": crate::brand::MCP_PORT,
+        "brandDisplayName": crate::brand::DISPLAY_NAME,
+        "brandDisplayNameEn": crate::brand::DISPLAY_NAME_EN,
+        "hideOriginInUi": crate::brand::HIDE_ORIGIN_IN_UI,
     });
 
     let menu_chrome =
@@ -374,18 +377,26 @@ pub fn build_main_window_init_script_with_launch_capability(
 
     const center = document.createElement("div");
     center.className = "center";
+    const brandName = bootstrap.brandDisplayName || "白饭军团";
     const title = document.createElement("span");
     title.className = "title";
-    title.textContent = "KeepWork 第二大脑";
+    title.textContent = brandName;
 
     const address = document.createElement("button");
     address.type = "button";
     address.className = "address";
     address.title = "在默认浏览器中打开";
-    const fallbackHost = (() => {{ try {{ return new URL(bootstrap.defaultEntryUrl || "{brand_entry}").host; }} catch {{ return "chat.baifan.app"; }} }})();
-    const h = window.location.host || fallbackHost;
+    const h = window.location.host || "";
     const p = window.location.pathname || "/chat";
-    address.textContent = h.startsWith("127.0.0.1") ? h.replace("127.0.0.1", "localhost") : (h + (p === "/" ? "" : p));
+    const isLocalHost = h === "127.0.0.1" || h.startsWith("127.0.0.1:") || h === "localhost" || h.startsWith("localhost:");
+    if (isLocalHost) {{
+      address.textContent = h.replace("127.0.0.1", "localhost");
+    }} else if (bootstrap.hideOriginInUi !== false) {{
+      address.textContent = brandName + " · 在线工作台";
+    }} else {{
+      const fallbackHost = (() => {{ try {{ return new URL(bootstrap.defaultEntryUrl || "{brand_entry}").host; }} catch {{ return brandName; }} }})();
+      address.textContent = (h || fallbackHost) + (p === "/" ? "" : p);
+    }}
     address.addEventListener("click", () => {{
       void invoke("desktop_titlebar_action", {{ action: "open-external", url: window.location.href }});
     }});

@@ -120,7 +120,7 @@ async fn main() {
             "keepwork-mcp-node-runtime".to_string(),
             aichat_rust_lib::brand::MCP_RUNTIME_PRODUCT.to_string(),
         ],
-        port: 18099,
+        port: aichat_rust_lib::brand::MCP_PORT,
         health_path: "/health".to_string(),
         updates_enabled: true,
         bundled_dir,

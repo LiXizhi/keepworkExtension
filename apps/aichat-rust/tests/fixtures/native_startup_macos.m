@@ -40,7 +40,7 @@ static void assertState(KeepworkStartupView *view, BOOL failed) {
     assert(view.retryButton.hidden == !failed);
     assert(view.hideButton.hidden == !failed);
     assert(view.retryButton.enabled && view.hideButton.enabled);
-    assert([view.titleLabel.stringValue isEqualToString:@"KeepWork 第二大脑"]);
+    assert([view.titleLabel.stringValue isEqualToString:@"白饭军团"]);
     assert([view.summaryLabel.stringValue isEqualToString:failed ? @"暂时无法打开工作台" : @"正在准备工作台…"]);
     if (failed) assert([view.summaryLabel.toolTip isEqualToString:@"请检查网络或本地服务后重试。"]);
     else assert(view.summaryLabel.toolTip == nil);

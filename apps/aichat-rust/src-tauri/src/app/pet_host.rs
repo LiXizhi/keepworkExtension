@@ -721,7 +721,7 @@ async fn request_pet_command(
         if visible.await.unwrap_or(false) {
             Ok(())
         } else {
-            Err("无法显示录音页面，请打开 AIChat 主窗口后重试。".into())
+            Err("无法显示录音页面，请打开白饭军团主窗口后重试。".into())
         }
     }).await {
         core.pet

@@ -311,23 +311,34 @@ for (const implementation of ["typescript", "rust-init-script"]) {
 }
 
 for (const implementation of ["typescript", "rust-init-script"]) {
-  test(`${implementation}: titlebar follows AIChat language changes`, () => {
+  test(`${implementation}: titlebar follows language changes with Baifan branding and hides raw remote origin`, () => {
     const bar = renderer(implementation, "windows");
     bar.document.documentElement.lang = "en";
     bar.fire(bar.document, "aichat:language-changed");
-    assert.equal(bar.element(".title").textContent, "KeepWork Second Brain");
+    assert.equal(bar.element(".title").textContent, "Baifan");
     assert.deepEqual(bar.elements("button[data-menu-id]").map(button => button.textContent), ["File", "Edit", "View", "Help"]);
     assert.equal(bar.element(".refresh").getAttribute("aria-label"), "Reload page");
     bar.document.documentElement.lang = "zh-CN";
     bar.fire(bar.document, "aichat:language-changed");
-    assert.equal(bar.element(".title").textContent, "KeepWork 第二大脑");
+    assert.equal(bar.element(".title").textContent, "白饭军团");
     assert.equal(bar.element('button[data-menu-id="file"]').textContent, "文件");
+
+    const remote = renderer(implementation, "windows", false, false, {
+      location: { host: "keepwork.com", pathname: "/chat", href: "https://keepwork.com/chat", origin: "https://keepwork.com" },
+    });
+    assert.equal(remote.element(".title").textContent, "白饭军团");
+    assert.equal(remote.element(".address").textContent, "白饭军团 · 在线工作台");
+    assert.ok(!remote.element(".address").textContent.includes("keepwork.com"));
+    remote.document.documentElement.lang = "en";
+    remote.fire(remote.document, "aichat:language-changed");
+    assert.equal(remote.element(".address").textContent, "Baifan Workspace");
+    assert.ok(!remote.element(".address").textContent.includes("keepwork.com"));
   });
   test(`${implementation}: macOS title follows language changes`, () => {
     const bar = renderer(implementation, "darwin");
     bar.document.documentElement.lang = "en";
     bar.fire(bar.document, "aichat:language-changed");
-    assert.equal(bar.element(".title").textContent, "KeepWork Second Brain");
+    assert.equal(bar.element(".title").textContent, "Baifan");
   });
 }
 

@@ -86,11 +86,22 @@ private struct ExtensionChatWebView: UIViewRepresentable {
             }
             decisionHandler(.allow)
         }
+        private static func userFacingError(_ failure: Error) -> String {
+            let brand = BrandConfig.shared
+            let raw = failure.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard brand.hideOriginInUi else { return raw.isEmpty ? "暂时无法连接\(brand.displayName)，请检查网络后重试。" : raw }
+            let lower = raw.lowercased()
+            let host = brand.chatHost.lowercased()
+            if raw.isEmpty || (!host.isEmpty && lower.contains(host)) || lower.contains("://") {
+                return "暂时无法连接\(brand.displayName)，请检查网络后重试。"
+            }
+            return raw
+        }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError failure: Error) {
-            if (failure as NSError).code != NSURLErrorCancelled { error = failure.localizedDescription }
+            if (failure as NSError).code != NSURLErrorCancelled { error = Self.userFacingError(failure) }
         }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError failure: Error) {
-            if (failure as NSError).code != NSURLErrorCancelled { error = failure.localizedDescription }
+            if (failure as NSError).code != NSURLErrorCancelled { error = Self.userFacingError(failure) }
         }
     }
 }

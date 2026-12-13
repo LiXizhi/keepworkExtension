@@ -17,7 +17,9 @@ const RAW_BRAND_CONFIG: &str = include_str!("../../../../brand.config.json");
 pub struct BrandConfig {
     pub brand_id: String,
     pub display_name: String,
+    pub display_name_en: String,
     pub tray_title: String,
+    pub hide_origin_in_ui: bool,
     pub desktop_identifier: String,
     pub url_scheme: String,
     pub desktop_profile_dir: String,
@@ -30,7 +32,10 @@ pub struct BrandConfig {
     pub cdn_host: String,
     pub desktop_feed_base: String,
     pub mcp_rust_feed_base: String,
+    pub mcp_node_feed_base: String,
     pub app_icon_config_url: String,
+    pub desktop_auto_update_enabled: bool,
+    pub desktop_manual_download_url: String,
     pub speech_endpoint: String,
     pub mcp_port: u16,
     pub local_model_port: u16,
@@ -64,6 +69,29 @@ fn req_str_vec(root: &Value, pointer: &str) -> Vec<String> {
         .unwrap_or_else(|| panic!("brand.config.json missing array at {pointer}"))
 }
 
+fn opt_str(root: &Value, pointer: &str, fallback: &str) -> String {
+    root.pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn opt_str_allow_empty(root: &Value, pointer: &str) -> String {
+    root.pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn opt_bool(root: &Value, pointer: &str, fallback: bool) -> bool {
+    root.pointer(pointer)
+        .and_then(Value::as_bool)
+        .unwrap_or(fallback)
+}
+
 fn req_u16(root: &Value, pointer: &str) -> u16 {
     root.pointer(pointer)
         .and_then(Value::as_u64)
@@ -86,7 +114,9 @@ pub fn config() -> &'static BrandConfig {
         BrandConfig {
             brand_id: req_str(&root, "/brand/id"),
             display_name: req_str(&root, "/brand/displayName"),
+            display_name_en: opt_str(&root, "/brand/displayNameEn", "Baifan"),
             tray_title: req_str(&root, "/brand/trayTitle"),
+            hide_origin_in_ui: opt_bool(&root, "/brand/hideOriginInUi", true),
             desktop_identifier: req_str(&root, "/brand/desktopIdentifier"),
             url_scheme: req_str(&root, "/brand/urlScheme"),
             desktop_profile_dir: req_str(&root, "/brand/desktopProfileDir"),
@@ -99,7 +129,17 @@ pub fn config() -> &'static BrandConfig {
             cdn_host,
             desktop_feed_base: req_str(&root, "/cdn/desktopFeedBase"),
             mcp_rust_feed_base: req_str(&root, "/cdn/mcpRustFeedBase"),
+            mcp_node_feed_base: req_str(&root, "/cdn/mcpNodeFeedBase"),
             app_icon_config_url: req_str(&root, "/cdn/appIconConfigUrl"),
+            desktop_auto_update_enabled: opt_bool(
+                &root,
+                "/updates/desktopAutoUpdateEnabled",
+                false,
+            ),
+            desktop_manual_download_url: opt_str_allow_empty(
+                &root,
+                "/updates/desktopManualDownloadUrl",
+            ),
             speech_endpoint: req_str(&root, "/speech/endpoint"),
             mcp_port: req_u16(&root, "/local/mcpPort"),
             local_model_port: req_u16(&root, "/local/localModelPort"),
@@ -110,6 +150,26 @@ pub fn config() -> &'static BrandConfig {
             local_model_service_name: req_str(&root, "/local/localModelServiceName"),
         }
     })
+}
+
+pub fn display_name() -> &'static str {
+    &config().display_name
+}
+
+pub fn display_name_en() -> &'static str {
+    &config().display_name_en
+}
+
+pub fn hide_origin_in_ui() -> bool {
+    config().hide_origin_in_ui
+}
+
+pub fn desktop_auto_update_enabled() -> bool {
+    config().desktop_auto_update_enabled
+}
+
+pub fn desktop_manual_download_url() -> &'static str {
+    &config().desktop_manual_download_url
 }
 
 pub fn chat_entry_url() -> &'static str {

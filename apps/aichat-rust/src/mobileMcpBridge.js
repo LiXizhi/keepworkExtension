@@ -4,9 +4,9 @@
   const cfg = window.__BAIFAN_MOBILE_BRIDGE__ || {};
   const expectedOrigin = typeof cfg.origin === 'string' && cfg.origin ? cfg.origin : '';
   const expectedPath = typeof cfg.pathname === 'string' ? cfg.pathname.replace(/\/$/, '') : '';
-  const mcpPort = Number.isInteger(cfg.mcpPort) && cfg.mcpPort > 0 ? cfg.mcpPort : 18099;
-  const serviceName = typeof cfg.serviceName === 'string' && cfg.serviceName ? cfg.serviceName : 'baifan-mcp';
-  const runtimeProduct = typeof cfg.runtimeProduct === 'string' && cfg.runtimeProduct ? cfg.runtimeProduct : 'baifan-mcp-runtime';
+  const mcpPort = Number.isInteger(cfg.mcpPort) && cfg.mcpPort > 0 ? cfg.mcpPort : 8089;
+  const serviceName = typeof cfg.serviceName === 'string' && cfg.serviceName ? cfg.serviceName : 'keepwork-mcp';
+  const runtimeProduct = typeof cfg.runtimeProduct === 'string' && cfg.runtimeProduct ? cfg.runtimeProduct : 'keepwork-mcp-runtime';
   const trusted = () => {
     if (window !== window.top || !expectedOrigin) return false;
     const currentPath = location.pathname.replace(/\/$/, '');

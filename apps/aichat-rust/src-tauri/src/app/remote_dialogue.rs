@@ -69,8 +69,8 @@ pub(super) fn surface(app: &AppHandle, allow_background: bool) -> Option<Surface
                 if check_entry && value == "-1" {
                     use tauri_plugin_dialog::DialogExt;
                     app.dialog()
-                        .message("请更新 AIChat 页面后使用豆包实时语音 3.0 Pro 通话。")
-                        .title("AIChat")
+                        .message("请更新白饭军团页面后使用豆包实时语音 3.0 Pro 通话。")
+                        .title(crate::brand::DISPLAY_NAME)
                         .show(|_| {});
                 }
                 if let Some(reply) = reply.lock().unwrap().take() {

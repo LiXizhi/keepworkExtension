@@ -80,7 +80,7 @@ class MaintenanceController {
         // validation failed, the user canceled close, or the helper timed out.
         close_requested_ = false;
         if (!install_canceled_) MessageBoxW(owner_, L"更新尚未安装，聊天窗口和已下载的更新已保留。\n请处理未完成的工作后，再从“检查更新…”选择“退出并更新”。",
-          L"Keepwork 更新", MB_OK | MB_ICONINFORMATION);
+          L"白饭军团 更新", MB_OK | MB_ICONINFORMATION);
       }
     }
     if (operation_ == Operation::None && now >= next_check_) Check(true);
@@ -107,7 +107,7 @@ class MaintenanceController {
     return L"\"" + value + L"\"";
   }
   void Busy() const {
-    MessageBoxW(owner_, L"正在检查更新或操作本地服务，请稍候。", L"Keepwork", MB_OK | MB_ICONINFORMATION);
+    MessageBoxW(owner_, L"正在检查更新或操作本地服务，请稍候。", L"白饭军团", MB_OK | MB_ICONINFORMATION);
   }
   bool Spawn(const std::wstring& flags, Operation operation, bool hidden) {
     if (launcher_.empty()) return false;
@@ -117,8 +117,8 @@ class MaintenanceController {
     PROCESS_INFORMATION child{};
     if (!CreateProcessW(launcher_.c_str(), arguments.data(), nullptr, nullptr, FALSE, 0,
         nullptr, nullptr, &startup, &child)) {
-      if (!hidden) MessageBoxW(owner_, L"无法打开维护程序。请从安装目录重新打开 Keepwork 后重试。",
-        L"Keepwork", MB_OK | MB_ICONERROR);
+      if (!hidden) MessageBoxW(owner_, L"无法打开维护程序。请从安装目录重新打开白饭军团后重试。",
+        L"白饭军团", MB_OK | MB_ICONERROR);
       return false;
     }
     CloseHandle(child.hThread); process_ = child.hProcess; operation_ = operation;
@@ -172,7 +172,7 @@ class MaintenanceController {
       return;
     }
     if (!loaded) {
-      MessageBoxW(owner_, L"无法读取更新结果。请稍后重新检查更新。", L"Keepwork 更新", MB_OK | MB_ICONWARNING);
+      MessageBoxW(owner_, L"无法读取更新结果。请稍后重新检查更新。", L"白饭军团 更新", MB_OK | MB_ICONWARNING);
       return;
     }
     std::wstring detail = L"当前版本：" + snapshot.current;
@@ -183,7 +183,7 @@ class MaintenanceController {
     if (!snapshot.ready) {
       const bool failed = code != 0 || snapshot.state == L"error";
       MessageBoxW(owner_, ((failed ? L"更新检查未完成。\n\n" : L"当前已是最新版本。\n\n") + detail).c_str(),
-        L"Keepwork 更新", MB_OK | (failed ? MB_ICONWARNING : MB_ICONINFORMATION));
+        L"白饭军团 更新", MB_OK | (failed ? MB_ICONWARNING : MB_ICONINFORMATION));
       return;
     }
     const auto& version = snapshot.pending_version.empty() ? snapshot.latest : snapshot.pending_version;
@@ -192,13 +192,13 @@ class MaintenanceController {
     TASKDIALOG_BUTTON buttons[]{{100, L"退出并更新"}, {101, L"稍后"}};
     TASKDIALOGCONFIG config{}; config.cbSize = sizeof(config); config.hwndParent = owner_;
     config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
-    config.pszWindowTitle = L"Keepwork 更新"; config.pszMainInstruction = instruction.c_str();
+    config.pszWindowTitle = L"白饭军团 更新"; config.pszMainInstruction = instruction.c_str();
     config.pszContent = detail.c_str(); config.pButtons = buttons; config.cButtons = ARRAYSIZE(buttons);
     config.nDefaultButton = 101;
     int selected = 101;
     const auto shown = TaskDialogIndirect(&config, &selected, nullptr, nullptr);
     if (FAILED(shown)) selected = MessageBoxW(owner_, (instruction + L"\n\n" + detail).c_str(),
-      L"Keepwork 更新", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES ? 100 : 101;
+      L"白饭军团 更新", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES ? 100 : 101;
     if (selected == 100) Install(snapshot.digest);
   }
   void Install(const std::string& digest) {
@@ -212,14 +212,14 @@ class MaintenanceController {
     ready_event_ = CreateEventW(nullptr, TRUE, FALSE, name.c_str());
     if (!ready_event_ || GetLastError() == ERROR_ALREADY_EXISTS) {
       if (ready_event_) { CloseHandle(ready_event_); ready_event_ = nullptr; }
-      MessageBoxW(owner_, L"无法准备更新，请稍后重试。", L"Keepwork 更新", MB_OK | MB_ICONERROR); return;
+      MessageBoxW(owner_, L"无法准备更新，请稍后重试。", L"白饭军团 更新", MB_OK | MB_ICONERROR); return;
     }
     SetLastError(ERROR_SUCCESS);
     cancel_event_ = CreateEventW(nullptr, TRUE, FALSE, cancel_name.c_str());
     if (!cancel_event_ || GetLastError() == ERROR_ALREADY_EXISTS) {
       CloseHandle(ready_event_); ready_event_ = nullptr;
       if (cancel_event_) { CloseHandle(cancel_event_); cancel_event_ = nullptr; }
-      MessageBoxW(owner_, L"无法准备更新，请稍后重试。", L"Keepwork 更新", MB_OK | MB_ICONERROR); return;
+      MessageBoxW(owner_, L"无法准备更新，请稍后重试。", L"白饭军团 更新", MB_OK | MB_ICONERROR); return;
     }
     SetLastError(ERROR_SUCCESS);
     closed_event_ = CreateEventW(nullptr, TRUE, FALSE, closed_name.c_str());
@@ -227,7 +227,7 @@ class MaintenanceController {
       CloseHandle(ready_event_); ready_event_ = nullptr;
       CloseHandle(cancel_event_); cancel_event_ = nullptr;
       if (closed_event_) { CloseHandle(closed_event_); closed_event_ = nullptr; }
-      MessageBoxW(owner_, L"无法准备更新，请稍后重试。", L"Keepwork 更新", MB_OK | MB_ICONERROR); return;
+      MessageBoxW(owner_, L"无法准备更新，请稍后重试。", L"白饭军团 更新", MB_OK | MB_ICONERROR); return;
     }
     const auto flags = L"--install-update --background --wait-pid " + std::to_wstring(GetCurrentProcessId())
       + L" --ready-event " + Quote(name) + L" --cancel-event " + Quote(cancel_name)
@@ -238,7 +238,7 @@ class MaintenanceController {
       CloseHandle(ready_event_); ready_event_ = nullptr;
       CloseHandle(cancel_event_); cancel_event_ = nullptr;
       CloseHandle(closed_event_); closed_event_ = nullptr;
-      MessageBoxW(owner_, L"无法启动更新安装程序，聊天窗口和已下载的更新已保留。", L"Keepwork 更新", MB_OK | MB_ICONERROR);
+      MessageBoxW(owner_, L"无法启动更新安装程序，聊天窗口和已下载的更新已保留。", L"白饭军团 更新", MB_OK | MB_ICONERROR);
     }
   }
 };

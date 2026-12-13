@@ -26,7 +26,7 @@ pub fn open_updates_window(app: &AppHandle, core: &Arc<AppCore>) {
 
     if let Ok(win) =
         WebviewWindowBuilder::new(app, "updates", WebviewUrl::App("updates.html".into()))
-            .title("检查更新")
+            .title(format!("检查更新 · {}", crate::brand::DISPLAY_NAME))
             .inner_size(680.0, 660.0)
             .min_inner_size(560.0, 480.0)
             .resizable(true)
@@ -79,8 +79,11 @@ fn install_desktop_from_ui(
         || {
             broadcast_update_status(app, core);
             app.dialog()
-                .message("重启并更新桌面应用？应用将退出，自动替换为已下载的新版本并重新打开。")
-                .title("更新桌面应用")
+                .message(format!(
+                    "重启并更新{}桌面应用？应用将退出，自动替换为已下载的新版本并重新打开。",
+                    crate::brand::DISPLAY_NAME
+                ))
+                .title(format!("更新{}桌面应用", crate::brand::DISPLAY_NAME))
                 .buttons(MessageDialogButtons::OkCancelCustom(
                     "重启并更新".into(),
                     "取消".into(),
@@ -125,7 +128,7 @@ pub(super) async fn updates_window_apply_mcp(
     let confirmed = app
         .dialog()
         .message("更新本地 MCP 服务会中断当前正在执行的 MCP 工具调用并重启服务。是否立即更新？")
-        .title("更新 Keepwork MCP 服务")
+        .title("更新本地 MCP 服务")
         .buttons(MessageDialogButtons::OkCancelCustom(
             "立即更新".to_string(),
             "稍后".to_string(),

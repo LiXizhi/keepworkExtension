@@ -23,13 +23,14 @@ use std::time::{Duration, Instant};
 
 pub const MCP_PORT: u16 = crate::brand::MCP_PORT;
 pub const LOCAL_MODEL_PORT: u16 = crate::brand::LOCAL_MODEL_PORT;
+pub const DEFAULT_MCP_FEED_BASE: &str = crate::brand::MCP_NODE_FEED_BASE;
 pub const DEFAULT_RUST_MCP_FEED_BASE: &str = crate::brand::MCP_RUST_FEED_BASE;
 
 pub fn default_mcp_feed_url(rust: bool) -> String {
     let base = if rust {
-        DEFAULT_RUST_MCP_FEED_BASE.to_string()
+        DEFAULT_RUST_MCP_FEED_BASE
     } else {
-        format!("{}/baifan/mcp-node", crate::brand::CDN_ORIGIN)
+        DEFAULT_MCP_FEED_BASE
     };
     format!(
         "{base}/{}-{}.json",

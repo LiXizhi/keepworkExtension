@@ -112,12 +112,29 @@ pub fn default_desktop_feed_url() -> String {
         && std::env::current_exe()
             .map(|exe| has_compatibility_launcher(&exe))
             .unwrap_or(false);
-    desktop_feed_url_for(
+    desktop_feed_url_for_mode(
         current_runtime_platform(),
         current_runtime_arch(),
         compatibility_launcher,
         custom.as_deref(),
+        crate::brand::DESKTOP_AUTO_UPDATE_ENABLED,
     )
+}
+
+fn desktop_feed_url_for_mode(
+    platform: &str,
+    arch: &str,
+    compatibility_launcher: bool,
+    custom: Option<&str>,
+    auto_update_enabled: bool,
+) -> String {
+    if let Some(custom) = custom.map(str::trim).filter(|value| !value.is_empty()) {
+        return custom.to_string();
+    }
+    if !auto_update_enabled {
+        return String::new();
+    }
+    desktop_feed_url_for(platform, arch, compatibility_launcher, None)
 }
 
 fn has_compatibility_launcher(executable: &Path) -> bool {
@@ -186,11 +203,14 @@ impl UpdateManager {
                 ..Default::default()
             }
         };
-        let ready = !meta.downloaded_path.is_empty()
+        let ready = !feed_url.is_empty()
+            && !meta.downloaded_path.is_empty()
             && Path::new(&meta.downloaded_path).is_file()
             && is_version_newer(&meta.latest_version, &desktop_version)
             && !unsupported_zip(Path::new(&meta.downloaded_path), launcher_exe.as_deref());
-        let initial_state = if ready {
+        let initial_state = if feed_url.is_empty() {
+            "disabled"
+        } else if ready {
             "ready"
         } else if !meta.latest_version.is_empty()
             && !is_version_newer(&meta.latest_version, &desktop_version)
@@ -200,7 +220,11 @@ impl UpdateManager {
             "idle"
         };
 
-        let install_error = Self::cached_install_error(&meta, &downloads_dir, &desktop_version);
+        let install_error = if feed_url.is_empty() {
+            String::new()
+        } else {
+            Self::cached_install_error(&meta, &downloads_dir, &desktop_version)
+        };
         let initial_state = if !ready && !install_error.is_empty() {
             "error"
         } else {
@@ -298,7 +322,7 @@ impl UpdateManager {
 
         UpdateComponentStatus {
             id: "mcp".to_string(),
-            title: "Keepwork MCP Server".to_string(),
+            title: "本地 MCP 服务".to_string(),
             installed_version: mcp.version.clone(),
             running_version: if foreign_owner {
                 Some(mcp.version.clone())
@@ -345,7 +369,7 @@ impl UpdateManager {
 
         let desktop_comp = UpdateComponentStatus {
             id: "desktop".to_string(),
-            title: "AIChat Desktop".to_string(),
+            title: format!("{} 桌面应用", crate::brand::DISPLAY_NAME),
             installed_version: self.desktop_version.clone(),
             running_version: None,
             owner: None,
@@ -374,6 +398,16 @@ impl UpdateManager {
     }
 
     pub async fn check_desktop_update(&self) {
+        if self.feed_url.is_empty() {
+            if let Ok(mut ds) = self.desktop_state.lock() {
+                ds.checking = false;
+                ds.state = "disabled".to_string();
+                ds.progress = None;
+                ds.stale = false;
+                ds.error.clear();
+            }
+            return;
+        }
         let previous_meta = if let Ok(mut ds) = self.desktop_state.lock() {
             if ds.checking {
                 return;
@@ -481,7 +515,7 @@ impl UpdateManager {
             .get("fileName")
             .and_then(|v| v.as_str())
             .filter(|s| !s.contains('/') && !s.contains('\\') && !s.contains(".."))
-            .unwrap_or("KeepWork-SecondBrain.zip")
+            .unwrap_or("Baifan-Desktop.zip")
             .to_string();
 
         let checked_at = now_iso_string();
@@ -635,7 +669,8 @@ impl UpdateManager {
     }
 
     fn desktop_can_apply(&self, state: &DesktopUpdateRuntimeState) -> bool {
-        state.state == "ready"
+        !self.feed_url.is_empty()
+            && state.state == "ready"
             && !state.meta.downloaded_path.is_empty()
             && Path::new(&state.meta.downloaded_path).is_file()
             && is_version_newer(&state.meta.latest_version, &self.desktop_version)
@@ -689,6 +724,9 @@ impl UpdateManager {
         &self,
         expected: Option<&PersistedDesktopUpdateMeta>,
     ) -> Result<PathBuf, String> {
+        if self.feed_url.is_empty() {
+            return Err("当前版本已禁用桌面端自动覆盖更新，请通过官网手动下载新版安装包".to_string());
+        }
         let ds = self
             .desktop_state
             .lock()
@@ -888,6 +926,77 @@ mod tests {
             ),
             "https://example.com/custom.json"
         );
+        assert!(desktop_feed_url_for_mode("darwin", "arm64", false, None, false).is_empty());
+        assert!(desktop_feed_url_for_mode("win32", "x64", true, None, false).is_empty());
+        assert_eq!(
+            desktop_feed_url_for_mode(
+                "darwin",
+                "arm64",
+                false,
+                Some("https://example.com/custom.json"),
+                false
+            ),
+            "https://example.com/custom.json"
+        );
+        assert_eq!(
+            desktop_feed_url_for_mode("darwin", "arm64", false, None, true),
+            format!("{DEFAULT_DESKTOP_FEED_BASE}/darwin-universal/latest-client.json")
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_desktop_auto_update_keeps_mcp_updates_and_never_overwrites() {
+        let root = std::env::temp_dir().join(format!("aichat-upd-disabled-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("downloads")).unwrap();
+        let stale_pkg = root.join("downloads/9.9.9-Keepwork.dmg");
+        let bytes = b"upstream-keepwork-installer";
+        fs::write(&stale_pkg, bytes).unwrap();
+        let meta_path = root.join("update-metadata.json");
+        let _ = atomic_json_write(
+            &meta_path,
+            &PersistedDesktopUpdateMeta {
+                feed_url: format!("{DEFAULT_DESKTOP_FEED_BASE}/darwin-universal/latest-client.json"),
+                latest_version: "9.9.9".into(),
+                published_at: "2026-12-01T00:00:00Z".into(),
+                checked_at: "1700000000".into(),
+                url: "https://cdn.keepwork.com/keepwork/aichat-rust/9.9.9/Keepwork.dmg".into(),
+                sha256: sha256_hex(bytes),
+                size: bytes.len() as u64,
+                downloaded_path: stale_pkg.to_string_lossy().into_owned(),
+            },
+        );
+        let manager = UpdateManager::new(
+            "0.2.201".into(),
+            meta_path,
+            root.join("downloads"),
+            String::new(),
+            None,
+        );
+        let mcp = RuntimeStatusSnapshot::initial("mcp", crate::brand::MCP_PORT);
+        let before = manager.snapshot(&mcp);
+        assert_eq!(before.desktop.state, "disabled");
+        assert!(!before.desktop.can_apply);
+        assert!(before.desktop.error.is_empty());
+        assert!(before.desktop.title.contains(crate::brand::DISPLAY_NAME));
+        assert!(!before.mcp.title.contains("Keepwork"));
+
+        manager.check_desktop_update().await;
+        let after = manager.snapshot(&mcp);
+        assert_eq!(after.desktop.state, "disabled");
+        assert!(!after.desktop.can_apply);
+        assert!(after.desktop.error.is_empty());
+        assert!(manager.prepare_desktop_install().is_err());
+        assert_eq!(
+            manager
+                .install_desktop_with_confirmation(|| true, |_| panic!("must never launch"))
+                .unwrap(),
+            DesktopInstallOutcome::Unavailable
+        );
+        assert_eq!(
+            manager.install_on_exit().unwrap(),
+            DesktopInstallOutcome::Unavailable
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

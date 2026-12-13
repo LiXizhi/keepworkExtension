@@ -50,12 +50,13 @@ test('all three platforms (Desktop Tauri/CEF, Android, iOS) bundle and inject ch
   assert.match(iosChat, /WKUserScript\(source:\s*surfaceFilterScript,\s*injectionTime:\s*\.atDocumentStart,\s*forMainFrameOnly:\s*true\)/);
 });
 
-function runInMinimalVm(url, { subframe = false, recovery = false, bootstrapEntry } = {}) {
+function runInMinimalVm(url, { subframe = false, recovery = false, bootstrapEntry, title = '' } = {}) {
   const styles = [];
   const docListeners = new Map();
   const winListeners = new Map();
   const replacedUrls = [];
   const document = {
+    title,
     readyState: 'loading',
     head: { appendChild(el) { styles.push(el); } },
     documentElement: { appendChild(el) { styles.push(el); } },
@@ -90,6 +91,9 @@ function runInMinimalVm(url, { subframe = false, recovery = false, bootstrapEntr
   if (recovery) context.__AICHAT_PAGE_CONNECTION__ = {};
   context.__AICHAT_DESKTOP_BOOTSTRAP__ = {
     defaultEntryUrl: BRAND_CHAT,
+    brandDisplayName: brand.brand.displayName,
+    brandDisplayNameEn: brand.brand.displayNameEn,
+    hideOriginInUi: brand.brand.hideOriginInUi,
     ...(bootstrapEntry ? { entryUrl: bootstrapEntry } : {}),
   };
 
@@ -136,10 +140,18 @@ test('activates idempotently on trusted chat URLs and sanitizes excluded route p
     assert.equal(styles.length, 1);
   }
 
-  // Ordinary chat parameters must stay untouched.
-  const normal = runInMinimalVm(`${BRAND_CHAT_NO_SLASH}?draft=hello#conv=abc&scenario=chat`);
+  // Ordinary chat parameters must stay untouched, while legacy document.title is rebranded.
+  const normal = runInMinimalVm(`${BRAND_CHAT_NO_SLASH}?draft=hello#conv=abc&scenario=chat`, {
+    title: 'KeepWork 第二大脑',
+  });
   assert.equal(normal.styles.length, 1);
   assert.deepEqual(normal.replacedUrls, []);
+  assert.equal(normal.context.document.title, brand.brand.displayName);
+
+  const prefixed = runInMinimalVm(`${BRAND_CHAT_NO_SLASH}`, {
+    title: '周报总结 - KeepWork AIChat',
+  });
+  assert.equal(prefixed.context.document.title, `周报总结 - ${brand.brand.displayName}`);
 });
 
 function webKitFixtureCheck() {
@@ -220,6 +232,8 @@ function webKitFixtureCheck() {
       </nav>
 
       <header id="topbar">
+        <span id="brandLogoText">KeepWork 第二大脑</span>
+        <span id="brandSubText">欢迎使用 KeepWork AIChat</span>
         <button id="experienceSkillBtn" type="button">切换技能</button>
         <div class="session-skill-tabs">
           <button type="button" data-session-skill-tab="local-keepwork-web-dev">技能标签</button>
@@ -238,10 +252,14 @@ function webKitFixtureCheck() {
             </div>
           </div>
           <div class="chat-msg-bubble">
+            <p id="msgBrandText">KeepWork AIChat 原文消息必须完整保留（keepwork.com）</p>
             <a id="msgVideoLink" href="?scenario=video">消息里的链接保留</a>
           </div>
           <a id="chromeVideoLink" href="?scenario=video">外部视频入口</a>
+          <a id="chromeRawOriginLink" href="https://keepwork.com/" target="_blank">keepwork.com</a>
+          <a id="chromeLoginLink" href="https://keepwork.com/login">登录 KeepWork 账号</a>
           <div class="composer">
+            <textarea id="chatInput" placeholder="向 KeepWork AIChat 提问…"></textarea>
             <div id="chatContextAddMenu">
               <button data-context-add="workspace" type="button">工作空间</button>
               <button data-context-add="experts" type="button">专家</button>
@@ -444,6 +462,20 @@ function webKitFixtureCheck() {
     await tick();
     check(getComputedStyle(overflowMore).display !== 'none', 'overflow button must show when tools item overflows');
 
+    // 7. Web chat branding rewrites document.title, chrome copy, and composer placeholder,
+    // hides raw origin links, keeps login links visible, and preserves user message content intact.
+    check(document.title === '白饭军团 Fixture', `expected rebranded title, got ${document.title}`);
+    document.title = 'KeepWork 第二大脑';
+    await tick();
+    check(document.title === '白饭军团', `expected dynamic title rebrand, got ${document.title}`);
+    check(document.getElementById('brandLogoText').textContent === '白饭军团', 'header brand text must rebrand');
+    check(document.getElementById('brandSubText').textContent === '欢迎使用 白饭军团', 'subtitle brand text must rebrand');
+    check(document.getElementById('chatInput').getAttribute('placeholder') === '向 白饭军团 提问…', 'composer placeholder must rebrand');
+    check(document.getElementById('msgBrandText').textContent === 'KeepWork AIChat 原文消息必须完整保留（keepwork.com）', 'message bubble text must never be mutated');
+    check(hidden('#chromeRawOriginLink'), 'raw remote origin footer link must be hidden');
+    check(visible('#chromeLoginLink'), 'login link must stay visible');
+    check(document.getElementById('chromeLoginLink').textContent === '登录 白饭军团 账号', 'login link text should show new brand');
+
     return 'surface filter passed';
   })();
 }
@@ -521,7 +553,15 @@ int main(int argc, const char **argv) {
     const checkPath = path.join(dir, 'check.js');
     const binPath = path.join(dir, 'fixture');
     await fsp.writeFile(objcPath, fixtureObjC);
-    await fsp.writeFile(filterPath, `window.__AICHAT_DESKTOP_BOOTSTRAP__ = { defaultEntryUrl: ${JSON.stringify(BRAND_CHAT)} };\n` + filterSource);
+    await fsp.writeFile(
+      filterPath,
+      `window.__AICHAT_DESKTOP_BOOTSTRAP__ = ${JSON.stringify({
+        defaultEntryUrl: BRAND_CHAT,
+        brandDisplayName: brand.brand.displayName,
+        brandDisplayNameEn: brand.brand.displayNameEn,
+        hideOriginInUi: brand.brand.hideOriginInUi,
+      })};\n` + filterSource,
+    );
     await fsp.writeFile(checkPath, `return (${webKitFixtureCheck})();`);
     await execute('clang', [
       '-fobjc-arc', '-framework', 'AppKit', '-framework', 'WebKit',

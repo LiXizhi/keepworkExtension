@@ -20,15 +20,21 @@ test('webview capabilities grant no native clipboard plugin commands', () => {
 test('clipboard removal preserves default window, origin and unrelated command boundaries', () => {
   const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
   const brand = loadBrandConfig();
-  const chatOrigin = new URL(brand.web.chatEntryUrl).origin;
-  const cdnOrigin = brand.cdn.origin;
   const capability = read('default.json');
   assert.deepEqual(capability.windows, ['main', 'pet', 'updates']);
+  assert.ok(capability.remote.urls.includes(brand.web.chatEntryUrl));
+  assert.ok(capability.remote.urls.includes(brand.cdn.origin));
   assert.deepEqual(capability.remote.urls, [
-    chatOrigin,
-    `${chatOrigin}/*`,
-    cdnOrigin,
-    `${cdnOrigin}/*`,
+    'https://keepwork.com/chat',
+    'https://keepwork.com/chat/*',
+    'https://keepwork.com/chat*',
+    'https://keepwork.com/*',
+    'https://cdn.keepwork.com',
+    'https://cdn.keepwork.com/*',
+    'https://chat.baifan.app',
+    'https://chat.baifan.app/*',
+    'https://cdn.baifan.app',
+    'https://cdn.baifan.app/*',
     'http://127.0.0.1:*',
     'http://127.0.0.1:*/*',
     'http://localhost:*',

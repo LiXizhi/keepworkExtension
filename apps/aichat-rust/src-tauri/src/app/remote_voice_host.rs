@@ -112,7 +112,7 @@ pub(super) fn prepare_main_composer(app: &AppHandle) -> RecordingFocus {
                 let _ = send.send(result == "true");
             }
         });
-    }).map_err(|_| "无法聚焦 AIChat 输入框。".to_owned())?;
+    }).map_err(|_| "无法聚焦白饭军团输入框。".to_owned())?;
     Ok(Some(receive))
 }
 

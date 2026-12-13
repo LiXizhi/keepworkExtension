@@ -418,7 +418,7 @@ final class OverlayPanelView extends LinearLayout {
         } else if (pickerMode == PickerMode.BACKEND) {
             pickerDrawer.addView(text(ctx, "为当前角色选择执行引擎（Codex / Antigravity / Claude 等）", 12, MUTED, true));
             if (handshake == null || !handshake.daemonOnline) {
-                pickerDrawer.addView(text(ctx, "电脑端 " + BuildConfig.MCP_SERVICE_NAME + " 未在线，请先启动后点刷新。", 13, AMBER_TEXT, false), topMargin(ctx, 4));
+                pickerDrawer.addView(text(ctx, "电脑端本地 MCP 服务未在线，请先启动后点刷新。", 13, AMBER_TEXT, false), topMargin(ctx, 4));
                 return;
             }
             for (Map.Entry<String, RelayClient.BackendInfo> entry : handshake.backends.entrySet()) {

@@ -245,6 +245,16 @@ fn view_menu() -> Value {
     ])
 }
 
+fn display_entry_label(entry_url: &str) -> String {
+    let trimmed = entry_url.trim();
+    let is_local = trimmed.starts_with("http://127.0.0.1") || trimmed.starts_with("http://localhost");
+    if is_local || !crate::brand::HIDE_ORIGIN_IN_UI {
+        trimmed.to_string()
+    } else {
+        format!("当前服务：{}在线工作台", crate::brand::DISPLAY_NAME)
+    }
+}
+
 fn help_menu(state: &MenuContextState) -> Value {
     let mut items: Vec<Value> = vec![
         json!({ "id": "check-updates", "label": "检查更新…" }),
@@ -265,7 +275,7 @@ fn help_menu(state: &MenuContextState) -> Value {
     items.push(json!({ "id": "open-browser", "label": "在浏览器中打开" }));
     items.push(json!({ "id": "local-source", "label": "使用本地源码服务器…" }));
     items.push(json!({ "id": "published-site", "label": "使用线上服务器" }));
-    items.push(json!({ "id": "menu-info:entry", "label": state.entry_url, "enabled": false }));
+    items.push(json!({ "id": "menu-info:entry", "label": display_entry_label(&state.entry_url), "enabled": false }));
     items.push(json!({ "type": "separator" }));
     items.push(json!({ "id": "menu-info:update", "label": state.update_label, "enabled": false }));
     if !state.update_error.trim().is_empty() {
@@ -452,7 +462,23 @@ mod tests {
             .collect();
         assert!(labels.iter().any(|l| l.starts_with("MCP：running")));
         assert!(labels.iter().any(|l| l.starts_with("桌面版本")));
-        assert!(labels.iter().any(|l| *l == crate::brand::CHAT_ENTRY_URL));
+        if crate::brand::HIDE_ORIGIN_IN_UI {
+            assert!(labels.iter().any(|l| l.contains(crate::brand::DISPLAY_NAME)));
+            assert!(!labels.iter().any(|l| l.contains("keepwork.com")));
+        } else {
+            assert!(labels.iter().any(|l| *l == crate::brand::CHAT_ENTRY_URL));
+        }
+
+        let mut local_ctx = ctx.clone();
+        local_ctx.entry_url = "http://127.0.0.1:3001/AIChat.html".to_string();
+        let local_help = menu_payload("help", &local_ctx).unwrap();
+        let local_labels: Vec<&str> = local_help["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(local_labels.iter().any(|l| *l == "http://127.0.0.1:3001/AIChat.html"));
 
         assert!(menu_payload("evil", &ctx).is_none());
     }

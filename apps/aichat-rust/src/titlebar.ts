@@ -183,9 +183,13 @@ export function mountDesktopTitlebar(options: {
   const center = document.createElement("div");
   center.className = "center";
 
+  const bootstrap = window.__AICHAT_DESKTOP_BOOTSTRAP__;
+  const brandName = bootstrap?.brandDisplayName || "白饭军团";
+  const hideOrigin = bootstrap?.hideOriginInUi !== false;
+
   const title = document.createElement("span");
   title.className = "title";
-  title.textContent = "KeepWork 第二大脑";
+  title.textContent = brandName;
 
   const address = document.createElement("button");
   address.type = "button";
@@ -193,8 +197,11 @@ export function mountDesktopTitlebar(options: {
   address.title = "在默认浏览器中打开";
   const formatAddress = (): string => {
     const { host: h, pathname } = window.location;
-    if (h === "127.0.0.1" || h.startsWith("127.0.0.1:") || h.startsWith("localhost:")) {
+    if (h === "127.0.0.1" || h.startsWith("127.0.0.1:") || h === "localhost" || h.startsWith("localhost:")) {
       return h.replace("127.0.0.1", "localhost");
+    }
+    if (hideOrigin) {
+      return `${brandName} · 在线工作台`;
     }
     return `${h}${pathname === "/" ? "" : pathname}`;
   };

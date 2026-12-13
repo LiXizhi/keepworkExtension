@@ -78,7 +78,7 @@ struct PetCompanionView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     HStack {
-                        Label("Keepwork", systemImage: "sparkle").font(.headline)
+                        Label(BrandConfig.shared.displayName, systemImage: "sparkle").font(.headline)
                         Spacer()
 
                     }

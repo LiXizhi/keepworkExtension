@@ -1040,7 +1040,7 @@ final class RemoteRelayCoordinator: ObservableObject {
         handshake = hs
         resolveRouting()
         if !hs.daemonOnline {
-            statusMessage = "已连上中继，但电脑端 \(BrandConfig.shared.mcpServiceName) 未运行（127.0.0.1:\(BrandConfig.shared.mcpPort)）"
+            statusMessage = "已连上中继，但电脑端本地 MCP 服务未运行（127.0.0.1:\(BrandConfig.shared.mcpPort)）"
         } else if !isBackendReady(activeBackend) {
             let want = FeiyuRole.backendDisplayName(activeBackend)
             if let fallback = hs.availableBackendIDs.first {
@@ -1070,7 +1070,7 @@ final class RemoteRelayCoordinator: ObservableObject {
             return
         }
         guard handshake?.daemonOnline == true else {
-            statusMessage = "电脑端 \(BrandConfig.shared.mcpServiceName) 未在线，请先启动后重试"
+            statusMessage = "电脑端本地 MCP 服务未在线，请先启动后重试"
             return
         }
         guard isBackendReady(activeBackend) else {

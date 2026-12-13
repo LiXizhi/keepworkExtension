@@ -91,9 +91,11 @@ test('compatible installer rejects linked payload directories', t => {
   assert.throws(() => validateDesktopPayload(root, 'x64'), /symlinks/);
 });
 
-test('CEF window uses the Keepwork product title', () => {
+test('CEF window uses the Baifan brand product title', () => {
+  const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+  const brand = loadBrandConfig();
   const source = fs.readFileSync(path.resolve(__dirname, '../windows/cef-host/main.cpp'), 'utf8');
-  assert.equal(source.match(/constexpr wchar_t kTitle\[\] = L"([^"]+)";/)?.[1], 'Keepwork');
+  assert.equal(source.match(/constexpr wchar_t kTitle\[\] = L"([^"]+)";/)?.[1], brand.brand.displayName);
   assert.doesNotMatch(source, /Keepwork\s*[—-]\s*兼容模式/);
 });
 

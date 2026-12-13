@@ -1563,7 +1563,7 @@ test("phone start errors offer to open the desktop while the pet is collapsed", 
   assert.equal(pet.element("bubble").hidden, true);
   pet.publish({ phoneError: "麦克风权限已拒绝" });
   assert.equal(button.hidden, false);
-  assert.match(button.textContent, /麦克风权限已拒绝.*打开 AIChat/);
+  assert.match(button.textContent, /麦克风权限已拒绝.*打开白饭军团/);
   assert.equal(pet.element("bubble").hidden, false);
   assert.equal(pet.element("panel").hidden, true);
   assert.equal(pet.element("draft").value, "A question");
