@@ -15,12 +15,13 @@ const iconsDir = path.join(tauriDir, "icons");
 
 fs.mkdirSync(iconsDir, { recursive: true });
 
-// Copy standard Tauri icons from grokx / aichat-desktop assets so bundling works on all targets.
+// Fallback-copy legacy icons only if missing so custom brand icons are never clobbered.
 const desktopAssets = path.join(repoRoot, "apps/aichat-desktop/assets");
 for (const name of ["keepwork.png", "keepwork-mac.png", "keepwork-attention.png"]) {
   const src = path.join(desktopAssets, name);
-  if (fs.existsSync(src)) {
-    fs.copyFileSync(src, path.join(iconsDir, name));
+  const dst = path.join(iconsDir, name);
+  if (!fs.existsSync(dst) && fs.existsSync(src)) {
+    fs.copyFileSync(src, dst);
   }
 }
 

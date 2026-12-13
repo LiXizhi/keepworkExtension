@@ -21,7 +21,7 @@ mod macos_install;
 #[cfg(any(windows, test))]
 mod windows_install;
 
-pub const DEFAULT_DESKTOP_FEED_BASE: &str = "https://cdn.keepwork.com/keepwork/aichat-rust";
+pub const DEFAULT_DESKTOP_FEED_BASE: &str = crate::brand::DESKTOP_FEED_BASE;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -142,7 +142,8 @@ fn desktop_feed_url_for(
         // A compatibility install must retain its Win7-capable outer launcher.
         // Never replace it with the ordinary Tauri-only installer feed.
         return format!(
-            "https://cdn.keepwork.com/keepwork/aichat-cef/v1/client/windows-{}/latest-client.json",
+            "{}/aichat-cef/v1/client/windows-{}/latest-client.json",
+            crate::brand::CDN_ORIGIN,
             arch
         );
     }
@@ -867,9 +868,7 @@ mod tests {
         ] {
             assert_eq!(
                 desktop_feed_url_for(platform, arch, false, None),
-                format!(
-                    "https://cdn.keepwork.com/keepwork/aichat-rust/{target}/latest-client.json"
-                )
+                format!("{DEFAULT_DESKTOP_FEED_BASE}/{target}/latest-client.json")
             );
         }
         assert!(desktop_feed_url_for("linux", "x64", false, None).is_empty());
@@ -877,7 +876,7 @@ mod tests {
         for arch in ["x64", "arm64"] {
             assert_eq!(
                 desktop_feed_url_for("win32", arch, true, Some("  ")),
-                format!("https://cdn.keepwork.com/keepwork/aichat-cef/v1/client/windows-{arch}/latest-client.json")
+                format!("{}/aichat-cef/v1/client/windows-{arch}/latest-client.json", crate::brand::CDN_ORIGIN)
             );
         }
         assert_eq!(

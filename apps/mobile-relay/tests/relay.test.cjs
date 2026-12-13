@@ -43,7 +43,8 @@ function startStubMcp({ requireToken = '' } = {}) {
             return;
         }
         if (url.pathname.startsWith('/agents/')) {
-            if (req.headers.origin !== 'https://keepwork.com' || !req.headers['x-agent-owner']) {
+            const { TRUSTED_ORIGIN } = require('../src/mcpClient.cjs');
+            if (req.headers.origin !== TRUSTED_ORIGIN || !req.headers['x-agent-owner']) {
                 res.writeHead(403, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ error: 'Origin and X-Agent-Owner required' }));
                 return;

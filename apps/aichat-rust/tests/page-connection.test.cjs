@@ -6,6 +6,8 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const appRoot = path.resolve(__dirname, "..");
+const { loadBrandConfig } = require("../../../scripts/lib/brand-config.cjs");
+const BRAND_ENTRY = loadBrandConfig().web.chatEntryUrl;
 const shellUrl = "tauri://localhost/index.html";
 const privateToken = "private-host-test-token";
 const settle = async () => {
@@ -56,7 +58,7 @@ function pageNode(values = {}) {
   return node;
 }
 
-function injectedPage({ url = "https://keepwork.com/chat", recoveryUrl = shellUrl, readyState = "loading", subframe = false, root = null, invoke, onVerifiedEntry,
+function injectedPage({ url = BRAND_ENTRY, recoveryUrl = shellUrl, readyState = "loading", subframe = false, root = null, invoke, onVerifiedEntry,
   marker, progress = false, styles = [], dialogs = [], elements = {}, fonts = Object.assign(eventTarget(), { status: "loaded" }),
 } = {}) {
   const calls = [];
@@ -64,6 +66,7 @@ function injectedPage({ url = "https://keepwork.com/chat", recoveryUrl = shellUr
   const window = Object.assign(eventTarget(), {
     location: new URL(url), getComputedStyle: node => node.style,
     matchMedia: media => ({ matches: media !== "print" }),
+    __AICHAT_DESKTOP_BOOTSTRAP__: { defaultEntryUrl: BRAND_ENTRY, entryUrl: BRAND_ENTRY },
   });
   window.top = subframe ? {} : window;
   window.__TAURI_INTERNALS__ = {
@@ -91,7 +94,7 @@ function injectedPage({ url = "https://keepwork.com/chat", recoveryUrl = shellUr
   const source = fs.readFileSync(path.join(appRoot, "src/pageConnection.js"), "utf8")
     .replace("export function", "function");
   vm.runInNewContext(`${source}\ninstallPageConnection(${JSON.stringify(privateToken)}, ${JSON.stringify(recoveryUrl)}${onVerifiedEntry ? ", onVerifiedEntry" : ""});`, {
-    window, document, MutationObserver, onVerifiedEntry,
+    window, document, URL, MutationObserver, onVerifiedEntry,
   });
   return { window, document, calls, observers, elements: byId, styles, dialogs, fonts,
     mutate() { observers.forEach(observer => observer.fire()); } };
@@ -140,7 +143,7 @@ test("DOMContentLoaded waits for the captured attempt ticket instead of using a 
   resolveAttempt(19);
   await settle();
   assert.deepEqual(page.calls[1], {
-    command: "desktop_main_document_ready", args: { url: "https://keepwork.com/chat", generation: 19, token: privateToken },
+    command: "desktop_main_document_ready", args: { url: new URL(BRAND_ENTRY).href, generation: 19, token: privateToken },
   });
 });
 
@@ -188,7 +191,7 @@ test("invalid, rejected, subframe and shell tickets never authorize the appearan
   const firstGeneration = [];
   injectedPage({ invoke: async () => 0, onVerifiedEntry: url => firstGeneration.push(url) });
   await settle();
-  assert.deepEqual(firstGeneration, ["https://keepwork.com/chat"], "generation zero is a valid native ticket");
+  assert.deepEqual(firstGeneration, [new URL(BRAND_ENTRY).href], "generation zero is a valid native ticket");
 });
 
 test("an optional appearance callback failure does not interrupt ordinary document readiness", async () => {
@@ -216,7 +219,7 @@ for (const invalidation of ["pagehide", "changed-url", "rendered-app"]) {
 }
 
 test("known AIChat documents with an empty app wait for rendering instead of accepting cached HTML alone", async () => {
-  for (const url of ["https://keepwork.com/chat", "http://127.0.0.1:3001/AIChat.html", "http://localhost:3001/local/AIChat.html"]) {
+  for (const url of [BRAND_ENTRY, "http://127.0.0.1:3001/AIChat.html", "http://localhost:3001/local/AIChat.html"]) {
     const root = { childElementCount: 0, textContent: " \n " };
     const page = injectedPage({ url, root });
     page.document.fire("DOMContentLoaded");

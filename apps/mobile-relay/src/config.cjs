@@ -4,12 +4,14 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
 
+const BRAND = loadBrandConfig();
 const PROTOCOL_VERSION = 1;
 const DEFAULT_LISTEN_HOST = '127.0.0.1';
 const DEFAULT_LISTEN_PORT = 8091;
 const DEFAULT_LAN_PORT = 8444;
-const DEFAULT_MCP_URL = 'http://127.0.0.1:8089';
+const DEFAULT_MCP_URL = `http://127.0.0.1:${BRAND.local.mcpPort}`;
 const WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const OWNER_KEY_RE = /^[a-zA-Z0-9-]{32,128}$/;
 const DEVICE_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
@@ -27,14 +29,16 @@ const DEFAULT_ROLE_ROUTES = Object.freeze({
 });
 
 function defaultMcpHome() {
-    return process.env.KEEPWORK_MCP_HOME
-        ? path.resolve(process.env.KEEPWORK_MCP_HOME)
-        : path.join(os.homedir(), '.keepwork-mcp');
+    const raw = process.env.BAIFAN_MCP_HOME || process.env.KEEPWORK_MCP_HOME;
+    return raw
+        ? path.resolve(raw)
+        : path.join(os.homedir(), BRAND.local.mcpHomeDirName);
 }
 
 function defaultConfigPath() {
-    if (process.env.KEEPWORK_MOBILE_RELAY_CONFIG) {
-        return path.resolve(process.env.KEEPWORK_MOBILE_RELAY_CONFIG);
+    const raw = process.env.BAIFAN_MOBILE_RELAY_CONFIG || process.env.KEEPWORK_MOBILE_RELAY_CONFIG;
+    if (raw) {
+        return path.resolve(raw);
     }
     return path.join(defaultMcpHome(), 'mobile-relay.json');
 }

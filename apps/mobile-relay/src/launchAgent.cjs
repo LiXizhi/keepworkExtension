@@ -5,9 +5,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { defaultMcpHome } = require('./config.cjs');
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
 
-const RELAY_LABEL = 'com.keepwork.mobile-relay';
-const MCP_LABEL = 'com.keepwork.mcp-daemon';
+const BRAND = loadBrandConfig();
+const RELAY_LABEL = BRAND.local.relayLaunchdLabel;
+const MCP_LABEL = BRAND.local.mcpLaunchdLabel;
 
 function xmlEscape(value) {
     return String(value || '')
@@ -101,15 +103,15 @@ function buildRelayPlist({ nodePath = process.execPath, cliPath, configPath, rep
     });
 }
 
-function buildMcpPlist({ nodePath = process.execPath, mcpCliPath, repoRoot, port = 8089, logDir = defaultMcpHome(), homeDir = os.homedir() }) {
+function buildMcpPlist({ nodePath = process.execPath, mcpCliPath, repoRoot, port = BRAND.local.mcpPort, logDir = defaultMcpHome(), homeDir = os.homedir() }) {
     return renderPlist({
         label: MCP_LABEL,
         programArguments: [nodePath, mcpCliPath, '--port', String(port), '--root', repoRoot],
         workingDirectory: repoRoot,
-        stdoutPath: path.join(logDir, 'keepwork-mcp-launchd.log'),
-        stderrPath: path.join(logDir, 'keepwork-mcp-launchd.err.log'),
+        stdoutPath: path.join(logDir, `${BRAND.local.mcpServiceName}-launchd.log`),
+        stderrPath: path.join(logDir, `${BRAND.local.mcpServiceName}-launchd.err.log`),
         envPath: buildEnvPath(homeDir),
-        // keepwork-mcp exits 0 when another instance (e.g., VS Code or Desktop) already owns port 8089.
+        // Daemon exits 0 when another instance (e.g., Desktop) already owns the MCP port.
         keepAliveMode: 'onCrash',
     });
 }

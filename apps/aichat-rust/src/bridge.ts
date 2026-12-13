@@ -65,10 +65,13 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     if (!launchCapability || !launchDocument || window.__AICHAT_PAGE_CONNECTION__) return false;
     try {
       const current = new URL(window.location.href);
-      const entry = new URL(window.__AICHAT_DESKTOP_BOOTSTRAP__?.entryUrl || "https://keepwork.com/chat");
+      const fallbackEntry = typeof __BAIFAN_ENTRY_URL__ !== "undefined" ? __BAIFAN_ENTRY_URL__ : "";
+      const defaultEntryUrl = window.__AICHAT_DESKTOP_BOOTSTRAP__?.defaultEntryUrl || fallbackEntry || window.__AICHAT_DESKTOP_BOOTSTRAP__?.entryUrl || "";
+      const entry = new URL(window.__AICHAT_DESKTOP_BOOTSTRAP__?.entryUrl || defaultEntryUrl);
+      const defaultEntry = new URL(defaultEntryUrl || entry.href);
       return !current.username && !current.password && (
         (current.origin === entry.origin && current.pathname === entry.pathname)
-        || (current.origin === "https://keepwork.com" && current.pathname === "/chat")
+        || (current.origin === defaultEntry.origin && current.pathname === defaultEntry.pathname)
         || (current.protocol === "http:" && ["127.0.0.1", "localhost"].includes(current.hostname)
           && current.pathname.endsWith("/AIChat.html")));
     } catch { return false; }

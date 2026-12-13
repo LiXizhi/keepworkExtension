@@ -2,11 +2,11 @@ import Darwin
 import Foundation
 import AIPetCore
 
-/// Discovers Keepwork mobile-relay instances on the same Wi-Fi LAN via Bonjour (`_keepwork-relay._tcp.`).
+/// Discovers mobile-relay instances on the same Wi-Fi LAN via Bonjour.
 /// Only surfaces peers advertising an RFC1918 private IPv4 address and a valid 64-hex SHA-256 certificate pin.
 @MainActor
 final class LanDiscoveryIOS: ObservableObject {
-    static let serviceType = "_keepwork-relay._tcp."
+    static var serviceType: String { "\(BrandConfig.shared.mdnsServiceType)." }
 
     struct DiscoveredMac: Identifiable, Equatable, Sendable {
         let id: String
@@ -44,6 +44,7 @@ final class LanDiscoveryIOS: ObservableObject {
         let b = NetServiceBrowser()
         b.includesPeerToPeer = false
         b.delegate = proxy
+        b.schedule(in: .main, forMode: .common)
         self.delegateProxy = proxy
         self.browser = b
         b.searchForServices(ofType: Self.serviceType, inDomain: "local.")
@@ -72,6 +73,7 @@ final class LanDiscoveryIOS: ObservableObject {
         }
         resolvingServices[name] = service
         service.delegate = delegateProxy
+        service.schedule(in: .main, forMode: .common)
         service.resolve(withTimeout: 6.0)
     }
 
@@ -86,14 +88,13 @@ final class LanDiscoveryIOS: ObservableObject {
         }
     }
 
-    fileprivate func handleResolved(service: NetService) {
+    fileprivate func handleResolved(name: String, port: Int, addresses: [Data], txtData: Data?) {
         guard started else { return }
-        let port = service.port
         guard port > 0 && port <= 65535 else { return }
-        guard let ip = Self.pickPrivateIPv4(from: service.addresses ?? []) else { return }
+        guard let ip = Self.pickPrivateIPv4(from: addresses) else { return }
 
         let txtDict: [String: Data]
-        if let txtData = service.txtRecordData() {
+        if let txtData {
             txtDict = NetService.dictionary(fromTXTRecord: txtData)
         } else {
             txtDict = [:]
@@ -109,12 +110,12 @@ final class LanDiscoveryIOS: ObservableObject {
 
         let deviceId = txtString("id")
         let rawHost = txtString("host")
-        let displayHost = rawHost.isEmpty ? (service.name.isEmpty ? ip : service.name) : rawHost
+        let displayHost = rawHost.isEmpty ? (name.isEmpty ? ip : name) : rawHost
         let key = !deviceId.isEmpty ? deviceId : "\(ip):\(port)"
 
         let mac = DiscoveredMac(
             id: key,
-            serviceName: service.name,
+            serviceName: name,
             deviceId: deviceId,
             hostName: displayHost,
             ip: ip,
@@ -122,8 +123,8 @@ final class LanDiscoveryIOS: ObservableObject {
             certSha256: certPin
         )
         discoveredByKey[key] = mac
-        if !service.name.isEmpty {
-            serviceNameToKey[service.name] = key
+        if !name.isEmpty {
+            serviceNameToKey[name] = key
         }
         publishHosts()
     }
@@ -166,6 +167,10 @@ final class LanDiscoveryIOS: ObservableObject {
     }
 }
 
+private struct SendableNetServiceBox: @unchecked Sendable {
+    let service: NetService
+}
+
 private final class BonjourDelegateProxy: NSObject, NetServiceBrowserDelegate, NetServiceDelegate, @unchecked Sendable {
     private weak var owner: LanDiscoveryIOS?
 
@@ -174,8 +179,9 @@ private final class BonjourDelegateProxy: NSObject, NetServiceBrowserDelegate, N
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        let box = SendableNetServiceBox(service: service)
         Task { @MainActor [weak owner] in
-            owner?.handleFound(service: service)
+            owner?.handleFound(service: box.service)
         }
     }
 
@@ -194,8 +200,12 @@ private final class BonjourDelegateProxy: NSObject, NetServiceBrowserDelegate, N
     }
 
     func netServiceDidResolveAddress(_ sender: NetService) {
+        let name = sender.name
+        let port = sender.port
+        let addresses = sender.addresses ?? []
+        let txtData = sender.txtRecordData()
         Task { @MainActor [weak owner] in
-            owner?.handleResolved(service: sender)
+            owner?.handleResolved(name: name, port: port, addresses: addresses, txtData: txtData)
         }
     }
 

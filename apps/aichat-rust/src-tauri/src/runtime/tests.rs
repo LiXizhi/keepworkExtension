@@ -5,7 +5,7 @@ use uuid::Uuid;
 fn restart_supervisor(root: &Path, port: u16) -> RuntimeSupervisor {
     RuntimeSupervisor::new(RuntimeConfig {
         id: "mcp".into(),
-        products: vec!["keepwork-mcp-runtime".into()],
+        products: vec![RUST_MCP_PRODUCT.into()],
         port,
         health_path: "/health".into(),
         updates_enabled: false,
@@ -75,7 +75,7 @@ fn restart_reclaims_orphan_desktop_process_and_preserves_foreign_owners() {
             let mut request = [0u8; 4096];
             let _ = stream.read(&mut request);
             let mut body = serde_json::json!({
-                "name": "keepwork-mcp", "pid": std::process::id(),
+                "name": crate::brand::MCP_SERVICE_NAME, "pid": std::process::id(),
                 "hostKind": host, "runtimeVersion": "0.1.0", "runtimeEngine": "rust"
             });
             if host == "legacy-owned" {
@@ -185,7 +185,10 @@ fn loopback_health_ignores_proxy_environment() {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0u8; 4096];
                 stream.read(&mut request).await.unwrap();
-                let body = r#"{"name":"keepwork-mcp","pid":123,"runtimeVersion":"fixture","hostKind":"vscode-extension"}"#;
+                let body = format!(
+                    r#"{{"name":"{}","pid":123,"runtimeVersion":"fixture","hostKind":"vscode-extension"}}"#,
+                    crate::brand::MCP_SERVICE_NAME
+                );
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 stream.write_all(response.as_bytes()).await.unwrap();
             });
@@ -197,7 +200,7 @@ fn loopback_health_ignores_proxy_environment() {
             }
             let root = std::env::temp_dir().join(format!("aichat-health-{}", Uuid::new_v4()));
             let supervisor = RuntimeSupervisor::new(RuntimeConfig {
-                id: "mcp".into(), products: vec!["keepwork-mcp-runtime".into()],
+                id: "mcp".into(), products: vec![RUST_MCP_PRODUCT.into()],
                 port, health_path: "/health".into(), updates_enabled: false,
                 bundled_dir: root.join("bundle"), store_dir: root.join("store"), feed_url: String::new(),
             });
@@ -599,7 +602,7 @@ fn rust_mcp_start_waits_one_minute_and_stops_after_five_attempts() {
     drop(listener);
     let supervisor = RuntimeSupervisor::new(RuntimeConfig {
         id: "mcp".into(),
-        products: vec!["keepwork-mcp-runtime".into()],
+        products: vec![RUST_MCP_PRODUCT.into()],
         port,
         health_path: "/health".into(),
         updates_enabled: false,

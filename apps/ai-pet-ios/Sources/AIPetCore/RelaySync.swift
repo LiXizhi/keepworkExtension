@@ -695,7 +695,7 @@ public struct RemoteActivityProjection: Codable, Hashable, Sendable {
         guard !singleLine.isEmpty else { return fallback }
         let lowered = singleLine.lowercased()
         // Never leak absolute filesystem paths, bearer tokens, or private key paths to Lock Screen.
-        let sensitiveMarkers = ["/users/", "/home/", "c:\\", "bearer ", "token=", ".keepwork-mcp", "id_rsa"]
+        let sensitiveMarkers = ["/users/", "/home/", "c:\\", "bearer ", "token=", ".baifan-mcp", "-mcp/", "id_rsa"]
         if sensitiveMarkers.contains(where: { lowered.contains($0) }) {
             return fallback
         }

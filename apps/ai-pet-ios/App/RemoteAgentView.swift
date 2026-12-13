@@ -175,7 +175,7 @@ struct RemoteAgentView: View {
                             .disabled(!info.isReady)
                         }
                     } else {
-                        Text("电脑端 keepwork-mcp 未在线")
+                        Text("电脑端 \(BrandConfig.shared.mcpServiceName) 未在线")
                     }
                 } label: {
                     let ready = relay.isBackendReady(relay.activeBackend)
@@ -671,7 +671,7 @@ private struct RemoteHostSettingsSheet: View {
         resultIsError = false
         resultText = """
         连接成功 · 主机：\(hs.hostName)\(host.isPinnedLan ? "（Wi-Fi 直连 · 证书固定）" : "（HTTPS）")
-        keepwork-mcp：\(hs.daemonOnline ? "在线 (\(hs.daemonEngine) \(hs.daemonVersion))" : "未运行")
+        \(BrandConfig.shared.mcpServiceName)：\(hs.daemonOnline ? "在线 (\(hs.daemonEngine) \(hs.daemonVersion))" : "未运行")
         可用引擎：\(backends.isEmpty ? "无" : backends)
         白名单工作区：\(workspaces.isEmpty ? "未配置" : workspaces)
         灵动岛跨设备摘要流：\(hs.capabilities.liveSummary ? "支持" : "旧版中继（仅本机同步）")

@@ -3,21 +3,42 @@ import { resolve } from "node:path";
 import { createRequire } from "node:module";
 
 // Keep this CommonJS helper outside Vite's bundled ESM configuration.
-const devServer = createRequire(import.meta.url)("./scripts/dev-server.cjs");
+const requireCjs = createRequire(import.meta.url);
+const devServer = requireCjs("./scripts/dev-server.cjs");
+const { loadBrandConfig } = requireCjs("../../scripts/lib/brand-config.cjs");
+const brand = loadBrandConfig();
 // A reviewed host record pins experiment resources before either dev serving or bundling.
-const { verifyAiniangAssets, verifyWorkActions, verifyWorkScenes } = createRequire(import.meta.url)("./scripts/check-ainiang-assets.cjs");
+const { verifyAiniangAssets, verifyWorkActions, verifyWorkScenes } = requireCjs("./scripts/check-ainiang-assets.cjs");
 verifyAiniangAssets();
 verifyWorkActions();
 verifyWorkScenes();
 
+const lightBundle = process.env.AICHAT_LIGHT_BUNDLE === "1";
+
+const lightBundlePlugin = {
+  name: "aichat-light-bundle",
+  enforce: "pre" as const,
+  transform(code: string, id: string) {
+    if (!lightBundle || !id.endsWith("ainiangPet.ts")) return null;
+    return code.replace(
+      "['../assets/ainiang/*/*.png', '../assets/work-actions/*/*.{png,webp}', '../assets/work-scenes/*/*.webp']",
+      "['../assets/ainiang/*/*.png']"
+    );
+  },
+};
+
 // Three desktop windows: main fallback/shell, floating pet, and update center.
 export default defineConfig({
   clearScreen: false,
+  define: {
+    __BAIFAN_ENTRY_URL__: JSON.stringify(brand.web.chatEntryUrl),
+    __BAIFAN_MCP_PORT__: JSON.stringify(brand.local.mcpPort),
+  },
   server: { host: "127.0.0.1", port: 1430, strictPort: true },
-  plugins: [devServer.devIdentityPlugin(__dirname)],
+  plugins: [lightBundlePlugin, devServer.devIdentityPlugin(__dirname)],
   build: {
     target: "safari15",
-    outDir: "dist",
+    outDir: process.env.AICHAT_OUT_DIR || "dist",
     emptyOutDir: true,
     chunkSizeWarningLimit: 2000,
     rollupOptions: {

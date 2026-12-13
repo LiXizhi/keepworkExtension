@@ -20,9 +20,23 @@
       return false;
     }
     if (!isCleanHttp(current)) return false;
-    if (current.origin === 'https://keepwork.com'
-        && (current.pathname === '/chat' || current.pathname === '/chat/')) {
-      return true;
+    const mobileCfg = window.__BAIFAN_MOBILE_BRIDGE__;
+    if (mobileCfg && typeof mobileCfg.origin === 'string' && mobileCfg.origin) {
+      const expectedPath = typeof mobileCfg.pathname === 'string' ? mobileCfg.pathname.replace(/\/$/, '') : '';
+      if (current.origin === mobileCfg.origin && current.pathname.replace(/\/$/, '') === expectedPath) {
+        return true;
+      }
+    }
+    const defaultEntryRaw = window.__AICHAT_DESKTOP_BOOTSTRAP__?.defaultEntryUrl;
+    if (typeof defaultEntryRaw === 'string' && defaultEntryRaw) {
+      try {
+        const def = new URL(defaultEntryRaw);
+        if (isCleanHttp(def)
+            && current.origin === def.origin
+            && current.pathname.replace(/\/$/, '') === def.pathname.replace(/\/$/, '')) {
+          return true;
+        }
+      } catch {}
     }
     if (current.protocol === 'http:'
         && (current.hostname === '127.0.0.1' || current.hostname === 'localhost')
@@ -176,7 +190,8 @@
     if (el.closest?.(CONTENT_SELECTOR)) return false;
     try {
       const target = new URL(el.getAttribute('href') || '', window.location.href);
-      if (target.origin !== window.location.origin || !isChatPath(target.pathname)) return false;
+      const matchesCurrentPath = target.pathname.replace(/\/$/, '') === window.location.pathname.replace(/\/$/, '');
+      if (target.origin !== window.location.origin || (!isChatPath(target.pathname) && !matchesCurrentPath)) return false;
       if (hasExcludedParams(target.searchParams)) return true;
       const rawHash = target.hash.slice(1);
       if (!rawHash) return false;

@@ -94,17 +94,18 @@ fn cancellation_retains_visible_partial_but_ignores_late_stream_updates() {
 
 #[test]
 fn native_cli_model_preferences_never_reach_keepwork() {
+    let default_model = crate::brand::default_model();
     assert_eq!(
         resolve_model(
             &json!({"executor":"auto","preference":{"backend":"codex","model":"gpt-5-codex"}})
         ),
-        "keepwork-pro"
+        default_model
     );
     assert_eq!(
         resolve_model(
             &json!({"executor":"keepwork","preference":{"backend":"claude","model":"sonnet"}})
         ),
-        "keepwork-pro"
+        default_model
     );
     assert_eq!(
         resolve_model(
@@ -227,12 +228,17 @@ fn messaging_requires_a_group_when_enabled() {
 }
 
 #[test]
-fn chat_url_stays_on_keepwork() {
-    assert!(keepwork_chat_url("https://api.keepwork.com/core/v0")
+fn chat_url_stays_on_configured_api_origin() {
+    let base = crate::brand::default_api_base_url();
+    assert!(chat_completions_url(base, "openai")
         .unwrap()
-        .ends_with("/gpt/chat"));
-    assert!(keepwork_chat_url("http://api.keepwork.com/core/v0").is_err());
-    assert!(keepwork_chat_url("https://evil.example/core/v0").is_err());
+        .ends_with("/chat/completions"));
+    assert!(chat_completions_url("", "openai")
+        .unwrap()
+        .ends_with("/chat/completions"));
+    assert!(chat_completions_url(&base.replace("https://", "http://"), "openai").is_err());
+    assert!(chat_completions_url("https://api.keepwork.com/core/v0", "openai").is_err());
+    assert!(chat_completions_url("https://evil.example/v1", "openai").is_err());
 }
 
 #[test]

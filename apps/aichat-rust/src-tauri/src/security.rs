@@ -1,6 +1,6 @@
 use url::Url;
 
-pub const ENTRY: &str = "https://keepwork.com/chat";
+pub const ENTRY: &str = crate::brand::CHAT_ENTRY_URL;
 
 pub fn has_credentials(parsed: &Url) -> bool {
     !parsed.username().is_empty() || parsed.password().is_some()
@@ -74,9 +74,8 @@ pub fn allowed_navigation(raw_url: &str, dev_url: Option<&str>) -> bool {
             return true;
         }
     }
-    // Published AIChat tools load from the CDN (for example
-    // cdn.keepwork.com/apps/aichat/release/<hash>/tools/calendar/calendar.html).
-    if is_keepwork_cdn(&parsed) {
+    // Published tools and static assets load from the configured CDN origin.
+    if is_brand_cdn(&parsed) {
         return true;
     }
     if let Some(dev_raw) = dev_url {
@@ -110,14 +109,22 @@ fn is_login_iframe(parsed: &Url) -> bool {
         && parsed.path().starts_with("/connect/")
 }
 
-fn is_keepwork_cdn(parsed: &Url) -> bool {
+fn is_brand_cdn(parsed: &Url) -> bool {
     parsed.scheme() == "https"
-        && parsed.host_str() == Some("cdn.keepwork.com")
+        && parsed.host_str() == Some(crate::brand::cdn_host())
         && parsed.port_or_known_default() == Some(443)
 }
 
 fn is_login_provider_host(host: &str) -> bool {
-    matches!(host, "accounts.google.com" | "open.weixin.qq.com")
+    let cfg = crate::brand::config();
+    if cfg
+        .auth_popup_hosts
+        .iter()
+        .any(|allowed| host == allowed || host.ends_with(&format!(".{allowed}")))
+    {
+        return true;
+    }
+    matches!(host, "accounts.google.com" | "open.weixin.qq.com" | "appleid.apple.com")
         || host == "feishu.cn"
         || host.ends_with(".feishu.cn")
         || host == "larksuite.com"
@@ -126,10 +133,11 @@ fn is_login_provider_host(host: &str) -> bool {
         || host.ends_with(".dingtalk.com")
 }
 
-fn is_keepwork_popup_path(path: &str) -> bool {
-    ["/sso", "/chat", "/login"]
+fn is_brand_popup_path(path: &str) -> bool {
+    crate::brand::config()
+        .auth_popup_paths
         .iter()
-        .any(|base| path == *base || path.starts_with(&format!("{base}/")))
+        .any(|base| path == base || path.starts_with(&format!("{base}/")))
 }
 
 /// Policy for the main window's `on_new_window` (`window.open`).
@@ -163,7 +171,9 @@ pub fn allowed_in_app_popup(raw_url: &str, dev_url: Option<&str>) -> bool {
         return true;
     }
     if let Ok(entry) = Url::parse(ENTRY) {
-        if same_origin(&parsed, &entry) && is_keepwork_popup_path(parsed.path()) {
+        if same_origin(&parsed, &entry)
+            && (is_brand_popup_path(parsed.path()) || parsed.path() == entry.path())
+        {
             return true;
         }
     }
@@ -282,13 +292,18 @@ mod tests {
 
     #[test]
     fn validates_trusted_pages_and_rejects_untrusted_or_credentialed_urls() {
-        assert!(trusted_page("https://keepwork.com/chat", None));
-        assert!(trusted_page(
-            "https://keepwork.com/chat?session=1#top",
+        let entry = ENTRY.trim_end_matches('/');
+        assert!(trusted_page(ENTRY, None));
+        assert!(trusted_page(&format!("{entry}?session=1#top"), None));
+        assert!(!trusted_page(&format!("{entry}/other"), None));
+        assert!(!trusted_page("https://untrusted.example/chat", None));
+        if entry != "https://keepwork.com/chat" {
+            assert!(!trusted_page("https://keepwork.com/chat", None));
+        }
+        assert!(!trusted_page(
+            &entry.replace("https://", "https://user:pass@"),
             None
         ));
-        assert!(!trusted_page("https://keepwork.com/other", None));
-        assert!(!trusted_page("https://user:pass@keepwork.com/chat", None));
         assert!(!trusted_page("https://evil.example.com/chat", None));
 
         let dev = Some("http://127.0.0.1:18432/AIChat.html");
@@ -301,33 +316,29 @@ mod tests {
 
     #[test]
     fn allows_same_origin_iframe_navigation_without_weakening_bridge_policy() {
-        // wry sends iframe navigations through on_navigation: tool pages under
-        // /api/raw must stay in the app instead of opening the system browser.
-        assert!(allowed_navigation(
-            "https://keepwork.com/api/raw/official/apps/tools/AIChat/tools/calendar/calendar.html",
-            None
-        ));
-        assert!(allowed_navigation("https://keepwork.com/docs", None));
-        assert!(allowed_navigation(
-            "https://keepwork.com/chat?session=1#top",
-            None
-        ));
+        let origin = Url::parse(ENTRY).unwrap().origin().ascii_serialization();
+        assert!(allowed_navigation(&format!("{origin}/tools/calendar/calendar.html"), None));
+        assert!(allowed_navigation(&format!("{origin}/docs"), None));
+        assert!(allowed_navigation(&format!("{ENTRY}?session=1#top"), None));
         assert!(allowed_navigation("tauri://localhost/index.html", None));
 
         assert!(!allowed_navigation(
-            "https://user:pass@keepwork.com/chat",
+            &ENTRY.replace("https://", "https://user:pass@"),
             None
         ));
-        assert!(!allowed_navigation("http://keepwork.com/chat", None));
-        assert!(!allowed_navigation("https://keepwork.com:8443/chat", None));
-        assert!(!allowed_navigation("https://a.keepwork.com/chat", None));
+        assert!(!allowed_navigation(&ENTRY.replace("https://", "http://"), None));
+        assert!(!allowed_navigation(&format!("{origin}:8443/chat"), None));
+        assert!(!allowed_navigation("https://untrusted.example/chat", None));
+        if origin != "https://keepwork.com" {
+            assert!(!allowed_navigation("https://keepwork.com/chat", None));
+        }
         assert!(!allowed_navigation("https://evil.example.com/chat", None));
         assert!(!allowed_navigation("javascript:alert(1)", None));
         assert!(!allowed_navigation("file:///etc/passwd", None));
 
         // Bridge sender / media / entry validation must remain path-exact.
         assert!(!trusted_page(
-            "https://keepwork.com/api/raw/official/apps/tools/AIChat/tools/calendar/calendar.html",
+            &format!("{origin}/tools/calendar/calendar.html"),
             None
         ));
 
@@ -376,12 +387,17 @@ mod tests {
 
     #[test]
     fn allows_only_login_popups_in_app() {
+        let origin = Url::parse(ENTRY).unwrap().origin().ascii_serialization();
         assert!(allowed_in_app_popup(
             "https://accounts.google.com/o/oauth2/v2/auth",
             None
         ));
         assert!(allowed_in_app_popup(
             "https://open.weixin.qq.com/connect/qrconnect",
+            None
+        ));
+        assert!(allowed_in_app_popup(
+            "https://appleid.apple.com/auth/authorize",
             None
         ));
         assert!(allowed_in_app_popup(
@@ -396,17 +412,15 @@ mod tests {
             "https://login.dingtalk.com/oauth2/auth",
             None
         ));
-        assert!(allowed_in_app_popup(
-            "https://keepwork.com/sso?code=1",
-            None
-        ));
-        assert!(allowed_in_app_popup(
-            "https://keepwork.com/chat?tool=calendar",
-            None
-        ));
-        assert!(allowed_in_app_popup("https://keepwork.com/login", None));
+        assert!(allowed_in_app_popup(&format!("{origin}/sso?code=1"), None));
+        assert!(allowed_in_app_popup(&format!("{origin}/auth/callback"), None));
+        assert!(allowed_in_app_popup(&format!("{origin}/login"), None));
 
-        assert!(!allowed_in_app_popup("https://keepwork.com/docs", None));
+        assert!(!allowed_in_app_popup(&format!("{origin}/docs"), None));
+        assert!(!allowed_in_app_popup("https://untrusted.example/sso?code=1", None));
+        if origin != "https://keepwork.com" {
+            assert!(!allowed_in_app_popup("https://keepwork.com/sso?code=1", None));
+        }
         assert!(!allowed_in_app_popup(
             "https://evil-dingtalk.com/login",
             None
@@ -421,7 +435,7 @@ mod tests {
             None
         ));
         assert!(!allowed_in_app_popup(
-            "https://user:pass@keepwork.com/sso",
+            &format!("{}/sso", origin.replace("https://", "https://user:pass@")),
             None
         ));
         assert!(!allowed_in_app_popup("javascript:alert(1)", None));
@@ -443,48 +457,54 @@ mod tests {
     }
 
     #[test]
-    fn allows_keepwork_cdn_tool_iframes_without_exposing_tokens() {
-        let cdn = "https://cdn.keepwork.com/apps/aichat/release/d29b1ecb4622/tools/calendar/calendar.html?locale=zh-CN&host=aichat&token=eyJhbGciOiJIUzI1NiJ9.demo";
-        assert!(allowed_navigation(cdn, None));
+    fn allows_brand_cdn_tool_iframes_without_exposing_tokens() {
+        let cdn_origin = crate::brand::CDN_ORIGIN;
+        let cdn_host = crate::brand::cdn_host();
+        let cdn = format!("{cdn_origin}/baifan/tools/calendar.html?locale=zh-CN&token=eyJhbGciOiJIUzI1NiJ9.demo");
+        assert!(allowed_navigation(&cdn, None));
         assert!(allowed_navigation(
-            "https://cdn.keepwork.com/apps/aichat/release/d29b1ecb4622/tools/calendar/calendar.html",
+            &format!("{cdn_origin}/baifan/tools/calendar.html"),
             None
         ));
-        assert!(!trusted_page(cdn, None));
+        assert!(!trusted_page(&cdn, None));
 
         assert!(!allowed_navigation(
-            "http://cdn.keepwork.com/apps/x.html",
+            &format!("http://{cdn_host}/apps/x.html"),
             None
         ));
         assert!(!allowed_navigation(
-            "https://cdn.keepwork.com:8443/apps/x.html",
+            &format!("{cdn_origin}:8443/apps/x.html"),
             None
         ));
         assert!(!allowed_navigation(
-            "https://cdn.keepwork.com.evil.com/apps/x.html",
+            &format!("https://{cdn_host}.evil.com/apps/x.html"),
             None
         ));
         assert!(!allowed_navigation(
-            "https://evilkeepwork.com/apps/x.html",
+            "https://cdn.untrusted.example/apps/x.html",
             None
         ));
+        if cdn_host != "cdn.keepwork.com" {
+            assert!(!allowed_navigation(
+                "https://cdn.keepwork.com/apps/x.html",
+                None
+            ));
+        }
         assert!(!allowed_navigation(
-            "https://user:pass@cdn.keepwork.com/apps/x.html",
+            &format!("https://user:pass@{cdn_host}/apps/x.html"),
             None
         ));
 
-        assert_eq!(external_url(cdn), None);
-        assert_eq!(
-            external_url("https://cdn.keepwork.com/apps/aichat/x.html"),
-            Some("https://cdn.keepwork.com/apps/aichat/x.html".to_string())
-        );
+        assert_eq!(external_url(&cdn), None);
+        let clean_cdn = format!("{cdn_origin}/baifan/x.html");
+        assert_eq!(external_url(&clean_cdn), Some(clean_cdn));
     }
 
     #[test]
     fn enforces_sender_window_main_frame_and_url() {
-        assert!(assert_sender("main", "main", true, "https://keepwork.com/chat", None).is_ok());
-        assert!(assert_sender("main", "main", false, "https://keepwork.com/chat", None).is_err());
-        assert!(assert_sender("pet", "main", true, "https://keepwork.com/chat", None).is_err());
+        assert!(assert_sender("main", "main", true, ENTRY, None).is_ok());
+        assert!(assert_sender("main", "main", false, ENTRY, None).is_err());
+        assert!(assert_sender("pet", "main", true, ENTRY, None).is_err());
         assert!(assert_sender("pet", "pet", true, "tauri://localhost/pet.html", None).is_ok());
         assert!(assert_sender(
             "updates",

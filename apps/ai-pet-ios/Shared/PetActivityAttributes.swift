@@ -69,9 +69,9 @@ struct PetActivityAttributes: ActivityAttributes {
     var isStandby: Bool { kind == .standby || petID == "standby" }
     var isRemoteTask: Bool { kind == .remoteTask }
 
-    static let standbyURL = URL(string: "keepwork-extension://standby-chat")!
+    static let standbyURL = URL(string: "baifan://standby-chat")!
     // Fixed local links; never embed account tokens or conversation secrets in URLs.
-    static let chatURL = URL(string: "keepwork-extension://chat")!
-    static let remoteTaskURL = URL(string: "keepwork-extension://remote-task")!
-    static let approvalURL = URL(string: "keepwork-extension://remote-approval")!
+    static let chatURL = URL(string: "baifan://chat")!
+    static let remoteTaskURL = URL(string: "baifan://remote-task")!
+    static let approvalURL = URL(string: "baifan://remote-approval")!
 }

@@ -179,7 +179,8 @@ final class PetManifestStore {
     }
 
     String remoteManifestUrl() {
-        return prefs.getString(KEY_REMOTE_MANIFEST_URL, "");
+        String custom = prefs.getString(KEY_REMOTE_MANIFEST_URL, "");
+        return (custom != null && !custom.isEmpty()) ? custom : BuildConfig.PET_MANIFEST_URL;
     }
 
     boolean setRemoteManifestUrl(String raw) {
@@ -485,7 +486,8 @@ final class PetManifestStore {
             String body = readText(con.getInputStream(), MAX_MANIFEST_BYTES);
             JSONObject envelope = new JSONObject(body);
             String pubKey = prefs.getString(KEY_MANIFEST_PUBKEY, "");
-            if (pubKey.isEmpty()) return false; // Refuse unsigned/unpinned public manifest.
+            if (pubKey == null || pubKey.isEmpty()) pubKey = BuildConfig.PET_MANIFEST_PUBKEY_SPKI;
+            if (pubKey == null || pubKey.isEmpty()) return false; // Refuse unsigned/unpinned public manifest.
             JSONObject verified = verifySignedEnvelope(envelope, pubKey);
             if (verified == null || verified.optInt("schemaVersion", 0) != 2) return false;
             String nextEtag = con.getHeaderField("ETag");

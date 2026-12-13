@@ -12,6 +12,7 @@
 //! optional `/agents` capabilities. WeChat stays unadvertised.
 
 pub mod agents;
+pub mod brand;
 pub mod cli;
 pub mod config;
 pub mod dashboard;
@@ -30,8 +31,8 @@ pub mod terminal;
 pub mod tools;
 pub mod web;
 
-pub const SERVER_NAME: &str = "keepwork-mcp";
-/// Service protocol version, not the crate version (matches the Node daemon).
+pub const SERVER_NAME: &str = "baifan-mcp";
+/// Service protocol version, not the crate version.
 pub const SERVER_VERSION: &str = "0.1.2";
-pub const RUNTIME_PRODUCT: &str = "keepwork-mcp-runtime";
+pub const RUNTIME_PRODUCT: &str = "baifan-mcp-runtime";
 pub const ENGINE: &str = "rust";

@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { binaryFor, sourceFingerprint, readBuildInfo, validateBinary } = require('../scripts/bundle-mcp-rust.cjs');
+const { binaryFor, sourceFingerprint, readBuildInfo, validateBinary, writeRuntime } = require('../scripts/bundle-mcp-rust.cjs');
 
 const targets = [
   { arch: 'arm64', platform: 'macos', triple: 'aarch64-apple-darwin' },
@@ -102,10 +102,13 @@ const agentCapabilities = {
   agentModeApi: 'v1',
 };
 
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+const brand = loadBrandConfig();
+
 function buildInfo(arch, overrides = {}) {
   return {
     marker: 'keepwork-mcp-build-v1',
-    product: 'keepwork-mcp-runtime',
+    product: brand.local.mcpRuntimeProduct,
     engine: 'rust',
     ...expectedIdentity,
     target: arch.triple,
@@ -253,4 +256,20 @@ test('a failed universal slice validation leaves every existing staged resource 
   assert.notEqual(result.status, 0, 'a missing build identity must fail the bundle command');
   assert.match(result.stderr, /build.identity|build.info|embedded|marker/i, 'the invalid slice must reach identity validation');
   assert.deepEqual(treeBytes(output), before, result.stderr || result.stdout);
+});
+
+test('writeRuntime emits runtime.json health probe aligned with brand MCP port and service name', t => {
+  const arch = targets[0];
+  const f = fixture(t, arch);
+  const info = buildInfo(arch);
+  f.write(f.expected, binaryBytes(info));
+  const outDir = path.join(f.rustRoot, 'out');
+  const manifest = writeRuntime(arch, f.expected, info, outDir);
+  assert.equal(manifest.id, brand.local.mcpServiceName);
+  assert.deepEqual(manifest.args, ['--port', String(brand.local.mcpPort)]);
+  assert.equal(manifest.health.url, `http://127.0.0.1:${brand.local.mcpPort}/health`);
+  assert.deepEqual(manifest.health.match, { name: brand.local.mcpServiceName });
+  const written = JSON.parse(fs.readFileSync(path.join(outDir, arch.arch, 'runtime.json'), 'utf8'));
+  assert.equal(written.health.url, `http://127.0.0.1:${brand.local.mcpPort}/health`);
+  assert.deepEqual(written.health.match, { name: brand.local.mcpServiceName });
 });

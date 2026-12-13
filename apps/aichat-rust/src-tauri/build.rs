@@ -2,6 +2,9 @@
 #[path = "src/installer_stop.rs"]
 mod installer_stop;
 
+#[path = "build_support/brand_codegen.rs"]
+mod brand_codegen;
+
 #[path = "build_support/macos_resources.rs"]
 mod macos_resources;
 
@@ -9,13 +12,18 @@ mod macos_resources;
 mod windows_manifest;
 
 fn main() {
+    let manifest_dir = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
+    );
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let generated_brand =
+        brand_codegen::generate(&manifest_dir.join("../../../brand.config.json"), &out_dir);
+    let brand_mcp_port = generated_brand.mcp_port;
+    let brand_entry_url = generated_brand.chat_entry_url;
     if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("android" | "ios")) {
         return;
     }
-    let manifest = std::path::PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
-    )
-    .join("windows-app-manifest.xml");
+    let manifest = manifest_dir.join("windows-app-manifest.xml");
     let mut attributes = tauri_build::Attributes::new();
     if let Some(args) = windows_manifest::linker_args(
         &std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
@@ -44,7 +52,11 @@ fn main() {
             native.file("src/app/startup_smoke_macos.m");
             println!("cargo:rerun-if-changed=src/app/startup_smoke_macos.m");
         }
+        let mcp_port_define = brand_mcp_port.to_string();
+        let entry_define = format!("\"{}\"", brand_entry_url.replace('"', "\\\""));
         native
+            .define("BAIFAN_LOCAL_MCP_DEFAULT_PORT", mcp_port_define.as_str())
+            .define("BAIFAN_LOCAL_MCP_ENTRY_URL", entry_define.as_str())
             .file("src/app/screenshot_macos.m")
             .file("src/navigation_macos.m")
             .file("src/local_mcp_macos.m")

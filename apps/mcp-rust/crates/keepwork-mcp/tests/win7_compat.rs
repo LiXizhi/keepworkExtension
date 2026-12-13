@@ -67,7 +67,7 @@ async fn legacy_clients_cannot_create_or_access_a_pty_and_other_routes_keep_work
         let request = Request::builder()
             .method(method)
             .uri(path)
-            .header("Origin", "https://keepwork.com")
+            .header("Origin", "https://chat.baifan.app")
             .header("Content-Type", "application/json")
             .body(Body::from("{}"))
             .unwrap();
@@ -102,13 +102,13 @@ async fn legacy_clients_cannot_create_or_access_a_pty_and_other_routes_keep_work
     let write = Request::builder()
         .method("PUT")
         .uri(format!("/fs/file?{query}"))
-        .header("Origin", "https://keepwork.com")
+        .header("Origin", "https://chat.baifan.app")
         .body(Body::from("legacy filesystem survives"))
         .unwrap();
     assert_eq!(send(&state, write).await.0, StatusCode::OK);
     let read = Request::builder()
         .uri(format!("/fs/file?{query}"))
-        .header("Origin", "https://keepwork.com")
+        .header("Origin", "https://chat.baifan.app")
         .body(Body::empty())
         .unwrap();
     let (status, bytes) = send(&state, read).await;
@@ -145,14 +145,14 @@ async fn unsupported_pty_routes_still_enforce_origin_and_authentication_first() 
             Some("win7-fixture-token"),
             StatusCode::FORBIDDEN,
         ),
-        ("https://keepwork.com", None, StatusCode::UNAUTHORIZED),
+        ("https://chat.baifan.app", None, StatusCode::UNAUTHORIZED),
         (
-            "https://keepwork.com",
+            "https://chat.baifan.app",
             Some("bad-token"),
             StatusCode::UNAUTHORIZED,
         ),
         (
-            "https://keepwork.com",
+            "https://chat.baifan.app",
             Some("win7-fixture-token"),
             StatusCode::NOT_IMPLEMENTED,
         ),

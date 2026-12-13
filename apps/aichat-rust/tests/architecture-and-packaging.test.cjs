@@ -58,6 +58,9 @@ test("does not depend on Electron and uses Tauri 2 + Rust architecture", () => {
   assert.match(cargoToml, /macos-private-api/);
 });
 
+const { loadBrandConfig } = require("../../../scripts/lib/brand-config.cjs");
+const brand = loadBrandConfig();
+
 test("versions across package.json, Cargo.toml, Cargo.lock, and tauri.conf.json are synchronized", () => {
   assert.equal(pkg.version, tauriConf.version);
   assert.match(cargoToml, new RegExp(`version = "${pkg.version}"`));
@@ -65,9 +68,9 @@ test("versions across package.json, Cargo.toml, Cargo.lock, and tauri.conf.json 
     cargoLock.replace(/\r\n/g, "\n").includes(`name = "aichat-rust"\nversion = "${pkg.version}"`),
     "Cargo.lock must match the app version"
   );
-  assert.equal(tauriConf.identifier, "com.keepwork.aichat-desktop");
-  assert.equal(tauriConf.productName, "白饭军团");
-  assert.equal(tauriWinConf.productName, "白饭军团");
+  assert.equal(tauriConf.identifier, brand.brand.desktopIdentifier);
+  assert.equal(tauriConf.productName, brand.brand.displayName);
+  assert.equal(tauriWinConf.productName, brand.brand.displayName);
 });
 
 test("maintained desktop sources stay within 2000 lines per module", () => {
@@ -105,8 +108,8 @@ test("main window navigation accepts same-origin tool iframes", () => {
     "on_navigation must use allowed_navigation so /api/raw tool iframes stay in-app"
   );
   assert.match(security, /pub fn allowed_navigation\(/);
-  assert.match(security, /fn is_keepwork_cdn\(/);
-  assert.match(security, /cdn\.keepwork\.com/);
+  assert.match(security, /fn is_brand_cdn\(/);
+  assert.match(security, /crate::brand::cdn_host\(\)/);
   assert.match(
     security,
     /SENSITIVE_QUERY_KEYS/,
@@ -238,10 +241,10 @@ test("macOS Info.plist and entitlements include microphone permission for voice/
   assert.match(entitlements, /com\.apple\.security\.device\.audio-input/);
 });
 
-test("capabilities restrict remote IPC to keepwork.com/chat and loopback dev servers", () => {
+test("capabilities restrict remote IPC to brand chat entry and loopback dev servers", () => {
   assert.deepEqual(capabilityConf.windows, ["main", "pet", "updates"]);
   const urls = capabilityConf.remote.urls;
-  assert.ok(urls.includes("https://keepwork.com/chat"));
+  assert.ok(urls.includes(brand.web.chatEntryUrl));
   assert.ok(urls.some((u) => u.startsWith("http://127.0.0.1:")));
   assert.equal(
     urls.some((u) => u === "*" || u === "https://*"),

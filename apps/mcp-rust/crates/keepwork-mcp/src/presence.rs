@@ -35,20 +35,7 @@ const BACKENDS: &[&str] = &[
 ];
 
 pub fn presence_origin_allowed(origin: &str) -> bool {
-    let Ok(url) = url::Url::parse(origin) else {
-        return false;
-    };
-    if url.origin().ascii_serialization() != origin {
-        return false;
-    }
-    match url.scheme() {
-        "https" => matches!(
-            url.host_str(),
-            Some("keepwork.com") | Some("cdn.keepwork.com")
-        ),
-        "http" => matches!(url.host_str(), Some("localhost") | Some("127.0.0.1")),
-        _ => false,
-    }
+    crate::brand::presence_origin_allowed(origin)
 }
 
 pub fn sanitize_client_url(value: &str) -> Result<String, &'static str> {
@@ -143,6 +130,8 @@ pub struct AichatClient {
     pub token: String,
     #[serde(rename = "baseURL")]
     pub base_url: String,
+    #[serde(rename = "modelProtocol", skip_serializing_if = "Option::is_none")]
+    pub model_protocol: Option<String>,
     #[serde(rename = "seenAt")]
     pub seen_at: i64,
     #[serde(rename = "defaultExecutor", skip_serializing_if = "Option::is_none")]
@@ -160,6 +149,7 @@ pub struct RememberClientInput<'a> {
     pub url: &'a str,
     pub token: &'a str,
     pub base_url: Option<&'a str>,
+    pub model_protocol: Option<&'a str>,
     pub owner: Option<&'a str>,
     pub origin: &'a str,
     pub handler: bool,
@@ -206,6 +196,11 @@ impl PresenceState {
         }
         let sanitized_url = sanitize_client_url(input.url)?;
         let sanitized_base = sanitize_base_url(input.base_url)?;
+        let sanitized_protocol = input
+            .model_protocol
+            .map(str::trim)
+            .filter(|v| matches!(*v, "openai" | "keepwork"))
+            .map(str::to_string);
         let sanitized_executor = sanitize_default_executor(input.default_executor);
         let now = chrono::Utc::now().timestamp_millis();
         let stored = StoredClient {
@@ -214,6 +209,7 @@ impl PresenceState {
                 url: sanitized_url,
                 token: token.to_string(),
                 base_url: sanitized_base,
+                model_protocol: sanitized_protocol,
                 seen_at: now,
                 default_executor: sanitized_executor,
             },
@@ -333,6 +329,7 @@ impl PresenceState {
         let url = params.get("url").and_then(Value::as_str).unwrap_or("");
         let token = params.get("token").and_then(Value::as_str).unwrap_or("");
         let base_url = params.get("baseURL").and_then(Value::as_str);
+        let model_protocol = params.get("modelProtocol").and_then(Value::as_str);
         let owner = params.get("owner").and_then(Value::as_str);
         let handler = params
             .get("handler")
@@ -346,6 +343,7 @@ impl PresenceState {
             url,
             token,
             base_url,
+            model_protocol,
             owner,
             origin,
             handler,
@@ -472,6 +470,7 @@ pub async fn handle_presence_http(
     let url = parsed.get("url").and_then(Value::as_str).unwrap_or("");
     let token = parsed.get("token").and_then(Value::as_str).unwrap_or("");
     let base_url = parsed.get("baseURL").and_then(Value::as_str);
+    let model_protocol = parsed.get("modelProtocol").and_then(Value::as_str);
     let owner = parsed.get("owner").and_then(Value::as_str);
     let handler = parsed
         .get("handler")
@@ -487,6 +486,7 @@ pub async fn handle_presence_http(
             url,
             token,
             base_url,
+            model_protocol,
             owner,
             origin,
             handler,
@@ -587,20 +587,23 @@ mod tests {
 
     #[test]
     fn origin_validation_rules() {
-        assert!(presence_origin_allowed("https://keepwork.com"));
-        assert!(presence_origin_allowed("https://cdn.keepwork.com"));
+        let chat_origin = crate::brand::chat_origin();
+        let cdn_origin = crate::brand::config().cdn.origin.as_str();
+        assert!(presence_origin_allowed(&chat_origin));
+        assert!(presence_origin_allowed(cdn_origin));
         assert!(presence_origin_allowed("http://localhost:3000"));
-        assert!(presence_origin_allowed("http://127.0.0.1:8089"));
+        assert!(presence_origin_allowed("http://127.0.0.1:18099"));
+        assert!(!presence_origin_allowed("https://keepwork.com"));
         assert!(!presence_origin_allowed("https://evil.example"));
-        assert!(!presence_origin_allowed("http://keepwork.com"));
-        assert!(!presence_origin_allowed("https://keepwork.com/sub"));
+        assert!(!presence_origin_allowed(&chat_origin.replace("https://", "http://")));
+        assert!(!presence_origin_allowed(&format!("{chat_origin}/sub")));
     }
 
     #[test]
     fn sanitize_url_strips_secrets() {
-        let raw = "https://keepwork.com/chat?token=secret123&layout=thin&PASSWORD=xyz";
+        let raw = "https://chat.baifan.app/?token=secret123&layout=thin&PASSWORD=xyz";
         let cleaned = sanitize_client_url(raw).unwrap();
-        assert_eq!(cleaned, "https://keepwork.com/chat?layout=thin");
+        assert_eq!(cleaned, "https://chat.baifan.app/?layout=thin");
 
         assert!(sanitize_client_url("ftp://example.com").is_err());
     }
@@ -608,9 +611,9 @@ mod tests {
     #[test]
     fn sanitize_base_url_rules() {
         assert_eq!(
-            sanitize_base_url(Some("https://keepwork.com/api//")).unwrap(),
-            "https://keepwork.com/api"
+            sanitize_base_url(Some("https://api.baifan.app/v1//")).unwrap(),
+            "https://api.baifan.app/v1"
         );
-        assert!(sanitize_base_url(Some("https://user:pass@keepwork.com")).is_err());
+        assert!(sanitize_base_url(Some("https://user:pass@api.baifan.app")).is_err());
     }
 }

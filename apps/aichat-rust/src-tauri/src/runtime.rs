@@ -21,16 +21,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const MCP_PORT: u16 = 8089;
-pub const LOCAL_MODEL_PORT: u16 = 18089;
-pub const DEFAULT_MCP_FEED_BASE: &str = "https://cdn.keepwork.com/keepwork/mcp-stable";
-pub const DEFAULT_RUST_MCP_FEED_BASE: &str = "https://cdn.keepwork.com/keepwork/mcp-stable-rs";
+pub const MCP_PORT: u16 = crate::brand::MCP_PORT;
+pub const LOCAL_MODEL_PORT: u16 = crate::brand::LOCAL_MODEL_PORT;
+pub const DEFAULT_RUST_MCP_FEED_BASE: &str = crate::brand::MCP_RUST_FEED_BASE;
 
 pub fn default_mcp_feed_url(rust: bool) -> String {
     let base = if rust {
-        DEFAULT_RUST_MCP_FEED_BASE
+        DEFAULT_RUST_MCP_FEED_BASE.to_string()
     } else {
-        DEFAULT_MCP_FEED_BASE
+        format!("{}/baifan/mcp-node", crate::brand::CDN_ORIGIN)
     };
     format!(
         "{base}/{}-{}.json",
@@ -43,7 +42,7 @@ pub fn default_mcp_feed_url(rust: bool) -> String {
 /// is the timer; calls that arrive sooner do not consume an attempt.
 const RUST_MCP_MAX_START_ATTEMPTS: u32 = 5;
 const RUST_MCP_RETRY_INTERVAL: Duration = Duration::from_secs(60);
-const RUST_MCP_PRODUCT: &str = "keepwork-mcp-runtime";
+const RUST_MCP_PRODUCT: &str = crate::brand::MCP_RUNTIME_PRODUCT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RustStartRetry {
@@ -388,14 +387,15 @@ impl RuntimeSupervisor {
         let compatible = if self.config.id == "mcp" {
             // Missing `fsApi` means "capability unknown", not a broken peer: the
             // Rust runtime adds surfaces phase by phase.
-            body.get("name").and_then(|v| v.as_str()) == Some("keepwork-mcp")
+            body.get("name").and_then(|v| v.as_str()) == Some(crate::brand::MCP_SERVICE_NAME)
                 && body
                     .get("fsApi")
                     .and_then(|v| v.as_str())
                     .map(|value| value == "workspace")
                     .unwrap_or(true)
         } else {
-            body.get("service").and_then(|v| v.as_str()) == Some("keepwork-local-model")
+            body.get("service").and_then(|v| v.as_str())
+                == Some(crate::brand::LOCAL_MODEL_SERVICE_NAME)
                 && body.get("protocolVersion").and_then(|v| v.as_str()) == Some("1.0.0")
         };
         let pid = body

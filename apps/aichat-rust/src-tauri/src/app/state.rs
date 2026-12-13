@@ -135,8 +135,8 @@ pub fn resolve_profile_dir(packaged: bool) -> PathBuf {
     }
     let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
     if packaged {
-        base.join("AIChat Desktop")
+        base.join(crate::brand::DESKTOP_PROFILE_DIR)
     } else {
-        base.join("aichat-desktop")
+        base.join(crate::brand::DESKTOP_PROFILE_DIR_DEV)
     }
 }

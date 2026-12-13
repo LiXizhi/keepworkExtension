@@ -52,7 +52,7 @@ fn write_bundle(dir: &Path, feed: &RuntimeUpdateManifest) {
     } else {
         "bin/keepwork-mcp"
     };
-    let identity = format!("{{\"marker\":\"keepwork-mcp-build-v1\",\"product\":\"keepwork-mcp-runtime\",\"engine\":\"rust\",\"version\":\"{}\",\"commit\":\"{}\",\"target\":\"{target}\",\"sourceHash\":\"{}\",\"endMarker\":\"keepwork-mcp-build-end\"}}", feed.version, feed.commit, "c".repeat(64));
+    let identity = format!("{{\"marker\":\"keepwork-mcp-build-v1\",\"product\":\"{RUST_MCP_PRODUCT}\",\"engine\":\"rust\",\"version\":\"{}\",\"commit\":\"{}\",\"target\":\"{target}\",\"sourceHash\":\"{}\",\"endMarker\":\"keepwork-mcp-build-end\"}}", feed.version, feed.commit, "c".repeat(64));
     fs::write(dir.join(entry), identity).unwrap();
     fs::write(
         dir.join("runtime.json"),
@@ -109,8 +109,8 @@ fn feeds_preserve_node_v1_and_require_explicit_rust_v2() {
         current_runtime_arch()
     )
     .is_err());
-    assert!(default_mcp_feed_url(true).contains("/mcp-stable-rs/"));
-    assert!(!default_mcp_feed_url(false).contains("/mcp-stable-rs/"));
+    assert!(default_mcp_feed_url(true).starts_with(crate::brand::MCP_RUST_FEED_BASE));
+    assert!(!default_mcp_feed_url(false).starts_with(crate::brand::MCP_RUST_FEED_BASE));
     for url in [
         "http://example.com/test.zip",
         "https://user:password@cdn.keepwork.com/a",
@@ -479,7 +479,7 @@ async fn attached_metadata_is_observed_per_peer_and_missing_fields_remain_unknow
     write_bundle(&root.join("bundle"), &fixture_manifest("0.1.0"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let body = Arc::new(Mutex::new(json!({"name":"keepwork-mcp", "pid":100_001,
+    let body = Arc::new(Mutex::new(json!({"name": crate::brand::MCP_SERVICE_NAME, "pid":100_001,
         "runtimeEngine":"rust", "hostKind":"vscode-extension", "unknownAdditiveField":true})));
     let current = Arc::clone(&body);
     let server = tokio::spawn(async move {
@@ -528,7 +528,7 @@ async fn attached_metadata_is_observed_per_peer_and_missing_fields_remain_unknow
     assert_eq!(known.commit, "b".repeat(40));
     assert_eq!(known.built_at, "2026-11-13T01:02:03Z");
     *body.lock().unwrap() =
-        json!({"name":"keepwork-mcp", "pid":100_002, "hostKind":"vscode-extension"});
+        json!({"name": crate::brand::MCP_SERVICE_NAME, "pid":100_002, "hostKind":"vscode-extension"});
     let changed = supervisor.ensure_started(false).await;
     assert_eq!(changed.state, "attached");
     assert_eq!(changed.pid, 100_002);
@@ -702,9 +702,9 @@ fn native_health_fixture() {
         let mut input = [0; 4096];
         let _ = socket.read(&mut input);
         let body = if std::env::var_os("KP_UPDATE_FIXTURE_LOCAL_MODEL").is_some() {
-            json!({"service":"keepwork-local-model", "protocolVersion":"1.0.0"}).to_string()
+            json!({"service": crate::brand::LOCAL_MODEL_SERVICE_NAME, "protocolVersion":"1.0.0"}).to_string()
         } else {
-            json!({"name":"keepwork-mcp", "pid": std::process::id(), "runtimeEngine":"rust", "hostKind":"rust-node-runtime",
+            json!({"name": crate::brand::MCP_SERVICE_NAME, "pid": std::process::id(), "runtimeEngine":"rust", "hostKind":"rust-node-runtime",
             "runtimeVersion":std::env::var("KP_UPDATE_FIXTURE_VERSION").unwrap(),
             "runtimeCommit":std::env::var("KP_UPDATE_FIXTURE_COMMIT").unwrap_or_else(|_| "a".repeat(40))}).to_string()
         };
@@ -849,7 +849,7 @@ async fn desktop_owned_legacy_peer_with_unknown_engine_and_version_is_never_repl
     // takeover guard regresses: the supervisor never kills the test process.
     let pid = std::process::id();
     let (port, server) = serve_attached_peer(json!({
-        "name":"keepwork-mcp", "pid":pid, "hostKind":"rust-node-runtime"
+        "name": crate::brand::MCP_SERVICE_NAME, "pid":pid, "hostKind":"rust-node-runtime"
     }))
     .await;
     let supervisor = RuntimeSupervisor::new(RuntimeConfig {
@@ -887,7 +887,7 @@ async fn older_vscode_and_local_helper_peers_keep_ownership_even_when_a_newer_bu
         write_bundle(&root.join("bundle"), &fixture_manifest("0.4.0"));
         let pid = std::process::id();
         let (port, server) = serve_attached_peer(json!({
-            "name":"keepwork-mcp", "pid":pid, "hostKind":owner, "runtimeEngine":"rust",
+            "name": crate::brand::MCP_SERVICE_NAME, "pid":pid, "hostKind":owner, "runtimeEngine":"rust",
             "runtimeVersion":"0.1.0", "runtimeCommit":"c".repeat(40)
         }))
         .await;
@@ -949,7 +949,7 @@ async fn serve_peer_sequence(
 
 fn older_desktop_peer() -> Value {
     json!({
-        "name":"keepwork-mcp", "pid":std::process::id(), "hostKind":"rust-node-runtime",
+        "name": crate::brand::MCP_SERVICE_NAME, "pid":std::process::id(), "hostKind":"rust-node-runtime",
         "runtimeEngine":"rust", "runtimeVersion":"0.1.0", "runtimeCommit":"c".repeat(40),
         "runtimeBuiltAt":"2026-11-13T01:02:03Z"
     })
@@ -1236,7 +1236,7 @@ async fn takeover_boundary_candidate_failure_preserves_foreign_listener_and_pend
             let length = socket.read(&mut request).await.unwrap_or(0);
             if length == 0 { continue; }
             let body = json!({
-                "name":"keepwork-mcp", "pid":std::process::id(), "hostKind":"local-helper",
+                "name": crate::brand::MCP_SERVICE_NAME, "pid":std::process::id(), "hostKind":"local-helper",
                 "runtimeEngine":"rust", "runtimeVersion":"0.9.0", "runtimeCommit":"f".repeat(40)
             }).to_string();
             let response = format!(
@@ -1466,7 +1466,8 @@ async fn legacy_node_health_without_engine_starts_only_as_our_live_child() {
     )
     .unwrap();
     fs::write(bundle.join("entry.cjs"), format!(
-        "require('node:http').createServer((req,res)=>res.end(JSON.stringify({{name:'keepwork-mcp',pid:process.pid,hostKind:'rust-node-runtime'}}))).listen({port},'127.0.0.1');"
+        "require('node:http').createServer((req,res)=>res.end(JSON.stringify({{name:'{svc}',pid:process.pid,hostKind:'rust-node-runtime'}}))).listen({port},'127.0.0.1');",
+        svc = crate::brand::MCP_SERVICE_NAME
     )).unwrap();
     fs::write(
         bundle.join("runtime.json"),
@@ -1577,12 +1578,12 @@ async fn takeover_recheck_observes_replacement_without_killing_or_spawning() {
     // the first observation is eligible for takeover, and it reports our PID.
     for (replacement, expected_state, expected_owner) in [
         (
-            json!({"name":"keepwork-mcp", "pid":pid + 1, "hostKind":"rust-node-runtime"}),
+            json!({"name": crate::brand::MCP_SERVICE_NAME, "pid":pid + 1, "hostKind":"rust-node-runtime"}),
             "running",
             "desktop",
         ),
         (
-            json!({"name":"keepwork-mcp", "pid":pid, "hostKind":"vscode-extension"}),
+            json!({"name": crate::brand::MCP_SERVICE_NAME, "pid":pid, "hostKind":"vscode-extension"}),
             "attached",
             "vscode-extension",
         ),
@@ -1605,7 +1606,7 @@ async fn takeover_recheck_observes_replacement_without_killing_or_spawning() {
                 let mut request = [0; 4096];
                 let _ = socket.read(&mut request).await;
                 let body = if count.fetch_add(1, Ordering::Relaxed) == 0 {
-                    json!({"name":"keepwork-mcp", "pid":pid, "hostKind":"rust-node-runtime",
+                    json!({"name": crate::brand::MCP_SERVICE_NAME, "pid":pid, "hostKind":"rust-node-runtime",
                         "runtimeEngine":"rust", "runtimeVersion":"0.1.0", "runtimeCommit":"a".repeat(40)})
                 } else {
                     final_body.clone()
@@ -1676,7 +1677,7 @@ async fn staging_bootstraps_without_a_baseline_and_compares_only_observed_same_e
         feed.url = format!("http://127.0.0.1:{port}/runtime.zip");
         let remote = serde_json::to_vec(&feed).unwrap();
         let mut peer =
-            json!({"name":"keepwork-mcp", "pid":std::process::id(), "hostKind":"vscode-extension"});
+            json!({"name": crate::brand::MCP_SERVICE_NAME, "pid":std::process::id(), "hostKind":"vscode-extension"});
         if !engine.is_empty() {
             peer["runtimeEngine"] = json!(engine);
         }

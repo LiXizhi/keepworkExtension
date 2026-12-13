@@ -165,7 +165,7 @@ test("self-update and automatic update flows are preserved for both MCP and Desk
   const updatesTs = fs.readFileSync(path.join(appRoot, "src", "updates.ts"), "utf8");
 
   // MCP runtime self-update checks
-  assert.ok(runtimeRs.includes("https://cdn.keepwork.com/keepwork/mcp-stable"));
+  assert.ok(runtimeRs.includes("crate::brand::MCP_RUST_FEED_BASE"));
   assert.ok(stagedUpdate.includes("validate_update_manifest"));
   assert.ok(manifest.includes("fn validate_update_manifest"));
   assert.ok(stagedUpdate.includes("extract_zip_archive"));
@@ -173,7 +173,7 @@ test("self-update and automatic update flows are preserved for both MCP and Desk
   assert.ok(runtimeRs.includes("apply_staged_update"));
 
   // Desktop self-update checks
-  assert.ok(updatesRs.includes("https://cdn.keepwork.com/keepwork/aichat-rust"));
+  assert.ok(updatesRs.includes("crate::brand::DESKTOP_FEED_BASE"));
   assert.ok(updatesRs.includes("latest-client.json"));
   assert.ok(updatesRs.includes("update-metadata.json") || updatesRs.includes("PersistedDesktopUpdateMeta"));
   assert.ok(updatesRs.includes("prepare_desktop_install"));

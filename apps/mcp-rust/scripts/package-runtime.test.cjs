@@ -6,6 +6,8 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { packageRuntime } = require('./package-runtime.cjs');
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+const brand = loadBrandConfig();
 
 function entries(bytes) {
   const end = bytes.lastIndexOf(Buffer.from('PK\x05\x06'));
@@ -26,7 +28,7 @@ function entries(bytes) {
 test('Rust v2 deliverable has matching archive, native identity and independent feed URL', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-rust-package-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const info = { marker: 'keepwork-mcp-build-v1', product: 'keepwork-mcp-runtime', engine: 'rust',
+  const info = { marker: 'keepwork-mcp-build-v1', product: brand.local.mcpRuntimeProduct, engine: 'rust',
     version: '0.3.0', commit: 'a'.repeat(40), sourceHash: 'b'.repeat(64), target: 'aarch64-apple-darwin',
     capabilities: { agentSessionApi: 'v1', agentInventoryApi: 'v1', agentContextApi: 'v1', agentModeApi: 'v1' }, endMarker: 'keepwork-mcp-build-end' };
   const binary = path.join(root, '编译产物 $test');
@@ -35,7 +37,7 @@ test('Rust v2 deliverable has matching archive, native identity and independent 
   const result = packageRuntime({ binary, output, target: info.target, expected: info });
   const zip = fs.readFileSync(result.archive);
   assert.equal(result.manifest.schemaVersion, 2); assert.equal(result.manifest.engine, 'rust');
-  assert.equal(result.manifest.url, 'https://cdn.keepwork.com/keepwork/mcp-stable-rs/0.3.0/macos-arm64.zip');
+  assert.equal(result.manifest.url, `${brand.cdn.mcpRustFeedBase.replace(/\/+$/, '')}/0.3.0/macos-arm64.zip`);
   assert.equal(result.manifest.size, zip.length);
   assert.equal(result.manifest.sha256, crypto.createHash('sha256').update(zip).digest('hex'));
   const files = entries(zip); assert.deepEqual([...files.keys()].sort(), ['LICENSE', 'bin/keepwork-mcp', 'runtime.json']);
@@ -57,7 +59,7 @@ test('Rust v2 deliverable has matching archive, native identity and independent 
 test('compiled build timestamp survives repackaging and file mtime changes', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-rust-build-time-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const info = { marker: 'keepwork-mcp-build-v1', product: 'keepwork-mcp-runtime', engine: 'rust',
+  const info = { marker: 'keepwork-mcp-build-v1', product: brand.local.mcpRuntimeProduct, engine: 'rust',
     version: '0.3.0', commit: 'a'.repeat(40), sourceHash: 'b'.repeat(64), target: 'aarch64-apple-darwin',
     builtAtUnix: 1700000000, builtAtSource: 'source-date-epoch',
     capabilities: { agentSessionApi: 'v1', agentInventoryApi: 'v1', agentContextApi: 'v1', agentModeApi: 'v1' }, endMarker: 'keepwork-mcp-build-end' };

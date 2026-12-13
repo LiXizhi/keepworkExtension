@@ -519,8 +519,8 @@ impl MessagingService {
         view["executor"] = json!(executor.unwrap_or_default());
         view["serving"] = json!({
             "server": "client",
-            "executor": "keepwork",
-            "model": "keepwork-pro",
+            "executor": crate::brand::config().brand.id,
+            "model": crate::brand::default_model(),
             "active": run.receipts.iter().rev().any(|receipt| matches!(receipt["state"].as_str(), Some("queued" | "running" | "sending")) && receipt["server"].is_string()),
         });
         view["autoReply"] = json!(run.binding.enabled);
@@ -558,8 +558,11 @@ impl MessagingService {
             row["status"] = json!(run.status);
             row["error"] = json!(run.error);
             row["lastPollAt"] = json!(run.last_poll_at);
-            row["serving"] =
-                json!({"server": "client", "executor": "keepwork-pro", "model": "keepwork-pro"});
+            row["serving"] = json!({
+                "server": "client",
+                "executor": crate::brand::config().brand.id,
+                "model": crate::brand::default_model(),
+            });
             rows.push(row);
         }
         rows

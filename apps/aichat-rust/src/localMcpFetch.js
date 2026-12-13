@@ -1,10 +1,12 @@
 // WKWebView blocks HTTPS -> HTTP loopback as mixed content. Keep the browser's
 // transport everywhere else; the native handler independently verifies the
 // actual main frame, source and destination before opening a local request.
-export function installLocalMcpFetch({ platform, entryUrl }) {
+export function installLocalMcpFetch({ platform, entryUrl, defaultEntryUrl, mcpPort }) {
   if (platform !== "darwin" || window !== window.top) return false;
   const handler = window.webkit?.messageHandlers?.keepworkLocalMcp;
   if (typeof handler?.postMessage !== "function") return false;
+  const configuredDefault = defaultEntryUrl || window.__AICHAT_DESKTOP_BOOTSTRAP__?.defaultEntryUrl || entryUrl;
+  const targetPort = String(mcpPort || window.__AICHAT_DESKTOP_BOOTSTRAP__?.mcpPort || 18099);
   const trusted = (raw) => {
     try {
       const page = new URL(window.location.href), entry = new URL(raw);
@@ -13,7 +15,7 @@ export function installLocalMcpFetch({ platform, entryUrl }) {
         && page.pathname.replace(/\/$/, "") === entry.pathname.replace(/\/$/, "");
     } catch { return false; }
   };
-  if (!trusted("https://keepwork.com/chat") && !trusted(entryUrl)) return false;
+  if (!trusted(configuredDefault) && !trusted(entryUrl)) return false;
   const originalFetch = window.fetch;
   const documentId = crypto.randomUUID();
   const active = new Set();
@@ -30,7 +32,7 @@ export function installLocalMcpFetch({ platform, entryUrl }) {
   const localTarget = (input) => {
     try {
       const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
-      return url.protocol === "http:" && !url.username && !url.password && url.port === "8089"
+      return url.protocol === "http:" && !url.username && !url.password && url.port === targetPort
         && ["localhost", "127.0.0.1"].includes(url.hostname);
     } catch { return false; }
   };

@@ -810,7 +810,7 @@ public final class PetOverlayService extends Service {
                     handshake = hs;
                     resolveRoutingForCurrentRole();
                     if (!hs.daemonOnline) {
-                        statusMessage = "已连上中继，但电脑端 keepwork-mcp 未运行（127.0.0.1:8089）";
+                        statusMessage = "已连上中继，但电脑端 " + BuildConfig.MCP_SERVICE_NAME + " 未运行（127.0.0.1:" + BuildConfig.MCP_PORT + "）";
                     } else if (!isBackendReady(activeBackend)) {
                         String want = RelayStore.backendDisplayName(activeBackend);
                         List<String> avail = hs.availableBackendIds();
@@ -912,7 +912,7 @@ public final class PetOverlayService extends Service {
             return;
         }
         if (handshake == null || !handshake.daemonOnline) {
-            statusMessage = "电脑端 keepwork-mcp 未在线，请先启动后重试";
+            statusMessage = "电脑端 " + BuildConfig.MCP_SERVICE_NAME + " 未在线，请先启动后重试";
             refreshPanelUi();
             return;
         }

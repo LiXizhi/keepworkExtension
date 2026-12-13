@@ -5,8 +5,14 @@
 // WKWebView blocks HTTPS -> HTTP loopback as mixed content. This deliberately
 // narrow native transport keeps the public page and its existing MCP identity.
 // It never changes WebKit security preferences or reads its cookie store.
+#ifndef BAIFAN_LOCAL_MCP_DEFAULT_PORT
+#define BAIFAN_LOCAL_MCP_DEFAULT_PORT 18099
+#endif
 #ifndef KEEPWORK_LOCAL_MCP_TEST_PORT
-#define KEEPWORK_LOCAL_MCP_TEST_PORT 8089
+#define KEEPWORK_LOCAL_MCP_TEST_PORT BAIFAN_LOCAL_MCP_DEFAULT_PORT
+#endif
+#ifndef BAIFAN_LOCAL_MCP_ENTRY_URL
+#define BAIFAN_LOCAL_MCP_ENTRY_URL "https://chat.baifan.app"
 #endif
 static const NSUInteger KeepworkMcpBodyLimit = 32 * 1024 * 1024;
 static const NSUInteger KeepworkMcpBufferLimit = 1024 * 1024;
@@ -213,7 +219,7 @@ static BOOL KeepworkMcpHeaderValue(NSString *value) {
     NSURL *frame = message.frameInfo.request.URL;
     NSURL *actual = self.webview.URL;
     if (![frame.scheme.lowercaseString isEqualToString:@"https"]) return nil;
-    NSURL *published = [NSURL URLWithString:@"https://keepwork.com/chat"];
+    NSURL *published = [NSURL URLWithString:@BAIFAN_LOCAL_MCP_ENTRY_URL];
     if (!(KeepworkMcpSamePage(frame, published) || KeepworkMcpSamePage(frame, self.entry)) ||
         !KeepworkMcpSamePage(frame, actual)) return nil;
     WKSecurityOrigin *security = message.frameInfo.securityOrigin;

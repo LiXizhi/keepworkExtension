@@ -11,6 +11,11 @@ const { promisify } = require('node:util');
 const execute = promisify(execFile);
 const appRoot = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(appRoot, '..', '..');
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+const brand = loadBrandConfig();
+const BRAND_CHAT = brand.web.chatEntryUrl;
+const BRAND_CHAT_PATH = new URL(BRAND_CHAT).pathname;
+const BRAND_CHAT_NO_SLASH = BRAND_CHAT.replace(/\/$/, '');
 const filterSource = fs.readFileSync(path.join(appRoot, 'src/chatSurfaceFilter.js'), 'utf8');
 
 test('all three platforms (Desktop Tauri/CEF, Android, iOS) bundle and inject chatSurfaceFilter.js', () => {
@@ -83,7 +88,10 @@ function runInMinimalVm(url, { subframe = false, recovery = false, bootstrapEntr
   context.window = context;
   context.top = subframe ? {} : context;
   if (recovery) context.__AICHAT_PAGE_CONNECTION__ = {};
-  if (bootstrapEntry) context.__AICHAT_DESKTOP_BOOTSTRAP__ = { entryUrl: bootstrapEntry };
+  context.__AICHAT_DESKTOP_BOOTSTRAP__ = {
+    defaultEntryUrl: BRAND_CHAT,
+    ...(bootstrapEntry ? { entryUrl: bootstrapEntry } : {}),
+  };
 
   vm.runInNewContext(filterSource, context);
   return { context, styles, docListeners, winListeners, replacedUrls };
@@ -108,11 +116,11 @@ test('skips subframes, untrusted origins, non-chat paths, and recovery page', ()
 
 test('activates idempotently on trusted chat URLs and sanitizes excluded route params', () => {
   const cases = [
-    ['https://keepwork.com/chat?scenario=video&draft=hi', '/chat?draft=hi'],
-    ['https://keepwork.com/chat?scenario=image&conv=img1', '/chat'],
-    ['https://keepwork.com/chat?nav=experts&expert=foo', '/chat'],
-    ['https://keepwork.com/chat#conv=vid9&scenario=video', '/chat'],
-    ['https://keepwork.com/chat/#experts', '/chat/'],
+    [`${BRAND_CHAT_NO_SLASH}?scenario=video&draft=hi`, `${BRAND_CHAT_PATH}?draft=hi`],
+    [`${BRAND_CHAT_NO_SLASH}?scenario=image&conv=img1`, BRAND_CHAT_PATH],
+    [`${BRAND_CHAT_NO_SLASH}?nav=experts&expert=foo`, BRAND_CHAT_PATH],
+    [`${BRAND_CHAT_NO_SLASH}#conv=vid9&scenario=video`, BRAND_CHAT_PATH],
+    [`${BRAND_CHAT_NO_SLASH}/#experts`, BRAND_CHAT_PATH.endsWith('/') ? BRAND_CHAT_PATH : `${BRAND_CHAT_PATH}/`],
     ['http://127.0.0.1:3001/AIChat.html?tab=video&lang=zh-CN', '/AIChat.html?lang=zh-CN'],
   ];
   for (const [input, expected] of cases) {
@@ -129,7 +137,7 @@ test('activates idempotently on trusted chat URLs and sanitizes excluded route p
   }
 
   // Ordinary chat parameters must stay untouched.
-  const normal = runInMinimalVm('https://keepwork.com/chat?draft=hello#conv=abc&scenario=chat');
+  const normal = runInMinimalVm(`${BRAND_CHAT_NO_SLASH}?draft=hello#conv=abc&scenario=chat`);
   assert.equal(normal.styles.length, 1);
   assert.deepEqual(normal.replacedUrls, []);
 });
@@ -230,9 +238,9 @@ function webKitFixtureCheck() {
             </div>
           </div>
           <div class="chat-msg-bubble">
-            <a id="msgVideoLink" href="https://keepwork.com/chat?scenario=video">消息里的链接保留</a>
+            <a id="msgVideoLink" href="?scenario=video">消息里的链接保留</a>
           </div>
-          <a id="chromeVideoLink" href="https://keepwork.com/chat?scenario=video">外部视频入口</a>
+          <a id="chromeVideoLink" href="?scenario=video">外部视频入口</a>
           <div class="composer">
             <div id="chatContextAddMenu">
               <button data-context-add="workspace" type="button">工作空间</button>
@@ -498,7 +506,7 @@ int main(int argc, const char **argv) {
         runner.checkScript = checkSrc;
         view.navigationDelegate = runner;
         [view loadHTMLString:@"<!doctype html><meta charset=utf-8><title>AIChat Fixture</title><body></body>"
-                     baseURL:[NSURL URLWithString:@"https://keepwork.com/chat"]];
+                     baseURL:[NSURL URLWithString:@"${BRAND_CHAT}"]];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             fputs("WKWebView surface filter fixture timed out\\n", stderr);
             exit(4);
@@ -513,7 +521,7 @@ int main(int argc, const char **argv) {
     const checkPath = path.join(dir, 'check.js');
     const binPath = path.join(dir, 'fixture');
     await fsp.writeFile(objcPath, fixtureObjC);
-    await fsp.writeFile(filterPath, filterSource);
+    await fsp.writeFile(filterPath, `window.__AICHAT_DESKTOP_BOOTSTRAP__ = { defaultEntryUrl: ${JSON.stringify(BRAND_CHAT)} };\n` + filterSource);
     await fsp.writeFile(checkPath, `return (${webKitFixtureCheck})();`);
     await execute('clang', [
       '-fobjc-arc', '-framework', 'AppKit', '-framework', 'WebKit',

@@ -226,34 +226,7 @@ pub fn origin_allowed(origin: &str) -> bool {
     if origin.is_empty() {
         return true;
     }
-    let Ok(parsed) = url_parts(origin) else {
-        return false;
-    };
-    let host = parsed.host.as_str();
-    host == "keepwork.com"
-        || host.ends_with(".keepwork.com")
-        || matches!(host, "cdn.keepwork.com" | "localhost" | "127.0.0.1")
-}
-
-struct UrlParts {
-    host: String,
-}
-
-fn url_parts(raw: &str) -> Result<UrlParts, ()> {
-    let rest = raw.split_once("://").ok_or(())?.1;
-    let authority = rest.split('/').next().ok_or(())?;
-    let host_port = authority.rsplit('@').next().ok_or(())?;
-    let host = if let Some(stripped) = host_port.strip_prefix('[') {
-        stripped.split(']').next().ok_or(())?.to_string()
-    } else {
-        host_port.split(':').next().ok_or(())?.to_string()
-    };
-    if host.is_empty() {
-        return Err(());
-    }
-    Ok(UrlParts {
-        host: host.to_ascii_lowercase(),
-    })
+    crate::brand::web_origin_allowed(origin)
 }
 
 pub async fn cors_layer(req: Request, next: Next) -> Response {
@@ -965,12 +938,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn origin_allowlist_matches_node() {
+    fn origin_allowlist_matches_brand() {
+        let chat_origin = crate::brand::chat_origin();
+        let cdn_origin = crate::brand::config().cdn.origin.as_str();
         assert!(origin_allowed(""));
-        assert!(origin_allowed("https://keepwork.com"));
-        assert!(origin_allowed("https://a.b.keepwork.com"));
+        assert!(origin_allowed(&chat_origin));
+        assert!(origin_allowed(cdn_origin));
         assert!(origin_allowed("http://localhost:3001"));
-        assert!(origin_allowed("http://127.0.0.1:8089"));
+        assert!(origin_allowed(&format!(
+            "http://127.0.0.1:{}",
+            crate::brand::mcp_port()
+        )));
+        assert!(!origin_allowed("https://keepwork.com"));
         assert!(!origin_allowed("https://evil.example"));
         assert!(!origin_allowed("http://127.0.0.1.evil.com"));
     }

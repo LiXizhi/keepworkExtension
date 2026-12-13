@@ -171,6 +171,8 @@ export interface UpdatesWindowBridge {
 }
 
 declare global {
+  const __BAIFAN_ENTRY_URL__: string;
+  const __BAIFAN_MCP_PORT__: number;
   interface Window {
     __AICHAT_PAGE_CONNECTION__?: {
       status(): Promise<DesktopStatus>;
@@ -186,6 +188,8 @@ declare global {
       hostCommands: string[];
       pageCommands?: string[];
       entryUrl?: string;
+      defaultEntryUrl?: string;
+      mcpPort?: number;
     };
   }
 }

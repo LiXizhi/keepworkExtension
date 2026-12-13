@@ -88,9 +88,9 @@ function ensureLanCertificate({ certDir, hostName, sanIps = [] }) {
         }
     }
 
-    const cleanHost = String(hostName || os.hostname() || 'keepwork-host')
+    const cleanHost = String(hostName || os.hostname() || 'baifan-host')
         .replace(/[^a-zA-Z0-9.-]/g, '-')
-        .slice(0, 60) || 'keepwork-host';
+        .slice(0, 60) || 'baifan-host';
     const sanEntries = ['DNS:localhost', `DNS:${cleanHost}`, 'IP:127.0.0.1'];
     if (!cleanHost.endsWith('.local')) sanEntries.push(`DNS:${cleanHost}.local`);
     for (const ip of sanIps) {

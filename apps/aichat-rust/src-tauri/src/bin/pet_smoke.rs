@@ -29,7 +29,7 @@ fn main() {
         "ready": true,
         "pet": {
             "name": "抱抱龙",
-            "sheetUrl": "https://cdn.keepwork.com/maisi/magichaqi/pet/dragon_green_20260528090748.webp"
+            "sheetUrl": format!("{}/baifan/pet/default.webp", aichat_rust_lib::brand::CDN_ORIGIN)
         },
         "reply": {
             "text": "桌面宠物已就绪",

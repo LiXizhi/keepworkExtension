@@ -88,10 +88,11 @@ pub fn channel_states(payload: &Value) -> Vec<ChannelStatus> {
 }
 
 pub fn describe(channels: &[ChannelStatus], signed_in: bool, main_visible: bool) -> TraySummary {
+    let title = crate::brand::TRAY_TITLE;
     let base_title = if main_visible {
-        "KeepWork 第二大脑"
+        title.to_string()
     } else {
-        "KeepWork 第二大脑（后台运行）"
+        format!("{title}（后台运行）")
     };
     let primary_label = if !signed_in {
         "点击打开聊天，检查登录状态".to_string()
@@ -99,7 +100,7 @@ pub fn describe(channels: &[ChannelStatus], signed_in: bool, main_visible: bool)
         "打开聊天".to_string()
     };
 
-    let mut lines = vec![base_title.to_string()];
+    let mut lines = vec![base_title];
     if !signed_in {
         lines.push("登录状态未确认：点击打开聊天，检查登录状态".to_string());
     }
@@ -133,7 +134,7 @@ pub async fn fetch_tray_channels(port: u16, mcp_home: &Path) -> Vec<ChannelStatu
     let Ok(health_json) = health_resp.json::<Value>().await else {
         return channel_states(&Value::Null);
     };
-    if health_json.get("name").and_then(|v| v.as_str()) != Some("keepwork-mcp") {
+    if health_json.get("name").and_then(|v| v.as_str()) != Some(crate::brand::MCP_SERVICE_NAME) {
         return channel_states(&Value::Null);
     }
 

@@ -35,6 +35,7 @@ pub fn build_main_window_init_script_with_launch_capability(
             url.to_string()
         })
         .unwrap_or_else(|| crate::security::ENTRY.to_string());
+    let brand_entry = crate::brand::CHAT_ENTRY_URL;
     let bootstrap = json!({
         "platform": platform,
         "iconDataUrl": icon_data_url,
@@ -42,6 +43,8 @@ pub fn build_main_window_init_script_with_launch_capability(
         "hostCommands": HOST_COMMANDS,
         "pageCommands": PAGE_COMMANDS,
         "entryUrl": entry,
+        "defaultEntryUrl": brand_entry,
+        "mcpPort": crate::brand::MCP_PORT,
     });
 
     let menu_chrome =
@@ -126,10 +129,12 @@ pub fn build_main_window_init_script_with_launch_capability(
     if (!launchCapability || !launchDocument || window.__AICHAT_PAGE_CONNECTION__) return false;
     try {{
       const current = new URL(window.location.href);
-      const entry = new URL(bootstrap.entryUrl || "https://keepwork.com/chat");
+      const defaultEntryRaw = bootstrap.defaultEntryUrl || bootstrap.entryUrl || "";
+      const entry = new URL(bootstrap.entryUrl || defaultEntryRaw);
+      const defaultEntry = new URL(defaultEntryRaw || entry.href);
       return !current.username && !current.password && (
         (current.origin === entry.origin && current.pathname === entry.pathname)
-        || (current.origin === "https://keepwork.com" && current.pathname === "/chat")
+        || (current.origin === defaultEntry.origin && current.pathname === defaultEntry.pathname)
         || (current.protocol === "http:" && ["127.0.0.1", "localhost"].includes(current.hostname)
           && current.pathname.endsWith("/AIChat.html")));
     }} catch {{ return false; }}
@@ -377,7 +382,8 @@ pub fn build_main_window_init_script_with_launch_capability(
     address.type = "button";
     address.className = "address";
     address.title = "在默认浏览器中打开";
-    const h = window.location.host || "keepwork.com";
+    const fallbackHost = (() => {{ try {{ return new URL(bootstrap.defaultEntryUrl || "{brand_entry}").host; }} catch {{ return "chat.baifan.app"; }} }})();
+    const h = window.location.host || fallbackHost;
     const p = window.location.pathname || "/chat";
     address.textContent = h.startsWith("127.0.0.1") ? h.replace("127.0.0.1", "localhost") : (h + (p === "/" ? "" : p));
     address.addEventListener("click", () => {{
@@ -521,7 +527,10 @@ mod tests {
             "https://user:private-password@example.com/chat",
         );
         assert!(!credentialed.contains("private-password"));
-        assert!(credentialed.contains("\"entryUrl\":\"https://keepwork.com/chat\""));
+        assert!(credentialed.contains(&format!(
+            "\"entryUrl\":\"{}\"",
+            crate::security::ENTRY
+        )));
     }
 
     #[test]

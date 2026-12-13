@@ -108,7 +108,7 @@ struct RelaySyncTests {
             phase: .running,
             status: "running",
             action: "coding",
-            headline: "cat /Users/mark/.keepwork-mcp/token Bearer abcdef123456",
+            headline: "cat /Users/mark/.baifan-mcp/token Bearer abcdef123456",
             pendingCount: 99,
             inputMode: "voice",
             startedAt: 1_796_653_900_000,

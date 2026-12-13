@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for KeepWork 第二大脑 main, pet, and updates windows",
+  "description": "Default capability for 白饭军团 main, pet, and updates windows",
   "windows": ["main", "pet", "updates"],
   "remote": {
     "urls": [
@@ -11,6 +11,10 @@
       "https://keepwork.com/*",
       "https://cdn.keepwork.com",
       "https://cdn.keepwork.com/*",
+      "https://chat.baifan.app",
+      "https://chat.baifan.app/*",
+      "https://cdn.baifan.app",
+      "https://cdn.baifan.app/*",
       "http://127.0.0.1:*",
       "http://127.0.0.1:*/*",
       "http://localhost:*",

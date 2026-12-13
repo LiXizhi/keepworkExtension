@@ -118,7 +118,7 @@ async fn main() {
         id: "mcp".to_string(),
         products: vec![
             "keepwork-mcp-node-runtime".to_string(),
-            "keepwork-mcp-runtime".to_string(),
+            aichat_rust_lib::brand::MCP_RUNTIME_PRODUCT.to_string(),
         ],
         port: 18099,
         health_path: "/health".to_string(),

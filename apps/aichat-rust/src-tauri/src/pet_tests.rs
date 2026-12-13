@@ -500,12 +500,13 @@
             height: 800,
         });
 
+        let sheet_url = format!("{}/baifan/pet.webp", crate::brand::CDN_ORIGIN);
         let state = controller.update_raw_state(json!({
             "context": "ctx-1",
             "ready": true,
             "pet": {
                 "name": "小龙",
-                "sheetUrl": "https://cdn.keepwork.com/maisi/pet.webp",
+                "sheetUrl": sheet_url,
                 "imageData": "javascript:alert(1)"
             },
             "messages": [
@@ -521,10 +522,7 @@
 
         assert_eq!(state["version"], 1);
         assert_eq!(state["pet"]["imageData"], "");
-        assert_eq!(
-            state["pet"]["sheetUrl"],
-            "https://cdn.keepwork.com/maisi/pet.webp"
-        );
+        assert_eq!(state["pet"]["sheetUrl"], sheet_url);
         assert_eq!(state["messages"].as_array().unwrap().len(), 2);
 
         // Test exit prompt lifecycle

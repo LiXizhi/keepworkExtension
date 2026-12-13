@@ -3,8 +3,20 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
+function loadDefaultProduct() {
+  try {
+    const { loadBrandConfig } = require('./brand-config.cjs');
+    return loadBrandConfig().local.mcpRuntimeProduct;
+  } catch {
+    return 'baifan-mcp-runtime';
+  }
+}
+
+const PRODUCT = loadDefaultProduct();
+
 function sourceFingerprint(root) {
   const crate = path.join(root, 'crates/keepwork-mcp');
+  const repoBrand = path.resolve(root, '../..', 'brand.config.json');
   const entries = [];
   const walk = directory => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
@@ -16,6 +28,7 @@ function sourceFingerprint(root) {
   walk(path.join(crate, 'src'));
   for (const name of ['Cargo.toml', 'build.rs']) entries.push(['crate/' + name, path.join(crate, name)]);
   for (const name of ['Cargo.toml', 'Cargo.lock']) entries.push(['workspace/' + name, path.join(root, name)]);
+  if (fs.existsSync(repoBrand)) entries.push(['repo/brand.config.json', repoBrand]);
   const hash = crypto.createHash('sha256');
   for (const [name, file] of entries.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) {
     const content = fs.readFileSync(file);
@@ -52,9 +65,10 @@ function readBuildInfo(binary) {
 }
 
 function validateBinary(binary, target, expected) {
+  const expectedProduct = (expected && expected.product) || PRODUCT;
   try {
     const info = readBuildInfo(binary);
-    if (info.product !== 'keepwork-mcp-runtime' || info.engine !== 'rust' || info.target !== target.triple) throw new Error('Rust binary product or target mismatch');
+    if (info.product !== expectedProduct || info.engine !== 'rust' || info.target !== target.triple) throw new Error('Rust binary product or target mismatch');
     for (const key of ['version', 'commit', 'sourceHash']) {
       if (info[key] !== expected[key]) throw new Error('Rust binary ' + key + ' is stale or mismatched');
     }
@@ -67,4 +81,4 @@ function validateBinary(binary, target, expected) {
   }
 }
 
-module.exports = { sourceFingerprint, readBuildInfo, validateBinary, buildTimestamp };
+module.exports = { PRODUCT, sourceFingerprint, readBuildInfo, validateBinary, buildTimestamp };

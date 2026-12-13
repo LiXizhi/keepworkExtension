@@ -624,7 +624,7 @@ function createRelayServer(config, options = {}) {
                     daemonOnline: health.online,
                     daemonEngine: health.online ? String(health.data.runtimeEngine || 'node') : null,
                     daemonVersion: health.online ? String(health.data.runtimeVersion || health.data.version || '') : null,
-                    daemonError: health.online ? '' : (health.error || 'keepwork-mcp offline'),
+                    daemonError: health.online ? '' : (health.error || 'mcp daemon offline'),
                     lanTls: {
                         enabled: lanInfo.enabled,
                         lanUrl: lanInfo.url || '',

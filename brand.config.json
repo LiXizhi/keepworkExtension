@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "brand": {
+    "id": "baifan",
+    "displayName": "白饭军团",
+    "trayTitle": "白饭军团",
+    "desktopIdentifier": "com.baifan.desktop",
+    "androidApplicationId": "com.baifan.mobile",
+    "iosBundleId": "com.baifan.mobile",
+    "iosWidgetBundleId": "com.baifan.mobile.widget",
+    "urlScheme": "baifan",
+    "desktopProfileDir": "Baifan",
+    "desktopProfileDirDev": "baifan-desktop"
+  },
+  "web": {
+    "chatEntryUrl": "https://keepwork.com/chat",
+    "allowedOrigins": [
+      "https://keepwork.com",
+      "https://chat.baifan.app"
+    ],
+    "authPopupPaths": [
+      "/login",
+      "/auth",
+      "/oauth",
+      "/sso",
+      "/chat"
+    ],
+    "authPopupHosts": [
+      "accounts.google.com",
+      "open.weixin.qq.com",
+      "appleid.apple.com"
+    ]
+  },
+  "api": {
+    "defaultBaseUrl": "https://api.baifan.app/v1",
+    "allowedOrigins": [
+      "https://api.baifan.app",
+      "https://api.keepwork.com"
+    ],
+    "defaultModel": "default",
+    "modelProtocol": "openai"
+  },
+  "cdn": {
+    "origin": "https://cdn.keepwork.com",
+    "desktopFeedBase": "https://cdn.baifan.app/baifan/desktop",
+    "mcpRustFeedBase": "https://cdn.baifan.app/baifan/mcp-rs",
+    "appIconConfigUrl": "https://cdn.baifan.app/baifan/app-icon.json",
+    "xtermBaseUrl": "https://cdn.keepwork.com/apps/aichat/vendor/xterm/",
+    "petAssetsManifestUrl": "https://cdn.baifan.app/baifan/pet-assets/manifest.v2.json",
+    "petAssetsPublicKeySpki": ""
+  },
+  "speech": {
+    "endpoint": "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000"
+  },
+  "local": {
+    "mcpPort": 18099,
+    "localModelPort": 18199,
+    "mcpHomeDirName": ".baifan-mcp",
+    "mcpServiceName": "baifan-mcp",
+    "mcpRuntimeProduct": "baifan-mcp-runtime",
+    "desktopClientProduct": "baifan-desktop",
+    "localModelServiceName": "baifan-local-model",
+    "mdnsServiceType": "_baifan-relay._tcp",
+    "relayLaunchdLabel": "com.baifan.mobile-relay",
+    "mcpLaunchdLabel": "com.baifan.mcp-daemon",
+    "iosKeychainService": "com.baifan.mobile.relay-token"
+  }
+}

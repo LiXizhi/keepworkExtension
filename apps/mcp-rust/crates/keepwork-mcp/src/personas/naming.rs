@@ -106,33 +106,33 @@ pub(crate) fn assert_names(candidate: &Value, others: &[Value]) -> Result<(), Pe
     Ok(())
 }
 
-pub(crate) fn keepwork_chat_url(base_url: &str) -> Result<String, String> {
+pub(crate) fn chat_completions_url(base_url: &str, protocol: &str) -> Result<String, String> {
     let raw = if base_url.trim().is_empty() {
-        "https://api.keepwork.com/core/v0"
+        crate::brand::default_api_base_url()
     } else {
         base_url.trim()
     };
-    let url = url::Url::parse(raw).map_err(|_| "Unsupported Keepwork API origin".to_string())?;
-    let host = url.host_str().unwrap_or("");
-    let path = url.path().trim_end_matches('/');
-    if url.scheme() != "https"
-        || !matches!(
-            host,
-            "api.keepwork.com" | "keepwork.com" | "api-dev.kp-para.cn"
-        )
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || path != "/core/v0"
-    {
-        return Err("Unsupported Keepwork API origin".into());
+    let url = url::Url::parse(raw).map_err(|_| "Unsupported AI API origin".to_string())?;
+    if !crate::brand::api_origin_allowed(&url) {
+        return Err("Unsupported AI API origin".into());
     }
-    let origin = match url.port() {
-        Some(port) => format!("https://{host}:{port}"),
-        None => format!("https://{host}"),
-    };
-    Ok(format!("{origin}/core/v0/gpt/chat"))
+    let origin = url.origin().ascii_serialization();
+    let path = url.path().trim_end_matches('/');
+    if protocol == "keepwork" {
+        if path.ends_with("/gpt/chat") {
+            return Ok(format!("{origin}{path}"));
+        }
+        return Ok(format!("{origin}{path}/gpt/chat"));
+    }
+    if path.ends_with("/chat/completions") {
+        return Ok(format!("{origin}{path}"));
+    }
+    Ok(format!("{origin}{path}/chat/completions"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn keepwork_chat_url(base_url: &str) -> Result<String, String> {
+    chat_completions_url(base_url, crate::brand::model_protocol())
 }
 
 pub(crate) fn agents_md(root: &str) -> String {

@@ -20,8 +20,8 @@ import java.util.Collections;
 import static com.keepwork.mobile.PhoneUi.*;
 
 public final class MainActivity extends Activity {
-    private static final String LOCAL = "https://pet-cache.keepwork.invalid";
-    private static final String CHAT = "https://keepwork.com/chat";
+    private static final String LOCAL = "https://pet-cache.baifan.invalid";
+    private static final String CHAT = BuildConfig.CHAT_URL;
     private static final int WORK = 0, CHAT_TAB = 1, GALLERY = 2;
     private final Button[] tabs = new Button[3];
     private final int[] icons = {R.drawable.nav_work, R.drawable.nav_chat, R.drawable.nav_gallery};
@@ -265,7 +265,7 @@ public final class MainActivity extends Activity {
                 Uri uri = req.getUrl();
                 String path = uri.getPath();
                 try {
-                    if (!"GET".equals(req.getMethod()) || !"https".equals(uri.getScheme()) || !"pet-cache.keepwork.invalid".equals(uri.getAuthority())) return failed();
+                    if (!"GET".equals(req.getMethod()) || !"https".equals(uri.getScheme()) || !"pet-cache.baifan.invalid".equals(uri.getAuthority())) return failed();
                     if ("/index.html".equals(path)) return new WebResourceResponse("text/html", "UTF-8", getAssets().open("docs/work-actions.html"));
                     if (path != null && path.matches("/scenes/[a-f0-9]{64}\\.webp"))
                         return new WebResourceResponse("image/webp", null, cache.open(path.substring(8, 72)));

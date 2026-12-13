@@ -27,7 +27,7 @@ import javax.net.ssl.HttpsURLConnection;
  * - Forward-compatible handling: unknown preset IDs from newer remote configs are safely ignored.
  */
 final class AppIconManager {
-    static final String DEFAULT_REMOTE_CONFIG_URL = "https://cdn.keepwork.com/keepwork/baifan/app-icon.json";
+    static final String DEFAULT_REMOTE_CONFIG_URL = BuildConfig.APP_ICON_CONFIG_URL;
     private static final String PREFS = "baifan-app-icon";
     private static final String KEY_AUTO = "auto-sync";
     private static final String KEY_MANUAL_ID = "manual-id";

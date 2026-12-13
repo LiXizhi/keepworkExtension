@@ -55,7 +55,7 @@ struct RelayError: LocalizedError, Sendable {
 }
 
 private enum RelayKeychain {
-    private static let service = "com.keepwork.extension.mobile.relay-token"
+    private static var service: String { BrandConfig.shared.iosKeychainService }
 
     static func read(account: String) -> String {
         let query: [String: Any] = [
@@ -1040,7 +1040,7 @@ final class RemoteRelayCoordinator: ObservableObject {
         handshake = hs
         resolveRouting()
         if !hs.daemonOnline {
-            statusMessage = "已连上中继，但电脑端 keepwork-mcp 未运行（127.0.0.1:8089）"
+            statusMessage = "已连上中继，但电脑端 \(BrandConfig.shared.mcpServiceName) 未运行（127.0.0.1:\(BrandConfig.shared.mcpPort)）"
         } else if !isBackendReady(activeBackend) {
             let want = FeiyuRole.backendDisplayName(activeBackend)
             if let fallback = hs.availableBackendIDs.first {
@@ -1070,7 +1070,7 @@ final class RemoteRelayCoordinator: ObservableObject {
             return
         }
         guard handshake?.daemonOnline == true else {
-            statusMessage = "电脑端 keepwork-mcp 未在线，请先启动后重试"
+            statusMessage = "电脑端 \(BrandConfig.shared.mcpServiceName) 未在线，请先启动后重试"
             return
         }
         guard isBackendReady(activeBackend) else {

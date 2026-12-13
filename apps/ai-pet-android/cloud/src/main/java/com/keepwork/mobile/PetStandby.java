@@ -213,7 +213,7 @@ final class PetStandby {
 
         TextView mirrorLabel = text(owner, "自定义云端动画镜像地址（可选，仅限 https://）", 12, MUTED, true);
         panel.addView(mirrorLabel, btnLp);
-        EditText mirrorInput = styledInput("例如 https://cdn.keepwork.com/pet/v2/sha256",
+        EditText mirrorInput = styledInput("例如 " + BuildConfig.CDN_ORIGIN + "/baifan/pet-assets/sha256",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         if (cache != null) mirrorInput.setText(cache.manifest().customCdnBase());
         panel.addView(mirrorInput);
@@ -844,7 +844,7 @@ final class PetStandby {
                 StringBuilder sb = new StringBuilder();
                 sb.append("连接成功 · 主机：").append(hs.hostName);
                 sb.append(candidate.isPinnedLan() ? "（Wi-Fi 直连 · 证书固定）" : "（HTTPS）");
-                sb.append("\nkeepwork-mcp：").append(hs.daemonOnline
+                sb.append("\n" + BuildConfig.MCP_SERVICE_NAME + "：").append(hs.daemonOnline
                         ? ("在线 (" + hs.daemonEngine + " " + hs.daemonVersion + ")")
                         : ("未启动 (" + hs.daemonError + ")"));
                 sb.append("\n可用引擎：");

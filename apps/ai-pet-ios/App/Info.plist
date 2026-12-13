@@ -4,7 +4,14 @@
 <key>NSSupportsLiveActivities</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>用于前台连续语音输入任务给远程电脑上的 AI 助手，切到后台会自动停止收音。</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>用于将你说出的语音实时转为文字任务，仅在你点击开始说话时启用。</string>
-<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>keepwork-extension</string></array></dict></array>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>baifan</string></array></dict></array>
+<key>BaifanChatURL</key><string>https://chat.baifan.app</string>
+<key>BaifanAppIconConfigURL</key><string>https://cdn.baifan.app/baifan/app-icon.json</string>
+<key>BaifanMdnsServiceType</key><string>_baifan-relay._tcp</string>
+<key>BaifanMcpPort</key><integer>18099</integer>
+<key>BaifanMcpServiceName</key><string>baifan-mcp</string>
+<key>BaifanMcpRuntimeProduct</key><string>baifan-mcp-runtime</string>
+<key>BaifanKeychainService</key><string>com.baifan.mobile.relay-token</string>
 <key>CFBundleIcons</key><dict>
   <key>CFBundlePrimaryIcon</key><dict>
     <key>CFBundleIconFiles</key><array>

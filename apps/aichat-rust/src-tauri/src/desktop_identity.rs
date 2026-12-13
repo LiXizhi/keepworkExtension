@@ -30,9 +30,15 @@ pub fn normalize_arch(raw: &str) -> &'static str {
 }
 
 pub fn default_mcp_home() -> PathBuf {
+    if let Ok(custom) = std::env::var("BAIFAN_MCP_HOME") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     dirs::home_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join(".keepwork-mcp")
+        .join(crate::brand::MCP_HOME_DIR_NAME)
 }
 
 pub fn remember_desktop_client(
@@ -48,7 +54,7 @@ pub fn remember_desktop_client(
         return Ok(None);
     }
     let identity = DesktopClientIdentity {
-        product: "aichat-desktop".to_string(),
+        product: crate::brand::DESKTOP_CLIENT_PRODUCT.to_string(),
         version: version.trim().to_string(),
         platform: normalize_platform(std::env::consts::OS).to_string(),
         arch: normalize_arch(std::env::consts::ARCH).to_string(),
@@ -63,7 +69,7 @@ pub fn read_desktop_client(mcp_home: &Path) -> Option<DesktopClientIdentity> {
     let file_path = mcp_home.join("desktop-client.json");
     let raw = fs::read_to_string(file_path).ok()?;
     let identity = serde_json::from_str::<DesktopClientIdentity>(&raw).ok()?;
-    if identity.product != "aichat-desktop" || identity.version.is_empty() {
+    if identity.product != crate::brand::DESKTOP_CLIENT_PRODUCT || identity.version.is_empty() {
         return None;
     }
     if !Path::new(&identity.executable).is_file() {
@@ -94,7 +100,7 @@ mod tests {
         let saved = remember_desktop_client(&root, "0.2.0", &exe, true)
             .unwrap()
             .unwrap();
-        assert_eq!(saved.product, "aichat-desktop");
+        assert_eq!(saved.product, crate::brand::DESKTOP_CLIENT_PRODUCT);
         assert_eq!(saved.version, "0.2.0");
         assert_eq!(read_desktop_client(&root), Some(saved));
 

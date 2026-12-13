@@ -2,8 +2,10 @@
 
 const cp = require('node:child_process');
 const fs = require('node:fs');
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
 
-const SERVICE_TYPE = '_keepwork-relay._tcp';
+const BRAND = loadBrandConfig();
+const SERVICE_TYPE = BRAND.local.mdnsServiceType;
 
 /**
  * Advertises the LAN TLS relay over Bonjour / mDNS (zero npm dependencies on macOS via /usr/bin/dns-sd).
@@ -18,11 +20,11 @@ function startMdnsAdvertisement({ serviceName, port, deviceId, hostName, certSha
         };
     }
 
-    const cleanName = String(serviceName || hostName || 'Keepwork-Mac')
+    const cleanName = String(serviceName || hostName || 'Baifan-Mac')
         .replace(/\.local$/i, '')
         .replace(/[^\w .-]/g, '')
         .trim()
-        .slice(0, 48) || 'Keepwork-Mac';
+        .slice(0, 48) || 'Baifan-Mac';
     const cleanHost = String(hostName || cleanName).replace(/[\r\n]/g, '').slice(0, 64);
     const args = [
         '-R',

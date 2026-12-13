@@ -38,7 +38,7 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
-const OWNER: &str = "https://keepwork.com";
+const OWNER: &str = "https://chat.baifan.app";
 async fn send(
     f: &Fixture,
     method: &str,

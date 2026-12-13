@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "appName": "白饭军团",
   "defaultPreset": "default",
-  "remoteConfigUrl": "https://cdn.keepwork.com/keepwork/baifan/app-icon.json",
+  "remoteConfigUrl": "https://cdn.baifan.app/baifan/app-icon.json",
   "presets": [
     {
       "id": "default",

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_PORT: u16 = 8089;
+pub const DEFAULT_PORT: u16 = 18099;
 pub const BIND_HOST: &str = "127.0.0.1";
 pub const DEFAULT_WORKSPACE_SLOT: &str = "default";
 pub const FS_API: &str = "workspace";
@@ -112,9 +112,12 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
 }
 
 pub fn mcp_home_dir() -> PathBuf {
+    if let Some(custom) = non_empty_env_path("BAIFAN_MCP_HOME") {
+        return custom;
+    }
     home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".keepwork-mcp")
+        .join(crate::brand::mcp_home_dir_name())
 }
 
 pub fn default_user_workspace() -> PathBuf {
@@ -146,36 +149,40 @@ pub fn read_config_file() -> ConfigFile {
         .unwrap_or_default()
 }
 
-/// `--port` > `KEEPWORK_MCP_PORT` > `config.json.port` > 8089.
+/// `--port` > `BAIFAN_MCP_PORT` > `KEEPWORK_MCP_PORT` > `config.json.port` > brand default (`18099`).
 pub fn resolve_port(override_port: Option<u16>) -> u16 {
     if let Some(port) = override_port.filter(|port| *port > 0) {
         return port;
     }
-    if let Ok(raw) = std::env::var("KEEPWORK_MCP_PORT") {
-        if let Ok(port) = raw.trim().parse::<u16>() {
-            if port > 0 {
-                return port;
+    for env_key in ["BAIFAN_MCP_PORT", "KEEPWORK_MCP_PORT"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            if let Ok(port) = raw.trim().parse::<u16>() {
+                if port > 0 {
+                    return port;
+                }
             }
         }
     }
     read_config_file()
         .port
         .filter(|port| *port > 0)
-        .unwrap_or(DEFAULT_PORT)
+        .unwrap_or_else(crate::brand::mcp_port)
 }
 
-/// `--require-auth` > `KEEPWORK_MCP_REQUIRE_AUTH` > `config.json.requireAuth` > open.
+/// `--require-auth` > `BAIFAN_MCP_REQUIRE_AUTH` > `KEEPWORK_MCP_REQUIRE_AUTH` > `config.json.requireAuth` > open.
 pub fn resolve_require_auth(override_auth: Option<bool>) -> bool {
     if let Some(value) = override_auth {
         return value;
     }
-    if let Ok(raw) = std::env::var("KEEPWORK_MCP_REQUIRE_AUTH") {
-        let value = raw.trim().to_ascii_lowercase();
-        if value == "1" || matches!(value.as_str(), "true" | "yes" | "on") {
-            return true;
-        }
-        if value == "0" || matches!(value.as_str(), "false" | "no" | "off") {
-            return false;
+    for env_key in ["BAIFAN_MCP_REQUIRE_AUTH", "KEEPWORK_MCP_REQUIRE_AUTH"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let value = raw.trim().to_ascii_lowercase();
+            if value == "1" || matches!(value.as_str(), "true" | "yes" | "on") {
+                return true;
+            }
+            if value == "0" || matches!(value.as_str(), "false" | "no" | "off") {
+                return false;
+            }
         }
     }
     read_config_file().require_auth.unwrap_or(false)
@@ -239,12 +246,12 @@ mod tests {
     fn instance_json_shape_matches_node() {
         let info = InstanceInfo {
             pid: 1,
-            port: 8089,
+            port: DEFAULT_PORT,
             started_at: "2026-01-01T00:00:00.000Z".to_string(),
-            name: "keepwork-mcp".to_string(),
+            name: crate::SERVER_NAME.to_string(),
         };
         let text = serde_json::to_string_pretty(&info).unwrap();
         assert!(text.contains("\"startedAt\""));
-        assert!(text.contains("\"name\": \"keepwork-mcp\""));
+        assert!(text.contains(&format!("\"name\": \"{}\"", crate::SERVER_NAME)));
     }
 }

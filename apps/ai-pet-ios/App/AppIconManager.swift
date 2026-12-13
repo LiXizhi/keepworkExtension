@@ -7,7 +7,7 @@ import UIKit
 @MainActor
 final class AppIconManager: ObservableObject {
     static let shared = AppIconManager()
-    static let defaultRemoteConfigURL = "https://cdn.keepwork.com/keepwork/baifan/app-icon.json"
+    static var defaultRemoteConfigURL: String { BrandConfig.shared.appIconConfigURL }
 
     private static let keyAuto = "baifan.appIcon.autoSync"
     private static let keyCustomURL = "baifan.appIcon.customRemoteURL"

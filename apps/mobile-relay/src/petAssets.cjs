@@ -140,7 +140,8 @@ function createPetAssetStore(options = {}) {
     const mobileAtlasCacheRoot = options.mobileAtlasCacheRoot !== undefined
         ? options.mobileAtlasCacheRoot
         : path.join(repoRoot, '.tmp/mobile-pet-scenes');
-    const cacheDir = options.cacheDir || path.join(os.homedir(), '.keepwork-mcp', 'pet-asset-cache');
+    const { defaultMcpHome } = require('./config.cjs');
+    const cacheDir = options.cacheDir || path.join(defaultMcpHome(), 'pet-asset-cache');
     const sceneFps = options.sceneFps === 16 ? 16 : 8;
     const ffmpegBin = options.ffmpegBin || 'ffmpeg';
     const img2webpBin = options.img2webpBin || 'img2webp';

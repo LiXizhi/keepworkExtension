@@ -116,6 +116,7 @@ impl Fixture {
                 url: &format!("{ORIGIN}/chat"),
                 token: "fixture-token",
                 base_url: None,
+                model_protocol: None,
                 owner: Some(OWNER),
                 origin: ORIGIN,
                 handler: false,

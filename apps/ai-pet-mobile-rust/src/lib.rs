@@ -41,6 +41,10 @@ pub unsafe extern "C" fn kw_scene_verify(path: *const c_char, digest: *const c_c
 // Keep mobile Chat navigation aligned with the Rust desktop client. Local
 // desktop fallback URLs are deliberately outside the mobile remote web view.
 #[allow(dead_code)]
+#[path = "../../aichat-rust/src-tauri/src/brand.rs"]
+pub mod brand;
+
+#[allow(dead_code)]
 #[path = "../../aichat-rust/src-tauri/src/security.rs"]
 mod desktop_security;
 

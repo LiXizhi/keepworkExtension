@@ -26,7 +26,7 @@ import java.util.concurrent.Executors;
  * Only surfaces peers advertising a private RFC1918 IPv4 address and a valid 64-hex SHA-256 certificate pin.
  */
 final class LanDiscovery {
-    static final String SERVICE_TYPE = "_keepwork-relay._tcp.";
+    static final String SERVICE_TYPE = BuildConfig.MDNS_SERVICE_TYPE + ".";
     private static final String TAG = "LanDiscovery";
 
     static final class DiscoveredMac {
@@ -108,7 +108,7 @@ final class LanDiscovery {
             @Override public void onServiceFound(NsdServiceInfo serviceInfo) {
                 if (!started || serviceInfo == null) return;
                 String type = serviceInfo.getServiceType();
-                if (type == null || !type.contains("_keepwork-relay._tcp")) return;
+                if (type == null || !type.contains(BuildConfig.MDNS_SERVICE_TYPE)) return;
                 main.post(() -> handleServiceFound(serviceInfo));
             }
 
@@ -174,7 +174,7 @@ final class LanDiscovery {
         try {
             WifiManager wifi = appContext.getSystemService(WifiManager.class);
             if (wifi != null) {
-                multicastLock = wifi.createMulticastLock("keepwork-lan-discovery");
+                multicastLock = wifi.createMulticastLock("baifan-lan-discovery");
                 multicastLock.setReferenceCounted(false);
                 multicastLock.acquire();
             }

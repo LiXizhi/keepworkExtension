@@ -191,9 +191,11 @@ mod tests {
         let mut focused = 0usize;
 
         // Deny first: not persisted
+        let entry = crate::security::ENTRY;
+        let entry_with_query = format!("{entry}?tab=1");
         let denied = grants.request_with_prompt(
             true,
-            "https://keepwork.com/chat",
+            entry,
             None,
             &["audio"],
             |_scope, _missing| {
@@ -204,12 +206,12 @@ mod tests {
         );
         assert!(!denied);
         assert_eq!(prompts, 1);
-        assert!(!grants.is_granted("https://keepwork.com/chat", None, "audio"));
+        assert!(!grants.is_granted(entry, None, "audio"));
 
         // Approve next: persisted & focus restored on clipboard write
         let approved = grants.request_with_prompt(
             true,
-            "https://keepwork.com/chat?tab=1",
+            &entry_with_query,
             None,
             &["audio", "clipboard-sanitized-write"],
             |_scope, _missing| {
@@ -226,7 +228,7 @@ mod tests {
         let reloaded = MediaGrants::new(store);
         let cached = reloaded.request_with_prompt(
             true,
-            "https://keepwork.com/chat",
+            entry,
             None,
             &["microphone", "clipboard-write"],
             |_scope, _missing| {
@@ -241,7 +243,7 @@ mod tests {
         // Subframe or clipboard-read is always rejected without prompting
         assert!(!reloaded.request_with_prompt(
             false,
-            "https://keepwork.com/chat",
+            entry,
             None,
             &["audio"],
             |_, _| {
@@ -252,7 +254,7 @@ mod tests {
         ));
         assert!(!reloaded.request_with_prompt(
             true,
-            "https://keepwork.com/chat",
+            entry,
             None,
             &["clipboard-read"],
             |_, _| {

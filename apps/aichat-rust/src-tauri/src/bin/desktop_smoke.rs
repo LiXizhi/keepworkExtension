@@ -73,10 +73,13 @@ async fn main() {
     fs::create_dir_all(&root).unwrap();
 
     // 1. Security & sender assertions
+    let entry_origin = url::Url::parse(ENTRY).unwrap().origin().ascii_serialization();
+    let cdn_origin = aichat_rust_lib::brand::CDN_ORIGIN;
+    let cdn_host = aichat_rust_lib::brand::cdn_host();
     assert!(trusted_page(ENTRY, None));
     assert!(!trusted_page("https://evil.example/chat", None));
     assert!(allowed_navigation(
-        "https://keepwork.com/api/raw/official/apps/tools/AIChat/tools/calendar/calendar.html",
+        &format!("{entry_origin}/tools/calendar/calendar.html"),
         None
     ));
     assert!(allowed_navigation(
@@ -84,15 +87,15 @@ async fn main() {
         None
     ));
     assert!(allowed_navigation(
-        "https://cdn.keepwork.com/apps/aichat/release/d29b1ecb4622/tools/calendar/calendar.html?locale=zh-CN&host=aichat&token=eyJ.demo",
+        &format!("{cdn_origin}/baifan/tools/calendar.html?locale=zh-CN&token=eyJ.demo"),
         None
     ));
     assert!(!allowed_navigation(
-        "https://cdn.keepwork.com.evil.com/x",
+        &format!("https://{cdn_host}.evil.com/x"),
         None
     ));
     assert!(!allowed_navigation("https://evilkeepwork.com/x", None));
-    assert!(!allowed_navigation("http://cdn.keepwork.com/x", None));
+    assert!(!allowed_navigation(&format!("http://{cdn_host}/x"), None));
     assert!(!allowed_navigation("https://evil.example/chat", None));
     assert!(allowed_in_app_popup(
         "https://accounts.google.com/o/oauth2/v2/auth",

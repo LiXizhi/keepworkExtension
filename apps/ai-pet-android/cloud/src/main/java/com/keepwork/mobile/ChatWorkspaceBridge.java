@@ -13,7 +13,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 final class ChatWorkspaceBridge {
-    private static final Uri ORIGIN=Uri.parse("https://keepwork.com");
+    private static final Uri ORIGIN = Uri.parse(BuildConfig.CHAT_ORIGIN);
     private final WebView view;
     private final WorkingPet pet;
     private final Runnable interaction;
@@ -36,11 +36,15 @@ final class ChatWorkspaceBridge {
             return out.toString("UTF-8");
         } catch(IOException e){throw new IllegalStateException(e);}
     }
+    private static String normalizedPath(String raw) {
+        if (raw == null || raw.isEmpty()) return "/";
+        return raw.length() > 1 && raw.endsWith("/") ? raw.substring(0, raw.length() - 1) : raw;
+    }
     private static boolean trusted(String raw) {
         if(raw==null || !SceneCache.chatAllowed(raw)) return false;
         Uri url=Uri.parse(raw);
-        return "https".equals(url.getScheme()) && "keepwork.com".equals(url.getEncodedAuthority())
-                && ("/chat".equals(url.getEncodedPath()) || "/chat/".equals(url.getEncodedPath()));
+        return "https".equals(url.getScheme()) && BuildConfig.CHAT_AUTHORITY.equals(url.getEncodedAuthority())
+                && normalizedPath(BuildConfig.CHAT_PATH).equals(normalizedPath(url.getEncodedPath()));
     }
     void reset() {
         generation++;
@@ -50,7 +54,18 @@ final class ChatWorkspaceBridge {
         if(!trusted(url)||!trusted(view.getUrl())) {reset();display.run();return;}
         reset(); int epoch=generation;
         String nonce=UUID.randomUUID().toString();
-        String bootstrap="(()=>{if(top!==self||location.origin!=='https://keepwork.com'||!['/chat','/chat/'].includes(location.pathname))return;"
+        String expectedPath = normalizedPath(BuildConfig.CHAT_PATH);
+        String expectedPathNoSlash = "/".equals(expectedPath) ? "" : expectedPath;
+        String bridgeCfg = "window.__BAIFAN_MOBILE_BRIDGE__={"
+            + "origin:" + JSONObject.quote(BuildConfig.CHAT_ORIGIN) + ","
+            + "pathname:" + JSONObject.quote(expectedPathNoSlash) + ","
+            + "mcpPort:" + BuildConfig.MCP_PORT + ","
+            + "serviceName:" + JSONObject.quote(BuildConfig.MCP_SERVICE_NAME) + ","
+            + "runtimeProduct:" + JSONObject.quote(BuildConfig.MCP_RUNTIME_PRODUCT)
+            + "};";
+        String bootstrap="(()=>{if(top!==self||location.origin!=="+JSONObject.quote(BuildConfig.CHAT_ORIGIN)
+            +"||location.pathname.replace(/\\/$/,'')!=="+JSONObject.quote(expectedPathNoSlash)+")return;"
+            +bridgeCfg
             +surface+"\n"
             +surfaceFilter+"\n"
             +"let pending=new Map(),n=0,port;const receive=e=>{if(e.data!=='"+nonce+"'||!e.ports[0])return;"

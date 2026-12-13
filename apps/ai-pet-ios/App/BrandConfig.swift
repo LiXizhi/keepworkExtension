@@ -1,0 +1,126 @@
+import Foundation
+
+/// Central brand configuration loaded from bundled `brand.config.json`
+/// (copied at Xcode build time from repo root), with Info.plist and Baifan defaults.
+struct BrandConfig: Sendable {
+    static let shared: BrandConfig = BrandConfig.load()
+
+    let displayName: String
+    let urlScheme: String
+    let chatURL: URL
+    let chatOrigin: String
+    let chatHost: String
+    let chatPort: Int
+    let chatNormalizedPath: String
+    let appIconConfigURL: String
+    let mdnsServiceType: String
+    let mcpPort: Int
+    let mcpServiceName: String
+    let mcpRuntimeProduct: String
+    let iosKeychainService: String
+
+    private struct RawRoot: Decodable {
+        struct Brand: Decodable {
+            let displayName: String?
+            let urlScheme: String?
+        }
+        struct Web: Decodable {
+            let chatEntryUrl: String?
+        }
+        struct Cdn: Decodable {
+            let appIconConfigUrl: String?
+        }
+        struct Local: Decodable {
+            let mcpPort: Int?
+            let mcpServiceName: String?
+            let mcpRuntimeProduct: String?
+            let mdnsServiceType: String?
+            let iosKeychainService: String?
+        }
+        let brand: Brand?
+        let web: Web?
+        let cdn: Cdn?
+        let local: Local?
+    }
+
+    private static func load() -> BrandConfig {
+        var raw: RawRoot?
+        if let url = Bundle.main.url(forResource: "brand.config", withExtension: "json"),
+           let data = try? Data(contentsOf: url) {
+            raw = try? JSONDecoder().decode(RawRoot.self, from: data)
+        }
+        let info = Bundle.main.infoDictionary ?? [:]
+
+        let displayName = raw?.brand?.displayName
+            ?? (info["CFBundleDisplayName"] as? String)
+            ?? "白饭军团"
+        let urlScheme = raw?.brand?.urlScheme
+            ?? "baifan"
+        let chatEntryRaw = raw?.web?.chatEntryUrl
+            ?? (info["BaifanChatURL"] as? String)
+            ?? "https://chat.baifan.app"
+        let chatURL = URL(string: chatEntryRaw) ?? URL(string: "https://chat.baifan.app")!
+        let comps = URLComponents(url: chatURL, resolvingAgainstBaseURL: false)
+        let scheme = comps?.scheme ?? "https"
+        let host = comps?.host ?? "chat.baifan.app"
+        let defaultPort = (scheme == "http") ? 80 : 443
+        let port = comps?.port ?? defaultPort
+        let portSuffix = (port == defaultPort) ? "" : ":\(port)"
+        let chatOrigin = "\(scheme)://\(host)\(portSuffix)"
+        let rawPath = comps?.percentEncodedPath ?? ""
+        let trimmedPath = rawPath.hasSuffix("/") ? String(rawPath.dropLast()) : rawPath
+        let appIconConfigURL = raw?.cdn?.appIconConfigUrl
+            ?? (info["BaifanAppIconConfigURL"] as? String)
+            ?? "https://cdn.baifan.app/baifan/app-icon.json"
+        let mdnsServiceType = raw?.local?.mdnsServiceType
+            ?? (info["BaifanMdnsServiceType"] as? String)
+            ?? "_baifan-relay._tcp"
+        let mcpPort = raw?.local?.mcpPort
+            ?? (info["BaifanMcpPort"] as? Int)
+            ?? 18099
+        let mcpServiceName = raw?.local?.mcpServiceName
+            ?? (info["BaifanMcpServiceName"] as? String)
+            ?? "baifan-mcp"
+        let mcpRuntimeProduct = raw?.local?.mcpRuntimeProduct
+            ?? (info["BaifanMcpRuntimeProduct"] as? String)
+            ?? "baifan-mcp-runtime"
+        let iosKeychainService = raw?.local?.iosKeychainService
+            ?? (info["BaifanKeychainService"] as? String)
+            ?? "com.baifan.mobile.relay-token"
+
+        return BrandConfig(
+            displayName: displayName,
+            urlScheme: urlScheme,
+            chatURL: chatURL,
+            chatOrigin: chatOrigin,
+            chatHost: host,
+            chatPort: port,
+            chatNormalizedPath: trimmedPath,
+            appIconConfigURL: appIconConfigURL,
+            mdnsServiceType: mdnsServiceType,
+            mcpPort: mcpPort,
+            mcpServiceName: mcpServiceName,
+            mcpRuntimeProduct: mcpRuntimeProduct,
+            iosKeychainService: iosKeychainService
+        )
+    }
+
+    func normalizedPath(_ raw: String) -> String {
+        raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+    }
+
+    var mobileBridgeConfigJS: String {
+        let dict: [String: Any] = [
+            "origin": chatOrigin,
+            "pathname": chatNormalizedPath,
+            "mcpPort": mcpPort,
+            "serviceName": mcpServiceName,
+            "runtimeProduct": mcpRuntimeProduct,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let json = String(data: data, encoding: .utf8) else {
+            return "window.__BAIFAN_MOBILE_BRIDGE__={};"
+        }
+        return "window.__BAIFAN_MOBILE_BRIDGE__=\(json);"
+    }
+}

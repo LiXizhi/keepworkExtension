@@ -4,6 +4,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
+const { loadBrandConfig } = require("../../../scripts/lib/brand-config.cjs");
+const BRAND_ENTRY = loadBrandConfig().web.chatEntryUrl;
 const source = fs.readFileSync(path.join(__dirname, "../src/pageTheme.js"), "utf8").replace("export function", "function");
 const entryUrl = "http://localhost:3001/AIChat.html";
 
@@ -35,6 +37,7 @@ function pageTheme({ url = entryUrl, entry = entryUrl, hour = 12, storage = {}, 
   const window = new Target();
   window.top = subframe ? {} : window;
   window.location = { href: url };
+  window.__AICHAT_DESKTOP_BOOTSTRAP__ = { defaultEntryUrl: BRAND_ENTRY };
   if (shell) window.__AICHAT_PAGE_CONNECTION__ = {};
   const reads = [];
   window.localStorage = {
@@ -143,7 +146,7 @@ for (const url of [
 }
 
 test("published chat remains supported while configured local origin/path validation stays exact", () => {
-  const page = pageTheme({ url: "https://keepwork.com/chat?theme=light", hour: 23 });
+  const page = pageTheme({ url: `${BRAND_ENTRY}?theme=light`, hour: 23 });
   assert.equal(page.document.body.classList.contains("light"), true);
 });
 

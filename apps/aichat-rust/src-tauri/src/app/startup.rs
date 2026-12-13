@@ -60,8 +60,8 @@ fn local_source_startup_warning(error: &str, fallback_entry: &str) -> String {
 /// Products this desktop can launch: the packaged Node runtime and the native
 /// Rust daemon (v2 manifest, `engine: "rust"`).
 const MCP_PRODUCT_NODE: &str = "keepwork-mcp-node-runtime";
-const MCP_PRODUCT_RUST: &str = "keepwork-mcp-runtime";
-const LOCAL_MODEL_PRODUCT: &str = "keepwork-local-model-node-runtime";
+const MCP_PRODUCT_RUST: &str = crate::brand::MCP_RUNTIME_PRODUCT;
+const LOCAL_MODEL_PRODUCT: &str = "baifan-local-model-node-runtime";
 
 fn valid_mcp_runtime(dir: &Path, products: &[&str]) -> bool {
     crate::runtime::validate_runtime_dir_any(dir, products).is_ok()
@@ -503,7 +503,7 @@ pub fn run() {
                 // identity; App("index.html") strips '/' on custom schemes.
                 WebviewUrl::External(shell_url.clone()),
             )
-            .title("KeepWork 第二大脑")
+            .title(crate::brand::DISPLAY_NAME)
             .inner_size(1360.0, 900.0)
             .min_inner_size(640.0, 480.0)
             .resizable(true)
@@ -977,7 +977,7 @@ mod bundled_runtime_tests {
         for bundle in [None, Some(missing.as_path()), Some(root.as_path())] {
             let product = selected_mcp_product(None, bundle);
             assert_eq!(product, MCP_PRODUCT_RUST);
-            assert!(default_mcp_feed_url(product == MCP_PRODUCT_RUST).contains("/mcp-stable-rs/"));
+            assert!(default_mcp_feed_url(product == MCP_PRODUCT_RUST).starts_with(crate::brand::MCP_RUST_FEED_BASE));
         }
         fs::write(root.join("runtime.json"), "invalid manifest").unwrap();
         assert_eq!(selected_mcp_product(None, Some(&root)), MCP_PRODUCT_RUST);

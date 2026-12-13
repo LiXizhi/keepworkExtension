@@ -559,10 +559,11 @@ impl MessagingService {
         } else {
             format!("{agent_prompt}\n{prompt}")
         };
+        let default_model = crate::brand::default_model();
         let (owner_hash, model) = match (&agent_owner, persona.as_ref()) {
             (Some(owner), Some(profile)) => (Some(owner.clone()), profile.model.clone()),
-            (Some(owner), None) => (Some(owner.clone()), "keepwork-pro".to_string()),
-            _ => (None, "keepwork-pro".to_string()),
+            (Some(owner), None) => (Some(owner.clone()), default_model.to_string()),
+            _ => (None, default_model.to_string()),
         };
         let Some(owner_hash) = owner_hash else {
             self.fail_job(

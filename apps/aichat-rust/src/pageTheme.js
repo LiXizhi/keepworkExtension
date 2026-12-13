@@ -3,13 +3,17 @@
 export function installPageTheme(entryUrl) {
   if (window !== window.top) return;
   if (window.__AICHAT_PAGE_CONNECTION__) return;
-  let page, entry;
+  const defaultEntryRaw = window.__AICHAT_DESKTOP_BOOTSTRAP__?.defaultEntryUrl
+    || (typeof __BAIFAN_ENTRY_URL__ !== "undefined" ? __BAIFAN_ENTRY_URL__ : "");
+  let page, entry, defaultEntry = null;
   try {
     page = new URL(window.location.href);
-    entry = new URL(entryUrl || "https://keepwork.com/chat");
+    entry = new URL(entryUrl || defaultEntryRaw);
+    if (defaultEntryRaw) defaultEntry = new URL(defaultEntryRaw);
   } catch { return; }
   const clean = url => ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
-  const published = page.origin === "https://keepwork.com" && page.pathname === "/chat";
+  const published = !!defaultEntry && clean(defaultEntry)
+    && page.origin === defaultEntry.origin && page.pathname === defaultEntry.pathname;
   if (!clean(page) || !clean(entry) || (!published && (page.origin !== entry.origin || page.pathname !== entry.pathname))) return;
   const marker = Symbol.for("keepwork.desktop.page-theme");
   if (document[marker]) return;

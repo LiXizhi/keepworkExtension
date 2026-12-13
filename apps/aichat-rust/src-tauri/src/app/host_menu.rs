@@ -220,7 +220,7 @@ pub async fn execute_host_command(
             });
         }
         "open-keepwork" => {
-            open_in_system_browser("https://keepwork.com")?;
+            open_in_system_browser(crate::brand::CHAT_ENTRY_URL)?;
         }
         // 编辑区动作：在受信任主框架里执行浏览器内置编辑命令（不拼接外部输入）。
         "undo" | "redo" | "cut" | "copy" | "paste" | "select-all" => {

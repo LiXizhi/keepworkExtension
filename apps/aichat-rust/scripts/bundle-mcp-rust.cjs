@@ -17,7 +17,19 @@ const appRoot = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(appRoot, '../..');
 const rustRoot = path.join(repoRoot, 'apps', 'mcp-rust');
 const resourcesRoot = path.join(appRoot, 'src-tauri', 'resources', 'mcp-runtime');
-const PRODUCT = 'keepwork-mcp-runtime';
+const identity = require('../../../scripts/lib/rust-runtime-identity.cjs');
+function loadBrandFallback() {
+  try {
+    return require('../../../scripts/lib/brand-config.cjs').loadBrandConfig();
+  } catch {
+    return {
+      brand: { displayName: '白饭军团' },
+      local: { mcpServiceName: 'baifan-mcp', mcpPort: 18099 },
+    };
+  }
+}
+const brand = loadBrandFallback();
+const PRODUCT = identity.PRODUCT;
 const KEEP_FILE = '.keep';
 const binName = (platform) => (platform === 'windows' ? 'keepwork-mcp.exe' : 'keepwork-mcp');
 
@@ -80,7 +92,6 @@ function binaryFor(arch, shouldBuild = true, options = {}) {
   return binary;
 }
 
-const identity = require('../../../scripts/lib/rust-runtime-identity.cjs');
 const sourceFingerprint = (root = rustRoot) => identity.sourceFingerprint(root);
 const { readBuildInfo, validateBinary } = identity;
 
@@ -105,8 +116,8 @@ function writeRuntime(arch, source, info, outputRoot = resourcesRoot) {
   if (crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex') !== sourceDigest) throw new Error('Packaged Rust binary changed during copy');
   const manifest = {
     schemaVersion: 2,
-    id: 'keepwork-mcp',
-    name: 'Keepwork MCP',
+    id: brand.local.mcpServiceName,
+    name: `${brand.brand.displayName} MCP`,
     product: PRODUCT,
     engine: 'rust',
     version: info.version,
@@ -116,9 +127,13 @@ function writeRuntime(arch, source, info, outputRoot = resourcesRoot) {
     platform: arch.platform,
     arch: arch.arch,
     entry: `bin/${binName(arch.platform)}`,
-    args: ['--port', '8089'],
+    args: ['--port', String(brand.local.mcpPort)],
     env: {},
-    health: { url: 'http://127.0.0.1:8089/health', match: { name: 'keepwork-mcp' }, timeoutMs: 10000 },
+    health: {
+      url: `http://127.0.0.1:${brand.local.mcpPort}/health`,
+      match: { name: brand.local.mcpServiceName },
+      timeoutMs: 10000,
+    },
   };
   fs.writeFileSync(path.join(destination, 'runtime.json'), `${JSON.stringify(manifest, null, 2)}\n`);
   fs.writeFileSync(path.join(destination, KEEP_FILE), 'Keepwork MCP runtime is copied here by scripts/bundle-mcp-rust.cjs.\n');
@@ -158,4 +173,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { binaryFor, sourceFingerprint, readBuildInfo, validateBinary };
+module.exports = { binaryFor, sourceFingerprint, readBuildInfo, validateBinary, writeRuntime };

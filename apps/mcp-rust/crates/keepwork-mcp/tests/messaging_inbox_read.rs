@@ -452,7 +452,7 @@ async fn http(
             Request::builder()
                 .method(method)
                 .uri(route)
-                .header("Origin", "https://keepwork.com")
+                .header("Origin", "https://chat.baifan.app")
                 .header("X-Agent-Owner", OWNER)
                 .header("Content-Type", "application/json")
                 .body(

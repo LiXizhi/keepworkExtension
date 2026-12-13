@@ -15,6 +15,24 @@ fn source_files(directory: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = raw[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => out.push(chars.next()?),
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     let now = std::time::SystemTime::now()
@@ -34,6 +52,7 @@ fn main() {
     let crate_dir =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let workspace = crate_dir.join("../..");
+    let repo_brand = crate_dir.join("../../../../brand.config.json");
     let mut files = Vec::new();
     source_files(&crate_dir.join("src"), &mut files);
     files.extend([crate_dir.join("Cargo.toml"), crate_dir.join("build.rs")]);
@@ -52,6 +71,17 @@ fn main() {
         .collect::<Vec<_>>();
     for name in ["Cargo.toml", "Cargo.lock"] {
         entries.push((format!("workspace/{name}"), workspace.join(name)));
+    }
+    let mut runtime_product = "baifan-mcp-runtime".to_string();
+    if repo_brand.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&repo_brand) {
+            if let Some(product) = extract_json_string_field(&raw, "mcpRuntimeProduct") {
+                if !product.trim().is_empty() {
+                    runtime_product = product;
+                }
+            }
+        }
+        entries.push(("repo/brand.config.json".to_string(), repo_brand));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = Sha256::new();
@@ -112,7 +142,8 @@ fn main() {
         ""
     };
     let document = format!(
-        "{{\"marker\":\"keepwork-mcp-build-v1\",\"product\":\"keepwork-mcp-runtime\",\"engine\":\"rust\",\"version\":\"{}\",\"commit\":\"{}\",\"target\":\"{}\",\"sourceHash\":\"{}\",{}\"builtAtUnix\":{},\"builtAtSource\":\"{}\",\"capabilities\":{{\"agentSessionApi\":\"v1\",\"agentInventoryApi\":\"v1\",\"agentContextApi\":\"v1\",\"agentModeApi\":\"v1\",\"agentImageTurnApi\":\"v1\"}},\"endMarker\":\"keepwork-mcp-build-end\"}}",
+        "{{\"marker\":\"keepwork-mcp-build-v1\",\"product\":\"{}\",\"engine\":\"rust\",\"version\":\"{}\",\"commit\":\"{}\",\"target\":\"{}\",\"sourceHash\":\"{}\",{}\"builtAtUnix\":{},\"builtAtSource\":\"{}\",\"capabilities\":{{\"agentSessionApi\":\"v1\",\"agentInventoryApi\":\"v1\",\"agentContextApi\":\"v1\",\"agentModeApi\":\"v1\",\"agentImageTurnApi\":\"v1\",\"modelProtocol\":\"openai\"}},\"endMarker\":\"keepwork-mcp-build-end\"}}",
+        runtime_product,
         std::env::var("CARGO_PKG_VERSION").unwrap(), commit.unwrap_or_default(),
         target, source_hash, variant, built_at_unix, built_at_source
     );

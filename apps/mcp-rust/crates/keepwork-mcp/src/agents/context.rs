@@ -241,17 +241,10 @@ impl ContextManager {
         let base = input
             .get("baseURL")
             .and_then(Value::as_str)
-            .unwrap_or("https://api.keepwork.com/core/v0");
-        let url = url::Url::parse(base).map_err(|_| "Invalid Keepwork API origin")?;
-        if url.scheme() != "https"
-            || !matches!(url.host_str(), Some("api.keepwork.com" | "keepwork.com"))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.port().is_some_and(|p| p != 443)
-        {
-            return Err("Invalid Keepwork API origin".into());
+            .unwrap_or(crate::brand::default_api_base_url());
+        let url = url::Url::parse(base).map_err(|_| "Invalid API origin")?;
+        if !crate::brand::api_origin_allowed(&url) {
+            return Err("Invalid API origin".into());
         }
         let spaces = input
             .get("spaces")

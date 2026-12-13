@@ -9,16 +9,32 @@ use crate::http::{json_response, AppState};
 use crate::tools;
 use crate::{SERVER_NAME, SERVER_VERSION};
 
-const DASHBOARD_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https://cdn.keepwork.com/keepwork/cdn/aichat/vendor/xterm/xterm-6.0.0.js https://cdn.keepwork.com/keepwork/cdn/aichat/vendor/xterm/addon-fit-0.11.0.js; style-src 'unsafe-inline' https://cdn.keepwork.com/keepwork/cdn/aichat/vendor/xterm/xterm-6.0.0.css; connect-src 'self'; frame-src https://keepwork.com http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+fn dashboard_csp() -> String {
+    let xterm = crate::brand::xterm_base_url().trim_end_matches('/');
+    let chat_origin = crate::brand::chat_origin();
+    format!(
+        "default-src 'none'; script-src 'unsafe-inline' {xterm}/xterm-6.0.0.js {xterm}/addon-fit-0.11.0.js; style-src 'unsafe-inline' {xterm}/xterm-6.0.0.css; connect-src 'self'; frame-src {chat_origin} http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    )
+}
+
+fn dashboard_html() -> String {
+    let chat_url = crate::brand::chat_entry_url();
+    let home_dir = crate::brand::mcp_home_dir_name();
+    let display_name = &crate::brand::config().brand.display_name;
+    DASHBOARD_HTML
+        .replace("__BRAND_CHAT_URL__", chat_url)
+        .replace("__BRAND_HOME_DIR__", home_dir)
+        .replace("__BRAND_DISPLAY_NAME__", display_name)
+}
 
 pub fn serve_dashboard() -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_SECURITY_POLICY, DASHBOARD_CSP)
+        .header(header::CONTENT_SECURITY_POLICY, dashboard_csp())
         .header("x-content-type-options", "nosniff")
-        .body(Body::from(DASHBOARD_HTML))
+        .body(Body::from(dashboard_html()))
         .expect("valid dashboard response")
 }
 
@@ -198,7 +214,7 @@ body.chat-view #view-title,body.chat-view #notice:empty{display:none}body.chat-v
 <form id="auth" hidden><label for="token">Pairing token</label><input id="token" type="password" autocomplete="off" required><button>Connect</button></form>
 <p id="notice" role="status" aria-live="polite"></p>
 <section class="view" id="view-overview">
-<nav class="toolbar" aria-label="Service controls"><button id="refresh">Refresh</button><button id="copy">Copy MCP URL</button><a class="btn" href="https://keepwork.com/chat" target="_blank" rel="noopener noreferrer">Open AIChat</a><button id="stop" disabled>Stop service</button></nav>
+<nav class="toolbar" aria-label="Service controls"><button id="refresh">Refresh</button><button id="copy">Copy MCP URL</button><a class="btn" href="__BRAND_CHAT_URL__" target="_blank" rel="noopener noreferrer">打开 __BRAND_DISPLAY_NAME__</a><button id="stop" disabled>Stop service</button></nav>
 <h2>服务信息</h2><dl id="meta"><dt>Status</dt><dd>Connecting...</dd></dl>
 <h2>Clients</h2><div id="overview-clients" class="scroll"></div></section>
 <section class="view" id="view-clients" hidden><div id="clients" class="scroll"></div></section>
@@ -216,7 +232,7 @@ const limit = 20;
 const viewNames = { overview: 'Overview / 概览', history: 'History', clients: 'Clients', personas: 'Personas / 分身', 'api-docs': 'API docs', 'tools-skills': 'Tools & skills', chat: 'AI 对话' };
 async function request(path, method = 'GET', body) {
   const response = await fetch(path, { method, cache: 'no-store', headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
-  if (response.status === 401) { byId('auth').hidden = false; throw new Error('Pairing token required. Use the token from ~/.keepwork-mcp/token.'); }
+  if (response.status === 401) { byId('auth').hidden = false; throw new Error('Pairing token required. Use the token from ~/__BRAND_HOME_DIR__/token.'); }
   if (!response.ok) { const detail = await response.json().catch(() => ({})); throw new Error(detail.error || ('Request failed (' + response.status + ')')); }
   return response.json();
 }
@@ -263,7 +279,7 @@ function serverMetadata(status) {
   };
 }
 function startChat() {
-  const url = new URL('https://keepwork.com/chat');
+  const url = new URL('__BRAND_CHAT_URL__');
   const params = { layout: 'thin', chat: 'new', persist: '0', frontpage: 'hide', disable_automation: '1', hide: 'sidebar,pet,share,history,search', skill: 'keepwork-mcp-assistant', skillUrl: location.origin + '/dashboard/skills/keepwork-mcp-assistant/SKILL.md', skillName: 'Keepwork MCP Assistant' };
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
   byId('chat-frame').src = url.href;

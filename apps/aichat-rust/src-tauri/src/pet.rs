@@ -381,7 +381,7 @@ pub fn is_valid_pet_sheet_url(raw: &str) -> bool {
         return false;
     };
     parsed.scheme() == "https"
-        && parsed.host_str() == Some("cdn.keepwork.com")
+        && parsed.host_str() == Some(crate::brand::cdn_host())
         && parsed.username().is_empty()
         && parsed.password().is_none()
         && parsed.query().is_none()

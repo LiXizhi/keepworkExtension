@@ -9,9 +9,22 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep_until, timeout, Instant};
-use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    http::{header::AUTHORIZATION, HeaderValue},
+    protocol::WebSocketConfig,
+    Message,
+};
 
-const ENDPOINT: &str = "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000";
+const ENDPOINT: &str = crate::brand::SPEECH_ENDPOINT;
+
+fn configured_endpoint() -> String {
+    std::env::var("BAIFAN_SPEECH_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("wss://") || s.starts_with("ws://127.0.0.1") || s.starts_with("ws://localhost"))
+        .unwrap_or_else(|| ENDPOINT.to_string())
+}
 const MAX_SAMPLES: usize = 16_000 * 600;
 const CHUNK_SAMPLES: usize = 3200;
 const MAX_TEXT: usize = 16000;
@@ -114,7 +127,8 @@ impl SpeechConnection {
         cancel: watch::Receiver<bool>,
         preview: impl FnMut(&str),
     ) -> Result<String, String> {
-        self.transcribe_to(audio, cancel, preview, ENDPOINT, Deadlines::default())
+        let endpoint = configured_endpoint();
+        self.transcribe_to(audio, cancel, preview, &endpoint, Deadlines::default())
             .await
     }
 
@@ -190,13 +204,24 @@ async fn connect_ready(endpoint: &str, deadlines: Deadlines) -> Result<Connected
         max_frame_size: Some(65536),
         ..Default::default()
     };
+    let mut request = endpoint
+        .into_client_request()
+        .map_err(|_| "云端语音服务地址无效。".to_string())?;
+    if let Ok(token) = std::env::var("BAIFAN_SPEECH_TOKEN") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() && !trimmed.contains(['\r', '\n']) {
+            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {trimmed}")) {
+                request.headers_mut().insert(AUTHORIZATION, val);
+            }
+        }
+    }
     let (mut socket, _) = timeout(
         deadlines.connect,
-        tokio_tungstenite::connect_async_with_config(endpoint, Some(config), true),
+        tokio_tungstenite::connect_async_with_config(request, Some(config), true),
     )
     .await
     .map_err(|_| "连接云端语音服务超时，请检查网络后重试。".to_string())?
-    .map_err(|_| "无法连接 Keepwork 云端语音服务，请检查网络后重试。".to_string())?;
+    .map_err(|_| "无法连接云端语音服务，请检查网络后重试。".to_string())?;
     let opened = Instant::now();
     let ready = async {
         for _ in 0..MAX_MESSAGES {

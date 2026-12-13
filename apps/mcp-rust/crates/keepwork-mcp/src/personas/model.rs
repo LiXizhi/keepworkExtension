@@ -26,10 +26,12 @@ pub(crate) struct ModelTurn {
     pub(crate) tool_calls: Vec<ToolCall>,
     /// Stream ended with `finish_reason: "tool_calls"`.
     pub(crate) tool_stop: bool,
-    /// The service's complete, validated tool-call snapshot was received.
+    /// The service's complete, validated top-level `tool_calls` snapshot was received.
     finalized_tool_calls: bool,
-    /// Streamed tool-call deltas were seen; only a snapshot may finish them.
-    delta_tool_calls: bool,
+    /// Standard OpenAI `choices[0].delta.tool_calls` deltas were seen.
+    openai_delta_tool_calls: bool,
+    /// Legacy proprietary `tool_calls_delta` frames were seen without standard deltas.
+    proprietary_delta_tool_calls: bool,
     /// Legacy `delta.function_call` frames carried one call in full.
     legacy_function_call: bool,
 }
@@ -99,9 +101,13 @@ async fn post_model(
     cancel: &mut tokio::sync::watch::Receiver<bool>,
     output: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<(String, String), String> {
-    let url = keepwork_chat_url(&client.base_url)?;
+    let protocol = client
+        .model_protocol
+        .clone()
+        .unwrap_or_else(|| crate::brand::model_protocol().to_string());
+    let url = chat_completions_url(&client.base_url, &protocol)?;
     let token = client.token;
-    let payload = model_payload(model, messages, tools);
+    let payload = model_payload_with_protocol(model, messages, tools, &protocol);
     let payload = payload.to_string();
     let request = async move {
         let http = reqwest::Client::builder()
@@ -272,19 +278,37 @@ impl StreamPreview {
     }
 }
 
-/// Build the Keepwork chat payload. `localTools` is the public contract used
-/// by AIChat's shared runtime; `tools` is an OpenAI-shaped field but is not
-/// consumed by this endpoint.
+/// Build the chat-completions payload using the configured industry-standard
+/// OpenAI `tools` wire format (compatible with OpenAI, OpenRouter, Claude via
+/// gateway, Gemini OpenAI endpoint, DeepSeek, Qwen, Ark, Kimi, GLM, Grok, and
+/// local Ollama/vLLM). Legacy `keepwork` protocol (`localTools`) remains
+/// available only when explicitly selected.
+#[cfg(test)]
 fn model_payload(model: String, messages: Vec<Value>, tools: Option<Vec<Value>>) -> Value {
+    model_payload_with_protocol(model, messages, tools, crate::brand::model_protocol())
+}
+
+fn model_payload_with_protocol(
+    model: String,
+    messages: Vec<Value>,
+    tools: Option<Vec<Value>>,
+    protocol: &str,
+) -> Value {
     let mut payload = json!({
         "model": model,
         "messages": messages,
         "stream": true,
-        "reasoning": false,
         "max_tokens": 4000,
     });
-    if let Some(tools) = tools {
-        payload["localTools"] = json!(tools);
+    if protocol == "keepwork" {
+        payload["reasoning"] = json!(false);
+        if let Some(tools) = tools {
+            payload["localTools"] = json!(tools);
+        }
+    } else if let Some(tools) = tools {
+        if !tools.is_empty() {
+            payload["tools"] = json!(tools);
+        }
     }
     payload
 }
@@ -426,10 +450,49 @@ pub(crate) fn parse_sse_turn(body: &str) -> Result<ModelTurn, String> {
     }
     if turn.finalized_tool_calls {
         if turn.tool_stop && turn.tool_calls.is_empty() {
-            return Err("Keepwork model omitted finalized tool calls; execution skipped".into());
+            return Err("Model omitted finalized tool calls; execution skipped".into());
         }
-    } else if turn.delta_tool_calls || (turn.tool_stop && !turn.legacy_function_call) {
-        return Err("Keepwork model omitted finalized tool calls; execution skipped".into());
+    } else if turn.openai_delta_tool_calls {
+        // Industry-standard OpenAI SSE streams finalize tool calls at normal
+        // stream completion (`finish_reason: "tool_calls"` / `[DONE]`). Verify
+        // every accumulated call has a valid name and complete JSON object
+        // arguments before allowing execution.
+        if !turn.tool_stop {
+            return Err("Model streamed tool call deltas without completion; execution skipped".into());
+        }
+        let mut entries: Vec<(usize, ToolCall)> = pending
+            .into_iter()
+            .filter(|(idx, _)| *idx != usize::MAX)
+            .collect();
+        if entries.is_empty() {
+            return Err("Model omitted finalized tool calls; execution skipped".into());
+        }
+        entries.sort_by_key(|(idx, _)| *idx);
+        for (idx, mut call) in entries {
+            if call.name.trim().is_empty() {
+                return Err("Model streamed tool call without name; execution skipped".into());
+            }
+            if call.id.trim().is_empty() {
+                call.id = format!("call_{idx}");
+            }
+            let trimmed = call.arguments.trim();
+            if trimmed.is_empty() {
+                call.arguments = "{}".to_string();
+            } else {
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(Value::Object(_)) => call.arguments = trimmed.to_string(),
+                    _ => {
+                        return Err(
+                            "Model streamed incomplete or invalid tool arguments; execution skipped"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            turn.tool_calls.push(call);
+        }
+    } else if turn.proprietary_delta_tool_calls || (turn.tool_stop && !turn.legacy_function_call) {
+        return Err("Model omitted finalized tool calls; execution skipped".into());
     } else if let Some(call) = pending.remove(&usize::MAX) {
         // Only the legacy single `function_call` shape may execute without a
         // snapshot; its arguments arrived in full before the stream finished.
@@ -473,20 +536,49 @@ pub(crate) fn consume_turn_frame(
     if reason == Some("length") || reason == Some("content_filter") {
         return Err("Keepwork model stream incomplete; execution skipped".into());
     }
-    // Delta tool frames carry partial arguments; the snapshot is the only
-    // place a complete call may come from.
-    if [
-        event.get("tool_calls_delta"),
-        event.pointer("/choices/0/delta/tool_calls"),
-        event.pointer("/choices/0/message/tool_calls"),
-    ]
-    .iter()
-    .any(|value| {
-        value
-            .and_then(Value::as_array)
-            .is_some_and(|calls| !calls.is_empty())
-    }) {
-        turn.delta_tool_calls = true;
+    if event
+        .get("tool_calls_delta")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        turn.proprietary_delta_tool_calls = true;
+    }
+    if event
+        .pointer("/choices/0/delta/tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        turn.openai_delta_tool_calls = true;
+    }
+    if let Some(calls) = event
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+        .filter(|calls| !calls.is_empty())
+    {
+        let mut finalized = Vec::with_capacity(calls.len());
+        for (index, call) in calls.iter().enumerate() {
+            let function = &call["function"];
+            let name = function["name"].as_str().unwrap_or("");
+            if name.is_empty() {
+                return Err("Invalid finalized tool calls; execution skipped".into());
+            }
+            let id = call["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{index}"));
+            let arguments = match &function["arguments"] {
+                Value::String(arguments) if !arguments.trim().is_empty() => arguments.clone(),
+                _ => "{}".to_string(),
+            };
+            finalized.push(ToolCall {
+                id,
+                name: name.to_string(),
+                arguments,
+            });
+        }
+        turn.tool_calls = finalized;
+        turn.finalized_tool_calls = true;
     }
     if let Some(value) = event.get("tool_calls").filter(|value| !value.is_null()) {
         let calls = value
@@ -705,14 +797,42 @@ mod tests {
     }
 
     #[test]
-    fn delta_only_tool_calls_fail_closed() {
+    fn openai_streaming_delta_tool_calls_finalize_with_valid_json() {
         let body = concat!(
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"run_terminal\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"run_terminal\",\"arguments\":\"{\\\"command\\\":\\\"ls\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\" -la\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"baifan\\\"}\"}}]}}]}\n\n",
             "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n"
         );
-        let error = parse_sse_turn(body).unwrap_err();
-        assert!(error.contains("finalized tool calls"));
+        let turn = parse_sse_turn(body).unwrap();
+        assert_eq!(turn.content, "", "reasoning_content must not leak into prose");
+        assert_eq!(turn.tool_calls.len(), 2);
+        assert_eq!(turn.tool_calls[0].id, "call_a");
+        assert_eq!(turn.tool_calls[0].name, "run_terminal");
+        assert_eq!(turn.tool_calls[0].arguments, "{\"command\":\"ls -la\"}");
+        assert_eq!(turn.tool_calls[1].id, "call_b");
+        assert_eq!(turn.tool_calls[1].name, "web_search");
+        assert_eq!(turn.tool_calls[1].arguments, "{\"query\":\"baifan\"}");
+    }
+
+    #[test]
+    fn truncated_or_invalid_openai_tool_arguments_fail_closed() {
+        let truncated = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"run_terminal\",\"arguments\":\"{\\\"command\\\":\\\"unterminated\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let error = parse_sse_turn(truncated).unwrap_err();
+        assert!(error.contains("incomplete or invalid tool arguments"));
+
+        let missing_finish = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"run_terminal\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let error = parse_sse_turn(missing_finish).unwrap_err();
+        assert!(error.contains("without completion"));
     }
 
     #[test]
@@ -768,15 +888,24 @@ mod tests {
     }
 
     #[test]
-    fn model_payload_uses_keepwork_local_tools_contract() {
+    fn model_payload_uses_standard_openai_tools_contract_by_default() {
         let tools = vec![json!({"type":"function","function":{"name":"run_terminal"}})];
         let payload = model_payload(
-            "keepwork-pro".into(),
+            "default".into(),
+            vec![json!({"role":"user","content":"hi"})],
+            Some(tools.clone()),
+        );
+        assert!(payload.get("tools").is_some());
+        assert!(payload.get("localTools").is_none());
+
+        let legacy = model_payload_with_protocol(
+            "default".into(),
             vec![json!({"role":"user","content":"hi"})],
             Some(tools),
+            "keepwork",
         );
-        assert!(payload.get("localTools").is_some());
-        assert!(payload.get("tools").is_none());
+        assert!(legacy.get("localTools").is_some());
+        assert!(legacy.get("tools").is_none());
     }
 
     #[test]

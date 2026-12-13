@@ -248,7 +248,7 @@ pub fn validate_update_manifest(
     expected_platform: &str,
     expected_arch: &str,
 ) -> Result<(), String> {
-    let rust = expected_product == "keepwork-mcp-runtime";
+    let rust = expected_product == crate::brand::MCP_RUNTIME_PRODUCT;
     let schema = if rust { 2 } else { 1 };
     if manifest.schema_version != schema {
         return Err(format!(
@@ -312,7 +312,7 @@ pub fn validate_staged_runtime(
         || runtime.commit != feed.commit
         || runtime.platform != feed.platform
         || runtime.arch != feed.arch
-        || runtime.is_rust() != (feed.product == "keepwork-mcp-runtime")
+        || runtime.is_rust() != (feed.product == crate::brand::MCP_RUNTIME_PRODUCT)
     {
         return Err("Archive runtime identity does not match the update manifest".into());
     }

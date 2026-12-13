@@ -17,7 +17,7 @@ final class ChatSurface {
         if (!uri.isHierarchical()) return false;
         String path = uri.getPath();
         // Chat boot registers packages via script modules from its release CDN.
-        boolean packageModule = "cdn.keepwork.com".equalsIgnoreCase(host) && path != null
+        boolean packageModule = BuildConfig.CDN_HOST.equalsIgnoreCase(host) && path != null
                 && path.startsWith("/apps/aichat/packages/") && path.toLowerCase(Locale.ROOT).endsWith(".js");
         if (!packageModule && product(path)) return true;
         if (blockedRoute(uri)) return true;

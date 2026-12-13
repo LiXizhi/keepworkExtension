@@ -51,7 +51,13 @@ export function installPageConnection(token, shellUrl, onVerifiedEntry) {
   const ready = () => {
     if (!live) return;
     const location = window.location;
-    const knownAIChat = (location.origin === "https://keepwork.com" && location.pathname === "/chat")
+    let matchesConfigured = false;
+    try {
+      const configured = new URL(window.__AICHAT_DESKTOP_BOOTSTRAP__?.defaultEntryUrl || window.__AICHAT_DESKTOP_BOOTSTRAP__?.entryUrl || "");
+      matchesConfigured = location.origin === configured.origin
+        && location.pathname.replace(/\/$/, "") === configured.pathname.replace(/\/$/, "");
+    } catch {}
+    const knownAIChat = matchesConfigured
       || (["127.0.0.1", "localhost"].includes(location.hostname) && location.pathname.endsWith("/AIChat.html"));
     const rendered = node => !!node && (node.childElementCount > 0 || !!node.textContent.trim());
     const visible = node => {

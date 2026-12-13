@@ -14,8 +14,7 @@ pub fn mac_menu_text<'a>(language: &str, text: &'a str) -> &'a str {
         "开机自动启动" => "Launch at login",
         "打开本地 MCP 面板" => "Open local MCP dashboard",
         "重启本地 MCP 服务" => "Restart local MCP service",
-        "隐藏 Keepwork" => "Hide Keepwork",
-        "隐藏 白饭军团" => "Hide 白饭军团",
+        "隐藏 白饭军团" => "Hide Baifan",
         "隐藏其他" => "Hide Others",
         "全部显示" => "Show All",
         "文件" => "File",
@@ -261,7 +260,7 @@ fn help_menu(state: &MenuContextState) -> Value {
     }
     items.push(json!({ "id": "mcp-status", "label": "查看状态…", "enabled": true }));
     items.push(json!({ "id": "mcp-dashboard", "label": "打开 Dashboard" }));
-    items.push(json!({ "id": "mcp-restart", "label": "重启 Keepwork MCP", "enabled": true }));
+    items.push(json!({ "id": "mcp-restart", "label": "重启本地 MCP", "enabled": true }));
     items.push(json!({ "type": "separator" }));
     items.push(json!({ "id": "open-browser", "label": "在浏览器中打开" }));
     items.push(json!({ "id": "local-source", "label": "使用本地源码服务器…" }));
@@ -327,7 +326,7 @@ mod tests {
             ("编辑", "Edit"),
             ("视图", "View"),
             ("帮助", "Help"),
-            ("隐藏 Keepwork", "Hide Keepwork"),
+            ("隐藏 白饭军团", "Hide Baifan"),
             ("隐藏其他", "Hide Others"),
             ("全部显示", "Show All"),
             ("检查更新…", "Check for updates…"),
@@ -376,7 +375,7 @@ mod tests {
             mcp_error: String::new(),
             mcp_version: "0.2.88".to_string(),
             desktop_version: "0.2.2".to_string(),
-            entry_url: "https://keepwork.com/chat".to_string(),
+            entry_url: crate::brand::CHAT_ENTRY_URL.to_string(),
             update_label: "桌面更新：idle".to_string(),
             update_error: String::new(),
         }
@@ -453,7 +452,7 @@ mod tests {
             .collect();
         assert!(labels.iter().any(|l| l.starts_with("MCP：running")));
         assert!(labels.iter().any(|l| l.starts_with("桌面版本")));
-        assert!(labels.iter().any(|l| *l == "https://keepwork.com/chat"));
+        assert!(labels.iter().any(|l| *l == crate::brand::CHAT_ENTRY_URL));
 
         assert!(menu_payload("evil", &ctx).is_none());
     }

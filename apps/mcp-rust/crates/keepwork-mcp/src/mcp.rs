@@ -598,7 +598,7 @@ mod tests {
             result["capabilities"]["experimental"]["keepwork/events"]["presence"],
             "mcp-v1"
         );
-        assert_eq!(result["serverInfo"]["name"], "keepwork-mcp");
+        assert_eq!(result["serverInfo"]["name"], crate::SERVER_NAME);
         assert_eq!(result["serverInfo"]["version"], "0.1.2");
     }
 }

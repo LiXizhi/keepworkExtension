@@ -2,8 +2,11 @@
 
 const http = require('node:http');
 const { readMcpToken } = require('./config.cjs');
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
 
-const TRUSTED_ORIGIN = 'https://keepwork.com';
+const BRAND = loadBrandConfig();
+const TRUSTED_ORIGIN = new URL(BRAND.web.chatEntryUrl).origin;
+const MCP_SERVICE_NAME = BRAND.local.mcpServiceName;
 
 class McpUpstreamError extends Error {
     constructor(message, { status = 502, code = 'UPSTREAM_ERROR', acceptanceUnknown = false } = {}) {
@@ -88,7 +91,7 @@ class McpClient {
                 }
             );
             req.setTimeout(timeoutMs, () => {
-                req.destroy(new McpUpstreamError('keepwork-mcp request timed out', {
+                req.destroy(new McpUpstreamError(`${MCP_SERVICE_NAME} request timed out`, {
                     status: 504,
                     code: 'UPSTREAM_TIMEOUT',
                     acceptanceUnknown: method === 'POST',
@@ -101,7 +104,7 @@ class McpClient {
                 }
                 const offline = err && (err.code === 'ECONNREFUSED' || err.code === 'ECONNRESET' || err.code === 'ENOENT');
                 reject(new McpUpstreamError(
-                    offline ? 'keepwork-mcp daemon is offline on 127.0.0.1' : (err.message || 'Upstream connection failed'),
+                    offline ? `${MCP_SERVICE_NAME} daemon is offline on 127.0.0.1` : (err.message || 'Upstream connection failed'),
                     {
                         status: offline ? 503 : 502,
                         code: offline ? 'DAEMON_OFFLINE' : 'UPSTREAM_ERROR',
@@ -129,7 +132,7 @@ class McpClient {
         }
         return {
             online: false,
-            error: lastErr ? lastErr.message : 'keepwork-mcp daemon is offline on 127.0.0.1',
+            error: lastErr ? lastErr.message : `${MCP_SERVICE_NAME} daemon is offline on 127.0.0.1`,
             code: (lastErr && lastErr.code) || 'DAEMON_OFFLINE',
         };
     }
@@ -223,7 +226,7 @@ class McpClient {
         req.on('error', (err) => {
             const offline = err && (err.code === 'ECONNREFUSED' || err.code === 'ENOENT');
             onError?.(new McpUpstreamError(
-                offline ? 'keepwork-mcp daemon is offline on 127.0.0.1' : (err.message || 'Stream error'),
+                offline ? `${MCP_SERVICE_NAME} daemon is offline on 127.0.0.1` : (err.message || 'Stream error'),
                 { status: offline ? 503 : 502, code: offline ? 'DAEMON_OFFLINE' : 'UPSTREAM_ERROR' }
             ));
         });

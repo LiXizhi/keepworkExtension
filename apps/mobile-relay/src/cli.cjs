@@ -62,7 +62,7 @@ function parseArgs(argv) {
 
 function printHelp() {
     console.log([
-        'Keepwork Mobile Relay (keepwork-mobile-relay/v1)',
+        'Baifan Mobile Relay (baifan-mobile-relay/v1)',
         '',
         'Usage:',
         '  node apps/mobile-relay/src/cli.cjs init [--workspace id:/abs/path ...] [--lan-tls] [--lan-port 8444] [--port 8091] [--force-token]',
@@ -275,13 +275,15 @@ async function main() {
             for (const item of installed) {
                 console.log(`  - ${item.label}: ${item.plistPath} [${item.loaded ? 'LOADED' : 'WRITTEN'}]`);
             }
-            console.log('提示：重启 Mac 后会自动拉起 keepwork-mcp (127.0.0.1:8089) 与 mobile-relay (--lan-tls)，手机打开即可自动发现并弹窗配对。');
+            const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+            const brand = loadBrandConfig();
+            console.log(`提示：重启 Mac 后会自动拉起 ${brand.local.mcpServiceName} (127.0.0.1:${brand.local.mcpPort}) 与 mobile-relay (--lan-tls)，手机打开即可自动发现并弹窗配对。`);
             return;
         }
         if (sub === 'uninstall') {
             const removed = uninstallLaunchAgents();
             if (removed.length === 0) {
-                console.log('未发现已安装的 Keepwork mobile-relay LaunchAgent。');
+                console.log('未发现已安装的 mobile-relay LaunchAgent。');
             } else {
                 console.log('已卸载 macOS 开机自启 LaunchAgent：');
                 for (const item of removed) {

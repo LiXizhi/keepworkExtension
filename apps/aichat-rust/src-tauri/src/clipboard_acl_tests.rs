@@ -82,13 +82,13 @@ fn native_clipboard_acl_rejects_raw_commands_before_backend_dispatch() {
                 let origins = [
                     Origin::Local,
                     Origin::Remote {
-                        url: "https://keepwork.com/chat".parse().unwrap(),
+                        url: crate::security::ENTRY.parse().unwrap(),
                     },
                     Origin::Remote {
-                        url: "https://keepwork.com/other".parse().unwrap(),
+                        url: format!("{}/other", crate::security::ENTRY.trim_end_matches('/')).parse().unwrap(),
                     },
                     Origin::Remote {
-                        url: "https://cdn.keepwork.com/tool.html".parse().unwrap(),
+                        url: format!("{}/tool.html", crate::brand::CDN_ORIGIN).parse().unwrap(),
                     },
                     Origin::Remote {
                         url: "http://127.0.0.1:31337/AIChat.html".parse().unwrap(),
@@ -124,7 +124,7 @@ fn native_clipboard_acl_old_grants_reach_fake_backend_as_positive_control() {
     let mut spy = ClipboardSpy::default();
     let authority = authority(Target::current(), true);
     let origin = Origin::Remote {
-        url: "https://keepwork.com/chat".parse().unwrap(),
+        url: crate::security::ENTRY.parse().unwrap(),
     };
     for command in CLIPBOARD_COMMANDS {
         assert!(spy.dispatch(&authority, command, "main", "main", &origin));
@@ -144,7 +144,7 @@ fn native_clipboard_acl_keeps_ordinary_bridge_and_unrelated_permissions() {
         for origin in [
             Origin::Local,
             Origin::Remote {
-                url: "https://keepwork.com/chat".parse().unwrap(),
+                url: crate::security::ENTRY.parse().unwrap(),
             },
         ] {
             for command in [

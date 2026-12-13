@@ -180,11 +180,13 @@ test('launch commands are allow-listed and reject the connection shell before re
 });
 
 test('platform registration uses a strict URL-only helper and keeps other installations ownership', () => {
+  const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+  const scheme = loadBrandConfig().brand.urlScheme;
   const plist = fs.readFileSync(path.join(app, 'src-tauri/Info.plist'), 'utf8');
-  assert.match(plist, /<key>CFBundleURLSchemes<\/key>\s*<array><string>keepwork-secondbrain<\/string><\/array>/);
+  assert.match(plist, new RegExp(`<key>CFBundleURLSchemes</key>\\s*<array><string>${scheme}</string></array>`));
   const hooks = fs.readFileSync(path.join(app, 'src-tauri/windows/installer-hooks.nsh'), 'utf8');
   assert.match(hooks, /!macro NSIS_HOOK_POSTINSTALL/);
-  assert.match(hooks, /WriteRegStr HKCU "Software\\Classes\\keepwork-secondbrain\\shell\\open\\command" "" '"\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe" --launch-url "%1"'/);
+  assert.match(hooks, new RegExp(`WriteRegStr HKCU "Software\\\\Classes\\\\${scheme}\\\\shell\\\\open\\\\command" "" '"\\$INSTDIR\\\\\\$\\{MAINBINARYNAME\\}\\.exe" --launch-url "%1"'`));
   const uninstall = hooks.slice(hooks.indexOf('!macro NSIS_HOOK_POSTUNINSTALL'));
   assert.match(uninstall, /\$\{If\} \$0 S== '"\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe" --launch-url "%1"'/);
   assert.ok(uninstall.indexOf('${If} $0 S==') < uninstall.indexOf('DeleteRegKey'));

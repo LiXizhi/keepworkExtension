@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::image::Image;
 use tauri::{AppHandle, Manager};
 
-pub const DEFAULT_REMOTE_CONFIG_URL: &str = "https://cdn.keepwork.com/keepwork/baifan/app-icon.json";
+pub const DEFAULT_REMOTE_CONFIG_URL: &str = crate::brand::APP_ICON_CONFIG_URL;
 pub const MAX_REMOTE_CONFIG_BYTES: usize = 64 * 1024;
 pub const MENU_PREFIX: &str = "app-icon:";
 

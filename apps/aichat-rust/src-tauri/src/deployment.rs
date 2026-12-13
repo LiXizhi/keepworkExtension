@@ -126,14 +126,17 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({"entry":invalid})).unwrap(),
         )
         .unwrap();
-        let fallback = "https://keepwork.com/chat?token=fallback-token#fallback-fragment";
+        let fallback = format!("{}/secret-path?token=fallback-token#fallback-fragment", ENTRY.trim_end_matches('/'));
         let mut message = String::new();
         let (entry, server) =
-            startup_deployment(&file, fallback, |error| message = error.to_string());
+            startup_deployment(&file, &fallback, |error| message = error.to_string());
         assert_eq!(entry, fallback);
         assert!(server.is_none());
         assert!(message.contains("Untrusted deployment entry URL"));
-        assert!(message.contains("Falling back to https://keepwork.com"));
+        assert!(message.contains(&format!(
+            "Falling back to {}",
+            url::Url::parse(ENTRY).unwrap().origin().ascii_serialization()
+        )));
         for private in [
             "private-user",
             "private-password",
@@ -141,7 +144,7 @@ mod tests {
             "private-fragment",
             "fallback-token",
             "fallback-fragment",
-            "/chat",
+            "/secret-path",
         ] {
             assert!(
                 !message.contains(private),
@@ -191,7 +194,10 @@ mod tests {
         assert_eq!(entry, ENTRY);
         assert!(server.is_none());
         assert!(message.contains(&format!("127.0.0.1:{port}")));
-        assert!(message.contains("Falling back to https://keepwork.com"));
+        assert!(message.contains(&format!(
+            "Falling back to {}",
+            url::Url::parse(ENTRY).unwrap().origin().ascii_serialization()
+        )));
         assert_eq!(fs::read(&registry).unwrap(), before);
         let responder = std::thread::spawn(move || {
             let (mut stream, _) = occupied.accept().unwrap();
@@ -266,10 +272,7 @@ mod tests {
 
     #[test]
     fn validates_deployment_entries_and_serves_local_bundle() {
-        assert_eq!(
-            validate_entry_url("https://keepwork.com/chat").unwrap(),
-            "https://keepwork.com/chat"
-        );
+        assert_eq!(validate_entry_url(ENTRY).unwrap(), ENTRY);
         assert!(validate_entry_url("https://evil.example/chat").is_err());
 
         let root = std::env::temp_dir().join(format!("aichat-rust-deploy-{}", Uuid::new_v4()));

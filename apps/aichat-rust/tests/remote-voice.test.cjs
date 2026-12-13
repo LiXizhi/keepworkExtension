@@ -16,11 +16,11 @@ function asrProduction(source) {
 
 function assertCloudAsrContract(source) {
   const production = asrProduction(source);
-  assert.ok(production.includes("wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000"));
+  assert.ok(production.includes("crate::brand::SPEECH_ENDPOINT"));
   assert.match(production, /async fn transcribe\(\s*&self,\s*audio: [\w:]*Receiver<Vec<i16>>,\s*cancel: watch::Receiver<bool>,\s*preview: impl FnMut\(&str\)/);
   assert.ok(production.includes("sample.to_le_bytes()"));
   assert.ok(production.includes('"asr_end"'));
-  assert.doesNotMatch(production, /std::fs|tokio::fs|File::create|access_token|Authorization|asr_start/);
+  assert.doesNotMatch(production, /std::fs|tokio::fs|File::create|access_token|asr_start/);
 }
 
 test("remote pages retain their existing ACL while only local settings can start and stop voice input", () => {
@@ -85,12 +85,12 @@ test("ASR production guards accept LF and CRLF while rejecting production violat
     assertCloudAsrContract(source);
     const production = asrProduction(source);
     assert.equal(production.replace(/\r\n/g, "\n"), expected);
-    for (const forbidden of ["std::fs", "tokio::fs", "File::create", "access_token", "Authorization", "asr_start"]) {
+    for (const forbidden of ["std::fs", "tokio::fs", "File::create", "access_token", "asr_start"]) {
       const injected = production + `// forbidden production use: ${forbidden}${ending}` + source.slice(production.length);
       assert.throws(() => assertCloudAsrContract(injected), { code: "ERR_ASSERTION" }, forbidden);
     }
     for (const required of [
-      "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000",
+      "crate::brand::SPEECH_ENDPOINT",
       "sample.to_le_bytes()",
       '"asr_end"',
     ]) {

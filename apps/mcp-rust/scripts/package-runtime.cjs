@@ -5,6 +5,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const identity = require('../../../scripts/lib/rust-runtime-identity.cjs');
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+const brand = loadBrandConfig();
 const root = path.resolve(__dirname, '..');
 const repo = path.resolve(root, '../..');
 const targets = {
@@ -13,7 +15,7 @@ const targets = {
   'aarch64-unknown-linux-gnu': ['linux', 'arm64'], 'x86_64-unknown-linux-gnu': ['linux', 'x64'],
 };
 
-function packageRuntime({ binary, target, output, baseUrl = 'https://cdn.keepwork.com/keepwork/mcp-stable-rs', expected }) {
+function packageRuntime({ binary, target, output, baseUrl = brand.cdn.mcpRustFeedBase, expected }) {
   if (!targets[target]) throw new Error('Unsupported Rust runtime target');
   const url = new URL(baseUrl);
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error('Artifact base requires a credential-free HTTPS URL');
@@ -31,8 +33,8 @@ function packageRuntime({ binary, target, output, baseUrl = 'https://cdn.keepwor
     fs.chmodSync(path.join(temporary, entry), 0o755);
     fs.copyFileSync(path.join(repo, 'LICENSE'), path.join(temporary, 'LICENSE'));
     const runtime = { schemaVersion: 2, product: info.product, engine: 'rust', version: info.version, ...buildTime,
-      commit: info.commit, sourceHash: info.sourceHash, platform, arch, entry, args: ['--port', '8089'], env: {},
-      health: { url: 'http://127.0.0.1:8089/health', match: { name: 'keepwork-mcp' } } };
+      commit: info.commit, sourceHash: info.sourceHash, platform, arch, entry, args: ['--port', String(brand.local.mcpPort)], env: {},
+      health: { url: `http://127.0.0.1:${brand.local.mcpPort}/health`, match: { name: brand.local.mcpServiceName } } };
     fs.writeFileSync(path.join(temporary, 'runtime.json'), JSON.stringify(runtime, null, 2) + '\n');
     fs.mkdirSync(output, { recursive: true });
     const archive = path.join(output, fileName);

@@ -121,20 +121,24 @@ pub(crate) fn history_of(messages: &[Value]) -> Vec<(String, String)> {
 }
 
 pub(crate) fn resolve_model(row: &Value) -> String {
+    let default_model = crate::brand::default_model();
     let executor = row["executor"].as_str().unwrap_or("auto");
     let backend = if executor == "auto" {
         row["preference"]["backend"].as_str().unwrap_or("keepwork")
     } else {
         executor
     };
-    if backend != "keepwork" {
-        return "keepwork-pro".into();
+    if backend != "keepwork" && backend != "baifan" && backend != "openai" {
+        return default_model.into();
     }
     let model = row["model"].as_str().unwrap_or("").trim();
     if !model.is_empty() {
         return model.to_string();
     }
-    let preferred = if row["preference"]["backend"] == "keepwork" {
+    let preferred = if matches!(
+        row["preference"]["backend"].as_str(),
+        Some("keepwork" | "baifan" | "openai")
+    ) {
         row["preference"]["model"].as_str().unwrap_or("").trim()
     } else {
         ""
@@ -142,7 +146,7 @@ pub(crate) fn resolve_model(row: &Value) -> String {
     if !preferred.is_empty() {
         return preferred.to_string();
     }
-    "keepwork-pro".into()
+    default_model.into()
 }
 
 pub(crate) fn classify_failure(message: &str) -> (String, Option<String>) {

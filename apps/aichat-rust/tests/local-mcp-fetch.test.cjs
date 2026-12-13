@@ -5,10 +5,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { randomUUID } = require('node:crypto');
 
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+const brand = loadBrandConfig();
 const source = () => fs.readFileSync(path.join(__dirname, '../src/localMcpFetch.js'), 'utf8')
   .replace(/export function installLocalMcpFetch/, 'function installLocalMcpFetch');
 const tick = () => new Promise(setImmediate);
-const base = 'http://localhost:8089';
+const base = `http://localhost:${brand.local.mcpPort}`;
 
 function harness(options = {}) {
   const calls = [], fallback = [], streams = new Map(), listeners = new Map();
@@ -32,7 +34,7 @@ function harness(options = {}) {
   };
   const original = (...args) => { fallback.push(args); return Promise.resolve(new Response('ordinary fetch')); };
   const window = {
-    location: new URL(options.url || 'https://keepwork.com/chat?experience=simple#draft'),
+    location: new URL(options.url || `${brand.web.chatEntryUrl}?experience=simple#draft`),
     fetch: original,
     addEventListener(name, callback) { const list = listeners.get(name) || []; list.push(callback); listeners.set(name, list); },
     removeEventListener(name, callback) { listeners.set(name, (listeners.get(name) || []).filter(value => value !== callback)); },
@@ -45,7 +47,7 @@ function harness(options = {}) {
     URL, Blob, FormData, URLSearchParams, crypto: { randomUUID }, atob, btoa, setTimeout, clearTimeout,
     fetch: original, console,
   };
-  vm.runInNewContext(`${source()}\ninstallLocalMcpFetch({platform:${JSON.stringify(options.platform || 'darwin')},entryUrl:${JSON.stringify(options.entryUrl || 'https://keepwork.com/chat')}});`, context);
+  vm.runInNewContext(`${source()}\ninstallLocalMcpFetch({platform:${JSON.stringify(options.platform || 'darwin')},entryUrl:${JSON.stringify(options.entryUrl || brand.web.chatEntryUrl)},defaultEntryUrl:${JSON.stringify(brand.web.chatEntryUrl)},mcpPort:${brand.local.mcpPort}});`, context);
   return { window, calls, fallback, original, fire(name) { for (const fn of listeners.get(name) || []) fn(); } };
 }
 
@@ -120,7 +122,7 @@ test('HTTP errors and empty-body statuses preserve standard Response behavior', 
 test('streaming SSE/NDJSON bytes use demand reads and native Response clone/bodyUsed semantics', async () => {
   const text = 'event: changed\ndata: {"agents":[]}\n\n{"cursor":1,"text":"你好"}\n';
   const bytes = Buffer.from(text), page = harness({ headers: [['Content-Type', 'text/event-stream']], chunks: [bytes.subarray(0, 13), bytes.subarray(13, 48), bytes.subarray(48)] });
-  const response = await page.window.fetch('http://127.0.0.1:8089/agents/personas/events');
+  const response = await page.window.fetch(`http://127.0.0.1:${brand.local.mcpPort}/agents/personas/events`);
   assert.equal(response.bodyUsed, false);
   const copy = response.clone();
   assert.equal(await response.text(), text);

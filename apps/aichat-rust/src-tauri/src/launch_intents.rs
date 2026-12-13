@@ -14,11 +14,11 @@ pub enum LaunchUrl {
 }
 
 pub fn parse_launch_url(value: &str) -> Option<LaunchUrl> {
-    match value {
-        "keepwork-secondbrain://open" | "keepwork-secondbrain://open/" => Some(LaunchUrl::Open),
-        "keepwork-secondbrain://onboarding" | "keepwork-secondbrain://onboarding/" => {
-            Some(LaunchUrl::Onboarding)
-        }
+    let scheme = crate::brand::URL_SCHEME;
+    let rest = value.strip_prefix(scheme)?.strip_prefix("://")?;
+    match rest {
+        "open" | "open/" => Some(LaunchUrl::Open),
+        "onboarding" | "onboarding/" => Some(LaunchUrl::Onboarding),
         _ => None,
     }
 }
@@ -204,53 +204,55 @@ mod tests {
 
     #[test]
     fn only_exact_action_urls_are_accepted_without_decoding_or_shell_interpretation() {
+        let scheme = crate::brand::URL_SCHEME;
         assert_eq!(
-            parse_launch_url("keepwork-secondbrain://open"),
+            parse_launch_url(&format!("{scheme}://open")),
             Some(LaunchUrl::Open)
         );
         assert_eq!(
-            parse_launch_url("keepwork-secondbrain://onboarding/"),
+            parse_launch_url(&format!("{scheme}://onboarding/")),
             Some(LaunchUrl::Onboarding)
         );
         for value in [
-            "keepwork-secondbrain://open?token=x",
-            "keepwork-secondbrain://open#x",
-            "keepwork-secondbrain://user@open",
-            "keepwork-secondbrain://open:80",
-            "keepwork-secondbrain://open/path",
-            "keepwork-secondbrain://%6fpen",
-            "keepwork-secondbrain://open//",
-            "keepwork-secondbrain://OPEN",
-            "KEEPWORK-SECONDBRAIN://open",
-            " keepwork-secondbrain://open",
-            "keepwork-secondbrain://open\n",
-            "keepwork-secondbrain://open && echo x",
-            "keepwork-secondbrain://open/中文",
-            "https://keepwork.com/onboarding",
+            format!("{scheme}://open?token=x"),
+            format!("{scheme}://open#x"),
+            format!("{scheme}://user@open"),
+            format!("{scheme}://open:80"),
+            format!("{scheme}://open/path"),
+            format!("{scheme}://%6fpen"),
+            format!("{scheme}://open//"),
+            format!("{scheme}://OPEN"),
+            format!("{}://open", scheme.to_uppercase()),
+            format!(" {scheme}://open"),
+            format!("{scheme}://open\n"),
+            format!("{scheme}://open && echo x"),
+            format!("{scheme}://open/中文"),
+            "keepwork-secondbrain://open".to_string(),
+            "https://chat.baifan.app/onboarding".to_string(),
         ] {
-            assert_eq!(parse_launch_url(value), None, "{value}");
+            assert_eq!(parse_launch_url(&value), None, "{value}");
         }
         assert_eq!(
             launch_url_from_args([
-                "Keepwork 安装目录/Keepwork.exe".to_string(),
-                "keepwork-secondbrain://onboarding".to_string(),
-                "keepwork-secondbrain://open".to_string(),
+                "Baifan/Baifan.exe".to_string(),
+                format!("{scheme}://onboarding"),
+                format!("{scheme}://open"),
             ]),
             Some(LaunchUrl::Onboarding)
         );
         assert_eq!(
-            protocol_launch_action(["keepwork-secondbrain://open".into()]),
+            protocol_launch_action([format!("{scheme}://open").into()]),
             Some(LaunchUrl::Open)
         );
         assert_eq!(
             protocol_launch_action([
-                "keepwork-secondbrain://open".into(),
+                format!("{scheme}://open").into(),
                 "--user-data-dir=C:\\用户\\other".into(),
             ]),
             None
         );
         assert_eq!(
-            protocol_launch_action(["keepwork-secondbrain://open\" --replace".into()]),
+            protocol_launch_action([format!("{scheme}://open\" --replace").into()]),
             None
         );
     }

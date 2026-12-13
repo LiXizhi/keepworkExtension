@@ -79,13 +79,13 @@ async fn health_reports_identity_and_only_served_capabilities() {
 
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["ok"], true);
-    assert_eq!(value["name"], "keepwork-mcp");
+    assert_eq!(value["name"], keepwork_mcp::SERVER_NAME);
     assert_eq!(value["version"], "0.1.2");
     assert_eq!(value["hostKind"], "standalone");
     assert_eq!(value["port"], 8099);
     assert_eq!(value["requireAuth"], false);
     assert_eq!(value["runtimeEngine"], "rust");
-    assert_eq!(value["runtimeProduct"], "keepwork-mcp-runtime");
+    assert_eq!(value["runtimeProduct"], keepwork_mcp::RUNTIME_PRODUCT);
     assert!(value.get("workspaceRoot").is_some());
     // P1 advertises the local surface it serves and nothing further.
     assert_eq!(value["fsApi"], "workspace");
@@ -132,15 +132,16 @@ async fn cors_preflight_and_allowed_origins_match_node() {
         "Mcp-Session-Id, MCP-Protocol-Version, Retry-After"
     );
 
+    let allowed_origin = keepwork_mcp::brand::chat_origin();
     let with_origin = Request::builder()
         .uri("/health")
-        .header(header::ORIGIN, "https://keepwork.com")
+        .header(header::ORIGIN, &allowed_origin)
         .body(Body::empty())
         .unwrap();
     let (_, headers, _) = send(&state, with_origin).await;
     assert_eq!(
         headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-        "https://keepwork.com"
+        allowed_origin.as_str()
     );
     assert_eq!(headers[header::VARY], "Origin");
     assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
@@ -164,7 +165,7 @@ async fn mcp_initialize_lists_only_implemented_tools() {
 
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(value["result"]["serverInfo"]["name"], "keepwork-mcp");
+    assert_eq!(value["result"]["serverInfo"]["name"], keepwork_mcp::SERVER_NAME);
     assert_eq!(
         value["result"]["capabilities"]["tools"]["listChanged"],
         true
@@ -214,7 +215,7 @@ async fn mcp_initialize_lists_only_implemented_tools() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["result"]["isError"], false);
     let text = value["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.starts_with("# Keepwork local MCP\n\n- name: keepwork-mcp 0.1.2"));
+    assert!(text.starts_with(&format!("# Keepwork local MCP\n\n- name: {} 0.1.2", keepwork_mcp::SERVER_NAME)));
     assert!(text.contains("- port: 8099"));
     assert!(text.ends_with("Tools: run_terminal, grep_files, mcp_status, web_search, fetch_url"));
 }

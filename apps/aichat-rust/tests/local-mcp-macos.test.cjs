@@ -7,6 +7,10 @@ const http = require('node:http');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const execute = promisify(execFile);
+const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+const brand = loadBrandConfig();
+const BRAND_ENTRY = brand.web.chatEntryUrl;
+const BRAND_ORIGIN = new URL(BRAND_ENTRY).origin;
 
 function listen(server) {
   return new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => resolve(server.address().port)); });
@@ -26,7 +30,7 @@ test('real macOS WK handler reaches only the owned MCP endpoint and preserves st
   const allowed = http.createServer(async (req, res) => {
     const chunks = []; for await (const chunk of req) chunks.push(chunk);
     requests.push({ path: req.url, method: req.method, headers: req.headers, body: Buffer.concat(chunks) });
-    const headers = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': 'https://keepwork.com', 'Cache-Control': 'no-store', 'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version' };
+    const headers = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': BRAND_ORIGIN, 'Cache-Control': 'no-store', 'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version' };
     if (req.url === '/redirect') { res.writeHead(302, { ...headers, Location: `http://127.0.0.1:${forbiddenPort}/leaked` }); res.end(); return; }
     if (req.url === '/401') { res.writeHead(401, { ...headers, 'WWW-Authenticate': 'Bearer realm=fixture' }); res.end(JSON.stringify({ error: 'fixture authentication required' })); return; }
     if (req.url.startsWith('/challenge-')) { const scheme = req.url.slice('/challenge-'.length); const challenge = scheme === 'digest' ? 'Digest realm=fixture, nonce=fixture-nonce, qop=auth' : scheme === 'ntlm' ? 'NTLM' : 'Basic realm=fixture'; res.writeHead(401, { ...headers, 'WWW-Authenticate': challenge }); res.end(JSON.stringify({ error: 'fixture system authentication required' })); return; }
@@ -42,7 +46,7 @@ test('real macOS WK handler reaches only the owned MCP endpoint and preserves st
       const timer = setInterval(() => res.write('later\n'), 1000);
       res.on('close', () => { clearInterval(timer); slowClosed.push(true); }); return;
     }
-    if (req.url === '/health') { res.writeHead(200, headers); res.end(JSON.stringify({ ok: true, name: 'keepwork-mcp', version: '0.1.2', personasApi: 'personas-v1' })); return; }
+    if (req.url === '/health') { res.writeHead(200, headers); res.end(JSON.stringify({ ok: true, name: brand.local.mcpServiceName, version: '0.1.2', personasApi: 'personas-v1' })); return; }
     if (req.url === '/agents/personas') { res.writeHead(200, headers); res.end(JSON.stringify({ agents: [{ id: 'default-persona', name: '我的分身', messages: [] }] })); return; }
     if (req.url === '/legacy-mcp') { res.writeHead(200, { ...headers, 'Mcp-Session-Id': 'legacy-session', 'Set-Cookie': 'fixture-secret=hidden', 'X-Internal-Secret': 'hidden' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05', capabilities: {} } })); return; }
     res.writeHead(200, headers); res.end(JSON.stringify({ ok: true, body: Buffer.concat(chunks).toString('base64') }));
@@ -51,7 +55,10 @@ test('real macOS WK handler reaches only the owned MCP endpoint and preserves st
     forbiddenPort = await listen(denied); allowedPort = await listen(allowed);
     const executable = path.join(temporary, 'native-mcp');
     const compiled = await execute('clang', ['-fobjc-arc', '-framework', 'AppKit', '-framework', 'WebKit',
-      `-DKEEPWORK_LOCAL_MCP_TEST_PORT=${allowedPort}`, path.join(__dirname, 'fixtures/local_mcp_macos.m'), '-o', executable], { timeout: 20000 });
+      `-DKEEPWORK_LOCAL_MCP_TEST_PORT=${allowedPort}`,
+      `-DBAIFAN_LOCAL_MCP_DEFAULT_PORT=${allowedPort}`,
+      `-DBAIFAN_LOCAL_MCP_ENTRY_URL=${JSON.stringify(BRAND_ENTRY)}`,
+      path.join(__dirname, 'fixtures/local_mcp_macos.m'), '-o', executable], { timeout: 20000 });
     assert.equal(compiled.stderr, '', 'real native fixture compiles without warnings');
     const prelude = `const base='http://localhost:${allowedPort}',other='http://127.0.0.1:${forbiddenPort}';
       const handler=window.webkit.messageHandlers.keepworkLocalMcp;
@@ -80,7 +87,7 @@ test('real macOS WK handler reaches only the owned MCP endpoint and preserves st
       const iframeDenied=await new Promise(resolve=>{const frame=window.document.createElement('iframe');const listener=e=>{if(e.source===frame.contentWindow&&e.data?.fixtureDenied!==undefined){window.removeEventListener('message',listener);frame.remove();resolve(e.data.fixtureDenied);}};window.addEventListener('message',listener);frame.srcdoc='<script>window.webkit.messageHandlers.keepworkLocalMcp.postMessage('+JSON.stringify({op:'start',id:crypto.randomUUID(),document,url:base+'/iframe',method:'GET',headers:[],body:null})+').then(()=>parent.postMessage({fixtureDenied:false},"*"),()=>parent.postMessage({fixtureDenied:true},"*"));<\/script>';window.document.body.append(frame);});
       return {echo:echoBody,legacy:legacyBody,legacyHeaders:legacy.meta.headers,streamed,cancelled,blocked,headersBlocked,malformedHeaders,unauthorizedStatus:unauthorized.meta.status,authBody,unsupportedChallenges,redirectRejected,corsRejected,badDocument,iframeDenied};`;
     const scriptFile = path.join(temporary, 'scenario.js'); fs.writeFileSync(scriptFile, script);
-    const result = await execute(executable, [scriptFile, 'https://keepwork.com/chat'], { timeout: 40000 });
+    const result = await execute(executable, [scriptFile, BRAND_ENTRY], { timeout: 40000 });
     const output = JSON.parse(result.stdout.trim().split('\n').at(-1));
     assert.equal(output.echo.body, Buffer.from([0, 1, 127, 128, 255]).toString('base64'));
     assert.equal(output.legacy.result.protocolVersion, '2024-11-05');
@@ -99,7 +106,7 @@ test('real macOS WK handler reaches only the owned MCP endpoint and preserves st
     for (const scheme of ['basic', 'digest', 'ntlm']) assert.equal(requests.filter(value => value.path === '/challenge-' + scheme).length, 1, scheme + ' challenge never replays the mutation');
     for (const key of ['redirectRejected', 'corsRejected', 'badDocument', 'iframeDenied']) assert.equal(output[key], true, key);
     const echo = requests.find(value => value.path === '/echo');
-    assert.equal(echo.headers.origin, 'https://keepwork.com');
+    assert.equal(echo.headers.origin, BRAND_ORIGIN);
     assert.equal(echo.headers.authorization, 'Bearer fixture-only');
     assert.equal(echo.headers['x-agent-owner'], 'a'.repeat(32));
     assert.deepEqual(echo.body, Buffer.from([0, 1, 127, 128, 255]));
@@ -109,11 +116,10 @@ test('real macOS WK handler reaches only the owned MCP endpoint and preserves st
     // Run the shipped shim and real native handler together. Only the test
     // copy's fixed endpoint port changes; the production source stays intact.
     const shim = fs.readFileSync(path.join(__dirname, '../src/localMcpFetch.js'), 'utf8')
-      .replace('export function installLocalMcpFetch', 'function installLocalMcpFetch')
-      .replace(/"8089"/g, JSON.stringify(String(allowedPort)));
+      .replace('export function installLocalMcpFetch', 'function installLocalMcpFetch');
     const integratedFile = path.join(temporary, 'integrated.js');
     fs.writeFileSync(integratedFile, shim + `
-      installLocalMcpFetch({platform:'darwin',entryUrl:'https://keepwork.com/chat'});
+      installLocalMcpFetch({platform:'darwin',entryUrl:${JSON.stringify(BRAND_ENTRY)},defaultEntryUrl:${JSON.stringify(BRAND_ENTRY)},mcpPort:${allowedPort}});
       const base='http://localhost:${allowedPort}';
       const health=await(await window.fetch(base+'/health',{targetAddressSpace:'loopback'})).json();
       const personas=await(await window.fetch('http://127.0.0.1:${allowedPort}/agents/personas',{headers:{'X-Agent-Owner':'b'.repeat(32)}})).json();
@@ -122,7 +128,7 @@ test('real macOS WK handler reaches only the owned MCP endpoint and preserves st
       const stream=await window.fetch(base+'/stream');const text=await stream.text();
       const controller=new AbortController();const slow=await window.fetch(base+'/slow',{signal:controller.signal});const reader=slow.body.getReader();await reader.read();const pending=reader.read().then(()=>false,error=>error.name==='AbortError');controller.abort();const aborted=await pending;
       return {health,personas,session,initialized,text,aborted};`);
-    const integrated = await execute(executable, [integratedFile, 'https://keepwork.com/chat'], { timeout: 15000 });
+    const integrated = await execute(executable, [integratedFile, BRAND_ENTRY], { timeout: 15000 });
     const endToEnd = JSON.parse(integrated.stdout.trim().split('\n').at(-1));
     assert.equal(endToEnd.health.ok, true);
     assert.equal(endToEnd.health.runtimeVersion, undefined, 'an old health contract does not prevent transport');
@@ -135,7 +141,7 @@ test('real macOS WK handler reaches only the owned MCP endpoint and preserves st
     assert.equal(requests.find(value => value.path === '/agents/personas').headers['x-agent-owner'], 'b'.repeat(32));
     const untrustedFile = path.join(temporary, 'untrusted.js');
     fs.writeFileSync(untrustedFile, prelude + `return {denied:await rejects(()=>start(base+'/untrusted'))};`);
-    for (const url of ['https://evil.example/chat', 'https://keepwork.com/chat%2F']) {
+    for (const url of ['https://evil.example/chat', `${BRAND_ORIGIN}/other%2F`]) {
       const untrusted = await execute(executable, [untrustedFile, url], { timeout: 10000 });
       assert.equal(JSON.parse(untrusted.stdout.trim()).denied, true, url);
     }
