@@ -2,7 +2,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { loadBrandConfig, validateBrandConfig } = require('./lib/brand-config.cjs');
+const {
+  BAIFAN_CONFIG_PATH,
+  loadBrandConfig,
+  validateBrandConfig,
+} = require('./lib/brand-config.cjs');
 
 test('brand.config.json loads and satisfies v0.1 Keepwork transition defaults', () => {
   const cfg = loadBrandConfig();
@@ -59,4 +63,16 @@ test('validateBrandConfig rejects wildcard origins, credentials, HTTP prod URLs,
   const badManualUrl = structuredClone(base);
   badManualUrl.updates.desktopManualDownloadUrl = 'http://cdn.baifan.app/download';
   assert.throws(() => validateBrandConfig(badManualUrl), /https:\/\//);
+});
+
+test('brand.baifan.config.json satisfies standalone fan control-plane profile with zero Keepwork domains', () => {
+  const cfg = loadBrandConfig(BAIFAN_CONFIG_PATH);
+  assert.equal(cfg.brand.id, 'baifan');
+  assert.equal(cfg.api.defaultBaseUrl, 'https://api.baifan.app/v1');
+  assert.equal(cfg.api.modelProtocol, 'openai');
+  assert.equal(cfg.cdn.origin, 'https://cdn.baifan.app');
+  assert.equal(cfg.speech.endpoint, 'wss://rtc.baifan.app/speech?asr_format=pcm&asr_rate=16000');
+  assert.equal(cfg.local.mcpPort, 18099);
+  assert.equal(cfg.local.mcpHomeDirName, '.baifan-mcp');
+  assert.equal(JSON.stringify(cfg).includes('keepwork.com'), false);
 });

@@ -42,6 +42,7 @@ import { runMessagingAgentTurn, setMessagingAgentRunner } from '../core/messagin
 import { ChannelStatus } from '../core/channelStatus';
 import { ClientSupervisor } from '../core/clientSupervisor';
 import { handleMessagingHttp } from './messagingHttp';
+import { BAIFAN_BRIDGE_API, handleBaifanHttp } from './baifanHttp';
 import { runtimeBuildInfo } from '../core/runtimeBuildInfo';
 
 export interface HttpServerHandle {
@@ -61,13 +62,14 @@ export interface HttpServerOptions {
     hostVersion?: string;
 }
 
-const ALLOWED_ORIGIN_HOSTS = new Set(['keepwork.com', 'cdn.keepwork.com', 'localhost', '127.0.0.1']);
+const ALLOWED_ORIGIN_HOSTS = new Set(['keepwork.com', 'cdn.keepwork.com', 'baifan.app', 'chat.baifan.app', 'api.baifan.app', 'localhost', '127.0.0.1']);
 
 function originAllowed(origin: string): boolean {
     if (!origin) return true;
     try {
         const u = new URL(origin);
         if (u.hostname === 'keepwork.com' || u.hostname.endsWith('.keepwork.com')) return true;
+        if (u.hostname === 'baifan.app' || u.hostname.endsWith('.baifan.app')) return true;
         if (ALLOWED_ORIGIN_HOSTS.has(u.hostname)) return true;
         return false;
     } catch {
@@ -85,8 +87,8 @@ function applyCors(req: http.IncomingMessage, res: http.ServerResponse): void {
         res.setHeader('Access-Control-Allow-Origin', '*');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, X-Agent-Owner, X-DashScope-Api-Key');
-    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, MCP-Protocol-Version, Retry-After');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, X-Agent-Owner, X-DashScope-Api-Key, X-Baifan-Character-Id, X-Baifan-Billing-Track, X-Baifan-Explicit-Model-Switch');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, MCP-Protocol-Version, Retry-After, X-Baifan-Resolved-Model, X-Baifan-Native-Model, X-Baifan-Model-Switched, X-Baifan-Billing-Track, X-Baifan-Tts-Engine');
     if (String(req.headers['access-control-request-private-network'] || '').toLowerCase() === 'true') {
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
     }
@@ -195,6 +197,7 @@ export async function startHttpServer(opts?: HttpServerOptions): Promise<HttpSer
         aichatPresenceApi: 'post-sse-v1',
         messagingApi: 'messaging-v1',
         personasApi: 'personas-v1',
+        baifanBridgeApi: BAIFAN_BRIDGE_API,
     };
     const server = http.createServer(async (req, res) => {
         applyCors(req, res);
@@ -245,6 +248,11 @@ export async function startHttpServer(opts?: HttpServerOptions): Promise<HttpSer
             }
             if (pathname === '/aichat/presence') {
                 await tryHandleAichatPresence(req, res, hasSession, presenceStreams);
+                return;
+            }
+            if (pathname.startsWith('/baifan/')) {
+                if (!assertAuth(req, url, res)) return;
+                await handleBaifanHttp(req, res, url);
                 return;
             }
             if (pathname === '/health' && req.method === 'GET') {

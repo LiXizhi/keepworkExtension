@@ -5,6 +5,7 @@ const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const DEFAULT_CONFIG_PATH = path.join(REPO_ROOT, 'brand.config.json');
+const BAIFAN_CONFIG_PATH = path.join(REPO_ROOT, 'brand.baifan.config.json');
 
 function assertNonEmptyString(value, field) {
   if (typeof value !== 'string' || !value.trim()) {
@@ -191,8 +192,10 @@ function validateBrandConfig(raw) {
   return raw;
 }
 
-function loadBrandConfig(configPath = DEFAULT_CONFIG_PATH) {
-  const resolved = path.resolve(configPath);
+function loadBrandConfig(configPath) {
+  const envOverride = process.env.BAIFAN_BRAND_CONFIG;
+  const chosen = configPath || (envOverride && envOverride.trim()) || DEFAULT_CONFIG_PATH;
+  const resolved = path.resolve(chosen);
   const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
   return validateBrandConfig(parsed);
 }
@@ -200,6 +203,7 @@ function loadBrandConfig(configPath = DEFAULT_CONFIG_PATH) {
 module.exports = {
   REPO_ROOT,
   DEFAULT_CONFIG_PATH,
+  BAIFAN_CONFIG_PATH,
   validateBrandConfig,
   loadBrandConfig,
 };

@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "brand": {
+    "id": "baifan",
+    "displayName": "白饭军团",
+    "displayNameEn": "Baifan",
+    "trayTitle": "白饭军团",
+    "hideOriginInUi": true,
+    "desktopIdentifier": "com.baifan.desktop",
+    "androidApplicationId": "com.baifan.mobile",
+    "iosBundleId": "com.baifan.mobile",
+    "iosWidgetBundleId": "com.baifan.mobile.widget",
+    "urlScheme": "baifan",
+    "desktopProfileDir": "Baifan",
+    "desktopProfileDirDev": "baifan-desktop"
+  },
+  "web": {
+    "chatEntryUrl": "https://chat.baifan.app",
+    "allowedOrigins": [
+      "https://chat.baifan.app"
+    ],
+    "authPopupPaths": [
+      "/login",
+      "/auth",
+      "/oauth",
+      "/sso",
+      "/chat"
+    ],
+    "authPopupHosts": [
+      "accounts.google.com",
+      "open.weixin.qq.com",
+      "appleid.apple.com"
+    ]
+  },
+  "api": {
+    "defaultBaseUrl": "https://api.baifan.app/v1",
+    "allowedOrigins": [
+      "https://api.baifan.app"
+    ],
+    "defaultModel": "deepseek/deepseek-chat",
+    "modelProtocol": "openai"
+  },
+  "cdn": {
+    "origin": "https://cdn.baifan.app",
+    "desktopFeedBase": "https://cdn.baifan.app/baifan/desktop",
+    "mcpRustFeedBase": "https://cdn.baifan.app/baifan/mcp-rs",
+    "mcpNodeFeedBase": "https://cdn.baifan.app/baifan/mcp-node",
+    "appIconConfigUrl": "https://cdn.baifan.app/baifan/app-icon.json",
+    "xtermBaseUrl": "https://cdn.baifan.app/baifan/vendor/xterm/",
+    "petAssetsManifestUrl": "https://cdn.baifan.app/baifan/pet-assets/manifest.v2.json",
+    "petAssetsPublicKeySpki": ""
+  },
+  "updates": {
+    "desktopAutoUpdateEnabled": false,
+    "desktopManualDownloadUrl": ""
+  },
+  "speech": {
+    "endpoint": "wss://rtc.baifan.app/speech?asr_format=pcm&asr_rate=16000"
+  },
+  "local": {
+    "mcpPort": 18099,
+    "localModelPort": 18089,
+    "mcpHomeDirName": ".baifan-mcp",
+    "mcpServiceName": "baifan-mcp",
+    "mcpRuntimeProduct": "baifan-mcp-runtime",
+    "desktopClientProduct": "baifan-desktop",
+    "localModelServiceName": "baifan-local-model",
+    "mdnsServiceType": "_baifan-relay._tcp",
+    "relayLaunchdLabel": "com.baifan.mobile-relay",
+    "mcpLaunchdLabel": "com.baifan.mcp-daemon",
+    "iosKeychainService": "com.baifan.mobile.relay-token"
+  }
+}
