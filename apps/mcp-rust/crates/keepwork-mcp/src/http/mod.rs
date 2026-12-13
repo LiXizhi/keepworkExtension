@@ -288,9 +288,12 @@ pub async fn cors_layer(req: Request, next: Next) -> Response {
         .map(|value| value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let reader = normalize_path(req.uri().path()) == bumi_bridge::PATH;
+    let path = normalize_path(req.uri().path());
+    let wifi = path == bumi_bridge::WIFI;
+    let reader = wifi || path == bumi_bridge::PATH;
     if reader
-        && (!bumi_bridge::classroom(req.headers())
+        && ((wifi && !bumi_bridge::local_classroom(req.headers()))
+            || !bumi_bridge::classroom(req.headers())
             || (req.method() == Method::OPTIONS
                 && req
                     .headers()
@@ -310,7 +313,7 @@ pub async fn cors_layer(req: Request, next: Next) -> Response {
         let headers = response.headers_mut();
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "X-Bumi-Device, X-Bumi-Reading, Authorization"
+            (if wifi { "X-Bumi-Reading, Content-Type, Authorization" } else { "X-Bumi-Device, X-Bumi-Reading, Authorization" })
                 .parse()
                 .unwrap(),
         );
@@ -533,6 +536,7 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, mut req: Request) -> R
     let headers = req.headers().clone();
 
     match (method.as_str(), path.as_str()) {
+        ("POST", bumi_bridge::WIFI) => bumi_bridge::wifi(&state, req).await,
         ("POST", bumi_bridge::PATH) => bumi_bridge::read(&state, &headers).await,
         ("POST", "/private/bumi/v1/control") => bumi::forward(req, false).await,
         ("POST", "/private/bumi/v1/vision") => bumi::forward(req, true).await,

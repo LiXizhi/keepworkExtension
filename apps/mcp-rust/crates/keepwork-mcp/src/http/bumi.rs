@@ -136,6 +136,42 @@ async fn forward_configured(
         json!({"kind":"control", "request":body})
     };
     let payload = request.to_string();
+    let result = match exchange(port, host_key, &payload, Duration::from_secs(45)).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    // Only the public result fields cross the desktop boundary.
+    let output = if vision && result["text"].is_string() {
+        json!({"text":result["text"]})
+    } else {
+        let Some(status) = result["status"].as_str() else {
+            return error(StatusCode::BAD_GATEWAY, "Invalid Bumi desktop response");
+        };
+        let mut output = json!({"status": status});
+        if let Some(message) = result["message"].as_str() {
+            output["message"] = json!(message);
+        }
+        if !vision {
+            if let Some(task_id) = result["taskId"].as_str() {
+                output["taskId"] = json!(task_id);
+            }
+        }
+        output
+    };
+    let mut response = json_response(StatusCode::OK, &output);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+pub(super) async fn exchange(
+    port: u16,
+    host_key: &str,
+    payload: &str,
+    deadline: Duration,
+) -> Result<Value, Response> {
     let mut socket = match tokio::time::timeout(
         Duration::from_secs(2),
         TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
@@ -144,13 +180,14 @@ async fn forward_configured(
     {
         Ok(Ok(socket)) => socket,
         _ => {
-            return error(
+            return Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Bumi desktop bridge unavailable",
-            )
+            ))
         }
     };
-    let response = tokio::time::timeout(Duration::from_secs(45), async {
+    let _ = socket.set_nodelay(true);
+    let response = tokio::time::timeout(deadline, async {
         let client = *uuid::Uuid::new_v4().as_bytes();
         let mut host = [0; 16];
         let mut tag = [0; 32];
@@ -183,40 +220,15 @@ async fn forward_configured(
     })
     .await;
     match response {
-        Ok(Some(result)) => {
-            // Only the public result fields cross the desktop boundary.
-            let output = if vision && result["text"].is_string() {
-                json!({"text":result["text"]})
-            } else {
-                let Some(status) = result["status"].as_str() else {
-                    return error(StatusCode::BAD_GATEWAY, "Invalid Bumi desktop response");
-                };
-                let mut output = json!({"status": status});
-                if let Some(message) = result["message"].as_str() {
-                    output["message"] = json!(message);
-                }
-                if !vision {
-                    if let Some(task_id) = result["taskId"].as_str() {
-                        output["taskId"] = json!(task_id);
-                    }
-                }
-                output
-            };
-            let mut response = json_response(StatusCode::OK, &output);
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-store"),
-            );
-            response
-        }
-        Ok(None) => error(
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => Err(error(
             StatusCode::BAD_GATEWAY,
             "No Bumi reply. Query the original task ID before retrying a command.",
-        ),
-        Err(_) => error(
+        )),
+        Err(_) => Err(error(
             StatusCode::GATEWAY_TIMEOUT,
             "Bumi timed out. Query the original task ID before retrying a command.",
-        ),
+        )),
     }
 }
 

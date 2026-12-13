@@ -203,3 +203,62 @@ impl Query {
             }
     }
 }
+
+pub(super) const WIFI: &str = "/npl/webparacraft/local-api/bumi-wifi";
+
+pub(super) fn local_classroom(headers: &HeaderMap) -> bool {
+    matches!(
+        single(headers, "origin"),
+        Some("http://127.0.0.1:8088" | "http://127.0.0.1:8090")
+    )
+}
+
+// Wi-Fi is a separate control surface. Never forward a device IP, arbitrary
+// desktop operation, credentials or a browser-selected host/port.
+pub(super) async fn wifi(state: &AppState, req: Request) -> Response {
+    let headers = req.headers();
+    if !local_host(headers, state.port)
+        || !local_classroom(headers)
+        || req.uri().query().is_some()
+        || headers.contains_key("x-bumi-device")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(denied) = authorize(state, headers, &Default::default()) {
+        return denied;
+    }
+    if !SUPPORTED {
+        return StatusCode::NOT_IMPLEMENTED.into_response();
+    }
+    match single(headers, "x-bumi-reading") {
+        Some("health") => return "bumi-mcp-npl-wifi-bridge/1".into_response(),
+        Some("wifi") if single(headers, "content-type") == Some("application/json") => {}
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    }
+    let origin = json!(single(headers, "origin"));
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 512).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let Ok(serde_json::Value::Object(mut data)) = serde_json::from_slice(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !matches!(
+        data.get("op").and_then(|v| v.as_str()),
+        Some("connect" | "ping" | "disconnect" | "write")
+    ) || data
+        .keys()
+        .any(|k| !matches!(k.as_str(), "op" | "session" | "sequence" | "hex"))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if state.token.is_empty() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    data.insert("origin".into(), origin);
+    let key = format!("bumi-mcp-npl-wifi-bridge:{}", state.token);
+    let payload = serde_json::Value::Object(data).to_string();
+    match super::bumi::exchange(18091, &key, &payload, std::time::Duration::from_secs(5)).await {
+        Ok(result) => json_response(StatusCode::OK, &result),
+        Err(response) => response,
+    }
+}

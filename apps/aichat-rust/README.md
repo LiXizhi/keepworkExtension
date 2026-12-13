@@ -66,6 +66,12 @@ bash apps/aichat-rust/scripts/bumi-edu-speak.sh /path/to/noetix_sdk_bumi '大家
 
 脚本在本地合成普通话，可用 `BUMI_TTS_VOICE` 选择其他 eSpeak NG voice。音频转换为双声道、16 kHz、16 位小端 PCM，再交给官方 `external_audio_playback` 示例。命令退出后请在机器人端确认实际出声。桌面控制面板的实验开关使用 NOETIX Run 内部指令，EDU 命令行入口使用官方 SDK。 [官方 SDK 构建说明](https://github.com/Noetix-Robotics/noetix_sdk_bumi#prebuild-environment) · [官方扬声器播放示例](https://github.com/Noetix-Robotics/noetix_sdk_bumi/blob/main/examples/py/test_media.py)
 
+### Bumi 机器人 Wi-Fi 课堂连接
+
+在「Bumi 机器人」中通过 Wi-Fi 连接小布米。本机 Web/WASM 课堂的「蓝牙」和「NPL 编程」默认选择 `bumi-mcp-npl-wifi-bridge`。点击「连接mcp wifi」后，课堂通过本机 MCP 的 `/npl/webparacraft/local-api/bumi-wifi` 复用桌面端连接，可直接使用电量和状态查询、摇杆、动作和 NPL 真机示例。每次只允许一个课堂连接。断开课堂会保留桌面端的真机连接。
+
+连接本身不会触发课堂动作。运行移动示例前，请确认真机站稳并留出活动空间。课堂中的「停车」仅停止课堂发起的移动，关节保持供电。蓝牙桥接菜单只管理下方的蓝牙读取服务。
+
 ### Bumi 机器人蓝牙控制
 
 Windows 版桌面应用启动时默认启用 `bumi-mcp-npl-ble-bridge`。点击标题栏的「Bumi 机器人」，在「连接机器人」上方可以启动或停止桥接服务，点击「查看」可查看名称、状态、MCP 端口和 URL。桥接服务与 Rust MCP 共用本机端口，课堂访问地址为 `http://127.0.0.1:8089/npl/webparacraft/local-api/bumi-reading`。手动停止后保持停用，直到再次点击启动或重启应用。停止桥接不会关闭 MCP，也不会操作独立的 `bumi-npl-ble-bridge.exe`。如果提示当前 MCP 不支持桥接，请检查本机运行的 Rust MCP 是否已更新。

@@ -29,6 +29,8 @@ mod adapter;
 pub(super) use adapter::powered_adapter;
 pub(super) mod error;
 mod locomotion;
+#[cfg(windows)]
+mod npl_wifi;
 mod provision;
 mod query;
 use error::{ble_error, during, map_error};
@@ -60,6 +62,8 @@ pub(super) struct Bluetooth {
     wifi_reconnect_loaded: bool,
     wifi_monitor: Arc<AtomicBool>,
     connection: Option<Connection>,
+    #[cfg(windows)]
+    npl: npl_wifi::SessionState,
     listener: Option<Listener>,
 }
 
@@ -872,6 +876,11 @@ impl Bluetooth {
             lost: Arc::clone(&connection.link_lost),
             teach_actions: connection.teach_actions.subscribe(),
         };
+        #[cfg(windows)]
+        {
+            self.npl = Default::default();
+            npl_wifi::listen(app.clone(), link.clone());
+        }
         set_bumi_link(link.clone());
         *app.state::<Arc<Control>>().twin.lock().unwrap() = Some(twin::Source {
             link,

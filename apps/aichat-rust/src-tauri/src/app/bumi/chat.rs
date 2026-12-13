@@ -417,7 +417,7 @@ pub(crate) async fn bumi_chat_handoff(
 
 #[cfg(any(target_os = "macos", windows))]
 #[path = "private_api.rs"]
-mod private_api;
+pub(super) mod private_api;
 #[cfg(any(target_os = "macos", windows))]
 pub(in crate::app) use private_api::start_private_listener;
 

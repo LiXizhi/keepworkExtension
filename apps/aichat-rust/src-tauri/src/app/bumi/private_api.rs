@@ -71,7 +71,9 @@ fn auth(key: &str, label: &[u8], client: &[u8; 16], host: &[u8; 16], body: &[u8]
     context.sign()
 }
 
-async fn read_request(socket: &mut TcpStream, key: &str) -> Option<(Request, [u8; 16], [u8; 16])> {
+pub(in crate::app::bumi) async fn read_request<T: serde::de::DeserializeOwned>(
+    socket: &mut TcpStream, key: &str,
+) -> Option<(T, [u8; 16], [u8; 16])> {
     let mut client = [0; 16];
     socket.read_exact(&mut client).await.ok()?;
     let host = *uuid::Uuid::new_v4().as_bytes();
@@ -110,6 +112,12 @@ async fn serve(
         _ = socket.read(&mut closed) => return None,
         result = run(app, request, vision) => result.unwrap_or_else(|message| json!({"status":"failed","message":message})),
     };
+    write_response(&mut socket, key, client, host, result).await
+}
+
+pub(in crate::app::bumi) async fn write_response(
+    socket: &mut TcpStream, key: &str, client: [u8; 16], host: [u8; 16], result: Value,
+) -> Option<()> {
     let bytes = serde_json::to_vec(&result).ok()?;
     tokio::time::timeout(Duration::from_secs(2), async {
         socket.write_u32(bytes.len() as u32).await?;

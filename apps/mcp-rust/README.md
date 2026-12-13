@@ -49,6 +49,21 @@ not a Linux runtime product. See the maintained
 [release skill](../../.github/skills/rust-release/SKILL.md) for the complete
 publication, verification and merge-to-main procedure.
 
+## Bumi classroom over Wi-Fi
+
+The local Web/WASM classroom defaults to `bumi-mcp-npl-wifi-bridge`. It posts
+to `/npl/webparacraft/local-api/bumi-wifi` on the MCP port (default 8089).
+The route accepts the HTTP classroom origins on 127.0.0.1 ports 8088 and
+8090 and respects MCP authentication. The `X-Bumi-Reading: health` probe
+checks the bridge version without contacting the robot.
+
+Connect Bumi over Wi-Fi in the Rust desktop first. MCP attaches one classroom
+at a time to that connection through a signed loopback channel. Connecting enables reads, gestures,
+manual controls and timed movement for that local classroom session.
+Disconnecting the classroom
+leaves the desktop connected. Stop applies only to classroom movement and
+leaves the joints powered.
+
 ## Bumi classroom over Bluetooth
 
 The standard Windows runtime includes `bumi-mcp-npl-ble-bridge` on the existing

@@ -259,3 +259,55 @@ async fn reader_rejects_arbitrary_commands_and_invalid_device_names() {
         assert_eq!(send(&app, req, "").await.0, StatusCode::BAD_REQUEST);
     }
 }
+
+#[tokio::test]
+async fn wifi_only_accepts_local_classrooms_and_honours_auth() {
+    let route = "/npl/webparacraft/local-api/bumi-wifi";
+    let probe = |origin: &str| {
+        request("POST", route)
+            .header(header::ORIGIN, origin)
+            .header("X-Bumi-Reading", "health")
+    };
+    let local = "http://127.0.0.1:8090";
+    let (_home, app) = fixture(false);
+    for origin in [local, "http://127.0.0.1:8088"] {
+        let (code, headers, body) = send(&app, probe(origin), "").await;
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        if SUPPORTED {
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(body, b"bumi-mcp-npl-wifi-bridge/1");
+        } else {
+            assert_eq!(code, StatusCode::NOT_IMPLEMENTED);
+        }
+    }
+    for origin in ["https://keepwork.com", "http://127.0.0.1:8091", "null"] {
+        assert_eq!(send(&app, probe(origin), "").await.0, StatusCode::FORBIDDEN);
+    }
+    let cors = request("OPTIONS", route)
+        .header(header::ORIGIN, local)
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST");
+    let (code, headers, _) = send(&app, cors, "").await;
+    assert_eq!(code, StatusCode::NO_CONTENT);
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], local);
+    assert!(headers[header::ACCESS_CONTROL_ALLOW_HEADERS]
+        .to_str()
+        .unwrap()
+        .contains("X-Bumi-Reading"));
+    if SUPPORTED {
+        let invalid = request("POST", route)
+            .header(header::ORIGIN, local)
+            .header("X-Bumi-Reading", "wifi")
+            .header(header::CONTENT_TYPE, "application/json");
+        assert_eq!(
+            send(&app, invalid, r#"{"op":"connect","ip":"localhost"}"#)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (_secure, secured) = fixture(true);
+    assert_eq!(
+        send(&secured, probe(local), "").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
