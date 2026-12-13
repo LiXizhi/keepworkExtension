@@ -362,7 +362,7 @@ mod platform {
 #[cfg(windows)]
 pub(super) use platform::set_windows_key_mode;
 #[cfg(windows)]
-pub(crate) use platform::{exclusive_keys_active, robot_listener};
+pub(crate) use platform::{classroom_listener, exclusive_keys_active, robot_listener};
 
 #[cfg(windows)]
 mod platform {
@@ -502,24 +502,98 @@ mod platform {
         }
     }
 
+    // Record sends F5 and Menu sends the Windows context-menu key. Reserve
+    // both before Raw Input identifies a device, including repeats and key-up.
+    fn listener_reserves_key(vk: u16, listening: bool) -> bool {
+        listening && matches!(vk, VK_F5 | VK_APPS)
+    }
+
+    // The hook sees physical controls before Windows decides whether to
+    // deliver WM_INPUT. Do not wait for a second report or replay one.
+    const MENU_BIT: u8 = 32;
+    thread_local! {
+        static ROBOT_HELD: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+
+    fn robot_edge(held: &std::cell::Cell<u8>, mask: u8, connected: bool, visible: bool,
+                  release: bool, already_down: bool) -> ExclusiveEdge {
+        let active = connected && (visible || mask == MENU_BIT);
+        if mask == 0 { return ExclusiveEdge::Pass; }
+        let edge = exclusive_dpad_edge(held, mask, active, release, already_down);
+        if active && edge == ExclusiveEdge::Pass {
+            ExclusiveEdge::Consume
+        } else {
+            edge
+        }
+    }
+
+    fn confirms_menu(vk: u16, menu: bool, release: bool, held: u8) -> bool {
+        menu && !release && held == 0 && matches!(vk, VK_RETURN | VK_RIGHT)
+    }
+
+    fn robot_control(vk: u16, kb: &KBDLLHOOKSTRUCT) -> bool {
+        use super::super::{buttons::directions, home_windows, teacher_keys as keys};
+        let mask = if vk == VK_APPS { MENU_BIT } else { dpad_mask(vk) };
+        if mask == 0 { return false; }
+        let release = kb.flags & LLKHF_UP != 0;
+        let connected = keys::connected();
+        let visible = keys::owns_robot_keys();
+        let menu = keys::menu_open();
+        let shortcut = mask == MENU_BIT && !home_windows::demo_owns_ok()
+            && (CLASSROOM_LISTENER.load(Ordering::Acquire) || MENU_GUARD.load(Ordering::Acquire));
+        // Synthetic input cannot cause motion, toggle the menu or release
+        // a physical key. It also cannot send Enter to another application.
+        if kb.flags & LLKHF_INJECTED != 0 {
+            return visible || menu || shortcut || (connected && mask == MENU_BIT);
+        }
+        if vk == VK_RETURN {
+            if menu && !release { super::super::reply_keys_windows::note_make(kb.time); }
+            keys::enter(kb.time, kb.flags & LLKHF_EXTENDED != 0, release, false);
+        }
+        ROBOT_HELD.with(|held| {
+            let before = held.get();
+            let edge = robot_edge(held, mask, connected || shortcut || menu, visible || menu, release,
+                unsafe { GetAsyncKeyState(i32::from(vk)) < 0 });
+            if edge == ExclusiveEdge::Pass { return false; }
+            if held.get() == before { return true; }
+            if mask == MENU_BIT {
+                if !release { keys::toggle_menu(); }
+            } else if confirms_menu(vk, menu, release, before) {
+                keys::choose_shortcut();
+            } else if vk != VK_RETURN {
+                let arrows = [(1, "up"), (2, "down"), (4, "left"), (8, "right")];
+                let pressed: Vec<String> = arrows.iter().filter(|(bit, _)| held.get() & bit != 0)
+                    .map(|(_, key)| String::from(*key)).collect();
+                let single = pressed.len() == 1 && held.get() == mask;
+                if menu && single && !release {
+                    keys::navigate_menu(&pressed[0]);
+                }
+                // A selection may close the menu on this very make.
+                // Never reuse it as a walking command.
+                let enabled = visible && !menu && !home_windows::demo_owns_ok()
+                    && held.get() & (MENU_BIT | dpad_mask(VK_RETURN)) == 0;
+                if enabled && !release { keys::manual_input(); }
+                keys::direction(if enabled && pressed.len() == 1 { Some(&pressed[0]) } else { None });
+                directions::robot_arrows(&pressed, enabled);
+            }
+            true
+        })
+    }
+
     unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && lparam != 0 {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-            if kb.vkCode == u32::from(VK_RETURN) && kb.flags & LLKHF_INJECTED == 0 {
-                super::super::teacher_keys::enter(kb.time, kb.flags & LLKHF_EXTENDED != 0, kb.flags & LLKHF_UP != 0, false);
-            }
-            // Record also generates F5. Reserve the shortcut for the lifetime
-            // of the remote input guard; the Bluetooth gesture opens the composer.
-            if kb.vkCode == u32::from(VK_F5) && MENU_GUARD.load(Ordering::Acquire) {
+            let vk = if kb.scanCode == 0x5d && kb.flags & LLKHF_EXTENDED != 0 {
+                VK_APPS
+            } else {
+                kb.vkCode as u16
+            };
+            if robot_control(vk, kb) || listener_reserves_key(vk, MENU_GUARD.load(Ordering::Acquire)) {
                 return 1;
             }
-            let vk = kb.vkCode as u16;
-            // Windows virtual-key codes are in 1..=254.
             let dpad = dpad_mask(vk);
-            let robot = dpad != 0 && super::super::teacher_keys::drive_allowed()
-                && super::super::buttons::directions::owns_background_remote();
             let menu = super::super::teacher_keys::menu_open();
-            let exclusive = dpad != 0 && exclusive_keys_active()
+            let exclusive = dpad != 0 && !super::super::teacher_keys::connected() && exclusive_keys_active()
                 && (!super::super::home_windows::chat_is_foreground()
                     || super::super::home_windows::demo_owns_ok() || menu);
             if dpad != 0 {
@@ -574,24 +648,11 @@ mod platform {
             {
                 eprintln!("TV HOOK OEM_3 scan=0x{:x} flags=0x{:x}", kb.scanCode, kb.flags);
             }
-            if MENU_GUARD.load(Ordering::Acquire)
-                && kb.vkCode < 256
-                && kb.flags & LLKHF_INJECTED == 0
-                && (tv_scan
-                    || if dpad != 0 {
-                        robot && (vk != VK_RETURN || menu)
-                    } else {
-                        super::super::home_windows::is_suppressed_remote_vk(vk)
-                    })
+            if kb.vkCode < 256 && kb.flags & LLKHF_INJECTED == 0
+                && (tv_scan || (dpad == 0 && super::super::home_windows::is_suppressed_remote_vk(vk)))
             {
                 let release = kb.flags & LLKHF_UP != 0;
-                let external_ok = vk == VK_RETURN
-                    && !super::super::home_windows::chat_is_foreground()
-                    && !menu
-                    && !super::super::home_windows::demo_owns_ok();
-                let suppress = if external_ok {
-                    false
-                } else if tv_scan {
+                let suppress = if tv_scan {
                     super::super::home_windows::should_suppress_tv_edge(kb.time, release)
                 } else if vk == VK_BROWSER_BACK && super::super::home_windows::has_unique_remote() {
                     true
@@ -641,8 +702,58 @@ mod platform {
 
     #[cfg(test)]
     mod control_edge_tests {
+        use super::{listener_reserves_key, VK_APPS, VK_F5};
         use super::{dpad_mask, exclusive_dpad_edge, paired_control_edge, ExclusiveEdge, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
         use std::cell::Cell;
+
+        #[test]
+        fn only_fresh_menu_ok_or_right_confirms_and_never_a_chord() {
+            for vk in [VK_RETURN, VK_RIGHT] {
+                assert!(super::confirms_menu(vk, true, false, 0));
+                assert!(!super::confirms_menu(vk, true, true, 0));
+                assert!(!super::confirms_menu(vk, true, false, dpad_mask(VK_DOWN)));
+                assert!(!super::confirms_menu(vk, false, false, 0));
+            }
+            for vk in [VK_UP, VK_DOWN, VK_LEFT, VK_APPS] {
+                assert!(!super::confirms_menu(vk, true, false, 0));
+            }
+        }
+
+        #[test]
+        fn robot_claims_all_five_keys_and_menu_without_chat_or_raw_input() {
+            use super::{robot_edge, MENU_BIT};
+            use ExclusiveEdge::{Consume, FirstMake, Pass};
+            let held = Cell::new(0);
+            for mask in [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_RETURN].map(dpad_mask) {
+                assert_eq!(robot_edge(&held, mask, false, true, false, false), Pass);
+                assert_eq!(robot_edge(&held, mask, true, false, false, false), Pass);
+                assert_eq!(robot_edge(&held, mask, true, true, false, true), Consume);
+                assert_eq!(robot_edge(&held, mask, true, true, true, true), Consume);
+                assert_eq!(robot_edge(&held, mask, true, true, false, false), FirstMake);
+                assert_eq!(robot_edge(&held, mask, true, true, false, false), Consume);
+                assert_eq!(robot_edge(&held, mask, true, false, true, false), Consume);
+                assert_eq!(robot_edge(&held, mask, true, false, false, false), Pass);
+            }
+            for visible in [false, true] {
+                assert_eq!(robot_edge(&held, MENU_BIT, true, visible, false, false), FirstMake);
+                assert_eq!(robot_edge(&held, MENU_BIT, true, visible, false, false), Consume);
+                assert_eq!(robot_edge(&held, MENU_BIT, true, true, true, false), Consume);
+            }
+            assert_eq!(robot_edge(&held, 0, true, true, false, false), Pass);
+        }
+
+        #[test]
+        fn listener_reserves_only_record_and_menu_globally_until_stopped() {
+            for listening in [false, true, false] {
+                for vk in 1..=254 {
+                    assert_eq!(
+                        listener_reserves_key(vk, listening),
+                        listening && (vk == VK_F5 || vk == VK_APPS),
+                        "vk={vk:#x} listening={listening}",
+                    );
+                }
+            }
+        }
 
         #[test]
         fn hook_claims_the_first_make_repeats_and_break_of_all_five_keys() {
@@ -677,9 +788,9 @@ mod platform {
         }
 
         #[test]
-        fn late_raw_menu_make_cannot_strand_the_key_down_in_windows() {
+        fn late_raw_control_make_cannot_strand_the_key_down_in_windows() {
             let mut owned = None;
-            // The hook runs first, then Raw Input identifies this as RC003 Menu.
+            // The hook runs first, then Raw Input identifies a device-scoped control.
             assert!(!paired_control_edge(&mut owned, false, false, false));
             assert!(!paired_control_edge(&mut owned, false, true, true));
             assert!(!paired_control_edge(&mut owned, true, true, true));
@@ -708,9 +819,17 @@ mod platform {
         cancelled: Arc<AtomicBool>,
         thread: JoinHandle<()>,
     }
-    // The stop listener can outlive dictation. It only observes physical Enter
-    // when the ordinary remote guard is off, without changing application keys.
+    // Bumi can outlive dictation. Keep physical Enter as a stop and only
+    // claim matching remote edges for a visible, connected robot.
     static SHARED: Mutex<Option<Hook>> = Mutex::new(None);
+    static CLASSROOM_LISTENER: AtomicBool = AtomicBool::new(false);
+    pub(crate) fn classroom_listener(enabled: bool) {
+        if CLASSROOM_LISTENER.load(Ordering::Acquire) == enabled { return; }
+        let Ok(mut guard) = SHARED.lock() else { return };
+        if enabled && Input::ensure_hook(&mut guard).is_err() { return; }
+        CLASSROOM_LISTENER.store(enabled, Ordering::Release);
+        Input::release_unused(&mut guard);
+    }
     static ROBOT_LISTENER: AtomicBool = AtomicBool::new(false);
     pub struct Input { started: AtomicBool }
 
@@ -816,7 +935,8 @@ mod platform {
             }
         }
         fn release_unused(guard: &mut Option<Hook>) {
-            if !MENU_GUARD.load(Ordering::Acquire) && !ROBOT_LISTENER.load(Ordering::Acquire) {
+            if !MENU_GUARD.load(Ordering::Acquire) && !ROBOT_LISTENER.load(Ordering::Acquire)
+                && !CLASSROOM_LISTENER.load(Ordering::Acquire) {
                 if let Some(hook) = guard.take() {
                     hook.cancelled.store(true, Ordering::Release);
                     unsafe {
@@ -917,6 +1037,9 @@ mod platform {
             Ok(())
         }
         pub fn submit(&self) -> Result<(), String> {
+            if super::super::teacher_keys::owns_robot_keys() {
+                return Err("小布米正在接管回车键，请先隐藏桌宠。".into());
+            }
             if exclusive_keys_active() {
                 return Err("已拦截 Windows 回车键。请先在遥控器设置中取消拦截，再向当前应用发送回车。".into());
             }

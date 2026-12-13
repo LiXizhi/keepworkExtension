@@ -326,7 +326,7 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
       if (key === "bumiConnected") {
         const boxConnected = granted && status?.boxConnected === true;
         if (element.dataset.boxConnected !== String(boxConnected)) element.dataset.boxConnected = String(boxConnected);
-        if (boxConnected) label += localized(["，语音盒子已连接", ", voice box connected"]);
+        if (boxConnected) label += localized(["，感知盒子已连接", ", perception box connected"]);
       }
       describe(element, label);
     }

@@ -144,6 +144,7 @@ async fn manual_or_zero_between_steps_cancels_return_even_before_timer_starts() 
         let speak = |state| publish(&s, json!({"petSpeech":{"requestId":"A","state":state}}));
         assert!(speak("speaking").active);
         let events = s.changes.subscribe();
+        let before = *events.borrow();
         match stop {
             "manual" => {
                 s.interrupt();
@@ -157,9 +158,25 @@ async fn manual_or_zero_between_steps_cancels_return_even_before_timer_starts() 
             }
             _ => s.invalidate(),
         }
-        assert!(!return_due(&events).await);
+        assert!(!return_due(&events, before).await);
         assert!(!s.changes.borrow().active);
     }
+}
+
+#[tokio::test]
+async fn ordinary_speech_end_finishes_the_pair_but_input_or_a_new_turn_cancels_it() {
+    let s = session(50);
+    let start = publish(&s, json!({"petSpeech":{"requestId":"A","state":"speaking"}}));
+    let events = s.changes.subscribe();
+    let done = publish(&s, json!({}));
+    assert!(can_finish(start, done));
+    assert!(return_due(&events, start).await);
+    s.interrupt();
+    assert!(!return_due(&events, start).await);
+    let next = publish(&s, json!({"petSpeech":{"requestId":"B","state":"speaking"}}));
+    assert!(!can_finish(start, next));
+    assert!(!can_finish(start, Run { paused: true, ..done }));
+    assert!(!can_finish(start, Run { level: 0, ..done }));
 }
 
 #[test]

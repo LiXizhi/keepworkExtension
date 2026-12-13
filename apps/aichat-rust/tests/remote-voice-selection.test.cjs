@@ -658,20 +658,21 @@ test('selecting an unpaired Windows remote after refresh starts pairing the chos
   ]);
 });
 
-test('Windows TV and Mac Back share the same steps in the list and diagram', async () => {
+test('the list and diagram explain Windows TV clearing and Mac Back preserving drafts', async () => {
   for (const windows of [true, false]) {
     const config = { device: deviceA.id, autoStart: true, ...(windows ? { windowsKeyMode: 'focus' } : {}) };
     const view = await renderer(snapshot({ running: true, state: 'ready', config, buttons: { ready: true } }));
     assert.equal(view.get('clear-key').textContent, windows ? 'TV 键' : '返回键');
-    const steps = /有草稿先清空，空框按一次收起，收起后双按隐藏或恢复/;
+    const steps = windows ? /有文字时先清空，再按收起.*空框或只有点时直接收起/ : /取消焦点并保留草稿，再按隐藏，隐藏后按一次显示/;
     assert.match(view.get('clear-help').textContent, steps);
-    assert.match(view.get('back-help').textContent, /400 毫秒/);
+    assert.match(view.get('back-help').textContent, steps);
     assert.match(view.get('pairing-help').textContent, windows ? /启动语音输入/ : /Mac 蓝牙设置/);
     view.hotspot(windows ? 'tv' : 'back').click();
     assert.match(view.get('remote-key-desc').textContent, steps);
     assert.match(view.get('remote-key-desc').textContent, /通话时挂断/);
-    assert.match(view.get('remote-key-desc').textContent, /400 毫秒.*听写时取消/);
-    if (windows) assert.match(view.get('remote-key-desc').textContent, /菜单中返回.*收起互动后翻页/);
+    assert.match(view.get('remote-key-desc').textContent, /听写时取消/);
+    assert.doesNotMatch(view.get('remote-key-desc').textContent, /400 毫秒|双按|双击/);
+    if (windows) assert.match(view.get('remote-key-desc').textContent, /菜单中返回.*隐藏桌宠后翻页/);
     view.hotspot(windows ? 'back' : 'tv').click();
     assert.match(view.get('remote-key-desc').textContent, windows ? /Windows 无法读取.*TV 键/ : /Mac.*返回键/);
     view.hotspot('voice').click();
@@ -698,12 +699,12 @@ test('Windows interception checkbox maps saved preferences and leaves the single
   const tapHelp = view.get('voice-key-help').textContent;
   assert.match(tapHelp, /轻按聚焦/);
   assert.match(view.get('ok-help').textContent, /回车暂停、继续/);
-  assert.match(view.get('ok-help').textContent, /小布米.*先停步/);
+  assert.match(view.get('ok-help').textContent, /菜单内 OK 确认.*小布米.*可见.*菜单外 OK .*回车停步.*暂停或继续朗读/);
   view.hotspot('menu').click();
-  assert.match(view.get('remote-key-desc').textContent, /上下选择.*OK 先停再执行.*TV 返回/);
+  assert.match(view.get('remote-key-desc').textContent, /隐藏时同时显示桌宠.*上下选择.*OK 或右键确认.*TV 返回.*菜单外 OK 停步/);
   view.hotspot('right').click();
   assert.match(view.get('remote-key-desc').textContent, /WPS 放映不会翻页/);
-  assert.match(view.get('remote-key-desc').textContent, /绿色图标.*TV 收起后翻页/);
+  assert.match(view.get('remote-key-desc').textContent, /绿色图标.*TV 隐藏桌宠后翻页/);
 
   checkbox.checked = false;
   checkbox.fire('change');
@@ -711,7 +712,7 @@ test('Windows interception checkbox maps saved preferences and leaves the single
   assert.equal(checkbox.checked, false);
   assert.equal(view.get('voice-key-help').textContent, tapHelp);
   assert.doesNotMatch(view.get('ok-help').textContent, /回车暂停、继续/);
-  assert.match(view.get('remote-key-desc').textContent, /未拦截/);
+  assert.match(view.get('remote-key-desc').textContent, /方向键只控制小布米/);
   assert.equal(view.get('remote-key-desc').textContent, view.get('direction-help').textContent);
 
   checkbox.checked = true;

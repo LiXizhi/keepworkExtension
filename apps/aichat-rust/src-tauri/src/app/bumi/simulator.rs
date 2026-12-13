@@ -1,6 +1,5 @@
 use super::{local_page, simulator_menu, Control};
 use crate::app::main_window::run_on_window_thread;
-use crate::app::pet_host::broadcast_pet_appearance;
 use crate::app::state::AppCore;
 #[cfg(any(target_os = "macos", windows))]
 use crate::remote_voice::buttons::directions::{close_bumi_simulator, open_bumi_simulator};
@@ -22,7 +21,7 @@ pub(super) struct Session {
     program_step: u64,
 }
 
-pub(super) fn trusted_page(label: &str, url: &Url) -> bool {
+pub(in crate::app) fn trusted_page(label: &str, url: &Url) -> bool {
     label == LABEL && url.path() == "/bumi-classroom.html" && local_page(url)
 }
 
@@ -88,15 +87,15 @@ fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()?;
 
+    #[cfg(windows)]
+    super::super::microphone_permission_windows::install(&window);
     *control.simulator.lock().unwrap() = Some(Session {
         id,
         lifetime: sender,
         program: watch::channel(()).0,
         program_step: 0,
     });
-    if core.pet.start_bumi_simulator(id) {
-        broadcast_pet_appearance(app, &core.pet.snapshot());
-    }
+    core.pet.start_bumi_simulator(id);
     let app = app.clone();
     window.on_window_event(move |event| {
         let mut session = control.simulator.lock().unwrap();
@@ -119,9 +118,7 @@ fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
                 #[cfg(any(target_os = "macos", windows))]
                 close_bumi_simulator(&lifetime, Some(id));
                 let core = app.state::<Arc<AppCore>>();
-                if core.pet.stop_bumi_simulator(Some(id)) {
-                    broadcast_pet_appearance(&app, &core.pet.snapshot());
-                }
+                core.pet.stop_bumi_simulator(id);
             }
             _ => {}
         }
@@ -201,7 +198,7 @@ pub(in crate::app) async fn bumi_simulator_program(
     {
         use super::bluetooth::RemoteWrite;
         use crate::remote_voice::buttons::directions::Motion;
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         super::super::membership::require(window.app_handle())?;
         // Subscribe before checking focus so a concurrent blur revokes the step.
@@ -241,25 +238,22 @@ pub(in crate::app) async fn bumi_simulator_program(
             ProgramMotion::TurnLeft => Motion::TurnLeft,
             ProgramMotion::TurnRight => Motion::TurnRight,
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let clock = super::classroom::PulseClock::for_program();
+        let movement = async {
+            while let Some((axis, refreshing)) = clock.next_program_frame().await? {
+                let write = bluetooth.write_remote_motion(
+                    window.app_handle(), &link.window, &link, step, direction, axis, refreshing,
+                ).await?;
+                if let RemoteWrite::Blocked(reason) = write {
+                    return Err(reason.into());
+                }
+            }
+            Ok(())
+        };
         let result = tokio::select! {
             biased;
             _ = cancelled.changed() => Err("积木已停止。".into()),
-            result = tokio::time::timeout_at(deadline, bluetooth.write_remote_motion(
-                window.app_handle(), &link.window, &link, step, direction,
-                super::Command::REMOTE_AXIS_MAX, false,
-            )) => result.unwrap_or_else(|_| Err("真机移动写入超时。".into())),
-        };
-        let result = match result {
-            Ok(RemoteWrite::Blocked(reason)) => return Err(reason.into()),
-            Ok(RemoteWrite::Sent) => {
-                tokio::select! {
-                    biased;
-                    _ = cancelled.changed() => Err("积木已停止。".into()),
-                    _ = tokio::time::sleep_until(deadline) => Ok(()),
-                }
-            }
-            Err(error) => Err(error),
+            result = clock.run(movement) => result,
         };
         let stopped = bluetooth
             .stop_remote_with_monitor(&link.window, step, Some(window.app_handle()))
@@ -297,8 +291,11 @@ pub(in crate::app) async fn bumi_simulator_twin(
     #[cfg(any(target_os = "macos", windows))]
     {
         let control = window.state::<Arc<Control>>();
-        let source = control.twin.lock().unwrap();
-        super::twin::snapshot(source.as_ref())
+        let mut snapshot = super::twin::snapshot(control.twin.lock().unwrap().as_ref())?;
+        // Voice connectivity and direction capture are independent. Do not scan
+        // for devices, start a listener or expose the device list on this poll.
+        snapshot.remote_phase = Some(window.state::<Arc<AppCore>>().remote_voice.toolbar_phase());
+        Ok(snapshot)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     Err(super::UNSUPPORTED.into())
@@ -308,6 +305,8 @@ pub(in crate::app) async fn bumi_simulator_twin(
 #[serde(rename_all = "camelCase")]
 pub(in crate::app) struct TwinSnapshot {
     pub(super) connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) remote_phase: Option<&'static str>,
     pub(super) device_name: Option<String>,
     pub(super) battery: Option<u8>,
     pub(super) status: Option<i8>,

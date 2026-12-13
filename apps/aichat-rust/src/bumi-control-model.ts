@@ -53,7 +53,7 @@ export function supportsAutomaticRemote(snapshot: Snapshot) {
 }
 export function remoteGaitHint(snapshot: Snapshot, automatic?: boolean) {
   if (automatic) {
-    return "等机器人站稳后，选择步态。待机器人确认后即可用方向键移动。";
+    return "起身后默认进入普通行走模式。待机器人确认后即可用方向键移动。";
   }
   return snapshot.remoteVoiceContinue === true
     ? "移动前，请等机器人站稳后说“进入行走模式”或“进入全身行走模式”。"

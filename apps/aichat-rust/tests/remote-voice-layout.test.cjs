@@ -139,7 +139,13 @@ test('Windows TV and Mac Back fit the settings list and key guide without clippi
     await page.locator('#status[data-state="ready"]').waitFor();
     await page.locator('[data-key="' + (windows ? 'tv' : 'back') + '"]').click();
     assert.equal(await page.locator('#clear-key').innerText(), windows ? 'TV 键' : '返回键');
-    assert.match(await page.locator('#remote-key-desc').innerText(), /空框按一次收起/);
+    assert.match(await page.locator('#remote-key-desc').innerText(), windows
+      ? /有文字时先清空，再按收起.*空框或只有点时直接收起/ : /取消焦点并保留草稿，再按隐藏，隐藏后按一次显示/);
+    assert.ok(await page.locator('#remote-key-card').evaluate(el => el.scrollHeight <= el.clientHeight));
+    const help = await page.locator('#platform-help').textContent();
+    assert.equal(help.includes('全局拦截 F5 和菜单键（含电脑键盘）'), windows);
+    await page.locator('[data-key="menu"]').click();
+    assert.equal((await page.locator('#remote-key-desc').innerText()).includes('不弹出系统右键菜单'), windows);
     assert.ok(await page.locator('#remote-key-card').evaluate(el => el.scrollHeight <= el.clientHeight));
     assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight));
   }

@@ -44,6 +44,8 @@ export function bindClassroomBlocks(host: {
   const stop = document.querySelector<HTMLButtonElement>("#blocks-stop")!;
   const status = document.getElementById("blocks-status")!;
   const device = document.getElementById("blocks-device")!;
+  const safetyToast = document.getElementById("blocks-safety-toast")!;
+  let safetyTimer: number | undefined;
   let program: Block[] = [];
   let running: AbortController | undefined;
   let active = -1;
@@ -237,6 +239,15 @@ export function bindClassroomBlocks(host: {
   });
   window.addEventListener("blur", clearDrag);
 
+  function targetChanged() {
+    const linked = target.value === "twin";
+    document.documentElement.toggleAttribute("data-twin-mode", linked);
+    window.clearTimeout(safetyTimer);
+    safetyToast.hidden = !linked;
+    if (linked) safetyTimer = window.setTimeout(() => { safetyToast.hidden = true; }, 7000);
+    render();
+  }
+
   function cancel(message = "积木已停止。") {
     if (!running || running.signal.aborted) return;
     cancelMessage = message;
@@ -273,18 +284,31 @@ export function bindClassroomBlocks(host: {
     stop.focus();
     try {
       await host.prepare();
+      let needsPause = false;
       for (let pass = 0; pass < times && !signal.aborted; pass++) {
         for (const [index, block] of program.entries()) {
           if (signal.aborted) break;
+          // Leave a neutral interval between physical moves, including across
+          // repeat boundaries. A wait block already provides that interval.
+          if (needsPause && block !== "wait") {
+            active = -1;
+            render();
+            status.textContent = "真机动作间隔…";
+            await delay(signal);
+            if (signal.aborted) break;
+          }
+          status.textContent = `正在运行 · 第 ${pass + 1}/${times} 轮 · ${blocks[block]}`;
           active = index;
           render();
           sequence.children[index]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
           if (block === "wait") {
             await delay(signal);
+            needsPause = false;
           } else if (runEpoch !== undefined) {
             physicalStep = host.nextStep();
             await host.physical(physicalStep, block, runEpoch);
             physicalStep = undefined;
+            needsPause = true;
           } else {
             host.virtual(block);
             await delay(signal);
@@ -319,7 +343,7 @@ export function bindClassroomBlocks(host: {
   close.addEventListener("click", () => toggle(false));
   stop.addEventListener("click", () => cancel());
   repeat.addEventListener("input", save);
-  target.addEventListener("change", render);
+  target.addEventListener("change", targetChanged);
   panel.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       event.stopPropagation();
@@ -329,7 +353,7 @@ export function bindClassroomBlocks(host: {
     }
     if (event.code === "KeyB") event.stopPropagation();
   });
-  device.textContent = "真机未连接";
+  device.textContent = "正在读取真机状态…";
   render();
 
   return {
@@ -338,14 +362,20 @@ export function bindClassroomBlocks(host: {
     get isOpen() { return !panel.hidden; },
     get running() { return Boolean(running); },
     get virtualRun() { return Boolean(running) && runEpoch === undefined; },
-    connection(epoch?: number, name?: string | null) {
-      const label = epoch === undefined ? "真机未连接" : "真机已连接 · " + (name || "Bumi");
+    connection(epoch?: number, name?: string | null, connected: boolean | null = epoch !== undefined) {
+      const label = connected === null ? "真机状态暂不可用" : !connected ? "真机未连接"
+        : "真机已连接 · " + (name || "Bumi") + (epoch === undefined ? " · 暂不支持积木联动" : "");
       if (epoch === connection && device.textContent === label) return;
+      const changedDevice = epoch !== connection;
       connection = epoch;
       if (runEpoch !== undefined && epoch !== runEpoch) cancel("真机已断开或切换，积木已停止。");
       twin.disabled = epoch === undefined;
       device.textContent = label;
-      render();
+      device.title = label;
+      if (target.value === "twin" && (twin.disabled || changedDevice)) {
+        target.value = "virtual";
+        targetChanged();
+      } else render();
     },
   };
 }

@@ -5,9 +5,12 @@ export interface TeacherKeys {
   capturing?: boolean;
   robot: boolean;
   canDrive: boolean;
+  robotStatus?: number | null;
+  gaitConfirmed?: boolean;
   warning: boolean;
   direction?: "up" | "down" | "left" | "right";
   menuIndex: number | null;
+  quickMenu?: boolean;
   teachActions?: string[];
 }
 
@@ -25,6 +28,28 @@ interface Lesson {
   permission?: unknown;
 }
 
+function gaitLabel(keys: TeacherKeys) {
+  if (keys.warning) return "核对停步";
+  switch (keys.robotStatus) {
+    case 0: return "未起身";
+    case 1: return "已起身";
+    case 2: return keys.gaitConfirmed ? "行走" : "行走未就绪";
+    case 3: return keys.gaitConfirmed ? "全身行走" : "全身行走未就绪";
+    case 26: return "保护中";
+    case 30: return "失能";
+    default: return "状态未知";
+  }
+}
+
+const lessonActions = ["讲解这页内容", "大家安静"];
+const explainPage = "请立即使用截屏工具查看老师当前展示的屏幕，重点看正在放映的课件。结合本次对话中的教案和学生年级，直接面向同学们讲解这一页。先点明重点，再结合画面举一个简短易懂的例子，最后用一句话总结。不要朗读操作步骤、桌面通知或无关的个人信息。没有教案时只依据本页内容讲解。如果看不到课件，请直接告诉老师，不要猜测。";
+const quietLines = [
+  "同学们，请先停下讨论，眼睛看向老师，我们继续上课。",
+  "谢谢大家的分享。现在请安静下来，听听接下来的重点。",
+  "同学们，请把声音收一收，抬头看屏幕。",
+  "请大家先把手里的事情放一放，安静地听老师讲。",
+  "小耳朵准备好了吗？请大家安静下来，我们一起听。",
+];
 const prompts = {
   "teacher-explain": "讲解这页",
   "teacher-question": "看当前屏幕，向学生提一个问题，说完等我继续。",
@@ -37,11 +62,12 @@ const button = (id: string) => element(id) as HTMLButtonElement;
 export function installPetClassroom(api: DesktopPetBridge, host: {
   state(): Lesson;
   editing(): boolean;
-  canSubmit(): boolean;
+  canSubmit(shortcut?: boolean): boolean;
   playback(): "playing" | "paused" | undefined;
   togglePlayback(): boolean;
-  submit(prompt: string): Promise<boolean>;
+  submit(prompt: string, ticket?: number): Promise<boolean>;
   onError(message: string): void;
+  positionLayers(): void;
 }) {
   const draft = element("draft") as HTMLTextAreaElement;
   const tools = element("teacher-tools");
@@ -51,6 +77,37 @@ export function installPetClassroom(api: DesktopPetBridge, host: {
   let pending = false;
   let lastEdit = "";
   let lastMenu = "";
+  let lastQuiet = -1;
+  let lastTicket = 0;
+  const feedback = element("teacher-feedback");
+  let timer = 0;
+  function clearFeedback() {
+    window.clearTimeout(timer);
+    feedback.hidden = true;
+    feedback.textContent = "";
+  }
+  function showFeedback(message: string) {
+    clearFeedback();
+    if (protectedView() || document.hidden) return;
+    feedback.textContent = message.slice(0, 100);
+    feedback.hidden = false;
+    host.positionLayers();
+    timer = window.setTimeout(() => { clearFeedback(); host.positionLayers(); }, 3600);
+  }
+  window.addEventListener("aichat:pet-hidden", clearFeedback);
+  window.addEventListener("aichat:menu-feedback", event => {
+    const d = (event as CustomEvent).detail;
+    if (!d || !Number.isSafeInteger(d.ticket) || d.ticket < lastTicket ||
+        typeof d.text !== "string" || !host.state().teacherKeys?.robot) return;
+    lastTicket = d.ticket;
+    showFeedback(d.text);
+  });
+  function quietPrompt() {
+    const count = quietLines.length;
+    lastQuiet = lastQuiet < 0 ? Math.floor(Math.random() * count) :
+      (lastQuiet + 1 + Math.floor(Math.random() * (count - 1))) % count;
+    return "请直接对全班同学说下面这句话。只回复原句，不加引号、解释或其他内容，不使用工具。\\n" + quietLines[lastQuiet];
+  }
   const protectedView = () => !!host.state().permission || !!host.state().exitPrompt;
 
   // An edit report never opens a session. In particular, a late draft echo
@@ -72,6 +129,42 @@ export function installPetClassroom(api: DesktopPetBridge, host: {
   draft.addEventListener("compositionstart", () => { composing = true; render(); });
   draft.addEventListener("compositionend", () => { composing = false; render(); });
   draft.addEventListener("input", render);
+
+  function shortcutBlock() {
+    const s = host.state();
+    if (!s.ready || !s.context) return "请先在 AIChat 中连接服务";
+    if (s.draft || draft.value || s.richDraft || composing) return "请先处理输入框里的草稿";
+    if (s.dictating || s.busy || pending || !host.canSubmit(true)) return "请等当前对话结束";
+    return "";
+  }
+
+  window.addEventListener("aichat:lesson-shortcut", async event => {
+    const d = (event as CustomEvent).detail;
+    const s = host.state();
+    if (!s.teacherKeys?.quickMenu || !d || d.context !== s.context ||
+        !Number.isSafeInteger(d.ticket) || d.ticket <= lastTicket || (d.index !== 0 && d.index !== 1)) return;
+    lastTicket = d.ticket;
+    if (protectedView()) return;
+    const issue = shortcutBlock();
+    if (issue) { showFeedback(issue); return; }
+    pending = true;
+    try {
+      showFeedback(d.index === 0 ? "正在请求讲解这页内容…" : "正在发送课堂提醒…");
+      const sent = await host.submit(d.index === 0 ? explainPage : quietPrompt(), d.ticket);
+      if (lastTicket === d.ticket && d.context === host.state().context) {
+        if (sent) clearFeedback();
+        else showFeedback("发送未确认，请检查 AIChat 会话和草稿。");
+      }
+    } catch (error) {
+      if (d.context === host.state().context) {
+        host.onError(String(error));
+        showFeedback("无法发送课堂请求，请检查 AIChat 连接。");
+      }
+    } finally {
+      pending = false;
+      render();
+    }
+  });
 
   function canSubmit() {
     const s = host.state();
@@ -133,22 +226,36 @@ export function installPetClassroom(api: DesktopPetBridge, host: {
     else interaction();
     const visible = keys?.robot && !protectedView();
     const selection = keys?.menuIndex ?? -1;
-    const selecting = !!(visible && keys?.active) && Number.isSafeInteger(selection) && selection >= 0;
+    const liveStatus = keys?.robotStatus !== undefined;
+    const quick = !!keys?.quickMenu;
+    const selecting = (quick ? !protectedView() : !!(visible && (liveStatus || keys?.active))) &&
+      Number.isSafeInteger(selection) && selection >= 0;
     const editing = composing || host.editing();
-    element("teacher-tv").hidden = !keys?.capturing || !keys.active || editing || selecting || protectedView();
-    badge.hidden = !visible || (!keys?.warning && (editing || !keys?.active || !(keys.canDrive || selecting)));
+    if (selecting || protectedView()) clearFeedback();
+    badge.hidden = !visible || (!liveStatus && !keys?.warning && (editing || !keys?.active || !(keys.canDrive || selecting)));
     if (!badge.hidden && keys) {
-      const anchor = element(element("panel").hidden || selecting ? "pet" : "teacher-drive-slot");
+      const label = element("teacher-gait");
+      label.hidden = !liveStatus;
+      label.textContent = liveStatus ? gaitLabel(keys) : "";
+      badge.dataset.gait = String(liveStatus);
+      badge.dataset.ready = String(!!keys.gaitConfirmed);
+      const anchor = element(liveStatus || element("panel").hidden || selecting ? "pet" : "teacher-drive-slot");
       if (badge.parentElement !== anchor) anchor.appendChild(badge);
       badge.dataset.warning = String(keys.warning);
       badge.dataset.direction = keys.direction || "";
       badge.title = keys.warning ? "停止状态未确认，请现场核对小布米" : selecting ? "正在选择小布米动作"
-        : "方向键控制小布米 · 菜单选动作 · OK 停步 · TV 收起互动";
+        : liveStatus ? "小布米 · " + label.textContent + (keys.canDrive ? " · 方向键移动" : "") + " · 菜单选动作 · OK 停步并暂停或继续朗读"
+        : "方向键控制小布米 · 菜单选动作 · OK 停步并暂停或继续朗读";
       badge.setAttribute("aria-label", badge.title);
     }
     menu.hidden = !selecting;
     if (!selecting) return;
-    const actions = ["跳舞", "挥手", "握手", "欢呼", ...(keys?.teachActions || [])];
+    const robotActions = keys?.robot ? ["挥手", "握手", "欢呼", ...(keys.teachActions || []), "跳舞"] : [];
+    const actions = quick ? [...lessonActions, ...robotActions] : robotActions;
+    element("teacher-menu-title").textContent = quick ? (keys?.robot ? "课堂与小布米" : "课堂快捷菜单") : "小布米动作";
+    const hint = element("teacher-menu-hint");
+    const issue = quick && selection < lessonActions.length ? shortcutBlock() : "";
+    hint.textContent = issue || (quick ? "↑↓ 选择　OK 确认　菜单返回" : "动作请到动作库执行　OK 停步");
     if (selection >= actions.length) { menu.hidden = true; return; }
     const signature = JSON.stringify([selection, actions]);
     if (lastMenu === signature) return;

@@ -10,14 +10,41 @@ const browserOptions = { skip: process.env.KEEPWORK_CLASSROOM_BROWSER_TESTS !== 
 
 async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}) {
   const { chromium } = require("playwright-core");
+  const useD3D = process.platform === "win32" && process.env.KEEPWORK_CLASSROOM_D3D11 === "1";
   const browser = await chromium.launch({
     channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || "chrome",
-    args: ["--enable-webgl", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+    args: ["--enable-webgl", "--use-gl=angle",
+      ...(useD3D ? ["--use-angle=d3d11"] : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]),
       "--autoplay-policy=no-user-gesture-required",
       ...(fakeCamera ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] : [])],
   });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1040, height: 700 }, hasTouch });
+  // The gait checks measure displacement per frame. On 120/144 Hz panels a
+  // 0.32 m/s reverse step travels <3 mm per frame. Sample at most 60 Hz on
+  // the hardware path, using browser timestamps and real rendered frames.
+  if (useD3D) await page.addInitScript(() => {
+    if (window === top) return;
+    const request = window.requestAnimationFrame.bind(window);
+    const callbacks = new Map();
+    let next = 0, last = -Infinity, queued = false;
+    function tick(now) {
+      if (now - last < 16) { request(tick); return; }
+      last = now;
+      queued = false;
+      for (const id of [...callbacks.keys()]) {
+        const fn = callbacks.get(id);
+        callbacks.delete(id);
+        fn?.(now);
+      }
+    }
+    window.requestAnimationFrame = fn => {
+      if (!queued) { queued = true; request(tick); }
+      callbacks.set(++next, fn);
+      return next;
+    };
+    window.cancelAnimationFrame = id => callbacks.delete(id);
+  });
   if (fakeCamera) await page.context().grantPermissions(["camera"], { origin });
   const errors = [];
   page.on("pageerror", error => errors.push(error.stack || error.message));
@@ -47,6 +74,7 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
           if (window.twinUnavailable) throw new Error("command unavailable");
           return window.twinSnapshot ?? { connected: false, deviceName: null, battery: null, status: null };
         }
+        if (command === "bumi_simulator_program" && window.programStep) return window.programStep(args);
         if (command === "bumi_remote_input" && window.openRemote) {
           if (args.enabled) return window.openRemote();
           return;
@@ -162,10 +190,19 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
   return { page, errors, openClassroom };
 }
 
-test("classroom blocks snap into one aligned stack and reorder by pointer", browserOptions, async t => {
-  const { page } = await prepareClassroom(t);
-  await page.goto(origin + "/bumi-classroom.html");
+async function openBlockEditor(page, frame) {
   await page.locator("#blocks-open").click();
+  // Let Chrome commit the narrower WebGL surface before sending pointer
+  // events to the palette in the area previously occupied by the iframe.
+  const width = await page.locator("iframe").evaluate(el => el.clientWidth);
+  await frame.waitForFunction(expected => window.innerWidth === expected, width);
+  await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+test("classroom blocks snap into one aligned stack and reorder by pointer", browserOptions, async t => {
+  const { page, openClassroom } = await prepareClassroom(t);
+  const frame = await openClassroom("/bumi-classroom.html");
+  await openBlockEditor(page, frame);
   const canvas = await page.locator(".blocks-script").boundingBox();
   const rows = page.locator("#blocks-sequence li");
   const order = () => rows.evaluateAll(items => items.map(row => row.dataset.block));
@@ -208,12 +245,72 @@ test("classroom blocks snap into one aligned stack and reorder by pointer", brow
   assert.equal(await repeat.inputValue(), "2");
 });
 
+test("linked classroom blocks warn on entry and separate both forward/backward passes", browserOptions, async t => {
+  const { page, openClassroom, errors } = await prepareClassroom(t);
+  await page.addInitScript(() => {
+    if (window !== top) return;
+    document.addEventListener("DOMContentLoaded", () => { document.documentElement.dataset.programSupported = "true"; });
+    window.twinSnapshot = { connected: true, deviceName: "Bumi A", status: 2,
+      commandPose: { epoch: 17, x: 0, z: 0, yaw: 0, moving: false } };
+    window.moves = [];
+    window.programStep = args => { window.moves.push({ ...args, at: performance.now() }); };
+  });
+  const frame = await openClassroom("/bumi-classroom.html");
+  await openBlockEditor(page, frame);
+  const target = page.locator("#blocks-target");
+  const warning = page.locator("#blocks-safety-toast");
+  const border = () => page.evaluate(() => {
+    const style = getComputedStyle(document.documentElement, "::after");
+    return [style.position, style.inset, style.border, style.pointerEvents];
+  });
+  const original = await border();
+  assert.equal(await target.inputValue(), "virtual");
+  for (const block of ["forward", "backward"]) await page.locator(`#blocks-palette [data-block=${block}]`).click();
+  await page.locator("#blocks-repeat").fill("2");
+  assert.deepEqual(await page.locator("#blocks-sequence li").evaluateAll(rows => rows.map(r => r.dataset.block)),
+    ["forward", "backward"]);
+  assert.equal(await page.locator("#blocks-repeat").inputValue(), "2");
+  await target.selectOption("twin");
+  assert.equal(await warning.isVisible(), true);
+  assert.match(await warning.textContent(), /成人监督.*机器人周围是否空旷/);
+  assert.deepEqual(await border(), ["fixed", "0px", "5px solid rgb(227, 34, 48)", "none"]);
+  assert.deepEqual(await page.evaluate(() => window.moves), []);
+  await page.locator("#blocks-run").click();
+  await page.locator("#blocks-status").filter({ hasText: "运行完成" }).waitFor();
+  const moves = await page.evaluate(() => window.moves);
+  assert.deepEqual(moves.map(m => m.motion), ["forward", "backward", "forward", "backward"]);
+  assert.ok(moves.every((m, i) => m.epoch === 17 && (!i ||
+    (m.step > moves[i - 1].step && m.at - moves[i - 1].at >= 390))));
+  await warning.waitFor({ state: "hidden", timeout: 10000 });
+  assert.equal((await border())[0], "fixed");
+  await target.selectOption("virtual");
+  assert.deepEqual(await border(), original);
+  await target.selectOption("twin");
+  assert.equal(await warning.isVisible(), true);
+  await page.locator("#blocks-run").click();
+  await page.locator("#blocks-status").filter({ hasText: "真机动作间隔" }).waitFor();
+  await page.locator("#blocks-stop").click();
+  await page.locator("#blocks-status").filter({ hasText: "积木已停止" }).waitFor();
+  assert.equal(await page.evaluate(() => window.moves.length), 5);
+  await page.evaluate(() => { window.twinSnapshot.commandPose.epoch++; });
+  await page.waitForFunction(() => document.querySelector("#blocks-target").value === "virtual");
+  assert.deepEqual(await border(), original);
+  assert.equal(await warning.isVisible(), false);
+  await target.selectOption("twin");
+  await page.evaluate(() => { window.twinSnapshot = { connected: false }; });
+  await page.waitForFunction(() => document.querySelector("#blocks-target").value === "virtual");
+  assert.deepEqual(await border(), original);
+  assert.equal(await warning.isVisible(), false);
+  assert.deepEqual(errors, []);
+});
+
 test("classroom viewport stays stable while the Xiaomi remote retries", browserOptions, async t => {
   const { page, openClassroom } = await prepareClassroom(t);
   await page.setViewportSize({ width: 640, height: 520 });
   await page.addInitScript(() => {
     if (window !== top) return;
     let attempts = 0;
+    window.twinSnapshot = { connected: true, deviceName: "Bumi A", remotePhase: "connected", battery: 77, status: 2 };
     window.openRemote = () => {
       if (++attempts <= 2) throw new Error("Remote unavailable. Turn on the paired remote and try again.");
       return new Promise(resolve => { window.connectRemote = () => resolve("RC003"); });
@@ -224,20 +321,178 @@ test("classroom viewport stays stable while the Xiaomi remote retries", browserO
       window.waitingChanges = [];
       const observer = new MutationObserver(() => window.waitingChanges.push(status.textContent));
       const start = new MutationObserver(() => {
-        if (!status.textContent.includes("Remote unavailable")) return;
+        if (!status.title.includes("Remote unavailable") || !status.textContent.includes("正在恢复按键控制")) return;
         start.disconnect();
         window.waitingHeight = document.querySelector("iframe").clientHeight;
         observer.observe(status, { childList: true });
       });
-      start.observe(status, { childList: true });
+      start.observe(status, { childList: true, attributes: true, attributeFilter: ["title"] });
     });
   });
   await openClassroom("/bumi-classroom.html");
   await page.waitForFunction(() => typeof window.connectRemote === "function");
+  const label = await page.locator("#simulator-status").textContent();
+  assert.match(label, /Bumi 已连接.*遥控器已连接.*恢复按键控制/);
+  assert.doesNotMatch(label, /Remote unavailable|未连接|等待小米/);
+  assert.match(await page.locator("#blocks-device").textContent(), /真机已连接.*暂不支持积木联动/);
+  assert.equal(await page.locator('#blocks-target option[value="twin"]').evaluate(option => option.disabled), true);
   assert.deepEqual(await page.evaluate(() => window.waitingChanges), []);
   assert.equal(await page.locator("iframe").evaluate(frame => frame.clientHeight), await page.evaluate(() => window.waitingHeight));
   await page.evaluate(() => window.connectRemote());
-  await page.waitForFunction(() => document.querySelector("#simulator-status").textContent.startsWith("RC003"));
+  await page.waitForFunction(() => document.querySelector("#simulator-status").textContent.includes("遥控器已就绪"));
+});
+
+test("sandbox switches in place, preserves poses and objects, and isolates classroom-only commands", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t, { hasTouch: true });
+  const frame = await openClassroom("/bumi-classroom.html");
+  const select = page.locator("#scene-select");
+  const reset = page.locator("#scene-reset");
+  const scene = async name => {
+    await select.selectOption(name);
+    await frame.waitForFunction(name => window.classroom.scene.name === name, name);
+    await page.waitForFunction(() => !document.querySelector("#scene-reset").disabled);
+  };
+  const pose = () => frame.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    const robot = window.classroom.scene.getObjectByName("bumi");
+    return [robot.position.x, robot.position.z, robot.rotation.y];
+  });
+  const items = () => frame.evaluate(() => window.classroom.scene.getObjectByName("sandbox-items")
+    .children.map(item => ({ ...item.userData, x: item.position.x, z: item.position.z })));
+  assert.equal(await select.inputValue(), "classroom");
+  const original = await pose();
+  await scene("sandbox");
+  const start = await pose();
+  assert.deepEqual(start.slice(0, 2), [0, 2.5]);
+  assert.equal(await frame.locator("#classroom-calibrate").isVisible(), false);
+  assert.equal(await page.locator("#cloud-layouts").isVisible(), false);
+  assert.equal(await page.locator("#sync-baseline").isVisible(), false);
+  assert.deepEqual((await items()).map(i => i.key), ["red", "blue", "green", "duck"]);
+  await frame.locator("[data-rc-dir=up]").click();
+  await frame.locator("body").press("b");
+  assert.equal(await page.evaluate(() => window.classroomCalls.includes("bumi_simulator_screenshot")), false);
+  assert.equal(await frame.locator("#classroom-calibration").isVisible(), false);
+  await frame.locator('[data-item="boy"]').click();
+  await frame.locator('[data-item="girl"]').tap();
+  assert.equal((await items()).length, 6);
+  await frame.locator("[data-remove]").click();
+  assert.equal((await items()).length, 5);
+  const before = await items();
+  assert.ok(before.every(i => i.id && i.kind && i.color && i.size.every(n => n > 0)));
+  for (const cam of ["follow", "first-person", "overview"]) {
+    await frame.locator('[data-sim-cam="' + cam + '"]').click();
+    assert.equal(await frame.locator('[data-sim-cam="' + cam + '"]').getAttribute("aria-pressed"), "true");
+  }
+  await frame.locator("body").press("w", { delay: 450 });
+  await frame.waitForFunction(() => window.classroom.scene.getObjectByName("bumi").position.z < 2.49);
+  await scene("classroom");
+  assert.deepEqual(await pose(), original);
+  assert.equal(await page.locator("#cloud-layouts").isVisible(), true);
+  await scene("sandbox");
+  assert.ok((await pose())[1] < start[1]);
+  assert.deepEqual(await items(), before);
+  await reset.click();
+  await page.locator("#scene-reset:enabled").waitFor();
+  await frame.waitForFunction(() => window.classroom.scene.getObjectByName("bumi").position.z === 2.5);
+  assert.deepEqual(await items(), before);
+  await openBlockEditor(page, frame);
+  await page.locator("#blocks-palette [data-block=forward]").click();
+  await page.locator("#blocks-sequence li").waitFor();
+  await page.locator("#blocks-repeat").fill("5");
+  await page.bringToFront();
+  await page.locator("#blocks-run").click();
+  await page.locator("#blocks-status").filter({ hasText: "正在运行" }).waitFor();
+  await scene("classroom");
+  assert.match(await page.locator("#blocks-status").textContent(), /积木已停止/);
+  assert.equal(await page.locator("#blocks-sequence li").count(), 1);
+  await scene("sandbox");
+  await frame.locator("[data-clear]").click();
+  assert.equal((await items()).length, 0);
+  await page.setViewportSize({ width: 450, height: 440 });
+  for (const locator of [select, reset, frame.locator(".sandbox-tray"), frame.locator('[data-item="girl"]'), frame.locator(".sim-canvas")]) {
+    const box = await locator.boundingBox();
+    assert.ok(box && box.width > 0 && box.height > 0 && box.x >= 0 && box.x + box.width <= 451);
+    assert.ok(box.y >= 0 && box.y + box.height <= 441, "the stage and tray must be visible above the block editor");
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("a live twin only advances the active scene and reset consumes no past movement", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t);
+  const frame = await openClassroom("/bumi-classroom.html");
+  const readZ = () => frame.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    return window.classroom.scene.getObjectByName("bumi").position.z;
+  });
+  const sample = async (z, battery) => {
+    await page.evaluate(({ z, battery }) => {
+      window.twinSnapshot = { connected: true, battery, status: 2, deviceName: "Bumi",
+        commandPose: { epoch: 12, x: 0, z, yaw: Math.PI, moving: false } };
+    }, { z, battery });
+    await frame.locator("#bumi-twin-status").filter({ hasText: battery + "%" }).waitFor();
+  };
+  const switchTo = async name => {
+    await page.locator("#scene-select").selectOption(name);
+    await frame.waitForFunction(name => window.classroom.scene.name === name, name);
+    await page.locator("#scene-reset:enabled").waitFor();
+  };
+  await sample(1, 92);
+  const initial = await readZ();
+  await sample(0.8, 91);
+  assert.ok(Math.abs(await readZ() - initial + 0.2) < 1e-6);
+  await switchTo("sandbox");
+  assert.equal(await readZ(), 2.5);
+  await sample(0.6, 90);
+  assert.ok(Math.abs(await readZ() - 2.3) < 1e-6);
+  await page.locator("#scene-reset").click();
+  await frame.waitForFunction(() => window.classroom.scene.getObjectByName("bumi").position.z === 2.5);
+  await sample(0.6, 89);
+  assert.equal(await readZ(), 2.5);
+  await switchTo("classroom");
+  await sample(0.6, 88);
+  assert.ok(Math.abs(await readZ() - initial + 0.2) < 1e-6);
+  assert.equal(await page.evaluate(() => window.classroomCalls.includes("bumi_simulator_program")), false);
+  assert.deepEqual(errors, []);
+});
+
+test("sandbox palette and items support real mouse and touch drag, collision rejection and deletion", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t, { hasTouch: true });
+  const frame = await openClassroom("/bumi-classroom.html");
+  await page.locator("#scene-select").selectOption("sandbox");
+  await frame.locator("[data-clear]").click();
+  const cdp = await page.context().newCDPSession(page);
+  const ground = async (x, z, height = 0) => {
+    const rect = await frame.locator(".sim-canvas").boundingBox();
+    const p = await frame.evaluate(([x, y, z]) => new THREE.Vector3(x, y, z).project(window.classroom.camera).toArray(), [x, height, z]);
+    return { x: rect.x + (1 + p[0]) * rect.width / 2, y: rect.y + (1 - p[1]) * rect.height / 2 };
+  };
+  const positions = () => frame.evaluate(() => window.classroom.scene.getObjectByName("sandbox-items")
+    .children.map(o => [o.position.x, o.position.z]));
+  const from = await frame.locator('[data-item="yellow"]').boundingBox();
+  const drag = async (a, b) => {
+    await page.mouse.move(a.x, a.y);
+    await page.mouse.down();
+    await page.mouse.move(b.x, b.y, { steps: 5 });
+    await page.mouse.up();
+  };
+  await drag({ x: from.x + 10, y: from.y + 12 }, await ground(-1, 0));
+  const [first] = await positions();
+  assert.ok(first && Math.abs(first[0] + 1) < 0.04 && Math.abs(first[1]) < 0.04);
+  await drag({ x: from.x + 10, y: from.y + 12 }, await ground(-1, 0));
+  await drag({ x: from.x + 10, y: from.y + 12 }, await ground(0, 2.5));
+  assert.deepEqual(await positions(), [first]);
+  const touch = (type, p) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: p ? [p] : [] });
+  await touch("touchStart", await ground(first[0], first[1], 0.17));
+  await touch("touchMove", await ground(1, 0, 0.17));
+  await touch("touchEnd");
+  assert.ok((await positions())[0][0] > 0.9);
+  await frame.locator("[data-remove]").click();
+  assert.deepEqual(await positions(), []);
+  await drag({ x: from.x + 12, y: from.y + 12 }, await ground(0, 2));
+  await frame.locator("body").press("w", { delay: 1300 });
+  const z = await frame.evaluate(() => window.classroom.scene.getObjectByName("bumi").position.z);
+  assert.ok(z > 2.29 && z < 2.49, "the ball must block forward motion");
+  assert.deepEqual(errors, []);
 });
 
 function readClassroomScene(frame) {
@@ -1492,7 +1747,11 @@ test("virtual classroom animates Bumi and updates its TV, configuration and furn
   assertGroundedSteps(side, "side step", false);
 
   const turn = await recordWalk({ button: "right", duration: 1250 });
-  assert.ok(turn.at(-1).yaw < turn[0].yaw - 0.25);
+  // A tap commands 80/127 rad/s for 250 ms. The 130 ms rise and 90 ms
+  // brake subtract and add half their durations to the integrated turn.
+  const tapYaw = (80 / 127) * (0.25 - 0.13 / 2 + 0.09 / 2);
+  assert.ok(Math.abs(turn[0].yaw - turn.at(-1).yaw - tapYaw) < 0.005,
+    "a single right tap must match the RC003 angular speed and acceleration profile");
   closeTo(turn.at(-1).x, turn[0].x);
   closeTo(turn.at(-1).z, turn[0].z);
   assert.ok(turn.some(frame => frame.feet.some((foot, i) => foot[1] - turn[0].feet[i][1] > 0.012)),
@@ -1637,7 +1896,13 @@ test("virtual classroom animates Bumi and updates its TV, configuration and furn
   const target = await frame.evaluate(() => {
     const { camera, canvas } = window.classroom;
     camera.updateMatrixWorld();
-    const point = new THREE.Vector3(0, 0, 0.48).project(camera);
+    // The robot stopped at the chair. Aim past its silhouette so the
+    // pointer goes to floor navigation, not the body drag handler.
+    const point = new THREE.Vector3(0, 0, -0.4).project(camera);
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(point, camera);
+    if (ray.intersectObject(window.classroom.scene.getObjectByName("bumi"), true)
+      .some(hit => hit.object.isMesh && !hit.object.material.transparent)) throw new Error("Bumi obscures the floor target");
     const rect = canvas.getBoundingClientRect();
     return [rect.left + (1 + point.x) * rect.width / 2, rect.top + (1 - point.y) * rect.height / 2];
   });

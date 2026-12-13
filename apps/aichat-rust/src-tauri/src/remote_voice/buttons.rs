@@ -137,6 +137,11 @@ fn shared_listener() -> Result<Arc<platform::Listener>, String> {
     Ok(listener)
 }
 
+#[cfg(windows)]
+pub(crate) fn classroom_source() -> Result<Arc<super::home_windows::HomeListener>, String> {
+    shared_listener()
+}
+
 // Hold the same passive, device-scoped HID registration while the diagram
 // is open, including when dictation is stopped. Do not consume its tap queue.
 #[cfg(target_os = "macos")]

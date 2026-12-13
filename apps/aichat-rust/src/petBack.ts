@@ -1,4 +1,4 @@
-/** Serialize TV / Back so a second press observes the first draft clear.
+/** Serialize TV / Back so queued presses observe the previous clear or collapse.
  * The host checks native visibility. WebView2 occlusion alone is not a hide.
  * Recheck the conversation and prompts whenever queued work resumes. */
 export function installPetBack(
@@ -53,9 +53,9 @@ export function installPetBack(
     pending = pending.then(() => {
       if (!current()) return;
       const text = draft.value;
-      // On Windows TV, any run of middle dots counts as empty, even if it
-      // predates this press or the IME supplied no matching keyboard event.
-      const tvEcho = /^·+$/.test(text) ||
+      // Blank and dot-only drafts count as empty even without IME timing.
+      // Other punctuation must match this TV press to count as an echo.
+      const tvEcho = /^(?:[\s·…]|\.\.\.)+$/.test(text) ||
         (before?.context === context && typeof tvMakeMs === "number" &&
           Math.abs(before.at - tvMakeMs) <= 32 && text.length === 1 &&
           (text === before.key || text === "," || text === "，"));

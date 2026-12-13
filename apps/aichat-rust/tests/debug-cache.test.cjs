@@ -39,6 +39,28 @@ test('only AIChat dev output counts, and Cargo cleans only this dev package at t
   ]);
 });
 
+test('a version change refreshes only the requested profile, same-version builds stay warm', t => {
+  const { options, outputs, meta, calls, target } = fixture(t);
+  options.budget = 4096;
+  meta.packages[0].version = '0.2.590';
+  const record = (dir, v) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'aichat_rust_lib-0123.d'), '# env-dep:CARGO_PKG_VERSION=' + v + '\r\n');
+  };
+  record(outputs, '0.2.590');
+  checkCache(options);
+  assert.deepEqual(calls.map(args => args[0]), ['metadata']);
+  record(path.join(outputs, '../../1235/out'), '0.2.589');
+  checkCache(options);
+  assert.deepEqual(calls.at(-1).slice(0, 6), ['clean', '--frozen', '--profile', 'dev', '--package', 'aichat-rust']);
+  const triple = 'x86_64-pc-windows-msvc';
+  record(path.join(target, triple, 'release/build/aichat-rust/1234/out'), '0.2.589');
+  checkCache({ ...options, release: true, triple });
+  assert.deepEqual(calls.at(-1), ['clean', '--frozen', '--profile', 'release', '--package', 'aichat-rust',
+    '--target-dir', target, '--target', triple]);
+  assert.throws(() => checkCache({ ...options, triple: '../elsewhere' }), /Invalid build target/);
+});
+
 test('opt-out, shared targets, and redirects never issue a clean', t => {
   const { options, meta, calls } = fixture(t);
   for (const env of [{ AICHAT_KEEP_DEBUG_CACHE: '1' }, { CARGO_TARGET_DIR: 'shared' },

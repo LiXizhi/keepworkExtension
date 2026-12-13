@@ -23,7 +23,7 @@ test("the native pet appearance event updates the current chat without launch in
   assert.equal(buddy.title, "Bumi 机器人");
   select("follow");
   assert.equal(buddy.title, "小绿");
-  assert.equal(root.style.getPropertyValue("--pet-size-scale"), "1.5");
+  assert.equal(root.style.getPropertyValue("--pet-size-scale"), "2");
   assert.ok(chat.document.getElementById("keepwork-client-pet-visibility"));
 });
 
@@ -38,7 +38,7 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
   t.after(() => browser.close());
   const dist = path.resolve(__dirname, "../dist");
 
-  await t.test("the reply follows playback across Markdown lines and resets for a new send", async t => {
+  await t.test("one caption above the pet follows speech horizontally and resets for a new send", async t => {
     const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
     t.after(() => page.close());
     await page.route("https://pet.test/**", async route => {
@@ -73,44 +73,60 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
     await page.goto("https://pet.test/pet.html");
     const send = page.locator("#send");
     const reply = page.locator("#reply");
+    const bubble = page.locator("#bubble");
     await send.click();
     const lines = Array.from({ length: 24 }, (_, index) => "第 " + (index + 1) + " 行课堂内容。");
     const markdown = lines.map(line => "**" + line + "**").join("\n\n");
     const spoken = lines.join("\n\n");
     const progress = index => ({ offset: spoken.indexOf(lines[index]), text: lines[index] });
     const publish = patch => page.evaluate(value => window.publishPet(value), patch);
-    const scrollTop = () => reply.evaluate(node => node.scrollTop);
+    const scrollLeft = () => reply.evaluate(node => node.scrollLeft);
+    const visibleText = line => reply.evaluate((node, line) => {
+      const start = node.textContent.indexOf(line);
+      const range = document.createRange();
+      range.setStart(node.firstChild, start);
+      range.setEnd(node.firstChild, start + line.length);
+      const target = range.getBoundingClientRect();
+      const box = node.getBoundingClientRect();
+      return target.left >= box.left && target.right <= box.right;
+    }, line);
+    await publish({ busy: true, reply: { thinking: true, text: "正在工具调用，请稍后" } });
+    assert.equal((await bubble.innerText()).trim(), "正在工具调用，请稍后");
+    assert.equal(await bubble.locator(":scope > :visible").count(), 1);
     await publish({ busy: false, reply: { text: markdown, requestId: "turn-1" },
       petSpeech: { requestId: "turn-1", state: "speaking", text: spoken, progress: progress(0) } });
     await reply.waitFor({ state: "visible" });
-    assert.equal(await scrollTop(), 0, "generated text must not move the card ahead of speech");
+    assert.equal(await bubble.locator(":scope > :visible").count(), 1);
+    assert.equal(await scrollLeft(), 0, "generated text must not move the caption ahead of speech");
+    assert.ok(await reply.evaluate(node => node.scrollWidth > node.clientWidth &&
+      node.scrollHeight <= node.clientHeight && node.clientHeight <= Math.ceil(parseFloat(getComputedStyle(node).lineHeight))));
+    const box = await bubble.boundingBox();
+    const pet = await page.locator("#pet").boundingBox();
+    assert.ok(box.y + box.height <= pet.y && box.x + box.width >= pet.x, "caption sits above the pet");
+    assert.ok(await visibleText(lines[0]));
     await publish({ petSpeech: { requestId: "turn-1", state: "speaking", progress: progress(15) } });
-    const scrolled = await scrollTop();
-    assert.ok(scrolled > 0);
-    assert.ok(await reply.evaluate((node, line) => {
-      const target = [...node.querySelectorAll("strong")].find(item => item.textContent === line).getBoundingClientRect();
-      const box = node.getBoundingClientRect();
-      return target.top >= box.top && target.bottom <= box.bottom;
-    }, lines[15]));
+    assert.ok(await scrollLeft() > 0);
+    assert.ok(await visibleText(lines[15]));
     await publish({ petSpeech: { requestId: "turn-1", state: "paused", progress: progress(20) } });
-    assert.equal(await scrollTop(), scrolled);
+    assert.equal((await bubble.innerText()).trim(), "暂停中");
+    await publish({ petSpeech: { requestId: "turn-1", state: "speaking", progress: progress(15) } });
+    assert.ok(await visibleText(lines[15]));
     await publish({ petSpeech: { requestId: "turn-1", state: "ended" } });
-    assert.equal(await scrollTop(), scrolled);
-    assert.equal(await reply.isVisible(), true);
+    assert.equal(await bubble.isVisible(), false);
     await publish({ expanded: true, draft: "Next question" });
     await send.click();
     await publish({ busy: false, reply: { text: markdown, requestId: "turn-2" },
       petSpeech: { requestId: "turn-1", state: "speaking", progress: progress(20) } });
     await reply.waitFor({ state: "visible" });
-    assert.equal(await scrollTop(), 0, "a new send ignores progress from the old request");
+    assert.equal(await scrollLeft(), 0, "a new send ignores progress from the old request");
     await publish({ context: "session:new", reply: null, petSpeech: null });
-    assert.equal(await scrollTop(), 0);
+    assert.equal(await bubble.isVisible(), false);
 
     await publish({ expanded: true, draft: "Local voice", petStreamingSpeechVersion: undefined });
     await send.click();
     await publish({ busy: false, reply: { text: markdown, speechText: spoken, requestId: "turn-3" } });
     await reply.waitFor({ state: "visible" });
-    assert.equal(await scrollTop(), 0);
+    assert.equal(await scrollLeft(), 0);
     await page.evaluate(offset => {
       let utterance = window.utterances.at(-1);
       while (offset >= utterance.text.length) {
@@ -120,7 +136,8 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
       }
       utterance.onboundary({ charIndex: offset });
     }, progress(15).offset);
-    assert.ok(await scrollTop() > 0, "local speech boundaries follow the rendered reply");
+    assert.ok(await scrollLeft() > 0, "local speech boundaries follow the rendered reply");
+    assert.ok(await visibleText(lines[15]));
   });
 
   await t.test("the desktop pet starts with Bumi video hidden and opens, resizes and releases it on request", async t => {

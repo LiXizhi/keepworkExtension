@@ -179,9 +179,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     }} else if (detail.event === "browser-surface") {{
       for (const cb of browserListeners) {{ try {{ cb(detail.payload); }} catch {{}} }}
     }} else if (detail.event === "pet-appearance" && chatPage) {{
-      if (setChatPetAppearance(detail.payload, "data:image/svg+xml;base64,{bumi_sheet}", "data:image/webp;base64,{bumi_still}")) {{
-        setChatPetSize(1.5);
-      }}
+      setChatPetAppearance(detail.payload, "data:image/svg+xml;base64,{bumi_sheet}", "data:image/webp;base64,{bumi_still}");
     }} else if (detail.event === "bumi-action-menu" && chatPage) {{
       if (presentChatBumiActions(detail.payload, detail.source === "robot" ? "robot" : "simulator")) e.preventDefault();
     }} else if (detail.event === "classroom-status" && launchLive) {{

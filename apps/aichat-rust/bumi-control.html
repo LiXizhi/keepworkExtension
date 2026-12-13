@@ -50,6 +50,17 @@
           <button type="button" class="text-button" data-query="status" disabled>查询状态</button>
         </div>
       </section>
+      <section id="posture-controls" class="posture-controls" aria-labelledby="posture-title" hidden>
+        <div class="posture-copy">
+          <h2 id="posture-title" aria-live="polite">起身与收纳</h2>
+          <p id="posture-help" class="description"></p>
+        </div>
+        <div class="posture-actions">
+          <button type="button" id="stand-up" aria-describedby="posture-help" data-command="standUp" disabled>一键起身</button>
+          <button type="button" id="stow" aria-describedby="posture-help" data-command="standToFall" disabled>一键收纳</button>
+        </div>
+        <p id="posture-check" class="description" hidden>确认小布米已开机，正面朝上平躺，双臂放在腰侧，双腿伸直，脚底无异物。地面平坦防滑，周围 3m × 3m 内无人、无杂物。</p>
+      </section>
       <details id="wifi-panel" class="wifi-panel" hidden>
         <summary id="wifi-caption">Wi-Fi 设置与配网</summary>
         <p class="description">电脑和小布米需要连到同一个 Wi-Fi。已配网的机器人可直接在下方选择。首次使用可通过蓝牙配网，搜索名称以 NTX 开头的设备。意外断开后会尝试自动重连。</p>
@@ -130,7 +141,7 @@
           <button type="button" data-bumi-target="manual-controls" aria-controls="manual-controls" aria-current="location">手动遥控</button>
           <button type="button" id="show-classroom" data-bumi-target="classroom-home" aria-controls="classroom-home">课堂任务</button>
           <button type="button" data-bumi-target="robot-actions" aria-controls="robot-actions">动作库</button>
-          <button type="button" data-bumi-target="device-tools" aria-controls="device-tools">设备工具</button>
+          <button type="button" data-bumi-target="device-tools" aria-controls="device-tools">感知盒子</button>
         </nav>
         <button type="button" id="stop-move" class="stop-move" disabled>停止</button>
       </div>
@@ -145,7 +156,7 @@
       <div class="movement-heading">
         <div>
           <h2 id="movement-title">准备行走</h2>
-          <p class="description" id="gait-help">连接后，等小布米站稳再选择行走模式。</p>
+          <p class="description" id="gait-help">起身后默认普通行走，可切换到双臂摆动的全身行走。</p>
         </div>
         <div id="gait-home">
           <div class="mode-row" id="gait-controls">
@@ -179,7 +190,7 @@
                   </div>
                 </div>
               </fieldset>
-              <p class="movement-note" id="stick-status">连接机器人并选择步态后可使用。</p>
+              <p class="movement-note" id="stick-status">连接机器人并确认步态后可使用。</p>
               <p class="movement-note" id="stick-help">拖动摇杆或按住方向键，松开停步。</p>
               <details class="vision-panel">
                 <summary>行走速度</summary>
@@ -208,7 +219,7 @@
               <dt>方向环</dt>
               <dd id="remote-help">上下前进后退，左右转向，双击左右侧移。</dd>
               <dt>菜单键（三横线）</dt>
-              <dd id="remote-menu-help">打开动作菜单，上下选择，按 OK 执行。</dd>
+              <dd id="remote-menu-help">打开动作菜单，上下选择。</dd>
               <dt>语音键</dt>
               <dd>启用口令后，按住说「小布米，挥手」，松开执行。</dd>
             </dl>
@@ -228,31 +239,16 @@
       <section class="conversation-motion" aria-labelledby="motion-caption">
         <div class="motion-setting">
           <h3 id="motion-caption"><label for="conversation-motion">对话时自主动作</label></h3>
-          <output id="conversation-motion-value" for="conversation-motion">50% · 轻转身</output>
+          <output id="conversation-motion-value" for="conversation-motion">50% · 轻转身回正</output>
         </div>
-        <p class="movement-note" id="motion-hint">倾听、思考和回答时随机活动，向右调高频率。手动接管后本轮暂停，下轮恢复。</p>
+        <p class="movement-note" id="motion-hint">倾听、思考和播报时轻转回正。默认 50%，用方向键接管后，本轮不再自动动作。</p>
         <div class="motion-levels">
           <input id="conversation-motion" type="range" min="0" max="100" step="1" value="50" disabled aria-describedby="motion-hint motion-scale motion-safety conversation-motion-status">
           <div id="motion-scale"><span>关闭</span><span>轻转身</span><span>70% 前后小步</span><span>100% 偶尔挥手</span></div>
         </div>
-        <p class="movement-note" id="motion-safety">动作可能产生位移，请清空周围。挥手后需重新确认行走模式。</p>
+        <p class="movement-note" id="motion-safety">转身和小步会反向回位，仍可能有偏移。请留出空间，挥手后会自动检查步态。</p>
         <p id="conversation-motion-status" class="operation" role="status">连接真机并确认行走步态后生效</p>
       </section>
-      <details class="posture-controls" aria-labelledby="posture-title">
-        <summary id="posture-title">起身与收纳</summary>
-        <div class="posture-grid">
-          <div>
-            <h4>一键起身</h4>
-            <p>仅限正面朝上平躺、四肢自然放在腰部两侧、双腿伸直时使用。地面须平坦防滑，周围 3m × 3m 内无人且无杂物。</p>
-            <button type="button" class="posture-button" data-command="standUp" disabled>确认环境并起身…</button>
-          </div>
-          <div>
-            <h4>一键收纳</h4>
-            <p>仅从站姿开始。地面须平坦防滑，周围无人且无杂物。完成后请扶稳机器人，让它坐于地面。</p>
-            <button type="button" class="posture-button" data-command="standToFall" disabled>确认环境并收纳…</button>
-          </div>
-        </div>
-      </details>
     </section>
 
     <div id="classroom-home" hidden role="region" aria-label="课堂任务" tabindex="-1">
@@ -456,13 +452,13 @@
       </section>
     </div>
 
-    <div id="device-tools" hidden class="control-group" role="region" aria-label="设备工具" tabindex="-1">
+    <div id="device-tools" hidden class="control-group" role="region" aria-label="感知盒子" tabindex="-1">
       <section class="panel box-link-panel" id="box-link-panel" aria-labelledby="box-link-title">
         <div class="device-heading">
-          <h2 id="box-link-title">视频语音盒子</h2>
+          <h2 id="box-link-title">感知盒子</h2>
           <span id="box-link-state" class="connection-state" data-state="offline">未连接</span>
         </div>
-        <p class="description">电脑和盒子在同一网络时，地址留空即可自动查找。直连 xiaozhi-box-XXXX 热点时，可填 192.168.5.1。</p>
+        <p class="description">感知盒子是我们自研的音视频输入输出设备，可配合机器人使用，也可独立辅助课堂教学。<br>电脑和盒子在同一网络时，地址留空即可自动查找。直连 xiaozhi-box-XXXX 热点时，可填 192.168.5.1。</p>
         <details id="box-link-ble" class="box-link-ble" hidden>
           <summary>蓝牙配网</summary>
           <form id="box-link-ble-form" autocomplete="off">
@@ -524,8 +520,8 @@
             <span id="box-media-codec" class="hint"></span>
           </div>
           <div id="box-media-stage" class="vision-stage" hidden>
-            <img id="box-media-mjpeg" alt="视频语音盒子的实时画面" hidden>
-            <canvas id="box-media-canvas" role="img" aria-label="视频语音盒子的 H.264 实时画面" hidden></canvas>
+            <img id="box-media-mjpeg" alt="感知盒子的实时画面" hidden>
+            <canvas id="box-media-canvas" role="img" aria-label="感知盒子的 H.264 实时画面" hidden></canvas>
           </div>
           <div class="connection-actions box-media-preview-controls">
             <button id="box-media-camera" class="secondary" type="button" disabled>开启预览</button>
@@ -562,7 +558,7 @@
           </div>
           <div class="box-audio-section">
             <label for="box-media-volume">盒子音量 <output id="box-media-volume-value" for="box-media-volume">—</output></label>
-            <input id="box-media-volume" type="range" min="0" max="100" step="1" value="50" aria-label="视频语音盒子音量" disabled>
+            <input id="box-media-volume" type="range" min="0" max="100" step="1" value="50" aria-label="感知盒子音量" disabled>
             <p class="movement-note">拖动滑块设置盒子音量，等待盒子回读确认；机器人音量单独设置。</p>
           </div>
           <p id="box-media-status" class="operation" role="status">连接盒子后可预览画面、收音和播放声音。</p>

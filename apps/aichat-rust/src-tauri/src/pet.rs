@@ -673,6 +673,8 @@ pub struct PetController {
     page_state: Mutex<PetPageState>,
     expanded: Mutex<bool>,
     prefs: Mutex<PetPreferences>,
+    #[cfg(any(target_os = "macos", windows))]
+    bumi_link: Mutex<Option<crate::remote_voice::buttons::directions::BumiLink>>,
     bumi_simulator: Mutex<Option<u64>>,
     work_area: Mutex<WorkArea>,
     exit_prompt: Mutex<Option<PetExitPrompt>>,
@@ -693,6 +695,8 @@ impl PetController {
             page_state: Mutex::new(PetPageState::default()),
             expanded: Mutex::new(false),
             prefs: Mutex::new(prefs),
+            #[cfg(any(target_os = "macos", windows))]
+            bumi_link: Mutex::new(None),
             bumi_simulator: Mutex::new(None),
             work_area: Mutex::new(WorkArea::default()),
             exit_prompt: Mutex::new(None),

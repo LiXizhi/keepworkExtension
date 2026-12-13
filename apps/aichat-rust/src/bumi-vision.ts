@@ -1060,7 +1060,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
     const host = (window as Window & { __keepworkBoxCamera?: BoxCameraHost }).__keepworkBoxCamera;
     const label = boxCameraLabel;
     if (!label || !host?.open) {
-      stop("请先连接视频语音盒子，再选择它的摄像头。");
+      stop("请先连接感知盒子，再选择它的摄像头。");
       return;
     }
     setStatus("正在连接盒子摄像头…");

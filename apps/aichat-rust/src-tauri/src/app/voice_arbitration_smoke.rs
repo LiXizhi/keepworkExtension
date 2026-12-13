@@ -542,66 +542,35 @@ async fn check_temporary_pet_back(app: &AppHandle) -> Result<(), String> {
         if pet.is_visible().map_err(|e| e.to_string())? {
             return Err("Presentation synchronization restored a temporary hide".into());
         }
-        let first = Instant::now();
-        if pet_host::route_remote_back(app, first)? != PetBackDisposition::PendingDouble
-            || pet_host::route_remote_back(
-                app,
-                first + super::state::PetVisibility::DOUBLE_BACK + Duration::from_millis(1),
-            )? != PetBackDisposition::PendingDouble
-        {
-            return Err("A hidden pet did not consume its expired single Back".into());
-        }
         Ok(())
     })
     .await?;
-    tokio::time::sleep(super::state::PetVisibility::DOUBLE_BACK + Duration::from_millis(50)).await;
-    wait_temporary_pet_visibility(app, true, "pet remains hidden after expired Back").await?;
-    // Let the real hidden-state pair expire after the synthetic stale timestamp.
-    tokio::time::sleep(super::state::PetVisibility::DOUBLE_BACK + Duration::from_millis(50)).await;
-    let second = Instant::now();
-    ui(app, move |app, core| {
-        if pet_host::route_remote_back(app, second)? != PetBackDisposition::PendingDouble
-            || pet_host::route_remote_back(app, second + Duration::from_millis(100))?
-                != PetBackDisposition::Handled
-        {
-            return Err("Double Back did not reveal the temporarily hidden pet".into());
+    wait_temporary_pet_visibility(app, true, "temporary hide survives sync").await?;
+    ui(app, |app, core| {
+        if pet_host::route_remote_back(app)? != PetBackDisposition::Handled {
+            return Err("Back did not reveal the temporarily hidden pet".into());
         }
         pet_host::sync_pet_visibility(app, core);
         Ok(())
     })
     .await?;
-    tokio::time::sleep(super::state::PetVisibility::DOUBLE_BACK + Duration::from_millis(50)).await;
-    println!(
-        "{}",
-        json!({"case":"temporary-pet-double-back-reveal","window":wait_temporary_pet_visibility(app, false, "pet restored after double Back").await?})
-    );
-    // A user return to the visible chat explicitly ends a temporary hide.
-    // Start the next pair from that settled, visible state.
+    wait_temporary_pet_visibility(app, false, "pet restored after Back").await?;
     present(app, true).await?;
     wait_temporary_pet_visibility(app, false, "return to chat reveals the pet").await?;
     present(app, false).await?;
     wait_temporary_pet_visibility(app, false, "hiding chat keeps the revealed pet").await?;
-    collapse_pet_composer(app, "collapse after double Back reveal").await?;
-
-    let third = Instant::now();
-    ui(app, move |app, _| {
-        if pet_host::route_remote_back(app, third)? != PetBackDisposition::PendingDouble
-            || pet_host::route_remote_back(app, third + Duration::from_millis(100))?
-                != PetBackDisposition::Handled
-        {
-            return Err("Double Back did not temporarily hide the revealed pet".into());
+    collapse_pet_composer(app, "collapse after Back reveal").await?;
+    ui(app, |app, _| {
+        if pet_host::route_remote_back(app)? != PetBackDisposition::Handled {
+            return Err("Back did not temporarily hide the revealed pet".into());
         }
         Ok(())
     })
     .await?;
-    tokio::time::sleep(super::state::PetVisibility::DOUBLE_BACK + Duration::from_millis(50)).await;
     wait_temporary_pet_visibility(app, true, "second temporary Back settled").await?;
     ui(app, |app, core| {
         pet_host::hide_pet_window(app, core);
-        let disabled = Instant::now();
-        if pet_host::route_remote_back(app, disabled)? != PetBackDisposition::Unhandled
-            || pet_host::route_remote_back(app, disabled + Duration::from_millis(100))?
-                != PetBackDisposition::Unhandled
+        if pet_host::route_remote_back(app)? != PetBackDisposition::Unhandled
             || app
                 .get_webview_window("pet")
                 .ok_or("Missing pet")?
@@ -609,7 +578,7 @@ async fn check_temporary_pet_back(app: &AppHandle) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
             || core.settings().pet_visible
         {
-            return Err("Double Back overrode the saved pet visibility preference".into());
+            return Err("Back overrode the saved pet visibility preference".into());
         }
         core.update_settings(|settings| settings.pet_visible = true);
         pet_host::ensure_pet_window(app, core, true);
@@ -619,7 +588,7 @@ async fn check_temporary_pet_back(app: &AppHandle) -> Result<(), String> {
     wait_temporary_pet_visibility(app, false, "pet restored after enabling preference").await?;
     println!(
         "{}",
-        json!({"case":"temporary-pet-hide-sync-and-double-back"})
+        json!({"case":"temporary-pet-hide-sync-and-back"})
     );
     Ok(())
 }
@@ -1182,23 +1151,17 @@ async fn exercise(
             wait_value(&app, "window.__VOICE_SMOKE__.sent", json!(["发送到主窗口"]), "pet-sent-main-draft-once").await?;
             wait_value(&app, "window.chatSubmissions", json!([]), "main-click-not-replayed").await?;
             wait_value(&app, "document.hasFocus() && document.activeElement === chatInput", json!(true), "main-kept-focus").await?;
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while evaluate(&app, "pet", "document.getElementById('handoff-prompt').textContent").await? != "你：发送到主窗口" {
-                if Instant::now() >= deadline { return Err("Missing spoken prompt during thinking".into()); }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+            narration_keys::wait_caption(&app, "正在思考…").await?;
             if exercise_narration_keys {
                 narration_keys::check(&app).await?;
                 println!("voice-arbitration-smoke: OK (foreground AIChat and pet narration keys, external editor passthrough)");
                 return Ok(());
             }
+            evaluate(&app, "main", "window.__VOICE_SMOKE__.startNarration(); true").await?;
+            narration_keys::wait_caption(&app, "已回答").await?;
             evaluate(&app, "main", "window.__VOICE_SMOKE__.finishVoiceReply(); true").await?;
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while evaluate(&app, "pet", "document.getElementById('thinking').hidden && document.getElementById('reply').textContent.includes('已回答')").await? != true {
-                if Instant::now() >= deadline { return Err("The pet did not finish the spoken turn".into()); }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            println!("voice-arbitration-smoke: OK (foreground voice hold shows the question and settled pet reply)");
+            narration_keys::wait_caption(&app, "").await?;
+            println!("voice-arbitration-smoke: OK (single-line pet caption clears after narration)");
             return Ok(());
         }
         wait_value(&app, "window.chatSubmissions", json!(["发送到主窗口"]), "main-sent-once").await?;
@@ -1264,9 +1227,9 @@ async fn exercise(
         return Ok(());
     }
     if pet_visibility_only {
-        check_webview_double_back(&app).await?;
+        check_webview_back(&app).await?;
         println!(
-            "voice-arbitration-smoke: OK (real Windows WebView2 pet visibility and double Back)"
+            "voice-arbitration-smoke: OK (real Windows WebView2 pet visibility and Back)"
         );
         return Ok(());
     }
@@ -1547,12 +1510,48 @@ async fn exercise(
     if media(&app).await?["errors"] != json!([]) {
         return Err(format!("Fixture pet errors: {}", media(&app).await?));
     }
-    check_webview_double_back(&app).await?;
+    check_webview_back(&app).await?;
     println!("voice-arbitration-smoke: OK (real Windows WebView2 main/pet DOM, negotiated audio lifecycle)");
     Ok(())
 }
 
-async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
+async fn set_pet_draft(app: &AppHandle, draft: &str) -> Result<(), String> {
+    evaluate(
+        app,
+        "pet",
+        format!(
+            "(() => {{const draft = document.getElementById('draft'); draft.value = {}; draft.dispatchEvent(new Event('input', {{bubbles:true}})); return draft.value; }})()",
+            json!(draft)
+        ),
+    )
+    .await?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while app.state::<Arc<AppCore>>().pet.snapshot()["draft"] != draft {
+        if Instant::now() >= deadline {
+            return Err("Pet draft did not synchronize".into());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    Ok(())
+}
+
+async fn clear_pet_with_tv(app: &AppHandle) -> Result<(), String> {
+    ui(app, |app, _| pet_host::route_remote_back(app).map(|_| ())).await?;
+    expect_pet(app, "", "First TV must clear the draft and keep the editor open").await?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let state = app.state::<Arc<AppCore>>().pet.snapshot();
+        if state["draft"] == "" && state["expanded"] == true {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("First TV did not leave the native editor open and empty".into());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn check_webview_back(app: &AppHandle) -> Result<(), String> {
     check_temporary_pet_back(app).await?;
     present(app, false).await?;
     let (context, pet_visible) = ui(app, |app, core| {
@@ -1592,7 +1591,7 @@ async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "Double Back fixture could not collapse the pet: {state}"
+                "Back fixture could not collapse the pet: {state}"
             ));
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1602,7 +1601,7 @@ async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
     {
         expect_pet_draft(app, "", "empty-before-tv").await?;
         evaluate(app, "pet", "Object.defineProperty(document,'hidden',{value:true,configurable:true}).hidden").await?;
-        ui(app, |app, _| pet_host::route_remote_back(app, Instant::now()).map(|_| ())).await?;
+        ui(app, |app, _| pet_host::route_remote_back(app).map(|_| ())).await?;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let collapsed = ui(app, |_, core| Ok(core.pet.snapshot()["expanded"] == false)).await?;
@@ -1618,83 +1617,31 @@ async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
         println!("{}", json!({"case":"single-tv-collapses-empty-occluded-editor"}));
         open_pet_composer(app).await?;
     }
-    let draft = "双击返回保留的桌宠草稿";
-    evaluate(
-        app,
-        "pet",
-        format!(
-            "(() => {{const draft = document.getElementById('draft'); draft.value = {}; draft.dispatchEvent(new Event('input', {{bubbles:true}})); return draft.value; }})()",
-            json!(draft)
-        ),
-    )
-    .await?;
-    let first = Instant::now();
-    ui(app, move |app, _| {
-        let handle = app.clone();
-        // Deliver the second physical timestamp before the first renderer IPC.
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let callback_handle = handle.clone();
-            let _ = handle.run_on_main_thread(move || {
-                let _ = pet_host::route_remote_back(
-                    &callback_handle,
-                    first + Duration::from_millis(100),
-                );
-            });
-        });
-        pet_host::route_remote_back(app, first)?;
-        Ok(())
-    })
-    .await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    expect_pet_draft(app, "", "single-back-cleared-pet-draft").await?;
-    if evaluate(app, "pet", "document.getElementById('panel').hidden").await? != true {
-        return Err("Double Back while editing did not collapse the empty composer".into());
-    }
-    let visible = ui(app, |app, core| {
-        Ok(json!({
-            "visible": app.get_webview_window("pet").ok_or("Missing pet")?
-                .is_visible().map_err(|e| e.to_string())?,
-            "expanded": core.pet.snapshot()["expanded"].as_bool(),
-        }))
-    })
-    .await?;
-    if visible["visible"] != true || visible["expanded"] != false {
-        return Err(format!(
-            "Double Back while editing changed window visibility before the panel was ready: {visible}"
-        ));
-    }
+    set_pet_draft(app, "哈喽哈喽。·hello，能听见吗？·").await?;
+    clear_pet_with_tv(app).await?;
+    ui(app, |app, _| pet_host::route_remote_back(app).map(|_| ())).await?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let collapsed = ui(app, |_, core| {
-            Ok(core.pet.snapshot()["expanded"].as_bool() == Some(false))
-        })
-        .await?;
-        if collapsed {
+        let collapsed = ui(app, |app, core| {
+            Ok(core.pet.snapshot()["expanded"] == false
+                && !crate::remote_voice::teacher_keys::is_active()
+                && app.get_webview_window("pet").ok_or("Missing pet")?
+                    .is_visible().map_err(|e| e.to_string())?)
+        }).await?;
+        if collapsed && evaluate(app, "pet", "document.getElementById('panel').hidden && window.__VOICE_SMOKE_BACKS__ === 2").await? == true {
             break;
         }
         if Instant::now() >= deadline {
-            return Err("Double Back fixture did not publish its collapsed panel".into());
+            return Err("Second TV did not release the editor while keeping the pet visible".into());
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    let backs = evaluate(app, "pet", "window.__VOICE_SMOKE_BACKS__").await?;
-    if backs != 2 {
-        return Err(format!(
-            "The two editing Backs did not reach the renderer: {backs}"
-        ));
-    }
+    expect_pet_draft(app, "", "second-tv-keeps-editor-empty").await?;
     let main_draft = main_value(app, "chatInput.value").await?;
 
     let hidden = ui(app, |app, core| {
-        let first = Instant::now();
-        if pet_host::route_remote_back(app, first)? != PetBackDisposition::PendingDouble {
-            return Err("The first collapsed Back escaped the pet".into());
-        }
-        if pet_host::route_remote_back(app, first + Duration::from_millis(100))?
-            != PetBackDisposition::Handled
-        {
-            return Err("The second collapsed Back escaped the pet".into());
+        if pet_host::route_remote_back(app)? != PetBackDisposition::Handled {
+            return Err("Back escaped the collapsed pet".into());
         }
         Ok(json!({
             "visible": app.get_webview_window("pet").ok_or("Missing pet")?
@@ -1707,15 +1654,15 @@ async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
     .await?;
     if hidden["visible"] != false || hidden["temporary"] != true {
         return Err(format!(
-            "Double Back did not hide the collapsed pet: {hidden}"
+            "Back did not hide the collapsed pet: {hidden}"
         ));
     }
     if hidden["enabled"] != pet_visible || hidden["context"] != context {
         return Err(format!(
-            "Double Back changed the pet preference or context: {hidden}"
+            "Back changed the pet preference or context: {hidden}"
         ));
     }
-    expect_pet_draft(app, "", "double-back-keeps-cleared-pet-draft").await?;
+    expect_pet_draft(app, "", "hide-keeps-editor-empty").await?;
     let backs = evaluate(app, "pet", "window.__VOICE_SMOKE_BACKS__").await?;
     if backs != 2 {
         return Err(format!("A collapsed Back reached the renderer: {backs}"));
@@ -1725,15 +1672,9 @@ async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
     }
 
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let first = Instant::now();
-    let revealed = ui(app, move |app, core| {
-        if pet_host::route_remote_back(app, first)? != PetBackDisposition::PendingDouble {
-            return Err("The first hidden Back escaped to another editor".into());
-        }
-        if pet_host::route_remote_back(app, first + Duration::from_millis(100))?
-            != PetBackDisposition::Handled
-        {
-            return Err("The second hidden Back escaped to another editor".into());
+    let revealed = ui(app, |app, core| {
+        if pet_host::route_remote_back(app)? != PetBackDisposition::Handled {
+            return Err("Back escaped the hidden pet".into());
         }
         let main = app.get_webview_window("main").ok_or("Missing main")?;
         Ok(json!({
@@ -1747,26 +1688,26 @@ async fn check_webview_double_back(app: &AppHandle) -> Result<(), String> {
     })
     .await?;
     if revealed["visible"] != true || revealed["temporary"] != false {
-        return Err(format!("Double Back did not reveal the pet: {revealed}"));
+        return Err(format!("Back did not reveal the pet: {revealed}"));
     }
     if revealed["mainVisible"] != false
         || revealed["enabled"] != pet_visible
         || revealed["context"] != context
     {
         return Err(format!(
-            "Double Back changed unrelated desktop state: {revealed}"
+            "Back changed unrelated desktop state: {revealed}"
         ));
     }
-    expect_pet_draft(app, "", "double-back-reveal-keeps-cleared-pet-draft").await?;
+    expect_pet_draft(app, "", "reveal-keeps-editor-empty").await?;
     let backs = evaluate(app, "pet", "window.__VOICE_SMOKE_BACKS__").await?;
     if backs != 2 {
         return Err(format!(
-            "The reveal Backs must not reach the hidden renderer: {backs}"
+            "The reveal Back must not reach the hidden renderer: {backs}"
         ));
     }
     println!(
         "{}",
-        json!({"case":"real-webview-double-back-hide-and-reveal","draft":draft,"state":revealed})
+        json!({"case":"real-webview-tv-clear-collapse-hide-and-reveal","state":revealed})
     );
     Ok(())
 }

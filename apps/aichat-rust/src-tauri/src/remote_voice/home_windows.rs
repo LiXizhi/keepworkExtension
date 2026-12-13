@@ -52,7 +52,8 @@ pub(super) fn demo_owns_ok() -> bool {
 }
 
 pub(crate) async fn narration_enter_allowed(event_ms: Option<u64>) -> bool {
-    if !demo_owns_ok() && !super::teacher_keys::menu_open() { return true; }
+    if super::teacher_keys::owns_robot_keys() { return false; }
+    if !demo_owns_ok() { return true; }
     let Some(event_ms) = event_ms else { return false; };
     // A classroom or robot owns its remote's OK. Only a known ordinary
     // keyboard can control narration alongside that capture.
@@ -208,8 +209,7 @@ fn monotonic_ms() -> u64 {
 pub(super) fn is_suppressed_remote_vk(vk: u16) -> bool {
     matches!(
         vk,
-        VK_APPS
-            | VK_HOME
+        VK_HOME
             | VK_ESCAPE
             | VK_LEFT
             | VK_UP
@@ -223,7 +223,7 @@ pub(super) fn is_suppressed_remote_vk(vk: u16) -> bool {
 }
 
 fn is_observed_remote_vk(vk: u16) -> bool {
-    is_suppressed_remote_vk(vk) || matches!(vk, VK_OEM_3 | VK_RETURN)
+    is_suppressed_remote_vk(vk) || matches!(vk, VK_APPS | VK_OEM_3 | VK_RETURN)
 }
 
 pub(super) fn is_tv_scan_code(scan: u32, extended: bool) -> bool {
@@ -231,7 +231,9 @@ pub(super) fn is_tv_scan_code(scan: u32, extended: bool) -> bool {
 }
 
 fn remote_key(vk: u16, scan: u32, extended: bool) -> u16 {
-    if is_tv_scan_code(scan, extended) {
+    if extended && scan == 0x5d {
+        VK_APPS
+    } else if is_tv_scan_code(scan, extended) {
         VK_OEM_3
     } else if vk == VK_OEM_3 {
         0 // An unrelated scan code can produce the same VK in another layout.
@@ -279,7 +281,9 @@ fn record_remote_key(vk: u16, release: bool, stamp: u32) {
         return;
     }
     if vk != VK_OEM_3 {
-        note_remote_key_at(vk, release, monotonic_ms());
+        if vk != VK_APPS {
+            note_remote_key_at(vk, release, monotonic_ms());
+        }
         return;
     }
     RAW_TV_STAMP[usize::from(release)].store(u64::from(stamp) + 1, Ordering::Release);
@@ -362,15 +366,10 @@ fn note_remote_key_at(vk: u16, release: bool, now_ms: u64) {
     }
 }
 
-#[cfg(test)]
-fn note_remote_menu_at(release: bool, now_ms: u64) {
-    note_remote_key_at(VK_APPS, release, now_ms);
-}
-
 pub(super) fn clear_menu_suppression() {
     PET_ENTER_MAKES.lock().unwrap().clear();
     UNIQUE_REMOTE.store(false, Ordering::Release);
-    for stamp in &RAW_TV_STAMP {
+    for stamp in RAW_TV_STAMP.iter() {
         stamp.store(0, Ordering::Release);
     }
     for idx in 0..VK_TABLE_LEN {
@@ -396,16 +395,6 @@ fn take_key_keyup_at(vk: u16, now_ms: u64) -> bool {
     prev != 0 && now_ms <= prev
 }
 
-#[cfg(test)]
-fn suppress_menu_keydown_at(now_ms: u64) -> bool {
-    suppress_key_keydown_at(VK_APPS, now_ms)
-}
-
-#[cfg(test)]
-fn take_menu_keyup_at(now_ms: u64) -> bool {
-    take_key_keyup_at(VK_APPS, now_ms)
-}
-
 pub(super) fn should_suppress_tv_edge(stamp: u32, release: bool) -> bool {
     // Verify this exact edge even when the remote key is held. A regular
     // keyboard shares the scan code and may be pressed or released in between.
@@ -423,11 +412,6 @@ pub(super) fn should_suppress_key_keydown(vk: u16) -> bool {
 
 pub(super) fn take_key_keyup_suppression(vk: u16) -> bool {
     take_key_keyup_at(vk, monotonic_ms())
-}
-
-#[cfg(test)]
-pub(super) fn should_suppress_menu_keydown() -> bool {
-    should_suppress_key_keydown(VK_APPS)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -671,7 +655,7 @@ impl RemotePresses {
     }
 
     fn input_edge(&mut self, device: usize, key: u16, release: bool, now: Instant, claimed: bool) -> bool {
-        let skip_ok = key == VK_RETURN && (super::teacher_keys::menu_open() || claimed || super::reply_keys_windows::armed() || !chat_is_foreground());
+        let skip_ok = key == VK_RETURN && (super::teacher_keys::menu_open() || super::teacher_keys::owns_robot_keys() || claimed || super::reply_keys_windows::armed() || !chat_is_foreground());
         self.observe_edge(device, key, release, now, skip_ok)
     }
 
@@ -1049,7 +1033,9 @@ unsafe fn handle_input(presses: &mut RemotePresses, raw: HRAWINPUT) {
     }
     // Only the focused pet compares a keyboard Enter against remote OK.
     // Other hardware never participates in remote control or key logging.
-    if !remote { return; }
+    if !remote {
+        return;
+    }
     #[cfg(feature = "tv-probe")]
     if key.VKey == VK_OEM_3 && u32::from(key.MakeCode) != TV_SCAN_CODE {
         eprintln!("TV RAW OEM_3 scan=0x{:x} flags=0x{:x}", key.MakeCode, key.Flags);
@@ -1682,8 +1668,9 @@ mod tests {
             let monitor = MONITOR.lock().unwrap();
             if let SourceChoice::Unique { handles, .. } = &monitor.presses.choice {
                 eprintln!(
-                    "[live] keyboard handles={} raw Menu held={} Windows Menu held={}",
+                    "[live] keyboard handles={} Home ready={} raw Menu held={} Windows Menu held={}",
                     handles.len(),
+                    monitor.presses.status().home_ready,
                     monitor.presses.raw_key_held(VK_APPS),
                     unsafe { GetAsyncKeyState(VK_APPS.into()) < 0 },
                 );
@@ -1710,29 +1697,29 @@ mod tests {
     }
 
     #[test]
-    fn menu_suppression_covers_both_raw_and_keyup_arrival_orders_without_touching_other_keys() {
+    fn home_suppression_covers_both_raw_and_keyup_arrival_orders() {
         let _guard = suppression_test();
-        assert!(!should_suppress_menu_keydown());
-        assert!(!take_menu_keyup_at(100));
+        assert!(!should_suppress_key_keydown(VK_HOME));
+        assert!(!take_key_keyup_at(VK_HOME, 100));
 
         // Order A: keyup arrives while raw press is still held (before raw break).
-        note_remote_menu_at(false, 1_000);
-        assert!(suppress_menu_keydown_at(1_050));
-        assert!(take_menu_keyup_at(1_100));
-        note_remote_menu_at(true, 1_105);
-        assert!(!take_menu_keyup_at(1_110));
+        note_remote_key_at(VK_HOME, false, 1_000);
+        assert!(suppress_key_keydown_at(VK_HOME, 1_050));
+        assert!(take_key_keyup_at(VK_HOME, 1_100));
+        note_remote_key_at(VK_HOME, true, 1_105);
+        assert!(!take_key_keyup_at(VK_HOME, 1_110));
 
         // Order B: raw break arrives slightly before keyup.
-        note_remote_menu_at(false, 2_000);
-        note_remote_menu_at(true, 2_080);
-        assert!(!suppress_menu_keydown_at(2_085));
-        assert!(take_menu_keyup_at(2_090));
-        assert!(!take_menu_keyup_at(2_095));
+        note_remote_key_at(VK_HOME, false, 2_000);
+        note_remote_key_at(VK_HOME, true, 2_080);
+        assert!(!suppress_key_keydown_at(VK_HOME, 2_085));
+        assert!(take_key_keyup_at(VK_HOME, 2_090));
+        assert!(!take_key_keyup_at(VK_HOME, 2_095));
 
-        // Expired grace window never swallows a later ordinary keyboard Menu keyup.
-        note_remote_menu_at(false, 3_000);
-        note_remote_menu_at(true, 3_050);
-        assert!(!take_menu_keyup_at(3_050 + KEY_RELEASE_GRACE_MS + 1));
+        // Expired grace window never swallows a later ordinary keyboard Home keyup.
+        note_remote_key_at(VK_HOME, false, 3_000);
+        note_remote_key_at(VK_HOME, true, 3_050);
+        assert!(!take_key_keyup_at(VK_HOME, 3_050 + KEY_RELEASE_GRACE_MS + 1));
     }
 
     #[test]
@@ -1865,6 +1852,12 @@ mod tests {
     }
 
     #[test]
+    fn menu_accepts_the_extended_applications_scan_code() {
+        assert_eq!(remote_key(0, 0x5d, true), VK_APPS);
+        assert_eq!(remote_key(0, 0x5d, false), 0);
+    }
+
+    #[test]
     fn tv_hook_can_wait_for_later_raw_down_and_up_edges() {
         let _guard = suppression_test();
         UNIQUE_REMOTE.store(true, Ordering::Release);
@@ -1912,7 +1905,9 @@ mod tests {
         UNIQUE_REMOTE.store(true, Ordering::Release);
         presses.edge(11, VK_OEM_3, false, now);
         presses.edge(11, VK_OEM_3, true, now + Duration::from_millis(50));
-        for key in [VK_HOME, VK_APPS, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN] {
+        assert!(is_observed_remote_vk(VK_APPS));
+        assert!(!is_suppressed_remote_vk(VK_APPS));
+        for key in [VK_HOME, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN] {
             assert!(is_suppressed_remote_vk(key));
             record_remote_key(key, false, 100);
             assert!(suppress_key_keydown_at(key, monotonic_ms()));

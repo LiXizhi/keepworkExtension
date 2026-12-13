@@ -370,7 +370,7 @@ pub(in crate::app) async fn bumi_box_read_aloud(
                 return Ok(read_aloud_reply(
                     "unavailable",
                     link.disconnect_reason
-                        .unwrap_or("请先在 Bumi 控制窗口连接视频语音盒子。"),
+                        .unwrap_or("请先在 Bumi 控制窗口连接感知盒子。"),
                 ));
             }
             if link.audio.phase != Phase::Idle {
@@ -379,7 +379,7 @@ pub(in crate::app) async fn bumi_box_read_aloud(
                     "请先结束当前盒子音频操作。",
                 ));
             }
-            Ok(read_aloud_reply("ready", "视频语音盒子已连接。"))
+            Ok(read_aloud_reply("ready", "感知盒子已连接。"))
         }
         ReadAloudRequest::Stop { .. } => {
             stop_read_aloud(control.inner(), Some(session_id));
@@ -432,7 +432,7 @@ fn begin_read_aloud(
         return Err(ReadAloudStartError::Rejected(read_aloud_reply(
             "unavailable",
             link.disconnect_reason
-                .unwrap_or("请先在 Bumi 控制窗口连接视频语音盒子。"),
+                .unwrap_or("请先在 Bumi 控制窗口连接感知盒子。"),
         )));
     }
     if link.audio.stopped_read_aloud.contains(&session_id) {
@@ -602,7 +602,7 @@ async fn play_read_aloud_stream(
     chunks: &mut mpsc::Receiver<ReadAloudChunk>,
     cancelled: &mut watch::Receiver<()>,
 ) -> Result<(), String> {
-    let sender = socket.as_ref().ok_or("请先连接视频语音盒子。")?;
+    let sender = socket.as_ref().ok_or("请先连接感知盒子。")?;
     let mut index = 0;
     let mut next_frame = Instant::now();
     let mut prebuffer = Vec::with_capacity(READ_ALOUD_PREBUFFER_BYTES);
@@ -746,7 +746,7 @@ impl Session {
     fn send(&self, socket: &Option<mpsc::Sender<Message>>, message: Value) -> Result<(), String> {
         socket
             .as_ref()
-            .ok_or("请先连接视频语音盒子。")?
+            .ok_or("请先连接感知盒子。")?
             .try_send(Message::Text(message.to_string()))
             .map_err(|_| "盒子音频通道暂时不可用，请重新连接。".into())
     }
@@ -1043,7 +1043,7 @@ pub(in crate::app) async fn bumi_box_audio(
         Request::Start => {
             let mut link = control.box_link.lock().unwrap();
             if link.connected.is_none() || link.socket.is_none() {
-                return Err("请先连接视频语音盒子。".into());
+                return Err("请先连接感知盒子。".into());
             }
             link.audio.events = events;
             let phase = link.audio.phase;
@@ -1060,7 +1060,7 @@ pub(in crate::app) async fn bumi_box_audio(
             let (socket, cancelled) = {
                 let mut link = control.box_link.lock().unwrap();
                 if link.connected.is_none() || link.socket.is_none() {
-                    return Err("请先连接视频语音盒子。".into());
+                    return Err("请先连接感知盒子。".into());
                 }
                 if enabled {
                     begin_recording(&mut link)?
@@ -1091,7 +1091,7 @@ pub(in crate::app) async fn bumi_box_audio(
             let (mut cancelled, socket) = {
                 let mut link = control.box_link.lock().unwrap();
                 if link.connected.is_none() || link.socket.is_none() {
-                    return Err("请先连接视频语音盒子。".into());
+                    return Err("请先连接感知盒子。".into());
                 }
                 if link.audio.phase != Phase::Idle {
                     return Err("请先结束当前盒子音频操作。".into());
@@ -1215,7 +1215,7 @@ async fn set_volume(control: &Arc<Control>, percent: u8) -> Result<(), String> {
     let (id, confirmed) = {
         let mut link = control.box_link.lock().unwrap();
         if link.connected.is_none() || link.socket.is_none() {
-            return Err("请先连接视频语音盒子。".into());
+            return Err("请先连接感知盒子。".into());
         }
         if link.audio.volume_request.is_some() {
             return Err("上一项盒子音量设置仍在等待确认。".into());
@@ -1329,7 +1329,7 @@ async fn play_file(
     #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_variables))]
     speech_gesture: bool,
 ) -> Result<(), String> {
-    let sender = socket.as_ref().ok_or("请先连接视频语音盒子。")?;
+    let sender = socket.as_ref().ok_or("请先连接感知盒子。")?;
     if send_playback_frames(
         control,
         sender,
@@ -1458,7 +1458,7 @@ async fn play_live(
     mut input: mpsc::Receiver<Vec<i16>>,
     mut cancelled: watch::Receiver<()>,
 ) -> Result<(), String> {
-    let sender = socket.as_ref().ok_or("请先连接视频语音盒子。")?;
+    let sender = socket.as_ref().ok_or("请先连接感知盒子。")?;
     let mut index = 0_u64;
     loop {
         let samples = tokio::select! {

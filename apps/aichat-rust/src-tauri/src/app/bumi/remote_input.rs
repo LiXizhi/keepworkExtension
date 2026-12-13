@@ -365,17 +365,6 @@ impl Sessions {
     }
 
     #[cfg(windows)]
-    pub(super) fn teacher_owns(&self, capture_id: u64, link: &BumiLink) -> bool {
-        self.active.as_ref().is_some_and(|capture| {
-            capture.id == capture_id
-                && capture.drive
-                && capture.classroom_keys
-                && !*capture.cancel.borrow()
-                && capture.link.as_ref().is_some_and(|owner| owner.id == link.id)
-        })
-    }
-
-    #[cfg(windows)]
     pub(super) fn interrupt_teacher(&mut self, link: &BumiLink) -> Option<u64> {
         let active = self.active.as_mut()?;
         if active.link.as_ref()?.id != link.id {
@@ -1286,12 +1275,6 @@ pub(crate) async fn bumi_remote_input(
                             if drive && classroom_keys {
                                 let menu_held = |state: &Directions| state.keys.iter().any(|key| key == "menu");
                                 menu_press = menu_held(&next) && !menu_held(&state);
-                            }
-                            #[cfg(windows)]
-                            if drive && !simulation && classroom_keys && age < STALE {
-                                if let Some(link) = &link {
-                                    super::teacher::confirm_selection(window.app_handle(), link, capture_id, &state, &next, Arc::clone(&reader));
-                                }
                             }
                             state = next;
                             must_stop = state.keys.first().is_none_or(|key| !state.permits(key));

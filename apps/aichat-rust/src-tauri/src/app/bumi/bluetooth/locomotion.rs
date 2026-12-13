@@ -108,3 +108,133 @@ pub(super) fn retry_gait_status(
         Err(reason) => reason != CLOSED && reason != PERMISSION,
     }
 }
+
+// A firmware gesture invalidates the old gait. Only a fresh status reply on
+// this same connection may restore it. A STOP write is not a status reply.
+impl super::Connection {
+    // The action library and teacher menu share one write, including the
+    // final ownership check. Never retry a gesture after an uncertain write.
+    pub(super) async fn send_operator_command(
+        &mut self,
+        command: Command,
+        lifetime: &mut watch::Receiver<()>,
+        monitor: Option<&super::AppHandle>,
+        remote_capture_id: Option<u64>,
+        verify: impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if command.motion_active().is_none()
+            && !command.is_audio()
+            && !matches!(command, Command::Status | Command::Battery | Command::TeachList)
+        {
+            self.voice_posture_owner = None;
+        }
+        if command.motion_active() == Some(true) && remote_capture_id.is_some() && !self.gait_confirmed {
+            return Err("请查询并确认机器人已进入所选步态。".into());
+        }
+        verify()?;
+        self.send(command, lifetime, monitor, remote_capture_id).await
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) async fn send_menu_command(
+        &mut self,
+        command: Command,
+        lifetime: &mut watch::Receiver<()>,
+        monitor: Option<&super::AppHandle>,
+        verify: impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        use tokio::time::{sleep, Duration};
+        // The console writes an isolated wave. Keep the menu's fresh posture
+        // check, but separate it from the wave instead of writing back-to-back.
+        let wave = matches!(command, Command::Wave);
+        {
+            let preflight = async {
+                self.read_gait_status(lifetime, monitor, false, &verify).await?;
+                if self.status == Some(0) { return Err("小布米还没起身，请先起身。".to_owned()); }
+                ensure_ready_for_posture(self.status)?;
+                if wave {
+                    sleep(Duration::from_millis(250)).await;
+                }
+                Ok::<(), String>(())
+            };
+            tokio::pin!(preflight);
+            loop {
+                tokio::select! {
+                    result = &mut preflight => { result?; break; }
+                    _ = sleep(Duration::from_millis(20)) => verify()?,
+                }
+            }
+        }
+        self.send_operator_command(command, lifetime, monitor, None, verify).await
+    }
+
+    pub(super) fn invalidate_gesture(&mut self, command: &Command) {
+        if matches!(command, Command::Walk | Command::Run | Command::StandUp | Command::StandToFall
+            | Command::StartTeach | Command::StopTeach | Command::SaveTeach { .. }
+            | Command::Wave | Command::Handshake | Command::Cheer | Command::Dance | Command::PlayTeach { .. })
+        {
+            self.pending_gesture = None;
+        }
+    }
+
+    pub(super) fn observe_gait(&mut self, status: i8) {
+        self.status = Some(status);
+        let observed = match status {
+            2 => Some(LocomotionMode::Walk),
+            3 => Some(LocomotionMode::Run),
+            _ => None,
+        };
+        if self.pending_gesture.is_some() && !self.teach_recording && !self.moving {
+            if observed.is_some() {
+                self.locomotion_mode = observed;
+                self.pending_gesture = None;
+            } else if matches!(status, 0 | 26 | 30) {
+                self.pending_gesture = None;
+            }
+        }
+        self.gait_confirmed = observed.is_some() && self.locomotion_mode == observed;
+    }
+}
+
+#[cfg(windows)]
+impl super::Bluetooth {
+    pub(in crate::app::bumi) fn mark_gesture(&mut self) -> Option<std::time::Instant> {
+        let connection = self.connection.as_mut()?;
+        connection.pending_gesture = Some(std::time::Instant::now());
+        connection.pending_gesture
+    }
+
+    pub(in crate::app::bumi) fn pending_gesture(&self) -> Option<std::time::Instant> {
+        self.connection.as_ref()?.pending_gesture
+    }
+
+    // No mode, motion or gesture writes. Yield the transport to a new stop
+    // even when firmware does not answer its status query.
+    pub(in crate::app::bumi) async fn refresh_gesture(
+        &mut self, link: &super::BumiLink, stamp: std::time::Instant, revision: u64,
+    ) -> Option<bool> {
+        use crate::remote_voice::teacher_keys;
+        let current = || link.is_live() && teacher_keys::stop_revision() == revision
+            && teacher_keys::stop_ready();
+        if !current() || !self.owned_by(&link.window) { return None; }
+        let c = self.connection.as_mut()?;
+        if c.id != link.id || c.pending_gesture != Some(stamp) || c.moving || c.teach_recording {
+            return None;
+        }
+        {
+            let mut lifetime = link.window.clone();
+            let query = c.send(Command::Status, &mut lifetime, None, None);
+            tokio::pin!(query);
+            let deadline = tokio::time::sleep(std::time::Duration::from_millis(550));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    result = &mut query => { if result.is_err() { return Some(false); } break; }
+                    _ = &mut deadline => return Some(false),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => if !current() { return None; }
+                }
+            }
+        }
+        current().then_some(c.pending_gesture.is_none())
+    }
+}

@@ -328,7 +328,7 @@ export function setupBumiBoxLink(defaultCredentials: () => { ssid: string; passw
     for (const item of devices) {
       const option = document.createElement("option");
       option.value = item.ip;
-      option.textContent = [item.name || item.id || "视频语音盒子", `${item.ip}:${item.port}`].join(" · ");
+      option.textContent = [item.name || item.id || "感知盒子", `${item.ip}:${item.port}`].join(" · ");
       picker.append(option);
     }
     picker.value = "";

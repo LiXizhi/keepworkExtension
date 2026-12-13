@@ -55,15 +55,17 @@ test("long replies use the matching local voice, preserve all text, and finish o
   const first = p.spoken[0];
   assert.equal(first.voice, p.voice);
   narration.pause();
-  assert.equal(p.speech.paused, true);
+  assert.equal(p.speech.cancelled, true);
   assert.equal(p.timers.size, 0);
   narration.resume();
-  for (const part of p.spoken) {
+  assert.equal(p.spoken[1].text, first.text);
+  for (let i = 1; i < p.spoken.length; ++i) {
+    const part = p.spoken[i];
     assert.ok(Array.from(part.text).length <= 180);
     part.onstart();
     part.onend();
   }
-  assert.equal(p.spoken.map(part => part.text).join(""), text);
+  assert.equal(p.spoken.slice(1).map(part => part.text).join(""), text);
   assert.deepEqual(p.ended, [true]);
   assert.equal(p.timers.size, 0);
 });
@@ -81,7 +83,8 @@ test("silent fallback handles missing or stalled engines, and cancel releases a 
   next.pause();
   next.cancel();
   late();
-  assert.equal(p.speech.paused, false);
+  assert.equal(p.speech.cancelled, true);
+  assert.equal(p.timers.size, 0);
   assert.deepEqual(p.ended, [false]);
 });
 
@@ -93,15 +96,22 @@ test("speech boundaries report offsets across utterances and ignore old or pause
   const first = p.spoken[0];
   first.onstart();
   first.onboundary({ charIndex: 4 });
+  const staleBoundary = first.onboundary;
+  const staleEnd = first.onend;
   speech.pause();
-  first.onboundary({ charIndex: 9 });
+  staleBoundary({ charIndex: 9 });
   speech.resume();
-  first.onend();
-  const second = p.spoken[1];
+  staleEnd();
+  const resumed = p.spoken[1];
+  assert.equal(resumed.text, first.text.slice(4));
+  resumed.onstart();
+  resumed.onboundary({ charIndex: 2 });
+  resumed.onend();
+  const second = p.spoken[2];
   second.onstart();
-  first.onboundary({ charIndex: 12 });
+  staleBoundary({ charIndex: 12 });
   const late = second.onboundary;
   speech.cancel();
   late({ charIndex: 3 });
-  assert.deepEqual(progress, [0, 4, first.text.length]);
+  assert.deepEqual(progress, [0, 4, 4, 6, first.text.length]);
 });

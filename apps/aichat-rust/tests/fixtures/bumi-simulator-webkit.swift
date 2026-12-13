@@ -100,7 +100,7 @@ final class SimulatorFixture: NSObject, NSApplicationDelegate, WKURLSchemeHandle
             <!doctype html><meta http-equiv="Content-Security-Policy" content="frame-src 'self'">
             <iframe sandbox="allow-scripts" src="./bumi-simulator.html" title="Classroom"></iframe>
             """
-        case "bumi-simulator.html", "bumi-classroom-scene.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css", "bumi-footstep.js",
+        case "bumi-simulator.html", "bumi-classroom-scene.js", "bumi-sandbox.js", "bumi-simulator-frame.js", "bumi-simulator-frame.css", "bumi-footstep.js",
              "bumi-course.css", "bumi-three-r128.min.js", "bumi-orbit-controls-r128.js":
             guard let raw = try? String(contentsOf: source.appendingPathComponent(file), encoding: .utf8) else {
                 fail("Missing simulator fixture asset \(file)")

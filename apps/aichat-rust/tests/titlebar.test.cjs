@@ -36,11 +36,11 @@ for (const implementation of ["typescript", "rust-init-script"]) {
       await refresh();
       assert.equal(robot.dataset.boxConnected, "true");
       assert.equal(robot.dataset.state, "disconnected");
-      assert.equal(robot.getAttribute("aria-label"), "Bumi 机器人：未连接，语音盒子已连接");
+      assert.equal(robot.getAttribute("aria-label"), "Bumi 机器人：未连接，感知盒子已连接");
       assert.equal(remote.dataset.boxConnected, undefined);
       bar.document.documentElement.lang = "en";
       bar.mutation(bar.document.documentElement, "lang");
-      assert.equal(robot.title, "Bumi robot: Disconnected, voice box connected");
+      assert.equal(robot.title, "Bumi robot: Disconnected, perception box connected");
       bar.document.documentElement.lang = "zh-CN";
       bar.mutation(bar.document.documentElement, "lang");
 

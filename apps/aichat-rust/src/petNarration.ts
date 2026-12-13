@@ -62,6 +62,7 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
     (language ? v.lang.startsWith(language) : v.default));
   let index = 0;
   let offset = 0;
+  let resumeOffset = 0;
   let paused = false;
   let closed = false;
   let utterance: SpeechSynthesisUtterance | undefined;
@@ -75,7 +76,6 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
     if (utterance) utterance.onstart = utterance.onend = utterance.onerror = utterance.onboundary = null;
     if (!completed) {
       synth.cancel();
-      if (paused) synth.resume(); // Reset this pet WebView's speech queue for the next turn.
     }
     if (notify) onEnd(completed);
   }
@@ -86,6 +86,7 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
   function next() {
     const chunk = chunks[index++];
     const start = offset;
+    resumeOffset = start;
     offset += chunk.length;
     const current = new Utterance(chunk);
     utterance = current;
@@ -93,7 +94,8 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
     if (language) current.lang = voice?.lang || language;
     const report = (charIndex: number) => {
       if (!closed && !paused && utterance === current && charIndex >= 0 && charIndex < chunk.length) {
-        onProgress?.({ offset: start + charIndex, text: chunk.slice(charIndex) });
+        resumeOffset = start + charIndex;
+        onProgress?.({ offset: resumeOffset, text: chunk.slice(charIndex) });
       }
     };
     current.onstart = () => {
@@ -106,8 +108,7 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
       if (closed || current !== utterance) return;
       window.clearTimeout(timer);
       if (index === chunks.length) finish(true);
-      else if (!paused) speakNext();
-      else utterance = undefined;
+      else speakNext();
     };
     watch(5000);
     synth.speak(current);
@@ -121,14 +122,21 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
       if (closed || paused) return;
       paused = true;
       window.clearTimeout(timer);
-      synth.pause();
+      // pause() freezes the whole Web Speech queue, including the pause cue.
+      // Detach before cancel so a late end cannot advance the interrupted text.
+      const current = utterance;
+      utterance = undefined;
+      if (current) {
+        const start = offset - current.text.length;
+        chunks[--index] = current.text.slice(resumeOffset - start);
+        offset = resumeOffset;
+        synth.cancel();
+      }
     },
     resume() {
       if (closed || !paused) return;
       paused = false;
-      watch(90000);
-      synth.resume();
-      if (!utterance) speakNext();
+      speakNext();
     },
     cancel() { finish(false, false); },
   };

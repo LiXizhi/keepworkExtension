@@ -15,16 +15,14 @@ test("a desktop pet navigation request cannot create, show or focus the Bumi set
   assert.doesNotMatch(petRoute + handoff, /\bopen_window\(|WebviewWindowBuilder|\.show\(\)|\.set_focus\(\)|\.unminimize\(\)/);
 });
 
-test("a new Bumi connection selects the robot pet", () => {
+test("only live BLE and Wi-Fi links can temporarily select the robot pet", () => {
   const bluetooth = read("src-tauri/src/app/bumi/bluetooth.rs");
-  const connectArm = bluetooth.match(
-    /Request::Connect \{ id, attempt_id \} if self\.connection\.is_none\(\) => \{([\s\S]+?)\r?\n\s*\}\r?\n\s*Request::Scan/,
-  )?.[1];
-  assert.ok(connectArm, "the new-connection arm must exist");
-  assert.match(connectArm, /connect\([^;]*&mut lifetime\)\.await\?;[\s\S]*self\.connection = Some\(connection\);\s*crate::app::pet_host::set_pet_appearance\(app, "bumi"\);/);
-  // Scan, status, cancel, and disconnect can all return successful snapshots.
-  // Keep selection out of those arms and out of their shared response path.
-  assert.equal(bluetooth.match(/set_pet_appearance\(/g)?.length, 1);
+  const wifi = read("src-tauri/src/app/bumi/wifi.rs");
+  const simulator = read("src-tauri/src/app/bumi/simulator.rs");
+  assert.doesNotMatch(bluetooth + wifi + simulator, /set_pet_appearance\(/);
+  assert.doesNotMatch(simulator, /track_bumi_pet|broadcast_pet_appearance/);
+  assert.equal(bluetooth.match(/set_bumi_link\(link\.clone\(\)\);\s*crate::app::pet_host::track_bumi_pet\(app, &link\);/g)?.length, 2);
+  assert.equal(bluetooth.match(/track_bumi_pet\(/g)?.length, 2);
 });
 
 test("Bumi IPC is limited to the bundled local robot and virtual classroom windows", () => {

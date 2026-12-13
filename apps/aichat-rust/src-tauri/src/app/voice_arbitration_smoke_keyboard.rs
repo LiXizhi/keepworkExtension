@@ -394,6 +394,7 @@ pub(super) async fn check_pet_keyboard_focus(app: &AppHandle, tap_close_hold: bo
         (WindowsKeyMode::Hook, "switch-app"),
         (WindowsKeyMode::Hook, "recorder"),
         (WindowsKeyMode::Focus, "recorder"),
+        (WindowsKeyMode::Focus, "tv"),
         (WindowsKeyMode::Focus, "ok"),
     ] {
         voice.set_windows_key_mode(mode)?;
@@ -423,6 +424,17 @@ pub(super) async fn check_pet_keyboard_focus(app: &AppHandle, tap_close_hold: bo
                 return Err(format!("Reopening the pet after switching applications lost the selected text: {selection}"));
             }
             recorder_single_tap(app)?;
+        } else if dismiss_with == "tv" {
+            clear_pet_with_tv(app).await?;
+            if evaluate(app, "pet", "document.hasFocus() && document.activeElement.id === 'draft'").await? != true {
+                return Err("First TV press moved focus out of the draft".into());
+            }
+            ui(app, |app, _| {
+                if pet_host::route_remote_back(app)? != PetBackDisposition::Handled {
+                    return Err("TV did not reach the focused pet".into());
+                }
+                Ok(())
+            }).await?;
         } else {
             // A manual edit ends voice-draft OK ownership.
             evaluate(app, "pet", "const draft = document.getElementById('draft'); draft.dispatchEvent(new Event('input', {bubbles:true})); true").await?;
@@ -460,7 +472,13 @@ pub(super) async fn check_pet_keyboard_focus(app: &AppHandle, tap_close_hold: bo
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        expect_pet_draft(app, "Pet focus regression", "dismissal retained unsent draft").await?;
+        if dismiss_with == "tv" {
+            expect_pet_draft(app, "", "second TV collapsed the cleared draft").await?;
+            // Seed the independent OK and Enter checks with their original text.
+            set_pet_draft(app, "Pet focus regression").await?;
+        } else {
+            expect_pet_draft(app, "Pet focus regression", "dismissal retained unsent draft").await?;
+        }
         wait_value(app, "window.__VOICE_SMOKE__.sent ?? []", json!([]), "dismissal did not send").await?;
     }
     // Repeat from the foreground AIChat WebView after the editor round trip.

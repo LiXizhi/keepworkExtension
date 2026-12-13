@@ -15,7 +15,7 @@ pub(super) use bluetooth::start_npl_listener;
 #[cfg(windows)]
 mod teacher;
 #[cfg(windows)]
-pub(super) use teacher::{teacher_gait_ready, teacher_stop};
+pub(super) use teacher::{teacher_action, teacher_gait, teacher_stop};
 pub(super) mod box_link;
 pub(super) mod chat;
 #[cfg(any(target_os = "macos", windows))]
@@ -146,6 +146,8 @@ pub(super) enum Request {
     },
     WifiConnect {
         ip: String,
+        #[serde(skip)]
+        saved_address: bool,
         #[serde(default)]
         name: Option<String>,
         #[serde(rename = "attemptId", default)]
@@ -694,7 +696,7 @@ impl Snapshot {
     }
 }
 
-fn trusted_page(label: &str, url: &Url) -> bool {
+pub(in crate::app) fn trusted_page(label: &str, url: &Url) -> bool {
     label == LABEL && url.path() == "/bumi-control.html" && local_page(url)
 }
 
@@ -864,6 +866,7 @@ fn open_on_window_thread(
             window.unminimize()?;
             window.show()?;
             window.set_focus()?;
+            let _ = window.eval("window.dispatchEvent(new Event('bumi:console-shown'))");
         }
         if connect_device {
             request_device_connection(&window, CONNECT_EVENT)?;
@@ -930,7 +933,10 @@ fn open_on_window_thread(
     match window {
         Ok(window) => {
             #[cfg(windows)]
-            super::startup::install_remote_accelerator_guard(&window);
+            {
+                super::microphone_permission_windows::install(&window);
+                super::startup::install_remote_accelerator_guard(&window);
+            }
             #[cfg(any(target_os = "macos", windows))]
             {
                 let discovery = bluetooth::start_wifi_discovery(app, &control, closed.clone());
@@ -938,15 +944,7 @@ fn open_on_window_thread(
             }
             #[cfg(any(target_os = "macos", windows))]
             let event_window = window.clone();
-            #[cfg(windows)]
-            crate::remote_voice::teacher_keys::console(window.is_focused().unwrap_or(false));
             window.on_window_event(move |event| {
-                #[cfg(windows)]
-                match event {
-                    WindowEvent::Focused(active) => crate::remote_voice::teacher_keys::console(*active),
-                    WindowEvent::Destroyed => crate::remote_voice::teacher_keys::console(false),
-                    _ => {}
-                }
                 #[cfg(any(target_os = "macos", windows))]
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let quitting = event_window
@@ -955,12 +953,11 @@ fn open_on_window_thread(
                         .quitting
                         .load(std::sync::atomic::Ordering::Relaxed);
                     if !quitting
-                        && crate::remote_voice::buttons::directions::owns_live_bumi_link(&closed)
+                        && (crate::remote_voice::buttons::directions::owns_live_bumi_link(&closed)
+                            || wifi_history::load_last_robot(&wifi_history::store_path(event_window.app_handle())).is_some())
                         && event_window.hide().is_ok()
                     {
                         api.prevent_close();
-                        #[cfg(windows)]
-                        crate::remote_voice::teacher_keys::console(false);
                         control.remote.lock().unwrap().revoke_foreground(&closed);
                         control.robot_camera.lock().unwrap().stop_control();
                         let _ = event_window
@@ -1212,6 +1209,7 @@ pub(super) async fn bumi_control(
         }
         let mut bluetooth = match &request {
             Request::Status
+            | Request::Disconnect
             | Request::WifiInfo
             | Request::DeleteWifiCredential { .. }
             | Request::CancelConnection { .. } => control.bluetooth.lock().await,

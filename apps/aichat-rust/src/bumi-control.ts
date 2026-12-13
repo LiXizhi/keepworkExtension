@@ -11,14 +11,14 @@ import { bindRouteControls, classroomSettleMs, createRoutePreviewCache, executeS
 import { createPulseSettings, inspectClassroom, observeClassroom, readCalibration } from "./bumi-classroom-vision";
 import { createBumiVoiceControl, syncRemoteVoiceStep } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
-import { createBumiConnection } from "./bumi-connection";
+import { bindBatteryRefresh, createBumiConnection, createPostureMonitor } from "./bumi-connection";
 import { bindConversationMotion } from "./bumi-conversation-motion";
 import { createBumiWifi } from "./bumi-wifi";
 import { setupBumiBoxLink } from "./bumi-box-link";
 import { createBumiAudio } from "./bumi-audio";
 import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isForwardStepPrompt, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
 import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, remoteGaitHint, supportsAutomaticRemote, zeroMotion, isZero, sameMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
-import { renderGaitControls, renderRemoteControls } from "./bumi-control-presentation";
+import { renderGaitControls, renderRemoteControls, renderPosture } from "./bumi-control-presentation";
 import { createBumiTeach } from "./bumi-control-teach";
 
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
@@ -131,13 +131,13 @@ function onConnected() {
   bluetoothLog.clear();
   return diagnosticStop;
 }
-const connection = createBumiConnection({
-  pageId: connectionPageId, picker, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote,
-  confirmedWalk: () => confirmedGait(snapshot,  "walk"),
+const batteryRefresh = bindBatteryRefresh(() => snapshot,
+  () => pending || leaving || disconnecting || moving() || motionBusy || stopQueued || teaching() ||
+    !!postureMonitor.action() || !!remote?.held || !!classroom || !!classroomClosing, render);
+const linkOptions = {
+  pageId: connectionPageId, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote, onConnected,
+  confirmedWalk: () => confirmedGait(snapshot, "walk"),
   remoteDriving: () => remote?.drive === true,
-  isLost: id => id === lostConnectionId,
-  onConnected,
-  onStatus: () => wifi.syncConnection(),
   state: {
     get snapshot() { return snapshot; },
     get pending() { return pending; },
@@ -148,26 +148,16 @@ const connection = createBumiConnection({
     get disconnecting() { return disconnecting; },
     get leaving() { return leaving; },
   },
+};
+const connection = createBumiConnection({
+  ...linkOptions, picker, isLost: id => id === lostConnectionId, onStatus: () => wifi.syncConnection(),
 });
 const wifi = createBumiWifi({
-  pageId: connectionPageId, blePicker: picker, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote,
-  confirmedWalk: () => confirmedGait(snapshot, "walk"),
-  remoteDriving: () => remote?.drive === true,
-  onConnected,
+  ...linkOptions, blePicker: picker,
   async openRobotCameraView() {
     button("show-classroom").click();
     document.getElementById("vision-panel")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     await vision.openExternalCamera(ROBOT_CAMERA_ID);
-  },
-  state: {
-    get snapshot() { return snapshot; },
-    get pending() { return pending; },
-    set pending(value) { pending = value; },
-    get error() { return error; },
-    set error(value) { error = value; },
-    set operation(value: string) { operation = value; },
-    get disconnecting() { return disconnecting; },
-    get leaving() { return leaving; },
   },
 });
 const boxLink = setupBumiBoxLink(wifi.defaultCredentials, wifi.refreshInfo);
@@ -563,14 +553,24 @@ function handleSceneTask(phrase: string, session?: RemoteSession, voiceId?: numb
 }
 
 const pulseSettings = createPulseSettings();
-const conversationMotion = bindConversationMotion(preferWifi, receiveNativeMotion);
+const conversationMotion = bindConversationMotion(preferWifi, receiveNativeMotion, next => {
+  if (leaving || disconnecting || snapshot.connectionId !== next.connectionId || motionFailed) return;
+  const { status, gaitConfirmed, locomotionMode, walkMode } = next;
+  acceptSnapshot({ ...snapshot, status, gaitConfirmed, locomotionMode, walkMode });
+  render();
+});
+const postureMonitor = createPostureMonitor();
+
 function acceptSnapshot(next: Snapshot) {
   // A completed GATT request can arrive after its disconnect notification.
   if (next.connectionId && next.connectionId === lostConnectionId) return;
+  if (!next.connected || next.connectionId !== snapshot.connectionId) postureMonitor.cancel();
   if (next.connectionId !== snapshot.connectionId || next.connected?.id !== snapshot.connected?.id ||
       confirmedGait(next, requestedMode(next))) gaitError = "";
   if (next.connectionId !== snapshot.connectionId || next.moving || !supportsRouteWalk(next)) routePreview.clear();
+  const changedLink = snapshot.connectionId !== next.connectionId || snapshot.connected?.id !== next.connected?.id;
   snapshot = next;
+  if (changedLink && (!next.connected || next.transport)) batteryRefresh.connected();
   // An explicit false revokes confirmation immediately. Older hosts omit the field
   // and retain their legacy walk-mode fallback until a status query proves otherwise.
   if (next.gaitConfirmed === false) snapshot.gaitConfirmed = false;
@@ -617,13 +617,14 @@ function render() {
   vision.syncWalkContinue(snapshot.walkContinueVersion === 1, classroomBusy);
   const routeWalkSupported = supportsRouteWalk(snapshot);
   vision.syncRoutePlan(routeWalkSupported ? "walk" : snapshot.singleFrameDirectionsVersion === 1 ? "preview" : "unavailable", classroomBusy);
-  const controlsBusy = classroomBusy || pending || !connected || disconnecting || isMoving || teachBusy;
+  const controlsBusy = !!postureMonitor.action() || classroomBusy || pending || !connected || disconnecting || isMoving || teachBusy;
   for (const control of queryButtons) control.disabled = controlsBusy;
   for (const control of actionButtons) control.disabled = controlsBusy || motionFailed;
   teachPanel.render(snapshot, { pending, disconnecting, controlsBusy, motionFailed, namingTeach, teachRemaining, teachNote });
   const mode = requestedMode(snapshot);
   const gaitReady = confirmedGait(snapshot, mode);
-  renderGaitControls(snapshot, remote, { mode, gaitReady, gaitError, controlsBusy, motionFailed });
+  renderPosture(snapshot, postureMonitor.action(), controlsBusy || motionFailed || motionBusy || stopQueued || !!remote?.held);
+  renderGaitControls(snapshot, remote, { mode, gaitReady, gaitError, controlsBusy, motionFailed, postureChange: postureMonitor.action() });
   conversationMotion.sync(snapshot.connectionId, gaitReady, classroomBusy || teachBusy);
   const trialStep = button("class-trial-step");
   const exclusiveRemote = !!remote && !remote.automatic;
@@ -1177,7 +1178,7 @@ function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, pre
         remoteNote = !singlePress ? "已请求停止移动。请松开全部按键。" :
           session.menuIndex === null ? (!session.nativeConfirm && remoteSupportsLateralMode(session) && priorSelection === null
             ? "短按菜单键切换转向或侧移，长按后松开打开动作菜单。" : "动作菜单已关闭。")
-          : session.nativeConfirm ? "上下选择，按 OK 先停再执行，再按菜单键关闭。" : "上下选择，按确认执行，再按菜单关闭。";
+          : session.nativeConfirm ? "上下选择，OK 确认，再按菜单键关闭。" : "上下选择，按确认执行，再按菜单关闭。";
         stopRemoteGreeting();
         stopAllInput(true, "已按下菜单键，停止当前动作。", session, sample.menuStopped === true);
         render();
@@ -1264,11 +1265,9 @@ function receiveNativeMotion(kind: string, note?: string) {
     if (kind === "failed") motionFailed = true;
     error = note || "自主动作停步未确认，请立即现场核对。";
   } else if (kind === "action" || kind === "wave") {
-    snapshot.walkMode = false;
-    snapshot.locomotionMode = null;
-    snapshot.gaitConfirmed = false;
+    Object.assign(snapshot, { walkMode: false, locomotionMode: null, gaitConfirmed: false });
     if (remote) remote.gaitReady = false;
-    operation = "已请求挥手。请等站稳后重新确认行走模式。";
+    operation = note || "已请求挥手。正在自动检查行走状态。";
   }
   if (note) remoteNote = operation = note;
   render();
@@ -1296,7 +1295,7 @@ function watchRobotDisconnect() {
     stopQueued = false;
     stick.reset();
     operation = wasWifi
-      ? `机器人 Wi-Fi 连接已断开，停止状态未知。请现场确认机器人已停稳。${wifi.autoReconnectEnabled() ? "收到上线广播后将自动重连。" : ""}`
+      ? `机器人 Wi-Fi 连接已断开，停止状态未知。请现场确认机器人已停稳。${wifi.autoReconnectEnabled() ? "将通过 Wi-Fi 自动重连。" : ""}`
       : "机器人蓝牙连接已断开，停止状态未知。请现场确认机器人已停稳。";
     if (remote?.drive) endRemote(operation, snapshot.remoteAutoRoute === true);
     else if (remotePaused) {
@@ -1500,6 +1499,7 @@ button("remote-toggle").addEventListener("click", () => void startRemote(true));
 async function request(request: Request, success = "", activity = "", confirmingGait?: LocomotionMode) {
   if (pending || (disconnecting && request.operation !== "disconnect")) return;
   const link = snapshot.connectionId;
+  if (request.operation === "send" && request.command.action === "battery") batteryRefresh.queried();
   pending = true;
   error = "";
   operation = activity || (request.operation === "disconnect" ? "正在断开连接…" : "正在与 Bumi 通信…");
@@ -1611,7 +1611,7 @@ async function settledHandshake(session?: RemoteSession, voiceId?: number) {
 
 async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSession) {
   if (pending || disconnecting || moving() || motionFailed || teaching() || namingTeach || !snapshot.connected) return;
-  if (action === "run" && snapshot.locomotionMode === undefined) return;
+  if (postureMonitor.action() || (action === "run" && snapshot.locomotionMode === undefined)) return;
   const gait = action === "walk" || action === "run" ? action : null;
   const session = fromRemote ?? (gait && remote?.automatic && remote.held === "" && !remote.blocked && drivingHere(remote) ? remote : null);
   const link = snapshot.connectionId;
@@ -1636,6 +1636,11 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
   // A failed write can leave the robot's gait unknown. Require a fresh selection.
   snapshot.walkMode = false;
   if (snapshot.locomotionMode !== undefined) snapshot.locomotionMode = null;
+  if (action === "standUp" || action === "standToFall") {
+    const confirmed = await postureMonitor.run(action, linkOptions, () => moving() || !!remote?.held || motionBusy || stopQueued);
+    if (confirmed && snapshot.connectionId === link) void tryAutomaticRemote();
+    return confirmed;
+  }
   await request({ operation: "send", command: { action }, ...(gait && link ? { connectionId: link } : {}) }, commandLabels[action]);
   if (!gait) return !error;
   if (error && snapshot.connectionId === link) { gaitError = `步态指令失败。${error}`; render(); }
@@ -1702,7 +1707,7 @@ function jog(direction: string) {
   }
   if (!confirmedGait(snapshot, requestedMode(snapshot))) {
     const linkLabel = snapshot.transport === "wifi" ? "Wi-Fi" : "BLE";
-    voiceNote(`${linkLabel} 已连接后，还需选择步态并等窗口确认。请确认机器人在平坦地面站稳。`);
+    voiceNote(`${linkLabel} 已连接，正在等待行走步态确认。请先确认小布米已起身并站稳。`);
     return;
   }
   if (classroom || classroomClosing || pending || motionBusy || motionFailed || teaching() || moving()) {
@@ -1902,6 +1907,7 @@ bindControlButtons(actionButtons, queryButtons, moveButtons, {
 });
 
 function stopAllInput(force = false, note = "已请求停止移动。", keepRemote?: RemoteSession, nativeStopped = false) {
+  postureMonitor.cancel();
   petRoutes?.cancel(note);
   routePreview.clear();
   singlePulse?.finish(false);

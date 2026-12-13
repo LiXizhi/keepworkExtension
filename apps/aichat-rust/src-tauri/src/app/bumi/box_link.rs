@@ -223,7 +223,7 @@ impl Link {
         width: u16,
         owner: &str,
     ) -> Result<(Ipv4Addr, String, watch::Receiver<()>, bool, u16), String> {
-        let device = self.connected.as_ref().ok_or("请先连接视频语音盒子。")?;
+        let device = self.connected.as_ref().ok_or("请先连接感知盒子。")?;
         if !device.camera {
             return Err("这个盒子的摄像头还不可用。".into());
         }
@@ -321,7 +321,7 @@ pub(in crate::app) async fn bumi_box_link(
         .url()
         .is_ok_and(|url| trusted_page(window.label(), &url))
     {
-        return Err("只能在 Bumi 控制窗口连接视频语音盒子。".into());
+        return Err("只能在 Bumi 控制窗口连接感知盒子。".into());
     }
     if !matches!(&request, Request::Disconnect | Request::BleCancel) {
         super::super::membership::require(window.app_handle())?;
@@ -512,7 +512,7 @@ async fn connect_for_read_aloud(control: &Arc<Control>) -> Result<(), String> {
         }
         let last = last_device()
             .filter(|last| !last.requires_key && !last.auto_connect_disabled && !link.auto_connect_disabled)
-            .ok_or("请先在 Bumi 控制窗口连接视频语音盒子。配对码仅在本次连接中保留。")?;
+            .ok_or("请先在 Bumi 控制窗口连接感知盒子。配对码仅在本次连接中保留。")?;
         let cancelled = link.begin()?;
         link.background_connect = true;
         (last, cancelled)

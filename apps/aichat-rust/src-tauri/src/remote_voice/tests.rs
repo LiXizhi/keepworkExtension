@@ -98,7 +98,7 @@ fn key_activity_deduplicates_edges_and_stale_generations_cannot_change_the_guide
 }
 
 #[test]
-fn non_back_key_detection_keeps_back_hidden_and_wakes_on_any_other_key() {
+fn slide_keys_never_reveal_a_hidden_pet_even_when_back_is_still_held() {
     let keys = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     assert!(!has_non_back_key_press(&keys(&[]), &keys(&["back"])));
     assert!(!has_non_back_key_press(&keys(&["back"]), &keys(&[])));
@@ -109,7 +109,13 @@ fn non_back_key_detection_keeps_back_hidden_and_wakes_on_any_other_key() {
         assert!(!has_non_back_key_press(&keys(&["tv"]), &keys(&[])));
         assert!(has_non_back_key_press(&keys(&["tv"]), &keys(&["tv", "ok"])));
     }
-    for key in ["up", "down", "left", "right", "ok", "home", "menu", "volume", "voice"] {
+    for key in ["up", "down", "left", "right"] {
+        for previous in [&[][..], &["back"], &["tv"], &["left"]] {
+            assert!(!has_non_back_key_press(&keys(previous), &keys(&[key])));
+        }
+        assert!(!has_non_back_key_press(&keys(&["back"]), &keys(&["back", key])));
+    }
+    for key in ["ok", "home", "menu", "volume", "voice"] {
         assert!(
             has_non_back_key_press(&keys(&[]), &keys(&[key])),
             "expected {key} press to restore a hidden pet"
@@ -680,6 +686,7 @@ fn toolbar_never_reports_a_disconnected_or_stopping_session_as_connected() {
     voice.inner.lock().unwrap().native = Some(native);
     voice.update(1, "ready", "", None);
     assert_eq!(voice.toolbar_status().state, "connected");
+    assert_eq!(voice.toolbar_phase(), "connected");
 
     // Windows retains the input guards while the BLE link is down so a
     // button press can wake the remote. Input readiness is not link health.
@@ -692,6 +699,7 @@ fn toolbar_never_reports_a_disconnected_or_stopping_session_as_connected() {
         .as_deref()
         .is_some_and(NativeInput::is_armed));
     assert_eq!(voice.toolbar_status().state, "reconnecting");
+    assert_eq!(voice.toolbar_phase(), "reconnecting");
     assert_eq!(voice.snapshot().state, "reconnecting");
 
     voice.update(1, "ready", "", None);

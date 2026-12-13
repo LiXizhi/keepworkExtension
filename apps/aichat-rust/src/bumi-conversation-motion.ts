@@ -1,13 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Request } from "./bumi-control-types";
+import type { Request, Snapshot } from "./bumi-control-types";
 
 function label(level: number) {
-  return level === 0 ? "关闭" : level === 100 ? "100% · 偶尔挥手" :
-    level >= 70 ? level + "% · 轻转身和前后小步" : level + "% · 轻转身";
+  return level === 0 ? "关闭" : level === 100 ? "100% · 转身、小步和挥手" :
+    level >= 70 ? level + "% · 轻转身和前后小步" : level + "% · 轻转身回正";
 }
 
-export function bindConversationMotion(windows: boolean, report: (kind: string, note?: string) => void) {
+export function bindConversationMotion(windows: boolean, report: (kind: string, note?: string) => void,
+  syncGait: (next: Snapshot) => void) {
   const slider = document.getElementById("conversation-motion") as HTMLInputElement;
   const output = document.getElementById("conversation-motion-value")!;
   const status = document.getElementById("conversation-motion-status")!;
@@ -16,12 +17,28 @@ export function bindConversationMotion(windows: boolean, report: (kind: string, 
   let writing = false, subscribed = false, ready = false, busy = false;
   let kind = "", error = "";
   slider.disabled = true;
-  let teacherRevision = 0;
+  let teacherRevision = 0, generation = 0;
+  async function readGait(id: string, expected: number) {
+    try {
+      // Read the native snapshot. Do not send a second command to the robot.
+      const next = await invoke<Snapshot>("bumi_control", { request: { operation: "status" } });
+      if (generation === expected && id === link && next.connectionId === id && next.connected) syncGait(next);
+    } catch {
+      if (generation === expected && id === link) {
+        error = "未能读取步态，请查询机器人状态。";
+        paint();
+      }
+    }
+  }
   if (windows) void listen<{ connectionId: string; revision: number; kind: string; note: string }>(
     "bumi:teacher-control", ({ payload }) => {
       if (!link || link !== payload.connectionId || payload.revision < teacherRevision) return;
       teacherRevision = payload.revision;
-      report(payload.kind, payload.note);
+      generation++;
+      if (payload.kind !== "gait") report(payload.kind, payload.note);
+      if (payload.kind === "gait" || (payload.kind === "written" && !ready)) {
+        void readGait(payload.connectionId, generation);
+      }
     }, { target: "bumi-control" }).catch(cause => report("error", String(cause)));
   function paint() {
     const value = Number(slider.value);
@@ -72,6 +89,7 @@ export function bindConversationMotion(windows: boolean, report: (kind: string, 
           void listen<{ connectionId: string; kind: string }>("bumi:conversation-motion", ({ payload }) => {
             if (!link || payload.connectionId !== link || slider.disabled) return;
             kind = payload.kind;
+            if (kind === "wave") generation++;
             report(kind);
           }, { target: "bumi-control" }).catch(() => {
             subscribed = false;
@@ -83,7 +101,7 @@ export function bindConversationMotion(windows: boolean, report: (kind: string, 
       paint();
     },
     sync(connection: typeof link, gait: boolean, occupied: boolean) {
-      if (link !== connection) { kind = ""; teacherRevision = 0; }
+      if (link !== connection) { kind = ""; teacherRevision = 0; generation++; }
       link = connection;
       ready = gait;
       busy = occupied;

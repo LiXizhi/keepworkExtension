@@ -81,6 +81,7 @@ export interface PetSnapshot {
   petStreamingSpeechVersion?: number;
   petSpeech?: PetSpeech | null;
   remoteNarrationToken?: string | null;
+  remoteNarrationPaused?: boolean;
   remoteNarrationProgress?: PetSpeechProgress | null;
   remoteDialogue?: { id?: string; state?: string; caption?: PhoneCaption } | null;
   phoneCaption?: PhoneCaption | null;

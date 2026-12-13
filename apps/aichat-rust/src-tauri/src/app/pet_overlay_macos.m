@@ -12,6 +12,15 @@ void keepwork_show_pet_without_activation(void *window) {
     [pet orderFrontRegardless];
 }
 
+// Let AppKit restore the foreground application only if the pet still owns it.
+// A nonactivating slide overlay already leaves the presentation in front.
+void keepwork_pet_release_focus(void *window) {
+    NSWindow *pet = (__bridge NSWindow *)window;
+    if (NSThread.isMainThread && NSApp.active && NSApp.keyWindow == pet && !pet.attachedSheet) {
+        [NSApp deactivate];
+    }
+}
+
 bool keepwork_pet_is_presented(void *window) {
     NSWindow *pet = (__bridge NSWindow *)window;
     __block bool presented = false;

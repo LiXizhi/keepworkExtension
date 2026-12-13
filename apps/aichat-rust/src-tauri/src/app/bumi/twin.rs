@@ -28,7 +28,7 @@ impl Readings {
         self.battery
     }
 
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub(super) fn status(self) -> Option<i8> {
         self.status
     }
@@ -56,6 +56,7 @@ pub(super) fn snapshot(source: Option<&Source>) -> Result<TwinSnapshot, String> 
     };
     Ok(TwinSnapshot {
         connected: true,
+        remote_phase: None,
         device_name: Some(source.link.device_name.clone()),
         battery: readings.battery,
         status: readings.status,

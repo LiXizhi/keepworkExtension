@@ -184,8 +184,8 @@ export function createBumiWifi(options: WifiControllerOptions) {
       message = `在线：${first.name}（${first.perceptionIp}）${devices.length > 1 ? `，另有 ${devices.length - 1} 台` : ""}。${target ? `等待自动重连 ${target}。` : "可选择后手动连接。"}`;
     } else if (target) {
       message = autoError
-        ? `${target} 暂未自动重连：${autoError} 将继续等待上线广播。`
-        : `正在等待 ${target} 的 UDP 9090 上线广播，收到后自动重连。`;
+        ? `${target} 暂未自动重连：${autoError} 将继续自动重试。`
+        : `正在通过 Wi-Fi 自动重连 ${target}，优先使用机器人广播的新地址。`;
     } else if (discovery?.error) {
       message = `自动发现暂不可用：${discovery.error} 仍可手动扫描或输入 IP 连接。`;
     } else if (discovery?.listening) {

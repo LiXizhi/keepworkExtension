@@ -252,6 +252,116 @@ const classroomState = (overrides = {}) => snapshot({
   teacherKeys: classroomKeys, ...overrides,
 });
 
+test("lesson menu works with a collapsed pet outside teaching mode and never needs a robot", async () => {
+  const keys = { ...classroomKeys, quickMenu: true, robot: false, active: false, menuIndex: 0 };
+  const pet = await renderer(classroomState({ classroomTeaching: false, expanded: false, teacherKeys: keys }), { windowsNative: true });
+  const show = (index, ticket) => pet.windowEvent("aichat:lesson-shortcut", {
+    detail: { context: "classroom-one", ticket, index },
+  });
+  assert.equal(pet.element("teacher-menu").hidden, false);
+  assert.equal(pet.element("teacher-drive").hidden, true);
+  assert.match(pet.element("teacher-menu-hint").textContent, /OK 确认/);
+  assert.equal(pet.element("teacher-choices").children.map(c => c.textContent).join("|"), "讲解这页内容|大家安静");
+  pet.publish({ teacherKeys: { ...keys, menuIndex: null } });
+  show(0, 1);
+  await settle();
+  const sends = () => pet.calls.filter(c => c.name === "send");
+  assert.equal(sends().length, 1);
+  assert.equal(sends()[0].args.lessonTicket, 1);
+  assert.match(sends()[0].args.expectedDraft, /截屏.*教案.*讲解/);
+  show(0, 1);
+  await settle();
+  assert.equal(sends().length, 1);
+  for (const ticket of [2, 3]) {
+    show(1, ticket);
+    await settle();
+    assert.match(sends().at(-1).args.expectedDraft, /只回复原句/);
+  }
+  assert.equal(sends().length, 3);
+  assert.notEqual(sends()[1].args.expectedDraft, sends()[2].args.expectedDraft);
+  assert.equal(pet.calls.some(c => c.name === "expand"), false);
+});
+
+test("connected Bumi prepends classroom shortcuts, keeps actions and protects drafts and prompts", async () => {
+  const keys = { ...classroomKeys, quickMenu: true, robotStatus: 2, active: false, menuIndex: 0, teachActions: ["致敬"] };
+  const pet = await renderer(classroomState({ expanded: false, teacherKeys: keys }), { windowsNative: true });
+  const menu = pet.element("teacher-choices");
+  assert.equal(menu.children.map(c => c.textContent).join("|"), "讲解这页内容|大家安静|挥手|握手");
+  assert.match(pet.element("teacher-menu-hint").textContent, /OK 确认/);
+  pet.publish({ teacherKeys: { ...keys, menuIndex: 6 } });
+  assert.equal(menu.children.map(c => c.textContent).join("|"), "握手|欢呼|致敬|跳舞");
+  assert.equal(menu.children.at(-1).className, "selected");
+  assert.equal(pet.element("teacher-choice-position").textContent, "7 / 7");
+  let ticket = 0;
+  for (const extra of [{ draft: "备课中" }, { busy: true }, { permission: { id: "p" } },
+    { richDraft: true }, { dictating: true }, { context: "other" }]) {
+    pet.publish(classroomState({ teacherKeys: keys, ...extra }));
+    pet.windowEvent("aichat:lesson-shortcut", { detail: { context: "classroom-one", ticket: ++ticket, index: 0 } });
+    await settle();
+  }
+  assert.equal(pet.calls.some(c => c.name === "send" || c.name === "input"), false);
+});
+
+test("connected Bumi confirms a lesson once, protects drafts and shows action feedback", async () => {
+  const keys = { ...classroomKeys, quickMenu: true, active: false, robotStatus: 2, menuIndex: 0 };
+  const pet = await renderer(classroomState({ expanded: false, classroomTeaching: false, teacherKeys: keys }), { windowsNative: true });
+  const feedback = pet.element("teacher-feedback");
+  const confirm = ticket => pet.windowEvent("aichat:lesson-shortcut", {
+    detail: { context: "classroom-one", ticket, index: 0 },
+  });
+  pet.publish({ teacherKeys: { ...keys, menuIndex: null } });
+  confirm(21);
+  await settle();
+  confirm(21);
+  await settle();
+  const sends = () => pet.calls.filter(c => c.name === "send");
+  assert.equal(sends().length, 1);
+  assert.equal(sends()[0].args.lessonTicket, 21);
+  assert.match(sends()[0].args.expectedDraft, /截屏.*教案.*讲解/);
+  const report = (ticket, text) => pet.windowEvent("aichat:menu-feedback", { detail: { ticket, text } });
+  report(22, "正在确认小布米状态…");
+  report(22, "已发送「挥手」指令。");
+  report(21, "过期提示");
+  assert.equal(feedback.hidden, false);
+  assert.equal(feedback.textContent, "已发送「挥手」指令。");
+  pet.publish({ teacherKeys: keys });
+  assert.equal(feedback.hidden, true);
+  pet.publish({ teacherKeys: { ...keys, menuIndex: null }, draft: "备课中" });
+  confirm(23);
+  await settle();
+  assert.equal(sends().length, 1);
+  assert.match(feedback.textContent, /草稿/);
+  pet.windowEvent("aichat:pet-hidden", {});
+  assert.equal(feedback.hidden, true);
+});
+
+test("visible Bumi shows live gait and the action menu without taking chat focus", async () => {
+  const keys = { ...classroomKeys, active: false, canDrive: false, robotStatus: 0, gaitConfirmed: false };
+  const pet = await renderer(classroomState({ expanded: false, classroomTeaching: false, teacherKeys: keys }), { windowsNative: true });
+  const badge = pet.element("teacher-drive");
+  const menu = pet.element("teacher-menu");
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.parentElement.id, "pet");
+  assert.equal(pet.element("teacher-gait").textContent, "未起身");
+  assert.equal(badge.dataset.ready, "false");
+  pet.publish({ teacherKeys: { ...keys, menuIndex: 0 } });
+  assert.equal(menu.hidden, false);
+  assert.equal(pet.element("teacher-choices").children[0].textContent, "挥手");
+  pet.publish({ teacherKeys: { ...keys, menuIndex: 1 } });
+  assert.equal(pet.element("teacher-choices").children[1].className, "selected");
+  pet.publish({ teacherKeys: { ...keys, robotStatus: 2, gaitConfirmed: false } });
+  assert.equal(pet.element("teacher-gait").textContent, "行走未就绪");
+  assert.equal(badge.dataset.ready, "false");
+  for (const [robotStatus, label] of [[2, "行走"], [3, "全身行走"]]) {
+    pet.publish({ teacherKeys: { ...keys, robotStatus, gaitConfirmed: true, canDrive: true } });
+    assert.equal(menu.hidden, true);
+    assert.equal(badge.dataset.ready, "true");
+    assert.equal(pet.element("teacher-gait").textContent, label);
+  }
+  pet.publish({ teacherKeys: { ...keys, robot: false } });
+  assert.equal(badge.hidden, true);
+});
+
 test("handoff requires a responsive classroom in the same context and a usable return control", async () => {
   const pet = await renderer(classroomState(), { windowsNative: true });
   function ready(detail) {
@@ -264,9 +374,8 @@ test("handoff requires a responsive classroom in the same context and a usable r
   pet.publish({ permission: {id:"p"} });
   assert.equal(ready("classroom-one"), false);
   pet.publish({ permission: null, teacherKeys: { ...classroomKeys, capturing: true, robot: false } });
-  assert.equal(pet.element("teacher-tv").hidden, false);
+  assert.doesNotMatch(fs.readFileSync(path.join(__dirname, "../pet.html"), "utf8"), /teacher-tv|TV 收起/);
   pet.publish({ teacherKeys: { ...classroomKeys, capturing: false } });
-  assert.equal(pet.element("teacher-tv").hidden, true);
   pet.element("open").onclick = undefined;
   assert.equal(ready("classroom-one"), false);
 });
@@ -294,14 +403,33 @@ test("classroom control persists through caption changes, waiting and WPS occlus
   assert.equal(pet.calls.some(c => c.args.active === true), false);
 });
 
+test("connected Bumi can show its menu without chat focus or a confirmed gait", async () => {
+  const keys = { ...classroomKeys, active: false, robotStatus: 0, gaitConfirmed: false,
+    capturing: false, canDrive: false, menuIndex: 0 };
+  const pet = await renderer(classroomState({ expanded: false, classroomTeaching: false,
+    teacherKeys: keys }), { windowsNative: true });
+  const menu = pet.element("teacher-menu");
+  assert.equal(menu.hidden, false);
+  assert.equal(pet.element("teacher-choices").children[0].textContent, "挥手");
+  pet.publish({ expanded: true, draft: "备课", phoneState: "speaking",
+    teacherKeys: { ...keys, menuIndex: 1 } });
+  assert.equal(menu.hidden, false);
+  assert.equal(pet.element("teacher-choices").children[1].className, "selected");
+  pet.publish({ teacherKeys: { ...keys, menuIndex: null } });
+  assert.equal(menu.hidden, true);
+  assert.equal(pet.calls.some(c => c.name === "send"), false);
+});
+
 test("native robot menu beside pet follows current selection without executing an action", async () => {
   const pet = await renderer(classroomState({ expanded: false }), { windowsNative: true });
   const menu = pet.element("teacher-menu");
   const selected = () => pet.element("teacher-choices").children.find(row => row.className === "selected").textContent;
-  pet.publish({ teacherKeys: { ...classroomKeys, menuIndex: 1 }, phoneState: "speaking" });
+  pet.publish({ teacherKeys: { ...classroomKeys, menuIndex: 0 }, phoneState: "speaking" });
   assert.equal(menu.hidden, false);
   assert.equal(selected(), "挥手");
-  pet.publish({ teacherKeys: { ...classroomKeys, menuIndex: 4, teachActions: ["课堂示范"] } });
+  pet.publish({ teacherKeys: { ...classroomKeys, menuIndex: 3 } });
+  assert.equal(selected(), "跳舞");
+  pet.publish({ teacherKeys: { ...classroomKeys, menuIndex: 3, teachActions: ["课堂示范"] } });
   assert.equal(selected(), "课堂示范");
   pet.publish({ teacherKeys: { ...classroomKeys, warning: true } });
   assert.equal(menu.hidden, true);
@@ -389,14 +517,18 @@ test("classroom panel keeps active narration available until deliberately closed
   assert.equal(pet.calls.find(c => c.name === "teacher-interaction" && c.args.active === false).args.context, "classroom-one");
 });
 
-test("Windows TV clears a classroom draft, then explicitly yields control in a separate press", async () => {
-  const pet = await renderer(classroomState({ draft: "先清空" }), { windowsNative: true });
+test("Windows TV clears a mixed draft before releasing classroom control on the next press", async () => {
+  const pet = await renderer(classroomState({ draft: "哈喽哈喽。·hello，能听见吗？·" }), { windowsNative: true });
   const tv = () => pet.windowEvent("aichat:remote-back", { detail: { context: "classroom-one" } });
   const releases = () => pet.calls.filter(c => c.name === "teacher-interaction" && c.args.active === false);
+  pet.element("draft").focus();
   tv();
   await settle();
   assert.equal(pet.element("draft").value, "");
+  assert.equal(pet.focusedId(), "draft");
+  assert.equal(pet.element("panel").hidden, false);
   assert.equal(releases().length, 0);
+  assert.deepEqual(pet.calls.filter(c => c.name === "input").map(c => c.args.text), [""]);
   tv();
   await settle();
   assert.equal(releases().length, 1);
@@ -451,6 +583,7 @@ const petTurn = (extra = {}) => snapshot({
 
 async function beginPetTurn(pet, extra = {}) {
   pet.handle(name => {
+    if (name === "release-reply-focus") return null;
     assert.equal(name, "send");
     return petTurn({ expanded: false, draft: "", sentRequestId: "pet-turn-1", ...extra });
   });
@@ -579,7 +712,7 @@ test("pet send collapses and starts waiting before its command acknowledgement",
   assert.equal(pet.calls.filter(call => call.name === "send").length, 1);
 });
 
-test("iframe handoff sends the draft once and shows the prompt with its matching reply", async () => {
+test("iframe handoff sends the draft once and replaces the waiting line with its matching reply", async () => {
   const pet = await renderer(petTurn({ expanded: false, draft: "Explain this slide" }));
   pet.handle(() => petTurn({ expanded: false, draft: "", sentRequestId: "pet-turn-1" }));
   const detail = petTurn({ expanded: false, draft: "Explain this slide" });
@@ -590,15 +723,15 @@ test("iframe handoff sends the draft once and shows the prompt with its matching
     name: "send",
     args: { context: "session:fixture", iframeHandoff: true, text: "Explain this slide" },
   }]);
-  assert.equal(pet.element("handoff-prompt").textContent, "你：Explain this slide");
+  assert.equal(pet.element("reply").hidden, true);
   assert.equal(pet.element("thinking").hidden, false);
   pet.publish(finalPetReply("This slide introduces the lesson.", { speechText: "" }));
   assert.equal(pet.element("thinking").hidden, true);
-  assert.equal(pet.element("handoff-prompt").hidden, false);
+  assert.equal(pet.element("reply").hidden, false);
   assert.equal(pet.element("reply").textContent, "This slide introduces the lesson.");
 });
 
-test("pet reply renders Markdown, narrates once, and stays visible after speech ends", async t => {
+test("a local reply shows the spoken text, announces a single pause and returns focus on completion", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const speech = speechBrowser();
   speech.browser.getSelection = () => ({ toString: () => "Selected text" });
@@ -609,32 +742,41 @@ test("pet reply renders Markdown, narrates once, and stays visible after speech 
   const final = finalPetReply("这页用**小圆片**。\n\n- 12 个\n- [说明](https://example.test) ![图](https://example.test/chart.png) <img src=x>", { speechText: "Hello!" });
   pet.publish(final);
   await settle();
-  const html = pet.element("reply").innerHTML;
-  assert.match(html, /这页用<strong>小圆片<\/strong>。/);
-  assert.match(html, /<li>12 个<\/li>/);
-  assert.match(html, /说明 图 &lt;img src=x&gt;/);
-  assert.doesNotMatch(html, /<(?:a|img)\b/);
+  const reply = pet.element("reply");
+  assert.equal(reply.textContent, "Hello!");
+  assert.doesNotMatch(reply.innerHTML, /<(?:a|img|li|strong)\b/);
   assert.deepEqual(speech.utterances.map(u => u.text), ["Hello!"]);
   assert.equal(pet.element("bubble").hidden, false);
   assert.equal(pet.element("bubble").classList.contains("thinking"), false);
   pet.publish({ ...final, attention: "another snapshot" });
   await settle();
   assert.equal(speech.utterances.length, 1);
-  pet.element("reply").click();
+  speech.utterances[0].onboundary({ charIndex: 3 });
+  const staleEnd = speech.utterances[0].onend;
+  reply.click();
+  assert.equal(reply.textContent, "暂停中");
+  pet.publish(final);
+  staleEnd();
+  assert.deepEqual(speech.utterances.map(u => u.text), ["Hello!", "暂停中"]);
+  speech.finish();
   t.mock.timers.tick(60_000);
   assert.equal(pet.element("bubble").hidden, false, "paused audio keeps its reply visible");
-  pet.element("reply").click();
-  assert.deepEqual(speech.actions.filter(action => action !== "cancel"), ["pause", "resume"]);
+  assert.equal(reply.textContent, "暂停中");
+  assert.equal(pet.calls.some(call => call.name === "release-reply-focus"), false);
+  reply.click();
+  assert.equal(reply.textContent, "Hello!");
+  assert.deepEqual(speech.utterances.map(u => u.text), ["Hello!", "暂停中", "lo!"]);
   assert.equal(pet.calls.some(call => call.name === "open"), false);
   speech.finish();
   await settle();
-  t.mock.timers.tick(60_000);
-  assert.equal(pet.element("bubble").hidden, false);
-  assert.equal(pet.element("reply").innerHTML, html);
-  assert.equal(pet.element("reply").classList.contains("speech-control"), false);
+  assert.equal(pet.element("bubble").hidden, true);
+  assert.equal(reply.classList.contains("speech-control"), false);
   pet.publish(final);
-  assert.equal(pet.element("bubble").hidden, false);
-  assert.equal(speech.utterances.length, 1);
+  assert.equal(pet.element("bubble").hidden, true);
+  assert.equal(speech.utterances.length, 3);
+  assert.deepEqual(pet.calls.filter(call => call.name === "release-reply-focus"), [
+    { name: "release-reply-focus", args: { context: "session:fixture" } },
+  ]);
 });
 
 test("main chat thinking clears on streamed prose and the answer remains after settlement", async t => {
@@ -677,9 +819,23 @@ test("clicking the reply or its bubble controls narration owned by the main chat
   })));
   assert.equal(speech.utterances.length, 0);
   pet.publish({ remoteNarrationToken: null });
-  t.mock.timers.tick(15_000);
-  assert.equal(bubble.hidden, false);
+  assert.equal(bubble.hidden, true);
+  assert.equal(pet.calls.at(-1).name, "release-reply-focus");
   assert.equal(pet.element("reply").classList.contains("speech-control"), false);
+});
+
+test("main chat pause and resume affect only the current caption", async () => {
+  const speech = speechBrowser();
+  const pet = await renderer(petTurn({ expanded: false, draft: "" }), { speech });
+  pet.publish({ busy: true, reply: { thinking: true, text: "Thinking" } });
+  pet.publish({ busy: false, reply: { text: "讲到这一页" }, remoteNarrationToken: "reply:fixture" });
+  for (let i = 0; i < 2; ++i) pet.publish({ remoteNarrationPaused: true });
+  assert.equal(pet.element("reply").textContent, "暂停中");
+  assert.deepEqual(speech.utterances.map(item => item.text), ["暂停中"]);
+  pet.publish({ remoteNarrationPaused: false });
+  assert.equal(pet.element("reply").textContent, "讲到这一页");
+  pet.publish({ remoteNarrationToken: null });
+  assert.equal(pet.element("bubble").hidden, true);
 });
 
 test("thinking clears when a main chat stops or repeats a recently displayed reply", async () => {
@@ -866,6 +1022,19 @@ async function sharedPet() {
   return { pet, system };
 }
 
+test("giving the keyboard back to the slides keeps the ongoing explanation playing", async () => {
+  const { pet } = await sharedPet();
+  pet.publish({ classroomTeaching: true, teacherKeys: classroomKeys, expanded: false, draft: "",
+    busy: true, petSpeech: sharedSpeech("speaking", "第一句。") });
+  pet.publish({ teacherKeys: { ...classroomKeys, active: false } });
+  assert.equal(pet.calls.some(c => c.name === "cancel-speech"), false);
+  assert.equal(pet.element("bubble").hidden, false);
+  pet.publish({ petSpeech: sharedSpeech("speaking", "第一句。第二句。") });
+  assert.equal(pet.element("reply").textContent, "第一句。第二句。");
+  pet.publish({ ...finalPetReply("第一句。第二句。"), petSpeech: sharedSpeech("ended") });
+  assert.equal(pet.element("bubble").hidden, true);
+});
+
 test("shared pet speech displays live prose before the final reply and controls that same turn", async () => {
   const { pet, system } = await sharedPet();
   const first = "A full sentence is available now.";
@@ -887,7 +1056,9 @@ test("shared pet speech displays live prose before the final reply and controls 
   releasePause(null);
   await settle();
   assert.match(pet.element("reply").title, /继续|恢复/);
-  assert.equal(pet.element("reply").textContent, more);
+  assert.equal(pet.element("reply").textContent, "暂停中");
+  pet.publish({ petSpeech: sharedSpeech("paused", more) });
+  assert.deepEqual(system.utterances.map(item => item.text), ["暂停中"]);
   pet.element("reply").click();
   await settle();
   const controls = pet.calls.filter(call => call.name.endsWith("-speech"));
@@ -897,9 +1068,21 @@ test("shared pet speech displays live prose before the final reply and controls 
   pet.publish({ ...finalPetReply(more), petSpeech: sharedSpeech("speaking", more) });
   assert.equal(pet.element("reply").hidden, false, "receiving the final text must keep ongoing playback visible");
   pet.publish({ petSpeech: sharedSpeech("ended", more) });
-  assert.equal(pet.element("bubble").hidden, false);
-  assert.equal(pet.element("reply").textContent, more);
-  assert.deepEqual(system.utterances, [], "shared SDK speech must never be replayed through the system voice");
+  assert.equal(pet.element("bubble").hidden, true);
+  assert.deepEqual(system.utterances.map(item => item.text), ["暂停中"], "never replay shared speech through the system voice");
+  assert.deepEqual(pet.calls.at(-1), { name: "release-reply-focus", args: { context: "session:fixture" } });
+});
+
+test("a finishing reply cannot release the focus of a newly opened draft", async () => {
+  const { pet } = await sharedPet();
+  pet.publish({ expanded: false, busy: true, draft: "", petSpeech: sharedSpeech("speaking", "上一页") });
+  assert.equal(pet.element("reply").hidden, false);
+  pet.publish({ expanded: true, draft: "下一页" });
+  pet.publish({ busy: false, petSpeech: sharedSpeech("ended") });
+  assert.equal(pet.element("bubble").hidden, true);
+  assert.equal(pet.element("panel").hidden, false);
+  assert.equal(pet.element("draft").value, "下一页");
+  assert.equal(pet.calls.some(call => call.name === "release-reply-focus"), false);
 });
 
 test("Windows pet waits for keyboard Enter provenance before sending from the draft or toolbar", async () => {
@@ -957,14 +1140,33 @@ test("Windows remote OK in the foreground chat pauses the pet's local speech", a
     detail: { context: "session:fixture", voiceDraftOnly: true, narrationOnly: true },
   });
   ok();
-  assert.deepEqual(speech.actions, ["pause"]);
+  assert.equal(pet.element("reply").textContent, "暂停中");
   assert.equal(pet.element("reply").hidden, false);
   ok();
-  assert.deepEqual(speech.actions, ["pause", "resume"]);
+  assert.deepEqual(speech.utterances.map(item => item.text), ["讲解内容", "暂停中", "讲解内容"]);
   speech.finish();
   ok();
   await settle();
-  assert.deepEqual(pet.calls.map(call => call.name), ["send"]);
+  assert.deepEqual(pet.calls.map(call => call.name), ["send", "release-reply-focus"]);
+});
+
+test("Bumi OK toggles the current lesson narration without sending or opening a draft", async () => {
+  const speech = speechBrowser();
+  const pet = await renderer(petTurn(), { speech, windowsNative: true });
+  await beginPetTurn(pet);
+  pet.handle(() => null);
+  pet.publish({ ...finalPetReply("开始讲解。"), teacherKeys: { ...classroomKeys, quickMenu: true } });
+  const claim = pet.calls.find(c => c.name === "reply-narration-keys" && c.args.eligible).args;
+  const count = pet.calls.length;
+  const ok = () => pet.windowEvent("aichat:remote-ok", { detail: { ...claim, narrationOnly: true } });
+  ok();
+  assert.deepEqual(speech.utterances.map(x => x.text), ["开始讲解。", "暂停中"]);
+  ok();
+  assert.equal(speech.utterances.at(-1).text, "开始讲解。");
+  speech.finish();
+  ok();
+  await settle();
+  assert.equal(pet.calls.slice(count).some(c => ["send", "expand", "input"].includes(c.name)), false);
 });
 
 test("foreground AIChat can pause an occluded Windows pet reply until the pet is explicitly hidden", async () => {
@@ -979,11 +1181,12 @@ test("foreground AIChat can pause an occluded Windows pet reply until the pet is
   ok("local:stale");
   ok(claim.owner);
   ok(claim.owner);
-  assert.deepEqual(speech.actions, ["pause", "resume"]);
+  assert.deepEqual(speech.utterances.map(item => item.text), ["Keep reading this reply.", "暂停中", "Keep reading this reply."]);
+  const actions = speech.actions.length;
   pet.windowEvent("aichat:pet-hidden");
   assert.equal(pet.calls.filter(call => call.name === "reply-narration-keys").at(-1).args.eligible, false);
   ok(claim.owner);
-  assert.deepEqual(speech.actions, ["pause", "resume", "cancel"]);
+  assert.deepEqual(speech.actions.slice(actions), ["cancel"]);
 });
 
 test("plain keyboard Enter toggles the collapsed reply from outside the reply element", async () => {
@@ -1004,20 +1207,20 @@ test("plain keyboard Enter toggles the collapsed reply from outside the reply el
   enter({ shiftKey: true });
   enter({ isComposing: true });
   await settle();
-  assert.deepEqual(speech.actions, ["pause"]);
+  assert.deepEqual(speech.utterances.map(item => item.text), ["First sentence.", "暂停中"]);
   allow = false;
   enter(); // The native remote owns this Enter.
   await settle();
   ok("local:old");
-  assert.deepEqual(speech.actions, ["pause"]);
+  assert.equal(speech.utterances.length, 2);
   ok(claim.owner);
-  assert.deepEqual(speech.actions, ["pause", "resume"]);
+  assert.equal(speech.utterances[2].text, "First sentence.");
   allow = true;
   enter();
   await settle();
   enter();
   await settle();
-  assert.deepEqual(speech.actions, ["pause", "resume", "pause", "resume"]);
+  assert.deepEqual(speech.utterances.slice(3).map(item => item.text), ["暂停中", "First sentence."]);
   speech.finish();
   assert.deepEqual(pet.calls.filter(call => call.name === "reply-narration-keys").map(call => call.args),
     [claim, { ...claim, eligible: false }]);
@@ -1050,23 +1253,22 @@ test("shared pet speech binds pre-ack snapshots to the originating request and i
   assert.deepEqual(system.utterances, []);
 });
 
-test("shared pet speech keeps the final answer after audio ends and respects explicit dismissal", async () => {
+test("a delayed final answer never revives the caption after speech ends, hide or context change", async () => {
   for (const finish of ["ended", "native-hide", "context-change"]) {
     const { pet, system } = await sharedPet();
-    pet.publish({ busy: true, reply: null, petSpeech: sharedSpeech("speaking", "Audio first.") });
+    pet.publish({ expanded: false, busy: true, reply: null, petSpeech: sharedSpeech("speaking", "Audio first.") });
     assert.equal(pet.element("reply").hidden, false);
     if (finish === "ended") {
       pet.publish({ busy: true, petSpeech: sharedSpeech("ended") });
-      assert.equal(pet.element("reply").textContent, "Audio first.");
-      assert.equal(pet.element("bubble").hidden, false);
+      assert.equal(pet.element("bubble").hidden, true);
     }
     if (finish === "native-hide") pet.windowEvent("aichat:pet-hidden");
     if (finish === "context-change") pet.publish({ context: "session:next", busy: false, reply: null, petSpeech: null });
     const oldTurn = { ...finalPetReply("Audio first. **Complete answer.**"), petSpeech: sharedSpeech("ended", "Audio first.") };
     pet.publish(oldTurn);
     await settle();
-    assert.equal(pet.element("bubble").hidden, finish !== "ended");
-    if (finish === "ended") assert.match(pet.element("reply").innerHTML, /<strong>Complete answer\.<\/strong>/);
+    assert.equal(pet.element("bubble").hidden, true);
+    assert.equal(pet.calls.filter(call => call.name === "release-reply-focus").length, finish === "ended" ? 1 : 0);
     assert.deepEqual(system.utterances, []);
   }
 });
@@ -1358,37 +1560,34 @@ function remoteBack(pet, context = "persona:alice") {
   pet.windowEvent("aichat:remote-back", { detail: { context } });
 }
 
-test("Windows TV clears and collapses a dot-only draft without any key or timing metadata", async () => {
-  for (const [draft, windowsNative, closes] of [
-    ["·", true, true], ["·".repeat(24), true, true], ["·text·", true, false],
-    ["·· ·", true, false], ["···", false, false],
-  ]) {
-    const pet = await renderer(snapshot({ ready: true, draft }), { windowsNative });
+test("Windows TV collapses blank and dot-only drafts in one press without timing metadata", async () => {
+  for (const draft of ["·", "·".repeat(24), "·· ·", "  ", "...", "…"]) {
+    const pet = await renderer(snapshot({ ready: true, draft }), { windowsNative: true });
     remoteBack(pet);
     await settle();
     assert.equal(pet.element("draft").value, "");
-    assert.equal(pet.element("panel").hidden, closes, draft);
-    assert.deepEqual(pet.calls.map(call => call.name).sort(), closes ? ["expand", "input"] : ["input"]);
+    assert.equal(pet.element("panel").hidden, true, draft);
+    assert.deepEqual(pet.calls.map(call => call.name).sort(), ["expand", "input"]);
   }
 });
 
 test("Windows TV recognizes middle dots and matching keyboard echoes", async () => {
-  for (const { code, key, inserted = key, initial = "", offset = 10, closes } of [
-    { code: "Backquote", key: "Process", inserted: "·", closes: true },
-    { code: "Backquote", key: "`", inserted: "···", closes: true },
-    { code: "Backquote", key: "Process", initial: "·", inserted: "·", closes: true },
-    { code: "Backquote", key: "Process", inserted: "··a", closes: false },
-    { code: "Comma", key: ",", closes: true },
-    { code: "Backquote", key: "`", closes: true },
-    { code: "Backquote", key: "`", inserted: ",", closes: true },
-    { code: "Comma", key: ",", inserted: "，", closes: true },
-    { code: "Backquote", key: "Process", inserted: "，", closes: true },
-    { code: "Backquote", key: "`", offset: 600, closes: false },
-    { code: "Comma", key: ",", offset: 600, closes: false },
-    { code: "Comma", key: ",", initial: ",", closes: false },
-    { code: "Comma", key: ",", inserted: "a", closes: false },
-    { code: "Comma", key: ",", inserted: ",more", closes: false },
-    { code: "Backquote", key: "`", initial: "real", closes: false },
+  for (const { code, key, inserted = key, initial = "", offset = 10, echo } of [
+    { code: "Backquote", key: "Process", inserted: "·", echo: true },
+    { code: "Backquote", key: "`", inserted: "···", echo: true },
+    { code: "Backquote", key: "Process", initial: "·", inserted: "·", echo: true },
+    { code: "Backquote", key: "Process", inserted: "··a", echo: false },
+    { code: "Comma", key: ",", echo: true },
+    { code: "Backquote", key: "`", echo: true },
+    { code: "Backquote", key: "`", inserted: ",", echo: true },
+    { code: "Comma", key: ",", inserted: "，", echo: true },
+    { code: "Backquote", key: "Process", inserted: "，", echo: true },
+    { code: "Backquote", key: "`", offset: 600, echo: false },
+    { code: "Comma", key: ",", offset: 600, echo: false },
+    { code: "Comma", key: ",", initial: ",", echo: false },
+    { code: "Comma", key: ",", inserted: "a", echo: false },
+    { code: "Comma", key: ",", inserted: ",more", echo: false },
+    { code: "Backquote", key: "`", initial: "real", echo: false },
   ]) {
     const pet = await renderer(snapshot({ ready: true, draft: initial }), { windowsNative: true });
     const field = pet.element("draft");
@@ -1402,7 +1601,7 @@ test("Windows TV recognizes middle dots and matching keyboard echoes", async () 
     } });
     await settle();
     assert.equal(field.value, "");
-    assert.equal(pet.element("panel").hidden, closes, JSON.stringify({ code, key, inserted, initial, offset }));
+    assert.equal(pet.element("panel").hidden, echo, JSON.stringify({ code, key, inserted, initial, offset }));
   }
 });
 
@@ -1482,87 +1681,75 @@ test("Windows TV collapses an empty editor without waiting for a pending draft u
   assert.equal(pet.element("panel").hidden, true);
 });
 
-test("remote Back clears all visible text and collapses the empty composer", async () => {
-  const pet = await renderer(snapshot({ ready: true, draft: "  " }));
-  for (let i = 0; i < 3; i++) remoteBack(pet);
-  await settle();
-  assert.equal(pet.element("draft").value, "");
-  assert.equal(pet.element("panel").hidden, true);
-  assert.deepEqual(pet.calls, [
-    { name: "input", args: { text: "", context: "persona:alice" } },
-    { name: "expand", args: { expanded: false, context: "persona:alice" } },
-  ]);
+test("Mac Back collapses the composer without discarding whitespace or a ready draft", async () => {
+  for (const draft of ["", "  ", "···", "准备继续的草稿"]) {
+    const pet = await renderer(snapshot({ ready: true, draft }));
+    remoteBack(pet);
+    await settle();
+    assert.equal(pet.element("draft").value, draft);
+    assert.equal(pet.element("panel").hidden, true);
+    assert.deepEqual(pet.calls, [
+      { name: "expand", args: { expanded: false, context: "persona:alice" } },
+    ]);
+    pet.publish({ expanded: true });
+    assert.equal(pet.element("draft").value, draft);
+  }
 });
 
-test("remote Back counts a locally edited draft while offline and preserves a collapsed draft", async () => {
+test("remote Back retains offline edits and leaves an already collapsed draft alone", async () => {
   const pet = await renderer();
   pet.input("本地草稿");
   remoteBack(pet);
   await settle();
   pet.publish({ draft: "旧草稿" });
-  assert.equal(pet.element("draft").value, "");
-  assert.equal(pet.element("panel").hidden, false);
-  assert.deepEqual(pet.calls, []);
-  remoteBack(pet);
-  await settle();
+  assert.equal(pet.element("draft").value, "本地草稿");
   assert.equal(pet.element("panel").hidden, true);
-  const collapsed = await renderer(snapshot({ expanded: false, ready: true, draft: "保留草稿" }));
-  remoteBack(collapsed);
-  await settle();
-  assert.equal(collapsed.element("draft").value, "保留草稿");
-  assert.deepEqual(collapsed.calls, []);
-});
-
-test("remote Back clears a pending edit immediately and sends its empty value after the earlier edit", async () => {
-  const pet = await renderer(snapshot({ ready: true }));
-  let acknowledge;
-  pet.handle((name, args) => {
-    if (args.text === "新输入") return new Promise(resolve => { acknowledge = resolve; });
-    return snapshot({ ready: true, draft: args.text });
-  });
-  pet.input("新输入");
-  await settle();
+  assert.deepEqual(pet.calls.map(call => call.name), ["expand"]);
   remoteBack(pet);
   await settle();
-  assert.equal(pet.element("draft").value, "");
-  assert.deepEqual(pet.calls.map(call => call.args.text), ["新输入"]);
-  pet.publish({ draft: "旧草稿" });
-  assert.equal(pet.element("draft").value, "");
-  acknowledge(snapshot({ ready: true, draft: "新输入" }));
-  await settle();
-  assert.deepEqual(pet.calls.map(call => call.args.text), ["新输入", ""]);
-  assert.equal(pet.element("draft").value, "");
+  assert.deepEqual(pet.calls.map(call => call.name), ["expand"]);
+  pet.publish({ expanded: true });
+  assert.equal(pet.element("draft").value, "本地草稿");
 });
 
-test("remote Back waits for draft writes and never applies queued presses to a new context", async () => {
+test("Windows TV clears then collapses during a pending write and Mac Back preserves the draft", async () => {
+  for (const windowsNative of [true, false]) {
+    const pet = await renderer(snapshot({ ready: true }), { windowsNative });
+    let acknowledge;
+    pet.handle((name, args) => name === "input" && args.text
+      ? new Promise(resolve => { acknowledge = resolve; }) : snapshot({ ready: true, expanded: true }));
+    pet.input("新输入");
+    await settle();
+    remoteBack(pet);
+    if (windowsNative) remoteBack(pet);
+    await settle();
+    assert.equal(pet.element("panel").hidden, true);
+    assert.equal(pet.element("draft").value, windowsNative ? "" : "新输入");
+    assert.deepEqual(pet.calls.map(call => call.name), ["input", "expand"]);
+    acknowledge(snapshot({ ready: true, expanded: true, draft: "新输入" }));
+    await settle();
+    assert.equal(pet.element("panel").hidden, true);
+    assert.equal(pet.element("draft").value, windowsNative ? "" : "新输入");
+    assert.deepEqual(pet.calls.filter(c => c.name === "input").map(c => c.args.text),
+      windowsNative ? ["新输入", ""] : ["新输入"]);
+  }
+});
+
+test("Back never applies queued presses to a different conversation", async () => {
   const pet = await renderer(snapshot({ ready: true, draft: "Alice" }));
   let acknowledge;
   pet.handle(() => new Promise(resolve => { acknowledge = resolve; }));
   remoteBack(pet);
   remoteBack(pet);
   await settle();
-  assert.deepEqual(pet.calls.map(call => call.name), ["input"]);
-  pet.publish({ context: "persona:bob", draft: "Bob" });
-  acknowledge(snapshot({ ready: true, draft: "" }));
+  assert.deepEqual(pet.calls.map(call => call.name), ["expand"]);
+  pet.publish({ context: "persona:bob", draft: "Bob", expanded: true });
+  acknowledge(snapshot({ ready: true, draft: "Alice", expanded: false }));
   remoteBack(pet, "persona:alice");
   await settle();
-  assert.deepEqual(pet.calls.map(call => call.name), ["input"]);
+  assert.deepEqual(pet.calls.map(call => call.name), ["expand"]);
   assert.equal(pet.element("draft").value, "Bob");
   assert.equal(pet.element("panel").hidden, false);
-});
-
-test("a queued Back press expires while a slow clear is in flight", async () => {
-  const pet = await renderer(snapshot({ ready: true, draft: "旧输入" }));
-  let acknowledge;
-  pet.handle(() => new Promise(resolve => { acknowledge = resolve; }));
-  remoteBack(pet);
-  remoteBack(pet);
-  await settle();
-  pet.advanceClock(1500);
-  acknowledge(snapshot({ ready: true, draft: "" }));
-  await settle();
-  assert.equal(pet.element("panel").hidden, false);
-  assert.deepEqual(pet.calls.map(call => call.name), ["input"]);
 });
 
 test("remote Back leaves a collapsed pet visible while another action is pending", async () => {
@@ -1579,27 +1766,31 @@ test("remote Back leaves a collapsed pet visible while another action is pending
   assert.deepEqual(pet.calls.map(call => call.name), ["call"]);
 });
 
-test("failed clear requires an acknowledged empty edit before Back collapses", async () => {
-  const pet = await renderer(snapshot({ ready: true, draft: "未同步" }));
-  pet.handle(() => { throw Error("同步失败"); });
+test("Back closes the editor and preserves the local draft after a failed input sync", async () => {
+  const pet = await renderer(snapshot({ ready: true }));
+  pet.handle(name => { if (name === "input") throw Error("同步失败"); });
+  pet.input("未同步");
+  await settle();
   remoteBack(pet);
   await settle();
-  assert.equal(pet.element("draft").value, "");
-  pet.handle((name, args) => snapshot({ ready: true, draft: "", expanded: name !== "expand" }));
-  remoteBack(pet);
-  await settle();
-  assert.deepEqual(pet.calls.map(call => call.name), ["input", "input"]);
-  assert.equal(pet.element("panel").hidden, false);
+  assert.deepEqual(pet.calls.map(call => call.name), ["input", "expand"]);
+  assert.equal(pet.element("panel").hidden, true);
+  assert.equal(pet.element("draft").value, "未同步");
+});
+
+test("remote Back closes a rich editor without changing its contents", async () => {
+  const pet = await renderer(snapshot({ ready: true, draft: "保留", richDraft: true }));
   remoteBack(pet);
   await settle();
   assert.equal(pet.element("panel").hidden, true);
+  assert.equal(pet.element("draft").value, "保留");
+  assert.deepEqual(pet.calls.map(call => call.name), ["expand"]);
 });
 
-test("remote Back respects protected pet prompts and non-editable drafts", async () => {
+test("remote Back respects protected prompts and active dictation", async () => {
   for (const extra of [
     { exitPrompt: { id: "exit", personas: [] } },
     { permission: { id: "capture", client: "QA" } },
-    { richDraft: true },
     { dictating: true },
   ]) {
     const pet = await renderer(snapshot({ ready: true, draft: "保留", ...extra }));
@@ -1828,7 +2019,7 @@ test("a changed pet draft remains editable after release with auto-send enabled"
 });
 
 for (const source of ["pet", "main"]) {
-  test(`auto-sent ${source} dictation keeps the question through thinking and switches to its own speech`, async () => {
+  test(`auto-sent ${source} dictation switches the waiting line to its own speech`, async () => {
     const question = "Can you hear me?";
     const initial = sharedTurn({ expanded: true, draft: source === "main" ? question : "" });
     const pet = await renderer(initial);
@@ -1861,23 +2052,18 @@ for (const source of ["pet", "main"]) {
     const sent = pet.calls.find(call => call.name === "send");
     assert.equal(sent.args.expectedDraft, question);
     if (source === "main") assert.equal(sent.args.remoteVoiceHandoff, true);
-    const prompt = pet.element("handoff-prompt");
-    assert.equal(prompt.textContent, "你：" + question);
     pet.publish({ expanded: false, draft: "", busy: true, petSpeech: sharedSpeech("waiting", "Buffered answer") });
-    assert.equal(prompt.hidden, false);
+    assert.equal(pet.element("thinking").hidden, false);
     assert.equal(pet.element("reply").hidden, true);
-    assert.equal(pet.element("reply-narration-status").hidden, true);
     pet.publish({ petSpeech: sharedSpeech("speaking", "Other conversation", "foreign") });
-    assert.equal(prompt.hidden, false);
+    assert.equal(pet.element("reply").hidden, true);
     pet.publish({ petSpeech: sharedSpeech("speaking", "Yes, I can.") });
     if (source === "main") pet.setHidden(false);
-    assert.equal(prompt.hidden, true);
     assert.equal(pet.element("thinking").hidden, true);
     assert.equal(pet.element("reply").textContent, "Yes, I can.");
     assert.match(pet.element("reply").title, /暂停/);
-    assert.equal(pet.element("reply-narration-status").textContent, "正在朗读");
     pet.publish({ petSpeech: sharedSpeech("paused", "Yes, I can.") });
-    assert.equal(pet.element("reply-narration-status").textContent, "朗读已暂停");
+    assert.equal(pet.element("reply").textContent, "暂停中");
     pet.publish({ ...finalPetReply("Yes, I can hear you."), petSpeech: sharedSpeech("speaking", "Yes, I can hear you.") });
     assert.equal(pet.element("send-label").textContent, "发送");
     assert.equal(pet.element("reply").textContent, "Yes, I can hear you.");
@@ -1888,9 +2074,8 @@ for (const source of ["pet", "main"]) {
     assert.equal(sendCount, 2);
     pet.publish({ ...next, draft: "", busy: false, reply: { requestId: "pet-turn-2", text: "Written answer" },
       petSpeech: sharedSpeech("unavailable", "", "pet-turn-2") });
-    assert.equal(prompt.hidden, true);
+    assert.equal(pet.element("thinking").hidden, true);
     assert.equal(pet.element("reply").textContent, "Written answer");
-    assert.equal(pet.element("reply-narration-status").hidden, true);
   });
 }
 
@@ -1906,7 +2091,7 @@ test("a late send acknowledgement cannot restore the busy status after the match
   await settle();
   assert.equal(pet.element("send-label").textContent, "发送");
   assert.doesNotMatch(pet.element("status").textContent, /正在回复/);
-  assert.equal(pet.element("reply").textContent, "Done");
+  assert.equal(pet.element("bubble").hidden, true);
   assert.equal(pet.element("thinking").hidden, true);
 });
 
@@ -2099,7 +2284,7 @@ test("the pet keeps the entire composer hidden during each phone phase, regardle
       assert.equal(pet.element("bubble").hidden, true);
       assert.equal(pet.element("dialogue-caption").hidden, true);
       const labels = { starting: "正在连接…", listening: "聆听中", thinking: "正在思考", speaking: "正在说话",
-        paused: "已暂停", discussing: "学生讨论中…", stopping: "正在结束…" };
+        paused: "暂停中", discussing: "学生讨论中…", stopping: "正在结束…" };
       assert.equal(phase.hidden, false, source + ": " + state);
       assert.equal(phase.textContent, labels[state]);
       assert.equal(pet.element("badge").hidden, true);
@@ -2143,8 +2328,7 @@ test("both speakers' captions appear by the pet, and a committed utterance clear
     update("listening", { role: "user", text });
     assert.equal(pet.element("panel").hidden, true);
     assert.equal(bubble.hidden, false);
-    assert.equal(phase.hidden, false);
-    assert.equal(phase.textContent, "聆听中");
+    assert.equal(phase.hidden, true, "only the caption occupies the line");
     assert.equal(bubble.textContent, text);
     assert.equal(bubble.classList.contains("voice-input-preview"), true);
     assert.equal(draft.value, "写到一半的草稿");
@@ -2158,10 +2342,14 @@ test("both speakers' captions appear by the pet, and a committed utterance clear
   assert.equal(bubble.hidden, false);
   assert.match(bubble.textContent, /我来讲解这个公式。/);
   assert.equal(bubble.classList.contains("voice-input-preview"), false);
+  assert.equal(phase.hidden, true);
+  update("paused", { role: "assistant", text: "我来讲解这个公式。" });
+  assert.equal(bubble.hidden, true);
   assert.equal(phase.hidden, false);
-  assert.equal(phase.textContent, "正在说话");
+  assert.equal(phase.textContent, "暂停中");
   // A retained assistant transcript must not mask the fact that the mic is ready for the next turn.
   update("listening", { role: "assistant", text: "我来讲解这个公式。" });
+  assert.equal(bubble.hidden, true);
   assert.equal(phase.hidden, false);
   assert.equal(phase.textContent, "聆听中");
   update("listening", undefined);
@@ -2178,6 +2366,17 @@ test("both speakers' captions appear by the pet, and a committed utterance clear
   assert.deepEqual([draft.selectionStart, draft.selectionEnd], [1, 4]);
   await settle();
   assert.deepEqual(pet.calls, [], "voice previews must never issue an input or send command");
+});
+
+test("repeated live pause snapshots announce the pause only once", async () => {
+  const speech = speechBrowser();
+  const pet = await renderer(petTurn({ expanded: false, draft: "" }), { speech });
+  for (const state of ["speaking", "paused", "paused", "paused"]) {
+    pet.publish({ remoteDialogue: { id: remoteDialogueId, state } });
+  }
+  assert.deepEqual(speech.utterances.map(u => u.text), ["暂停中"]);
+  pet.publish({ remoteDialogue: { id: remoteDialogueId, state: "speaking" } });
+  assert.equal(pet.element("dialogue-status").textContent, "正在说话");
 });
 
 test("a manually started phone call displays top-level user and assistant captions without the panel", async () => {
@@ -2229,19 +2428,19 @@ test("thinking remains the fallback while a current tool call has its own pet st
 
   pet.publish({ phoneActivity: "tool", phoneCaption: { role: "user", text: "看一下我的屏幕" } });
   assert.equal(phase.hidden, false);
-  assert.equal(phase.textContent, "正在调用工具…");
+  assert.equal(phase.textContent, "正在工具调用，请稍后");
   assert.equal(pet.element("panel").hidden, true);
-  assert.equal(pet.element("dialogue-caption").textContent, "看一下我的屏幕");
+  assert.equal(pet.element("dialogue-caption").hidden, true);
   for (const prompt of [{ permission: { id: "permission" } }, { exitPrompt: { id: "exit", personas: [] } }]) {
     pet.publish(prompt);
     assert.equal(phase.hidden, true);
     pet.publish({ permission: null, exitPrompt: null });
     assert.equal(phase.hidden, false);
-    assert.equal(phase.textContent, "正在调用工具…");
+    assert.equal(phase.textContent, "正在工具调用，请稍后");
   }
   for (const phaseName of ["speaking", "listening", "stopping"]) {
     pet.publish({ phoneState: phaseName });
-    assert.notEqual(phase.textContent, "正在调用工具…");
+    assert.notEqual(phase.textContent, "正在工具调用，请稍后");
     if (phaseName === "speaking") assert.equal(phase.textContent, "正在说话");
   }
   for (const activity of [null, "unknown"]) {

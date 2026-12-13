@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Request, Snapshot } from "./bumi-control-types";
-import { button } from "./bumi-workspace";
+import { button, commandLabels } from "./bumi-workspace";
 
 export const connectionHint = "每轮搜索约 20 秒，未发现设备会再搜一轮。连接失败后最多自动重试 3 次。";
 const CONNECT_RETRY_MS = 20_000;
@@ -8,12 +8,105 @@ const MAX_CONNECT_RETRIES = 3;
 const STATUS_RETRY_MS = 1_000;
 const MAX_STATUS_RETRIES = 3;
 
+// Background reads never replace a newer snapshot, reset the current operation
+// or claim the manual control panel while the remote is being prepared.
+export function bindBatteryRefresh(current: () => Snapshot, busy: () => boolean, render: () => void) {
+  const period = 10 * 60_000;
+  let timer: number | undefined;
+  let reading: string | undefined;
+  let closed = false;
+  let generation = 0;
+  function schedule(delay = 250) {
+    window.clearTimeout(timer);
+    const link = current().connectionId;
+    if (closed || !link || !current().connected) return;
+    timer = window.setTimeout(async () => {
+      if (closed || current().connectionId !== link || !current().connected) return;
+      if (reading === link) return;
+      if (busy()) { schedule(2000); return; }
+      reading = link;
+      const stamp = ++generation;
+      try {
+        const request: Request = { operation: "send", command: { action: "battery" }, connectionId: link };
+        const next = await invoke<Snapshot>("bumi_control", { request });
+        if (stamp === generation && next.connectionId === link && current().connectionId === link
+          && current().connected && next.battery != null) {
+          current().battery = next.battery;
+          render();
+        }
+      } catch {
+        // A stopped or busy link should not replace the operator's feedback.
+      } finally {
+        if (reading === link) reading = undefined;
+        if (stamp === generation && current().connectionId === link) schedule(period);
+      }
+    }, delay);
+  }
+  window.addEventListener("bumi:console-hidden", () => schedule());
+  window.addEventListener("bumi:console-shown", () => schedule());
+  window.addEventListener("pagehide", () => { closed = true; generation++; window.clearTimeout(timer); });
+  return {
+    connected() {
+      generation++;
+      // Windows BLE already tries a bounded prefetch before exposing the link.
+      schedule(current().transport === "ble" && current().battery != null ? period : 250);
+    },
+    queried() { generation++; schedule(period); },
+  };
+}
+
+export function createPostureMonitor() {
+  type Change = "standUp" | "standToFall";
+  let active: { action: Change } | null = null;
+  async function run(action: Change, { state, request, render, confirmedWalk }: Pick<ConnectionOptions, "state" | "request" | "render" | "confirmedWalk">,
+    moving: () => boolean) {
+    const link = state.snapshot.connectionId;
+    const wait = active = { action };
+    const sameLink = () => active === wait && !state.leaving && !state.disconnecting && state.snapshot.connected && state.snapshot.connectionId === link;
+    const owner = link ? { connectionId: link } : {};
+    try {
+      await request({ operation: "send", command: { action }, ...owner }, commandLabels[action]);
+      if (!sameLink() || state.error) return false;
+      for (let n = 0; n < 10; n++) {
+        await new Promise<void>(resolve => window.setTimeout(resolve, 1200));
+        if (!sameLink()) return false;
+        if (state.pending || moving()) continue;
+        await request({ operation: "send", command: { action: "status" }, ...owner }, "", "正在确认机器人姿态…");
+        if (!sameLink() || state.error) return false;
+        const status = state.snapshot.status;
+        if (action === "standUp" ? status === 1 || status === 2 || status === 3 : status === 0) {
+          if (action === "standUp" && link && state.snapshot.remoteAutoRoute === true) {
+            // One mode request per confirmed rise. Never replay a failed write
+            // or queue a direction that was pressed while waiting for posture.
+            if (state.pending || moving()) return false;
+            await request({ operation: "send", command: { action: "walk" }, ...owner }, "", "正在进入普通行走模式…");
+            if (!sameLink() || state.error) return false;
+            await request({ operation: "send", command: { action: "status" }, ...owner }, "", "正在确认行走模式…", "walk");
+            if (!sameLink() || state.error) return false;
+            state.operation = confirmedWalk() ? "已进入普通行走模式，按方向键移动，松开即停。"
+              : "已起身，行走模式尚未确认。请查询状态后重试。";
+            return confirmedWalk();
+          }
+          state.operation = action === "standUp" ? "已起身。请确认站稳后选择行走模式。" : "已收纳，请扶稳机器人。";
+          return true;
+        }
+        if (status === 26 || status === 30) break;
+      }
+      state.operation = "尚未确认姿态，请查看机器人并查询状态。";
+      return false;
+    } finally {
+      if (active === wait) { active = null; render(); }
+    }
+  }
+  return { run, action: () => active?.action ?? null, cancel() { active = null; } };
+}
+
 interface ConnectionAttempt { id: string; retryTimer?: number }
 interface ConnectionOptions {
   pageId: string;
   picker: HTMLSelectElement;
   render(): void;
-  request(request: Request, success?: string, activity?: string): Promise<void>;
+  request(request: Request, success?: string, activity?: string, confirmingGait?: "walk" | "run"): Promise<void>;
   acceptSnapshot(snapshot: Snapshot): void;
   watchRobotDisconnect(): Promise<void>;
   tryAutomaticRemote(): Promise<void> | undefined;

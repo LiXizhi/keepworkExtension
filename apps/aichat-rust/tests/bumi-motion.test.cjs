@@ -174,6 +174,7 @@ async function renderer(t, {
   const actions = [];
   let storedTeachActions = [...(snapshot.teachActions ?? [])];
   const commandRequests = [];
+  const menuTickets = [];
   const moves = [];
   const movementRequests = [];
   const conversationMotionRequests = [];
@@ -328,6 +329,7 @@ async function renderer(t, {
       const cmd = request.command;
       actions.push(cmd.action);
       commandRequests.push(JSON.parse(JSON.stringify(request)));
+      if (Object.hasOwn(args, "menuTicket")) menuTickets.push(args.menuTicket);
       if (cmd.action === "walk" || cmd.action === "run") {
         await beforeMode(cmd.action);
         snapshot.walkMode = cmd.action === "walk";
@@ -444,7 +446,7 @@ async function renderer(t, {
   return {
     document, window, actions, moves, calls, forward, chooseMode, monitorRequests, listeners, emit,
     captures, captureStops, lateralUpdates, voiceStepUpdates, remoteVoiceStatusRequests,
-    commandRequests, guidanceRequests, movementRequests, conversationMotionRequests, connectionRequests, classroomRequests, robotSnapshot: snapshot,
+    commandRequests, menuTickets, guidanceRequests, movementRequests, conversationMotionRequests, connectionRequests, classroomRequests, robotSnapshot: snapshot,
     microphoneRequests,
     finishTranscription(text) { microphoneEvents.onmessage({ type: "done", text }); },
     previewLabels, previewLabelHistory, capturedLabels, snapshotPaint, encodedFrameSizes, videoFramesRequested: () => videoFramesRequested,
@@ -460,15 +462,102 @@ async function renderer(t, {
   };
 }
 
-test("manual controls contain the stand-up and stow buttons", async t => {
-  const { document } = await renderer(t);
-  const manual = document.getElementById("manual-controls");
-  const commands = document.querySelectorAll("[data-command]");
+test("a confirmed rise prepares ordinary walking once, without moving", async t => {
+  let reads = 0;
+  const ui = await renderer(t, {
+    initial: { status: 0, connectionId: "live", remoteAutoRoute: true, gaitConfirmed: false },
+    robotStatus: () => ++reads === 1 ? 1 : 2,
+  });
+  ui.window.confirm = () => true;
+  ui.document.getElementById("stand-up").click();
+  await settle();
+  await ui.tick(1200);
+  assert.deepEqual(ui.actions.slice(-4), ["standUp", "status", "walk", "status"]);
+  assert.equal(ui.forward.disabled, false);
+  assert.deepEqual(ui.moves, []);
+  await ui.tick(1200);
+  assert.equal(ui.actions.filter(x => x === "walk").length, 1);
+});
+
+test("stop cancels automatic mode selection during a rise", async t => {
+  const ui = await renderer(t, {
+    initial: { status: 0, connectionId: "live", remoteAutoRoute: true, gaitConfirmed: false },
+    robotStatus: 1,
+  });
+  ui.window.confirm = () => true;
+  ui.document.getElementById("stand-up").click();
+  await settle();
+  ui.document.getElementById("stop-move").click();
+  await ui.tick(1200);
+  assert.ok(ui.actions.includes("standUp"));
+  assert.ok(!ui.actions.includes("walk"));
+});
+
+test("posture is always above the tabs, with one explicit stand-up action and read-only confirmation", async t => {
+  let reply = 0;
+  const ui = await renderer(t, { initial: { status: 0, connectionId: "live" }, robotStatus: () => reply });
+  const get = id => ui.document.getElementById(id);
+  const panel = get("posture-controls");
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.dataset.phase, "down");
+  assert.equal(get("posture-check").hidden, false);
+  assert.equal(get("walk-mode").disabled, true);
+  assert.equal(get("stow").disabled, true);
   for (const action of ["standUp", "standToFall"]) {
-    const buttons = commands.filter(button => button.dataset.command === action);
-    assert.equal(buttons.length, 1, action);
-    assert.ok(manual.contains(buttons[0]), action);
+    const buttons = ui.document.querySelectorAll("[data-command]").filter(b => b.dataset.command === action);
+    assert.equal(buttons.length, 1);
+    assert.ok(panel.contains(buttons[0]));
+    assert.ok(!get("manual-controls").contains(buttons[0]));
   }
+  ui.window.confirm = () => false;
+  get("stand-up").click();
+  assert.ok(!ui.actions.includes("standUp"));
+  ui.window.confirm = () => true;
+  get("stand-up").click();
+  await settle();
+  assert.equal(get("stand-up").disabled, true);
+  get("stand-up").click();
+  await ui.tick(1200);
+  assert.equal(panel.dataset.phase, "rising");
+  reply = 1;
+  await ui.tick(1200);
+  assert.equal(panel.dataset.phase, "standing");
+  assert.equal(get("walk-mode").disabled, false);
+  assert.equal(get("stow").disabled, false);
+  assert.deepEqual(ui.actions.slice(-3), ["standUp", "status", "status"]);
+  ui.window.confirm = () => false;
+  get("stow").click();
+  assert.ok(!ui.actions.includes("standToFall"));
+  ui.window.confirm = () => true;
+  get("stow").click();
+  await settle();
+  reply = 0;
+  await ui.tick(1200);
+  assert.equal(panel.dataset.phase, "down");
+  assert.deepEqual(ui.actions.slice(-2), ["standToFall", "status"]);
+});
+
+test("battery is refreshed for a restored link, console hide/show and every ten minutes without taking control", async t => {
+  let level = 91;
+  const ui = await renderer(t, { initial: { connectionId: "restored", transport: "ble", status: 1 },
+    readBattery: () => level-- });
+  const battery = ui.document.getElementById("battery");
+  await ui.tick(250);
+  assert.equal(battery.textContent, "91%");
+  ui.window.fire("bumi:console-hidden");
+  await ui.tick(250);
+  assert.equal(battery.textContent, "90%");
+  ui.window.fire("bumi:console-shown");
+  ui.window.fire("bumi:console-shown");
+  await ui.tick(250);
+  assert.equal(battery.textContent, "89%");
+  await ui.tick(600000);
+  assert.equal(battery.textContent, "88%");
+  assert.deepEqual(ui.actions, Array(4).fill("battery"));
+  assert.equal(ui.commandRequests[0].connectionId, "restored");
+  ui.window.fire("pagehide");
+  await ui.tick(600000);
+  assert.equal(level, 87);
 });
 
 test("opening a connected robot shows its name and replaces the discovery instructions", async t => {
@@ -729,6 +818,51 @@ test("classroom layout storage is limited to the active sandbox with bounded mes
   message("layout-save", '{"studentCount":0}');
   assert.deepEqual(posted.pop(), { bumiSimulator: "layout-save-result", saved: false });
   assert.equal(saved, next);
+});
+
+test("scene changes keep the RC003 listener, reject stale frames and stop TV captures in the sandbox", async t => {
+  let shots = 0;
+  const ui = simulatorRenderer(t, { screenshot: () => { shots++; return new ArrayBuffer(1); } });
+  const get = id => ui.document.getElementById(id);
+  const [frame] = get("simulator-stage").children;
+  const posted = [];
+  frame.contentWindow = { postMessage: message => posted.push(message) };
+  const reply = (data, source = frame.contentWindow) => ui.window.fire("message", { origin: "null", source, data });
+  reply({ bumiSimulator: "ready" });
+  await settle();
+  const select = get("scene-select");
+  const switchScene = scene => {
+    select.value = scene;
+    select.fire("change");
+    const change = posted.at(-1);
+    assert.equal(change.bumiSimulator, "scene-change");
+    assert.equal(change.scene, scene);
+    const ack = { bumiSimulator: "scene-state", requestId: change.requestId, scene, ok: true };
+    reply(ack, {});
+    reply({ ...ack, requestId: change.requestId - 1 });
+    assert.equal(select.disabled, true);
+    reply(ack);
+    assert.equal(select.disabled, false);
+  };
+  switchScene("sandbox");
+  const active = ui.captures[0];
+  pushKeys(active, "up");
+  pushKeys(active);
+  reply({ bumiSimulator: "screenshot-request" });
+  await settle();
+  assert.equal(shots, 0);
+  assert.ok(posted.some(message => message.bumiSimulator === "key" && message.pressed));
+  get("scene-reset").click();
+  const reset = posted.at(-1);
+  assert.equal(reset.reset, true);
+  reply({ ...reset, bumiSimulator: "scene-state", ok: true });
+  switchScene("classroom");
+  pushKeys(active, "up");
+  pushKeys(active);
+  await settle();
+  assert.equal(shots, 1);
+  assert.equal(ui.captures.length, 1);
+  assert.deepEqual(ui.captureStops, []);
 });
 
 test("classroom twin reads are single-flight, pause while hidden and ignore replies after closing", async t => {
@@ -1290,6 +1424,127 @@ test("conversation motion ignores stale links, shows manual takeover and clears 
   assert.ok(!ui.actions.includes("wave"), "a wave receipt must not trigger another wave");
 });
 
+test("Windows lesson wave and OK keep the same capture and unlock only on a fresh matching gait", async t => {
+  const ui = await renderer(t, { platform: "Win32", remote: true, robotStatus: 2, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1, remoteNativeMotionVersion: 1,
+    conversationMotion: 50, locomotionMode: "walk", gaitConfirmed: true, walkMode: true, status: 2,
+  } });
+  const [capture] = ui.captures;
+  assert.ok(capture);
+  pushClassroomKeys(capture);
+  await settle();
+  const event = async (kind, revision, connectionId = "test-link") => {
+    ui.emit("bumi:teacher-control", { connectionId, revision, kind, note: "" });
+    await settle();
+  };
+  assert.equal(ui.forward.disabled, false);
+  Object.assign(ui.robotSnapshot, { gaitConfirmed: false, locomotionMode: null, walkMode: false });
+  ui.emit("bumi:conversation-motion", { connectionId: "test-link", kind: "wave" });
+  await event("stop", 9);
+  await event("written", 9);
+  assert.equal(ui.forward.disabled, true, "a zero write and cached status 2 cannot restore a gait");
+  Object.assign(ui.robotSnapshot, { gaitConfirmed: true, locomotionMode: "walk", walkMode: true });
+  await event("gait", 8);
+  await event("gait", 9, "previous");
+  assert.equal(ui.forward.disabled, true);
+  await event("gait", 9);
+  assert.equal(ui.forward.disabled, false);
+  assert.equal(ui.document.getElementById("movement-title").textContent, "普通行走");
+  await event("action", 10);
+  assert.equal(ui.forward.disabled, true);
+  Object.assign(ui.robotSnapshot, { status: 3, locomotionMode: "run", walkMode: false });
+  await event("gait", 10);
+  assert.equal(ui.forward.disabled, false);
+  assert.equal(ui.document.getElementById("movement-title").textContent, "全身行走");
+  assert.equal(ui.captures.length, 1);
+  assert.deepEqual(ui.captureStops, []);
+  assert.deepEqual(ui.moves, []);
+  assert.ok(!ui.actions.some(action => ["wave", "walk", "run"].includes(action)));
+});
+
+async function windowsWaveConsole(t, hiddenAtStart) {
+  const ui = await renderer(t, { platform: "Win32", hiddenAtStart, remote: true, robotStatus: 2, initial: {
+    remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1, remoteNativeMotionVersion: 1,
+    conversationMotion: 0, walkMode: true, locomotionMode: "walk", gaitConfirmed: true, status: 2,
+  } });
+  assert.equal(ui.captures.length, 1);
+  const [capture] = ui.captures;
+  assert.equal(capture.background, true);
+  const sample = keys => capture.events.onmessage({
+    keys, motion: null, menuIndex: null, nativeConfirm: true, sampledAt: Date.now(),
+  });
+  sample([]);
+  const report = (kind, revision, ticket, connectionId = "test-link") =>
+    ui.emit("bumi:teacher-control", { connectionId, revision, kind, ticket, note: "" });
+  return { ui, report, sample };
+}
+
+for (const source of ["action library", "pet menu"]) {
+  test(`Windows wave from the ${source} sends exactly one gesture and restores automatic RC003 capture`, async t => {
+    const menu = source === "pet menu";
+    const { ui, report, sample } = await windowsWaveConsole(t, menu);
+    const [original] = ui.captures;
+    if (menu) {
+      report("stop", 9);
+      report("written", 9);
+      sample(["ok"]);
+      sample([]);
+      await settle();
+      assert.deepEqual(ui.commandRequests, [], "the native confirmation must not also run the old OK action");
+      report("menu-wave", 9, 21);
+      report("menu-wave", 9, 21);
+    } else {
+      const wave = ui.document.querySelectorAll("[data-command]").find(item => item.dataset.command === "wave");
+      assert.equal(wave.disabled, false);
+      wave.click();
+    }
+    await settle();
+    assert.deepEqual(ui.actions, ["wave"], "the first confirmation must send without waiting for another press");
+    await ui.tick(1_000);
+    if (menu) {
+      report("menu-wave", 9, 21);
+      await settle();
+      assert.equal(ui.document.hidden, true);
+    }
+    assert.deepEqual(ui.commandRequests, [{
+      operation: "send", command: { action: "wave" },
+      ...(menu ? { connectionId: "test-link" } : {}),
+    }]);
+    assert.deepEqual(ui.menuTickets, menu ? [21] : []);
+    assert.deepEqual(ui.captureStops, [original.captureId]);
+    assert.equal(ui.captures.length, 2);
+    assert.notEqual(ui.captures[1].captureId, original.captureId);
+    assert.equal(ui.captures[1].background, true);
+    assert.deepEqual(ui.moves, []);
+    assert.deepEqual(ui.guidanceRequests, []);
+  });
+}
+
+test("Windows menu wave ignores old stop revisions, previous connections and replayed tickets", async t => {
+  const { ui, report } = await windowsWaveConsole(t, true);
+  report("stop", 10);
+  report("written", 10);
+  report("menu-wave", 9, 22);
+  report("menu-wave", 11, 23, "old-link");
+  report("menu-wave", 10, undefined);
+  report("menu-wave", 10, -1);
+  await settle();
+  assert.deepEqual(ui.commandRequests, []);
+  assert.deepEqual(ui.captureStops, []);
+  report("menu-wave", 10, 24);
+  await settle();
+  assert.deepEqual(ui.actions, ["wave"]);
+  await ui.tick(1_000);
+  report("menu-wave", 10, 24);
+  report("menu-wave", 10, 22);
+  await settle();
+  assert.deepEqual(ui.commandRequests, [
+    { operation: "send", command: { action: "wave" }, connectionId: "test-link" },
+  ]);
+  assert.deepEqual(ui.menuTickets, [24]);
+  assert.equal(ui.captureStops.length, 1);
+});
+
 test("a v1 RC003 capture uses the supported low axis when the selected middle axis is unavailable", async t => {
   const updates = [];
   const ui = await renderer(t, {
@@ -1429,6 +1684,36 @@ test("closing the virtual classroom while RC003 is starting suppresses late inpu
   assert.ok(ui.captureStops.length > 0 && ui.captureStops.every(id => id === capture.captureId));
   assert.ok(posted.filter(message => message.bumiSimulator !== "twin-state")
     .every(message => message.bumiSimulator === "remote" && message.enabled === false));
+});
+
+test("classroom keeps robot, toolbar connection and keyboard capture independent across retries", async t => {
+  let snapshot = { connected: true, deviceName: "NTXB-A", battery: 77, status: 2, remotePhase: "connected" };
+  let listening = false;
+  const ui = simulatorRenderer(t, {
+    readTwin: () => snapshot,
+    beforeCapture() { if (!listening) throw new Error("未找到可用的唯一 RC003 蓝牙遥控器。"); },
+  });
+  const frame = ui.document.getElementById("simulator-stage").children[0];
+  frame.contentWindow = { postMessage() {} };
+  ui.window.fire("message", { origin: "null", source: frame.contentWindow, data: { bumiSimulator: "ready" } });
+  await settle();
+  const status = ui.document.getElementById("simulator-status");
+  assert.match(status.textContent, /Bumi 已连接.*遥控器已连接.*恢复按键控制/);
+  assert.doesNotMatch(status.textContent, /未找到|未连接|等待小米/);
+  assert.match(status.title, /RC003/);
+  snapshot = { ...snapshot, remotePhase: "reconnecting" };
+  await ui.tick(500);
+  assert.match(status.textContent, /Bumi 已连接.*重连中/);
+  snapshot = { connected: true, deviceName: "NTXB-A" };
+  await ui.tick(500);
+  assert.match(status.textContent, /Bumi 已连接.*WASD/);
+  snapshot = { connected: false, remotePhase: "future" };
+  await ui.tick(500);
+  assert.match(status.textContent, /虚拟模式.*WASD/);
+  listening = true;
+  await ui.tick(500);
+  assert.match(status.textContent, /遥控器已就绪/);
+  assert.doesNotMatch(status.title, /未找到/);
 });
 
 test("virtual classroom retries an unavailable RC003 and restores input after returning to the window", async t => {
@@ -2824,7 +3109,7 @@ test("a screen gait selection can recover a stale automatic RC003 capture before
   pushClassroomKeys(old);
   await ui.tick(750);
   const walk = ui.document.getElementById("walk-mode");
-  assert.match(ui.document.getElementById("gait-help").textContent, /当前没有已确认的步态。最近收到的状态码为 1/);
+  assert.match(ui.document.getElementById("gait-help").textContent, /确认小布米已站稳，再选择行走模式/);
   assert.equal(walk.disabled, false);
   assert.equal(ui.forward.disabled, true);
   walk.click();
@@ -6943,6 +7228,7 @@ test("classroom blocks run locally by default and cancel the active twin step on
   get("palette").querySelectorAll = () => get("palette").children;
   new Control().append(get("sequence"));
   const document = Object.assign(new Control(), {
+    documentElement: { toggleAttribute(name, enabled) { this[name] = enabled; } },
     getElementById: id => ids.get(id),
     querySelector: selector => ids.get(selector.slice(1)),
     createElement: () => new Control(),
@@ -6989,10 +7275,15 @@ test("classroom blocks run locally by default and cancel the active twin step on
   editor.connection(42, "Bumi");
   get("target").value = "twin";
   get("target").fire("change");
+  assert.equal(document.documentElement["data-twin-mode"], true);
+  assert.equal(get("safety-toast").hidden, false);
   start();
   await settle();
   assert.deepEqual(physical, [{ step: 1, motion: "forward", epoch: 42 }]);
   editor.connection();
+  assert.equal(get("target").value, "virtual");
+  assert.equal(document.documentElement["data-twin-mode"], false);
+  assert.equal(get("safety-toast").hidden, true);
   assert.deepEqual(physical.at(-1), { step: 1, motion: null, epoch: undefined });
   finish();
   await settle();

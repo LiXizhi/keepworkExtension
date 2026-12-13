@@ -12,6 +12,9 @@ use super::state::{AppCore, PetBackRoute};
 mod monitors;
 #[path = "pet_window.rs"]
 mod pet_window;
+pub(super) use pet_window::pet_is_active;
+#[cfg(windows)]
+pub(super) use pet_window::dismiss_focused_pet_chat;
 use pet_window::{present_pet_window, set_pet_pointer_passthrough};
 use monitors::{initial_pet_work_area, logical_cursor, logical_monitors};
 use crate::pet::PetController;
@@ -51,12 +54,39 @@ pub(super) fn broadcast_pet_state(app: &AppHandle, core: &AppCore) {
     let _ = app.emit("aichat-desktop:pet-state", &snap);
 }
 
-pub(super) fn set_pet_appearance(app: &AppHandle, appearance: &str) {
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn track_bumi_pet(
+    app: &AppHandle,
+    link: &crate::remote_voice::buttons::directions::BumiLink,
+) {
+    let pet = Arc::clone(&app.state::<Arc<AppCore>>().pet);
+    pet.attach_bumi(link);
+    refresh_bumi_pet(app);
+    let app = app.clone();
+    let link = link.clone();
+    tauri::async_runtime::spawn(async move {
+        if pet.wait_for_bumi_disconnect(&link).await {
+            refresh_bumi_pet(&app);
+        }
+    });
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn refresh_bumi_pet(app: &AppHandle) {
+    // Resolve the latest appearance at delivery time, including rapid reconnects.
+    let handle = app.clone();
+    let _ = super::main_window::run_on_window_thread(app, move || {
+        let core = handle.state::<Arc<AppCore>>();
+        broadcast_pet_appearance(&handle, &core.pet.snapshot());
+    });
+}
+
+fn set_pet_appearance(app: &AppHandle, appearance: &str) {
     let core = app.state::<Arc<AppCore>>();
     broadcast_pet_appearance(app, &core.pet.set_appearance(appearance));
 }
 
-pub(super) fn broadcast_pet_appearance(app: &AppHandle, snapshot: &Value) {
+fn broadcast_pet_appearance(app: &AppHandle, snapshot: &Value) {
     let _ = app.emit("aichat-desktop:pet-state", snapshot);
     broadcast_to_main(
         app,
@@ -263,20 +293,6 @@ fn start_pet_pointer_tracker(app: &AppHandle, window: &WebviewWindow, pet: &Arc<
     });
 }
 
-pub(super) fn pet_is_active(pet: &WebviewWindow) -> tauri::Result<bool> {
-    #[cfg(target_os = "macos")]
-    {
-        extern "C" {
-            fn keepwork_pet_is_presented(window: *mut std::ffi::c_void) -> bool;
-        }
-        Ok(unsafe { keepwork_pet_is_presented(pet.ns_window()?) })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(pet.is_visible()? && !pet.is_minimized()?)
-    }
-}
-
 pub(super) fn collapse_pet_editor_on_blur(app: &AppHandle) {
     if let Some(core) = app.try_state::<Arc<AppCore>>() {
         if let Some(mut snapshot) = core.pet.collapse_editor() {
@@ -284,29 +300,6 @@ pub(super) fn collapse_pet_editor_on_blur(app: &AppHandle) {
             let _ = app.emit("aichat-desktop:pet-state", &snapshot);
         }
     }
-}
-
-/// Collapse only the foreground conversation. The draft and pet sprite remain available.
-#[cfg(windows)]
-pub(super) fn dismiss_focused_pet_chat(app: &AppHandle) -> bool {
-    let core = app.state::<Arc<AppCore>>();
-    let Some(pet) = app.get_webview_window("pet") else { return false };
-    let Ok(hwnd) = pet.hwnd() else { return false };
-    let snapshot = core.pet.snapshot();
-    if snapshot["expanded"] != true
-        || !snapshot["permission"].is_null()
-        || !snapshot["exitPrompt"].is_null()
-        || !snapshot["phoneState"].is_null()
-        || !snapshot["remoteDialogue"].is_null()
-        || core.remote_voice.dialogue.active()
-        || !super::remote_voice_host::window_owns_keyboard(hwnd.0)
-    {
-        return false;
-    }
-    let collapsed = core.pet.set_expanded(false);
-    let _ = app.emit("aichat-desktop:pet-state", &collapsed);
-    super::pet_focus_windows::return_focus(hwnd.0);
-    true
 }
 
 fn pet_back_context_matches(snapshot: &Value, context: &Value) -> bool {
@@ -319,16 +312,11 @@ fn pet_back_context_matches(snapshot: &Value, context: &Value) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PetBackDisposition {
     Unhandled,
-    PendingDouble,
     Handled,
 }
 
-/// Route Back to the pet editor or its visibility gesture. The first press of
-/// a visibility gesture can still clear a focused main composer.
-pub(super) fn route_remote_back(
-    app: &AppHandle,
-    pressed: std::time::Instant,
-) -> Result<PetBackDisposition, String> {
+/// Each press acts on the current editor, keyboard ownership or visibility.
+pub(super) fn route_remote_back(app: &AppHandle) -> Result<PetBackDisposition, String> {
     let core = app.state::<Arc<AppCore>>();
     let enabled = core.settings().pet_visible;
     let snapshot = core.pet.snapshot();
@@ -352,15 +340,9 @@ pub(super) fn route_remote_back(
             keys::menu(None, vec![]);
             return Ok(PetBackDisposition::Handled);
         }
-        if (collapsed || !enabled || core.pet_visibility.temporarily_hidden())
-            && keys::is_active() && pet_back_context_matches(&snapshot, &snapshot["context"]) {
-            keys::dismiss();
-            core.pet_visibility.present();
-            broadcast_pet_state(app,&core);
-            return Ok(PetBackDisposition::Handled);
-        }
     }
-    match core.pet_visibility.route_back(pressed, enabled, collapsed) {
+    let focused = collapsed && app.get_webview_window("pet").is_some_and(|pet| pet_window::owns_input(&pet));
+    match core.pet_visibility.route_back(enabled, collapsed, focused) {
         PetBackRoute::Unhandled => route_pet_button(app, "aichat:remote-back", false).map(|handled| {
             if handled {
                 PetBackDisposition::Handled
@@ -368,7 +350,12 @@ pub(super) fn route_remote_back(
                 PetBackDisposition::Unhandled
             }
         }),
-        PetBackRoute::WaitForDouble => Ok(PetBackDisposition::PendingDouble),
+        PetBackRoute::Release => {
+            if let Some(pet) = app.get_webview_window("pet") {
+                pet_window::release_focus(&pet, &snapshot["context"], false);
+            }
+            Ok(PetBackDisposition::Handled)
+        }
         PetBackRoute::Hide => {
             let context = snapshot["context"].clone();
             temporarily_hide_pet(app, &core, &context, false)?;
@@ -400,6 +387,7 @@ pub(super) fn restore_pet_on_remote_key(app: &AppHandle) {
 
 #[cfg(windows)]
 pub(super) fn route_windows_pet_ok(app: &AppHandle, robot_owned: bool, dismiss: bool) -> Result<bool, String> {
+    if crate::remote_voice::teacher_keys::owns_robot_keys() { return Ok(true); }
     // A previously queued release does not acquire a new narration claim.
     if !crate::remote_voice::home_windows::chat_is_foreground() || crate::remote_voice::reply_keys_windows::armed() { return Ok(false); }
     // A live Bluetooth connection alone must not veto the ordinary OK route.
@@ -544,14 +532,14 @@ fn sync_reply_keys(app: &AppHandle, snapshot: &Value) {
         if keys::main_matches(context, token) || core.remote_voice.dialogue.active() { return; }
         let ctx = context.to_owned();
         let key = token.to_owned();
-        keys::arm(true, ctx.clone(), key.clone(), move || {
+        keys::arm(true, ctx.clone(), key.clone(), move |robot_stop| {
             let app = handle.clone();
             let ctx = ctx.clone();
             let key = key.clone();
             tauri::async_runtime::spawn(async move {
                 let handle = app.clone();
                 let _ = super::main_window::run_on_window_thread(&handle, move || {
-                    if !keys::can_control_narration() || !keys::main_matches(&ctx, &key) { return; }
+                    if !keys::can_control_narration(robot_stop) || !keys::main_matches(&ctx, &key) { return; }
                     let core = app.state::<Arc<AppCore>>();
                     let state = core.pet.snapshot();
                     if !core.remote_voice.dialogue.active() && main_reply_key_owner(&state) == Some((&ctx, &key)) {
@@ -587,7 +575,7 @@ async fn set_reply_keys(app: &AppHandle, args: &Value) -> Result<Value, String> 
             let app = handle.clone();
             let ctx = context.clone();
             let key = owner.clone();
-            keys::arm(false, context, owner, move || {
+            keys::arm(false, context, owner, move |robot_stop| {
                 // Recheck the pressed reply and keyboard ownership after WebView IPC.
                 let pet = pet.clone();
                 let app = app.clone();
@@ -596,7 +584,7 @@ async fn set_reply_keys(app: &AppHandle, args: &Value) -> Result<Value, String> 
                 tauri::async_runtime::spawn(async move {
                     let handle = app.clone();
                     let _ = super::main_window::run_on_window_thread(&handle, move || {
-                        if !keys::can_control_narration()
+                        if !keys::can_control_narration(robot_stop)
                             || !keys::matches(&ctx, &key) || !pet_is_active(&pet).unwrap_or(false)
                             || !reply_key_owner_valid(&app.state::<Arc<AppCore>>().pet.snapshot(), &ctx, &key)
                             || verify_pet_sender(&pet, &app.state::<Arc<AppCore>>()).is_err() { return; }
@@ -1012,6 +1000,10 @@ pub(super) fn ensure_pet_window_on_ui(
             {
                 eprintln!("[desktop] Cannot show desktop pet: {error}");
             } else {
+                // Claim the very first control after TV restores the pet,
+                // without waiting for the next classroom status refresh.
+                #[cfg(windows)]
+                crate::remote_voice::teacher_keys::robot_visible(true);
                 let _ = window.eval("window.dispatchEvent(new Event('aichat:pet-shown'))");
             }
             #[cfg(target_os = "macos")]
@@ -1107,6 +1099,8 @@ fn create_pet_window(
                 crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
                 #[cfg(windows)]
                 crate::remote_voice::home_windows::set_pet_window(std::ptr::null_mut());
+                #[cfg(windows)]
+                crate::remote_voice::teacher_keys::robot_visible(false);
                 super::bumi::robot_camera::stop_pet(&audio_app);
                 if let Some(identity) = audio.stop(None) {
                     notify_pet_audio_stopped(&audio_app, identity, "宠物窗口已关闭", false);
@@ -1549,6 +1543,7 @@ pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
         crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
         crate::remote_voice::home_windows::set_pet_voice_ok(std::ptr::null_mut());
         ShowWindow(window.hwnd()?.0, SW_HIDE);
+        crate::remote_voice::teacher_keys::robot_visible(false);
     }
     #[cfg(not(windows))]
     window.hide()?;
@@ -1616,7 +1611,10 @@ pub(super) fn stop_legacy_media_on_main_hidden(app: &AppHandle, core: &AppCore) 
 
 pub(super) fn finish_pet_hide(app: &AppHandle, core: &AppCore) {
     #[cfg(windows)]
-    crate::remote_voice::teacher_keys::dismiss();
+    {
+        crate::remote_voice::teacher_keys::robot_visible(false);
+        crate::remote_voice::teacher_keys::dismiss();
+    }
     stop_pet_audio(app, core, None, "宠物已隐藏", false);
     core.pet.cancel_exit_prompt();
     stop_legacy_media_on_main_hidden(app, core);
@@ -1698,6 +1696,10 @@ pub(super) async fn desktop_pet_action(
     verify_pet_sender(&window, &state)?;
     match name.as_str() {
         "state" => Ok(state.pet.snapshot()),
+        "release-reply-focus" => {
+            pet_window::request_release(window, args["context"].clone(), true).await?;
+            Ok(state.pet.snapshot())
+        }
         "open-bumi" => {
             super::host_menu::execute_host_command(&app,&state,"bumi-control",false).await?;
             Ok(state.pet.snapshot())
@@ -1824,19 +1826,9 @@ pub(super) async fn desktop_pet_action(
                 crate::remote_voice::trace_home("tv-collapse", format_args!("expanded={}", snap["expanded"]));
             }
             broadcast_pet_state(&app, &state);
-            #[cfg(windows)]
             if !expanded && args.get("context").is_some() {
-                // Remote TV should release the keyboard just like a voice tap.
-                // Do not steal focus if the user has already switched windows.
-                let core = state.inner().clone();
-                let _ = app.run_on_main_thread(move || {
-                    let current = core.pet.snapshot();
-                    if current["expanded"] == false && pet_back_context_matches(&current, &args["context"]) {
-                        if let Ok(hwnd) = window.hwnd() {
-                            super::pet_focus_windows::return_focus(hwnd.0);
-                        }
-                    }
-                });
+                pet_window::request_release(window, args["context"].clone(), false).await?;
+                return Ok(state.pet.snapshot());
             }
             Ok(snap)
         }
@@ -1984,6 +1976,8 @@ pub(super) async fn desktop_pet_action(
             }
             let result = request_pet_command(&app, &state, &name, &args).await?;
             if name == "send" {
+                #[cfg(windows)]
+                super::teacher::accepted(&app, &args, &result);
                 Ok(result)
             } else {
                 Ok(state.pet.snapshot())

@@ -1,4 +1,4 @@
-//! One-shot microphone decisions for the trusted top-level AIChat and pet WebViews.
+//! One-shot WebView2 decisions for trusted top-level desktop documents.
 use super::{main_window, state::AppCore};
 use crate::security;
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -46,6 +46,12 @@ fn trusted_owner(
                 && security::trusted_internal_page(page.as_str(), "/pet.html")
                 && shell.is_some_and(|s| security::same_origin(page, s))
         }
+        "bumi-control" | "bumi-classroom" | "remote-voice" => {
+            shell.is_some_and(|s| security::same_origin(page, s))
+                && (super::bumi::trusted_page(label, page)
+                    || super::bumi::simulator::trusted_page(label, page)
+                    || super::remote_voice_host::trusted_voice_settings(label, page))
+        }
         _ => false,
     }
 }
@@ -62,6 +68,7 @@ impl Drop for Deferral {
 fn has_saved_decision(
     settings: &ICoreWebView2PermissionSettingCollectionView,
     origin: &Url,
+    requested: COREWEBVIEW2_PERMISSION_KIND,
 ) -> Result<bool> {
     unsafe {
         let mut count = 0;
@@ -70,7 +77,7 @@ fn has_saved_decision(
             let setting = settings.GetValueAtIndex(index)?;
             let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
             setting.PermissionKind(&mut kind)?;
-            if kind != COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+            if kind != requested {
                 continue;
             }
             let mut state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
@@ -94,11 +101,7 @@ unsafe fn watch_frame(frame: ICoreWebView2Frame) -> Result<()> {
     frame.add_PermissionRequested(
         &FramePermissionRequestedEventHandler::create(Box::new(|_, args| {
             if let Some(args) = args {
-                let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
-                args.PermissionKind(&mut kind)?;
-                if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
-                    args.SetHandled(true)?;
-                }
+                args.SetHandled(true)?;
             }
             Ok(())
         })),
@@ -150,7 +153,7 @@ unsafe fn observe(view: ICoreWebView2, app: AppHandle, label: String) -> Result<
             args.PermissionKind(&mut kind)?;
             let mut state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
             args.State(&mut state)?;
-            if kind != COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+            if kind == COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION
                 || state != COREWEBVIEW2_PERMISSION_STATE_DEFAULT
             {
                 return Ok(());
@@ -172,7 +175,7 @@ unsafe fn observe(view: ICoreWebView2, app: AppHandle, label: String) -> Result<
             ) {
                 return Ok(());
             }
-            let lease = if label == "pet" {
+            let lease = if label == "pet" && kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
                 let Some(id) = core.pet_audio.microphone_permission_owner() else {
                     // Hangup can overtake the renderer's microphone request.
                     // Never reopen a prompt for the stale recording or change the profile.
@@ -224,12 +227,12 @@ unsafe fn observe(view: ICoreWebView2, app: AppHandle, label: String) -> Result<
                         let saved = status
                             .ok()
                             .and(settings)
-                            .and_then(|list| has_saved_decision(&list, &origin).ok());
+                            .and_then(|list| has_saved_decision(&list, &origin, kind).ok());
                         if saved == Some(true) {
                             return Ok(());
                         }
                         if saved.is_none() || !covered.get() {
-                            if lease.is_none() {
+                            if label == "main" {
                                 show_main_prompt(&app, &core);
                             }
                             return Ok(());
@@ -265,7 +268,7 @@ pub(super) fn install(window: &WebviewWindow) {
             .CoreWebView2()
             .and_then(|view| observe(view, app, label))
         {
-            eprintln!("Cannot observe WebView2 microphone requests: {error}");
+            eprintln!("Cannot observe WebView2 permission requests: {error}");
         }
     });
 }
@@ -275,7 +278,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn microphone_grant_requires_the_exact_trusted_document_and_its_requesting_origin() {
+    fn robot_permissions_are_limited_to_the_current_app_shell_and_exact_document() {
+        let shell = Url::parse("http://tauri.localhost/").unwrap();
+        let allowed = |label, path: &str| {
+            let page = shell.join(path).unwrap();
+            trusted_owner(label, &page, &shell, None, Some(&shell))
+        };
+        assert!(allowed("bumi-control", "bumi-control.html"));
+        assert!(allowed("bumi-classroom", "bumi-classroom.html"));
+        assert!(allowed("remote-voice", "remote-voice.html"));
+        assert!(!allowed("bumi-control", "bumi-classroom.html"));
+        assert!(!allowed("bumi-control", "bumi-control.html?other"));
+        assert!(!allowed("browser", "bumi-control.html"));
+        let dev = Url::parse("http://127.0.0.1:1430/").unwrap();
+        let page = dev.join("bumi-control.html").unwrap();
+        assert_eq!(trusted_owner("bumi-control", &page, &dev, None, Some(&dev)), cfg!(debug_assertions));
+        assert!(!trusted_owner("bumi-control", &page, &dev, None, Some(&shell)));
+        assert!(!trusted_owner("bumi-control", &page, &shell, None, Some(&dev)));
+    }
+
+    #[test]
+    fn permission_grant_requires_the_exact_trusted_document_and_its_requesting_origin() {
         let shell = Url::parse("http://127.0.0.1:1430/").unwrap();
         let check = |label, page, request| {
             trusted_owner(

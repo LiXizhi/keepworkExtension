@@ -11,7 +11,7 @@ const arrowCodes = new Set(directionCodes.values());
 const sampleTimeout = 500;
 const loadTimeout = 30_000;
 const remoteRetry = 1_000;
-const keyboardHelp = "可使用屏幕遥控器，或在教室内用方向键或 WASD。";
+const keyboardHelp = "可使用屏幕遥控器或 WASD";
 const layoutKey = "keepwork.bumi-classroom.layout.v1";
 const maxLayoutLength = 8_192;
 
@@ -41,6 +41,11 @@ const baselineButton = document.getElementById("sync-baseline") as HTMLButtonEle
 const setupButton = document.getElementById("sync-setup") as HTMLButtonElement;
 const syncStatus = document.getElementById("sync-status")!;
 const stage = document.getElementById("simulator-stage")!;
+const sceneSelect = document.getElementById("scene-select") as HTMLSelectElement;
+const sceneReset = document.getElementById("scene-reset") as HTMLButtonElement;
+type Scene = "classroom" | "sandbox";
+let scene: Scene = "classroom";
+let transition: { requestId: number; scene: Scene; reset: boolean; timer?: number } | undefined;
 const retry = document.getElementById("retry-simulator") as HTMLButtonElement;
 const status = document.getElementById("simulator-status")!;
 const tvStatus = document.getElementById("simulator-tv-status")!;
@@ -93,6 +98,7 @@ let lastCommandPose: TwinSnapshot["commandPose"];
 
 interface TwinSnapshot {
   connected: boolean;
+  remotePhase?: string;
   deviceName: string | null;
   battery: number | null;
   status: number | null;
@@ -101,7 +107,7 @@ interface TwinSnapshot {
 }
 
 const blocks = bindClassroomBlocks({
-  ready: () => frameReady && !leaving && !closePending && !calibrating && !editingLayout &&
+  ready: () => frameReady && !transition && !leaving && !closePending && !calibrating && !editingLayout &&
     !syncOperation && !cloudBusy && !document.hidden && document.hasFocus(),
   prepare: async () => {
     await stopRemote("");
@@ -109,10 +115,14 @@ const blocks = bindClassroomBlocks({
     send("program-motion", { motion: null });
   },
   changed: () => {
-    stage.inert = blocks.running;
+    stage.inert = blocks.running || Boolean(transition);
     updateSyncButtons();
     updateCloudControls();
-    if (!blocks.running) scheduleRemote();
+    renderDevices();
+    if (!blocks.running) {
+      if (transition) sendSceneChange();
+      else scheduleRemote();
+    }
   },
   virtual: motion => send("program-motion", { motion }),
   physical: (step, motion, epoch) => invoke<void>("bumi_simulator_program", { step, motion, epoch }),
@@ -145,7 +155,7 @@ async function refreshTwin() {
   } finally {
     readingTwin = false;
   }
-  if (!frameReady || leaving || document.hidden) return;
+  if (!frameReady || leaving || document.hidden || transition) return;
   if (generation !== twinGeneration) {
     void refreshTwin();
     return;
@@ -164,7 +174,10 @@ async function refreshTwin() {
   }
   lastCommandPose = commandPose;
   const programSupported = document.documentElement.dataset.programSupported === "true";
-  blocks.connection(programSupported ? commandPose?.epoch : undefined, device?.deviceName);
+  robotConnected = available ? Boolean(device) : null;
+  remotePhase = snapshot?.remotePhase;
+  renderDevices();
+  blocks.connection(programSupported ? commandPose?.epoch : undefined, device?.deviceName, robotConnected);
   const state = {
     available,
     ...(error && { error }),
@@ -283,7 +296,7 @@ function presentCloudIndex(index: CloudLayoutIndex) {
 }
 
 function updateCloudControls() {
-  const available = cloudReady && frameReady && !leaving && !calibrating && !editingLayout && !blocks.running;
+  const available = scene === "classroom" && !transition && cloudReady && frameReady && !leaving && !calibrating && !editingLayout && !blocks.running;
   cloudSelect.disabled = !available || cloudBusy || cloudSelect.options.length < 2;
   cloudName.disabled = !available || cloudBusy;
   cloudSave.disabled = !available || cloudBusy;
@@ -309,23 +322,25 @@ function resetCloudLayouts() {
 
 async function applyCloudLayout(layout: unknown, generation: number) {
   if (typeof layout !== "string" || !layout.length || layout.length > maxLayoutLength ||
-      cloudLoadReplies.size || generation !== cloudGeneration || !frameReady) {
+      cloudLoadReplies.size || generation !== cloudGeneration || !frameReady || transition || scene !== "classroom") {
     return { ok: false, error: "云端布局内容无效或教室已变化。" };
   }
   const requestId = ++nextCloudRequestId;
   const applied = new Promise<{ ok: boolean; localSaved?: boolean; error?: string }>(resolve => {
     const timer = window.setTimeout(() => {
       cloudLoadReplies.delete(requestId);
+      updateSceneControls();
       resolve({ ok: false, error: "教室加载云布局超时，请重试。" });
     }, 5000);
     cloudLoadReplies.set(requestId, { generation, resolve, timer });
+    updateSceneControls();
     send("cloud-layout-load", { requestId, layout });
   });
   return applied;
 }
 
 async function cloudOperation(work: () => Promise<void>) {
-  if (cloudBusy || !frameReady || !cloudReady || calibrating || editingLayout) return;
+  if (scene !== "classroom" || transition || cloudBusy || !frameReady || !cloudReady || calibrating || editingLayout) return;
   cloudBusy = true;
   updateCloudControls();
   const generation = cloudGeneration;
@@ -447,7 +462,7 @@ function screenshotError(message: string) {
 
 function refreshTelevision() {
   const owner = frame;
-  if (!owner || !frameReady || calibrating) return;
+  if (!owner || !frameReady || calibrating || scene !== "classroom" || transition) return;
   const generation = screenshotGeneration;
   const current = () => frame === owner && !leaving && generation === screenshotGeneration;
   screenshotQueue = screenshotQueue.then(async () => {
@@ -470,19 +485,60 @@ function release(id: number) {
   return releasePending;
 }
 
+let robotConnected: boolean | null = null;
+let remotePhase: string | undefined;
+let remoteDetail = "";
+
+function renderDevices() {
+  if (!frameReady || leaving || calibrating || closePending) return;
+  const ready = capture?.ready;
+  const remoteConnected = ready || remotePhase === "connected";
+  const parts = [];
+  if (robotConnected) parts.push("● Bumi 已连接");
+  if (ready) parts.push("● 遥控器已就绪");
+  else if (remoteConnected) parts.push("● 遥控器已连接");
+  else if (remotePhase === "select") parts.push("请在标题栏选择遥控器");
+  else if (remotePhase === "reconnecting") parts.push("遥控器重连中");
+  else if (remotePhase === "connecting" || remotePhase === "searching") parts.push("正在连接遥控器");
+  if (!parts.length) parts.push(robotConnected === null ? "真机状态待确认" : "虚拟模式");
+  if (blocks.running) parts.push("积木运行中");
+  else if (document.hidden || !document.hasFocus()) parts.push("按键已暂停，返回后恢复");
+  else if (!ready) parts.push(remoteConnected ? "正在恢复按键控制" : keyboardHelp);
+  const label = parts.join(" · ");
+  if (status.textContent !== label) status.textContent = label;
+  const detail = ready ? remoteDetail : [remoteDetail, "方向键未接管时也可用键盘方向键。"].filter(Boolean).join(" ");
+  if (status.title !== detail) status.title = detail;
+  if (status.dataset.normal !== "true") status.dataset.normal = "true";
+  const live = String(Boolean(robotConnected || remoteConnected));
+  if (status.dataset.live !== live) status.dataset.live = live;
+}
+
 function stopRemote(note: string) {
   window.clearTimeout(remoteTimer);
-  if (!capture) return releasePending;
+  remoteDetail = note;
+  if (!capture) {
+    renderDevices();
+    return releasePending;
+  }
   const { id, watchdog } = capture;
   capture = undefined;
   window.clearInterval(watchdog);
   send("remote", { enabled: false });
   presentPetMenu(null);
-  status.textContent = note;
+  renderDevices();
   return release(id);
 }
 
 function removeFrame() {
+  window.clearTimeout(transition?.timer);
+  transition = undefined;
+  scene = "classroom";
+  stage.inert = false;
+  remotePhase = undefined;
+  remoteDetail = "";
+  robotConnected = null;
+  status.title = "";
+  status.dataset.normal = status.dataset.live = "false";
   blocks.cancel();
   blocks.connection();
   calibrating = false;
@@ -589,7 +645,8 @@ async function startRemote() {
     }
     session.ready = true;
     send("remote", { enabled: true });
-    status.textContent = `${device} · 双击左、右键侧走，菜单键打开 Bumi 动作。`;
+    remoteDetail = `${device} · 双击左、右键侧走，菜单键打开 Bumi 动作。`;
+    renderDevices();
     session.watchdog = window.setInterval(() => {
       if (Date.now() - session.latest >= sampleTimeout) {
         void stopRemote("遥控输入已超时，正在等待重新连接。").then(scheduleRemote);
@@ -598,15 +655,15 @@ async function startRemote() {
   } catch (cause) {
     if (capture === session) {
       capture = undefined;
-      const note = `等待小米遥控器。${String(cause)} ${keyboardHelp}`;
-      if (status.textContent !== note) status.textContent = note;
+      remoteDetail = String(cause).slice(0, 200);
+      renderDevices();
       scheduleRemote();
     }
   }
 }
 
 function canCaptureRemote() {
-  return !leaving && !calibrating && !blocks.running && frameReady && document.documentElement.dataset.remoteSupported === "true" &&
+  return !leaving && !transition && !calibrating && !blocks.running && frameReady && document.documentElement.dataset.remoteSupported === "true" &&
     !capture && !document.hidden && document.hasFocus();
 }
 
@@ -634,8 +691,58 @@ retry.addEventListener("click", () => {
 closeButton.addEventListener("click", close);
 document.addEventListener("contextmenu", event => event.preventDefault(), true);
 
+function updateSceneControls() {
+  sceneSelect.value = transition?.scene ?? scene;
+  sceneSelect.disabled = sceneReset.disabled = !frameReady || !!transition || calibrating || editingLayout || !!syncOperation || cloudLoadReplies.size > 0;
+  const sandbox = scene === "sandbox";
+  const options = document.getElementById("sync-options") as HTMLDetailsElement;
+  if (sandbox) options.open = cloudPanel.open = false;
+  syncButton.hidden = baselineButton.hidden = options.hidden = cloudPanel.hidden = sandbox;
+  if (sandbox) syncStatus.hidden = true;
+}
+
+function finishSceneChange(next: Scene) {
+  window.clearTimeout(transition?.timer);
+  transition = undefined;
+  scene = next;
+  stage.inert = false;
+  updateSyncButtons();
+  updateCloudControls();
+  pauseTwin();
+  void refreshTwin();
+  scheduleRemote();
+  frame?.focus({ preventScroll: true });
+}
+
+function sendSceneChange() {
+  if (!transition || transition.timer !== undefined || leaving) return;
+  const { requestId, scene: next, reset } = transition;
+  screenshotGeneration++;
+  pauseTwin();
+  screenshotError("");
+  send("scene-change", { requestId, scene: next, reset });
+  transition.timer = window.setTimeout(() => {
+    if (transition?.requestId !== requestId) return;
+    finishSceneChange(scene);
+    screenshotError("场景未响应，请重试。");
+  }, 4000);
+}
+
+function changeScene(next: string, reset: boolean) {
+  if (sceneSelect.disabled || (next !== "classroom" && next !== "sandbox") || (!reset && next === scene)) return;
+  transition = { requestId: ++nextId, scene: next, reset };
+  stage.inert = true;
+  updateSyncButtons();
+  updateCloudControls();
+  if (blocks.running) blocks.cancel(reset ? "已停止积木并复位虚拟机器人。" : "切换场景，积木已停止。");
+  else sendSceneChange();
+}
+sceneSelect.addEventListener("change", () => changeScene(sceneSelect.value, false));
+sceneReset.addEventListener("click", () => changeScene(scene, true));
+
 function updateSyncButtons() {
-  syncButton.disabled = baselineButton.disabled = setupButton.disabled = !frameReady || calibrating || blocks.running || Boolean(syncOperation);
+  updateSceneControls();
+  syncButton.disabled = baselineButton.disabled = setupButton.disabled = scene !== "classroom" || !!transition || !frameReady || calibrating || blocks.running || Boolean(syncOperation);
   blocks.render();
   baselineButton.setAttribute("aria-pressed", String(Boolean(twinBaseline)));
   syncButton.textContent = twinBaseline ? "同步增量" : "同步并建基准";
@@ -682,6 +789,7 @@ function restoreBaseline(layout: unknown, room: { roomWidth: number; roomDepth: 
 }
 
 function startSync(event: Event, setup: boolean, baseline = false) {
+  if (scene !== "classroom" || transition) return;
   if (!event.isTrusted || !frameReady || blocks.running || calibrating || syncOperation || leaving || document.hidden) return;
   if (lastCommandPose?.moving) {
     showSyncStatus("真机仍在接收运动指令，请松手并等它站稳后再同步。");
@@ -806,6 +914,13 @@ async function requestCamera(owner: HTMLIFrameElement, requestId: number, roomWi
 
 window.addEventListener("message", event => {
   if (leaving || !frame || event.origin !== "null" || event.source !== frame.contentWindow) return;
+  if (event.data?.bumiSimulator === "scene-state") {
+    const { requestId, scene: active, ok } = event.data;
+    if (!transition || transition.requestId !== requestId || (active !== "sandbox" && active !== "classroom")) return;
+    finishSceneChange(active);
+    if (!ok) screenshotError("请先完成布置或校准，再切换场景。");
+    return;
+  }
   if (event.data?.bumiSimulator === "sync-ready") {
     const op = syncOperation;
     if (!op || !op.waiting || op.id !== event.data.syncId) return;
@@ -831,6 +946,7 @@ window.addEventListener("message", event => {
     const pending = cloudLoadReplies.get(requestId);
     if (!pending || pending.generation !== cloudGeneration || typeof result.ok !== "boolean") return;
     cloudLoadReplies.delete(requestId);
+    updateSceneControls();
     window.clearTimeout(pending.timer);
     pending.resolve({ ok: result.ok, localSaved: result.localSaved === true,
       ...(typeof result.error === "string" && { error: result.error.slice(0, 1000) }) });
@@ -838,6 +954,7 @@ window.addEventListener("message", event => {
   }
   if (event.data?.bumiSimulator === "layout-editing" && frameReady) {
     editingLayout = event.data.active === true;
+    updateSceneControls();
     if (editingLayout) blocks.cancel();
     blocks.render();
     updateCloudControls();
@@ -867,7 +984,7 @@ window.addEventListener("message", event => {
         twinBaseline = undefined;
         syncStatus.hidden = true;
       }
-      status.textContent = event.data.saved === true && !op ? "已保存初始位置和朝向。" : keyboardHelp;
+      renderDevices();
       // Establish a new command baseline at the confirmed camera/manual pose.
       // A twin read started before confirmation cannot replay the old movement.
       pauseTwin();
@@ -890,7 +1007,7 @@ window.addEventListener("message", event => {
     if (cameraCapture && event.data.requestId === cameraCapture.requestId) cameraCapture.controller.abort();
     return;
   }
-  if (event.data?.bumiSimulator === "layout-save" && frameReady) {
+  if (event.data?.bumiSimulator === "layout-save" && frameReady && scene === "classroom") {
     const { calibrationId, cloudRequestId } = event.data;
     send("layout-save-result", {
       saved: saveLayout(event.data.layout),
@@ -932,7 +1049,7 @@ window.addEventListener("message", event => {
       updateCloudControls();
       updateSyncButtons();
       void refreshCloudLayouts().catch(() => {});
-      status.textContent = keyboardHelp;
+      renderDevices();
       if (!blocks.isOpen) frame.focus({ preventScroll: true });
       void refreshTwin();
       tryRemote();
@@ -968,7 +1085,8 @@ window.addEventListener("keydown", event => {
     if (blocks.running) blocks.cancel();
     else void close();
   }
-  if (capture && (event.key === "Enter" || arrowCodes.has(event.code))) event.preventDefault();
+  if (capture?.ready && !(event.target instanceof Element && event.target.closest("select,input,textarea,button")) &&
+      (event.key === "Enter" || arrowCodes.has(event.code))) event.preventDefault();
 });
 window.addEventListener("blur", () => {
   // Moving focus into the embedded classroom can also blur the parent window.
@@ -993,7 +1111,7 @@ document.addEventListener("visibilitychange", () => {
     tryRemote();
   }
 });
-window.addEventListener("focus", () => { blocks.render(); tryRemote(); });
+window.addEventListener("focus", () => { blocks.render(); renderDevices(); tryRemote(); });
 window.addEventListener("pagehide", () => {
   leaving = true;
   void stopRemote("");

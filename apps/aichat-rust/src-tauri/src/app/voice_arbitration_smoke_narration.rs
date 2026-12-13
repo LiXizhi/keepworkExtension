@@ -79,6 +79,9 @@ async fn activate(app: &AppHandle, label: &'static str) -> Result<usize, String>
             .get_webview_window(label)
             .ok_or("Missing fixture window")?;
         let hwnd = window.hwnd().map_err(|e| e.to_string())?.0;
+        if label == "pet" {
+            super::super::pet_focus_windows::remember_foreground(hwnd);
+        }
         if !super::super::main_window::activate_remote_window(hwnd) {
             return Err(format!("Could not activate the {label} fixture"));
         }
@@ -143,18 +146,21 @@ async fn activate_editor(app: &AppHandle, hwnd: usize, pid: u32, count: u32) -> 
     wait_editor(pid, count).await
 }
 
-async fn wait_badge(app: &AppHandle, expected: &str) -> Result<(), String> {
+pub(super) async fn wait_caption(app: &AppHandle, expected: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         let label = evaluate(
             app,
             "pet",
             r#"(() => {
-            const badge = document.getElementById('reply-narration-status');
             const bubble = document.getElementById('bubble');
             if (!document.getElementById('panel').hidden) return 'editor open';
-            if (bubble.hidden || badge.hidden) return '';
-            return badge.textContent;
+            if (bubble.hidden) return '';
+            const lines = [...bubble.children].filter(child => !child.hidden);
+            if (lines.length !== 1 || getComputedStyle(lines[0]).whiteSpace !== 'nowrap') return 'invalid line';
+            const line = lines[0];
+            if (line.id !== (line.textContent === '正在思考…' ? 'thinking' : 'reply')) return 'invalid source';
+            return line.textContent || 'empty line';
         })()"#,
         )
         .await?;
@@ -284,7 +290,7 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
 
     let pet = activate(app, "pet").await?;
     occlude_pet_document(app, false).await?;
-    wait_badge(app, "正在朗读").await?;
+    wait_caption(app, "已回答").await?;
     enter_edges(pet, &[0, 0, KEYEVENTF_KEYUP])?;
     wait_value(
         app,
@@ -293,7 +299,7 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
         "pet Enter paused speech",
     )
     .await?;
-    wait_badge(app, "朗读已暂停").await?;
+    wait_caption(app, "暂停中").await?;
     remote_ok(pet)?;
     wait_value(
         app,
@@ -302,16 +308,16 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
         "pet OK resumed speech",
     )
     .await?;
-    wait_badge(app, "正在朗读").await?;
+    wait_caption(app, "已回答").await?;
 
     activate_editor(app, editor_hwnd, pid, 1).await?;
     // Like a slideshow, the foreground editor must neither receive Enter nor
     // lose focus when the global hook controls a background reply.
     enter_edges(editor_hwnd, &[0, 0, KEYEVENTF_KEYUP])?;
-    wait_badge(app, "朗读已暂停").await?;
+    wait_caption(app, "暂停中").await?;
     wait_editor(pid, 1).await?;
     remote_ok(editor_hwnd)?;
-    wait_badge(app, "正在朗读").await?;
+    wait_caption(app, "已回答").await?;
     wait_editor(pid, 1).await?;
     crate::remote_voice::teacher_keys::dismiss();
     if crate::remote_voice::native_input::exclusive_keys_active() {
@@ -345,7 +351,9 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     )
     .await?;
 
-    activate(app, "main").await?;
+    // Bring the pet forward from the editor. Finishing the reply must yield
+    // both keyboard focus and classroom key interception to that editor.
+    activate(app, "pet").await?;
     occlude_pet_document(app, true).await?;
     evaluate(
         app,
@@ -353,8 +361,13 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
         "void window.__VOICE_SMOKE__.finishVoiceReply(); true",
     )
     .await?;
-    wait_badge(app, "").await?;
+    wait_caption(app, "").await?;
     wait_for_owner(false).await?;
+    wait_editor(pid, 3).await?;
+    if crate::remote_voice::teacher_keys::is_active() {
+        return Err("Speech completion kept classroom keyboard ownership".into());
+    }
+    activate(app, "main").await?;
     if crate::remote_voice::home_windows::smoke_remote_ok_release().is_none() {
         return Err("Normal remote OK routing did not resume after speech ended".into());
     }
@@ -367,6 +380,7 @@ pub(super) async fn check(app: &AppHandle) -> Result<(), String> {
     )
     .await?;
     wait_for_owner(true).await?;
+    crate::remote_voice::teacher_keys::activate();
     if evaluate(app, "pet", "!document.getElementById('bubble').hidden").await? == true {
         return Err("The main-only fixture unexpectedly retained a pet reply bubble".into());
     }

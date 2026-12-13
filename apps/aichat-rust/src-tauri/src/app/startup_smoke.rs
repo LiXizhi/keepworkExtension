@@ -490,18 +490,17 @@ fn check_temporary_pet_hide(app: &AppHandle, core: &AppCore) -> Result<(), Strin
         return Err("Stale pet context was allowed to hide the window".into());
     }
 
-    let visible_back = Instant::now();
-    if pet_host::route_remote_back(app, visible_back)? != PetBackDisposition::PendingDouble
-        || pet_host::route_remote_back(app, visible_back + Duration::from_millis(100))?
-            != PetBackDisposition::Handled
+    if pet.is_focused().unwrap_or(false)
+        && (pet_host::route_remote_back(app)? != PetBackDisposition::Handled
+            || !pet.is_visible().map_err(|e| e.to_string())?)
+    {
+        return Err("Back did not release the focused pet before hiding".into());
+    }
+    if pet_host::route_remote_back(app)? != PetBackDisposition::Handled
         || pet.is_visible().map_err(|e| e.to_string())?
         || !core.pet_visibility.temporarily_hidden()
     {
-        return Err("Double Back did not hide the collapsed visible pet".into());
-    }
-    let first_hidden_back = visible_back + Duration::from_secs(1);
-    if pet_host::route_remote_back(app, first_hidden_back)? != PetBackDisposition::PendingDouble {
-        return Err("A temporarily hidden pet did not reserve its first Back".into());
+        return Err("Back did not hide the collapsed visible pet".into());
     }
     pet_host::sync_pet_visibility(app, &app.state::<Arc<AppCore>>());
     if pet.is_visible().map_err(|e| e.to_string())?
@@ -511,19 +510,11 @@ fn check_temporary_pet_hide(app: &AppHandle, core: &AppCore) -> Result<(), Strin
     {
         return Err("Temporary hide changed the main presentation or saved pet preference".into());
     }
-    let second_hidden_back =
-        first_hidden_back + super::state::PetVisibility::DOUBLE_BACK + Duration::from_millis(1);
-    if pet_host::route_remote_back(app, second_hidden_back)? != PetBackDisposition::PendingDouble
-        || pet.is_visible().map_err(|e| e.to_string())?
-    {
-        return Err("A delayed single Back revealed the pet".into());
-    }
-    if pet_host::route_remote_back(app, second_hidden_back + Duration::from_millis(100))?
-        != PetBackDisposition::Handled
+    if pet_host::route_remote_back(app)? != PetBackDisposition::Handled
         || !pet.is_visible().map_err(|e| e.to_string())?
         || !core.settings().pet_visible
     {
-        return Err("Double Back did not reveal the enabled pet".into());
+        return Err("Back did not reveal the enabled pet".into());
     }
     pet_host::temporarily_hide_pet(app, core, &context, false)?;
     pet_host::restore_pet_on_remote_key(app);
@@ -1157,24 +1148,21 @@ async fn check_focused_composer_back(app: &AppHandle, with_pet: bool) -> Result<
         editor.addEventListener('input', () => editor.dataset.model = editor.textContent);
         return document.execCommand('insertText', false, 'voice fixture') && editor.dataset.model === 'voice fixture';
     })()"#).await? { return Err("Could not type into the isolated main composer".into()); }
-    for pet_visible in if with_pet { &[true, false][..] } else { &[false][..] } {
-        let pressed = Instant::now();
-        let route = super::remote_voice_host::route_back(app, pressed, || true)?;
-        if !matches!(route, BackRoute::MainComposer)
-            || !evaluate("document.activeElement.id === 'chatInput' && document.activeElement.dataset.model === ''").await?
-        {
-            return Err(format!("Main Back did not clear the focused draft (pet visible={pet_visible})"));
-        }
-        if with_pet {
-            let second = super::remote_voice_host::route_back(app, pressed + Duration::from_millis(100), || true)?;
-            let pet = app.get_webview_window("pet").ok_or("Missing pet")?;
-            if !matches!(second, BackRoute::Pet) || pet.is_visible().map_err(|e| e.to_string())? == *pet_visible {
-                return Err(format!("Second Back did not toggle pet visibility (was visible={pet_visible})"));
-            }
-            if *pet_visible && !evaluate("document.execCommand('insertText', false, 'hidden pet fixture') && chatInput.dataset.model === 'hidden pet fixture'").await? {
-                return Err("Could not type with a temporarily hidden pet".into());
+    if with_pet {
+        let pet = app.get_webview_window("pet").ok_or("Missing pet")?;
+        for visible in [false, true] {
+            let route = super::remote_voice_host::route_back(app, Instant::now(), || true)?;
+            if !matches!(route, BackRoute::Pet)
+                || pet.is_visible().map_err(|e| e.to_string())? != visible
+                || !evaluate("document.activeElement.id === 'chatInput' && chatInput.dataset.model === 'voice fixture'").await?
+            {
+                return Err(format!("Back failed to set pet visibility to {visible} while preserving the main draft"));
             }
         }
+    } else if !matches!(super::remote_voice_host::route_back(app, Instant::now(), || true)?, BackRoute::MainComposer)
+        || !evaluate("document.activeElement.id === 'chatInput' && document.activeElement.dataset.model === ''").await?
+    {
+        return Err("Back without a pet did not clear the focused main draft".into());
     }
     println!("{}", json!({"case":"main-composer-back-without-click"}));
     Ok(())

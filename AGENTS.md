@@ -97,6 +97,8 @@ Root is a private shared-runtime package; manifests, entry points, tests, and bu
 
 ### Rust desktop debug builds (`apps/aichat-rust`)
 
+For AIChat Rust, “运行”, “运行下”, “启动” and “重启” mean the development desktop by default. Use the installed or Release version only on explicit request. Launch from `apps/aichat-rust` with `pnpm tauri dev` (VS Code task `keepwork Rust Desktop: Start`) and share the existing Debug cache. Use local AIChat source as in VS Code (AICHAT_DESKTOP_LOCAL_SOURCE=1). Verify the main page uses localhost (loopback AIChat.html from the apps checkout), including when reusing an instance. The public keepwork.com/chat entry is for Release. For a normal launch, reuse a running development instance with the correct page. For a restart, restart that development instance. On Windows, verify the running executable is this checkout’s `src-tauri/target/debug/Keepwork.exe`.
+
 For direct Cargo builds and tests of the desktop app, run `node apps/aichat-rust/scripts/debug-cache.cjs` from the repo root before a build session. The desktop dev launcher, `pnpm check` and `pnpm smoke` already do this. At 12 GiB of app build output it asks Cargo to clean this package's dev artifacts, including debug executables. Set `AICHAT_KEEP_DEBUG_CACHE=1` when retaining binaries for debugging. Preserve `target/dev-mcp-runtime` and release builds.
 
 ### Rust desktop release tags (`apps/aichat-rust`)

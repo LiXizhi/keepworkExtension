@@ -708,7 +708,7 @@
         if (!actions.hidden) showActions(false);
         flashRemote();
         if (p === 'reset') {
-          resetRobot(simCtrl?.startPosition?.(classroomStart) ?? classroomStart);
+          simCtrl?.changeScene?.(simCtrl.scene, true);
         } else {
           stopInput();
           startPose(p);
@@ -754,6 +754,10 @@
       stageEl.insertBefore(renderer.domElement, stageEl.firstChild);
 
       const scene = new T.Scene();
+      scene.name = 'classroom';
+      let sandbox;
+      let inSandbox = false;
+      let classroomPose, sandboxPose;
       scene.background = new T.Color(0xe8eef2);
 
       const camera = new T.PerspectiveCamera(40, 16 / 9, 0.1, 60);
@@ -984,6 +988,24 @@
         }
 
         return { torso, head, rArm: studentArm(-1), lArm: studentArm(1) };
+      }
+
+      function makeChild(body, shirt, girl) {
+        const hip = 0.705;
+        addSph(body, trousers, 0, hip, 0, 0.136, 0.079, 0.091);
+        part(body, studentShirt, mat(shirt), 0, hip);
+        addSph(body, skin, 0, hip + 0.41, 0, 0.046, 0.06, 0.046);
+        humanHead(body, 'student-head', hip + 0.434, 0.012, 1.03, 0x37241c, girl ? 'pigtails' : 'short');
+        for (const side of [-1, 1]) {
+          const x = side * 0.085;
+          clothedLimb(body, trousers, [[x, hip + 0.05, 0], [x, 0.57, 0],
+            [x * 1.11, 0.37, 0.018], [x * 1.16, 0.19, 0], [x * 1.24, 0.023, 0]], 0.067);
+          part(body, humanShoe, mat(0x223857), x * 1.24).rotation.y = side * 0.09;
+          clothedLimb(body, shirt, [[side * 0.12, 1.065, 0], [side * 0.171, 0.998, 0],
+            [side * 0.203, 0.849, -0.014], [side * 0.215, 0.717, 0.031],
+            [side * 0.213, 0.63, 0.048]], 0.049);
+          addSph(body, skin, side * 0.213, 0.622, 0.048, 0.035, 0.057, 0.032);
+        }
       }
 
       let layout = restoreLayout(savedLayout) ?? defaultLayout();
@@ -2193,7 +2215,7 @@
       }
 
       function robotAtPointer() {
-        scene.updateMatrixWorld(true);
+        bumi.updateWorldMatrix(true, true);
         for (const { object } of raycaster.intersectObject(bumi, true)) {
           if (!object.isMesh || object.material.transparent) continue;
           let visible = true;
@@ -2580,6 +2602,7 @@
           downPt = null;
           return;
         }
+        if (inSandbox && sandbox.pick(e, bumi)) return;
         if (e.pointerType === 'mouse' || e.pointerType === 'touch') startRobotDrag(e);
         if (robotDrag) return;
         downPt = { x: e.clientX, y: e.clientY, id: e.pointerId };
@@ -2606,7 +2629,7 @@
         downPt = null;
         if (Math.hypot(e.clientX - x, e.clientY - y) > 6) return;
         aimRay(e);
-        const hits = raycaster.intersectObject(floor);
+        const hits = raycaster.intersectObject(inSandbox ? sandbox.floor : floor);
         if (hits.length) {
           const { x: hitX, z: hitZ } = hits[0].point;
           if (!calibrationPanel.hidden) {
@@ -2614,7 +2637,7 @@
             return;
           }
           stopInput();
-          const { left, right, front, rear } = room.bounds;
+          const { left, right, front, rear } = inSandbox ? sandbox.bounds : room.bounds;
           const pad = robotClearance + 0.02;
           state.targetX = T.MathUtils.clamp(hitX, left + pad, right - pad);
           state.targetZ = T.MathUtils.clamp(hitZ, front + pad, rear - pad);
@@ -2629,6 +2652,7 @@
       canvas.addEventListener('pointercancel', cancelPointer);
       canvas.addEventListener('lostpointercapture', cancelPointer);
       function cancelDrag() {
+        sandbox?.cancel();
         cancelRobotDrag();
         finishDrag();
         finishNumberDrag(true);
@@ -2636,6 +2660,7 @@
       window.addEventListener('blur', cancelDrag);
 
       function startPosition(fallback = state.mode === 'math' ? mathStart : classroomStart) {
+        if (inSandbox) return sandbox.start;
         const pose = layout.initialPose;
         if (pose && !blocked(pose.x, pose.z)) return pose;
         return blocked(fallback.x, fallback.z) ? classroomStart : fallback;
@@ -2697,7 +2722,7 @@
 
       calibrationToggle.disabled = false;
       function beginCalibration(syncId) {
-        if (calibration || !layoutPanel.hidden) return;
+        if (inSandbox || calibration || !layoutPanel.hidden) return;
         finishRobotDrag();
         downPt = null;
         if (!actions.hidden) showActions(false);
@@ -2795,7 +2820,7 @@
         const heading = state.ry + turn / 2;
         state.ry += turn;
         const length = Math.hypot(x, z);
-        if (!Number.isFinite(length) || length > Math.hypot(layout.roomWidth, layout.roomDepth)) {
+        if (!Number.isFinite(length) || length > (inSandbox ? Math.hypot(16, 16) : Math.hypot(layout.roomWidth, layout.roomDepth))) {
           driveBlocked = true;
           return;
         }
@@ -2835,6 +2860,7 @@
       syncSceneMode();
 
       function blocked(nx, nz) {
+        if (inSandbox) return sandbox.blocked(nx, nz);
         const obstacle = robotObstacle({ x: nx, z: nz }, placements, room);
         if (obstacle) return obstacle;
         if (state.mode === 'math') {
@@ -2861,7 +2887,7 @@
       ro?.observe(stageEl);
 
       function frameOverview(editing) {
-        const scale = room.viewScale;
+        const scale = inSandbox ? 1.18 : room.viewScale;
         camera.position.set(0, (editing ? 8.2 : 5.2) * scale, (editing ? 7.8 : 6.9) * scale);
         if (controls) {
           controls.maxDistance = 12.5 * Math.max(1, scale);
@@ -2870,6 +2896,41 @@
         }
       }
       frameOverview(false);
+
+      function changeScene(next, reset) {
+        if (calibration || !layoutPanel.hidden || !['classroom', 'sandbox'].includes(next)) return false;
+        const useSandbox = next === 'sandbox';
+        if (useSandbox && !sandbox) {
+          sandbox = window.createBumiSandbox({
+            T, canvas, container, addBox, addSph, makeChild, robot: currentPose,
+            clearance: robotClearance, raycaster, aimRay, ground, stopInput,
+            allowDrag: () => inSandbox && !robotDrag && actions.hidden,
+            setDragging(active) {
+              downPt = null;
+              if (controls) controls.enabled = !active && camMode !== 'first-person';
+            }
+          });
+        }
+        cancelDrag();
+        showActions(false);
+        stopAction();
+        followCommandPose(null);
+        if (inSandbox !== useSandbox) {
+          if (inSandbox) sandboxPose = currentPose();
+          else classroomPose = currentPose();
+          inSandbox = useSandbox;
+          (inSandbox ? sandbox.scene : scene).add(bumi, clickRing);
+          layoutToggle.hidden = calibrationToggle.hidden = inSandbox;
+          container.querySelector('.sim3d-tools').hidden = inSandbox;
+          stageEl.setAttribute('aria-label', inSandbox ? '3D 沙盒互动仿真画面' : '3D 教室互动仿真画面');
+          resize();
+        }
+        sandbox?.setActive(inSandbox);
+        const saved = inSandbox ? sandboxPose : classroomPose;
+        resetRobot(reset ? startPosition() : saved || startPosition());
+        if (camMode === 'overview') frameOverview(false);
+        return true;
+      }
 
       let prevTime = performance.now();
       let movementHit = '';
@@ -3011,7 +3072,7 @@
 
         // Check proximity to students (especially SHY student!) & math star goal
         let nearShy = false;
-        furniture.forEach(({ seatGroup, student: st }) => {
+        if (!inSandbox) furniture.forEach(({ seatGroup, student: st }) => {
           if (!st.avatar.visible) return;
           const { x, z } = seatGroup.position;
           const fromStudentX = state.rx - x;
@@ -3047,7 +3108,7 @@
           }
         });
 
-        const atMathGoal = state.mode === 'math' && Math.hypot(state.rx - starGoal.position.x, state.rz - starGoal.position.z) < 0.35;
+        const atMathGoal = !inSandbox && state.mode === 'math' && Math.hypot(state.rx - starGoal.position.x, state.rz - starGoal.position.z) < 0.35;
         starGoal.rotation.y = sec * 2.2;
 
         if (state.pose === 'tilt' || nearShy) setBumiEmote('bulb');
@@ -3073,7 +3134,7 @@
           const forwardZ = Math.cos(state.ry);
           firstPersonCamera.position.set(state.rx + forwardX * 0.16, 0.875, state.rz + forwardZ * 0.16);
           firstPersonCamera.lookAt(state.rx + forwardX, 0.73, state.rz + forwardZ);
-        } else if (camMode === 'follow' && !robotDrag) {
+        } else if (camMode === 'follow' && !robotDrag && !sandbox?.dragging) {
           const desiredPos = new T.Vector3(
             state.rx - Math.sin(state.ry) * 2.4,
             1.85,
@@ -3083,11 +3144,11 @@
           if (controls) controls.target.lerp(new T.Vector3(state.rx, 0.75, state.rz), 0.12);
           else camera.lookAt(state.rx, 0.75, state.rz);
         }
-        if (activeCamera === camera && !robotDrag) controls?.update();
+        if (activeCamera === camera && !robotDrag && !sandbox?.dragging) controls?.update();
         positionRoomHandles();
         positionActions();
 
-        renderer.render(scene, activeCamera);
+        renderer.render(inSandbox ? sandbox.scene : scene, activeCamera);
         if (footstepPending) {
           footstepPending = false;
           onFootstep?.();
@@ -3097,6 +3158,9 @@
       rafId = requestAnimationFrame(animate);
 
       simCtrl = {
+        get scene() { return inSandbox ? 'sandbox' : 'classroom'; },
+        changeScene,
+        handleSandboxKey: key => inSandbox && sandbox.key(key),
         followCommandPose,
         get driveBlocked() { return driveBlocked; },
         get layoutState() { return { layout, room: { roomWidth: layout.roomWidth, roomDepth: layout.roomDepth } }; },
@@ -3162,6 +3226,7 @@
           cancelAnimationFrame(rafId);
           cancelDrag();
           window.removeEventListener('blur', cancelDrag);
+          sandbox?.dispose();
           ro?.disconnect();
           controls?.dispose();
           twinRing.geometry.dispose();
@@ -3177,6 +3242,7 @@
 
       cameraButtons.forEach(btn => {
         btn.addEventListener('click', () => {
+          sandbox?.cancel();
           camMode = btn.dataset.simCam;
           cameraButtons.forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
           const firstPerson = camMode === 'first-person';
@@ -3189,6 +3255,9 @@
     }
 
     return {
+      get scene() { return simCtrl?.scene; },
+      changeScene: (next, reset) => simCtrl?.changeScene?.(next, reset) ?? false,
+      handleSandboxKey: key => simCtrl?.handleSandboxKey?.(key),
       setTwinState(reading) {
         const available = reading?.available === true;
         const connected = available && typeof reading.deviceName === 'string';
@@ -3203,7 +3272,7 @@
           text = `实体 ${reading.deviceName || 'Bumi'} · 最近上报 · 电量 ${percent} · 运行状态 ${mode}`;
           if (reading.telemetryError) text += ' · ' + reading.telemetryError;
           if (reading.commandPose) text += simCtrl?.driveBlocked
-            ? ' · 预计位置与教室障碍冲突，请检查布置并同步' : ' · 位姿按运动指令估算';
+            ? ' · 预计位置与场景障碍冲突，请检查布置' : ' · 位姿按运动指令估算';
           // Last reported gait is a mode, not evidence of a step or a position.
           color = twinStatusColors[status] ?? 0x75848a;
         }

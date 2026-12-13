@@ -159,6 +159,16 @@ fn resolve_bundled_mcp_dir(resource_base: &Path, products: &[&str]) -> PathBuf {
         })
 }
 
+// Debug launches (including the exe directly) use the same source server
+// as VS Code. Explicit loopback test fixtures may supply their own server.
+fn use_local_source(packaged: bool, requested: bool, entry: &str) -> bool {
+    requested || (!packaged && !url::Url::parse(entry).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            && !crate::security::has_credentials(&url)
+    }))
+}
+
 pub fn run() {
     let packaged = !cfg!(debug_assertions);
     let launch_action = launch_url_from_args(std::env::args().skip(1));
@@ -280,7 +290,8 @@ pub fn run() {
     let mut initial_local_source = false;
     let mut initial_local_source_error = None;
 
-    if std::env::var("AICHAT_DESKTOP_LOCAL_SOURCE").ok().as_deref() == Some("1") {
+    let requested = std::env::var("AICHAT_DESKTOP_LOCAL_SOURCE").ok().as_deref() == Some("1");
+    if use_local_source(packaged, requested, &initial_entry) {
         if let Some(src_dir) = resolve_local_aichat_source_dir() {
             match DevServer::start(
                 &src_dir,
@@ -306,7 +317,7 @@ pub fn run() {
         } else {
             initial_local_source_error = Some("找不到包含 AIChat.html 的本地源码目录。请设置 AICHAT_DESKTOP_SOURCE_DIR（或 AICHAT_SOURCE_DIR）。".to_string());
         }
-    } else {
+    } else if packaged {
         (initial_entry, initial_dev_srv) = startup_deployment(
             &profile_dir.join("deployment.json"),
             &initial_entry,
@@ -314,6 +325,10 @@ pub fn run() {
         );
     }
     if let Some(error) = initial_local_source_error.as_deref() {
+        if !packaged {
+            eprintln!("[desktop] 开发版仅加载本地 AIChat，启动失败。请检查源码目录和本机端口。{error}");
+            return;
+        }
         eprintln!(
             "[desktop] {}",
             local_source_startup_warning(error, &initial_entry)
@@ -468,8 +483,14 @@ pub fn run() {
             }
             let key_activity_app = app_handle.clone();
             core_for_setup.remote_voice.set_key_activity_callback(move |activity, non_back_press| {
+                // Menu has its own reveal operation. A slideshow Enter must
+                // never wake a hidden robot and claim the following arrows.
                 #[cfg(windows)]
-                crate::remote_voice::teacher_keys::direction(activity.pressed_keys.first().map(String::as_str));
+                let non_back_press = non_back_press.filter(|_| {
+                    !activity.pressed_keys.iter().any(|k| k == "menu"
+                        || k == "ok" && (crate::remote_voice::teacher_keys::connected()
+                            || crate::remote_voice::teacher_keys::menu_open()))
+                });
                 if let Some((generation, pressed)) = non_back_press {
                     let handle = key_activity_app.clone();
                     let _ = main_window::run_on_window_thread(&key_activity_app, move || {
@@ -1058,6 +1079,18 @@ mod native_startup_tests {
 
 #[cfg(test)]
 mod local_source_startup_tests {
+    #[test]
+    fn debug_uses_source_even_without_vscode_and_release_keeps_its_deployment() {
+        use super::{use_local_source, ENTRY};
+        assert!(use_local_source(false, false, ENTRY));
+        assert!(use_local_source(false, true, ENTRY));
+        assert!(!use_local_source(true, false, ENTRY));
+        assert!(use_local_source(true, true, ENTRY));
+        assert!(!use_local_source(false, false, "http://127.0.0.1/"));
+        assert!(!use_local_source(false, false, "http://localhost:3001/AIChat.html"));
+        assert!(use_local_source(false, false, "https://localhost.example.com/"));
+    }
+
     #[test]
     fn fallback_notice_keeps_failure_details_without_exposing_url_credentials() {
         let error = "Cannot reuse saved local source address 127.0.0.1:3001: Address in use";

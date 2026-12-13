@@ -21,6 +21,7 @@
   if (!window.THREE) missing.push("bumi-three-r128.min.js");
   else if (!window.THREE.OrbitControls) missing.push("bumi-orbit-controls-r128.js");
   if (typeof window.mountClassroomSimulator !== "function") missing.push("bumi-classroom-scene.js");
+  if (typeof window.createBumiSandbox !== "function") missing.push("bumi-sandbox.js");
   if (missing.length) {
     console.error("Classroom assets failed to load:", missing.join(", "));
     notify("missing-assets");
@@ -97,11 +98,11 @@
   const actions = Array.from(menu.querySelectorAll("button"));
   const controller = mount.querySelector(".mi-remote");
   controller.addEventListener("pointerdown", event => {
-    if (event.isTrusted && event.button === 0 && event.target.closest("button")) notify("screenshot-request");
+    if (simulator.scene === "classroom" && event.isTrusted && event.button === 0 && event.target.closest("button")) notify("screenshot-request");
   });
   controller.addEventListener("click", event => {
     // Keyboard and assistive activations do not have a preceding pointer press.
-    if (event.isTrusted && event.detail === 0 && event.target.closest("button")) notify("screenshot-request");
+    if (simulator.scene === "classroom" && event.isTrusted && event.detail === 0 && event.target.closest("button")) notify("screenshot-request");
   });
 
   function showScreenshot(jpeg) {
@@ -176,13 +177,19 @@
   window.addEventListener("message", event => {
     if (!simulator || event.source !== parent) return;
     const message = event.data;
-    if (message?.bumiSimulator === "twin-state") {
+    if (message?.bumiSimulator === "scene-change") {
+      const { scene, requestId, reset } = message;
+      if (!Number.isSafeInteger(requestId) || !["classroom", "sandbox"].includes(scene)) return;
+      const ok = simulator.changeScene(scene, reset === true);
+      if (ok) displayedScreenshot = ++screenshotRevision;
+      notify("scene-state", { requestId, ok, scene: simulator.scene });
+    } else if (message?.bumiSimulator === "twin-state") {
       simulator.setTwinState(message.state);
     } else if (message?.bumiSimulator === "program-motion") {
       simulator.stopInput();
       if (!menu.hidden) toggle.click();
       if (!simulator.editingLayout && !simulator.calibrating) simulator.setRemoteMotion(message.motion);
-    } else if (message?.bumiSimulator === "screenshot" && message.jpeg instanceof ArrayBuffer) {
+    } else if (message?.bumiSimulator === "screenshot" && simulator.scene === "classroom" && message.jpeg instanceof ArrayBuffer) {
       showScreenshot(message.jpeg);
     } else if (message?.bumiSimulator === "remote") {
       simulator.stopInput();
@@ -204,7 +211,7 @@
       simulator.applySync(message.syncId, message.pose, message.twinBaseline);
     } else if (message?.bumiSimulator === "calibration-cancel") {
       simulator.cancelCalibration(message.syncId);
-    } else if (simulator.editingLayout || simulator.calibrating) {
+    } else if (simulator.editingLayout || simulator.calibrating || (message?.bumiSimulator === "cloud-layout-load" && simulator.scene !== "classroom")) {
       if (message?.bumiSimulator === "cloud-layout-load") {
         notify("cloud-layout-result", { requestId: message.requestId, ok: false, error: '请先完成当前布置或校准。' });
       }
@@ -237,6 +244,11 @@
 
   function handleKey(event) {
     if (!event.isTrusted) return;
+    if (event.type === "keydown" && simulator.handleSandboxKey(event.key)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     const typing = event.target instanceof Element && event.target.closest("input,textarea,select,[contenteditable]");
     if (simulator.calibrating) {
       if (event.type === "keydown" && event.key === "Escape") {
@@ -253,14 +265,14 @@
       }
       return;
     }
-    if (event.type === "keydown" && event.code === "KeyB" && !typing &&
+    if (simulator.scene === "classroom" && event.type === "keydown" && event.code === "KeyB" && !typing &&
         !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey) {
       event.preventDefault();
       event.stopImmediatePropagation();
       notify("baseline-request");
       return;
     }
-    if (remote && (arrowOffsets.has(event.code) || event.key === "Enter")) {
+    if (remote && (arrowOffsets.has(event.code) || (event.key === "Enter" && !event.target.closest?.(".sandbox-tray button")))) {
       event.preventDefault();
       event.stopImmediatePropagation();
       return;

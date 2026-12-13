@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 struct Claim {
     context: String,
     owner: String,
-    notify: Box<dyn Fn() + Send + Sync>,
+    notify: Box<dyn Fn(Option<u64>) + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -60,13 +60,18 @@ pub(crate) fn armed() -> bool {
 
 // Recheck on the UI thread. Stopping the remote or unchecking interception
 // while a background Enter is queued must revoke its permission to toggle.
-pub(crate) fn can_control_narration() -> bool {
-    super::native_input::exclusive_keys_active() || super::home_windows::chat_is_foreground()
+pub(crate) fn can_control_narration(robot_stop: Option<u64>) -> bool {
+    if let Some(revision) = robot_stop {
+        return super::teacher_keys::owns_robot_keys() && !super::teacher_keys::menu_open()
+            && super::teacher_keys::stop_revision() == revision;
+    }
+    !super::teacher_keys::owns_robot_keys()
+        && (super::native_input::exclusive_keys_active() || super::home_windows::chat_is_foreground())
 }
 
 pub(crate) fn offer() -> Option<(String, String)> {
     let state = STATE.lock().unwrap();
-    let claim = state.pet.as_ref().or(state.main.as_ref())?;
+    let claim = state.current()?;
     Some((claim.context.clone(), claim.owner.clone()))
 }
 
@@ -92,7 +97,7 @@ pub(crate) fn arm(
     main: bool,
     context: String,
     owner: String,
-    notify: impl Fn() + Send + Sync + 'static,
+    notify: impl Fn(Option<u64>) + Send + Sync + 'static,
 ) {
     let mut state = STATE.lock().unwrap();
     let slot = if main {
@@ -110,18 +115,29 @@ pub(crate) fn arm(
 
 pub(crate) fn dispatch(context: &str, owner: &str) -> bool {
     let state = STATE.lock().unwrap();
-    let Some(claim) = state
-        .pet
-        .as_ref()
-        .or(state.main.as_ref())
+    let Some(claim) = state.current()
         .filter(|claim| claim.context == context && claim.owner == owner)
-        .cloned()
     else {
         return false;
     };
     drop(state);
-    (claim.notify)();
+    (claim.notify)(None);
     true
+}
+
+// One physical OK may have two consumers, but only one playback owner.
+// Snapshot the owner at the key edge. Never substitute an editor action.
+impl State {
+    fn current(&self) -> Option<Arc<Claim>> {
+        self.pet.as_ref().or(self.main.as_ref()).cloned()
+    }
+}
+
+pub(super) fn robot_ok(revision: u64) {
+    let claim = STATE.lock().unwrap().current();
+    if let Some(claim) = claim {
+        (claim.notify)(Some(revision));
+    }
 }
 
 pub(crate) fn clear_if(remove: impl FnOnce(&str, &str) -> bool) {
@@ -140,5 +156,30 @@ pub(crate) fn clear_main() {
     let mut state = STATE.lock().unwrap();
     if state.main.take().is_some() {
         publish(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn robot_ok_chooses_one_narration_and_does_nothing_without_an_owner() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let claim = |id: &'static str| {
+            let tx = tx.clone();
+            Arc::new(Claim {
+                context: "lesson".into(), owner: id.into(),
+                notify: Box::new(move |stop| tx.send((id, stop)).unwrap()),
+            })
+        };
+        let mut state = State::default();
+        assert!(state.current().is_none());
+        state.main = Some(claim("main"));
+        state.pet = Some(claim("pet"));
+        (state.current().unwrap().notify)(Some(7));
+        state.pet = None;
+        (state.current().unwrap().notify)(Some(8));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [("pet", Some(7)), ("main", Some(8))]);
     }
 }

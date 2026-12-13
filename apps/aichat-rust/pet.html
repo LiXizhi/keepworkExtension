@@ -38,18 +38,17 @@
     </section>
     <section id="bubble" hidden>
       <button id="phone-error" type="button" title="打开 AIChat 查看通话" hidden></button>
-      <div id="handoff-prompt" hidden></div>
-      <div id="thinking" role="status" hidden>正在思考<span aria-hidden="true"><i>.</i><i>.</i><i>.</i></span></div>
-        <div id="reply-narration-status" role="status" hidden></div>
+      <div id="thinking" role="status" hidden>正在思考…</div>
       <div id="reply" role="button" tabindex="0" title="点击打开桌面查看完整回复"></div>
     </section>
     <output id="dialogue-caption" aria-live="off" hidden></output>
     <output id="dialogue-status" role="status" aria-live="polite" aria-atomic="true" hidden></output>
     <output id="compact-status" aria-label="语音状态" hidden></output>
-    <section id="teacher-menu" aria-label="小布米动作" hidden>
-      <header><strong>小布米动作</strong><span id="teacher-choice-position"></span></header>
+    <output id="teacher-feedback" role="status" hidden></output>
+    <section id="teacher-menu" aria-labelledby="teacher-menu-title" hidden>
+      <header><strong id="teacher-menu-title">课堂快捷菜单</strong><span id="teacher-choice-position"></span></header>
       <div id="teacher-choices" aria-live="polite"></div>
-      <small>↑↓ 选择　OK 先停再执行　TV 返回</small>
+      <small id="teacher-menu-hint">↑↓ 选择　OK 确认　菜单返回</small>
     </section>
     <section id="panel" hidden>
       <header>
@@ -136,7 +135,6 @@
   <button id="pet" type="button" title="单击聊天 · 双击打开桌面 · 右键设置 · 拖动移动">
     <span id="art">🐉</span>
     <span id="badge" hidden>●</span>
-    <span id="teacher-tv" hidden>TV 收起</span>
     <span id="teacher-drive" role="img" hidden>
       <svg viewBox="0 0 32 32" aria-hidden="true" fill="currentColor">
         <path data-key="up" d="m16 1-4 5h8Z"/><path data-key="down" d="m16 31 4-5h-8Z"/>
@@ -145,6 +143,7 @@
         <rect x="10" y="12" width="12" height="8" rx="4" fill="white"/>
         <path d="M14 15v2m4-2v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
       </svg>
+      <span id="teacher-gait" hidden></span>
     </span>
   </button>
   <button id="dialogue-icon" type="button" title="挂断通话" aria-label="挂断通话" hidden>

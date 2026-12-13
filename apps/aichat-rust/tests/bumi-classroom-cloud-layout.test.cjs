@@ -194,9 +194,10 @@ async function prepare(t, { legacyHost = false, failCourseStyleOnce = false } = 
     assert.deepEqual(await page.evaluate(() => cloudFixture.calls), []);
     await retry.click();
   }
-  await page.waitForFunction(() => document.querySelector("iframe")?.src.endsWith("/bumi-simulator.html"));
-  const frame = page.frames().find(item => item.url().endsWith("/bumi-simulator.html"));
+  // A new iframe's src is populated before navigation commits on retry.
+  const frame = await (await page.waitForSelector("#simulator-stage iframe")).contentFrame();
   assert.ok(frame);
+  await frame.waitForURL("**/bumi-simulator.html");
   await frame.waitForFunction(() => Boolean(window.classroom));
   assert.deepEqual(remoteRequests, []);
   if (legacyHost) {

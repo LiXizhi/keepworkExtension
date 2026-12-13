@@ -26,6 +26,7 @@ test("macOS WebKit renders the classroom offline and plays bundled audio on both
     const html = readFileSync(path.join(assets, "bumi-simulator.html"), "utf8");
     const localAssets = new Map([
       ["/bumi-classroom-scene.js", "text/javascript"],
+      ["/bumi-sandbox.js", "text/javascript"],
       ["/bumi-course.css", "text/css"],
       ["/bumi-three-r128.min.js", "text/javascript"],
       ["/bumi-orbit-controls-r128.js", "text/javascript"],

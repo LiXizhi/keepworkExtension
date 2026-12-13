@@ -1,7 +1,9 @@
-//! Saved pet preferences and the temporary appearance for the virtual classroom.
+//! Saved pet preferences and the appearance of a connected physical robot.
 
 use super::{clamp_pet_position, PetController, WorkArea};
 use crate::files::atomic_json_write;
+#[cfg(any(target_os = "macos", windows))]
+use crate::remote_voice::buttons::directions::BumiLink;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -37,15 +39,6 @@ impl Default for PetPreferences {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SavedPetPreferences {
-    #[serde(flatten)]
-    preferences: PetPreferences,
-    #[serde(default)]
-    persistent_bumi: bool,
-}
-
 pub fn normalize_scale(raw: f64) -> f64 {
     for &s in ALLOWED_SCALES {
         if (raw - s).abs() < 0.01 {
@@ -57,7 +50,7 @@ pub fn normalize_scale(raw: f64) -> f64 {
 
 fn normalize_appearance(appearance: &str) -> &str {
     match appearance {
-        "dragon" | "bumi" => appearance,
+        "dragon" => appearance,
         _ => "follow",
     }
 }
@@ -78,30 +71,19 @@ impl PetController {
     pub(super) fn load_prefs(path: &Path) -> PetPreferences {
         fs::read_to_string(path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<SavedPetPreferences>(&raw).ok())
-            .map(|saved| {
-                let mut prefs = saved.preferences;
+            .and_then(|raw| serde_json::from_str::<PetPreferences>(&raw).ok())
+            .map(|mut prefs| {
                 prefs.scale = normalize_scale(prefs.scale);
-                // Early classroom builds saved Bumi over the previous choice.
-                // Their files contain neither the prior appearance nor the source.
-                prefs.appearance = match prefs.appearance.as_str() {
-                    "bumi" if !saved.persistent_bumi => "follow",
-                    appearance => normalize_appearance(appearance),
-                }
-                .to_owned();
+                // Older connections overwrote the previous choice, even with
+                // persistentBumi=true. Follow the account pet in those profiles.
+                prefs.appearance = normalize_appearance(&prefs.appearance).to_owned();
                 prefs
             })
             .unwrap_or_default()
     }
 
     pub(super) fn save_prefs(&self, prefs: &PetPreferences) {
-        let _ = atomic_json_write(
-            &self.prefs_path,
-            &SavedPetPreferences {
-                preferences: prefs.clone(),
-                persistent_bumi: prefs.appearance == "bumi",
-            },
-        );
+        let _ = atomic_json_write(&self.prefs_path, prefs);
     }
 
     pub fn preferences(&self) -> PetPreferences {
@@ -112,11 +94,42 @@ impl PetController {
     }
 
     pub(super) fn effective_appearance<'a>(&self, saved: &'a str) -> &'a str {
-        if self.bumi_simulator.lock().unwrap().is_some() {
-            "bumi"
-        } else {
-            saved
+        #[cfg(any(target_os = "macos", windows))]
+        if self.bumi_link.lock().unwrap().as_ref().is_some_and(BumiLink::is_live) {
+            return "bumi";
         }
+        saved
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn attach_bumi(&self, link: &BumiLink) {
+        *self.bumi_link.lock().unwrap() = Some(link.clone());
+        self.clear_hit_regions();
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) async fn wait_for_bumi_disconnect(&self, link: &BumiLink) -> bool {
+        let mut disconnected = link.disconnected.clone();
+        let mut window = link.window.clone();
+        while link.is_live() {
+            tokio::select! {
+                _ = disconnected.changed() => break,
+                _ = window.changed() => {},
+                // A transport failure can set only the shared loss flag.
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
+            }
+        }
+        let mut current = self.bumi_link.lock().unwrap();
+        // A delayed disconnect must never undo a newer Bluetooth or Wi-Fi link.
+        if !current.as_ref().is_some_and(|active| {
+            active.disconnected.same_channel(&link.disconnected)
+        }) {
+            return false;
+        }
+        *current = None;
+        drop(current);
+        self.clear_hit_regions();
+        true
     }
 
     pub(super) fn display_preferences(&self) -> PetPreferences {
@@ -151,6 +164,9 @@ impl PetController {
     }
 
     pub fn set_appearance(&self, appearance: &str) -> Value {
+        if appearance == "bumi" {
+            return self.snapshot();
+        }
         self.clear_hit_regions();
         if let Ok(mut prefs) = self.prefs.lock() {
             prefs.appearance = normalize_appearance(appearance).to_owned();
@@ -159,32 +175,19 @@ impl PetController {
         self.snapshot()
     }
 
-    pub fn start_bumi_simulator(&self, session_id: u64) -> bool {
-        let started = self
-            .bumi_simulator
-            .lock()
-            .unwrap()
-            .replace(session_id)
-            .is_none();
-        if started {
-            self.clear_hit_regions();
-        }
-        started
+    // The simulator owns classroom menu events only.
+    pub fn start_bumi_simulator(&self, session_id: u64) {
+        *self.bumi_simulator.lock().unwrap() = Some(session_id);
     }
 
     pub fn owns_bumi_simulator(&self, session_id: u64) -> bool {
         *self.bumi_simulator.lock().unwrap() == Some(session_id)
     }
 
-    pub fn stop_bumi_simulator(&self, session_id: Option<u64>) -> bool {
-        {
-            let mut active = self.bumi_simulator.lock().unwrap();
-            if !active.is_some_and(|id| session_id.is_none_or(|session_id| session_id == id)) {
-                return false;
-            }
+    pub fn stop_bumi_simulator(&self, session_id: u64) {
+        let mut active = self.bumi_simulator.lock().unwrap();
+        if *active == Some(session_id) {
             *active = None;
         }
-        self.clear_hit_regions();
-        true
     }
 }

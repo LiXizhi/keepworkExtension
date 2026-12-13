@@ -105,6 +105,7 @@ struct Connection {
     motion_owner: Option<u64>,
     locomotion_mode: Option<LocomotionMode>,
     gait_confirmed: bool,
+    pending_gesture: Option<Instant>,
     voice_posture_owner: Option<watch::Receiver<bool>>,
     teach_recording: bool,
     teach_actions: watch::Sender<Arc<[TeachAction]>>,
@@ -294,6 +295,7 @@ impl Bluetooth {
             }
             Request::WifiConnect {
                 ip,
+                saved_address,
                 name,
                 attempt_id,
             } if !self
@@ -307,18 +309,19 @@ impl Bluetooth {
                     .iter()
                     .find(|d| d.perception_ip == ipv4.to_string())
                     .map(|d| d.name.clone());
-                let device_name = name
+                let reconnect_name = name
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| wifi::matches_robot_name(s, None))
                     .map(ToOwned::to_owned)
-                    .or_else(|| discovered_name.clone())
-                    .unwrap_or_else(|| format!("Bumi ({ipv4})"));
+                    .or_else(|| (!saved_address).then_some(discovered_name).flatten());
+                let device_name = reconnect_name.clone().unwrap_or_else(|| format!("Bumi ({ipv4})"));
                 self.connect_wifi_tcp(
                     app,
                     ipv4,
                     device_name,
-                    discovered_name,
+                    reconnect_name,
+                    saved_address,
                     attempt_id,
                     owner,
                     &mut lifetime,
@@ -422,6 +425,7 @@ impl Bluetooth {
                     ipv4,
                     final_name.clone(),
                     Some(final_name),
+                    false,
                     attempt_id,
                     owner,
                     &mut lifetime,
@@ -486,6 +490,7 @@ impl Bluetooth {
                     teach_actions: connection.teach_actions.subscribe(),
                 };
                 set_bumi_link(link.clone());
+                crate::app::pet_host::track_bumi_pet(app, &link);
                 super::conversation_motion::connected(app, link.clone());
                 *app.state::<Arc<Control>>().twin.lock().unwrap() = Some(twin::Source {
                     link,
@@ -493,7 +498,6 @@ impl Bluetooth {
                     drive: Arc::clone(&connection.drive_estimate),
                 });
                 self.connection = Some(connection);
-                crate::app::pet_host::set_pet_appearance(app, "bumi");
                 self.disable_wifi_reconnect(app);
             }
             Request::Scan { .. } | Request::Connect { .. } => {
@@ -523,6 +527,11 @@ impl Bluetooth {
                     .filter(|listener| listener.active.load(Ordering::Relaxed))
                     .map(|_| app);
                 let connection = self.connection.as_mut().ok_or(DISCONNECTED)?;
+                // Battery refreshes are opportunistic. A late sample must never
+                // cause Connection::send to stop an ongoing drive.
+                if matches!(command, Command::Battery) && connection.moving {
+                    return Err("移动中，稍后再查询电量。".into());
+                }
                 if let Some(expected) = connection_id {
                     if expected != connection.id {
                         return Err("原机器人连接已改变。".into());
@@ -555,24 +564,7 @@ impl Bluetooth {
                         .send_voice_action(command, &mut lifetime, monitor, session, verify_remote)
                         .await?;
                 } else {
-                    if command.motion_active().is_none()
-                        && !command.is_audio()
-                        && !matches!(
-                            command,
-                            Command::Status | Command::Battery | Command::TeachList
-                        )
-                    {
-                        connection.voice_posture_owner = None;
-                    }
-                    if command.motion_active() == Some(true) {
-                        if remote_capture_id.is_some() && !connection.gait_confirmed {
-                            return Err("请查询并确认机器人已进入所选步态。".into());
-                        }
-                    }
-                    verify_remote()?;
-                    connection
-                        .send(command, &mut lifetime, monitor, remote_capture_id)
-                        .await?;
+                    connection.send_operator_command(command, &mut lifetime, monitor, remote_capture_id, verify_remote).await?;
                 }
             }
         }
@@ -580,13 +572,6 @@ impl Bluetooth {
         Ok(self.snapshot())
     }
 
-    fn ensure_wifi_credentials_loaded(&mut self, app: &AppHandle) {
-        if !self.wifi_credentials_loaded {
-            let path = wifi_history::store_path(app);
-            self.wifi_credentials = wifi_history::load(&path);
-            self.wifi_credentials_loaded = true;
-        }
-    }
     pub(super) fn snapshot(&self) -> Snapshot {
         let locomotion_mode = self.connection.as_ref().and_then(|c| c.locomotion_mode);
         Snapshot {
@@ -807,6 +792,7 @@ impl Bluetooth {
         ip: std::net::Ipv4Addr,
         device_name: String,
         reconnect_name: Option<String>,
+        saved_address: bool,
         attempt_id: Option<String>,
         owner: watch::Receiver<()>,
         lifetime: &mut watch::Receiver<()>,
@@ -824,15 +810,20 @@ impl Bluetooth {
         let disc_device_id = device_id.clone();
         let disc_conn_id = id.clone();
         let disc_flag = Arc::new(AtomicBool::new(false));
-        let tcp = wifi::TcpLink::connect(
+        let connecting = wifi::TcpLink::connect(
             ip,
             lifetime,
             updates,
             Some(app.clone()),
             Arc::clone(&self.wifi_monitor),
             move || report_link_loss(&disc_app, &disc_device_id, &disc_conn_id, &disc_flag),
-        )
-        .await?;
+        );
+        let tcp = if saved_address {
+            timeout(Duration::from_secs(4), connecting)
+                .await.map_err(|_| "上次的 Wi-Fi 地址暂无响应。".to_owned())??
+        } else {
+            connecting.await?
+        };
         let link_lost = Arc::clone(&tcp.link_lost);
         let mut connection = Connection {
             device,
@@ -849,13 +840,18 @@ impl Bluetooth {
             motion_owner: None,
             locomotion_mode: None,
             gait_confirmed: false,
+            pending_gesture: None,
             voice_posture_owner: None,
             teach_recording: false,
             teach_actions: watch::Sender::new(Arc::from([])),
             teach_saved_at: None,
             audio_files: Vec::new(),
         };
-        let _ = connection.select_default_walk(lifetime).await;
+        if saved_address {
+            self.confirm_saved_address(app, &mut connection, lifetime).await?;
+        } else {
+            let _ = connection.select_default_walk(lifetime).await;
+        }
         if !connection.link_lost.load(Ordering::Acquire)
             && owner.has_changed().is_ok()
             && lifetime.has_changed().is_ok()
@@ -887,6 +883,7 @@ impl Bluetooth {
             self.npl = Default::default();
         }
         set_bumi_link(link.clone());
+        crate::app::pet_host::track_bumi_pet(app, &link);
         super::conversation_motion::connected(app, link.clone());
         *app.state::<Arc<Control>>().twin.lock().unwrap() = Some(twin::Source {
             link,
@@ -895,7 +892,6 @@ impl Bluetooth {
         });
         self.connection = Some(connection);
         self.remember_wifi_reconnect(app, reconnect_name, ip);
-        wifi::on_wifi_connected(app);
         Ok(())
     }
 
@@ -1060,49 +1056,31 @@ impl Bluetooth {
     }
 
     #[cfg(windows)]
-    pub(super) fn teacher_gait_ready(&self) -> bool {
-        self.connection.as_ref().is_some_and(|c|
-            c.gait_confirmed && !c.teach_recording && !c.link_lost.load(Ordering::Acquire))
+    pub(super) fn teacher_gait(&self, latest: Option<i8>) -> (Option<i8>, bool) {
+        let Some(c) = self.connection.as_ref() else { return (None, false) };
+        let status = latest.or(c.status);
+        let ready = c.gait_confirmed && status == c.status && !c.teach_recording
+            && !c.link_lost.load(Ordering::Acquire);
+        (status, ready)
     }
 
     #[cfg(windows)]
-    pub(super) async fn teacher_action(
+    pub(super) async fn menu_posture(
         &mut self,
         app: &AppHandle,
         link: &BumiLink,
         command: Command,
         verify: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
-        if !self.owned_by(&link.window) {
-            return Err(CLOSED.into());
-        }
+        if !self.owned_by(&link.window) { return Err(CLOSED.into()); }
         let connection = self.connection.as_mut().filter(|c| c.id == link.id).ok_or(DISCONNECTED)?;
         if connection.moving || connection.teach_recording {
-            return Err("请确认机器人已停稳并退出示教录制。".into());
+            return Err("请先停止移动或结束示教录制。".into());
         }
-        if let Command::PlayTeach { id } = &command {
-            if !connection.teach_actions.borrow().iter().any(|a| a.id == *id) {
-                return Err("自定义动作已改变，请重新选择。".into());
-            }
-        }
-        // A status query cannot hold the link while another stop is pending.
         let mut lifetime = link.window.clone();
         let monitor = (self.listener.as_ref().is_some_and(|l| l.active.load(Ordering::Relaxed))
             || self.wifi_monitor.load(Ordering::Relaxed)).then_some(app);
-        {
-            let read = connection.read_gait_status(&mut lifetime, monitor, false, &verify);
-            tokio::pin!(read);
-            loop {
-                tokio::select! {
-                    result = &mut read => { result?; break; }
-                    _ = sleep(Duration::from_millis(20)) => verify()?,
-                }
-            }
-        }
-        ensure_ready_for_posture(connection.status)?;
-        verify()?;
-        connection.voice_posture_owner = None;
-        connection.send(command, &mut lifetime, monitor, None).await
+        connection.send_menu_command(command, &mut lifetime, monitor, verify).await
     }
 
     pub(super) async fn stop_for_menu(
@@ -1576,6 +1554,7 @@ async fn connect(
                     motion_owner: None,
                     locomotion_mode: None,
                     gait_confirmed: false,
+                    pending_gesture: None,
                     voice_posture_owner: None,
                     teach_recording: false,
                     teach_actions: watch::Sender::new(Arc::from([])),
@@ -1756,6 +1735,7 @@ impl Connection {
             self.moving = false;
             self.motion_owner = None;
         }
+        self.invalidate_gesture(&command);
         let selected = prepare_locomotion_mode(&mut self.locomotion_mode, &command)?;
         // Keep the last reported status visible in the UI. A new gait write
         // (even the same gait) or an inconclusive status query needs fresh
@@ -1842,13 +1822,7 @@ impl Connection {
             } else {
                 match query_reading(notifications, &command, lifetime).await? {
                     Reading::Battery(percent) => self.battery = Some(percent),
-                    Reading::Status(status) => {
-                        self.status = Some(status);
-                        self.gait_confirmed = matches!(
-                            (self.locomotion_mode, status),
-                            (Some(LocomotionMode::Walk), 2) | (Some(LocomotionMode::Run), 3)
-                        );
-                    }
+                    Reading::Status(status) => self.observe_gait(status),
                 }
             }
         } else if let Some(rx) = wifi_rx {
@@ -1861,13 +1835,7 @@ impl Connection {
             } else {
                 match wifi::TcpLink::query_reading(rx, &command, lifetime).await? {
                     Reading::Battery(percent) => self.battery = Some(percent),
-                    Reading::Status(status) => {
-                        self.status = Some(status);
-                        self.gait_confirmed = matches!(
-                            (self.locomotion_mode, status),
-                            (Some(LocomotionMode::Walk), 2) | (Some(LocomotionMode::Run), 3)
-                        );
-                    }
+                    Reading::Status(status) => self.observe_gait(status),
                 }
             }
         }

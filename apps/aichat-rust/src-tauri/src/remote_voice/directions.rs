@@ -402,28 +402,15 @@ impl Directions {
                 "up" | "down" | "left" | "right" | "menu" | "ok" | "back"
             )
         });
-        // OK starts a STOP before the corresponding Raw Input report. The
-        // selection may be read on this edge, but cannot execute until the
-        // *same* stop succeeds. Other controls must be fully released first.
-        let confirm = keys == ["ok"] && (self.keys.is_empty() || self.keys == ["ok"]);
-        if !active
-            || self.teacher_blocked
-            || (!confirm && (!ready || (self.teacher_epoch != epoch && !self.keys.is_empty())))
-        {
-            return self.cancel_teacher_keys(held);
-        }
-        if self.teacher_epoch != epoch
-            && !confirm
-            && (self.next_motion_deadline(now).is_some() || self.motion_at(now).is_some())
+        // Menu and OK are handled before the motion feed. Never convert
+        // navigation or a held key into movement after a stop or a reveal.
+        if !active || self.teacher_blocked || !ready
+            || (self.teacher_epoch != epoch && (!self.keys.is_empty()
+                || self.next_motion_deadline(now).is_some() || self.motion_at(now).is_some()))
         {
             return self.cancel_teacher_keys(held);
         }
         self.teacher_epoch = epoch;
-        // The Windows teacher's menu button always opens the action list.
-        // Turn/strafe remains selectable in the control window.
-        if let Some(c) = &mut self.classroom {
-            c.dedicated_menu = true;
-        }
         self.update_at(keys, now)
     }
 
@@ -543,20 +530,14 @@ impl Feeds {
                         });
                 }
             }
+            // The keyboard hook is the single source for a live Windows
+            // robot. Raw Input may arrive twice or not at all. It still
+            // drives the device guide, simulator and diagnostic captures.
             #[cfg(windows)]
-            let changed = if !state.simulation && feed.link.is_some() && state.teacher_managed {
-                use crate::remote_voice::teacher_keys;
-                state.teacher_edge(
-                    keys,
-                    now,
-                    teacher_keys::drive_allowed(),
-                    teacher_keys::stop_ready(),
-                    teacher_keys::stop_revision(),
-                )
-            } else {
-                state.update_at(keys, now)
-            };
-            #[cfg(not(windows))]
+            if state.teacher_managed {
+                menu_owned |= !state.revoked && feed.link.as_ref().is_some_and(BumiLink::is_live);
+                continue;
+            }
             let changed = state.update_at(keys, now);
             if changed {
                 let _ = feed.sender.send((now, state.clone()));
@@ -623,6 +604,22 @@ pub(in super::super) fn source_changed() {
 }
 
 #[cfg(windows)]
+pub(crate) fn robot_arrows(keys: &[String], enabled: bool) {
+    use crate::remote_voice::teacher_keys;
+    let Some(feed) = ACTIVE.lock().unwrap().robot.upgrade() else { return };
+    let mut state = feed.state.lock().unwrap();
+    if !state.teacher_managed || state.revoked || !feed.link.as_ref().is_some_and(BumiLink::is_live) {
+        return;
+    }
+    let now = Instant::now();
+    let revision = teacher_keys::stop_revision();
+    if state.teacher_edge(keys, now, enabled && teacher_keys::drive_allowed(),
+                          teacher_keys::stop_ready(), revision) {
+        let _ = feed.sender.send((now, state.clone()));
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn clear_teacher_controls() {
     if let Some(feed) = ACTIVE.lock().unwrap().robot.upgrade() {
         let mut state = feed.state.lock().unwrap();
@@ -646,10 +643,12 @@ extern "C" fn keepwork_bumi_owns_remote() -> bool {
     owns_background_remote()
 }
 
-// Home gates direction capture; a pending TV release only gates desktop Clear.
+// Windows can retain a stale global VK_HOME after a filtered release.
+// Its startup latch belongs to Home alone. Keep the unique HID source and
+// the separate direction/OK/Back release checks in DirectionReader::open.
 fn controls_ready(status: &super::ButtonStatus) -> bool {
     !status.device.is_empty()
-        && status.home_ready
+        && (cfg!(windows) || status.home_ready)
         && ((status.ready && status.error.is_empty())
             || status.error.starts_with("启动时 TV 键尚未释放"))
 }
@@ -808,7 +807,36 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn tv_discards_pending_turn_and_only_fresh_menu_ok_can_confirm() {
+    fn dedicated_menu_and_ok_never_replay_raw_keys_into_a_live_robot() {
+        let (_window, window) = watch::channel(());
+        let (_disconnect, disconnected) = watch::channel(());
+        let (_library, teach_actions) = watch::channel::<Arc<[TeachAction]>>(Arc::from([]));
+        let mut state = Directions::for_capture(false, false, true, true);
+        state.teacher_managed = true;
+        let robot = Arc::new(Feed {
+            state: Mutex::new(state),
+            sender: broadcast::channel(32).0,
+            link: Some(BumiLink {
+                id: "original".into(), device_name: "Bumi".into(), window,
+                disconnected, lost: Default::default(), teach_actions,
+            }),
+        });
+        let feeds = Feeds {
+            robot: Arc::downgrade(&robot), simulator: Weak::new(), observer: Weak::new(),
+        };
+        for key in ["menu", "down", "ok", "up"] {
+            assert!(feeds.record(&keys(&[key]), Instant::now()));
+            feeds.record(&[], Instant::now());
+        }
+        let state = robot.state.lock().unwrap();
+        assert_eq!(state.revision, 0);
+        assert!(state.menu_index().is_none());
+        assert!(state.motion_at(Instant::now()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tv_discards_pending_turn_and_stop_prevents_held_arrows_from_restarting() {
         let mut state = Directions::for_capture(false, false, true, true);
         state.classroom.as_mut().unwrap().menu_changes_lateral = true;
         let now = Instant::now();
@@ -817,15 +845,11 @@ mod tests {
         assert!(state.next_motion_deadline(now).is_some());
         assert!(state.cancel_teacher_keys(false));
         assert!(state.motion_at(now + DOUBLE_PRESS).is_none());
-        for key in ["menu", "down"] {
-            state.teacher_edge(&keys(&[key]), now, true, true, 2);
-            state.teacher_edge(&[], now, true, true, 2);
-        }
-        assert_eq!(state.menu_index(), Some(1));
-        assert!(state.teacher_edge(&keys(&["ok"]), now, true, false, 3));
-        assert_eq!(state.menu_index(), None);
-        assert_eq!(state.teacher_epoch, 3);
-        assert!(!state.teacher_edge(&keys(&["ok"]), now, true, true, 3));
+        let held = keys(&["up"]);
+        assert!(state.teacher_edge(&held, now, true, true, 2));
+        assert!(state.cancel_teacher_keys(true));
+        assert!(!state.teacher_edge(&held, now, true, true, 3));
+        assert!(state.motion_at(now).is_none());
         state.teacher_edge(&[], now, true, true, 3);
         // A key pressed during a failed/pending stop must be released too.
         let down = keys(&["down"]);
@@ -835,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn direction_capture_waits_for_home_but_not_a_startup_tv_hold() {
+    fn direction_capture_ignores_stale_windows_home_and_startup_tv_only() {
         let status = |home_ready, ready, error: &str| super::super::ButtonStatus {
             supported: true,
             ready,
@@ -846,12 +870,9 @@ mod tests {
         };
         assert!(controls_ready(&status(true, true, "")));
         assert!(controls_ready(&status(true, false, "启动时 TV 键尚未释放")));
-        assert!(!controls_ready(&status(false, true, "")));
-        assert!(!controls_ready(&status(
-            false,
-            false,
-            "启动时 TV 键尚未释放"
-        )));
+        assert_eq!(controls_ready(&status(false, true, "")), cfg!(windows));
+        assert_eq!(controls_ready(&status(false, false, "启动时 TV 键尚未释放")), cfg!(windows));
+        assert!(!controls_ready(&status(false, false, "遥控器按键状态不可用")));
         assert!(!controls_ready(&status(
             true,
             false,

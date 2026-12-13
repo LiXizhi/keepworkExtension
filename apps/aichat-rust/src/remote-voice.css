@@ -127,7 +127,7 @@ summary { font-weight: var(--desktop-weight-heading); cursor: pointer; color: va
 .remote-guide-pane[data-demo] #remote-demo-toggle { border-color: var(--primary); }
 
 .key-detail-card {
-  height: 108px;
+  height: 122px;
   overflow-y: auto;
   overflow-anchor: none;
   border-radius: 10px;

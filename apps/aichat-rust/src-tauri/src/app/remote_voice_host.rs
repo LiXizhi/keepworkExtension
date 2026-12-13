@@ -578,7 +578,7 @@ pub(super) fn route_back(
     // Serialize window actions with Home and discard expired or disconnected input.
     super::main_window::run_on_window_thread(app, move || {
         let routed = if pressed.elapsed() < Duration::from_secs(1) && check() {
-            route_remote_back(&handle, pressed)
+            route_remote_back(&handle)
         } else {
             Ok(PetBackDisposition::Handled)
         };
@@ -595,12 +595,7 @@ pub(super) fn route_back(
     if clear_main_composer(app, pressed, is_current)? {
         return Ok(BackRoute::MainComposer);
     }
-    // Keep a pending visibility gesture from clearing an unrelated app.
-    Ok(if pet == PetBackDisposition::PendingDouble {
-        BackRoute::Pet
-    } else {
-        BackRoute::Native
-    })
+    Ok(BackRoute::Native)
 }
 
 /// Called on the remote worker. A positive result consumes the press.
@@ -808,6 +803,7 @@ fn build_voice_settings(
     #[cfg(windows)]
     {
         super::startup::install_remote_accelerator_guard(&window);
+        super::microphone_permission_windows::install(&window);
         super::remote_demo::prepare_window(&window);
     }
     window.on_window_event(move |event| {

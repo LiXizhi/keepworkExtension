@@ -7,6 +7,9 @@
   <!-- WKWebView can treat 'self' as opaque in sandboxed frames on both HTTP and tauri://. -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'none';
     script-src 'self'
+      http://127.0.0.1:1430/bumi-sandbox.js
+      tauri://localhost/bumi-sandbox.js
+      http://tauri.localhost/bumi-sandbox.js
       http://127.0.0.1:1430/bumi-simulator-frame.js
       tauri://localhost/bumi-simulator-frame.js
       http://tauri.localhost/bumi-simulator-frame.js
@@ -38,6 +41,7 @@
   <link rel="stylesheet" href="./bumi-simulator-frame.css">
   <script defer src="./bumi-three-r128.min.js"></script>
   <script defer src="./bumi-orbit-controls-r128.js"></script>
+  <script defer src="./bumi-sandbox.js"></script>
   <script defer src="./bumi-classroom-scene.js"></script>
   <script defer src="./bumi-footstep.js"></script>
   <script defer src="./bumi-simulator-frame.js"></script>

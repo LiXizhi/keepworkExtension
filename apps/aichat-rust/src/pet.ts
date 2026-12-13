@@ -1,22 +1,14 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import MarkdownIt from "markdown-it";
 import type { DesktopPetBridge } from "./types";
 import { installPetAudioCapture } from "./petAudio";
 import { installPetBack } from "./petBack";
 import type { PetReply, PetSnapshot, PetSpeech } from "./petSnapshot";
 import { installPetClassroom } from "./petClassroom";
 import { petSpokenText, startPetNarration, type PetSpeechProgress } from "./petNarration";
-import { indexReplyText } from "./petReplyScroll";
+import { createReplyCaption } from "./petReplyScroll";
 import { installPetBumiCamera } from "./petBumiCamera";
 import { parsePetBumiRoute } from "./bumi-pet-route";
-
-const replyMarkdown = new MarkdownIt({ html: false, breaks: true });
-// The entire reply is a playback/open control. Keep link labels and image
-// descriptions readable here without nested controls or network requests.
-replyMarkdown.renderer.rules.link_open = () => "";
-replyMarkdown.renderer.rules.link_close = () => "";
-replyMarkdown.renderer.rules.image = (tokens, index) => replyMarkdown.utils.escapeHtml(tokens[index].content);
 
 function ensureDesktopPetBridge(): DesktopPetBridge {
   if (window.desktopPet) return window.desktopPet;
@@ -89,11 +81,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   let previousRelease: { epoch: number; done: Promise<boolean> } | null = null;
   let releasedTap = false;
   let firstTap = false;
-  let renderedMessages = "";
-  let resetReplyScroll = false;
-  let followReplyText: ReturnType<typeof indexReplyText> | undefined;
-  let followedSpeech = "";
-  let lastFollowedProgress = "";
+  const captionLine = createReplyCaption($("reply"));
   let localSpeechProgress: PetSpeechProgress | undefined;
   let renderedChoices = "";
   let shownReply: PetReply | null = null;
@@ -101,7 +89,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   let previousReplyBusy = false;
   const recentReplies = new Set<string>();
   let pinnedReply = false;
-  let handoffPrompt = "";
   let paused = false;
   let narrationKeys: { context: string; owner: string } | undefined;
   let narration: ReturnType<typeof startPetNarration> = null;
@@ -111,7 +98,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   type PendingTurn = {
     allowOccludedSend: boolean;
     mainVoiceHandoff: boolean;
-    spokenPrompt?: string;
     correlated: boolean;
     context?: string;
     streaming: boolean;
@@ -233,24 +219,13 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     return token?.startsWith("reply:") ? token : undefined;
   }
 
-  function followNarration(): void {
-    const log = $("reply");
-    if (log.hidden || $("bubble").hidden) return;
-    const speech = currentSpeech();
-    const progress = speech ? (speech.state === "speaking" ? speech.progress : undefined)
-      : narration ? (!paused ? localSpeechProgress : undefined)
-        : mainReplyNarration() ? state.remoteNarrationProgress : undefined;
-    if (!progress || !Number.isSafeInteger(progress.offset) || progress.offset < 0 || !progress.text) return;
-    const owner = speech ? `shared:${speech.requestId}` : narration ? `local:${presentationSequence}` : mainReplyNarration();
-    if (owner !== followedSpeech) {
-      followedSpeech = owner || "";
-      followReplyText = undefined;
-      lastFollowedProgress = "";
+  function finishReply(): void {
+    const context = state.context;
+    dismissPresentation();
+    if (context && !expanded && !activeRemotePress && !state.dictating && !callPhase() &&
+        !state.exitPrompt && !state.permission && !explicitlyHidden) {
+      void api.action("release-reply-focus", { context }).catch(() => {});
     }
-    const key = JSON.stringify(progress);
-    if (key === lastFollowedProgress) return;
-    lastFollowedProgress = key;
-    (followReplyText ??= indexReplyText(log))(progress);
   }
 
   function callPhase(snapshot = state): string {
@@ -263,10 +238,10 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     ["listening", "聆听中"],
     ["muted", "已静音"],
     ["thinking", "正在思考"],
-    ["tool", "正在调用工具…"],
+    ["tool", "正在工具调用，请稍后"],
     ["speaking", "正在说话"],
     ["discussing", "学生讨论中…"],
-    ["paused", "已暂停"],
+    ["paused", "暂停中"],
     ["stopping", "正在结束…"],
   ]);
 
@@ -280,10 +255,12 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
 
   function paintBubble(): void {
     const speech = currentSpeech();
-    const queuedPrompt = !!waiting?.spokenPrompt && !waiting.timedOut && speech?.state === "waiting";
-    const thinking = (!!waiting && !shownReply?.text && speech?.state !== "ended" &&
-      (state.busy || (!waiting.timedOut && !(waiting.accepted && waiting.sawBusy)))) || !!shownReply?.thinking;
-    const textVisible = !thinking && !!shownReply?.text;
+    const mainNarration = mainReplyNarration();
+    const isPaused = speech ? speech.state === "paused" : narration ? paused :
+      !!shownReply && !!mainNarration && !!state.remoteNarrationPaused;
+    const pending = waiting && !waiting.timedOut && (speech?.state === "waiting" || !waiting.accepted || !waiting.sawBusy);
+    const thinking = !isPaused && (!!shownReply?.thinking || (!!waiting && !shownReply?.text && !!(state.busy || pending)));
+    const textVisible = isPaused || (!thinking && !!shownReply?.text);
     const phoneState = callPhase();
     const phoneIcon = $<HTMLButtonElement>("dialogue-icon");
     const showCall = !!phoneState && !document.hidden && !state.exitPrompt && !state.permission;
@@ -311,40 +288,37 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     const dialogueCaption = $("dialogue-caption");
     const text = showCall && caption?.text ? (caption.role === "user" ? caption.text : `AI：${caption.text}`) : "";
     dialogueCaption.classList.toggle("voice-input-preview", !!text && caption?.role === "user");
-    dialogueCaption.hidden = !text;
+    dialogueCaption.hidden = !text || statusPhase !== (caption?.role === "user" ? "listening" : "speaking");
+    if (!dialogueCaption.hidden) status.hidden = true;
     if (dialogueCaption.textContent !== text) {
       dialogueCaption.textContent = text;
-      dialogueCaption.scrollTop = dialogueCaption.scrollHeight;
+      dialogueCaption.scrollLeft = dialogueCaption.scrollWidth;
     }
     const errorButton = $("phone-error");
-    const collapsedError = !expanded && !phoneState && state.phoneError;
+    const collapsedError = !expanded && !phoneState && !thinking && !textVisible && state.phoneError;
     errorButton.hidden = !collapsedError;
     errorButton.textContent = collapsedError ? `${collapsedError} · 打开 AIChat` : "";
     $("bubble").hidden = !!state.exitPrompt || !!state.permission || !!phoneState ||
-      !(collapsedError || thinking || textVisible || queuedPrompt);
+      !(collapsedError || thinking || textVisible);
     $("bubble").classList.toggle("thinking", thinking);
     $("thinking").hidden = !thinking;
-    const prompt = $("handoff-prompt");
-    const promptText = waiting?.spokenPrompt || handoffPrompt;
-    prompt.hidden = !promptText || !(thinking || textVisible || queuedPrompt);
-    prompt.textContent = prompt.hidden ? "" : `你：${promptText}`;
+    $("thinking").textContent = state.reply?.thinking && state.reply.text === "正在工具调用，请稍后"
+      ? state.reply.text : "正在思考…";
     const reply = $("reply");
     reply.hidden = !textVisible;
     const canControl = speech && !["ended", "unavailable"].includes(speech.state);
-    const mainNarration = mainReplyNarration();
-    const narrationStatus = $("reply-narration-status");
-    const playback = speech?.state ?? (narration ? (paused ? "paused" : "speaking") : undefined);
-    const statusText = textVisible && playback === "speaking" ? "正在朗读" :
-      textVisible && playback === "paused" ? "朗读已暂停" : "";
-    narrationStatus.hidden = !statusText;
-    if (narrationStatus.textContent !== statusText) narrationStatus.textContent = statusText;
-    reply.classList.toggle("speech-control", !!(canControl || narration || mainNarration));
-    reply.title = canControl || narration
-      ? (speech?.state === "paused" || paused ? "点击继续朗读" : "点击暂停朗读")
-      : mainNarration ? "点击暂停或继续朗读" : "点击打开桌面查看完整回复";
-    reply.setAttribute("aria-label", [reply.textContent, reply.title].filter(Boolean).join("，"));
     const owner = speech ? (["speaking", "paused"].includes(speech.state) ? `shared:${speech.requestId}` : undefined)
       : narration ? `local:${presentationSequence}` : mainNarration;
+    const prose = !textVisible || shownReply?.thinking ? "" :
+      speech?.text || shownReply?.speechText || petSpokenText(shownReply?.text || "") || "点击查看完整回复";
+    const progress = speech ? speech.progress : narration ? localSpeechProgress : mainNarration ? state.remoteNarrationProgress : null;
+    const captionOwner = showCall ? `phone:${state.remoteDialogue?.id || state.context}` : owner || `text:${presentationSequence}`;
+    captionLine.render(captionOwner, prose.replace(/\s/g, " "),
+      isPaused || (showCall && !explicitlyHidden && statusPhase === "paused"), progress);
+    reply.classList.toggle("speech-control", !!(canControl || narration || mainNarration));
+    reply.title = canControl || narration || mainNarration
+      ? (isPaused ? "点击继续朗读" : "点击暂停朗读") : "点击打开桌面查看完整回复";
+    reply.setAttribute("aria-label", [reply.textContent, reply.title].filter(Boolean).join("，"));
     const keys = owner && state.context && !explicitlyHidden && (windowsDesktop || !document.hidden) && !$("bubble").hidden && textVisible
       ? { context: state.context, owner } : undefined;
     if (keys?.owner !== narrationKeys?.owner || keys?.context !== narrationKeys?.context) {
@@ -364,18 +338,20 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (!reply || reply.thinking || !speak) return;
     const prose = reply.speechText ?? petSpokenText(reply.text || "");
     if (prose && !state.voice?.active && !state.dictating && !activeRemotePress) {
+      captionLine.stopCue();
       const sequence = presentationSequence;
       let finished = false;
-      const speech = startPetNarration(prose, () => {
+      const speech = startPetNarration(prose, completed => {
         finished = true;
         if (sequence !== presentationSequence) return;
         narration = null;
         paused = false;
-        paintBubble();
+        if (completed) finishReply();
+        else paintBubble();
       }, progress => {
         if (sequence !== presentationSequence) return;
         localSpeechProgress = progress;
-        followNarration();
+        captionLine.render(`local:${sequence}`, prose.replace(/\s/g, " "), false, progress);
       });
       if (!finished) narration = speech;
     }
@@ -384,7 +360,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   function dismissPresentation(): void {
     stopPresentation();
     pinnedReply = true;
-    handoffPrompt = "";
     optimisticCollapse = false;
     shownReply = null;
     paintBubble();
@@ -400,11 +375,9 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   }
 
   function beginTurn(allowOccludedSend: boolean, args: Record<string, unknown>): PendingTurn {
-    const spokenPrompt = typeof args.expectedDraft === "string" ? args.expectedDraft : undefined;
     const turn: PendingTurn = {
       allowOccludedSend,
       mainVoiceHandoff: args.remoteVoiceHandoff === true,
-      spokenPrompt,
       correlated: state.petReplyPresentationVersion === 1,
       context: state.context,
       streaming: state.petReplyPresentationVersion === 1 && state.petStreamingSpeechVersion === 1,
@@ -416,9 +389,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       sawBusy: false,
       earlyReplies: new Map(),
     };
-    if (spokenPrompt) handoffPrompt = "";
     showReply(null, false);
-    resetReplyScroll = true;
     waiting = turn;
     pinnedReply = true;
     optimisticCollapse = expanded;
@@ -458,16 +429,17 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
 
   function presentStream(turn: PendingTurn, final: PetReply | undefined): void {
     const speech = currentSpeech();
-    if (final && (speech?.state === "unavailable" || speech?.state === "ended")) {
-      turn.streaming = false; // Already terminal on the owner page.
+    if (speech?.state === "ended") {
+      turn.streaming = false; // Do not send cancel back to a finished owner.
+      finishReply();
+      return;
+    }
+    if (final && speech?.state === "unavailable") {
+      turn.streaming = false;
       showReply(final, false);
       return;
     }
-    if ((speech?.state === "speaking" || speech?.state === "ended") && (speech.text || final) ||
-        (!speech && final)) turn.spokenPrompt = undefined;
-    // Queued synthesis may already contain answer text before playback starts.
-    // Keep the spoken question visible during that interval.
-    shownReply = final || (!turn.spokenPrompt && speech?.text ? { text: speech.text } : null);
+    shownReply = speech?.state === "waiting" ? null : final || (speech?.text ? { text: speech.text } : null);
     if (shownReply?.text) {
       window.clearTimeout(presentationTimer);
       presentationTimer = 0;
@@ -486,7 +458,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (explicitlyHidden || (document.hidden && !turn?.mainVoiceHandoff && !occludedPlayback) || state.exitPrompt || state.permission || callPhase() ||
         (turn?.streaming && state.petStreamingSpeechVersion !== 1) ||
         ((turn || narration) && (!state.ready || state.voice?.active || state.dictating))) {
-      dismissPresentation();
+      if (turn || shownReply || narration) dismissPresentation();
     } else if (turn) {
       if (state.error && state.error !== turn.initialError) {
         dismissPresentation();
@@ -527,8 +499,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       // An idle snapshot carries the last assistant message from the conversation.
       // Opening a draft (including a remote paste) is not a new assistant turn.
       const hasDraft = !!state.draft || unsynced || !!state.dictating || !!activeRemotePress;
-      const dismissedLesson = state.classroomTeaching && pinnedReply && state.teacherKeys?.active === false;
-      if (state.busy && !previousReplyBusy) resetReplyScroll = true;
+      const dismissedLesson = state.classroomTeaching && pinnedReply && state.teacherKeys?.active === false &&
+        !narration && !mainReplyNarration();
       if (restored || dismissedLesson || (expanded && !(state.classroomTeaching && narrationKeys)) || hasDraft) {
         if (shownReply) showReply(null, false);
       } else if (state.busy && reply?.thinking) {
@@ -536,7 +508,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       } else if (reply && !reply.thinking && !reply.requestId &&
                  (signature !== previousReply || previousReplyBusy !== !!state.busy) &&
                  !recentReplies.has(signature)) {
-        if (!state.busy && !previousReplyBusy) resetReplyScroll = true;
         showReply(reply, false);
       } else if (shownReply?.thinking || (previousReplyBusy && !state.busy) || (!reply && !pinnedReply)) {
         showReply(null, false);
@@ -575,11 +546,9 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (next.context !== state.context) {
       if (activeRemotePress) finishRemotePress();
       showReply(null, false);
-      resetReplyScroll = true;
       pinnedReply = false;
       previousReply = "";
       previousReplyBusy = false;
-      handoffPrompt = "";
       recentReplies.clear();
       optimisticCollapse = false;
       edits = 0;
@@ -592,8 +561,10 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       pendingHangup = null;
     }
     const returnedToSlides = state.teacherKeys?.active && next.teacherKeys?.active === false && next.context === state.context;
+    const mainEnded = !restored && !waiting && !narration && !!shownReply && !!mainReplyNarration() && !next.remoteNarrationToken;
     state = next;
-    if (returnedToSlides) dismissPresentation();
+    // Giving the keyboard back to the slides must not cancel the spoken turn.
+    if (returnedToSlides && !waiting && !narration && !mainReplyNarration()) dismissPresentation();
     if (typeof next.expanded === "boolean") {
       if (!next.expanded) optimisticCollapse = false;
       expanded = next.expanded && !optimisticCollapse;
@@ -669,24 +640,9 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
 
     $("error").textContent = localError || state.phoneError || state.error || "";
 
-    updatePresentation(restored);
-    const reply = shownReply;
-    const log = $("reply");
-    const signature = JSON.stringify([state.context, reply?.text, !!reply?.thinking]);
-    if (signature !== renderedMessages) {
-      renderedMessages = signature;
-      log.innerHTML = reply?.text ? replyMarkdown.render(reply.text) : "";
-      followReplyText = undefined;
-      lastFollowedProgress = "";
-    }
+    if (mainEnded) finishReply();
+    updatePresentation(restored || mainEnded);
     paintBubble();
-    if (resetReplyScroll && !log.hidden && !$("bubble").hidden) {
-      log.scrollTop = 0;
-      followReplyText = undefined;
-      lastFollowedProgress = "";
-      resetReplyScroll = false;
-    }
-    followNarration();
 
     // Suggestions belong to the composer; their lifetime is independent of the answer bubble.
     const choices = state.reply;
@@ -868,7 +824,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
         // An older busy snapshot must not put a completed conversation back into generation.
         const alreadyFinished = turn?.requestId && !state.busy && turn.earlyReplies.has(turn.requestId);
         // A draft acknowledgement can predate a local collapse. It does not own panel visibility.
-        const result = name === "input" && windowsDesktop && !expanded ? { ...next, expanded: false } : next;
+        const result = name === "input" && !expanded ? { ...next, expanded: false } : next;
         render(alreadyFinished ? state as unknown as Record<string, unknown> : result);
       }
       if (name === "bumi-route" && args.forwardStep === true) showStepStatus(next?.stepMessage);
@@ -923,28 +879,30 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   const draftEl = $<HTMLTextAreaElement>("draft");
   const panel = $("panel");
   const classroom = installPetClassroom(api, {
+    positionLayers,
     state: () => state,
     editing: () => !panel.hidden && !callPhase() && !activeRemotePress && !state.dictating &&
       (!!draftEl.value || !!state.richDraft),
-    canSubmit: () => !panel.hidden && !activeRemotePress && !callPhase() && !edits && !unsynced && !choosing,
+    canSubmit: shortcut => (!!shortcut || !panel.hidden) && !activeRemotePress && !callPhase() && !edits && !unsynced && !choosing,
     playback: () => {
       const playback = currentSpeech()?.state;
-      if (playback === "paused" || (narration && paused)) return "paused";
+      if (playback === "paused" || (narration && paused) || (mainReplyNarration() && state.remoteNarrationPaused)) return "paused";
       if (playback === "speaking" || narration || mainReplyNarration()) return "playing";
       return undefined;
     },
     togglePlayback: controlNarration,
     onError: message => { $("error").textContent = localError = message; },
-    async submit(prompt) {
+    async submit(prompt, ticket) {
       const { context } = state;
       const revision = draftRevision;
       const current = () => context === state.context && revision === draftRevision &&
         !activeRemotePress && !callPhase() && !edits && !unsynced && !choosing &&
         !state.richDraft && !state.dictating && !state.permission && !state.exitPrompt && !state.busy &&
-        !!state.classroomTeaching;
+        (ticket !== undefined ? !!state.teacherKeys?.quickMenu : !!state.classroomTeaching);
       if (!await action("input", { text: prompt, expectedDraft: "" }, () => current() && !state.draft && !draftEl.value)) return false;
-      if (!current() || state.draft !== prompt || panel.hidden) return false;
-      const accepted = await action("send", { expectedDraft: prompt });
+      if (!current() || state.draft !== prompt || (ticket === undefined && panel.hidden)) return false;
+      const accepted = await action("send", { expectedDraft: prompt,
+        ...(ticket !== undefined && { lessonTicket: ticket }) });
       // Ending a lesson is local. It has no assistant turn to wait for.
       if (accepted && prompt === "下课" && context === state.context) dismissPresentation();
       return accepted;
@@ -1380,26 +1338,16 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     () => !explicitlyHidden && (windowsDesktop || !document.hidden) &&
       !state.exitPrompt && !state.permission && !callPhase() ? state.context : undefined,
     async (context, current, tvEcho) => {
-      if (panel.hidden || draftEl.disabled) return;
-      const closeInteraction = async () => {
-        if (!current()) return;
-        if (state.teacherKeys?.active) classroom.interaction(false);
-        await expand(false, context).catch(() => api.action("state").then(render)).catch(() => {});
-      };
-      // Retry a failed clear before advancing. A Windows edit still in flight
-      // can finish after collapse without reopening the panel.
-      const retry = state.ready && state.draft && unsynced && !(windowsDesktop && edits);
-      if (draftEl.value !== "" || retry) {
+      if (!current() || panel.hidden || state.dictating) return;
+      if (windowsDesktop && !draftEl.disabled && draftEl.value) {
         draftEl.value = "";
-        const cleared = syncDraftEdit();
-        if (windowsDesktop && tvEcho) await closeInteraction();
-        await cleared;
-      } else if (windowsDesktop) {
-        await closeInteraction();
-      } else {
-        await action("expand", { expanded: false }, () => current() && !panel.hidden &&
-          !draftEl.disabled && draftEl.value === "");
+        void syncDraftEdit();
+        // A real draft consumes this press. Keep focus and classroom keys
+        // until the next TV press, even if the input acknowledgement is slow.
+        if (!tvEcho) return;
       }
+      if (state.teacherKeys?.active) classroom.interaction(false);
+      await expand(false, context).catch(() => api.action("state").then(render)).catch(() => {});
     },
     windowsDesktop ? async eventMs => (await api.action("tv-held", { eventMs }))?.held === true : undefined,
   );
@@ -1445,7 +1393,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
         waiting || state.busy || state.permission || state.exitPrompt || callPhase() || edits || unsynced) return;
     render(snapshot as unknown as Record<string, unknown>);
     if (!state.ready || state.busy || state.dictating || state.richDraft || state.draft !== snapshot.draft) return;
-    handoffPrompt = snapshot.draft;
     void action("send", { iframeHandoff: true, text: snapshot.draft });
   });
 
@@ -1473,7 +1420,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (name === "send") {
       remoteVoiceDraft = undefined;
       syncRemoteVoiceOk();
-      handoffPrompt = "";
     }
     const context = state.context;
     const stopText = draftEl.value;
@@ -1554,7 +1500,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     } else if (narration) {
       paused = !paused;
       if (paused) narration.pause();
-      else narration.resume();
+      else { captionLine.stopCue(); narration.resume(); }
       paintBubble();
     } else {
       const token = mainReplyNarration();
@@ -1574,7 +1520,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   }
 
   $("bubble").onclick = (event) => {
-    if (event.target === $("bubble") || event.target === $("handoff-prompt")) activateReply();
+    if (event.target === $("bubble")) activateReply();
   };
   $("reply").onclick = activateReply;
   window.addEventListener("keydown", async (event) => {

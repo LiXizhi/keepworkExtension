@@ -28,7 +28,7 @@ export function remoteClassroomHelp(lateral: boolean, menuChangesLateral = false
   const motion = lateral
     ? "上、下键控制前后，按住左、右键侧移，松开即停。"
     : "上、下键控制前后，左右单击或长按转向，双击侧移。";
-  if (nativeConfirm) return motion + "按 OK 或回车停止。按菜单键打开动作列表，上下选择，再按 OK 先停再执行。";
+  if (nativeConfirm) return motion + "菜单键打开课堂菜单，上下选择，OK 或右键确认。桌宠可见时，菜单外按 OK 或回车停步并暂停或继续朗读。";
   return motion + (menuChangesLateral
     ? "短按菜单键切换转向或侧移，长按后松开打开动作菜单。"
     : "菜单键选择动作，确认键执行。");
@@ -507,9 +507,12 @@ export function bindControlButtons(
   button("walk-mode").addEventListener("click", () => sendPostureCommand("walk"));
   button("run-mode").addEventListener("click", () => sendPostureCommand("run"));
   for (const control of actionButtons) {
-    control.addEventListener("click", () => {
+    control.addEventListener("click", event => {
       const action = control.dataset.command!;
-      if (action === "standUp" && !window.confirm("请确认 Bumi 已开机并正面朝上平躺，四肢自然放在腰部两侧、双腿伸直；地面平坦不打滑，脚底无异物，周围 3m × 3m 内没有杂物或行人。\n\n确定执行一键起身吗？")) return;
+      // Only an actual click on the explicit inline confirmation can stand up
+      // directly. Voice-triggered clicks and unknown posture still use a dialog.
+      const confirmed = event.isTrusted && document.getElementById("posture-controls")!.dataset.phase === "down";
+      if (!confirmed && action === "standUp" && !window.confirm("请确认 Bumi 已开机并正面朝上平躺，四肢自然放在腰部两侧、双腿伸直；地面平坦不打滑，脚底无异物，周围 3m × 3m 内没有杂物或行人。\n\n确定执行一键起身吗？")) return;
       if (action === "standToFall" && !window.confirm("请确认 Bumi 当前处于站立姿态，地面平坦不打滑，周围没有杂物或行人。收纳完成后需要立即将机器人扶稳并坐于地面。\n\n确定执行一键收纳吗？")) return;
       sendPostureCommand(action as PostureAction);
     });

@@ -79,6 +79,10 @@ struct Run {
     active: bool,
     manual: bool,
     brief: bool,
+    paused: bool,
+    cancellation: u64,
+    #[cfg(windows)]
+    manual_revision: u64,
 }
 
 #[derive(Default)]
@@ -142,6 +146,9 @@ impl Turn {
         Run {
             active: active && !self.run.manual && level != 0,
             level,
+            paused: self.speech.paused,
+            #[cfg(windows)]
+            manual_revision: crate::remote_voice::teacher_keys::manual_revision(),
             brief: self.press.is_some() || self.speech.listening || self.speech.dictating,
             ..self.run
         }
@@ -236,6 +243,7 @@ impl Session {
 
     pub(super) fn interrupt(&self) -> bool {
         self.update(|t| {
+            t.run.cancellation = t.run.cancellation.wrapping_add(1);
             if t.press.is_some()
                 || t.speech.active
                 || t.speech.paused
@@ -338,13 +346,47 @@ impl Plan {
     }
 }
 
-async fn return_due(events: &watch::Receiver<Run>) -> bool {
-    let mut stop = events.clone();
-    tokio::select! {
-        biased;
-        _ = stop.changed() => false,
-        _ = sleep(Duration::from_millis(600)) => true
+// Finish an already-started pair on natural end of speech. A new turn,
+// pause, stop, changed level, disconnect or manual takeover wins immediately.
+fn can_finish(start: Run, current: Run) -> bool {
+    start.active && start.level != 0 && start.turn == current.turn
+        && current.cancellation == start.cancellation && start.level == current.level
+        && !current.manual && !current.paused
+}
+
+async fn return_due(events: &watch::Receiver<Run>, start: Run) -> bool {
+    let mut changes = events.clone();
+    let deadline = Instant::now() + Duration::from_millis(600);
+    loop {
+        if !can_finish(start, *changes.borrow_and_update()) { return false; }
+        tokio::select! {
+            biased;
+            result = changes.changed() => if result.is_err() { return false; },
+            _ = tokio::time::sleep_until(deadline) => return true,
+        }
     }
+}
+
+#[cfg(windows)]
+pub(in crate::app) fn manual_override(app: &AppHandle) {
+    app.state::<Arc<Control>>().conversation.interrupt();
+}
+
+// An accepted "explain" selection is a single-use greeting, never a
+// renderer-supplied motor command. Do not queue it behind other activity.
+#[cfg(windows)]
+pub(in crate::app) fn lesson_greeting(app: &AppHandle, ticket: u64) {
+    use crate::remote_voice::{buttons::directions, teacher_keys};
+    let Some(link) = directions::live_bumi_link() else { return };
+    let core = app.state::<Arc<Control>>().inner().clone();
+    let events = core.conversation.changes.subscribe();
+    let state = *events.borrow();
+    if !teacher_keys::Shortcut::greeting(ticket) || state.level == 0 || state.manual
+        || state.paused || state.brief || !teacher_keys::stop_ready() { return; }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        perform(&app, &core, &link, &events, state, Action::Wave).await;
+    });
 }
 
 fn interval(level: u8, jitter: u8) -> Duration {
@@ -433,11 +475,11 @@ async fn run(
             }
             let (first, back) = choice.actions();
             earliest = Instant::now() + Duration::from_secs(4);
-            if !perform(app, &core, &link, &events, first).await {
+            if !perform(app, &core, &link, &events, state, first).await {
                 break;
             }
             if let Some(back) = back {
-                if !return_due(&events).await || !perform(app, &core, &link, &events, back).await {
+                if !return_due(&events, state).await || !perform(app, &core, &link, &events, state, back).await {
                     break;
                 }
             }
@@ -454,14 +496,18 @@ fn allowed(
     core: &Control,
     link: &BumiLink,
     events: &watch::Receiver<Run>,
+    start: Run,
+    paired: bool,
 ) -> bool {
     #[cfg(windows)]
-    if !crate::remote_voice::teacher_keys::stop_ready() {
+    if !crate::remote_voice::teacher_keys::stop_ready()
+        || crate::remote_voice::teacher_keys::menu_open()
+        || start.manual_revision != crate::remote_voice::teacher_keys::manual_revision() {
         return false;
     }
     link.is_live()
         && matches!(active_bumi_connection(), Some(BumiConnection::Bluetooth(current)) if current.id == link.id)
-        && !events.has_changed().unwrap_or(true)
+        && (if paired { can_finish(start, *events.borrow()) } else { !events.has_changed().unwrap_or(true) })
         && super::super::membership::require(app).is_ok()
         && !classroom::active(core)
         && !super::pet_route::pending(core)
@@ -473,10 +519,19 @@ async fn perform(
     core: &Control,
     link: &BumiLink,
     events: &watch::Receiver<Run>,
+    start: Run,
     action: Action,
 ) -> bool {
-    let Ok(mut bluetooth) = core.bluetooth.try_lock() else {
-        return false;
+    let paired = !matches!(action, Action::Wave);
+    let mut bluetooth = if paired {
+        // A short battery/status read between the two halves must not
+        // silently discard the return. Revalidate ownership after waiting.
+        let Ok(lock) = tokio::time::timeout(Duration::from_millis(300), core.bluetooth.lock()).await
+            else { return false };
+        lock
+    } else {
+        let Ok(lock) = core.bluetooth.try_lock() else { return false };
+        lock
     };
     let s = bluetooth.snapshot();
     if !bluetooth.owned_by(&link.window)
@@ -485,12 +540,12 @@ async fn perform(
         || s.locomotion_mode.is_none()
         || s.moving
         || s.teach_recording
-        || !allowed(app, core, link, events)
+        || !allowed(app, core, link, events, start, paired)
     {
         return false;
     }
     let verify = || {
-        allowed(app, core, link, events)
+        allowed(app, core, link, events, start, paired)
             .then_some(())
             .ok_or_else(|| "对话动作已取消。".to_string())
     };
@@ -513,6 +568,11 @@ async fn perform(
         // A firmware gesture invalidates the previous gait, even on uncertain writes.
         if result.is_ok() || bluetooth.snapshot().gait_confirmed != Some(true) {
             report(app, link, "wave");
+            #[cfg(windows)]
+            if result.is_ok() {
+                let revision = crate::remote_voice::teacher_keys::stop_revision();
+                super::teacher::refresh_after_gesture(app, link, revision, bluetooth.mark_gesture(), 450);
+            }
         }
         return false;
     }
@@ -520,7 +580,7 @@ async fn perform(
     let guard = async {
         loop {
             tokio::select! {
-                _ = cancel.changed() => break,
+                result = cancel.changed() => if result.is_err() || verify().is_err() { break; },
                 _ = sleep(Duration::from_millis(35)) => if verify().is_err() { break; }
             }
         }

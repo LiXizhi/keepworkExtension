@@ -12,73 +12,183 @@ pub(super) fn command_controller() -> PetController {
 }
 
 #[test]
-fn virtual_classroom_restores_follow_for_legacy_bumi_preferences() {
+fn saved_bumi_profiles_follow_the_account_pet_without_losing_layout() {
     let profile = command_controller().prefs_path;
-    atomic_json_write(
-        &profile,
-        &json!({ "appearance": "bumi", "scale": 1.5, "left": 60, "top": 80 }),
-    )
-    .unwrap();
-
-    let pet = PetController::new(profile.clone());
-    let original = pet.snapshot();
-    assert_eq!(original["preferences"]["appearance"], "follow");
-    assert_eq!(original["preferences"]["scale"], 1.5);
-    assert_eq!(original["petLeft"], 60);
-    assert_eq!(original["petTop"], 80);
-    assert!(pet.start_bumi_simulator(1));
-    assert_eq!(pet.snapshot()["preferences"]["appearance"], "bumi");
-    assert!(pet.stop_bumi_simulator(Some(1)));
-    assert_eq!(pet.snapshot()["preferences"], original["preferences"]);
-
-    pet.set_appearance("bumi");
-    let reloaded = PetController::new(profile.clone());
-    assert_eq!(reloaded.displayed_appearance(), "bumi");
-    let saved: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
-    assert_eq!(saved["persistentBumi"], true);
+    for legacy in [None, Some(false), Some(true)] {
+        let mut prefs = json!({ "appearance": "bumi", "scale": 1.5, "left": 60, "top": 80 });
+        if let Some(value) = legacy {
+            prefs["persistentBumi"] = json!(value);
+        }
+        atomic_json_write(&profile, &prefs).unwrap();
+        let pet = PetController::new(profile.clone());
+        let snap = pet.update_raw_state(json!({"pet": {"name": "小绿"}}));
+        assert_eq!(snap["preferences"]["appearance"], "follow");
+        assert_eq!(snap["pet"]["name"], "小绿");
+        assert_eq!(snap["preferences"]["scale"], 1.5);
+        assert_eq!(snap["petLeft"], 60);
+        assert_eq!(snap["petTop"], 80);
+        pet.set_scale(2.0);
+        let saved: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+        assert_eq!(saved["appearance"], "follow");
+        assert!(saved.get("persistentBumi").is_none());
+    }
     fs::remove_file(profile).unwrap();
 }
 
 #[test]
-fn virtual_classroom_temporarily_displays_bumi() {
+fn simulator_and_old_menu_events_cannot_force_bumi() {
     let pet = command_controller();
-    for appearance in ["follow", "dragon", "bumi"] {
-        let original = pet.set_appearance(appearance);
+    pet.set_appearance("dragon");
+    let saved = fs::read(&pet.prefs_path).unwrap();
+    pet.start_bumi_simulator(1);
+    assert_eq!(pet.displayed_appearance(), "dragon");
+    pet.start_bumi_simulator(2);
+    pet.stop_bumi_simulator(1);
+    assert!(pet.owns_bumi_simulator(2));
+    assert_eq!(pet.set_appearance("bumi")["preferences"]["appearance"], "dragon");
+    pet.stop_bumi_simulator(2);
+    assert!(!pet.owns_bumi_simulator(2));
+    assert_eq!(pet.snapshot()["petPixels"], 112);
+    assert_eq!(fs::read(&pet.prefs_path).unwrap(), saved);
+    fs::remove_file(&pet.prefs_path).unwrap();
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn physical_bumi() -> (
+    tokio::sync::watch::Sender<()>,
+    tokio::sync::watch::Sender<()>,
+    crate::remote_voice::buttons::directions::BumiLink,
+) {
+    use std::sync::Arc;
+    use tokio::sync::watch;
+    let (window, owner) = watch::channel(());
+    let (disconnect, disconnected) = watch::channel(());
+    let link = crate::remote_voice::buttons::directions::BumiLink {
+        id: Uuid::new_v4().to_string(),
+        device_name: "Bumi".into(),
+        window: owner,
+        disconnected,
+        lost: Arc::new(AtomicBool::new(false)),
+        teach_actions: watch::channel(Arc::from([])).1,
+    };
+    (window, disconnect, link)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn only_a_live_robot_overrides_the_saved_pet_and_latest_account_artwork() {
+    let pet = command_controller();
+    for appearance in ["dragon", "follow"] {
+        pet.set_appearance(appearance);
         let saved = fs::read(&pet.prefs_path).unwrap();
-
-        assert!(pet.start_bumi_simulator(1));
-        assert_eq!(pet.displayed_appearance(), "bumi");
-        assert_eq!(pet.snapshot()["preferences"]["appearance"], "bumi");
-        assert_eq!(pet.snapshot()["petPixels"], 224);
-        assert_eq!(pet.preferences().appearance, appearance);
+        let (_window, disconnect, link) = physical_bumi();
+        pet.attach_bumi(&link);
+        let snap = pet.update_raw_state(json!({"pet": {"name": "小绿"}}));
+        assert_eq!(snap["preferences"]["appearance"], "bumi");
+        assert_eq!(snap["petPixels"], 224);
         assert_eq!(fs::read(&pet.prefs_path).unwrap(), saved);
-        assert_eq!(
-            PetController::new(pet.prefs_path.clone()).displayed_appearance(),
-            appearance
-        );
-
-        assert!(!pet.start_bumi_simulator(2));
-        assert!(!pet.stop_bumi_simulator(Some(1)));
-        assert_eq!(pet.displayed_appearance(), "bumi");
-        assert!(pet.stop_bumi_simulator(Some(2)));
+        assert_eq!(PetController::new(pet.prefs_path.clone()).displayed_appearance(), appearance);
+        pet.start_bumi_simulator(1);
+        disconnect.send(()).unwrap();
         assert_eq!(pet.displayed_appearance(), appearance);
-        assert_eq!(pet.snapshot()["petPixels"], original["petPixels"]);
+        assert_eq!(pet.snapshot()["pet"]["name"], "小绿");
+        assert_eq!(pet.snapshot()["petPixels"], 112);
+        assert!(pet.wait_for_bumi_disconnect(&link).await);
+        pet.stop_bumi_simulator(1);
         assert_eq!(fs::read(&pet.prefs_path).unwrap(), saved);
     }
-
-    assert!(pet.start_bumi_simulator(3));
-    assert_eq!(
-        pet.set_appearance("dragon")["preferences"]["appearance"],
-        "bumi"
-    );
-    assert_eq!(pet.set_scale(0.5)["petPixels"], 112);
-    assert!(pet.stop_bumi_simulator(None));
-    assert_eq!(pet.snapshot()["preferences"]["appearance"], "dragon");
-    assert_eq!(pet.snapshot()["petPixels"], 56);
-    let reloaded = PetController::new(pet.prefs_path.clone());
-    assert_eq!(reloaded.displayed_appearance(), "dragon");
-    assert_eq!(reloaded.preferences().scale, 0.5);
     fs::remove_file(&pet.prefs_path).unwrap();
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn link_loss_owner_close_and_stale_cleanup_preserve_new_choices() {
+    let pet = command_controller();
+    let (_window, _disconnect, first) = physical_bumi();
+    pet.attach_bumi(&first);
+    assert_eq!(pet.set_appearance("dragon")["preferences"]["appearance"], "bumi");
+    first.lost.store(true, Ordering::Release);
+    assert_eq!(pet.displayed_appearance(), "dragon");
+    let (owner, _second_disconnect, second) = physical_bumi();
+    pet.attach_bumi(&second);
+    assert!(!pet.wait_for_bumi_disconnect(&first).await);
+    assert_eq!(pet.displayed_appearance(), "bumi");
+    drop(owner);
+    assert_eq!(pet.displayed_appearance(), "dragon");
+    assert!(pet.wait_for_bumi_disconnect(&second).await);
+    assert_eq!(PetController::new(pet.prefs_path.clone()).displayed_appearance(), "dragon");
+    fs::remove_file(&pet.prefs_path).unwrap();
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn active_pet_watcher_restores_without_another_chat_event() {
+    let pet = command_controller();
+    for cause in ["disconnect", "transport failure", "window close"] {
+        let (window, disconnect, link) = physical_bumi();
+        pet.attach_bumi(&link);
+        let epoch = pet.hit_regions_epoch();
+        let mut watcher = std::pin::pin!(pet.wait_for_bumi_disconnect(&link));
+        assert!(futures_util::poll!(&mut watcher).is_pending());
+        match cause {
+            "disconnect" => disconnect.send(()).unwrap(),
+            "transport failure" => link.lost.store(true, Ordering::Release),
+            _ => drop(window),
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(2), watcher).await.unwrap());
+        assert_ne!(pet.hit_regions_epoch(), epoch);
+        assert_eq!(pet.displayed_appearance(), "follow");
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn native_size_choices_scale_from_the_current_appearance_base() {
+    use crate::pet_menu::{action, Action};
+
+    let path = std::env::temp_dir().join(format!("pet-size-{}.json", uuid::Uuid::new_v4()));
+    let pet = PetController::new(path.clone());
+    let area = WorkArea {
+        width: 1920,
+        height: 1440,
+        ..Default::default()
+    };
+    pet.set_work_area(area);
+    assert_eq!(pet.snapshot()["petPixels"], 112);
+    let (_window, _disconnect, link) = physical_bumi();
+    pet.attach_bumi(&link);
+    assert_eq!(pet.snapshot()["petPixels"], 224);
+    for (index, pixels) in [112, 224, 336, 448, 672, 896].into_iter().enumerate() {
+        let Some(Action::Scale(scale)) = action(&format!("pet-menu:scale:{index}")) else {
+            panic!("missing size menu item {index}");
+        };
+        let snapshot = pet.set_scale(scale);
+        assert_eq!(snapshot["petPixels"], pixels);
+        let x = snapshot["petLeft"].as_i64().unwrap() as i32 + pixels - 1;
+        let y = snapshot["petTop"].as_i64().unwrap() as i32 + pixels - 1;
+        assert!(pet.pointer_interactive(Some((x, y)), false));
+        assert!(!pet.pointer_interactive(Some((x + 1, y)), false));
+    }
+    let origin = pet.preferences();
+    pet.begin_global_drag(origin.left.unwrap() + 16, origin.top.unwrap() + 16);
+    pet.drag_global(area.width - 1, area.height - 1, &[area]);
+    pet.end_drag();
+    let dragged = pet.preferences();
+    assert_eq!(dragged.left, Some(area.width - 896 - 8));
+    assert_eq!(dragged.top, Some(area.height - 896 - 24));
+    // Small screens reserve space for the pet's chat panel at every scale.
+    pet.set_work_area(WorkArea {
+        height: 600,
+        ..area
+    });
+    assert_eq!(pet.snapshot()["petPixels"], 300);
+    assert_eq!(pet.set_scale(0.5)["petPixels"], 112);
+    let reloaded = PetController::new(path.clone());
+    assert_eq!(reloaded.snapshot()["petPixels"], 56);
+    assert_eq!(reloaded.set_appearance("follow")["petPixels"], 56);
+    assert_eq!(reloaded.set_appearance("dragon")["petPixels"], 56);
+    assert_eq!(reloaded.set_scale(1.0)["petPixels"], 112);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

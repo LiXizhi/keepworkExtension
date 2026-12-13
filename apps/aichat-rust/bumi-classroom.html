@@ -10,6 +10,10 @@
   <link rel="stylesheet" href="/src/bumi-start-camera.css">
 </head>
 <body>
+  <div id="blocks-safety-toast" role="alert" hidden>
+    <strong>⚠ 真机模式</strong>
+    必须在成人监督下操作。运行前请检查机器人周围是否空旷，确保没有人员或障碍物。
+  </div>
   <main aria-label="虚拟教室">
     <div class="classroom-workspace">
       <aside id="block-editor" aria-label="图形化编程" hidden>
@@ -49,7 +53,18 @@
         </div>
         <p id="blocks-status" role="status"></p>
       </aside>
-      <div id="simulator-stage"></div>
+      <section class="simulator-pane" aria-label="3D 仿真">
+        <div class="scene-bar">
+          <label>场景
+            <select id="scene-select" disabled>
+              <option value="classroom">教室</option>
+              <option value="sandbox">沙盒</option>
+            </select>
+          </label>
+          <button id="scene-reset" type="button" title="只将虚拟 Bumi 送回当前场景起点" disabled>↺ 机器人复位</button>
+        </div>
+        <div id="simulator-stage"></div>
+      </section>
     </div>
     <footer>
       <button type="button" id="blocks-open" aria-controls="block-editor" aria-expanded="false">图形化编程</button>

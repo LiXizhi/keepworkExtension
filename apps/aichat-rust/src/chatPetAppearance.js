@@ -110,7 +110,7 @@ export function setChatPetAppearance(appearance, sheetUrl, stillUrl) {
     document.removeEventListener("aichat:pet-updated", updateBumiTitle);
     if (buddy?.title === "Bumi 机器人") buddy.title = originalTitle;
     buddy = undefined;
-    return appearance === "follow";
+    return;
   }
   if (bumiStyle || !document.documentElement) return;
   const sprites = "#petBuddy .pet-buddy-art, #chatEmptyPetSprite";

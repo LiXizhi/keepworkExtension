@@ -1,6 +1,6 @@
-//! Windows classroom ownership. An interaction survives a quiet classroom,
-//! loss of WebView focus and the end of playback. TV explicitly releases it.
-use super::buttons::directions::{self, BumiLink};
+//! A visible, connected Bumi owns the five controls independently of chat.
+//! Ownership suppresses forwarding even when motion itself is unavailable.
+use super::buttons::{directions::{self, BumiLink}, TeachAction};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::SeqCst},
@@ -11,9 +11,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 const ACTIVE: u8 = 1;
 const PET_EDIT: u8 = 2;
 const MAIN_EDIT: u8 = 4;
-const CONSOLE: u8 = 8;
 const BLOCKED: u8 = 16;
 const GUARD_OFF: u8 = 32;
+const ROBOT_VISIBLE: u8 = 64;
 static FLAGS: AtomicU8 = AtomicU8::new(GUARD_OFF);
 static STOP: AtomicU64 = AtomicU64::new(0);
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
@@ -22,30 +22,122 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 struct EnterPress {
     held: AtomicU8,
     last_make: AtomicU64,
+    last_break: AtomicU64,
 }
 static ENTER: EnterPress = EnterPress {
     held: AtomicU8::new(0),
     last_make: AtomicU64::new(0),
+    last_break: AtomicU64::new(0),
 };
-static MENU: Mutex<(Option<usize>, Vec<String>)> = Mutex::new((None, vec![]));
+static MENU: Mutex<(Option<usize>, Vec<TeachAction>)> = Mutex::new((None, vec![]));
+pub(crate) static MENU_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static NEXT_CHOICE: AtomicU64 = AtomicU64::new(1);
+static CHOICE: Mutex<Option<Shortcut>> = Mutex::new(None);
+static GREETING: Mutex<Option<Shortcut>> = Mutex::new(None);
+static MANUAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn manual_revision() -> u64 { MANUAL.load(SeqCst) }
+
+pub(crate) fn manual_input() {
+    MANUAL.fetch_add(1, SeqCst);
+    MENU_CHANGED.notify_one();
+}
+
+// Resolve the displayed row on the physical make, before the library
+// can change. Only this fixed list of commands can leave the menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MenuAction {
+    Lesson(usize),
+    Wave,
+    Handshake,
+    Cheer,
+    Teach(TeachAction),
+    Dance,
+}
+
+impl MenuAction {
+    fn at(index: usize, robot: bool, library: &[TeachAction]) -> Option<Self> {
+        Some(match index {
+            0 | 1 => Self::Lesson(index),
+            _ if !robot => return None,
+            2 => Self::Wave,
+            3 => Self::Handshake,
+            4 => Self::Cheer,
+            i if i == 5 + library.len() => Self::Dance,
+            i => Self::Teach(library.get(i.checked_sub(5)?)?.clone()),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Shortcut {
+    pub action: MenuAction,
+    pub ticket: u64,
+    tap: MenuTap,
+    manual: u64,
+}
+
+impl Shortcut {
+    pub(crate) fn take() -> Option<Self> {
+        let choice = CHOICE.lock().unwrap().take()?;
+        if !choice.tap.still_current() || !choice.current() { return None; }
+        if choice.action == MenuAction::Lesson(0) && choice.tap.robot {
+            *GREETING.lock().unwrap() = Some(choice.clone());
+        }
+        Some(choice)
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.tap.revision == stop_revision() && self.tap.robot == connected()
+            && self.manual == manual_revision() && !menu_open()
+            && FLAGS.load(SeqCst) & (ROBOT_VISIBLE | BLOCKED) == ROBOT_VISIBLE
+    }
+    pub(crate) fn greeting(ticket: u64) -> bool {
+        let mut slot = GREETING.lock().unwrap();
+        if slot.as_ref().map(|s| s.ticket) != Some(ticket) { return false; }
+        let choice = slot.take().unwrap();
+        choice.current() && choice.tap.started.elapsed() < std::time::Duration::from_secs(4)
+    }
+}
+
+pub(crate) fn choose_shortcut() {
+    let mut menu = MENU.lock().unwrap();
+    let Some(action) = menu.0.and_then(|i| MenuAction::at(i, connected(), &menu.1)) else { return };
+    *CHOICE.lock().unwrap() = Some(Shortcut {
+        action, ticket: NEXT_CHOICE.fetch_add(1, SeqCst),
+        tap: MenuTap::new(), manual: manual_revision(),
+    });
+    *menu = (None, vec![]);
+    MENU_OPEN.store(false, SeqCst);
+    MENU_CHANGED.notify_one();
+}
+
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static CONNECTION: Mutex<()> = Mutex::new(());
 static DIRECTION: AtomicU8 = AtomicU8::new(0);
 static ROBOT: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
+static GAIT: Mutex<(Option<i8>, bool)> = Mutex::new((None, false));
 static STOP_LISTENER: AtomicBool = AtomicBool::new(false);
 
 fn interactive(flags: u8) -> bool {
     flags & (ACTIVE | PET_EDIT | MAIN_EDIT | BLOCKED) == ACTIVE
 }
-fn can_route(flags: u8) -> bool {
-    flags & CONSOLE != 0 || (interactive(flags) && flags & GUARD_OFF == 0)
+fn owns_controls(connected: bool, flags: u8) -> bool {
+    connected && flags & ROBOT_VISIBLE != 0
+}
+pub(crate) fn connected() -> bool {
+    ROBOT.load(SeqCst)
+}
+pub(crate) fn owns_robot_keys() -> bool {
+    owns_controls(connected(), FLAGS.load(SeqCst))
 }
 pub(crate) fn is_active() -> bool {
     FLAGS.load(SeqCst) & ACTIVE != 0
 }
 pub(crate) fn drive_allowed() -> bool {
-    can_route(FLAGS.load(SeqCst)) && STOP_LISTENER.load(SeqCst)
+    let flags = FLAGS.load(SeqCst);
+    owns_controls(connected(), flags) && flags & BLOCKED == 0
+        && STOP_LISTENER.load(SeqCst) && !menu_open()
 }
 pub(crate) fn capture_keys() -> bool {
     interactive(FLAGS.load(SeqCst))
@@ -53,12 +145,77 @@ pub(crate) fn capture_keys() -> bool {
 pub(crate) fn menu_open() -> bool {
     MENU_OPEN.load(SeqCst)
 }
-pub(crate) fn menu(index: Option<usize>, names: Vec<String>) {
+pub(crate) fn menu(index: Option<usize>, actions: Vec<TeachAction>) {
     let mut menu = MENU.lock().unwrap();
-    let index = index.filter(|_| drive_allowed());
+    let index = index.filter(|_| FLAGS.load(SeqCst) & (ROBOT_VISIBLE | BLOCKED) == ROBOT_VISIBLE);
     MENU_OPEN.store(index.is_some(), SeqCst);
-    *menu = (index, names);
+    *menu = (index, actions);
+    MENU_CHANGED.notify_one();
 }
+// The menu is a pet UI operation. It must work before a gait or an RC003
+// motion capture exists. A reconnect, hide or newer stop invalidates a reveal.
+#[derive(Clone, Copy)]
+pub(crate) struct MenuTap {
+    robot: bool,
+    revision: u64,
+    started: std::time::Instant,
+}
+static REVEAL: Mutex<Option<MenuTap>> = Mutex::new(None);
+
+impl MenuTap {
+    fn new() -> Self {
+        Self { robot: connected(), revision: stop_revision(), started: std::time::Instant::now() }
+    }
+    pub(crate) fn take_reveal() -> Option<Self> {
+        REVEAL.lock().unwrap().take()
+    }
+    pub(crate) fn still_current(&self) -> bool {
+        self.valid(connected(), stop_revision())
+    }
+    fn valid(&self, live: bool, revision: u64) -> bool {
+        live == self.robot && self.revision == revision && self.started.elapsed() < std::time::Duration::from_secs(1)
+    }
+    pub(crate) fn dispatch(self) {
+        let link = directions::live_bumi_link();
+        if !self.still_current() || self.robot != link.is_some() { return; }
+        let library = link.map(|l| l.teach_actions.borrow().to_vec()).unwrap_or_default();
+        menu(Some(0), library);
+    }
+}
+
+pub(crate) fn toggle_menu() {
+    *CHOICE.lock().unwrap() = None;
+    *GREETING.lock().unwrap() = None;
+    if menu_open() {
+        menu(None, vec![]);
+        return;
+    }
+    if FLAGS.load(SeqCst) & BLOCKED != 0 || (connected() && !request_stop()) { return; }
+    let tap = MenuTap::new();
+    if FLAGS.load(SeqCst) & ROBOT_VISIBLE != 0 {
+        tap.dispatch();
+    } else {
+        *REVEAL.lock().unwrap() = Some(tap);
+        MENU_CHANGED.notify_one();
+    }
+}
+
+pub(crate) fn navigate_menu(direction: &str) {
+    let mut menu = MENU.lock().unwrap();
+    if let Some(index) = menu.0 {
+        let count = if connected() { 6 + menu.1.len() } else { 2 };
+        menu.0 = Some(menu_selection(index, count, direction));
+        MENU_CHANGED.notify_one();
+    }
+}
+fn menu_selection(index: usize, count: usize, direction: &str) -> usize {
+    match direction {
+        "up" => index.saturating_sub(1),
+        "down" => (index + 1).min(count.saturating_sub(1)),
+        _ => index,
+    }
+}
+
 pub(crate) fn direction(key: Option<&str>) {
     DIRECTION.store(
         match key {
@@ -73,6 +230,7 @@ pub(crate) fn direction(key: Option<&str>) {
 }
 pub(crate) fn snapshot() -> Value {
     let robot = ROBOT.load(SeqCst);
+    let (status, gait_confirmed) = *GAIT.lock().unwrap();
     let menu = MENU.lock().unwrap();
     let warning = robot
         && (!STOP_LISTENER.load(SeqCst)
@@ -86,7 +244,8 @@ pub(crate) fn snapshot() -> Value {
     };
     let flags = FLAGS.load(SeqCst);
     json!({"active":is_active(),"capturing":interactive(flags) && flags & GUARD_OFF == 0,"robot":robot,"canDrive":can_drive,"warning":warning,
-        "direction":arrow,"menuIndex":menu.0,"teachActions":menu.1})
+        "robotStatus":status,"gaitConfirmed":gait_confirmed,
+        "direction":arrow,"quickMenu":true,"menuIndex":menu.0,"teachActions":menu.1.iter().map(|a| &a.name).collect::<Vec<_>>()})
 }
 pub(crate) fn stop_revision() -> u64 {
     STOP.load(SeqCst)
@@ -112,6 +271,10 @@ pub(crate) fn take_stop_receiver() -> Option<UnboundedReceiver<(BumiLink, u64)>>
 }
 
 pub(crate) fn request_stop() -> bool {
+    queue_stop().is_some()
+}
+
+fn queue_stop() -> Option<u64> {
     if let Some(link) = directions::live_bumi_link() {
         let revision = STOP.fetch_add(1, SeqCst) + 1;
         if STOPS
@@ -120,9 +283,12 @@ pub(crate) fn request_stop() -> bool {
         {
             stop_completed(revision, false);
         }
-        true
+        menu(None, vec![]);
+        direction(None);
+        directions::clear_teacher_controls();
+        Some(revision)
     } else {
-        false
+        None
     }
 }
 pub(crate) fn link_changed(link: &BumiLink) {
@@ -131,27 +297,36 @@ pub(crate) fn link_changed(link: &BumiLink) {
         return;
     }
     READY.store(false, SeqCst);
+    *GAIT.lock().unwrap() = (None, false);
+    menu(None, vec![]);
     ROBOT.store(true, SeqCst);
     let revision = STOP.fetch_add(1, SeqCst) + 1;
     COMPLETED.fetch_max(revision, SeqCst);
     ENTER.held.store(0, SeqCst);
     ENTER.last_make.store(0, SeqCst);
+    ENTER.last_break.store(0, SeqCst);
     // Keep the same native listener while either voice input or a robot needs it.
     STOP_LISTENER.store(super::native_input::robot_listener(true).is_ok(), SeqCst);
 }
-pub(crate) fn update_robot(connected: bool, ready: Option<bool>) {
+pub(crate) fn robot_visible(visible: bool) {
+    transition(ROBOT_VISIBLE, if visible { ROBOT_VISIBLE } else { 0 });
+}
+pub(crate) fn update_robot(connected: bool, remote: bool, gait: Option<(Option<i8>, bool)>) {
     let _guard = CONNECTION.lock().unwrap();
     if !connected && directions::live_bumi_link().is_none() && ROBOT.swap(false, SeqCst) {
         READY.store(false, SeqCst);
+        *GAIT.lock().unwrap() = (None, false);
         STOP_LISTENER.store(false, SeqCst);
         let _ = super::native_input::robot_listener(false);
         direction(None);
         MENU_OPEN.store(false, SeqCst);
         *MENU.lock().unwrap() = (None, vec![]);
     }
-    if let Some(ready) = ready {
-        READY.store(connected && ready, SeqCst);
+    let mut state = GAIT.lock().unwrap();
+    if let Some(gait) = gait {
+        *state = gait;
     }
+    READY.store(connected && remote && state.1, SeqCst);
 }
 fn transition(mask: u8, value: u8) {
     let previous = if value == 0 {
@@ -160,13 +335,13 @@ fn transition(mask: u8, value: u8) {
         FLAGS.fetch_or(value, SeqCst)
     };
     let next = (previous & !mask) | value;
-    if (can_route(previous) && !can_route(next)) || previous & ACTIVE != 0 && next & ACTIVE == 0 {
+    if previous & ROBOT_VISIBLE != 0 && (next & ROBOT_VISIBLE == 0
+        || (previous & BLOCKED == 0 && next & BLOCKED != 0)) {
         direction(None);
         MENU_OPEN.store(false, SeqCst);
         *MENU.lock().unwrap() = (None, vec![]);
         if ROBOT.load(SeqCst) {
             request_stop();
-            directions::clear_teacher_controls();
         }
     }
 }
@@ -188,30 +363,49 @@ pub(crate) fn blocked(blocked: bool) {
 pub(crate) fn guard_changed(enabled: bool) {
     transition(GUARD_OFF, if enabled { 0 } else { GUARD_OFF });
 }
-pub(crate) fn console(active: bool) {
-    transition(CONSOLE, if active { CONSOLE } else { 0 });
-}
 
-// Hook and Raw Input both see the same physical make. Distinguish the extended
-// keypad key and let only the first observer enqueue a STOP. Never consume Enter here.
+// Outside the menu, OK stops first and toggles only the current narration. The hook
+// alone commits a row. Still account for both reports of the same press,
+// including a late Raw Input make after the hook has closed the menu.
 pub(crate) fn enter(stamp: u32, extended: bool, release: bool, raw: bool) {
-    if ROBOT.load(SeqCst) && ENTER.first_make(stamp, extended, release, raw) {
-        request_stop();
+    if ENTER.stop_edge(stamp, extended, release, raw, menu_open()) && owns_robot_keys() {
+        if let Some(revision) = queue_stop() {
+            super::reply_keys_windows::robot_ok(revision);
+        }
     }
 }
 impl EnterPress {
+    fn stop_edge(&self, stamp: u32, extended: bool, release: bool, raw: bool, menu: bool) -> bool {
+        self.first_make(stamp, extended, release, raw) && !menu
+    }
+
     fn first_make(&self, stamp: u32, extended: bool, release: bool, raw: bool) -> bool {
         let bit = if extended { 2 } else { 1 };
+        let identity = ((u64::from(stamp) + 1) << 1) | u64::from(extended);
         if release {
             if !raw {
+                self.last_break.store(identity, SeqCst);
                 self.held.fetch_and(!bit, SeqCst);
             }
             return false;
         }
-        let identity = ((u64::from(stamp) + 1) << 1) | u64::from(extended);
+        if raw {
+            if self.held.load(SeqCst) & bit != 0 { return false; }
+            // A delayed Raw Input make can arrive after hook key-up, when the
+            // menu is already closed. Only deduplicate inside the observed
+            // press. A new stop immediately after release must still win.
+            let down = self.last_make.load(SeqCst);
+            let up = self.last_break.load(SeqCst);
+            if down != 0 && up != 0 && (down ^ identity) & 1 == 0 && (up ^ identity) & 1 == 0 {
+                let start = ((down >> 1) - 1) as u32;
+                let end = ((up >> 1) - 1) as u32;
+                if stamp.wrapping_sub(start) <= end.wrapping_sub(start) { return false; }
+            }
+        }
         if !raw && self.held.fetch_or(bit, SeqCst) & bit != 0 {
             return false;
         }
+        self.last_break.store(0, SeqCst);
         self.last_make.swap(identity, SeqCst) != identity
     }
 }
@@ -232,14 +426,76 @@ mod tests {
         }
     }
     #[test]
-    fn only_explicit_interaction_or_manual_console_allows_movement() {
-        assert!(!can_route(0));
-        assert!(can_route(ACTIVE));
-        for editing in [PET_EDIT, MAIN_EDIT, BLOCKED, GUARD_OFF] {
-            assert!(!can_route(ACTIVE | editing));
+    fn robot_arrows_follow_visibility_independently_of_conversation_focus() {
+        for flags in 0..=u8::MAX {
+            assert!(!owns_controls(false, flags));
+            assert_eq!(owns_controls(true, flags), flags & ROBOT_VISIBLE != 0);
         }
-        assert!(can_route(CONSOLE));
-        assert!(!interactive(CONSOLE));
+        assert!(!interactive(ACTIVE | MAIN_EDIT));
+        assert!(!interactive(ROBOT_VISIBLE));
+    }
+    #[test]
+    fn hidden_menu_needs_no_motion_capture_but_cannot_survive_stop_or_disconnect() {
+        let tap = MenuTap { robot: true, revision: 5, started: std::time::Instant::now() };
+        assert!(tap.valid(true, 5));
+        assert!(!tap.valid(false, 5));
+        assert!(!tap.valid(true, 6));
+        let offline = MenuTap { robot: false, ..tap };
+        assert!(offline.valid(false, 5));
+        assert!(!offline.valid(true, 5));
+        assert_eq!(menu_selection(0, 2, "up"), 0);
+        assert_eq!(menu_selection(0, 2, "down"), 1);
+        assert_eq!(menu_selection(1, 2, "down"), 1);
+        assert_eq!(menu_selection(1, 6, "down"), 2);
+        assert_eq!(menu_selection(5, 6, "down"), 5);
+        assert_eq!(menu_selection(5, 8, "down"), 6);
+        assert_eq!(menu_selection(7, 8, "down"), 7);
+    }
+
+    #[test]
+    fn ok_confirms_menu_without_a_late_stop_and_the_next_ok_stops() {
+        for raw_first in [false, true] {
+            let press = EnterPress::default();
+            assert!(!press.stop_edge(10, false, false, raw_first, true));
+            assert!(!press.stop_edge(10, false, false, !raw_first, raw_first));
+            assert!(!press.stop_edge(11, false, false, true, false));
+            assert!(!press.stop_edge(11, false, false, false, false));
+            assert!(!press.stop_edge(12, false, true, false, false));
+            assert!(press.stop_edge(13, false, false, false, false));
+        }
+    }
+
+    #[test]
+    fn late_raw_menu_confirmation_does_not_stop_the_selected_gesture() {
+        for start in [100_u32, u32::MAX - 8] {
+            let press = EnterPress::default();
+            assert!(!press.stop_edge(start, false, false, false, true));
+            assert!(!press.stop_edge(start.wrapping_add(20), false, true, false, false));
+            assert!(!press.stop_edge(start.wrapping_add(9), false, false, true, false));
+            assert!(press.stop_edge(start.wrapping_add(21), false, false, true, false));
+            assert!(!press.stop_edge(start.wrapping_add(21), false, false, false, false));
+        }
+    }
+
+    #[test]
+    fn menu_rows_match_the_pet_and_freeze_custom_action_identity() {
+        use MenuAction::*;
+        let mut library = vec![TeachAction { id: 42, name: "示范".into(), duration: None, time: None }];
+        for robot in [false, true] {
+            assert_eq!(MenuAction::at(0, robot, &library), Some(Lesson(0)));
+            assert_eq!(MenuAction::at(1, robot, &library), Some(Lesson(1)));
+        }
+        assert_eq!(MenuAction::at(2, false, &library), None);
+        assert_eq!(MenuAction::at(2, true, &library), Some(Wave));
+        assert_eq!(MenuAction::at(3, true, &library), Some(Handshake));
+        assert_eq!(MenuAction::at(4, true, &library), Some(Cheer));
+        let chosen = MenuAction::at(5, true, &library);
+        assert_eq!(chosen, Some(Teach(library[0].clone())));
+        library[0].id = 43;
+        assert_ne!(chosen, MenuAction::at(5, true, &library));
+        assert_eq!(MenuAction::at(6, true, &library), Some(Dance));
+        assert_eq!(MenuAction::at(5, true, &[]), Some(Dance));
+        assert_eq!(MenuAction::at(7, true, &library), None);
     }
     #[test]
     fn quiet_and_blurred_do_not_release_interaction() {

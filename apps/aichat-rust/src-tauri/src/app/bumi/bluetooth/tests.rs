@@ -148,13 +148,41 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
                     .map(|&status| ("get_status", Some(status))),
             )
             .collect::<Vec<_>>();
+        let mut steps = steps;
+        let gestures = initial == [2];
+        if gestures {
+            // Console wave, then a menu wave that is cancelled before writing.
+            steps.extend([("motion", None), ("get_status", Some(2))]);
+            for code in [2, 3, 0] {
+                steps.push(("get_status", Some(2)));
+                steps.extend([("motion", None), ("move", None), ("get_status", Some(1)), ("get_status", Some(code))]);
+            }
+        }
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
+            let mut console_wave = None;
+            let mut last_status = None;
             for (command, status) in steps {
                 let frame = read_tcp_frame(&mut socket).await.unwrap();
                 let request: Value = serde_json::from_slice(&frame.payload).unwrap();
                 assert_eq!(request["cmd"], command);
+                if command == "motion" {
+                    assert_eq!(request["data"]["motion_id"], "wave_hand");
+                    if let Some(ref expected) = console_wave {
+                        assert_eq!(&request, expected);
+                        assert!(tokio::time::Instant::now().duration_since(last_status.unwrap())
+                            >= Duration::from_millis(200));
+                    } else {
+                        console_wave = Some(request.clone());
+                    }
+                }
+                if command == "move" {
+                    for axis in ["vx", "vy", "vyaw"] {
+                        assert_eq!(request["data"][axis].as_f64(), Some(0.0));
+                    }
+                }
                 if let Some(status) = status {
+                    last_status = Some(tokio::time::Instant::now());
                     let (packet, _) =
                         encode_tcp_json(&json!({"cmd": "status", "data": {"status": status}}))
                             .unwrap();
@@ -198,6 +226,7 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
             motion_owner: None,
             locomotion_mode: None,
             gait_confirmed: false,
+            pending_gesture: None,
             voice_posture_owner: None,
             teach_recording: false,
             teach_actions: watch::Sender::new(Arc::from([])),
@@ -213,6 +242,31 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
             confirmed.then_some(LocomotionMode::Walk)
         );
         assert!(!connection.moving);
+        if gestures {
+            let button: Command = serde_json::from_value(json!({"action":"wave"})).unwrap();
+            connection.send_operator_command(button, &mut lifetime, None, None, || Ok(())).await.unwrap();
+            let start = tokio::time::Instant::now();
+            let cancelled = connection.send_menu_command(Command::Wave, &mut lifetime, None, || {
+                if start.elapsed() >= Duration::from_millis(40) { Err("stop".into()) } else { Ok(()) }
+            }).await;
+            assert_eq!(cancelled, Err("stop".to_owned()));
+            for mode in [Some(LocomotionMode::Walk), Some(LocomotionMode::Run), None] {
+                connection.send_menu_command(Command::Wave, &mut lifetime, None, || Ok(())).await.unwrap();
+                connection.pending_gesture = Some(std::time::Instant::now());
+                connection.send(Command::STOP, &mut lifetime, None, None).await.unwrap();
+                // The stale pre-wave status and the zero write cannot authorize movement.
+                assert!(!connection.gait_confirmed);
+                assert_eq!(connection.locomotion_mode, None);
+                connection.send(Command::Status, &mut lifetime, None, None).await.unwrap();
+                assert_eq!(connection.status, Some(1));
+                assert!(!connection.gait_confirmed);
+                connection.send(Command::Status, &mut lifetime, None, None).await.unwrap();
+                assert_eq!(connection.gait_confirmed, mode.is_some());
+                assert_eq!(connection.locomotion_mode, mode);
+                assert!(connection.pending_gesture.is_none());
+                assert!(!connection.moving);
+            }
+        }
         let LinkTransport::Wifi { tcp } = connection.transport else {
             unreachable!()
         };

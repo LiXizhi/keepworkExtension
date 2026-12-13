@@ -457,6 +457,9 @@ fn is_pet_back_key(key: &str) -> bool {
 fn has_non_back_key_press(previous: &[String], current: &[String]) -> bool {
     current
         .iter()
+        // Keep reporting slide keys to the key guide without revealing a
+        // dismissed pet. Otherwise the next repeat becomes a robot press.
+        .filter(|key| !matches!(key.as_str(), "up" | "down" | "left" | "right"))
         .any(|key| !is_pet_back_key(key) && !previous.contains(key))
 }
 
@@ -550,10 +553,12 @@ impl RemoteVoice {
     pub(crate) fn teacher_ready(&self) -> bool {
         self.toolbar_status().state == "connected"
     }
-    pub(crate) fn toolbar_status(&self) -> ToolbarStatus {
-        let inner = self.inner.lock().unwrap();
+    pub(crate) fn toolbar_phase(&self) -> &'static str {
+        Self::connection_phase(&self.inner.lock().unwrap())
+    }
+    fn connection_phase(inner: &Inner) -> &'static str {
         let snapshot = &inner.snapshot;
-        let state = match snapshot.state.as_str() {
+        match snapshot.state.as_str() {
             // Input guards stay armed across a Windows link loss so a key can wake
             // the remote. Only a live session phase may report a connected toolbar.
             "scanning" => "searching",
@@ -563,9 +568,14 @@ impl RemoteVoice {
                 "connected"
             }
             "waiting-selection" if snapshot.running => "searching",
-            _ if Self::toolbar_has_choices(&inner) => "select",
+            _ if Self::toolbar_has_choices(inner) => "select",
             _ => "idle",
-        };
+        }
+    }
+    pub(crate) fn toolbar_status(&self) -> ToolbarStatus {
+        let inner = self.inner.lock().unwrap();
+        let snapshot = &inner.snapshot;
+        let state = Self::connection_phase(&inner);
         ToolbarStatus {
             state,
             devices: if state == "select" {

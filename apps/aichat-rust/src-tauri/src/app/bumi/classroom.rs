@@ -357,7 +357,7 @@ pub(super) async fn stop(
 // A single physical pulse can require several joystick keepalives. Use the
 // original write time for both the refresh slots and hard deadline. A slow
 // BLE acknowledgement skips missed slots; it never creates a queue of writes.
-struct PulseClock {
+pub(super) struct PulseClock {
     pulse: Pulse,
     started: watch::Sender<Option<Instant>>,
 }
@@ -394,7 +394,7 @@ impl PulseClock {
         Ok(Instant::now() < at + self.pulse.duration)
     }
 
-    async fn run(&self, frames: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    pub(super) async fn run(&self, frames: impl Future<Output = Result<(), String>>) -> Result<(), String> {
         let mut started = self.started.subscribe();
         let deadline = async {
             let at = (*started
@@ -411,6 +411,24 @@ impl PulseClock {
             result = frames => { result?; deadline.await }
             result = &mut deadline => { result?; Err("移动写入超时，已请求停止。".into()) }
         }
+    }
+
+    pub(super) fn for_program() -> Self {
+        Self::new(Pulse {
+            axis: Command::REMOTE_AXIS_MAX,
+            duration: Duration::from_millis(400),
+            repeat: true,
+        })
+    }
+
+    // Only the first frame may acquire motion ownership. Later frames refresh it.
+    pub(super) async fn next_program_frame(&self) -> Result<Option<(i8, bool)>, String> {
+        let refreshing = self.started.borrow().is_some();
+        if refreshing && !self.wait_for_refresh().await? {
+            return Ok(None);
+        }
+        self.before_write()?;
+        Ok(Some((self.pulse.axis, refreshing)))
     }
 }
 
@@ -821,6 +839,27 @@ mod tests {
         assert!(!next.has_changed().unwrap());
         sessions.end(Some("lesson-2"));
         assert!(next.has_changed().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn program_blocks_acquire_once_each_and_refresh_until_400_ms() {
+        for _ in 0..4 {
+            let clock = PulseClock::for_program();
+            let start = Instant::now();
+            let mut frames = Vec::new();
+            clock
+                .run(async {
+                    while let Some((axis, refreshing)) = clock.next_program_frame().await? {
+                        assert_eq!(axis, Command::REMOTE_AXIS_MAX);
+                        frames.push((start.elapsed().as_millis(), refreshing));
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(frames, [(0, false), (100, true), (200, true), (300, true)]);
+            assert_eq!(start.elapsed(), Duration::from_millis(400));
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,4 +1,148 @@
-use tauri::WebviewWindow;
+use super::{pet_back_context_matches, AppCore};
+use serde_json::Value;
+use std::sync::Arc;
+use tauri::{Manager, WebviewWindow};
+#[cfg(windows)]
+use tauri::{AppHandle, Emitter};
+
+pub(in crate::app) fn pet_is_active(pet: &WebviewWindow) -> tauri::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn keepwork_pet_is_presented(window: *mut std::ffi::c_void) -> bool;
+        }
+        Ok(unsafe { keepwork_pet_is_presented(pet.ns_window()?) })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(pet.is_visible()? && !pet.is_minimized()?)
+    }
+}
+
+/// Collapse only the foreground conversation. The draft and pet sprite remain available.
+#[cfg(windows)]
+pub(in crate::app) fn dismiss_focused_pet_chat(app: &AppHandle) -> bool {
+    let core = app.state::<Arc<AppCore>>();
+    let Some(pet) = app.get_webview_window("pet") else { return false };
+    let Ok(hwnd) = pet.hwnd() else { return false };
+    let snapshot = core.pet.snapshot();
+    if snapshot["expanded"] != true
+        || !snapshot["permission"].is_null()
+        || !snapshot["exitPrompt"].is_null()
+        || !snapshot["phoneState"].is_null()
+        || !snapshot["remoteDialogue"].is_null()
+        || core.remote_voice.dialogue.active()
+        || !crate::app::remote_voice_host::window_owns_keyboard(hwnd.0)
+    {
+        return false;
+    }
+    let collapsed = core.pet.set_expanded(false);
+    let _ = app.emit("aichat-desktop:pet-state", &collapsed);
+    crate::app::pet_focus_windows::return_focus(hwnd.0);
+    true
+}
+
+pub(super) fn owns_input(window: &WebviewWindow) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        crate::remote_voice::teacher_keys::is_active()
+            || window.hwnd().is_ok_and(|hwnd| unsafe { GetForegroundWindow() == hwnd.0 })
+    }
+    #[cfg(not(windows))]
+    window.is_focused().unwrap_or(false)
+}
+
+fn can_release(snapshot: &Value, context: &Value, after_reply: bool) -> bool {
+    pet_back_context_matches(snapshot, context)
+        && snapshot["expanded"] == false
+        && snapshot["phoneState"].is_null()
+        && snapshot["remoteDialogue"].is_null()
+        && (!after_reply || (snapshot["voice"]["active"] != true
+            && snapshot["dictating"] != true
+            && !matches!(snapshot["petSpeech"]["state"].as_str(), Some("waiting" | "speaking" | "paused"))))
+}
+
+/// Check again on the UI thread. A new editor, call or prompt can supersede a
+/// playback completion while the renderer's IPC is queued.
+pub(super) fn release_focus(window: &WebviewWindow, context: &Value, after_reply: bool) {
+    let core = window.state::<Arc<AppCore>>();
+    if !can_release(&core.pet.snapshot(), context, after_reply)
+        || core.remote_voice.dialogue.active()
+        || core.pet_menu.is_showing()
+        || !pet_is_active(window).unwrap_or(false)
+    {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use crate::remote_voice::teacher_keys as keys;
+        if after_reply && keys::menu_open() {
+            return;
+        }
+        if keys::is_active() {
+            keys::dismiss();
+            super::broadcast_pet_state(window.app_handle(), &core);
+        }
+        if let Ok(hwnd) = window.hwnd() {
+            crate::app::pet_focus_windows::return_focus(hwnd.0);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(native) = window.ns_window() {
+        extern "C" {
+            fn keepwork_pet_release_focus(window: *mut std::ffi::c_void);
+        }
+        unsafe { keepwork_pet_release_focus(native) };
+    }
+}
+
+pub(super) async fn request_release(
+    window: WebviewWindow,
+    context: Value,
+    after_reply: bool,
+) -> Result<(), String> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    let app = window.app_handle().clone();
+    crate::app::main_window::run_on_window_thread(&app, move || {
+        release_focus(&window, &context, after_reply);
+        let _ = done.send(());
+    })
+    .map_err(|error| error.to_string())?;
+    result.await.map_err(|_| "桌宠窗口已关闭".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn delayed_playback_cannot_release_a_new_editor_prompt_or_call() {
+        let context = json!("lesson");
+        let mut snapshot = json!({"context": context, "expanded": false, "petSpeech":{"state":"ended"}});
+        assert!(can_release(&snapshot, &context, true));
+        assert!(!can_release(&snapshot, &json!("other"), true));
+        for (key, value) in [
+            ("expanded", json!(true)),
+            ("permission", json!({})),
+            ("exitPrompt", json!({})),
+            ("phoneState", json!("active")),
+            ("remoteDialogue", json!({})),
+            ("dictating", json!(true)),
+            ("voice", json!({"active": true})),
+        ] {
+            let mut next = snapshot.clone();
+            next[key] = value;
+            assert!(!can_release(&next, &context, true), "{key}");
+        }
+        for state in ["waiting", "speaking", "paused"] {
+            snapshot["petSpeech"]["state"] = json!(state);
+            assert!(!can_release(&snapshot, &context, true));
+            assert!(can_release(&snapshot, &context, false));
+        }
+    }
+}
 
 // Windows visibility and hit testing share one native path. Tao's style
 // updates otherwise use its cached visibility and can activate the window.

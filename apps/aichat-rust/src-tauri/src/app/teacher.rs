@@ -31,6 +31,42 @@ fn status(app: &AppHandle, core: &AppCore) -> Value {
     info
 }
 
+// Deliver a single physical selection only to the current trusted pet.
+// Pet snapshots can be replayed during reload, so they never carry a command.
+#[cfg(windows)]
+fn dispatch_shortcut(app: &AppHandle, core: &AppCore, choice: keys::Shortcut) {
+    let Some(pet) = app.get_webview_window("pet") else { return };
+    if core.membership.access().require().is_err() || core.pet_visibility.temporarily_hidden()
+        || !super::pet_host::pet_is_active(&pet).unwrap_or(false)
+        || super::sender::verify_pet_sender(&pet, core).is_err() { return; }
+    if let keys::MenuAction::Lesson(index) = choice.action {
+        let detail = json!({"context":core.pet.snapshot()["context"],
+            "index":index, "ticket":choice.ticket});
+        let _ = pet.eval(format!("window.dispatchEvent(new CustomEvent('aichat:lesson-shortcut',{{detail:{detail}}}))"));
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let feedback = |note: &str| {
+            if choice.current() && super::sender::verify_pet_sender(&pet, &app.state::<Arc<AppCore>>()).is_ok() {
+                let detail = json!({"ticket":choice.ticket,"text":note});
+                let _ = pet.eval(format!("window.dispatchEvent(new CustomEvent('aichat:menu-feedback',{{detail:{detail}}}))"));
+            }
+        };
+        feedback("正在确认小布米状态…");
+        let note = super::bumi::teacher_action(&app, &choice).await.unwrap_or_else(|error| error);
+        feedback(&note);
+    });
+}
+
+#[cfg(windows)]
+pub(super) fn accepted(app: &AppHandle, args: &Value, result: &Value) {
+    let Some(ticket) = args["lessonTicket"].as_u64() else { return };
+    if result["sentRequestId"].is_string() && args["context"] == result["context"] {
+        super::bumi::conversation_motion::lesson_greeting(app, ticket);
+    }
+}
+
 #[cfg(windows)]
 pub(super) fn install(app: &AppHandle) {
     let Some(mut receiver) = keys::take_stop_receiver() else {
@@ -46,17 +82,51 @@ pub(super) fn install(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let core = app.state::<Arc<AppCore>>();
         let mut previous = Value::Null;
+        let mut manual = keys::manual_revision();
+        let mut source = None;
         while !core.quitting.load(std::sync::atomic::Ordering::Relaxed) {
+            if manual != keys::manual_revision() {
+                manual = keys::manual_revision();
+                super::bumi::conversation_motion::manual_override(&app);
+            }
+            // Share the passive RC003 listener with dictation. A paired
+            // classroom remote works even before voice or Bumi is started.
+            if core.settings().pet_visible && core.membership.access().require().is_ok() {
+                if source.is_none() {
+                    source = crate::remote_voice::buttons::classroom_source().ok();
+                }
+            } else {
+                source = None;
+            }
+            crate::remote_voice::native_input::classroom_listener(
+                source.as_ref().is_some_and(|s| !s.status().device.is_empty()));
             let connected = directions::live_bumi_link().is_some();
-            let ready = connected && directions::owns_background_remote();
-            keys::update_robot(
-                connected,
-                if ready {
-                    super::bumi::teacher_gait_ready(&app)
-                } else {
-                    Some(false)
-                },
-            );
+            let visible = core.settings().pet_visible
+                && app.get_webview_window("pet").is_some_and(|pet|
+                    super::pet_host::pet_is_active(&pet).unwrap_or(false))
+                && !core.pet_visibility.temporarily_hidden();
+            keys::robot_visible(visible);
+            if let Some(tap) = keys::MenuTap::take_reveal() {
+                let handle = app.clone();
+                let _ = super::main_window::run_on_window_thread(&app, move || {
+                    let core = handle.state::<Arc<AppCore>>();
+                    if !tap.still_current() || !core.settings().pet_visible
+                        || core.membership.access().require().is_err() || keys::menu_open()
+                    {
+                        return;
+                    }
+                    super::pet_host::restore_pet_on_remote_key(&handle);
+                    if !core.pet_visibility.temporarily_hidden() && handle.get_webview_window("pet")
+                        .is_some_and(|pet| super::pet_host::pet_is_active(&pet).unwrap_or(false))
+                    {
+                        keys::robot_visible(true);
+                        tap.dispatch();
+                        super::pet_host::broadcast_pet_state(&handle, &core);
+                    }
+                });
+            }
+            let gait = connected.then(|| super::bumi::teacher_gait(&app)).flatten();
+            keys::update_robot(connected, connected && directions::owns_background_remote(), gait);
             let next = status(&app, &core);
             if previous != next {
                 if app
@@ -68,13 +138,16 @@ pub(super) fn install(app: &AppHandle) {
                 super::pet_host::broadcast_pet_state(&app, &core);
                 previous = next;
             }
-            tokio::time::sleep(Duration::from_millis(if connected || keys::is_active() {
-                100
-            } else {
-                500
-            }))
-            .await;
+            if let Some(choice) = keys::Shortcut::take() {
+                dispatch_shortcut(&app, &core, choice);
+            }
+            let delay = if connected || keys::is_active() { 100 } else { 500 };
+            tokio::select! {
+                _ = keys::MENU_CHANGED.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {},
+            }
         }
+        crate::remote_voice::native_input::classroom_listener(false);
     });
 }
 

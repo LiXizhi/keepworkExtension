@@ -294,10 +294,6 @@ pub(super) fn current_wifi_info() -> CurrentWifiInfo {
     }
 }
 
-pub(super) fn on_wifi_connected(app: &AppHandle) {
-    crate::app::pet_host::set_pet_appearance(app, "bumi");
-}
-
 pub(super) fn bind_udp_listener(port: u16) -> Result<UdpSocket, String> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| format!("创建 UDP 监听套接字失败（{e}）"))?;

@@ -160,15 +160,14 @@ function render(next: Snapshot, replaceConfig = false) {
   const backKey = windows ? "TV 键" : "返回键";
   text("clear-key", backKey);
   text("clear-help", keys?.ready
-    ? (windows ? "代替返回键。" : "") + backSteps
+    ? (windows ? "代替返回键。" : "") + backSteps(windows)
     : "按键未就绪，可说“清除提示词”清空输入");
   text("pairing-help", pairingHelp(windows));
   text("platform-help", windows
-    ? "遥控监听会占用 F5，可点击课件的放映按钮。勾选接管按键后，讲解结束仍可遥控小布米。用 TV 收起互动，再用方向键翻页。长按录音后直接发送仅适用于桌宠和 AIChat。"
+    ? "监听时全局拦截 F5 和菜单键（含电脑键盘），停止后恢复。放映请点课件按钮。小布米已连接时，隐藏桌宠后可用遥控器翻页。长按录音后直接发送仅限桌宠和 AIChat。"
     : "首次连接请允许蓝牙访问，并按提示授权辅助功能和输入监控。普通键盘的 F5 和方向键仍由前台应用处理。");
   text("back-help", (windows ? "Windows 无法读取小米遥控器的返回键，请用 TV 键代替。" : "Mac 请用返回键，TV 键不执行返回。") +
-    "短按可取消听写，通话时优先挂断。桌宠有草稿时先清空，已空时按一次收起。收起后 400 毫秒内连按两次" +
-    backKey + "可临时隐藏桌宠，再双按可恢复。关闭桌宠后，短按可清空当前聚焦的普通文本框。");
+    "短按可取消听写，通话时优先挂断。" + backSteps(windows) + "。关闭桌宠后，短按可清空当前聚焦的普通文本框。");
   text("key-status", keys?.error || "");
   applyKeyActivity({ revision: next.keyRevision ?? 0, pressedKeys: next.pressedKeys ?? [] });
 }
@@ -237,22 +236,24 @@ window.addEventListener("aichat:device-connect", () => {
 });
 
 interface KeyGuide { title: string; desc: string; tone?: "pairing" | "primary" | "connected" }
-const backSteps = "有草稿先清空，空框按一次收起，收起后双按隐藏或恢复";
+const backSteps = (windows: boolean) => windows
+  ? "桌宠有文字时先清空，再按收起。空框或只有点时直接收起。再按隐藏或显示桌宠"
+  : "桌宠聚焦时按一次取消焦点并保留草稿，再按隐藏，隐藏后按一次显示";
 const voiceHelp = (windows: boolean) => windows
   ? "轻按聚焦或收起桌宠输入框，长按听写，双击通话"
   : "单击打断播放，长按听写，双击通话";
 const okHelp = (windows: boolean, intercept: boolean) => intercept
-  ? "连接小布米时先停步。按 OK 或回车暂停、继续朗读，或发送听写"
-  : windows ? "连接小布米时先停步。聚焦 AIChat 后可暂停朗读或发送听写"
+  ? "菜单内 OK 确认。小布米连接且可见时，菜单外 OK / 回车停步，同时暂停或继续朗读。其他时候可用回车暂停、继续朗读或发送听写"
+  : windows ? "菜单内 OK 确认。小布米连接且可见时，菜单外 OK / 回车停步，同时暂停或继续朗读。其他时候聚焦 AIChat 可暂停朗读或发送听写"
     : "朗读时暂停或继续，有草稿时发送，空框时展开或收起";
 const directionHelp = (windows: boolean, intercept: boolean) => intercept
-  ? "互动时 WPS 放映不会翻页。绿色图标表示可遥控小布米。用 TV 收起后翻页"
-  : windows ? "未拦截，WPS 放映按原有规则翻页" : "由前台应用处理，小布米接管时控制机器人";
+  ? "互动时 WPS 放映不会翻页。小布米连接且桌宠可见时，绿色图标表示已进入行走模式。用 TV 隐藏桌宠后翻页"
+  : windows ? "小布米连接且桌宠可见时，方向键只控制小布米。隐藏桌宠后可翻页" : "由前台应用处理，小布米接管时控制机器人";
 const pairingHelp = (windows: boolean) => windows
   ? "点“启动语音输入”，同时长按主页键和菜单键 3～5 秒进行配对。"
   : "同时长按主页键和菜单键 3～5 秒，在 Mac 蓝牙设置中配对。";
 function keyGuides(windows: boolean, intercept: boolean): Record<string, KeyGuide> {
-  const backAction = backSteps + "。双按间隔不超过 400 毫秒。听写时取消，通话时挂断。";
+  const backAction = backSteps(windows) + "。听写时取消，通话时挂断。";
   const direction = directionHelp(windows, intercept);
   return {
     pairing: { title: "蓝牙配对", desc: pairingHelp(windows), tone: "pairing" },
@@ -268,9 +269,9 @@ function keyGuides(windows: boolean, intercept: boolean): Record<string, KeyGuid
     volume: { title: "音量键", desc: "调节电脑音量。" },
     home: { title: "主页键（小房子图标）", desc: "短按切换桌宠和聊天窗口（关闭桌宠时最小化/还原）。与菜单键（三条横线图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
     menu: { title: "菜单键（三条横线图标）", desc: windows
-      ? "打开小布米动作菜单，上下选择，OK 先停再执行，TV 返回。与主页键同按 3～5 秒配对。"
+      ? "短按打开课堂菜单，不弹出系统右键菜单。隐藏时同时显示桌宠。上下选择，OK 或右键确认，TV 返回。小布米连接且可见时，菜单外 OK 停步，同时暂停或继续朗读。"
       : "小布米遥控时打开动作菜单。与主页键（小房子图标）同时长按 3～5 秒进入蓝牙配对。", tone: "pairing" },
-    tv: windows ? { title: "TV 键（代替返回键）", desc: backAction + "菜单中返回。收起互动后翻页。", tone: "primary" }
+    tv: windows ? { title: "TV 键（代替返回键）", desc: backAction + "菜单中返回。小布米已连接时，隐藏桌宠后翻页。", tone: "primary" }
       : { title: "TV 键", desc: "Mac 上此键不执行返回。请按方向盘下方的返回键。" },
   };
 }

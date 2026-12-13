@@ -5,7 +5,7 @@ body { margin: 0; overflow: hidden; }
   display: flex;
   flex-direction: column;
   height: 100vh;
-  border-radius: 12px;
+  border-radius: 0 0 12px 12px;
   box-shadow: none;
 }
 .sim3d-stage {
@@ -35,6 +35,68 @@ body { margin: 0; overflow: hidden; }
 .sim3d-topbar button:disabled { opacity: 0.55; }
 .sim3d-topbar { flex-wrap: wrap; }
 .sim3d-tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.sim3d-tools[hidden], .sandbox-tray[hidden], .sandbox-notice:empty { display: none; }
+.sandbox-tray, .sandbox-palette {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.sandbox-tray {
+  background: #f7faf9;
+  border-top: 1px solid #ceded9;
+  padding: 6px 8px;
+}
+.sandbox-palette { flex: 1; overflow-x: auto; scrollbar-width: thin; }
+.sandbox-tray button {
+  flex: none;
+  padding: 7px 9px;
+  min-height: 36px;
+  font: 600 13px system-ui, sans-serif;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #c7d6d1;
+  color: #21483c;
+  cursor: pointer;
+}
+.sandbox-palette button { touch-action: none; cursor: grab; }
+.sandbox-tray button:disabled { opacity: .5; cursor: default; }
+.sandbox-tray button:enabled:hover { border-color: #067a5a; background: #e9f6f1; }
+.sandbox-notice {
+  position: absolute;
+  left: 50%;
+  top: 10px;
+  transform: translateX(-50%);
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #16322bea;
+  color: white;
+  font: 13px system-ui, sans-serif;
+  pointer-events: none;
+}
+@media (max-width: 660px) {
+  .sandbox-palette { flex-wrap: wrap; }
+  .sandbox-tray { align-items: flex-start; gap: 4px; }
+  .sandbox-tray button { padding: 4px 6px; min-height: 30px; font-size: 12px; }
+  .sim3d-topbar { padding: 4px 6px; }
+  .sim3d-topbar button { padding: 4px 6px; font-size: 12px; }
+}
+@media (max-height: 410px) {
+  .mi-remote { transform-origin: bottom right; transform: scale(.62); bottom: 6px; right: 6px; }
+  #bumi-twin-status { font-size: 12px; padding: 2px 6px; }
+}
+@media (max-height: 260px) {
+  .sim3d-topbar { flex-wrap: nowrap; overflow-x: auto; padding: 2px 4px; }
+  .sim3d-topbar button { padding: 2px 5px; min-height: 26px; font-size: 12px; white-space: nowrap; }
+  .sim3d-cams, .sim3d-tools, .sandbox-palette { flex-wrap: nowrap; }
+  .sandbox-palette button { padding: 3px; min-width: 30px; font-size: 15px; }
+  .sandbox-palette button span { display: none; }
+  .sandbox-tray { padding: 2px 4px; }
+  .mi-remote { transform: scale(.43); bottom: 2px; right: 4px; }
+  #bumi-twin-status { white-space: nowrap; overflow-x: auto; }
+}
 .classroom-calibrating .mi-remote { display: none; }
 .classroom-calibrating .sim-canvas { cursor: crosshair; }
 .calibration-steps {
