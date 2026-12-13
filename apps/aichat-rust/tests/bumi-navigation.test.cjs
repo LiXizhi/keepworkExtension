@@ -39,3 +39,41 @@ test("the shipped control page has no grid editor, grid controls or duplicate re
   assert.doesNotMatch(html, /\bid="(?:nav-[^"]+|vision-(?:engine|locate-now|auto-replan|auto-confirm|inspect-target|target-name|find-target|confirm-target|sync-goal))"/);
   assert.doesNotMatch(html, /5\s*[×x]\s*5|10\s*[×x]\s*10|执行本段|确认到位|讲台在[A-J]\d/);
 });
+
+test("section buttons show one workspace, retain controls and keep stop and RC003 actions global", () => {
+  const ts = require("typescript");
+  const vm = require("node:vm");
+  const source = fs.readFileSync(path.join(__dirname, "../src/bumi-workspace.ts"), "utf8");
+  const buttons = Array.from(html.matchAll(/<button\b[^>]*data-bumi-target="([^"]+)"[^>]*>/g), ([tag, id]) =>
+    Object.assign(new EventTarget(), {
+      dataset: { bumiTarget: id }, current: tag.includes('aria-current="location"'),
+      setAttribute(key, value) { if (key === "aria-current") this.current = value === "location"; },
+      removeAttribute(key) { if (key === "aria-current") this.current = false; },
+    }));
+  const panels = new Map(buttons.map(({ dataset: { bumiTarget: id } }) => {
+    const tag = html.match(new RegExp('<[^>]+id="' + id + '"[^>]*>'))[0];
+    return [id, { hidden: /\bhidden\b/.test(tag), focus() {} }];
+  }));
+  const selected = () => [...panels].filter(([, panel]) => !panel.hidden).map(([id]) => id);
+  assert.deepEqual(selected(), ["manual-controls"]);
+  assert.match(html, /class="remote-pairing"[\s\S]*?主页键[\s\S]*?机器人口令/);
+  const toolbar = html.slice(html.indexOf('id="control-toolbar"'), html.indexOf('id="manual-controls"'));
+  for (const id of ["stop-move", "remote-action-menu"]) assert.ok(toolbar.includes('id="' + id + '"'));
+  const api = {};
+  vm.runInNewContext(ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText, {
+    exports: api, window: { addEventListener() {}, scrollY: 0 },
+    document: {
+      querySelectorAll: selector => selector === "[data-bumi-target]" ? buttons : [],
+      getElementById: id => id === "control-toolbar" ? { offsetHeight: 60 } : panels.get(id),
+      documentElement: { style: { setProperty() {} } },
+    },
+  });
+  api.bindSectionShortcuts();
+  for (const button of [...buttons.slice(1), buttons[0]]) {
+    button.dispatchEvent(new Event("click"));
+    assert.deepEqual(selected(), [button.dataset.bumiTarget]);
+    assert.deepEqual(buttons.filter(other => other.current), [button]);
+  }
+});

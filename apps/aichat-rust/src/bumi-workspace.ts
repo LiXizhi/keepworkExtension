@@ -103,42 +103,40 @@ export function text(id: string, value: string) {
   if (element.textContent !== value) element.textContent = value;
 }
 
-// The native control window requires its exact URL, including an empty fragment.
-// Scroll within the document so that navigating never reloads a live connection.
+export function pressControl(control: HTMLButtonElement | undefined, unavailable: string) {
+  if (!control || control.disabled || control.hidden) {
+    text("voice-status", unavailable);
+    return false;
+  }
+  control.click();
+  return true;
+}
+
+// Keep each panel mounted so switching views preserves live sessions, input
+// and video elements. The native control window must retain its exact URL.
 export function bindSectionShortcuts() {
   const toolbar = document.getElementById("control-toolbar")!;
   const sections = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-bumi-target]"), control => ({
     control, target: document.getElementById(control.dataset.bumiTarget!)!,
   }));
   if (!sections.length) return;
-  function markVisibleSection() {
-    const edge = toolbar.getBoundingClientRect().bottom + 12;
-    let active = sections[0];
-    for (const section of sections) {
-      if (section.target.getBoundingClientRect().top <= edge) active = section;
-    }
-    if (window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) {
-      active = sections[sections.length - 1];
-    }
-    for (const section of sections) {
-      if (section === active) section.control.setAttribute("aria-current", "location");
-      else section.control.removeAttribute("aria-current");
-    }
+  for (const section of sections) {
+    section.control.addEventListener("click", () => {
+      for (const { control, target } of sections) {
+        target.hidden = target !== section.target;
+        if (target.hidden) control.removeAttribute("aria-current");
+        else control.setAttribute("aria-current", "location");
+      }
+      section.target.focus({ preventScroll: true });
+      // Preserve the connection controls when starting from the top.
+      if (window.scrollY > 0) section.target.scrollIntoView({ block: "start" });
+    });
   }
   function updateToolbarHeight() {
     document.documentElement.style.setProperty("--toolbar-height", toolbar.offsetHeight + "px");
-    markVisibleSection();
-  }
-  for (const { control, target } of sections) {
-    control.addEventListener("click", () => {
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: "start" });
-      markVisibleSection();
-    });
   }
   if (typeof ResizeObserver === "function") new ResizeObserver(updateToolbarHeight).observe(toolbar);
   else window.addEventListener("resize", updateToolbarHeight);
-  window.addEventListener("scroll", markVisibleSection, { passive: true });
   updateToolbarHeight();
 }
 
@@ -167,7 +165,7 @@ export function bindStickHorizontal(onChange: (previous: boolean) => void) {
       fieldset.disabled = !supportsLateral || locked;
       yaw.checked = !lateralSelected;
       lateral.checked = lateralSelected;
-      const hint = !connected ? "连接机器人并选择步态后可使用。"
+      const hint = !connected ? ""
         : !supportsLateral ? "当前连接的左右操作仅支持转向。"
         : !gaitSelected ? "选择步态后可切换。" : "";
       if (status.textContent !== hint) status.textContent = hint;
@@ -339,13 +337,17 @@ export function renderConnectionPanel(picker: HTMLSelectElement, snapshot: Snaps
   const bluetoothLabel = connected ? teaching ? `${linkKind} 已连接 · 示教录制中` : moving ? `${linkKind} 已连接 · 移动控制中` : `${linkKind} 已连接`
     : pending ? "处理中" : online ? `Wi-Fi 在线（${onlineDevices.length}）· 未连接` : "未连接";
   text("connection-state", bluetoothLabel);
-  text("device-help", device ? `② ${linkKind} 已连接：${device.name || "Bumi"}。③ 请选择步态，等窗口确认对应步态和状态码后再移动。`
-    : online ? `已通过 UDP 9090 自动发现 ${onlineDevices[0].name}（${onlineDevices[0].perceptionIp}）${onlineDevices.length > 1 ? ` 等 ${onlineDevices.length} 台机器人` : ""}。可在下方选择并连接；历史目标将自动重连。`
-    : "① 按随机说明书或厂商说明开机，放在平坦地面并退出手机 App 的连接。② "
-      + (preferWifi
-        ? wifiSupported ? "点“连接机器人”打开 Wi-Fi 配网，或点“蓝牙直连”搜索附近设备。" : "当前无法使用 Wi-Fi 配网，可点“蓝牙直连”搜索附近设备。"
-        : "点“连接机器人”，搜索名称以 NTX 开头的蓝牙设备。")
-      + "③ 连接后选择步态，等窗口确认才能移动。");
+  const metrics = document.getElementById("device-metrics")!;
+  // Close the setup form on the transition only. Users can reopen it for the camera.
+  if (connected && metrics.hidden) (document.getElementById("wifi-panel") as HTMLDetailsElement).open = false;
+  metrics.hidden = !connected;
+  text("wifi-caption", isWifi && connected && snapshot.robotCameraVersion === 1 ? "Wi-Fi 设置与内置摄像头" : "Wi-Fi 设置与配网");
+  const connectHint = preferWifi
+    ? wifiSupported ? "选「连接机器人」设置 Wi-Fi，或用蓝牙直连。" : "请用蓝牙直连。"
+    : "点「连接机器人」搜索附近的蓝牙设备。";
+  text("device-help", device ? `${linkKind} 已连接：${device.name || "Bumi"}`
+    : online ? `发现 ${onlineDevices[0].name}${onlineDevices.length > 1 ? ` 等 ${onlineDevices.length} 台机器人` : ""}。展开 Wi-Fi 设置，选中设备后连接。`
+      : `在平坦空地按说明书开机，断开手机 App。${connectHint}`);
   const showChoice = !connected && !pending && snapshot.devices.length > 1;
   document.getElementById("device-choice")!.hidden = !showChoice;
   picker.disabled = !showChoice || unavailable;

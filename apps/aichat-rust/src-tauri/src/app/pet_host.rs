@@ -848,6 +848,9 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool)
     let reply = std::sync::Mutex::new(Some(reply));
     let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
     let remote_ok_draft = cfg!(windows);
+    #[cfg(any(target_os = "macos", windows))]
+    let conversation = core.remote_voice.auto_send_after_hold()
+        .then(|| app.try_state::<Arc<super::bumi::Control>>().map(|c| c.inner().clone())).flatten();
     let focus_detail = json!({"press": press, "snapshot": expanded, "background": background, "remoteOkDraft": remote_ok_draft, "autoSendAfterHold": core.remote_voice.auto_send_after_hold()});
     // Bind now so that even the first audio packet reaches this press while the WebView gains focus.
     cancel_pet_speech(app, &core);
@@ -896,6 +899,10 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool)
             Ok(result)
         })),
         notify: Box::new(move |phase| {
+            #[cfg(any(target_os = "macos", windows))]
+            if let Some(control) = &conversation {
+                super::bumi::conversation_motion::recording_phase(control, press, &phase);
+            }
             let event = match phase {
                 RecordingPhase::AutoSendDraft => "aichat:remote-voice-auto-send",
                 RecordingPhase::Preview(text) => {
@@ -1153,6 +1160,8 @@ pub(super) fn desktop_publish_pet_state(
     #[cfg(windows)]
     let editing = incoming["classroomEditing"] == true;
     let snapshot = state_mgr.pet.update_raw_state(incoming);
+    #[cfg(any(target_os = "macos", windows))]
+    super::bumi::conversation_motion::observe(&app, &snapshot);
     #[cfg(windows)]
     {
         use crate::remote_voice::teacher_keys as keys;

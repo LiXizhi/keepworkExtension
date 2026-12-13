@@ -38,6 +38,7 @@ pub(in crate::app) async fn teacher_stop(app: &AppHandle, link: BumiLink, revisi
     }
     // Invalidate owners *before* waiting for the serialized write. A queued
     // step or late ASR result must not restart a previously stopped task.
+    core.conversation.interrupt();
     let capture = core.remote.lock().unwrap().interrupt_teacher(&link);
     if let Some(capture) = capture {
         core.guide.lock().unwrap().interrupt(capture);

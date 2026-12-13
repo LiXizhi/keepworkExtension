@@ -34,6 +34,7 @@ export interface WifiRobotDevice {
 export type Gesture = "dance" | "wave" | "handshake" | "cheer";
 export type PostureAction = LocomotionMode | Gesture | "standUp" | "standToFall";
 export interface Snapshot {
+  conversationMotion?: number;
   available: boolean;
   devices: Device[];
   connected: Device | null;
@@ -145,6 +146,7 @@ type Command =
       duration?: number;
     };
 export type Request =
+  | { operation: "conversationMotion"; level: number }
   | { operation: "status" | "disconnect" | "wifiInfo" }
   | { operation: "wifiScan"; timeoutSecs?: number; attemptId?: string }
   | { operation: "wifiConnect"; ip: string; name?: string; attemptId?: string }

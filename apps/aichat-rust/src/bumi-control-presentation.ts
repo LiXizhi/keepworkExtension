@@ -1,6 +1,6 @@
 import type { LocomotionMode, RemoteSession, Snapshot } from "./bumi-control-types";
 import { remoteGaitHint, supportsAutomaticRemote } from "./bumi-control-model";
-import { button, remoteClassroomHelp, syncRemoteMenu, text } from "./bumi-workspace";
+import { button, syncRemoteMenu, text } from "./bumi-workspace";
 
 export function renderGaitControls(snapshot: Snapshot, remote: RemoteSession | null, {
   mode, gaitReady, gaitError, controlsBusy, motionFailed,
@@ -8,11 +8,12 @@ export function renderGaitControls(snapshot: Snapshot, remote: RemoteSession | n
   const connected = snapshot.connected !== null;
   const lastStatus = snapshot.status == null ? "尚未收到状态码。" : `最近收到的状态码为 ${snapshot.status}。`;
   const linkLabel = snapshot.transport === "wifi" ? "Wi-Fi" : "BLE";
-  text("gait-help", !connected ? "按随机说明书或厂商说明开机，放在平坦地面并退出手机 App，再连接机器人。"
+  text("movement-title", gaitReady ? "行走模式已确认" : "准备行走");
+  text("gait-help", !connected ? "连接后，等小布米站稳再选行走模式。全身行走时双臂会摆动。"
     : gaitError ? `${gaitError} ${lastStatus}${gaitReady ? "" : "移动控制保持锁定。"}`
     : !mode ? `${linkLabel} 已连接，当前没有已确认的步态。${lastStatus} 确认机器人站稳后，可手动选择步态。`
       : !gaitReady ? `已发送${mode === "walk" ? "行走" : "全身行走"}模式指令，正在等待机器人确认。${lastStatus}移动控制保持锁定。`
-        : `③ 已确认${mode === "walk" ? "行走" : "全身行走"}步态，可以移动。点动前请确认机器人在平坦地面站稳。`);
+        : `${mode === "walk" ? "普通行走" : "全身行走时双臂会摆动"}。请等小布米站稳，方向以机身朝向为准。`);
   const legacyHost = snapshot.locomotionMode === undefined;
   button("run-mode").hidden = legacyHost;
   const modeDisabled = controlsBusy || motionFailed || !!(remote?.automatic && remote.ready && remote.held);
@@ -43,14 +44,21 @@ export function renderRemoteControls(snapshot: Snapshot, remote: RemoteSession |
   if (!remote && connected && snapshot.remoteMotionVersion !== 2) {
     panelRemoteStatus = "当前桌面接口不支持遥控器左右转向。可继续使用屏幕摇杆。";
   } else if (!remote && !connected && supportsAutomaticRemote(snapshot)) {
-    panelRemoteStatus = "连接 Bumi 后自动启用已配对的小米遥控器。";
+    panelRemoteStatus = "遥控器先配对电脑，连接小布米后自动启用。";
   }
   text("remote-status", panelRemoteStatus);
   const report = document.getElementById("remote-strafe-report")!;
   report.hidden = !remote?.strafeReport;
   text("remote-strafe-report", remote?.strafeReport ?? "");
   const lateralRemote = !!remote && lateralSupported && lateral;
-  text("remote-help", remote?.classroomKeys ? remoteClassroomHelp(lateralRemote, lateralSupported, remote.nativeConfirm) : "RC003 可用方向键移动，按住语音键说话，松开执行。");
+  const legacyKeys = connected && snapshot.remoteClassroomKeysVersion !== 1;
+  const windows = /^Win/i.test(globalThis.navigator?.platform ?? "");
+  text("remote-help", lateralRemote ? "上下控制前后，按住左、右键侧移。"
+    : legacyKeys ? "上下控制前后，左右控制方向。" : "上下控制前后，左右转向，双击左或右键侧移。");
+  const holdMenu = !windows && !remote?.nativeConfirm && (!remote?.classroomKeys || lateralSupported);
+  text("remote-menu-help", legacyKeys ? "此版本请在电脑的「动作库」选动作。"
+    : holdMenu ? "长按约 0.6 秒再松开，上下选动作，按 OK 执行。短按切换转向或侧移。"
+      : "短按打开动作菜单。上下选动作，按 OK 执行。");
   syncRemoteMenu("remote-action-menu", remote?.automatic ? remote.menuIndex : null,
     remote?.automatic ? remote.menuTeachActions : undefined);
   return { remoteStatus, lateralRemote };

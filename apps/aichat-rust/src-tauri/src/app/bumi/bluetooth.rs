@@ -144,7 +144,8 @@ impl Bluetooth {
             return;
         };
         let idle = || {
-            !audio.has_changed().unwrap_or(true)
+            control.conversation.permits_legacy()
+                && !audio.has_changed().unwrap_or(true)
                 && super::remote_input::current_capture(control).is_none()
                 && !super::classroom::active(control)
         };
@@ -228,6 +229,7 @@ impl Bluetooth {
             | Request::ClassroomStep { .. }
             | Request::ClassroomStop { .. }
             | Request::EndClassroom { .. } => return Err("课堂任务需要独立的控制会话。".into()),
+            Request::ConversationMotion { .. } => return Err("对话动作设置仅在本机控制台可用。".into()),
             Request::Guide { .. } => return Err("导航步进需先验证当前遥控会话。".into()),
             Request::InterpretWalk(_) => return Err("行走指令由独立的识别通道解析。".into()),
             Request::LocateVision(_) => return Err("视觉定位请求已由独立通道处理。".into()),
@@ -482,6 +484,7 @@ impl Bluetooth {
                     teach_actions: connection.teach_actions.subscribe(),
                 };
                 set_bumi_link(link.clone());
+                super::conversation_motion::connected(app, link.clone());
                 *app.state::<Arc<Control>>().twin.lock().unwrap() = Some(twin::Source {
                     link,
                     readings,
@@ -586,6 +589,7 @@ impl Bluetooth {
         let locomotion_mode = self.connection.as_ref().and_then(|c| c.locomotion_mode);
         Snapshot {
             available: true,
+            conversation_motion: None,
             guided_motion_version: Some(1),
             remote_motion_version: Some(2),
             remote_auto_route: Some(true),
@@ -882,6 +886,7 @@ impl Bluetooth {
             npl_wifi::listen(app.clone(), link.clone());
         }
         set_bumi_link(link.clone());
+        super::conversation_motion::connected(app, link.clone());
         *app.state::<Arc<Control>>().twin.lock().unwrap() = Some(twin::Source {
             link,
             readings,

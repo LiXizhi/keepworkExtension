@@ -22,6 +22,8 @@ mod classroom;
 mod command_pose;
 #[cfg(any(target_os = "macos", windows))]
 mod guided;
+#[cfg(any(target_os = "macos", windows))]
+pub(super) mod conversation_motion;
 mod model;
 #[cfg(any(target_os = "macos", windows))]
 pub(super) mod pet_route;
@@ -88,6 +90,8 @@ pub(super) struct Control {
     #[cfg(any(target_os = "macos", windows))]
     guide: Mutex<guided::Lease>,
     #[cfg(any(target_os = "macos", windows))]
+    conversation: conversation_motion::Session,
+    #[cfg(any(target_os = "macos", windows))]
     classroom: Mutex<classroom::Sessions>,
     #[cfg(any(target_os = "macos", windows))]
     pet_routes: Mutex<pet_route::Grants>,
@@ -110,6 +114,7 @@ pub(super) enum ClassroomAction {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "camelCase")]
 pub(super) enum Request {
+    ConversationMotion { level: u8 },
     Status,
     Guide {
         #[serde(rename = "captureId")]
@@ -487,6 +492,8 @@ pub(super) struct ToolbarConnection {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation_motion: Option<u8>,
     available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     guided_motion_version: Option<u8>,
@@ -617,6 +624,7 @@ impl Snapshot {
     ) -> Self {
         Self {
             available: true,
+            conversation_motion: None,
             guided_motion_version: Some(1),
             remote_motion_version: Some(2),
             remote_auto_route: Some(true),
@@ -978,6 +986,7 @@ fn open_on_window_thread(
 impl Control {
     #[cfg(any(target_os = "macos", windows))]
     pub(super) async fn shutdown(&self) {
+        self.conversation.interrupt();
         self.box_link.lock().unwrap().disconnect();
         let finished = self.robot_camera.lock().unwrap().stop(None);
         if let Some(mut finished) = finished {
@@ -1037,7 +1046,8 @@ pub(super) async fn bumi_control(
     }
     if !matches!(
         &request,
-        Request::CancelConnection { .. }
+        Request::ConversationMotion { level: 0 }
+            | Request::CancelConnection { .. }
             | Request::Disconnect
             | Request::Listen { enabled: false }
             | Request::ClassroomStop { .. }
@@ -1083,6 +1093,21 @@ pub(super) async fn bumi_control(
             }
             lifetime
         };
+        if let Request::ConversationMotion { level } = request {
+            let mut reply = Snapshot::model_result(None, None);
+            reply.conversation_motion = Some(control.conversation.configure(window.app_handle(), level)?);
+            return Ok(reply);
+        }
+        // Revoke the timer before waiting for an in-flight pulse's final zero.
+        if matches!(&request, Request::Disconnect | Request::Guide { .. }
+            | Request::BeginClassroom { .. } | Request::ClassroomStop { .. })
+            || matches!(&request, Request::Send { command, .. } if !command.is_audio()
+                && !matches!(command, Command::Battery | Command::Status | Command::TeachList))
+        {
+            if control.conversation.interrupt() {
+                drop(control.bluetooth.lock().await);
+            }
+        }
         match request {
             Request::AckPetRoute { pet_route_id } => {
                 pet_route::acknowledge(window.app_handle(), &control, &pet_route_id)?;
@@ -1266,7 +1291,8 @@ pub(super) async fn bumi_control(
             }
             _ => Ok(()),
         };
-        bluetooth
+        let settings = matches!(request, Request::Status);
+        let mut result = bluetooth
             .request(
                 window.app_handle(),
                 request,
@@ -1275,7 +1301,11 @@ pub(super) async fn bumi_control(
                 voice_session,
                 verify,
             )
-            .await
+            .await?;
+        if settings {
+            result.conversation_motion = Some(control.conversation.level(window.app_handle()));
+        }
+        Ok(result)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -1283,6 +1313,7 @@ pub(super) async fn bumi_control(
         if matches!(request, Request::Status) {
             return Ok(Snapshot {
                 available: false,
+                conversation_motion: None,
                 guided_motion_version: None,
                 remote_motion_version: None,
                 remote_auto_route: None,

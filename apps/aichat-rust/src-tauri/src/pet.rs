@@ -544,6 +544,9 @@ pub fn sanitize_pet_state(
         .as_str()
         .is_some_and(|token| token.starts_with("reply:"))
     {
+        if raw["remoteNarrationPaused"] == true {
+            snapshot["remoteNarrationPaused"] = Value::Bool(true);
+        }
         if let Some(progress) = speech_progress(&raw["remoteNarrationProgress"]) {
             snapshot["remoteNarrationProgress"] = progress;
         }

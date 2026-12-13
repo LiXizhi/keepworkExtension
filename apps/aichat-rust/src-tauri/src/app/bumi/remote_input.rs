@@ -676,6 +676,9 @@ fn bind_capture_voice(
         message.voice_id = Some(revision);
         let channel = capture.voice_channel.clone().ok_or(EXPIRED)?;
         drop(sessions);
+        if outcome.is_ok_and(crate::remote_voice::bumi_speech::is_stop) {
+            core.conversation.interrupt();
+        }
         if background_at_press && outcome.is_ok_and(crate::remote_voice::bumi_speech::is_stop) {
             super::classroom::interrupt_pet_step(&core);
             super::pet_route::stop_connection(window.app_handle(), &core, &link.id, "已收到遥控器停止口令，取消导航。");
@@ -765,6 +768,17 @@ pub(super) fn verify_voice_idle(
     id: u64,
 ) -> Result<(), String> {
     with_idle_voice(window, control, id, |_| Ok(()))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn conversation_idle(control: &Control) -> bool {
+    let sessions = control.remote.lock().unwrap();
+    sessions.active.as_ref().is_none_or(|c| {
+        c.drive && !*c.cancel.borrow() && c.reader.as_ref().is_some_and(|r| r.state().is_ok_and(|s| {
+            s.keys.is_empty() && s.menu_index().is_none() && s.motion_at(Instant::now()).is_none()
+                && c.delivered_revision == s.revision
+        }))
+    })
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -1282,6 +1296,9 @@ pub(crate) async fn bumi_remote_input(
                             state = next;
                             must_stop = state.keys.first().is_none_or(|key| !state.permits(key));
                             if !simulation && !state.keys.is_empty() {
+                                if core.conversation.interrupt() {
+                                    drop(core.bluetooth.lock().await);
+                                }
                                 super::classroom::interrupt_pet_step(&core);
                                 super::classroom::end_window(&core, &lifetime);
                             }

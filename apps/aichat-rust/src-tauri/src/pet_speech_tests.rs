@@ -228,16 +228,19 @@ fn speech_progress_is_optional_bounded_and_tied_to_reply_narration() {
             "offset": 22, "text": "界".repeat(300), "internal": "discard"
         }},
         "remoteNarrationToken": "reply:example",
+        "remoteNarrationPaused": true,
         "remoteNarrationProgress": { "offset": 5, "text": "current text" }
     });
     let snapshot = pet.update_raw_state(raw.clone());
     assert_eq!(snapshot["petSpeech"]["progress"], json!({ "offset": 22, "text": "界".repeat(256) }));
     assert_eq!(snapshot["remoteNarrationProgress"], raw["remoteNarrationProgress"]);
+    assert_eq!(snapshot["remoteNarrationPaused"], true);
     raw["petSpeech"]["progress"]["offset"] = json!(-1);
     raw["remoteNarrationToken"] = json!("call-token");
     let snapshot = pet.update_raw_state(raw);
     assert!(snapshot["petSpeech"].get("progress").is_none());
     assert!(snapshot["remoteNarrationProgress"].is_null());
+    assert!(snapshot["remoteNarrationPaused"].is_null());
 }
 
 #[test]

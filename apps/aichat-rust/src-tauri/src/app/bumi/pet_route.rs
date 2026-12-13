@@ -23,6 +23,12 @@ pub(super) struct Grants {
     current: Option<(Arc<Grant>, Phase)>,
 }
 
+pub(super) fn pending(core: &Control) -> bool {
+    core.pet_routes.lock().unwrap().current.as_ref().is_some_and(|(grant, _)| {
+        !grant.revoked.load(Ordering::Acquire) && grant.until > Instant::now() && grant.link.is_live()
+    })
+}
+
 pub(super) struct Grant {
     pub(super) id: String,
     context: String,
@@ -143,6 +149,7 @@ async fn dispatch(
     {
         return Err(EXPIRED.into());
     }
+    core.conversation.interrupt();
     let context = app.state::<Arc<AppCore>>().pet.snapshot()["context"]
         .as_str()
         .ok_or(LOST)?

@@ -14,7 +14,7 @@ const script = compileRenderer("bumi-control");
 const classroomModules = Object.fromEntries([
   "bumi-workspace", "bumi-chat", "bumi-classroom-vision", "bumi-route", "bumi-walk",
   "bumi-voice-commands", "bumi-voice-input", "bumi-voice-control", "bumi-bluetooth-log", "bumi-connection", "bumi-wifi", "bumi-audio", "bumi-control-model",
-  "bumi-box-link", "bumi-box-media", "bumi-control-teach", "bumi-control-presentation", "bumi-pet-route",
+  "bumi-box-link", "bumi-box-media", "bumi-control-teach", "bumi-control-presentation", "bumi-pet-route", "bumi-conversation-motion",
 ].map(name =>
   ["./" + name, new vm.Script("(function(exports){" + compileRenderer(name) + "\n})")]));
 const embodiedScript = new vm.Script("(function(exports){" + compileRenderer("bumi-embodied") + "\n})");
@@ -176,6 +176,7 @@ async function renderer(t, {
   const commandRequests = [];
   const moves = [];
   const movementRequests = [];
+  const conversationMotionRequests = [];
   const guidanceRequests = [];
   const calls = [];
   const connectionRequests = [];
@@ -246,6 +247,13 @@ async function renderer(t, {
     const { request } = args;
     calls.push(request.operation === "connect" ? `connect:${request.id}` : request.operation);
     if (request.operation === "status") await beforeStatus();
+    if (request.operation === "conversationMotion") {
+      conversationMotionRequests.push(JSON.parse(JSON.stringify(request)));
+      assert.ok(Number.isInteger(snapshot.conversationMotion), "older hosts do not support conversation motion");
+      assert.ok(Number.isInteger(request.level) && request.level >= 0 && request.level <= 100);
+      snapshot.conversationMotion = request.level;
+      return { conversationMotion: request.level };
+    }
     if (classroom) {
       if (["ackPetRoute", "petRouteStatus"].includes(request.operation)) {
         classroomRequests.push(JSON.parse(JSON.stringify(request)));
@@ -376,6 +384,7 @@ async function renderer(t, {
       }
     }
     const result = { ...snapshot };
+    if (request.operation !== "status") delete result.conversationMotion;
     // Older hosts could acknowledge the known walk transition with Ready(1).
     // An explicit failure marker always revokes that legacy fallback.
     if (snapshot.gaitConfirmed === undefined) result.gaitConfirmed =
@@ -435,7 +444,7 @@ async function renderer(t, {
   return {
     document, window, actions, moves, calls, forward, chooseMode, monitorRequests, listeners, emit,
     captures, captureStops, lateralUpdates, voiceStepUpdates, remoteVoiceStatusRequests,
-    commandRequests, guidanceRequests, movementRequests, connectionRequests, classroomRequests, robotSnapshot: snapshot,
+    commandRequests, guidanceRequests, movementRequests, conversationMotionRequests, connectionRequests, classroomRequests, robotSnapshot: snapshot,
     microphoneRequests,
     finishTranscription(text) { microphoneEvents.onmessage({ type: "done", text }); },
     previewLabels, previewLabelHistory, capturedLabels, snapshotPaint, encodedFrameSizes, videoFramesRequested: () => videoFramesRequested,
@@ -1194,6 +1203,91 @@ test("manual speed updates the owned RC003 capture only while stopped and keeps 
   assert.match(ui.document.getElementById("manual-speed-help").textContent, /capture busy/);
   assert.deepEqual(ui.captureStops, []);
   assert.deepEqual(ui.moves, []);
+});
+
+test("conversation motion reads the native level and applies each slider input without moving the robot", async t => {
+  const ui = await renderer(t, { initial: {
+    connectionId: "current", conversationMotion: 50, walkMode: true, locomotionMode: "walk", status: 2,
+  } });
+  const slider = ui.document.getElementById("conversation-motion");
+  const label = ui.document.getElementById("conversation-motion-value");
+  assert.equal(slider.disabled, false);
+  assert.equal(slider.value, "50");
+  assert.match(label.textContent, /50%.*轻转身/);
+  assert.deepEqual(ui.conversationMotionRequests, []);
+  for (const [level, expected] of [[70, /70%.*前后/], [100, /100%.*挥手/], [0, /关闭/], [50, /50%.*轻转身/]]) {
+    slider.value = String(level);
+    slider.fire("input");
+    await settle();
+    assert.match(label.textContent, expected);
+    assert.equal(slider.value, String(level));
+    assert.equal(ui.forward.disabled, false, "a settings receipt must preserve the confirmed gait");
+  }
+  assert.deepEqual(ui.conversationMotionRequests, [70, 100, 0, 50].map(level => ({ operation: "conversationMotion", level })));
+  assert.deepEqual(ui.moves, []);
+  assert.ok(!ui.actions.includes("wave"));
+});
+
+test("conversation motion is unavailable on older hosts without affecting manual control", async t => {
+  const ui = await renderer(t, { legacy: true });
+  const slider = ui.document.getElementById("conversation-motion");
+  assert.ok(slider.disabled || slider.hidden || slider.parentElement.hidden);
+  assert.ok(![...ui.listeners].some(({ event }) => event === "bumi:conversation-motion"));
+  await ui.chooseMode("walk");
+  ui.press();
+  await settle();
+  ui.release();
+  await settle();
+  assert.ok(ui.moves.some(([vx]) => vx > 0));
+  assert.deepEqual(ui.conversationMotionRequests, []);
+});
+
+test("conversation motion restores a saved zero even before connecting a robot", async t => {
+  const ui = await renderer(t, { initial: { connected: null, conversationMotion: 0 } });
+  assert.equal(ui.document.getElementById("conversation-motion").value, "0");
+  assert.match(ui.document.getElementById("conversation-motion-value").textContent, /关闭/);
+  assert.deepEqual(ui.conversationMotionRequests, []);
+});
+
+test("conversation motion keeps zero after rapid slider changes and a later telemetry reply", async t => {
+  const ui = await renderer(t, { initial: { connectionId: "current", conversationMotion: 50 } });
+  const slider = ui.document.getElementById("conversation-motion");
+  for (const level of [70, 100, 0]) {
+    slider.value = String(level);
+    slider.fire("input");
+  }
+  await settle();
+  assert.equal(ui.conversationMotionRequests.at(-1).level, 0);
+  await ui.chooseMode("walk");
+  assert.equal(slider.value, "0");
+  assert.match(ui.document.getElementById("conversation-motion-value").textContent, /关闭/);
+  assert.equal(ui.forward.disabled, false);
+});
+
+test("conversation motion ignores stale links, shows manual takeover and clears the gait after a wave", async t => {
+  const ui = await renderer(t, { hiddenAtStart: true, initial: {
+    connectionId: "current", conversationMotion: 100, walkMode: true, locomotionMode: "walk", status: 2,
+  } });
+  const status = ui.document.getElementById("conversation-motion-status");
+  const report = async (kind, connectionId = "current") => {
+    ui.emit("bumi:conversation-motion", { connectionId, kind });
+    await settle();
+  };
+  assert.deepEqual([...ui.listeners].filter(({ event }) => event === "bumi:conversation-motion")
+    .map(({ target }) => target), ["bumi-control"]);
+  assert.equal(ui.forward.disabled, false);
+  await report("manual");
+  assert.match(status.textContent, /手动/);
+  await report("active", "previous");
+  await report("wave", "previous");
+  assert.match(status.textContent, /手动/);
+  assert.equal(ui.forward.disabled, false);
+  await report("active");
+  assert.doesNotMatch(status.textContent, /手动/);
+  await report("wave");
+  assert.equal(ui.forward.disabled, true);
+  assert.deepEqual(ui.moves, []);
+  assert.ok(!ui.actions.includes("wave"), "a wave receipt must not trigger another wave");
 });
 
 test("a v1 RC003 capture uses the supported low axis when the selected middle axis is unavailable", async t => {

@@ -1,5 +1,5 @@
 import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
-import { arrowDirections, bindControlButtons, bindManualSpeed, bindManualStick, bindSectionShortcuts, bindStickHorizontal, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, remoteActions, renderConnectionPanel, stopRemoteGreeting, text } from "./bumi-workspace";
+import { arrowDirections, bindControlButtons, bindManualSpeed, bindManualStick, bindSectionShortcuts, bindStickHorizontal, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, pressControl, remoteActions, renderConnectionPanel, stopRemoteGreeting, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision, ROBOT_CAMERA_ID } from "./bumi-vision";
@@ -11,7 +11,8 @@ import { bindRouteControls, classroomSettleMs, createRoutePreviewCache, executeS
 import { createPulseSettings, inspectClassroom, observeClassroom, readCalibration } from "./bumi-classroom-vision";
 import { createBumiVoiceControl, syncRemoteVoiceStep } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
-import { connectionHint, createBumiConnection } from "./bumi-connection";
+import { createBumiConnection } from "./bumi-connection";
+import { bindConversationMotion } from "./bumi-conversation-motion";
 import { createBumiWifi } from "./bumi-wifi";
 import { setupBumiBoxLink } from "./bumi-box-link";
 import { createBumiAudio } from "./bumi-audio";
@@ -22,7 +23,7 @@ import { createBumiTeach } from "./bumi-control-teach";
 
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
 const preferWifi = /^Win/i.test(globalThis.navigator?.platform ?? "");
-const disconnectedHint = preferWifi ? "可通过蓝牙配网后使用 Wi-Fi，或选择蓝牙直连。" : connectionHint;
+const disconnectedHint = "";
 const volume = document.getElementById("volume") as HTMLInputElement;
 const speech = document.getElementById("speech-text") as HTMLInputElement;
 const teachName = document.getElementById("teach-name") as HTMLInputElement;
@@ -154,6 +155,7 @@ const wifi = createBumiWifi({
   remoteDriving: () => remote?.drive === true,
   onConnected,
   async openRobotCameraView() {
+    button("show-classroom").click();
     document.getElementById("vision-panel")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     await vision.openExternalCamera(ROBOT_CAMERA_ID);
   },
@@ -561,6 +563,7 @@ function handleSceneTask(phrase: string, session?: RemoteSession, voiceId?: numb
 }
 
 const pulseSettings = createPulseSettings();
+const conversationMotion = bindConversationMotion(preferWifi, receiveNativeMotion);
 function acceptSnapshot(next: Snapshot) {
   // A completed GATT request can arrive after its disconnect notification.
   if (next.connectionId && next.connectionId === lostConnectionId) return;
@@ -621,6 +624,7 @@ function render() {
   const mode = requestedMode(snapshot);
   const gaitReady = confirmedGait(snapshot, mode);
   renderGaitControls(snapshot, remote, { mode, gaitReady, gaitError, controlsBusy, motionFailed });
+  conversationMotion.sync(snapshot.connectionId, gaitReady, classroomBusy || teachBusy);
   const trialStep = button("class-trial-step");
   const exclusiveRemote = !!remote && !remote.automatic;
   trialStep.hidden = snapshot.sceneVisionVersion !== 1 || exclusiveRemote;
@@ -1244,34 +1248,31 @@ async function runRemoteAction(session: RemoteSession, action: Gesture | TeachAc
 
 // The native stop never waits on this listener. Clear pending UI work so a
 // held stick, delayed ASR result or timer cannot restart the previous motion.
-let teacherRevision = 0;
-if (preferWifi) void listen<{ connectionId: string; revision: number; kind: string; note: string }>(
-  "bumi:teacher-control", ({ payload }) => {
-    if (snapshot.connectionId !== payload.connectionId || payload.revision < teacherRevision) return;
-    teacherRevision = payload.revision;
-    if (payload.kind === "stop") {
-      window.clearInterval(refreshTimer);
-      motionRemote = undefined;
-      desiredMotion = sentMotion = zeroMotion();
-      stick.reset();
-      if (remote) remote.pendingVoice = undefined;
-      stopAllInput(true, payload.note, remote ?? undefined, true);
-    } else if (payload.kind === "written") {
-      snapshot.moving = false;
-      if (remote) remote.nativeMoving = remote.stopping = false;
-      motionFailed = false;
-    } else if (payload.kind === "failed") {
-      motionFailed = true;
-      error = payload.note;
-    } else if (payload.kind === "action") {
-      snapshot.walkMode = false;
-      snapshot.locomotionMode = null;
-      snapshot.gaitConfirmed = false;
-      if (remote) remote.gaitReady = false;
-    }
-    remoteNote = operation = payload.note;
-    render();
-  }, { target: "bumi-control" }).catch(cause => { error = String(cause); render(); });
+function receiveNativeMotion(kind: string, note?: string) {
+  if (kind === "stop") {
+    window.clearInterval(refreshTimer);
+    motionRemote = undefined;
+    desiredMotion = sentMotion = zeroMotion();
+    stick.reset();
+    if (remote) remote.pendingVoice = undefined;
+    stopAllInput(true, note, remote ?? undefined, true);
+  } else if (kind === "written") {
+    snapshot.moving = false;
+    if (remote) remote.nativeMoving = remote.stopping = false;
+    motionFailed = false;
+  } else if (kind === "failed" || kind === "error") {
+    if (kind === "failed") motionFailed = true;
+    error = note || "自主动作停步未确认，请立即现场核对。";
+  } else if (kind === "action" || kind === "wave") {
+    snapshot.walkMode = false;
+    snapshot.locomotionMode = null;
+    snapshot.gaitConfirmed = false;
+    if (remote) remote.gaitReady = false;
+    operation = "已请求挥手。请等站稳后重新确认行走模式。";
+  }
+  if (note) remoteNote = operation = note;
+  render();
+}
 
 function watchRobotDisconnect() {
   // Keep watching the BLE connection even if a failed write closes remote
@@ -1518,6 +1519,7 @@ async function request(request: Request, success = "", activity = "", confirming
       endRemote("连接或步态已改变。请确认机器人状态后重新开启遥控。");
     }
     if (request.operation === "status") {
+      conversationMotion.initialize(snapshot.conversationMotion);
       if (snapshot.listening) await bluetoothLog.register();
       operation = snapshot.connected ? "已读取机器人连接状态。" : disconnectedHint;
     } else {
@@ -1681,14 +1683,6 @@ remoteVoiceStepControl.addEventListener("change", async () => {
     renderRemoteVoiceStep();
   }
 });
-function pressControl(control: HTMLButtonElement | undefined, unavailable: string) {
-  if (!control || control.disabled || control.hidden) {
-    voiceNote(unavailable);
-    return false;
-  }
-  control.click();
-  return true;
-}
 function resetConnectionMotion() {
   stick.reset();
   resetTeachState();

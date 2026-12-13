@@ -527,6 +527,25 @@ pub(super) async fn step(
     .await
 }
 
+pub(super) async fn conversation_pulse(
+    bluetooth: &mut Bluetooth,
+    app: &AppHandle,
+    link: &BumiLink,
+    action: Action,
+    verify: impl Fn() -> Result<(), String>,
+    guard: impl Future<Output = ()>,
+) -> Result<(), String> {
+    // Small, fixed limits. The slider affects frequency, never motor speed.
+    let (axis, ms) = match action {
+        Action::Left | Action::Right => (34, 240),
+        Action::Forward | Action::Backward => (30, 200),
+        _ => return Err("无效的对话点动。".into()),
+    };
+    let pulse = Pulse { axis, duration: Duration::from_millis(ms), repeat: true };
+    run_pulse(bluetooth, app, &link.window, None, action.command(axis), pulse,
+        |_| verify(), guard).await.map(|_| ())
+}
+
 async fn run_pulse(
     bluetooth: &mut Bluetooth,
     app: &AppHandle,
@@ -595,6 +614,9 @@ async fn forward_step(
     context: Option<&str>,
 ) -> Result<(), String> {
     super::super::membership::require(app)?;
+    if core.conversation.interrupt() {
+        drop(core.bluetooth.lock().await);
+    }
     let mut bluetooth = core
         .bluetooth
         .try_lock()

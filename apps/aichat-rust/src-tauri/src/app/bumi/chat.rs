@@ -140,6 +140,8 @@ pub(crate) fn invalidate_main(app: &tauri::AppHandle) {
         };
         enabled
     };
+    #[cfg(any(target_os = "macos", windows))]
+    control.conversation.invalidate();
     super::box_link::audio::invalidate_main_audio(&control);
     if enabled {
         let _ = app.emit_to(LABEL, "bumi:classroom-revoked", ());
@@ -219,6 +221,8 @@ async fn dispatch(
         request.operation,
         Operation::Start | Operation::Clarify | Operation::Observe
     );
+    #[cfg(any(target_os = "macos", windows))]
+    let take_control = matches!(request.operation, Operation::Start | Operation::Clarify | Operation::Stop);
     let ticket = Uuid::new_v4().to_string();
     let (reply, receipt) = oneshot::channel();
     {
@@ -246,6 +250,8 @@ async fn dispatch(
             },
         );
     }
+    #[cfg(any(target_os = "macos", windows))]
+    if take_control { control.conversation.interrupt(); }
     let _guard = Guard(&control.chat, ticket.clone());
     if focus {
         bumi.unminimize()
@@ -341,6 +347,7 @@ pub(crate) async fn bumi_chat_handoff(
                     .as_ref()
                     .ok_or("Bumi 窗口已关闭。")?
                     .subscribe();
+                control.conversation.interrupt();
                 let mut ble = control.bluetooth.lock().await;
                 if !ble.owned_by(&owner)
                     || ble.snapshot().connection_id.as_deref() != Some(&connection)

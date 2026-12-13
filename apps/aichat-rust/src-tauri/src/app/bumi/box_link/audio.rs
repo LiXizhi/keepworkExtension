@@ -1377,6 +1377,11 @@ async fn send_playback_frames(
             result = sender.send(message) =>
                 result.map_err(|_| "播放失败，请重新连接盒子。".to_string())?,
         }
+        // Only AI read-aloud sessions count, never playback of a recorded file.
+        #[cfg(any(target_os = "macos", windows))]
+        if *index == 0 && control.box_link.lock().unwrap().audio.read_aloud.is_some() {
+            super::super::conversation_motion::box_started(control, cancelled.clone());
+        }
         // Begin after PCM has entered the box playback queue. Short clips
         // leave little time for the readiness query and the one-shot gesture.
         #[cfg(any(target_os = "macos", windows))]
