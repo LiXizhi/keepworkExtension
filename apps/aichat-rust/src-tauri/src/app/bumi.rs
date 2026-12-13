@@ -11,6 +11,8 @@ use url::Url;
 #[cfg(any(target_os = "macos", windows))]
 mod bluetooth;
 #[cfg(windows)]
+pub(super) use bluetooth::start_npl_listener;
+#[cfg(windows)]
 mod teacher;
 #[cfg(windows)]
 pub(super) use teacher::{teacher_gait_ready, teacher_stop};

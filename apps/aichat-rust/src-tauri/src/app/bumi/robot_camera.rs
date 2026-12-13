@@ -43,11 +43,37 @@ pub(super) struct RobotCamera {
 enum Viewer {
     Control,
     Pet,
+    #[cfg(windows)]
+    Classroom,
 }
 
 struct Subscription {
     id: Option<String>,
-    frames: Channel<RobotCameraMessage>,
+    // Return false to unsubscribe after delivering the current frame.
+    deliver: Box<dyn Fn(&RobotCameraMessage) -> bool + Send + Sync>,
+}
+
+impl Subscription {
+    fn stream(id: Option<String>, frames: Channel<RobotCameraMessage>) -> Self {
+        Self {
+            id,
+            deliver: Box::new(move |message| frames.send(message.clone()).is_ok()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn snapshot(tx: tokio::sync::mpsc::Sender<String>) -> Self {
+        Self {
+            id: None,
+            deliver: Box::new(move |message| {
+                if let (Some(image), Some(mime)) = (&message.image, message.mime) {
+                    let _ = tx.try_send(format!("data:{mime};base64,{image}"));
+                    return false;
+                }
+                message.ended.is_none() && !tx.is_closed()
+            }),
+        }
+    }
 }
 
 struct ActiveSession {
@@ -101,9 +127,7 @@ impl RobotCamera {
         if *active.stop.borrow() {
             return Err(());
         }
-        active
-            .viewers
-            .retain(|_, sub| sub.frames.send(message.clone()).is_ok());
+        active.viewers.retain(|_, sub| (sub.deliver)(&message));
         if active.viewers.is_empty() {
             active.stop.send_replace(true);
             return Err(());
@@ -327,8 +351,6 @@ pub(in crate::app) async fn bumi_robot_camera(
 
     #[cfg(any(target_os = "macos", windows))]
     {
-        use crate::remote_voice::buttons::directions::live_bumi_link;
-
         let id = options.and_then(|o| o.stream_id);
         if id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 64) {
             return Err("摄像头流标识无效。".into());
@@ -341,105 +363,163 @@ pub(in crate::app) async fn bumi_robot_camera(
                 .stop_viewer(viewer, id.as_deref());
             return Ok("stopped");
         }
-        let app = window.app_handle();
-        loop {
-            if app
-                .state::<Arc<super::AppCore>>()
-                .quitting
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err("Keepwork 正在退出。".into());
-            }
-            if viewer == Viewer::Pet
-                && !super::super::pet_host::pet_is_active(&window).unwrap_or(false)
-            {
-                return Ok("hidden");
-            }
-            if viewer == Viewer::Pet && live_bumi_link().is_none() {
-                return Ok("not-connected");
-            }
-            super::super::membership::require(app)?;
-            let mut finished = {
-                let bluetooth = control.bluetooth.lock().await;
-                let link = live_bumi_link();
-                let Some((ip, tcp, monitor_enabled)) = bluetooth.active_wifi_link() else {
-                    return if viewer == Viewer::Pet {
-                        Ok(if link.is_some() {
-                            "wifi-required"
-                        } else {
-                            "not-connected"
-                        })
+        subscribe(
+            window.app_handle(),
+            control.inner(),
+            viewer,
+            Subscription::stream(id, frames),
+            Some(&window),
+            None,
+        )
+        .await
+    }
+}
+
+// Use the same UDP session as the control window and pet. The caller serializes
+// classroom snapshots. Cancellation must also release a camera with no viewers.
+#[cfg(windows)]
+pub(super) async fn snapshot(
+    app: &AppHandle,
+    control: &Arc<Control>,
+    connection: &str,
+) -> Result<String, String> {
+    struct Guard<'a>(&'a Control);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0
+                .robot_camera
+                .lock()
+                .unwrap()
+                .stop_viewer(Viewer::Classroom, None);
+        }
+    }
+    let _guard = Guard(control);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    subscribe(
+        app,
+        control,
+        Viewer::Classroom,
+        Subscription::snapshot(tx),
+        None,
+        Some(connection),
+    )
+    .await?;
+    rx.recv()
+        .await
+        .ok_or_else(|| "机器人摄像头未返回画面。".to_owned())
+}
+
+#[cfg(any(target_os = "macos", windows))]
+async fn subscribe(
+    app: &AppHandle,
+    control: &Arc<Control>,
+    viewer: Viewer,
+    subscription: Subscription,
+    window: Option<&WebviewWindow>,
+    connection: Option<&str>,
+) -> Result<&'static str, String> {
+    use crate::remote_voice::buttons::directions::live_bumi_link;
+
+    loop {
+        if app
+            .state::<Arc<super::AppCore>>()
+            .quitting
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("Keepwork 正在退出。".into());
+        }
+        if viewer == Viewer::Pet
+            && !window.is_some_and(|w| super::super::pet_host::pet_is_active(w).unwrap_or(false))
+        {
+            return Ok("hidden");
+        }
+        if viewer == Viewer::Pet && live_bumi_link().is_none() {
+            return Ok("not-connected");
+        }
+        super::super::membership::require(app)?;
+        let mut finished = {
+            let bluetooth = control.bluetooth.lock().await;
+            let link = live_bumi_link();
+            let Some((ip, tcp, monitor_enabled)) = bluetooth.active_wifi_link() else {
+                return if viewer == Viewer::Pet {
+                    Ok(if link.is_some() {
+                        "wifi-required"
                     } else {
-                        Err("请先通过 Wi-Fi 连接 Bumi 机器人，再开启内置摄像头。".into())
-                    };
-                };
-                let Some(link) = link else {
-                    return Err("Bumi 连接已断开。".into());
-                };
-                let mut camera = control.robot_camera.lock().unwrap();
-                if let Some(active) = &mut camera.active {
-                    if active.connection == link.id && !*active.stop.borrow() {
-                        active.viewers.insert(viewer, Subscription { id, frames });
-                        return Ok("udp-image");
-                    }
-                    active.stop.send_replace(true);
-                    active.finished.clone()
+                        "not-connected"
+                    })
                 } else {
-                    let (socket, bound_port) = bind_camera_udp(UDP_CAMERA_PORT)?;
-                    let mut disconnected = link.disconnected;
-                    let (done, finished) = watch::channel(());
-                    let (stop, cancelled) = watch::channel(false);
-                    camera.active = Some(ActiveSession {
-                        connection: link.id,
-                        viewers: HashMap::from([(viewer, Subscription { id, frames })]),
-                        stop,
-                        finished,
-                    });
-                    let control = Arc::clone(control.inner());
-                    let app = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let monitor = monitor_enabled.then_some(&app);
-                        let reason = match tcp.send_json(&tcp_image_start_json(), monitor).await {
-                            Ok(()) => {
-                                stream_udp_frames(
-                                    socket,
-                                    ip,
-                                    UDP_CAMERA_PORT,
-                                    bound_port,
-                                    UDP_CAMERA_HEARTBEAT_INTERVAL,
-                                    UDP_CAMERA_RETRY_INTERVAL,
-                                    Duration::from_secs(NO_FRAME_NOTICE_SECS),
-                                    cancelled,
-                                    async {
-                                        let _ = disconnected.changed().await;
-                                    },
-                                    |message| control.robot_camera.lock().unwrap().publish(message),
-                                )
-                                .await;
-                                let _ = tcp.send_json(&tcp_image_stop_json(), monitor).await;
-                                "Bumi 内置摄像头图传已结束。".to_owned()
-                            }
-                            Err(reason) => reason,
-                        };
-                        let active = control.robot_camera.lock().unwrap().active.take();
-                        if let Some(active) = active {
-                            for sub in active.viewers.into_values() {
-                                let _ = sub.frames.send(RobotCameraMessage {
-                                    image: None,
-                                    mime: None,
-                                    status: None,
-                                    ended: Some(reason.clone()),
-                                });
-                            }
-                        }
-                        drop(done);
-                    });
+                    Err("请先通过 Wi-Fi 连接 Bumi 机器人，再开启内置摄像头。".into())
+                };
+            };
+            let Some(link) = link else {
+                return Err("Bumi 连接已断开。".into());
+            };
+            if connection.is_some_and(|expected| expected != link.id || !link.is_live()) {
+                return Err("机器人连接已更换。".into());
+            }
+            let mut camera = control.robot_camera.lock().unwrap();
+            if let Some(active) = &mut camera.active {
+                if active.connection == link.id && !*active.stop.borrow() {
+                    active.viewers.insert(viewer, subscription);
                     return Ok("udp-image");
                 }
-            };
-            // Finish the old UDP and TCP stop commands before rebinding the camera port.
-            let _ = finished.changed().await;
-        }
+                active.stop.send_replace(true);
+                active.finished.clone()
+            } else {
+                let (socket, bound_port) = bind_camera_udp(UDP_CAMERA_PORT)?;
+                let mut disconnected = link.disconnected;
+                let (done, finished) = watch::channel(());
+                let (stop, cancelled) = watch::channel(false);
+                camera.active = Some(ActiveSession {
+                    connection: link.id,
+                    viewers: HashMap::from([(viewer, subscription)]),
+                    stop,
+                    finished,
+                });
+                let control = Arc::clone(control);
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let monitor = monitor_enabled.then_some(&app);
+                    let reason = match tcp.send_json(&tcp_image_start_json(), monitor).await {
+                        Ok(()) => {
+                            stream_udp_frames(
+                                socket,
+                                ip,
+                                UDP_CAMERA_PORT,
+                                bound_port,
+                                UDP_CAMERA_HEARTBEAT_INTERVAL,
+                                UDP_CAMERA_RETRY_INTERVAL,
+                                Duration::from_secs(NO_FRAME_NOTICE_SECS),
+                                cancelled,
+                                async {
+                                    let _ = disconnected.changed().await;
+                                },
+                                |message| control.robot_camera.lock().unwrap().publish(message),
+                            )
+                            .await;
+                            let _ = tcp.send_json(&tcp_image_stop_json(), monitor).await;
+                            "Bumi 内置摄像头图传已结束。".to_owned()
+                        }
+                        Err(reason) => reason,
+                    };
+                    let active = control.robot_camera.lock().unwrap().active.take();
+                    if let Some(active) = active {
+                        for sub in active.viewers.into_values() {
+                            (sub.deliver)(&RobotCameraMessage {
+                                image: None,
+                                mime: None,
+                                status: None,
+                                ended: Some(reason.clone()),
+                            });
+                        }
+                    }
+                    drop(done);
+                });
+                return Ok("udp-image");
+            }
+        };
+        // Finish the old UDP and TCP stop commands before rebinding the camera port.
+        let _ = finished.changed().await;
     }
 }
 
@@ -455,12 +535,14 @@ mod tests {
         let (_done, finished) = watch::channel(());
         let pet_frames = Arc::new(Mutex::new(0));
         let console_frames = Arc::new(Mutex::new(0));
-        let subscription = |id: &str, received: Arc<Mutex<usize>>| Subscription {
-            id: Some(id.into()),
-            frames: Channel::new(move |_| {
-                *received.lock().unwrap() += 1;
-                Ok(())
-            }),
+        let subscription = |id: &str, received: Arc<Mutex<usize>>| {
+            Subscription::stream(
+                Some(id.into()),
+                Channel::new(move |_| {
+                    *received.lock().unwrap() += 1;
+                    Ok(())
+                }),
+            )
         };
         let mut camera = RobotCamera {
             active: Some(ActiveSession {
@@ -486,10 +568,26 @@ mod tests {
         assert!(camera.publish(frame.clone()).is_ok());
         assert!(camera.control_connected("robot"));
         assert!(!camera.control_connected("old-robot"));
+        #[cfg(windows)]
+        let mut snapshot = {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            camera
+                .active
+                .as_mut()
+                .unwrap()
+                .viewers
+                .insert(Viewer::Classroom, Subscription::snapshot(tx));
+            rx
+        };
         camera.stop_control();
         assert!(!camera.control_connected("robot"));
         assert!(!*cancelled.borrow());
         assert!(camera.publish(frame.clone()).is_ok());
+        #[cfg(windows)]
+        {
+            assert_eq!(snapshot.try_recv().unwrap(), "data:image/jpeg;base64,frame");
+            assert!(snapshot.is_closed());
+        }
         assert_eq!(*pet_frames.lock().unwrap(), 2);
         assert_eq!(*console_frames.lock().unwrap(), 1);
         camera.stop_viewer(Viewer::Pet, Some("pet"));

@@ -1,6 +1,7 @@
 //! Web/WASM classrooms attach to the desktop's existing Wi-Fi connection.
 //! The loopback peer is Rust MCP. No robot address or pairing secret crosses into NPL.
 use super::*;
+mod remote;
 use crate::app::{
     bumi::{chat::private_api, classroom},
     membership,
@@ -30,6 +31,15 @@ struct Lease {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Operation {
+    Vision {
+        origin: String,
+        session: String,
+        prompt: String,
+    },
+    Remote {
+        origin: String,
+        session: Option<String>,
+    },
     Connect {
         origin: String,
     },
@@ -67,11 +77,13 @@ impl Lease {
     }
 }
 
-pub(super) fn listen(app: AppHandle, mut link: BumiLink) {
+// The remote also works without a physical robot. Resolve the live link
+// only for Wi-Fi operations, then verify its identity under the radio lock.
+pub(in crate::app) fn listen(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let token_path = app.state::<Arc<AppCore>>().mcp_home.join("token");
         let slots = Arc::new(Semaphore::new(8));
-        while link.is_live() {
+        loop {
             let key = tokio::fs::read_to_string(&token_path)
                 .await
                 .unwrap_or_default();
@@ -85,27 +97,21 @@ pub(super) fn listen(app: AppHandle, mut link: BumiLink) {
                 sleep(Duration::from_secs(2)).await;
                 continue;
             };
-            while link.is_live() {
-                let socket = tokio::select! {
-                    _=link.disconnected.changed()=>return,
-                    _=link.window.changed()=>return,
-                    result=listener.accept()=>result,
-                };
-                let Ok((socket, _)) = socket else { break };
+            while let Ok((socket, _)) = listener.accept().await {
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     continue;
                 };
-                let (app, link, key) = (app.clone(), link.clone(), key.clone());
+                let (app, key) = (app.clone(), key.clone());
                 tauri::async_runtime::spawn(async move {
                     let _slot = slot;
-                    let _ = serve(socket, &app, &link, &key).await;
+                    let _ = serve(socket, &app, &key).await;
                 });
             }
         }
     });
 }
 
-async fn serve(mut socket: TcpStream, app: &AppHandle, link: &BumiLink, key: &str) -> Option<()> {
+async fn serve(mut socket: TcpStream, app: &AppHandle, key: &str) -> Option<()> {
     let _ = socket.set_nodelay(true);
     let (op, client, host) = timeout(
         Duration::from_secs(1),
@@ -113,10 +119,94 @@ async fn serve(mut socket: TcpStream, app: &AppHandle, link: &BumiLink, key: &st
     )
     .await
     .ok()??;
-    let result = dispatch(app, link, op)
-        .await
-        .unwrap_or_else(|status| json!({"status":status}));
+    let result = match op {
+        Operation::Vision {
+            origin,
+            session,
+            prompt,
+        } => {
+            use tokio::io::AsyncReadExt;
+            let mut closed = [0u8; 1];
+            tokio::select! {
+                biased;
+                _ = socket.read(&mut closed) => return None,
+                result = ask_camera(app, &origin, &session, &prompt) => result,
+            }
+        }
+        Operation::Remote { origin, session } => remote::poll(app, origin, session).await,
+        _ => match crate::remote_voice::buttons::directions::live_bumi_link() {
+            Some(link) => dispatch(app, &link, op).await,
+            None => Err(EXPIRED),
+        },
+    }
+    .unwrap_or_else(|status| json!({"status":status}));
     private_api::write_response(&mut socket, key, client, host, result).await
+}
+
+// Check the same live classroom lease before sampling, before sending the
+// frame to the model and before returning text. Do not hold the radio over I/O.
+async fn ask_camera(
+    app: &AppHandle,
+    origin: &str,
+    session: &str,
+    prompt: &str,
+) -> Result<Value, &'static str> {
+    use crate::app::bumi::{model, robot_camera, vision};
+    static SLOT: Semaphore = Semaphore::const_new(1);
+    if !wifi_classroom(origin) {
+        return Err("denied");
+    }
+    if prompt.trim().is_empty() || prompt.chars().count() > 2000 {
+        return Err("invalid");
+    }
+    let _slot = SLOT.try_acquire().map_err(|_| BUSY)?;
+    let control = app.state::<Arc<Control>>();
+    let link = crate::remote_voice::buttons::directions::live_bumi_link().ok_or(EXPIRED)?;
+    let check = || async {
+        membership::require(app).map_err(|_| "membership")?;
+        let radio = control.bluetooth.lock().await;
+        if !link.is_live()
+            || !radio.owned_by(&link.window)
+            || !radio.connection.as_ref().is_some_and(|c| c.id == link.id)
+            || radio.active_wifi_link().is_none()
+            || !radio
+                .npl
+                .lease
+                .as_ref()
+                .is_some_and(|l| l.valid(origin, session))
+        {
+            return Err(EXPIRED);
+        }
+        Ok(())
+    };
+    check().await?;
+    let token = timeout(Duration::from_secs(5), model::current_login(app))
+        .await
+        .map_err(|_| "timeout")?
+        .map_err(|_| "membership")?;
+    check().await?;
+    let image = timeout(
+        Duration::from_secs(10),
+        robot_camera::snapshot(app, &control, &link.id),
+    )
+    .await
+    .map_err(|_| "camera")?
+    .map_err(|_| "camera")?;
+    vision::validate_image_data_url(&image).map_err(|_| "camera")?;
+    check().await?;
+    let (text, _) = vision::request_frame_markers(
+        &image,
+        None,
+        prompt,
+        &token,
+        model::CHAT_URL,
+        Duration::from_secs(24),
+        4096,
+    )
+    .await
+    .map_err(|_| "model")?;
+    check().await?;
+    Ok(json!({"status":"vision","text":text}))
 }
 
 // Whitelist the classroom protocol, never tunnel arbitrary bytes. TCP has
@@ -200,6 +290,7 @@ async fn dispatch(app: &AppHandle, link: &BumiLink, op: Operation) -> Result<Val
         return Err(EXPIRED);
     }
     let (origin, session) = match &op {
+        Operation::Remote { .. } | Operation::Vision { .. } => unreachable!(),
         Operation::Connect { origin } => {
             if !wifi_classroom(origin) {
                 return Err("denied");
@@ -222,7 +313,9 @@ async fn dispatch(app: &AppHandle, link: &BumiLink, op: Operation) -> Result<Val
                 updated: Instant::now(),
             });
             // Older /1 Web clients wait for this field before enabling their controls.
-            return Ok(json!({"status":"connected","session":session,"allowed":true}));
+            return Ok(
+                json!({"status":"connected","session":session,"allowed":true,"vision":true}),
+            );
         }
         Operation::Disconnect { origin, session }
         | Operation::Ping { origin, session }
@@ -248,7 +341,9 @@ async fn dispatch(app: &AppHandle, link: &BumiLink, op: Operation) -> Result<Val
             return Ok(json!({"status":"detached"}));
         }
         Operation::Write { hex, sequence, .. } => (hex, sequence),
-        Operation::Connect { .. } => unreachable!(),
+        Operation::Connect { .. } | Operation::Remote { .. } | Operation::Vision { .. } => {
+            unreachable!()
+        }
     };
     lease.admit(sequence)?;
     let command = decode(&hex).ok_or("invalid")?;
@@ -326,6 +421,36 @@ async fn dispatch(app: &AppHandle, link: &BumiLink, op: Operation) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vision_only_accepts_a_question_for_the_current_classroom() {
+        for origin in [
+            "http://127.0.0.1:8090",
+            "http://127.0.0.1:8088",
+            "https://keepwork.com",
+            "https://emscripten.keepwork.com",
+            "https://a.b.keepwork.com",
+        ] {
+            assert!(wifi_classroom(origin));
+        }
+        for origin in [
+            "https://notkeepwork.com",
+            "https://keepwork.com.invalid",
+            "https://a..keepwork.com",
+            "http://emscripten.keepwork.com",
+            "https://keepwork.com:8443",
+            "http://127.0.0.1:8091",
+        ] {
+            assert!(!wifi_classroom(origin));
+        }
+        let mut data = json!({"op":"vision", "session":"test", "origin":"https://emscripten.keepwork.com", "prompt":"识别数字"});
+        assert!(matches!(
+            serde_json::from_value::<Operation>(data.clone()),
+            Ok(Operation::Vision { .. })
+        ));
+        data["image"] = json!("no external images");
+        assert!(serde_json::from_value::<Operation>(data).is_err());
+    }
+
     #[test]
     fn only_classroom_commands_and_bounded_axes() {
         assert!(matches!(

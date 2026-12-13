@@ -31,6 +31,8 @@ pub(super) mod error;
 mod locomotion;
 #[cfg(windows)]
 mod npl_wifi;
+#[cfg(windows)]
+pub(in crate::app) use npl_wifi::listen as start_npl_listener;
 mod provision;
 mod query;
 use error::{ble_error, during, map_error};
@@ -883,7 +885,6 @@ impl Bluetooth {
         #[cfg(windows)]
         {
             self.npl = Default::default();
-            npl_wifi::listen(app.clone(), link.clone());
         }
         set_bumi_link(link.clone());
         super::conversation_motion::connected(app, link.clone());

@@ -486,11 +486,13 @@ struct Feed {
 struct Feeds {
     robot: Weak<Feed>,
     simulator: Weak<Feed>,
+    // A passive browser observer must never displace either desktop capture.
+    observer: Weak<Feed>,
 }
 
 impl Feeds {
     fn live(&self) -> impl Iterator<Item = Arc<Feed>> + '_ {
-        [&self.robot, &self.simulator]
+        [&self.robot, &self.simulator, &self.observer]
             .into_iter()
             .filter_map(Weak::upgrade)
     }
@@ -499,15 +501,17 @@ impl Feeds {
         let mut menu_owned = false;
         // Paired feeds must interpret the same buttons as the same actions.
         let simulator = self.simulator.upgrade();
-        let (paired_mode, dedicated_menu) = self.robot.upgrade().map_or((false, false), |robot| {
+        let (lateral, dedicated_menu) = self.robot.upgrade().map_or((None, false), |robot| {
             let state = robot.state.lock().unwrap();
             #[cfg(windows)]
             let dedicated_menu = state.teacher_managed;
             #[cfg(not(windows))]
             let dedicated_menu = false;
-            (state.lateral_mode().is_some(), dedicated_menu)
+            (state.lateral_mode(), dedicated_menu)
         });
+        let paired_mode = lateral.is_some();
         for feed in self.live() {
+            let observing = self.observer.ptr_eq(&Arc::downgrade(&feed));
             let mut state = feed.state.lock().unwrap();
             if state.simulation {
                 if let Some(classroom) = &mut state.classroom {
@@ -517,6 +521,9 @@ impl Feeds {
                     }
                     classroom.menu_changes_lateral = paired_mode;
                     classroom.dedicated_menu = dedicated_menu;
+                    if observing {
+                        classroom.lateral = lateral.unwrap_or(false);
+                    }
                 }
             }
             if simulator.is_none() && keys == ["menu"] && state.keys.is_empty() {
@@ -554,7 +561,7 @@ impl Feeds {
             if changed {
                 let _ = feed.sender.send((now, state.clone()));
             }
-            menu_owned |= (state.menu_switch || state.simulation || state.classroom.is_some())
+            menu_owned |= !observing && (state.menu_switch || state.simulation || state.classroom.is_some())
                 && !state.revoked
                 && feed.link.as_ref().is_none_or(BumiLink::is_live);
         }
@@ -590,6 +597,7 @@ impl Feeds {
 static ACTIVE: Mutex<Feeds> = Mutex::new(Feeds {
     robot: Weak::new(),
     simulator: Weak::new(),
+    observer: Weak::new(),
 });
 
 /// Returns whether this report belongs to a capture that owns the Menu key.
@@ -659,6 +667,27 @@ impl DirectionReader {
     pub(crate) fn matches_voice_source(&self, source: &str) -> bool {
         self.listener.matches_voice_source(source)
     }
+    #[cfg(windows)]
+    pub(crate) fn observe() -> Result<(Self, Edges, Directions), &'static str> {
+        let listener = shared_listener().map_err(|_| "unavailable")?;
+        let (sender, edges) = broadcast::channel(32);
+        let state = Directions::for_capture(false, true, true, false);
+        let feed = Arc::new(Feed {
+            state: Mutex::new(state.clone()),
+            sender,
+            link: None,
+        });
+        ACTIVE.lock().unwrap().observer = Arc::downgrade(&feed);
+        let status = platform::status(&listener);
+        if !controls_ready(&status) {
+            return Err("unavailable");
+        }
+        if !platform::directions_released(&listener, true, true, true) || !edges.is_empty() {
+            return Err("held");
+        }
+        Ok((Self { device: status.device, listener, feed }, edges, state))
+    }
+
     pub(crate) fn open(
         menu_switch: bool,
         simulation: bool,
@@ -841,6 +870,28 @@ mod tests {
     }
 
     #[test]
+    fn web_observer_does_not_claim_menu_or_occupy_desktop_capture_slots() {
+        let observer = Arc::new(Feed {
+            state: Mutex::new(Directions::for_capture(false, true, true, false)),
+            sender: broadcast::channel(32).0,
+            link: None,
+        });
+        let feeds = Feeds {
+            robot: Weak::new(),
+            simulator: Weak::new(),
+            observer: Arc::downgrade(&observer),
+        };
+        let at = Instant::now();
+        assert!(!feeds.record(&keys(&["up"]), at));
+        assert_eq!(observer.state.lock().unwrap().motion_at(at), Some(Motion::Forward));
+        assert!(!feeds.record(&[], at));
+        assert!(!feeds.record(&keys(&["menu"]), at));
+        assert_eq!(observer.state.lock().unwrap().menu_index(), Some(0));
+        drop(observer);
+        assert_eq!(feeds.live().count(), 0);
+    }
+
+    #[test]
     fn one_rc003_report_reaches_both_consumers_without_replaying_a_previous_press() {
         fn feed(simulation: bool) -> (Arc<Feed>, Edges) {
             let (sender, edges) = broadcast::channel(16);
@@ -863,6 +914,7 @@ mod tests {
             let mut feeds = Feeds {
                 robot: Weak::new(),
                 simulator: Weak::new(),
+                observer: Weak::new(),
             };
             let (first, mut first_edges) = feed(classroom_first);
             let (second, mut second_edges) = feed(!classroom_first);
@@ -935,6 +987,7 @@ mod tests {
         let mut feeds = Feeds {
             robot: Weak::new(),
             simulator: Weak::new(),
+            observer: Weak::new(),
         };
         feeds.attach(&robot, false).unwrap();
         let press = |feeds: &Feeds, key| {

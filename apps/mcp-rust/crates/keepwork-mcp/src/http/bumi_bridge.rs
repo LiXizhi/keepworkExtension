@@ -223,19 +223,34 @@ pub(super) async fn wifi(state: &AppState, req: Request) -> Response {
     if !SUPPORTED {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     }
-    match single(headers, "x-bumi-reading") {
+    let vision = match single(headers, "x-bumi-reading") {
         Some("health") => return "bumi-mcp-npl-wifi-bridge/1".into_response(),
-        Some("wifi") if single(headers, "content-type") == Some("application/json") => {}
+        Some(kind @ ("wifi" | "vision")) if single(headers, "content-type") == Some("application/json") => kind == "vision",
         _ => return StatusCode::BAD_REQUEST.into_response(),
-    }
+    };
     let origin = json!(single(headers, "origin"));
-    let Ok(body) = axum::body::to_bytes(req.into_body(), 512).await else {
+    let limit = if vision { 16 * 1024 } else { 512 };
+    let Ok(body) = axum::body::to_bytes(req.into_body(), limit).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Ok(serde_json::Value::Object(mut data)) = serde_json::from_slice(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if !matches!(
+    let op = data.get("op").and_then(|v| v.as_str());
+    if vision {
+        if op != Some("vision") || data.len() != 3
+            || !data.get("session").and_then(|v| v.as_str()).is_some_and(|s| s.len() == 36)
+            || !data.get("prompt").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 2000)
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    } else if op == Some("remote") {
+        if data.keys().any(|k| !matches!(k.as_str(), "op" | "session"))
+            || data.get("session").is_some_and(|v| !v.is_string())
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    } else if !matches!(
         data.get("op").and_then(|v| v.as_str()),
         Some("connect" | "ping" | "disconnect" | "write")
     ) || data
@@ -250,7 +265,18 @@ pub(super) async fn wifi(state: &AppState, req: Request) -> Response {
     data.insert("origin".into(), origin);
     let key = format!("bumi-mcp-npl-wifi-bridge:{}", state.token);
     let payload = serde_json::Value::Object(data).to_string();
-    match super::bumi::exchange(18091, &key, &payload, std::time::Duration::from_secs(5)).await {
+    let deadline = std::time::Duration::from_secs(if vision { 45 } else { 5 });
+    match super::bumi::exchange(18091, &key, &payload, deadline).await {
+        Ok(result) if vision => {
+            // Never relay frame data, private error details or credentials to the classroom.
+            let mut reply = json!({"status": result["status"].as_str().unwrap_or("failed")});
+            if reply["status"] == "vision" {
+                reply["text"] = json!(result["text"].as_str());
+            }
+            let mut response = json_response(StatusCode::OK, &reply);
+            response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+            response
+        }
         Ok(result) => json_response(StatusCode::OK, &result),
         Err(response) => response,
     }

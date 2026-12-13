@@ -441,6 +441,8 @@ pub fn run() {
             #[cfg(any(target_os = "macos", windows))]
             {
                 super::bumi::chat::start_private_listener(&app_handle);
+                #[cfg(windows)]
+                super::bumi::start_npl_listener(app_handle.clone());
                 let bumi_app = app_handle.clone();
                 let feedback_app = app_handle.clone();
                 core_for_setup.remote_voice.set_bumi_step_error(move |reason| {

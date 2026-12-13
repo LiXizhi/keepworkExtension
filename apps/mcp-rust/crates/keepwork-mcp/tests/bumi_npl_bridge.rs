@@ -29,6 +29,10 @@ impl Drop for Home {
 }
 
 fn fixture(require_auth: bool) -> (Home, Router) {
+    fixture_with_token(require_auth, "fixture-token")
+}
+
+fn fixture_with_token(require_auth: bool, token: &str) -> (Home, Router) {
     let root = std::env::temp_dir().join(format!("kp-ble-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     let home = Home(root);
@@ -36,7 +40,7 @@ fn fixture(require_auth: bool) -> (Home, Router) {
         PORT,
         home.0.clone(),
         require_auth,
-        "fixture-token".into(),
+        token.into(),
         Identity::from_env(Some("standalone".into()), None),
         home.0.join("personas-v1"),
     );
@@ -323,6 +327,34 @@ async fn wifi_accepts_local_and_hosted_classrooms_and_honours_auth() {
         assert_eq!(send(&app, probe(origin), "").await.0, StatusCode::FORBIDDEN);
     }
     if SUPPORTED {
+        for (origin, body, expected) in [
+            ("https://keepwork.com.invalid", r#"{"op":"remote"}"#, StatusCode::FORBIDDEN),
+            (local, r#"{"op":"remote","hex":"55aa"}"#, StatusCode::BAD_REQUEST),
+            (local, r#"{"op":"remote","session":42}"#, StatusCode::BAD_REQUEST),
+        ] {
+            let req = request("POST", route)
+                .header(header::ORIGIN, origin)
+                .header("X-Bumi-Reading", "wifi")
+                .header(header::CONTENT_TYPE, "application/json");
+            assert_eq!(send(&app, req, body).await.0, expected);
+        }
+        let session = "12345678-1234-1234-1234-123456789012";
+        let question = |prompt: &str| serde_json::json!({"op":"vision","session":session,"prompt":prompt}).to_string();
+        for (origin, kind, body, expected) in [
+            ("http://emscripten.keepwork.com", "vision", question("图中有什么"), StatusCode::FORBIDDEN),
+            (local, "vision", question("   "), StatusCode::BAD_REQUEST),
+            (local, "vision", question(&"字".repeat(2001)), StatusCode::BAD_REQUEST),
+            (local, "vision", r#"{"op":"vision","prompt":"test"}"#.into(), StatusCode::BAD_REQUEST),
+            (local, "vision", r#"{"op":"connect"}"#.into(), StatusCode::BAD_REQUEST),
+            (local, "wifi", question("test"), StatusCode::BAD_REQUEST),
+            (local, "vision", serde_json::json!({"op":"vision","session":session,"prompt":"test","url":"x"}).to_string(), StatusCode::BAD_REQUEST),
+        ] {
+            let req = request("POST", route)
+                .header(header::ORIGIN, origin)
+                .header("X-Bumi-Reading", kind)
+                .header(header::CONTENT_TYPE, "application/json");
+            assert_eq!(send(&app, req, &body).await.0, expected);
+        }
         let invalid = request("POST", route)
             .header(header::ORIGIN, hosted)
             .header("X-Bumi-Reading", "wifi")
@@ -343,4 +375,28 @@ async fn wifi_accepts_local_and_hosted_classrooms_and_honours_auth() {
         send(&secured, probe(local), "").await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn remote_and_vision_share_wifi_origins_without_contacting_a_desktop() {
+    // An empty internal key stops a valid request before any socket or device I/O.
+    let (_home, app) = fixture_with_token(false, "");
+    let (_secure, secured) = fixture(true);
+    let question = json!({"op":"vision","session":"12345678-1234-1234-1234-123456789012","prompt":"图中有什么"}).to_string();
+    for origin in [
+        CLASSROOM,
+        "https://keepwork.com",
+        "https://emscripten.keepwork.com",
+        "https://a.b.keepwork.com",
+    ] {
+        for (kind, body) in [("wifi", r#"{"op":"remote"}"#), ("vision", question.as_str())] {
+            let req = || request("POST", "/npl/webparacraft/local-api/bumi-wifi")
+                .header(header::ORIGIN, origin)
+                .header("X-Bumi-Reading", kind)
+                .header(header::CONTENT_TYPE, "application/json");
+            let expected = if SUPPORTED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::NOT_IMPLEMENTED };
+            assert_eq!(send(&app, req(), body).await.0, expected);
+            assert_eq!(send(&secured, req(), body).await.0, StatusCode::UNAUTHORIZED);
+        }
+    }
 }
