@@ -69,7 +69,7 @@ async function subprocess(t, args, env = {}) {
 
 test('workspace cleanup failure still stops the Cursor fixture and daemon and exits with failure', async t => {
   const { result, output, records } = await subprocess(t, [
-    '--test', '--test-name-pattern=^Cursor authentication metadata refresh leaves',
+    '--test', '--test-reporter=tap', '--test-name-pattern=^Cursor authentication metadata refresh leaves',
     path.join(__dirname, 'agents-auth.test.cjs'),
   ], { KEEPWORK_LIFECYCLE_LOCK_WORKSPACE: '1' });
   assert.equal(result.status, 1, output);

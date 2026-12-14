@@ -230,36 +230,47 @@ function inferToolAction(item) {
     return null;
 }
 
-function inferWorkHint(status, items, errorText) {
-    if (Array.isArray(items)) {
-        for (let i = items.length - 1; i >= 0; i -= 1) {
-            const item = items[i];
-            if (!item || typeof item !== 'object') continue;
-            if (item.status === 'inProgress' || item.status === 'running') {
-                const inferred = inferToolAction(item);
-                if (inferred) return inferred;
+function progressState(raw) {
+    if (!raw || !['normal', 'delayed', 'recovering', 'partial'].includes(raw.state)) return null;
+    return {
+        state: raw.state,
+        ...(raw.reason === 'EVENT_BACKLOG' ? { reason: raw.reason } : {}),
+        recoverable: raw.recoverable === true,
+    };
+}
+
+function inferWorkHint(status, items, errorText, progressSync, hasPending = false) {
+    const hint = (pose, summary, action = '') => ({ action, pose, summary });
+    switch (status) {
+        case 'completed': return hint('happy', '任务已完成');
+        case 'idle': return hint('idle', '待命中');
+        case 'interrupted':
+            if (/Native CLI event limit exceeded/i.test(errorText)) {
+                return hint('error', '电脑端处理进度消息时发生过载，任务已中断');
             }
+            if (/Native CLI (exited|disconnected|output closed)/i.test(errorText)) {
+                return hint('error', '电脑端执行进程已退出，任务中断');
+            }
+            return hint('error', '任务已中断');
+        case 'failed':
+        case 'error': return hint('error', '执行出现异常');
+        case 'uncertain': return hint('error', '任务状态待确认，请重新同步');
+    }
+    // Preserve the current action as context for existing clients. The pose
+    // and banner always reflect approval/sync state before a running command.
+    let tool = null;
+    for (let i = Array.isArray(items) ? items.length - 1 : -1; i >= 0; i -= 1) {
+        const item = items[i];
+        if (item && (item.status === 'inProgress' || item.status === 'running')) {
+            tool = inferToolAction(item);
+            if (tool) break;
         }
     }
-    switch (status) {
-        case 'waiting':
-            return { action: '', pose: 'waiting_approval', summary: '等待你的审批' };
-        case 'starting':
-        case 'running':
-            return { action: '', pose: 'thinking', summary: '正在思考处理…' };
-        case 'completed':
-            return { action: '', pose: 'happy', summary: '任务已完成' };
-        case 'idle':
-            return { action: '', pose: 'idle', summary: '任务已完成' };
-        case 'interrupted':
-            return { action: '', pose: 'idle', summary: '任务已中断' };
-        case 'failed':
-        case 'error':
-        case 'uncertain':
-            return { action: '', pose: 'error', summary: truncate(errorText || '执行出现异常', 72).text };
-        default:
-            return { action: '', pose: 'idle', summary: '' };
-    }
+    if (status === 'waiting' || hasPending) return hint('waiting_approval', '等待你的审批', tool?.action);
+    if (progressSync?.state === 'delayed') return hint('thinking', '任务运行中，进度同步稍慢');
+    if (progressSync?.state === 'recovering') return hint('thinking', '正在同步最新执行结果');
+    if (progressSync?.state === 'partial') return hint('thinking', '任务继续执行，部分输出待同步');
+    return tool || (isActiveStatus(status) ? hint('thinking', '正在思考处理…') : hint('idle', ''));
 }
 
 function compactPendingItem(raw) {
@@ -330,7 +341,7 @@ function compactPendingItem(raw) {
     };
 }
 
-function compactMessageItem(item) {
+function compactMessageItem(item, sessionStatus) {
     if (!item || typeof item !== 'object') return null;
     const type = String(item.type || '');
     const id = String(item.id || '');
@@ -356,6 +367,11 @@ function compactMessageItem(item) {
         const previewRaw = item.aggregatedOutput
             || (typeof item.output === 'string' ? item.output : '')
             || (item.result && typeof item.result === 'string' ? item.result : '');
+        let status = String(item.status || 'unknown');
+        if ((!isActiveStatus(sessionStatus) && (status === 'inProgress' || status === 'running'))
+            || (sessionStatus === 'interrupted' && status === 'failed' && item.exitCode === -1)) {
+            status = 'unknown';
+        }
         const cutTitle = truncate(title, 140);
         const cutPreview = truncate(String(previewRaw || '').trim(), MAX_TOOL_PREVIEW_CHARS);
         return {
@@ -363,7 +379,7 @@ function compactMessageItem(item) {
             role: 'tool',
             type,
             title: cutTitle.text,
-            status: String(item.status || 'completed'),
+            status,
             preview: cutPreview.text,
             truncated: cutPreview.truncated,
         };
@@ -381,16 +397,21 @@ function compactSession(raw, meta = {}) {
     const items = Array.isArray(raw.items) ? raw.items : [];
     const status = String(raw.status || 'idle');
     const error = truncate(raw.error || '', 400).text;
-    const pending = Array.isArray(raw.pending)
+    const progressSync = progressState(raw.progressSync);
+    const pending = (isActiveStatus(status) || status === 'uncertain') && Array.isArray(raw.pending)
         ? raw.pending.map(compactPendingItem).filter(Boolean).slice(0, 8)
         : [];
 
-    const messages = [];
-    for (const item of items) {
-        const compacted = compactMessageItem(item);
-        if (compacted) messages.push(compacted);
+    // Work backwards to avoid re-rendering every old tool for each progress frame.
+    const recent = [];
+    let currentTurn = true;
+    for (let i = items.length - 1; i >= 0 && recent.length < MAX_MESSAGES; i--) {
+        const item = items[i];
+        const compacted = compactMessageItem(item, currentTurn ? status : 'idle');
+        if (compacted) recent.push(compacted);
+        if (item?.type === 'userMessage') currentTurn = false;
     }
-    const recent = messages.slice(-MAX_MESSAGES);
+    recent.reverse();
 
     const out = {
         id: String(raw.id || ''),
@@ -407,7 +428,14 @@ function compactSession(raw, meta = {}) {
         cursor: Number(raw.cursor || 0),
         updatedAt: Number(raw.updatedAt || 0),
         error,
-        workHint: inferWorkHint(status, items, error),
+        workHint: inferWorkHint(status, items, error, progressSync, pending.length > 0),
+        ...(progressSync ? { progressSync } : {}),
+        ...(typeof raw.lastSubmission?.requestId === 'string' ? {
+            lastSubmission: {
+                requestId: raw.lastSubmission.requestId.slice(0, 256),
+                state: String(raw.lastSubmission.state || 'unknown').slice(0, 32),
+            },
+        } : {}),
         pending,
         messages: recent,
     };
@@ -415,6 +443,15 @@ function compactSession(raw, meta = {}) {
     // Enforce hard 60 KiB compact frame ceiling by dropping oldest messages first.
     while (out.messages.length > 1 && Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_COMPACT_BYTES) {
         out.messages.shift();
+    }
+    // Keep approval IDs/options intact. Offer a smaller page rather than
+    // truncating a decision or silently auto-accepting a partial question.
+    while (out.pending.length > 1 && Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_COMPACT_BYTES) {
+        out.pending.pop();
+    }
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_COMPACT_BYTES) {
+        out.pending = [];
+        out.workHint = { action: '', pose: 'waiting_approval', summary: '请求内容较长，请在电脑端确认' };
     }
     return out;
 }
@@ -496,13 +533,14 @@ function compactLiveSummary(entries, options = {}) {
         if (!raw || typeof raw !== 'object' || !raw.id) continue;
 
         const status = String(raw.status || 'idle');
-        const pendingRaw = Array.isArray(raw.pending) ? raw.pending : [];
+        const pendingRaw = (isActiveStatus(status) || status === 'uncertain') && Array.isArray(raw.pending) ? raw.pending : [];
         const pendingCount = pendingRaw.length;
         if (isActiveStatus(status) || pendingCount > 0) activeSessionCount += 1;
         pendingAgentApprovals += pendingCount;
 
         const items = Array.isArray(raw.items) ? raw.items : [];
-        const hint = inferWorkHint(status, items, '');
+        const sync = progressState(raw.progressSync);
+        const hint = inferWorkHint(status, items, '', sync, pendingCount > 0);
         const phase = inferRemotePhase(status, pendingCount);
         const roleId = String(meta.roleId || raw.roleId || inferRoleFromConversationId(raw.conversationId) || 'gpt');
         const backend = String(raw.backend || 'codex');
@@ -530,7 +568,9 @@ function compactLiveSummary(entries, options = {}) {
                 phase,
                 status: status.slice(0, 24),
                 action: String(hint.action || '').slice(0, 24),
-                headline: safeLiveHeadline(phase, hint.action, status, pendingRaw),
+                headline: phase === 'running' && sync && sync.state !== 'normal'
+                    ? '正在同步任务进度'
+                    : safeLiveHeadline(phase, hint.action, status, pendingRaw),
                 pendingCount: Math.min(9, pendingCount),
                 inputMode: meta.lastInputMode === 'voice' ? 'voice' : 'text',
                 startedAt,
@@ -548,11 +588,7 @@ function compactLiveSummary(entries, options = {}) {
     let focus = candidates.length ? candidates[0].focus : null;
     if (pendingMacApprovals > 0) {
         if (!focus || (focus.phase !== 'waitingApproval' && focus.phase !== 'running')) {
-            const firstMac = macPendingList[0];
-            const macHeadline = truncate(
-                (firstMac && typeof firstMac.title === 'string' && firstMac.title.trim()) || 'Mac 高敏操作待确认',
-                36
-            ).text;
+            const macHeadline = 'Mac 高敏操作待确认';
             focus = {
                 sessionId: '',
                 roleId: 'gpt',

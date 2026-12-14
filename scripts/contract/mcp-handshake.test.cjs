@@ -2,6 +2,9 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const h = require('./harness.cjs');
 
+const rustTools = ['mcp_status', 'run_terminal', 'grep_files', 'web_search', 'fetch_url'];
+if (process.platform === 'darwin') rustTools.push('mac_apps', 'mac_ui', 'computer_use');
+
 let rust;
 
 before(async () => {
@@ -58,7 +61,7 @@ test('tools/list advertises mcp_status with the exact Node schema', async () => 
   });
   assert.deepEqual(
     body.result.tools.map((tool) => tool.name),
-    ['mcp_status', 'run_terminal', 'grep_files', 'web_search', 'fetch_url'],
+    rustTools,
   );
 });
 
@@ -101,7 +104,7 @@ test('the mcp_status schema is byte-identical to the Node daemon', async t => {
     assert.deepEqual(pick(rustList), pick(nodeList));
     // Documented divergence: the Rust build only lists what it implements.
     assert.equal(nodeList.result.tools.length, 13);
-    assert.equal(rustList.result.tools.length, 5);
+    assert.deepEqual(rustList.result.tools.map((tool) => tool.name), rustTools);
   } finally {
     await node.stop();
   }

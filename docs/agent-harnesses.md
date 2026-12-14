@@ -107,11 +107,21 @@ headers or include them in conversation exports.
 | `GET /agents/sessions?cursor=0` | Up to 100 owner session summaries and `nextCursor` |
 | `POST /agents/sessions` | `{backend?: registered backend ID, conversationId, roots, rootNames?, model?}`; idempotent per owner/backend/conversation |
 | `GET /agents/sessions/:id` | Resume/read and return normalized snapshot |
+| `POST /agents/sessions/:id/sync` | Rust `agentProgressSyncApi: "v1"` only. Send `{}` to check existing Codex progress without submitting a turn. Use the matching `account-sessions` route for named accounts. |
 | `PATCH /agents/sessions/:id` | `{title?, archived?, remove?}`; removal archives |
 | `POST /agents/sessions/:id/turns` | `{requestId, text, model?, effort?}`; duplicate IDs do not execute twice; accepted new turns may return advisory `warnings` |
 | `POST /agents/sessions/:id/interrupt` | Interrupt current turn |
 | `POST /agents/sessions/:id/respond` | `{id, decision}` or `{id, answers: {questionId: text}}` |
 | `GET /agents/sessions/:id/events?cursor=` | NDJSON snapshots; initial snapshot always reconciles state |
+
+With the Rust Codex adapter, the cursor identifies a snapshot revision. A jump
+can represent many deltas. Discard older snapshots and use a fresh snapshot
+after a stream reconnect. The optional `progressSync.state` describes missing
+progress independently of the task's `status`. It can be `delayed`, `recovering`
+or `partial`. Absence of that field is normal. A late or missing command result
+must not be reported as an observed command failure. A client without the sync
+capability can always refresh using the existing session GET. Never resubmit
+the prompt, an approval or an interrupt to refresh progress.
 
 Snapshots carry status, thread/turn/item IDs, the last submission ID/state, bounded visible items and pending
 requests. Disconnects remove listeners without interrupting execution. No arbitrary

@@ -182,6 +182,11 @@ class McpClient {
         return this.requestJson('GET', `${prefix}/${encodeURIComponent(id)}`);
     }
 
+    syncSession(id, { useAccountRoute = false } = {}) {
+        const prefix = useAccountRoute ? '/agents/account-sessions' : '/agents/sessions';
+        return this.requestJson('POST', `${prefix}/${encodeURIComponent(id)}/sync`, {}, 35000);
+    }
+
     sendTurn(id, payload, { useAccountRoute = false, useApprovalRoute = false } = {}) {
         const prefix = useAccountRoute ? '/agents/account-sessions' : '/agents/sessions';
         const suffix = useApprovalRoute ? 'approval-turns' : 'turns';

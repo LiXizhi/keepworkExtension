@@ -1182,6 +1182,7 @@ impl AgentManager {
             {
                 return Err("Session is archived or already running".into());
             }
+            reconcile::clear_progress(&mut s.data);
             s.data["status"] = json!("starting");
             s.data["mode"] = json!(selected_mode);
             if let Some(approval) = &selected_approval {
@@ -1454,7 +1455,7 @@ impl AgentManager {
     }
 
     pub(super) async fn dispatch_native_turn(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         request_id: &str,
         harness: &Harness,
@@ -1485,25 +1486,47 @@ impl AgentManager {
             self.reject_submission(session_id, request_id, &error, false);
             return Err(error);
         }
-        let result = harness.call("turn/start", params, RPC_TIMEOUT).await;
-        let _ = harness.flush_events().await;
+        let (result, drained) = harness
+            .call_and_flush("turn/start", params, RPC_TIMEOUT)
+            .await;
         match result {
             Ok(result) => {
                 let native_id = result["turn"]["id"].clone();
-                self.edit(session_id, |s| {
+                self.edit_native(session_id, None, |s| {
+                    // Late replies must never roll back a terminal outcome or change a newer turn.
+                    if s.data["lastRequestId"] != request_id {
+                        return Err("Session changed while confirming the turn".into());
+                    }
                     if !native_id.is_null() {
                         s.data["turnId"] = native_id.clone();
                     }
                     s.data["submissions"][request_id] =
                         json!({"state":"accepted","turnId":s.data["turnId"]});
-                    if s.data["status"] == "starting" {
+                    if drained.is_err()
+                        && harness.protocol() == Protocol::Codex
+                        && ACTIVE.contains(&s.data["status"].as_str().unwrap_or(""))
+                    {
+                        reconcile::mark_gap(&mut s.data, &json!({"control":true}));
+                        s.data["error"] =
+                            json!("Progress synchronization pending. Do not resubmit.");
+                    } else if s.data["status"] == "starting" {
                         s.data["status"] = json!("running");
                     }
                     Ok(())
                 })?;
+                if drained.is_err() && harness.protocol() == Protocol::Codex {
+                    self.schedule_repair(session_id);
+                }
             }
             Err(error) => {
-                let unknown = !error.starts_with("Native RPC rejected:");
+                let not_sent = harness.protocol() == Protocol::Codex
+                    && matches!(
+                        error.as_str(),
+                        harness::INPUT_QUEUE_BUSY
+                            | "Native CLI request concurrency limit exceeded"
+                            | "Native CLI input limit exceeded"
+                    );
+                let unknown = !not_sent && !error.starts_with("Native RPC rejected:");
                 self.reject_submission(session_id, request_id, &error, unknown);
                 return Err(if unknown {
                     format!("SUBMISSION_UNKNOWN:{error}")
@@ -1519,6 +1542,11 @@ impl AgentManager {
         let _ = self.edit_native(session_id, None, |s| {
             s.data["submissions"][request_id]["state"] =
                 json!(if unknown { "unknown" } else { "rejected" });
+            if s.data["lastRequestId"] != request_id
+                || !ACTIVE.contains(&s.data["status"].as_str().unwrap_or(""))
+            {
+                return Ok(());
+            }
             s.data["status"] = json!(if unknown { "uncertain" } else { "error" });
             s.data["error"] = json!(error);
             s.data["pending"] = json!([]);

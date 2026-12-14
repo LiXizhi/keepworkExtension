@@ -354,3 +354,50 @@ test('unavailable or invalid legacy Codex history reports failure without persis
     assert.equal(Object.hasOwn(old.saved().find((row) => row.id === 'legacy-' + kind), 'items'), false, 'daemon shutdown preserves the unresolved native history marker');
   }
 });
+
+test('Codex progress burst preserves approval, real exit codes and a second turn on the same CLI', async () => {
+  const session = await create('codex-progress-burst', 'ask');
+  const route = '/sessions/' + session.id;
+  const accepted = await request(route + '/turns', {
+    requestId: 'burst-1', text: 'FIXTURE_PROGRESS_BURST FIXTURE_PERMISSION', mode: 'ask',
+  });
+  assert.equal(accepted.status, 200);
+  const waiting = await wait(session, view => view.pending.length > 0 || view.status === 'interrupted');
+  assert.equal(waiting.status, 'waiting', waiting.error);
+  assert.equal(waiting.pending.length, 1);
+  const tools = waiting.items.filter(item => item.type === 'commandExecution');
+  assert.deepEqual(tools.map(item => item.exitCode), [1, 0, 0]);
+  for (const tool of tools) assert.equal(tool.aggregatedOutput, '进度🙂'.repeat(1500));
+  assert.equal((await request(route + '/respond', { id: waiting.pending[0].id, decision: 'decline' })).status, 200);
+  await wait(session, view => view.status === 'completed');
+  assert.equal((await request(route + '/turns', { requestId: 'burst-2', text: 'FIXTURE_SLOW' })).status, 200);
+  await wait(session, view => view.status === 'running');
+  await request(route + '/interrupt', {});
+  await wait(session, view => view.status === 'interrupted');
+  const starts = calls().filter(row => row.method === 'turn/start' && row.params.threadId === session.threadId);
+  assert.equal(starts.length, 2);
+  assert.equal(starts[0].pid, starts[1].pid);
+});
+
+test('Explicit progress sync is owner-scoped and never launches or replays an ordinary turn', async () => {
+  assert.equal(daemon.health.agentProgressSyncApi, 'v1');
+  const ordinary = await create('codex-progress-inspect');
+  const account = await request('/codex/accounts', { name: 'Progress' });
+  assert.equal(account.status, 200);
+  const named = await request('/account-sessions', {
+    backend: 'codex', conversationId: 'named-progress-inspect', roots: [root], accountId: account.body.id,
+  });
+  assert.equal(named.status, 200, JSON.stringify(named.body));
+  const before = calls().length;
+  assert.equal((await request('/account-sessions/' + ordinary.id + '/sync', {})).status, 400);
+  for (const [prefix, session] of [['sessions', ordinary], ['account-sessions', named.body]]) {
+    const route = '/' + prefix + '/' + session.id + '/sync';
+    const synced = await request(route, {});
+    assert.equal(synced.status, 200);
+    assert.equal(synced.body.id, session.id);
+    assert.equal(synced.body._progressGap, undefined);
+    assert.equal((await request(route, { threadId: session.threadId })).status, 400);
+    assert.notEqual((await request(route, {}, { headers: { 'x-agent-owner': 'b'.repeat(40) } })).status, 200);
+  }
+  assert.equal(calls().slice(before).filter(row => ['turn/start','thread/resume','thread/read'].includes(row.method)).length, 0);
+});

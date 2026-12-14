@@ -91,3 +91,9 @@ node apps/mobile-relay/src/cli.cjs status
 ```sh
 node --test apps/mobile-relay/tests/*.test.cjs
 ```
+
+## Codex 任务进度同步
+
+手机通过握手中的 `capabilities.progressSync` 判断能否主动同步。中继检测到 MCP 声明 `agentProgressSyncApi: "v1"` 时，允许已配对的用户向 `POST /v1/sessions/:id/sync` 发送空对象 `{}`。该操作沿用原会话所有者及账号，仅读取已有任务的状态和历史。旧服务缺少能力时，客户端读取现有 GET 会话快照；身份验证失败和网络异常仍向用户报告。同步、重新连接或打开历史记录都不能触发提交任务。
+
+快照中的可选 `progressSync.state` 取值为 `normal`、`delayed`、`recovering` 或 `partial`。模块仍以会话的 `status` 表示任务是否结束。事件流的 `cursor` 允许跳跃，订阅者读取最新完整快照。中断时缺少终态的工具显示为结果未确认。执行详情仅在解锁后的控制台显示，锁屏摘要只包含简短状态。

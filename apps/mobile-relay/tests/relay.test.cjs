@@ -63,6 +63,7 @@ function startStubMcp({ requireToken = '' } = {}) {
                 runtimeEngine: 'rust',
                 agentSessionApi: 'v1',
                 agentImageTurnApi: 'v1',
+                agentProgressSyncApi: state.progressApi,
             });
         }
         if (req.method === 'GET' && url.pathname === '/agents/backends') {
@@ -101,6 +102,10 @@ function startStubMcp({ requireToken = '' } = {}) {
             if (!sess) return json(400, { error: 'Agent session not found' });
             const action = parts[3] || '';
             if (req.method === 'GET' && !action) return json(200, sess);
+            if (req.method === 'POST' && action === 'sync') {
+                if (state.syncFailure) return json(state.syncFailure, { error: 'Sync unavailable' });
+                return json(200, { ...sess, cursor: 9, progressSync: { state: 'recovering', reason: 'EVENT_BACKLOG', recoverable: true } });
+            }
             if (req.method === 'POST' && action === 'turns') {
                 if (state.failTurnUncertain) {
                     return json(400, { error: 'Native delivery uncertain', acceptanceUnknown: true });
@@ -362,8 +367,16 @@ test('end-to-end relay auth, allowlist, session, turn, approval, and NDJSON stre
             req.end();
         });
 
-        // Wait briefly for initial snapshot
-        await new Promise((r) => setTimeout(r, 80));
+        // Wait for the upstream subscription, then exercise a batched cursor
+        // jump followed by a stale snapshot from an earlier read.
+        for (let i = 0; i < 100 && !stub.state.streamClients.get(sessionId)?.size; i++) {
+            await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.ok(stub.state.streamClients.get(sessionId)?.size);
+        const liveSession = stub.state.sessions.get(sessionId);
+        liveSession.cursor = 1024;
+        stub.pushStream(liveSession);
+        stub.pushStream({ ...liveSession, cursor: 512, status: 'interrupted' });
 
         const turn = await httpJson(relayUrl, 'POST', `/v1/sessions/${sessionId}/turns`, {
             token,
@@ -394,6 +407,8 @@ test('end-to-end relay auth, allowlist, session, turn, approval, and NDJSON stre
 
         await streamDone;
         assert.ok(received.some((f) => f.session && f.session.status === 'waiting'));
+        assert.ok(received.some((f) => f.cursor === 1024 && f.session.cursor === 1024));
+        assert.ok(!received.some((f) => f.cursor === 512));
         assert.ok(received.some((f) => f.session && f.session.status === 'completed'));
 
         // 6. Uncertain delivery error preserves acceptanceUnknown: true
@@ -647,5 +662,79 @@ test('McpClient.health retries once on transient timeout before reporting daemon
         assert.equal(attempts, 2);
     } finally {
         await new Promise((resolve) => srv.close(resolve));
+    }
+});
+
+test('terminal status and approvals outrank stale tools or progress; interrupted output is not proof of failure', () => {
+    const base = {
+        id: 'codex_1', status: 'interrupted',
+        error: 'Native CLI event limit exceeded; inspect state before retrying',
+        pending: [{ id: 'old', method: 'item/commandExecution/requestApproval' }],
+        items: [
+            { type: 'commandExecution', id: 'live', command: 'npm test', status: 'inProgress' },
+            { type: 'commandExecution', id: 'missing', command: 'npm run build' },
+            { type: 'commandExecution', id: 'cancelled', status: 'failed', exitCode: -1 },
+            { type: 'commandExecution', id: 'error', status: 'failed', exitCode: 1 },
+        ],
+    };
+    const aborted = compactSession(base);
+    assert.match(aborted.workHint.summary, /过载/);
+    assert.equal(aborted.workHint.action, '');
+    assert.equal(aborted.pending.length, 0);
+    assert.deepEqual(aborted.messages.map(m => m.status), ['unknown', 'unknown', 'unknown', 'failed']);
+    assert.equal(compactSession({ ...base, status: 'completed' }).workHint.summary, '任务已完成');
+    assert.equal(compactSession({ ...base, status: 'uncertain' }).workHint.pose, 'error');
+    const progressSync = { state: 'delayed', reason: 'EVENT_BACKLOG', recoverable: true };
+    const running = { ...base, status: 'running', error: '', progressSync: { ...progressSync, private: 'secret' } };
+    assert.equal(compactSession(running).workHint.pose, 'waiting_approval');
+    const delayed = compactSession({ ...running, pending: [] });
+    assert.deepEqual(delayed.progressSync, progressSync);
+    assert.match(delayed.workHint.summary, /同步稍慢/);
+    assert.ok(!compactSession({ ...base, progressSync: { state: 'future' } }).progressSync);
+    const live = compactLiveSummary([{ ...base, error: 'secret', items: base.items }], { daemonOnline: true });
+    assert.equal(live.focus.pendingCount, 0);
+    assert.equal(live.focus.headline, '任务已中断');
+    assert.doesNotMatch(JSON.stringify(live), /npm|secret/);
+});
+
+test('manual progress sync respects owner and capability and never submits a turn', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kw-relay-sync-'));
+    const stub = await startStubMcp();
+    const { config } = initConfig({ configPath: path.join(tmp, 'relay.json'), listenPort: 0, mcpUrl: stub.url,
+        workspaces: [{ id: 'test', name: 'test', path: tmp }] });
+    const relay = createRelayServer(config);
+    const { port } = await relay.listen();
+    const root = 'http://127.0.0.1:' + port;
+    const id = 'codex_sync';
+    stub.state.sessions.set(id, { id, backend: 'codex', cursor: 5, status: 'running' });
+    const sync = (token, body = {}) => httpJson(root, 'POST', '/v1/sessions/' + id + '/sync', { token, body });
+    try {
+        const token = config.pairingToken;
+        assert.equal((await sync('wrong')).status, 401);
+        assert.equal((await sync(token, { text: 'not allowed' })).status, 400);
+        for (const capability of [undefined, 'v2']) {
+            stub.state.progressApi = capability;
+            assert.equal((await sync(token)).json.cursor, 5);
+        }
+        assert.equal(stub.state.requests.filter(r => r.method === 'POST').length, 0);
+        stub.state.progressApi = 'v1';
+        const updated = await sync(token);
+        assert.equal(updated.json.cursor, 9);
+        assert.equal(updated.json.progressSync.state, 'recovering');
+        stub.state.syncFailure = 403;
+        assert.equal((await sync(token)).status, 403);
+        stub.state.syncFailure = 501;
+        assert.equal((await sync(token)).json.cursor, 5);
+        const posts = stub.state.requests.filter(r => r.method === 'POST');
+        assert.equal(posts.length, 3);
+        for (const req of posts) {
+            assert.equal(req.path, '/agents/sessions/' + id + '/sync');
+            assert.deepEqual(req.body, {});
+            assert.ok(req.headers['x-agent-owner']);
+        }
+    } finally {
+        await relay.close();
+        await stub.close();
+        fs.rmSync(tmp, { recursive: true, force: true });
     }
 });

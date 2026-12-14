@@ -563,6 +563,8 @@ public final class VoiceInputActivity extends Activity {
     }
 
     private void dispatchCurrentDraft() {
+        if (remoteState != null && (remoteState.submitting || (remoteState.snapshot != null
+                && remoteState.snapshot.blocksSubmission()))) return;
         String textValue = draftInput.getText().toString().trim();
         if (textValue.isEmpty()) {
             Toast.makeText(this, "请先说出或输入任务内容", Toast.LENGTH_SHORT).show();
@@ -587,7 +589,7 @@ public final class VoiceInputActivity extends Activity {
                 && remoteState.backendReady
                 && !remoteState.workspaceId.isEmpty()
                 && !remoteState.submitting
-                && (remoteState.snapshot == null || !remoteState.snapshot.isActive());
+                && (remoteState.snapshot == null || !remoteState.snapshot.blocksSubmission());
     }
 
     private void appendUtterance(String utterance) {
@@ -705,7 +707,7 @@ public final class VoiceInputActivity extends Activity {
                 avatar.setState(PetState.THINKING);
                 return;
             }
-            if ("error".equals(snap.status) || "failed".equals(snap.status) || "uncertain".equals(snap.status)) {
+            if ("error".equals(snap.status) || "failed".equals(snap.status) || "uncertain".equals(snap.status) || "interrupted".equals(snap.status)) {
                 avatar.setState(PetState.ERROR);
                 return;
             }
@@ -740,7 +742,9 @@ public final class VoiceInputActivity extends Activity {
         }
 
         boolean active = state.snapshot != null && state.snapshot.isActive();
-        sendButton.setText(active ? "中断任务" : (state.submitting ? "发送中" : "发送任务"));
+        boolean uncertain = state.snapshot != null && "uncertain".equals(state.snapshot.status);
+        sendButton.setEnabled(!uncertain && (!state.submitting || active));
+        sendButton.setText(uncertain ? "待确认" : active ? "中断任务" : (state.submitting ? "发送中" : "发送任务"));
         sendButton.setTextColor(active ? RED_TEXT : WHITE);
         sendButton.setBackground(surface(this, active ? RED_BG : GREEN, 12, active));
 

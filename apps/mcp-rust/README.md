@@ -131,6 +131,37 @@ daemon or treats installation detection as a successful model turn.
   draft store without pretending to verify a remote base. Remote conflict
   checks, Git background edits and protected-deck staging remain unsupported.
 
+### Codex progress under load
+
+The Rust adapter separates RPC responses from the ordered event consumer.
+Adjacent compatible deltas share a commit up to 64 fragments, 64 KiB or 20 ms.
+When control events are waiting, up to 64 already merged entries can share a
+single write within the same 64 KiB limit. Tool boundaries, requests,
+lifecycle events and reply watermarks stop merging.
+Each process has room for 1,024 delta entries (4 MiB) and 256 control entries
+(16 MiB). The shared event budget is 64 MiB including reserved space for
+compact lifecycle and gap records. Overload can reduce visible detail while
+the child continues to run. Failed sends before enqueue are rejected. An
+unknown result after dispatch must be checked before any new request.
+
+Clients can inspect `agentProgressSyncApi` on `/health`. Version `v1` enables
+`POST /agents/sessions/:id/sync` and the equivalent account route with `{}`.
+Only the owner can request repair. A separate read-only Codex `thread/read`
+checks the matching account, thread, turn, request and revision. Concurrent
+readers share a repair. Automatic recovery waits until the turn is terminal
+or uncertain, with up to three attempts and delays of 2, 5 and 15 seconds.
+If any required output cannot be verified, the snapshot keeps a `partial`
+marker. Historical event-limit interruptions can also be inspected explicitly.
+Sync cannot resume a stopped task or send a prompt.
+
+Run `npm run check:rust` and `npm run test:contract` from the repository root.
+The optional ten-minute test uses an isolated fake CLI, real pipes and a
+temporary registry without an account or network connection.
+
+```sh
+cargo test --manifest-path apps/mcp-rust/Cargo.toml --lib agents::progress_tests::codex_progress_soak -- --exact --ignored --nocapture
+```
+
 Codex native history is available through `GET /agents/native-codex?cursor=`
 and `GET /agents/native-codex/:threadId`, with equivalent
 `/agents/native-sessions/codex` routes. Listing uses opaque pagination and includes

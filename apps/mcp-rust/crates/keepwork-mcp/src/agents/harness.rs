@@ -3,6 +3,7 @@
 //! A prompt is sent once. EOF, timeout and process exit never replay a request.
 //! The owner/session manager decides which native operations are permitted.
 
+use super::codex_inbox::CodexEventInbox;
 use super::discovery::{child_path, definition, discover, CliLaunch, Protocol};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -13,7 +14,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{broadcast, oneshot, watch, Mutex as AsyncMutex, Notify};
+use tokio::sync::{
+    broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, Semaphore, SemaphorePermit,
+};
 
 const MAX_FRAME: usize = 8_000_000;
 const MAX_IN_FLIGHT: usize = 128;
@@ -39,7 +42,156 @@ pub enum HarnessEvent {
     },
 }
 
-type Pending = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
+struct PendingReply {
+    tx: oneshot::Sender<Result<Value, String>>,
+    watermark: Option<Arc<AtomicU64>>,
+}
+type Pending = HashMap<u64, PendingReply>;
+
+pub(super) enum HarnessEvents {
+    Closed,
+    Broadcast(broadcast::Receiver<HarnessEvent>),
+    Codex {
+        inbox: Arc<CodexEventInbox>,
+        delivered: u64,
+        _lease: tokio::sync::OwnedSemaphorePermit,
+    },
+}
+
+impl HarnessEvents {
+    pub(super) fn acknowledge(&mut self) {
+        if let Self::Codex {
+            inbox, delivered, ..
+        } = self
+        {
+            if *delivered != 0 {
+                inbox.acknowledge(std::mem::take(delivered));
+            }
+        }
+    }
+
+    pub(super) fn record_commit(&self, duration: Duration) {
+        if let Self::Codex { inbox, .. } = self {
+            inbox.commit(duration);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn recv(&mut self) -> Result<HarnessEvent, broadcast::error::RecvError> {
+        self.receive(false)
+            .await
+            .map(|mut events| events.pop().unwrap())
+    }
+
+    pub(super) async fn recv_batch(
+        &mut self,
+    ) -> Result<Vec<HarnessEvent>, broadcast::error::RecvError> {
+        self.receive(true).await
+    }
+
+    async fn receive(
+        &mut self,
+        batch: bool,
+    ) -> Result<Vec<HarnessEvent>, broadcast::error::RecvError> {
+        self.acknowledge();
+        match self {
+            Self::Closed => Err(broadcast::error::RecvError::Closed),
+            Self::Broadcast(events) => events.recv().await.map(|event| vec![event]),
+            Self::Codex {
+                inbox, delivered, ..
+            } => {
+                let (seq, events) = inbox
+                    .recv(batch)
+                    .await
+                    .ok_or(broadcast::error::RecvError::Closed)?;
+                *delivered = seq;
+                Ok(events)
+            }
+        }
+    }
+}
+
+// Charge outbound memory while waiting for a slot AND during the actual
+// write. All Codex processes share these limits. Reserve a separate pool for
+// replies and a small allowance for explicitly rejecting excess requests.
+static INPUT_BUDGET: Semaphore = Semaphore::const_new(32 << 20);
+static REPLY_BUDGET: Semaphore = Semaphore::const_new(16 << 20);
+static REJECTION_BUDGET: Semaphore = Semaphore::const_new(1 << 20);
+pub(super) const INPUT_QUEUE_BUSY: &str = "Native CLI input queue busy; request not sent";
+
+struct WriteFrame {
+    bytes: Box<[u8]>,
+    _budget: SemaphorePermit<'static>,
+    receipt: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+impl WriteFrame {
+    fn new(
+        bytes: Vec<u8>,
+        budget: &'static Semaphore,
+        receipt: Option<oneshot::Sender<Result<(), String>>>,
+    ) -> Result<Self, String> {
+        let permit = budget
+            .try_acquire_many(bytes.len() as u32)
+            .map_err(|_| INPUT_QUEUE_BUSY.to_string())?;
+        Ok(Self {
+            bytes: bytes.into_boxed_slice(),
+            _budget: permit,
+            receipt,
+        })
+    }
+}
+
+struct CodexTransport {
+    consumer: Arc<Semaphore>,
+    inbox: Arc<CodexEventInbox>,
+    requests: mpsc::Sender<WriteFrame>,
+    replies: mpsc::Sender<WriteFrame>,
+    denials: mpsc::Sender<WriteFrame>,
+    #[cfg(test)]
+    exhaust_budget: AtomicBool,
+}
+
+impl CodexTransport {
+    fn frame(&self, bytes: Vec<u8>, priority: bool) -> Result<(WriteFrame, QueuedReply), String> {
+        let budget = if priority {
+            &REPLY_BUDGET
+        } else {
+            &INPUT_BUDGET
+        };
+        #[cfg(test)]
+        let budget = if self.exhaust_budget.load(Ordering::Relaxed) {
+            static EMPTY: Semaphore = Semaphore::const_new(0);
+            &EMPTY
+        } else {
+            budget
+        };
+        let (tx, rx) = oneshot::channel();
+        Ok((
+            WriteFrame::new(bytes, budget, Some(tx))?,
+            QueuedReply {
+                rx,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            },
+        ))
+    }
+}
+
+pub(super) struct QueuedReply {
+    rx: oneshot::Receiver<Result<(), String>>,
+    deadline: tokio::time::Instant,
+}
+
+impl QueuedReply {
+    pub(super) async fn written(self) -> Result<(), String> {
+        tokio::time::timeout_at(self.deadline, self.rx)
+            .await
+            .map_err(|_| "Native CLI input timed out; submission outcome is unknown".to_string())?
+            .map_err(|_| {
+                "Native CLI input disconnected; inspect session state before retrying".to_string()
+            })?
+    }
+}
 
 /// A request whose bytes have reached stdin, with an independently awaited reply.
 /// Dropping it unregisters the reply; it never cancels or repeats native work.
@@ -83,6 +235,7 @@ pub struct Harness {
     stdin: AsyncMutex<Option<ChildStdin>>,
     pending: Mutex<Pending>,
     events: broadcast::Sender<HarnessEvent>,
+    codex: Option<CodexTransport>,
     shutdown: watch::Sender<bool>,
     alive: AtomicBool,
     terminated: AtomicBool,
@@ -144,7 +297,13 @@ impl Harness {
             if !self.alive() {
                 return Err("Native CLI disconnected; prompts were not rerun".into());
             }
-            pending.insert(id, sender);
+            pending.insert(
+                id,
+                PendingReply {
+                    tx: sender,
+                    watermark: None,
+                },
+            );
         }
         let call = PendingRpc {
             harness: Arc::downgrade(self),
@@ -153,7 +312,8 @@ impl Harness {
             timeout,
             method: method.into(),
         };
-        let mut message = json!({"id":id,"method":method,"params":params});
+        let mut message = json!({ "id": id, "method": method });
+        message["params"] = params;
         if self.protocol == Protocol::Acp {
             message["jsonrpc"] = json!("2.0");
         }
@@ -255,6 +415,7 @@ impl Harness {
                 stdin: AsyncMutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 events,
+                codex: None,
                 shutdown,
                 alive: AtomicBool::new(true),
                 terminated: AtomicBool::new(false),
@@ -324,8 +485,28 @@ impl Harness {
             .stderr
             .take()
             .ok_or_else(|| "CLI stderr unavailable".to_string())?;
-        let (events, _) = broadcast::channel(128);
+        // Broadcast is only used for ACP and provider-specific adapters.
+        let (events, _) = broadcast::channel(if protocol == Protocol::Codex { 1 } else { 128 });
         let (shutdown, mut stop) = watch::channel(false);
+        let (writer, codex) = if protocol == Protocol::Codex {
+            let (requests, rx) = mpsc::channel(16);
+            let (replies, priority) = mpsc::channel(MAX_IN_FLIGHT);
+            let (denials, negative) = mpsc::channel(1024);
+            (
+                Some((rx, priority, negative)),
+                Some(CodexTransport {
+                    consumer: Arc::new(Semaphore::new(1)),
+                    inbox: Arc::new(CodexEventInbox::new()),
+                    requests,
+                    replies,
+                    denials,
+                    #[cfg(test)]
+                    exhaust_budget: AtomicBool::new(false),
+                }),
+            )
+        } else {
+            (None, None)
+        };
         let harness = Arc::new(Self {
             antigravity: None,
             trae: None,
@@ -337,6 +518,7 @@ impl Harness {
             stdin: AsyncMutex::new(Some(stdin)),
             pending: Mutex::new(HashMap::new()),
             events,
+            codex,
             shutdown,
             alive: AtomicBool::new(true),
             terminated: AtomicBool::new(false),
@@ -349,6 +531,35 @@ impl Harness {
             ),
             next_id: AtomicU64::new(0),
         });
+        // Only the writer task waits for a slow stdin. Control replies have
+        // reserved slots so request traffic cannot starve permissions.
+        if let Some((mut requests, mut replies, mut denials)) = writer {
+            let weak = Arc::downgrade(&harness);
+            let mut stopped = harness.shutdown.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    let frame = tokio::select! {
+                        biased;
+                        _=stopped.changed()=>break,
+                        Some(frame)=replies.recv()=>frame,
+                        Some(frame)=denials.recv()=>frame,
+                        Some(frame)=requests.recv()=>frame,
+                    };
+                    if frame
+                        .receipt
+                        .as_ref()
+                        .is_some_and(oneshot::Sender::is_closed)
+                    {
+                        continue;
+                    }
+                    let Some(h) = weak.upgrade() else { break };
+                    let outcome = h.write_stdin(&frame.bytes).await;
+                    if let Some(receipt) = frame.receipt {
+                        let _ = receipt.send(outcome);
+                    }
+                }
+            });
+        }
         let weak = Arc::downgrade(&harness);
         let mut stdout_task = tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
@@ -375,7 +586,9 @@ impl Harness {
                                     };
                                     match message {
                                         Ok(message) if message.is_object() => {
-                                            if let Err(error) = harness.message(message).await {
+                                            if let Err(error) =
+                                                harness.message(message, buffer.len()).await
+                                            {
                                                 harness.fail(&error);
                                                 return;
                                             }
@@ -407,6 +620,7 @@ impl Harness {
         });
         let weak = Arc::downgrade(&harness);
         tokio::spawn(async move {
+            let mut stdout_done = false;
             let (message, stop_process) = tokio::select! {
                 biased;
                 _ = stop.changed() => ("Native CLI closed; prompts were not rerun".to_string(), true),
@@ -415,7 +629,7 @@ impl Harness {
                         status = child.wait() => Ok(status),
                         // EOF can arrive just before process exit. Wait briefly for
                         // the original status before stopping a child that remains alive.
-                        _ = &mut stdout_task => tokio::time::timeout(EXIT_STATUS_GRACE, child.wait()).await,
+                        _ = &mut stdout_task => { stdout_done=true; tokio::time::timeout(EXIT_STATUS_GRACE, child.wait()).await },
                     }
                 } => match outcome {
                     Ok(Ok(status)) => (format!("Native CLI exited ({status}); interrupted prompts were not rerun"), false),
@@ -423,6 +637,11 @@ impl Harness {
                     Err(_) => ("Native CLI output closed; inspect the session before retrying. Prompts were not rerun.".to_string(), true),
                 }
             };
+            // A successful child.wait can win while the pipe still contains
+            // the final notification. Drain that tail before enqueueing Exit.
+            if !stop_process && !stdout_done && protocol == Protocol::Codex {
+                let _ = tokio::time::timeout(EXIT_STATUS_GRACE, &mut stdout_task).await;
+            }
             stdout_task.abort();
             stderr_task.abort();
             let harness = weak.upgrade();
@@ -486,13 +705,36 @@ impl Harness {
     pub fn generation(&self) -> &str {
         &self.generation
     }
-    pub fn subscribe(&self) -> broadcast::Receiver<HarnessEvent> {
-        self.events.subscribe()
+    pub(super) fn subscribe(&self) -> HarnessEvents {
+        match &self.codex {
+            Some(codex) => {
+                // Only one manager can advance the contiguous acknowledgement.
+                // Dropping it returns the lease to a replacement consumer.
+                let Ok(lease) = codex.consumer.clone().try_acquire_owned() else {
+                    return HarnessEvents::Closed;
+                };
+                HarnessEvents::Codex {
+                    inbox: codex.inbox.clone(),
+                    delivered: 0,
+                    _lease: lease,
+                }
+            }
+            None => HarnessEvents::Broadcast(self.events.subscribe()),
+        }
+    }
+
+    pub(super) fn record_recovery(&self) {
+        if let Some(codex) = &self.codex {
+            codex.inbox.recovery();
+        }
     }
 
     /// Reconcile all notifications emitted before a native RPC reply before
     /// publishing the manager's terminal snapshot. No timer-based ordering.
     pub async fn flush_events(&self) -> Result<(), String> {
+        if let Some(codex) = &self.codex {
+            return codex.inbox.wait(codex.inbox.seal()).await;
+        }
         let processed = Arc::new(Notify::new());
         let notified = processed.notified();
         tokio::pin!(notified);
@@ -513,7 +755,7 @@ impl Harness {
             })
     }
 
-    async fn write(&self, message: Value) -> Result<(), String> {
+    fn encode(&self, message: Value) -> Result<Vec<u8>, String> {
         if !self.alive() {
             return Err(
                 "Native CLI disconnected; inspect session state before retrying".to_string(),
@@ -521,16 +763,42 @@ impl Harness {
         }
         let mut bytes =
             serde_json::to_vec(&message).map_err(|_| "Invalid native CLI request".to_string())?;
+        // Do not retain a second, uncharged JSON tree while waiting for stdin.
+        drop(message);
         if bytes.len() > MAX_FRAME {
             return Err("Native CLI input limit exceeded".to_string());
         }
         bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    async fn write(&self, message: Value) -> Result<(), String> {
+        let priority = message.get("method").is_none() || message["method"] == "turn/interrupt";
+        let bytes = self.encode(message)?;
+        if let Some(codex) = &self.codex {
+            let channel = if priority {
+                &codex.replies
+            } else {
+                &codex.requests
+            };
+            let (frame, receipt) = codex.frame(bytes, priority)?;
+            // Cancelling send before admission never transfers the frame to stdin.
+            tokio::time::timeout_at(receipt.deadline, channel.send(frame))
+                .await
+                .map_err(|_| INPUT_QUEUE_BUSY.to_string())?
+                .map_err(|_| "Native CLI input closed".to_string())?;
+            return receipt.written().await;
+        }
+        self.write_stdin(&bytes).await
+    }
+
+    async fn write_stdin(&self, bytes: &[u8]) -> Result<(), String> {
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             let mut guard = self.stdin.lock().await;
             let input = guard
                 .as_mut()
                 .ok_or_else(|| "Native CLI input closed".to_string())?;
-            input.write_all(&bytes).await.map_err(|_| {
+            input.write_all(bytes).await.map_err(|_| {
                 "Native CLI input disconnected; inspect session state before retrying".to_string()
             })
         })
@@ -551,6 +819,39 @@ impl Harness {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.call_inner(method, params, timeout, None).await
+    }
+
+    /// Seal the exact sequence preceding this reply, even if the CLI outputs
+    /// more events before the caller gets scheduled again.
+    pub(super) async fn call_and_flush(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> (Result<Value, String>, Result<(), String>) {
+        let Some(codex) = &self.codex else {
+            let result = self.call(method, params, timeout).await;
+            return (result, self.flush_events().await);
+        };
+        let watermark = Arc::new(AtomicU64::new(u64::MAX));
+        let result = self
+            .call_inner(method, params, timeout, Some(watermark.clone()))
+            .await;
+        let seq = match watermark.load(Ordering::Acquire) {
+            u64::MAX => codex.inbox.seal(),
+            n => n,
+        };
+        (result, codex.inbox.wait(seq).await)
+    }
+
+    async fn call_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        watermark: Option<Arc<AtomicU64>>,
+    ) -> Result<Value, String> {
         if let Some(trae) = &self.trae {
             return trae.call(method, params, timeout).await;
         }
@@ -570,13 +871,20 @@ impl Harness {
             if !self.alive() {
                 return Err("Native CLI disconnected; prompts were not rerun".to_string());
             }
-            pending.insert(id, sender);
+            pending.insert(
+                id,
+                PendingReply {
+                    tx: sender,
+                    watermark,
+                },
+            );
         }
         let _guard = PendingGuard {
             id,
             pending: &self.pending,
         };
-        let mut message = json!({ "id": id, "method": method, "params": params });
+        let mut message = json!({ "id": id, "method": method });
+        message["params"] = params;
         if self.protocol == Protocol::Acp {
             message["jsonrpc"] = json!("2.0");
         }
@@ -589,11 +897,30 @@ impl Harness {
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        let mut message = json!({ "method": method, "params": params });
+        let mut message = json!({ "method": method });
+        message["params"] = params;
         if self.protocol == Protocol::Acp {
             message["jsonrpc"] = json!("2.0");
         }
         self.write(message).await
+    }
+
+    /// Admission and consuming a one-shot permission must be atomic. Only
+    /// await the actual write after releasing the session lock.
+    pub(super) fn enqueue_codex_reply(
+        &self,
+        id: &Value,
+        result: Value,
+    ) -> Result<QueuedReply, String> {
+        let codex = self.codex.as_ref().ok_or("Not a Codex connection")?;
+        let mut message = json!({"id":id});
+        message["result"] = result;
+        let (frame, receipt) = codex.frame(self.encode(message)?, true)?;
+        codex.replies.try_send(frame).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => INPUT_QUEUE_BUSY.to_string(),
+            mpsc::error::TrySendError::Closed(_) => "Native CLI input closed".to_string(),
+        })?;
+        Ok(receipt)
     }
 
     pub async fn respond(&self, id: Value, result: Value) -> Result<(), String> {
@@ -606,7 +933,8 @@ impl Harness {
         if let Some(claude) = &self.claude {
             return claude.respond(id, result).await;
         }
-        let mut message = json!({ "id": id, "result": result });
+        let mut message = json!({ "id": id });
+        message["result"] = result;
         if self.protocol == Protocol::Acp {
             message["jsonrpc"] = json!("2.0");
         }
@@ -630,11 +958,30 @@ impl Harness {
         self.write(result).await
     }
 
-    async fn message(&self, message: Value) -> Result<(), String> {
+    /// Negative responses originating in the reader must never wait on a
+    /// blocked stdin pipe. A peer flooding the entire outstanding request
+    /// window with malformed RPCs is a native protocol violation.
+    async fn reject_incoming(&self, id: &Value, code: i64, message: &str) -> Result<(), String> {
+        if let Some(codex) = &self.codex {
+            let mut bytes =
+                serde_json::to_vec(&json!({"id":id,"error":{"code":code,"message":message}}))
+                    .unwrap();
+            bytes.push(b'\n');
+            return codex
+                .denials
+                .try_send(WriteFrame::new(bytes, &REJECTION_BUDGET, None)?)
+                .map_err(|_| "Native CLI exceeded the outstanding request limit".into());
+        }
+        self.reject(id.clone(), code, message).await
+    }
+
+    async fn message(&self, message: Value, bytes: usize) -> Result<(), String> {
         if let Some(method) = message["method"].as_str() {
             let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
             if let Some(id) = message.get("id") {
-                if !id.is_string() && !id.is_number() {
+                if (!id.is_string() && !id.is_number())
+                    || (self.codex.is_some() && id.as_str().is_some_and(|id| id.len() > 4096))
+                {
                     return Err("Invalid native CLI request ID".to_string());
                 }
                 // Unsupported client RPCs fail promptly, including files/terminal
@@ -659,18 +1006,31 @@ impl Harness {
                 };
                 if !supported {
                     return self
-                        .reject(id.clone(), -32601, "Client method unsupported")
+                        .reject_incoming(id, -32601, "Client method unsupported")
                         .await;
                 }
-                if self
-                    .events
-                    .send(HarnessEvent::Request {
-                        id: id.clone(),
-                        method: method.to_string(),
-                        params,
-                    })
-                    .is_err()
-                {
+                let event = HarnessEvent::Request {
+                    id: id.clone(),
+                    method: method.to_string(),
+                    params,
+                };
+                if let Some(codex) = &self.codex {
+                    if codex.consumer.available_permits() != 0 {
+                        self.reject_incoming(
+                            id,
+                            -32601,
+                            "No active session can answer this request",
+                        )
+                        .await?;
+                    } else if !codex.inbox.send(event, bytes) {
+                        self.reject_incoming(
+                            id,
+                            -32603,
+                            "Native request queue busy; permission not granted",
+                        )
+                        .await?;
+                    }
+                } else if self.events.send(event).is_err() {
                     self.reject(
                         id.clone(),
                         -32601,
@@ -679,10 +1039,15 @@ impl Harness {
                     .await?;
                 }
             } else {
-                let _ = self.events.send(HarnessEvent::Notification {
+                let event = HarnessEvent::Notification {
                     method: method.to_string(),
                     params,
-                });
+                };
+                if let Some(codex) = &self.codex {
+                    codex.inbox.send(event, bytes);
+                } else {
+                    let _ = self.events.send(event);
+                }
             }
             return Ok(());
         }
@@ -702,7 +1067,10 @@ impl Harness {
             } else {
                 Err("Native CLI response omitted result".to_string())
             };
-            let _ = sender.send(result);
+            if let (Some(watermark), Some(codex)) = (sender.watermark, &self.codex) {
+                watermark.store(codex.inbox.seal(), Ordering::Release);
+            }
+            let _ = sender.tx.send(result);
         }
         Ok(())
     }
@@ -713,9 +1081,14 @@ impl Harness {
         }
         let message = bounded_message(message);
         for (_, pending) in self.pending.lock().expect("pending lock").drain() {
-            let _ = pending.send(Err(message.clone()));
+            let _ = pending.tx.send(Err(message.clone()));
         }
-        let _ = self.events.send(HarnessEvent::Exit { message });
+        let event = HarnessEvent::Exit { message };
+        if let Some(codex) = &self.codex {
+            codex.inbox.send(event, 0);
+        } else {
+            let _ = self.events.send(event);
+        }
         let _ = self.shutdown.send(true);
     }
 
@@ -1159,6 +1532,224 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(count.load(Ordering::Relaxed), 3);
         harness.shutdown().await;
         consumer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_burst_preserves_text_and_reply_without_consumer() {
+        let (harness, _file) = fixture(
+            r#"require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+ const m=JSON.parse(line); const send=x=>process.stdout.write(JSON.stringify(x)+'\n');
+ if(m.method==='initialize')send({id:m.id,result:{userAgent:'codex-fixture/1'}});
+ else if(m.method==='burst'){
+   for(let i=0;i<m.params.count;i++)send({method:'item/agentMessage/delta',params:{threadId:'t',turnId:'u',itemId:'x',delta:'好'}});
+   send({method:'turn/completed',params:{threadId:'t',turn:{id:'u',status:'completed'}}});
+   send({id:m.id,result:{ok:true}});
+ }
+});"#,
+            Protocol::Codex,
+        ).await;
+        let mut events = harness.subscribe();
+        for count in [129, 10_000] {
+            // Keep the consumer gated until the RPC reply has arrived.
+            let result = harness
+                .call("burst", json!({"count":count}), Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(result["ok"], true);
+            let mut output = String::new();
+            loop {
+                let HarnessEvent::Notification { method, params } = events.recv().await.unwrap()
+                else {
+                    panic!("unexpected event")
+                };
+                if method == "turn/completed" {
+                    break;
+                }
+                assert_eq!(method, "item/agentMessage/delta");
+                output.push_str(params["delta"].as_str().unwrap());
+            }
+            assert_eq!(output, "好".repeat(count));
+            assert!(harness.alive());
+        }
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn codex_control_overflow_explicitly_rejects_approvals_and_keeps_running() {
+        let (harness, _file) = fixture(
+            r#"let req, rejected=0;
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+ const m=JSON.parse(line), send=x=>process.stdout.write(JSON.stringify(x)+'\n');
+ if(m.method==='initialize')send({id:m.id,result:{userAgent:'fixture'}});
+ else if(m.method==='flood'){
+   req=m.id;
+   for(let i=0;i<256;i++)send({method:'item/started',params:{threadId:'t',item:{id:String(i)}}});
+   for(let n=0;n<512;n++)send({id:'p'+n,method:'item/permissions/requestApproval',params:{threadId:'t'}});
+   send({method:'turn/completed',params:{threadId:'t',turn:{id:'u',status:'completed'}}});
+ } else if(m.error?.code===-32603 && ++rejected===512)send({id:req,result:{rejected}});
+});"#,
+            Protocol::Codex,
+        ).await;
+        let initial = harness.subscribe();
+        let mut duplicate = harness.subscribe();
+        assert!(matches!(
+            duplicate.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        drop(initial);
+        let mut events = harness.subscribe();
+        let result = harness
+            .call("flood", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(result["rejected"], 512);
+        for _ in 0..256 {
+            assert!(
+                matches!(events.recv().await.unwrap(),HarnessEvent::Notification{method,..} if method=="item/started")
+            );
+        }
+        assert!(
+            matches!(events.recv().await.unwrap(),HarnessEvent::Notification{method,..} if method=="turn/completed")
+        );
+        assert!(harness.alive());
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn codex_reply_watermark_does_not_wait_for_later_output() {
+        let (harness, _file) = fixture(
+            r#"require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+ const m=JSON.parse(line), send=x=>process.stdout.write(JSON.stringify(x)+'\n');
+ const delta=text=>send({method:'item/agentMessage/delta',params:{threadId:'t',turnId:'u',itemId:'a',delta:text}});
+ if(m.method==='initialize'){
+   global.init=m.id;
+   send({id:'early',method:'item/permissions/requestApproval',params:{threadId:'t'}});
+ } else if(m.id==='early' && m.error?.code===-32601)send({id:global.init,result:{userAgent:'fixture'}});
+ else if(m.method==='turn/start'){
+   delta('before');
+   send({id:m.id,result:{ok:true}});
+   delta('after');
+ }
+});"#,
+            Protocol::Codex,
+        ).await;
+        let mut events = harness.subscribe();
+        let target = harness.clone();
+        let request = tokio::spawn(async move {
+            target
+                .call_and_flush("turn/start", json!({}), Duration::from_secs(5))
+                .await
+        });
+        let first = tokio::time::timeout(Duration::from_secs(3), events.recv_batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!request.is_finished());
+        assert!(
+            matches!(&first[0],HarnessEvent::Notification{params,..} if params["delta"]=="before")
+        );
+        events.acknowledge();
+        let (reply, drain) = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.unwrap()["ok"], true);
+        drain.unwrap();
+        assert!(
+            matches!(events.recv().await.unwrap(),HarnessEvent::Notification{params,..} if params["delta"]=="after")
+        );
+        harness.shutdown().await;
+    }
+
+    #[test]
+    fn queued_stdin_releases_capacity_only_after_write_or_cancellation() {
+        static BUDGET: Semaphore = Semaphore::const_new(8);
+        let frame = WriteFrame::new(vec![1; 8], &BUDGET, None).unwrap();
+        assert!(WriteFrame::new(vec![2], &BUDGET, None).is_err());
+        drop(frame);
+        assert_eq!(BUDGET.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn codex_unqueued_turn_is_rejected_and_approval_stays_actionable() {
+        use super::super::{canonical_root, id, AgentManager};
+        let (child, _file) = fixture(
+            r#"
+let starts=0, replies=0;
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+ const m=JSON.parse(line), send=result=>process.stdout.write(JSON.stringify({id:m.id,result})+'\n');
+ if(m.method==='initialize')send({userAgent:'fixture'});
+ if(m.method==='turn/start'){starts++;send({turn:{id:'t'}});}
+ if(m.id==='native-request')replies++;
+ if(m.method==='counts')send({starts,replies});
+});"#,
+            Protocol::Codex,
+        )
+        .await;
+        let tmp = std::env::temp_dir().join(format!("kw-admission-{}", id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let root = canonical_root(&tmp.to_string_lossy()).unwrap();
+        let file = root.join("agent-sessions-v1.json");
+        let owner = "a".repeat(64);
+        let registry = json!([{"id":"session","owner":owner,"threadId":"thread","backend":"codex",
+            "conversationId":"chat","roots":[root],"items":[],"status":"completed","pending":[],
+            "lastRequestId":"req","submissions":{"req":{"state":"starting"}}}]);
+        std::fs::write(&file, registry.to_string()).unwrap();
+        let manager = AgentManager::open(file, 0);
+        let busy = &child.codex.as_ref().unwrap().exhaust_budget;
+        busy.store(true, Ordering::Relaxed);
+        {
+            let mut sessions = manager.sessions.lock().unwrap();
+            let s = sessions.get_mut("session").unwrap();
+            s.data["status"] = json!("starting");
+            s.harness = Some(child.clone());
+        }
+        assert_eq!(
+            manager
+                .dispatch_native_turn("session", "req", &child, json!({}))
+                .await
+                .unwrap_err(),
+            INPUT_QUEUE_BUSY
+        );
+        let snapshot = manager.view("session", &owner).unwrap();
+        assert_eq!(snapshot["lastSubmission"]["state"], "rejected");
+        assert_eq!(snapshot["status"], "error");
+        {
+            let mut sessions = manager.sessions.lock().unwrap();
+            let s = sessions.get_mut("session").unwrap();
+            s.data["status"] = json!("waiting");
+            s.data["pending"] = json!([{"id":"approval"}]);
+            s.pending.insert(
+                "approval".into(),
+                (
+                    json!("native-request"),
+                    json!({"method":"item/commandExecution/requestApproval","params":{}}),
+                ),
+            );
+        }
+        let input = json!({"id":"approval","decision":"decline"});
+        assert_eq!(
+            manager
+                .respond("session", &owner, &input)
+                .await
+                .unwrap_err(),
+            INPUT_QUEUE_BUSY
+        );
+        let snapshot = manager.view("session", &owner).unwrap();
+        assert_eq!(snapshot["status"], "waiting");
+        assert_eq!(snapshot["pending"][0]["id"], "approval");
+        busy.store(false, Ordering::Relaxed);
+        manager.respond("session", &owner, &input).await.unwrap();
+        assert!(manager.respond("session", &owner, &input).await.is_err());
+        assert_eq!(
+            child
+                .call("counts", json!({}), Duration::from_secs(3))
+                .await
+                .unwrap(),
+            json!({"starts":0,"replies":1})
+        );
+        child.shutdown().await;
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[tokio::test]

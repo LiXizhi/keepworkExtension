@@ -154,6 +154,7 @@ final class RelayClient {
         final boolean supportsAgentAccounts;
         final boolean supportsApprovalPolicies;
         final boolean supportsCharacterVault;
+        final boolean supportsProgressSync;
         final String tailscaleUrl;
         final String cloudTunnelUrl;
 
@@ -162,7 +163,7 @@ final class RelayClient {
                   List<WorkspaceItem> workspaces, Map<String, BackendInfo> backends,
                   Map<String, String> roleDefaultBackends, boolean supportsPetAssets,
                   boolean supportsMacControl, boolean supportsScreenshots, boolean supportsCloudTunnel,
-                  boolean supportsAgentAccounts, boolean supportsApprovalPolicies, boolean supportsCharacterVault,
+                  boolean supportsAgentAccounts, boolean supportsApprovalPolicies, boolean supportsCharacterVault, boolean supportsProgressSync,
                   String tailscaleUrl, String cloudTunnelUrl) {
             this.protocolVersion = protocolVersion;
             this.relayVersion = relayVersion;
@@ -181,6 +182,7 @@ final class RelayClient {
             this.supportsAgentAccounts = supportsAgentAccounts;
             this.supportsApprovalPolicies = supportsApprovalPolicies;
             this.supportsCharacterVault = supportsCharacterVault;
+            this.supportsProgressSync = supportsProgressSync;
             this.tailscaleUrl = tailscaleUrl == null ? "" : tailscaleUrl;
             this.cloudTunnelUrl = cloudTunnelUrl == null ? "" : cloudTunnelUrl;
         }
@@ -300,11 +302,14 @@ final class RelayClient {
         final String workSummary;
         final List<PendingApproval> pending;
         final List<ChatMessage> messages;
+        final String syncState;
+        final String lastRequestId;
 
         SessionSnapshot(String id, String conversationId, String roleId, String backend,
                         String workspaceId, String workspaceName, String status, long cursor,
                         long updatedAt, String error, String workAction, String workPose,
-                        String workSummary, List<PendingApproval> pending, List<ChatMessage> messages) {
+                        String workSummary, String syncState, String lastRequestId,
+                        List<PendingApproval> pending, List<ChatMessage> messages) {
             this.id = id;
             this.conversationId = conversationId;
             this.roleId = roleId;
@@ -320,10 +325,30 @@ final class RelayClient {
             this.workSummary = workSummary;
             this.pending = pending;
             this.messages = messages;
+            this.syncState = syncState;
+            this.lastRequestId = lastRequestId;
         }
 
         boolean isActive() {
-            return "starting".equals(status) || "running".equals(status) || "waiting".equals(status);
+            return SessionProgress.isActive(status);
+        }
+
+        boolean blocksSubmission() {
+            return isActive() || "uncertain".equals(status);
+        }
+
+        String safeSummary() {
+            return SessionProgress.summary(status, error, syncState, !pending.isEmpty());
+        }
+
+        String banner() {
+            if (error.startsWith("NATIVE_STATE_PERSIST_FAILED")) return "执行结果尚未保存，请重新同步，避免重复提交";
+            if (!isActive()) {
+                String note = SessionProgress.syncNote(syncState);
+                return note.isEmpty() || "uncertain".equals(status) ? safeSummary() : safeSummary() + " · " + note;
+            }
+            if (!pending.isEmpty() || "waiting".equals(status) || !SessionProgress.syncNote(syncState).isEmpty()) return safeSummary();
+            return workSummary.isEmpty() ? safeSummary() : workSummary;
         }
     }
 
@@ -733,6 +758,7 @@ final class RelayClient {
                 supportsAgentAccounts,
                 supportsApprovalPolicies,
                 supportsCharacterVault,
+                caps != null && caps.optBoolean("progressSync", false),
                 json.optString("tailscaleUrl", ""),
                 json.optString("cloudTunnelUrl", ""));
     }
@@ -763,6 +789,19 @@ final class RelayClient {
             return parseSession(json);
         } catch (JSONException e) {
             throw new IOException("无法构建会话请求", e);
+        }
+    }
+
+    static SessionSnapshot syncSession(RelayStore.HostProfile host, String sessionId, boolean supported) throws IOException {
+        if (!supported) return getSession(host, sessionId);
+        String encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name());
+        try {
+            return parseSession(requestJson(host, "POST", "/v1/sessions/" + encoded + "/sync", new JSONObject(), 45000));
+        } catch (RelayException e) {
+            // The paired relay can have been downgraded since the last handshake.
+            if (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501
+                    || "UNSUPPORTED_FEATURE".equals(e.code)) return getSession(host, sessionId);
+            throw e;
         }
     }
 
@@ -994,9 +1033,11 @@ final class RelayClient {
                         handle.setConnection(con);
                         int code = con.getResponseCode();
                         if (code < 200 || code >= 300) {
-                            String msg = readErrorMessage(con, code);
-                            listener.onStreamError(msg);
-                            if (code == 401 || code == 403 || code == 404) return;
+                            if (code == 401 || code == 403 || code == 404) {
+                                listener.onStreamError(code == 404 ? "原会话不可用，请检查会话列表" : "连接授权已失效，请重新配对");
+                                return;
+                            }
+                            listener.onStreamError("与电脑连接中断，正在重新连接");
                             reachedAny = true;
                             break;
                         } else {
@@ -1012,7 +1053,6 @@ final class RelayClient {
                                     try {
                                         JSONObject frame = new JSONObject(trimmed);
                                         if (frame.has("error")) {
-                                            listener.onStreamError(frame.optString("error", "状态流断开"));
                                             break;
                                         }
                                         JSONObject sess = frame.optJSONObject("session");
@@ -1021,6 +1061,7 @@ final class RelayClient {
                                     }
                                 }
                             }
+                            if (!handle.isClosed()) listener.onStreamError("与电脑连接中断，正在重新连接");
                             break;
                         }
                     } catch (IOException e) {
@@ -1028,12 +1069,12 @@ final class RelayClient {
                             continue;
                         }
                         if (!handle.isClosed()) {
-                            listener.onStreamError("连接重连中… (" + (e.getMessage() == null ? "网络中断" : e.getMessage()) + ")");
+                            listener.onStreamError("与电脑连接中断，正在重新连接");
                         }
                         break;
                     } catch (Exception e) {
                         if (!handle.isClosed()) {
-                            listener.onStreamError("连接重连中… (" + (e.getMessage() == null ? "网络中断" : e.getMessage()) + ")");
+                            listener.onStreamError("与电脑连接中断，正在重新连接");
                         }
                         break;
                     } finally {
@@ -1043,7 +1084,7 @@ final class RelayClient {
                 }
                 if (handle.isClosed()) break;
                 if (!reachedAny) {
-                    listener.onStreamError("连接重连中…（LAN 与备用路由均暂不可达）");
+                    listener.onStreamError("与电脑连接中断，正在重新连接");
                 }
                 try {
                     Thread.sleep(backoffMs);
@@ -1304,6 +1345,7 @@ final class RelayClient {
                     throw re;
                 } catch (IOException io) {
                     lastErr = io;
+                    if (isTurnPost) throw new RelayException("任务提交结果待确认", 0, "ACCEPTANCE_UNKNOWN", true);
                     if (isFailoverTransportFailure(io) && (i + 1) < targets.size()) continue;
                     throw io;
                 }
@@ -1317,9 +1359,9 @@ final class RelayClient {
                     con.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                     con.setFixedLengthStreamingMode(bytes.length);
                     try (OutputStream out = con.getOutputStream()) {
+                        bodyWritten = true; // A partial write can also reach the relay.
                         out.write(bytes);
                     }
-                    bodyWritten = true;
                 }
                 int code = con.getResponseCode();
                 InputStream stream = (code >= 200 && code < 300) ? con.getInputStream() : con.getErrorStream();
@@ -1389,15 +1431,19 @@ final class RelayClient {
     static SessionSnapshot parseSession(JSONObject json) {
         if (json == null) {
             return new SessionSnapshot("", "", "", "", "", "", "idle", 0, 0, "", "", "", "",
-                    Collections.emptyList(), Collections.emptyList());
+                    "", "", Collections.emptyList(), Collections.emptyList());
         }
+        String status = json.optString("status", "idle");
+        JSONObject progress = json.optJSONObject("progressSync");
+        JSONObject receipt = json.optJSONObject("lastSubmission");
         JSONObject hint = json.optJSONObject("workHint");
         String workAction = hint != null ? hint.optString("action", "") : "";
         String workPose = hint != null ? hint.optString("pose", "") : "";
         String workSummary = hint != null ? hint.optString("summary", "") : "";
 
         List<PendingApproval> pending = new ArrayList<>();
-        JSONArray pendingArr = json.optJSONArray("pending");
+        JSONArray pendingArr = SessionProgress.isActive(status) || "uncertain".equals(status)
+                ? json.optJSONArray("pending") : null;
         if (pendingArr != null) {
             for (int i = 0; i < pendingArr.length(); i++) {
                 JSONObject p = pendingArr.optJSONObject(i);
@@ -1471,6 +1517,8 @@ final class RelayClient {
                 workAction,
                 workPose,
                 workSummary,
+                progress != null ? progress.optString("state", "") : "",
+                receipt != null ? receipt.optString("requestId", "") : "",
                 Collections.unmodifiableList(pending),
                 Collections.unmodifiableList(messages));
     }

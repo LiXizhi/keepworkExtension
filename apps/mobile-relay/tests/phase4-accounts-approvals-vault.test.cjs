@@ -69,7 +69,7 @@ test('Phase 4: relay routes named Codex accounts and explicit approvalMode witho
                     runtimeVersion: modernMcp ? '0.2.91' : '0.2.50',
                     agentSessionApi: 'v1',
                     macControlApi: 'v1',
-                    ...(modernMcp ? { agentAccountApi: 'codex-v1', agentApprovalApi: 'codex-v1' } : {}),
+                    ...(modernMcp ? { agentAccountApi: 'codex-v1', agentApprovalApi: 'codex-v1', agentProgressSyncApi: 'v1' } : {}),
                 }));
                 return;
             }
@@ -125,6 +125,11 @@ test('Phase 4: relay routes named Codex accounts and explicit approvalMode witho
                     items: [],
                     pending: [],
                 }));
+                return;
+            }
+            if (req.url === '/agents/account-sessions/sess-acct-1/sync') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ id: 'sess-acct-1', backend: 'codex', status: 'running', cursor: 9 }));
                 return;
             }
             if (req.url === '/agents/account-sessions/sess-acct-1/approval-turns') {
@@ -249,6 +254,16 @@ test('Phase 4: relay routes named Codex accounts and explicit approvalMode witho
     assert.equal(turn.status, 200);
     assert.ok(seenRequests.some((r) => r.url === '/agents/account-sessions/sess-acct-1/approval-turns'));
 
+    assert.equal(hs1.json.capabilities.progressSync, true);
+    const sync = await reqJson(bound.port, '/v1/sessions/sess-acct-1/sync', {
+        method: 'POST', token: config.pairingToken, body: {},
+    });
+    assert.equal(sync.status, 200);
+    assert.equal(sync.json.cursor, 9);
+    assert.equal(sync.json.accountId, 'acct_work');
+    assert.ok(seenRequests.some(r => r.url === '/agents/account-sessions/sess-acct-1/sync'));
+    assert.ok(!seenRequests.some(r => r.url === '/agents/sessions/sess-acct-1/sync'));
+
     // 4. Unified live-summary combines Agent + Mac Tier2 pending approvals within <= 1 KiB
     pendingMacApprovals = [{ id: 'mac-1', title: '点击确认按钮' }, { id: 'mac-2', title: '输入密码框' }];
     const live = await reqJson(bound.port, '/v1/live-summary', { token: config.pairingToken });
@@ -263,6 +278,7 @@ test('Phase 4: relay routes named Codex accounts and explicit approvalMode witho
     modernMcp = false;
     const hsOld = await reqJson(bound.port, '/v1/handshake', { token: config.pairingToken });
     assert.equal(hsOld.json.capabilities.agentAccounts, false);
+    assert.equal(hsOld.json.capabilities.progressSync, false);
     assert.equal(hsOld.json.capabilities.approvalPolicies, false);
 
     const acctsOld = await reqJson(bound.port, '/v1/agents/codex/accounts', { token: config.pairingToken });

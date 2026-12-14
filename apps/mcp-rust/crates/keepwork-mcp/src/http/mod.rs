@@ -153,6 +153,7 @@ impl AppState {
             serde_json::json!(crate::messaging::MESSAGING_API),
         );
         caps.insert("agentSessionApi".into(), serde_json::json!("v1"));
+        caps.insert("agentProgressSyncApi".into(), serde_json::json!("v1"));
         caps.insert("agentInventoryApi".into(), serde_json::json!("v1"));
         caps.insert(
             "agentAccountApi".into(),

@@ -46,6 +46,7 @@ async fn attach_backend(
         while let Ok(event) = events.recv().await {
             let exiting = matches!(event, HarnessEvent::Exit { .. });
             manager.on_event(&child, event).await;
+            events.acknowledge();
             if exiting {
                 break;
             }
@@ -123,6 +124,7 @@ async fn codex_selection_reaches_native_creation_turn_resume_and_explicit_reset(
     }
     complete(&manager, &session_id);
     consumer.abort();
+    let _ = consumer.await;
     drop(manager);
 
     // Restore the on-disk record without assuming a live native thread.

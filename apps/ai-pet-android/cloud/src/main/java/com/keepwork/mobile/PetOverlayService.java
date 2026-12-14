@@ -134,6 +134,12 @@ public final class PetOverlayService extends Service {
     private List<RelayClient.SessionSummary> remoteSessions = java.util.Collections.emptyList();
     private RelayClient.SessionSnapshot snapshot;
     private RelayClient.StreamHandle streamHandle;
+    private final SessionProgress progress = new SessionProgress();
+    // A slow native history lookup must not hold up approvals or interrupts.
+    private final ExecutorService syncNet = Executors.newSingleThreadExecutor();
+    private boolean syncing;
+    private boolean disconnected;
+    private String stopAcknowledgedFor = "";
     private final java.util.List<RelayClient.MacApproval> macApprovals = new java.util.ArrayList<>();
     private byte[] latestMacScreenshot;
     private boolean macControlPaused;
@@ -590,6 +596,7 @@ public final class PetOverlayService extends Service {
                 attachRemoteSession(summary);
             }
             @Override public void onRefreshHandshake() { performHandshake(); }
+            @Override public void onSyncSession() { syncActiveSession(); }
             @Override public void onSendTask(String textValue) {
                 cancelInlineAutoSend(false);
                 String mode = (panelView != null && panelView.isVoiceDeckVisible()) ? "voice" : "text";
@@ -812,7 +819,7 @@ public final class PetOverlayService extends Service {
                 && isBackendReady(activeBackend)
                 && !activeWorkspaceId.isEmpty()
                 && !submitting
-                && (snapshot == null || !snapshot.isActive());
+                && (snapshot == null || !snapshot.blocksSubmission());
     }
 
     private void startInlineAutoSendCountdown() {
@@ -832,7 +839,7 @@ public final class PetOverlayService extends Service {
     }
 
     private void dispatchInlineVoiceDraft() {
-        if (panelView == null) return;
+        if (panelView == null || !canDispatchInlineVoiceNow()) return;
         String payload = panelView.currentInputText();
         if (payload.isEmpty()) return;
         panelView.clearInputText();
@@ -1192,6 +1199,7 @@ public final class PetOverlayService extends Service {
     }
 
     private void submitTask(String textValue, String inputMode) {
+        if (submitting || (snapshot != null && snapshot.blocksSubmission())) return;
         RelayStore.HostProfile host = relayStore.activeHost();
         if (host == null) {
             statusMessage = "请先配置远程电脑中继地址与 Token";
@@ -1225,6 +1233,7 @@ public final class PetOverlayService extends Service {
         final String targetRole = roleId;
         final String targetBackend = activeBackend;
         final String targetWs = activeWorkspaceId;
+        final long sourceGeneration = progress.generation();
         final String effectiveApprovalMode = (handshake != null && handshake.supportsApprovalPolicies) ? "ask" : null;
         final String requestId = "m-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
 
@@ -1232,7 +1241,6 @@ public final class PetOverlayService extends Service {
             try {
                 RelayStore.SessionBinding binding = relayStore.sessionBinding(host.id, targetRole, targetBackend, targetWs);
                 String sessionId = binding.sessionId;
-                boolean reusedSession = !sessionId.isEmpty();
                 if (sessionId.isEmpty()) {
                     RelayClient.SessionSnapshot created = RelayClient.createSession(
                             host, binding.conversationId, targetRole, targetBackend, targetWs, "craft",
@@ -1241,56 +1249,71 @@ public final class PetOverlayService extends Service {
                     relayStore.saveSessionBinding(host.id, targetRole, targetBackend, targetWs, binding.conversationId, sessionId);
                 }
                 final String resolvedSessionId = sessionId;
-                main.post(() -> {
-                    if (!ending) attachStream(host, resolvedSessionId);
-                });
-                RelayClient.SessionSnapshot after;
-                try {
-                    after = RelayClient.sendTurn(host, resolvedSessionId, requestId, textValue, inputMode,
-                            null, effectiveApprovalMode);
-                } catch (RelayClient.RelayException staleErr) {
-                    if (reusedSession && staleErr.statusCode == 404 && !staleErr.acceptanceUnknown) {
-                        RelayStore.SessionBinding reset = relayStore.resetSession(host.id, targetRole, targetBackend, targetWs);
-                        RelayClient.SessionSnapshot recreated = RelayClient.createSession(
-                                host, reset.conversationId, targetRole, targetBackend, targetWs, "craft",
-                                null, effectiveApprovalMode);
-                        relayStore.saveSessionBinding(host.id, targetRole, targetBackend, targetWs, reset.conversationId, recreated.id);
-                        final String nextSessionId = recreated.id;
-                        main.post(() -> {
-                            if (!ending) attachStream(host, nextSessionId);
-                        });
-                        String retryReqId = "m-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-                        after = RelayClient.sendTurn(host, nextSessionId, retryReqId, textValue, inputMode,
-                                null, effectiveApprovalMode);
-                    } else {
-                        throw staleErr;
-                    }
-                }
-                final RelayClient.SessionSnapshot finalSnap = after;
+                final RelayClient.SessionSnapshot finalSnap = RelayClient.sendTurn(
+                        host, resolvedSessionId, requestId, textValue, inputMode, null, effectiveApprovalMode);
                 main.post(() -> {
                     if (ending) return;
                     submitting = false;
-                    applySnapshot(finalSnap);
-                });
-            } catch (RelayClient.RelayException e) {
-                main.post(() -> {
-                    if (ending) return;
-                    submitting = false;
-                    if (e.acceptanceUnknown) {
-                        statusMessage = "网络中断，任务是否提交未知（未自动重发），正在同步状态…";
-                        reconnectActiveSession();
-                    } else {
-                        statusMessage = "派发失败：" + e.getMessage();
-                        if (petView != null) petView.setBadge(OverlayPetView.BADGE_ERROR, 0);
+                    if (sourceGeneration != progress.generation()) {
+                        refreshPanelUi();
+                        return;
                     }
+                    if (!progress.current(sourceGeneration, resolvedSessionId)) attachStream(host, resolvedSessionId);
+                    applySnapshot(progress.generation(), finalSnap);
                     refreshPanelUi();
                 });
             } catch (Exception e) {
                 main.post(() -> {
                     if (ending) return;
                     submitting = false;
-                    statusMessage = "派发异常：" + (e.getMessage() == null ? "网络错误" : e.getMessage());
-                    if (petView != null) petView.setBadge(OverlayPetView.BADGE_ERROR, 0);
+                    if (sourceGeneration != progress.generation()) {
+                        refreshPanelUi();
+                        return;
+                    }
+                    // Any failure after sending is reconciled by reading only. An
+                    // ambiguous 404 (including a missing route) is not permission
+                    // to submit a new turn against another session or account.
+                    if (e instanceof RelayClient.RelayException && !((RelayClient.RelayException) e).acceptanceUnknown) {
+                        RelayClient.RelayException failure = (RelayClient.RelayException) e;
+                        statusMessage = failure.statusCode == 404 ? "原会话不可用，请检查会话列表（未重发）"
+                                : "派发失败：" + failure.getMessage();
+                        if (petView != null) petView.setBadge(OverlayPetView.BADGE_ERROR, 0);
+                    } else {
+                        statusMessage = "任务是否提交未知（未自动重发），正在同步状态…";
+                        reconnectActiveSession();
+                    }
+                    refreshPanelUi();
+                });
+            }
+        });
+    }
+
+    private void syncActiveSession() {
+        RelayStore.HostProfile host = relayStore.activeHost();
+        if (host == null || snapshot == null || snapshot.id.isEmpty() || syncing) return;
+        long generation = progress.generation();
+        String sid = snapshot.id;
+        boolean supported = handshake != null && handshake.supportsProgressSync && "codex".equals(snapshot.backend);
+        syncing = true;
+        statusMessage = supported ? "正在同步最新执行结果…" : "正在读取电脑端最新状态…";
+        refreshPanelUi();
+        syncNet.execute(() -> {
+            try {
+                RelayClient.SessionSnapshot refreshed = RelayClient.syncSession(host, sid, supported);
+                main.post(() -> {
+                    syncing = false;
+                    if (ending || !progress.current(generation, sid)) return;
+                    if (sid.equals(refreshed.id)) applySnapshot(generation, refreshed);
+                    else {
+                        statusMessage = "未能确认会话，请检查连接后重新同步";
+                        refreshPanelUi();
+                    }
+                });
+            } catch (Exception e) {
+                main.post(() -> {
+                    syncing = false;
+                    if (ending || !progress.current(generation, sid)) return;
+                    statusMessage = "同步失败，已保留原结果（未重发任务）";
                     refreshPanelUi();
                 });
             }
@@ -1301,15 +1324,23 @@ public final class PetOverlayService extends Service {
         RelayStore.HostProfile host = relayStore.activeHost();
         if (host == null || snapshot == null || snapshot.id.isEmpty()) return;
         String sid = snapshot.id;
+        String requestId = snapshot.lastRequestId;
+        long generation = progress.generation();
         statusMessage = "正在请求中断…";
         refreshPanelUi();
         net.execute(() -> {
             try {
                 RelayClient.SessionSnapshot updated = RelayClient.interrupt(host, sid);
-                main.post(() -> { if (!ending) applySnapshot(updated); });
+                main.post(() -> {
+                    if (ending || !progress.current(generation, sid)) return;
+                    if (sid.equals(updated.id) && requestId.equals(updated.lastRequestId)) {
+                        stopAcknowledgedFor = requestId;
+                    }
+                    applySnapshot(generation, updated);
+                });
             } catch (Exception e) {
                 main.post(() -> {
-                    if (ending) return;
+                    if (ending || !progress.current(generation, sid)) return;
                     statusMessage = "中断失败：" + e.getMessage();
                     refreshPanelUi();
                 });
@@ -1321,15 +1352,16 @@ public final class PetOverlayService extends Service {
         RelayStore.HostProfile host = relayStore.activeHost();
         if (host == null || snapshot == null || snapshot.id.isEmpty()) return;
         String sid = snapshot.id;
+        long generation = progress.generation();
         statusMessage = "accept".equals(decision) ? "已允许，继续执行…" : "已发送审批决定…";
         refreshPanelUi();
         net.execute(() -> {
             try {
                 RelayClient.SessionSnapshot updated = RelayClient.respond(host, sid, pendingId, decision);
-                main.post(() -> { if (!ending) applySnapshot(updated); });
+                main.post(() -> applySnapshot(generation, updated));
             } catch (Exception e) {
                 main.post(() -> {
-                    if (ending) return;
+                    if (ending || !progress.current(generation, sid)) return;
                     statusMessage = "审批提交失败：" + e.getMessage();
                     refreshPanelUi();
                 });
@@ -1341,15 +1373,16 @@ public final class PetOverlayService extends Service {
         RelayStore.HostProfile host = relayStore.activeHost();
         if (host == null || snapshot == null || snapshot.id.isEmpty()) return;
         String sid = snapshot.id;
+        long generation = progress.generation();
         statusMessage = "正在提交补充回答…";
         refreshPanelUi();
         net.execute(() -> {
             try {
                 RelayClient.SessionSnapshot updated = RelayClient.respondAnswers(host, sid, pendingId, answers);
-                main.post(() -> { if (!ending) applySnapshot(updated); });
+                main.post(() -> applySnapshot(generation, updated));
             } catch (Exception e) {
                 main.post(() -> {
-                    if (ending) return;
+                    if (ending || !progress.current(generation, sid)) return;
                     statusMessage = "回答提交失败：" + e.getMessage();
                     refreshPanelUi();
                 });
@@ -1505,15 +1538,46 @@ public final class PetOverlayService extends Service {
 
     private void attachStream(RelayStore.HostProfile host, String sessionId) {
         closeStream();
+        if (snapshot != null && !snapshot.id.equals(sessionId)) snapshot = null;
+        long generation = progress.attach(sessionId);
         streamHandle = RelayClient.subscribeEvents(host, sessionId, new RelayClient.StreamListener() {
-            @Override public void onSnapshot(RelayClient.SessionSnapshot next) {
-                main.post(() -> {
-                    if (!ending) applySnapshot(next);
-                });
+            // Coalesce full snapshots before posting work to the UI. This bounds
+            // Android's message queue even while the overlay is slow to render.
+            private RelayClient.SessionSnapshot latest;
+            private boolean immediate;
+            private final Runnable draw = () -> {
+                RelayClient.SessionSnapshot frame;
+                synchronized (this) {
+                    frame = latest;
+                    latest = null;
+                    immediate = false;
+                }
+                if (frame != null) applySnapshot(generation, frame);
+            };
+
+            @Override public synchronized void onSnapshot(RelayClient.SessionSnapshot next) {
+                if (!sessionId.equals(next.id) || (latest != null && next.cursor < latest.cursor)) return;
+                boolean scheduled = latest != null;
+                latest = next;
+                if (immediate) return;
+                if (!next.pending.isEmpty() || !"running".equals(next.status)) {
+                    immediate = true;
+                    if (scheduled) main.removeCallbacks(draw);
+                    main.post(draw);
+                } else if (!scheduled) {
+                    main.postDelayed(draw, 80L);
+                }
             }
-            @Override public void onStreamError(String message) {
+
+            @Override public synchronized void onStreamError(String message) {
+                if (latest != null && !immediate) {
+                    immediate = true;
+                    main.removeCallbacks(draw);
+                    main.post(draw);
+                }
                 main.post(() -> {
-                    if (ending) return;
+                    if (ending || !progress.current(generation, sessionId)) return;
+                    disconnected = true;
                     statusMessage = message;
                     refreshPanelUi();
                 });
@@ -1522,6 +1586,9 @@ public final class PetOverlayService extends Service {
     }
 
     private void closeStream() {
+        progress.close();
+        stopAcknowledgedFor = "";
+        disconnected = false;
         if (streamHandle != null) {
             streamHandle.close();
             streamHandle = null;
@@ -1546,6 +1613,7 @@ public final class PetOverlayService extends Service {
     private void attachRemoteSession(RelayClient.SessionSummary summary) {
         RelayStore.HostProfile host = relayStore.activeHost();
         if (host == null || summary == null) return;
+        long sourceGeneration = progress.generation();
         statusMessage = "正在接入会话「" + summary.title + "」…";
         refreshPanelUi();
         final String targetRole = roleId;
@@ -1558,7 +1626,7 @@ public final class PetOverlayService extends Service {
                         summary.backend,
                         targetRole);
                 main.post(() -> {
-                    if (ending) return;
+                    if (ending || sourceGeneration != progress.generation()) return;
                     if (!attached.backend.isEmpty()) {
                         activeBackend = attached.backend;
                         relayStore.setBackendOverride(host.id, targetRole, activeBackend);
@@ -1571,13 +1639,13 @@ public final class PetOverlayService extends Service {
                     if (!activeBackend.isEmpty() && !activeWorkspaceId.isEmpty()) {
                         relayStore.saveSessionBinding(host.id, targetRole, activeBackend, activeWorkspaceId, convId, attached.id);
                     }
-                    applySnapshot(attached);
                     attachStream(host, attached.id);
+                    applySnapshot(progress.generation(), attached);
                     fetchRemoteSessions(host);
                 });
             } catch (Exception e) {
                 main.post(() -> {
-                    if (ending) return;
+                    if (ending || sourceGeneration != progress.generation()) return;
                     statusMessage = "接入会话失败：" + (e.getMessage() == null ? "请刷新后重试" : e.getMessage());
                     refreshPanelUi();
                 });
@@ -1585,9 +1653,31 @@ public final class PetOverlayService extends Service {
         });
     }
 
-    private void applySnapshot(RelayClient.SessionSnapshot next) {
+    private String sessionBanner(RelayClient.SessionSnapshot value) {
+        if ("interrupted".equals(value.status) && value.error.isEmpty() && !stopAcknowledgedFor.isEmpty()
+                && value.lastRequestId.equals(stopAcknowledgedFor)) return "任务已停止";
+        return value.banner();
+    }
+
+    private void applySnapshot(long generation, RelayClient.SessionSnapshot next) {
+        if (ending) return;
+        SessionProgress.Change change = progress.accept(generation, next.id, next.cursor);
+        if (change == SessionProgress.Change.STALE) return;
+        boolean wasDisconnected = disconnected;
+        disconnected = false;
+        if (change == SessionProgress.Change.REPEAT && snapshot != null && next.cursor != 0) {
+            statusMessage = (wasDisconnected ? "已重新连接 · " : "") + sessionBanner(snapshot);
+            refreshPanelUi();
+            return;
+        }
         snapshot = next;
-        statusMessage = next.error != null && !next.error.isEmpty() ? next.error : next.workSummary;
+        statusMessage = (wasDisconnected ? "已重新连接 · " : "") + sessionBanner(next);
+        if (next.pending.isEmpty() && !lastNotifiedApprovalId.isEmpty()) {
+            lastNotifiedApprovalId = "";
+            removeApprovalPeek();
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) manager.cancel(NOTIF_APPROVAL);
+        }
         String dialogueHint = extractContextHint(next);
 
         if (petView != null) {
@@ -1606,7 +1696,8 @@ public final class PetOverlayService extends Service {
                 petView.setBadge(OverlayPetView.BADGE_RUNNING, 0);
                 String slot = !next.workAction.isEmpty() ? "working" : "thinking";
                 petView.setWorkContext(slot, next.workAction + " " + dialogueHint, false);
-            } else if ("error".equals(next.status) || "failed".equals(next.status) || "uncertain".equals(next.status)) {
+            } else if ("error".equals(next.status) || "failed".equals(next.status)
+                    || "interrupted".equals(next.status) || "uncertain".equals(next.status)) {
                 petView.setBadge(OverlayPetView.BADGE_ERROR, 0);
                 petView.setWorkContext("error", next.error + " " + dialogueHint, true);
                 main.postDelayed(returnToIdleTask, 5500L);
@@ -1754,8 +1845,8 @@ public final class PetOverlayService extends Service {
     private Notification buildOngoingNotification() {
         CompanionPicker.Role role = CompanionPicker.Role.find(roleId);
         String name = role != null ? role.name : "AI 桌宠";
-        String body = statusMessage != null && !statusMessage.isEmpty()
-                ? statusMessage
+        String body = snapshot != null
+                ? snapshot.safeSummary()
                 : (RelayStore.backendDisplayName(activeBackend) + " · 轻点悬浮宠交互");
 
         PendingIntent expandPi = PendingIntent.getService(this, 11,
@@ -1799,8 +1890,8 @@ public final class PetOverlayService extends Service {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification n = new Notification.Builder(this, CHANNEL_APPROVAL)
                 .setSmallIcon(R.drawable.nav_work)
-                .setContentTitle(pending.title)
-                .setContentText(pending.detail)
+                .setContentTitle("远程任务等待确认")
+                .setContentText("展开白饭军团查看请求详情")
                 .setAutoCancel(true)
                 .setContentIntent(expandPi)
                 .build();
@@ -1862,6 +1953,7 @@ public final class PetOverlayService extends Service {
         if (displays != null) displays.unregisterDisplayListener(displayListener);
         shutdown();
         net.shutdownNow();
+        syncNet.shutdownNow();
         super.onDestroy();
     }
 }

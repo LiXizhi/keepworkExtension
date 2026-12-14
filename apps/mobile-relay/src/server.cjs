@@ -787,6 +787,8 @@ function createRelayServer(config, options = {}) {
                         approvals: Boolean(health.online && health.data.agentSessionApi),
                         interrupt: Boolean(health.online && health.data.agentSessionApi),
                         streaming: Boolean(health.online && health.data.agentSessionApi),
+                        progressSync: Boolean(health.online && health.data.agentProgressSyncApi === 'v1'
+                            && typeof mcp.syncSession === 'function'),
                         imageTurns: Boolean(health.online && health.data.agentImageTurnApi),
                         liveSummary: Boolean(health.online && health.data.agentSessionApi),
                         voiceTurns: true,
@@ -1276,6 +1278,33 @@ function createRelayServer(config, options = {}) {
                     return;
                 }
 
+                // A manual refresh may reconcile existing native history only.
+                // Re-check capabilities here in case the daemon changed since pairing.
+                if (method === 'POST' && parts.length === 4 && action === 'sync') {
+                    const body = await readJsonBody(req);
+                    if (Object.keys(body).length) {
+                        sendJson(res, 400, { error: 'Sync expects an empty object', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    const options = { useAccountRoute: sessionUsesAccountRoute(sessionId) };
+                    const health = await mcp.health();
+                    if (!health.online) {
+                        sendJson(res, 503, { error: 'Sync unavailable', code: health.code || 'DAEMON_OFFLINE' });
+                        return;
+                    }
+                    let raw;
+                    if (health.data.agentProgressSyncApi === 'v1' && typeof mcp.syncSession === 'function') {
+                        try {
+                            raw = await mcp.syncSession(sessionId, options);
+                        } catch (err) {
+                            if (![404, 405, 501].includes(err.status) && err.code !== 'UNSUPPORTED_FEATURE') throw err;
+                        }
+                    }
+                    if (!raw) raw = await mcp.getSession(sessionId, options);
+                    sendJson(res, 200, compactSession(raw, metaForSession(raw)));
+                    return;
+                }
+
                 // POST /v1/sessions/:id/turns
                 if (method === 'POST' && action === 'turns') {
                     const body = await readJsonBody(req);
@@ -1407,11 +1436,16 @@ function createRelayServer(config, options = {}) {
                         }
                         if (ending && !blocked) res.end();
                     };
+                    let lastCursor = -1;
                     const emitSnapshot = (rawSession, cursor) => {
+                        if (!rawSession || rawSession.id !== sessionId || ending || res.destroyed) return;
+                        const revision = Number(rawSession.cursor ?? cursor ?? 0);
+                        if (!Number.isSafeInteger(revision) || revision < 0 || revision < lastCursor) return;
+                        lastCursor = revision;
                         const compacted = compactSession(rawSession, metaForSession(rawSession));
-                        if (!compacted) return;
+                        compacted.cursor = revision;
                         pendingFrame = JSON.stringify({
-                            cursor: Number(cursor ?? compacted.cursor ?? 0),
+                            cursor: revision,
                             session: compacted,
                         }) + '\n';
                         flush();
@@ -1443,7 +1477,8 @@ function createRelayServer(config, options = {}) {
                         },
                         onError(err) {
                             if (!res.destroyed) {
-                                pendingFrame = JSON.stringify({ error: err.message, code: err.code || 'STREAM_ERROR' }) + '\n';
+                                // Preserve a buffered final snapshot for a slow reader before EOF.
+                                pendingFrame ??= JSON.stringify({ error: 'Session stream disconnected', code: err.code || 'STREAM_ERROR' }) + '\n';
                                 ending = true;
                                 flush();
                             }

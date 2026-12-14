@@ -82,8 +82,8 @@ android {
             ?: listOf("arm64-v8a")
         ndk { abiFilters += requestedAbis }
         targetSdk = 35
-        versionCode = 26
-        versionName = "0.2.219"
+        versionCode = 27
+        versionName = "0.2.220"
         buildConfigField("String", "BRAND_DISPLAY_NAME", buildConfigStr(brandDisplayName))
         buildConfigField("String", "BRAND_DISPLAY_NAME_EN", buildConfigStr(brandDisplayNameEn))
         buildConfigField("boolean", "HIDE_ORIGIN_IN_UI", hideOriginInUi.toString())

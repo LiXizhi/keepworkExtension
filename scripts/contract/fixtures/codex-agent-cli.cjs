@@ -121,6 +121,20 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       record.items.push(userItem);
       saveNativeThread(params.threadId);
       notice('item/completed', { threadId: params.threadId, item: userItem });
+      if (text.includes('FIXTURE_PROGRESS_BURST')) {
+        const threadId = params.threadId;
+        for (const command of ['npm test', 'npm run build', '.venv/bin/pytest -q tests/python']) {
+          const item = { id: randomUUID(), type: 'commandExecution', status: 'inProgress', command };
+          notice('item/started', { threadId, turnId, item });
+          for (let i = 0; i < 1500; i++) {
+            notice('item/commandExecution/outputDelta', { threadId, turnId, itemId: item.id, delta: '进度🙂' });
+          }
+          const failed = command === 'npm test';
+          Object.assign(item, { status: failed ? 'failed' : 'completed', exitCode: failed ? 1 : 0 });
+          record.items.push({ ...item, aggregatedOutput: '进度🙂'.repeat(1500) });
+          notice('item/completed', { threadId, turnId, item });
+        }
+      }
       if (text.includes('FIXTURE_PERMISSION') || text.includes('FIXTURE_UNOFFERED_PERMISSION')) {
         const requestId = randomUUID(); approvals.set(requestId, params.threadId);
         return send({ id: requestId, method: 'item/commandExecution/requestApproval', params: {

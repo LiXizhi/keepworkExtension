@@ -1,7 +1,138 @@
 use super::item_stream::{apply_delta, is_item_delta, merge_item, visible_reasoning};
 use super::*;
 
+fn codex_turn(params: &Value) -> Option<&str> {
+    params["turnId"]
+        .as_str()
+        .or_else(|| params["turn"]["id"].as_str())
+}
+
+fn stale_codex_turn(data: &Value, turn: &str) -> bool {
+    if data["status"] != "starting" {
+        return data["turnId"].is_string() && data["turnId"] != turn;
+    }
+    // During startup turnId can still be null or a local placeholder. The
+    // accepted receipts of earlier requests already identify their turns.
+    data["submissions"].as_object().is_some_and(|receipts| {
+        receipts.iter().any(|(request, receipt)| {
+            data["lastRequestId"] != request.as_str()
+                && receipt["state"] == "accepted"
+                && receipt["turnId"] == turn
+        })
+    })
+}
+
 impl AgentManager {
+    /// One consumer per CLI. Native requests and terminal records are ordering
+    /// boundaries. Never wait for disk in the stdout reader or per fragment.
+    pub(super) fn consume_events(self: &Arc<Self>, harness: &Arc<Harness>) {
+        let mut events = harness.subscribe();
+        let weak = Arc::downgrade(self);
+        let child = Arc::clone(harness);
+        tokio::spawn(async move {
+            loop {
+                let mut batch = match events.recv_batch().await {
+                    Ok(batch) => batch,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Only legacy providers use broadcast. Codex uses an ordered inbox.
+                        debug_assert_ne!(child.protocol(), Protocol::Codex);
+                        child.close();
+                        vec![HarnessEvent::Exit {
+                            message:
+                                "Native CLI event limit exceeded; inspect state before retrying"
+                                    .into(),
+                        }]
+                    }
+                    Err(_) => break,
+                };
+                let Some(manager) = weak.upgrade() else {
+                    child.close();
+                    break;
+                };
+                let done = matches!(batch.first(), Some(HarnessEvent::Exit { .. }));
+                if child.protocol() == Protocol::Codex
+                    && matches!(batch.first(), Some(HarnessEvent::Notification { .. }))
+                {
+                    let target = child.clone();
+                    let started = std::time::Instant::now();
+                    let writer = manager.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        writer.commit_notifications(&target, batch)
+                    })
+                    .await;
+                    match outcome {
+                        Ok(Some((session_id, repair))) => {
+                            events.record_commit(started.elapsed());
+                            if repair {
+                                manager.schedule_repair(&session_id);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            // Never acknowledge work an aborted writer did not process.
+                            eprintln!("Codex event writer stopped before commit");
+                            break;
+                        }
+                    }
+                } else {
+                    debug_assert_eq!(batch.len(), 1);
+                    manager.on_event(&child, batch.pop().unwrap()).await;
+                }
+                events.acknowledge();
+                if done {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(super) fn commit_notifications(
+        &self,
+        harness: &Arc<Harness>,
+        batch: Vec<HarnessEvent>,
+    ) -> Option<(String, bool)> {
+        let HarnessEvent::Notification { params, .. } = batch.first()? else {
+            return None;
+        };
+        let session_id = self.find_native(harness, params)?;
+        let mut repair = false;
+        let mut applied = false;
+        let _ = self.edit_native(&session_id, None, |s| {
+            if !s.harness.as_ref().is_some_and(|h| Arc::ptr_eq(h, harness))
+                || s.data["removed"] == true
+            {
+                return Err("Obsolete Codex connection".into());
+            }
+            for event in &batch {
+                let HarnessEvent::Notification { method, params } = event else {
+                    return Err("Non-notification in progress batch".into());
+                };
+                let starting = s.data["status"] == "starting";
+                let turn = codex_turn(params);
+                if turn.is_some_and(|id| stale_codex_turn(&s.data, id)) {
+                    return Err("Obsolete Codex turn".into());
+                }
+                if method == "turn/started" && !starting && s.data["status"] != "running" {
+                    return Err("Late Codex start".into());
+                }
+                if starting && matches!(method.as_str(), "turn/completed" | "keepwork/progressGap")
+                {
+                    if let Some(id) = turn {
+                        s.data["turnId"] = json!(id);
+                    }
+                }
+                Self::apply_codex(s, method, params);
+                repair |= matches!(
+                    method.as_str(),
+                    "turn/completed" | "error" | "keepwork/progressGap"
+                );
+            }
+            applied = true;
+            Ok(())
+        });
+        applied.then_some((session_id, repair))
+    }
+
     pub(super) async fn on_event(self: &Arc<Self>, harness: &Arc<Harness>, event: HarnessEvent) {
         match event {
             HarnessEvent::Barrier { processed } => {
@@ -9,6 +140,19 @@ impl AgentManager {
             }
             HarnessEvent::Exit { message } => {
                 let _ = self.harness_exited(harness, &message);
+                if harness.protocol() == Protocol::Codex && !self.closing.load(Ordering::Acquire) {
+                    let ids: Vec<_> = self
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(_, s)| s.harness.is_none() && s.data["progressSync"].is_object())
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in ids {
+                        self.schedule_repair(&id);
+                    }
+                }
             }
             HarnessEvent::Notification { method, params } => {
                 let Some(session_id) = self.find_native(harness, &params) else {
@@ -178,86 +322,100 @@ impl AgentManager {
     }
     fn codex_update(&self, session_id: &str, method: &str, params: &Value) {
         let _ = self.edit_native(session_id, None, |s| {
-            match method {
-                "turn/started" => {
-                    s.data["turnId"] = params["turn"]["id"].clone();
-                    s.data["status"] = json!("running");
+            Self::apply_codex(s, method, params);
+            Ok(())
+        });
+    }
+    fn apply_codex(s: &mut Session, method: &str, params: &Value) {
+        match method {
+            "keepwork/progressGap" => {
+                reconcile::mark_gap(&mut s.data, params);
+                // A missing tool notification does not resolve a live approval.
+                // Only the reserved resolve/terminal events can clear its ID.
+            }
+            "turn/started" => {
+                s.data["turnId"] = params["turn"]["id"].clone();
+                s.data["status"] = json!("running");
+            }
+            "turn/completed" => {
+                s.data["status"] = params["turn"]
+                    .get("status")
+                    .cloned()
+                    .unwrap_or(json!("completed"));
+                s.data["pending"] = json!([]);
+                s.pending.clear();
+                s.data["error"] = params["turn"]["error"]
+                    .get("message")
+                    .cloned()
+                    .unwrap_or(json!(""));
+            }
+            "error" => {
+                s.data["retrying"] = json!(params["willRetry"] == true);
+                s.data["status"] = json!(if params["willRetry"] == true {
+                    "running"
+                } else {
+                    "failed"
+                });
+                s.data["error"] = params["error"]["message"].clone();
+            }
+            "item/started" | "item/completed" => {
+                let mut item = scrub(&params["item"], 0, &mut 1_500_000);
+                if method == "item/completed" {
+                    reconcile::observe_completion(&mut s.data, &item);
                 }
-                "turn/completed" => {
-                    s.data["status"] = params["turn"]
-                        .get("status")
-                        .cloned()
-                        .unwrap_or(json!("completed"));
-                    s.data["pending"] = json!([]);
-                    s.pending.clear();
-                    s.data["error"] = params["turn"]["error"]
-                        .get("message")
-                        .cloned()
-                        .unwrap_or(json!(""));
-                }
-                "error" => {
-                    s.data["retrying"] = json!(params["willRetry"] == true);
-                    s.data["status"] = json!(if params["willRetry"] == true {
-                        "running"
-                    } else {
-                        "failed"
-                    });
-                    s.data["error"] = params["error"]["message"].clone();
-                }
-                "item/started" | "item/completed" => {
-                    let mut item = scrub(&params["item"], 0, &mut 1_500_000);
-                    if item["type"] == "userMessage" {
-                        if let Some(content) = item["content"].as_array_mut() {
-                            for part in content {
-                                if let Some(text) = part["text"].as_str() {
-                                    if let Some((_, visible)) = text
-                                        .split_once("\n</aichat_context>\n<aichat_user_message>\n")
-                                    {
-                                        part["text"] = json!(visible);
-                                    }
+                if item["type"] == "userMessage" {
+                    if let Some(content) = item["content"].as_array_mut() {
+                        for part in content {
+                            if let Some(text) = part["text"].as_str() {
+                                if let Some((_, visible)) =
+                                    text.split_once("\n</aichat_context>\n<aichat_user_message>\n")
+                                {
+                                    part["text"] = json!(visible);
                                 }
                             }
                         }
                     }
-                    if let Some(id) = item["id"].as_str() {
-                        let item_id = id.to_string();
-                        let items = s.data["items"].as_array_mut().unwrap();
-                        if item["type"] == "userMessage" {
-                            items.retain(|old| {
-                                !old["id"].as_str().unwrap_or("").starts_with("local-user-")
-                            });
-                        }
-                        if let Some(old) = items.iter_mut().find(|old| old["id"] == item_id) {
-                            merge_item(old, item);
-                        } else {
-                            visible_reasoning(&mut item);
-                            items.push(item);
-                        }
+                }
+                if let Some(id) = item["id"].as_str() {
+                    let item_id = id.to_string();
+                    let items = s.data["items"].as_array_mut().unwrap();
+                    if item["type"] == "userMessage" {
+                        items.retain(|old| {
+                            !old["id"].as_str().unwrap_or("").starts_with("local-user-")
+                        });
+                    }
+                    if let Some(old) = items.iter_mut().find(|old| old["id"] == item_id) {
+                        merge_item(old, item);
+                    } else {
+                        visible_reasoning(&mut item);
+                        items.push(item);
                     }
                 }
-                "serverRequest/resolved" => {
-                    let native_id = &params["requestId"];
-                    let ids = s
-                        .pending
-                        .iter()
-                        .filter(|(_, (id, _))| id == native_id)
-                        .map(|(key, _)| key.clone())
-                        .collect::<Vec<_>>();
-                    for id in ids {
-                        s.pending.remove(&id);
-                        s.data["pending"]
-                            .as_array_mut()
-                            .unwrap()
-                            .retain(|p| p["id"] != id);
-                    }
-                }
-                _ if is_item_delta(method) || method == "item/reasoning/summaryPartAdded" => {
-                    apply_delta(s.data["items"].as_array_mut().unwrap(), method, params);
-                }
-                _ => {}
             }
-            Ok(())
-        });
+            "serverRequest/resolved" => {
+                let native_id = &params["requestId"];
+                let ids = s
+                    .pending
+                    .iter()
+                    .filter(|(_, (id, _))| id == native_id)
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                for id in ids {
+                    s.pending.remove(&id);
+                    s.data["pending"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|p| p["id"] != id);
+                }
+                if s.pending.is_empty() && s.data["status"] == "waiting" {
+                    s.data["status"] = json!("running");
+                }
+            }
+            _ if is_item_delta(method) || method == "item/reasoning/summaryPartAdded" => {
+                apply_delta(s.data["items"].as_array_mut().unwrap(), method, params);
+            }
+            _ => {}
+        }
     }
 
     async fn native_request(
@@ -291,7 +449,10 @@ impl AgentManager {
                 .await;
             return;
         }
-        if pending_count >= 32 || !ACTIVE.contains(&data["status"].as_str().unwrap_or("")) {
+        let stale = harness.protocol() == Protocol::Codex
+            && codex_turn(params).is_some_and(|id| stale_codex_turn(&data, id));
+        if stale || pending_count >= 32 || !ACTIVE.contains(&data["status"].as_str().unwrap_or(""))
+        {
             let _ = harness
                 .reject(
                     native_id,
@@ -452,21 +613,26 @@ impl AgentManager {
             .clone();
         let _configuration = configuration.lock().await;
         let pending_id = input["id"].as_str().ok_or("Request ID required")?;
-        // Remove the capability before I/O so simultaneous clicks cannot answer twice.
-        let (native_id, native, harness) = {
+        // Under backpressure keep the same approval actionable until the
+        // writer accepts it. Never reinsert a grant after a concurrent resolve.
+        let (native_id, native, harness, queued) = {
             let mut sessions = self.sessions.lock().unwrap();
             let s = sessions.get_mut(session_id).unwrap();
             let pending = s
                 .pending
                 .get(pending_id)
                 .ok_or("Request expired or already answered")?;
-            permission_result(&pending.1, input)?;
+            let result = permission_result(&pending.1, input)?;
+            let harness = s.harness.clone().ok_or("Native CLI disconnected")?;
+            let queued = if harness.protocol() == Protocol::Codex
+                && pending.1["method"] != "_aichat/turnApproval"
+            {
+                Some(harness.enqueue_codex_reply(&pending.0, result)?)
+            } else {
+                None
+            };
             let pair = s.pending.remove(pending_id).unwrap();
-            (
-                pair.0,
-                pair.1,
-                s.harness.clone().ok_or("Native CLI disconnected")?,
-            )
+            (pair.0, pair.1, harness, queued)
         };
         if native["method"] == "_aichat/turnApproval" {
             let decision = input["decision"]
@@ -499,9 +665,24 @@ impl AgentManager {
             }
             return self.view(session_id, owner);
         }
-        let result = permission_result(&native, input)?;
-        if let Err(error) = harness.respond(native_id, result).await {
+        let response = match queued {
+            Some(receipt) => receipt.written().await,
+            None => {
+                harness
+                    .respond(native_id, permission_result(&native, input)?)
+                    .await
+            }
+        };
+        if let Err(error) = response {
             let _ = self.edit(session_id, |s| {
+                if !s.harness.as_ref().is_some_and(|h| Arc::ptr_eq(h, &harness))
+                    || !ACTIVE.contains(&s.data["status"].as_str().unwrap_or(""))
+                    || !s.data["pending"]
+                        .as_array()
+                        .is_some_and(|pending| pending.iter().any(|p| p["id"] == pending_id))
+                {
+                    return Err("Approval is no longer active".into());
+                }
                 s.data["pending"]
                     .as_array_mut()
                     .unwrap()

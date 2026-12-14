@@ -56,6 +56,7 @@ final class OverlayPanelView extends LinearLayout {
         void onSelectWorkspace(String workspaceId);
         void onSelectSession(RelayClient.SessionSummary session);
         void onRefreshHandshake();
+        void onSyncSession();
         void onSendTask(String text);
         void onOpenVoice();
         void onToggleInlineVoiceListen();
@@ -93,7 +94,14 @@ final class OverlayPanelView extends LinearLayout {
     private final ScrollView pickerScroll;
     private final LinearLayout pickerDrawer;
     private final TextView statusLine;
+    private final LinearLayout progressActions;
+    private final Button detailsButton;
+    private final Button continueButton;
+    private boolean showDetails;
+    private final TextView detailsText;
     private final LinearLayout approvalBox;
+    private String renderedApprovalSession = "";
+    private final List<String> renderedApprovals = new ArrayList<>();
     private final LinearLayout macControlBox;
     private final ScrollView messageScroll;
     private final LinearLayout messageList;
@@ -232,6 +240,32 @@ final class OverlayPanelView extends LinearLayout {
         LayoutParams statusLp = new LayoutParams(-1, -2);
         statusLp.topMargin = dp(context, 6);
         addView(statusLine, statusLp);
+
+        progressActions = new LinearLayout(context);
+        progressActions.setGravity(Gravity.CENTER_VERTICAL);
+        progressActions.setVisibility(GONE);
+        Button sync = compactChip(context, "重新同步", WHITE, GREEN, true);
+        sync.setOnClickListener(v -> actions.onSyncSession());
+        progressActions.addView(sync);
+        detailsButton = compactChip(context, "执行详情", WHITE, INK, true);
+        detailsButton.setOnClickListener(v -> {
+            showDetails = !showDetails;
+            renderProgress();
+        });
+        progressActions.addView(detailsButton, marginStart(context, 6));
+        continueButton = compactChip(context, "继续对话", WHITE, GREEN, true);
+        continueButton.setOnClickListener(v -> focusComposer());
+        progressActions.addView(continueButton, marginStart(context, 6));
+        addView(progressActions, topMargin(context, 4));
+
+        detailsText = text(context, "", 12, INK, false);
+        detailsText.setBackground(surface(context, PAPER, 8, true));
+        detailsText.setMaxLines(5);
+        detailsText.setVerticalScrollBarEnabled(true);
+        detailsText.setMovementMethod(android.text.method.ScrollingMovementMethod.getInstance());
+        detailsText.setVisibility(GONE);
+        pad(detailsText, 8, 6);
+        addView(detailsText, topMargin(context, 4));
 
         // 6. Pending approval card (visible when pending approvals exist)
         approvalBox = new LinearLayout(context);
@@ -425,7 +459,36 @@ final class OverlayPanelView extends LinearLayout {
         }
     }
 
+    private void focusComposer() {
+        input.requestFocus();
+        input.setSelection(input.getText().length());
+        InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
+        if (imm != null) imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    private void renderProgress() {
+        boolean visible = snapshot != null && !snapshot.id.isEmpty();
+        progressActions.setVisibility(visible ? VISIBLE : GONE);
+        detailsText.setVisibility(visible && showDetails ? VISIBLE : GONE);
+        if (!visible) return;
+        detailsButton.setText(showDetails ? "收起详情" : "执行详情");
+        continueButton.setVisibility(!snapshot.blocksSubmission() && !busySubmitting ? VISIBLE : GONE);
+        if (!showDetails) return;
+        StringBuilder text = new StringBuilder(snapshot.safeSummary());
+        String note = SessionProgress.syncNote(snapshot.syncState);
+        if (!note.isEmpty() && !text.toString().contains(note)) text.append("\n").append(note);
+        if (!snapshot.error.isEmpty()) text.append("\n").append(snapshot.error);
+        for (RelayClient.ChatMessage message : snapshot.messages) {
+            if ("tool".equals(message.role)) {
+                text.append("\n").append(SessionProgress.toolLabel(message.status, snapshot.status))
+                        .append(" · ").append(message.title);
+            }
+        }
+        detailsText.setText(text);
+    }
+
     private void submitInput() {
+        if (snapshot != null && snapshot.blocksSubmission()) return;
         String textValue = input.getText().toString().trim();
         if (textValue.isEmpty() || busySubmitting) return;
         input.setText("");
@@ -557,6 +620,7 @@ final class OverlayPanelView extends LinearLayout {
         this.currentBackend = backend == null ? "" : backend;
         this.currentWorkspaceId = workspaceId == null ? "" : workspaceId;
         this.remoteSessions = sessions == null ? new ArrayList<>() : sessions;
+        if (snapshot == null || snap == null || !snapshot.id.equals(snap.id)) showDetails = false;
         this.snapshot = snap;
         this.busySubmitting = submitting;
         this.macApprovals = macApprovals == null ? new ArrayList<>() : new ArrayList<>(macApprovals);
@@ -606,13 +670,15 @@ final class OverlayPanelView extends LinearLayout {
         }
 
         boolean active = snap != null && snap.isActive();
-        primaryAction.setText(active ? "中断" : (submitting ? "发送中" : "发送"));
-        primaryAction.setEnabled(!submitting || active);
+        boolean uncertain = snap != null && "uncertain".equals(snap.status);
+        primaryAction.setText(uncertain ? "待确认" : active ? "中断" : (submitting ? "发送中" : "发送"));
+        primaryAction.setEnabled(!uncertain && (!submitting || active));
         primaryAction.setTextColor(active ? RED_TEXT : WHITE);
         primaryAction.setBackground(surface(getContext(), active ? RED_BG : GREEN, 10, active));
 
         rebuildRoleChips();
         renderPickerDrawer();
+        renderProgress();
         renderApprovals();
         renderMacControlBox();
         renderMessages();
@@ -763,6 +829,20 @@ final class OverlayPanelView extends LinearLayout {
     }
 
     private void renderApprovals() {
+        // Preserve in-flight answers across unrelated streaming updates.
+        if (snapshot != null && renderedApprovalSession.equals(snapshot.id)
+                && renderedApprovals.size() == snapshot.pending.size()) {
+            boolean unchanged = true;
+            for (int i = 0; i < renderedApprovals.size(); i++) {
+                if (!renderedApprovals.get(i).equals(snapshot.pending.get(i).id)) {
+                    unchanged = false;
+                    break;
+                }
+            }
+            if (unchanged) return;
+        }
+        renderedApprovalSession = snapshot == null ? "" : snapshot.id;
+        renderedApprovals.clear();
         approvalBox.removeAllViews();
         if (snapshot == null || snapshot.pending.isEmpty()) {
             approvalBox.setVisibility(GONE);
@@ -773,6 +853,7 @@ final class OverlayPanelView extends LinearLayout {
         int total = snapshot.pending.size();
         for (int i = 0; i < total; i++) {
             RelayClient.PendingApproval item = snapshot.pending.get(i);
+            renderedApprovals.add(item.id);
             LinearLayout card = new LinearLayout(ctx);
             card.setOrientation(VERTICAL);
             android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
@@ -971,8 +1052,7 @@ final class OverlayPanelView extends LinearLayout {
         }
         for (RelayClient.ChatMessage m : snapshot.messages) {
             if ("tool".equals(m.role)) {
-                String stateBadge = "inProgress".equals(m.status) ? "进行中"
-                        : ("failed".equals(m.status) ? "失败" : "完成");
+                String stateBadge = SessionProgress.toolLabel(m.status, snapshot.status);
                 String line = "⚙ " + m.title + " [" + stateBadge + "]";
                 if (!m.preview.isEmpty()) line += "\n" + m.preview;
                 TextView tv = text(ctx, line, 11, MUTED, false);

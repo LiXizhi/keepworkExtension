@@ -8,6 +8,7 @@ mod body;
 mod claude;
 mod claude_profiles;
 mod codex_accounts;
+mod codex_inbox;
 pub mod context;
 pub mod discovery;
 mod events;
@@ -21,6 +22,9 @@ mod opencode_config;
 mod path_identity;
 #[cfg(test)]
 mod persistence_tests;
+#[cfg(test)]
+mod progress_tests;
+mod reconcile;
 mod sessions;
 mod trae;
 #[cfg(test)]
@@ -94,6 +98,7 @@ pub struct AgentManager {
     claude_profiles: Arc<claude_profiles::ClaudeProfiles>,
     opencode_config: opencode_config::OpenCodeConfig,
     codex_accounts_lock: Mutex<()>,
+    repairs: Mutex<HashMap<String, reconcile::Repair>>,
     port: u16,
     sessions: Mutex<HashMap<String, Session>>,
     harnesses: AsyncMutex<HashMap<String, Arc<Harness>>>,
@@ -242,6 +247,7 @@ fn snapshot(data: &Value) -> Value {
         "lastRequestId",
         NATIVE_PERSISTENCE_ERROR,
         NATIVE_OBSERVED_STATE,
+        "_progressGap",
     ] {
         obj.remove(key);
     }
@@ -365,6 +371,9 @@ impl AgentManager {
                 data["status"] = json!("interrupted");
             }
             data["pending"] = json!([]);
+            if data["progressSync"]["state"] == "recovering" {
+                data["progressSync"]["state"] = json!("partial");
+            }
             let needs_native_history = data["backend"] == "codex" && !data["items"].is_array();
             if !data["items"].is_array()
                 || (data["backend"] == "gemini" && !data["nativeMetadata"]["nativeId"].is_string())
@@ -446,6 +455,7 @@ impl AgentManager {
             claude_profiles,
             opencode_config,
             codex_accounts_lock: Mutex::new(()),
+            repairs: Mutex::new(HashMap::new()),
             port,
             sessions: Mutex::new(sessions),
             harnesses: AsyncMutex::new(HashMap::new()),
@@ -771,7 +781,11 @@ impl AgentManager {
         } else if let Some(home) = codex_home {
             // All workspaces for a named account share a process so login and
             // discovery see the same native state. Threads still pass their cwd.
-            format!("codex-account\0{}", home.display())
+            if metadata_only {
+                format!("metadata\0codex-account\0{}", home.display())
+            } else {
+                format!("codex-account\0{}", home.display())
+            }
         } else if metadata_only {
             format!("metadata\0{backend}\0{}", cwd.display())
         } else {
@@ -862,35 +876,7 @@ impl AgentManager {
             Harness::start_with_claude_profiles(backend, cwd, Arc::clone(&self.claude_profiles))
                 .await?
         };
-        let mut events = harness.subscribe();
-        let weak = Arc::downgrade(self);
-        let child = Arc::clone(&harness);
-        tokio::spawn(async move {
-            loop {
-                let event = match events.recv().await {
-                    Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        child.close();
-                        HarnessEvent::Exit {
-                            message:
-                                "Native CLI event limit exceeded; inspect state before retrying"
-                                    .into(),
-                        }
-                    }
-                    Err(_) => break,
-                };
-                let done = matches!(event, HarnessEvent::Exit { .. });
-                if let Some(manager) = weak.upgrade() {
-                    manager.on_event(&child, event).await;
-                } else {
-                    child.close();
-                    break;
-                }
-                if done {
-                    break;
-                }
-            }
-        });
+        self.consume_events(&harness);
         harnesses.insert(key, harness.clone());
         Ok(harness)
     }
@@ -898,8 +884,14 @@ impl AgentManager {
     pub async fn close(&self) {
         self.closing.store(true, Ordering::Release);
         self.context.close();
-        for child in self.harnesses.lock().await.values() {
+        let children: Vec<_> = self.harnesses.lock().await.values().cloned().collect();
+        for child in children {
             child.shutdown().await;
+            if child.protocol() == Protocol::Codex {
+                // Exit is ordered behind already accepted output. Do not mark
+                // a finished turn interrupted merely because disk is slower.
+                let _ = child.flush_events().await;
+            }
         }
         let mut sessions = self.sessions.lock().expect("agent sessions");
         for s in sessions.values_mut() {
@@ -1133,6 +1125,13 @@ async fn handle_request(
         }
         ("GET", ["agents", "sessions" | "account-sessions", session_id]) => {
             manager.read_owned(session_id, &owner).await
+        }
+        ("POST", ["agents", "sessions" | "account-sessions", session_id, "sync"]) => {
+            if !input.as_object().is_some_and(|o| o.is_empty()) {
+                Err("Unexpected progress sync fields".into())
+            } else {
+                manager.sync_progress(session_id, &owner).await
+            }
         }
         ("PATCH", ["agents", "sessions" | "account-sessions", session_id]) => {
             manager.update(session_id, &owner, &input)
