@@ -75,6 +75,23 @@ jobs:
           $instanceFile = Join-Path $profile 'desktop-instance.json'
           $metadataFile = Join-Path $profile 'update-metadata.json'
           $output = Join-Path $root 'live-update-result.json'
+          $helperLog = Join-Path $root 'installer-helper-diagnostic.txt'
+          $monitor = [IO.FileSystemWatcher]::new($env:TEMP, 'keepwork-installer-error.txt')
+          $monitor.IncludeSubdirectories = $true
+          $monitor.EnableRaisingEvents = $true
+          $watchAction = {
+            $file = $Event.SourceEventArgs.FullPath
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+              try {
+                $message = [IO.File]::ReadAllText($file, [Text.Encoding]::Unicode)
+                if ($message) { [IO.File]::AppendAllText([string]$Event.MessageData, $message + [Environment]::NewLine); break }
+              } catch [IO.IOException] {}
+              Start-Sleep -Milliseconds 15
+            }
+          }
+          Register-ObjectEvent -InputObject $monitor -EventName Created -SourceIdentifier KeepworkInstallerCreated -MessageData $helperLog -Action $watchAction | Out-Null
+          Register-ObjectEvent -InputObject $monitor -EventName Changed -SourceIdentifier KeepworkInstallerChanged -MessageData $helperLog -Action $watchAction | Out-Null
+          $installerCommands = @()
           $watch = [Diagnostics.Stopwatch]::StartNew()
           $oldProcess = Start-AppProcess $app ('--user-data-dir="{0}"' -f $profile)
           Write-Host "Started the old packaged desktop $oldVersion on $env:UPDATE_ARCH. No updater override is set."
@@ -95,8 +112,19 @@ jobs:
             $metadata = Read-Json $metadataFile
             $installedInfo = Get-ItemProperty $registry -ErrorAction SilentlyContinue
             $current = [string]$installedInfo.DisplayVersion
-            if ($metadata.downloadedPath) { $receipt = Read-Json ($metadata.downloadedPath + '.result.json') }
-            if ($receipt.state -eq 'failed') { throw "Updater installer failed with code $($receipt.code)" }
+            if ($metadata.downloadedPath) {
+              $receipt = Read-Json ($metadata.downloadedPath + '.result.json')
+              if ($installerCommands.Count -eq 0) {
+                $name = Split-Path -Leaf $metadata.downloadedPath
+                $installerCommands = @(Get-CimInstance Win32_Process -Filter "Name='$name'" | Select-Object -ExpandProperty CommandLine)
+              }
+            }
+            if ($receipt.state -eq 'failed') {
+              Start-Sleep -Milliseconds 800
+              if (Test-Path -LiteralPath $helperLog) { Get-Content -LiteralPath $helperLog }
+              [ordered]@{ installerCommands=$installerCommands; parentExited=$oldProcess.HasExited; installedVersion=$current; feed=$metadata.feedUrl; updatePath=$metadata.downloadedPath; receipt=$receipt } | ConvertTo-Json -Depth 5 -Compress
+              throw "Updater installer failed with code $($receipt.code)"
+            }
             if ($startedBaseline -and $oldProcess.HasExited -and $current -eq $newVersion -and $instance.pid -and $instance.pid -ne $oldProcess.Id -and $instance.executable -and (Split-Path -Parent $instance.executable) -ieq $registeredDir -and (Split-Path -Leaf $instance.executable) -in @('Keepwork.exe', 'aichat-rust.exe')) {
               $candidate = Get-Process -Id $instance.pid -ErrorAction SilentlyContinue
               if ($candidate -and $candidate.Path -ieq $instance.executable -and -not $candidate.HasExited) {
@@ -104,7 +132,7 @@ jobs:
                 break
               }
             }
-            Start-Sleep -Seconds 1
+            Start-Sleep -Milliseconds 250
           }
           if (-not $restarted) {
             [ordered]@{ baselineStarted=$startedBaseline; baselineExited=$oldProcess.HasExited; installedVersion=$current; feed=$metadata.feedUrl; latestVersion=$metadata.latestVersion; installerReceipt=$receipt.state } | ConvertTo-Json -Compress
