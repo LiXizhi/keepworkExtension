@@ -22,12 +22,13 @@ function sourceFingerprint(root) {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const file = path.join(directory, entry.name);
       if (entry.isDirectory()) walk(file);
-      else if (entry.isFile() && entry.name.endsWith('.rs')) entries.push(['crate/' + path.relative(crate, file).split(path.sep).join('/'), file]);
+      else if (entry.isFile() && /\.(rs|m|h)$/.test(entry.name)) entries.push(['crate/' + path.relative(crate, file).split(path.sep).join('/'), file]);
     }
   };
   walk(path.join(crate, 'src'));
   for (const name of ['Cargo.toml', 'build.rs']) entries.push(['crate/' + name, path.join(crate, name)]);
   for (const name of ['Cargo.toml', 'Cargo.lock']) entries.push(['workspace/' + name, path.join(root, name)]);
+  entries.push(['shared/src/mcp/dashboardCli.ts', path.resolve(root, '../../src/mcp/dashboardCli.ts')]);
   if (fs.existsSync(repoBrand)) entries.push(['repo/brand.config.json', repoBrand]);
   const hash = crypto.createHash('sha256');
   for (const [name, file] of entries.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) {

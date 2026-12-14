@@ -738,10 +738,8 @@ mod tests {
 
     #[test]
     fn deepseek_macos_app_bundle_discovers_electron_node_launch() {
-        let dir = std::env::temp_dir().join(format!(
-            "keepwork-dsh-bundle-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("keepwork-dsh-bundle-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let macos = dir.join("DeepSeek Harness.app/Contents/MacOS");
         let resources = dir.join("DeepSeek Harness.app/Contents/Resources");
@@ -770,7 +768,8 @@ mod tests {
             vec![("ELECTRON_RUN_AS_NODE".to_string(), "1".to_string())]
         );
         assert_eq!(launch.args[0], "--expose-internals");
-        assert!(launch.args[1].ends_with("app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"));
+        assert!(launch.args[1]
+            .ends_with("app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"));
         assert_eq!(&launch.args[2..], &["--profile", "acp"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

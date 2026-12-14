@@ -36,7 +36,11 @@ pub fn check_escape_or_corner() -> Option<&'static str> {
 
 pub fn set_control_banner(_visible: bool, _text: &str) {}
 
-pub fn capture_primary_jpeg(_max_width: u32, _quality: f32, _cap: usize) -> Result<CapturedScreenshot, String> {
+pub fn capture_primary_jpeg(
+    _max_width: u32,
+    _quality: f32,
+    _cap: usize,
+) -> Result<CapturedScreenshot, String> {
     Err("macOS native screenshot control is unavailable on this platform".into())
 }
 
@@ -64,7 +68,12 @@ pub fn ax_snapshot(_pid: i32, _max_depth: i32, _max_nodes: i32) -> Result<Value,
     Err("mac_ui (AXUIElement) is only supported on macOS".into())
 }
 
-pub fn ax_perform(_pid: i32, _path_id: &str, _action: &str, _value: Option<&str>) -> Result<Value, String> {
+pub fn ax_perform(
+    _pid: i32,
+    _path_id: &str,
+    _action: &str,
+    _value: Option<&str>,
+) -> Result<Value, String> {
     Err("mac_ui (AXUIElement) is only supported on macOS".into())
 }
 

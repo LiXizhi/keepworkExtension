@@ -238,15 +238,24 @@ pub async fn call(name: &str, args: &Value, ctx: &ToolContext<'_>, runner: &Shel
         }
         "mac_apps" | "mac_ui" | "computer_use" => {
             let Some(mgr) = ctx.mac_control else {
-                return text_result("Mac control manager is not attached in this tool context", true);
+                return text_result(
+                    "Mac control manager is not attached in this tool context",
+                    true,
+                );
             };
             let action = string_arg("action").unwrap_or_else(|| "status".to_string());
             let mgr_cloned = Arc::clone(mgr);
             let tool_name = name.to_string();
             let params = args.clone();
-            match tokio::task::spawn_blocking(move || mgr_cloned.submit_action(&tool_name, &action, params, false)).await {
+            match tokio::task::spawn_blocking(move || {
+                mgr_cloned.submit_action(&tool_name, &action, params, false)
+            })
+            .await
+            {
                 Ok(Ok(val)) => {
-                    if name == "computer_use" && val.get("imageBase64").and_then(Value::as_str).is_some() {
+                    if name == "computer_use"
+                        && val.get("imageBase64").and_then(Value::as_str).is_some()
+                    {
                         let b64 = val["imageBase64"].as_str().unwrap_or("");
                         let meta = json!({
                             "ok": true,

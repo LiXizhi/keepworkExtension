@@ -458,7 +458,9 @@ pub(crate) fn parse_sse_turn(body: &str) -> Result<ModelTurn, String> {
         // every accumulated call has a valid name and complete JSON object
         // arguments before allowing execution.
         if !turn.tool_stop {
-            return Err("Model streamed tool call deltas without completion; execution skipped".into());
+            return Err(
+                "Model streamed tool call deltas without completion; execution skipped".into(),
+            );
         }
         let mut entries: Vec<(usize, ToolCall)> = pending
             .into_iter()
@@ -807,7 +809,10 @@ mod tests {
             "data: [DONE]\n\n"
         );
         let turn = parse_sse_turn(body).unwrap();
-        assert_eq!(turn.content, "", "reasoning_content must not leak into prose");
+        assert_eq!(
+            turn.content, "",
+            "reasoning_content must not leak into prose"
+        );
         assert_eq!(turn.tool_calls.len(), 2);
         assert_eq!(turn.tool_calls[0].id, "call_a");
         assert_eq!(turn.tool_calls[0].name, "run_terminal");

@@ -1,6 +1,7 @@
 import * as http from 'node:http';
 import { agentAccountCatalog } from '../core/agentAccountActions';
 import { AGENT_BACKENDS, AgentSessions, ownerKey } from '../core/agentSessions';
+import { discoverOpenSourceModels } from '../core/openSourceModels';
 
 export async function handleAgentHttp(req: http.IncomingMessage, res: http.ServerResponse, url: URL, manager: AgentSessions) {
     res.setHeader('Cache-Control', 'no-store');
@@ -17,8 +18,37 @@ export async function handleAgentHttp(req: http.IncomingMessage, res: http.Serve
             input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         }
         const parts = url.pathname.split('/').filter(Boolean);
+        if (url.pathname === '/agents/open-source/models' && req.method === 'GET') {
+            send(200, await discoverOpenSourceModels({ refresh: url.searchParams.get('refresh') === '1' })); return;
+        }
+        if (url.pathname === '/agents/opencode/config' && (req.method === 'GET' || req.method === 'PATCH' || req.method === 'DELETE')) {
+            send(200, await manager.opencodeConfig(req.method, input)); return;
+        }
+        if (url.pathname === '/agents/opencode/models' && req.method === 'POST') {
+            try { send(200, await manager.opencodeModels(input)); }
+            catch (error: any) { send(400, { error: error.message, ...(error.code ? { code: error.code } : {}) }); }
+            return;
+        }
+        if (parts[1] === 'claude' && parts[2] === 'config') {
+            if (parts.length === 3 && req.method === 'GET') { send(200, await manager.claudeConfig('read')); return; }
+            if (parts.length === 4 && parts[3] === 'activate' && req.method === 'POST') {
+                if (!input || Array.isArray(input) || Object.keys(input).some(key => key !== 'profileId') || !Object.prototype.hasOwnProperty.call(input, 'profileId')) throw new Error('profileId required');
+                send(200, await manager.claudeConfig('activate', input)); return;
+            }
+            if (parts[3] === 'profiles') {
+                if (parts.length === 4 && req.method === 'POST') { send(200, await manager.claudeConfig('create', input)); return; }
+                if (parts.length === 5 && /^[\w-]{1,160}$/.test(parts[4])) {
+                    if (req.method === 'PATCH') {
+                        if (!input || Array.isArray(input) || Object.prototype.hasOwnProperty.call(input, 'id')) throw new Error('Invalid Claude profile fields');
+                        send(200, await manager.claudeConfig('update', { ...input, id: parts[4] })); return;
+                    }
+                    if (req.method === 'DELETE') { send(200, await manager.claudeConfig('delete', { id: parts[4] })); return; }
+                }
+            }
+            send(404, { error: 'Unknown Claude configuration operation' }); return;
+        }
         if ((parts[1] === 'approval-sessions' || ['approval-turns', 'approval-image-turns'].includes(parts[3]))
-            && req.method === 'POST' && input.approvalMode === undefined) throw new Error('Codex approvalMode required');
+            && req.method === 'POST' && input.approvalMode === undefined) throw new Error('approvalMode required');
         if (parts.join('/') === 'agents/approval-sessions' && req.method === 'POST') {
             send(200, await manager.create(owner, input)); return;
         }
@@ -42,6 +72,7 @@ export async function handleAgentHttp(req: http.IncomingMessage, res: http.Serve
                 conversationId: url.searchParams.get('conversationId') || undefined,
                 sessionId: url.searchParams.get('sessionId') || undefined,
                 model: url.searchParams.get('model') || undefined,
+                includeManagedOpenCode: url.searchParams.get('includeManagedOpenCode') === '1',
                 refresh: url.searchParams.get('refresh') === '1',
             }) } : await manager.backends()); return;
         }

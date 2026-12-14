@@ -117,6 +117,43 @@ Snapshots carry status, thread/turn/item IDs, the last submission ID/state, boun
 requests. Disconnects remove listeners without interrupting execution. No arbitrary
 RPC forwarding or browser-supplied executable commands are accepted.
 
+Rust daemons advertising `agentAccountApi: "codex-profiles-v1"` support named
+Codex accounts. Each named account has a `CODEX_HOME` managed by Codex and
+an independent process. Signing in uses Codex's own authorization flow.
+Profile metadata contains only an opaque ID and a display name. The `default`
+account uses the daemon's existing native CLI environment.
+
+On systems with GrokX installed, the Rust daemon also lists GrokX's registered
+Codex profiles with a `(GrokX)` suffix. It reads account IDs and labels from
+GrokX's `state.db` (or legacy `state.json`) and points Codex directly at
+`<GrokX AppData>/cli-accounts/codex/<id>`. On macOS this AppData directory is
+`~/Library/Application Support/com.chenliao.grokx`. The roster is managed in
+GrokX. Keepwork uses the same CLI sign-in for a listed GrokX profile and leaves
+existing Keepwork profiles and their session bindings in place. The legacy
+Win7 runtime does not discover GrokX profiles.
+
+Keepwork-created profiles remain private to their agent owner and Origin.
+GrokX profiles are native machine accounts, like `default`. Keepwork exposes
+owner- and Origin-scoped references to them. Sessions remain owner-scoped.
+If a GrokX profile disappears, its bound named session reports that the
+account is unavailable.
+
+| Endpoint | Request / result |
+| --- | --- |
+| `GET /agents/codex/accounts` | `{accounts: [{id, name}]}` including `default` |
+| `POST /agents/codex/accounts` | `{name}` creates a named account and returns `{id, name}` |
+| `POST /agents/codex/accounts/:id/login` | `{}` starts authorization for this account and returns `{url}` |
+| `GET /agents/backends?backend=codex&accountId=:id` | Native readiness and models for that account; named responses echo `accountId` |
+| `POST /agents/account-sessions` or `POST /agents/account-approval-sessions` | Existing create payload with required named `accountId`; same approval rules |
+| `/agents/account-sessions/:id` and its `turns`, `approval-turns`, `image-turns`, `approval-image-turns`, `respond`, `interrupt`, and `events` paths | Existing owned session contracts for the stored account |
+
+The stored account is immutable on a native session. Switching the visible
+chat starts a new native execution context on its next send, with conversation
+history provided as context. Other chats continue with their own accounts.
+Dedicated named paths let clients reject a downgrade before attempting a
+mutation with different account semantics. Legacy default session routes
+and the default native history browser remain available.
+
 The picker uses targeted backend queries. The unfiltered endpoint remains an
 explicit all-provider diagnostic and can wait for a slow provider's handshake.
 For ACP model discovery, targeted queries accept `cwd` and `conversationId` before
@@ -142,6 +179,66 @@ platform selection. A busy status alone does not discard a card click. Only
 duplicate clicks on the current pending selection are coalesced; switching away
 and back gives the last selection priority, and closing the picker cancels its
 pending selection without cancelling native work.
+
+### OpenCode custom API
+
+In the AIChat platform picker, open the OpenCode gear and choose **自定义 API**.
+Enter a provider name, an OpenAI Chat Completions base URL and the API key, then
+fetch the provider catalog and check the models to use. For OpenRouter, use
+`https://openrouter.ai/api/v1` and the full model ID including its namespace.
+The first checked model is the default; after saving, select any saved model in
+a new OpenCode conversation. A model ID can also be added manually when the
+service exposes no catalog.
+
+Node and Rust advertise `opencodeConfigApi: "openai-compatible-v1"` and
+`opencodeModelCatalogApi: "openai-models-v1"` in `/health`. The guarded
+`/agents/opencode/config` route supports GET, PATCH and DELETE. PATCH accepts
+`{name, baseUrl, models, apiKey?}`; legacy clients may send a single `model`
+instead of `models`. Enter a new key when changing the Base URL. The daemon
+stores one local provider per OS user and returns only metadata. Saving does not
+send an inference request.
+
+`POST /agents/opencode/models` accepts `{baseUrl, apiKey?}` and performs the
+provider request server-side, so the key never reaches a cross-origin browser
+request. Omitting `apiKey` reuses the saved key for the same Base URL. It returns
+`{version: 1, status, models: [{id, name?}], message?}` where `status` is `ok`,
+`empty`, `auth`, `unreachable`, `timeout` or `error`; a missing key is a 400 with
+`code: "AUTH_REQUIRED"`. Nothing is saved.
+
+For local loopback OpenAI-compatible open-source runtimes (`http://127.0.0.1:*`,
+`http://localhost:*`, `http://[::1]:*`), clients may opt into key-free discovery
+and saving by passing `allowLocalNoAuth: true` to `POST /agents/opencode/models`
+and `PATCH /agents/opencode/config`. Non-loopback URLs always reject
+`allowLocalNoAuth: true`.
+
+### Open-source AI model MCP discovery
+
+Node and Rust advertise `openSourceModelsApi: "v1"` in `/health` and expose
+`GET /agents/open-source/models` (optional `?refresh=1`) with the same Origin,
+`X-Agent-Owner` and optional Bearer checks as other `/agents/*` routes.
+
+The daemon concurrently probes loopback-only local open-source inference runtimes
+(Ollama `:11434` / `OLLAMA_HOST`, LM Studio `:1234`, vLLM `:8000`, llama.cpp
+`:8080`, SGLang `:30000`, Jan `:1337`, plus loopback-validated
+`BAIFAN_LOCAL_OPENAI_URL` and `KEEPWORK_LOCAL_MODEL_ENDPOINTS`), classifies
+discovered models into open-source families (`deepseek`, `qwen`, `llama`, `gemma`,
+`mistral`, `glm`, `kimi`, `minimax`, `phi`, `yi`, `internlm`, `baichuan`,
+`starcoder`, `gpt-oss`, `other`) with capability hints (`reasoning`, `coding`,
+`vision`), and returns static OpenAI-compatible cloud provider presets (never
+transmitting keys or calling remote endpoints).
+
+The selected list is persisted in `opencode-provider-v2.json`, while the legacy
+`opencode-provider-v1.json` keeps the first model as `model`. Older daemons only
+read and rewrite v1, so a downgraded daemon collapses the provider to that one
+model; the newer daemon accepts v2 only when it still describes the same
+provider as v1.
+
+New AIChat clients opt into managed model discovery with
+`includeManagedOpenCode=1` on the targeted backend query. Ordinary OpenCode
+requests retain native discovery and defaults. The daemon supplies the provider
+to the native CLI for the explicitly selected managed model. Live sessions
+retain their process configuration. If a removed or changed provider is
+needed after a process restart, start a new conversation with the current model.
 
 Installation discovery, protocol connection, authentication and successful turns
 are separate observations. An inventory-only response uses `probe: "executable"`
@@ -301,8 +398,8 @@ Offline mode coverage: `node --test scripts/agent-modes.test.cjs`.
 Codex additionally supports optional independent approval. Health advertises
 `agentApprovalApi: "codex-v1"` and its targeted backend status includes
 `approvalModes: ["default", "on-request", "untrusted", "never", "read-only"]`.
-Session creation and turns accept `approvalMode`; other backends and unknown
-values fail explicitly. Omitted creation retains legacy mode behavior. Omitted
+Session creation and turns accept `approvalMode`; unsupported backend/mode
+combinations and unknown values fail explicitly. Omitted creation retains legacy mode behavior. Omitted
 turns retain the saved session policy; `default` deliberately resets it. Resume
 uses the saved policy. A running turn never changes policy or replays on a menu
 change. Existing clients and sessions with no explicit policy retain their prior
@@ -328,6 +425,68 @@ downgrade after the health check: an older handler rejects the route, never
 silently ignores the policy. Unsupported routes are definite rejections with no
 legacy fallback or automatic retry. Original routes still accept the optional
 field for compatible integrations.
+
+Other supported backends advertise
+`approvalModes` together with `approvalScope` in
+their backend status. Negotiate these fields for the selected backend; the
+existing `agentApprovalApi: "codex-v1"` alone does not establish support for
+another backend. `default` retains the legacy behavior above. Explicit `app`
+disables legacy Craft/programmatic auto-accept, and explicit `never` keeps
+automatic approval subject to the selected conversation mode and native policy.
+These modes do not provide Codex's workspace sandbox, network restrictions or
+native command classification. Ask/Plan and operating-system restrictions
+continue to apply; approval never grants access beyond an existing capability.
+
+WorkBuddy/CodeBuddy, DeepSeek Harness, Qwen Code, Kimi CLI, Cursor, Copilot,
+Claude Code and OpenCode use `approvalScope: "tool"` and advertise
+`["default", "app", "never", "ask", "edit", "auto", "readonly"]`.
+The four new choices match Keepwork tool approval: `ask` automatically accepts
+known reads and asks about edits, commands and unknown operations; `edit` also
+automatically accepts known file edits; `auto` accepts ordinary permissions;
+`readonly` rejects all commands, writes and unknown operations. Classification
+uses ACP protocol kinds or fixed Claude tool identifiers, never a shell string,
+tool title or model description. Required native questions and decisions remain
+interactive, and no automatic response expands a once-only grant into persistent
+permission. `app` and `never` retain their historical semantics for older clients.
+
+With `app`, `ask`, `edit` or `readonly`, the adapter
+selects an advertised mode that permits native confirmation rather than a
+bypass/YOLO mode. Native tool permission requests become owned pending requests
+in AIChat and pause until the user responds. Native questions remain interactive.
+The CLI determines which operations request permission: this is not a promise
+that every internal read, edit or command produces a prompt.
+
+The original AIChat page applies the captured turn policy to browser tools.
+Daemon-executed workspace file changes and Node native bridge tools that need
+consent emit an owned `aichat_approve_tool` event with the server's `approvalMode`
+and classified `approvalKind`. The page returns only `{approved:true}` inside a
+normal MCP text result; the daemon retains and executes the original arguments.
+Cancellation, timeout, revocation, page/context replacement or a changed policy
+invalidates consent before execution. A missing/offline original page denies
+the operation. `readonly` also filters and rejects writes at the daemon bridge
+boundary, including background `workspace_file` mutations.
+
+Trae Agent and Antigravity CLI use `approvalScope: "turn"` because their current
+headless protocols cannot return interactive tool permission responses. Their
+advertised modes remain `["default", "app", "never"]`; they do not advertise
+the four per-tool policies or imply that whole-turn consent enforces read-only
+execution. Their
+App menu and approval prompt must say that authorization covers the entire
+turn. With `app`, the prompt is held before submission to the CLI; acceptance
+allows that turn and its native tools to run, while rejection or interruption
+does not submit it. This is execution approval, not per-tool interception.
+Native permission denials remain denials; approval does not bypass them.
+
+Non-Codex explicit selections use the same dedicated approval routes. Omission
+on a later turn preserves the saved selection; `default` deliberately resets it.
+A policy cannot change during a running or waiting turn. Responses are bound to
+the owner, session and pending request; an answered request cannot execute twice.
+Disconnect, restart or an uncertain response never automatically submits or
+replays an approved turn. When a peer lacks the selected mode or scope, the UI
+disables that choice and reports the unsupported action without interrupting
+ordinary/default conversations. A rejected dedicated route never falls back to
+an ordinary turn with weaker semantics. Existing clients that omit these fields
+keep their historical behavior.
 
 Transient provider retry errors clear when item output resumes; pending requests
 keep their waiting state even during retry. Raw command results and exit codes
@@ -681,6 +840,58 @@ errors, invalid output, process crashes and timeouts do not cause prompt replay.
 `cli-executable` in a probe report is only a version check; protocol verification
 occurs at native session creation. An executable check alone leaves authentication
 unknown; the separate read-only native auth-status query may confirm it.
+
+### Claude provider configuration
+
+The Node and Rust daemons support the same Claude provider configuration API for
+named profiles with a base URL, a write-only credential, a default model and optional
+Sonnet, Opus and Haiku model mappings. Choose either bearer-token authentication
+(`ANTHROPIC_AUTH_TOKEN`) or API-key authentication (`ANTHROPIC_API_KEY`), according
+to the provider's Anthropic-compatible endpoint. This feature configures the
+native Claude process; it does not translate other providers' API protocols.
+
+Profiles and the active selection persist locally for this daemon user and are
+shared by its Harness clients. **使用本机默认配置** restores the normal native CLI
+configuration. Activating or editing a profile affects only Claude processes
+started afterwards. Existing processes retain their original configuration;
+resuming a conversation after its process exits uses the current selection.
+An explicit session model takes precedence over the profile's default model.
+Leaving the profile model empty selects Claude's `default` model setting, rather
+than inheriting a model ID from a previous provider's native settings. Configured
+model IDs appear in discovery as choices; this does not verify provider support.
+Delete an active profile only after selecting another profile or native
+configuration. Switching never interrupts work or replays a prompt.
+
+The configuration API uses the existing allowed-Origin, `X-Agent-Owner` and
+optional bearer-authentication checks. Local profiles are saved in
+`~/.keepwork-mcp/claude-profiles-v1.json` with mode `0600`; credentials are stored
+there in plain text. Credentials are accepted only on writes; list and mutation
+responses expose `hasSecret`, never the credential value. Launches use a private
+temporary `--settings` file, removed when its process exits, so native settings
+cannot overwrite the selected endpoint or credential. Unrelated native settings
+remain loaded, and managed policy keeps its native precedence. Native mode adds
+no provider override. The daemon does not edit the user's Claude settings, login
+or permission files. Saving a profile does not establish successful authentication
+or inference; native account checks remain the authority for account status.
+
+| Endpoint | Request / result |
+| --- | --- |
+| `GET /agents/claude/config` | Contract `version: 1`, saved profile metadata and active selection; no credential values |
+| `POST /agents/claude/config/profiles` | `{name, baseUrl, authType: "apiKey" \| "authToken", secret, model?, sonnetModel?, opusModel?, haikuModel?}` creates a profile |
+| `PATCH /agents/claude/config/profiles/:id` | Edit the same fields; an omitted `secret` preserves its saved value |
+| `DELETE /agents/claude/config/profiles/:id` | Delete an inactive profile |
+| `POST /agents/claude/config/activate` | `{profileId: "<ID>"}` activates a profile; `{profileId: null}` selects native configuration |
+
+This is an additive Node and Rust Harness feature. `/health` advertises
+`claudeConfigApi: "profiles-v1"`; clients confirm the contract through a successful
+`GET /agents/claude/config` response with supported `version: 1`. An older runtime
+without the capability or route keeps ordinary Claude chat and account
+operations available. Do not infer support from product versions. Model caches
+must be invalidated when the active configuration changes, and model data from
+processes started under an older configuration must not enter the current catalog.
+
+Reference contracts: [CC Switch configuration](https://github.com/farion1231/cc-switch-website/blob/main/public/docs/en/5-faq/5.1-config-files.md)
+and [Claude gateway credentials and settings precedence](https://code.claude.com/docs/en/llm-gateway-connect).
 
 Cursor question and plan extension calls become interactive cards. Answers map
 labels to native option IDs; invalid answers remain pending. A plan is not approved

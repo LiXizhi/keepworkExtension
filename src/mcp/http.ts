@@ -31,6 +31,7 @@ import { tryHandleWebserver } from '../core/webserverProxy';
 import { startCalendarWatch, stopCalendarWatch, tryHandleCalendar } from '../core/calendarReminders';
 import { TerminalSessionManager } from '../core/terminalSessions';
 import { AgentSessions, ownerKey } from '../core/agentSessions';
+import { OPEN_SOURCE_MODELS_API } from '../core/openSourceModels';
 import { handleAgentHttp } from './agentHttp';
 import { tryHandleAichatPresence, aichatClientRemembered } from '../core/aichatPresence';
 import { dashboardHtml } from './dashboard';
@@ -194,6 +195,10 @@ export async function startHttpServer(opts?: HttpServerOptions): Promise<HttpSer
         agentApprovalApi: 'codex-v1',
         agentImageTurnApi: 'v1',
         agentInventoryApi: 'v1',
+        claudeConfigApi: 'profiles-v1',
+        opencodeConfigApi: 'openai-compatible-v1',
+        opencodeModelCatalogApi: 'openai-models-v1',
+        openSourceModelsApi: OPEN_SOURCE_MODELS_API,
         aichatPresenceApi: 'post-sse-v1',
         messagingApi: 'messaging-v1',
         personasApi: 'personas-v1',

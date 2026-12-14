@@ -165,7 +165,10 @@ async fn mcp_initialize_lists_only_implemented_tools() {
 
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(value["result"]["serverInfo"]["name"], keepwork_mcp::SERVER_NAME);
+    assert_eq!(
+        value["result"]["serverInfo"]["name"],
+        keepwork_mcp::SERVER_NAME
+    );
     assert_eq!(
         value["result"]["capabilities"]["tools"]["listChanged"],
         true
@@ -218,7 +221,10 @@ async fn mcp_initialize_lists_only_implemented_tools() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["result"]["isError"], false);
     let text = value["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.starts_with(&format!("# Keepwork local MCP\n\n- name: {} 0.1.2", keepwork_mcp::SERVER_NAME)));
+    assert!(text.starts_with(&format!(
+        "# Keepwork local MCP\n\n- name: {} 0.1.2",
+        keepwork_mcp::SERVER_NAME
+    )));
     assert!(text.contains("- port: 8099"));
     assert!(text.ends_with("Tools: run_terminal, grep_files, mcp_status, web_search, fetch_url"));
 }
@@ -796,7 +802,10 @@ async fn mac_control_endpoints_enforce_origin_tiers_approval_and_kill_switch() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["stopped"], true);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["stopped"],
+            true
+        );
 
         let (status, _, body) = send(
             &state,

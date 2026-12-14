@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, oneshot, watch, Mutex as AsyncMutex, Notify};
 const MAX_FRAME: usize = 8_000_000;
 const MAX_IN_FLIGHT: usize = 128;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const EXIT_STATUS_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub enum HarnessEvent {
@@ -160,6 +161,35 @@ impl Harness {
         Ok(call)
     }
     pub async fn start(backend: &str, cwd: &Path) -> Result<Arc<Self>, String> {
+        Self::start_profiled(backend, cwd, None, None, None).await
+    }
+
+    pub(super) async fn start_with_claude_profiles(
+        backend: &str,
+        cwd: &Path,
+        profiles: Arc<super::claude_profiles::ClaudeProfiles>,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_profiled(backend, cwd, Some(profiles), None, None).await
+    }
+
+    pub(super) async fn start_with_codex_home(home: &Path) -> Result<Arc<Self>, String> {
+        Self::start_profiled("codex", home, None, Some(home), None).await
+    }
+
+    pub(super) async fn start_with_opencode(
+        cwd: &Path,
+        provider: &super::opencode_config::Launch,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_profiled("opencode", cwd, None, None, Some(provider)).await
+    }
+
+    async fn start_profiled(
+        backend: &str,
+        cwd: &Path,
+        profiles: Option<Arc<super::claude_profiles::ClaudeProfiles>>,
+        codex_home: Option<&Path>,
+        provider: Option<&super::opencode_config::Launch>,
+    ) -> Result<Arc<Self>, String> {
         let spec = definition(backend).ok_or_else(|| "Unsupported agent backend".to_string())?;
         if !spec.protocol.supported() {
             return Err(format!(
@@ -171,14 +201,36 @@ impl Harness {
             return Err("Existing absolute local folder required".to_string());
         }
         let launch = discover(backend)?;
-        Self::start_launch(backend, spec.protocol, launch, cwd).await
+        Self::start_launch_profiled(
+            backend,
+            spec.protocol,
+            launch,
+            cwd,
+            profiles,
+            codex_home,
+            provider,
+        )
+        .await
     }
 
+    #[cfg(test)]
     async fn start_launch(
         backend: &str,
         protocol: Protocol,
         launch: CliLaunch,
         cwd: &Path,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_launch_profiled(backend, protocol, launch, cwd, None, None, None).await
+    }
+
+    async fn start_launch_profiled(
+        backend: &str,
+        protocol: Protocol,
+        launch: CliLaunch,
+        cwd: &Path,
+        profiles: Option<Arc<super::claude_profiles::ClaudeProfiles>>,
+        codex_home: Option<&Path>,
+        provider: Option<&super::opencode_config::Launch>,
     ) -> Result<Arc<Self>, String> {
         if matches!(
             protocol,
@@ -187,7 +239,7 @@ impl Harness {
             let (events, _) = broadcast::channel(128);
             let (shutdown, _) = watch::channel(false);
             let claude = (protocol == Protocol::Claude)
-                .then(|| super::claude::Claude::new(launch.clone(), cwd, events.clone()));
+                .then(|| super::claude::Claude::new(launch.clone(), cwd, events.clone(), profiles));
             let antigravity = (protocol == Protocol::Antigravity)
                 .then(|| super::antigravity::Antigravity::new(launch.clone(), cwd, events.clone()));
             let trae = (protocol == Protocol::Trae)
@@ -229,6 +281,23 @@ impl Harness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(provider) = provider {
+            command.envs(provider.environment()?);
+        }
+        if let Some(home) = codex_home {
+            command
+                .env("CODEX_HOME", home)
+                .args(["--config", "cli_auth_credentials_store=\"file\""]);
+            for key in [
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "OPENAI_BASE_URL",
+                "CODEX_CHATGPT_BASE_URL",
+                "CODEX_ACCESS_TOKEN",
+            ] {
+                command.env_remove(key);
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -281,17 +350,12 @@ impl Harness {
             next_id: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&harness);
-        let stdout_task = tokio::spawn(async move {
+        let mut stdout_task = tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
             let mut buffer = Vec::new();
             loop {
                 match stdout.read(&mut chunk).await {
-                    Ok(0) => {
-                        if let Some(harness) = weak.upgrade() {
-                            harness.fail("Native CLI output closed; inspect the session before retrying. Prompts were not rerun.");
-                        }
-                        break;
-                    }
+                    Ok(0) => break,
                     Ok(size) => {
                         // Process by line without permitting read_line to allocate an
                         // unbounded buffer for a malicious or broken native process.
@@ -343,19 +407,32 @@ impl Harness {
         });
         let weak = Arc::downgrade(&harness);
         tokio::spawn(async move {
-            let message = tokio::select! {
-                status = child.wait() => {
-                    format!("Native CLI exited ({}); interrupted prompts were not rerun", status.map(|status| status.to_string()).unwrap_or_else(|_| "unknown status".to_string()))
-                },
-                _ = stop.changed() => {
-                    stop_child(&mut child).await;
-                    "Native CLI closed; prompts were not rerun".to_string()
+            let (message, stop_process) = tokio::select! {
+                biased;
+                _ = stop.changed() => ("Native CLI closed; prompts were not rerun".to_string(), true),
+                outcome = async {
+                    tokio::select! {
+                        status = child.wait() => Ok(status),
+                        // EOF can arrive just before process exit. Wait briefly for
+                        // the original status before stopping a child that remains alive.
+                        _ = &mut stdout_task => tokio::time::timeout(EXIT_STATUS_GRACE, child.wait()).await,
+                    }
+                } => match outcome {
+                    Ok(Ok(status)) => (format!("Native CLI exited ({status}); interrupted prompts were not rerun"), false),
+                    Ok(Err(_)) => ("Native CLI output disconnected; prompts were not rerun".to_string(), true),
+                    Err(_) => ("Native CLI output closed; inspect the session before retrying. Prompts were not rerun.".to_string(), true),
                 }
             };
             stdout_task.abort();
             stderr_task.abort();
-            if let Some(harness) = weak.upgrade() {
+            let harness = weak.upgrade();
+            if let Some(harness) = &harness {
                 harness.fail(&message);
+            }
+            if stop_process {
+                stop_child(&mut child).await;
+            }
+            if let Some(harness) = harness {
                 harness.stdin.lock().await.take();
                 harness.terminated.store(true, Ordering::Release);
                 harness.stopped.notify_waiters();
@@ -970,9 +1047,41 @@ mod tests {
         assert!(error.contains("outcome is unknown"));
         assert!(harness.pending.lock().unwrap().is_empty());
         let error = harness.call("session/prompt", json!({"sessionId":metadata["sessionId"],"prompt":[{"type":"text","text":"FIXTURE_EXIT"}]}), Duration::from_secs(3)).await.unwrap_err();
-        assert!(!error.contains("timed out"));
+        assert!(error.starts_with("Native CLI exited ("), "{error}");
+        assert!(error.contains(": 17)"), "{error}");
         assert!(!harness.alive());
         assert!(harness.pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_output_preserves_exit_status_or_reaps_live_child() {
+        let source = r#"const readline=require('node:readline');
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ const m=JSON.parse(line);
+ if(m.method==='initialize')process.stdout.write(JSON.stringify({id:m.id,result:{protocolVersion:1}})+'\n');
+ else {
+  require('node:fs').closeSync(1);
+  if(m.method==='fixture/exit-after-close')setTimeout(()=>process.exit(17),30);
+ }
+});"#;
+        for (method, expected) in [
+            (
+                "fixture/exit-after-close",
+                "Native CLI exited (exit status: 17)",
+            ),
+            ("fixture/close-output", "Native CLI output closed;"),
+        ] {
+            let (harness, _file) = fixture(source, Protocol::Acp).await;
+            let error = harness
+                .call(method, json!({}), Duration::from_secs(3))
+                .await
+                .unwrap_err();
+            assert!(error.starts_with(expected), "{error}");
+            assert!(harness.pending.lock().unwrap().is_empty());
+            harness.shutdown().await;
+            assert!(harness.terminated.load(Ordering::Acquire));
+        }
     }
 
     #[tokio::test]

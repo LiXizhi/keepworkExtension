@@ -178,7 +178,8 @@ pub fn quit_app(query: &str) -> Result<Value, String> {
         return Err("无效的应用名称".into());
     }
     // Pass target app name strictly via AppleScript argv, never string interpolation.
-    let script = "on run argv\nset targetApp to item 1 of argv\ntell application targetApp to quit\nend run";
+    let script =
+        "on run argv\nset targetApp to item 1 of argv\ntell application targetApp to quit\nend run";
     let output = Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(script)
@@ -224,9 +225,7 @@ pub fn run_shortcut(name: &str, input: Option<&str>) -> Result<Value, String> {
             "stdout": String::from_utf8_lossy(&output.stdout).trim(),
         }));
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("执行快捷指令失败: {e}"))?;
+    let output = cmd.output().map_err(|e| format!("执行快捷指令失败: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "快捷指令执行失败: {}",
@@ -272,7 +271,9 @@ pub fn ax_perform(
     match rc {
         0 => Ok(json!({ "ok": true, "pathId": path_id, "action": action })),
         1 => Err("缺少 macOS「辅助功能」权限".into()),
-        4 => Err(format!("找不到控件路径 {path_id}，界面可能已变化，请重新获取控件树")),
+        4 => Err(format!(
+            "找不到控件路径 {path_id}，界面可能已变化，请重新获取控件树"
+        )),
         5 => Err("安全策略禁止自动读取或写入密码/敏感输入框".into()),
         code => Err(format!("控件动作执行失败（code={code}）")),
     }
@@ -376,8 +377,7 @@ pub fn mac_modifier_mask(modifiers: &[String]) -> u64 {
 }
 
 pub fn input_key_chord(key: &str, modifiers: &[String]) -> Result<(), String> {
-    let code = mac_keycode_for_name(key)
-        .ok_or_else(|| format!("不支持的按键名称：{key}"))?;
+    let code = mac_keycode_for_name(key).ok_or_else(|| format!("不支持的按键名称：{key}"))?;
     let flags = mac_modifier_mask(modifiers);
     match unsafe { kw_mac_input_key_chord(code, flags) } {
         0 => Ok(()),

@@ -598,7 +598,9 @@ mod tests {
         )));
         assert!(!presence_origin_allowed("https://untrusted.example"));
         assert!(!presence_origin_allowed("https://evil.example"));
-        assert!(!presence_origin_allowed(&chat_origin.replace("https://", "http://")));
+        assert!(!presence_origin_allowed(
+            &chat_origin.replace("https://", "http://")
+        ));
         assert!(!presence_origin_allowed(&format!("{chat_origin}/sub")));
     }
 

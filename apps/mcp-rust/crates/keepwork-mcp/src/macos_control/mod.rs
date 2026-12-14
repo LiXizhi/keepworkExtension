@@ -331,11 +331,8 @@ impl MacControlManager {
         let (stopped, stop_reason, pending_list, custom_allow) = {
             let mut guard = self.inner.lock().unwrap();
             Self::prune_expired(&mut guard);
-            let pending: Vec<PendingMacApproval> = guard
-                .pending
-                .values()
-                .map(|e| e.approval.clone())
-                .collect();
+            let pending: Vec<PendingMacApproval> =
+                guard.pending.values().map(|e| e.approval.clone()).collect();
             (
                 guard.stopped,
                 guard.stop_reason.clone(),
@@ -362,7 +359,12 @@ impl MacControlManager {
         })
     }
 
-    pub fn capture_screenshot(&self, max_width: u32, quality: f32, max_bytes: usize) -> Result<Value, String> {
+    pub fn capture_screenshot(
+        &self,
+        max_width: u32,
+        quality: f32,
+        max_bytes: usize,
+    ) -> Result<Value, String> {
         if let Some(reason) = self.check_hardware_stop() {
             return Err(format!("已触发 Mac 急停：{reason}"));
         }
@@ -387,7 +389,13 @@ impl MacControlManager {
 
     /// Submits a Mac control action: Tier 1 executes immediately; Tier 2 queues
     /// a mobile-confirmable approval carrying a live JPEG thumbnail preview.
-    pub fn submit_action(&self, tool: &str, action: &str, params: Value, force_tier1_bypass: bool) -> Result<Value, String> {
+    pub fn submit_action(
+        &self,
+        tool: &str,
+        action: &str,
+        params: Value,
+        force_tier1_bypass: bool,
+    ) -> Result<Value, String> {
         if let Some(reason) = self.check_hardware_stop() {
             return Err(format!("已触发 Mac 急停：{reason}"));
         }
@@ -412,8 +420,12 @@ impl MacControlManager {
         }
 
         // Tier 2: capture lightweight thumbnail preview (best-effort) and require mobile approval.
-        let thumb = native::capture_primary_jpeg(THUMBNAIL_MAX_WIDTH, 0.58, THUMBNAIL_CAP_BYTES).ok();
-        let id = format!("mac_apr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let thumb =
+            native::capture_primary_jpeg(THUMBNAIL_MAX_WIDTH, 0.58, THUMBNAIL_CAP_BYTES).ok();
+        let id = format!(
+            "mac_apr_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
         let created = now_ms();
         let expires = created + APPROVAL_TTL_SECS * 1000;
         let (title, detail) = summarize_pending(tool, action, &params);
@@ -491,10 +503,12 @@ impl MacControlManager {
             return Err(format!("审批执行前触发 Mac 急停：{reason}"));
         }
         native::set_control_banner(true, "白饭军团 · 手机远程控制中（按 Esc 立即停止）");
-        let exec_result = self.execute_verified_action(&approval.tool, &approval.action, &approval.params);
+        let exec_result =
+            self.execute_verified_action(&approval.tool, &approval.action, &approval.params);
         // Settle 350ms after GUI input then capture post-action thumbnail if possible.
         std::thread::sleep(Duration::from_millis(350));
-        let after_thumb = native::capture_primary_jpeg(THUMBNAIL_MAX_WIDTH, 0.58, THUMBNAIL_CAP_BYTES).ok();
+        let after_thumb =
+            native::capture_primary_jpeg(THUMBNAIL_MAX_WIDTH, 0.58, THUMBNAIL_CAP_BYTES).ok();
         self.maybe_hide_banner();
 
         match exec_result {
@@ -550,7 +564,12 @@ impl MacControlManager {
         }
     }
 
-    fn execute_verified_action(&self, tool: &str, action: &str, params: &Value) -> Result<Value, String> {
+    fn execute_verified_action(
+        &self,
+        tool: &str,
+        action: &str,
+        params: &Value,
+    ) -> Result<Value, String> {
         match (tool.trim(), action.trim()) {
             ("mac_apps", "status" | "tcc_check") => Ok(self.status_snapshot()),
             ("mac_apps", "list_running_apps" | "list_windows") => {
@@ -592,7 +611,10 @@ impl MacControlManager {
             ("mac_ui", "snapshot_tree") => {
                 let pid = params.get("pid").and_then(Value::as_i64).unwrap_or(0) as i32;
                 let max_depth = params.get("maxDepth").and_then(Value::as_i64).unwrap_or(5) as i32;
-                let max_nodes = params.get("maxNodes").and_then(Value::as_i64).unwrap_or(120) as i32;
+                let max_nodes = params
+                    .get("maxNodes")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(120) as i32;
                 let tree = native::ax_snapshot(pid, max_depth, max_nodes)?;
                 Ok(json!({ "ok": true, "tree": tree }))
             }
@@ -609,14 +631,28 @@ impl MacControlManager {
             }
             ("computer_use", "status") => Ok(self.status_snapshot()),
             ("computer_use", "screenshot") => {
-                let max_width = params.get("maxWidth").and_then(Value::as_u64).unwrap_or(1440) as u32;
-                let quality = params.get("quality").and_then(Value::as_f64).unwrap_or(0.72) as f32;
+                let max_width = params
+                    .get("maxWidth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1440) as u32;
+                let quality = params
+                    .get("quality")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.72) as f32;
                 self.capture_screenshot(max_width, quality, FULL_SCREENSHOT_CAP_BYTES)
             }
             ("computer_use", "click" | "right_click" | "double_click") => {
-                let x = params.get("x").and_then(Value::as_f64).ok_or("缺少坐标 x")?;
-                let y = params.get("y").and_then(Value::as_f64).ok_or("缺少坐标 y")?;
-                let button = if action == "right_click" || params.get("button").and_then(Value::as_str) == Some("right") {
+                let x = params
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .ok_or("缺少坐标 x")?;
+                let y = params
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .ok_or("缺少坐标 y")?;
+                let button = if action == "right_click"
+                    || params.get("button").and_then(Value::as_str) == Some("right")
+                {
                     1
                 } else {
                     0
@@ -642,20 +678,40 @@ impl MacControlManager {
                 Ok(json!({ "ok": true, "inputSent": true, "action": "scroll", "dx": dx, "dy": dy }))
             }
             ("computer_use", "drag") => {
-                let x1 = params.get("x1").and_then(Value::as_f64).ok_or("缺少起点 x1")?;
-                let y1 = params.get("y1").and_then(Value::as_f64).ok_or("缺少起点 y1")?;
-                let x2 = params.get("x2").and_then(Value::as_f64).ok_or("缺少终点 x2")?;
-                let y2 = params.get("y2").and_then(Value::as_f64).ok_or("缺少终点 y2")?;
+                let x1 = params
+                    .get("x1")
+                    .and_then(Value::as_f64)
+                    .ok_or("缺少起点 x1")?;
+                let y1 = params
+                    .get("y1")
+                    .and_then(Value::as_f64)
+                    .ok_or("缺少起点 y1")?;
+                let x2 = params
+                    .get("x2")
+                    .and_then(Value::as_f64)
+                    .ok_or("缺少终点 x2")?;
+                let y2 = params
+                    .get("y2")
+                    .and_then(Value::as_f64)
+                    .ok_or("缺少终点 y2")?;
                 native::input_drag(x1, y1, x2, y2)?;
                 Ok(json!({ "ok": true, "inputSent": true, "action": "drag" }))
             }
             ("computer_use", "type") => {
-                let text = params.get("text").and_then(Value::as_str).ok_or("缺少输入文本 text")?;
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or("缺少输入文本 text")?;
                 native::input_paste_text(text)?;
-                Ok(json!({ "ok": true, "inputSent": true, "action": "type", "chars": text.chars().count() }))
+                Ok(
+                    json!({ "ok": true, "inputSent": true, "action": "type", "chars": text.chars().count() }),
+                )
             }
             ("computer_use", "key") => {
-                let key = params.get("key").and_then(Value::as_str).ok_or("缺少按键名称 key")?;
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or("缺少按键名称 key")?;
                 let modifiers: Vec<String> = params
                     .get("modifiers")
                     .and_then(Value::as_array)
@@ -667,7 +723,9 @@ impl MacControlManager {
                     })
                     .unwrap_or_default();
                 native::input_key_chord(key, &modifiers)?;
-                Ok(json!({ "ok": true, "inputSent": true, "action": "key", "key": key, "modifiers": modifiers }))
+                Ok(
+                    json!({ "ok": true, "inputSent": true, "action": "key", "key": key, "modifiers": modifiers }),
+                )
             }
             _ => Err(format!("不支持的 Mac 操控动作：{tool}.{action}")),
         }
@@ -677,16 +735,30 @@ impl MacControlManager {
 fn summarize_pending(tool: &str, action: &str, params: &Value) -> (String, String) {
     match (tool, action) {
         ("mac_apps", "quit_app") => {
-            let app = params.get("app").or_else(|| params.get("name")).and_then(Value::as_str).unwrap_or("未知应用");
+            let app = params
+                .get("app")
+                .or_else(|| params.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("未知应用");
             ("退出 Mac 应用".into(), format!("请求退出：{app}"))
         }
         ("mac_apps", "run_shortcut") => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("未知快捷指令");
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("未知快捷指令");
             ("执行 macOS 快捷指令".into(), format!("快捷指令：{name}"))
         }
         ("mac_apps", "open_app" | "focus_app") => {
-            let app = params.get("app").or_else(|| params.get("name")).and_then(Value::as_str).unwrap_or("未知应用");
-            ("打开/切换非常规或敏感应用".into(), format!("目标应用：{app}"))
+            let app = params
+                .get("app")
+                .or_else(|| params.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("未知应用");
+            (
+                "打开/切换非常规或敏感应用".into(),
+                format!("目标应用：{app}"),
+            )
         }
         ("mac_ui", "press_element") => {
             let id = params.get("id").and_then(Value::as_str).unwrap_or("?");
@@ -694,21 +766,42 @@ fn summarize_pending(tool: &str, action: &str, params: &Value) -> (String, Strin
         }
         ("mac_ui", "set_value") => {
             let id = params.get("id").and_then(Value::as_str).unwrap_or("?");
-            let preview: String = params.get("value").and_then(Value::as_str).unwrap_or("").chars().take(60).collect();
-            ("向 Mac 控件写入内容".into(), format!("控件 {id} ← \"{preview}\""))
+            let preview: String = params
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect();
+            (
+                "向 Mac 控件写入内容".into(),
+                format!("控件 {id} ← \"{preview}\""),
+            )
         }
         ("computer_use", "click" | "right_click" | "double_click") => {
             let x = params.get("x").and_then(Value::as_f64).unwrap_or(0.0);
             let y = params.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-            ("点击 Mac 屏幕坐标".into(), format!("{action} ({x:.0}, {y:.0})"))
+            (
+                "点击 Mac 屏幕坐标".into(),
+                format!("{action} ({x:.0}, {y:.0})"),
+            )
         }
         ("computer_use", "type") => {
-            let preview: String = params.get("text").and_then(Value::as_str).unwrap_or("").chars().take(60).collect();
+            let preview: String = params
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect();
             ("向 Mac 输入文字".into(), format!("输入内容：\"{preview}\""))
         }
         ("computer_use", "key") => {
             let key = params.get("key").and_then(Value::as_str).unwrap_or("?");
-            ("触发 Mac 快捷键".into(), format!("按键：{key} ({:?})", params.get("modifiers")))
+            (
+                "触发 Mac 快捷键".into(),
+                format!("按键：{key} ({:?})", params.get("modifiers")),
+            )
         }
         _ => (
             format!("Mac 远程操控审批 ({tool}.{action})"),
@@ -743,53 +836,107 @@ pub async fn handle_http(
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match (method, parts.as_slice()) {
         ("GET", ["mac", "status"]) => json_resp(StatusCode::OK, manager.status_snapshot()),
-        ("GET", ["mac", "apps"]) => match manager.submit_action("mac_apps", "list_running_apps", json!({}), false) {
-            Ok(v) => json_resp(StatusCode::OK, v),
-            Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
-        },
+        ("GET", ["mac", "apps"]) => {
+            match manager.submit_action("mac_apps", "list_running_apps", json!({}), false) {
+                Ok(v) => json_resp(StatusCode::OK, v),
+                Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
+            }
+        }
         ("POST", ["mac", "screenshot"]) => {
             let body: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
             let max_width = body.get("maxWidth").and_then(Value::as_u64).unwrap_or(960) as u32;
             let quality = body.get("quality").and_then(Value::as_f64).unwrap_or(0.62) as f32;
-            let max_bytes = body.get("maxBytes").and_then(Value::as_u64).unwrap_or(300 * 1024) as usize;
+            let max_bytes = body
+                .get("maxBytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(300 * 1024) as usize;
             let mgr = Arc::clone(&manager);
-            match tokio::task::spawn_blocking(move || mgr.capture_screenshot(max_width, quality, max_bytes)).await {
+            match tokio::task::spawn_blocking(move || {
+                mgr.capture_screenshot(max_width, quality, max_bytes)
+            })
+            .await
+            {
                 Ok(Ok(v)) => json_resp(StatusCode::OK, v),
-                Ok(Err(e)) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
-                Err(e) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false, "error": e.to_string() })),
+                Ok(Err(e)) => {
+                    json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
+                }
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "error": e.to_string() }),
+                ),
             }
         }
         ("POST", ["mac", "actions"]) => {
             let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
-                return json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": "Invalid JSON body" }));
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "ok": false, "error": "Invalid JSON body" }),
+                );
             };
-            let tool = body.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
-            let action = body.get("action").and_then(Value::as_str).unwrap_or("").to_string();
+            let tool = body
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let action = body
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let params = body.get("params").cloned().unwrap_or_else(|| body.clone());
             if tool.is_empty() || action.is_empty() {
-                return json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": "tool and action are required" }));
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "ok": false, "error": "tool and action are required" }),
+                );
             }
             let mgr = Arc::clone(&manager);
-            match tokio::task::spawn_blocking(move || mgr.submit_action(&tool, &action, params, false)).await {
+            match tokio::task::spawn_blocking(move || {
+                mgr.submit_action(&tool, &action, params, false)
+            })
+            .await
+            {
                 Ok(Ok(v)) => json_resp(StatusCode::OK, v),
-                Ok(Err(e)) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
-                Err(e) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false, "error": e.to_string() })),
+                Ok(Err(e)) => {
+                    json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
+                }
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "error": e.to_string() }),
+                ),
             }
         }
         ("POST", ["mac", "approvals", id, "respond"]) => {
             let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
-                return json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": "Invalid JSON body" }));
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "ok": false, "error": "Invalid JSON body" }),
+                );
             };
-            let decision = body.get("decision").and_then(Value::as_str).unwrap_or("").to_string();
+            let decision = body
+                .get("decision")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if !matches!(decision.as_str(), "accept" | "decline" | "cancel") {
-                return json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": "decision must be accept, decline, or cancel" }));
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "ok": false, "error": "decision must be accept, decline, or cancel" }),
+                );
             }
             let approval_id = (*id).to_string();
             let mgr = Arc::clone(&manager);
-            match tokio::task::spawn_blocking(move || mgr.respond_approval(&approval_id, &decision)).await {
+            match tokio::task::spawn_blocking(move || mgr.respond_approval(&approval_id, &decision))
+                .await
+            {
                 Ok(Ok(v)) => json_resp(StatusCode::OK, v),
-                Ok(Err(e)) => json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
-                Err(e) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false, "error": e.to_string() })),
+                Ok(Err(e)) => {
+                    json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
+                }
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "error": e.to_string() }),
+                ),
             }
         }
         ("POST", ["mac", "stop"]) => {
@@ -804,18 +951,23 @@ pub async fn handle_http(
         ("POST", ["mac", "resume"]) => json_resp(StatusCode::OK, manager.resume_after_stop()),
         ("GET", ["mac", "events"]) => {
             use futures_util::StreamExt;
-            let initial = json!({ "type": "status", "status": manager.status_snapshot() }).to_string() + "\n";
+            let initial =
+                json!({ "type": "status", "status": manager.status_snapshot() }).to_string() + "\n";
             let rx = manager.subscribe();
             let stream = futures_util::stream::unfold(rx, |mut rx| async move {
                 loop {
                     match rx.recv().await {
-                        Ok(val) => return Some((Ok::<_, std::io::Error>(val.to_string() + "\n"), rx)),
+                        Ok(val) => {
+                            return Some((Ok::<_, std::io::Error>(val.to_string() + "\n"), rx))
+                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }
                 }
             });
-            let combined = futures_util::stream::once(async move { Ok::<_, std::io::Error>(initial) }).chain(stream);
+            let combined =
+                futures_util::stream::once(async move { Ok::<_, std::io::Error>(initial) })
+                    .chain(stream);
             Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/x-ndjson; charset=utf-8")
@@ -823,7 +975,10 @@ pub async fn handle_http(
                 .body(Body::from_stream(combined))
                 .unwrap()
         }
-        _ => json_resp(StatusCode::NOT_FOUND, json!({ "ok": false, "error": "Unknown /mac endpoint" })),
+        _ => json_resp(
+            StatusCode::NOT_FOUND,
+            json!({ "ok": false, "error": "Unknown /mac endpoint" }),
+        ),
     }
 }
 
@@ -835,7 +990,13 @@ mod tests {
     fn graded_risk_classification_enforces_tier1_vs_tier2() {
         // Read-only & allowlisted navigation stay Tier 1.
         assert_eq!(
-            classify_action("mac_apps", "list_running_apps", &json!({}), "com.apple.Safari", &[]),
+            classify_action(
+                "mac_apps",
+                "list_running_apps",
+                &json!({}),
+                "com.apple.Safari",
+                &[]
+            ),
             RiskTier::Tier1ReadOnlySafeNav
         );
         assert_eq!(
@@ -843,7 +1004,13 @@ mod tests {
             RiskTier::Tier1ReadOnlySafeNav
         );
         assert_eq!(
-            classify_action("mac_ui", "snapshot_tree", &json!({}), "com.apple.Notes", &[]),
+            classify_action(
+                "mac_ui",
+                "snapshot_tree",
+                &json!({}),
+                "com.apple.Notes",
+                &[]
+            ),
             RiskTier::Tier1ReadOnlySafeNav
         );
         assert_eq!(
@@ -853,11 +1020,23 @@ mod tests {
 
         // Sensitive apps & mutations ALWAYS escalate to Tier 2.
         assert_eq!(
-            classify_action("mac_apps", "open_app", &json!({ "app": "Terminal" }), "", &[]),
+            classify_action(
+                "mac_apps",
+                "open_app",
+                &json!({ "app": "Terminal" }),
+                "",
+                &[]
+            ),
             RiskTier::Tier2WriteSensitive
         );
         assert_eq!(
-            classify_action("mac_apps", "open_app", &json!({ "app": "1Password" }), "", &[]),
+            classify_action(
+                "mac_apps",
+                "open_app",
+                &json!({ "app": "1Password" }),
+                "",
+                &[]
+            ),
             RiskTier::Tier2WriteSensitive
         );
         assert_eq!(
@@ -865,15 +1044,33 @@ mod tests {
             RiskTier::Tier2WriteSensitive
         );
         assert_eq!(
-            classify_action("mac_apps", "run_shortcut", &json!({ "name": "Daily" }), "", &[]),
+            classify_action(
+                "mac_apps",
+                "run_shortcut",
+                &json!({ "name": "Daily" }),
+                "",
+                &[]
+            ),
             RiskTier::Tier2WriteSensitive
         );
         assert_eq!(
-            classify_action("mac_ui", "press_element", &json!({ "id": "0.1" }), "com.apple.Notes", &[]),
+            classify_action(
+                "mac_ui",
+                "press_element",
+                &json!({ "id": "0.1" }),
+                "com.apple.Notes",
+                &[]
+            ),
             RiskTier::Tier2WriteSensitive
         );
         assert_eq!(
-            classify_action("computer_use", "click", &json!({ "x": 100, "y": 100 }), "", &[]),
+            classify_action(
+                "computer_use",
+                "click",
+                &json!({ "x": 100, "y": 100 }),
+                "",
+                &[]
+            ),
             RiskTier::Tier2WriteSensitive
         );
         assert_eq!(
@@ -888,7 +1085,12 @@ mod tests {
         let mgr = MacControlManager::new(dir.clone());
 
         let queued = mgr
-            .submit_action("computer_use", "click", json!({ "x": 200, "y": 300 }), false)
+            .submit_action(
+                "computer_use",
+                "click",
+                json!({ "x": 200, "y": 300 }),
+                false,
+            )
             .expect("tier2 queues");
         assert_eq!(queued["status"], "pending_approval");
         let apr_id = queued["approval"]["id"].as_str().unwrap().to_string();
@@ -906,15 +1108,17 @@ mod tests {
         let stopped = mgr.emergency_stop("test esc");
         assert_eq!(stopped["stopped"], true);
         assert_eq!(stopped["cancelledApprovals"], json!([apr2]));
-        assert!(mgr.submit_action("mac_apps", "list_running_apps", json!({}), false).is_err());
+        assert!(mgr
+            .submit_action("mac_apps", "list_running_apps", json!({}), false)
+            .is_err());
 
         mgr.resume_after_stop();
         assert_eq!(mgr.status_snapshot()["stopped"], false);
 
         // Screenshot permission persistence.
-        assert_eq!(mgr.always_allow_screenshots(), false);
-        assert_eq!(mgr.set_always_allow_screenshots(true).unwrap(), true);
-        assert_eq!(mgr.always_allow_screenshots(), true);
+        assert!(!mgr.always_allow_screenshots());
+        assert!(mgr.set_always_allow_screenshots(true).unwrap());
+        assert!(mgr.always_allow_screenshots());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

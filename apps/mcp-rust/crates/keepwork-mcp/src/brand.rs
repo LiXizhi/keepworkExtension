@@ -226,11 +226,20 @@ mod tests {
         assert!(web_origin_allowed("http://127.0.0.1:3000"));
         assert!(web_origin_allowed("http://localhost:5173"));
         assert!(!web_origin_allowed("https://evil.example"));
-        if !cfg.web.allowed_origins.iter().any(|o| o == "https://keepwork.com") {
+        if !cfg
+            .web
+            .allowed_origins
+            .iter()
+            .any(|o| o == "https://keepwork.com")
+        {
             assert!(!web_origin_allowed("https://keepwork.com"));
         }
         assert!(!presence_origin_allowed("https://evil.example"));
-        assert!(api_origin_allowed(&Url::parse(default_api_base_url()).unwrap()));
-        assert!(!api_origin_allowed(&Url::parse("https://evil.example/v1").unwrap()));
+        assert!(api_origin_allowed(
+            &Url::parse(default_api_base_url()).unwrap()
+        ));
+        assert!(!api_origin_allowed(
+            &Url::parse("https://evil.example/v1").unwrap()
+        ));
     }
 }
