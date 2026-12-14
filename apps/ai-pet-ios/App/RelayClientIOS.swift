@@ -475,6 +475,10 @@ private struct LiveSummaryEnvelope: Decodable {
     let error: String?
 }
 
+private struct SessionsListPayload: Decodable {
+    let sessions: [RelaySessionSummary]?
+}
+
 enum RelayHTTPClient {
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -641,6 +645,68 @@ enum RelayHTTPClient {
     static func liveSummary(host: RelayHostProfile, token: String) async throws -> RelayLiveSummary {
         let data = try await request(host: host, token: token, method: "GET", path: "/v1/live-summary", body: nil)
         return try JSONDecoder().decode(RelayLiveSummary.self, from: data)
+    }
+
+    static func listSessions(host: RelayHostProfile, token: String, limit: Int = 30) async throws -> [RelaySessionSummary] {
+        let clamped = max(1, min(50, limit))
+        let data = try await request(
+            host: host,
+            token: token,
+            method: "GET",
+            path: "/v1/sessions?limit=\(clamped)&includeNative=1",
+            body: nil
+        )
+        let parsed = try JSONDecoder().decode(SessionsListPayload.self, from: data)
+        return parsed.sessions ?? []
+    }
+
+    static func attachSession(host: RelayHostProfile, token: String, sessionID: String,
+                              nativeThreadID: String, backend: String, roleID: String) async throws -> RelaySessionSnapshot {
+        var body: [String: Any] = ["roleId": roleID]
+        if !sessionID.isEmpty && !sessionID.hasPrefix("native:") {
+            body["sessionId"] = sessionID
+        }
+        if !nativeThreadID.isEmpty {
+            body["nativeThreadId"] = nativeThreadID
+        }
+        if !backend.isEmpty {
+            body["backend"] = backend
+        }
+        let data = try await request(host: host, token: token, method: "POST", path: "/v1/sessions/attach", body: body)
+        return try JSONDecoder().decode(RelaySessionSnapshot.self, from: data)
+    }
+
+    static func fetchPetManifest(host: RelayHostProfile, token: String, role: String) async throws -> PetManifestV2 {
+        let encRole = role.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? role
+        let data = try await request(host: host, token: token, method: "GET", path: "/v1/pet-assets/manifest?role=\(encRole)", body: nil)
+        return try JSONDecoder().decode(PetManifestV2.self, from: data)
+    }
+
+    static func fetchPetAssetData(host: RelayHostProfile, token: String, path: String) async throws -> Data {
+        guard path.hasPrefix("/v1/pet-assets/") else {
+            throw RelayError(message: "非法资源路径", statusCode: 0, code: "INVALID_PATH", acceptanceUnknown: false)
+        }
+        let req = try buildRequest(host: host, token: token, method: "GET", path: path, body: nil)
+        let (data, response) = try await urlSession(for: host, streaming: false).data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw RelayError(message: "无效响应", statusCode: 0, code: "BAD_RESPONSE", acceptanceUnknown: false)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw RelayError(message: "资源加载失败 HTTP \(http.statusCode)", statusCode: http.statusCode, code: "ASSET_ERROR", acceptanceUnknown: false)
+        }
+        guard !data.isEmpty, data.count <= 6 * 1024 * 1024 else {
+            throw RelayError(message: "资源大小超出限制", statusCode: 200, code: "ASSET_TOO_LARGE", acceptanceUnknown: false)
+        }
+        if let expectedHash = http.value(forHTTPHeaderField: "X-Asset-Sha256") {
+            let cleanExpected = RelayURLValidator.normalizeSHA256(expectedHash)
+            if cleanExpected.count == 64 {
+                let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard RelayURLValidator.constantTimeEquals(actual, cleanExpected) else {
+                    throw RelayError(message: "动画资源校验失败", statusCode: 200, code: "ASSET_HASH_MISMATCH", acceptanceUnknown: false)
+                }
+            }
+        }
+        return data
     }
 
     static func createSession(host: RelayHostProfile, token: String, conversationID: String,
@@ -875,12 +941,29 @@ final class RemoteRelayCoordinator: ObservableObject {
     @Published var activeWorkspaceID: String = ""
     @Published var snapshot: RelaySessionSnapshot?
     @Published var liveSummary: RelayLiveSummary?
+    @Published var sessions: [RelaySessionSummary] = []
+    @Published var petManifest: PetManifestV2?
     @Published var statusMessage: String = "未配置远程电脑"
     @Published var isSubmitting: Bool = false
     @Published var liveActivityEnabled: Bool = false
     @Published var liveActivityActive: Bool = false
     @Published var liveActivityNote: String = ""
     @Published var voiceListening: Bool = false
+    @Published var toastMessage: String = ""
+    @Published var toastIsError: Bool = false
+
+    private var toastDismissTask: Task<Void, Never>?
+
+    func showToast(_ message: String, isError: Bool = false) {
+        toastDismissTask?.cancel()
+        toastMessage = message
+        toastIsError = isError
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3.2))
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = ""
+        }
+    }
 
     private var sessionStreamTask: Task<Void, Never>?
     private var liveSummaryTask: Task<Void, Never>?
@@ -931,6 +1014,7 @@ final class RemoteRelayCoordinator: ObservableObject {
         resolveRouting()
         reconnectActiveSession()
         syncCurrentProjection()
+        Task { await refreshPetManifest(for: next) }
     }
 
     func selectHost(_ hostID: String) {
@@ -939,6 +1023,8 @@ final class RemoteRelayCoordinator: ObservableObject {
         handshake = nil
         snapshot = nil
         liveSummary = nil
+        sessions = []
+        petManifest = nil
         stopStreams()
         Task { await refreshHandshake() }
     }
@@ -1005,6 +1091,8 @@ final class RemoteRelayCoordinator: ObservableObject {
         handshake = nil
         snapshot = nil
         liveSummary = nil
+        sessions = []
+        petManifest = nil
         stopStreams()
         if activeHost != nil {
             Task { await refreshHandshake() }
@@ -1055,6 +1143,117 @@ final class RemoteRelayCoordinator: ObservableObject {
         if liveActivityEnabled {
             startLiveSummaryStream()
         }
+        if hs.daemonOnline {
+            Task { await refreshSessions() }
+        } else {
+            sessions = []
+        }
+        if hs.capabilities.petAssets {
+            Task { await refreshPetManifest(for: roleID) }
+        }
+    }
+
+    func refreshSessions() async {
+        guard let host = activeHost else {
+            sessions = []
+            return
+        }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        if let list = try? await RelayHTTPClient.listSessions(host: host, token: token, limit: 30) {
+            sessions = list
+        }
+    }
+
+    func attachSession(_ summary: RelaySessionSummary) async {
+        guard let host = activeHost else {
+            showToast("请先配置远程电脑", isError: true)
+            return
+        }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        statusMessage = "正在接入会话：\(summary.displayTitle)…"
+        do {
+            let snap = try await RelayHTTPClient.attachSession(
+                host: host,
+                token: token,
+                sessionID: summary.id,
+                nativeThreadID: summary.nativeThreadId,
+                backend: summary.backend,
+                roleID: roleID
+            )
+            if !snap.backend.isEmpty {
+                activeBackend = snap.backend
+                store.setBackendOverride(snap.backend, hostID: host.id, roleID: roleID)
+            }
+            if !snap.workspaceId.isEmpty {
+                activeWorkspaceID = snap.workspaceId
+                store.setWorkspaceID(snap.workspaceId, for: host.id)
+            }
+            let effectiveBackend = snap.backend.isEmpty ? activeBackend : snap.backend
+            let effectiveWs = snap.workspaceId.isEmpty ? activeWorkspaceID : snap.workspaceId
+            if !effectiveBackend.isEmpty && !effectiveWs.isEmpty {
+                let conv = snap.conversationId.isEmpty
+                    ? store.sessionBinding(hostID: host.id, roleID: roleID, backend: effectiveBackend, workspaceID: effectiveWs).conversationID
+                    : snap.conversationId
+                store.saveSessionBinding(
+                    RelayHostStore.SessionBinding(conversationID: conv, sessionID: snap.id),
+                    hostID: host.id,
+                    roleID: roleID,
+                    backend: effectiveBackend,
+                    workspaceID: effectiveWs
+                )
+            }
+            applySnapshot(snap)
+            attachSessionStream(host: host, token: token, sessionID: snap.id)
+            showToast("已接管会话：\(summary.displayTitle)")
+            Task { await refreshSessions() }
+        } catch {
+            let msg = "接入会话失败：\(error.localizedDescription)"
+            statusMessage = msg
+            showToast(msg, isError: true)
+        }
+    }
+
+    func refreshPetManifest(for targetRole: String? = nil) async {
+        guard let host = activeHost else { return }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        let role = targetRole ?? roleID
+        if let manifest = try? await RelayHTTPClient.fetchPetManifest(host: host, token: token, role: role) {
+            petManifest = manifest
+        }
+    }
+
+    func fetchPetSceneData(role: String, action: String) async -> Data? {
+        let cleanRole = role.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        let cleanAction = action.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        guard !cleanRole.isEmpty, !cleanAction.isEmpty else { return nil }
+
+        let cacheURL = petAnimCacheURL(role: cleanRole, action: cleanAction)
+        if let cached = try? Data(contentsOf: cacheURL), !cached.isEmpty {
+            return cached
+        }
+        guard let host = activeHost else { return nil }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return nil }
+        let path = petManifest?.relayPath(role: cleanRole, action: cleanAction)
+            ?? "/v1/pet-assets/scene/\(cleanRole)/\(cleanAction)"
+        guard let data = try? await RelayHTTPClient.fetchPetAssetData(host: host, token: token, path: path) else {
+            return nil
+        }
+        try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: cacheURL, options: .atomic)
+        return data
+    }
+
+    private func petAnimCacheURL(role: String, action: String) -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches
+            .appendingPathComponent("PetAnimWebP", isDirectory: true)
+            .appendingPathComponent(role, isDirectory: true)
+            .appendingPathComponent("\(action).webp")
     }
 
     func sendTask(_ rawText: String, inputMode: String = "text") async {

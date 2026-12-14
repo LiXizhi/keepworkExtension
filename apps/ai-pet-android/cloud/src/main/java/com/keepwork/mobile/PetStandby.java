@@ -365,44 +365,78 @@ final class PetStandby {
         dialog.show();
     }
 
-    /** Personal mobile-relay pairing UI supporting same-Wi-Fi 6-digit discovery and Tailscale HTTPS hosts. */
+    boolean hasPairedHost() {
+        return relayStore.activeHost() != null;
+    }
+
+    /** Personal mobile-relay pairing UI: 2 Tabs (Wi-Fi Direct default + Manual Config), immediate dismiss + Toast + auto-flow. */
     void remoteSettings() {
-        ScrollView scroll = new ScrollView(owner);
-        LinearLayout panel = new LinearLayout(owner);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        pad(panel, 20, 10);
-        scroll.addView(panel);
+        LinearLayout container = new LinearLayout(owner);
+        container.setOrientation(LinearLayout.VERTICAL);
+        pad(container, 18, 10);
 
         LinearLayout.LayoutParams top8 = new LinearLayout.LayoutParams(-1, -2);
         top8.topMargin = dp(owner, 8);
         LinearLayout.LayoutParams top12 = new LinearLayout.LayoutParams(-1, -2);
         top12.topMargin = dp(owner, 12);
 
-        // Section 1: Zero-Tailscale same-Wi-Fi auto-discovery + 6-digit pinned TLS pairing
+        // Top 2-Tab switcher: Wi-Fi 直连 (default) | 手动配置
+        LinearLayout tabBar = new LinearLayout(owner);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setBackground(surface(owner, PAPER, 12, true));
+        pad(tabBar, 4, 4);
+        Button wifiTabBtn = button(owner, "Wi-Fi 直连", GREEN, WHITE, false);
+        Button manualTabBtn = button(owner, "手动配置", PAPER, MUTED, false);
+        LinearLayout.LayoutParams tabLp1 = new LinearLayout.LayoutParams(0, -2, 1);
+        LinearLayout.LayoutParams tabLp2 = new LinearLayout.LayoutParams(0, -2, 1);
+        tabLp2.setMarginStart(dp(owner, 4));
+        tabBar.addView(wifiTabBtn, tabLp1);
+        tabBar.addView(manualTabBtn, tabLp2);
+        container.addView(tabBar, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView scroll = new ScrollView(owner);
+        LinearLayout bodyHost = new LinearLayout(owner);
+        bodyHost.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(bodyHost);
+        container.addView(scroll, top12);
+
+        // ===== Tab 1: Wi-Fi 直连 (default) =====
+        LinearLayout wifiTabPanel = new LinearLayout(owner);
+        wifiTabPanel.setOrientation(LinearLayout.VERTICAL);
+
         LinearLayout lanCard = new LinearLayout(owner);
         lanCard.setOrientation(LinearLayout.VERTICAL);
         lanCard.setBackground(surface(owner, MINT, 14, false));
         pad(lanCard, 12, 10);
-        lanCard.addView(text(owner, "同一 Wi-Fi 附近 Mac（免 Tailscale 自动发现）", 14, GREEN, true));
+        lanCard.addView(text(owner, "自动搜索同一 Wi-Fi 下的电脑", 14, GREEN, true));
         lanCard.addView(text(owner,
-                "无需 Tailscale、无需开 Mac 终端：点选附近 Mac，在 Mac 桌面弹窗点一下「允许连接」即可自动直连（SHA-256 证书固定加密）。",
+                "点选下方发现的电脑后，对应电脑桌面会弹出配对确认窗，点击「允许连接」即可自动授权工作区与会话。",
                 12, INK, false));
-        TextView lanStatus = text(owner, "正在扫描同一 Wi-Fi 下的 Mac…", 12, MUTED, false);
+        TextView lanStatus = text(owner, "正在自动搜索同一 Wi-Fi 下的电脑…", 12, GREEN, true);
         lanCard.addView(lanStatus, top8);
         LinearLayout discoveredList = new LinearLayout(owner);
         discoveredList.setOrientation(LinearLayout.VERTICAL);
         lanCard.addView(discoveredList, top8);
-        panel.addView(lanCard);
+        wifiTabPanel.addView(lanCard);
 
-        LinearLayout savedList = new LinearLayout(owner);
-        savedList.setOrientation(LinearLayout.VERTICAL);
-        panel.addView(savedList, top12);
+        LinearLayout wifiSavedList = new LinearLayout(owner);
+        wifiSavedList.setOrientation(LinearLayout.VERTICAL);
+        wifiTabPanel.addView(wifiSavedList, top12);
+        bodyHost.addView(wifiTabPanel);
 
-        panel.addView(text(owner, "手动配置 / Tailscale 远程地址（可选）", 14, INK, true), top12);
-        TextView help = text(owner,
-                "异地访问或使用 Tailscale 时，填入 https://*.ts.net:8443 与配对 Token；同一 Wi-Fi 配对的电脑也会自动回填在下方。",
-                12, MUTED, false);
-        panel.addView(help);
+        // ===== Tab 2: 手动配置 =====
+        LinearLayout manualTabPanel = new LinearLayout(owner);
+        manualTabPanel.setOrientation(LinearLayout.VERTICAL);
+        manualTabPanel.setVisibility(View.GONE);
+
+        LinearLayout manualSavedList = new LinearLayout(owner);
+        manualSavedList.setOrientation(LinearLayout.VERTICAL);
+        manualTabPanel.addView(manualSavedList);
+
+        manualTabPanel.addView(text(owner, "手动配置 / Tailscale 远程地址", 14, INK, true), top8);
+        manualTabPanel.addView(text(owner,
+                "异地访问或使用 Tailscale 时，填入 https://*.ts.net:8443 与配对 Token。",
+                12, MUTED, false));
 
         final String[] editingId = {null};
         EditText labelInput = styledInput("电脑名称（例如 MacBook Air）", InputType.TYPE_CLASS_TEXT);
@@ -410,11 +444,20 @@ final class PetStandby {
         EditText tokenInput = styledInput("配对 Token（64位十六进制）", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         TextView pinBadge = text(owner, "", 11, GREEN, false);
         pinBadge.setVisibility(View.GONE);
-        TextView probeResult = text(owner, "", 12, MUTED, false);
-        probeResult.setVisibility(View.GONE);
 
+        manualTabPanel.addView(text(owner, "主机名称", 12, MUTED, true), top8);
+        manualTabPanel.addView(labelInput);
+        manualTabPanel.addView(text(owner, "中继地址（仅限 https://）", 12, MUTED, true), top8);
+        manualTabPanel.addView(urlInput);
+        manualTabPanel.addView(pinBadge, top8);
+        manualTabPanel.addView(text(owner, "配对 Token", 12, MUTED, true), top8);
+        manualTabPanel.addView(tokenInput);
+        bodyHost.addView(manualTabPanel);
+
+        final int[] activeTab = {0}; // 0 = Wi-Fi 直连 (default), 1 = 手动配置
+        final List<LanDiscovery.DiscoveredMac> latestDiscovered = new java.util.ArrayList<>();
+        final AlertDialog[] dialogRef = new AlertDialog[1];
         final Runnable[] rebuildHostListRef = new Runnable[1];
-        final Button[] saveBtnRef = new Button[1];
 
         java.util.function.Consumer<RelayStore.HostProfile> populateForm = (RelayStore.HostProfile h) -> {
             if (h == null) {
@@ -437,59 +480,82 @@ final class PetStandby {
             }
         };
 
+        Runnable syncTabs = () -> {
+            boolean isWifi = activeTab[0] == 0;
+            wifiTabPanel.setVisibility(isWifi ? View.VISIBLE : View.GONE);
+            manualTabPanel.setVisibility(isWifi ? View.GONE : View.VISIBLE);
+            wifiTabBtn.setBackground(surface(owner, isWifi ? GREEN : PAPER, 10, false));
+            wifiTabBtn.setTextColor(isWifi ? WHITE : MUTED);
+            manualTabBtn.setBackground(surface(owner, isWifi ? PAPER : GREEN, 10, false));
+            manualTabBtn.setTextColor(isWifi ? MUTED : WHITE);
+        };
+        wifiTabBtn.setOnClickListener(v -> { activeTab[0] = 0; syncTabs.run(); });
+        manualTabBtn.setOnClickListener(v -> { activeTab[0] = 1; syncTabs.run(); });
+        syncTabs.run();
+
         populateForm.accept(relayStore.activeHost());
 
         Runnable rebuildHostList = new Runnable() {
             @Override public void run() {
-                savedList.removeAllViews();
+                wifiSavedList.removeAllViews();
+                manualSavedList.removeAllViews();
                 List<RelayStore.HostProfile> hosts = relayStore.hosts();
                 RelayStore.HostProfile current = relayStore.activeHost();
-                if (hosts.isEmpty()) return;
-                savedList.addView(text(owner, "已保存的电脑（轻点切换，长按删除）", 12, MUTED, true));
-                for (RelayStore.HostProfile h : hosts) {
-                    boolean chosen = current != null && h.id.equals(current.id);
-                    String tag = h.isPinnedLan() ? "[Wi-Fi直连] " : "[HTTPS] ";
-                    Button row = button(owner, (chosen ? "✓ " : "") + tag + h.label + " · " + h.maskedToken(),
-                            chosen ? MINT : PAPER, chosen ? GREEN : INK, !chosen);
-                    row.setOnClickListener(v -> {
-                        relayStore.setActiveHost(h.id);
-                        populateForm.accept(h);
-                        PetOverlayService.refreshConfig(owner);
-                        run();
-                    });
-                    row.setOnLongClickListener(v -> {
-                        relayStore.removeHost(h.id);
-                        if (h.id.equals(editingId[0])) {
-                            populateForm.accept(null);
-                        }
-                        PetOverlayService.refreshConfig(owner);
-                        run();
-                        return true;
-                    });
-                    savedList.addView(row, top8);
+                if (!hosts.isEmpty()) {
+                    wifiSavedList.addView(text(owner, "已配对的电脑（轻点直连，长按删除）", 12, MUTED, true));
+                    manualSavedList.addView(text(owner, "已保存的电脑（轻点编辑，长按删除）", 12, MUTED, true));
+                    for (RelayStore.HostProfile h : hosts) {
+                        boolean chosen = current != null && h.id.equals(current.id);
+                        String tag = h.isPinnedLan() ? "[Wi-Fi直连] " : "[HTTPS] ";
+                        String rowTitle = (chosen ? "✓ " : "") + tag + h.label + " · " + h.maskedToken();
+
+                        Button wifiRow = button(owner, rowTitle,
+                                chosen ? MINT : PAPER, chosen ? GREEN : INK, !chosen);
+                        wifiRow.setOnClickListener(v -> {
+                            relayStore.setActiveHost(h.id);
+                            populateForm.accept(h);
+                            if (dialogRef[0] != null) dialogRef[0].dismiss();
+                            connectAndProceedWithToast(h);
+                        });
+                        wifiRow.setOnLongClickListener(v -> {
+                            relayStore.removeHost(h.id);
+                            if (h.id.equals(editingId[0])) populateForm.accept(null);
+                            PetOverlayService.refreshConfig(owner);
+                            run();
+                            return true;
+                        });
+                        wifiSavedList.addView(wifiRow, top8);
+
+                        Button manualRow = button(owner, rowTitle,
+                                chosen ? MINT : PAPER, chosen ? GREEN : INK, !chosen);
+                        manualRow.setOnClickListener(v -> {
+                            relayStore.setActiveHost(h.id);
+                            populateForm.accept(h);
+                            PetOverlayService.refreshConfig(owner);
+                            run();
+                        });
+                        manualRow.setOnLongClickListener(v -> {
+                            relayStore.removeHost(h.id);
+                            if (h.id.equals(editingId[0])) populateForm.accept(null);
+                            PetOverlayService.refreshConfig(owner);
+                            run();
+                            return true;
+                        });
+                        manualSavedList.addView(manualRow, top8);
+                    }
+                    Button addNew = button(owner, "+ 新增另一台电脑", WHITE, GREEN, true);
+                    addNew.setOnClickListener(v -> populateForm.accept(null));
+                    manualSavedList.addView(addNew, top8);
                 }
-                Button addNew = button(owner, "+ 新增另一台电脑", WHITE, GREEN, true);
-                addNew.setOnClickListener(v -> {
-                    populateForm.accept(null);
-                    probeResult.setVisibility(View.GONE);
-                });
-                savedList.addView(addNew, top8);
             }
         };
         rebuildHostListRef[0] = rebuildHostList;
         rebuildHostList.run();
 
-        panel.addView(text(owner, "主机名称", 12, MUTED, true), top8);
-        panel.addView(labelInput);
-        panel.addView(text(owner, "中继地址（仅限 https://）", 12, MUTED, true), top8);
-        panel.addView(urlInput);
-        panel.addView(pinBadge, top8);
-        panel.addView(text(owner, "配对 Token", 12, MUTED, true), top8);
-        panel.addView(tokenInput);
-        panel.addView(probeResult, top8);
-
         LanDiscovery discovery = new LanDiscovery(owner, new LanDiscovery.Listener() {
             @Override public void onHostsChanged(List<LanDiscovery.DiscoveredMac> hosts) {
+                latestDiscovered.clear();
+                latestDiscovered.addAll(hosts);
                 discoveredList.removeAllViews();
                 if (hosts.isEmpty()) return;
                 for (LanDiscovery.DiscoveredMac mac : hosts) {
@@ -502,7 +568,7 @@ final class PetStandby {
                     }
                     final RelayStore.HostProfile pairedProfile = existing;
                     String btnLabel = alreadyPaired
-                            ? ("📶 " + mac.hostName + " (" + mac.ip + ") · 已配对（点此 Wi-Fi 直连）")
+                            ? ("📶 " + mac.hostName + " (" + mac.ip + ") · 已配对（点此直连）")
                             : ("📶 " + mac.hostName + " (" + mac.ip + ") · 一键请求配对");
                     Button macBtn = button(owner, btnLabel,
                             alreadyPaired ? WHITE : GREEN,
@@ -511,16 +577,12 @@ final class PetStandby {
                     macBtn.setOnClickListener(v -> {
                         if (alreadyPaired && pairedProfile != null) {
                             relayStore.setActiveHost(pairedProfile.id);
-                            populateForm.accept(pairedProfile);
-                            rebuildHostList.run();
-                            PetOverlayService.refreshConfig(owner);
-                            runHandshakeProbe(pairedProfile, probeResult, saveBtnRef[0]);
+                            if (dialogRef[0] != null) dialogRef[0].dismiss();
+                            connectAndProceedWithToast(pairedProfile);
                         } else {
                             showInteractivePairDialog(mac, paired -> {
-                                populateForm.accept(paired);
-                                rebuildHostList.run();
-                                PetOverlayService.refreshConfig(owner);
-                                runHandshakeProbe(paired, probeResult, saveBtnRef[0]);
+                                if (dialogRef[0] != null) dialogRef[0].dismiss();
+                                connectAndProceedWithToast(paired);
                             });
                         }
                     });
@@ -534,37 +596,101 @@ final class PetStandby {
         });
 
         AlertDialog dialog = new AlertDialog.Builder(owner)
-                .setTitle("远程电脑（Wi-Fi 直连 / Tailscale）")
-                .setView(scroll)
+                .setTitle("连接电脑（白饭军团）")
+                .setView(container)
                 .setNegativeButton("关闭", null)
-                .setPositiveButton("测试连接并保存", null)
+                .setPositiveButton("连接并保存", null)
                 .create();
+        dialogRef[0] = dialog;
 
         dialog.setOnShowListener(d -> {
             discovery.start();
             Button saveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-            saveBtnRef[0] = saveBtn;
             saveBtn.setOnClickListener(v -> {
+                if (activeTab[0] == 0) {
+                    RelayStore.HostProfile current = relayStore.activeHost();
+                    if (current != null) {
+                        dialog.dismiss();
+                        connectAndProceedWithToast(current);
+                        return;
+                    }
+                    if (latestDiscovered.size() == 1) {
+                        LanDiscovery.DiscoveredMac only = latestDiscovered.get(0);
+                        showInteractivePairDialog(only, paired -> {
+                            dialog.dismiss();
+                            connectAndProceedWithToast(paired);
+                        });
+                        return;
+                    }
+                    if (latestDiscovered.size() > 1) {
+                        Toast.makeText(owner, "请在上方列表选择要连接哪一台电脑", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    Toast.makeText(owner, "暂未发现同一 Wi-Fi 下的电脑，请稍候或切换「手动配置」", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+
                 String label = labelInput.getText().toString().trim();
                 String url = urlInput.getText().toString().trim();
                 String token = tokenInput.getText().toString().trim();
                 RelayStore.HostProfile candidate;
                 try {
                     candidate = relayStore.saveHost(editingId[0], label, url, token);
-                    populateForm.accept(candidate);
                 } catch (IllegalArgumentException e) {
-                    probeResult.setText("配置错误：" + e.getMessage());
-                    probeResult.setTextColor(0xFFB91C1C);
-                    probeResult.setVisibility(View.VISIBLE);
+                    Toast.makeText(owner, "配置有误：" + e.getMessage(), Toast.LENGTH_LONG).show();
                     return;
                 }
-                rebuildHostList.run();
-                PetOverlayService.refreshConfig(owner);
-                runHandshakeProbe(candidate, probeResult, saveBtn);
+                dialog.dismiss();
+                connectAndProceedWithToast(candidate);
             });
         });
         dialog.setOnDismissListener(d -> discovery.stop());
         dialog.show();
+    }
+
+    /** Connects in background after closing the pairing dialog, notifies via Toast, and proceeds into the next flow on success. */
+    private void connectAndProceedWithToast(RelayStore.HostProfile candidate) {
+        if (candidate == null) return;
+        PetOverlayService.refreshConfig(owner);
+        Toast.makeText(owner, "正在连接 " + candidate.label + "…", Toast.LENGTH_SHORT).show();
+
+        tester.execute(() -> {
+            try {
+                RelayClient.Handshake hs = RelayClient.handshake(candidate);
+                if (hs.supportsPetAssets && pet.cache() != null) {
+                    pet.cache().prefetchRole(pet.role());
+                }
+                int availEngines = hs.availableBackendIds().size();
+                int wsCount = hs.workspaces.size();
+                String msg = hs.daemonOnline
+                        ? ("连接成功 · " + hs.hostName + "（" + availEngines + " 个引擎 · " + wsCount + " 个工作区已就绪）")
+                        : ("已连上 " + hs.hostName + "，但电脑端本地 MCP 服务未运行");
+                owner.runOnUiThread(() -> {
+                    if (owner.isFinishing()) return;
+                    Toast.makeText(owner, msg, Toast.LENGTH_LONG).show();
+                    enterConnectedNextFlow();
+                });
+            } catch (Exception e) {
+                String reason = e.getMessage() == null ? "请确认网络连通且电脑端中继已运行" : e.getMessage();
+                owner.runOnUiThread(() -> {
+                    if (owner.isFinishing()) return;
+                    Toast.makeText(owner, "连接失败：" + reason, Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    /** Immediately transitions into the active AI workspace / overlay console after successful pairing. */
+    private void enterConnectedNextFlow() {
+        PetOverlayService.refreshConfig(owner);
+        String roleId = pet.role().isEmpty() ? "gpt" : pet.role();
+        if (PetOverlayService.isRunning()) {
+            PetOverlayService.expand(owner);
+        } else if (Settings.canDrawOverlays(owner)) {
+            PetOverlayService.start(owner, roleId, true);
+        } else if (chat != null) {
+            chat.run();
+        }
     }
 
     /** AirDrop-style zero-terminal Wi-Fi pairing: triggers native Mac approval popup and polls once approved. */
@@ -830,65 +956,6 @@ final class PetStandby {
             });
         });
         pairDialog.show();
-    }
-
-    private void runHandshakeProbe(RelayStore.HostProfile candidate, TextView probeResult, Button saveBtn) {
-        if (saveBtn != null) saveBtn.setEnabled(false);
-        probeResult.setText("已保存，正在测试连接 " + candidate.label + "…");
-        probeResult.setTextColor(MUTED);
-        probeResult.setVisibility(View.VISIBLE);
-
-        tester.execute(() -> {
-            try {
-                RelayClient.Handshake hs = RelayClient.handshake(candidate);
-                StringBuilder sb = new StringBuilder();
-                sb.append("连接成功 · 主机：").append(hs.hostName);
-                sb.append(candidate.isPinnedLan() ? "（Wi-Fi 直连 · 证书固定）" : "（HTTPS）");
-                sb.append("\n本地 MCP 服务：").append(hs.daemonOnline
-                        ? ("在线 (" + hs.daemonEngine + " " + hs.daemonVersion + ")")
-                        : ("未启动 (" + hs.daemonError + ")"));
-                sb.append("\n可用引擎：");
-                List<String> avail = hs.availableBackendIds();
-                if (avail.isEmpty()) {
-                    sb.append("无（请检查电脑上 codex / agy / claude 安装）");
-                } else {
-                    for (int i = 0; i < avail.size(); i++) {
-                        if (i > 0) sb.append("、");
-                        sb.append(RelayStore.backendDisplayName(avail.get(i)));
-                    }
-                }
-                if (hs.backends.containsKey("gemini")) {
-                    RelayClient.BackendInfo agy = hs.backends.get("gemini");
-                    if (agy != null && !agy.available) {
-                        sb.append("\n提示：Antigravity (agy) 当前未安装在这台电脑上");
-                    }
-                }
-                sb.append("\n白名单工作区：");
-                if (hs.workspaces.isEmpty()) {
-                    sb.append("未配置");
-                } else {
-                    for (int i = 0; i < hs.workspaces.size(); i++) {
-                        if (i > 0) sb.append("、");
-                        sb.append(hs.workspaces.get(i).name);
-                    }
-                }
-                if (hs.supportsPetAssets) {
-                    sb.append("\n云端动画：本机中继实时加速已就绪");
-                    if (pet.cache() != null) pet.cache().prefetchRole(pet.role());
-                }
-                owner.runOnUiThread(() -> {
-                    if (saveBtn != null) saveBtn.setEnabled(true);
-                    probeResult.setText(sb.toString());
-                    probeResult.setTextColor(GREEN);
-                });
-            } catch (Exception e) {
-                owner.runOnUiThread(() -> {
-                    if (saveBtn != null) saveBtn.setEnabled(true);
-                    probeResult.setText("已保存但连接失败：" + (e.getMessage() == null ? "请确认网络连通且 mobile-relay 正在运行" : e.getMessage()));
-                    probeResult.setTextColor(0xFFB91C1C);
-                });
-            }
-        });
     }
 
     private EditText styledInput(String hint, int inputType) {

@@ -198,6 +198,7 @@ pub fn definition(id: &str) -> Option<&'static BackendDefinition> {
 pub struct CliLaunch {
     pub executable: PathBuf,
     pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
     pub path: PathBuf,
     pub source: String,
 }
@@ -382,6 +383,7 @@ fn launch_path(
     Some(CliLaunch {
         executable,
         args,
+        env: Vec::new(),
         path: path.to_path_buf(),
         source: source.to_string(),
     })
@@ -494,6 +496,7 @@ fn directory_launch(
                 return Some(CliLaunch {
                     executable,
                     args,
+                    env: Vec::new(),
                     path: entry,
                     source: source.to_string(),
                 });
@@ -635,6 +638,11 @@ pub fn discover(backend: &str) -> Result<CliLaunch, String> {
                 }
             }
         }
+        if backend == "deepseek" && cfg!(target_os = "macos") {
+            if let Some(launch) = deepseek_macos_app_launch(&root, definition) {
+                return Ok(launch);
+            }
+        }
         if backend == "workbuddy" || backend == "codebuddy" {
             for app in ["WorkBuddy", "CodeBuddy"] {
                 let resources = if cfg!(windows) {
@@ -654,6 +662,34 @@ pub fn discover(backend: &str) -> Result<CliLaunch, String> {
         }
     }
     Err(format!("{} CLI not found in PATH or common installation locations. Install its CLI or set {variable}.", definition.name))
+}
+
+fn deepseek_macos_app_launch(root: &Path, definition: &BackendDefinition) -> Option<CliLaunch> {
+    let app = root.join("DeepSeek Harness.app");
+    let executable = app.join("Contents/MacOS/DeepSeek Harness");
+    let resources = app.join("Contents/Resources");
+    let asar = resources.join("app.asar");
+    if !usable_file(&executable, false) || !asar.is_file() {
+        return None;
+    }
+    let cli_entry = asar.join("dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js");
+    let display_path = resources.join("runtime/cli/bin/dsh");
+    let mut args = vec![
+        "--expose-internals".to_string(),
+        cli_entry.to_string_lossy().into_owned(),
+    ];
+    args.extend(definition.args.iter().map(|arg| arg.to_string()));
+    Some(CliLaunch {
+        executable: executable.clone(),
+        args,
+        env: vec![("ELECTRON_RUN_AS_NODE".to_string(), "1".to_string())],
+        path: if display_path.is_file() {
+            display_path
+        } else {
+            executable
+        },
+        source: "desktop".to_string(),
+    })
 }
 
 pub fn child_path(launch: &CliLaunch) -> OsString {
@@ -698,5 +734,44 @@ mod tests {
             confined_child(root, "dist/cli.cjs"),
             Some(root.join("dist/cli.cjs"))
         );
+    }
+
+    #[test]
+    fn deepseek_macos_app_bundle_discovers_electron_node_launch() {
+        let dir = std::env::temp_dir().join(format!(
+            "keepwork-dsh-bundle-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let macos = dir.join("DeepSeek Harness.app/Contents/MacOS");
+        let resources = dir.join("DeepSeek Harness.app/Contents/Resources");
+        let bin_dir = resources.join("runtime/cli/bin");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = macos.join("DeepSeek Harness");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&exe).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&exe, perms).unwrap();
+        }
+        std::fs::write(resources.join("app.asar"), b"asar").unwrap();
+        let dsh_bin = bin_dir.join("dsh");
+        std::fs::write(&dsh_bin, b"#!/bin/sh\n").unwrap();
+
+        let launch = deepseek_macos_app_launch(&dir, definition("deepseek").unwrap()).unwrap();
+        assert_eq!(launch.executable, exe);
+        assert_eq!(launch.path, dsh_bin);
+        assert_eq!(launch.source, "desktop");
+        assert_eq!(
+            launch.env,
+            vec![("ELECTRON_RUN_AS_NODE".to_string(), "1".to_string())]
+        );
+        assert_eq!(launch.args[0], "--expose-internals");
+        assert!(launch.args[1].ends_with("app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"));
+        assert_eq!(&launch.args[2..], &["--profile", "acp"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

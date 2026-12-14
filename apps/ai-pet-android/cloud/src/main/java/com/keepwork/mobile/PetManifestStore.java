@@ -254,6 +254,234 @@ final class PetManifestStore {
         return false;
     }
 
+    /** dsh-pet-inspired contextual animation rotation pools across ~200 AINiangAssets actions. */
+    static final class DshRotationPool {
+        static final class WeightedCategory {
+            final String id;
+            final int weight;
+            final List<String> actions;
+
+            WeightedCategory(String id, int weight, List<String> actions) {
+                this.id = id;
+                this.weight = Math.max(1, weight);
+                this.actions = actions;
+            }
+        }
+
+        final List<String> allActions;
+        final Map<String, String> actionLabels;
+        final List<String> idle;
+        final List<String> clicks;
+        final List<String> drag;
+        final List<WeightedCategory> categories;
+        final Map<String, List<String>> workStatus;
+        final List<String> whisper;
+        final List<String> listening;
+        final Map<String, List<String>> keywordPools;
+        final int ainiangActionCount;
+
+        DshRotationPool(List<String> allActions, Map<String, String> actionLabels,
+                        List<String> idle, List<String> clicks, List<String> drag,
+                        List<WeightedCategory> categories, Map<String, List<String>> workStatus,
+                        List<String> whisper, List<String> listening,
+                        Map<String, List<String>> keywordPools, int ainiangActionCount) {
+            this.allActions = allActions;
+            this.actionLabels = actionLabels;
+            this.idle = idle;
+            this.clicks = clicks;
+            this.drag = drag;
+            this.categories = categories;
+            this.workStatus = workStatus;
+            this.whisper = whisper;
+            this.listening = listening;
+            this.keywordPools = keywordPools;
+            this.ainiangActionCount = ainiangActionCount;
+        }
+
+        String labelFor(String slug) {
+            if (slug == null) return "";
+            String lbl = actionLabels.get(slug);
+            return (lbl != null && !lbl.isEmpty()) ? lbl : slug;
+        }
+
+        String pickAmbient(java.util.Random rng, String exclude) {
+            // dsh-pet rollKind style: 30% idle pool, 70% weighted category across all ~200 actions.
+            if (!idle.isEmpty() && (categories.isEmpty() || rng.nextFloat() < 0.30f)) {
+                return pickFrom(idle, rng, exclude);
+            }
+            if (!categories.isEmpty()) {
+                int totalWeight = 0;
+                for (WeightedCategory c : categories) totalWeight += c.weight;
+                int roll = rng.nextInt(Math.max(1, totalWeight));
+                for (WeightedCategory c : categories) {
+                    roll -= c.weight;
+                    if (roll < 0 && !c.actions.isEmpty()) {
+                        return pickFrom(c.actions, rng, exclude);
+                    }
+                }
+            }
+            return pickFrom(allActions, rng, exclude);
+        }
+
+        String pickClick(java.util.Random rng, String exclude) {
+            return pickFrom(!clicks.isEmpty() ? clicks : allActions, rng, exclude);
+        }
+
+        String pickDrag(java.util.Random rng, String exclude) {
+            return pickFrom(!drag.isEmpty() ? drag : allActions, rng, exclude);
+        }
+
+        String pickDialogue(String text, boolean isListening, java.util.Random rng, String exclude) {
+            List<String> kw = matchKeywordPool(text);
+            if (!kw.isEmpty() && rng.nextFloat() < 0.72f) {
+                return pickFrom(kw, rng, exclude);
+            }
+            List<String> base = isListening ? listening : whisper;
+            return pickFrom(!base.isEmpty() ? base : allActions, rng, exclude);
+        }
+
+        String pickWorkStatus(String slot, String contextText, java.util.Random rng, String exclude) {
+            List<String> kw = matchKeywordPool(contextText);
+            if (!kw.isEmpty() && ("working".equals(slot) || "thinking".equals(slot)) && rng.nextFloat() < 0.65f) {
+                return pickFrom(kw, rng, exclude);
+            }
+            List<String> slotPool = workStatus.get(slot);
+            if (slotPool != null && !slotPool.isEmpty()) {
+                return pickFrom(slotPool, rng, exclude);
+            }
+            return pickFrom(!kw.isEmpty() ? kw : allActions, rng, exclude);
+        }
+
+        List<String> matchKeywordPool(String raw) {
+            if (raw == null || raw.trim().isEmpty() || keywordPools.isEmpty()) return Collections.emptyList();
+            String s = raw.toLowerCase(java.util.Locale.ROOT);
+            String key = null;
+            if (containsAny(s, "谢谢", "感谢", "辛苦", "太棒", "赞", "thanks", "thank")) key = "thanks";
+            else if (containsAny(s, "抱歉", "对不起", "错了", "sorry", "fail", "error", "报错", "异常")) key = "sorry";
+            else if (containsAny(s, "完成", "成功", "搞定", "庆祝", "passed", "success", "done", "生日")) key = "celebrate";
+            else if (containsAny(s, "你好", "哈喽", "早安", "晚安", "hello", "hi", "hey")) key = "greet";
+            else if (containsAny(s, "调试", "debug", "bug", "排查", "修复", "fix", "crash", "堆栈")) key = "debugging";
+            else if (containsAny(s, "测试", "test", "单测", "校验", "verify", "lint", "check")) key = "testing";
+            else if (containsAny(s, "搜索", "查", "检索", "分析", "读", "research", "grep", "read", "search")) key = "research";
+            else if (containsAny(s, "写", "文档", "总结", "翻译", "文案", "write", "doc", "readme", "markdown")) key = "writing";
+            else if (containsAny(s, "设计", "画", "ui", "样式", "图标", "配色", "css", "design", "icon", "svg")) key = "design";
+            else if (containsAny(s, "数学", "算", "统计", "表格", "数据", "sql", "math", "chart", "excel")) key = "math";
+            else if (containsAny(s, "音乐", "歌", "音频", "视频", "舞", "music", "audio", "video", "dance")) key = "music";
+            else if (containsAny(s, "吃", "饭", "茶", "咖啡", "点心", "food", "coffee", "tea", "eat")) key = "food";
+            else if (containsAny(s, "运动", "健身", "跑", "拉伸", "跳", "exercise", "run", "stretch")) key = "exercise";
+            else if (containsAny(s, "代码", "编程", "开发", "实现", "重构", "构建", "部署", "git", "code", "build", "compile")) key = "coding";
+            if (key == null) return Collections.emptyList();
+            List<String> matched = keywordPools.get(key);
+            return matched != null ? matched : Collections.emptyList();
+        }
+
+        private static boolean containsAny(String haystack, String... needles) {
+            for (String n : needles) {
+                if (haystack.contains(n)) return true;
+            }
+            return false;
+        }
+
+        private static String pickFrom(List<String> pool, java.util.Random rng, String exclude) {
+            if (pool == null || pool.isEmpty()) return "";
+            if (pool.size() == 1) return pool.get(0);
+            int start = rng.nextInt(pool.size());
+            for (int i = 0; i < pool.size(); i++) {
+                String candidate = pool.get((start + i) % pool.size());
+                if (exclude == null || !exclude.equals(candidate)) return candidate;
+            }
+            return pool.get(start);
+        }
+    }
+
+    synchronized DshRotationPool dshPoolForRole(String roleId) {
+        JSONObject active = activeManifest();
+        JSONObject roles = active != null ? active.optJSONObject("roles") : null;
+        JSONObject roleObj = roles != null ? roles.optJSONObject(roleId) : null;
+        List<String> allActions = jsonStringList(roleObj != null ? roleObj.optJSONArray("allActions") : null);
+        if (allActions.isEmpty()) {
+            allActions = hotActionsForRole(roleId);
+        }
+        Map<String, String> labels = new LinkedHashMap<>();
+        JSONObject lblObj = roleObj != null ? roleObj.optJSONObject("actionLabels") : null;
+        if (lblObj != null) {
+            Iterator<String> it = lblObj.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                String v = lblObj.optString(k, "");
+                if (!v.isEmpty()) labels.put(k, v);
+            }
+        }
+        int ainiangCount = roleObj != null ? roleObj.optInt("ainiangActionCount", 0) : 0;
+        JSONObject dsh = roleObj != null ? roleObj.optJSONObject("dshConfig") : null;
+        List<String> idle = jsonStringList(dsh != null ? dsh.optJSONArray("idle") : null);
+        List<String> clicks = jsonStringList(dsh != null ? dsh.optJSONArray("clicks") : null);
+        List<String> drag = jsonStringList(dsh != null ? dsh.optJSONArray("drag") : null);
+
+        List<DshRotationPool.WeightedCategory> categories = new ArrayList<>();
+        JSONArray catsArr = dsh != null ? dsh.optJSONArray("categories") : null;
+        if (catsArr != null) {
+            for (int i = 0; i < catsArr.length(); i++) {
+                JSONObject c = catsArr.optJSONObject(i);
+                if (c == null) continue;
+                List<String> acts = jsonStringList(c.optJSONArray("actions"));
+                if (!acts.isEmpty()) {
+                    categories.add(new DshRotationPool.WeightedCategory(
+                            c.optString("id", "cat" + i),
+                            c.optInt("weight", 20),
+                            acts));
+                }
+            }
+        }
+        Map<String, List<String>> workStatus = new LinkedHashMap<>();
+        JSONObject events = dsh != null ? dsh.optJSONObject("events") : null;
+        JSONObject wsObj = events != null ? events.optJSONObject("workStatus") : null;
+        if (wsObj != null) {
+            Iterator<String> it = wsObj.keys();
+            while (it.hasNext()) {
+                String slot = it.next();
+                List<String> acts = jsonStringList(wsObj.optJSONArray(slot));
+                if (!acts.isEmpty()) workStatus.put(slot, acts);
+            }
+        }
+        List<String> whisper = jsonStringList(events != null ? events.optJSONArray("whisper") : null);
+        List<String> listening = jsonStringList(events != null ? events.optJSONArray("listening") : null);
+
+        Map<String, List<String>> keywordPools = new LinkedHashMap<>();
+        JSONObject kwObj = dsh != null ? dsh.optJSONObject("keywordPools") : null;
+        if (kwObj != null) {
+            Iterator<String> it = kwObj.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                List<String> acts = jsonStringList(kwObj.optJSONArray(k));
+                if (!acts.isEmpty()) keywordPools.put(k, acts);
+            }
+        }
+
+        return new DshRotationPool(
+                Collections.unmodifiableList(allActions),
+                Collections.unmodifiableMap(labels),
+                Collections.unmodifiableList(idle),
+                Collections.unmodifiableList(clicks),
+                Collections.unmodifiableList(drag),
+                Collections.unmodifiableList(categories),
+                Collections.unmodifiableMap(workStatus),
+                Collections.unmodifiableList(whisper),
+                Collections.unmodifiableList(listening),
+                Collections.unmodifiableMap(keywordPools),
+                ainiangCount);
+    }
+
+    private static List<String> jsonStringList(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return new ArrayList<>();
+        List<String> out = new ArrayList<>(arr.length());
+        for (int i = 0; i < arr.length(); i++) {
+            String s = arr.optString(i, "").trim();
+            if (!s.isEmpty()) out.add(s);
+        }
+        return out;
+    }
+
     synchronized List<String> hotActionsForRole(String roleId) {
         List<String> out = new ArrayList<>();
         JSONObject active = activeManifest();

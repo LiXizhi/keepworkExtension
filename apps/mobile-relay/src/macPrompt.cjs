@@ -3,6 +3,32 @@
 const cp = require('node:child_process');
 const fs = require('node:fs');
 
+const JXA_ALERT_DIALOG = [
+    'ObjC.import("Cocoa");',
+    'function run(argv) {',
+    '    var dlgTitle = (argv && argv[0]) ? String(argv[0]) : "白饭军团请求配对";',
+    '    var dlgBody = (argv && argv[1]) ? String(argv[1]) : "";',
+    '    var denyLabel = (argv && argv[2]) ? String(argv[2]) : "拒绝";',
+    '    var allowLabel = (argv && argv[3]) ? String(argv[3]) : "允许连接";',
+    '    var app = $.NSApplication.sharedApplication;',
+    '    app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);',
+    '    app.activateIgnoringOtherApps(true);',
+    '    var alert = $.NSAlert.alloc.init;',
+    '    alert.messageText = dlgTitle;',
+    '    alert.informativeText = dlgBody;',
+    '    alert.alertStyle = $.NSAlertStyleInformational;',
+    '    alert.addButtonWithTitle(allowLabel);',
+    '    alert.addButtonWithTitle(denyLabel);',
+    '    var win = alert.window;',
+    '    win.setLevel($.NSFloatingWindowLevel);',
+    '    win.setCollectionBehavior($.NSWindowCollectionBehaviorMoveToActiveSpace | $.NSWindowCollectionBehaviorFullScreenAuxiliary);',
+    '    win.orderFrontRegardless;',
+    '    win.makeKeyAndOrderFront(null);',
+    '    var resp = alert.runModal;',
+    '    return (resp === $.NSAlertFirstButtonReturn) ? "APPROVED" : "DENIED";',
+    '}',
+].join('\n');
+
 const APPLESCRIPT_DIALOG = [
     'on run argv',
     '    set dlgTitle to item 1 of argv',
@@ -65,7 +91,7 @@ function promptPairingApproval({ clientName, clientIp, verifyCode, hostName, tim
     const spacedCode = formatVerifyCode(verifyCode);
     const clampedTimeout = Math.max(5, Math.min(180, Math.round(Number(timeoutSeconds) || 60)));
 
-    const title = 'Keepwork 手机桌宠请求配对';
+    const title = '白饭军团 · 手机请求配对';
     const body = [
         `设备：${safeClient}（${safeIp}）`,
         `目标：${safeHost}`,
@@ -79,6 +105,7 @@ function promptPairingApproval({ clientName, clientIp, verifyCode, hostName, tim
     let child;
     let settled = false;
     let canceled = false;
+    let timedOut = false;
 
     const promise = new Promise((resolve) => {
         const done = (result) => {
@@ -88,8 +115,11 @@ function promptPairingApproval({ clientName, clientIp, verifyCode, hostName, tim
         };
 
         try {
+            // Use JXA + Cocoa NSAlert (NSFloatingWindowLevel + activateIgnoringOtherApps) so the dialog
+            // always floats above active apps/Spaces even when spawned from a background launchd agent.
             child = cp.spawn('/usr/bin/osascript', [
-                '-e', APPLESCRIPT_DIALOG,
+                '-l', 'JavaScript',
+                '-e', JXA_ALERT_DIALOG,
                 '--',
                 title,
                 body,
@@ -112,9 +142,10 @@ function promptPairingApproval({ clientName, clientIp, verifyCode, hostName, tim
         child.stderr.on('data', (chunk) => { stderr += chunk; });
 
         const hardTimer = setTimeout(() => {
+            timedOut = true;
             try { child.kill('SIGTERM'); } catch { /* ignore */ }
             done({ outcome: 'expired' });
-        }, (clampedTimeout + 5) * 1000);
+        }, clampedTimeout * 1000);
         hardTimer.unref();
 
         child.on('error', (err) => {
@@ -124,6 +155,10 @@ function promptPairingApproval({ clientName, clientIp, verifyCode, hostName, tim
 
         child.on('close', (code) => {
             clearTimeout(hardTimer);
+            if (timedOut) {
+                done({ outcome: 'expired' });
+                return;
+            }
             if (canceled) {
                 done({ outcome: 'denied', error: 'Canceled by client' });
                 return;
@@ -152,6 +187,7 @@ function promptPairingApproval({ clientName, clientIp, verifyCode, hostName, tim
 
 module.exports = {
     APPLESCRIPT_DIALOG,
+    JXA_ALERT_DIALOG,
     isInteractivePromptSupported,
     sanitizeClientName,
     formatVerifyCode,

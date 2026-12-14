@@ -47,6 +47,7 @@ final class OverlayPanelView extends LinearLayout {
         void onSelectHost(String hostId);
         void onSelectBackend(String backendId);
         void onSelectWorkspace(String workspaceId);
+        void onSelectSession(RelayClient.SessionSummary session);
         void onRefreshHandshake();
         void onSendTask(String text);
         void onOpenVoice();
@@ -58,7 +59,7 @@ final class OverlayPanelView extends LinearLayout {
         void onStopOverlay();
     }
 
-    private enum PickerMode { NONE, HOST, BACKEND, WORKSPACE }
+    private enum PickerMode { NONE, HOST, BACKEND, WORKSPACE, SESSION }
 
     private final Actions actions;
     private final ImageView avatar;
@@ -68,6 +69,8 @@ final class OverlayPanelView extends LinearLayout {
     private final Button hostChip;
     private final Button backendChip;
     private final Button workspaceChip;
+    private final Button sessionChip;
+    private final ScrollView pickerScroll;
     private final LinearLayout pickerDrawer;
     private final TextView statusLine;
     private final LinearLayout approvalBox;
@@ -81,6 +84,7 @@ final class OverlayPanelView extends LinearLayout {
     private String currentBackend = "codex";
     private String currentWorkspaceId = "";
     private List<RelayStore.HostProfile> savedHosts = new ArrayList<>();
+    private List<RelayClient.SessionSummary> remoteSessions = new ArrayList<>();
     private RelayStore.HostProfile activeHost;
     private RelayClient.Handshake handshake;
     private RelayClient.SessionSnapshot snapshot;
@@ -163,19 +167,25 @@ final class OverlayPanelView extends LinearLayout {
         workspaceChip.setOnClickListener(v -> togglePicker(PickerMode.WORKSPACE));
         routeRow.addView(workspaceChip, marginStart(context, 6));
 
+        sessionChip = compactChip(context, "会话 ⌄", WHITE, GREEN, true);
+        sessionChip.setOnClickListener(v -> togglePicker(PickerMode.SESSION));
+        routeRow.addView(sessionChip, marginStart(context, 6));
+
         Button refreshChip = compactChip(context, "刷新", WHITE, MUTED, true);
         refreshChip.setOnClickListener(v -> actions.onRefreshHandshake());
         routeRow.addView(refreshChip, marginStart(context, 6));
 
-        // 4. Inline picker drawer (no AlertDialog from Service context)
+        // 4. Inline scrollable picker drawer (bounded height so 15+ workspaces/sessions scroll cleanly)
+        pickerScroll = new ScrollView(context);
+        pickerScroll.setBackground(surface(context, WHITE, 12, true));
+        pickerScroll.setVisibility(GONE);
         pickerDrawer = new LinearLayout(context);
         pickerDrawer.setOrientation(VERTICAL);
-        pickerDrawer.setBackground(surface(context, WHITE, 12, true));
         pad(pickerDrawer, 8, 6);
-        pickerDrawer.setVisibility(GONE);
-        LayoutParams drawerLp = new LayoutParams(-1, -2);
+        pickerScroll.addView(pickerDrawer, new ScrollView.LayoutParams(-1, -2));
+        LayoutParams drawerLp = new LayoutParams(-1, dp(context, 210));
         drawerLp.topMargin = dp(context, 6);
-        addView(pickerDrawer, drawerLp);
+        addView(pickerScroll, drawerLp);
 
         // 5. Status banner
         statusLine = text(context, "", 12, MUTED, false);
@@ -257,7 +267,7 @@ final class OverlayPanelView extends LinearLayout {
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
             if (pickerMode != PickerMode.NONE) {
                 pickerMode = PickerMode.NONE;
-                pickerDrawer.setVisibility(GONE);
+                pickerScroll.setVisibility(GONE);
                 return true;
             }
             collapseAndHideIme();
@@ -288,6 +298,7 @@ final class OverlayPanelView extends LinearLayout {
 
     void updateState(String roleId, List<RelayStore.HostProfile> hosts, RelayStore.HostProfile host,
                      RelayClient.Handshake hs, String backend, String workspaceId,
+                     List<RelayClient.SessionSummary> sessions,
                      RelayClient.SessionSnapshot snap, String statusMessage, boolean submitting) {
         this.currentRoleId = roleId == null || roleId.isEmpty() ? "gpt" : roleId;
         this.savedHosts = hosts == null ? new ArrayList<>() : hosts;
@@ -295,6 +306,7 @@ final class OverlayPanelView extends LinearLayout {
         this.handshake = hs;
         this.currentBackend = backend == null ? "" : backend;
         this.currentWorkspaceId = workspaceId == null ? "" : workspaceId;
+        this.remoteSessions = sessions == null ? new ArrayList<>() : sessions;
         this.snapshot = snap;
         this.busySubmitting = submitting;
 
@@ -327,6 +339,8 @@ final class OverlayPanelView extends LinearLayout {
         }
 
         workspaceChip.setText((wsLabel.isEmpty() ? "选工作区" : wsLabel) + " ⌄");
+        int sessCount = remoteSessions.size();
+        sessionChip.setText(sessCount > 0 ? ("会话 (" + sessCount + ") ⌄") : "会话 ⌄");
 
         if (statusMessage != null && !statusMessage.isEmpty()) {
             statusLine.setText(statusMessage);
@@ -374,7 +388,7 @@ final class OverlayPanelView extends LinearLayout {
             Button chip = compactChip(ctx, role.name, selected ? GREEN : WHITE, selected ? WHITE : INK, !selected);
             chip.setOnClickListener(v -> {
                 pickerMode = PickerMode.NONE;
-                pickerDrawer.setVisibility(GONE);
+                pickerScroll.setVisibility(GONE);
                 actions.onSelectRole(role.id);
             });
             LayoutParams lp = new LayoutParams(-2, -2);
@@ -391,11 +405,11 @@ final class OverlayPanelView extends LinearLayout {
     private void renderPickerDrawer() {
         pickerDrawer.removeAllViews();
         if (pickerMode == PickerMode.NONE) {
-            pickerDrawer.setVisibility(GONE);
+            pickerScroll.setVisibility(GONE);
             return;
         }
         Context ctx = getContext();
-        pickerDrawer.setVisibility(VISIBLE);
+        pickerScroll.setVisibility(VISIBLE);
         if (pickerMode == PickerMode.HOST) {
             pickerDrawer.addView(text(ctx, "选择目标电脑", 12, MUTED, true));
             for (RelayStore.HostProfile host : savedHosts) {
@@ -403,7 +417,7 @@ final class OverlayPanelView extends LinearLayout {
                 Button item = drawerRow(ctx, (selected ? "✓ " : "") + host.label + " (" + host.maskedToken() + ")", selected);
                 item.setOnClickListener(v -> {
                     pickerMode = PickerMode.NONE;
-                    pickerDrawer.setVisibility(GONE);
+                    pickerScroll.setVisibility(GONE);
                     actions.onSelectHost(host.id);
                 });
                 pickerDrawer.addView(item, topMargin(ctx, 4));
@@ -411,12 +425,12 @@ final class OverlayPanelView extends LinearLayout {
             Button manage = drawerRow(ctx, "+ 新增或编辑电脑配置（打开主界面）", false);
             manage.setOnClickListener(v -> {
                 pickerMode = PickerMode.NONE;
-                pickerDrawer.setVisibility(GONE);
+                pickerScroll.setVisibility(GONE);
                 actions.onOpenMainApp(true);
             });
             pickerDrawer.addView(manage, topMargin(ctx, 4));
         } else if (pickerMode == PickerMode.BACKEND) {
-            pickerDrawer.addView(text(ctx, "为当前角色选择执行引擎（Codex / Antigravity / Claude 等）", 12, MUTED, true));
+            pickerDrawer.addView(text(ctx, "为当前角色选择执行引擎（Codex / DeepSeek / Claude 等）", 12, MUTED, true));
             if (handshake == null || !handshake.daemonOnline) {
                 pickerDrawer.addView(text(ctx, "电脑端本地 MCP 服务未在线，请先启动后点刷新。", 13, AMBER_TEXT, false), topMargin(ctx, 4));
                 return;
@@ -432,27 +446,62 @@ final class OverlayPanelView extends LinearLayout {
                 item.setAlpha(usable ? 1f : 0.45f);
                 item.setOnClickListener(v -> {
                     pickerMode = PickerMode.NONE;
-                    pickerDrawer.setVisibility(GONE);
+                    pickerScroll.setVisibility(GONE);
                     actions.onSelectBackend(b.id);
                 });
                 pickerDrawer.addView(item, topMargin(ctx, 4));
             }
         } else if (pickerMode == PickerMode.WORKSPACE) {
-            pickerDrawer.addView(text(ctx, "选择电脑白名单工作区", 12, MUTED, true));
+            int count = handshake != null ? handshake.workspaces.size() : 0;
+            pickerDrawer.addView(text(ctx, "选择电脑 MCP 授权工作区（共 " + count + " 个）", 12, MUTED, true));
             if (handshake == null || handshake.workspaces.isEmpty()) {
-                pickerDrawer.addView(text(ctx, "当前电脑未登记工作区白名单（请用 mobile-relay init --workspace 添加）。", 13, AMBER_TEXT, false), topMargin(ctx, 4));
+                pickerDrawer.addView(text(ctx, "暂未发现工作区，请确认电脑已配对且本地 MCP 服务在线后点「刷新」。", 13, AMBER_TEXT, false), topMargin(ctx, 4));
                 return;
             }
             for (RelayClient.WorkspaceItem w : handshake.workspaces) {
                 boolean selected = w.id.equals(currentWorkspaceId);
-                String label = (selected ? "✓ " : "") + w.name + " [" + w.id + "]" + (w.exists ? "" : " (目录缺失)");
+                String src = w.sourceLabel();
+                String label = (selected ? "✓ " : "") + w.name
+                        + (src.isEmpty() ? "" : (" · " + src))
+                        + (w.exists ? "" : " (目录缺失)");
                 Button item = drawerRow(ctx, label, selected);
                 item.setEnabled(w.exists);
                 item.setAlpha(w.exists ? 1f : 0.45f);
                 item.setOnClickListener(v -> {
                     pickerMode = PickerMode.NONE;
-                    pickerDrawer.setVisibility(GONE);
+                    pickerScroll.setVisibility(GONE);
                     actions.onSelectWorkspace(w.id);
+                });
+                pickerDrawer.addView(item, topMargin(ctx, 4));
+            }
+        } else if (pickerMode == PickerMode.SESSION) {
+            pickerDrawer.addView(text(ctx, "切换或继续电脑端已有会话（MCP + 原生线程）", 12, MUTED, true));
+            Button createBtn = drawerRow(ctx, "+ 开启新会话", false);
+            createBtn.setOnClickListener(v -> {
+                pickerMode = PickerMode.NONE;
+                pickerScroll.setVisibility(GONE);
+                actions.onNewSession();
+            });
+            pickerDrawer.addView(createBtn, topMargin(ctx, 4));
+            if (remoteSessions.isEmpty()) {
+                pickerDrawer.addView(text(ctx, "暂无历史会话，直接发消息将自动创建。", 12, MUTED, false), topMargin(ctx, 4));
+                return;
+            }
+            String activeSid = snapshot != null ? snapshot.id : "";
+            for (RelayClient.SessionSummary s : remoteSessions) {
+                boolean selected = !activeSid.isEmpty() && activeSid.equals(s.id);
+                String tag = s.isNative() ? "[原生] " : "[MCP] ";
+                String titleText = (s.title == null || s.title.isEmpty()) ? s.workspaceName : s.title;
+                if (titleText.length() > 36) titleText = titleText.substring(0, 35) + "…";
+                String meta = RelayStore.backendDisplayName(s.backend)
+                        + (s.workspaceName.isEmpty() ? "" : " · " + s.workspaceName);
+                Button item = drawerRow(ctx, (selected ? "✓ " : "") + tag + titleText + "\n" + meta, selected);
+                item.setSingleLine(false);
+                item.setMaxLines(2);
+                item.setOnClickListener(v -> {
+                    pickerMode = PickerMode.NONE;
+                    pickerScroll.setVisibility(GONE);
+                    actions.onSelectSession(s);
                 });
                 pickerDrawer.addView(item, topMargin(ctx, 4));
             }

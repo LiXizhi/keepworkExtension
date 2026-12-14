@@ -56,24 +56,36 @@ final class VoiceSessionController {
     private boolean ttsReady;
     private String pendingTtsText;
     private boolean receiversRegistered;
+    private Object modeChangedListener; // AudioManager.OnModeChangedListener on API 31+
 
     private State state = State.IDLE;
     private boolean continuousMode = true;
     private boolean pausedForAutoSend;
+    private boolean preferOnDevice;
     private int consecutiveSilence;
+    private int transientRetryCount;
     private int generation;
+    private String latestPartial = "";
     private boolean destroyed;
 
     private final Runnable restartTask = this::beginRecognitionCycle;
 
+    // AudioFocus is requested ONLY for local TTS playback, never during SpeechRecognizer capture.
+    // External RecognitionService processes (e.g. GoogleTTSRecognitionService) request their own
+    // transient focus when opening the microphone; holding EXCLUSIVE focus ourselves causes an
+    // immediate self-inflicted AUDIOFOCUS_LOSS_TRANSIENT loop.
     private final AudioManager.OnAudioFocusChangeListener focusListener = focusChange -> {
-        if (destroyed) return;
+        if (destroyed || state != State.SPEAKING) return;
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS
-                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            main.post(() -> pauseByInterruption("检测到通话或其他音频占用，已暂停收音（需手动点击恢复）"));
+                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            main.post(() -> {
+                if (state == State.SPEAKING) {
+                    stopTtsInternal();
+                    abandonAudioFocus();
+                    transition(State.IDLE, "语音播报已被其他音频打断");
+                }
+            });
         }
-        // AUDIOFOCUS_GAIN intentionally does NOT auto-resume capture without user action.
     };
 
     private final BroadcastReceiver systemReceiver = new BroadcastReceiver() {
@@ -132,16 +144,27 @@ final class VoiceSessionController {
             return false;
         }
         stopTtsInternal();
-        pausedForAutoSend = false;
-        consecutiveSilence = 0;
-        generation++;
-        if (!requestAudioFocus()) {
-            transition(State.PAUSED, "无法获取音频焦点，请稍后重试");
+        abandonAudioFocus();
+        if (isInCallAudioMode()) {
+            transition(State.PAUSED, "当前正在通话中，挂断后轻点「继续说话」");
             return false;
         }
+        pausedForAutoSend = false;
+        consecutiveSilence = 0;
+        transientRetryCount = 0;
+        latestPartial = "";
+        generation++;
         transition(State.LISTENING, continuousMode ? "连续收音中… 说完一句自动衔接下一句" : "正在聆听…");
         beginRecognitionCycle();
         return true;
+    }
+
+    private boolean isInCallAudioMode() {
+        if (audioManager == null) return false;
+        int mode = audioManager.getMode();
+        return mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_IN_COMMUNICATION
+                || mode == AudioManager.MODE_RINGTONE;
     }
 
     /** Stops listening from an explicit user stop action. */
@@ -182,9 +205,12 @@ final class VoiceSessionController {
         generation++;
         main.removeCallbacks(restartTask);
         teardownRecognizer();
+        stopTtsInternal();
+        abandonAudioFocus();
         listener.onPartialTranscript("");
         listener.onLevelChanged(0f);
         transition(State.SPEAKING, "正在播报回复…（轻点「开始说话」可随时打断）");
+        requestAudioFocus();
         ensureTtsAndSpeak(clean);
     }
 
@@ -230,14 +256,18 @@ final class VoiceSessionController {
 
     private void beginRecognitionCycle() {
         if (destroyed || state != State.LISTENING || pausedForAutoSend) return;
+        if (isInCallAudioMode()) {
+            pauseByInterruption("检测到通话进行中，已暂停收音（挂断后轻点恢复）");
+            return;
+        }
         main.removeCallbacks(restartTask);
         teardownRecognizer();
+        latestPartial = "";
 
         final int cycleGen = generation;
         try {
             recognizer = createRecognizer();
             if (recognizer == null) {
-                abandonAudioFocus();
                 transition(State.UNAVAILABLE, "当前设备未提供可用的系统语音识别器");
                 return;
             }
@@ -245,8 +275,11 @@ final class VoiceSessionController {
                 @Override
                 public void onReadyForSpeech(Bundle params) {
                     if (destroyed || cycleGen != generation || state != State.LISTENING) return;
+                    transientRetryCount = 0;
                     listener.onStateChanged(State.LISTENING,
-                            continuousMode ? "连续收音中… 请直接说话" : "请说话…");
+                            preferOnDevice
+                                    ? "本机离线连续收音中… 请直接说话"
+                                    : (continuousMode ? "连续收音中… 请直接说话" : "请说话…"));
                 }
 
                 @Override public void onBeginningOfSpeech() {}
@@ -270,26 +303,32 @@ final class VoiceSessionController {
                 public void onPartialResults(Bundle partialResults) {
                     if (destroyed || cycleGen != generation || state != State.LISTENING) return;
                     String text = bestResult(partialResults);
-                    if (!text.isEmpty()) listener.onPartialTranscript(text);
+                    if (!text.isEmpty()) {
+                        latestPartial = text;
+                        listener.onPartialTranscript(text);
+                    }
                 }
 
                 @Override
                 public void onResults(Bundle results) {
                     if (destroyed || cycleGen != generation || state != State.LISTENING) return;
                     teardownRecognizer();
+                    String fallbackPartial = latestPartial;
+                    latestPartial = "";
                     listener.onPartialTranscript("");
                     listener.onLevelChanged(0f);
 
                     String text = bestResult(results);
+                    if (text.isEmpty()) text = fallbackPartial;
                     if (!text.isEmpty()) {
                         consecutiveSilence = 0;
+                        transientRetryCount = 0;
                         listener.onFinalUtterance(text);
                     }
                     if (state != State.LISTENING || pausedForAutoSend) return;
                     if (continuousMode) {
                         scheduleRestart(CONTINUOUS_RESTART_DELAY_MS);
                     } else {
-                        abandonAudioFocus();
                         transition(State.IDLE, "识别完成，可继续说话或发送");
                     }
                 }
@@ -298,8 +337,47 @@ final class VoiceSessionController {
                 public void onError(int error) {
                     if (destroyed || cycleGen != generation || state != State.LISTENING) return;
                     teardownRecognizer();
+                    String rescued = latestPartial;
+                    latestPartial = "";
                     listener.onPartialTranscript("");
                     listener.onLevelChanged(0f);
+
+                    // Never silently discard already-recognized partial speech on end/timeout/error.
+                    if (!rescued.isEmpty()) {
+                        consecutiveSilence = 0;
+                        transientRetryCount = 0;
+                        listener.onFinalUtterance(rescued);
+                        if (state != State.LISTENING || pausedForAutoSend) return;
+                        if (continuousMode) {
+                            scheduleRestart(CONTINUOUS_RESTART_DELAY_MS);
+                        } else {
+                            transition(State.IDLE, "识别完成，可继续说话或发送");
+                        }
+                        return;
+                    }
+
+                    // Network/server failure -> automatically fall back to on-device recognizer if available (Android 13+).
+                    boolean isNetworkErr = error == SpeechRecognizer.ERROR_NETWORK
+                            || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                            || error == SpeechRecognizer.ERROR_SERVER
+                            || error == 11 /* ERROR_SERVER_DISCONNECTED */;
+                    if (isNetworkErr && !preferOnDevice && Build.VERSION.SDK_INT >= 33
+                            && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)) {
+                        preferOnDevice = true;
+                        transientRetryCount = 0;
+                        listener.onStateChanged(State.LISTENING, "云端识别超时，已自动切换本机离线识别…");
+                        scheduleRestart(250L);
+                        return;
+                    }
+
+                    // Transient recognizer busy / HAL audio reset -> retry cleanly once before pausing.
+                    if ((error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_AUDIO)
+                            && !isInCallAudioMode() && transientRetryCount < 1) {
+                        transientRetryCount++;
+                        listener.onStateChanged(State.LISTENING, "正在重新连接麦克风…");
+                        scheduleRestart(650L);
+                        return;
+                    }
 
                     if (error == SpeechRecognizer.ERROR_NO_MATCH
                             || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
@@ -310,11 +388,9 @@ final class VoiceSessionController {
                             scheduleRestart(SILENCE_RETRY_DELAY_MS);
                             return;
                         }
-                        abandonAudioFocus();
                         transition(State.PAUSED, "连续静默已暂停收音，轻点「开始说话」继续");
                         return;
                     }
-                    abandonAudioFocus();
                     transition(State.PAUSED, errorMessage(error));
                 }
 
@@ -327,21 +403,27 @@ final class VoiceSessionController {
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, Locale.CHINA.toLanguageTag());
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L);
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1300L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L);
+            if (preferOnDevice) {
+                intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+            }
             recognizer.startListening(intent);
         } catch (RuntimeException e) {
             teardownRecognizer();
-            abandonAudioFocus();
             transition(State.PAUSED, "语音识别启动失败，请改用文字或重试");
         }
     }
 
     private SpeechRecognizer createRecognizer() {
+        if (preferOnDevice && Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)) {
+            return SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext);
+        }
         if (SpeechRecognizer.isRecognitionAvailable(appContext)) {
             return SpeechRecognizer.createSpeechRecognizer(appContext);
         }
         if (Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)) {
+            preferOnDevice = true;
             return SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext);
         }
         return null;
@@ -405,6 +487,7 @@ final class VoiceSessionController {
                         @Override public void onStart(String utteranceId) {}
                         @Override public void onDone(String utteranceId) {
                             main.post(() -> {
+                                abandonAudioFocus();
                                 if (!destroyed && state == State.SPEAKING) {
                                     transition(State.IDLE, "播报完成，轻点「开始说话」继续对话");
                                 }
@@ -412,6 +495,7 @@ final class VoiceSessionController {
                         }
                         @Override public void onError(String utteranceId) {
                             main.post(() -> {
+                                abandonAudioFocus();
                                 if (!destroyed && state == State.SPEAKING) {
                                     transition(State.IDLE, "语音播报中断");
                                 }
@@ -452,6 +536,20 @@ final class VoiceSessionController {
         } else {
             appContext.registerReceiver(systemReceiver, filter);
         }
+        if (Build.VERSION.SDK_INT >= 31 && audioManager != null && modeChangedListener == null) {
+            AudioManager.OnModeChangedListener ml = mode -> {
+                if (!destroyed && (mode == AudioManager.MODE_IN_CALL
+                        || mode == AudioManager.MODE_IN_COMMUNICATION
+                        || mode == AudioManager.MODE_RINGTONE)) {
+                    main.post(() -> pauseByInterruption("检测到通话进行中，已暂停收音（挂断后需手动恢复）"));
+                }
+            };
+            try {
+                audioManager.addOnModeChangedListener(appContext.getMainExecutor(), ml);
+                modeChangedListener = ml;
+            } catch (RuntimeException ignored) {
+            }
+        }
         receiversRegistered = true;
     }
 
@@ -460,6 +558,13 @@ final class VoiceSessionController {
         try {
             appContext.unregisterReceiver(systemReceiver);
         } catch (IllegalArgumentException ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= 31 && audioManager != null && modeChangedListener instanceof AudioManager.OnModeChangedListener) {
+            try {
+                audioManager.removeOnModeChangedListener((AudioManager.OnModeChangedListener) modeChangedListener);
+            } catch (RuntimeException ignored) {
+            }
+            modeChangedListener = null;
         }
         receiversRegistered = false;
     }

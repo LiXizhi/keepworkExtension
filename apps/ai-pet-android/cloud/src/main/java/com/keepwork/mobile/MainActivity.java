@@ -60,6 +60,8 @@ public final class MainActivity extends Activity {
             if (state != null && state.getBoolean("changingRole")) openPicker();
             if (getIntent() != null && getIntent().getBooleanExtra("openRemoteSettings", false)) {
                 root.post(standby::remoteSettings);
+            } else if (state == null && !standby.hasPairedHost()) {
+                root.post(standby::remoteSettings);
             }
         } else openPicker();
     }
@@ -109,6 +111,9 @@ public final class MainActivity extends Activity {
                 buildShell();
                 selectPage(WORK);
                 rearmStandby();
+                if (!standby.hasPairedHost()) {
+                    root.post(standby::remoteSettings);
+                }
             } else if (changed && gallery != null) {
                 gallery.evaluateJavascript("window.selectCompanion && window.selectCompanion(" + JSONObject.quote(id) + ")", null);
             }

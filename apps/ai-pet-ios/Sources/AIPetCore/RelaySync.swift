@@ -153,10 +153,16 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
     public let voiceTurns: Bool
     public let lanPairing: Bool
     public let lanInteractivePair: Bool
+    public let petAssets: Bool
+    public let autoWorkspaces: Bool
+    public let sessionCatalog: Bool
+    public let ainiang200: Bool
 
     public init(approvals: Bool = false, interrupt: Bool = false, streaming: Bool = false,
                 imageTurns: Bool = false, liveSummary: Bool = false, voiceTurns: Bool = false,
-                lanPairing: Bool = false, lanInteractivePair: Bool = false) {
+                lanPairing: Bool = false, lanInteractivePair: Bool = false,
+                petAssets: Bool = false, autoWorkspaces: Bool = false,
+                sessionCatalog: Bool = false, ainiang200: Bool = false) {
         self.approvals = approvals
         self.interrupt = interrupt
         self.streaming = streaming
@@ -165,10 +171,15 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
         self.voiceTurns = voiceTurns
         self.lanPairing = lanPairing
         self.lanInteractivePair = lanInteractivePair
+        self.petAssets = petAssets
+        self.autoWorkspaces = autoWorkspaces
+        self.sessionCatalog = sessionCatalog
+        self.ainiang200 = ainiang200
     }
 
     private enum CodingKeys: String, CodingKey {
-        case approvals, interrupt, streaming, imageTurns, liveSummary, voiceTurns, lanPairing, lanInteractivePair
+        case approvals, interrupt, streaming, imageTurns, liveSummary, voiceTurns
+        case lanPairing, lanInteractivePair, petAssets, autoWorkspaces, sessionCatalog, ainiang200
     }
 
     public init(from decoder: Decoder) throws {
@@ -181,6 +192,10 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
         voiceTurns = try c.decodeIfPresent(Bool.self, forKey: .voiceTurns) ?? false
         lanPairing = try c.decodeIfPresent(Bool.self, forKey: .lanPairing) ?? false
         lanInteractivePair = try c.decodeIfPresent(Bool.self, forKey: .lanInteractivePair) ?? false
+        petAssets = try c.decodeIfPresent(Bool.self, forKey: .petAssets) ?? false
+        autoWorkspaces = try c.decodeIfPresent(Bool.self, forKey: .autoWorkspaces) ?? false
+        sessionCatalog = try c.decodeIfPresent(Bool.self, forKey: .sessionCatalog) ?? false
+        ainiang200 = try c.decodeIfPresent(Bool.self, forKey: .ainiang200) ?? false
     }
 }
 
@@ -188,11 +203,102 @@ public struct RelayWorkspace: Identifiable, Equatable, Sendable, Decodable {
     public let id: String
     public let name: String
     public let exists: Bool
+    public let source: String
 
-    public init(id: String, name: String, exists: Bool) {
+    public var sourceLabel: String {
+        switch source {
+        case "static": return "白名单"
+        case "mcp-active": return "MCP活跃"
+        case "mcp-default": return "MCP默认"
+        case "codex-trusted": return "Codex"
+        case "codex-session": return "Codex会话"
+        case "desktop-grant": return "桌面授权"
+        case "claude-project": return "Claude"
+        case "dsh-session": return "DeepSeek"
+        default: return ""
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, exists, source }
+
+    public init(id: String, name: String, exists: Bool, source: String = "") {
         self.id = id
         self.name = name
         self.exists = exists
+        self.source = source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        exists = try c.decodeIfPresent(Bool.self, forKey: .exists) ?? true
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+    }
+}
+
+public struct RelaySessionSummary: Identifiable, Equatable, Sendable, Decodable {
+    public let id: String
+    public let nativeThreadId: String
+    public let conversationId: String
+    public let roleId: String
+    public let backend: String
+    public let workspaceId: String
+    public let workspaceName: String
+    public let title: String
+    public let status: String
+    public let updatedAt: Int64
+    public let source: String
+    public let workSummary: String
+
+    public var isNative: Bool {
+        source == "native" || id.hasPrefix("native:")
+    }
+
+    public var displayTitle: String {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty { return clean }
+        if !workspaceName.isEmpty { return workspaceName }
+        return FeiyuRole.backendDisplayName(backend)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, nativeThreadId, conversationId, roleId, backend
+        case workspaceId, workspaceName, title, status, updatedAt, source, workSummary
+    }
+
+    public init(id: String, nativeThreadId: String = "", conversationId: String = "",
+                roleId: String = "gpt", backend: String = "codex", workspaceId: String = "",
+                workspaceName: String = "", title: String = "", status: String = "idle",
+                updatedAt: Int64 = 0, source: String = "mcp", workSummary: String = "") {
+        self.id = id
+        self.nativeThreadId = nativeThreadId
+        self.conversationId = conversationId
+        self.roleId = roleId
+        self.backend = backend
+        self.workspaceId = workspaceId
+        self.workspaceName = workspaceName
+        self.title = title
+        self.status = status
+        self.updatedAt = updatedAt
+        self.source = source
+        self.workSummary = workSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        nativeThreadId = try c.decodeIfPresent(String.self, forKey: .nativeThreadId) ?? ""
+        conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId) ?? ""
+        roleId = try c.decodeIfPresent(String.self, forKey: .roleId) ?? "gpt"
+        backend = try c.decodeIfPresent(String.self, forKey: .backend) ?? "codex"
+        workspaceId = try c.decodeIfPresent(String.self, forKey: .workspaceId) ?? ""
+        workspaceName = try c.decodeIfPresent(String.self, forKey: .workspaceName) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "idle"
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "mcp"
+        workSummary = try c.decodeIfPresent(String.self, forKey: .workSummary) ?? ""
     }
 }
 
@@ -825,4 +931,276 @@ public struct ContinuousVoicePolicy: Equatable, Sendable {
 
     /// Deliberate no-op: OS recovery or returning to foreground never auto-starts microphone capture.
     public mutating func handleRecoverySignal() {}
+}
+
+// MARK: - AINiangAssets 200-WebP dsh-pet Contextual Rotation Models
+
+public struct PetDshCategory: Equatable, Sendable, Decodable {
+    public let id: String
+    public let weight: Int
+    public let actions: [String]
+
+    private enum CodingKeys: String, CodingKey { case id, weight, actions }
+
+    public init(id: String, weight: Int, actions: [String]) {
+        self.id = id
+        self.weight = max(1, weight)
+        self.actions = actions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        weight = max(1, try c.decodeIfPresent(Int.self, forKey: .weight) ?? 1)
+        actions = try c.decodeIfPresent([String].self, forKey: .actions) ?? []
+    }
+}
+
+public struct PetDshRotationPool: Equatable, Sendable {
+    public let allActions: [String]
+    public let actionLabels: [String: String]
+    public let idle: [String]
+    public let clicks: [String]
+    public let drag: [String]
+    public let categories: [PetDshCategory]
+    public let workStatus: [String: [String]]
+    public let whisper: [String]
+    public let listening: [String]
+    public let keywordPools: [String: [String]]
+    public let ainiangActionCount: Int
+
+    public init(allActions: [String] = [], actionLabels: [String: String] = [:],
+                idle: [String] = [], clicks: [String] = [], drag: [String] = [],
+                categories: [PetDshCategory] = [], workStatus: [String: [String]] = [:],
+                whisper: [String] = [], listening: [String] = [],
+                keywordPools: [String: [String]] = [:], ainiangActionCount: Int = 0) {
+        self.allActions = allActions
+        self.actionLabels = actionLabels
+        self.idle = idle
+        self.clicks = clicks
+        self.drag = drag
+        self.categories = categories
+        self.workStatus = workStatus
+        self.whisper = whisper
+        self.listening = listening
+        self.keywordPools = keywordPools
+        self.ainiangActionCount = ainiangActionCount
+    }
+
+    public var isEmpty: Bool {
+        allActions.isEmpty && idle.isEmpty && clicks.isEmpty
+    }
+
+    public func labelFor(_ slug: String) -> String {
+        if let label = actionLabels[slug], !label.isEmpty { return label }
+        return slug
+    }
+
+    public func pickAmbient(excluding: String? = nil) -> String {
+        var rng = SystemRandomNumberGenerator()
+        return pickAmbient(excluding: excluding, using: &rng)
+    }
+
+    public func pickAmbient<G: RandomNumberGenerator>(excluding: String? = nil, using rng: inout G) -> String {
+        if !idle.isEmpty && (categories.isEmpty || Double.random(in: 0..<1, using: &rng) < 0.30) {
+            return pickFrom(idle, excluding: excluding, using: &rng)
+        }
+        let nonEmpty = categories.filter { !$0.actions.isEmpty }
+        if !nonEmpty.isEmpty {
+            let totalWeight = nonEmpty.reduce(0) { $0 + max(1, $1.weight) }
+            var roll = Int.random(in: 0..<max(1, totalWeight), using: &rng)
+            for cat in nonEmpty {
+                roll -= max(1, cat.weight)
+                if roll < 0 {
+                    return pickFrom(cat.actions, excluding: excluding, using: &rng)
+                }
+            }
+        }
+        return pickFrom(allActions, excluding: excluding, using: &rng)
+    }
+
+    public func pickClick(excluding: String? = nil) -> String {
+        var rng = SystemRandomNumberGenerator()
+        return pickClick(excluding: excluding, using: &rng)
+    }
+
+    public func pickClick<G: RandomNumberGenerator>(excluding: String? = nil, using rng: inout G) -> String {
+        let pool = clicks.isEmpty ? allActions : clicks
+        return pickFrom(pool, excluding: excluding, using: &rng)
+    }
+
+    public func pickDialogue(text: String, isListening: Bool, excluding: String? = nil) -> String {
+        var rng = SystemRandomNumberGenerator()
+        return pickDialogue(text: text, isListening: isListening, excluding: excluding, using: &rng)
+    }
+
+    public func pickDialogue<G: RandomNumberGenerator>(text: String, isListening: Bool, excluding: String? = nil, using rng: inout G) -> String {
+        let kw = matchKeywordPool(text)
+        if !kw.isEmpty && Double.random(in: 0..<1, using: &rng) < 0.72 {
+            return pickFrom(kw, excluding: excluding, using: &rng)
+        }
+        let base = isListening ? listening : whisper
+        return pickFrom(base.isEmpty ? allActions : base, excluding: excluding, using: &rng)
+    }
+
+    public func pickWorkStatus(slot: String, contextText: String, excluding: String? = nil) -> String {
+        var rng = SystemRandomNumberGenerator()
+        return pickWorkStatus(slot: slot, contextText: contextText, excluding: excluding, using: &rng)
+    }
+
+    public func pickWorkStatus<G: RandomNumberGenerator>(slot: String, contextText: String, excluding: String? = nil, using rng: inout G) -> String {
+        let kw = matchKeywordPool(contextText)
+        if !kw.isEmpty && (slot == "working" || slot == "thinking") && Double.random(in: 0..<1, using: &rng) < 0.65 {
+            return pickFrom(kw, excluding: excluding, using: &rng)
+        }
+        if let slotPool = workStatus[slot], !slotPool.isEmpty {
+            return pickFrom(slotPool, excluding: excluding, using: &rng)
+        }
+        return pickFrom(kw.isEmpty ? allActions : kw, excluding: excluding, using: &rng)
+    }
+
+    public func matchKeywordPool(_ raw: String) -> [String] {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !keywordPools.isEmpty else { return [] }
+        let s = clean.lowercased()
+        let key: String?
+        if Self.containsAny(s, ["谢谢", "感谢", "辛苦", "太棒", "赞", "thanks", "thank"]) { key = "thanks" }
+        else if Self.containsAny(s, ["抱歉", "对不起", "错了", "sorry", "fail", "error", "报错", "异常"]) { key = "sorry" }
+        else if Self.containsAny(s, ["完成", "成功", "搞定", "庆祝", "passed", "success", "done", "生日"]) { key = "celebrate" }
+        else if Self.containsAny(s, ["你好", "哈喽", "早安", "晚安", "hello", "hi", "hey"]) { key = "greet" }
+        else if Self.containsAny(s, ["调试", "debug", "bug", "排查", "修复", "fix", "crash", "堆栈"]) { key = "debugging" }
+        else if Self.containsAny(s, ["测试", "test", "单测", "校验", "verify", "lint", "check"]) { key = "testing" }
+        else if Self.containsAny(s, ["搜索", "查", "检索", "分析", "读", "research", "grep", "read", "search"]) { key = "research" }
+        else if Self.containsAny(s, ["写", "文档", "总结", "翻译", "文案", "write", "doc", "readme", "markdown"]) { key = "writing" }
+        else if Self.containsAny(s, ["设计", "画", "ui", "样式", "图标", "配色", "css", "design", "icon", "svg"]) { key = "design" }
+        else if Self.containsAny(s, ["数学", "算", "统计", "表格", "数据", "sql", "math", "chart", "excel"]) { key = "math" }
+        else if Self.containsAny(s, ["音乐", "歌", "音频", "视频", "舞", "music", "audio", "video", "dance"]) { key = "music" }
+        else if Self.containsAny(s, ["吃", "饭", "茶", "咖啡", "点心", "food", "coffee", "tea", "eat"]) { key = "food" }
+        else if Self.containsAny(s, ["运动", "健身", "跑", "拉伸", "跳", "exercise", "run", "stretch"]) { key = "exercise" }
+        else if Self.containsAny(s, ["代码", "编程", "开发", "实现", "重构", "构建", "部署", "git", "code", "build", "compile"]) { key = "coding" }
+        else { key = nil }
+        guard let key else { return [] }
+        return keywordPools[key] ?? []
+    }
+
+    private static func containsAny(_ haystack: String, _ needles: [String]) -> Bool {
+        needles.contains { haystack.contains($0) }
+    }
+
+    private func pickFrom<G: RandomNumberGenerator>(_ pool: [String], excluding: String?, using rng: inout G) -> String {
+        guard !pool.isEmpty else { return "" }
+        if pool.count == 1 { return pool[0] }
+        let start = Int.random(in: 0..<pool.count, using: &rng)
+        for offset in 0..<pool.count {
+            let candidate = pool[(start + offset) % pool.count]
+            if excluding == nil || candidate != excluding {
+                return candidate
+            }
+        }
+        return pool[start]
+    }
+}
+
+public struct PetManifestScene: Equatable, Sendable, Decodable {
+    public let relayPath: String
+    public let sha256: String
+    public let tier: String
+
+    private enum CodingKeys: String, CodingKey { case relayPath, sha256, tier }
+
+    public init(relayPath: String = "", sha256: String = "", tier: String = "") {
+        self.relayPath = relayPath
+        self.sha256 = sha256
+        self.tier = tier
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        relayPath = try c.decodeIfPresent(String.self, forKey: .relayPath) ?? ""
+        sha256 = try c.decodeIfPresent(String.self, forKey: .sha256) ?? ""
+        tier = try c.decodeIfPresent(String.self, forKey: .tier) ?? ""
+    }
+}
+
+public struct PetManifestV2: Equatable, Sendable, Decodable {
+    public let schemaVersion: Int
+    public let version: String
+    public let roles: [String: PetDshRotationPool]
+    public let scenes: [String: PetManifestScene]
+
+    private struct RawEvents: Decodable {
+        let workStatus: [String: [String]]?
+        let whisper: [String]?
+        let listening: [String]?
+    }
+
+    private struct RawDshConfig: Decodable {
+        let idle: [String]?
+        let clicks: [String]?
+        let drag: [String]?
+        let categories: [PetDshCategory]?
+        let events: RawEvents?
+        let keywordPools: [String: [String]]?
+    }
+
+    private struct RawRole: Decodable {
+        let ainiangActionCount: Int?
+        let hotActions: [String]?
+        let allActions: [String]?
+        let actionLabels: [String: String]?
+        let dshConfig: RawDshConfig?
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, version, roles, scenes
+    }
+
+    public init(schemaVersion: Int = 2, version: String = "",
+                roles: [String: PetDshRotationPool] = [:],
+                scenes: [String: PetManifestScene] = [:]) {
+        self.schemaVersion = schemaVersion
+        self.version = version
+        self.roles = roles
+        self.scenes = scenes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 2
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        scenes = try c.decodeIfPresent([String: PetManifestScene].self, forKey: .scenes) ?? [:]
+        let rawRoles = try c.decodeIfPresent([String: RawRole].self, forKey: .roles) ?? [:]
+        var parsed: [String: PetDshRotationPool] = [:]
+        for (roleID, raw) in rawRoles {
+            let all = (raw.allActions?.isEmpty == false ? raw.allActions : raw.hotActions) ?? []
+            let dsh = raw.dshConfig
+            parsed[roleID] = PetDshRotationPool(
+                allActions: all,
+                actionLabels: raw.actionLabels ?? [:],
+                idle: dsh?.idle ?? [],
+                clicks: dsh?.clicks ?? [],
+                drag: dsh?.drag ?? [],
+                categories: dsh?.categories ?? [],
+                workStatus: dsh?.events?.workStatus ?? [:],
+                whisper: dsh?.events?.whisper ?? [],
+                listening: dsh?.events?.listening ?? [],
+                keywordPools: dsh?.keywordPools ?? [:],
+                ainiangActionCount: raw.ainiangActionCount ?? 0
+            )
+        }
+        roles = parsed
+    }
+
+    public func pool(for roleID: String) -> PetDshRotationPool {
+        roles[roleID] ?? roles["gpt"] ?? PetDshRotationPool()
+    }
+
+    public func relayPath(role: String, action: String) -> String {
+        if let scene = scenes["\(role)/\(action)"], !scene.relayPath.isEmpty {
+            return scene.relayPath
+        }
+        let encRole = role.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? role
+        let encAction = action.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? action
+        return "/v1/pet-assets/scene/\(encRole)/\(encAction)"
+    }
 }

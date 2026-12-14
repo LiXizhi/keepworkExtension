@@ -128,6 +128,7 @@ public final class PetOverlayService extends Service {
     private String statusMessage = "";
     private String lastNotifiedApprovalId = "";
     private RelayClient.Handshake handshake;
+    private List<RelayClient.SessionSummary> remoteSessions = java.util.Collections.emptyList();
     private RelayClient.SessionSnapshot snapshot;
     private RelayClient.StreamHandle streamHandle;
 
@@ -225,6 +226,27 @@ public final class PetOverlayService extends Service {
     static void refreshConfig(Context context) {
         if (!running) return;
         context.startService(new Intent(context, PetOverlayService.class).setAction(ACTION_REFRESH));
+    }
+
+    static void expand(Context context) {
+        if (!running) return;
+        context.startService(new Intent(context, PetOverlayService.class).setAction(ACTION_EXPAND));
+    }
+
+    static void setVoiceSheetOpen(boolean open) {
+        PetOverlayService svc = activeInstance;
+        if (svc != null) {
+            svc.main.post(() -> {
+                if (svc.ending || svc.petView == null) return;
+                if (open) {
+                    svc.petView.setVisibility(View.GONE);
+                    svc.petView.setAnimVisible(false);
+                } else if (svc.mode == Mode.COLLAPSED) {
+                    svc.petView.setVisibility(View.VISIBLE);
+                    svc.petView.setAnimVisible(true);
+                }
+            });
+        }
     }
 
     static void addStateListener(StateListener listener) {
@@ -500,6 +522,9 @@ public final class PetOverlayService extends Service {
                 activeWorkspaceId = workspaceId;
                 reconnectActiveSession();
             }
+            @Override public void onSelectSession(RelayClient.SessionSummary summary) {
+                attachRemoteSession(summary);
+            }
             @Override public void onRefreshHandshake() { performHandshake(); }
             @Override public void onSendTask(String textValue) { submitTask(textValue, "text"); }
             @Override public void onOpenVoice() {
@@ -623,13 +648,17 @@ public final class PetOverlayService extends Service {
             if (petView != null) petView.playRandomShowcaseAction();
         });
         java.util.Map<String, String> actionLabels = loadActionLabelsForRole(roleId);
+        PetManifestStore.DshRotationPool dshPool = sceneCache != null
+                ? sceneCache.manifest().dshPoolForRole(roleId)
+                : null;
         List<String> hotActions = sceneCache != null
                 ? sceneCache.manifest().hotActionsForRole(roleId)
                 : java.util.Arrays.asList("coding", "debugging", "research", "writing");
-        int hotLimit = Math.min(hotActions.size(), 6);
+        int hotLimit = Math.min(hotActions.size(), 8);
         for (int i = 0; i < hotLimit; i++) {
             final String slug = hotActions.get(i);
-            String label = actionLabels.containsKey(slug) ? actionLabels.get(slug) : slug;
+            String label = dshPool != null ? dshPool.labelFor(slug) : slug;
+            if (label.equals(slug) && actionLabels.containsKey(slug)) label = actionLabels.get(slug);
             addStripActionChip(actionRow, label, false, () -> {
                 removeRoleStrip();
                 if (petView != null) petView.playShowcaseAction(slug);
@@ -831,6 +860,9 @@ public final class PetOverlayService extends Service {
                         }
                     }
                     reconnectActiveSession();
+                    if (hs.daemonOnline) {
+                        fetchRemoteSessions(host);
+                    }
                 });
             } catch (Exception e) {
                 main.post(() -> {
@@ -1066,17 +1098,75 @@ public final class PetOverlayService extends Service {
         }
     }
 
+    private void fetchRemoteSessions(RelayStore.HostProfile host) {
+        if (host == null) return;
+        net.execute(() -> {
+            try {
+                List<RelayClient.SessionSummary> list = RelayClient.listSessions(host);
+                main.post(() -> {
+                    if (ending) return;
+                    remoteSessions = list;
+                    refreshPanelUi();
+                });
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void attachRemoteSession(RelayClient.SessionSummary summary) {
+        RelayStore.HostProfile host = relayStore.activeHost();
+        if (host == null || summary == null) return;
+        statusMessage = "正在接入会话「" + summary.title + "」…";
+        refreshPanelUi();
+        final String targetRole = roleId;
+        net.execute(() -> {
+            try {
+                RelayClient.SessionSnapshot attached = RelayClient.attachSession(
+                        host,
+                        summary.isNative() ? "" : summary.id,
+                        summary.isNative() ? summary.nativeThreadId : "",
+                        summary.backend,
+                        targetRole);
+                main.post(() -> {
+                    if (ending) return;
+                    if (!attached.backend.isEmpty()) {
+                        activeBackend = attached.backend;
+                        relayStore.setBackendOverride(host.id, targetRole, activeBackend);
+                    }
+                    if (!attached.workspaceId.isEmpty()) {
+                        activeWorkspaceId = attached.workspaceId;
+                        relayStore.setWorkspaceId(host.id, activeWorkspaceId);
+                    }
+                    String convId = attached.conversationId.isEmpty() ? ("attached-" + attached.id) : attached.conversationId;
+                    if (!activeBackend.isEmpty() && !activeWorkspaceId.isEmpty()) {
+                        relayStore.saveSessionBinding(host.id, targetRole, activeBackend, activeWorkspaceId, convId, attached.id);
+                    }
+                    applySnapshot(attached);
+                    attachStream(host, attached.id);
+                    fetchRemoteSessions(host);
+                });
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (ending) return;
+                    statusMessage = "接入会话失败：" + (e.getMessage() == null ? "请刷新后重试" : e.getMessage());
+                    refreshPanelUi();
+                });
+            }
+        });
+    }
+
     private void applySnapshot(RelayClient.SessionSnapshot next) {
         snapshot = next;
         statusMessage = next.error != null && !next.error.isEmpty() ? next.error : next.workSummary;
+        String dialogueHint = extractContextHint(next);
 
         if (petView != null) {
             main.removeCallbacks(clearDoneBadgeTask);
             main.removeCallbacks(returnToIdleTask);
             if (!next.pending.isEmpty()) {
                 petView.setBadge(OverlayPetView.BADGE_APPROVAL, next.pending.size());
-                petView.setPetState(PetState.WAITING_APPROVAL);
                 RelayClient.PendingApproval top = next.pending.get(0);
+                petView.setWorkContext("waiting", top.title + " " + top.detail, false);
                 if (!top.id.equals(lastNotifiedApprovalId)) {
                     lastNotifiedApprovalId = top.id;
                     showApprovalPeek(top);
@@ -1084,24 +1174,42 @@ public final class PetOverlayService extends Service {
                 }
             } else if (next.isActive()) {
                 petView.setBadge(OverlayPetView.BADGE_RUNNING, 0);
-                if (!next.workAction.isEmpty()) petView.playAction(next.workAction);
-                else petView.setPetState(PetState.THINKING);
+                String slot = !next.workAction.isEmpty() ? "working" : "thinking";
+                petView.setWorkContext(slot, next.workAction + " " + dialogueHint, false);
             } else if ("error".equals(next.status) || "failed".equals(next.status) || "uncertain".equals(next.status)) {
                 petView.setBadge(OverlayPetView.BADGE_ERROR, 0);
-                petView.setPetState(PetState.ERROR);
-                main.postDelayed(returnToIdleTask, 5000L);
+                petView.setWorkContext("error", next.error + " " + dialogueHint, true);
+                main.postDelayed(returnToIdleTask, 5500L);
             } else if ("completed".equals(next.status)) {
                 petView.setBadge(OverlayPetView.BADGE_DONE, 0);
-                petView.setPetState(PetState.HAPPY);
-                main.postDelayed(returnToIdleTask, 4500L);
-                main.postDelayed(clearDoneBadgeTask, 6000L);
+                petView.setWorkContext("success", dialogueHint, true);
+                main.postDelayed(returnToIdleTask, 5500L);
+                main.postDelayed(clearDoneBadgeTask, 6500L);
             } else {
                 petView.setBadge(OverlayPetView.BADGE_IDLE, 0);
-                petView.setPetState(PetState.IDLE);
+                petView.setWorkContext("", "", false);
             }
         }
         refreshPanelUi();
         updateOngoingNotification();
+    }
+
+    private static String extractContextHint(RelayClient.SessionSnapshot snap) {
+        if (snap == null) return "";
+        StringBuilder sb = new StringBuilder();
+        if (snap.workSummary != null && !snap.workSummary.isEmpty()) sb.append(snap.workSummary).append(' ');
+        if (snap.messages != null && !snap.messages.isEmpty()) {
+            int start = Math.max(0, snap.messages.size() - 2);
+            for (int i = start; i < snap.messages.size(); i++) {
+                RelayClient.ChatMessage m = snap.messages.get(i);
+                if (m == null) continue;
+                if (m.title != null && !m.title.isEmpty()) sb.append(m.title).append(' ');
+                if (m.text != null && !m.text.isEmpty()) {
+                    sb.append(m.text.length() > 120 ? m.text.substring(0, 120) : m.text).append(' ');
+                }
+            }
+        }
+        return sb.toString().trim();
     }
 
     private void applyVoiceState(boolean listening, boolean speaking) {
@@ -1178,6 +1286,7 @@ public final class PetOverlayService extends Service {
                 handshake,
                 activeBackend,
                 activeWorkspaceId,
+                remoteSessions,
                 snapshot,
                 statusMessage,
                 submitting);

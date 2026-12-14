@@ -182,6 +182,7 @@ public final class VoiceInputActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        PetOverlayService.setVoiceSheetOpen(true);
         if (avatar != null) avatar.setAnimVisible(true);
         PetOverlayService.addStateListener(remoteListener);
     }
@@ -192,6 +193,7 @@ public final class VoiceInputActivity extends Activity {
         PetOverlayService.removeStateListener(remoteListener);
         if (voice != null) voice.pauseForBackground();
         PetOverlayService.setVoiceState(false, false);
+        PetOverlayService.setVoiceSheetOpen(false);
         if (avatar != null) avatar.setAnimVisible(false);
         super.onStop();
     }
@@ -202,6 +204,7 @@ public final class VoiceInputActivity extends Activity {
         if (voice != null) voice.destroy();
         if (avatar != null) avatar.destroy();
         PetOverlayService.setVoiceState(false, false);
+        PetOverlayService.setVoiceSheetOpen(false);
         super.onDestroy();
     }
 

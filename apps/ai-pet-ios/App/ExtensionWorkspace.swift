@@ -54,6 +54,8 @@ struct WorkspaceIssue: LocalizedError {
 struct KeepWorkExtensionHome: View {
     @State private var tab = 0
     @State private var petLink: URL?
+    @State private var showStartupPairing = false
+    @State private var checkedStartupPairing = false
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("standbyMinutes") private var standbyMinutes = 1
     @StateObject private var standby = PetStandby()
@@ -67,7 +69,37 @@ struct KeepWorkExtensionHome: View {
             StandbySettings(minutes: $standbyMinutes).tabItem { Label("设置", systemImage: "gearshape") }.tag(3)
         }
         .background(StandbyWindowProbe(monitor: standby))
-        .onAppear { standby.openChat = { tab = 1 } }
+        .overlay(alignment: .top) {
+            if !relay.toastMessage.isEmpty {
+                Text(relay.toastMessage)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(
+                        (relay.toastIsError ? Color.red.opacity(0.92) : Color.teal.opacity(0.95)),
+                        in: Capsule()
+                    )
+                    .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
+                    .padding(.top, 10)
+                    .padding(.horizontal, 16)
+            }
+        }
+        .sheet(isPresented: $showStartupPairing) {
+            RemoteHostSettingsSheet(relay: relay, onConnected: {
+                tab = 2
+                petLink = PetActivityAttributes.remoteTaskURL
+            })
+        }
+        .onAppear {
+            standby.openChat = { tab = 1 }
+            if !checkedStartupPairing {
+                checkedStartupPairing = true
+                if relay.activeHost == nil {
+                    showStartupPairing = true
+                }
+            }
+        }
         .onChange(of: standbyMinutes, initial: true) { _, value in standby.minutes = value }
         .onChange(of: scenePhase, initial: true) { _, phase in
             standby.active = phase == .active

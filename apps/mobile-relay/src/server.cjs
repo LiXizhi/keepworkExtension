@@ -31,6 +31,10 @@ const {
 const { startMdnsAdvertisement } = require('./mdns.cjs');
 const { createPetAssetStore } = require('./petAssets.cjs');
 const {
+    discoverWorkspaces,
+    findWorkspaceByCanonicalPath,
+} = require('./workspaceDiscovery.cjs');
+const {
     isInteractivePromptSupported,
     sanitizeClientName,
     promptPairingApproval,
@@ -116,6 +120,103 @@ function createRelayServer(config, options = {}) {
     let lanRebinding = false;
     let lanInfo = { enabled: false, host: '', port: 0, url: '', certSha256: '', mdnsActive: false };
     let mdnsHandle = null;
+    let cachedWorkspaces = [];
+    let cachedNativeSessions = [];
+    let cachedNativeUpdatedAt = 0;
+    let nativeRefreshInFlight = null;
+    const NATIVE_CACHE_TTL_MS = 120 * 1000;
+    const workspaceDiscoveryOptions = options.workspaceDiscoveryOptions || {};
+
+    function refreshNativeSessionsBackground() {
+        if (typeof mcp.listNativeSessions !== 'function') return Promise.resolve(cachedNativeSessions);
+        if (nativeRefreshInFlight) return nativeRefreshInFlight;
+        nativeRefreshInFlight = (async () => {
+            try {
+                const nativeRes = await mcp.listNativeSessions('codex', { limit: 30 });
+                const list = Array.isArray(nativeRes && nativeRes.sessions)
+                    ? nativeRes.sessions
+                    : (Array.isArray(nativeRes && nativeRes.threads) ? nativeRes.threads : []);
+                cachedNativeSessions = list;
+                cachedNativeUpdatedAt = Date.now();
+                return list;
+            } catch {
+                return cachedNativeSessions;
+            } finally {
+                nativeRefreshInFlight = null;
+            }
+        })();
+        return nativeRefreshInFlight;
+    }
+
+    async function fetchNativeSessionsBounded(maxWaitMs = 4500) {
+        if (typeof mcp.listNativeSessions !== 'function') return [];
+        if (cachedNativeSessions.length > 0 && (Date.now() - cachedNativeUpdatedAt) < NATIVE_CACHE_TTL_MS) {
+            return cachedNativeSessions;
+        }
+        const pending = refreshNativeSessionsBackground();
+        let timer = null;
+        try {
+            return await Promise.race([
+                pending,
+                new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(cachedNativeSessions), maxWaitMs);
+                    timer.unref();
+                }),
+            ]);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    }
+
+    async function refreshWorkspaces({ health = null, mcpSessions = null, nativeSessions = null, includeNative = false } = {}) {
+        const resolvedHealth = health || await mcp.health().catch(() => ({ online: false }));
+        let managed = Array.isArray(mcpSessions) ? mcpSessions : [];
+        let nativeList = Array.isArray(nativeSessions) ? nativeSessions : cachedNativeSessions;
+        if (resolvedHealth.online) {
+            if (!Array.isArray(mcpSessions)) {
+                try {
+                    const listed = await mcp.listSessions(0);
+                    managed = Array.isArray(listed.sessions) ? listed.sessions : [];
+                } catch {
+                    managed = [];
+                }
+            }
+            if (!Array.isArray(nativeSessions) && typeof mcp.listNativeSessions === 'function') {
+                if (includeNative) {
+                    nativeList = await fetchNativeSessionsBounded(4500);
+                } else if ((Date.now() - cachedNativeUpdatedAt) > NATIVE_CACHE_TTL_MS) {
+                    // Never block /v1/handshake on slow codex app-server thread/list; warm cache asynchronously.
+                    refreshNativeSessionsBackground().then((list) => {
+                        if (Array.isArray(list) && list.length > 0) {
+                            cachedWorkspaces = discoverWorkspaces({
+                                config,
+                                health: resolvedHealth,
+                                mcpSessions: managed,
+                                nativeSessions: list,
+                                options: workspaceDiscoveryOptions,
+                            });
+                        }
+                    }).catch(() => {});
+                }
+            }
+        }
+        cachedWorkspaces = discoverWorkspaces({
+            config,
+            health: resolvedHealth,
+            mcpSessions: managed,
+            nativeSessions: nativeList,
+            options: workspaceDiscoveryOptions,
+        });
+        return { workspaces: cachedWorkspaces, mcpSessions: managed, nativeSessions: nativeList };
+    }
+
+    function resolveWorkspaceDynamic(workspaceId) {
+        const direct = resolveWorkspaceById(config, workspaceId);
+        if (direct) return direct;
+        const id = String(workspaceId || '').trim();
+        if (!id) return null;
+        return cachedWorkspaces.find((w) => w.id === id) || null;
+    }
 
     function normalizedRemoteIp(req) {
         const raw = String(req.socket && req.socket.remoteAddress || '').trim();
@@ -286,8 +387,10 @@ function createRelayServer(config, options = {}) {
     function metaForSession(rawSession) {
         const id = rawSession && rawSession.id ? String(rawSession.id) : '';
         const stored = id && sessionMeta[id] ? sessionMeta[id] : {};
-        const root = Array.isArray(rawSession && rawSession.roots) ? rawSession.roots[0] : null;
-        const matchedWs = root ? findWorkspaceByRoot(config, root) : null;
+        const root = Array.isArray(rawSession && rawSession.roots) ? rawSession.roots[0] : (rawSession && rawSession.cwd ? rawSession.cwd : null);
+        const matchedWs = root
+            ? (findWorkspaceByCanonicalPath(cachedWorkspaces, root) || findWorkspaceByRoot(config, root))
+            : null;
         return {
             roleId: stored.roleId || '',
             workspaceId: stored.workspaceId || (matchedWs ? matchedWs.id : ''),
@@ -611,10 +714,13 @@ function createRelayServer(config, options = {}) {
                     }
                 }
 
-                const workspaces = config.workspaces.map((ws) => {
-                    const resolved = resolveWorkspaceById(config, ws.id);
-                    return { id: ws.id, name: ws.name, exists: Boolean(resolved && resolved.exists) };
-                });
+                const discovered = await refreshWorkspaces({ health });
+                const workspaces = discovered.workspaces.map((ws) => ({
+                    id: ws.id,
+                    name: ws.name,
+                    exists: Boolean(ws.exists),
+                    source: ws.source || 'allowlist',
+                }));
 
                 sendJson(res, 200, {
                     protocolVersion: PROTOCOL_VERSION,
@@ -641,6 +747,9 @@ function createRelayServer(config, options = {}) {
                         lanPairing: true,
                         lanInteractivePair: Boolean(pairApprover),
                         petAssets: Boolean(petAssets && petAssets.isAvailable()),
+                        autoWorkspaces: true,
+                        sessionCatalog: Boolean(health.online && health.data.agentSessionApi),
+                        ainiang200: Boolean(petAssets && petAssets.isAvailable()),
                     },
                     workspaces,
                     roleRoutes: config.roleRoutes,
@@ -730,7 +839,10 @@ function createRelayServer(config, options = {}) {
                 if (parts.length === 5 && parts[2] === 'scene') {
                     const roleId = parts[3];
                     const actionId = parts[4];
-                    if (!petAssets.isValidAction(roleId, actionId)) {
+                    const valid = typeof petAssets.isValidActionAsync === 'function'
+                        ? await petAssets.isValidActionAsync(roleId, actionId)
+                        : petAssets.isValidAction(roleId, actionId);
+                    if (!valid) {
                         sendJson(res, 404, { error: 'Unknown role or work action', code: 'NOT_FOUND' });
                         return;
                     }
@@ -815,7 +927,7 @@ function createRelayServer(config, options = {}) {
                 return;
             }
 
-            // GET /v1/sessions
+            // GET /v1/sessions (managed MCP sessions + optional native Codex/Agent threads)
             if (method === 'GET' && parts.length === 2 && parts[1] === 'sessions') {
                 const cursor = Number(url.searchParams.get('cursor') || 0);
                 if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > 10000) {
@@ -823,13 +935,109 @@ function createRelayServer(config, options = {}) {
                     return;
                 }
                 const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || 30)));
+                const includeNative = url.searchParams.get('includeNative') !== '0';
                 const raw = await mcp.listSessions(cursor);
                 const list = Array.isArray(raw.sessions) ? raw.sessions : [];
-                const sessions = list
-                    .slice(0, limit)
-                    .map((s) => compactSessionSummary(s, metaForSession(s)))
+                let nativeRaw = [];
+                if (includeNative && cursor === 0 && typeof mcp.listNativeSessions === 'function') {
+                    nativeRaw = await fetchNativeSessionsBounded(4500);
+                }
+                if (cachedWorkspaces.length === 0 || includeNative) {
+                    await refreshWorkspaces({ mcpSessions: list, nativeSessions: nativeRaw }).catch(() => null);
+                }
+                const knownThreadIds = new Set(
+                    list.map((s) => (s && s.threadId ? String(s.threadId) : '')).filter(Boolean)
+                );
+                const managed = list
+                    .map((s) => {
+                        const sum = compactSessionSummary(s, metaForSession(s));
+                        if (!sum) return null;
+                        return {
+                            ...sum,
+                            title: String(s.title || sum.workspaceName || sum.backend || '会话').slice(0, 120),
+                            source: 'mcp',
+                            nativeThreadId: s.threadId ? String(s.threadId) : '',
+                        };
+                    })
                     .filter(Boolean);
-                sendJson(res, 200, { sessions, nextCursor: raw.nextCursor ?? null });
+
+                const nativeSummaries = [];
+                for (const item of nativeRaw) {
+                    if (!item || typeof item !== 'object') continue;
+                    const tid = String(item.threadId || item.id || '').trim();
+                    if (!tid || knownThreadIds.has(tid)) continue;
+                    const cwd = String(item.cwd || (Array.isArray(item.roots) ? item.roots[0] : '') || '');
+                    const matchedWs = cwd
+                        ? (findWorkspaceByCanonicalPath(cachedWorkspaces, cwd) || findWorkspaceByRoot(config, cwd))
+                        : null;
+                    const updatedRaw = Number(item.updatedAt || item.createdAt || 0);
+                    const updatedAt = updatedRaw > 0 && updatedRaw < 1e12 ? updatedRaw * 1000 : updatedRaw;
+                    nativeSummaries.push({
+                        id: `native:${tid}`,
+                        nativeThreadId: tid,
+                        conversationId: '',
+                        roleId: 'gpt',
+                        backend: String(item.backend || 'codex'),
+                        workspaceId: matchedWs ? matchedWs.id : '',
+                        workspaceName: matchedWs ? matchedWs.name : (cwd ? path.basename(cwd) : ''),
+                        title: String(item.title || item.preview || item.name || 'Codex 会话').slice(0, 120),
+                        status: item.status === 'active' ? 'running' : 'idle',
+                        cursor: 0,
+                        updatedAt,
+                        pendingCount: 0,
+                        workSummary: String(item.preview || item.title || '').slice(0, 80),
+                        source: 'native',
+                    });
+                }
+
+                const merged = [...managed, ...nativeSummaries]
+                    .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
+                    .slice(0, limit);
+                sendJson(res, 200, { sessions: merged, nextCursor: raw.nextCursor ?? null });
+                return;
+            }
+
+            // POST /v1/sessions/attach (attach existing MCP session or import native Codex thread)
+            if (method === 'POST' && parts.length === 3 && parts[1] === 'sessions' && parts[2] === 'attach') {
+                const body = await readJsonBody(req);
+                const roleId = String(body.roleId || '').trim();
+                const existingSessionId = String(body.sessionId || '').trim();
+                const nativeThreadId = String(body.nativeThreadId || '').trim();
+                const backend = String(body.backend || 'codex').trim();
+
+                if (existingSessionId && !existingSessionId.startsWith('native:')) {
+                    if (!VALID_ID_RE.test(existingSessionId)) {
+                        sendJson(res, 400, { error: 'Invalid sessionId', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    const raw = await mcp.getSession(existingSessionId);
+                    const meta = metaForSession(raw);
+                    if (roleId) {
+                        recordSessionMeta(existingSessionId, { roleId, workspaceId: meta.workspaceId, workspaceName: meta.workspaceName });
+                    }
+                    sendJson(res, 200, compactSession(raw, { ...meta, roleId: roleId || meta.roleId }));
+                    return;
+                }
+
+                const tid = nativeThreadId || (existingSessionId.startsWith('native:') ? existingSessionId.slice('native:'.length) : '');
+                if (!VALID_ID_RE.test(tid) || !VALID_ID_RE.test(backend)) {
+                    sendJson(res, 400, { error: 'Valid sessionId or nativeThreadId required', code: 'INVALID_REQUEST' });
+                    return;
+                }
+                if (typeof mcp.openNativeSession !== 'function') {
+                    sendJson(res, 501, { error: 'Native session attach is not supported by this MCP client', code: 'UNSUPPORTED_FEATURE' });
+                    return;
+                }
+                const opened = await mcp.openNativeSession(backend, tid);
+                const meta = metaForSession(opened);
+                const resolvedRole = roleId || meta.roleId || 'gpt';
+                recordSessionMeta(opened.id, {
+                    roleId: resolvedRole,
+                    workspaceId: meta.workspaceId,
+                    workspaceName: meta.workspaceName,
+                });
+                notifyLiveSummary();
+                sendJson(res, 200, compactSession(opened, { ...meta, roleId: resolvedRole }));
                 return;
             }
 
@@ -848,7 +1056,11 @@ function createRelayServer(config, options = {}) {
                     sendJson(res, 400, { error: 'Valid backend ID required', code: 'INVALID_REQUEST' });
                     return;
                 }
-                const ws = resolveWorkspaceById(config, workspaceId);
+                let ws = resolveWorkspaceDynamic(workspaceId);
+                if (!ws) {
+                    await refreshWorkspaces().catch(() => null);
+                    ws = resolveWorkspaceDynamic(workspaceId);
+                }
                 if (!ws) {
                     sendJson(res, 403, { error: `Workspace "${workspaceId}" is not in the host allowlist`, code: 'WORKSPACE_FORBIDDEN' });
                     return;

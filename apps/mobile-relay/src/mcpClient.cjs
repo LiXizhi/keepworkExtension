@@ -150,6 +150,20 @@ class McpClient {
         return this.requestJson('GET', `/agents/sessions?cursor=${encodeURIComponent(String(cursor))}`);
     }
 
+    listNativeSessions(backend = 'codex', { limit = 40 } = {}) {
+        const qs = new URLSearchParams({ limit: String(limit) }).toString();
+        return this.requestJson('GET', `/agents/native-sessions/${encodeURIComponent(backend)}?${qs}`, undefined, 15000);
+    }
+
+    openNativeSession(backend, threadId) {
+        return this.requestJson(
+            'GET',
+            `/agents/native-sessions/${encodeURIComponent(backend)}/${encodeURIComponent(threadId)}`,
+            undefined,
+            25000
+        );
+    }
+
     createSession(payload) {
         return this.requestJson('POST', '/agents/sessions', payload, 35000);
     }

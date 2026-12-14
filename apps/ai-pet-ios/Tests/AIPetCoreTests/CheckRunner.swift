@@ -66,6 +66,7 @@ struct CheckFailure: Error, CustomStringConvertible {
             ("relay lenient decoding and legacy compat", relaySync.lenientProtocolDecodingAndLegacyCompat),
             ("dynamic island projection privacy and dedup", relaySync.dynamicIslandProjectionPrivacyBudgetAndDeduplication),
             ("continuous voice policy invariants", relaySync.continuousVoicePolicyInvariants),
+            ("dsh rotation pool and session catalog decoding", relaySync.dshRotationPoolAndSessionCatalogDecoding),
             ("app icon remote schedule and forward compat", appIcon.resolvesScheduleAndIgnoresUnknownFutureIds)
         ]
         var failures: [String] = []

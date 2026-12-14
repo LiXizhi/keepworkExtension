@@ -188,4 +188,118 @@ struct RelaySyncTests {
         policy.handleRecoverySignal()
         try expect(policy.state == .paused(.audioInterruption))
     }
+
+    func dshRotationPoolAndSessionCatalogDecoding() throws {
+        // Handshake with new additive capabilities + workspace sources decodes cleanly.
+        let modernHandshake = """
+        {
+          "protocolVersion": 1,
+          "relayVersion": "0.2.8",
+          "hostName": "Marks-MacBook-Air.local",
+          "daemonOnline": true,
+          "capabilities": {
+            "approvals": true,
+            "petAssets": true,
+            "autoWorkspaces": true,
+            "sessionCatalog": true,
+            "ainiang200": true
+          },
+          "workspaces": [
+            { "id": "kw", "name": "keepworkExtension", "exists": true, "source": "static" },
+            { "id": "ws-codex-1", "name": "MyApp", "exists": true, "source": "codex-trusted" }
+          ],
+          "backends": {
+            "deepseek": { "name": "DeepSeek", "available": true, "protocolSupported": true }
+          }
+        }
+        """
+        let hs = try JSONDecoder().decode(RelayHandshake.self, from: Data(modernHandshake.utf8))
+        try expect(hs.capabilities.petAssets)
+        try expect(hs.capabilities.autoWorkspaces)
+        try expect(hs.capabilities.sessionCatalog)
+        try expect(hs.capabilities.ainiang200)
+        try expect(hs.workspaces.count == 2)
+        try expect(hs.workspaces[1].sourceLabel == "Codex")
+        try expect(hs.availableBackendIDs == ["deepseek"])
+
+        // Merged MCP + native session summary decodes cleanly.
+        let sessionsJson = """
+        [
+          {
+            "id": "native:thr_abc",
+            "nativeThreadId": "thr_abc",
+            "backend": "codex",
+            "workspaceId": "ws-codex-1",
+            "workspaceName": "MyApp",
+            "title": "修复语音收音逻辑",
+            "status": "idle",
+            "updatedAt": 1796654100000,
+            "source": "native"
+          }
+        ]
+        """
+        let sessions = try JSONDecoder().decode([RelaySessionSummary].self, from: Data(sessionsJson.utf8))
+        try expect(sessions.count == 1)
+        try expect(sessions[0].isNative)
+        try expect(sessions[0].displayTitle == "修复语音收音逻辑")
+
+        // PetManifestV2 + PetDshRotationPool contextual & non-repeating selection.
+        let manifestJson = """
+        {
+          "schemaVersion": 2,
+          "version": "relay-v2.ainiang.1",
+          "roles": {
+            "gpt": {
+              "ainiangActionCount": 196,
+              "allActions": ["idle", "finger_heart", "hand_heart", "debugging", "inspect", "celebrate", "talk_cheerful"],
+              "actionLabels": { "finger_heart": "比心", "debugging": "排查故障" },
+              "dshConfig": {
+                "idle": ["idle"],
+                "clicks": ["finger_heart", "hand_heart"],
+                "categories": [
+                  { "id": "情绪互动", "weight": 50, "actions": ["finger_heart", "celebrate"] }
+                ],
+                "events": {
+                  "workStatus": {
+                    "working": ["debugging", "inspect"],
+                    "success": ["celebrate"]
+                  },
+                  "whisper": ["talk_cheerful"],
+                  "listening": ["inspect"]
+                },
+                "keywordPools": {
+                  "debugging": ["debugging", "inspect"],
+                  "thanks": ["finger_heart", "hand_heart"]
+                }
+              }
+            }
+          },
+          "scenes": {
+            "gpt/debugging": { "relayPath": "/v1/pet-assets/scene/gpt/debugging", "tier": "ainiang" }
+          }
+        }
+        """
+        let manifest = try JSONDecoder().decode(PetManifestV2.self, from: Data(manifestJson.utf8))
+        let pool = manifest.pool(for: "gpt")
+        try expect(pool.ainiangActionCount == 196)
+        try expect(pool.labelFor("finger_heart") == "比心")
+        try expect(pool.labelFor("unknown_slug") == "unknown_slug")
+        try expect(manifest.relayPath(role: "gpt", action: "debugging") == "/v1/pet-assets/scene/gpt/debugging")
+
+        // Non-repeating click selection across 2-item pool.
+        let click1 = pool.pickClick(excluding: "finger_heart")
+        try expect(click1 == "hand_heart")
+        let click2 = pool.pickClick(excluding: "hand_heart")
+        try expect(click2 == "finger_heart")
+
+        // Chinese keyword matching for debugging & thanks.
+        let dbgKw = pool.matchKeywordPool("请帮我排查这个 crash 堆栈")
+        try expect(dbgKw == ["debugging", "inspect"])
+        let thxKw = pool.matchKeywordPool("辛苦了太棒了")
+        try expect(thxKw == ["finger_heart", "hand_heart"])
+
+        // Work status contextual pick respects exclusion.
+        let workPick = pool.pickWorkStatus(slot: "working", contextText: "修复 bug", excluding: "debugging")
+        try expect(workPick == "inspect")
+    }
 }

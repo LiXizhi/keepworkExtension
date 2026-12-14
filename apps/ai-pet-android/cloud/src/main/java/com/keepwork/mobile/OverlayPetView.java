@@ -15,12 +15,14 @@ import static com.keepwork.mobile.PhoneUi.dp;
 import static com.keepwork.mobile.PhoneUi.text;
 
 /**
- * Transparent 192dp (2x) cross-app floating AI Chibi powered by PetAnimView:
- * - No outer ring, no white disk, no elevation shadow — pure transparent sprite overlay.
- * - L0 procedural micro-motion (breathing, drag velocity tilt, drop jelly bounce, voice pulse).
- * - L1 7 core poses via SceneCache (idle, listening, thinking, speaking, happy, sleeping, error).
- * - L2 900+ 6-second work scenes via Animated WebP / legacy Atlas failover.
- * - Autonomous ambient action cycling + on-demand action showcase and non-silent load status callback.
+ * Transparent 192dp cross-app floating AI Chibi powered by PetAnimView + AINiangAssets 200 WebP:
+ * - No outer ring, no white disk, no elevation shadow — pure transparent Animated WebP overlay.
+ * - dsh-pet-inspired contextual rotation engine across ~200 AINiangAssets WebP animations:
+ *   * Idle: weighted category roll (小动作 / 日常 / 情绪互动 / 才艺工作 + idle pool) every 7-13s.
+ *   * Active task (workStatus): continuously rotates matched clips (thinking / working / result / waiting)
+ *     plus keyword-matched actions from user dialogue & tool commands every ~6.5s without back-to-back repeats.
+ *   * Dialogue / Voice: rotates listening / whisper / sentiment-matched clips.
+ *   * Touch: tap picks from clicks pool; drag start picks from drag pool.
  */
 final class OverlayPetView extends FrameLayout {
     static final int SIZE_DP = 192;
@@ -36,14 +38,12 @@ final class OverlayPetView extends FrameLayout {
         void onAssetNote(String note);
     }
 
-    private static final long AMBIENT_INITIAL_DELAY_MS = 8_000L;
-    private static final long AMBIENT_IDLE_INTERVAL_MS = 16_000L;
-    private static final long AMBIENT_SCENE_DURATION_MS = 6_400L;
-    private static final long AMBIENT_POSE_DURATION_MS = 4_200L;
-    private static final long SHOWCASE_SCENE_DURATION_MS = 12_400L;
-    private static final PetState[] AMBIENT_POSES = {
-            PetState.HAPPY, PetState.THINKING, PetState.LISTENING, PetState.SPEAKING
-    };
+    private static final long AMBIENT_INITIAL_DELAY_MS = 4_500L;
+    private static final long AMBIENT_MIN_INTERVAL_MS = 7_500L;
+    private static final long AMBIENT_MAX_INTERVAL_MS = 13_500L;
+    private static final long ACTIVE_ROTATE_INTERVAL_MS = 6_500L;
+    private static final long SHOWCASE_DURATION_MS = 10_500L;
+    private static final long TERMINAL_DURATION_MS = 5_500L;
 
     private final SceneCache cache;
     private final PetAnimView anim;
@@ -51,91 +51,15 @@ final class OverlayPetView extends FrameLayout {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Random random = new Random();
     private StatusListener statusListener;
+
     private boolean animVisible = true;
-    private boolean ambientPlaying = false;
-    private String lastAmbientSlug = "";
-    private int ambientCycleCount = 0;
+    private boolean draggingActive = false;
+    private String lastActionSlug = "";
+    private String activeWorkSlot = "";       // "", "thinking", "working", "result", "waiting", "listening", "speaking"
+    private String activeContextText = "";    // Latest user prompt / tool summary / assistant dialogue
 
-    private final Runnable ambientReturnTask = this::onAmbientReturn;
-    private final Runnable ambientTickTask = this::onAmbientTick;
-
-    private void onAmbientReturn() {
-        ambientPlaying = false;
-        if (animVisible) {
-            anim.setState(PetState.IDLE);
-        }
-        scheduleAmbient(AMBIENT_IDLE_INTERVAL_MS);
-    }
-
-    private void onAmbientTick() {
-        if (!animVisible || anim.state() != PetState.IDLE || cache == null) {
-            scheduleAmbient(AMBIENT_IDLE_INTERVAL_MS);
-            return;
-        }
-        ambientCycleCount++;
-        if (!anim.hasLoadedAnimation()) {
-            anim.retryCurrentPose();
-        }
-
-        // Occasionally mix in an expressive L1 core pose when cached so idle feels varied.
-        if (ambientCycleCount % 4 == 0) {
-            PetState candidatePose = AMBIENT_POSES[random.nextInt(AMBIENT_POSES.length)];
-            PetManifestStore.AssetDescriptor poseDesc =
-                    cache.manifest().resolvePose(anim.roleId(), candidatePose.corePose);
-            if (poseDesc != null && cache.peekCached(poseDesc) != null) {
-                ambientPlaying = true;
-                anim.setState(candidatePose);
-                main.removeCallbacks(ambientReturnTask);
-                main.postDelayed(ambientReturnTask, AMBIENT_POSE_DURATION_MS);
-                return;
-            }
-        }
-
-        List<String> hot = cache.manifest().hotActionsForRole(anim.roleId());
-        if (!hot.isEmpty()) {
-            String pickedSlug = null;
-            PetManifestStore.AssetDescriptor pickedDesc = null;
-            int start = random.nextInt(hot.size());
-            // Prefer already-cached L2 work scenes without repeating the previous action back-to-back.
-            for (int pass = 0; pass < 2 && pickedSlug == null; pass++) {
-                for (int i = 0; i < hot.size(); i++) {
-                    String slug = hot.get((start + i) % hot.size());
-                    if (pass == 0 && hot.size() > 1 && slug.equals(lastAmbientSlug)) continue;
-                    PetManifestStore.AssetDescriptor desc =
-                            cache.manifest().resolveScene(anim.roleId(), slug, "", slug);
-                    if (desc != null && cache.peekCached(desc) != null) {
-                        pickedSlug = slug;
-                        pickedDesc = desc;
-                        break;
-                    }
-                }
-            }
-            // On Wi-Fi, allow on-demand fetch of a hot work scene even if background prefetch is still warming.
-            if (pickedSlug == null && cache.isOnWifi()) {
-                for (int i = 0; i < hot.size(); i++) {
-                    String slug = hot.get((start + i) % hot.size());
-                    if (hot.size() > 1 && slug.equals(lastAmbientSlug)) continue;
-                    PetManifestStore.AssetDescriptor desc =
-                            cache.manifest().resolveScene(anim.roleId(), slug, "", slug);
-                    if (desc != null) {
-                        pickedSlug = slug;
-                        pickedDesc = desc;
-                        break;
-                    }
-                }
-            }
-            if (pickedSlug != null && pickedDesc != null) {
-                lastAmbientSlug = pickedSlug;
-                ambientPlaying = true;
-                anim.playScene(pickedSlug, pickedDesc.expectedSha256, pickedSlug, false, null);
-                main.removeCallbacks(ambientReturnTask);
-                main.postDelayed(ambientReturnTask, AMBIENT_SCENE_DURATION_MS);
-                return;
-            }
-        }
-        anim.playTapBounce();
-        scheduleAmbient(AMBIENT_IDLE_INTERVAL_MS);
-    }
+    private final Runnable rotationTickTask = this::onRotationTick;
+    private final Runnable returnToIdleTask = this::onReturnToIdle;
 
     OverlayPetView(Context context, SceneCache cache) {
         super(context);
@@ -163,7 +87,7 @@ final class OverlayPetView extends FrameLayout {
         addView(badge, badgeLp);
 
         setRole("gpt");
-        scheduleAmbient(AMBIENT_INITIAL_DELAY_MS);
+        scheduleNextRotation(AMBIENT_INITIAL_DELAY_MS);
     }
 
     void setStatusListener(StatusListener listener) {
@@ -177,13 +101,10 @@ final class OverlayPetView extends FrameLayout {
         anim.setRole(role.id);
         setContentDescription(role.name + "悬浮桌宠，轻点展开控制台，长按切换角色与动作");
         if (changed) {
-            lastAmbientSlug = "";
-            cancelAmbient();
-            anim.setState(PetState.HAPPY);
-            main.postDelayed(() -> {
-                if (anim.state() == PetState.HAPPY) anim.setState(PetState.IDLE);
-            }, 2200L);
-            scheduleAmbient(AMBIENT_INITIAL_DELAY_MS);
+            lastActionSlug = "";
+            cancelTimers();
+            if (cache != null) cache.prefetchRole(role.id);
+            playPoolReaction("greet", "你好", PetState.HAPPY, 3600L);
         }
     }
 
@@ -191,28 +112,102 @@ final class OverlayPetView extends FrameLayout {
         return anim.roleId();
     }
 
-    void setPetState(PetState next) {
-        cancelAmbient();
-        anim.setState(next);
-        if (next == PetState.IDLE) scheduleAmbient(AMBIENT_INITIAL_DELAY_MS);
-    }
-
     void retryCorePose() {
         anim.retryCurrentPose();
     }
 
+    /** Called by PetOverlayService when remote task state / tool / dialogue changes (dsh-pet workStatus loop). */
+    void setWorkContext(String workSlot, String contextText, boolean terminal) {
+        String nextSlot = workSlot == null ? "" : workSlot.trim();
+        String nextText = contextText == null ? "" : contextText.trim();
+        boolean slotChanged = !nextSlot.equals(activeWorkSlot);
+        boolean textChanged = !nextText.isEmpty() && !nextText.equals(activeContextText);
+
+        if (nextSlot.isEmpty()) {
+            activeWorkSlot = "";
+            activeContextText = "";
+            cancelTimers();
+            playNextAmbientClip();
+            return;
+        }
+
+        activeWorkSlot = terminal ? "" : nextSlot;
+        activeContextText = nextText;
+
+        if (slotChanged || textChanged || terminal) {
+            cancelTimers();
+            String picked = pickContextualSlug(nextSlot, nextText);
+            PetState fallback = fallbackPoseForSlot(nextSlot);
+            if (!picked.isEmpty()) {
+                playDirectWebpAction(picked, !terminal);
+            } else {
+                anim.setState(fallback);
+            }
+            if (terminal) {
+                main.postDelayed(returnToIdleTask, TERMINAL_DURATION_MS);
+            } else {
+                scheduleNextRotation(ACTIVE_ROTATE_INTERVAL_MS);
+            }
+        }
+    }
+
+    /** Called when user speaks or assistant replies so pet reacts with dialogue-matched WebP clip. */
+    void onDialogueContext(String dialogueText, boolean isListening) {
+        activeWorkSlot = isListening ? "listening" : "speaking";
+        activeContextText = dialogueText == null ? "" : dialogueText.trim();
+        cancelTimers();
+        if (cache != null) {
+            PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
+            String picked = pool.pickDialogue(activeContextText, isListening, random, lastActionSlug);
+            if (!picked.isEmpty()) {
+                playDirectWebpAction(picked, true);
+                scheduleNextRotation(ACTIVE_ROTATE_INTERVAL_MS);
+                return;
+            }
+        }
+        anim.setState(isListening ? PetState.LISTENING : PetState.SPEAKING);
+    }
+
+    void setPetState(PetState next) {
+        PetState target = next == null ? PetState.IDLE : next;
+        switch (target) {
+            case IDLE:
+                setWorkContext("", "", false);
+                break;
+            case THINKING:
+                setWorkContext("thinking", activeContextText, false);
+                break;
+            case WAITING_APPROVAL:
+                setWorkContext("waiting", activeContextText, false);
+                break;
+            case LISTENING:
+                onDialogueContext(activeContextText, true);
+                break;
+            case SPEAKING:
+                onDialogueContext(activeContextText, false);
+                break;
+            case HAPPY:
+                setWorkContext("success", activeContextText, true);
+                break;
+            case ERROR:
+                setWorkContext("error", activeContextText, true);
+                break;
+            case SLEEPING:
+                activeWorkSlot = "";
+                cancelTimers();
+                anim.setState(PetState.SLEEPING);
+                break;
+        }
+    }
+
     void playShowcasePose(PetState pose) {
-        cancelAmbient();
+        cancelTimers();
         PetState target = pose == null ? PetState.IDLE : pose;
         anim.setState(target);
         if (target == PetState.IDLE) {
-            scheduleAmbient(AMBIENT_IDLE_INTERVAL_MS);
-        } else if (target == PetState.SLEEPING) {
-            // Keep sleeping pose until the user taps or triggers another action.
-        } else {
-            ambientPlaying = true;
-            main.removeCallbacks(ambientReturnTask);
-            main.postDelayed(ambientReturnTask, AMBIENT_POSE_DURATION_MS);
+            scheduleNextRotation(nextAmbientDelay());
+        } else if (target != PetState.SLEEPING) {
+            main.postDelayed(returnToIdleTask, TERMINAL_DURATION_MS);
         }
     }
 
@@ -221,11 +216,9 @@ final class OverlayPetView extends FrameLayout {
             playShowcasePose(PetState.HAPPY);
             return;
         }
-        lastAmbientSlug = actionSlug;
-        playInternal(actionSlug, null);
-        ambientPlaying = true;
-        main.removeCallbacks(ambientReturnTask);
-        main.postDelayed(ambientReturnTask, SHOWCASE_SCENE_DURATION_MS);
+        cancelTimers();
+        playDirectWebpAction(actionSlug, true);
+        main.postDelayed(returnToIdleTask, SHOWCASE_DURATION_MS);
     }
 
     void playRandomShowcaseAction() {
@@ -233,15 +226,11 @@ final class OverlayPetView extends FrameLayout {
             anim.playTapBounce();
             return;
         }
-        List<String> hot = cache.manifest().hotActionsForRole(anim.roleId());
-        if (hot.isEmpty()) {
+        PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
+        String chosen = pool.pickAmbient(random, lastActionSlug);
+        if (chosen.isEmpty()) {
             playShowcasePose(PetState.HAPPY);
             return;
-        }
-        String chosen = hot.get(random.nextInt(hot.size()));
-        if (hot.size() > 1 && chosen.equals(lastAmbientSlug)) {
-            int idx = hot.indexOf(chosen);
-            chosen = hot.get((idx + 1) % hot.size());
         }
         playShowcaseAction(chosen);
     }
@@ -251,15 +240,38 @@ final class OverlayPetView extends FrameLayout {
     }
 
     void onDragMove(float dxPx) {
+        if (!draggingActive) {
+            draggingActive = true;
+            if (cache != null) {
+                PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
+                String dragClip = pool.pickDrag(random, lastActionSlug);
+                if (!dragClip.isEmpty()) {
+                    playDirectWebpAction(dragClip, true);
+                }
+            }
+        }
         anim.onDragMove(dxPx);
     }
 
     void onDragEnd() {
+        draggingActive = false;
         anim.onDragEnd();
+        if (activeWorkSlot.isEmpty()) {
+            scheduleNextRotation(2400L);
+        } else {
+            scheduleNextRotation(1800L);
+        }
     }
 
     void playTapBounce() {
         anim.playTapBounce();
+        if (cache != null) {
+            PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
+            String clickClip = pool.pickClick(random, lastActionSlug);
+            if (!clickClip.isEmpty()) {
+                playDirectWebpAction(clickClip, false);
+            }
+        }
     }
 
     void setBadge(int state, int approvalCount) {
@@ -305,82 +317,199 @@ final class OverlayPetView extends FrameLayout {
 
     void playAction(String actionSlug) {
         if (cache == null || actionSlug == null || actionSlug.isEmpty()) {
-            setPetState(PetState.THINKING);
+            setWorkContext("working", activeContextText, false);
             return;
         }
-        playInternal(actionSlug, null);
+        setWorkContext("working", actionSlug + " " + activeContextText, false);
     }
 
     void playTaskText(String taskText) {
         if (cache == null || taskText == null || taskText.trim().isEmpty()) {
-            setPetState(PetState.THINKING);
+            setWorkContext("thinking", "", false);
             return;
         }
-        playInternal(null, taskText.trim());
+        setWorkContext("thinking", taskText.trim(), false);
     }
 
     void stopAnimation() {
-        setPetState(PetState.IDLE);
+        setWorkContext("", "", false);
     }
 
-    private void playInternal(String actionSlug, String taskText) {
-        cancelAmbient();
-        try {
-            JSONObject req = new JSONObject().put("role", anim.roleId());
-            if (actionSlug != null) req.put("action", actionSlug);
-            else req.put("task", taskText.substring(0, Math.min(taskText.length(), 2048)));
-            String raw = WorkingPet.queryScene(req);
-            if (raw == null) {
-                anim.setState(PetState.THINKING);
-                return;
+    private void onReturnToIdle() {
+        if (!animVisible) return;
+        if (!activeWorkSlot.isEmpty()) {
+            onRotationTick();
+            return;
+        }
+        playNextAmbientClip();
+    }
+
+    private void onRotationTick() {
+        if (!animVisible || cache == null || draggingActive) {
+            scheduleNextRotation(nextAmbientDelay());
+            return;
+        }
+        if (!activeWorkSlot.isEmpty()) {
+            String nextSlug;
+            if ("listening".equals(activeWorkSlot) || "speaking".equals(activeWorkSlot)) {
+                PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
+                nextSlug = pool.pickDialogue(activeContextText, "listening".equals(activeWorkSlot), random, lastActionSlug);
+            } else {
+                nextSlug = pickContextualSlug(activeWorkSlot, activeContextText);
             }
-            JSONObject resolved = new JSONObject(raw);
-            String slug = resolved.optString("id", actionSlug != null ? actionSlug : "");
-            String hash = resolved.optString("sha256", "");
-            String label = resolved.optString("label", slug);
-            if (slug.isEmpty()) {
-                anim.setState(PetState.THINKING);
-                return;
+            if (!nextSlug.isEmpty()) {
+                playDirectWebpAction(nextSlug, true);
             }
-            anim.playScene(slug, hash, label, true, new PetAnimView.LoadCallback() {
-                @Override public void onLoading(String name) {}
-                @Override public void onReady(String name, boolean animatedWebp) {}
-                @Override public void onFailed(String name, String reason) {
-                    if (statusListener != null) {
-                        statusListener.onAssetNote("动画「" + name + "」下载失败，已回退本地动态（可在设置配置中继或镜像）");
-                    }
+            scheduleNextRotation(ACTIVE_ROTATE_INTERVAL_MS);
+            return;
+        }
+        playNextAmbientClip();
+    }
+
+    private void playNextAmbientClip() {
+        if (!animVisible || cache == null) {
+            scheduleNextRotation(nextAmbientDelay());
+            return;
+        }
+        PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
+        String picked = "";
+        // Prefer already-cached clips on cellular; allow full ~200 AINiangAssets rotation on Wi-Fi.
+        if (cache.isOnWifi() || !cache.manifest().isWifiOnlyPrefetch()) {
+            picked = pool.pickAmbient(random, lastActionSlug);
+        } else {
+            for (int attempt = 0; attempt < 16; attempt++) {
+                String candidate = pool.pickAmbient(random, lastActionSlug);
+                if (candidate.isEmpty()) break;
+                PetManifestStore.AssetDescriptor desc = cache.manifest().resolveScene(anim.roleId(), candidate, "", candidate);
+                if (desc != null && cache.peekCached(desc) != null) {
+                    picked = candidate;
+                    break;
                 }
-            });
-        } catch (Exception ignored) {
-            anim.setState(PetState.THINKING);
+            }
+        }
+
+        if (!picked.isEmpty()) {
+            playDirectWebpAction(picked, true);
+        } else {
+            anim.setState(PetState.IDLE);
+        }
+        scheduleNextRotation(nextAmbientDelay());
+    }
+
+    private void playPoolReaction(String slot, String textHint, PetState fallback, long durationMs) {
+        if (cache != null) {
+            String picked = pickContextualSlug(slot, textHint);
+            if (!picked.isEmpty()) {
+                playDirectWebpAction(picked, true);
+                main.postDelayed(returnToIdleTask, durationMs);
+                return;
+            }
+        }
+        anim.setState(fallback);
+        main.postDelayed(returnToIdleTask, durationMs);
+    }
+
+    private String pickContextualSlug(String slot, String contextText) {
+        if (cache == null) return "";
+        PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
+        String chosen = pool.pickWorkStatus(slot, contextText, random, lastActionSlug);
+        if (!chosen.isEmpty()) return chosen;
+        // Fallback to native keyword classifier when relay manifest has not refreshed yet.
+        if (contextText != null && !contextText.isEmpty()) {
+            try {
+                JSONObject req = new JSONObject()
+                        .put("role", anim.roleId())
+                        .put("task", contextText.substring(0, Math.min(contextText.length(), 1024)));
+                String raw = WorkingPet.queryScene(req);
+                if (raw != null) {
+                    String slug = new JSONObject(raw).optString("id", "");
+                    if (!slug.isEmpty()) return slug;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return "";
+    }
+
+    private void playDirectWebpAction(String actionSlug, boolean loop) {
+        if (cache == null || actionSlug == null || actionSlug.isEmpty()) return;
+        PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
+        String label = pool.labelFor(actionSlug);
+        PetManifestStore.AssetDescriptor desc = cache.manifest().resolveScene(anim.roleId(), actionSlug, "", label);
+        String expectedHash = desc != null ? desc.expectedSha256 : "";
+        lastActionSlug = actionSlug;
+        anim.playScene(actionSlug, expectedHash, label, loop, new PetAnimView.LoadCallback() {
+            @Override public void onLoading(String name) {}
+            @Override public void onReady(String name, boolean animatedWebp) {
+                prewarmNextCandidate();
+            }
+            @Override public void onFailed(String name, String reason) {
+                if (statusListener != null) {
+                    statusListener.onAssetNote("动画「" + name + "」加载中，已平滑回退待机态");
+                }
+            }
+        });
+    }
+
+    private void prewarmNextCandidate() {
+        if (cache == null || (!cache.isOnWifi() && cache.manifest().isWifiOnlyPrefetch())) return;
+        final String currentRole = anim.roleId();
+        PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(currentRole);
+        final String upcoming = activeWorkSlot.isEmpty()
+                ? pool.pickAmbient(random, lastActionSlug)
+                : pool.pickWorkStatus(activeWorkSlot, activeContextText, random, lastActionSlug);
+        if (upcoming == null || upcoming.isEmpty()) return;
+        PetManifestStore.AssetDescriptor desc = cache.manifest().resolveScene(currentRole, upcoming, "", upcoming);
+        if (desc != null && cache.peekCached(desc) == null) {
+            cache.prefetchSceneAsync(currentRole, upcoming, desc.expectedSha256, upcoming);
         }
     }
 
-    private void scheduleAmbient(long delayMs) {
-        main.removeCallbacks(ambientTickTask);
+    private static PetState fallbackPoseForSlot(String slot) {
+        switch (slot) {
+            case "listening": return PetState.LISTENING;
+            case "speaking": return PetState.SPEAKING;
+            case "waiting": return PetState.WAITING_APPROVAL;
+            case "success": return PetState.HAPPY;
+            case "error": return PetState.ERROR;
+            case "thinking":
+            case "working":
+            case "result":
+                return PetState.THINKING;
+            default:
+                return PetState.IDLE;
+        }
+    }
+
+    private long nextAmbientDelay() {
+        long span = AMBIENT_MAX_INTERVAL_MS - AMBIENT_MIN_INTERVAL_MS;
+        return AMBIENT_MIN_INTERVAL_MS + random.nextInt((int) span);
+    }
+
+    private void scheduleNextRotation(long delayMs) {
+        main.removeCallbacks(rotationTickTask);
         if (animVisible) {
-            main.postDelayed(ambientTickTask, delayMs);
+            main.postDelayed(rotationTickTask, delayMs);
         }
     }
 
-    private void cancelAmbient() {
-        ambientPlaying = false;
-        main.removeCallbacks(ambientTickTask);
-        main.removeCallbacks(ambientReturnTask);
+    private void cancelTimers() {
+        main.removeCallbacks(rotationTickTask);
+        main.removeCallbacks(returnToIdleTask);
     }
 
     void setAnimVisible(boolean visible) {
         animVisible = visible;
         anim.setAnimVisible(visible);
         if (visible) {
-            if (!ambientPlaying && anim.state() == PetState.IDLE) scheduleAmbient(AMBIENT_INITIAL_DELAY_MS);
+            scheduleNextRotation(activeWorkSlot.isEmpty() ? AMBIENT_INITIAL_DELAY_MS : ACTIVE_ROTATE_INTERVAL_MS);
         } else {
-            cancelAmbient();
+            cancelTimers();
         }
     }
 
     void destroy() {
-        cancelAmbient();
+        cancelTimers();
         anim.destroy();
     }
 }

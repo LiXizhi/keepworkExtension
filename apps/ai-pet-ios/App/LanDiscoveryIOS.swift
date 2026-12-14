@@ -7,6 +7,7 @@ import AIPetCore
 @MainActor
 final class LanDiscoveryIOS: ObservableObject {
     static var serviceType: String { "\(BrandConfig.shared.mdnsServiceType)." }
+    static let legacyServiceType = "_keepwork-relay._tcp."
 
     struct DiscoveredMac: Identifiable, Equatable, Sendable {
         let id: String
@@ -26,9 +27,9 @@ final class LanDiscoveryIOS: ObservableObject {
     }
 
     @Published private(set) var hosts: [DiscoveredMac] = []
-    @Published private(set) var statusMessage: String = "正在扫描同一 Wi-Fi 下的 Mac…"
+    @Published private(set) var statusMessage: String = "正在自动搜索同一 Wi-Fi 下的电脑…"
 
-    private var browser: NetServiceBrowser?
+    private var browsers: [NetServiceBrowser] = []
     private var delegateProxy: BonjourDelegateProxy?
     private var resolvingServices: [String: NetService] = [:]
     private var discoveredByKey: [String: DiscoveredMac] = [:]
@@ -38,24 +39,32 @@ final class LanDiscoveryIOS: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
-        statusMessage = "正在扫描同一 Wi-Fi 下的 Mac…"
+        statusMessage = "正在自动搜索同一 Wi-Fi 下的电脑…"
 
         let proxy = BonjourDelegateProxy(owner: self)
-        let b = NetServiceBrowser()
-        b.includesPeerToPeer = false
-        b.delegate = proxy
-        b.schedule(in: .main, forMode: .common)
         self.delegateProxy = proxy
-        self.browser = b
-        b.searchForServices(ofType: Self.serviceType, inDomain: "local.")
+        var types = [Self.serviceType]
+        if Self.serviceType != Self.legacyServiceType {
+            types.append(Self.legacyServiceType)
+        }
+        browsers = types.map { type in
+            let b = NetServiceBrowser()
+            b.includesPeerToPeer = false
+            b.delegate = proxy
+            b.schedule(in: .main, forMode: .common)
+            b.searchForServices(ofType: type, inDomain: "local.")
+            return b
+        }
     }
 
     func stop() {
         guard started else { return }
         started = false
-        browser?.stop()
-        browser?.delegate = nil
-        browser = nil
+        for b in browsers {
+            b.stop()
+            b.delegate = nil
+        }
+        browsers.removeAll()
         for service in resolvingServices.values {
             service.stop()
             service.delegate = nil
@@ -138,8 +147,8 @@ final class LanDiscoveryIOS: ObservableObject {
         let sorted = discoveredByKey.values.sorted { $0.hostName.localizedCaseInsensitiveCompare($1.hostName) == .orderedAscending }
         hosts = sorted
         statusMessage = sorted.isEmpty
-            ? "正在扫描同一 Wi-Fi 下的 Mac…"
-            : "发现 \(sorted.count) 台同一 Wi-Fi 下的 Mac"
+            ? "正在自动搜索同一 Wi-Fi 下的电脑…"
+            : "发现 \(sorted.count) 台同一 Wi-Fi 下的电脑，请选择要连接哪一台："
     }
 
     private static func pickPrivateIPv4(from addresses: [Data]) -> String? {

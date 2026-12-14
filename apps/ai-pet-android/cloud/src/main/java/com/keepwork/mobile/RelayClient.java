@@ -51,11 +51,61 @@ final class RelayClient {
         final String id;
         final String name;
         final boolean exists;
+        final String source;
 
-        WorkspaceItem(String id, String name, boolean exists) {
+        WorkspaceItem(String id, String name, boolean exists, String source) {
             this.id = id;
             this.name = name;
             this.exists = exists;
+            this.source = source == null ? "" : source;
+        }
+
+        String sourceLabel() {
+            switch (source) {
+                case "allowlist": return "白名单";
+                case "mcp": return "MCP";
+                case "codex": return "Codex";
+                case "claude": return "Claude";
+                case "deepseek": return "DeepSeek";
+                case "desktop": return "桌面授权";
+                default: return source;
+            }
+        }
+    }
+
+    static final class SessionSummary {
+        final String id;
+        final String nativeThreadId;
+        final String conversationId;
+        final String roleId;
+        final String backend;
+        final String workspaceId;
+        final String workspaceName;
+        final String title;
+        final String status;
+        final long updatedAt;
+        final String source;
+        final String workSummary;
+
+        SessionSummary(String id, String nativeThreadId, String conversationId, String roleId,
+                       String backend, String workspaceId, String workspaceName, String title,
+                       String status, long updatedAt, String source, String workSummary) {
+            this.id = id;
+            this.nativeThreadId = nativeThreadId;
+            this.conversationId = conversationId;
+            this.roleId = roleId;
+            this.backend = backend;
+            this.workspaceId = workspaceId;
+            this.workspaceName = workspaceName;
+            this.title = title;
+            this.status = status;
+            this.updatedAt = updatedAt;
+            this.source = source;
+            this.workSummary = workSummary;
+        }
+
+        boolean isNative() {
+            return "native".equals(source) || (id != null && id.startsWith("native:"));
         }
     }
 
@@ -471,7 +521,8 @@ final class RelayClient {
                     workspaces.add(new WorkspaceItem(
                             w.optString("id"),
                             w.optString("name", w.optString("id")),
-                            w.optBoolean("exists", false)));
+                            w.optBoolean("exists", false),
+                            w.optString("source", "")));
                 }
             }
         }
@@ -542,6 +593,49 @@ final class RelayClient {
     static SessionSnapshot getSession(RelayStore.HostProfile host, String sessionId) throws IOException {
         String encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name());
         return parseSession(requestJson(host, "GET", "/v1/sessions/" + encoded, null, 15000));
+    }
+
+    static List<SessionSummary> listSessions(RelayStore.HostProfile host) throws IOException {
+        JSONObject json = requestJson(host, "GET", "/v1/sessions?limit=30&includeNative=1", null, 15000);
+        List<SessionSummary> out = new ArrayList<>();
+        JSONArray arr = json.optJSONArray("sessions");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject s = arr.optJSONObject(i);
+                if (s == null) continue;
+                String id = s.optString("id", "").trim();
+                if (id.isEmpty()) continue;
+                out.add(new SessionSummary(
+                        id,
+                        s.optString("nativeThreadId", ""),
+                        s.optString("conversationId", ""),
+                        s.optString("roleId", ""),
+                        s.optString("backend", "codex"),
+                        s.optString("workspaceId", ""),
+                        s.optString("workspaceName", ""),
+                        s.optString("title", s.optString("workspaceName", "会话")),
+                        s.optString("status", "idle"),
+                        s.optLong("updatedAt", 0L),
+                        s.optString("source", "mcp"),
+                        s.optString("workSummary", "")));
+            }
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    static SessionSnapshot attachSession(RelayStore.HostProfile host, String sessionId,
+                                         String nativeThreadId, String backend, String roleId) throws IOException {
+        try {
+            JSONObject body = new JSONObject();
+            if (sessionId != null && !sessionId.isEmpty()) body.put("sessionId", sessionId);
+            if (nativeThreadId != null && !nativeThreadId.isEmpty()) body.put("nativeThreadId", nativeThreadId);
+            if (backend != null && !backend.isEmpty()) body.put("backend", backend);
+            if (roleId != null && !roleId.isEmpty()) body.put("roleId", roleId);
+            JSONObject json = requestJson(host, "POST", "/v1/sessions/attach", body, 25000);
+            return parseSession(json);
+        } catch (JSONException e) {
+            throw new IOException("无法构建会话接入请求", e);
+        }
     }
 
     static SessionSnapshot sendTurn(RelayStore.HostProfile host, String sessionId,

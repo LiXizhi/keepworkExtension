@@ -4,6 +4,8 @@
 <key>NSSupportsLiveActivities</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>用于前台连续语音输入任务给远程电脑上的 AI 助手，切到后台会自动停止收音。</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>用于将你说出的语音实时转为文字任务，仅在你点击开始说话时启用。</string>
+<key>NSLocalNetworkUsageDescription</key><string>用于在同一 Wi-Fi 下自动发现附近运行白饭军团中继服务的电脑并发起局域网直连配对。</string>
+<key>NSBonjourServices</key><array><string>_baifan-relay._tcp</string><string>_keepwork-relay._tcp</string></array>
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>baifan</string></array></dict></array>
 <key>BaifanMdnsServiceType</key><string>_baifan-relay._tcp</string>
 <key>BaifanKeychainService</key><string>com.baifan.mobile.relay-token</string>

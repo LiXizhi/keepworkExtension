@@ -839,6 +839,7 @@ process.stdin.resume();"#).unwrap();
                 script.to_string_lossy().into_owned(),
                 marker.to_string_lossy().into_owned(),
             ],
+            env: Vec::new(),
             path: script,
             source: "fixture".into(),
         };

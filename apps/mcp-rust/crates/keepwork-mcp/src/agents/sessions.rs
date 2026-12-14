@@ -35,7 +35,13 @@ impl AgentManager {
                         };
                     let command = |args: Vec<&str>| {
                         let prefix_len = launch.args.len().saturating_sub(spec.args.len());
-                        let mut words = vec![quote(&launch.executable.to_string_lossy())];
+                        let mut words = Vec::new();
+                        if !cfg!(windows) {
+                            for (k, v) in &launch.env {
+                                words.push(format!("{k}={}", quote(v)));
+                            }
+                        }
+                        words.push(quote(&launch.executable.to_string_lossy()));
                         words.extend(launch.args[..prefix_len].iter().map(|a| quote(a)));
                         words.extend(args.iter().map(|a| quote(a)));
                         format!(
@@ -626,6 +632,10 @@ impl AgentManager {
         ) {
             if let Some(model) = &requested_model {
                 parameters["model"] = json!(model);
+            } else if spec.protocol == Protocol::Codex {
+                if let Some(fallback) = self.resolve_codex_fallback_model(&harness, None).await {
+                    parameters["model"] = json!(fallback);
+                }
             }
         }
         let mut native = harness
@@ -1239,6 +1249,23 @@ impl AgentManager {
             }
             if let Some(model) = requested_model {
                 params["model"] = json!(model);
+            } else if harness.protocol() == Protocol::Codex
+                && data["model"].as_str().filter(|m| !m.is_empty()).is_none()
+            {
+                let native_model = {
+                    let sessions = self.sessions.lock().unwrap();
+                    let native = &sessions[session_id].native;
+                    native["model"]
+                        .as_str()
+                        .or_else(|| native["thread"]["model"].as_str())
+                        .map(str::to_string)
+                };
+                if let Some(fallback) = self
+                    .resolve_codex_fallback_model(&harness, native_model.as_deref())
+                    .await
+                {
+                    params["model"] = json!(fallback);
+                }
             }
             if let Some(effort) = requested_effort {
                 params["effort"] = json!(effort);
@@ -1379,6 +1406,113 @@ impl AgentManager {
         let session_id = native["sessionId"].clone();
         set_option(harness, native, &session_id, &option, effort).await
     }
+
+    /// When a client omits `model` on Codex, check live `model/list` against
+    /// the thread's/config's implicit model. If `~/.codex/config.toml` specifies
+    /// a model unsupported by the active account (e.g. an API-only or retired
+    /// model on a ChatGPT account), return the verified default model instead
+    /// of letting `turn/start` fail. Never overrides an explicit user selection.
+    async fn resolve_codex_fallback_model(
+        &self,
+        harness: &Harness,
+        current_model: Option<&str>,
+    ) -> Option<String> {
+        let cache_key = format!("codex:models:{}", harness.generation());
+        let models = {
+            let cache = self.catalogs.lock().await;
+            cache.get(&cache_key).cloned()
+        };
+        let models = match models {
+            Some(cached) => cached,
+            None => {
+                let fetched = harness
+                    .call(
+                        "model/list",
+                        json!({"limit": 100, "refresh": false}),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("data").cloned())
+                    .filter(Value::is_array)
+                    .unwrap_or_else(|| json!([]));
+                let mut cache = self.catalogs.lock().await;
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, fetched.clone());
+                fetched
+            }
+        };
+        let configured = codex_configured_model();
+        pick_codex_fallback_model(&models, current_model, configured.as_deref())
+    }
+}
+
+fn codex_configured_model() -> Option<String> {
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::config::os_home_dir().map(|home| home.join(".codex")))?;
+    let text = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
+    parse_codex_top_level_model(&text)
+}
+
+fn parse_codex_top_level_model(toml_text: &str) -> Option<String> {
+    for raw_line in toml_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, rest)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "model" {
+            continue;
+        }
+        let value = rest.split('#').next().unwrap_or("").trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+        let trimmed = unquoted.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn pick_codex_fallback_model(
+    models: &Value,
+    current_model: Option<&str>,
+    configured_model: Option<&str>,
+) -> Option<String> {
+    let list = models.as_array()?;
+    let supported: Vec<&Value> = list
+        .iter()
+        .filter(|m| m["id"].as_str().is_some_and(|id| !id.is_empty()))
+        .collect();
+    if supported.is_empty() {
+        return None;
+    }
+    let default_id = supported
+        .iter()
+        .find(|m| m["isDefault"] == true && m["hidden"] != true)
+        .or_else(|| supported.iter().find(|m| m["hidden"] != true))
+        .or_else(|| supported.first())
+        .and_then(|m| m["id"].as_str())
+        .map(str::to_string)?;
+    let implicit = current_model
+        .filter(|m| !m.is_empty())
+        .or_else(|| configured_model.filter(|m| !m.is_empty()))?;
+    if supported.iter().any(|m| m["id"].as_str() == Some(implicit)) {
+        return None;
+    }
+    Some(default_id)
 }
 
 fn select_option(native: &Value, category: &str) -> Option<Value> {
@@ -1678,5 +1812,41 @@ mod path_tests {
         #[cfg(unix)]
         std::fs::remove_file(&folder).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn codex_fallback_model_replaces_unsupported_config_model_only() {
+        let toml = r#"
+personality = "pragmatic"
+model = "gpt-6.3-astra"
+[projects."/tmp"]
+model = "should-ignore-section"
+"#;
+        assert_eq!(
+            parse_codex_top_level_model(toml).as_deref(),
+            Some("gpt-6.3-astra")
+        );
+        let models = json!([
+            {"id": "gpt-6.1-terra", "isDefault": true, "hidden": false},
+            {"id": "gpt-6-astra", "isDefault": false, "hidden": false}
+        ]);
+        assert_eq!(
+            pick_codex_fallback_model(&models, None, Some("gpt-6.3-astra")).as_deref(),
+            Some("gpt-6.1-terra")
+        );
+        assert_eq!(
+            pick_codex_fallback_model(&models, Some("gpt-6.3-astra"), Some("gpt-6-astra")).as_deref(),
+            Some("gpt-6.1-terra")
+        );
+        // Supported configured model is preserved untouched.
+        assert_eq!(
+            pick_codex_fallback_model(&models, None, Some("gpt-6-astra")),
+            None
+        );
+        // Empty catalog (e.g. minimal fixture) never injects an override.
+        assert_eq!(
+            pick_codex_fallback_model(&json!([]), None, Some("gpt-6.3-astra")),
+            None
+        );
     }
 }

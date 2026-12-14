@@ -324,6 +324,17 @@ final class SceneCache {
         });
     }
 
+    /** Background single-flight prewarm of a single upcoming scene (errors ignored). */
+    void prefetchSceneAsync(String roleId, String actionSlug, String fallbackHash, String label) {
+        if (roleId == null || roleId.isEmpty() || actionSlug == null || actionSlug.isEmpty()) return;
+        prefetchPool.execute(() -> {
+            try {
+                fetchScene(roleId, actionSlug, fallbackHash != null ? fallbackHash : "", label != null ? label : actionSlug);
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
     boolean isOnWifi() {
         try {
             ConnectivityManager cm = appContext.getSystemService(ConnectivityManager.class);

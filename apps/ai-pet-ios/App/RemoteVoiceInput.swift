@@ -104,6 +104,7 @@ final class RemoteVoiceController: ObservableObject {
     private var cycleID: Int = 0
     private var isForeground: Bool = true
     private var latestPartialForCycle: String = ""
+    private var preferOnDevice: Bool = false
     private let observerBag = NotificationObserverBag()
 
     init() {
@@ -273,12 +274,15 @@ final class RemoteVoiceController: ObservableObject {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: [.duckOthers])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
+            try session.setActive(true)
 
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             request.addsPunctuation = true
+            if preferOnDevice && recognizer.supportsOnDeviceRecognition {
+                request.requiresOnDeviceRecognition = true
+            }
             recognitionRequest = request
 
             let inputNode = audioEngine.inputNode
@@ -332,6 +336,11 @@ final class RemoteVoiceController: ObservableObject {
         if let errorDescription {
             if !latestPartialForCycle.isEmpty {
                 commitCycleUtterance(cycle: cycle, utterance: latestPartialForCycle)
+            } else if !preferOnDevice, let recognizer, recognizer.supportsOnDeviceRecognition {
+                preferOnDevice = true
+                statusNote = "已自动切换本机离线语音识别，请继续说话…"
+                teardownCapture(deactivateSession: false)
+                scheduleNextCycle(delayMs: 250)
             } else {
                 handleCycleSilence(cycle: cycle, fallbackNote: "语音识别暂停：\(errorDescription)")
             }
@@ -355,7 +364,7 @@ final class RemoteVoiceController: ObservableObject {
     private func commitCycleUtterance(cycle: Int, utterance: String) {
         guard cycle == cycleID, isListening else { return }
         cycleID += 1
-        teardownCapture()
+        teardownCapture(deactivateSession: !policy.continuousMode)
         partialTranscript = ""
         audioLevel = 0
         latestPartialForCycle = ""
@@ -431,7 +440,7 @@ final class RemoteVoiceController: ObservableObject {
         onListeningStateChanged?(false)
     }
 
-    private func teardownCapture() {
+    private func teardownCapture(deactivateSession: Bool = true) {
         silenceCommitTask?.cancel()
         silenceCommitTask = nil
         restartTask?.cancel()
@@ -444,17 +453,21 @@ final class RemoteVoiceController: ObservableObject {
             audioEngine.stop()
         }
         audioEngine.inputNode.removeTap(onBus: 0)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func installAudioSessionObservers() {
         let nc = NotificationCenter.default
         let interruptObs = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let wasSuspended = (note.userInfo?[AVAudioSessionInterruptionWasSuspendedKey] as? Bool) ?? false
             Task { @MainActor [weak self] in
                 guard let self, let typeRaw,
                       let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
                 if type == .began {
+                    guard !wasSuspended && (self.isListening || self.isSpeakingReply) else { return }
                     self.pauseDueTo(.audioInterruption, note: "检测到通话或其他音频占用，已暂停收音（需手动恢复）")
                 } else {
                     self.policy.handleRecoverySignal()

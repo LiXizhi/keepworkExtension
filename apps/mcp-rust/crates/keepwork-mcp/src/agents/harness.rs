@@ -224,6 +224,7 @@ impl Harness {
                 if cfg!(windows) { "Path" } else { "PATH" },
                 child_path(&launch),
             )
+            .envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -849,6 +850,7 @@ pub(super) async fn fixture(source: &str, protocol: Protocol) -> (Arc<Harness>, 
     let launch = CliLaunch {
         executable: node,
         args: vec![path.to_string_lossy().into_owned()],
+        env: Vec::new(),
         path: path.clone(),
         source: "fixture".to_string(),
     };

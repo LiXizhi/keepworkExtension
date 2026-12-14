@@ -17,6 +17,7 @@ struct RemoteAgentView: View {
             VStack(spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        petStageHeader
                         islandSyncCard
                         roleStrip
                         routingStrip
@@ -63,6 +64,24 @@ struct RemoteAgentView: View {
             .sheet(isPresented: $showHostSettings) {
                 RemoteHostSettingsSheet(relay: relay)
             }
+            .overlay(alignment: .top) {
+                if !relay.toastMessage.isEmpty {
+                    Text(relay.toastMessage)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(
+                            (relay.toastIsError ? Color.red.opacity(0.92) : Color.teal.opacity(0.95)),
+                            in: Capsule()
+                        )
+                        .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
+                        .padding(.top, 10)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .animation(.easeInOut(duration: 0.22), value: relay.toastMessage)
+                }
+            }
             .onAppear {
                 voice.canDispatchNow = { [weak relay] in relay?.canDispatchNow ?? false }
                 voice.onListeningStateChanged = { [weak relay] listening in
@@ -71,7 +90,9 @@ struct RemoteAgentView: View {
                 voice.onDispatchDraft = { [weak relay] text in
                     Task { await relay?.sendTask(text, inputMode: "voice") }
                 }
-                if relay.activeHost != nil && relay.handshake == nil {
+                if relay.activeHost == nil {
+                    showHostSettings = true
+                } else if relay.handshake == nil {
                     Task { await relay.refreshHandshake() }
                 }
             }
@@ -85,6 +106,39 @@ struct RemoteAgentView: View {
                 maybeSpeakCompletedReply()
             }
         }
+    }
+
+    private var petStageHeader: some View {
+        HStack(spacing: 12) {
+            PetAnimRotationView(relay: relay, compact: true)
+                .frame(width: 78, height: 78)
+                .background(Color.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(FeiyuRole.displayName(relay.roleID))
+                        .font(.headline)
+                    let pool = relay.petManifest?.pool(for: relay.roleID)
+                    if let count = pool?.ainiangActionCount, count > 0 {
+                        Text("\(count) 动作")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.teal.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.teal)
+                    }
+                }
+                Text(relay.activeHost == nil
+                     ? "轻点左上角「配置电脑」自动发现同一 Wi-Fi 电脑"
+                     : "\(relay.activeHost?.label ?? "") · \(FeiyuRole.backendDisplayName(relay.activeBackend)) · \(relay.currentWorkspaceName.isEmpty ? "选工作区" : relay.currentWorkspaceName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(.white, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var islandSyncCard: some View {
@@ -190,29 +244,55 @@ struct RemoteAgentView: View {
                             Button {
                                 relay.selectWorkspace(ws.id)
                             } label: {
-                                Text(ws.name + (ws.exists ? "" : "（目录缺失）"))
+                                let src = ws.sourceLabel.isEmpty ? "" : " · \(ws.sourceLabel)"
+                                let missing = ws.exists ? "" : "（目录缺失）"
+                                let prefix = ws.id == relay.activeWorkspaceID ? "✓ " : ""
+                                Text("\(prefix)\(ws.name)\(src)\(missing)")
                             }
                             .disabled(!ws.exists)
                         }
                     } else {
-                        Text("未配置白名单工作区")
+                        Text("未发现已授权工作区")
                     }
                 } label: {
-                    chipLabel(relay.currentWorkspaceName.isEmpty ? "选工作区" : relay.currentWorkspaceName,
-                              icon: "folder", tint: .primary)
+                    let wsCount = relay.handshake?.workspaces.count ?? 0
+                    let wsTitle = relay.currentWorkspaceName.isEmpty
+                        ? (wsCount > 0 ? "选工作区 (\(wsCount))" : "选工作区")
+                        : relay.currentWorkspaceName
+                    chipLabel(wsTitle, icon: "folder", tint: .primary)
+                }
+
+                Menu {
+                    Button {
+                        relay.resetActiveSession()
+                    } label: {
+                        Label("+ 开启新会话", systemImage: "plus.bubble")
+                    }
+                    if !relay.sessions.isEmpty {
+                        Divider()
+                        ForEach(relay.sessions) { item in
+                            Button {
+                                Task { await relay.attachSession(item) }
+                            } label: {
+                                let tag = item.isNative ? "[原生]" : "[MCP]"
+                                let wsPart = item.workspaceName.isEmpty ? "" : " · \(item.workspaceName)"
+                                let activeMark = relay.snapshot?.id == item.id ? "✓ " : ""
+                                Text("\(activeMark)\(tag) \(item.displayTitle)（\(FeiyuRole.backendDisplayName(item.backend))\(wsPart)）")
+                            }
+                        }
+                    } else {
+                        Divider()
+                        Text("暂无历史会话，直接发任务即可创建")
+                    }
+                } label: {
+                    let sessTitle = relay.sessions.isEmpty ? "会话" : "会话 (\(relay.sessions.count))"
+                    chipLabel(sessTitle, icon: "text.bubble", tint: .primary)
                 }
 
                 Button {
                     Task { await relay.refreshHandshake() }
                 } label: {
                     chipLabel("刷新", icon: "arrow.clockwise", tint: .secondary)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    relay.resetActiveSession()
-                } label: {
-                    chipLabel("新会话", icon: "plus.bubble", tint: .secondary)
                 }
                 .buttonStyle(.plain)
             }
@@ -455,159 +535,59 @@ struct RemoteAgentView: View {
     }
 }
 
-private struct RemoteHostSettingsSheet: View {
+struct RemoteHostSettingsSheet: View {
     @ObservedObject var relay: RemoteRelayCoordinator
+    var onConnected: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
+    private enum PairingTab: String, CaseIterable, Identifiable {
+        case wifi = "Wi-Fi 直连"
+        case manual = "手动配置"
+        var id: String { rawValue }
+    }
+
     @StateObject private var discovery = LanDiscoveryIOS()
+    @State private var selectedTab: PairingTab = .wifi
     @State private var editingID: String?
     @State private var label: String = ""
     @State private var url: String = ""
     @State private var token: String = ""
     @State private var activePinBadge: String = ""
-    @State private var testing = false
-    @State private var resultText: String = ""
-    @State private var resultIsError = false
     @State private var pairingMac: LanDiscoveryIOS.DiscoveredMac?
     @State private var manualPairMac: LanDiscoveryIOS.DiscoveredMac?
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("无需 Tailscale、无需开 Mac 终端：点选附近 Mac，在 Mac 桌面弹窗点一下「允许连接」即可自动直连（SHA-256 证书固定加密）。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 6) {
-                            Image(systemName: discovery.hosts.isEmpty ? "wifi" : "wifi.circle.fill")
-                                .foregroundStyle(.teal)
-                            Text(discovery.statusMessage)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(discovery.hosts.isEmpty ? Color.secondary : Color.teal)
-                        }
-                    }
-                    .padding(.vertical, 2)
-
-                    ForEach(discovery.hosts) { mac in
-                        let existing = relay.store.findByDeviceId(mac.deviceId)
-                        let alreadyPaired = existing != nil && existing?.normalizedPin == mac.certSha256
-                        Button {
-                            if alreadyPaired {
-                                let updated = relay.refreshPairedLanURLIfMatched(mac) ?? existing!
-                                populate(from: updated)
-                                relay.selectHost(updated.id)
-                                Task { await testHost(updated) }
-                            } else {
-                                pairingMac = mac
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: alreadyPaired ? "checkmark.seal.fill" : "macbook")
-                                    .foregroundStyle(.teal)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(mac.hostName)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text("\(mac.ip):\(mac.port) · \(alreadyPaired ? "已配对（点此 Wi-Fi 直连）" : "点此一键请求配对")")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Text(alreadyPaired ? "直连" : "一键配对")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(alreadyPaired ? Color.teal.opacity(0.14) : Color.teal, in: Capsule())
-                                    .foregroundStyle(alreadyPaired ? Color.teal : Color.white)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                } header: {
-                    Text("同一 Wi-Fi 附近 Mac（免 Tailscale 自动发现）")
-                }
-
-                if !relay.hosts.isEmpty {
-                    Section("已保存的电脑") {
-                        ForEach(relay.hosts) { host in
-                            HStack {
-                                Button {
-                                    populate(from: host)
-                                    relay.selectHost(host.id)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        let tag = host.isPinnedLan ? "[Wi-Fi直连] " : "[HTTPS] "
-                                        Text((host.id == relay.activeHost?.id ? "✓ " : "") + tag + host.label)
-                                            .font(.subheadline.weight(.medium))
-                                        Text(host.baseURLString)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        if host.isPinnedLan {
-                                            Text("🔒 证书固定 SHA-256: \(host.shortPin)")
-                                                .font(.caption2)
-                                                .foregroundStyle(.teal)
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                Spacer()
-                                Button(role: .destructive) {
-                                    relay.removeHost(id: host.id)
-                                    if editingID == host.id {
-                                        clearForm()
-                                    }
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                            }
-                        }
-                        Button("+ 新增另一台电脑") {
-                            clearForm()
-                            resultText = ""
-                        }
+            VStack(spacing: 0) {
+                Picker("连接方式", selection: $selectedTab) {
+                    ForEach(PairingTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
 
-                Section("手动配置 / Tailscale 远程地址（可选）") {
-                    TextField("主机名称（例如 MacBook Air）", text: $label)
-                    TextField("https://marks-macbook-air-1.tail117efd.ts.net:8443", text: $url)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    if !activePinBadge.isEmpty {
-                        Label("已启用 Wi-Fi 证书固定（SHA-256: \(activePinBadge)）", systemImage: "lock.shield.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.teal)
-                    }
-                    SecureField("配对 Token（仅保存在 iOS Keychain）", text: $token)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button {
-                        Task { await testAndSave() }
-                    } label: {
-                        HStack {
-                            Text(testing ? "正在测试连接…" : "测试连接并保存")
-                            if testing { Spacer(); ProgressView() }
-                        }
-                    }
-                    .disabled(testing)
-                }
-
-                if !resultText.isEmpty {
-                    Section("连通性结果") {
-                        Text(resultText)
-                            .font(.footnote)
-                            .foregroundStyle(resultIsError ? .red : .teal)
+                Form {
+                    if selectedTab == .wifi {
+                        wifiDirectSection
+                    } else {
+                        manualConfigSection
                     }
                 }
             }
-            .navigationTitle("远程电脑（Wi-Fi / Tailscale）")
+            .navigationTitle("连接电脑（白饭军团）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    Button("连接并保存") {
+                        handleConnectAndSave()
+                    }
+                    .fontWeight(.semibold)
                 }
             }
             .onAppear {
@@ -630,7 +610,12 @@ private struct RemoteHostSettingsSheet: View {
                     relay: relay,
                     onPaired: { saved, hs in
                         populate(from: saved)
-                        applySuccessResult(host: saved, hs: hs)
+                        let msg = hs.daemonOnline
+                            ? "连接成功 · \(hs.hostName)（\(hs.availableBackendIDs.count) 个引擎 · \(hs.workspaces.count) 个工作区已就绪）"
+                            : "已连上 \(hs.hostName)，但电脑端本地 MCP 未运行"
+                        relay.showToast(msg, isError: !hs.daemonOnline)
+                        dismiss()
+                        onConnected?()
                     },
                     onSwitchToManualCode: {
                         pairingMac = nil
@@ -643,9 +628,160 @@ private struct RemoteHostSettingsSheet: View {
             .sheet(item: $manualPairMac) { mac in
                 SixDigitPairSheet(mac: mac, relay: relay) { saved, hs in
                     populate(from: saved)
-                    applySuccessResult(host: saved, hs: hs)
+                    let msg = hs.daemonOnline
+                        ? "连接成功 · \(hs.hostName)（\(hs.workspaces.count) 个工作区已就绪）"
+                        : "已连上 \(hs.hostName)，但电脑端本地 MCP 未运行"
+                    relay.showToast(msg, isError: !hs.daemonOnline)
+                    dismiss()
+                    onConnected?()
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var wifiDirectSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("自动搜索同一 Wi-Fi 下的电脑：点选后会在对应电脑桌面弹出配对确认窗，点击「允许连接」即可自动直连并可见所有工作区与会话。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Image(systemName: discovery.hosts.isEmpty ? "wifi" : "wifi.circle.fill")
+                        .foregroundStyle(.teal)
+                    Text(discovery.statusMessage)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(discovery.hosts.isEmpty ? Color.secondary : Color.teal)
+                }
+            }
+            .padding(.vertical, 2)
+
+            ForEach(discovery.hosts) { mac in
+                let existing = relay.store.findByDeviceId(mac.deviceId)
+                let alreadyPaired = existing != nil && existing?.normalizedPin == mac.certSha256
+                Button {
+                    if alreadyPaired {
+                        let updated = relay.refreshPairedLanURLIfMatched(mac) ?? existing!
+                        connectHostInBackgroundAndDismiss(updated)
+                    } else {
+                        pairingMac = mac
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: alreadyPaired ? "checkmark.seal.fill" : "macbook")
+                            .foregroundStyle(.teal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(mac.hostName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("\(mac.ip):\(mac.port) · \(alreadyPaired ? "已配对（点此直连）" : "点此一键请求配对")")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(alreadyPaired ? "直连" : "一键配对")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(alreadyPaired ? Color.teal.opacity(0.14) : Color.teal, in: Capsule())
+                            .foregroundStyle(alreadyPaired ? Color.teal : Color.white)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            Text("同一 Wi-Fi 自动发现")
+        }
+
+        if !relay.hosts.isEmpty {
+            Section("已配对的电脑（轻点直连）") {
+                ForEach(relay.hosts) { host in
+                    HStack {
+                        Button {
+                            connectHostInBackgroundAndDismiss(host)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                let tag = host.isPinnedLan ? "[Wi-Fi直连] " : "[HTTPS] "
+                                Text((host.id == relay.activeHost?.id ? "✓ " : "") + tag + host.label)
+                                    .font(.subheadline.weight(.medium))
+                                Text(host.baseURLString)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                        Button(role: .destructive) {
+                            relay.removeHost(id: host.id)
+                            if editingID == host.id { clearForm() }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var manualConfigSection: some View {
+        if !relay.hosts.isEmpty {
+            Section("已保存的电脑") {
+                ForEach(relay.hosts) { host in
+                    HStack {
+                        Button {
+                            populate(from: host)
+                            relay.selectHost(host.id)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                let tag = host.isPinnedLan ? "[Wi-Fi直连] " : "[HTTPS] "
+                                Text((host.id == relay.activeHost?.id ? "✓ " : "") + tag + host.label)
+                                    .font(.subheadline.weight(.medium))
+                                Text(host.baseURLString)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                if host.isPinnedLan {
+                                    Text("🔒 证书固定 SHA-256: \(host.shortPin)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.teal)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                        Button(role: .destructive) {
+                            relay.removeHost(id: host.id)
+                            if editingID == host.id { clearForm() }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                    }
+                }
+                Button("+ 新增另一台电脑") {
+                    clearForm()
+                }
+            }
+        }
+
+        Section("手动配置 / Tailscale 远程地址") {
+            TextField("主机名称（例如 MacBook Air）", text: $label)
+            TextField("https://marks-macbook-air-1.tail117efd.ts.net:8443", text: $url)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !activePinBadge.isEmpty {
+                Label("已启用 Wi-Fi 证书固定（SHA-256: \(activePinBadge)）", systemImage: "lock.shield.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.teal)
+            }
+            SecureField("配对 Token（仅保存在 iOS Keychain）", text: $token)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("连接并保存") {
+                handleConnectAndSave()
+            }
+            .fontWeight(.semibold)
         }
     }
 
@@ -665,45 +801,73 @@ private struct RemoteHostSettingsSheet: View {
         activePinBadge = ""
     }
 
-    private func applySuccessResult(host: RelayHostProfile, hs: RelayHandshake) {
-        let backends = hs.availableBackendIDs.map(FeiyuRole.backendDisplayName).joined(separator: "、")
-        let workspaces = hs.workspaces.map(\.name).joined(separator: "、")
-        resultIsError = false
-        resultText = """
-        连接成功 · 主机：\(hs.hostName)\(host.isPinnedLan ? "（Wi-Fi 直连 · 证书固定）" : "（HTTPS）")
-        本地 MCP 服务：\(hs.daemonOnline ? "在线 (\(hs.daemonEngine) \(hs.daemonVersion))" : "未运行")
-        可用引擎：\(backends.isEmpty ? "无" : backends)
-        白名单工作区：\(workspaces.isEmpty ? "未配置" : workspaces)
-        灵动岛跨设备摘要流：\(hs.capabilities.liveSummary ? "支持" : "旧版中继（仅本机同步）")
-        """
-    }
-
-    private func testHost(_ host: RelayHostProfile) async {
-        testing = true
-        defer { testing = false }
+    private func connectHostInBackgroundAndDismiss(_ host: RelayHostProfile) {
+        relay.selectHost(host.id)
         let savedToken = relay.store.token(for: host.id)
-        do {
-            let hs = try await RelayHTTPClient.handshake(host: host, token: savedToken)
-            await relay.refreshHandshake()
-            applySuccessResult(host: host, hs: hs)
-        } catch {
-            resultIsError = true
-            resultText = "连接失败：\(error.localizedDescription)"
+        let coordinator = relay
+        let nextFlow = onConnected
+        dismiss()
+        coordinator.showToast("正在连接 \(host.label)…")
+        Task { @MainActor in
+            do {
+                let hs = try await RelayHTTPClient.handshake(host: host, token: savedToken)
+                await coordinator.refreshHandshake()
+                let msg = hs.daemonOnline
+                    ? "连接成功 · \(hs.hostName)（\(hs.availableBackendIDs.count) 个引擎 · \(hs.workspaces.count) 个工作区已就绪）"
+                    : "已连上 \(hs.hostName)，但电脑端本地 MCP 未运行"
+                coordinator.showToast(msg, isError: !hs.daemonOnline)
+                nextFlow?()
+            } catch {
+                coordinator.showToast("连接失败：\(error.localizedDescription)", isError: true)
+            }
         }
     }
 
-    private func testAndSave() async {
-        testing = true
-        defer { testing = false }
-        do {
-            let hs = try await relay.saveHost(existingID: editingID, label: label, baseURL: url, token: token)
-            if let active = relay.activeHost {
-                populate(from: active)
-                applySuccessResult(host: active, hs: hs)
+    private func handleConnectAndSave() {
+        if selectedTab == .wifi {
+            if let current = relay.activeHost {
+                connectHostInBackgroundAndDismiss(current)
+                return
             }
-        } catch {
-            resultIsError = true
-            resultText = "连接失败：\(error.localizedDescription)"
+            if discovery.hosts.count == 1, let only = discovery.hosts.first {
+                pairingMac = only
+                return
+            }
+            relay.showToast(discovery.hosts.isEmpty
+                            ? "暂未发现同一 Wi-Fi 下的电脑，请稍候或切到「手动配置」"
+                            : "请在上方列表选择要连接哪一台电脑", isError: false)
+            return
+        }
+
+        let coordinator = relay
+        let capturedID = editingID
+        let capturedLabel = label
+        let capturedURL = url
+        let capturedToken = token
+        let nextFlow = onConnected
+
+        guard RelayURLValidator.normalizeHTTPS(capturedURL) != nil else {
+            coordinator.showToast("请输入合法的 https:// 中继地址", isError: true)
+            return
+        }
+        guard capturedToken.trimmingCharacters(in: .whitespacesAndNewlines).count >= 24 else {
+            coordinator.showToast("配对 Token 长度至少 24 位", isError: true)
+            return
+        }
+
+        dismiss()
+        coordinator.showToast("正在连接并保存…")
+        Task { @MainActor in
+            do {
+                let hs = try await coordinator.saveHost(existingID: capturedID, label: capturedLabel, baseURL: capturedURL, token: capturedToken)
+                let msg = hs.daemonOnline
+                    ? "连接成功 · \(hs.hostName)（\(hs.availableBackendIDs.count) 个引擎 · \(hs.workspaces.count) 个工作区已就绪）"
+                    : "已连上 \(hs.hostName)，但电脑端本地 MCP 未运行"
+                coordinator.showToast(msg, isError: !hs.daemonOnline)
+                nextFlow?()
+            } catch {
+                coordinator.showToast("连接失败：\(error.localizedDescription)", isError: true)
+            }
         }
     }
 }
