@@ -51,6 +51,7 @@ struct CheckFailure: Error, CustomStringConvertible {
             ("stale revoke callback", voice.staleRevocationDoesNotTerminateNewLease),
             ("expired unmute", voice.expiredLeaseCannotRestartCaptureThroughUnmute),
             ("permission and allowance", voice.permissionAndAllowanceEndCapture),
+            ("dual-mode voice arbiter mutual exclusion", voice.voiceArbiterEnforcesDualModeMutualExclusion),
             ("signout snapshot and delayed write", widget.signoutClearsStorageAndRejectsInFlightPublish),
             ("snapshot cold launch", widget.transitionAndColdLaunchClearPriorSnapshot),
             ("snapshot privacy and six locales", widget.snapshotHasOnlyAllowlistedFieldsAndSixLocales),

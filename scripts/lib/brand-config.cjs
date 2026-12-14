@@ -166,6 +166,35 @@ function validateBrandConfig(raw) {
 
   const speech = raw.speech || {};
   assertWssUrl(speech.endpoint, 'speech.endpoint');
+  if (speech.realtime !== undefined) {
+    if (!speech.realtime || typeof speech.realtime !== 'object' || Array.isArray(speech.realtime)) {
+      throw new Error('brand.config.json: "speech.realtime" must be a JSON object');
+    }
+    const rt = speech.realtime;
+    assertNonEmptyString(rt.provider, 'speech.realtime.provider');
+    const protocol = assertNonEmptyString(rt.protocol, 'speech.realtime.protocol');
+    if (!['doubao-s2s3', 'openai-realtime'].includes(protocol)) {
+      throw new Error(`brand.config.json: unsupported speech.realtime.protocol "${protocol}"`);
+    }
+    assertHttpsUrl(rt.ticketBaseUrl, 'speech.realtime.ticketBaseUrl');
+    for (const key of ['startPath', 'stopPath']) {
+      const p = assertNonEmptyString(rt[key], `speech.realtime.${key}`);
+      if (!p.startsWith('/') || /[\s?#]/.test(p)) {
+        throw new Error(`brand.config.json: "speech.realtime.${key}" must start with "/" without spaces, query or fragment`);
+      }
+    }
+    assertWssUrl(rt.wsUrl, 'speech.realtime.wsUrl');
+    assertNonEmptyString(rt.defaultVoice, 'speech.realtime.defaultVoice');
+    if (!Number.isInteger(rt.idleSilenceWarnSecs) || rt.idleSilenceWarnSecs < 10 || rt.idleSilenceWarnSecs > 3600) {
+      throw new Error('brand.config.json: "speech.realtime.idleSilenceWarnSecs" must be an integer between 10 and 3600');
+    }
+    if (!Number.isInteger(rt.idleSilencePauseSecs) || rt.idleSilencePauseSecs <= rt.idleSilenceWarnSecs || rt.idleSilencePauseSecs > 3600) {
+      throw new Error('brand.config.json: "speech.realtime.idleSilencePauseSecs" must be an integer greater than idleSilenceWarnSecs and <= 3600');
+    }
+    if (!Number.isInteger(rt.maxSessionMins) || rt.maxSessionMins < 1 || rt.maxSessionMins > 240) {
+      throw new Error('brand.config.json: "speech.realtime.maxSessionMins" must be an integer between 1 and 240');
+    }
+  }
 
   const local = raw.local || {};
   const mcpPort = assertPort(local.mcpPort, 'local.mcpPort');

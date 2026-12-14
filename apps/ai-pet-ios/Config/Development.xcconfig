@@ -1,6 +1,6 @@
 // Independent product development version. No production bundle ID/signing assigned.
 MARKETING_VERSION = 0.1.0
-CURRENT_PROJECT_VERSION = 22
+CURRENT_PROJECT_VERSION = 23
 AIPET_DEVELOPMENT_VERSION = 0.1.0-dev.22
 IPHONEOS_DEPLOYMENT_TARGET = 17.0
 SWIFT_VERSION = 6.0

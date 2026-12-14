@@ -228,3 +228,111 @@ public enum AdmissionError: Error, Equatable { case invalidState, denied, staleL
         muted = false
     }
 }
+
+public enum VoiceMode: String, Equatable, Sendable {
+    case none
+    case realtimeCall
+    case dictation
+}
+
+public enum VoiceArbitrationResult: Equatable, Sendable {
+    case granted(stoppedPrevious: Bool)
+    case blockedByRealtimeCall
+}
+
+/// Single mutual-exclusion owner between full-duplex cloud realtime voice calls
+/// (`platform_credits`, background/lock-screen capable) and foreground local ASR
+/// dictation (`local_cli`, zero cloud voice cost).
+@MainActor
+public final class VoiceArbiter {
+    public static let shared = VoiceArbiter()
+
+    public private(set) var activeMode: VoiceMode = .none
+    private var activeOwnerID: String?
+    private var activeTeardown: (() -> Void)?
+
+    public init() {}
+
+    public var isRealtimeCallActive: Bool {
+        activeMode == .realtimeCall
+    }
+
+    public var isDictationActive: Bool {
+        activeMode == .dictation
+    }
+
+    /// Acquires microphone authority for a full-duplex realtime voice call.
+    /// Any active foreground dictation session is stopped cleanly before granting.
+    @discardableResult
+    public func acquireRealtimeCall(
+        ownerID: String,
+        onPauseForDictation: @escaping () -> Void
+    ) -> VoiceArbitrationResult {
+        var stoppedPrevious = false
+        if activeMode == .dictation, activeOwnerID != ownerID {
+            let teardown = activeTeardown
+            activeMode = .none
+            activeOwnerID = nil
+            activeTeardown = nil
+            teardown?()
+            stoppedPrevious = true
+        } else if activeMode == .realtimeCall, activeOwnerID != ownerID {
+            let teardown = activeTeardown
+            activeMode = .none
+            activeOwnerID = nil
+            activeTeardown = nil
+            teardown?()
+            stoppedPrevious = true
+        }
+        activeMode = .realtimeCall
+        activeOwnerID = ownerID
+        activeTeardown = onPauseForDictation
+        return .granted(stoppedPrevious: stoppedPrevious)
+    }
+
+    /// Acquires microphone authority for foreground local dictation.
+    /// When a realtime voice call is active, refuses by default to avoid interrupting
+    /// an active call unless the caller explicitly requests `pauseRealtimeIfActive: true`.
+    @discardableResult
+    public func acquireDictation(
+        ownerID: String,
+        pauseRealtimeIfActive: Bool = false,
+        onStopForRealtimeCall: @escaping () -> Void
+    ) -> VoiceArbitrationResult {
+        if activeMode == .realtimeCall {
+            guard pauseRealtimeIfActive else {
+                return .blockedByRealtimeCall
+            }
+            let pauseCall = activeTeardown
+            activeMode = .none
+            activeOwnerID = nil
+            activeTeardown = nil
+            pauseCall?()
+            activeMode = .dictation
+            activeOwnerID = ownerID
+            activeTeardown = onStopForRealtimeCall
+            return .granted(stoppedPrevious: true)
+        }
+        var stoppedPrevious = false
+        if activeMode == .dictation, activeOwnerID != ownerID {
+            let teardown = activeTeardown
+            activeMode = .none
+            activeOwnerID = nil
+            activeTeardown = nil
+            teardown?()
+            stoppedPrevious = true
+        }
+        activeMode = .dictation
+        activeOwnerID = ownerID
+        activeTeardown = onStopForRealtimeCall
+        return .granted(stoppedPrevious: stoppedPrevious)
+    }
+
+    /// Releases ownership only when both mode and ownerID match the current holder.
+    public func release(mode: VoiceMode, ownerID: String) {
+        guard activeMode == mode, activeOwnerID == ownerID else { return }
+        activeMode = .none
+        activeOwnerID = nil
+        activeTeardown = nil
+    }
+}

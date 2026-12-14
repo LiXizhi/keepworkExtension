@@ -26,6 +26,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -82,12 +83,28 @@ public final class VoiceSessionService extends Service {
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private final AtomicBoolean active = new AtomicBoolean(false);
     private final AtomicBoolean captureLoopRunning = new AtomicBoolean(false);
+    private final String arbiterOwnerId = "and-realtime-" + UUID.randomUUID();
+    private DoubaoRealtimeClient.RealtimeAuthProvider authProvider = DoubaoRealtimeClient.activeAuthProvider();
 
     private long rustHandle = 0L;
     private DoubaoRealtimeClient wsClient;
     private DoubaoRealtimeClient.Ticket activeTicket;
     private String activeToken = "";
     private RelayStore relayStore;
+    private volatile long lastVoiceActivityElapsedMs = 0L;
+
+    private final Runnable idleWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (!active.get()) return;
+            if (!paused && rustHandle != 0L) {
+                feedLocalEvent("{\"type\":\"tick_idle\",\"nowMs\":" + SystemClock.elapsedRealtime() + "}");
+            }
+            if (active.get()) {
+                main.postDelayed(this, 5000L);
+            }
+        }
+    };
 
     private AudioRecord audioRecord;
     private AcousticEchoCanceler aec;
@@ -194,8 +211,13 @@ public final class VoiceSessionService extends Service {
             if (!active.compareAndSet(false, true)) {
                 return START_NOT_STICKY;
             }
+            VoiceArbiter.shared().acquireRealtimeCall(arbiterOwnerId, () -> {
+                if (active.get()) {
+                    pauseForInterruption("switched_to_dictation");
+                }
+            });
             String voice = intent.getStringExtra(EXTRA_VOICE);
-            if (voice == null || voice.trim().isEmpty()) voice = "zh_female_vv_jupiter_bigtts";
+            if (voice == null || voice.trim().isEmpty()) voice = BuildConfig.REALTIME_DEFAULT_VOICE;
             final String chosenVoice = voice;
             workers.execute(() -> connectSession(chosenVoice));
         }
@@ -204,30 +226,38 @@ public final class VoiceSessionService extends Service {
 
     private void connectSession(String voice) {
         try {
+            authProvider = DoubaoRealtimeClient.activeAuthProvider();
             state = "starting";
-            statusLine = "正在连接 Keepwork 豆包实时语音 3.0 Pro…";
+            statusLine = "正在连接实时语音网关…";
             notifyUi();
 
-            String token = DoubaoRealtimeClient.readKeepworkToken(this);
+            String token = authProvider.resolveToken(this);
             activeToken = token;
             String taskId = "and-" + UUID.randomUUID().toString().replace("-", "");
             String roomId = "pet-" + taskId.substring(0, 12);
 
-            DoubaoRealtimeClient.Ticket ticket = DoubaoRealtimeClient.requestStartTicket(
+            DoubaoRealtimeClient.Ticket ticket = authProvider.requestStartTicket(
                     token, taskId, roomId, voice, "");
             activeTicket = ticket;
 
             boolean hasMac = relayStore.activeHost() != null;
             String cfg = new JSONObject()
+                    .put("protocol", BuildConfig.REALTIME_PROTOCOL)
                     .put("model", "1.2.6.1")
                     .put("voice", voice)
                     .put("enableMacTools", hasMac)
+                    .put("idleSilenceWarnSecs", BuildConfig.REALTIME_IDLE_SILENCE_WARN_SECS)
+                    .put("idleSilencePauseSecs", BuildConfig.REALTIME_IDLE_SILENCE_PAUSE_SECS)
+                    .put("maxSessionMins", BuildConfig.REALTIME_MAX_SESSION_MINS)
+                    .put("startedAtMs", SystemClock.elapsedRealtime())
                     .toString();
             rustHandle = RealtimeCoreBridge.create(cfg);
             if (rustHandle == 0L) throw new IllegalStateException("初始化共享语音核心失败");
 
             acquireWakeLock();
             startAudioPipeline();
+            main.removeCallbacks(idleWatchdog);
+            main.postDelayed(idleWatchdog, 5000L);
 
             wsClient = new DoubaoRealtimeClient();
             wsClient.connect(ticket.wsUrl, new DoubaoRealtimeClient.Listener() {
@@ -342,6 +372,32 @@ public final class VoiceSessionService extends Service {
             case "pause_capture":
                 paused = true;
                 stopAudioPipeline();
+                break;
+            case "idle_silence_warning":
+                int pauseIn = action.optInt("pauseInSecs", 60);
+                statusLine = "已持续静音较久，" + pauseIn + " 秒内无语音将自动断开以节省额度";
+                break;
+            case "idle_silence_paused":
+                int idleSecs = action.optInt("idleSecs", BuildConfig.REALTIME_IDLE_SILENCE_PAUSE_SECS);
+                main.post(() -> stopSessionAndService("连续静音超过 " + idleSecs + " 秒，已自动断开实时通话并释放麦克风"));
+                break;
+            case "session_limit_warning":
+                int remain = action.optInt("remainingSecs", 60);
+                statusLine = "本次实时通话即将达到时长上限，约 " + remain + " 秒后自动结束";
+                break;
+            case "session_limit_reached":
+                int maxMins = action.optInt("maxSessionMins", BuildConfig.REALTIME_MAX_SESSION_MINS);
+                main.post(() -> stopSessionAndService("单次实时通话已达 " + maxMins + " 分钟上限，已安全断开并释放麦克风"));
+                break;
+            case "close_transport":
+                String closeReason = action.optString("reason", "");
+                if ("idle_silence".equals(closeReason) || "max_session_reached".equals(closeReason)) {
+                    DoubaoRealtimeClient client = wsClient;
+                    if (client != null) {
+                        wsClient = null;
+                        client.close();
+                    }
+                }
                 break;
             case "error":
                 statusLine = "语音错误：" + action.optString("message", "服务异常");
@@ -461,6 +517,13 @@ public final class VoiceSessionService extends Service {
                 if (n <= 0) continue;
                 float rms = computeRms(chunk, n);
                 lastRms = rms;
+                if (!muted && rms > 0.14f) {
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastVoiceActivityElapsedMs >= 1000L) {
+                        lastVoiceActivityElapsedMs = now;
+                        feedLocalEvent("{\"type\":\"voice_activity\",\"nowMs\":" + now + "}");
+                    }
+                }
                 if ("speaking".equals(state) && !muted && rms > 0.24f) {
                     bargeInFrames++;
                     if (bargeInFrames >= 3) {
@@ -532,6 +595,8 @@ public final class VoiceSessionService extends Service {
         active.set(false);
         paused = false;
         state = "idle";
+        main.removeCallbacks(idleWatchdog);
+        VoiceArbiter.shared().release(VoiceArbiter.Mode.REALTIME_CALL, arbiterOwnerId);
         stopAudioPipeline();
         if (rustHandle != 0L) {
             RealtimeCoreBridge.destroy(rustHandle);
@@ -545,7 +610,8 @@ public final class VoiceSessionService extends Service {
         activeTicket = null;
         if (ticket != null) {
             final String tok = activeToken;
-            workers.execute(() -> DoubaoRealtimeClient.requestStopTicket(tok, ticket.taskId, ticket.roomId));
+            final DoubaoRealtimeClient.RealtimeAuthProvider provider = authProvider;
+            workers.execute(() -> provider.requestStopTicket(tok, ticket.taskId, ticket.roomId));
         }
         releaseWakeLock();
         statusLine = (finalStatus == null || finalStatus.isEmpty()) ? "通话已结束，麦克风已释放" : finalStatus;

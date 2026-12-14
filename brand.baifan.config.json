@@ -55,7 +55,19 @@
     "desktopManualDownloadUrl": ""
   },
   "speech": {
-    "endpoint": "wss://rtc.baifan.app/speech?asr_format=pcm&asr_rate=16000"
+    "endpoint": "wss://rtc.baifan.app/speech?asr_format=pcm&asr_rate=16000",
+    "realtime": {
+      "provider": "baifan-realtime-v1",
+      "protocol": "doubao-s2s3",
+      "ticketBaseUrl": "https://api.baifan.app/v1",
+      "startPath": "/voice/realtime/start",
+      "stopPath": "/voice/realtime/stop",
+      "wsUrl": "wss://rtc.baifan.app/voice/v1/realtime",
+      "defaultVoice": "zh_female_vv_jupiter_bigtts",
+      "idleSilenceWarnSecs": 120,
+      "idleSilencePauseSecs": 180,
+      "maxSessionMins": 30
+    }
   },
   "local": {
     "mcpPort": 18099,

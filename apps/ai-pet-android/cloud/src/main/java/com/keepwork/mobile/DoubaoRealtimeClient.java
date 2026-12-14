@@ -22,10 +22,19 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
- * Zero-dependency Keepwork Doubao S2S 3.0 Pro ticket issuer + RFC 6455 WSS transport
- * for Android `:cloud`.
+ * Zero-dependency realtime voice ticket issuer + RFC 6455 WSS transport for Android `:cloud`.
+ * Endpoints, auth provider selection, and default voice are driven by `brand.config.json`
+ * (`BuildConfig.REALTIME_*`) with zero hardcoded legacy domains.
  */
 final class DoubaoRealtimeClient {
+    interface RealtimeAuthProvider {
+        String providerId();
+        String resolveToken(Context context);
+        Ticket requestStartTicket(String token, String taskId, String roomId,
+                                  String voice, String instructions) throws IOException;
+        void requestStopTicket(String token, String taskId, String roomId);
+    }
+
     static final class Ticket {
         final String ticket;
         final String wsUrl;
@@ -52,6 +61,69 @@ final class DoubaoRealtimeClient {
     private volatile SSLSocket socket;
     private volatile OutputStream out;
     private volatile boolean closed;
+
+    static RealtimeAuthProvider activeAuthProvider() {
+        String provider = BuildConfig.REALTIME_PROVIDER == null
+                ? ""
+                : BuildConfig.REALTIME_PROVIDER.toLowerCase(Locale.US);
+        if (provider.startsWith("baifan")) {
+            return new BaifanJwtAuthProvider();
+        }
+        return new KeepworkCookieAuthProvider();
+    }
+
+    static final class KeepworkCookieAuthProvider implements RealtimeAuthProvider {
+        @Override
+        public String providerId() {
+            return "keepwork-doubao-s2s3";
+        }
+
+        @Override
+        public String resolveToken(Context context) {
+            return readKeepworkToken(context);
+        }
+
+        @Override
+        public Ticket requestStartTicket(String token, String taskId, String roomId,
+                                         String voice, String instructions) throws IOException {
+            return postStartTicket(token, taskId, roomId, voice, instructions);
+        }
+
+        @Override
+        public void requestStopTicket(String token, String taskId, String roomId) {
+            postStopTicket(token, taskId, roomId);
+        }
+    }
+
+    static final class BaifanJwtAuthProvider implements RealtimeAuthProvider {
+        @Override
+        public String providerId() {
+            return "baifan-realtime-v1";
+        }
+
+        @Override
+        public String resolveToken(Context context) {
+            if (context != null) {
+                try {
+                    String saved = new RelayStore(context).keepworkToken();
+                    if (saved != null && saved.length() >= 16) return saved;
+                } catch (Exception ignored) {
+                }
+            }
+            return "";
+        }
+
+        @Override
+        public Ticket requestStartTicket(String token, String taskId, String roomId,
+                                         String voice, String instructions) throws IOException {
+            return postStartTicket(token, taskId, roomId, voice, instructions);
+        }
+
+        @Override
+        public void requestStopTicket(String token, String taskId, String roomId) {
+            postStopTicket(token, taskId, roomId);
+        }
+    }
 
     static String readKeepworkToken(Context context) {
         if (context != null) {
@@ -85,12 +157,23 @@ final class DoubaoRealtimeClient {
 
     static Ticket requestStartTicket(String token, String taskId, String roomId,
                                      String voice, String instructions) throws IOException {
+        return activeAuthProvider().requestStartTicket(token, taskId, roomId, voice, instructions);
+    }
+
+    static void requestStopTicket(String token, String taskId, String roomId) {
+        activeAuthProvider().requestStopTicket(token, taskId, roomId);
+    }
+
+    private static Ticket postStartTicket(String token, String taskId, String roomId,
+                                          String voice, String instructions) throws IOException {
         if (token == null || token.trim().isEmpty()) {
-            throw new IOException("尚未检测到 Keepwork 登录态，请先在「聊天」页登录账号后再开启豆包实时语音。");
+            throw new IOException("尚未检测到账号登录态，请先在「聊天」页登录后再开启实时语音。");
         }
-        String base = BuildConfig.API_BASE_URL;
+        String base = BuildConfig.REALTIME_TICKET_BASE_URL;
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
-        URL url = new URL(base + "/gpt/voiceChat/start");
+        String startPath = BuildConfig.REALTIME_START_PATH;
+        if (!startPath.startsWith("/")) startPath = "/" + startPath;
+        URL url = new URL(base + startPath);
         HttpsURLConnection con = (HttpsURLConnection) url.openConnection();
         con.setInstanceFollowRedirects(false);
         con.setRequestMethod("POST");
@@ -106,6 +189,7 @@ final class DoubaoRealtimeClient {
             if (instructions != null && !instructions.isEmpty()) cfg.put("instructions", instructions);
             JSONObject body = new JSONObject()
                     .put("mode", "s2s3")
+                    .put("protocol", BuildConfig.REALTIME_PROTOCOL)
                     .put("taskId", taskId)
                     .put("roomId", roomId)
                     .put("config", cfg);
@@ -121,15 +205,15 @@ final class DoubaoRealtimeClient {
             if (code < 200 || code >= 300) {
                 JSONObject err = json.optJSONObject("error");
                 String msg = err != null ? err.optString("message", "") : json.optString("message", "");
-                throw new IOException(msg.isEmpty() ? ("开启豆包实时语音失败 HTTP " + code) : msg);
+                throw new IOException(msg.isEmpty() ? ("开启实时语音失败 HTTP " + code) : msg);
             }
             JSONObject data = json.optJSONObject("data");
             if (data == null) data = json;
             String ticket = data.optString("ticket", "").trim();
             if (ticket.isEmpty()) {
-                throw new IOException("服务端未签发有效的 S2S 3.0 连接凭证（Ticket）");
+                throw new IOException("服务端未签发有效的实时语音连接凭证（Ticket）");
             }
-            String wsBase = normalizeRealtimeWsUrl(data.optString("wsUrl", "wss://speechrtc.keepwork.com/voice/v1/realtime"));
+            String wsBase = normalizeRealtimeWsUrl(data.optString("wsUrl", BuildConfig.REALTIME_WS_URL));
             String sep = wsBase.contains("?") ? "&" : "?";
             StringBuilder full = new StringBuilder(wsBase)
                     .append(sep)
@@ -143,19 +227,21 @@ final class DoubaoRealtimeClient {
         } catch (IOException io) {
             throw io;
         } catch (Exception e) {
-            throw new IOException("解析豆包实时语音凭证失败：" + e.getMessage(), e);
+            throw new IOException("解析实时语音凭证失败：" + e.getMessage(), e);
         } finally {
             con.disconnect();
         }
     }
 
-    static void requestStopTicket(String token, String taskId, String roomId) {
+    private static void postStopTicket(String token, String taskId, String roomId) {
         if (token == null || token.trim().isEmpty()) return;
         HttpsURLConnection con = null;
         try {
-            String base = BuildConfig.API_BASE_URL;
+            String base = BuildConfig.REALTIME_TICKET_BASE_URL;
             while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
-            con = (HttpsURLConnection) new URL(base + "/gpt/voiceChat/stop").openConnection();
+            String stopPath = BuildConfig.REALTIME_STOP_PATH;
+            if (!stopPath.startsWith("/")) stopPath = "/" + stopPath;
+            con = (HttpsURLConnection) new URL(base + stopPath).openConnection();
             con.setRequestMethod("POST");
             con.setConnectTimeout(8000);
             con.setReadTimeout(10000);
@@ -180,7 +266,7 @@ final class DoubaoRealtimeClient {
 
     static String normalizeRealtimeWsUrl(String raw) {
         String s = raw == null ? "" : raw.trim();
-        if (s.isEmpty()) return "wss://speechrtc.keepwork.com/voice/v1/realtime";
+        if (s.isEmpty()) s = BuildConfig.REALTIME_WS_URL;
         if (s.startsWith("https://")) s = "wss://" + s.substring(8);
         else if (s.startsWith("http://")) s = "ws://" + s.substring(7);
         if (!s.contains("/v1/realtime") && !s.endsWith("/s2s") && !s.endsWith("/dialogue")) {

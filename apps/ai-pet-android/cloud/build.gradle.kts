@@ -26,8 +26,20 @@ val chatUri = URI(chatEntryUrl)
 val chatOrigin = "${chatUri.scheme}://${chatUri.rawAuthority}"
 val chatAuthority = chatUri.rawAuthority ?: ""
 val chatPath = if (chatUri.rawPath.isNullOrEmpty()) "/" else chatUri.rawPath
-val apiBaseUrl = (apiSection["defaultBaseUrl"] as? String) ?: "https://api.keepwork.com/core/v0"
-val speechEndpoint = (speechSection["endpoint"] as? String) ?: "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000"
+val apiBaseUrl = (apiSection["defaultBaseUrl"] as? String) ?: "https://api.baifan.app/v1"
+val speechEndpoint = (speechSection["endpoint"] as? String) ?: "wss://rtc.baifan.app/speech?asr_format=pcm&asr_rate=16000"
+@Suppress("UNCHECKED_CAST")
+val realtimeSection = speechSection["realtime"] as? Map<String, Any?> ?: emptyMap()
+val realtimeProvider = (realtimeSection["provider"] as? String) ?: "baifan-realtime-v1"
+val realtimeProtocol = (realtimeSection["protocol"] as? String) ?: "doubao-s2s3"
+val realtimeTicketBaseUrl = (realtimeSection["ticketBaseUrl"] as? String) ?: apiBaseUrl
+val realtimeStartPath = (realtimeSection["startPath"] as? String) ?: "/voice/realtime/start"
+val realtimeStopPath = (realtimeSection["stopPath"] as? String) ?: "/voice/realtime/stop"
+val realtimeWsUrl = (realtimeSection["wsUrl"] as? String) ?: "wss://rtc.baifan.app/voice/v1/realtime"
+val realtimeDefaultVoice = (realtimeSection["defaultVoice"] as? String) ?: "zh_female_vv_jupiter_bigtts"
+val realtimeIdleSilenceWarnSecs = (realtimeSection["idleSilenceWarnSecs"] as? Number)?.toInt() ?: 120
+val realtimeIdleSilencePauseSecs = (realtimeSection["idleSilencePauseSecs"] as? Number)?.toInt() ?: 180
+val realtimeMaxSessionMins = (realtimeSection["maxSessionMins"] as? Number)?.toInt() ?: 30
 val cdnOrigin = cdnSection["origin"] as String
 val cdnHost = URI(cdnOrigin).host ?: ""
 val appIconConfigUrl = cdnSection["appIconConfigUrl"] as String
@@ -70,8 +82,8 @@ android {
             ?: listOf("arm64-v8a")
         ndk { abiFilters += requestedAbis }
         targetSdk = 35
-        versionCode = 24
-        versionName = "0.2.217"
+        versionCode = 25
+        versionName = "0.2.218"
         buildConfigField("String", "BRAND_DISPLAY_NAME", buildConfigStr(brandDisplayName))
         buildConfigField("String", "BRAND_DISPLAY_NAME_EN", buildConfigStr(brandDisplayNameEn))
         buildConfigField("boolean", "HIDE_ORIGIN_IN_UI", hideOriginInUi.toString())
@@ -81,6 +93,16 @@ android {
         buildConfigField("String", "CHAT_PATH", buildConfigStr(chatPath))
         buildConfigField("String", "API_BASE_URL", buildConfigStr(apiBaseUrl))
         buildConfigField("String", "SPEECH_ENDPOINT", buildConfigStr(speechEndpoint))
+        buildConfigField("String", "REALTIME_PROVIDER", buildConfigStr(realtimeProvider))
+        buildConfigField("String", "REALTIME_PROTOCOL", buildConfigStr(realtimeProtocol))
+        buildConfigField("String", "REALTIME_TICKET_BASE_URL", buildConfigStr(realtimeTicketBaseUrl))
+        buildConfigField("String", "REALTIME_START_PATH", buildConfigStr(realtimeStartPath))
+        buildConfigField("String", "REALTIME_STOP_PATH", buildConfigStr(realtimeStopPath))
+        buildConfigField("String", "REALTIME_WS_URL", buildConfigStr(realtimeWsUrl))
+        buildConfigField("String", "REALTIME_DEFAULT_VOICE", buildConfigStr(realtimeDefaultVoice))
+        buildConfigField("int", "REALTIME_IDLE_SILENCE_WARN_SECS", realtimeIdleSilenceWarnSecs.toString())
+        buildConfigField("int", "REALTIME_IDLE_SILENCE_PAUSE_SECS", realtimeIdleSilencePauseSecs.toString())
+        buildConfigField("int", "REALTIME_MAX_SESSION_MINS", realtimeMaxSessionMins.toString())
         buildConfigField("String", "CDN_ORIGIN", buildConfigStr(cdnOrigin))
         buildConfigField("String", "CDN_HOST", buildConfigStr(cdnHost))
         buildConfigField("String", "APP_ICON_CONFIG_URL", buildConfigStr(appIconConfigUrl))

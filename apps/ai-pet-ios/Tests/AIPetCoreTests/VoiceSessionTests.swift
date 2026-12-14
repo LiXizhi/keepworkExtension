@@ -183,4 +183,47 @@ import AIPetCore
         r.voice.allowanceExhausted()
         try expect(!r.io.capture && r.provider.released.count == 2)
     }
+
+    func voiceArbiterEnforcesDualModeMutualExclusion() throws {
+        let arbiter = VoiceArbiter()
+        var dictationStops = 0
+        var callPauses = 0
+
+        let r1 = arbiter.acquireDictation(ownerID: "dict-1", pauseRealtimeIfActive: false) {
+            dictationStops += 1
+        }
+        try expect(r1 == .granted(stoppedPrevious: false))
+        try expect(arbiter.activeMode == .dictation)
+
+        // Starting a realtime call stops active dictation automatically.
+        let r2 = arbiter.acquireRealtimeCall(ownerID: "call-1") {
+            callPauses += 1
+        }
+        try expect(r2 == .granted(stoppedPrevious: true))
+        try expect(dictationStops == 1)
+        try expect(arbiter.isRealtimeCallActive)
+
+        // Stale dictation release must not drop realtime call ownership.
+        arbiter.release(mode: .dictation, ownerID: "dict-1")
+        try expect(arbiter.isRealtimeCallActive)
+
+        // Dictation without explicit pause flag is blocked while realtime call is active.
+        let r3 = arbiter.acquireDictation(ownerID: "dict-2", pauseRealtimeIfActive: false) {
+            dictationStops += 1
+        }
+        try expect(r3 == .blockedByRealtimeCall)
+        try expect(callPauses == 0)
+        try expect(arbiter.isRealtimeCallActive)
+
+        // Explicit pauseRealtimeIfActive pauses the call and grants dictation.
+        let r4 = arbiter.acquireDictation(ownerID: "dict-2", pauseRealtimeIfActive: true) {
+            dictationStops += 1
+        }
+        try expect(r4 == .granted(stoppedPrevious: true))
+        try expect(callPauses == 1)
+        try expect(arbiter.isDictationActive)
+
+        arbiter.release(mode: .dictation, ownerID: "dict-2")
+        try expect(arbiter.activeMode == .none)
+    }
 }

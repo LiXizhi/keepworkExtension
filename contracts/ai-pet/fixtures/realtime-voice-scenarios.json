@@ -103,6 +103,108 @@
           "expectMuted": false
         }
       ]
+    },
+    {
+      "id": "idle-silence-billing-guardrail",
+      "description": "Idle silence emits a warning at 120s, resets on voice activity, and auto-pauses with close_transport at 180s to prevent runaway cloud billing",
+      "config": {
+        "idleSilenceWarnSecs": 120,
+        "idleSilencePauseSecs": 180,
+        "maxSessionMins": 30
+      },
+      "steps": [
+        { "rx": { "type": "gateway.ready", "client_session_init": true } },
+        { "rx": { "type": "session.created" }, "expectState": "listening" },
+        {
+          "localEvent": { "type": "tick_idle", "nowMs": 1000 },
+          "expectNoAction": "idle_silence_warning"
+        },
+        {
+          "localEvent": { "type": "tick_idle", "nowMs": 121000 },
+          "expectState": "listening",
+          "expectAction": "idle_silence_warning",
+          "expectShouldSendUplink": true
+        },
+        {
+          "localEvent": { "type": "voice_activity", "nowMs": 130000 },
+          "expectState": "listening"
+        },
+        {
+          "localEvent": { "type": "tick_idle", "nowMs": 249000 },
+          "expectNoAction": "idle_silence_warning"
+        },
+        {
+          "localEvent": { "type": "tick_idle", "nowMs": 250000 },
+          "expectAction": "idle_silence_warning"
+        },
+        {
+          "localEvent": { "type": "tick_idle", "nowMs": 310000 },
+          "expectState": "paused",
+          "expectAction": "idle_silence_paused",
+          "expectShouldSendUplink": false
+        }
+      ]
+    },
+    {
+      "id": "max-session-limit-and-reconnect-no-replay",
+      "description": "Reconnect preserves seen_tool_calls and emits reconnect_tool_guard without replaying write tools; maxSessionMins warns 1 minute prior and cleanly ends at limit",
+      "config": {
+        "idleSilenceWarnSecs": 0,
+        "idleSilencePauseSecs": 0,
+        "maxSessionMins": 30
+      },
+      "steps": [
+        { "rx": { "type": "gateway.ready", "client_session_init": true } },
+        { "rx": { "type": "session.created" } },
+        {
+          "localEvent": { "type": "tick_idle", "nowMs": 10000 },
+          "expectNoAction": "session_limit_warning"
+        },
+        {
+          "rx": {
+            "type": "response.function_call_arguments.done",
+            "items": [
+              {
+                "call_id": "call_write_01",
+                "name": "mac_control",
+                "arguments": "{\"tool\":\"computer_use\",\"action\":\"click\",\"x\":100,\"y\":200}"
+              }
+            ]
+          },
+          "expectMacToolCallId": "call_write_01"
+        },
+        {
+          "localEvent": { "type": "network_reconnected", "nowMs": 20000 },
+          "expectState": "starting",
+          "expectAction": "reconnect_tool_guard"
+        },
+        { "rx": { "type": "gateway.ready", "client_session_init": true }, "expectTxTypes": ["session.create"] },
+        { "rx": { "type": "session.created" }, "expectState": "listening" },
+        {
+          "rx": {
+            "type": "response.function_call_arguments.done",
+            "items": [
+              {
+                "call_id": "call_write_01",
+                "name": "mac_control",
+                "arguments": "{\"tool\":\"computer_use\",\"action\":\"click\",\"x\":100,\"y\":200}"
+              }
+            ]
+          },
+          "expectNoAction": "mac_tool_call"
+        },
+        {
+          "localEvent": { "type": "tick_idle", "nowMs": 1750000 },
+          "expectState": "listening",
+          "expectAction": "session_limit_warning"
+        },
+        {
+          "localEvent": { "type": "tick_idle", "nowMs": 1810000 },
+          "expectState": "ended",
+          "expectAction": "session_limit_reached",
+          "expectShouldSendUplink": false
+        }
+      ]
     }
   ]
 }

@@ -39,6 +39,7 @@ impl RealtimeState {
 }
 
 pub struct RealtimeSession {
+    protocol: String,
     model: String,
     voice: String,
     instructions: String,
@@ -54,11 +55,25 @@ pub struct RealtimeSession {
     current_user_text: String,
     current_ai_text: String,
     seen_tool_calls: HashSet<String>,
+    pending_mutating_tool_calls: HashSet<String>,
     pending_context_turns: Vec<(String, String)>,
+    idle_silence_warn_ms: Option<u64>,
+    idle_silence_pause_ms: Option<u64>,
+    max_session_ms: Option<u64>,
+    session_started_ms: Option<u64>,
+    last_activity_ms: Option<u64>,
+    silence_warned: bool,
+    session_limit_warned: bool,
 }
 
 impl RealtimeSession {
     pub fn from_config(cfg: &Value) -> Self {
+        let protocol = cfg
+            .get("protocol")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("doubao-s2s3")
+            .to_string();
         let model = cfg
             .get("model")
             .and_then(Value::as_str)
@@ -81,12 +96,42 @@ impl RealtimeSession {
             .get("enableMacTools")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let warn_secs = cfg
+            .get("idleSilenceWarnSecs")
+            .and_then(Value::as_u64)
+            .unwrap_or(120);
+        let pause_secs = cfg
+            .get("idleSilencePauseSecs")
+            .and_then(Value::as_u64)
+            .unwrap_or(180);
+        let idle_silence_warn_ms = (warn_secs > 0).then_some(warn_secs.saturating_mul(1000));
+        let idle_silence_pause_ms = (pause_secs > 0).then(|| {
+            let effective = if warn_secs > 0 {
+                pause_secs.max(warn_secs.saturating_add(1))
+            } else {
+                pause_secs
+            };
+            effective.saturating_mul(1000)
+        });
+        let max_session_mins = cfg
+            .get("maxSessionMins")
+            .and_then(Value::as_u64)
+            .unwrap_or(30);
+        let max_session_ms =
+            (max_session_mins > 0).then_some(max_session_mins.saturating_mul(60_000));
+        let started_at_ms = cfg.get("startedAtMs").and_then(Value::as_u64);
         let mut pending_context_turns = Vec::new();
         if let Some(arr) = cfg.get("contextTurns").and_then(Value::as_array) {
             let mut i = 0;
             while i + 1 < arr.len() {
-                let u = arr[i].get("content").or_else(|| arr[i].get("Content")).and_then(Value::as_str);
-                let a = arr[i + 1].get("content").or_else(|| arr[i + 1].get("Content")).and_then(Value::as_str);
+                let u = arr[i]
+                    .get("content")
+                    .or_else(|| arr[i].get("Content"))
+                    .and_then(Value::as_str);
+                let a = arr[i + 1]
+                    .get("content")
+                    .or_else(|| arr[i + 1].get("Content"))
+                    .and_then(Value::as_str);
                 if let (Some(ut), Some(at)) = (u, a) {
                     if !ut.is_empty() && !at.is_empty() {
                         pending_context_turns.push((ut.to_string(), at.to_string()));
@@ -96,6 +141,7 @@ impl RealtimeSession {
             }
         }
         Self {
+            protocol,
             model,
             voice,
             instructions,
@@ -111,8 +157,21 @@ impl RealtimeSession {
             current_user_text: String::new(),
             current_ai_text: String::new(),
             seen_tool_calls: HashSet::new(),
+            pending_mutating_tool_calls: HashSet::new(),
             pending_context_turns,
+            idle_silence_warn_ms,
+            idle_silence_pause_ms,
+            max_session_ms,
+            session_started_ms: started_at_ms,
+            last_activity_ms: started_at_ms,
+            silence_warned: false,
+            session_limit_warned: false,
         }
+    }
+
+    fn mark_activity(&mut self, now_ms: Option<u64>) {
+        self.last_activity_ms = now_ms;
+        self.silence_warned = false;
     }
 
     pub fn mac_tool_definitions() -> Vec<Value> {
@@ -209,6 +268,7 @@ impl RealtimeSession {
 
     fn envelope(&self, tx: Vec<Value>, actions: Vec<Value>) -> Value {
         json!({
+            "protocol": self.protocol,
             "state": self.state.as_str(),
             "muted": self.muted,
             "playbackGeneration": self.playback_generation,
@@ -264,12 +324,17 @@ impl RealtimeSession {
                 self.current_user_text.clear();
             }
             "conversation.item.input_audio_transcription.delta" => {
+                self.mark_activity(None);
                 let item_id = msg.get("item_id").and_then(Value::as_str).unwrap_or("");
                 if item_id != self.current_user_item_id {
                     self.current_user_item_id = item_id.to_string();
                     self.current_user_text.clear();
                 }
-                if let Some(delta) = msg.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Some(delta) = msg
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     self.current_user_text = delta.to_string();
                     actions.push(json!({
                         "type": "subtitle",
@@ -281,6 +346,7 @@ impl RealtimeSession {
                 }
             }
             "conversation.item.input_audio_transcription.completed" => {
+                self.mark_activity(None);
                 let final_text = msg
                     .get("text")
                     .or_else(|| msg.get("transcript"))
@@ -347,6 +413,7 @@ impl RealtimeSession {
                 }
             }
             "response.output_audio.started" => {
+                self.mark_activity(None);
                 self.playback_generation += 1;
                 self.active_audio_generation = Some(self.playback_generation);
                 self.state = RealtimeState::Speaking;
@@ -359,7 +426,11 @@ impl RealtimeSession {
                 // Fence stale late audio chunks arriving after barge-in/cancel.
                 if let Some(active_gen) = self.active_audio_generation {
                     if active_gen == self.playback_generation {
-                        if let Some(delta) = msg.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        if let Some(delta) = msg
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
                             actions.push(json!({
                                 "type": "audio_pcm24k_b64",
                                 "generation": active_gen,
@@ -370,6 +441,7 @@ impl RealtimeSession {
                 }
             }
             "response.output_audio.done" => {
+                self.mark_activity(None);
                 if !self.current_ai_text.is_empty() {
                     actions.push(json!({
                         "type": "subtitle",
@@ -403,16 +475,41 @@ impl RealtimeSession {
                 }));
             }
             "response.function_call_arguments.done" => {
+                self.mark_activity(None);
                 if let Some(items) = msg.get("items").and_then(Value::as_array) {
                     for item in items {
-                        let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("").trim();
-                        let name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
-                        if call_id.is_empty() || name.is_empty() || self.seen_tool_calls.contains(call_id) {
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if call_id.is_empty()
+                            || name.is_empty()
+                            || self.seen_tool_calls.contains(call_id)
+                        {
                             continue;
                         }
                         self.seen_tool_calls.insert(call_id.to_string());
+                        if matches!(
+                            name,
+                            "mac_control"
+                                | "mac_agent_task"
+                                | "dispatch_coding_agent"
+                                | "mac_apps"
+                                | "mac_ui"
+                                | "computer_use"
+                        ) {
+                            self.pending_mutating_tool_calls.insert(call_id.to_string());
+                        }
                         let parsed_args = match item.get("arguments") {
-                            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({})),
+                            Some(Value::String(raw)) => {
+                                serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({}))
+                            }
                             Some(obj @ Value::Object(_)) => obj.clone(),
                             _ => json!({}),
                         };
@@ -476,7 +573,13 @@ impl RealtimeSession {
                 }
             }
             "send_text" => {
-                if let Some(text) = event.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(text) = event
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.mark_activity(event.get("nowMs").and_then(Value::as_u64));
                     self.state = RealtimeState::Thinking;
                     tx.push(json!({
                         "type": "speech_text_buffer.commit",
@@ -485,8 +588,14 @@ impl RealtimeSession {
                 }
             }
             "tool_result" => {
-                let call_id = event.get("call_id").and_then(Value::as_str).unwrap_or("").trim();
+                let call_id = event
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 if !call_id.is_empty() {
+                    self.pending_mutating_tool_calls.remove(call_id);
+                    self.mark_activity(event.get("nowMs").and_then(Value::as_u64));
                     let result_str = match event.get("result") {
                         Some(Value::String(s)) => s.clone(),
                         Some(other) => other.to_string(),
@@ -501,6 +610,121 @@ impl RealtimeSession {
                                 "content": [{ "type": "input_text", "text": result_str }]
                             }
                         ]
+                    }));
+                }
+            }
+            "voice_activity" => {
+                if let Some(now_ms) = event.get("nowMs").and_then(Value::as_u64) {
+                    if self.session_started_ms.is_none() {
+                        self.session_started_ms = Some(now_ms);
+                    }
+                    self.mark_activity(Some(now_ms));
+                } else {
+                    self.mark_activity(None);
+                }
+            }
+            "tick_idle" => {
+                if let Some(now_ms) = event.get("nowMs").and_then(Value::as_u64) {
+                    let active_session = self.history_restored
+                        && !matches!(
+                            self.state,
+                            RealtimeState::Idle
+                                | RealtimeState::Starting
+                                | RealtimeState::Paused
+                                | RealtimeState::Ended
+                                | RealtimeState::Failed
+                        );
+                    if active_session {
+                        let started = *self.session_started_ms.get_or_insert(now_ms);
+                        let last_act = *self.last_activity_ms.get_or_insert(now_ms);
+                        let elapsed_ms = now_ms.saturating_sub(started);
+                        if let Some(max_ms) = self.max_session_ms {
+                            if elapsed_ms >= max_ms {
+                                self.playback_generation += 1;
+                                self.active_audio_generation = None;
+                                self.state = RealtimeState::Ended;
+                                actions.push(json!({
+                                    "type": "stop_and_flush_playback",
+                                    "generation": self.playback_generation,
+                                    "reason": "max_session_reached",
+                                }));
+                                actions.push(json!({
+                                    "type": "session_limit_reached",
+                                    "maxSessionMins": max_ms / 60_000,
+                                }));
+                                actions.push(json!({
+                                    "type": "close_transport",
+                                    "reason": "max_session_reached",
+                                }));
+                                return self.envelope(tx, actions);
+                            }
+                            let warn_at = max_ms.saturating_sub(60_000);
+                            if elapsed_ms >= warn_at && !self.session_limit_warned {
+                                self.session_limit_warned = true;
+                                actions.push(json!({
+                                    "type": "session_limit_warning",
+                                    "remainingSecs": max_ms.saturating_sub(elapsed_ms) / 1000,
+                                }));
+                            }
+                        }
+                        if self.state == RealtimeState::Listening {
+                            let idle_ms = now_ms.saturating_sub(last_act);
+                            if let Some(pause_ms) = self.idle_silence_pause_ms {
+                                if idle_ms >= pause_ms {
+                                    self.playback_generation += 1;
+                                    self.active_audio_generation = None;
+                                    self.state = RealtimeState::Paused;
+                                    actions.push(json!({
+                                        "type": "stop_and_flush_playback",
+                                        "generation": self.playback_generation,
+                                        "reason": "idle_silence",
+                                    }));
+                                    actions.push(json!({ "type": "pause_capture" }));
+                                    actions.push(json!({
+                                        "type": "idle_silence_paused",
+                                        "idleSecs": idle_ms / 1000,
+                                    }));
+                                    actions.push(json!({
+                                        "type": "close_transport",
+                                        "reason": "idle_silence",
+                                    }));
+                                    return self.envelope(tx, actions);
+                                }
+                            }
+                            if let Some(warn_ms) = self.idle_silence_warn_ms {
+                                if idle_ms >= warn_ms && !self.silence_warned {
+                                    self.silence_warned = true;
+                                    let pause_in = self
+                                        .idle_silence_pause_ms
+                                        .map(|p| p.saturating_sub(idle_ms) / 1000)
+                                        .unwrap_or(0);
+                                    actions.push(json!({
+                                        "type": "idle_silence_warning",
+                                        "idleSecs": idle_ms / 1000,
+                                        "pauseInSecs": pause_in,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "network_reconnected" => {
+                // Reset transport handshake flags while preserving `seen_tool_calls`
+                // so in-flight or previously seen write tools are NEVER replayed blindly.
+                self.client_create_sent = false;
+                self.history_restored = false;
+                self.playback_generation += 1;
+                self.active_audio_generation = None;
+                self.state = RealtimeState::Starting;
+                self.mark_activity(event.get("nowMs").and_then(Value::as_u64));
+                if !self.pending_mutating_tool_calls.is_empty() {
+                    let mut dropped: Vec<String> =
+                        self.pending_mutating_tool_calls.drain().collect();
+                    dropped.sort();
+                    actions.push(json!({
+                        "type": "reconnect_tool_guard",
+                        "droppedCallIds": dropped,
                     }));
                 }
             }
@@ -520,6 +744,7 @@ impl RealtimeSession {
             "resume_by_user" => {
                 if self.state == RealtimeState::Paused && self.history_restored {
                     self.state = RealtimeState::Listening;
+                    self.mark_activity(event.get("nowMs").and_then(Value::as_u64));
                     actions.push(json!({ "type": "resume_capture" }));
                 }
             }
@@ -555,6 +780,8 @@ fn to_raw_c_json(val: &Value) -> *mut c_char {
     CString::new(val.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
+/// # Safety
+/// `config_json` must be null or point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn kw_realtime_create(config_json: *const c_char) -> u64 {
     let cfg = if config_json.is_null() {
@@ -575,6 +802,8 @@ pub unsafe extern "C" fn kw_realtime_create(config_json: *const c_char) -> u64 {
     }
 }
 
+/// # Safety
+/// `server_json` must be null or point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn kw_realtime_feed_server_json(
     handle: u64,
@@ -596,6 +825,8 @@ pub unsafe extern "C" fn kw_realtime_feed_server_json(
     result.map_or(std::ptr::null_mut(), |v| to_raw_c_json(&v))
 }
 
+/// # Safety
+/// `event_json` must be null or point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn kw_realtime_feed_local_event(
     handle: u64,
@@ -627,7 +858,11 @@ pub extern "C" fn kw_realtime_should_send_uplink(handle: u64) -> c_int {
         .ok()
         .and_then(|map| map.get(&handle).map(RealtimeSession::should_send_uplink))
         .unwrap_or(false);
-    if allowed { 1 } else { 0 }
+    if allowed {
+        1
+    } else {
+        0
+    }
 }
 
 #[no_mangle]
@@ -655,9 +890,8 @@ mod tests {
 
         for scenario in scenarios {
             let sid = scenario["id"].as_str().unwrap();
-            let mut session = RealtimeSession::from_config(
-                scenario.get("config").unwrap_or(&json!({})),
-            );
+            let mut session =
+                RealtimeSession::from_config(scenario.get("config").unwrap_or(&json!({})));
             for step in scenario["steps"].as_array().unwrap() {
                 let out = if let Some(rx) = step.get("rx") {
                     session.feed_server_json(rx)
@@ -670,7 +904,10 @@ mod tests {
                     assert_eq!(out["state"], expect_state, "scenario {sid} state mismatch");
                 }
                 if let Some(expect_gen) = step.get("expectGeneration").and_then(Value::as_u64) {
-                    assert_eq!(out["playbackGeneration"], expect_gen, "scenario {sid} gen mismatch");
+                    assert_eq!(
+                        out["playbackGeneration"], expect_gen,
+                        "scenario {sid} gen mismatch"
+                    );
                 }
                 if let Some(expect_muted) = step.get("expectMuted").and_then(Value::as_bool) {
                     assert_eq!(out["muted"], expect_muted, "scenario {sid} muted mismatch");
@@ -691,7 +928,10 @@ mod tests {
                         .unwrap()
                         .iter()
                         .any(|a| a["type"] == "audio_pcm24k_b64");
-                    assert_eq!(has_audio, expect_audio, "scenario {sid} audio emit mismatch");
+                    assert_eq!(
+                        has_audio, expect_audio,
+                        "scenario {sid} audio emit mismatch"
+                    );
                 }
                 if let Some(expect_action) = step.get("expectAction").and_then(Value::as_str) {
                     assert!(
@@ -701,6 +941,24 @@ mod tests {
                             .iter()
                             .any(|a| a["type"] == expect_action),
                         "scenario {sid} missing action {expect_action}"
+                    );
+                }
+                if let Some(expect_no_action) = step.get("expectNoAction").and_then(Value::as_str) {
+                    assert!(
+                        !out["actions"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|a| a["type"] == expect_no_action),
+                        "scenario {sid} unexpectedly emitted action {expect_no_action}"
+                    );
+                }
+                if let Some(expect_uplink) =
+                    step.get("expectShouldSendUplink").and_then(Value::as_bool)
+                {
+                    assert_eq!(
+                        out["shouldSendUplink"], expect_uplink,
+                        "scenario {sid} shouldSendUplink mismatch"
                     );
                 }
                 if let Some(expect_call) = step.get("expectMacToolCallId").and_then(Value::as_str) {
@@ -724,7 +982,8 @@ mod tests {
         s.feed_server_json(&json!({ "type": "session.created" }));
         assert!(s.should_send_uplink());
 
-        let paused = s.feed_local_event(&json!({ "type": "pause_interruption", "reason": "phone_call" }));
+        let paused =
+            s.feed_local_event(&json!({ "type": "pause_interruption", "reason": "phone_call" }));
         assert_eq!(paused["state"], "paused");
         assert_eq!(paused["shouldSendUplink"], false);
 

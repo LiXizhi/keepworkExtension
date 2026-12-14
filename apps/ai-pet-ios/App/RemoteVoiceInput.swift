@@ -91,6 +91,7 @@ final class RemoteVoiceController: ObservableObject {
     var onListeningStateChanged: ((Bool) -> Void)?
     var canDispatchNow: (() -> Bool)?
 
+    private let arbiterOwnerID = "ios-dictation-\(UUID().uuidString)"
     private let audioEngine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -171,6 +172,17 @@ final class RemoteVoiceController: ObservableObject {
             statusNote = "当前设备语音识别服务暂不可用，请稍后重试或直接打字"
             return
         }
+        let arbitration = VoiceArbiter.shared.acquireDictation(
+            ownerID: arbiterOwnerID,
+            pauseRealtimeIfActive: false
+        ) { [weak self] in
+            self?.stopByUser("已切换至实时语音通话，连续听写已释放麦克风")
+        }
+        guard arbitration != .blockedByRealtimeCall else {
+            policy.stopByUser()
+            statusNote = "实时语音通话进行中，请先挂断通话后再启用连续听写"
+            return
+        }
         onListeningStateChanged?(true)
         statusNote = policy.continuousMode ? "连续收音中… 停顿 1.6 秒自动分段衔接" : "正在聆听…"
         beginRecognitionCycle()
@@ -181,6 +193,7 @@ final class RemoteVoiceController: ObservableObject {
         cycleID += 1
         teardownCapture()
         policy.stopByUser()
+        VoiceArbiter.shared.release(mode: .dictation, ownerID: arbiterOwnerID)
         partialTranscript = ""
         audioLevel = 0
         statusNote = note
@@ -196,6 +209,7 @@ final class RemoteVoiceController: ObservableObject {
                 teardownCapture()
                 stopSpeaking()
                 policy.handleSceneInactive()
+                VoiceArbiter.shared.release(mode: .dictation, ownerID: arbiterOwnerID)
                 partialTranscript = ""
                 audioLevel = 0
                 statusNote = "切到后台已自动释放麦克风，回到前台后请手动点击继续"

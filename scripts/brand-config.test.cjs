@@ -25,6 +25,15 @@ test('brand.config.json loads and satisfies v0.1 Keepwork transition defaults', 
   assert.equal(cfg.cdn.appIconConfigUrl, 'https://cdn.keepwork.com/keepwork/baifan/app-icon.json');
   assert.equal(cfg.updates.desktopAutoUpdateEnabled, false);
   assert.equal(cfg.speech.endpoint, 'wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000');
+  assert.equal(cfg.speech.realtime.provider, 'keepwork-doubao-s2s3');
+  assert.equal(cfg.speech.realtime.protocol, 'doubao-s2s3');
+  assert.equal(cfg.speech.realtime.ticketBaseUrl, 'https://api.keepwork.com/core/v0');
+  assert.equal(cfg.speech.realtime.startPath, '/gpt/voiceChat/start');
+  assert.equal(cfg.speech.realtime.stopPath, '/gpt/voiceChat/stop');
+  assert.equal(cfg.speech.realtime.wsUrl, 'wss://speechrtc.keepwork.com/voice/v1/realtime');
+  assert.equal(cfg.speech.realtime.idleSilenceWarnSecs, 120);
+  assert.equal(cfg.speech.realtime.idleSilencePauseSecs, 180);
+  assert.equal(cfg.speech.realtime.maxSessionMins, 30);
   assert.equal(cfg.local.mcpPort, 8089);
   assert.equal(cfg.local.localModelPort, 18089);
   assert.equal(cfg.local.mcpHomeDirName, '.keepwork-mcp');
@@ -63,6 +72,18 @@ test('validateBrandConfig rejects wildcard origins, credentials, HTTP prod URLs,
   const badManualUrl = structuredClone(base);
   badManualUrl.updates.desktopManualDownloadUrl = 'http://cdn.baifan.app/download';
   assert.throws(() => validateBrandConfig(badManualUrl), /https:\/\//);
+
+  const badRealtimeWs = structuredClone(base);
+  badRealtimeWs.speech.realtime.wsUrl = 'ws://rtc.baifan.app/voice/v1/realtime';
+  assert.throws(() => validateBrandConfig(badRealtimeWs), /wss:\/\//);
+
+  const badSilenceOrder = structuredClone(base);
+  badSilenceOrder.speech.realtime.idleSilencePauseSecs = badSilenceOrder.speech.realtime.idleSilenceWarnSecs;
+  assert.throws(() => validateBrandConfig(badSilenceOrder), /idleSilencePauseSecs/);
+
+  const badStartPath = structuredClone(base);
+  badStartPath.speech.realtime.startPath = 'voice/start';
+  assert.throws(() => validateBrandConfig(badStartPath), /startPath/);
 });
 
 test('brand.baifan.config.json satisfies standalone fan control-plane profile with zero Keepwork domains', () => {
@@ -72,6 +93,11 @@ test('brand.baifan.config.json satisfies standalone fan control-plane profile wi
   assert.equal(cfg.api.modelProtocol, 'openai');
   assert.equal(cfg.cdn.origin, 'https://cdn.baifan.app');
   assert.equal(cfg.speech.endpoint, 'wss://rtc.baifan.app/speech?asr_format=pcm&asr_rate=16000');
+  assert.equal(cfg.speech.realtime.provider, 'baifan-realtime-v1');
+  assert.equal(cfg.speech.realtime.ticketBaseUrl, 'https://api.baifan.app/v1');
+  assert.equal(cfg.speech.realtime.startPath, '/voice/realtime/start');
+  assert.equal(cfg.speech.realtime.stopPath, '/voice/realtime/stop');
+  assert.equal(cfg.speech.realtime.wsUrl, 'wss://rtc.baifan.app/voice/v1/realtime');
   assert.equal(cfg.local.mcpPort, 18099);
   assert.equal(cfg.local.mcpHomeDirName, '.baifan-mcp');
   assert.equal(JSON.stringify(cfg).includes('keepwork.com'), false);

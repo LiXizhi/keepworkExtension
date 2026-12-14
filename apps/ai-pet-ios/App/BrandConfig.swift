@@ -20,6 +20,16 @@ struct BrandConfig: Sendable {
     let apiDefaultModel: String
     let apiModelProtocol: String
     let speechEndpoint: String
+    let realtimeProvider: String
+    let realtimeProtocol: String
+    let realtimeTicketBaseURL: String
+    let realtimeStartPath: String
+    let realtimeStopPath: String
+    let realtimeWSURL: String
+    let realtimeDefaultVoice: String
+    let realtimeIdleSilenceWarnSecs: Int
+    let realtimeIdleSilencePauseSecs: Int
+    let realtimeMaxSessionMins: Int
     let appIconConfigURL: String
     let mdnsServiceType: String
     let mcpPort: Int
@@ -44,8 +54,21 @@ struct BrandConfig: Sendable {
             let defaultModel: String?
             let modelProtocol: String?
         }
+        struct RealtimeSpeech: Decodable {
+            let provider: String?
+            let `protocol`: String?
+            let ticketBaseUrl: String?
+            let startPath: String?
+            let stopPath: String?
+            let wsUrl: String?
+            let defaultVoice: String?
+            let idleSilenceWarnSecs: Int?
+            let idleSilencePauseSecs: Int?
+            let maxSessionMins: Int?
+        }
         struct Speech: Decodable {
             let endpoint: String?
+            let realtime: RealtimeSpeech?
         }
         struct Cdn: Decodable {
             let appIconConfigUrl: String?
@@ -118,13 +141,31 @@ struct BrandConfig: Sendable {
         let authPopupPaths = raw?.web?.authPopupPaths
             ?? ["/login", "/auth", "/oauth", "/sso", "/chat"]
         let apiBaseURL = raw?.api?.defaultBaseUrl
-            ?? "https://api.keepwork.com/core/v0"
+            ?? "https://api.baifan.app/v1"
         let apiDefaultModel = raw?.api?.defaultModel
-            ?? "keepwork-pro"
+            ?? "deepseek/deepseek-chat"
         let apiModelProtocol = raw?.api?.modelProtocol
-            ?? "keepwork"
+            ?? "openai"
         let speechEndpoint = raw?.speech?.endpoint
-            ?? "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000"
+            ?? "wss://rtc.baifan.app/speech?asr_format=pcm&asr_rate=16000"
+        let rt = raw?.speech?.realtime
+        let realtimeProvider = rt?.provider
+            ?? "baifan-realtime-v1"
+        let realtimeProtocol = rt?.protocol
+            ?? "doubao-s2s3"
+        let realtimeTicketBaseURL = rt?.ticketBaseUrl
+            ?? apiBaseURL
+        let realtimeStartPath = rt?.startPath
+            ?? "/voice/realtime/start"
+        let realtimeStopPath = rt?.stopPath
+            ?? "/voice/realtime/stop"
+        let realtimeWSURL = rt?.wsUrl
+            ?? "wss://rtc.baifan.app/voice/v1/realtime"
+        let realtimeDefaultVoice = rt?.defaultVoice
+            ?? "zh_female_vv_jupiter_bigtts"
+        let realtimeIdleSilenceWarnSecs = max(10, rt?.idleSilenceWarnSecs ?? 120)
+        let realtimeIdleSilencePauseSecs = max(realtimeIdleSilenceWarnSecs + 1, rt?.idleSilencePauseSecs ?? 180)
+        let realtimeMaxSessionMins = max(1, rt?.maxSessionMins ?? 30)
 
         return BrandConfig(
             displayName: displayName,
@@ -142,6 +183,16 @@ struct BrandConfig: Sendable {
             apiDefaultModel: apiDefaultModel,
             apiModelProtocol: apiModelProtocol,
             speechEndpoint: speechEndpoint,
+            realtimeProvider: realtimeProvider,
+            realtimeProtocol: realtimeProtocol,
+            realtimeTicketBaseURL: realtimeTicketBaseURL,
+            realtimeStartPath: realtimeStartPath,
+            realtimeStopPath: realtimeStopPath,
+            realtimeWSURL: realtimeWSURL,
+            realtimeDefaultVoice: realtimeDefaultVoice,
+            realtimeIdleSilenceWarnSecs: realtimeIdleSilenceWarnSecs,
+            realtimeIdleSilencePauseSecs: realtimeIdleSilencePauseSecs,
+            realtimeMaxSessionMins: realtimeMaxSessionMins,
             appIconConfigURL: appIconConfigURL,
             mdnsServiceType: mdnsServiceType,
             mcpPort: mcpPort,

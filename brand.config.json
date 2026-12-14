@@ -57,7 +57,19 @@
     "desktopManualDownloadUrl": ""
   },
   "speech": {
-    "endpoint": "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000"
+    "endpoint": "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000",
+    "realtime": {
+      "provider": "keepwork-doubao-s2s3",
+      "protocol": "doubao-s2s3",
+      "ticketBaseUrl": "https://api.keepwork.com/core/v0",
+      "startPath": "/gpt/voiceChat/start",
+      "stopPath": "/gpt/voiceChat/stop",
+      "wsUrl": "wss://speechrtc.keepwork.com/voice/v1/realtime",
+      "defaultVoice": "zh_female_vv_jupiter_bigtts",
+      "idleSilenceWarnSecs": 120,
+      "idleSilencePauseSecs": 180,
+      "maxSessionMins": 30
+    }
   },
   "local": {
     "mcpPort": 8089,

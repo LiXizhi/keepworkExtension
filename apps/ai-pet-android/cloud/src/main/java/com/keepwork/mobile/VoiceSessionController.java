@@ -49,6 +49,7 @@ final class VoiceSessionController {
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AudioManager audioManager;
+    private final String arbiterOwnerId = "and-dictation-" + UUID.randomUUID();
 
     private SpeechRecognizer recognizer;
     private AudioFocusRequest focusRequest;
@@ -149,6 +150,15 @@ final class VoiceSessionController {
             transition(State.PAUSED, "当前正在通话中，挂断后轻点「继续说话」");
             return false;
         }
+        VoiceArbiter.Result arbitration = VoiceArbiter.shared().acquireDictation(
+                arbiterOwnerId,
+                false,
+                () -> main.post(() -> stopByUser("已切换至实时语音通话，连续听写已释放麦克风"))
+        );
+        if (arbitration == VoiceArbiter.Result.BLOCKED_BY_REALTIME_CALL) {
+            transition(State.PAUSED, "实时语音通话进行中，请先挂断通话后再开启连续听写");
+            return false;
+        }
         pausedForAutoSend = false;
         consecutiveSilence = 0;
         transientRetryCount = 0;
@@ -176,6 +186,7 @@ final class VoiceSessionController {
         main.removeCallbacks(restartTask);
         teardownRecognizer();
         abandonAudioFocus();
+        VoiceArbiter.shared().release(VoiceArbiter.Mode.DICTATION, arbiterOwnerId);
         listener.onPartialTranscript("");
         listener.onLevelChanged(0f);
         transition(State.IDLE, statusText == null ? "已停止收音" : statusText);
@@ -191,6 +202,7 @@ final class VoiceSessionController {
             teardownRecognizer();
             stopTtsInternal();
             abandonAudioFocus();
+            VoiceArbiter.shared().release(VoiceArbiter.Mode.DICTATION, arbiterOwnerId);
             listener.onPartialTranscript("");
             listener.onLevelChanged(0f);
             transition(State.PAUSED, "切到后台已自动释放麦克风，回到前台后轻点「开始说话」继续");
@@ -229,6 +241,7 @@ final class VoiceSessionController {
         main.removeCallbacks(restartTask);
         teardownRecognizer();
         abandonAudioFocus();
+        VoiceArbiter.shared().release(VoiceArbiter.Mode.DICTATION, arbiterOwnerId);
         unregisterReceivers();
         if (tts != null) {
             try {
@@ -249,6 +262,7 @@ final class VoiceSessionController {
         teardownRecognizer();
         stopTtsInternal();
         abandonAudioFocus();
+        VoiceArbiter.shared().release(VoiceArbiter.Mode.DICTATION, arbiterOwnerId);
         listener.onPartialTranscript("");
         listener.onLevelChanged(0f);
         transition(State.PAUSED, reason);
