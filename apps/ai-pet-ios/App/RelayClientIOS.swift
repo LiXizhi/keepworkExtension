@@ -951,31 +951,75 @@ enum RelayHTTPClient {
         return try JSONDecoder().decode(RelaySessionSnapshot.self, from: data)
     }
     static func createSession(host: RelayHostProfile, token: String, conversationID: String,
-                              roleID: String, backend: String, workspaceID: String) async throws -> RelaySessionSnapshot {
-        let body: [String: Any] = [
+                              roleID: String, backend: String, workspaceID: String,
+                              accountID: String? = nil, approvalMode: String? = nil) async throws -> RelaySessionSnapshot {
+        var body: [String: Any] = [
             "conversationId": conversationID,
             "roleId": roleID,
             "backend": backend,
             "workspaceId": workspaceID,
             "mode": "craft",
         ]
+        if let accountID, !accountID.isEmpty, accountID != "default" {
+            body["accountId"] = accountID
+        }
+        if let approvalMode, !approvalMode.isEmpty, approvalMode != "default" {
+            body["approvalMode"] = approvalMode
+        }
         let data = try await request(host: host, token: token, method: "POST", path: "/v1/sessions", body: body)
         return try JSONDecoder().decode(RelaySessionSnapshot.self, from: data)
     }
 
     static func sendTurn(host: RelayHostProfile, token: String, sessionID: String,
-                         requestID: String, text: String, inputMode: String) async throws -> RelaySessionSnapshot {
+                         requestID: String, text: String, inputMode: String,
+                         accountID: String? = nil, approvalMode: String? = nil) async throws -> RelaySessionSnapshot {
         let encodedID = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "requestId": requestID,
             "text": text,
             "inputMode": inputMode == "voice" ? "voice" : "text",
         ]
+        if let accountID, !accountID.isEmpty, accountID != "default" {
+            body["accountId"] = accountID
+        }
+        if let approvalMode, !approvalMode.isEmpty, approvalMode != "default" {
+            body["approvalMode"] = approvalMode
+        }
         let data = try await request(host: host, token: token, method: "POST", path: "/v1/sessions/\(encodedID)/turns", body: body)
         if let wrapped = try? JSONDecoder().decode(TurnReplyPayload.self, from: data), let sess = wrapped.session {
             return sess
         }
         return try JSONDecoder().decode(RelaySessionSnapshot.self, from: data)
+    }
+
+    private struct CodexAccountsResponse: Decodable {
+        let accounts: [RelayCodexAccount]?
+    }
+
+    static func listCodexAccounts(host: RelayHostProfile, token: String) async throws -> [RelayCodexAccount] {
+        let data = try await request(host: host, token: token, method: "GET", path: "/v1/agents/codex/accounts", body: nil)
+        let decoded = try JSONDecoder().decode(CodexAccountsResponse.self, from: data)
+        return decoded.accounts ?? []
+    }
+
+    static func fetchVaultContext(host: RelayHostProfile, token: String) async throws -> String {
+        let data = try await request(host: host, token: token, method: "GET", path: "/v1/vault/context", body: nil)
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["found"] as? Bool) == true,
+              let summary = obj["instructionsSummary"] as? String else {
+            return ""
+        }
+        return summary
+    }
+
+    static func postVaultReceipt(host: RelayHostProfile, token: String, title: String, summary: String, poseHint: String = "happy") async {
+        let body: [String: Any] = [
+            "sourceApp": "ios-realtime-voice",
+            "title": title,
+            "summary": summary,
+            "poseHint": poseHint,
+        ]
+        _ = try? await request(host: host, token: token, method: "POST", path: "/v1/vault/receipts", body: body)
     }
 
     static func interrupt(host: RelayHostProfile, token: String, sessionID: String) async throws -> RelaySessionSnapshot {
@@ -1370,6 +1414,9 @@ final class RemoteRelayCoordinator: ObservableObject {
     @Published var macPendingApprovals: [MacControlPendingApproval] = []
     @Published var latestMacScreenshotData: Data?
     @Published var macControlPaused: Bool = false
+    @Published var selectedApprovalMode: AgentApprovalMode = .ask
+    @Published var codexAccounts: [RelayCodexAccount] = []
+    @Published var selectedCodexAccountID: String = ""
 
     private var toastDismissTask: Task<Void, Never>?
 
@@ -1562,6 +1609,12 @@ final class RemoteRelayCoordinator: ObservableObject {
         if hs.capabilities.macControl {
             Task { await refreshMacStatus() }
         }
+        if hs.capabilities.agentAccounts {
+            Task { await refreshCodexAccounts() }
+        } else {
+            codexAccounts = []
+            selectedCodexAccountID = ""
+        }
         if !hs.daemonOnline {
             statusMessage = "已连上中继，但电脑端本地 MCP 服务未运行（127.0.0.1:\(BrandConfig.shared.mcpPort)）"
         } else if !isBackendReady(activeBackend) {
@@ -1586,6 +1639,36 @@ final class RemoteRelayCoordinator: ObservableObject {
         if hs.capabilities.petAssets {
             Task { await refreshPetManifest(for: roleID) }
         }
+    }
+
+    func refreshCodexAccounts() async {
+        guard let host = activeHost else {
+            codexAccounts = []
+            return
+        }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        if let list = try? await RelayHTTPClient.listCodexAccounts(host: host, token: token) {
+            codexAccounts = list
+            if !selectedCodexAccountID.isEmpty && !list.contains(where: { $0.id == selectedCodexAccountID }) {
+                selectedCodexAccountID = ""
+            }
+        }
+    }
+
+    func fetchVoiceVaultInstructions() async -> String {
+        guard let host = activeHost, handshake?.capabilities.characterVault == true else { return "" }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return "" }
+        return (try? await RelayHTTPClient.fetchVaultContext(host: host, token: token)) ?? ""
+    }
+
+    func recordVoiceVaultReceipt(title: String, summary: String, poseHint: String = "happy") async {
+        guard let host = activeHost, handshake?.capabilities.characterVault == true else { return }
+        let token = store.token(for: host.id)
+        let clean = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty, !clean.isEmpty else { return }
+        await RelayHTTPClient.postVaultReceipt(host: host, token: token, title: title, summary: clean, poseHint: poseHint)
     }
 
     func refreshSessions() async {
@@ -1722,13 +1805,20 @@ final class RemoteRelayCoordinator: ObservableObject {
         let reqID = "ios-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
 
         defer { isSubmitting = false }
+        let effectiveAccountID: String? = (activeBackend == "codex" && handshake?.capabilities.agentAccounts == true && !selectedCodexAccountID.isEmpty)
+            ? selectedCodexAccountID
+            : nil
+        let effectiveApprovalMode: String? = handshake?.capabilities.approvalPolicies == true
+            ? selectedApprovalMode.rawValue
+            : nil
         do {
             var binding = store.sessionBinding(hostID: host.id, roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID)
             let reusedExistingSession = !binding.sessionID.isEmpty
             if binding.sessionID.isEmpty {
                 let created = try await RelayHTTPClient.createSession(
                     host: host, token: token, conversationID: binding.conversationID,
-                    roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID
+                    roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID,
+                    accountID: effectiveAccountID, approvalMode: effectiveApprovalMode
                 )
                 binding.sessionID = created.id
                 store.saveSessionBinding(binding, hostID: host.id, roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID)
@@ -1737,7 +1827,8 @@ final class RemoteRelayCoordinator: ObservableObject {
             do {
                 let updated = try await RelayHTTPClient.sendTurn(
                     host: host, token: token, sessionID: binding.sessionID,
-                    requestID: reqID, text: text, inputMode: inputMode
+                    requestID: reqID, text: text, inputMode: inputMode,
+                    accountID: effectiveAccountID, approvalMode: effectiveApprovalMode
                 )
                 activeRouteKind = RelayHTTPClient.currentPreferredRoute(for: host.id) ?? activeRouteKind
                 applySnapshot(updated)
@@ -1748,7 +1839,8 @@ final class RemoteRelayCoordinator: ObservableObject {
                 binding = store.resetSession(hostID: host.id, roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID)
                 let recreated = try await RelayHTTPClient.createSession(
                     host: host, token: token, conversationID: binding.conversationID,
-                    roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID
+                    roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID,
+                    accountID: effectiveAccountID, approvalMode: effectiveApprovalMode
                 )
                 binding.sessionID = recreated.id
                 store.saveSessionBinding(binding, hostID: host.id, roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID)
@@ -1756,7 +1848,8 @@ final class RemoteRelayCoordinator: ObservableObject {
                 let retryReqID = "ios-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
                 let updated = try await RelayHTTPClient.sendTurn(
                     host: host, token: token, sessionID: binding.sessionID,
-                    requestID: retryReqID, text: text, inputMode: inputMode
+                    requestID: retryReqID, text: text, inputMode: inputMode,
+                    accountID: effectiveAccountID, approvalMode: effectiveApprovalMode
                 )
                 activeRouteKind = RelayHTTPClient.currentPreferredRoute(for: host.id) ?? activeRouteKind
                 applySnapshot(updated)
@@ -1951,6 +2044,13 @@ final class RemoteRelayCoordinator: ObservableObject {
                 return "未提供要派发给 Mac 编程助手的任务内容。"
             }
             await sendTask(prompt, inputMode: "voice")
+            Task {
+                await recordVoiceVaultReceipt(
+                    title: "语音派发 Mac 任务",
+                    summary: "已派发给 \(FeiyuRole.backendDisplayName(activeBackend))：\(prompt.prefix(160))",
+                    poseHint: "determined"
+                )
+            }
             return "已把任务派发给 Mac 上的 \(FeiyuRole.backendDisplayName(activeBackend))：\(prompt.prefix(60))"
         }
         if name == "take_screenshot"

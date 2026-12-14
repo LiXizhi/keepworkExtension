@@ -150,6 +150,10 @@ class McpClient {
         return this.requestJson('GET', `/agents/sessions?cursor=${encodeURIComponent(String(cursor))}`);
     }
 
+    listAgentAccounts() {
+        return this.requestJson('GET', '/agents/accounts', undefined, 10000);
+    }
+
     listNativeSessions(backend = 'codex', { limit = 40 } = {}) {
         const qs = new URLSearchParams({ limit: String(limit) }).toString();
         return this.requestJson('GET', `/agents/native-sessions/${encodeURIComponent(backend)}?${qs}`, undefined, 15000);
@@ -164,24 +168,34 @@ class McpClient {
         );
     }
 
-    createSession(payload) {
-        return this.requestJson('POST', '/agents/sessions', payload, 35000);
+    createSession(payload, { useAccountRoute = false, useApprovalRoute = false } = {}) {
+        const reqPath = useAccountRoute && useApprovalRoute
+            ? '/agents/account-approval-sessions'
+            : (useAccountRoute
+                ? '/agents/account-sessions'
+                : (useApprovalRoute ? '/agents/approval-sessions' : '/agents/sessions'));
+        return this.requestJson('POST', reqPath, payload, 35000);
     }
 
-    getSession(id) {
-        return this.requestJson('GET', `/agents/sessions/${encodeURIComponent(id)}`);
+    getSession(id, { useAccountRoute = false } = {}) {
+        const prefix = useAccountRoute ? '/agents/account-sessions' : '/agents/sessions';
+        return this.requestJson('GET', `${prefix}/${encodeURIComponent(id)}`);
     }
 
-    sendTurn(id, payload) {
-        return this.requestJson('POST', `/agents/sessions/${encodeURIComponent(id)}/turns`, payload, 35000);
+    sendTurn(id, payload, { useAccountRoute = false, useApprovalRoute = false } = {}) {
+        const prefix = useAccountRoute ? '/agents/account-sessions' : '/agents/sessions';
+        const suffix = useApprovalRoute ? 'approval-turns' : 'turns';
+        return this.requestJson('POST', `${prefix}/${encodeURIComponent(id)}/${suffix}`, payload, 35000);
     }
 
-    interruptSession(id) {
-        return this.requestJson('POST', `/agents/sessions/${encodeURIComponent(id)}/interrupt`, {}, 15000);
+    interruptSession(id, { useAccountRoute = false } = {}) {
+        const prefix = useAccountRoute ? '/agents/account-sessions' : '/agents/sessions';
+        return this.requestJson('POST', `${prefix}/${encodeURIComponent(id)}/interrupt`, {}, 15000);
     }
 
-    respondSession(id, payload) {
-        return this.requestJson('POST', `/agents/sessions/${encodeURIComponent(id)}/respond`, payload, 15000);
+    respondSession(id, payload, { useAccountRoute = false } = {}) {
+        const prefix = useAccountRoute ? '/agents/account-sessions' : '/agents/sessions';
+        return this.requestJson('POST', `${prefix}/${encodeURIComponent(id)}/respond`, payload, 15000);
     }
 
     macStatus() {
@@ -284,14 +298,15 @@ class McpClient {
         };
     }
 
-    openEventStream(id, { onSnapshot, onHeartbeat, onError, onClose }) {
+    openEventStream(id, { onSnapshot, onHeartbeat, onError, onClose }, { useAccountRoute = false } = {}) {
+        const prefix = useAccountRoute ? '/agents/account-sessions' : '/agents/sessions';
         const req = http.request(
             {
                 protocol: this.baseUrl.protocol,
                 hostname: this.baseUrl.hostname,
                 port: this.baseUrl.port,
                 method: 'GET',
-                path: `/agents/sessions/${encodeURIComponent(id)}/events`,
+                path: `${prefix}/${encodeURIComponent(id)}/events`,
                 headers: this._headers({ Accept: 'application/x-ndjson' }),
             },
             (res) => {

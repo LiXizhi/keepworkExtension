@@ -1,7 +1,7 @@
 import Foundation
 
 public enum Development {
-    public static let version = "0.1.0-dev.20"
+    public static let version = "0.1.0-dev.21"
     public static let contract = "ios-offline-policy-v1"
     public static let isOffline = true
 }

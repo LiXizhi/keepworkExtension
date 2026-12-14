@@ -1225,6 +1225,7 @@ public final class PetOverlayService extends Service {
         final String targetRole = roleId;
         final String targetBackend = activeBackend;
         final String targetWs = activeWorkspaceId;
+        final String effectiveApprovalMode = (handshake != null && handshake.supportsApprovalPolicies) ? "ask" : null;
         final String requestId = "m-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
 
         net.execute(() -> {
@@ -1234,7 +1235,8 @@ public final class PetOverlayService extends Service {
                 boolean reusedSession = !sessionId.isEmpty();
                 if (sessionId.isEmpty()) {
                     RelayClient.SessionSnapshot created = RelayClient.createSession(
-                            host, binding.conversationId, targetRole, targetBackend, targetWs, "craft");
+                            host, binding.conversationId, targetRole, targetBackend, targetWs, "craft",
+                            null, effectiveApprovalMode);
                     sessionId = created.id;
                     relayStore.saveSessionBinding(host.id, targetRole, targetBackend, targetWs, binding.conversationId, sessionId);
                 }
@@ -1244,19 +1246,22 @@ public final class PetOverlayService extends Service {
                 });
                 RelayClient.SessionSnapshot after;
                 try {
-                    after = RelayClient.sendTurn(host, resolvedSessionId, requestId, textValue, inputMode);
+                    after = RelayClient.sendTurn(host, resolvedSessionId, requestId, textValue, inputMode,
+                            null, effectiveApprovalMode);
                 } catch (RelayClient.RelayException staleErr) {
                     if (reusedSession && staleErr.statusCode == 404 && !staleErr.acceptanceUnknown) {
                         RelayStore.SessionBinding reset = relayStore.resetSession(host.id, targetRole, targetBackend, targetWs);
                         RelayClient.SessionSnapshot recreated = RelayClient.createSession(
-                                host, reset.conversationId, targetRole, targetBackend, targetWs, "craft");
+                                host, reset.conversationId, targetRole, targetBackend, targetWs, "craft",
+                                null, effectiveApprovalMode);
                         relayStore.saveSessionBinding(host.id, targetRole, targetBackend, targetWs, reset.conversationId, recreated.id);
                         final String nextSessionId = recreated.id;
                         main.post(() -> {
                             if (!ending) attachStream(host, nextSessionId);
                         });
                         String retryReqId = "m-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-                        after = RelayClient.sendTurn(host, nextSessionId, retryReqId, textValue, inputMode);
+                        after = RelayClient.sendTurn(host, nextSessionId, retryReqId, textValue, inputMode,
+                                null, effectiveApprovalMode);
                     } else {
                         throw staleErr;
                     }

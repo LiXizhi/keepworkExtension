@@ -236,12 +236,15 @@ public final class VoiceSessionService extends Service {
             String taskId = "and-" + UUID.randomUUID().toString().replace("-", "");
             String roomId = "pet-" + taskId.substring(0, 12);
 
+            RelayStore.HostProfile activeHost = relayStore.activeHost();
+            boolean hasMac = activeHost != null;
+            String vaultInstructions = hasMac ? RelayClient.fetchVaultContext(activeHost) : "";
+
             DoubaoRealtimeClient.Ticket ticket = authProvider.requestStartTicket(
-                    token, taskId, roomId, voice, "");
+                    token, taskId, roomId, voice, vaultInstructions);
             activeTicket = ticket;
 
-            boolean hasMac = relayStore.activeHost() != null;
-            String cfg = new JSONObject()
+            JSONObject cfgObj = new JSONObject()
                     .put("protocol", BuildConfig.REALTIME_PROTOCOL)
                     .put("model", "1.2.6.1")
                     .put("voice", voice)
@@ -249,8 +252,11 @@ public final class VoiceSessionService extends Service {
                     .put("idleSilenceWarnSecs", BuildConfig.REALTIME_IDLE_SILENCE_WARN_SECS)
                     .put("idleSilencePauseSecs", BuildConfig.REALTIME_IDLE_SILENCE_PAUSE_SECS)
                     .put("maxSessionMins", BuildConfig.REALTIME_MAX_SESSION_MINS)
-                    .put("startedAtMs", SystemClock.elapsedRealtime())
-                    .toString();
+                    .put("startedAtMs", SystemClock.elapsedRealtime());
+            if (!vaultInstructions.isEmpty()) {
+                cfgObj.put("instructions", vaultInstructions);
+            }
+            String cfg = cfgObj.toString();
             rustHandle = RealtimeCoreBridge.create(cfg);
             if (rustHandle == 0L) throw new IllegalStateException("初始化共享语音核心失败");
 
@@ -437,6 +443,7 @@ public final class VoiceSessionService extends Service {
                     result.put("ok", false).put("error", "缺少任务指令 prompt");
                 } else {
                     PetOverlayService.submitTaskFromVoice(prompt);
+                    RelayClient.postVaultReceipt(host, "Android 语音派发 Mac 任务", prompt, "determined");
                     result.put("ok", true).put("dispatched", true).put("prompt", prompt);
                 }
             } else {

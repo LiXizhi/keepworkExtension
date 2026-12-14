@@ -307,6 +307,46 @@ struct RemoteAgentView: View {
                     chipLabel(sessTitle, icon: "text.bubble", tint: .primary)
                 }
 
+                if relay.handshake?.capabilities.approvalPolicies == true {
+                    Menu {
+                        ForEach(AgentApprovalMode.allCases, id: \.self) { policy in
+                            Button {
+                                relay.selectedApprovalMode = policy
+                            } label: {
+                                let prefix = relay.selectedApprovalMode == policy ? "✓ " : ""
+                                Text("\(prefix)\(policy.displayName) (\(policy.rawValue))")
+                            }
+                        }
+                    } label: {
+                        chipLabel(
+                            relay.selectedApprovalMode.shortBadge,
+                            icon: "checkmark.shield",
+                            tint: relay.selectedApprovalMode == .readonly ? .indigo : .teal
+                        )
+                    }
+                }
+
+                if relay.activeBackend == "codex", !relay.codexAccounts.isEmpty {
+                    Menu {
+                        Button {
+                            relay.selectedCodexAccountID = ""
+                        } label: {
+                            Text("\(relay.selectedCodexAccountID.isEmpty ? "✓ " : "")默认账号")
+                        }
+                        ForEach(relay.codexAccounts) { acct in
+                            Button {
+                                relay.selectedCodexAccountID = acct.id
+                            } label: {
+                                let prefix = relay.selectedCodexAccountID == acct.id ? "✓ " : ""
+                                Text("\(prefix)\(acct.name)")
+                            }
+                        }
+                    } label: {
+                        let chosen = relay.codexAccounts.first(where: { $0.id == relay.selectedCodexAccountID })?.name ?? "默认账号"
+                        chipLabel(chosen, icon: "person.crop.circle", tint: .primary)
+                    }
+                }
+
                 Button {
                     Task { await relay.refreshHandshake() }
                 } label: {

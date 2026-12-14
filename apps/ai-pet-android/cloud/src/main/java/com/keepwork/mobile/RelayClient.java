@@ -151,6 +151,9 @@ final class RelayClient {
         final boolean supportsMacControl;
         final boolean supportsScreenshots;
         final boolean supportsCloudTunnel;
+        final boolean supportsAgentAccounts;
+        final boolean supportsApprovalPolicies;
+        final boolean supportsCharacterVault;
         final String tailscaleUrl;
         final String cloudTunnelUrl;
 
@@ -159,6 +162,7 @@ final class RelayClient {
                   List<WorkspaceItem> workspaces, Map<String, BackendInfo> backends,
                   Map<String, String> roleDefaultBackends, boolean supportsPetAssets,
                   boolean supportsMacControl, boolean supportsScreenshots, boolean supportsCloudTunnel,
+                  boolean supportsAgentAccounts, boolean supportsApprovalPolicies, boolean supportsCharacterVault,
                   String tailscaleUrl, String cloudTunnelUrl) {
             this.protocolVersion = protocolVersion;
             this.relayVersion = relayVersion;
@@ -174,6 +178,9 @@ final class RelayClient {
             this.supportsMacControl = supportsMacControl;
             this.supportsScreenshots = supportsScreenshots;
             this.supportsCloudTunnel = supportsCloudTunnel;
+            this.supportsAgentAccounts = supportsAgentAccounts;
+            this.supportsApprovalPolicies = supportsApprovalPolicies;
+            this.supportsCharacterVault = supportsCharacterVault;
             this.tailscaleUrl = tailscaleUrl == null ? "" : tailscaleUrl;
             this.cloudTunnelUrl = cloudTunnelUrl == null ? "" : cloudTunnelUrl;
         }
@@ -705,6 +712,9 @@ final class RelayClient {
         boolean supportsMacControl = caps != null && caps.optBoolean("macControl", false);
         boolean supportsScreenshots = caps != null && caps.optBoolean("screenshots", false);
         boolean supportsCloudTunnel = caps != null && caps.optBoolean("cloudTunnel", false);
+        boolean supportsAgentAccounts = caps != null && caps.optBoolean("agentAccounts", false);
+        boolean supportsApprovalPolicies = caps != null && caps.optBoolean("approvalPolicies", false);
+        boolean supportsCharacterVault = caps != null && caps.optBoolean("characterVault", false);
         return new Handshake(
                 json.optInt("protocolVersion", 1),
                 json.optString("relayVersion", ""),
@@ -720,6 +730,9 @@ final class RelayClient {
                 supportsMacControl,
                 supportsScreenshots,
                 supportsCloudTunnel,
+                supportsAgentAccounts,
+                supportsApprovalPolicies,
+                supportsCharacterVault,
                 json.optString("tailscaleUrl", ""),
                 json.optString("cloudTunnelUrl", ""));
     }
@@ -727,6 +740,12 @@ final class RelayClient {
     static SessionSnapshot createSession(RelayStore.HostProfile host, String conversationId,
                                          String roleId, String backend, String workspaceId,
                                          String mode) throws IOException {
+        return createSession(host, conversationId, roleId, backend, workspaceId, mode, null, null);
+    }
+
+    static SessionSnapshot createSession(RelayStore.HostProfile host, String conversationId,
+                                         String roleId, String backend, String workspaceId,
+                                         String mode, String accountId, String approvalMode) throws IOException {
         try {
             JSONObject body = new JSONObject()
                     .put("conversationId", conversationId)
@@ -734,6 +753,12 @@ final class RelayClient {
                     .put("backend", backend)
                     .put("workspaceId", workspaceId)
                     .put("mode", mode == null || mode.isEmpty() ? "craft" : mode);
+            if (accountId != null && !accountId.isEmpty() && !"default".equals(accountId)) {
+                body.put("accountId", accountId);
+            }
+            if (approvalMode != null && !approvalMode.isEmpty() && !"default".equals(approvalMode)) {
+                body.put("approvalMode", approvalMode);
+            }
             JSONObject json = requestJson(host, "POST", "/v1/sessions", body, 35000);
             return parseSession(json);
         } catch (JSONException e) {
@@ -796,6 +821,12 @@ final class RelayClient {
 
     static SessionSnapshot sendTurn(RelayStore.HostProfile host, String sessionId,
                                     String requestId, String text, String inputMode) throws IOException {
+        return sendTurn(host, sessionId, requestId, text, inputMode, null, null);
+    }
+
+    static SessionSnapshot sendTurn(RelayStore.HostProfile host, String sessionId,
+                                    String requestId, String text, String inputMode,
+                                    String accountId, String approvalMode) throws IOException {
         try {
             String encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name());
             JSONObject body = new JSONObject()
@@ -804,11 +835,42 @@ final class RelayClient {
             if ("voice".equals(inputMode) || "text".equals(inputMode)) {
                 body.put("inputMode", inputMode);
             }
+            if (accountId != null && !accountId.isEmpty() && !"default".equals(accountId)) {
+                body.put("accountId", accountId);
+            }
+            if (approvalMode != null && !approvalMode.isEmpty() && !"default".equals(approvalMode)) {
+                body.put("approvalMode", approvalMode);
+            }
             JSONObject json = requestJson(host, "POST", "/v1/sessions/" + encoded + "/turns", body, 35000);
             JSONObject sess = json.optJSONObject("session");
             return parseSession(sess != null ? sess : json);
         } catch (JSONException e) {
             throw new IOException("无法构建任务请求", e);
+        }
+    }
+
+    static String fetchVaultContext(RelayStore.HostProfile host) {
+        if (host == null) return "";
+        try {
+            JSONObject json = requestJson(host, "GET", "/v1/vault/context", null, 5000);
+            if (json.optBoolean("found", false)) {
+                return json.optString("instructionsSummary", "");
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    static void postVaultReceipt(RelayStore.HostProfile host, String title, String summary, String poseHint) {
+        if (host == null || summary == null || summary.trim().isEmpty()) return;
+        try {
+            JSONObject body = new JSONObject()
+                    .put("sourceApp", "android-realtime-voice")
+                    .put("title", title == null || title.isEmpty() ? "Android 实时语音动态" : title)
+                    .put("summary", summary.trim())
+                    .put("poseHint", poseHint == null || poseHint.isEmpty() ? "happy" : poseHint);
+            requestJson(host, "POST", "/v1/vault/receipts", body, 6000);
+        } catch (Exception ignored) {
         }
     }
 

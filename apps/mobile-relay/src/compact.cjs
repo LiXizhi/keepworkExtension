@@ -402,6 +402,7 @@ function compactSession(raw, meta = {}) {
         model: raw.model ? String(raw.model) : null,
         mode: String(raw.mode || 'craft'),
         approvalMode: raw.approvalMode ? String(raw.approvalMode) : null,
+        ...(raw.accountId || meta.accountId ? { accountId: String(raw.accountId || meta.accountId) } : {}),
         status,
         cursor: Number(raw.cursor || 0),
         updatedAt: Number(raw.updatedAt || 0),
@@ -468,6 +469,8 @@ function compactLiveSummary(entries, options = {}) {
     const hostName = truncate(options.hostName || '', 48).text;
     const daemonOnline = Boolean(options.daemonOnline);
     const roleRoutes = options.roleRoutes || null;
+    const macPendingList = Array.isArray(options.macPendingApprovals) ? options.macPendingApprovals : [];
+    const pendingMacApprovals = Math.min(99, macPendingList.length);
 
     if (!daemonOnline) {
         return {
@@ -477,13 +480,15 @@ function compactLiveSummary(entries, options = {}) {
             updatedAt: now,
             activeSessionCount: 0,
             pendingApprovalTotal: 0,
+            pendingAgentApprovals: 0,
+            pendingMacApprovals: 0,
             focus: null,
         };
     }
 
     const candidates = [];
     let activeSessionCount = 0;
-    let pendingApprovalTotal = 0;
+    let pendingAgentApprovals = 0;
 
     for (const entry of Array.isArray(entries) ? entries : []) {
         const raw = entry && entry.session ? entry.session : entry;
@@ -494,7 +499,7 @@ function compactLiveSummary(entries, options = {}) {
         const pendingRaw = Array.isArray(raw.pending) ? raw.pending : [];
         const pendingCount = pendingRaw.length;
         if (isActiveStatus(status) || pendingCount > 0) activeSessionCount += 1;
-        pendingApprovalTotal += pendingCount;
+        pendingAgentApprovals += pendingCount;
 
         const items = Array.isArray(raw.items) ? raw.items : [];
         const hint = inferWorkHint(status, items, '');
@@ -540,14 +545,53 @@ function compactLiveSummary(entries, options = {}) {
         return b.cursor - a.cursor;
     });
 
+    let focus = candidates.length ? candidates[0].focus : null;
+    if (pendingMacApprovals > 0) {
+        if (!focus || (focus.phase !== 'waitingApproval' && focus.phase !== 'running')) {
+            const firstMac = macPendingList[0];
+            const macHeadline = truncate(
+                (firstMac && typeof firstMac.title === 'string' && firstMac.title.trim()) || 'Mac 高敏操作待确认',
+                36
+            ).text;
+            focus = {
+                sessionId: '',
+                roleId: 'gpt',
+                roleName: truncate(roleDisplayName('gpt', roleRoutes), 24).text,
+                backend: 'mac_control',
+                backendLabel: 'Mac 操控',
+                workspaceId: '',
+                workspaceName: '',
+                phase: 'waitingApproval',
+                status: 'waiting',
+                action: 'mac_approval',
+                headline: macHeadline,
+                pendingCount: Math.min(9, pendingMacApprovals),
+                inputMode: 'voice',
+                startedAt: now,
+                updatedAt: now,
+            };
+        } else {
+            focus = {
+                ...focus,
+                phase: 'waitingApproval',
+                pendingCount: Math.min(9, focus.pendingCount + pendingMacApprovals),
+            };
+        }
+    }
+
+    const boundedAgent = Math.min(99, pendingAgentApprovals);
+    const pendingApprovalTotal = Math.min(99, boundedAgent + pendingMacApprovals);
+
     const summary = {
         protocolVersion: 1,
         hostName,
         daemonOnline: true,
         updatedAt: now,
         activeSessionCount,
-        pendingApprovalTotal: Math.min(99, pendingApprovalTotal),
-        focus: candidates.length ? candidates[0].focus : null,
+        pendingApprovalTotal,
+        pendingAgentApprovals: boundedAgent,
+        pendingMacApprovals,
+        focus,
     };
 
     if (Buffer.byteLength(JSON.stringify(summary), 'utf8') > MAX_LIVE_SUMMARY_BYTES && summary.focus) {
@@ -564,6 +608,8 @@ function liveSummaryDigest(summary) {
         daemonOnline: Boolean(summary.daemonOnline),
         activeSessionCount: Number(summary.activeSessionCount || 0),
         pendingApprovalTotal: Number(summary.pendingApprovalTotal || 0),
+        pendingAgentApprovals: Number(summary.pendingAgentApprovals || 0),
+        pendingMacApprovals: Number(summary.pendingMacApprovals || 0),
         focus: f ? {
             sessionId: f.sessionId,
             roleId: f.roleId,

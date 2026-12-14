@@ -40,11 +40,21 @@ const {
     promptPairingApproval,
 } = require('./macPrompt.cjs');
 const { CloudTunnelClient } = require('./tunnelClient.cjs');
+const {
+    defaultVaultsRoot,
+    loadVoiceContextSummary,
+    appendVoiceReceipt,
+} = require('./vaultBridge.cjs');
 
 const MAX_BODY_BYTES = 512 * 1024;
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,160}$/;
+const VALID_ACCOUNT_ID_RE = /^[a-zA-Z0-9._-]{1,120}$/;
 const VALID_DECISIONS = new Set(['accept', 'decline', 'cancel']);
 const VALID_MODES = new Set(['craft', 'ask', 'plan']);
+const VALID_APPROVAL_MODES = new Set([
+    'default', 'ask', 'edit', 'auto', 'readonly',
+    'app', 'never', 'on-request', 'untrusted', 'read-only',
+]);
 const VALID_INPUT_MODES = new Set(['text', 'voice']);
 
 function sendJson(res, status, data) {
@@ -127,6 +137,7 @@ function createRelayServer(config, options = {}) {
     let nativeRefreshInFlight = null;
     const NATIVE_CACHE_TTL_MS = 120 * 1000;
     const workspaceDiscoveryOptions = options.workspaceDiscoveryOptions || {};
+    const vaultsRoot = options.vaultsRoot || defaultVaultsRoot();
     let tunnelClient = options.tunnelClient || null;
     const apnsTokens = new Map(); // activityId -> { token, updatedAt }
 
@@ -399,10 +410,16 @@ function createRelayServer(config, options = {}) {
             roleId: stored.roleId || '',
             workspaceId: stored.workspaceId || (matchedWs ? matchedWs.id : ''),
             workspaceName: stored.workspaceName || (matchedWs ? matchedWs.name : ''),
+            accountId: stored.accountId || (rawSession && rawSession.accountId ? String(rawSession.accountId) : ''),
             lastInputMode: stored.lastInputMode || 'text',
             turnStartedAt: Number(stored.turnStartedAt || 0),
             updatedAt: Number(stored.updatedAt || 0),
         };
+    }
+
+    function sessionUsesAccountRoute(sessionId) {
+        const stored = sessionId && sessionMeta[sessionId];
+        return Boolean(stored && stored.accountId && stored.accountId !== 'default');
     }
 
     function recordSessionMeta(sessionId, meta) {
@@ -443,26 +460,36 @@ function createRelayServer(config, options = {}) {
         // Enrich active/top sessions when list entries omit pending/items.
         const sorted = [...rawList].sort((a, b) => Number(b && b.updatedAt || 0) - Number(a && a.updatedAt || 0));
         const toInspect = sorted.slice(0, 6);
-        const enriched = await Promise.all(toInspect.map(async (item) => {
-            if (!item || !item.id) return null;
-            let full = item;
-            const status = String(item.status || 'idle');
-            const needsDetail = !Array.isArray(item.pending) || !Array.isArray(item.items)
-                || status === 'running' || status === 'starting' || status === 'waiting';
-            if (needsDetail) {
-                try {
-                    full = await mcp.getSession(String(item.id));
-                } catch {
-                    full = item;
+        const macPendingPromise = health.data && health.data.macControlApi && typeof mcp.macStatus === 'function'
+            ? mcp.macStatus()
+                .then((st) => (Array.isArray(st && st.pendingApprovals) ? st.pendingApprovals : []))
+                .catch(() => [])
+            : Promise.resolve([]);
+
+        const [enriched, macPendingApprovals] = await Promise.all([
+            Promise.all(toInspect.map(async (item) => {
+                if (!item || !item.id) return null;
+                let full = item;
+                const status = String(item.status || 'idle');
+                const needsDetail = !Array.isArray(item.pending) || !Array.isArray(item.items)
+                    || status === 'running' || status === 'starting' || status === 'waiting';
+                if (needsDetail) {
+                    try {
+                        full = await mcp.getSession(String(item.id), { useAccountRoute: sessionUsesAccountRoute(String(item.id)) });
+                    } catch {
+                        full = item;
+                    }
                 }
-            }
-            return { session: full, meta: metaForSession(full) };
-        }));
+                return { session: full, meta: metaForSession(full) };
+            })),
+            macPendingPromise,
+        ]);
 
         return compactLiveSummary(enriched.filter(Boolean), {
             hostName: config.hostName,
             daemonOnline: true,
             roleRoutes: config.roleRoutes,
+            macPendingApprovals,
         });
     }
 
@@ -772,6 +799,15 @@ function createRelayServer(config, options = {}) {
                         macControl: Boolean(health.online && health.data.macControlApi),
                         screenshots: Boolean(health.online && health.data.screenshotApi),
                         questionApprovals: Boolean(health.online && health.data.agentSessionApi),
+                        agentAccounts: Boolean(health.online && health.data.agentAccountApi),
+                        approvalPolicies: Boolean(
+                            health.online && (
+                                health.data.agentApprovalApi
+                                || Object.values(backends || {}).some((b) => Array.isArray(b && b.approvalModes) && b.approvalModes.length > 0)
+                            )
+                        ),
+                        unifiedApprovals: true,
+                        characterVault: true,
                         cloudTunnel: Boolean(tunnelClient && tunnelClient.connected),
                         apnsPush: Boolean(config.cloudTunnelUrl),
                     },
@@ -874,6 +910,64 @@ function createRelayServer(config, options = {}) {
                     sendWebpAsset(asset);
                     return;
                 }
+            }
+
+            // GET /v1/agents/codex/accounts (sanitized named Codex accounts list; 501 on older MCP)
+            if (method === 'GET' && parts.length === 4 && parts[1] === 'agents' && parts[2] === 'codex' && parts[3] === 'accounts') {
+                const health = await mcp.health();
+                if (!health.online) {
+                    sendJson(res, 503, { error: health.error || 'mcp daemon offline', code: 'DAEMON_OFFLINE' });
+                    return;
+                }
+                if (!health.data || !health.data.agentAccountApi || typeof mcp.listAgentAccounts !== 'function') {
+                    sendJson(res, 501, {
+                        error: 'Current MCP daemon does not advertise named Codex accounts (agentAccountApi)',
+                        code: 'UNSUPPORTED_FEATURE',
+                    });
+                    return;
+                }
+                const raw = await mcp.listAgentAccounts();
+                const list = Array.isArray(raw && raw.codex) ? raw.codex : (Array.isArray(raw && raw.accounts) ? raw.accounts : []);
+                const accounts = list
+                    .filter((item) => item && typeof item === 'object' && typeof item.id === 'string' && VALID_ACCOUNT_ID_RE.test(item.id))
+                    .map((item) => ({
+                        id: item.id,
+                        name: String(item.name || item.id).slice(0, 80),
+                        ...(typeof item.source === 'string' && item.source ? { source: item.source.slice(0, 32) } : {}),
+                    }));
+                sendJson(res, 200, { version: 1, accounts });
+                return;
+            }
+
+            // GET /v1/vault/context (<= 2 KiB scrubbed Character Vault summary for realtime voice)
+            if (method === 'GET' && parts.length === 3 && parts[1] === 'vault' && parts[2] === 'context') {
+                const userId = url.searchParams.get('userId') || '';
+                const characterId = url.searchParams.get('characterId') || '';
+                const summary = loadVoiceContextSummary({ vaultsRoot, userId, characterId });
+                sendJson(res, 200, summary);
+                return;
+            }
+
+            // POST /v1/vault/receipts (record realtime voice session / Mac task completion into Character Vault)
+            if (method === 'POST' && parts.length === 3 && parts[1] === 'vault' && parts[2] === 'receipts') {
+                const body = await readJsonBody(req);
+                const summary = typeof body.summary === 'string' ? body.summary.trim() : '';
+                if (!summary) {
+                    sendJson(res, 400, { error: 'Non-empty summary is required', code: 'INVALID_REQUEST' });
+                    return;
+                }
+                const saved = appendVoiceReceipt({
+                    vaultsRoot,
+                    userId: typeof body.userId === 'string' ? body.userId : '',
+                    characterId: typeof body.characterId === 'string' ? body.characterId : '',
+                    sourceApp: typeof body.sourceApp === 'string' ? body.sourceApp : 'mobile-realtime-voice',
+                    title: typeof body.title === 'string' ? body.title : '移动端实时语音动态',
+                    summary,
+                    poseHint: typeof body.poseHint === 'string' ? body.poseHint : 'happy',
+                    metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : {},
+                });
+                sendJson(res, 201, saved);
+                return;
             }
 
             // GET /v1/live-summary (compact privacy-safe snapshot for iOS Dynamic Island & cross-device sync)
@@ -1106,12 +1200,63 @@ function createRelayServer(config, options = {}) {
                     mode,
                 };
                 if (typeof body.model === 'string' && body.model.trim()) payload.model = body.model.trim();
-                if (typeof body.approvalMode === 'string' && body.approvalMode.trim()) payload.approvalMode = body.approvalMode.trim();
+                let useAccountRoute = false;
+                let normalizedAccountId = '';
+                if (typeof body.accountId === 'string' && body.accountId.trim()) {
+                    const acct = body.accountId.trim();
+                    if (!VALID_ACCOUNT_ID_RE.test(acct)) {
+                        sendJson(res, 400, { error: 'Invalid accountId', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    if (acct !== 'default') {
+                        if (backend !== 'codex') {
+                            sendJson(res, 400, { error: 'Named accountId is only supported for the codex backend', code: 'INVALID_REQUEST' });
+                            return;
+                        }
+                        payload.accountId = acct;
+                        normalizedAccountId = acct;
+                        useAccountRoute = true;
+                    }
+                }
+                let useApprovalRoute = false;
+                if (typeof body.approvalMode === 'string' && body.approvalMode.trim()) {
+                    const policy = body.approvalMode.trim();
+                    if (!VALID_APPROVAL_MODES.has(policy)) {
+                        sendJson(res, 400, { error: `Unsupported approvalMode "${policy}"`, code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    payload.approvalMode = policy;
+                    if (policy !== 'default') useApprovalRoute = true;
+                }
 
-                const created = await mcp.createSession(payload);
-                recordSessionMeta(created.id, { roleId, workspaceId: ws.id, workspaceName: ws.name });
+                let created;
+                try {
+                    created = await mcp.createSession(payload, { useAccountRoute, useApprovalRoute });
+                } catch (err) {
+                    if (err instanceof McpUpstreamError && (err.status === 404 || err.status === 501) && (useAccountRoute || useApprovalRoute)) {
+                        sendJson(res, 501, {
+                            error: useAccountRoute
+                                ? 'Upstream MCP daemon does not support named Codex account sessions'
+                                : 'Upstream MCP daemon does not support explicit approvalMode contracts',
+                            code: 'UNSUPPORTED_FEATURE',
+                        });
+                        return;
+                    }
+                    throw err;
+                }
+                recordSessionMeta(created.id, {
+                    roleId,
+                    workspaceId: ws.id,
+                    workspaceName: ws.name,
+                    ...(normalizedAccountId ? { accountId: normalizedAccountId } : {}),
+                });
                 notifyLiveSummary();
-                sendJson(res, 200, compactSession(created, { roleId, workspaceId: ws.id, workspaceName: ws.name }));
+                sendJson(res, 200, compactSession(created, {
+                    roleId,
+                    workspaceId: ws.id,
+                    workspaceName: ws.name,
+                    ...(normalizedAccountId ? { accountId: normalizedAccountId } : {}),
+                }));
                 return;
             }
 
@@ -1126,7 +1271,7 @@ function createRelayServer(config, options = {}) {
 
                 // GET /v1/sessions/:id
                 if (method === 'GET' && !action) {
-                    const raw = await mcp.getSession(sessionId);
+                    const raw = await mcp.getSession(sessionId, { useAccountRoute: sessionUsesAccountRoute(sessionId) });
                     sendJson(res, 200, compactSession(raw, metaForSession(raw)));
                     return;
                 }
@@ -1155,9 +1300,34 @@ function createRelayServer(config, options = {}) {
                     if (typeof body.model === 'string' && body.model.trim()) payload.model = body.model.trim();
                     if (typeof body.effort === 'string' && body.effort.trim()) payload.effort = body.effort.trim();
                     if (typeof body.mode === 'string' && VALID_MODES.has(body.mode)) payload.mode = body.mode;
-                    if (typeof body.approvalMode === 'string' && body.approvalMode.trim()) payload.approvalMode = body.approvalMode.trim();
+                    let useApprovalRoute = false;
+                    if (typeof body.approvalMode === 'string' && body.approvalMode.trim()) {
+                        const policy = body.approvalMode.trim();
+                        if (!VALID_APPROVAL_MODES.has(policy)) {
+                            sendJson(res, 400, { error: `Unsupported approvalMode "${policy}"`, code: 'INVALID_REQUEST' });
+                            return;
+                        }
+                        payload.approvalMode = policy;
+                        if (policy !== 'default') useApprovalRoute = true;
+                    }
+                    const useAccountRoute = sessionUsesAccountRoute(sessionId)
+                        || (typeof body.accountId === 'string' && body.accountId.trim() && body.accountId.trim() !== 'default');
 
-                    const reply = await mcp.sendTurn(sessionId, payload);
+                    let reply;
+                    try {
+                        reply = await mcp.sendTurn(sessionId, payload, { useAccountRoute, useApprovalRoute });
+                    } catch (err) {
+                        if (err instanceof McpUpstreamError && (err.status === 404 || err.status === 501) && (useAccountRoute || useApprovalRoute)) {
+                            sendJson(res, 501, {
+                                error: useApprovalRoute
+                                    ? 'Upstream MCP daemon does not support explicit approvalMode turns'
+                                    : 'Upstream MCP daemon does not support named Codex account sessions',
+                                code: 'UNSUPPORTED_FEATURE',
+                            });
+                            return;
+                        }
+                        throw err;
+                    }
                     const rawSession = reply.session || reply;
                     recordSessionMeta(sessionId, { lastInputMode: inputMode, turnStartedAt: Date.now() });
                     notifyLiveSummary();
@@ -1171,7 +1341,7 @@ function createRelayServer(config, options = {}) {
 
                 // POST /v1/sessions/:id/interrupt
                 if (method === 'POST' && action === 'interrupt') {
-                    const raw = await mcp.interruptSession(sessionId);
+                    const raw = await mcp.interruptSession(sessionId, { useAccountRoute: sessionUsesAccountRoute(sessionId) });
                     notifyLiveSummary();
                     sendJson(res, 200, compactSession(raw, metaForSession(raw)));
                     return;
@@ -1196,7 +1366,7 @@ function createRelayServer(config, options = {}) {
                         }
                         payload.decision = decision;
                     }
-                    const raw = await mcp.respondSession(sessionId, payload);
+                    const raw = await mcp.respondSession(sessionId, payload, { useAccountRoute: sessionUsesAccountRoute(sessionId) });
                     notifyLiveSummary();
                     sendJson(res, 200, compactSession(raw, metaForSession(raw)));
                     return;
@@ -1204,8 +1374,9 @@ function createRelayServer(config, options = {}) {
 
                 // GET /v1/sessions/:id/events (NDJSON)
                 if (method === 'GET' && action === 'events') {
+                    const useAccountRoute = sessionUsesAccountRoute(sessionId);
                     // Verify session exists first so 404/503 returns JSON cleanly before streaming headers.
-                    const initial = await mcp.getSession(sessionId);
+                    const initial = await mcp.getSession(sessionId, { useAccountRoute });
                     if (res.destroyed) return;
 
                     res.writeHead(200, {
@@ -1281,7 +1452,7 @@ function createRelayServer(config, options = {}) {
                             ending = true;
                             flush();
                         },
-                    });
+                    }, { useAccountRoute });
 
                     res.on('close', () => {
                         clearInterval(heartbeat);
@@ -1367,6 +1538,7 @@ function createRelayServer(config, options = {}) {
                     }
                     const data = await mcp.macAction(body);
                     const statusCode = data && (data.status === 'pending_approval' || data.status === 'approval_required') ? 202 : 200;
+                    if (statusCode === 202) notifyLiveSummary();
                     sendJson(res, statusCode, data);
                     return;
                 }
@@ -1385,6 +1557,7 @@ function createRelayServer(config, options = {}) {
                         return;
                     }
                     const data = await mcp.macRespondApproval(approvalId, { decision });
+                    notifyLiveSummary();
                     sendJson(res, 200, data);
                     return;
                 }

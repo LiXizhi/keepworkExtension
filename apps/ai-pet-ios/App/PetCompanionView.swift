@@ -273,7 +273,11 @@ private struct PetChatView: View {
                                 if !realtime.isActive {
                                     Button {
                                         Task {
-                                            await realtime.startCall(enableMacTools: relay.activeHost != nil)
+                                            let vaultInstructions = await relay.fetchVoiceVaultInstructions()
+                                            await realtime.startCall(
+                                                instructions: vaultInstructions,
+                                                enableMacTools: relay.activeHost != nil
+                                            )
                                         }
                                     } label: {
                                         Label("开启豆包实时语音通话", systemImage: "phone.fill")
@@ -297,7 +301,19 @@ private struct PetChatView: View {
                                         }
                                     }
                                     Button("挂断") {
-                                        Task { await realtime.stopCall() }
+                                        let recentTurns = realtime.transcript.suffix(4)
+                                            .map { ($0.isUser ? "用户：" : "伙伴：") + $0.text }
+                                            .joined(separator: " / ")
+                                        Task {
+                                            await realtime.stopCall()
+                                            if !recentTurns.isEmpty {
+                                                await relay.recordVoiceVaultReceipt(
+                                                    title: "iOS 实时语音对话摘要",
+                                                    summary: String(recentTurns.prefix(400)),
+                                                    poseHint: "happy"
+                                                )
+                                            }
+                                        }
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .tint(.red)

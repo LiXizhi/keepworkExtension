@@ -349,4 +349,42 @@ struct RelaySyncTests {
         try expect(RelayRouteResolver.isSpeakableCompletionStatus("idle"))
         try expect(!RelayRouteResolver.isSpeakableCompletionStatus("running"))
     }
+
+    func unifiedApprovalsAndPhase4CapabilitiesDecodeCleanly() throws {
+        // 1. New relay payload with agentAccounts, approvalPolicies, unifiedApprovals, characterVault
+        let capsJSON = """
+        {
+          "approvals": true,
+          "macControl": true,
+          "agentAccounts": true,
+          "approvalPolicies": true,
+          "unifiedApprovals": true,
+          "characterVault": true
+        }
+        """
+        let caps = try JSONDecoder().decode(RelayCapabilities.self, from: Data(capsJSON.utf8))
+        try expect(caps.agentAccounts && caps.approvalPolicies && caps.unifiedApprovals && caps.characterVault)
+
+        // 2. Legacy relay payload without new keys defaults safely to false
+        let legacyCaps = try JSONDecoder().decode(RelayCapabilities.self, from: Data("{\"approvals\":true}".utf8))
+        try expect(legacyCaps.approvals && !legacyCaps.agentAccounts && !legacyCaps.approvalPolicies && !legacyCaps.characterVault)
+
+        // 3. Unified live-summary combining Agent + Mac Tier2 approvals projects waitingApproval
+        let summaryJSON = """
+        {
+          "protocolVersion": 1,
+          "hostName": "Marks-MacBook",
+          "daemonOnline": true,
+          "activeSessionCount": 0,
+          "pendingApprovalTotal": 2,
+          "pendingAgentApprovals": 0,
+          "pendingMacApprovals": 2,
+          "focus": null
+        }
+        """
+        let summary = try JSONDecoder().decode(RelayLiveSummary.self, from: Data(summaryJSON.utf8))
+        try expect(summary.pendingAgentApprovals == 0 && summary.pendingMacApprovals == 2 && summary.pendingApprovalTotal == 2)
+        let proj = RemoteActivityProjection.from(summary: summary)
+        try expect(proj.phase == .waitingApproval && proj.pendingApprovalCount == 2 && proj.actionSlug == "mac_approval")
+    }
 }

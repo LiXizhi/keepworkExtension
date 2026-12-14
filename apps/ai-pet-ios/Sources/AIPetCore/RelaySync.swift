@@ -247,6 +247,43 @@ public enum RemoteTaskPhase: String, Codable, Hashable, Sendable {
     }
 }
 
+public enum AgentApprovalMode: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case ask
+    case edit
+    case auto
+    case readonly
+
+    public var displayName: String {
+        switch self {
+        case .ask: return "逐项确认"
+        case .edit: return "自动改代码"
+        case .auto: return "全自动"
+        case .readonly: return "只读巡检"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .ask: return "审批:确认"
+        case .edit: return "审批:改码"
+        case .auto: return "审批:自动"
+        case .readonly: return "审批:只读"
+        }
+    }
+}
+
+public struct RelayCodexAccount: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let source: String?
+
+    public init(id: String, name: String, source: String? = nil) {
+        self.id = id
+        self.name = name
+        self.source = source
+    }
+}
+
 public struct RelayCapabilities: Equatable, Sendable, Decodable {
     public let approvals: Bool
     public let interrupt: Bool
@@ -263,6 +300,10 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
     public let macControl: Bool
     public let screenshots: Bool
     public let questionApprovals: Bool
+    public let agentAccounts: Bool
+    public let approvalPolicies: Bool
+    public let unifiedApprovals: Bool
+    public let characterVault: Bool
     public let cloudTunnel: Bool
     public let apnsPush: Bool
 
@@ -272,7 +313,9 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
                 petAssets: Bool = false, autoWorkspaces: Bool = false,
                 sessionCatalog: Bool = false, ainiang200: Bool = false,
                 macControl: Bool = false, screenshots: Bool = false,
-                questionApprovals: Bool = false, cloudTunnel: Bool = false, apnsPush: Bool = false) {
+                questionApprovals: Bool = false, agentAccounts: Bool = false,
+                approvalPolicies: Bool = false, unifiedApprovals: Bool = false,
+                characterVault: Bool = false, cloudTunnel: Bool = false, apnsPush: Bool = false) {
         self.approvals = approvals
         self.interrupt = interrupt
         self.streaming = streaming
@@ -288,6 +331,10 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
         self.macControl = macControl
         self.screenshots = screenshots
         self.questionApprovals = questionApprovals
+        self.agentAccounts = agentAccounts
+        self.approvalPolicies = approvalPolicies
+        self.unifiedApprovals = unifiedApprovals
+        self.characterVault = characterVault
         self.cloudTunnel = cloudTunnel
         self.apnsPush = apnsPush
     }
@@ -295,7 +342,9 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
     private enum CodingKeys: String, CodingKey {
         case approvals, interrupt, streaming, imageTurns, liveSummary, voiceTurns
         case lanPairing, lanInteractivePair, petAssets, autoWorkspaces, sessionCatalog, ainiang200
-        case macControl, screenshots, questionApprovals, cloudTunnel, apnsPush
+        case macControl, screenshots, questionApprovals
+        case agentAccounts, approvalPolicies, unifiedApprovals, characterVault
+        case cloudTunnel, apnsPush
     }
 
     public init(from decoder: Decoder) throws {
@@ -315,6 +364,10 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
         macControl = try c.decodeIfPresent(Bool.self, forKey: .macControl) ?? false
         screenshots = try c.decodeIfPresent(Bool.self, forKey: .screenshots) ?? false
         questionApprovals = try c.decodeIfPresent(Bool.self, forKey: .questionApprovals) ?? false
+        agentAccounts = try c.decodeIfPresent(Bool.self, forKey: .agentAccounts) ?? false
+        approvalPolicies = try c.decodeIfPresent(Bool.self, forKey: .approvalPolicies) ?? false
+        unifiedApprovals = try c.decodeIfPresent(Bool.self, forKey: .unifiedApprovals) ?? false
+        characterVault = try c.decodeIfPresent(Bool.self, forKey: .characterVault) ?? false
         cloudTunnel = try c.decodeIfPresent(Bool.self, forKey: .cloudTunnel) ?? false
         apnsPush = try c.decodeIfPresent(Bool.self, forKey: .apnsPush) ?? false
     }
@@ -824,23 +877,28 @@ public struct RelayLiveSummary: Equatable, Sendable, Decodable {
     public let updatedAt: Int64
     public let activeSessionCount: Int
     public let pendingApprovalTotal: Int
+    public let pendingAgentApprovals: Int
+    public let pendingMacApprovals: Int
     public let focus: RelayLiveFocus?
 
     public init(protocolVersion: Int = 1, hostName: String, daemonOnline: Bool,
                 updatedAt: Int64 = 0, activeSessionCount: Int = 0,
-                pendingApprovalTotal: Int = 0, focus: RelayLiveFocus? = nil) {
+                pendingApprovalTotal: Int = 0, pendingAgentApprovals: Int? = nil,
+                pendingMacApprovals: Int = 0, focus: RelayLiveFocus? = nil) {
         self.protocolVersion = protocolVersion
         self.hostName = hostName
         self.daemonOnline = daemonOnline
         self.updatedAt = updatedAt
         self.activeSessionCount = activeSessionCount
         self.pendingApprovalTotal = pendingApprovalTotal
+        self.pendingAgentApprovals = pendingAgentApprovals ?? max(0, pendingApprovalTotal - pendingMacApprovals)
+        self.pendingMacApprovals = pendingMacApprovals
         self.focus = focus
     }
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion, hostName, daemonOnline, updatedAt
-        case activeSessionCount, pendingApprovalTotal, focus
+        case activeSessionCount, pendingApprovalTotal, pendingAgentApprovals, pendingMacApprovals, focus
     }
 
     public init(from decoder: Decoder) throws {
@@ -850,7 +908,12 @@ public struct RelayLiveSummary: Equatable, Sendable, Decodable {
         daemonOnline = try c.decodeIfPresent(Bool.self, forKey: .daemonOnline) ?? false
         updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
         activeSessionCount = try c.decodeIfPresent(Int.self, forKey: .activeSessionCount) ?? 0
-        pendingApprovalTotal = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalTotal) ?? 0
+        let total = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalTotal) ?? 0
+        let mac = try c.decodeIfPresent(Int.self, forKey: .pendingMacApprovals) ?? 0
+        let agent = try c.decodeIfPresent(Int.self, forKey: .pendingAgentApprovals) ?? max(0, total - mac)
+        pendingApprovalTotal = max(total, agent + mac)
+        pendingAgentApprovals = agent
+        pendingMacApprovals = mac
         focus = try c.decodeIfPresent(RelayLiveFocus.self, forKey: .focus)
     }
 }
@@ -905,6 +968,21 @@ public struct RemoteActivityProjection: Codable, Hashable, Sendable {
             )
         }
         guard let focus = summary.focus else {
+            if summary.pendingApprovalTotal > 0 {
+                return RemoteActivityProjection(
+                    roleID: "gpt",
+                    roleName: FeiyuRole.displayName("gpt"),
+                    backendLabel: summary.pendingMacApprovals > 0 ? "Mac 操控" : (summary.hostName.isEmpty ? "远程电脑" : summary.hostName),
+                    workspaceName: "",
+                    phase: .waitingApproval,
+                    statusHeadline: summary.pendingMacApprovals > 0 ? "Mac 高敏操作待确认" : RemoteTaskPhase.waitingApproval.defaultHeadline,
+                    actionSlug: summary.pendingMacApprovals > 0 ? "mac_approval" : "",
+                    pendingApprovalCount: summary.pendingApprovalTotal,
+                    startedAt: now,
+                    endsAt: now.addingTimeInterval(activeHorizonSeconds),
+                    ended: false
+                )
+            }
             return RemoteActivityProjection(
                 roleID: "gpt",
                 roleName: FeiyuRole.displayName("gpt"),
@@ -919,9 +997,15 @@ public struct RemoteActivityProjection: Codable, Hashable, Sendable {
                 ended: false
             )
         }
-        let resolvedPhase: RemoteTaskPhase = (voiceListening && focus.pendingCount == 0 && focus.phase != .running)
-            ? .listening
-            : focus.phase
+        let combinedPending = max(focus.pendingCount, summary.pendingApprovalTotal)
+        let resolvedPhase: RemoteTaskPhase
+        if summary.pendingMacApprovals > 0 {
+            resolvedPhase = .waitingApproval
+        } else if voiceListening && focus.pendingCount == 0 && focus.phase != .running {
+            resolvedPhase = .listening
+        } else {
+            resolvedPhase = focus.phase
+        }
         let started = focus.startedAt > 0
             ? Date(timeIntervalSince1970: Double(focus.startedAt) / 1000.0)
             : now
@@ -934,7 +1018,7 @@ public struct RemoteActivityProjection: Codable, Hashable, Sendable {
             phase: resolvedPhase,
             statusHeadline: headline,
             actionSlug: focus.action,
-            pendingApprovalCount: focus.pendingCount,
+            pendingApprovalCount: combinedPending,
             startedAt: min(started, now),
             endsAt: now.addingTimeInterval(activeHorizonSeconds),
             ended: false
