@@ -33,9 +33,9 @@ const FAKE_DWS: &str = r#"#!/bin/sh
 case "$1:$2" in
   event:status)
     if [ -f .external-consumer ]; then
-      printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[{"id":"external-owner"}]}}}'
+      printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user","open_dingtalk_id":"fixture-open-id"},"bus":{"live":{"consumers":[{"id":"external-owner"}]}}}'
     else
-      printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[]}}}'
+      printf '%s\n' '{"identity":{"corp_id":"corp","user_id":"user","open_dingtalk_id":"fixture-open-id"},"bus":{"live":{"consumers":[]}}}'
     fi
     ;;
   event:consume)
