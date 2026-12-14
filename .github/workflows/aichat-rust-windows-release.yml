@@ -65,7 +65,10 @@ jobs:
           if ([string]$registered.DisplayVersion -ne $oldVersion) { throw 'Unexpected initial installed desktop version' }
           $registeredDir = ([string]$registered.InstallLocation).Trim('"')
           if ((Resolve-Path -LiteralPath $registeredDir).Path -ine (Resolve-Path -LiteralPath $install).Path) { throw 'Installer recorded the wrong target directory' }
-          $app = Join-Path $registeredDir 'Keepwork.exe'
+          $installedExecutables = @(Get-ChildItem -LiteralPath $registeredDir -File | Where-Object { $_.Name -in @('Keepwork.exe', 'aichat-rust.exe') })
+          if ($installedExecutables.Count -ne 1) { throw 'The installed baseline executable is ambiguous' }
+          $app = $installedExecutables[0].FullName
+          Write-Host ('Baseline executable: ' + $installedExecutables[0].Name)
           $marker = Join-Path $profile 'user-data-marker.txt'
           Set-Content -LiteralPath $marker -Value 'keepwork-live-upgrade-marker' -NoNewline
           $oldBinaryHash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
@@ -94,9 +97,9 @@ jobs:
             $current = [string]$installedInfo.DisplayVersion
             if ($metadata.downloadedPath) { $receipt = Read-Json ($metadata.downloadedPath + '.result.json') }
             if ($receipt.state -eq 'failed') { throw "Updater installer failed with code $($receipt.code)" }
-            if ($startedBaseline -and $oldProcess.HasExited -and $current -eq $newVersion -and $instance.pid -and $instance.pid -ne $oldProcess.Id -and $instance.executable -ieq $app) {
+            if ($startedBaseline -and $oldProcess.HasExited -and $current -eq $newVersion -and $instance.pid -and $instance.pid -ne $oldProcess.Id -and $instance.executable -and (Split-Path -Parent $instance.executable) -ieq $registeredDir -and (Split-Path -Leaf $instance.executable) -in @('Keepwork.exe', 'aichat-rust.exe')) {
               $candidate = Get-Process -Id $instance.pid -ErrorAction SilentlyContinue
-              if ($candidate -and $candidate.Path -ieq $app -and -not $candidate.HasExited) {
+              if ($candidate -and $candidate.Path -ieq $instance.executable -and -not $candidate.HasExited) {
                 $restarted = $candidate
                 break
               }
@@ -112,7 +115,7 @@ jobs:
           }
           if ($receipt.state -ne 'installed') { throw 'Missing successful installer receipt' }
           if ((Get-FileHash -LiteralPath $metadata.downloadedPath -Algorithm SHA256).Hash -ne $env:NEW_SHA256) { throw 'Downloaded update hash differs from the production release' }
-          if ((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -eq $oldBinaryHash) { throw 'Installed executable was not replaced' }
+          if ((Get-FileHash -LiteralPath $restarted.Path -Algorithm SHA256).Hash -eq $oldBinaryHash) { throw 'Installed executable was not replaced' }
           if ((Get-Content -LiteralPath $marker -Raw) -ne 'keepwork-live-upgrade-marker') { throw 'Profile data changed during update' }
           if ($restarted.WaitForExit(2000)) { throw 'Updated desktop exited after relaunch' }
           [ordered]@{ result='passed'; architecture=$env:UPDATE_ARCH; from=$oldVersion; to=$newVersion; feed=$feedUrl; installerSha256=$metadata.sha256; installerReceipt=$receipt.state; automaticRelaunch=$true; profilePreserved=$true; elapsedSeconds=[math]::Round($watch.Elapsed.TotalSeconds, 1) } | ConvertTo-Json -Compress | Tee-Object -FilePath $output
