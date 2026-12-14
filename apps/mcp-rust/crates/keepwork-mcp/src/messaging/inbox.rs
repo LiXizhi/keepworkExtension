@@ -590,6 +590,11 @@ impl MessagingService {
         if cancelled() {
             return;
         }
+        let brain_root = if channel == "dingtalk" && agent_id.is_some() {
+            valid_root(&root).ok()
+        } else {
+            None
+        };
         let (config, prompt) = match read_rules(&root, rules_dir.as_deref()) {
             Ok(rules) => rules,
             Err(_) => {
@@ -766,8 +771,16 @@ impl MessagingService {
             }
             if channel == "dingtalk" {
                 if let Some(id) = &agent_id {
+                    let Some(expected_root) = &brain_root else {
+                        return false;
+                    };
+                    let bound_root = self
+                        .personas
+                        .agent_root(owner_hash, id)
+                        .and_then(|path| valid_root(&path).ok());
                     if persona.is_none()
-                        || self.personas.agent_root(owner_hash, id).as_ref() != Some(&root)
+                        || bound_root.as_ref() != Some(expected_root)
+                        || valid_root(&root).as_ref().ok() != Some(expected_root)
                     {
                         return false;
                     }

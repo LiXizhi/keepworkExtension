@@ -1601,6 +1601,7 @@ async fn ding_quote_job_handles_racing_messages_and_unknown_delivery() {
         "limit-withdrawn",
         "unknown",
         "withdrawn",
+        "brain-changed",
         "human",
         "unsupported",
         "renamed",
@@ -1739,11 +1740,26 @@ exit /b 2
                 )
                 .unwrap();
         }
+        if case == "brain-changed" {
+            let moved_brain = f.home.join("new-brain");
+            std::fs::create_dir_all(&moved_brain).unwrap();
+            f.service
+                .personas
+                .upsert(
+                    &f.service.presence,
+                    &hash,
+                    &json!({"id":"default-persona","root":moved_brain,"name":"小雨","prompt":""}),
+                )
+                .unwrap();
+        }
         {
             let mut inner = f.service.lock();
             let run = inner.runs.get_mut("binding").unwrap();
             run.binding.agent_owner = Some(hash);
             run.binding.agent_id = Some("default-persona".into());
+            if case == "success" {
+                run.binding.root = root.join(".").to_string_lossy().into_owned();
+            }
             run.self_id = "me".into();
             run.since = 0;
             run.subscriptions = subscription_key(&config_value(&rules).unwrap(), false);
@@ -1810,7 +1826,7 @@ exit /b 2
             assert_eq!(
                 calls.lines().collect::<Vec<_>>(),
                 match case {
-                    "withdrawn" | "human" | "sensitive" => vec![],
+                    "withdrawn" | "brain-changed" | "human" | "sensitive" => vec![],
                     "unsupported" => vec!["native", "legacy", "plain"],
                     "read-limit" => vec!["native", "native", "query"],
                     "limit-withdrawn" => vec!["native"],

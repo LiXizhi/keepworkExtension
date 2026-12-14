@@ -15,8 +15,14 @@ const LIVE_FAILURE: &str = "我暂时没能核实最新信息，稍后可以再�
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Channel {
+    #[cfg_attr(
+        not(any(test, all(windows, not(target_vendor = "win7")))),
+        allow(dead_code)
+    )]
     Wechat,
-    DingTalk { guidance: String },
+    DingTalk {
+        guidance: String,
+    },
 }
 
 pub(crate) struct Request {
