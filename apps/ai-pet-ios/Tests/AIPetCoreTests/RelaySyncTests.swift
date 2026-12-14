@@ -302,4 +302,51 @@ struct RelaySyncTests {
         let workPick = pool.pickWorkStatus(slot: "working", contextText: "修复 bug", excluding: "debugging")
         try expect(workPick == "inspect")
     }
+
+    func routeFailoverAndSessionRecoveryPolicy() throws {
+        let pin = String(repeating: "a", count: 64)
+        let routes = RelayRouteResolver.candidates(
+            baseURLString: "https://192.168.1.20:8444/",
+            certSha256: pin,
+            fallbackURLString: "https://mac.tail.ts.net:8443/",
+            tunnelURLString: "https://tunnel.baifan.app/"
+        )
+        try expect(routes.count == 3)
+        try expect(routes[0].kind == .lan && routes[0].usesPinnedTLS)
+        try expect(routes[1].kind == .tailscale && !routes[1].usesPinnedTLS)
+        try expect(routes[2].kind == .cloudTunnel && !routes[2].usesPinnedTLS)
+
+        let preferredTS = RelayRouteResolver.candidates(
+            baseURLString: "https://192.168.1.20:8444",
+            certSha256: pin,
+            fallbackURLString: "https://mac.tail.ts.net:8443",
+            preferredKind: .tailscale
+        )
+        try expect(preferredTS.first?.kind == .tailscale)
+        try expect(preferredTS.last?.kind == .lan)
+
+        // Never allow cleartext fallback.
+        let rejectedHttp = RelayRouteResolver.candidates(
+            baseURLString: "https://192.168.1.20:8444",
+            certSha256: pin,
+            fallbackURLString: "http://mac.tail.ts.net:8443"
+        )
+        try expect(rejectedHttp.count == 1)
+
+        // Failover only on unreachable transport with known non-acceptance.
+        try expect(RelayRouteResolver.shouldFailover(httpStatus: nil, isTransportUnreachable: true, acceptanceUnknown: false))
+        try expect(!RelayRouteResolver.shouldFailover(httpStatus: nil, isTransportUnreachable: true, acceptanceUnknown: true))
+        try expect(!RelayRouteResolver.shouldFailover(httpStatus: 401, isTransportUnreachable: false, acceptanceUnknown: false))
+        try expect(!RelayRouteResolver.shouldFailover(httpStatus: 500, isTransportUnreachable: true, acceptanceUnknown: false))
+
+        // 404 stale session auto-recreation safety.
+        try expect(RelayRouteResolver.shouldAutoRecreateSession(httpStatus: 404, acceptanceUnknown: false))
+        try expect(!RelayRouteResolver.shouldAutoRecreateSession(httpStatus: 404, acceptanceUnknown: true))
+        try expect(!RelayRouteResolver.shouldAutoRecreateSession(httpStatus: 503, acceptanceUnknown: false))
+
+        // TTS completion status covers both completed and idle.
+        try expect(RelayRouteResolver.isSpeakableCompletionStatus("completed"))
+        try expect(RelayRouteResolver.isSpeakableCompletionStatus("idle"))
+        try expect(!RelayRouteResolver.isSpeakableCompletionStatus("running"))
+    }
 }

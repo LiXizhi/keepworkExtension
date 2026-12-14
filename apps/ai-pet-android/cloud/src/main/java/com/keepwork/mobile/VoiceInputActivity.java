@@ -74,6 +74,52 @@ public final class VoiceInputActivity extends Activity {
     private TextView latestReplyView;
     private Button micButton;
     private Button sendButton;
+    private TextView realtimeStatusView;
+    private TextView realtimeSubtitleView;
+    private Button realtimeCallButton;
+    private Button realtimeMuteButton;
+    private boolean realtimeActive;
+    private boolean realtimeMuted;
+    private boolean realtimePaused;
+    private boolean pendingStartRealtimeAfterPerm;
+
+    private final VoiceSessionService.StateListener realtimeListener =
+            (st, active, muted, paused, statusLine, liveUser, liveAi, rms) -> runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                realtimeActive = active;
+                realtimeMuted = muted;
+                realtimePaused = paused;
+                if (realtimeStatusView != null) {
+                    realtimeStatusView.setText(statusLine == null || statusLine.isEmpty() ? "豆包实时语音待命（锁屏/后台可用）" : statusLine);
+                }
+                if (realtimeSubtitleView != null) {
+                    StringBuilder sb = new StringBuilder();
+                    if (liveUser != null && !liveUser.isEmpty()) sb.append("你：").append(liveUser);
+                    if (liveAi != null && !liveAi.isEmpty()) {
+                        if (sb.length() > 0) sb.append("\n");
+                        sb.append("桌宠：").append(liveAi);
+                    }
+                    if (sb.length() > 0) {
+                        realtimeSubtitleView.setText(sb.toString());
+                        realtimeSubtitleView.setVisibility(View.VISIBLE);
+                    } else {
+                        realtimeSubtitleView.setVisibility(View.GONE);
+                    }
+                }
+                if (realtimeCallButton != null) {
+                    realtimeCallButton.setText(active ? "挂断实时语音" : "开启豆包实时语音");
+                    realtimeCallButton.setTextColor(active ? RED_TEXT : WHITE);
+                    realtimeCallButton.setBackground(surface(this, active ? RED_BG : TEAL_LISTEN, 10, active));
+                }
+                if (realtimeMuteButton != null) {
+                    realtimeMuteButton.setVisibility(active ? View.VISIBLE : View.GONE);
+                    if (paused) realtimeMuteButton.setText("继续通话");
+                    else realtimeMuteButton.setText(muted ? "取消静音" : "静音");
+                }
+                if (active && levelBar != null) {
+                    levelBar.setProgress(Math.round(Math.min(1f, Math.max(0f, rms)) * 100f));
+                }
+            });
 
     private boolean continuousMode = true;
     private boolean autoSendMode;
@@ -185,12 +231,14 @@ public final class VoiceInputActivity extends Activity {
         PetOverlayService.setVoiceSheetOpen(true);
         if (avatar != null) avatar.setAnimVisible(true);
         PetOverlayService.addStateListener(remoteListener);
+        VoiceSessionService.setListener(realtimeListener);
     }
 
     @Override
     protected void onStop() {
         cancelAutoSendCountdown(false);
         PetOverlayService.removeStateListener(remoteListener);
+        VoiceSessionService.setListener(null);
         if (voice != null) voice.pauseForBackground();
         PetOverlayService.setVoiceState(false, false);
         PetOverlayService.setVoiceSheetOpen(false);
@@ -215,8 +263,14 @@ public final class VoiceInputActivity extends Activity {
         boolean granted = grantResults != null && grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (granted) {
-            voice.startByUser();
+            if (pendingStartRealtimeAfterPerm) {
+                pendingStartRealtimeAfterPerm = false;
+                startRealtimeVoiceService();
+            } else {
+                voice.startByUser();
+            }
         } else {
+            pendingStartRealtimeAfterPerm = false;
             boolean showRationale = shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO);
             renderVoiceState(VoiceSessionController.State.PAUSED,
                     showRationale ? "未授予麦克风权限，仍可手动输入文字任务"
@@ -242,6 +296,18 @@ public final class VoiceInputActivity extends Activity {
         FrameLayout scrim = new FrameLayout(this);
         scrim.setBackgroundColor(0x00000000);
         scrim.setOnClickListener(v -> finish());
+        scrim.setOnApplyWindowInsetsListener((view, insets) -> {
+            int bottom = 0;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sys = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.ime());
+                bottom = sys.bottom;
+            } else {
+                bottom = insets.getSystemWindowInsetBottom();
+            }
+            view.setPadding(0, 0, 0, bottom);
+            return insets;
+        });
         setContentView(scrim);
 
         ScrollView scroll = new ScrollView(this);
@@ -287,6 +353,33 @@ public final class VoiceInputActivity extends Activity {
         Button closeBtn = compactChip("收起", WHITE, MUTED, true);
         closeBtn.setOnClickListener(v -> finish());
         header.addView(closeBtn, marginStart(6));
+
+        // Background Doubao S2S 3.0 Pro realtime voice call card
+        LinearLayout rtCard = new LinearLayout(this);
+        rtCard.setOrientation(LinearLayout.VERTICAL);
+        rtCard.setBackground(surface(this, TEAL_BG, 14, false));
+        pad(rtCard, 10, 8);
+        LinearLayout rtTop = new LinearLayout(this);
+        rtTop.setGravity(Gravity.CENTER_VERTICAL);
+        realtimeStatusView = text(this, "豆包实时语音通话（支持锁屏/后台持续监听 + Mac 语音操控）", 12, TEAL_LISTEN, true);
+        rtTop.addView(realtimeStatusView, new LinearLayout.LayoutParams(0, -2, 1));
+        realtimeMuteButton = compactChip("静音", WHITE, TEAL_LISTEN, true);
+        realtimeMuteButton.setVisibility(View.GONE);
+        realtimeMuteButton.setOnClickListener(v -> {
+            Intent svc = new Intent(this, VoiceSessionService.class)
+                    .setAction(realtimePaused ? VoiceSessionService.ACTION_RESUME : VoiceSessionService.ACTION_TOGGLE_MUTE);
+            startService(svc);
+        });
+        rtTop.addView(realtimeMuteButton, marginStart(6));
+        realtimeCallButton = compactChip("开启豆包实时语音", TEAL_LISTEN, WHITE, false);
+        realtimeCallButton.setOnClickListener(v -> handleRealtimeCallToggle());
+        rtTop.addView(realtimeCallButton, marginStart(6));
+        rtCard.addView(rtTop, new LinearLayout.LayoutParams(-1, -2));
+
+        realtimeSubtitleView = text(this, "", 12, INK, false);
+        realtimeSubtitleView.setVisibility(View.GONE);
+        rtCard.addView(realtimeSubtitleView, topMargin(4));
+        sheet.addView(rtCard, topMargin(8));
 
         // Audio meter + voice status
         levelBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -416,6 +509,31 @@ public final class VoiceInputActivity extends Activity {
         actions.addView(clearBtn, marginStart(6));
 
         sheet.addView(actions, topMargin(10));
+    }
+
+    private void handleRealtimeCallToggle() {
+        if (realtimeActive || VoiceSessionService.isRunning()) {
+            startService(new Intent(this, VoiceSessionService.class).setAction(VoiceSessionService.ACTION_STOP));
+            return;
+        }
+        if (voice != null && voice.isListening()) {
+            voice.stopByUser("已切换至豆包实时语音通话");
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingStartRealtimeAfterPerm = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            return;
+        }
+        startRealtimeVoiceService();
+    }
+
+    private void startRealtimeVoiceService() {
+        Intent svc = new Intent(this, VoiceSessionService.class).setAction(VoiceSessionService.ACTION_START);
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(svc);
+        } else {
+            startService(svc);
+        }
     }
 
     private void handleMicButton() {
@@ -637,36 +755,42 @@ public final class VoiceInputActivity extends Activity {
             return;
         }
         approvalBox.setVisibility(View.VISIBLE);
-        RelayClient.PendingApproval item = snap.pending.get(0);
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(AMBER_BG);
-        bg.setCornerRadius(dp(this, 12));
-        bg.setStroke(dp(this, 1), AMBER_BORDER);
-        card.setBackground(bg);
-        pad(card, 10, 8);
+        int total = snap.pending.size();
+        for (int i = 0; i < total; i++) {
+            RelayClient.PendingApproval item = snap.pending.get(i);
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(AMBER_BG);
+            bg.setCornerRadius(dp(this, 12));
+            bg.setStroke(dp(this, 1), AMBER_BORDER);
+            card.setBackground(bg);
+            pad(card, 10, 8);
 
-        card.addView(text(this, "⚠ " + item.title, 13, AMBER_TEXT, true));
-        TextView detail = text(this, item.detail, 12, INK, false);
-        detail.setTypeface(Typeface.MONOSPACE);
-        detail.setMaxLines(3);
-        card.addView(detail, topMargin(4));
+            String extra = total > 1 ? "（" + (i + 1) + "/" + total + "）" : "";
+            card.addView(text(this, "⚠ " + item.title + extra, 13, AMBER_TEXT, true));
+            TextView detail = text(this, item.detail, 12, INK, false);
+            detail.setTypeface(Typeface.MONOSPACE);
+            detail.setMaxLines(3);
+            card.addView(detail, topMargin(4));
 
-        if (!item.hasQuestions) {
-            LinearLayout btns = new LinearLayout(this);
-            card.addView(btns, topMargin(8));
-            Button allow = compactChip("允许", GREEN, WHITE, false);
-            allow.setOnClickListener(v -> PetOverlayService.respondApprovalFromUi(item.id, "accept"));
-            btns.addView(allow, new LinearLayout.LayoutParams(0, -2, 1));
+            if (!item.hasQuestions) {
+                LinearLayout btns = new LinearLayout(this);
+                card.addView(btns, topMargin(8));
+                Button allow = compactChip("允许", GREEN, WHITE, false);
+                allow.setOnClickListener(v -> PetOverlayService.respondApprovalFromUi(item.id, "accept"));
+                btns.addView(allow, new LinearLayout.LayoutParams(0, -2, 1));
 
-            Button decline = compactChip("拒绝", WHITE, RED_TEXT, true);
-            decline.setOnClickListener(v -> PetOverlayService.respondApprovalFromUi(item.id, "decline"));
-            LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(0, -2, 1);
-            gap.setMarginStart(dp(this, 6));
-            btns.addView(decline, gap);
+                Button decline = compactChip("拒绝", WHITE, RED_TEXT, true);
+                decline.setOnClickListener(v -> PetOverlayService.respondApprovalFromUi(item.id, "decline"));
+                LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(0, -2, 1);
+                gap.setMarginStart(dp(this, 6));
+                btns.addView(decline, gap);
+            }
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+            if (i > 0) clp.topMargin = dp(this, 6);
+            approvalBox.addView(card, clp);
         }
-        approvalBox.addView(card, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void renderLatestReply(RelayClient.SessionSnapshot snap) {
@@ -690,7 +814,7 @@ public final class VoiceInputActivity extends Activity {
         latestReplyView.setVisibility(View.VISIBLE);
 
         if (speakReplyMode
-                && "completed".equals(snap.status)
+                && ("completed".equals(snap.status) || "idle".equals(snap.status))
                 && !latestAssistant.id.isEmpty()
                 && !latestAssistant.id.equals(lastSpokenMessageId)
                 && voice != null) {

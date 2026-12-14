@@ -6,7 +6,7 @@
 
 - **本机回环入口 `127.0.0.1:8091`**（代码强制拒绝 `0.0.0.0` 或非回环上游 `keepwork-mcp` 地址，`127.0.0.1:8089` 始终仅限本机回环）。
 - **双通道零明文加密**：
-  - **同一 Wi-Fi 直连（免 Tailscale，推荐）**：开启 `--lan-tls` 后，仅绑定当前活跃的 RFC1918 私网 Wi-Fi IP（如 `192.168.1.12:8444`，拒绝 `0.0.0.0` 与公网 IP），使用自动生成的本机 ECDSA P-256 证书（`~/.keepwork-mcp/mobile-relay-lan.crt/.key`，`0600`），通过 Bonjour/mDNS（`_keepwork-relay._tcp`）仅广播设备 ID、主机名与证书 SHA-256 指纹（不广播任何密钥）；Android 端强制 **SHA-256 证书固定（Certificate Pinning）** + **2 分钟一次性 6 位数字配对码**（`POST /v1/pair/create` 仅限回环调用，最多试错 5 次）。
+  - **同一 Wi-Fi 直连（免 Tailscale，推荐）**：开启 `--lan-tls` 后，仅绑定当前活跃的 RFC1918 私网 Wi-Fi IP（如 `192.168.1.12:8444`，拒绝 `0.0.0.0` 与公网 IP），使用自动生成的本机 ECDSA P-256 证书（`~/.keepwork-mcp/mobile-relay-lan.crt/.key`，`0600`），通过 Bonjour/mDNS（`_baifan-relay._tcp`）仅广播设备 ID、主机名与证书 SHA-256 指纹（不广播任何密钥）；Android/iOS 端强制 **SHA-256 证书固定（Certificate Pinning）** + **2 分钟一次性 6 位数字配对码**（`POST /v1/pair/create` 仅限回环调用，最多试错 5 次），离家后自动 Failover 至 Tailscale HTTPS 地址。
   - **异地 / Tailscale 私网**：Tailscale WireGuard 私网 + `tailscale serve --https=8443` + `Authorization: Bearer <pairingToken>`（恒定时间校验，配置文件权限 `0600`，永不打印到常规运行日志）。
 - **工作区白名单**：手机端只能提交预先登记的 `workspaceId`（如 `keepwork`、`feiyu`），中继层忽略客户端传入的任意原始磁盘路径。
 - **审批不静默绕过**：终端命令与文件修改审批原样推送到手机浮层由你点击「允许 / 拒绝 / 取消」。

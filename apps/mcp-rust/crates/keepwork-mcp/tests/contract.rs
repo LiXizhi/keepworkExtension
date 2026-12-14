@@ -188,7 +188,10 @@ async fn mcp_initialize_lists_only_implemented_tools() {
     assert_eq!(status, StatusCode::OK);
     let value: Value = serde_json::from_slice(&body).unwrap();
     let tools = value["result"]["tools"].as_array().unwrap();
+    #[cfg(not(target_os = "macos"))]
     assert_eq!(tools.len(), 5);
+    #[cfg(target_os = "macos")]
+    assert_eq!(tools.len(), 8);
     assert_eq!(tools[0]["name"], "mcp_status");
     assert_eq!(tools[1]["name"], "run_terminal");
     assert_eq!(
@@ -695,4 +698,123 @@ async fn personas_round_trip_without_a_login() {
         .into_data()
         .unwrap();
     assert!(String::from_utf8_lossy(&frame).contains("event: changed"));
+}
+
+#[tokio::test]
+async fn mac_control_endpoints_enforce_origin_tiers_approval_and_kill_switch() {
+    let state = test_state(false);
+    let mac_req = |method: &str, path: &str, body: Option<&str>| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::ORIGIN, "https://keepwork.com");
+        if body.is_some() {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+        }
+        b.body(match body {
+            Some(raw) => Body::from(raw.to_string()),
+            None => Body::empty(),
+        })
+        .unwrap()
+    };
+
+    // Disallowed origin must be rejected on /mac/status.
+    let bad = Request::builder()
+        .method("GET")
+        .uri("/mac/status")
+        .header(header::ORIGIN, "https://evil.example")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = send(&state, bad).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // /mac/status returns platform capabilities and TCC fields.
+    let (status, _, body) = send(&state, mac_req("GET", "/mac/status", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let status_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["stopped"], false);
+
+    // /admin/screenshot-permission persists session grant toggle cleanly.
+    let (status, _, body) = send(
+        &state,
+        mac_req(
+            "POST",
+            "/admin/screenshot-permission",
+            Some(r#"{"alwaysAllowScreenshots":true}"#),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["alwaysAllowScreenshots"],
+        true
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(status_json["supported"], true);
+
+        // Tier 2 action (click) queues for explicit mobile approval and never executes blindly.
+        let (status, _, body) = send(
+            &state,
+            mac_req(
+                "POST",
+                "/mac/actions",
+                Some(r#"{"tool":"computer_use","action":"click","x":12,"y":18}"#),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let queued: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(queued["status"], "pending_approval");
+        assert_eq!(queued["riskTier"], "tier2_write_sensitive");
+        let approval_id = queued["approval"]["id"]
+            .as_str()
+            .expect("approval.id")
+            .to_string();
+
+        // Declining the queued approval removes it cleanly without executing input.
+        let (status, _, body) = send(
+            &state,
+            mac_req(
+                "POST",
+                &format!("/mac/approvals/{approval_id}/respond"),
+                Some(r#"{"decision":"decline"}"#),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let declined: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(declined["decision"], "decline");
+        assert_eq!(declined["executed"], false);
+
+        // Emergency kill-switch pauses remote control and rejects Tier 2 submissions until resumed.
+        let (status, _, body) = send(
+            &state,
+            mac_req("POST", "/mac/stop", Some(r#"{"reason":"test_stop"}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["stopped"], true);
+
+        let (status, _, body) = send(
+            &state,
+            mac_req(
+                "POST",
+                "/mac/actions",
+                Some(r#"{"tool":"computer_use","action":"click","x":12,"y":18}"#),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["ok"], false);
+
+        let (status, _, body) = send(&state, mac_req("POST", "/mac/resume", Some("{}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["stopped"],
+            false
+        );
+    }
 }

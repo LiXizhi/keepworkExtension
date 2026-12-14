@@ -123,6 +123,7 @@ impl LocalToolEnv {
             started_at: &self.started_at,
             require_auth: self.require_auth,
             session,
+            mac_control: None,
         };
         let result = tools::call(name, args, &ctx, &self.shell).await;
         let text = result

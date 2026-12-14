@@ -39,6 +39,7 @@ const {
     sanitizeClientName,
     promptPairingApproval,
 } = require('./macPrompt.cjs');
+const { CloudTunnelClient } = require('./tunnelClient.cjs');
 
 const MAX_BODY_BYTES = 512 * 1024;
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,160}$/;
@@ -126,6 +127,8 @@ function createRelayServer(config, options = {}) {
     let nativeRefreshInFlight = null;
     const NATIVE_CACHE_TTL_MS = 120 * 1000;
     const workspaceDiscoveryOptions = options.workspaceDiscoveryOptions || {};
+    let tunnelClient = options.tunnelClient || null;
+    const apnsTokens = new Map(); // activityId -> { token, updatedAt }
 
     function refreshNativeSessionsBackground() {
         if (typeof mcp.listNativeSessions !== 'function') return Promise.resolve(cachedNativeSessions);
@@ -354,6 +357,7 @@ function createRelayServer(config, options = {}) {
             lanUrl: lanInfo.url || '',
             certSha256: lanInfo.certSha256 || '',
             tailscaleUrl: config.tailscaleUrl || '',
+            cloudTunnelUrl: config.cloudTunnelUrl || '',
         };
     }
 
@@ -462,8 +466,10 @@ function createRelayServer(config, options = {}) {
         });
     }
 
+    let lastPushedLiveDigest = '';
     async function broadcastLiveSummary() {
-        if (liveSummarySubscribers.size === 0) return;
+        const hasApns = apnsTokens.size > 0 && tunnelClient && typeof tunnelClient.pushLiveActivitySummary === 'function';
+        if (liveSummarySubscribers.size === 0 && !hasApns) return;
         if (liveSummaryInFlight) {
             liveSummaryDirty = true;
             return liveSummaryInFlight;
@@ -477,17 +483,26 @@ function createRelayServer(config, options = {}) {
                     for (const sub of liveSummarySubscribers) {
                         sub.emit(summary, digest);
                     }
+                    if (apnsTokens.size > 0
+                        && digest !== lastPushedLiveDigest
+                        && tunnelClient
+                        && typeof tunnelClient.pushLiveActivitySummary === 'function') {
+                        lastPushedLiveDigest = digest;
+                        void Promise.resolve(
+                            tunnelClient.pushLiveActivitySummary(summary, Array.from(apnsTokens.values()))
+                        ).catch(() => {});
+                    }
                 } catch {
                     // Subscribers stay connected and retry on next trigger/heartbeat.
                 }
-            } while (liveSummaryDirty && liveSummarySubscribers.size > 0);
+            } while (liveSummaryDirty && (liveSummarySubscribers.size > 0 || apnsTokens.size > 0));
             liveSummaryInFlight = null;
         })();
         return liveSummaryInFlight;
     }
 
     function notifyLiveSummary() {
-        if (liveSummarySubscribers.size === 0) return;
+        if (liveSummarySubscribers.size === 0 && apnsTokens.size === 0) return;
         void broadcastLiveSummary();
     }
 
@@ -611,6 +626,7 @@ function createRelayServer(config, options = {}) {
                         certSha256: lanInfo.certSha256 || '',
                         lanUrl: lanInfo.url || '',
                         tailscaleUrl: config.tailscaleUrl || '',
+                        cloudTunnelUrl: config.cloudTunnelUrl || '',
                     });
                     return;
                 }
@@ -671,6 +687,7 @@ function createRelayServer(config, options = {}) {
                     certSha256: lanInfo.certSha256 || '',
                     lanUrl: lanInfo.url || '',
                     tailscaleUrl: config.tailscaleUrl || '',
+                    cloudTunnelUrl: config.cloudTunnelUrl || '',
                 });
             } catch (err) {
                 const status = err instanceof McpUpstreamError ? err.status : 400;
@@ -737,6 +754,8 @@ function createRelayServer(config, options = {}) {
                         certSha256: lanInfo.certSha256 || '',
                         mdnsActive: lanInfo.mdnsActive,
                     },
+                    ...(config.tailscaleUrl ? { tailscaleUrl: config.tailscaleUrl } : {}),
+                    ...(config.cloudTunnelUrl ? { cloudTunnelUrl: config.cloudTunnelUrl } : {}),
                     capabilities: {
                         approvals: Boolean(health.online && health.data.agentSessionApi),
                         interrupt: Boolean(health.online && health.data.agentSessionApi),
@@ -750,6 +769,11 @@ function createRelayServer(config, options = {}) {
                         autoWorkspaces: true,
                         sessionCatalog: Boolean(health.online && health.data.agentSessionApi),
                         ainiang200: Boolean(petAssets && petAssets.isAvailable()),
+                        macControl: Boolean(health.online && health.data.macControlApi),
+                        screenshots: Boolean(health.online && health.data.screenshotApi),
+                        questionApprovals: Boolean(health.online && health.data.agentSessionApi),
+                        cloudTunnel: Boolean(tunnelClient && tunnelClient.connected),
+                        apnsPush: Boolean(config.cloudTunnelUrl),
                     },
                     workspaces,
                     roleRoutes: config.roleRoutes,
@@ -1268,6 +1292,212 @@ function createRelayServer(config, options = {}) {
                 }
             }
 
+            // POST /v1/push/apns/register (iOS ActivityKit Live Activity push token registration)
+            if (method === 'POST' && parts.length === 4 && parts[1] === 'push' && parts[2] === 'apns' && parts[3] === 'register') {
+                const body = await readJsonBody(req);
+                const pushToken = String(body.pushToken || '').trim().toLowerCase();
+                const activityId = String(body.activityId || 'default').trim().slice(0, 80);
+                if (!/^[a-f0-9]{32,256}$/.test(pushToken)) {
+                    sendJson(res, 400, { error: 'Valid hex pushToken required', code: 'INVALID_REQUEST' });
+                    return;
+                }
+                apnsTokens.set(activityId, {
+                    activityId,
+                    pushToken,
+                    bundleId: String(body.bundleId || '').trim().slice(0, 128),
+                    updatedAt: Date.now(),
+                });
+                if (apnsTokens.size > 16) {
+                    const oldestKey = apnsTokens.keys().next().value;
+                    if (oldestKey) apnsTokens.delete(oldestKey);
+                }
+                if (tunnelClient && typeof tunnelClient.registerApnsToken === 'function') {
+                    void Promise.resolve(tunnelClient.registerApnsToken({
+                        deviceId: config.deviceId,
+                        activityId,
+                        pushToken,
+                        bundleId: String(body.bundleId || '').trim().slice(0, 128),
+                    })).catch(() => {});
+                }
+                sendJson(res, 200, { ok: true, registered: true, activityId });
+                return;
+            }
+
+            // /v1/mac/* — native Mac App / AXUIElement / Computer-Use control proxy
+            if (parts[1] === 'mac') {
+                // GET /v1/mac/status
+                if (method === 'GET' && parts.length === 3 && parts[2] === 'status') {
+                    const data = await mcp.macStatus();
+                    sendJson(res, 200, data);
+                    return;
+                }
+
+                // GET /v1/mac/apps
+                if (method === 'GET' && parts.length === 3 && parts[2] === 'apps') {
+                    const data = await mcp.macApps();
+                    sendJson(res, 200, data);
+                    return;
+                }
+
+                // POST /v1/mac/screenshot (compressed JPEG <= 300 KiB, Cache-Control: no-store)
+                if (method === 'POST' && parts.length === 3 && parts[2] === 'screenshot') {
+                    const body = await readJsonBody(req);
+                    const maxWidth = Math.max(320, Math.min(1920, Number(body.maxWidth || 1280)));
+                    const quality = Math.max(0.2, Math.min(0.9, Number(body.quality || 0.65)));
+                    const maxBytes = Math.max(32 * 1024, Math.min(300 * 1024, Number(body.maxBytes || 250 * 1024)));
+                    const payload = { maxWidth, quality, maxBytes };
+                    if (typeof body.windowTitle === 'string' && body.windowTitle.trim()) {
+                        payload.windowTitle = body.windowTitle.trim().slice(0, 120);
+                    }
+                    const data = await mcp.macScreenshot(payload);
+                    sendJson(res, 200, data);
+                    return;
+                }
+
+                // POST /v1/mac/actions (Tier 1 immediate execution, Tier 2 -> 202 approval_required)
+                if (method === 'POST' && parts.length === 3 && parts[2] === 'actions') {
+                    const body = await readJsonBody(req);
+                    const tool = String(body.tool || '').trim();
+                    if (!['mac_apps', 'mac_ui', 'computer_use'].includes(tool)) {
+                        sendJson(res, 400, {
+                            error: 'tool must be mac_apps, mac_ui, or computer_use',
+                            code: 'INVALID_REQUEST',
+                        });
+                        return;
+                    }
+                    const data = await mcp.macAction(body);
+                    const statusCode = data && (data.status === 'pending_approval' || data.status === 'approval_required') ? 202 : 200;
+                    sendJson(res, statusCode, data);
+                    return;
+                }
+
+                // POST /v1/mac/approvals/:id/respond
+                if (method === 'POST' && parts.length === 5 && parts[2] === 'approvals' && parts[4] === 'respond') {
+                    const approvalId = parts[3];
+                    if (!VALID_ID_RE.test(approvalId)) {
+                        sendJson(res, 400, { error: 'Invalid Mac approval ID', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    const body = await readJsonBody(req);
+                    const decision = String(body.decision || '').trim();
+                    if (!VALID_DECISIONS.has(decision)) {
+                        sendJson(res, 400, { error: 'decision must be accept, decline, or cancel', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    const data = await mcp.macRespondApproval(approvalId, { decision });
+                    sendJson(res, 200, data);
+                    return;
+                }
+
+                // POST /v1/mac/stop (emergency kill-switch)
+                if (method === 'POST' && parts.length === 3 && parts[2] === 'stop') {
+                    const body = await readJsonBody(req);
+                    const reason = typeof body.reason === 'string' && body.reason.trim()
+                        ? body.reason.trim().slice(0, 120)
+                        : 'mobile_emergency_stop';
+                    const data = await mcp.macStop({ reason });
+                    sendJson(res, 200, data);
+                    return;
+                }
+
+                // POST /v1/mac/resume
+                if (method === 'POST' && parts.length === 3 && parts[2] === 'resume') {
+                    const data = await mcp.macResume();
+                    sendJson(res, 200, data);
+                    return;
+                }
+
+                // POST /v1/mac/screenshot-permission
+                if (method === 'POST' && parts.length === 3 && parts[2] === 'screenshot-permission') {
+                    const body = await readJsonBody(req);
+                    const enabled = body.alwaysAllowScreenshots !== undefined
+                        ? Boolean(body.alwaysAllowScreenshots)
+                        : Boolean(body.allow);
+                    const data = await mcp.macSetScreenshotPermission({ alwaysAllowScreenshots: enabled });
+                    sendJson(res, 200, data);
+                    return;
+                }
+
+                // GET /v1/mac/events (NDJSON stream of Mac control events & approvals)
+                if (method === 'GET' && parts.length === 3 && parts[2] === 'events') {
+                    const initialStatus = await mcp.macStatus();
+                    if (res.destroyed) return;
+
+                    res.writeHead(200, {
+                        'Content-Type': 'application/x-ndjson; charset=utf-8',
+                        'Cache-Control': 'no-store',
+                        'X-Relay-Protocol': String(PROTOCOL_VERSION),
+                    });
+
+                    let blocked = false;
+                    let pendingFrame = null;
+                    let ending = false;
+                    let drainTimer = null;
+
+                    const writeText = (chunk) => {
+                        if (res.destroyed) return;
+                        blocked = !res.write(chunk);
+                        if (blocked) {
+                            drainTimer = setTimeout(() => res.destroy(), 30000);
+                            drainTimer.unref();
+                        }
+                    };
+                    const flush = () => {
+                        if (res.destroyed || blocked) return;
+                        if (pendingFrame) {
+                            const line = pendingFrame;
+                            pendingFrame = null;
+                            writeText(line);
+                        }
+                        if (ending && !blocked) res.end();
+                    };
+
+                    const heartbeat = setInterval(() => {
+                        if (!res.destroyed && !blocked && !ending) writeText('\n');
+                    }, 20000);
+                    heartbeat.unref();
+
+                    res.on('drain', () => {
+                        if (drainTimer) clearTimeout(drainTimer);
+                        drainTimer = null;
+                        blocked = false;
+                        flush();
+                    });
+
+                    writeText(JSON.stringify({ kind: 'status', status: initialStatus }) + '\n');
+
+                    const abortUpstream = mcp.openMacEventStream({
+                        onEvent(packet) {
+                            if (!res.destroyed) {
+                                pendingFrame = JSON.stringify(packet) + '\n';
+                                flush();
+                            }
+                        },
+                        onHeartbeat() {
+                            if (!res.destroyed && !blocked && !ending) writeText('\n');
+                        },
+                        onError(err) {
+                            if (!res.destroyed) {
+                                pendingFrame = JSON.stringify({ error: err.message, code: err.code || 'STREAM_ERROR' }) + '\n';
+                                ending = true;
+                                flush();
+                            }
+                        },
+                        onClose() {
+                            ending = true;
+                            flush();
+                        },
+                    });
+
+                    res.on('close', () => {
+                        clearInterval(heartbeat);
+                        if (drainTimer) clearTimeout(drainTimer);
+                        abortUpstream();
+                    });
+                    return;
+                }
+            }
+
             sendJson(res, 404, { error: 'Unknown mobile-relay endpoint', code: 'NOT_FOUND' });
         } catch (err) {
             const status = err instanceof McpUpstreamError ? err.status : 500;
@@ -1379,6 +1609,12 @@ function createRelayServer(config, options = {}) {
         get lanInfo() {
             return { ...lanInfo };
         },
+        setTunnelClient(nextClient) {
+            tunnelClient = nextClient || null;
+        },
+        getApnsTokens() {
+            return Array.from(apnsTokens.values());
+        },
         async listen() {
             const loopback = await new Promise((resolve, reject) => {
                 server.once('error', reject);
@@ -1397,14 +1633,30 @@ function createRelayServer(config, options = {}) {
                 startLanWatcherIfAuto();
             }
 
+            if (!tunnelClient && config.cloudTunnelUrl && !options.disableCloudTunnel) {
+                tunnelClient = new CloudTunnelClient({
+                    tunnelUrl: config.cloudTunnelUrl,
+                    deviceId: config.deviceId,
+                    pairingToken: config.pairingToken,
+                    localHost: loopback.host,
+                    localPort: loopback.port,
+                });
+                tunnelClient.start();
+            }
+
             return {
                 ...loopback,
                 lanTls: { ...lanInfo },
+                cloudTunnelUrl: config.cloudTunnelUrl || '',
             };
         },
         async close() {
             activePairing = null;
             clearInteractivePair(true);
+            if (tunnelClient && typeof tunnelClient.stop === 'function') {
+                tunnelClient.stop();
+                tunnelClient = null;
+            }
             if (lanWatchTimer) {
                 clearInterval(lanWatchTimer);
                 lanWatchTimer = null;

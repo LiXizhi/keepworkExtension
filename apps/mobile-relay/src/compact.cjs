@@ -189,6 +189,9 @@ function inferToolAction(item) {
     }
     if (type === 'mcpToolCall') {
         const name = String(item.tool || item.name || '');
+        if (/^(mac_apps|mac_ui|computer_use|take_screenshot)$/i.test(name)) {
+            return { action: 'interface-prototype', pose: 'working', summary: truncate(`正在操控 Mac: ${name}`, 72).text };
+        }
         if (/sql|db|database|query/i.test(name)) {
             return { action: 'database-query', pose: 'working', summary: truncate(`正在查询: ${name}`, 72).text };
         }
@@ -303,9 +306,13 @@ function compactPendingItem(raw) {
     if (method === 'item/tool/requestUserInput' && Array.isArray(params.questions)) {
         for (const q of params.questions.slice(0, 6)) {
             if (!q || typeof q !== 'object') continue;
+            const promptText = truncate(q.question || q.prompt || q.header || '', 240).text;
+            const headerText = truncate(q.header || '', 80).text;
             questions.push({
                 id: String(q.id || q.key || questions.length),
-                prompt: truncate(q.question || q.prompt || q.header || '', 240).text,
+                ...(headerText ? { header: headerText } : {}),
+                prompt: promptText,
+                question: promptText,
                 options: Array.isArray(q.options)
                     ? q.options.slice(0, 6).map((opt) => (typeof opt === 'string' ? opt : String(opt.label || opt.value || '')))
                     : [],

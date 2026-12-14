@@ -32,14 +32,36 @@ private struct ExtensionChatWebView: UIViewRepresentable {
         }
         let inputWorld = WKContentWorld.world(name: "BaifanStandby")
         controller.add(context.coordinator, contentWorld: inputWorld, name: "standbyInput")
+        controller.add(context.coordinator, contentWorld: inputWorld, name: "keepworkAuthSync")
         let inputScript = "document.addEventListener('input', e => { if (e.isTrusted) window.webkit.messageHandlers.standbyInput.postMessage(null) }, true)"
+        let authSyncScript = """
+        (function(){
+          var last = '';
+          function sync(){
+            try {
+              var t = (window.localStorage && window.localStorage.getItem('token')) || '';
+              if (t && t.length >= 16 && t !== last) {
+                last = t;
+                window.webkit.messageHandlers.keepworkAuthSync.postMessage(t);
+              }
+            } catch (e) {}
+          }
+          window.addEventListener('load', sync);
+          window.addEventListener('focus', sync);
+          document.addEventListener('visibilitychange', sync);
+          setInterval(sync, 2500);
+          sync();
+        })();
+        """
         controller.addUserScript(WKUserScript(source: inputScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: inputWorld))
+        controller.addUserScript(WKUserScript(source: authSyncScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: inputWorld))
         controller.addUserScript(WKUserScript(source: BrandConfig.shared.mobileBridgeConfigJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         controller.addUserScript(WKUserScript(source: surfaceFilterScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         controller.addScriptMessageHandler(context.coordinator, contentWorld: .page, name: "keepworkMobileRpc")
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
         view.allowsBackForwardNavigationGestures = true
         view.load(URLRequest(url: BrandConfig.shared.chatURL))
         return view
@@ -48,13 +70,31 @@ private struct ExtensionChatWebView: UIViewRepresentable {
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         view.configuration.userContentController.removeScriptMessageHandler(forName: "keepworkMobileRpc", contentWorld: .page)
         view.configuration.userContentController.removeScriptMessageHandler(forName: "standbyInput", contentWorld: .world(name: "BaifanStandby"))
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "keepworkAuthSync", contentWorld: .world(name: "BaifanStandby"))
         view.navigationDelegate = nil
+        view.uiDelegate = nil
     }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
         @Binding var error: String?
         init(error: Binding<String?>) { _error = error }
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            if message.name == "keepworkAuthSync" {
+                let brand = BrandConfig.shared
+                let origin = message.frameInfo.securityOrigin
+                let originPortMatches = origin.port == brand.chatPort || (origin.port == 0 && brand.chatPort == 443)
+                guard message.frameInfo.isMainFrame,
+                      Self.trusted(message.webView?.url),
+                      origin.protocol == "https",
+                      origin.host == brand.chatHost,
+                      originPortMatches,
+                      let token = message.body as? String else { return }
+                let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.count >= 16 {
+                    KeepworkAuthBridge.saveToken(clean)
+                }
+                return
+            }
             NotificationCenter.default.post(name: PetStandby.webInput, object: nil)
         }
         static func trusted(_ url: URL?) -> Bool {
@@ -82,9 +122,33 @@ private struct ExtensionChatWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
             if action.targetFrame?.isMainFrame == true || action.targetFrame == nil {
-                guard let url = action.request.url, kw_chat_navigation_allowed(url.absoluteString) == 1 else { decisionHandler(.cancel); return }
+                guard let url = action.request.url,
+                      kw_chat_navigation_allowed(url.absoluteString) == 1 || BrandConfig.shared.isAllowedAuthPopup(url) else {
+                    decisionHandler(.cancel)
+                    return
+                }
             }
             decisionHandler(.allow)
+        }
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url,
+               kw_chat_navigation_allowed(url.absoluteString) == 1 || BrandConfig.shared.isAllowedAuthPopup(url) {
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+        func webView(_ webView: WKWebView,
+                     requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                     initiatedByFrame frame: WKFrameInfo,
+                     type: WKMediaCaptureType,
+                     decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
+            let brand = BrandConfig.shared
+            let originPortMatches = origin.port == brand.chatPort || (origin.port == 0 && brand.chatPort == 443)
+            let allowed = frame.isMainFrame && origin.protocol == "https"
+                && origin.host == brand.chatHost && originPortMatches
+                && Self.trusted(webView.url)
+            decisionHandler(allowed ? .grant : .deny)
         }
         private static func userFacingError(_ failure: Error) -> String {
             let brand = BrandConfig.shared
@@ -96,6 +160,17 @@ private struct ExtensionChatWebView: UIViewRepresentable {
                 return "暂时无法连接\(brand.displayName)，请检查网络后重试。"
             }
             return raw
+        }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard Self.trusted(webView.url) else { return }
+            webView.evaluateJavaScript("(function(){try{return window.localStorage.getItem('token')||'';}catch(e){return '';}})()") { value, _ in
+                if let token = value as? String {
+                    let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if clean.count >= 16 {
+                        KeepworkAuthBridge.saveToken(clean)
+                    }
+                }
+            }
         }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError failure: Error) {
             if (failure as NSError).code != NSURLErrorCancelled { error = Self.userFacingError(failure) }

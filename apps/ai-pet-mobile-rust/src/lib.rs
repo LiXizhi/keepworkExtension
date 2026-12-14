@@ -1,5 +1,12 @@
 //! Verify a mobile animation before it enters or leaves the on-device cache.
+pub mod e2ee;
+pub mod realtime;
 mod scenes;
+pub use e2ee::kw_tunnel_derive_keys;
+pub use realtime::{
+    kw_realtime_create, kw_realtime_destroy, kw_realtime_feed_local_event,
+    kw_realtime_feed_server_json, kw_realtime_should_send_uplink,
+};
 pub use scenes::kw_pet_scene;
 use sha2::{Digest, Sha256};
 use std::{ffi::CStr, fs::File, io::Read, os::raw::c_char, path::Path};

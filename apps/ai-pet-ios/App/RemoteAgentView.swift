@@ -11,6 +11,7 @@ struct RemoteAgentView: View {
     @State private var showHostSettings = false
     @State private var showVoiceDeck = false
     @State private var lastSpokenMessageID = ""
+    @State private var questionAnswers: [String: String] = [:]
 
     var body: some View {
         NavigationStack {
@@ -22,12 +23,29 @@ struct RemoteAgentView: View {
                         roleStrip
                         routingStrip
                         if !relay.statusMessage.isEmpty {
-                            Text(relay.statusMessage)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                if relay.handshake != nil {
+                                    Text(relay.activeRouteKind.displayBadge)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(relay.activeRouteKind == .lan ? Color.teal.opacity(0.14) : Color.indigo.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(relay.activeRouteKind == .lan ? .teal : .indigo)
+                                }
+                                Text(relay.statusMessage)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        if let pending = relay.snapshot?.pending.first {
-                            approvalCard(pending)
+                        if let pendingList = relay.snapshot?.pending, !pendingList.isEmpty {
+                            ForEach(pendingList) { pending in
+                                approvalCard(pending)
+                            }
+                        }
+                        if relay.handshake?.capabilities.macControl == true
+                            || !relay.macPendingApprovals.isEmpty
+                            || relay.latestMacScreenshotData != nil {
+                            macControlSection
                         }
                         messageFeed
                     }
@@ -318,9 +336,66 @@ struct RemoteAgentView: View {
                 .lineLimit(5)
                 .foregroundStyle(.primary)
             if pending.hasQuestions {
-                Text("该操作需要补充文本问答，请在电脑端或主聊天窗口处理。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(pending.questions) { q in
+                        let key = "\(pending.id)::\(q.id)"
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !q.header.isEmpty {
+                                Text(q.header)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(q.prompt)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                            if !q.options.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(q.options, id: \.self) { opt in
+                                            let selected = questionAnswers[key] == opt
+                                            Button {
+                                                questionAnswers[key] = opt
+                                            } label: {
+                                                Text(opt)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 5)
+                                                    .background(selected ? Color.teal : Color.white, in: Capsule())
+                                                    .foregroundStyle(selected ? .white : .primary)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                            TextField("输入你的回答…", text: Binding(
+                                get: { questionAnswers[key] ?? "" },
+                                set: { questionAnswers[key] = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button("提交回答") {
+                            var payload: [String: String] = [:]
+                            for q in pending.questions {
+                                let key = "\(pending.id)::\(q.id)"
+                                let ans = (questionAnswers[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !ans.isEmpty { payload[q.id] = ans }
+                            }
+                            guard !payload.isEmpty else { return }
+                            Task { await relay.respondApprovalAnswers(pendingID: pending.id, answers: payload) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.teal)
+
+                        Button("取消") {
+                            Task { await relay.respondApproval(pendingID: pending.id, decision: "cancel") }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
             } else {
                 HStack(spacing: 8) {
                     if pending.decisions.isEmpty || pending.decisions.contains("accept") {
@@ -350,6 +425,99 @@ struct RemoteAgentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(red: 1.0, green: 0.96, blue: 0.89), in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.orange.opacity(0.6), lineWidth: 1))
+    }
+
+    private var macControlSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("Mac 远程操控", systemImage: "macwindow")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                Button {
+                    Task { await relay.captureMacScreenshot() }
+                } label: {
+                    Label("截屏", systemImage: "camera.viewfinder")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if relay.macControlPaused {
+                    Button("恢复控制") {
+                        Task { await relay.resumeMacControl() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
+                    .controlSize(.small)
+                } else {
+                    Button("紧急停止") {
+                        Task { await relay.emergencyStopMac() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                }
+            }
+
+            if let shotData = relay.latestMacScreenshotData, let uiImage = UIImage(data: shotData) {
+                VStack(alignment: .trailing, spacing: 4) {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 200)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    Button("收起预览") {
+                        relay.latestMacScreenshotData = nil
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            ForEach(relay.macPendingApprovals) { apr in
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(apr.title, systemImage: "hand.raised.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.red)
+                    if !apr.detail.isEmpty {
+                        Text(apr.detail)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                    }
+                    if let b64 = apr.thumbnailBase64,
+                       let thumbData = Data(base64Encoded: b64),
+                       let uiImg = UIImage(data: thumbData) {
+                        Image(uiImage: uiImg)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxHeight: 150)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    HStack(spacing: 8) {
+                        Button("允许执行") {
+                            Task { await relay.respondMacApproval(approvalID: apr.id, decision: "accept") }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.teal)
+                        .controlSize(.small)
+
+                        Button("拒绝") {
+                            Task { await relay.respondMacApproval(approvalID: apr.id, decision: "decline") }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.red.opacity(0.35), lineWidth: 1))
+            }
+        }
+        .padding(14)
+        .background(.white, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var messageFeed: some View {
@@ -527,7 +695,7 @@ struct RemoteAgentView: View {
     private func maybeSpeakCompletedReply() {
         guard voice.speakReplyEnabled,
               let snap = relay.snapshot,
-              snap.status == "completed",
+              RelayRouteResolver.isSpeakableCompletionStatus(snap.status),
               let latest = snap.messages.last(where: { $0.role == "assistant" && !$0.text.isEmpty }),
               latest.id != lastSpokenMessageID else { return }
         lastSpokenMessageID = latest.id
@@ -1005,7 +1173,8 @@ private struct InteractivePairSheet: View {
                             token: approved.pairingToken,
                             certSha256: approved.certSha256,
                             deviceId: devID,
-                            fallbackURLString: approved.tailscaleURL
+                            fallbackURLString: approved.tailscaleURL,
+                            tunnelURLString: approved.cloudTunnelURL.isEmpty ? nil : approved.cloudTunnelURL
                         )
                         if let saved = relay.activeHost {
                             onPaired(saved, hs)
@@ -1126,7 +1295,8 @@ private struct SixDigitPairSheet: View {
                 token: approved.pairingToken,
                 certSha256: approved.certSha256,
                 deviceId: devID,
-                fallbackURLString: approved.tailscaleURL
+                fallbackURLString: approved.tailscaleURL,
+                tunnelURLString: approved.cloudTunnelURL.isEmpty ? nil : approved.cloudTunnelURL
             )
             if let saved = relay.activeHost {
                 onPaired(saved, hs)

@@ -2,7 +2,11 @@
 //! supplies its private documents directory; web requests cannot choose a root.
 use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
-pub use keepwork_mobile_core::{kw_chat_navigation_allowed, kw_scene_verify};
+pub use keepwork_mobile_core::{
+    kw_chat_navigation_allowed, kw_realtime_create, kw_realtime_destroy,
+    kw_realtime_feed_local_event, kw_realtime_feed_server_json, kw_realtime_should_send_uplink,
+    kw_scene_verify, kw_tunnel_derive_keys,
+};
 
 /// # Safety
 /// Both arguments must be null or valid NUL-terminated strings. The caller owns

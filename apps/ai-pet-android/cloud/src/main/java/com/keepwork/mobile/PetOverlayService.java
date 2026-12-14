@@ -134,6 +134,45 @@ public final class PetOverlayService extends Service {
     private List<RelayClient.SessionSummary> remoteSessions = java.util.Collections.emptyList();
     private RelayClient.SessionSnapshot snapshot;
     private RelayClient.StreamHandle streamHandle;
+    private final java.util.List<RelayClient.MacApproval> macApprovals = new java.util.ArrayList<>();
+    private byte[] latestMacScreenshot;
+    private boolean macControlPaused;
+
+    static void addMacApprovalFromVoice(RelayClient.MacApproval approval) {
+        PetOverlayService svc = activeInstance;
+        if (svc == null || approval == null) return;
+        svc.main.post(() -> {
+            if (svc.ending) return;
+            for (RelayClient.MacApproval existing : svc.macApprovals) {
+                if (existing.id.equals(approval.id)) return;
+            }
+            svc.macApprovals.add(0, approval);
+            svc.statusMessage = "等待确认 Mac 操控：" + approval.title;
+            svc.refreshPanelUi();
+        });
+    }
+
+    static void setMacScreenshotFromVoice(String imageBase64) {
+        PetOverlayService svc = activeInstance;
+        if (svc == null || imageBase64 == null || imageBase64.isEmpty()) return;
+        try {
+            byte[] decoded = android.util.Base64.decode(imageBase64, android.util.Base64.DEFAULT);
+            svc.main.post(() -> {
+                if (svc.ending) return;
+                svc.latestMacScreenshot = decoded;
+                svc.refreshPanelUi();
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    static void respondAnswersFromUi(String pendingId, java.util.Map<String, String> answers) {
+        PetOverlayService svc = activeInstance;
+        if (svc == null || pendingId == null || pendingId.isEmpty() || answers == null || answers.isEmpty()) return;
+        svc.main.post(() -> {
+            if (!svc.ending) svc.respondAnswers(pendingId, answers);
+        });
+    }
 
     private OverlayPetView petView;
     private WindowManager.LayoutParams petParams;
@@ -598,6 +637,15 @@ public final class PetOverlayService extends Service {
             @Override public void onInterrupt() { interruptActiveSession(); }
             @Override public void onNewSession() { resetActiveSession(); }
             @Override public void onRespondApproval(String pendingId, String decision) { respondApproval(pendingId, decision); }
+            @Override public void onRespondAnswers(String pendingId, java.util.Map<String, String> answers) { respondAnswers(pendingId, answers); }
+            @Override public void onCaptureMacScreenshot() { captureMacScreenshot(); }
+            @Override public void onRespondMacApproval(String approvalId, String decision) { respondMacApproval(approvalId, decision); }
+            @Override public void onEmergencyStopMac() { emergencyStopMac(); }
+            @Override public void onResumeMacControl() { resumeMacControl(); }
+            @Override public void onDismissMacScreenshot() {
+                latestMacScreenshot = null;
+                refreshPanelUi();
+            }
             @Override public void onOpenMainApp(boolean openRemoteSettings) {
                 collapseToPet();
                 Intent launch = new Intent(PetOverlayService.this, MainActivity.class)
@@ -1046,7 +1094,15 @@ public final class PetOverlayService extends Service {
                                 ? "电脑端未检测到可用 Agent CLI（请安装 codex / agy / claude）"
                                 : (want + " 在当前电脑未安装 · 点上方引擎徽章可改派给 " + RelayStore.backendDisplayName(avail.get(0)));
                     } else {
-                        statusMessage = "已连接 " + hs.hostName + " · " + RelayStore.backendDisplayName(activeBackend) + " 就绪";
+                        String routeBadge = RelayClient.activeRouteBadge(host.id);
+                        String routeTag = routeBadge.isEmpty() ? "" : ("（" + routeBadge + "）");
+                        statusMessage = "已连接 " + hs.hostName + routeTag + " · " + RelayStore.backendDisplayName(activeBackend) + " 就绪";
+                    }
+                    if (!hs.tailscaleUrl.isEmpty() || !hs.cloudTunnelUrl.isEmpty()) {
+                        relayStore.updateHostEndpoints(host.id, hs.tailscaleUrl, hs.cloudTunnelUrl);
+                    }
+                    if (hs.supportsMacControl) {
+                        refreshMacStatus();
                     }
                     updateOngoingNotification();
                     if (hs.supportsPetAssets && sceneCache != null) {
@@ -1175,6 +1231,7 @@ public final class PetOverlayService extends Service {
             try {
                 RelayStore.SessionBinding binding = relayStore.sessionBinding(host.id, targetRole, targetBackend, targetWs);
                 String sessionId = binding.sessionId;
+                boolean reusedSession = !sessionId.isEmpty();
                 if (sessionId.isEmpty()) {
                     RelayClient.SessionSnapshot created = RelayClient.createSession(
                             host, binding.conversationId, targetRole, targetBackend, targetWs, "craft");
@@ -1185,11 +1242,30 @@ public final class PetOverlayService extends Service {
                 main.post(() -> {
                     if (!ending) attachStream(host, resolvedSessionId);
                 });
-                RelayClient.SessionSnapshot after = RelayClient.sendTurn(host, resolvedSessionId, requestId, textValue, inputMode);
+                RelayClient.SessionSnapshot after;
+                try {
+                    after = RelayClient.sendTurn(host, resolvedSessionId, requestId, textValue, inputMode);
+                } catch (RelayClient.RelayException staleErr) {
+                    if (reusedSession && staleErr.statusCode == 404 && !staleErr.acceptanceUnknown) {
+                        RelayStore.SessionBinding reset = relayStore.resetSession(host.id, targetRole, targetBackend, targetWs);
+                        RelayClient.SessionSnapshot recreated = RelayClient.createSession(
+                                host, reset.conversationId, targetRole, targetBackend, targetWs, "craft");
+                        relayStore.saveSessionBinding(host.id, targetRole, targetBackend, targetWs, reset.conversationId, recreated.id);
+                        final String nextSessionId = recreated.id;
+                        main.post(() -> {
+                            if (!ending) attachStream(host, nextSessionId);
+                        });
+                        String retryReqId = "m-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+                        after = RelayClient.sendTurn(host, nextSessionId, retryReqId, textValue, inputMode);
+                    } else {
+                        throw staleErr;
+                    }
+                }
+                final RelayClient.SessionSnapshot finalSnap = after;
                 main.post(() -> {
                     if (ending) return;
                     submitting = false;
-                    applySnapshot(after);
+                    applySnapshot(finalSnap);
                 });
             } catch (RelayClient.RelayException e) {
                 main.post(() -> {
@@ -1250,6 +1326,156 @@ public final class PetOverlayService extends Service {
                 main.post(() -> {
                     if (ending) return;
                     statusMessage = "审批提交失败：" + e.getMessage();
+                    refreshPanelUi();
+                });
+            }
+        });
+    }
+
+    private void respondAnswers(String pendingId, java.util.Map<String, String> answers) {
+        RelayStore.HostProfile host = relayStore.activeHost();
+        if (host == null || snapshot == null || snapshot.id.isEmpty()) return;
+        String sid = snapshot.id;
+        statusMessage = "正在提交补充回答…";
+        refreshPanelUi();
+        net.execute(() -> {
+            try {
+                RelayClient.SessionSnapshot updated = RelayClient.respondAnswers(host, sid, pendingId, answers);
+                main.post(() -> { if (!ending) applySnapshot(updated); });
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (ending) return;
+                    statusMessage = "回答提交失败：" + e.getMessage();
+                    refreshPanelUi();
+                });
+            }
+        });
+    }
+
+    private void refreshMacStatus() {
+        RelayStore.HostProfile host = relayStore.activeHost();
+        if (host == null) return;
+        net.execute(() -> {
+            try {
+                org.json.JSONObject st = RelayClient.fetchMacStatus(host);
+                boolean paused = st.optBoolean("stopped", false);
+                java.util.List<RelayClient.MacApproval> parsed = new java.util.ArrayList<>();
+                org.json.JSONArray arr = st.optJSONArray("pendingApprovals");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        RelayClient.MacApproval item = RelayClient.MacApproval.fromJson(arr.optJSONObject(i));
+                        if (item != null) parsed.add(item);
+                    }
+                }
+                main.post(() -> {
+                    if (ending) return;
+                    macControlPaused = paused;
+                    macApprovals.clear();
+                    macApprovals.addAll(parsed);
+                    refreshPanelUi();
+                });
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void captureMacScreenshot() {
+        RelayStore.HostProfile host = relayStore.activeHost();
+        if (host == null) return;
+        statusMessage = "正在截取 Mac 屏幕…";
+        refreshPanelUi();
+        net.execute(() -> {
+            try {
+                org.json.JSONObject res = RelayClient.captureMacScreenshot(host);
+                String b64 = res.optString("imageBase64", res.optString("dataBase64", ""));
+                byte[] bytes = b64.isEmpty() ? null : android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
+                int w = res.optInt("width", 0);
+                int h = res.optInt("height", 0);
+                main.post(() -> {
+                    if (ending) return;
+                    latestMacScreenshot = bytes;
+                    statusMessage = bytes != null ? ("已获取 Mac 截图（" + w + "×" + h + "）") : "截图数据为空";
+                    refreshPanelUi();
+                });
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (ending) return;
+                    statusMessage = "截图失败：" + e.getMessage();
+                    refreshPanelUi();
+                });
+            }
+        });
+    }
+
+    private void respondMacApproval(String approvalId, String decision) {
+        RelayStore.HostProfile host = relayStore.activeHost();
+        if (host == null) return;
+        statusMessage = "accept".equals(decision) ? "已批准 Mac 操控，正在执行…" : "已拒绝 Mac 操控";
+        refreshPanelUi();
+        net.execute(() -> {
+            try {
+                org.json.JSONObject res = RelayClient.respondMacApproval(host, approvalId, decision);
+                org.json.JSONObject inner = res.optJSONObject("result");
+                String afterB64 = inner != null ? inner.optString("afterScreenshotBase64", "") : "";
+                byte[] afterBytes = afterB64.isEmpty() ? null : android.util.Base64.decode(afterB64, android.util.Base64.DEFAULT);
+                main.post(() -> {
+                    if (ending) return;
+                    for (int i = macApprovals.size() - 1; i >= 0; i--) {
+                        if (macApprovals.get(i).id.equals(approvalId)) macApprovals.remove(i);
+                    }
+                    if (afterBytes != null) latestMacScreenshot = afterBytes;
+                    statusMessage = "accept".equals(decision) ? "Mac 操控已执行" : "已拒绝 Mac 操控";
+                    refreshPanelUi();
+                });
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (ending) return;
+                    statusMessage = "Mac 审批提交失败：" + e.getMessage();
+                    refreshPanelUi();
+                });
+            }
+        });
+    }
+
+    private void emergencyStopMac() {
+        RelayStore.HostProfile host = relayStore.activeHost();
+        if (host == null) return;
+        net.execute(() -> {
+            try {
+                RelayClient.emergencyStopMac(host, "android_emergency_stop");
+                main.post(() -> {
+                    if (ending) return;
+                    macControlPaused = true;
+                    macApprovals.clear();
+                    statusMessage = "已触发 Mac 急停，所有待审批操控已取消";
+                    refreshPanelUi();
+                });
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (ending) return;
+                    statusMessage = "急停失败：" + e.getMessage();
+                    refreshPanelUi();
+                });
+            }
+        });
+    }
+
+    private void resumeMacControl() {
+        RelayStore.HostProfile host = relayStore.activeHost();
+        if (host == null) return;
+        net.execute(() -> {
+            try {
+                RelayClient.resumeMacControl(host);
+                main.post(() -> {
+                    if (ending) return;
+                    macControlPaused = false;
+                    statusMessage = "已恢复 Mac 远程控制";
+                    refreshPanelUi();
+                });
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (ending) return;
+                    statusMessage = "恢复失败：" + e.getMessage();
                     refreshPanelUi();
                 });
             }
@@ -1505,7 +1731,10 @@ public final class PetOverlayService extends Service {
                 remoteSessions,
                 snapshot,
                 statusMessage,
-                submitting);
+                submitting,
+                macApprovals,
+                latestMacScreenshot,
+                macControlPaused);
     }
 
     private void ensureChannels() {
@@ -1527,8 +1756,9 @@ public final class PetOverlayService extends Service {
         PendingIntent expandPi = PendingIntent.getService(this, 11,
                 new Intent(this, PetOverlayService.class).setAction(ACTION_EXPAND),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        PendingIntent voicePi = PendingIntent.getService(this, 14,
-                new Intent(this, PetOverlayService.class).setAction(ACTION_OPEN_VOICE),
+        PendingIntent voicePi = PendingIntent.getActivity(this, 14,
+                new Intent(this, VoiceInputActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stopPi = PendingIntent.getService(this, 12,
                 new Intent(this, PetOverlayService.class).setAction(ACTION_STOP),

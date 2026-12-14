@@ -9,7 +9,10 @@ fn source_files(directory: &Path, files: &mut Vec<PathBuf>) {
         let path = entry.expect("source entry").path();
         if path.is_dir() {
             source_files(&path, files);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "rs" || extension == "m" || extension == "h")
+        {
             files.push(path);
         }
     }
@@ -167,13 +170,67 @@ fn main() {
     } else {
         ""
     };
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let is_macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    #[cfg(target_os = "macos")]
+    if is_macos {
+        let bridge = crate_dir.join("src/macos_control/macos_bridge.m");
+        if bridge.is_file() {
+            println!("cargo:rerun-if-changed={}", bridge.display());
+            let obj_path = out_dir.join("keepwork_macos_bridge.o");
+            let lib_path = out_dir.join("libkeepwork_macos_bridge.a");
+            let mut clang = Command::new("clang");
+            clang
+                .arg("-c")
+                .arg("-fobjc-arc")
+                .arg("-O2")
+                .arg("-Wno-deprecated-declarations");
+            if target.starts_with("aarch64-") {
+                clang.args(["-arch", "arm64"]);
+            } else if target.starts_with("x86_64-") {
+                clang.args(["-arch", "x86_64"]);
+            }
+            let compile = clang
+                .arg(&bridge)
+                .arg("-o")
+                .arg(&obj_path)
+                .output()
+                .expect("invoke clang for macos_bridge.m");
+            assert!(
+                compile.status.success(),
+                "clang macos_bridge.m failed: {}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let archive = Command::new("ar")
+                .args(["crs"])
+                .arg(&lib_path)
+                .arg(&obj_path)
+                .output()
+                .expect("invoke ar for libkeepwork_macos_bridge.a");
+            assert!(
+                archive.status.success(),
+                "ar libkeepwork_macos_bridge.a failed: {}",
+                String::from_utf8_lossy(&archive.stderr)
+            );
+            println!("cargo:rustc-link-search=native={}", out_dir.display());
+            println!("cargo:rustc-link-lib=static=keepwork_macos_bridge");
+            for framework in ["Cocoa", "ApplicationServices", "CoreGraphics", "ImageIO"] {
+                println!("cargo:rustc-link-lib=framework={framework}");
+            }
+            println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+        }
+    }
+    let mac_cap = if is_macos {
+        ",\"macControlApi\":\"v1\",\"computerUseApi\":\"v1\",\"screenshotApi\":\"v1\""
+    } else {
+        ""
+    };
     let document = format!(
-        "{{\"marker\":\"keepwork-mcp-build-v1\",\"product\":\"{}\",\"engine\":\"rust\",\"version\":\"{}\",\"commit\":\"{}\",\"target\":\"{}\",\"sourceHash\":\"{}\",{}\"builtAtUnix\":{},\"builtAtSource\":\"{}\",\"capabilities\":{{\"agentSessionApi\":\"v1\",\"agentInventoryApi\":\"v1\",\"agentContextApi\":\"v1\",\"agentModeApi\":\"v1\",\"agentImageTurnApi\":\"v1\",\"modelProtocol\":\"{}\"}},\"endMarker\":\"keepwork-mcp-build-end\"}}",
+        "{{\"marker\":\"keepwork-mcp-build-v1\",\"product\":\"{}\",\"engine\":\"rust\",\"version\":\"{}\",\"commit\":\"{}\",\"target\":\"{}\",\"sourceHash\":\"{}\",{}\"builtAtUnix\":{},\"builtAtSource\":\"{}\",\"capabilities\":{{\"agentSessionApi\":\"v1\",\"agentInventoryApi\":\"v1\",\"agentContextApi\":\"v1\",\"agentModeApi\":\"v1\",\"agentImageTurnApi\":\"v1\",\"modelProtocol\":\"{}\"{}}},\"endMarker\":\"keepwork-mcp-build-end\"}}",
         runtime_product,
         std::env::var("CARGO_PKG_VERSION").unwrap(), commit.unwrap_or_default(),
-        target, source_hash, variant, built_at_unix, built_at_source, model_protocol
+        target, source_hash, variant, built_at_unix, built_at_source, model_protocol, mac_cap
     );
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("build-info.json"), document).expect("write build identity");
     let brand_consts = format!(
         "// Auto-generated from brand.config.json — do not hand-edit.\n\

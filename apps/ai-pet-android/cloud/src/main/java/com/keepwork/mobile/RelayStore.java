@@ -2,14 +2,23 @@ package com.keepwork.mobile;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /** Persists personal mobile-relay host profiles, routing overrides, and active session keys. */
 final class RelayStore {
@@ -22,6 +31,7 @@ final class RelayStore {
     private static final String KEY_VOICE_CONTINUOUS = "voice-continuous";
     private static final String KEY_VOICE_AUTO_SEND = "voice-auto-send";
     private static final String KEY_VOICE_SPEAK_REPLY = "voice-speak-reply";
+    private static final String KEY_KEEPWORK_TOKEN = "keepwork-auth-token";
 
     static final class HostProfile {
         final String id;
@@ -31,13 +41,19 @@ final class RelayStore {
         final String certSha256;
         final String deviceId;
         final String fallbackUrl;
+        final String tunnelUrl;
 
         HostProfile(String id, String label, String baseUrl, String token) {
-            this(id, label, baseUrl, token, "", "", "");
+            this(id, label, baseUrl, token, "", "", "", "");
         }
 
         HostProfile(String id, String label, String baseUrl, String token,
                     String certSha256, String deviceId, String fallbackUrl) {
+            this(id, label, baseUrl, token, certSha256, deviceId, fallbackUrl, "");
+        }
+
+        HostProfile(String id, String label, String baseUrl, String token,
+                    String certSha256, String deviceId, String fallbackUrl, String tunnelUrl) {
             this.id = id;
             this.label = label;
             this.baseUrl = baseUrl;
@@ -46,6 +62,8 @@ final class RelayStore {
             this.deviceId = deviceId == null ? "" : deviceId.trim();
             String cleanFallback = normalizeHttpsUrl(fallbackUrl);
             this.fallbackUrl = cleanFallback == null ? "" : cleanFallback;
+            String cleanTunnel = normalizeHttpsUrl(tunnelUrl);
+            this.tunnelUrl = cleanTunnel == null ? "" : cleanTunnel;
         }
 
         boolean isPinnedLan() {
@@ -54,6 +72,10 @@ final class RelayStore {
 
         boolean hasFallback() {
             return fallbackUrl != null && !fallbackUrl.isEmpty();
+        }
+
+        boolean hasTunnel() {
+            return tunnelUrl != null && !tunnelUrl.isEmpty();
         }
 
         String shortPin() {
@@ -71,10 +93,11 @@ final class RelayStore {
                     .put("id", id)
                     .put("label", label)
                     .put("baseUrl", baseUrl)
-                    .put("token", token);
+                    .put("token", TokenCipher.encrypt(token));
             if (!certSha256.isEmpty()) obj.put("certSha256", certSha256);
             if (!deviceId.isEmpty()) obj.put("deviceId", deviceId);
             if (!fallbackUrl.isEmpty()) obj.put("fallbackUrl", fallbackUrl);
+            if (!tunnelUrl.isEmpty()) obj.put("tunnelUrl", tunnelUrl);
             return obj;
         }
 
@@ -83,12 +106,78 @@ final class RelayStore {
             String id = obj.optString("id", "").trim();
             String label = obj.optString("label", "").trim();
             String url = normalizeHttpsUrl(obj.optString("baseUrl", ""));
-            String token = obj.optString("token", "").trim();
+            String token = TokenCipher.decrypt(obj.optString("token", "")).trim();
             if (id.isEmpty() || url == null || token.isEmpty()) return null;
             String certPin = normalizeSha256(obj.optString("certSha256", ""));
             String devId = obj.optString("deviceId", "").trim();
             String fallback = obj.optString("fallbackUrl", "").trim();
-            return new HostProfile(id, label.isEmpty() ? url : label, url, token, certPin, devId, fallback);
+            String tunnel = obj.optString("tunnelUrl", "").trim();
+            return new HostProfile(id, label.isEmpty() ? url : label, url, token, certPin, devId, fallback, tunnel);
+        }
+    }
+
+    /** Zero-dependency AndroidKeyStore AES-256-GCM wrapper for relay pairing tokens. */
+    private static final class TokenCipher {
+        private static final String PREFIX = "enc:v1:";
+        private static final String ALIAS = "baifan_relay_token_aes_v1";
+        private static final String ANDROID_KEYSTORE = "AndroidKeyStore";
+        private static final String TRANSFORMATION = "AES/GCM/NoPadding";
+
+        private static SecretKey getOrCreateKey() throws Exception {
+            KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
+            ks.load(null);
+            if (ks.containsAlias(ALIAS)) {
+                KeyStore.Entry entry = ks.getEntry(ALIAS, null);
+                if (entry instanceof KeyStore.SecretKeyEntry) {
+                    return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+                }
+            }
+            KeyGenerator gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE);
+            KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+                    ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build();
+            gen.init(spec);
+            return gen.generateKey();
+        }
+
+        static String encrypt(String plain) {
+            if (plain == null || plain.isEmpty()) return "";
+            if (plain.startsWith(PREFIX)) return plain;
+            try {
+                Cipher cipher = Cipher.getInstance(TRANSFORMATION);
+                cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
+                byte[] iv = cipher.getIV();
+                byte[] encrypted = cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8));
+                return PREFIX
+                        + Base64.encodeToString(iv, Base64.NO_WRAP)
+                        + ":"
+                        + Base64.encodeToString(encrypted, Base64.NO_WRAP);
+            } catch (Exception ignored) {
+                // Fail-soft only if KeyStore is unavailable in headless test environments.
+                return plain;
+            }
+        }
+
+        static String decrypt(String stored) {
+            if (stored == null || stored.isEmpty()) return "";
+            if (!stored.startsWith(PREFIX)) return stored;
+            try {
+                String body = stored.substring(PREFIX.length());
+                int sep = body.indexOf(':');
+                if (sep <= 0) return "";
+                byte[] iv = Base64.decode(body.substring(0, sep), Base64.NO_WRAP);
+                byte[] encrypted = Base64.decode(body.substring(sep + 1), Base64.NO_WRAP);
+                Cipher cipher = Cipher.getInstance(TRANSFORMATION);
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), new GCMParameterSpec(128, iv));
+                byte[] plain = cipher.doFinal(encrypted);
+                return new String(plain, StandardCharsets.UTF_8);
+            } catch (Exception ignored) {
+                return "";
+            }
         }
     }
 
@@ -170,6 +259,18 @@ final class RelayStore {
         }
     }
 
+    void saveKeepworkToken(String token) {
+        String clean = token == null ? "" : token.trim();
+        if (clean.length() < 16) return;
+        prefs.edit().putString(KEY_KEEPWORK_TOKEN, TokenCipher.encrypt(clean)).apply();
+    }
+
+    String keepworkToken() {
+        String stored = prefs.getString(KEY_KEEPWORK_TOKEN, "");
+        if (stored == null || stored.isEmpty()) return "";
+        return TokenCipher.decrypt(stored).trim();
+    }
+
     List<HostProfile> hosts() {
         String raw = prefs.getString(KEY_HOSTS, "[]");
         List<HostProfile> list = new ArrayList<>();
@@ -200,6 +301,7 @@ final class RelayStore {
         String preservedPin = "";
         String preservedDeviceId = "";
         String preservedFallback = "";
+        String preservedTunnel = "";
         if (existingId != null && !existingId.trim().isEmpty()) {
             for (HostProfile h : hosts()) {
                 if (h.id.equals(existingId.trim())) {
@@ -207,16 +309,22 @@ final class RelayStore {
                         preservedPin = h.certSha256;
                         preservedDeviceId = h.deviceId;
                         preservedFallback = h.fallbackUrl;
+                        preservedTunnel = h.tunnelUrl;
                     }
                     break;
                 }
             }
         }
-        return saveHostWithPin(existingId, label, normalized, token, preservedPin, preservedDeviceId, preservedFallback);
+        return saveHostWithPin(existingId, label, normalized, token, preservedPin, preservedDeviceId, preservedFallback, preservedTunnel);
     }
 
     HostProfile saveHostWithPin(String existingId, String label, String baseUrl, String token,
                                 String certSha256, String deviceId, String fallbackUrl) {
+        return saveHostWithPin(existingId, label, baseUrl, token, certSha256, deviceId, fallbackUrl, "");
+    }
+
+    HostProfile saveHostWithPin(String existingId, String label, String baseUrl, String token,
+                                String certSha256, String deviceId, String fallbackUrl, String tunnelUrl) {
         String normalized = normalizeHttpsUrl(baseUrl);
         if (normalized == null) throw new IllegalArgumentException("请输入合法的 https:// 地址");
         String cleanToken = token == null ? "" : token.trim();
@@ -230,7 +338,7 @@ final class RelayStore {
 
         List<HostProfile> current = new ArrayList<>(hosts());
         HostProfile updated = new HostProfile(id, cleanLabel, normalized, cleanToken,
-                certSha256, deviceId, fallbackUrl);
+                certSha256, deviceId, fallbackUrl, tunnelUrl);
         boolean replaced = false;
         for (int i = 0; i < current.size(); i++) {
             if (current.get(i).id.equals(id)) {
@@ -242,6 +350,26 @@ final class RelayStore {
         if (!replaced) current.add(updated);
         persistHosts(current, id);
         return updated;
+    }
+
+    HostProfile updateHostEndpoints(String hostId, String fallbackUrl, String tunnelUrl) {
+        if (hostId == null || hostId.isEmpty()) return null;
+        List<HostProfile> current = new ArrayList<>(hosts());
+        for (int i = 0; i < current.size(); i++) {
+            HostProfile h = current.get(i);
+            if (!h.id.equals(hostId)) continue;
+            String nextFb = normalizeHttpsUrl(fallbackUrl);
+            String nextTunnel = normalizeHttpsUrl(tunnelUrl);
+            String finalFb = nextFb != null ? nextFb : h.fallbackUrl;
+            String finalTunnel = nextTunnel != null ? nextTunnel : h.tunnelUrl;
+            if (finalFb.equals(h.fallbackUrl) && finalTunnel.equals(h.tunnelUrl)) return h;
+            HostProfile updated = new HostProfile(h.id, h.label, h.baseUrl, h.token,
+                    h.certSha256, h.deviceId, finalFb, finalTunnel);
+            current.set(i, updated);
+            persistHosts(current, prefs.getString(KEY_ACTIVE_HOST, h.id));
+            return updated;
+        }
+        return null;
     }
 
     HostProfile findByDeviceId(String deviceId) {

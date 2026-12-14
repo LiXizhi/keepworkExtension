@@ -184,6 +184,106 @@ class McpClient {
         return this.requestJson('POST', `/agents/sessions/${encodeURIComponent(id)}/respond`, payload, 15000);
     }
 
+    macStatus() {
+        return this.requestJson('GET', '/mac/status', undefined, 10000);
+    }
+
+    macApps() {
+        return this.requestJson('GET', '/mac/apps', undefined, 10000);
+    }
+
+    macScreenshot(payload = {}) {
+        return this.requestJson('POST', '/mac/screenshot', payload, 20000);
+    }
+
+    macAction(payload) {
+        return this.requestJson('POST', '/mac/actions', payload, 30000);
+    }
+
+    macRespondApproval(id, payload) {
+        return this.requestJson('POST', `/mac/approvals/${encodeURIComponent(id)}/respond`, payload, 30000);
+    }
+
+    macStop(payload = {}) {
+        return this.requestJson('POST', '/mac/stop', payload, 10000);
+    }
+
+    macResume() {
+        return this.requestJson('POST', '/mac/resume', {}, 10000);
+    }
+
+    macSetScreenshotPermission(payload) {
+        return this.requestJson('POST', '/admin/screenshot-permission', payload, 10000);
+    }
+
+    openMacEventStream({ onEvent, onHeartbeat, onError, onClose }) {
+        const req = http.request(
+            {
+                protocol: this.baseUrl.protocol,
+                hostname: this.baseUrl.hostname,
+                port: this.baseUrl.port,
+                method: 'GET',
+                path: '/mac/events',
+                headers: this._headers({ Accept: 'application/x-ndjson' }),
+            },
+            (res) => {
+                const status = res.statusCode || 502;
+                if (status < 200 || status >= 300) {
+                    const chunks = [];
+                    res.on('data', (c) => chunks.push(c));
+                    res.on('end', () => {
+                        let msg = `Upstream Mac event stream HTTP ${status}`;
+                        try {
+                            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                            if (parsed && parsed.error) msg = String(parsed.error);
+                        } catch { /* ignore */ }
+                        onError?.(new McpUpstreamError(msg, { status }));
+                    });
+                    return;
+                }
+                let buffer = '';
+                res.setEncoding('utf8');
+                res.on('data', (chunk) => {
+                    buffer += chunk;
+                    if (buffer.length > 8 * 1024 * 1024) {
+                        req.destroy(new Error('Upstream Mac event line too large'));
+                        return;
+                    }
+                    let idx;
+                    while ((idx = buffer.indexOf('\n')) !== -1) {
+                        const line = buffer.slice(0, idx).trim();
+                        buffer = buffer.slice(idx + 1);
+                        if (!line) {
+                            onHeartbeat?.();
+                            continue;
+                        }
+                        try {
+                            const packet = JSON.parse(line);
+                            onEvent?.(packet);
+                        } catch {
+                            // Ignore malformed frame.
+                        }
+                    }
+                });
+                res.on('end', () => onClose?.());
+                res.on('error', (err) => onError?.(err));
+            }
+        );
+        req.on('error', (err) => {
+            const offline = err && (err.code === 'ECONNREFUSED' || err.code === 'ENOENT');
+            onError?.(new McpUpstreamError(
+                offline ? `${MCP_SERVICE_NAME} daemon is offline on 127.0.0.1` : (err.message || 'Mac stream error'),
+                { status: offline ? 503 : 502, code: offline ? 'DAEMON_OFFLINE' : 'UPSTREAM_ERROR' }
+            ));
+        });
+        req.end();
+        return () => {
+            try {
+                req.destroy();
+            } catch { /* ignore */ }
+        };
+    }
+
     openEventStream(id, { onSnapshot, onHeartbeat, onError, onClose }) {
         const req = http.request(
             {

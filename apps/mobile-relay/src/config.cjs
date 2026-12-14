@@ -176,6 +176,9 @@ function initConfig(options = {}) {
     const tailscaleUrl = options.tailscaleUrl !== undefined
         ? String(options.tailscaleUrl || '').trim()
         : String(existing.tailscaleUrl || '').trim();
+    const cloudTunnelUrl = options.cloudTunnelUrl !== undefined
+        ? String(options.cloudTunnelUrl || '').trim()
+        : String(existing.cloudTunnelUrl || '').trim();
 
     const config = {
         version: 1,
@@ -189,6 +192,7 @@ function initConfig(options = {}) {
             port: lanPort,
         },
         ...(tailscaleUrl ? { tailscaleUrl } : {}),
+        ...(cloudTunnelUrl ? { cloudTunnelUrl } : {}),
         mcpUrl,
         mcpTokenPath,
         pairingToken,
@@ -250,6 +254,7 @@ function loadConfig(configPath) {
             port: lanPort,
         },
         tailscaleUrl: typeof raw.tailscaleUrl === 'string' ? raw.tailscaleUrl.trim() : '',
+        cloudTunnelUrl: typeof raw.cloudTunnelUrl === 'string' ? raw.cloudTunnelUrl.trim() : '',
         mcpUrl,
         mcpTokenPath: raw.mcpTokenPath ? path.resolve(raw.mcpTokenPath) : path.join(defaultMcpHome(), 'token'),
         pairingToken,

@@ -40,6 +40,7 @@ function parseArgs(argv) {
         else if (arg === '--no-lan-tls') opts.lanTlsEnabled = false;
         else if (arg === '--lan-port') opts.lanPort = Number(next());
         else if (arg === '--lan-host') opts.lanBindHost = next();
+        else if (arg === '--cloud-tunnel') opts.cloudTunnelUrl = next();
         else if (arg === '--relay-only') opts.relayOnly = true;
         else if (arg === '--no-load') opts.noLoad = true;
         else if (arg === '--workspace' || arg === '-w') {
@@ -151,6 +152,7 @@ async function main() {
             workspaces,
             lanTls: Object.keys(lanTls).length ? lanTls : undefined,
             tailscaleUrl: ts ? `https://${ts.dns}:8443` : undefined,
+            ...(opts.cloudTunnelUrl !== undefined ? { cloudTunnelUrl: opts.cloudTunnelUrl } : {}),
         });
         console.log(`Initialized mobile relay config: ${result.configPath} (mode 0600)`);
         console.log(`Device ID     : ${result.config.deviceId}`);
@@ -183,6 +185,7 @@ async function main() {
     if (opts.lanTlsEnabled !== undefined) config.lanTls.enabled = opts.lanTlsEnabled;
     if (opts.lanPort !== undefined) config.lanTls.port = opts.lanPort;
     if (opts.lanBindHost !== undefined) config.lanTls.bindHost = opts.lanBindHost;
+    if (opts.cloudTunnelUrl !== undefined) config.cloudTunnelUrl = opts.cloudTunnelUrl;
 
     if (command === 'token') {
         console.log(config.pairingToken);

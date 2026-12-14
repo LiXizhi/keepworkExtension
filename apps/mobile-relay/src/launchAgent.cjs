@@ -103,10 +103,32 @@ function buildRelayPlist({ nodePath = process.execPath, cliPath, configPath, rep
     });
 }
 
-function buildMcpPlist({ nodePath = process.execPath, mcpCliPath, repoRoot, port = BRAND.local.mcpPort, logDir = defaultMcpHome(), homeDir = os.homedir() }) {
+function resolveMcpBinaryPath(repoRoot) {
+    if (!repoRoot) return '';
+    const archDir = process.arch === 'arm64' ? 'arm64' : 'x64';
+    const candidates = [
+        path.join(repoRoot, 'apps', 'mcp-rust', 'target', 'release', 'keepwork-mcp'),
+        path.join(repoRoot, 'apps', 'aichat-rust', 'src-tauri', 'resources', 'mcp-runtime', archDir, 'bin', 'keepwork-mcp'),
+        path.join(repoRoot, 'apps', 'aichat-rust', 'src-tauri', 'resources', 'mcp-runtime', 'arm64', 'bin', 'keepwork-mcp'),
+    ];
+    for (const candidate of candidates) {
+        try {
+            const st = fs.statSync(candidate);
+            if (st.isFile() && (st.mode & 0o111) !== 0) return candidate;
+        } catch {
+            // Try next candidate.
+        }
+    }
+    return '';
+}
+
+function buildMcpPlist({ nodePath = process.execPath, mcpBinaryPath = '', mcpCliPath, repoRoot, port = BRAND.local.mcpPort, logDir = defaultMcpHome(), homeDir = os.homedir() }) {
+    const programArguments = mcpBinaryPath
+        ? [mcpBinaryPath, '--port', String(port), '--root', repoRoot]
+        : [nodePath, mcpCliPath, '--port', String(port), '--root', repoRoot];
     return renderPlist({
         label: MCP_LABEL,
-        programArguments: [nodePath, mcpCliPath, '--port', String(port), '--root', repoRoot],
+        programArguments,
         workingDirectory: repoRoot,
         stdoutPath: path.join(logDir, `${BRAND.local.mcpServiceName}-launchd.log`),
         stderrPath: path.join(logDir, `${BRAND.local.mcpServiceName}-launchd.err.log`),
@@ -134,6 +156,7 @@ function isAgentLoaded(label) {
 function installLaunchAgents({
     repoRoot,
     cliPath,
+    mcpBinaryPath,
     mcpCliPath,
     configPath,
     includeMcp = true,
@@ -151,9 +174,17 @@ function installLaunchAgents({
     const installed = [];
     const domain = guiDomain();
 
-    if (includeMcp && mcpCliPath && fs.existsSync(mcpCliPath)) {
+    const resolvedBinary = mcpBinaryPath || resolveMcpBinaryPath(repoRoot);
+    const hasMcpTarget = Boolean((resolvedBinary && fs.existsSync(resolvedBinary)) || (mcpCliPath && fs.existsSync(mcpCliPath)));
+    if (includeMcp && hasMcpTarget) {
         const mcpPlistPath = path.join(agentsDir, `${MCP_LABEL}.plist`);
-        const xml = buildMcpPlist({ mcpCliPath, repoRoot, logDir, homeDir });
+        const xml = buildMcpPlist({
+            mcpBinaryPath: resolvedBinary && fs.existsSync(resolvedBinary) ? resolvedBinary : '',
+            mcpCliPath,
+            repoRoot,
+            logDir,
+            homeDir,
+        });
         fs.writeFileSync(mcpPlistPath, xml, { encoding: 'utf8', mode: 0o644 });
         if (loadNow) {
             runLaunchctl(['bootout', `${domain}/${MCP_LABEL}`]);
@@ -162,7 +193,12 @@ function installLaunchAgents({
                 throw new Error(`launchctl bootstrap ${MCP_LABEL} failed: ${(boot.stderr || boot.stdout || '').trim()}`);
             }
         }
-        installed.push({ label: MCP_LABEL, plistPath: mcpPlistPath, loaded: loadNow ? isAgentLoaded(MCP_LABEL) : false });
+        installed.push({
+            label: MCP_LABEL,
+            plistPath: mcpPlistPath,
+            engine: resolvedBinary && fs.existsSync(resolvedBinary) ? 'rust' : 'node',
+            loaded: loadNow ? isAgentLoaded(MCP_LABEL) : false,
+        });
     }
 
     const relayPlistPath = path.join(agentsDir, `${RELAY_LABEL}.plist`);
@@ -215,6 +251,7 @@ module.exports = {
     MCP_LABEL,
     xmlEscape,
     launchAgentsDir,
+    resolveMcpBinaryPath,
     buildRelayPlist,
     buildMcpPlist,
     installLaunchAgents,

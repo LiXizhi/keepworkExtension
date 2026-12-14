@@ -166,7 +166,7 @@ struct PetCompanionView: View {
             .foregroundStyle(ink).tint(ink)
             .sheet(item: $sheet) { destination in
                 switch destination {
-                case .chat: PetChatView(model: model)
+                case .chat: PetChatView(model: model, relay: relay)
                 case .remote: RemoteAgentView(relay: relay)
                 case .tools: DevelopmentView()
                 case .gallery: WorkGalleryView()
@@ -181,6 +181,7 @@ struct PetCompanionView: View {
                 } else if url.absoluteString == PetActivityAttributes.remoteTaskURL.absoluteString
                             || url.absoluteString == PetActivityAttributes.approvalURL.absoluteString {
                     sheet = .remote
+                    Task { await relay.focusPendingApprovalFromLiveSummary() }
                 } else if WidgetLink.accepts(url) {
                     sheet = .tools
                 } else { linkWarning = true }
@@ -211,44 +212,179 @@ struct PetCompanionView: View {
 
 private struct PetChatView: View {
     @ObservedObject var model: PetCompanionModel
+    @ObservedObject var relay: RemoteRelayCoordinator
+    @StateObject private var realtime = DoubaoRealtimeEngine()
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
+
+    private var petPose: DemoPose {
+        switch realtime.state {
+        case "listening": return .listening
+        case "thinking": return .thinking
+        case "speaking": return .speaking
+        case "paused": return .sleeping
+        case "failed": return .error
+        default: return .happy
+        }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Label("本地模拟对话 · 未接入 AI 服务", systemImage: "leaf").font(.caption).foregroundStyle(.secondary).padding()
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(realtime.isActive ? (realtime.isPaused ? Color.orange : Color.teal) : Color.secondary.opacity(0.4))
+                        .frame(width: 8, height: 8)
+                    Text(realtime.statusLine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
+
+                if !realtime.pendingMacApprovalNotice.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                        Text(realtime.pendingMacApprovalNotice).font(.caption).lineLimit(2)
+                        Spacer()
+                        Button("清除") { realtime.pendingMacApprovalNotice = "" }.font(.caption2)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.14))
+                }
+
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            DeveloperPetView(pose: .happy, mouth: 0, locale: .simplifiedChinese).frame(height: 200).frame(maxWidth: .infinity)
-                            bubble("我在呢。今天想先完成哪一件小事？", user: false)
-                            ForEach(Array(model.messages.enumerated()), id: \.offset) { index, text in
-                                bubble(text, user: index.isMultiple(of: 2)).id(index)
+                        VStack(alignment: .leading, spacing: 14) {
+                            DeveloperPetView(
+                                pose: petPose,
+                                mouth: realtime.state == "speaking" ? realtime.outputLevel : 0,
+                                locale: .simplifiedChinese
+                            )
+                            .frame(height: 180)
+                            .frame(maxWidth: .infinity)
+
+                            // Voice call control bar (background & lock-screen capable Doubao S2S 3.0 Pro)
+                            HStack(spacing: 10) {
+                                if !realtime.isActive {
+                                    Button {
+                                        Task {
+                                            await realtime.startCall(enableMacTools: relay.activeHost != nil)
+                                        }
+                                    } label: {
+                                        Label("开启豆包实时语音通话", systemImage: "phone.fill")
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.teal)
+                                    .accessibilityIdentifier("start-doubao-realtime")
+                                } else {
+                                    if realtime.isPaused {
+                                        Button("继续通话") { realtime.resumeAfterInterruption() }
+                                            .buttonStyle(.borderedProminent)
+                                            .tint(.teal)
+                                    } else {
+                                        Button(realtime.isMuted ? "取消静音" : "静音") { realtime.toggleMute() }
+                                            .buttonStyle(.bordered)
+                                        if realtime.state == "speaking" {
+                                            Button("打断") { realtime.triggerBargeIn() }
+                                                .buttonStyle(.bordered)
+                                                .tint(.orange)
+                                        }
+                                    }
+                                    Button("挂断") {
+                                        Task { await realtime.stopCall() }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.red)
+                                    .accessibilityIdentifier("stop-doubao-realtime")
+                                }
                             }
-                        }.padding()
-                    }.onChange(of: model.messages.count) { _, count in proxy.scrollTo(count - 1, anchor: .bottom) }
+
+                            if realtime.isActive {
+                                ProgressView(value: realtime.audioLevel)
+                                    .tint(.teal)
+                            }
+
+                            if !realtime.liveUserSubtitle.isEmpty {
+                                bubble("🎙 " + realtime.liveUserSubtitle, user: true)
+                            }
+                            if !realtime.liveAssistantSubtitle.isEmpty {
+                                bubble(realtime.liveAssistantSubtitle, user: false)
+                            }
+
+                            if realtime.transcript.isEmpty {
+                                bubble("我在呢。点上方按钮开启豆包 3.0 Pro 实时语音通话，切到其他应用或锁屏也能继续和我聊，需要时我可以直接帮你操控配对的 Mac。", user: false)
+                            } else {
+                                ForEach(realtime.transcript) { entry in
+                                    bubble(entry.text, user: entry.isUser).id(entry.id)
+                                }
+                            }
+                        }
+                        .padding()
+                    }
+                    .onChange(of: realtime.transcript.count) { _, _ in
+                        if let last = realtime.transcript.last {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
                 }
+
                 HStack {
-                    TextField("和小伴说点什么…", text: $draft, axis: .vertical).lineLimit(1...4).textFieldStyle(.roundedBorder).accessibilityIdentifier("chat-input")
-                    Button("发送", action: send).disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).accessibilityIdentifier("send-chat")
-                }.padding().background(.bar)
+                    TextField(
+                        realtime.isActive ? "在通话中插发文字指令…" : "开启通话后可语音或文字对话…",
+                        text: $draft,
+                        axis: .vertical
+                    )
+                    .lineLimit(1...4)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("chat-input")
+                    Button("发送", action: send)
+                        .disabled(!realtime.isActive || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("send-chat")
+                }
+                .padding()
+                .background(.bar)
             }
-            .navigationTitle("小伴 · 宠物聊天").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .navigationTitle("小伴 · 豆包实时语音").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onAppear {
+                realtime.onExecuteMacTool = { [weak relay] name, args in
+                    guard let relay else {
+                        return ["ok": false, "error": "远程中继未初始化"]
+                    }
+                    let summary = await relay.executeVoiceMacTool(name: name, arguments: args)
+                    let pending = summary.contains("审批") || summary.contains("确认卡片")
+                    return [
+                        "ok": true,
+                        "status": pending ? "pending_approval" : "completed",
+                        "summary": summary,
+                    ]
+                }
+            }
         }
     }
+
     private func bubble(_ text: String, user: Bool) -> some View {
         HStack {
             if user { Spacer(minLength: 40) }
-            Text(text).padding(14).background(user ? Color.green.opacity(0.16) : Color.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 18))
+            Text(text).padding(14).background(user ? Color.teal.opacity(0.16) : Color.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 18))
             if !user { Spacer(minLength: 40) }
         }
     }
+
     private func send() {
         let text = String(draft.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1000))
         guard !text.isEmpty else { return }
-        model.messages.append(text)
-        model.messages.append("（模拟回复）我陪着你。先把目标拆成一个小步骤，做完之后再来告诉我吧。")
+        realtime.sendTextTurn(text)
         draft = ""
     }
 }

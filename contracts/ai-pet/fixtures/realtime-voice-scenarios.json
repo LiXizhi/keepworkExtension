@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 1,
+  "provider": "keepwork-doubao-s2s3",
+  "scenarios": [
+    {
+      "id": "handshake-and-tool-registration",
+      "description": "gateway.ready triggers session.create with 16kHz PCM input, 24kHz PCM output, and Mac control tools; session.created transitions session to listening",
+      "config": {
+        "model": "1.2.6.1",
+        "voice": "zh_female_vv_jupiter_bigtts",
+        "instructions": "你是白饭军团的语音伙伴，可以直接对话并在用户请求时调用 Mac 控制工具。",
+        "enableMacTools": true
+      },
+      "steps": [
+        {
+          "rx": { "type": "gateway.ready", "client_session_init": true },
+          "expectTxTypes": ["session.create"],
+          "expectState": "starting"
+        },
+        {
+          "rx": { "type": "session.created" },
+          "expectTxTypes": [],
+          "expectState": "listening"
+        }
+      ]
+    },
+    {
+      "id": "barge-in-cancels-stale-audio",
+      "description": "Local spoken interruption or response.canceled increments playback generation, emits stop_and_flush_playback, and rejects stale late audio deltas",
+      "steps": [
+        { "rx": { "type": "gateway.ready", "client_session_init": true } },
+        { "rx": { "type": "session.created" } },
+        {
+          "rx": { "type": "response.output_audio.started" },
+          "expectState": "speaking",
+          "expectGeneration": 1
+        },
+        {
+          "rx": { "type": "response.output_audio.delta", "delta": "AAAA" },
+          "expectAudioEmit": true
+        },
+        {
+          "localEvent": { "type": "local_barge_in" },
+          "expectTxTypes": ["response.cancel"],
+          "expectAction": "stop_and_flush_playback",
+          "expectState": "interrupted",
+          "expectGeneration": 2
+        },
+        {
+          "rx": { "type": "response.output_audio.delta", "delta": "BBBB" },
+          "expectAudioEmit": false
+        },
+        {
+          "rx": { "type": "response.output_audio.started" },
+          "expectState": "speaking",
+          "expectGeneration": 3
+        }
+      ]
+    },
+    {
+      "id": "mac-tool-call-roundtrip",
+      "description": "response.function_call_arguments.done deduplicates call_id, emits mac_tool_call action, and submits conversation.item.create with role=tool",
+      "steps": [
+        { "rx": { "type": "gateway.ready", "client_session_init": true } },
+        { "rx": { "type": "session.created" } },
+        {
+          "rx": {
+            "type": "response.function_call_arguments.done",
+            "items": [
+              {
+                "call_id": "call_mac_01",
+                "name": "mac_control",
+                "arguments": "{\"tool\":\"mac_apps\",\"action\":\"open_app\",\"app\":\"Safari\"}"
+              }
+            ]
+          },
+          "expectMacToolCallId": "call_mac_01"
+        },
+        {
+          "localEvent": {
+            "type": "tool_result",
+            "call_id": "call_mac_01",
+            "result": { "ok": true, "app": "Safari", "focused": true }
+          },
+          "expectTxTypes": ["conversation.item.create"]
+        }
+      ]
+    },
+    {
+      "id": "mute-and-unmute-wire-events",
+      "description": "Mute emits input_audio_mute.commit and suppresses uplink PCM; unmute emits input_audio_unmute.commit",
+      "steps": [
+        { "rx": { "type": "gateway.ready", "client_session_init": true } },
+        { "rx": { "type": "session.created" } },
+        {
+          "localEvent": { "type": "set_muted", "muted": true },
+          "expectTxTypes": ["input_audio_mute.commit"],
+          "expectMuted": true
+        },
+        {
+          "localEvent": { "type": "set_muted", "muted": false },
+          "expectTxTypes": ["input_audio_unmute.commit"],
+          "expectMuted": false
+        }
+      ]
+    }
+  ]
+}
