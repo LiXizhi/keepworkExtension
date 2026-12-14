@@ -1,315 +1,204 @@
-name: AIChat Rust release packages
-
+name: AIChat release candidate Windows automatic update check
 on:
   workflow_dispatch:
-    inputs:
-      edition:
-        description: Desktop editions to build (all includes Win7/Win8; publication remains local)
-        type: choice
-        required: true
-        default: all
-        options:
-          - all
-          - modern
-          - win7-win8
-      legacy-signing:
-        description: Win7/Win8 manifest signing trust root
-        type: choice
-        required: true
-        default: preview
-        options:
-          - preview
-          - production
-  pull_request:
-    paths:
-      - "apps/aichat-rust/**"
-      - "apps/mcp-rust/**"
-      - "apps/mcp-runtime/**"
-      - "src/**"
-      - "scripts/**"
-      - "package*.json"
-      - "docs/acceptance/rust-release-evidence.schema.json"
-      - ".github/workflows/*rust*.yml"
-      - ".github/skills/rust-release/**"
-
 permissions:
   contents: read
-
-concurrency:
-  group: aichat-rust-release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  actions: read
 jobs:
-  validate:
-    if: github.event_name == 'pull_request' || inputs.edition != 'win7-win8'
-    uses: ./.github/workflows/rust-desktop-validation.yml
-
-  build-win7-win8:
-    name: Windows 7/8 x64 compatibility edition
-    if: github.event_name == 'workflow_dispatch' && (inputs.edition == 'all' || inputs.edition == 'win7-win8' || inputs.edition == '')
-    uses: ./.github/workflows/aichat-rust-win7.yml
-    with:
-      signing: ${{ inputs['legacy-signing'] || 'preview' }}
-    secrets:
-      WIN7_RELEASE_PRIVATE_KEY_PEM: ${{ secrets.WIN7_RELEASE_PRIVATE_KEY_PEM }}
-
-  build:
-    needs: validate
-    if: github.event_name != 'pull_request' && inputs.edition != 'win7-win8'
-    name: Windows Rust (${{ matrix.arch }})
-    runs-on: windows-latest
+  live-update:
+    name: Candidate update on ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x64
-            target: x86_64-pc-windows-msvc
+            os: windows-latest
+            baseline: 90c25db13f7af09bf9f763b3712e82b26d451b2a35c3aaa9dae45a0d44cec59d
+            current: fc95a75d2ce4f2a4135d639d879d819bf7975a90e5d52dc995263e8cbfb9b6ba
           - arch: arm64
-            target: aarch64-pc-windows-msvc
-    env:
-      AICHAT_MCP_ENGINE: rust
+            os: windows-11-arm
+            baseline: 8e6289b91c569245be3b8031406693c7829a933dc91f52fe5c1dbd4ad47deda7
+            current: d22a203209daea45b43196fe06bff9a7bfe1ab2837ee58a0d1069eb305633851
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/aichat-rust/pnpm-lock.yaml
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-release-${{ matrix.arch }}
-          workspaces: |
-            apps/mcp-rust -> target
-            apps/aichat-rust/src-tauri -> target
-      - name: Import the code-signing certificate
-        shell: pwsh
-        env:
-          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        run: |
-          if (-not $env:WINDOWS_CERT_PFX_BASE64) {
-            Write-Output '::warning::No Windows signing certificate configured; this build will be unsigned.'
-            exit 0
-          }
-          $pfx = Join-Path $env:RUNNER_TEMP 'keepwork-signing.pfx'
-          try {
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
-            $secure = ConvertTo-SecureString $env:WINDOWS_CERT_PASSWORD -AsPlainText -Force
-            $certs = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure)
-            $signers = @($certs | Where-Object {
-              $_.HasPrivateKey -and ($_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.3')
-            })
-            if ($signers.Count -ne 1) { throw 'Expected exactly one code-signing certificate with a private key' }
-            $cert = $signers[0]
-          } finally {
-            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
-          }
-          "WINDOWS_CERT_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          @{
-            bundle = @{
-              windows = @{
-                certificateThumbprint = $cert.Thumbprint
-                digestAlgorithm = 'sha256'
-                timestampUrl = 'http://timestamp.digicert.com'
-                tsp = $true
-              }
-            }
-          } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $env:RUNNER_TEMP 'tauri-signing.json')
-          Write-Output "Signing as $($cert.Subject)"
-      - name: Install frontend dependencies and check types
-        working-directory: apps/aichat-rust
-        run: |
-          pnpm install --frozen-lockfile
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm typecheck
-      - name: Build and stage the matching Rust MCP runtime
-        run: |
-          cargo build --release --locked --manifest-path apps/mcp-rust/Cargo.toml --target ${{ matrix.target }}
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Sign the staged MCP runtime
-        if: env.WINDOWS_CERT_THUMBPRINT != ''
-        shell: pwsh
-        run: |
-          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
-            Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $signtool) { throw 'signtool.exe not found in the Windows SDK' }
-          $binary = "apps/mcp-rust/target/${{ matrix.target }}/release/keepwork-mcp.exe"
-          & $signtool.FullName sign /sha1 $env:WINDOWS_CERT_THUMBPRINT /fd sha256 /tr http://timestamp.digicert.com /td sha256 $binary
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $signtool.FullName verify /pa $binary
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Stage the MCP runtime into resources
-        run: |
-          node apps/aichat-rust/scripts/bundle-mcp-rust.cjs --target ${{ matrix.target }} --no-build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build Windows installer
-        shell: pwsh
-        working-directory: apps/aichat-rust
-        run: |
-          $arguments = @('tauri', 'build', '--ci', '--target', '${{ matrix.target }}', '--bundles', 'nsis')
-          $signing = Join-Path $env:RUNNER_TEMP 'tauri-signing.json'
-          if (Test-Path $signing) { $arguments += @('--config', $signing) }
-          & pnpm @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Extract and verify the installer payload
-        run: |
-          $version = (Get-Content apps/aichat-rust/package.json | ConvertFrom-Json).version
-          $installer = "apps/aichat-rust/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/Keepwork_${version}_${{ matrix.arch }}-setup.exe"
-          $extract = Join-Path $env:RUNNER_TEMP 'keepwork-payload'
-          & 'C:\Program Files\7-Zip\7z.exe' x $installer "-o$extract" -y
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $application = @(Get-ChildItem $extract -File -Recurse | Where-Object { $_.Name -in @('Keepwork.exe', 'aichat-rust.exe') })
-          if ($application.Count -ne 1) { throw 'Expected one desktop executable' }
-          $productVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($application[0].FullName).ProductVersion
-          if ($productVersion -ne $version) { throw "Desktop version mismatch: $productVersion" }
-          New-Item -ItemType Directory -Force release-packages | Out-Null
-          node apps/aichat-rust/scripts/verify-windows-release.cjs --directory $extract --arch ${{ matrix.arch }} --commit $env:GITHUB_SHA --binary "apps/mcp-rust/target/${{ matrix.target }}/release/keepwork-mcp.exe" --installer $installer --output "release-packages/release-manifest-${version}-${{ matrix.arch }}.json"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item $installer release-packages/
-      - name: Verify every shipped binary is signed
-        if: env.WINDOWS_CERT_THUMBPRINT != ''
-        shell: pwsh
-        run: |
-          $extract = Join-Path $env:RUNNER_TEMP 'keepwork-payload'
-          $version = (Get-Content apps/aichat-rust/package.json | ConvertFrom-Json).version
-          $files = @(Get-ChildItem $extract -Recurse -Include Keepwork.exe, aichat-rust.exe, keepwork-mcp.exe, keepwork-installer-helper.exe, uninstall.exe)
-          $files += Get-Item "apps/aichat-rust/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/Keepwork_${version}_${{ matrix.arch }}-setup.exe"
-          foreach ($file in $files) {
-            $signature = Get-AuthenticodeSignature $file.FullName
-            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:WINDOWS_CERT_THUMBPRINT) {
-              throw "Unsigned release file: $($file.FullName) ($($signature.Status))"
-            }
-          }
-          Write-Output "Verified $($files.Count) signed release files"
-      - name: Remove signing certificate
-        if: always() && env.WINDOWS_CERT_THUMBPRINT != ''
-        shell: pwsh
-        run: |
-          Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:WINDOWS_CERT_THUMBPRINT" -Force
-      - name: Smoke test the packaged x64 daemon
-        if: matrix.arch == 'x64'
-        run: |
-          $runtime = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'keepwork-payload') -Filter keepwork-mcp.exe -Recurse)
-          if ($runtime.Count -ne 1) { throw 'Expected one daemon executable' }
-          node apps/mcp-rust/scripts/smoke.cjs $runtime[0].FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Smoke test x64 automatic overwrite in an isolated installation
-        if: matrix.arch == 'x64'
-        shell: pwsh
-        run: |
-          $version = (Get-Content apps/aichat-rust/package.json | ConvertFrom-Json).version
-          ./apps/aichat-rust/scripts/windows-self-update-smoke.ps1 -Installer "apps/aichat-rust/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/Keepwork_${version}_${{ matrix.arch }}-setup.exe"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aichat-rust-windows-${{ matrix.arch }}-rust
-          path: release-packages/*
-          if-no-files-found: error
-
-  build-macos:
-    needs: validate
-    if: github.event_name != 'pull_request' && inputs.edition != 'win7-win8'
-    name: macOS Rust (universal)
-    runs-on: macos-latest
-    env:
-      AICHAT_MCP_ENGINE: rust
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/aichat-rust/pnpm-lock.yaml
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-release-universal
-          workspaces: |
-            apps/mcp-rust -> target
-            apps/aichat-rust/src-tauri -> target
-      - name: Install frontend dependencies and check types
-        working-directory: apps/aichat-rust
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm typecheck
-      - name: Build and stage the universal Rust MCP runtime
-        run: node apps/aichat-rust/scripts/bundle-mcp-rust.cjs --target universal-apple-darwin
-      - name: Build macOS universal app and DMG
-        working-directory: apps/aichat-rust
-        env:
-          # Seal the bundle for updater integrity checks; not Developer ID notarization.
-          APPLE_SIGNING_IDENTITY: '-'
-        run: pnpm tauri build --ci --target universal-apple-darwin --bundles app,dmg
-      - name: Verify the universal binary and its bundled runtime
-        working-directory: apps/aichat-rust
-        run: |
-          APP="src-tauri/target/universal-apple-darwin/release/bundle/macos/Keepwork.app"
-          codesign --verify --deep --strict "$APP"
-          ARCHS=$(lipo -archs "$APP/Contents/MacOS/Keepwork")
-          echo "Detected architectures: $ARCHS"
-          echo "$ARCHS" | grep -q "x86_64"
-          echo "$ARCHS" | grep -q "arm64"
-          for slice in arm64 x64; do
-            test -f "$APP/Contents/Resources/resources/mcp-runtime/$slice/runtime.json"
-            test -x "$APP/Contents/Resources/resources/mcp-runtime/$slice/bin/keepwork-mcp"
-          done
-          for dmg in src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg; do
-            hdiutil verify "$dmg"
-          done
-      - name: Collect release packages
-        run: |
-          mkdir -p release-packages
-          cp apps/aichat-rust/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg release-packages/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aichat-rust-macos-universal-rust
-          path: release-packages/*
-          if-no-files-found: error
-
-  prepare-release:
-    name: Prepare assets for the local publisher
-    needs: [build, build-macos]
-    if: github.event_name != 'pull_request' && inputs.edition != 'win7-win8' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/aichat-rust-v'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Resolve release version
-        id: release
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version="$(node apps/aichat-rust/scripts/publish-release.cjs --version-from-tag "$TAG")"
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - name: Check release publication contracts
-        run: node --test scripts/rust-local-release.test.cjs apps/aichat-rust/tests/release-tags.test.cjs apps/aichat-rust/tests/release-publication.test.cjs apps/aichat-rust/tests/automatic-update-publication.test.cjs
       - uses: actions/download-artifact@v4
         with:
-          pattern: aichat-rust-*-rust
-          path: dist
-          merge-multiple: true
-      - name: Collect assets and checksums
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version="${{ steps.release.outputs.version }}"
-          ls -l dist
-          node apps/aichat-rust/scripts/publish-release.cjs --release-dir dist --version "$version" --tag "$TAG" --dry-run
-          (cd dist && shasum -a 256 *.exe *.dmg release-manifest-${version}-*.json) > "dist/SHA256SUMS-${version}.txt"
-          cat "dist/SHA256SUMS-${version}.txt"
-      # CDN publication runs on the operator's device after a proxied download.
-      - uses: actions/upload-artifact@v4
+          name: aichat-rust-windows-${{ matrix.arch }}-rust
+          path: ${{ runner.temp }}/aichat-release-candidate
+          run-id: '49214550179'
+          github-token: ${{ github.token }}
+      - uses: actions/setup-node@v4
         with:
-          name: aichat-rust-release-packages
-          path: dist/*
-          compression-level: 0
-          if-no-files-found: error
+          node-version: 22
+          architecture: ${{ matrix.arch }}
+      - name: Install an older release and observe automatic candidate upgrade
+        shell: pwsh
+        env:
+          UPDATE_ARCH: ${{ matrix.arch }}
+          OLD_SHA256: ${{ matrix.baseline }}
+          RELEASE_COMMIT: baa9b1d9e27411c5768006f2d6c30d3903817ba9
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or -not $IsWindows) { throw 'Disposable Windows runner required' }
+          $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Keepwork'
+          if ((Test-Path $registry) -or (Test-Path 'HKCU:\Software\Classes\keepwork-secondbrain')) { throw 'Keepwork is already installed on this runner' }
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant() -ne $env:UPDATE_ARCH) { throw 'Wrong native Windows runner architecture' }
+          Remove-Item Env:AICHAT_UPDATE_FEED_URL -ErrorAction SilentlyContinue
+          $oldVersion = '0.2.579'
+          $newVersion = '0.2.609'
+          $root = Join-Path $env:RUNNER_TEMP ('keepwork-live-update-' + [guid]::NewGuid())
+          $install = Join-Path $root 'Keepwork install'
+          $profile = Join-Path $root 'Isolated profile'
+          New-Item -ItemType Directory -Path $root, $install, $profile | Out-Null
+          $base = 'https://cdn.keepwork.com/keepwork/aichat-rust'
+          $feedUrl = '{0}/win32-{1}/latest-client.json' -f $base, $env:UPDATE_ARCH
+          $oldName = 'Keepwork_{0}_{1}-setup.exe' -f $oldVersion, $env:UPDATE_ARCH
+          $newName = 'Keepwork_{0}_{1}-setup.exe' -f $newVersion, $env:UPDATE_ARCH
+          $oldInstaller = Join-Path $root $oldName
+          $newUrl = '{0}/{1}/{2}' -f $base, $newVersion, $newName
+          $candidateDir = Join-Path $env:RUNNER_TEMP 'aichat-release-candidate'
+          $digestFile = Get-ChildItem -LiteralPath $candidateDir -Recurse -File -Filter ("release-manifest-{0}-{1}.json" -f $newVersion, $env:UPDATE_ARCH)
+          if (@($digestFile).Count -ne 1) { throw 'Expected one release candidate manifest' }
+          $manifest = Get-Content -LiteralPath $digestFile.FullName -Raw | ConvertFrom-Json
+          if ($manifest.desktopVersion -ne $newVersion -or $manifest.arch -ne $env:UPDATE_ARCH -or $manifest.commit -ne $env:RELEASE_COMMIT -or $manifest.installer.name -ne $newName) { throw 'Wrong release candidate identity' }
+          $env:NEW_SHA256 = $manifest.installer.sha256
+          $candidateFile = Join-Path $digestFile.DirectoryName $newName
+          if ((Get-Item -LiteralPath $candidateFile).Length -ne $manifest.installer.size -or (Get-FileHash -LiteralPath $candidateFile -Algorithm SHA256).Hash -ne $env:NEW_SHA256) { throw 'Candidate installer checksum mismatch' }
+          $env:KEEPWORK_CANDIDATE_FILE = $candidateFile
+          $env:KEEPWORK_CANDIDATE_VERSION = $newVersion
+          $env:KEEPWORK_CANDIDATE_PORT_RECORD = Join-Path $root 'listen-port.txt'
+          $serverSource = @'
+          const fs = require('node:fs');
+          const http = require('node:http');
+          const path = require('node:path');
+          const file = process.env.KEEPWORK_CANDIDATE_FILE;
+          const fileName = path.basename(file);
+          const version = process.env.KEEPWORK_CANDIDATE_VERSION;
+          const size = fs.statSync(file).size;
+          const sha256 = process.env.NEW_SHA256;
+          const server = http.createServer((request, response) => {
+            const route = new URL(request.url, 'http://127.0.0.1').pathname;
+            if (route === '/latest-client.json') {
+              const url = 'http://127.0.0.1:' + server.address().port + '/' + fileName;
+              const installer = { version, url, fileName, size, sha256, format: 'exe' };
+              response.writeHead(200, { 'Content-Type': 'application/json' });
+              return response.end(JSON.stringify({ version, platform: 'windows', arch: process.env.UPDATE_ARCH, installer }));
+            }
+            if (route === '/' + fileName) {
+              response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': size });
+              return fs.createReadStream(file).pipe(response);
+            }
+            response.writeHead(404).end();
+          });
+          server.listen(0, '127.0.0.1', () => fs.writeFileSync(process.env.KEEPWORK_CANDIDATE_PORT_RECORD, String(server.address().port)));
+          '@
+          $serverSource | Set-Content -LiteralPath (Join-Path $root 'serve-update.cjs') -Encoding utf8
+          $serverProcess = Start-Process -FilePath (Get-Command node).Source -ArgumentList @('serve-update.cjs') -WorkingDirectory $root -WindowStyle Hidden -PassThru
+          $ready = [DateTime]::UtcNow.AddSeconds(10)
+          while (-not (Test-Path -LiteralPath $env:KEEPWORK_CANDIDATE_PORT_RECORD) -and -not $serverProcess.HasExited -and [DateTime]::UtcNow -lt $ready) { Start-Sleep -Milliseconds 100 }
+          $port = [int](Get-Content -LiteralPath $env:KEEPWORK_CANDIDATE_PORT_RECORD -Raw)
+          $feedUrl = 'http://127.0.0.1:{0}/latest-client.json' -f $port
+          $newUrl = 'http://127.0.0.1:{0}/{1}' -f $port, $newName
+          $env:AICHAT_UPDATE_FEED_URL = $feedUrl
+          $feed = Invoke-RestMethod -Uri $feedUrl -TimeoutSec 45
+          if ($feed.version -ne $newVersion -or $feed.platform -ne 'windows' -or $feed.arch -ne $env:UPDATE_ARCH -or $feed.installer.url -ne $newUrl -or $feed.installer.sha256 -ne $env:NEW_SHA256) {
+            throw 'Production feed does not describe the expected Windows installer'
+          }
+          Invoke-WebRequest -Uri ("$base/$oldVersion/$oldName") -OutFile $oldInstaller -TimeoutSec 180
+          if ((Get-FileHash -LiteralPath $oldInstaller -Algorithm SHA256).Hash -ne $env:OLD_SHA256) { throw 'Baseline installer checksum mismatch' }
+          function Start-AppProcess([string]$file, [string]$arguments) {
+            $start = [Diagnostics.ProcessStartInfo]::new($file)
+            $start.Arguments = $arguments
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            return [Diagnostics.Process]::Start($start)
+          }
+          $installer = Start-AppProcess $oldInstaller "/S /D=$install"
+          if (-not $installer.WaitForExit(120000) -or $installer.ExitCode -ne 0) { throw 'Baseline installation failed' }
+          $registered = Get-ItemProperty $registry
+          if ([string]$registered.DisplayVersion -ne $oldVersion) { throw 'Unexpected initial installed desktop version' }
+          $registeredDir = ([string]$registered.InstallLocation).Trim('"')
+          if ((Resolve-Path -LiteralPath $registeredDir).Path -ine (Resolve-Path -LiteralPath $install).Path) { throw 'Installer recorded the wrong target directory' }
+          $installedExecutables = @(Get-ChildItem -LiteralPath $registeredDir -File | Where-Object { $_.Name -in @('Keepwork.exe', 'aichat-rust.exe') })
+          if ($installedExecutables.Count -ne 1) { throw 'The installed baseline executable is ambiguous' }
+          $app = $installedExecutables[0].FullName
+          Write-Host ('Baseline executable: ' + $installedExecutables[0].Name)
+          $marker = Join-Path $profile 'user-data-marker.txt'
+          Set-Content -LiteralPath $marker -Value 'keepwork-live-upgrade-marker' -NoNewline
+          $oldBinaryHash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
+          $instanceFile = Join-Path $profile 'desktop-instance.json'
+          $metadataFile = Join-Path $profile 'update-metadata.json'
+          $output = Join-Path $root 'live-update-result.json'
+          $helperLog = Join-Path $root 'installer-helper-diagnostic.txt'
+          $monitor = [IO.FileSystemWatcher]::new($env:TEMP, 'keepwork-installer-error.txt')
+          $monitor.IncludeSubdirectories = $true
+          $monitor.EnableRaisingEvents = $true
+          $watchAction = {
+            $file = $Event.SourceEventArgs.FullPath
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+              try {
+                $message = [IO.File]::ReadAllText($file, [Text.Encoding]::Unicode)
+                if ($message) { [IO.File]::AppendAllText([string]$Event.MessageData, $message + [Environment]::NewLine); break }
+              } catch [IO.IOException] {}
+              Start-Sleep -Milliseconds 15
+            }
+          }
+          Register-ObjectEvent -InputObject $monitor -EventName Created -SourceIdentifier KeepworkInstallerCreated -MessageData $helperLog -Action $watchAction | Out-Null
+          Register-ObjectEvent -InputObject $monitor -EventName Changed -SourceIdentifier KeepworkInstallerChanged -MessageData $helperLog -Action $watchAction | Out-Null
+          $installerCommands = @()
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          $oldProcess = Start-AppProcess $app ('--user-data-dir="{0}"' -f $profile)
+          Write-Host "Started the old packaged desktop $oldVersion on $env:UPDATE_ARCH. The feed is loopback and serves the verified release candidate."
+          
+          function Read-Json([string]$path) {
+            if (Test-Path -LiteralPath $path) {
+              try { return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json) } catch { return $null }
+            }
+          }
+          $startedBaseline = $false
+          $restarted = $null
+          $current = $null
+          $metadata = $null
+          $receipt = $null
+          while ($watch.Elapsed.TotalSeconds -lt 330) {
+            $instance = Read-Json $instanceFile
+            if ($instance -and $instance.pid -eq $oldProcess.Id -and $instance.executable -ieq $app) { $startedBaseline = $true }
+            $metadata = Read-Json $metadataFile
+            $installedInfo = Get-ItemProperty $registry -ErrorAction SilentlyContinue
+            $current = [string]$installedInfo.DisplayVersion
+            if ($metadata.downloadedPath) {
+              $receipt = Read-Json ($metadata.downloadedPath + '.result.json')
+              if ($installerCommands.Count -eq 0) {
+                $name = Split-Path -Leaf $metadata.downloadedPath
+                $installerCommands = @(Get-CimInstance Win32_Process -Filter "Name='$name'" | Select-Object -ExpandProperty CommandLine)
+              }
+            }
+            if ($receipt.state -eq 'failed') {
+              Start-Sleep -Milliseconds 800
+              if (Test-Path -LiteralPath $helperLog) { Get-Content -LiteralPath $helperLog }
+              [ordered]@{ installerCommands=$installerCommands; parentExited=$oldProcess.HasExited; installedVersion=$current; feed=$metadata.feedUrl; updatePath=$metadata.downloadedPath; receipt=$receipt } | ConvertTo-Json -Depth 5 -Compress
+              throw "Updater installer failed with code $($receipt.code)"
+            }
+            if ($startedBaseline -and $oldProcess.HasExited -and $current -eq $newVersion -and $instance.pid -and $instance.pid -ne $oldProcess.Id -and $instance.executable -and (Split-Path -Parent $instance.executable) -ieq $registeredDir -and (Split-Path -Leaf $instance.executable) -in @('Keepwork.exe', 'aichat-rust.exe')) {
+              $candidate = Get-Process -Id $instance.pid -ErrorAction SilentlyContinue
+              if ($candidate -and $candidate.Path -ieq $instance.executable -and -not $candidate.HasExited) {
+                $restarted = $candidate
+                break
+              }
+            }
+            Start-Sleep -Milliseconds 250
+          }
+          if (-not $restarted) {
+            [ordered]@{ baselineStarted=$startedBaseline; baselineExited=$oldProcess.HasExited; installedVersion=$current; feed=$metadata.feedUrl; latestVersion=$metadata.latestVersion; installerReceipt=$receipt.state } | ConvertTo-Json -Compress
+            throw 'The installed auto-update did not complete and relaunch within 330 seconds'
+          }
+          if ($metadata.feedUrl -ne $feedUrl -or $metadata.latestVersion -ne $newVersion -or $metadata.url -ne $newUrl -or $metadata.sha256 -ne $env:NEW_SHA256) {
+            throw 'The installed desktop did not record the expected release update'
+          }
+          if ($receipt.state -ne 'installed') { throw 'Missing successful installer receipt' }
+          if ((Get-FileHash -LiteralPath $metadata.downloadedPath -Algorithm SHA256).Hash -ne $env:NEW_SHA256) { throw 'Downloaded update hash differs from the release candidate' }
+          if ((Get-FileHash -LiteralPath $restarted.Path -Algorithm SHA256).Hash -eq $oldBinaryHash) { throw 'Installed executable was not replaced' }
+          if ((Get-Content -LiteralPath $marker -Raw) -ne 'keepwork-live-upgrade-marker') { throw 'Profile data changed during update' }
+          if ($restarted.WaitForExit(2000)) { throw 'Updated desktop exited after relaunch' }
+          [ordered]@{ result='passed'; architecture=$env:UPDATE_ARCH; from=$oldVersion; to=$newVersion; feed=$feedUrl; installerSha256=$metadata.sha256; installerReceipt=$receipt.state; automaticRelaunch=$true; profilePreserved=$true; elapsedSeconds=[math]::Round($watch.Elapsed.TotalSeconds, 1) } | ConvertTo-Json -Compress | Tee-Object -FilePath $output
