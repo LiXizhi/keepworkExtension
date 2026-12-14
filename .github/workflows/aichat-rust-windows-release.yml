@@ -1,12 +1,11 @@
-name: AIChat release candidate Windows automatic update check
+name: AIChat Windows production auto-update verification
 on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 jobs:
   live-update:
-    name: Candidate update on ${{ matrix.arch }}
+    name: Update ${{ matrix.arch }} from ${{ matrix.baseline-version }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     strategy:
@@ -15,29 +14,32 @@ jobs:
         include:
           - arch: x64
             os: windows-latest
+            baseline-version: '0.2.579'
             baseline: 90c25db13f7af09bf9f763b3712e82b26d451b2a35c3aaa9dae45a0d44cec59d
-            current: fc95a75d2ce4f2a4135d639d879d819bf7975a90e5d52dc995263e8cbfb9b6ba
+            current: a19c3ccc8ed9a7e551ce77ff6532433259c919e63d0f2f4211f1ff4c4252b2b4
           - arch: arm64
             os: windows-11-arm
+            baseline-version: '0.2.579'
             baseline: 8e6289b91c569245be3b8031406693c7829a933dc91f52fe5c1dbd4ad47deda7
-            current: d22a203209daea45b43196fe06bff9a7bfe1ab2837ee58a0d1069eb305633851
+            current: 8b35f8118aefb3b50df8885386c3e1595a1a11ea816543f70790dab764036f10
+          - arch: x64
+            os: windows-latest
+            baseline-version: '0.2.608'
+            baseline: fc95a75d2ce4f2a4135d639d879d819bf7975a90e5d52dc995263e8cbfb9b6ba
+            current: a19c3ccc8ed9a7e551ce77ff6532433259c919e63d0f2f4211f1ff4c4252b2b4
+          - arch: arm64
+            os: windows-11-arm
+            baseline-version: '0.2.608'
+            baseline: d22a203209daea45b43196fe06bff9a7bfe1ab2837ee58a0d1069eb305633851
+            current: 8b35f8118aefb3b50df8885386c3e1595a1a11ea816543f70790dab764036f10
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: aichat-rust-windows-${{ matrix.arch }}-rust
-          path: ${{ runner.temp }}/aichat-release-candidate
-          run-id: '49214550179'
-          github-token: ${{ github.token }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          architecture: ${{ matrix.arch }}
-      - name: Install an older release and observe automatic candidate upgrade
+      - name: Install an older release and observe automatic production upgrade
         shell: pwsh
         env:
           UPDATE_ARCH: ${{ matrix.arch }}
+          BASELINE_VERSION: ${{ matrix.baseline-version }}
           OLD_SHA256: ${{ matrix.baseline }}
-          RELEASE_COMMIT: baa9b1d9e27411c5768006f2d6c30d3903817ba9
+          NEW_SHA256: ${{ matrix.current }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -ne 'true' -or -not $IsWindows) { throw 'Disposable Windows runner required' }
@@ -45,7 +47,7 @@ jobs:
           if ((Test-Path $registry) -or (Test-Path 'HKCU:\Software\Classes\keepwork-secondbrain')) { throw 'Keepwork is already installed on this runner' }
           if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant() -ne $env:UPDATE_ARCH) { throw 'Wrong native Windows runner architecture' }
           Remove-Item Env:AICHAT_UPDATE_FEED_URL -ErrorAction SilentlyContinue
-          $oldVersion = '0.2.579'
+          $oldVersion = $env:BASELINE_VERSION
           $newVersion = '0.2.609'
           $root = Join-Path $env:RUNNER_TEMP ('keepwork-live-update-' + [guid]::NewGuid())
           $install = Join-Path $root 'Keepwork install'
@@ -57,50 +59,6 @@ jobs:
           $newName = 'Keepwork_{0}_{1}-setup.exe' -f $newVersion, $env:UPDATE_ARCH
           $oldInstaller = Join-Path $root $oldName
           $newUrl = '{0}/{1}/{2}' -f $base, $newVersion, $newName
-          $candidateDir = Join-Path $env:RUNNER_TEMP 'aichat-release-candidate'
-          $digestFile = Get-ChildItem -LiteralPath $candidateDir -Recurse -File -Filter ("release-manifest-{0}-{1}.json" -f $newVersion, $env:UPDATE_ARCH)
-          if (@($digestFile).Count -ne 1) { throw 'Expected one release candidate manifest' }
-          $manifest = Get-Content -LiteralPath $digestFile.FullName -Raw | ConvertFrom-Json
-          if ($manifest.desktopVersion -ne $newVersion -or $manifest.arch -ne $env:UPDATE_ARCH -or $manifest.commit -ne $env:RELEASE_COMMIT -or $manifest.installer.name -ne $newName) { throw 'Wrong release candidate identity' }
-          $env:NEW_SHA256 = $manifest.installer.sha256
-          $candidateFile = Join-Path $digestFile.DirectoryName $newName
-          if ((Get-Item -LiteralPath $candidateFile).Length -ne $manifest.installer.size -or (Get-FileHash -LiteralPath $candidateFile -Algorithm SHA256).Hash -ne $env:NEW_SHA256) { throw 'Candidate installer checksum mismatch' }
-          $env:KEEPWORK_CANDIDATE_FILE = $candidateFile
-          $env:KEEPWORK_CANDIDATE_VERSION = $newVersion
-          $env:KEEPWORK_CANDIDATE_PORT_RECORD = Join-Path $root 'listen-port.txt'
-          $serverSource = @'
-          const fs = require('node:fs');
-          const http = require('node:http');
-          const path = require('node:path');
-          const file = process.env.KEEPWORK_CANDIDATE_FILE;
-          const fileName = path.basename(file);
-          const version = process.env.KEEPWORK_CANDIDATE_VERSION;
-          const size = fs.statSync(file).size;
-          const sha256 = process.env.NEW_SHA256;
-          const server = http.createServer((request, response) => {
-            const route = new URL(request.url, 'http://127.0.0.1').pathname;
-            if (route === '/latest-client.json') {
-              const url = 'http://127.0.0.1:' + server.address().port + '/' + fileName;
-              const installer = { version, url, fileName, size, sha256, format: 'exe' };
-              response.writeHead(200, { 'Content-Type': 'application/json' });
-              return response.end(JSON.stringify({ version, platform: 'windows', arch: process.env.UPDATE_ARCH, installer }));
-            }
-            if (route === '/' + fileName) {
-              response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': size });
-              return fs.createReadStream(file).pipe(response);
-            }
-            response.writeHead(404).end();
-          });
-          server.listen(0, '127.0.0.1', () => fs.writeFileSync(process.env.KEEPWORK_CANDIDATE_PORT_RECORD, String(server.address().port)));
-          '@
-          $serverSource | Set-Content -LiteralPath (Join-Path $root 'serve-update.cjs') -Encoding utf8
-          $serverProcess = Start-Process -FilePath (Get-Command node).Source -ArgumentList @('serve-update.cjs') -WorkingDirectory $root -WindowStyle Hidden -PassThru
-          $ready = [DateTime]::UtcNow.AddSeconds(10)
-          while (-not (Test-Path -LiteralPath $env:KEEPWORK_CANDIDATE_PORT_RECORD) -and -not $serverProcess.HasExited -and [DateTime]::UtcNow -lt $ready) { Start-Sleep -Milliseconds 100 }
-          $port = [int](Get-Content -LiteralPath $env:KEEPWORK_CANDIDATE_PORT_RECORD -Raw)
-          $feedUrl = 'http://127.0.0.1:{0}/latest-client.json' -f $port
-          $newUrl = 'http://127.0.0.1:{0}/{1}' -f $port, $newName
-          $env:AICHAT_UPDATE_FEED_URL = $feedUrl
           $feed = Invoke-RestMethod -Uri $feedUrl -TimeoutSec 45
           if ($feed.version -ne $newVersion -or $feed.platform -ne 'windows' -or $feed.arch -ne $env:UPDATE_ARCH -or $feed.installer.url -ne $newUrl -or $feed.installer.sha256 -ne $env:NEW_SHA256) {
             throw 'Production feed does not describe the expected Windows installer'
@@ -149,7 +107,7 @@ jobs:
           $installerCommands = @()
           $watch = [Diagnostics.Stopwatch]::StartNew()
           $oldProcess = Start-AppProcess $app ('--user-data-dir="{0}"' -f $profile)
-          Write-Host "Started the old packaged desktop $oldVersion on $env:UPDATE_ARCH. The feed is loopback and serves the verified release candidate."
+          Write-Host "Started the old packaged desktop $oldVersion on $env:UPDATE_ARCH. No updater override is set."
           
           function Read-Json([string]$path) {
             if (Test-Path -LiteralPath $path) {
@@ -194,10 +152,10 @@ jobs:
             throw 'The installed auto-update did not complete and relaunch within 330 seconds'
           }
           if ($metadata.feedUrl -ne $feedUrl -or $metadata.latestVersion -ne $newVersion -or $metadata.url -ne $newUrl -or $metadata.sha256 -ne $env:NEW_SHA256) {
-            throw 'The installed desktop did not record the expected release update'
+            throw 'The installed desktop did not record the expected production update'
           }
           if ($receipt.state -ne 'installed') { throw 'Missing successful installer receipt' }
-          if ((Get-FileHash -LiteralPath $metadata.downloadedPath -Algorithm SHA256).Hash -ne $env:NEW_SHA256) { throw 'Downloaded update hash differs from the release candidate' }
+          if ((Get-FileHash -LiteralPath $metadata.downloadedPath -Algorithm SHA256).Hash -ne $env:NEW_SHA256) { throw 'Downloaded update hash differs from the production release' }
           if ((Get-FileHash -LiteralPath $restarted.Path -Algorithm SHA256).Hash -eq $oldBinaryHash) { throw 'Installed executable was not replaced' }
           if ((Get-Content -LiteralPath $marker -Raw) -ne 'keepwork-live-upgrade-marker') { throw 'Profile data changed during update' }
           if ($restarted.WaitForExit(2000)) { throw 'Updated desktop exited after relaunch' }
