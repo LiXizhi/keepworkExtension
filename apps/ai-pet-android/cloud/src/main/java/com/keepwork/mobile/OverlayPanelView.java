@@ -13,6 +13,7 @@ import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.ArrayList;
@@ -41,6 +42,8 @@ final class OverlayPanelView extends LinearLayout {
     private static final int AMBER_TEXT = 0xFF8A4B08;
     private static final int RED_BG = 0xFFFDECEC;
     private static final int RED_TEXT = 0xFFB91C1C;
+    private static final int TEAL_LISTEN = 0xFF0E7490;
+    private static final int TEAL_BG = 0xFFE6F6F9;
 
     interface Actions {
         void onSelectRole(String roleId);
@@ -51,6 +54,13 @@ final class OverlayPanelView extends LinearLayout {
         void onRefreshHandshake();
         void onSendTask(String text);
         void onOpenVoice();
+        void onToggleInlineVoiceListen();
+        void onCloseInlineVoice();
+        void onCancelAutoSend();
+        void onSendNowFromAutoSend();
+        void onToggleVoiceContinuous(boolean enabled);
+        void onToggleVoiceAutoSend(boolean enabled);
+        void onToggleVoiceSpeakReply(boolean enabled);
         void onInterrupt();
         void onNewSession();
         void onRespondApproval(String pendingId, String decision);
@@ -76,8 +86,24 @@ final class OverlayPanelView extends LinearLayout {
     private final LinearLayout approvalBox;
     private final ScrollView messageScroll;
     private final LinearLayout messageList;
+    private final LinearLayout voiceDeck;
+    private final TextView voiceBadge;
+    private final ProgressBar voiceLevelBar;
+    private final Button voiceListenToggleBtn;
+    private final TextView voiceStatusView;
+    private final TextView voicePartialView;
+    private final LinearLayout autoSendBar;
+    private final TextView autoSendLabel;
+    private final Button continuousToggleBtn;
+    private final Button autoSendToggleBtn;
+    private final Button speakReplyToggleBtn;
     private final EditText input;
+    private final Button voiceBtn;
     private final Button primaryAction;
+
+    private boolean voiceContinuousOn = true;
+    private boolean voiceAutoSendOn;
+    private boolean voiceSpeakReplyOn;
 
     private PickerMode pickerMode = PickerMode.NONE;
     private String currentRoleId = "gpt";
@@ -213,6 +239,95 @@ final class OverlayPanelView extends LinearLayout {
         messageList.setOrientation(VERTICAL);
         messageScroll.addView(messageList, new ScrollView.LayoutParams(-1, -2));
 
+        // 7.5 Inline continuous voice input deck (avoids MIUI background-activity restrictions completely)
+        voiceDeck = new LinearLayout(context);
+        voiceDeck.setOrientation(VERTICAL);
+        voiceDeck.setBackground(surface(context, TEAL_BG, 14, true));
+        pad(voiceDeck, 10, 8);
+        voiceDeck.setVisibility(GONE);
+        LayoutParams voiceDeckLp = new LayoutParams(-1, -2);
+        voiceDeckLp.topMargin = dp(context, 6);
+        addView(voiceDeck, voiceDeckLp);
+
+        LinearLayout voiceTopRow = new LinearLayout(context);
+        voiceTopRow.setGravity(Gravity.CENTER_VERTICAL);
+        voiceDeck.addView(voiceTopRow, new LayoutParams(-1, -2));
+
+        voiceBadge = text(context, "语音待命", 12, TEAL_LISTEN, true);
+        voiceTopRow.addView(voiceBadge);
+
+        voiceLevelBar = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
+        voiceLevelBar.setMax(100);
+        voiceLevelBar.setProgress(0);
+        LayoutParams lvlLp = new LayoutParams(0, dp(context, 6), 1);
+        lvlLp.setMarginStart(dp(context, 8));
+        lvlLp.setMarginEnd(dp(context, 8));
+        voiceTopRow.addView(voiceLevelBar, lvlLp);
+
+        voiceListenToggleBtn = compactChip(context, "开始说话", TEAL_LISTEN, WHITE, false);
+        voiceListenToggleBtn.setOnClickListener(v -> actions.onToggleInlineVoiceListen());
+        voiceTopRow.addView(voiceListenToggleBtn);
+
+        Button voiceCloseBtn = compactChip(context, "收起", WHITE, MUTED, true);
+        voiceCloseBtn.setOnClickListener(v -> actions.onCloseInlineVoice());
+        voiceTopRow.addView(voiceCloseBtn, marginStart(context, 4));
+
+        voiceStatusView = text(context, "轻点「开始说话」即可连续语音转文字", 11, INK, false);
+        voiceDeck.addView(voiceStatusView, topMargin(context, 4));
+
+        voicePartialView = text(context, "", 12, TEAL_LISTEN, true);
+        voicePartialView.setBackground(surface(context, WHITE, 8, false));
+        pad(voicePartialView, 8, 4);
+        voicePartialView.setVisibility(GONE);
+        voiceDeck.addView(voicePartialView, topMargin(context, 4));
+
+        autoSendBar = new LinearLayout(context);
+        autoSendBar.setGravity(Gravity.CENTER_VERTICAL);
+        autoSendBar.setBackground(surface(context, MINT, 10, false));
+        pad(autoSendBar, 8, 5);
+        autoSendBar.setVisibility(GONE);
+        autoSendLabel = text(context, "", 11, GREEN, true);
+        autoSendBar.addView(autoSendLabel, new LayoutParams(0, -2, 1));
+        Button cancelAutoBtn = compactChip(context, "取消", WHITE, MUTED, true);
+        cancelAutoBtn.setOnClickListener(v -> actions.onCancelAutoSend());
+        autoSendBar.addView(cancelAutoBtn, marginStart(context, 4));
+        Button sendNowBtn = compactChip(context, "立即发", GREEN, WHITE, false);
+        sendNowBtn.setOnClickListener(v -> actions.onSendNowFromAutoSend());
+        autoSendBar.addView(sendNowBtn, marginStart(context, 4));
+        voiceDeck.addView(autoSendBar, topMargin(context, 4));
+
+        LinearLayout voiceToggleRow = new LinearLayout(context);
+        voiceToggleRow.setGravity(Gravity.CENTER_VERTICAL);
+        voiceDeck.addView(voiceToggleRow, topMargin(context, 6));
+
+        continuousToggleBtn = compactChip(context, "连续监听：开", WHITE, GREEN, true);
+        continuousToggleBtn.setOnClickListener(v -> {
+            voiceContinuousOn = !voiceContinuousOn;
+            updateVoiceToggles(voiceContinuousOn, voiceAutoSendOn, voiceSpeakReplyOn);
+            actions.onToggleVoiceContinuous(voiceContinuousOn);
+        });
+        voiceToggleRow.addView(continuousToggleBtn, new LayoutParams(0, -2, 1));
+
+        autoSendToggleBtn = compactChip(context, "停顿自动发：关", WHITE, MUTED, true);
+        autoSendToggleBtn.setOnClickListener(v -> {
+            voiceAutoSendOn = !voiceAutoSendOn;
+            updateVoiceToggles(voiceContinuousOn, voiceAutoSendOn, voiceSpeakReplyOn);
+            actions.onToggleVoiceAutoSend(voiceAutoSendOn);
+        });
+        LayoutParams toggleGap = new LayoutParams(0, -2, 1);
+        toggleGap.setMarginStart(dp(context, 4));
+        voiceToggleRow.addView(autoSendToggleBtn, toggleGap);
+
+        speakReplyToggleBtn = compactChip(context, "播报回复：关", WHITE, MUTED, true);
+        speakReplyToggleBtn.setOnClickListener(v -> {
+            voiceSpeakReplyOn = !voiceSpeakReplyOn;
+            updateVoiceToggles(voiceContinuousOn, voiceAutoSendOn, voiceSpeakReplyOn);
+            actions.onToggleVoiceSpeakReply(voiceSpeakReplyOn);
+        });
+        LayoutParams toggleGap2 = new LayoutParams(0, -2, 1);
+        toggleGap2.setMarginStart(dp(context, 4));
+        voiceToggleRow.addView(speakReplyToggleBtn, toggleGap2);
+
         // 8. Bottom composer row
         LinearLayout composer = new LinearLayout(context);
         composer.setGravity(Gravity.BOTTOM);
@@ -239,7 +354,7 @@ final class OverlayPanelView extends LinearLayout {
         });
         composer.addView(input, new LayoutParams(0, -2, 1));
 
-        Button voiceBtn = compactChip(context, "语音", MINT, GREEN, false);
+        voiceBtn = compactChip(context, "语音", MINT, GREEN, false);
         voiceBtn.setContentDescription("打开连续语音输入");
         voiceBtn.setOnClickListener(v -> {
             hideIme();
@@ -294,6 +409,118 @@ final class OverlayPanelView extends LinearLayout {
         input.setText("");
         hideIme();
         actions.onSendTask(textValue);
+    }
+
+    boolean isVoiceDeckVisible() {
+        return voiceDeck.getVisibility() == VISIBLE;
+    }
+
+    void setVoiceDeckVisible(boolean visible) {
+        voiceDeck.setVisibility(visible ? VISIBLE : GONE);
+        if (!visible) {
+            voicePartialView.setVisibility(GONE);
+            autoSendBar.setVisibility(GONE);
+            voiceLevelBar.setProgress(0);
+            voiceBtn.setText("语音");
+            voiceBtn.setBackground(surface(getContext(), MINT, 12, false));
+            voiceBtn.setTextColor(GREEN);
+        }
+    }
+
+    void updateVoiceToggles(boolean continuous, boolean autoSend, boolean speakReply) {
+        this.voiceContinuousOn = continuous;
+        this.voiceAutoSendOn = autoSend;
+        this.voiceSpeakReplyOn = speakReply;
+        Context ctx = getContext();
+        continuousToggleBtn.setText("连续监听：" + (continuous ? "开" : "关"));
+        continuousToggleBtn.setBackground(surface(ctx, continuous ? MINT : WHITE, 12, !continuous));
+        continuousToggleBtn.setTextColor(continuous ? GREEN : MUTED);
+
+        autoSendToggleBtn.setText("停顿自动发：" + (autoSend ? "开" : "关"));
+        autoSendToggleBtn.setBackground(surface(ctx, autoSend ? MINT : WHITE, 12, !autoSend));
+        autoSendToggleBtn.setTextColor(autoSend ? GREEN : MUTED);
+
+        speakReplyToggleBtn.setText("播报回复：" + (speakReply ? "开" : "关"));
+        speakReplyToggleBtn.setBackground(surface(ctx, speakReply ? MINT : WHITE, 12, !speakReply));
+        speakReplyToggleBtn.setTextColor(speakReply ? GREEN : MUTED);
+    }
+
+    void updateVoiceState(VoiceSessionController.State state, String message) {
+        Context ctx = getContext();
+        if (message != null && !message.isEmpty()) {
+            voiceStatusView.setText(message);
+        }
+        if (state == VoiceSessionController.State.LISTENING) {
+            voiceBadge.setText("连续收音中");
+            voiceBadge.setTextColor(TEAL_LISTEN);
+            voiceListenToggleBtn.setText("暂停收音");
+            voiceListenToggleBtn.setBackground(surface(ctx, RED_BG, 12, false));
+            voiceListenToggleBtn.setTextColor(RED_TEXT);
+            voiceBtn.setText("收音中");
+            voiceBtn.setBackground(surface(ctx, TEAL_LISTEN, 12, false));
+            voiceBtn.setTextColor(WHITE);
+        } else if (state == VoiceSessionController.State.SPEAKING) {
+            voiceBadge.setText("播报回复中");
+            voiceBadge.setTextColor(GREEN);
+            voiceListenToggleBtn.setText("停止播报");
+            voiceListenToggleBtn.setBackground(surface(ctx, AMBER_BG, 12, false));
+            voiceListenToggleBtn.setTextColor(AMBER_TEXT);
+            voiceBtn.setText("播报中");
+            voiceBtn.setBackground(surface(ctx, GREEN, 12, false));
+            voiceBtn.setTextColor(WHITE);
+        } else {
+            voiceLevelBar.setProgress(0);
+            voicePartialView.setVisibility(GONE);
+            voiceBadge.setText(state == VoiceSessionController.State.PAUSED ? "已暂停" : "语音待命");
+            voiceBadge.setTextColor(state == VoiceSessionController.State.PAUSED ? AMBER_TEXT : MUTED);
+            voiceListenToggleBtn.setText(state == VoiceSessionController.State.PAUSED ? "继续说话" : "开始说话");
+            voiceListenToggleBtn.setBackground(surface(ctx, TEAL_LISTEN, 12, false));
+            voiceListenToggleBtn.setTextColor(WHITE);
+            voiceBtn.setText("语音");
+            voiceBtn.setBackground(surface(ctx, MINT, 12, false));
+            voiceBtn.setTextColor(GREEN);
+        }
+    }
+
+    void updateVoicePartial(String partial) {
+        if (partial == null || partial.trim().isEmpty()) {
+            voicePartialView.setVisibility(GONE);
+        } else {
+            voicePartialView.setText("实时识别：" + partial.trim());
+            voicePartialView.setVisibility(VISIBLE);
+        }
+    }
+
+    void updateVoiceLevel(float normalized) {
+        voiceLevelBar.setProgress(Math.max(0, Math.min(100, Math.round(normalized * 100f))));
+    }
+
+    void appendVoiceUtterance(String utterance) {
+        if (utterance == null) return;
+        String clean = utterance.trim();
+        if (clean.isEmpty()) return;
+        String existing = input.getText() == null ? "" : input.getText().toString().trim();
+        String merged = existing.isEmpty() ? clean : (existing + "\n" + clean);
+        input.setText(merged);
+        input.setSelection(merged.length());
+        voicePartialView.setVisibility(GONE);
+    }
+
+    String currentInputText() {
+        return input.getText() == null ? "" : input.getText().toString().trim();
+    }
+
+    void clearInputText() {
+        input.setText("");
+    }
+
+    void setAutoSendCountdown(int remainingSeconds) {
+        if (remainingSeconds <= 0) {
+            autoSendBar.setVisibility(GONE);
+        } else {
+            autoSendLabel.setText(remainingSeconds + " 秒后自动发送给电脑…");
+            autoSendBar.setVisibility(VISIBLE);
+        }
     }
 
     void updateState(String roleId, List<RelayStore.HostProfile> hosts, RelayStore.HostProfile host,

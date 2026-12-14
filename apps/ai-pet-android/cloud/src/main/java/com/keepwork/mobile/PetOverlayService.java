@@ -1,5 +1,6 @@
 package com.keepwork.mobile;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -8,6 +9,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
 import android.graphics.PixelFormat;
@@ -27,6 +29,7 @@ import android.widget.Button;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -139,6 +142,23 @@ public final class PetOverlayService extends Service {
     private WindowManager.LayoutParams panelParams;
     private View roleStripView;
     private View approvalPeekView;
+    private VoiceSessionController inlineVoice;
+    private int inlineAutoSendRemaining;
+    private String lastSpokenAssistantId = "";
+
+    private final Runnable inlineAutoSendTick = new Runnable() {
+        @Override public void run() {
+            if (ending || panelView == null || !panelView.isVoiceDeckVisible()) return;
+            if (inlineAutoSendRemaining <= 0) {
+                cancelInlineAutoSend(false);
+                dispatchInlineVoiceDraft();
+                return;
+            }
+            panelView.setAutoSendCountdown(inlineAutoSendRemaining);
+            inlineAutoSendRemaining--;
+            main.postDelayed(this, 1000L);
+        }
+    };
 
     private final Runnable hidePeekTask = this::removeApprovalPeek;
     private final Runnable clearDoneBadgeTask = () -> {
@@ -369,8 +389,13 @@ public final class PetOverlayService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_OPEN_VOICE.equals(action) && running) {
-            collapseToPet();
-            openVoiceSheet(this);
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                showExpandedPanel();
+                toggleInlineVoiceDeck(true);
+            } else {
+                collapseToPet();
+                openVoiceSheet(this);
+            }
             return START_NOT_STICKY;
         }
 
@@ -526,10 +551,49 @@ public final class PetOverlayService extends Service {
                 attachRemoteSession(summary);
             }
             @Override public void onRefreshHandshake() { performHandshake(); }
-            @Override public void onSendTask(String textValue) { submitTask(textValue, "text"); }
+            @Override public void onSendTask(String textValue) {
+                cancelInlineAutoSend(false);
+                String mode = (panelView != null && panelView.isVoiceDeckVisible()) ? "voice" : "text";
+                if (inlineVoice != null && inlineVoice.isListening()) {
+                    inlineVoice.stopByUser("任务已派发");
+                }
+                submitTask(textValue, mode);
+            }
             @Override public void onOpenVoice() {
-                collapseToPet();
-                openVoiceSheet(PetOverlayService.this);
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    toggleInlineVoiceDeck(false);
+                } else {
+                    Toast.makeText(PetOverlayService.this,
+                            "需要麦克风权限：正在请求授权（如未弹出请点「主界面」并在系统权限中允许麦克风）",
+                            Toast.LENGTH_LONG).show();
+                    collapseToPet();
+                    openVoiceSheet(PetOverlayService.this);
+                }
+            }
+            @Override public void onToggleInlineVoiceListen() {
+                toggleInlineVoiceListeningState();
+            }
+            @Override public void onCloseInlineVoice() {
+                closeInlineVoiceDeck();
+            }
+            @Override public void onCancelAutoSend() {
+                cancelInlineAutoSend(true);
+            }
+            @Override public void onSendNowFromAutoSend() {
+                cancelInlineAutoSend(false);
+                dispatchInlineVoiceDraft();
+            }
+            @Override public void onToggleVoiceContinuous(boolean enabled) {
+                relayStore.setVoiceContinuous(enabled);
+                if (inlineVoice != null) inlineVoice.setContinuousMode(enabled);
+            }
+            @Override public void onToggleVoiceAutoSend(boolean enabled) {
+                relayStore.setVoiceAutoSend(enabled);
+                if (!enabled) cancelInlineAutoSend(true);
+            }
+            @Override public void onToggleVoiceSpeakReply(boolean enabled) {
+                relayStore.setVoiceSpeakReply(enabled);
+                if (!enabled && inlineVoice != null) inlineVoice.stopSpeaking();
             }
             @Override public void onInterrupt() { interruptActiveSession(); }
             @Override public void onNewSession() { resetActiveSession(); }
@@ -581,6 +645,7 @@ public final class PetOverlayService extends Service {
     }
 
     private void collapseToPet() {
+        stopAndReleaseInlineVoice();
         removeRoleStrip();
         if (panelView != null) {
             panelView.hideIme();
@@ -593,6 +658,140 @@ public final class PetOverlayService extends Service {
             petView.setAnimVisible(true);
         }
         mode = Mode.COLLAPSED;
+    }
+
+    private void ensureInlineVoiceController() {
+        if (inlineVoice != null) return;
+        inlineVoice = new VoiceSessionController(this, new VoiceSessionController.Listener() {
+            @Override public void onStateChanged(VoiceSessionController.State state, String message) {
+                main.post(() -> {
+                    if (ending) return;
+                    applyVoiceState(
+                            state == VoiceSessionController.State.LISTENING,
+                            state == VoiceSessionController.State.SPEAKING);
+                    if (panelView != null) {
+                        panelView.updateVoiceState(state, message);
+                    }
+                });
+            }
+
+            @Override public void onPartialTranscript(String partial) {
+                main.post(() -> {
+                    if (!ending && panelView != null) panelView.updateVoicePartial(partial);
+                });
+            }
+
+            @Override public void onFinalUtterance(String utterance) {
+                main.post(() -> {
+                    if (ending || panelView == null) return;
+                    panelView.appendVoiceUtterance(utterance);
+                    if (relayStore.voiceAutoSend() && canDispatchInlineVoiceNow()) {
+                        startInlineAutoSendCountdown();
+                    }
+                });
+            }
+
+            @Override public void onLevelChanged(float normalizedLevel) {
+                main.post(() -> {
+                    if (!ending && panelView != null) panelView.updateVoiceLevel(normalizedLevel);
+                });
+            }
+        });
+        inlineVoice.setContinuousMode(relayStore.voiceContinuous());
+    }
+
+    private void toggleInlineVoiceDeck(boolean forceOpen) {
+        if (panelView == null) return;
+        if (!forceOpen && panelView.isVoiceDeckVisible()) {
+            closeInlineVoiceDeck();
+            return;
+        }
+        ensureInlineVoiceController();
+        panelView.updateVoiceToggles(
+                relayStore.voiceContinuous(),
+                relayStore.voiceAutoSend(),
+                relayStore.voiceSpeakReply());
+        panelView.setVoiceDeckVisible(true);
+        if (!inlineVoice.isSpeechServiceAvailable()) {
+            panelView.updateVoiceState(VoiceSessionController.State.UNAVAILABLE,
+                    "未检测到系统语音识别服务，请直接使用键盘语音输入或安装 Google 语音服务");
+            return;
+        }
+        if (!inlineVoice.isListening()) {
+            inlineVoice.startByUser();
+        }
+    }
+
+    private void toggleInlineVoiceListeningState() {
+        if (panelView == null) return;
+        ensureInlineVoiceController();
+        cancelInlineAutoSend(false);
+        if (inlineVoice.state() == VoiceSessionController.State.SPEAKING) {
+            inlineVoice.stopSpeaking();
+            panelView.updateVoiceState(VoiceSessionController.State.IDLE, "已停止播报");
+            return;
+        }
+        if (inlineVoice.isListening()) {
+            inlineVoice.stopByUser("已暂停收音，轻点「开始说话」继续");
+        } else {
+            inlineVoice.startByUser();
+        }
+    }
+
+    private void closeInlineVoiceDeck() {
+        stopAndReleaseInlineVoice();
+        if (panelView != null) {
+            panelView.setVoiceDeckVisible(false);
+        }
+    }
+
+    private void stopAndReleaseInlineVoice() {
+        cancelInlineAutoSend(false);
+        if (inlineVoice != null) {
+            inlineVoice.destroy();
+            inlineVoice = null;
+        }
+        if (voiceListening || voiceSpeaking) {
+            applyVoiceState(false, false);
+        }
+    }
+
+    private boolean canDispatchInlineVoiceNow() {
+        RelayStore.HostProfile host = relayStore.activeHost();
+        return host != null
+                && handshake != null
+                && handshake.daemonOnline
+                && isBackendReady(activeBackend)
+                && !activeWorkspaceId.isEmpty()
+                && !submitting
+                && (snapshot == null || !snapshot.isActive());
+    }
+
+    private void startInlineAutoSendCountdown() {
+        cancelInlineAutoSend(false);
+        if (inlineVoice != null) inlineVoice.setPausedForAutoSend(true);
+        inlineAutoSendRemaining = 3;
+        main.post(inlineAutoSendTick);
+    }
+
+    private void cancelInlineAutoSend(boolean resumeIfListening) {
+        main.removeCallbacks(inlineAutoSendTick);
+        inlineAutoSendRemaining = 0;
+        if (panelView != null) panelView.setAutoSendCountdown(0);
+        if (resumeIfListening && inlineVoice != null) {
+            inlineVoice.setPausedForAutoSend(false);
+        }
+    }
+
+    private void dispatchInlineVoiceDraft() {
+        if (panelView == null) return;
+        String payload = panelView.currentInputText();
+        if (payload.isEmpty()) return;
+        panelView.clearInputText();
+        if (inlineVoice != null && inlineVoice.isListening()) {
+            inlineVoice.stopByUser("语音任务已派发");
+        }
+        submitTask(payload, "voice");
     }
 
     private void showRoleStrip() {
@@ -1185,6 +1384,7 @@ public final class PetOverlayService extends Service {
                 petView.setWorkContext("success", dialogueHint, true);
                 main.postDelayed(returnToIdleTask, 5500L);
                 main.postDelayed(clearDoneBadgeTask, 6500L);
+                maybeSpeakInlineReply(next);
             } else {
                 petView.setBadge(OverlayPetView.BADGE_IDLE, 0);
                 petView.setWorkContext("", "", false);
@@ -1192,6 +1392,22 @@ public final class PetOverlayService extends Service {
         }
         refreshPanelUi();
         updateOngoingNotification();
+    }
+
+    private void maybeSpeakInlineReply(RelayClient.SessionSnapshot snap) {
+        if (inlineVoice == null || panelView == null || !panelView.isVoiceDeckVisible() || !relayStore.voiceSpeakReply()) {
+            return;
+        }
+        if (snap == null || snap.messages == null) return;
+        for (int i = snap.messages.size() - 1; i >= 0; i--) {
+            RelayClient.ChatMessage m = snap.messages.get(i);
+            if (m != null && "assistant".equals(m.role) && m.text != null && !m.text.trim().isEmpty()) {
+                if (m.id != null && !m.id.isEmpty() && m.id.equals(lastSpokenAssistantId)) return;
+                lastSpokenAssistantId = m.id == null ? "" : m.id;
+                inlineVoice.speakReply(m.text.trim());
+                return;
+            }
+        }
     }
 
     private static String extractContextHint(RelayClient.SessionSnapshot snap) {
@@ -1385,6 +1601,7 @@ public final class PetOverlayService extends Service {
         main.removeCallbacks(hidePeekTask);
         main.removeCallbacks(clearDoneBadgeTask);
         main.removeCallbacks(returnToIdleTask);
+        stopAndReleaseInlineVoice();
         closeStream();
         if (dragHelper != null) dragHelper.cancelPending();
         removeRoleStrip();

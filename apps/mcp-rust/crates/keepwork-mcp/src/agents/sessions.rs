@@ -1738,6 +1738,9 @@ fn workspace_prompt(text: &str, data: &Value) -> Result<String, String> {
         offset = matched.end();
     }
     output.push_str(&text[offset..]);
+    if roots.len() <= 1 {
+        return Ok(output);
+    }
     Ok(format!(
         "Workspace folders (primary first):\n{}\n\n{output}",
         roots
@@ -1766,6 +1769,13 @@ mod path_tests {
         let data = json!({"roots":[root],"rootNames":["work"]});
         let prompt = workspace_prompt("read [#ref //work/Notes.txt]", &data).unwrap();
         assert!(prompt.contains("Notes.txt"));
+        assert!(!prompt.starts_with("Workspace folders (primary first):"));
+        let plain = workspace_prompt("Hello Codex", &data).unwrap();
+        assert_eq!(plain, "Hello Codex");
+        let multi = json!({"roots":[root, outside.to_string_lossy()],"rootNames":["work","other"]});
+        let multi_prompt = workspace_prompt("Compare both", &multi).unwrap();
+        assert!(multi_prompt.starts_with("Workspace folders (primary first):\n1. "));
+        assert!(multi_prompt.ends_with("\n\nCompare both"));
         let escaped = format!("read [#ref {}]", outside.join("Notes.txt").display());
         assert!(workspace_prompt(&escaped, &data)
             .unwrap_err()
