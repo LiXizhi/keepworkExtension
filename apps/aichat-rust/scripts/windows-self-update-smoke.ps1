@@ -125,6 +125,7 @@ try {
   Remove-Item -LiteralPath $alternateExe, $fixtureMcpExe -Force
   Copy-Item -LiteralPath (Get-Command node).Source -Destination $application -Force
   $parent = Start-Owned $application '-e "setTimeout(() => {}, 15000)"'
+  $null = $parent.Handle
   $stamp = $parent.StartTime.ToUniversalTime().ToFileTimeUtc()
   Wait-Code (Start-Owned $helper "--wait-for-desktop $($parent.Id):$($stamp + 1) `"$application`"") 2
   if ($parent.HasExited -or $other.HasExited) { throw 'Identity rejection terminated a process' }
@@ -141,6 +142,8 @@ try {
   $updater = Start-Owned $Installer "/S /UPDATE /KEEPWORK_PARENT=$($parent.Id):$stamp /KEEPWORK_EXE=$($apps[0].Name) /D=$install"
   Wait-Code $updater 0
   Wait-Code $parent 0
+  # An observer can hold the exited parent open even after its image is gone.
+  Wait-Code (Start-Owned $helper "--wait-for-desktop $($parent.Id):$stamp `"$application`"") 0
   if ($other.HasExited) { throw 'Update stopped another installation' }
   if ((Get-FileHash -LiteralPath $application -Algorithm SHA256).Hash -ne $expectedHash) { throw 'Updater did not restore the new application bytes' }
   if ((Get-Content -LiteralPath $data -Raw) -ne 'must survive update') { throw 'Updater damaged user data' }
@@ -207,7 +210,7 @@ try {
   if ($other.HasExited) { throw 'Active-app uninstall stopped another installation' }
   $uninstalled = $true
   if (Test-Path -LiteralPath $protocolKey) { throw 'Uninstall retained its own URL protocol registration' }
-  Write-Output (@{ result='passed'; cases=@('silent-custom-install', 'quoted-protocol-command', 'manual-update-stops-both-native-names-and-mcp', 'parent-identity-rejection', 'no-force-desktop-check', 'parent-exit-before-replacement', 'silent-overwrite', 'custom-directory-preserved', 'user-data-preserved', 'external-install-untouched', 'manual-repair-clears-failure-receipt', 'real-nsis-relaunch', 'isolated-relaunch-profile', 'foreign-protocol-owner-preserved', 'uninstall-stops-both-native-names-and-mcp', 'own-protocol-registration-removed'); elapsedMs=$watch.ElapsedMilliseconds; relaunchTested=$true; applicationHealthTested=$false } | ConvertTo-Json -Compress)
+  Write-Output (@{ result='passed'; cases=@('silent-custom-install', 'quoted-protocol-command', 'manual-update-stops-both-native-names-and-mcp', 'parent-identity-rejection', 'no-force-desktop-check', 'parent-exit-before-replacement', 'exited-parent-with-retained-handle', 'silent-overwrite', 'custom-directory-preserved', 'user-data-preserved', 'external-install-untouched', 'manual-repair-clears-failure-receipt', 'real-nsis-relaunch', 'isolated-relaunch-profile', 'foreign-protocol-owner-preserved', 'uninstall-stops-both-native-names-and-mcp', 'own-protocol-registration-removed'); elapsedMs=$watch.ElapsedMilliseconds; relaunchTested=$true; applicationHealthTested=$false } | ConvertTo-Json -Compress)
 } finally {
   # Kill only processes created and retained by this fixture, never by name/PID lookup.
   foreach ($process in $owned) { if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() } }

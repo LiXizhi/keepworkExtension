@@ -139,12 +139,25 @@ mod desktop {
             };
         }
         let process = Handle(raw);
+        let changed_identity =
+            || format!("更新父进程身份已变化（进程号 {pid}），为避免结束其他程序，已中止更新");
+        if created(process.0)? != creation {
+            return Err(changed_identity());
+        }
+        let context = format!("无法检查更新父进程的退出状态（进程号 {pid}）");
+        // An exited parent can retain an open handle while its image path is gone.
+        if !running(process.0, &context)? {
+            return Ok(());
+        }
         let expected = dunce::canonicalize(executable)
             .map_err(|e| windows_error(&format!("无法核对更新程序路径（进程号 {pid}）"), e))?;
-        if created(process.0)? != creation || !same_path(&image(process.0)?, &expected) {
-            return Err(format!(
-                "更新父进程身份已变化（进程号 {pid}），为避免结束其他程序，已中止更新"
-            ));
+        let actual = match image(process.0) {
+            Ok(path) => path,
+            Err(_) if !running(process.0, &context)? => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !same_path(&actual, &expected) {
+            return Err(changed_identity());
         }
         // The same verified handle is retained through the wait, never re-opened
         // by PID and never used with PROCESS_TERMINATE.
