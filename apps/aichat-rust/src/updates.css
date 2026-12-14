@@ -58,8 +58,11 @@ dd {
 }
 progress {
   width: 100%;
+  height: 12px;
+  accent-color: #395cda;
   margin-top: 12px;
 }
+#check-status { min-height: 1.5em; margin-top: 12px; }
 .actions {
   display: flex;
   align-items: center;

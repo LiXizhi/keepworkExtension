@@ -348,3 +348,25 @@ fn automatic_install_skips_stale_or_failed_candidates_and_keeps_manual_retry_ava
         }
     }
 }
+
+#[test]
+fn installation_confirmation_and_cancellation_have_visible_activity() {
+    let fixture = fixture(true);
+    let mcp = mcp_snapshot(false);
+    let result = fixture
+        .manager
+        .install_desktop_with_confirmation(
+            || {
+                let snapshot = fixture.manager.snapshot(&mcp).desktop;
+                assert_eq!(snapshot.state, "installing");
+                assert!(!snapshot.can_apply);
+                false
+            },
+            |_| panic!("cancelled update must not launch"),
+        )
+        .unwrap();
+    assert_eq!(result, DesktopInstallOutcome::Cancelled);
+    let snapshot = fixture.manager.snapshot(&mcp).desktop;
+    assert_eq!(snapshot.state, "ready");
+    assert!(snapshot.can_apply);
+}

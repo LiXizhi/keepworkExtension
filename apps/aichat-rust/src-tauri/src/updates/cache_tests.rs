@@ -307,3 +307,107 @@ async fn manifest_checks_bust_cache_without_changing_channels_or_installer_urls(
         assert_eq!(offline.latest_version, "0.3.0");
     }
 }
+
+#[tokio::test]
+async fn desktop_download_reports_partial_progress_before_the_response_finishes() {
+    let scratch =
+        ScratchDirectory(std::env::temp_dir().join(format!("kp-progress-{}", Uuid::new_v4())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let payload = vec![b'x'; 8192];
+    let feed = serde_json::json!({"version":"0.3.0","fileName":"installer.dmg",
+        "url":format!("{base}/installer.dmg"),"size":payload.len(),"sha256":sha256_hex(&payload)})
+    .to_string();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        socket.read(&mut request).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}",
+                    feed.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read(&mut request).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.write_all(&payload[..4096]).await.unwrap();
+        wait.await.unwrap();
+        socket.write_all(&payload[4096..]).await.unwrap();
+    });
+    let manager = Arc::new(UpdateManager::new(
+        "0.2.0".into(),
+        scratch.0.join("meta.json"),
+        scratch.0.join("downloads"),
+        format!("{base}/feed"),
+        None,
+    ));
+    let task = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move { manager.check_desktop_update().await })
+    };
+    let observed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status = manager
+                .snapshot(&RuntimeStatusSnapshot::initial("mcp", 0))
+                .desktop;
+            if status.state == "downloading" && status.progress.is_some_and(|p| p > 0 && p < 100) {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let still_downloading = !task.is_finished();
+    release.send(()).unwrap();
+    assert!(task.await.unwrap());
+    server.await.unwrap();
+    assert!(still_downloading);
+    assert_eq!(
+        observed
+            .expect("partial download must be observable")
+            .progress,
+        Some(50)
+    );
+    let ready = manager
+        .snapshot(&RuntimeStatusSnapshot::initial("mcp", 0))
+        .desktop;
+    assert_eq!(ready.state, "ready");
+    assert_eq!(ready.progress, Some(100));
+}
+
+#[test]
+fn mcp_activity_remains_visible_and_cannot_be_applied_twice() {
+    for phase in [
+        "checking",
+        "downloading",
+        "verifying",
+        "unpacking",
+        "installing",
+        "restarting",
+    ] {
+        let mut runtime = RuntimeStatusSnapshot::initial("mcp", 0);
+        runtime.pending_version = "0.3.0".into();
+        runtime.latest_version = "0.3.0".into();
+        runtime.owner = "desktop".into();
+        runtime.update_state = phase.into();
+        let card = UpdateManager::build_mcp_component(&runtime);
+        assert_eq!(card.state, phase);
+        assert!(!card.can_apply, "{phase}");
+    }
+}

@@ -10,7 +10,11 @@ use futures_util::StreamExt;
 use std::fs;
 use std::time::Duration;
 
-async fn bounded_body(response: reqwest::Response, limit: u64) -> Result<Vec<u8>, String> {
+async fn bounded_body(
+    response: reqwest::Response,
+    limit: u64,
+    mut progress: impl FnMut(u64),
+) -> Result<Vec<u8>, String> {
     if response.content_length().is_some_and(|size| size > limit) {
         return Err("更新响应超出大小限制".into());
     }
@@ -23,6 +27,7 @@ async fn bounded_body(response: reqwest::Response, limit: u64) -> Result<Vec<u8>
             return Err("更新响应超出大小限制".into());
         }
         bytes.extend_from_slice(&chunk);
+        progress(bytes.len() as u64);
     }
     Ok(bytes)
 }
@@ -88,7 +93,7 @@ impl RuntimeSupervisor {
             ));
         }
         let remote: RuntimeUpdateManifest =
-            serde_json::from_slice(&bounded_body(response, 65_536).await?)
+            serde_json::from_slice(&bounded_body(response, 65_536, |_| {}).await?)
                 .map_err(|error| format!("更新清单格式错误：{error}"))?;
         validate_update_manifest(
             &remote,
@@ -188,7 +193,17 @@ impl RuntimeSupervisor {
                 response.status().as_u16()
             ));
         }
-        let bytes = bounded_body(response, remote.size).await?;
+        let bytes = bounded_body(response, remote.size, |received| {
+            if let Ok(mut status) = self.status.lock() {
+                status.update_progress =
+                    Some((received.saturating_mul(100) / remote.size).min(100) as u8);
+            }
+        })
+        .await?;
+        if let Ok(mut status) = self.status.lock() {
+            status.update_state = "verifying".into();
+            status.update_progress = None;
+        }
         if bytes.len() as u64 != remote.size {
             return Err("更新包大小与清单不一致".into());
         }
@@ -205,6 +220,9 @@ impl RuntimeSupervisor {
             .join(format!("staging-{}", uuid::Uuid::new_v4()));
         let archive = staging.with_extension("zip");
         fs::write(&archive, &bytes).map_err(|error| error.to_string())?;
+        if let Ok(mut status) = self.status.lock() {
+            status.update_state = "unpacking".into();
+        }
         let validated = extract_zip_archive(&archive, &staging)
             .and_then(|()| validate_staged_runtime(&staging, &remote));
         let _ = fs::remove_file(&archive);

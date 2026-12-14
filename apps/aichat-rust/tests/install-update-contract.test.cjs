@@ -40,7 +40,19 @@ test('the explicit MCP update entry retains its native confirmation and sender b
   const mcp = command('updates_window_apply_mcp');
   assert.match(mcp, /verify_updates_sender\(&window, &state\)\?/);
   assert.match(mcp, /blocking_show\(\)/);
-  assert.match(mcp, /if confirmed\s*\{\s*let _ = state\.mcp_supervisor\.apply_staged_update\(\)\.await\?/);
+  assert.match(mcp, /if confirmed\s*\{\s*publish_update_progress\(&app, &state, state\.mcp_supervisor\.apply_staged_update\(\)\)/);
+  assert.ok(mcp.indexOf('broadcast_update_status(&app, &state)') < mcp.indexOf('result?;'),
+    'a failed MCP application still publishes its final snapshot before returning the error');
+});
+
+test('update checks and MCP activation publish intermediate snapshots for the operation lifetime', () => {
+  const progress = source.slice(source.indexOf('async fn publish_update_progress'), source.indexOf('pub(super) async fn check_for_updates'));
+  assert.match(progress, /interval\(std::time::Duration::from_millis\(300\)\)/);
+  assert.match(progress, /tokio::select!\s*\{/);
+  assert.match(progress, /result = &mut operation => \{[\s\S]*?broadcast_update_status\(app, core\);\s*return result;/);
+  assert.match(progress, /interval\.tick\(\) => broadcast_update_status\(app, core\)/);
+  assert.doesNotMatch(progress, /spawn\(/, 'a finished operation leaves no detached progress publisher');
+  assert.match(command('check_for_updates'), /publish_update_progress\(app, core, operation\)\.await/);
 });
 
 

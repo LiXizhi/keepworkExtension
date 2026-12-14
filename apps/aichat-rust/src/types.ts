@@ -110,7 +110,7 @@ export interface RuntimeStatusSnapshot {
   commit: string;
   builtAt: string;
   error: string;
-  updateState: "idle" | "checking" | "downloading" | "staged" | "error";
+  updateState: "idle" | "checking" | "downloading" | "verifying" | "unpacking" | "installing" | "restarting" | "staged" | "error";
   updateProgress: number | null;
   updateError: string;
   latestVersion: string;
@@ -127,7 +127,7 @@ export interface UpdateComponentStatus {
   latestVersion: string;
   pendingVersion?: string;
   publishedAt: string;
-  state: "idle" | "checking" | "downloading" | "ready" | "up-to-date" | "error";
+  state: "idle" | "checking" | "downloading" | "verifying" | "unpacking" | "installing" | "restarting" | "ready" | "up-to-date" | "error";
   progress: number | null;
   canApply: boolean;
   stale: boolean;

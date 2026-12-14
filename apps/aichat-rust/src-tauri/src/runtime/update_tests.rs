@@ -920,7 +920,27 @@ async fn explicit_apply_can_activate_an_equal_version_repack_after_native_health
         "a".repeat(40),
         "startup must not implicitly apply a same-version repack"
     );
-    let applied = supervisor.apply_staged_update().await.unwrap();
+    let (applied, restarting) = tokio::join!(
+        supervisor.apply_staged_update(),
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snapshot = supervisor.snapshot();
+                if snapshot.update_state == "restarting" {
+                    let card = crate::updates::UpdateManager::build_mcp_component(&snapshot);
+                    assert_eq!(card.state, "restarting");
+                    assert!(!card.can_apply);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    );
+    let applied = applied.unwrap();
+    assert!(
+        restarting.is_ok(),
+        "the replacement must remain visibly restarting until native health verifies it"
+    );
+    assert_eq!(applied.update_state, "idle");
     assert_eq!(applied.state, "running", "{}", applied.error);
     assert_eq!(applied.version, "0.4.0");
     assert_eq!(applied.commit, "b".repeat(40), "{applied:?}");
@@ -1552,6 +1572,17 @@ async fn failed_activation_rolls_back_to_last_verified_runtime() {
         "rollback must prefer the last verified version"
     );
     assert!(status.update_error.contains("回退"));
+    assert_eq!(
+        status.update_state, "error",
+        "rollback is not update success"
+    );
+    let card = crate::updates::UpdateManager::build_mcp_component(&status);
+    assert_eq!(card.state, "error");
+    assert!(
+        card.error.contains("回退"),
+        "the update UI must explain rollback"
+    );
+    assert!(!card.can_apply);
     assert!(status.pending_version.is_empty());
     let record = RuntimeSupervisor::load_active_record(&root.join("store"));
     assert_eq!(record.current.as_deref(), Some("good"));
@@ -1560,10 +1591,10 @@ async fn failed_activation_rolls_back_to_last_verified_runtime() {
     let mut record = record;
     record.pending = Some("new".into());
     supervisor.save_active_record(&record).unwrap();
-    assert_eq!(
-        supervisor.apply_staged_update().await.unwrap().version,
-        "0.4.0"
-    );
+    let recovered = supervisor.apply_staged_update().await.unwrap();
+    assert_eq!(recovered.version, "0.4.0");
+    assert_eq!(recovered.update_state, "idle");
+    assert!(recovered.update_error.is_empty());
     supervisor.stop();
     assert_eq!(supervisor.ensure_started(true).await.version, "0.4.0");
     let record = RuntimeSupervisor::load_active_record(&root.join("store"));
@@ -1994,5 +2025,94 @@ async fn vacancy_probe_rejects_a_listener_and_waits_for_explicit_refusal_after_c
         .expect("a released loopback port must eventually report ConnectionRefused");
     assert!(supervisor.child.lock().unwrap().is_none());
     assert_eq!(supervisor.rust_start_failures.load(Ordering::Relaxed), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn mcp_download_reports_partial_progress_without_activating_the_runtime() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let root = root();
+    let mut feed = fixture_manifest("0.3.0");
+    write_bundle(&root.join("bundle"), &fixture_manifest("0.2.0"));
+    write_bundle(&root.join("remote"), &feed);
+    let zip = root.join("remote.zip");
+    create_zip_from_dir(&root.join("remote"), &zip).unwrap();
+    let payload = fs::read(zip).unwrap();
+    feed.size = payload.len() as u64;
+    feed.sha256 = sha256_hex(&payload);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    feed.url = format!("{base}/runtime.zip");
+    let body = serde_json::to_string(&feed).unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        socket.read(&mut request).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read(&mut request).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let half = payload.len() / 2;
+        socket.write_all(&payload[..half]).await.unwrap();
+        wait.await.unwrap();
+        socket.write_all(&payload[half..]).await.unwrap();
+    });
+    let supervisor = Arc::new(RuntimeSupervisor::new(RuntimeConfig {
+        id: "mcp".into(),
+        products: vec![RUST_MCP_PRODUCT.into()],
+        port: 0,
+        health_path: "/health".into(),
+        updates_enabled: true,
+        bundled_dir: root.join("bundle"),
+        store_dir: root.join("store"),
+        feed_url: format!("{base}/feed"),
+    }));
+    let task = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move { supervisor.check_for_update().await })
+    };
+    let observed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status = supervisor.snapshot();
+            if status.update_state == "downloading"
+                && status.update_progress.is_some_and(|p| p > 0 && p < 100)
+            {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    release.send(()).unwrap();
+    let (status, staged) = task.await.unwrap();
+    server.await.unwrap();
+    assert!(observed.is_ok(), "partial MCP download must be observable");
+    assert!(staged, "{}", status.update_error);
+    assert_eq!(status.update_state, "staged");
+    assert_eq!(status.update_progress, Some(100));
+    assert!(supervisor.child.lock().unwrap().is_none());
+    assert!(RuntimeSupervisor::load_active_record(&root.join("store"))
+        .current
+        .is_none());
     fs::remove_dir_all(root).unwrap();
 }

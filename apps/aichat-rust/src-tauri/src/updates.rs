@@ -4,6 +4,7 @@ use crate::runtime::{
     sha256_hex, RuntimeStatusSnapshot, RuntimeSupervisor,
 };
 use crate::update_network::describe_request_error;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -278,10 +279,12 @@ impl UpdateManager {
     pub fn build_mcp_component(mcp: &RuntimeStatusSnapshot) -> UpdateComponentStatus {
         let foreign_owner = !mcp.owner.is_empty() && mcp.owner != "desktop";
         let has_staged = !mcp.pending_version.is_empty();
-        let state = if mcp.update_state == "checking" {
-            "checking"
-        } else if mcp.update_state == "downloading" {
-            "downloading"
+        let active = matches!(
+            mcp.update_state.as_str(),
+            "checking" | "downloading" | "verifying" | "unpacking" | "installing" | "restarting"
+        );
+        let state = if active {
+            mcp.update_state.as_str()
         } else if has_staged {
             "ready"
         } else if !mcp.update_error.is_empty() {
@@ -354,7 +357,11 @@ impl UpdateManager {
             latest_version: ds.meta.latest_version.clone(),
             pending_version: None,
             published_at: ds.meta.published_at.clone(),
-            state: ds.state.clone(),
+            state: if self.desktop_install_busy.load(Ordering::Acquire) && ds.state == "ready" {
+                "installing".into()
+            } else {
+                ds.state.clone()
+            },
             progress: ds.progress,
             can_apply: can_apply_desktop,
             stale: ds.stale,
@@ -587,10 +594,33 @@ impl UpdateManager {
                 pkg_resp.status().as_u16()
             ));
         }
-        let pkg_bytes = pkg_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("读取桌面更新包数据失败：{}", describe_request_error(e)))?;
+        let expected_size = if size > 0 {
+            Some(size)
+        } else {
+            pkg_resp.content_length().filter(|size| *size > 0)
+        };
+        if let Ok(mut ds) = self.desktop_state.lock() {
+            ds.progress = expected_size.map(|_| 0);
+        }
+        let mut pkg_bytes = Vec::new();
+        let mut stream = pkg_resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|e| format!("读取桌面更新包数据失败：{}", describe_request_error(e)))?;
+            if size > 0 && pkg_bytes.len() as u64 + chunk.len() as u64 > size {
+                return Err("桌面更新包数据超过清单大小".into());
+            }
+            pkg_bytes.extend_from_slice(&chunk);
+            if let Ok(mut ds) = self.desktop_state.lock() {
+                ds.progress = expected_size.map(|total| {
+                    ((pkg_bytes.len() as u64).saturating_mul(100) / total).min(100) as u8
+                });
+            }
+        }
+        if let Ok(mut ds) = self.desktop_state.lock() {
+            ds.state = "verifying".into();
+            ds.progress = None;
+        }
 
         if size > 0 && pkg_bytes.len() as u64 != size {
             return Err(format!(

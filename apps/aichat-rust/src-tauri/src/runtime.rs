@@ -1005,42 +1005,75 @@ impl RuntimeSupervisor {
     }
 
     pub async fn apply_staged_update(&self) -> Result<RuntimeStatusSnapshot, String> {
+        let _update_operation = self.update_operation.lock().await;
         let _operation = self.lifecycle.lock().await;
-        let record = Self::load_active_record(&self.config.store_dir);
-        let pending = record.pending.as_ref().ok_or("当前没有待应用的 MCP 更新")?;
-        if record.failed.as_ref() == Some(pending) {
-            return Err("该更新此前启动失败，未停止当前服务".into());
-        }
-        // Validate before interrupting a healthy listener. A stale/missing
-        // candidate must never turn an update into an implicit downgrade.
-        let candidate = self.cached_runtime(pending)?;
-        if self
-            .newest_local_version()
-            .as_deref()
-            .is_some_and(|version| is_version_newer(version, &candidate.version))
-        {
-            return Err("待应用更新早于本机可用版本，未停止当前服务".into());
-        }
-        if let Some(live) = self.probe_health().await {
-            if live.runtime_engine.eq_ignore_ascii_case(&candidate.engine)
-                && is_version_newer(&live.runtime_version, &candidate.version)
+        let result: Result<(), String> = async {
+            let record = Self::load_active_record(&self.config.store_dir);
+            let pending = record.pending.as_ref().ok_or("当前没有待应用的 MCP 更新")?;
+            if record.failed.as_ref() == Some(pending) {
+                return Err("该更新此前启动失败，未停止当前服务".into());
+            }
+            // Validate before interrupting a healthy listener. A stale/missing
+            // candidate must never turn an update into an implicit downgrade.
+            let candidate = self.cached_runtime(pending)?;
+            if self
+                .newest_local_version()
+                .as_deref()
+                .is_some_and(|version| is_version_newer(version, &candidate.version))
             {
-                return Err("运行中的服务版本更新，未执行降级或停止服务".into());
+                return Err("待应用更新早于本机可用版本，未停止当前服务".into());
+            }
+            if let Some(live) = self.probe_health().await {
+                if live.runtime_engine.eq_ignore_ascii_case(&candidate.engine)
+                    && is_version_newer(&live.runtime_version, &candidate.version)
+                {
+                    return Err("运行中的服务版本更新，未执行降级或停止服务".into());
+                }
+            }
+            if let Ok(mut status) = self.status.lock() {
+                status.update_state = "installing".into();
+                status.update_progress = None;
+                status.update_error.clear();
+            }
+            self.stop_for_restart().await?;
+            if let Ok(mut status) = self.status.lock() {
+                status.update_state = "restarting".into();
+            }
+            self.clear_rust_start_retries();
+            let status = self
+                .ensure_started_with_policy(PendingPolicy::Explicit)
+                .await;
+            if status.state != "running" && status.state != "attached" {
+                return Err(if status.error.is_empty() {
+                    "本地服务启动失败".to_string()
+                } else {
+                    status.error
+                });
+            }
+            Ok(())
+        }
+        .await;
+        if let Ok(mut status) = self.status.lock() {
+            status.update_progress = None;
+            match &result {
+                Ok(()) => {
+                    // A healthy listener can be the rollback runtime. Keep
+                    // its activation failure visible rather than reporting a
+                    // successfully installed update just because it runs.
+                    status.update_state = if status.update_error.is_empty() {
+                        "idle"
+                    } else {
+                        "error"
+                    }
+                    .into();
+                }
+                Err(error) => {
+                    status.update_state = "error".into();
+                    status.update_error = error.clone();
+                }
             }
         }
-        self.stop_for_restart().await?;
-        self.clear_rust_start_retries();
-        let status = self
-            .ensure_started_with_policy(PendingPolicy::Explicit)
-            .await;
-        if status.state != "running" && status.state != "attached" {
-            return Err(if status.error.is_empty() {
-                "本地服务启动失败".to_string()
-            } else {
-                status.error
-            });
-        }
-        Ok(status)
+        result.map(|()| self.snapshot())
     }
 
     pub fn to_json(&self) -> Value {

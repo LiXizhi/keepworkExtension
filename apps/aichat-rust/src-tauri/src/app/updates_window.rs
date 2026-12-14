@@ -17,49 +17,65 @@ pub(super) fn broadcast_update_status(app: &AppHandle, core: &AppCore) {
     let _ = app.emit("aichat-desktop:update-status", &snap);
 }
 
+async fn publish_update_progress<T>(
+    app: &AppHandle,
+    core: &AppCore,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(300));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            result = &mut operation => {
+                // Includes failed operations: their final state must reach the window.
+                broadcast_update_status(app, core);
+                return result;
+            }
+            _ = interval.tick() => broadcast_update_status(app, core),
+        }
+    }
+}
+
 pub(super) async fn check_for_updates(
     app: &AppHandle,
     core: &Arc<AppCore>,
 ) -> (UpdatesSnapshot, bool) {
-    let result = core
-        .updates
-        .check_all(&core.mcp_supervisor, || async {
-            broadcast_update_status(app, core);
-            if cfg!(debug_assertions) || !cfg!(any(target_os = "macos", windows)) {
-                return;
-            }
-            let app = app.clone();
-            let core = Arc::clone(core);
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                let is_quitting = || core.quitting.load(Ordering::Relaxed);
-                match core.updates.install_automatically(is_quitting) {
-                    Ok(DesktopInstallOutcome::Launched) if !is_quitting() => {
-                        let _ = app
-                            .notification()
-                            .builder()
-                            .title("Keepwork 桌面应用正在更新")
-                            .body("安装完成后，应用将自动重新打开。")
-                            .show();
-                        quit_desktop(&app, &core);
-                    }
-                    Err(error) => {
-                        eprintln!("自动更新未启动：{error}");
-                        let _ = app
-                            .notification()
-                            .builder()
-                            .title("Keepwork 桌面应用更新未完成")
-                            .body("打开「检查更新」可查看原因并重试。")
-                            .show();
-                    }
-                    Ok(_) => {}
+    let operation = core.updates.check_all(&core.mcp_supervisor, || async {
+        broadcast_update_status(app, core);
+        if cfg!(debug_assertions) || !cfg!(any(target_os = "macos", windows)) {
+            return;
+        }
+        let app = app.clone();
+        let core = Arc::clone(core);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let is_quitting = || core.quitting.load(Ordering::Relaxed);
+            match core.updates.install_automatically(is_quitting) {
+                Ok(DesktopInstallOutcome::Launched) if !is_quitting() => {
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title("Keepwork 桌面应用正在更新")
+                        .body("安装完成后，应用将自动重新打开。")
+                        .show();
+                    quit_desktop(&app, &core);
                 }
-                broadcast_update_status(&app, &core);
-            })
-            .await;
+                Err(error) => {
+                    eprintln!("自动更新未启动：{error}");
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title("Keepwork 桌面应用更新未完成")
+                        .body("打开「检查更新」可查看原因并重试。")
+                        .show();
+                }
+                Ok(_) => {}
+            }
+            broadcast_update_status(&app, &core);
         })
         .await;
-    broadcast_update_status(app, core);
-    result
+    });
+    publish_update_progress(app, core, operation).await
 }
 
 pub fn open_updates_window(app: &AppHandle, core: &Arc<AppCore>) {
@@ -179,11 +195,16 @@ pub(super) async fn updates_window_apply_mcp(
             "稍后".to_string(),
         ))
         .blocking_show();
-    if confirmed {
-        let _ = state.mcp_supervisor.apply_staged_update().await?;
-    }
+    let result = if confirmed {
+        publish_update_progress(&app, &state, state.mcp_supervisor.apply_staged_update())
+            .await
+            .map(|_| ())
+    } else {
+        Ok(())
+    };
     let snap = state.updates.snapshot(&state.mcp_supervisor.snapshot());
     broadcast_update_status(&app, &state);
+    result?;
     Ok(snap)
 }
 
