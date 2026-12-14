@@ -553,6 +553,149 @@ fn persona(method: &str, path: &str, body: Option<&str>) -> Request<Body> {
 }
 
 #[tokio::test]
+async fn dingtalk_preview_negotiates_read_only_identity_without_borrowing_another_scope() {
+    let home = std::env::temp_dir().join(format!("kp-ding-preview-{}", uuid::Uuid::new_v4()));
+    let state = Arc::new(AppState::new_at(
+        8099,
+        home.clone(),
+        false,
+        "fixture-token".into(),
+        Identity::from_env(Some("standalone".into()), None),
+        home.join("personas-v1"),
+    ));
+    let route = "/agents/personas/default-persona/dingtalk-preview";
+    let (status, _, _) = send(
+        &state,
+        persona(
+            "POST",
+            "/agents/personas",
+            Some(r#"{"id":"default-persona","name":"小禾","prompt":"你是客服。","root":""}"#),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(
+        &state,
+        persona(
+            "GET",
+            "/agents/personas/default-persona/messaging-options",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let options: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(options["dingtalkAutoReplyPreviewVersion"], 1);
+    let (status, _, body) = send(&state, persona("POST",route, Some(
+        r#"{"binding":"","mode":"rules","name":"草稿名","prompt":"对外称呼：小满。禁止联网。","root":"private","knowledge":["secrets"],"knowledgeMode":"exclude"}"#,
+    ))).await;
+    assert_eq!(status, StatusCode::OK);
+    let rules: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rules["publicName"], "小满");
+    assert_eq!(rules["tools"], serde_json::json!(["datetime"]));
+    for (request, name) in [
+        (
+            r#"{"action":"preview-auto-reply","binding":"","name":"草稿名","question":"你叫什么？"}"#,
+            "草稿名",
+        ),
+        (r#"{"question":"你叫什么名字？"}"#, "小禾"),
+    ] {
+        let (status, _, body) = send(&state, persona("POST", route, Some(request))).await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["status"], "draft");
+        assert_eq!(
+            reply["text"],
+            format!("【AI 代答】我叫{name}，是这个钉钉账号主人的 AI 分身。")
+        );
+    }
+    let (status, _, _) = send(
+        &state,
+        persona(
+            "POST",
+            route,
+            Some(r#"{"binding":"not-owned","question":"你叫什么？"}"#),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, _, body) = send(
+        &state,
+        persona("GET", "/agents/personas/default-persona", None),
+    )
+    .await;
+    let detail: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(detail["name"], "小禾");
+    assert_eq!(detail["messages"], serde_json::json!([]));
+    assert_eq!(detail["channels"], serde_json::json!([]));
+
+    let brain = home.join("brain");
+    for (folder, title) in [
+        ("public", "活动模型是一种可以在电影方块中表演的演员。"),
+        ("private", "活动模型是内部保密甲。"),
+    ] {
+        std::fs::create_dir_all(brain.join(folder)).unwrap();
+        std::fs::write(brain.join(folder).join("guide.md"), title).unwrap();
+    }
+    let profile = serde_json::json!({"id":"default-persona","name":"小禾","prompt":"你是客服。","root":brain}).to_string();
+    for owner in ["a", "b"] {
+        let mut request = persona("POST", "/agents/personas", Some(&profile));
+        request
+            .headers_mut()
+            .insert("x-agent-owner", owner.repeat(32).parse().unwrap());
+        let (status, _, _) = send(&state, request).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let setup = serde_json::json!({
+        "channel":"dingtalk","root":brain,"profile":"one:user",
+        "config":{"version":1,"groups":[],"knowledge":["public"],"keywords":[]},
+        "prompt":"禁止联网。请根据公开资料回答。"
+    })
+    .to_string();
+    let (status, _, body) = send(&state, persona("POST", "/messaging/config", Some(&setup))).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let row: Value = serde_json::from_slice(&body).unwrap();
+    let binding = &row["id"];
+    let bind = serde_json::json!({"binding":binding}).to_string();
+    let (status, _, _) = send(
+        &state,
+        persona("POST", "/agents/personas/default-persona/bind", Some(&bind)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let before = state.messaging.list_views();
+    let request = serde_json::json!({
+        "binding":binding,"question":"什么是活动模型？","knowledge":["private"],"knowledgeMode":"exclude","root":home
+    }).to_string();
+    let mut wrong_owner = persona("POST", route, Some(&request));
+    wrong_owner
+        .headers_mut()
+        .insert("x-agent-owner", "b".repeat(32).parse().unwrap());
+    let (status, _, _) = send(&state, wrong_owner).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, body) = send(&state, persona("POST", route, Some(&request))).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["tools"], serde_json::json!(["knowledge"]));
+    assert!(
+        response["text"].as_str().unwrap().contains("电影方块"),
+        "{response}"
+    );
+    assert!(!response.to_string().contains("内部保密甲"));
+    let rules = serde_json::json!({"binding":binding,"mode":"rules"}).to_string();
+    let (_, _, body) = send(&state, persona("POST", route, Some(&rules))).await;
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        response["tools"],
+        serde_json::json!(["knowledge", "datetime"])
+    );
+    assert!(response["rules"].to_string().contains("根据公开资料"));
+    assert_eq!(state.messaging.list_views(), before);
+    drop(state);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
 async fn personas_round_trip_without_a_login() {
     let state = test_state(false);
     let (status, _, _) = send(&state, get("/agents/personas")).await;

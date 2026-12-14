@@ -29,11 +29,20 @@ function Invoke-FixtureClick {
     $script:attempts++
     if ($caseName -eq 'win32-blocked') { return -1 }
     $script:clicks++
-    if ($caseName -eq 'unknown-after-down') { return 0 }
+    if ($caseName -in 'unknown-after-down','quote-unknown') { return 0 }
+    $body=$script:draft
     $script:draft=''
-    if ($caseName -eq 'no-new-message') { return 1 }
+    $script:preview=$null
+    if ($caseName -in 'no-new-message','quote-no-receipt') { return 1 }
     $id=if ($caseName -eq 'recycled-id') { 7 } else { 7+$script:clicks }
-    $script:messages+=New-Message $id $packet.text
+    if ($caseName -eq 'quote-summary') { $body+=[char]10+'Alice: @me question' }
+    if ($caseName -eq 'quote-bad-receipt') { $body+=[char]10+'Bob: @me question' }
+    if ($caseName -eq 'quote-native-receipt') { $body+=[char]10+'引用 Alice 的消息 : @me question' }
+    if ($caseName -eq 'quote-followup') { $body+=[char]10+'引用 Alice 的消息 : 你真棒啊' }
+    if ($caseName -eq 'quote-followup-trim') { $body+=[char]10+'引用 Alice 的消息 : 它是什么' }
+    if ($caseName -eq 'quote-followup-bad-author') { $body+=[char]10+'引用 Bob 的消息 : 你真棒啊' }
+    if ($caseName -eq 'quote-followup-bad-text') { $body+=[char]10+'引用 Alice 的消息 : 你真棒啊！' }
+    $script:messages+=New-Message $id $body
     return 1
 }
 function Resolve-Grant($grant) { return [IntPtr]3 }
@@ -62,7 +71,29 @@ function Get-SendView($grant,$recipient) {
 function Find-SendElement($root,$property,$value,$processId) { return $header }
 function Property-Is($property,$value) { return $null }
 function Get-SendEditorText($editor) { return $script:draft }
-function Set-SendEditorText($editor,$text) { $script:writes++; $script:draft=$text }
+function Set-SendEditorText($editor,$text) {
+    $script:writes++; $script:draft=$text
+    if ($caseName -eq 'quote-lost') { $script:preview=$null }
+    if ($caseName -eq 'quote-insert') { $script:messages+=New-Message 15 $packet.quote.question }
+    if ($caseName -eq 'quote-switch') { $header.Current.Name='Other contact' }
+    if ($caseName -eq 'quote-followup-changed') { $script:messages[-1].Current.Name=$script:messages[0].Current.Name }
+}
+function Get-QuotePreview($view) { return $script:preview }
+function Open-QuoteMenu($grant,$view,$quote) {
+    [void](Get-QuoteTarget $view $quote)
+    return $true
+}
+function Select-QuoteItem($grant,$menu) {
+    if ($caseName -in 'quote-unsupported','quote-followup-fallback') { return $false }
+    if ($caseName -eq 'quote-noop') { return $true }
+    $script:preview=@{id='preview1';label='Alice: @me question'}
+    if ($caseName -like 'quote-followup*') { $script:preview.label='Alice: 你真棒啊' }
+    if ($caseName -like 'quote-followup-trim*') { $script:preview.label='Alice: 它是什么' }
+    if ($caseName -eq 'quote-followup-old-preview') { $script:preview.label='Me: 【分身代答】Live Model（活动模型）' }
+    if ($caseName -eq 'quote-wrong-sender') { $script:preview.label='Bob: @me question' }
+    if ($caseName -eq 'quote-recalled') { $script:messages[-1].Current.Name='recalled' }
+    return $true
+}
 function Start-Sleep($Milliseconds) { [FixtureUia]::now=[FixtureUia]::now.AddSeconds(4) }
 
 # NATIVE_TEST_FUNCTIONS
@@ -76,7 +107,11 @@ $legacy=[pscustomobject]@{}
 $legacy | Add-Member ScriptMethod Invoke { $script:invokes++ } # Qt advertises this operation but does nothing.
 $results=foreach ($caseName in 'button','same-draft','wrong-draft','overlay','nested-action','wrong-title',
         'replaced-button','win32-blocked','unknown-after-down','no-new-message','recycled-id',
-        'explicit-confirm','invalid-mode','forged-packet','session-double','session-overlay','alias','ambiguous','tray-delay','search-contact') {
+        'explicit-confirm','invalid-mode','forged-packet','session-double','session-overlay','alias','ambiguous','tray-delay','search-contact',
+        'quote-ok','quote-summary','quote-space','quote-unsupported','quote-noop','quote-same-text','quote-recalled','quote-switch',
+        'quote-native-receipt','quote-followup','quote-followup-trim','quote-followup-trim-inner','quote-followup-changed','quote-followup-old-preview',
+        'quote-followup-bad-author','quote-followup-bad-text','quote-followup-fallback',
+        'quote-wrong-sender','quote-insert','quote-lost','quote-existing','quote-draft','quote-unknown','quote-no-receipt','quote-bad-receipt') {
     $script:lookups=0
     $script:clicks=0; $script:attempts=0; $script:writes=0; $script:invokes=0; $script:confirmations=0; $script:reads=0
     $script:draft=switch ($caseName) { 'same-draft' {$packet.text} 'wrong-draft' {$packet.text+' '} default {''} }
@@ -100,6 +135,28 @@ $results=foreach ($caseName in 'button','same-draft','wrong-draft','overlay','ne
     $otherButton=New-Element 'other' $type::Button $null
     $list=New-Element 'list' $type::List $null
     $list | Add-Member ScriptMethod FindAll { param($scope,$condition); return $script:messages }
+    if ($caseName -like 'quote-*') {
+        $packet.window.sendMode='session'; $packet.window.chatReadVersion=1
+        $packet.stayInChat=$true; $packet.background=$true
+        $packet.text='@Alice [avatar] answer'
+        $packet.quote=@{sender='Alice';question='@me question';body='[avatar] answer';bubbleId=@(7);transcriptId=@(4,5)}
+        if ($caseName -eq 'quote-space') { $packet.quote.question='@me'+[char]0x2005+'question' }
+        $list | Add-Member ScriptMethod GetRuntimeId { @(4,5) }
+        $script:messages=@((New-Message 6 $packet.quote.question),(New-Message 7 $packet.quote.question))
+        if ($caseName -like 'quote-followup*') {
+            $packet.quote.question='你真棒啊'
+            $packet.quote.rawBubbleText="你真棒啊`n引用 Me 的消息 : 【分身代答】Live Model（活动模型）"
+            if ($caseName -like 'quote-followup-trim*') {
+                $packet.quote.question=if ($caseName -eq 'quote-followup-trim') { ' 它是什么 ' } else { ' 它是 什么 ' }
+                $packet.quote.rawBubbleText=$packet.quote.question+[char]10+'引用 Me 的消息 : 活动模型'
+            }
+            $script:messages=@((New-Message 6 "你真棒啊`n引用 Me 的消息 : 机关"),(New-Message 7 $packet.quote.rawBubbleText))
+        }
+        $script:preview=$null
+        if ($caseName -eq 'quote-same-text') { $script:messages[-1]=New-Message 9 $packet.quote.question }
+        if ($caseName -eq 'quote-existing') { $script:preview=@{id='mine';label='Alice: @me question'} }
+        if ($caseName -eq 'quote-draft') { $script:draft='user text' }
+    }
     [FixtureUia]::hit=switch ($caseName) {
         'same-draft' { New-Element 'label' $type::Text $sendButton }
         'overlay' { New-Element 'overlay' $type::Pane $null }
@@ -112,7 +169,7 @@ $results=foreach ($caseName in 'button','same-draft','wrong-draft','overlay','ne
         $result=Send-WindowMessage $packet
         if ($caseName -eq 'session-double' -and $result.verified) { $result=Send-WindowMessage $packet }
     } catch { $result=$null; $failure=$_.Exception.Message }
-    @{name=$caseName;verified=$result.verified -eq $true;error=$failure;recipient=$result.recipient;text=$result.text;
+    @{name=$caseName;verified=$result.verified -eq $true;error=$failure;recipient=$result.recipient;text=$result.text;quoted=$result.quotedBubbleId;
       writes=$script:writes;attempts=$script:attempts;clicks=$script:clicks;invokes=$script:invokes;
       confirmations=$script:confirmations;draft=$script:draft;messages=$script:messages.Count}
 }

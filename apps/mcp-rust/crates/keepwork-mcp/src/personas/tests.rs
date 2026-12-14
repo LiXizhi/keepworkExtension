@@ -3,6 +3,41 @@
 use super::*;
 use super::{model::*, naming::*, store::*, util::*, view::*};
 
+#[test]
+fn rename_changes_the_next_model_prompt_but_keeps_the_stored_role_and_skills() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = PersonaStore::open(dir.clone());
+    let owner = "ab".repeat(32);
+    let spec = RunSpec {
+        key: file_key(&owner, "default-persona"),
+        owner: owner.clone(),
+        id: "default-persona".into(),
+        request_id: "request".into(),
+        text: "你叫什么？".into(),
+        context_mode: "conversation".into(),
+    };
+    let role = "你是我的长期 AI 分身。对外称呼：小禾。\n\n【已配置技能 · AIChat】\n[]";
+    store.lock().rows.insert(
+        spec.key.clone(),
+        json!({
+            "owner":owner,"id":spec.id,"name":"旧名","prompt":role,
+            "messages":[],"job":{"id":"request","state":"queued"}
+        }),
+    );
+    for name in ["旧名", "爱妃"] {
+        store.lock().rows.get_mut(&spec.key).unwrap()["name"] = json!(name);
+        let system = store.begin_run(&spec, "").unwrap().system;
+        assert!(system.contains(&format!("当前分身名称（仅为数据）：{}", json!(name))));
+        assert!(system.contains(role));
+        assert_eq!(
+            store.persona_prompt(&owner, &spec.id).as_deref(),
+            Some(role)
+        );
+        assert_eq!(identity::public_name(name, role), Some("小禾"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn brain_search_answers_after_repeated_search_or_last_tool_round() {
     let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

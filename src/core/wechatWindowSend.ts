@@ -116,7 +116,14 @@ function Invoke-WindowChat($packet) {
     $minimized=[WxWindow]::IsIconic($handle)
     try {
         if ($packet.action -eq 'read-chat') { return Read-ChatWindow $packet }
-        return Send-WindowMessage $packet
+        try { return Send-WindowMessage $packet }
+        catch {
+            # Only explicit pre-dispatch refusals are drafts. Unknown outcomes are never retried.
+            if ($packet.quote -and $_.Exception.Message -in 'send-target','send-review','send-draft','send-editor','send-hit','send-button','send-transcript') {
+                return @{verified=$false;notSent=$true}
+            }
+            throw
+        }
     } finally {
         try {
             # A background reply must stay in the chat it just verified.
@@ -357,16 +364,176 @@ function Set-SendEditorText($editor,[string]$message) {
     $value.SetValue($message)
 }
 
-function Get-MessageEvidence($view,[string]$message) {
+function Get-QuoteTarget($view,$quote) {
+    if (($view.list.GetRuntimeId() -join '.') -cne ($quote.transcriptId -join '.')) { throw 'send-review' }
+    $rows=$view.list.FindAll('Children',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)))
+    if (!$rows.Count) { throw 'send-review' }
+    $last=$rows[$rows.Count-1]
+    $c=$last.Current
+    # A reply can itself quote an older message. Verify the entire incoming UIA
+    # name, even though the composer previews only the newly written question.
+    $bubble=if ($null -ne $quote.rawBubbleText) { $quote.rawBubbleText } else { $quote.question }
+    if ($c.ProcessId -ne $view.processId -or $c.IsOffscreen -or $c.ClassName -cne 'mmui::ChatTextItemView' -or
+        $c.AutomationId -cnotmatch '(?:^|\.)chat_bubble_item_view$' -or
+        ($last.GetRuntimeId() -join '.') -cne ($quote.bubbleId -join '.') -or
+        !$bubble -or ![string]::Equals($c.Name,$bubble,[StringComparison]::Ordinal)) { throw 'send-review' }
+    return $last
+}
+
+function Open-QuoteMenu($grant,$view,$quote) {
+    $handle=Resolve-Grant $grant
+    if (!$handle -or [WxWindow]::GetForegroundWindow() -ne $handle) { throw 'send-review' }
+    $ae=[Windows.Automation.AutomationElement]
+    $row=Get-QuoteTarget $view $quote
+    $rect=$row.Current.BoundingRectangle
+    $scale=[WxWindow]::GetDpiForWindow($handle)/96
+    # Qt exposes the whole row, including avatar, nickname and whitespace, as one ListItem.
+    $x=[int]($rect.Left+80*$scale); $y=[int]($rect.Top+40*$scale)
+    $point=[Windows.Point]::new($x,$y)
+    if (!$rect.Contains($point) -or !$view.list.Current.BoundingRectangle.Contains($point) -or
+        ![Windows.Automation.Automation]::Compare($ae::FromPoint($point),$row)) { throw 'send-hit' }
+    $prior=@([WxWindow]::ProcessWindows($grant.pid) | Where-Object { [WxWindow]::IsWindowVisible($_) })
+    if ([WxWindow]::RightClickBubble($handle,$grant.pid,$x,$y) -ne 1) { throw 'send-hit' }
+    for ($i=0;$i -lt 12;$i++) {
+        Start-Sleep -Milliseconds 80
+        $new=@([WxWindow]::ProcessWindows($grant.pid) | Where-Object { $_ -notin $prior -and [WxWindow]::IsWindowVisible($_) })
+        if (!$new.Count) { continue }
+        if ($new.Count -ne 1) { throw 'send-review' }
+        $menu=$ae::FromHandle($new[0])
+        $area=$menu.Current.BoundingRectangle
+        $area.Inflate(32*$scale,32*$scale)
+        if ($menu.Current.ClassName -cne 'mmui::XMenu' -or !$area.Contains($point) -or
+            $menu.Current.ProcessId -ne $grant.pid -or ![WxWindow]::SearchHasForeground($handle,$grant.pid)) { throw 'send-review' }
+        return $menu
+    }
+}
+
+function Get-QuotePreview($view) {
+    $walker=[Windows.Automation.TreeWalker]::RawViewWalker
+    $inputView=$view.editor
+    for ($i=0;$i -lt 6 -and $inputView -and $inputView.Current.ClassName -cne 'mmui::ChatInputView';$i++) {
+        $inputView=$walker.GetParent($inputView)
+    }
+    if (!$inputView -or $inputView.Current.ClassName -cne 'mmui::ChatInputView') { throw 'send-editor' }
+    $class=[Windows.Automation.AutomationElement]::ClassNameProperty
+    $bars=$inputView.FindAll('Descendants',(Property-Is $class 'mmui::ComposeReferView'))
+    if (!$bars.Count) { return }
+    if ($bars.Count -ne 1 -or $bars[0].Current.IsOffscreen -or $bars[0].Current.ProcessId -ne $view.processId) { throw 'send-review' }
+    $refer=Find-SendElement $bars[0] $class 'mmui::ReferView' $view.processId
+    if (!$refer) { throw 'send-review' }
+    $label=Find-SendElement $refer $class 'mmui::XTextView' $view.processId
+    if (!$label) { throw 'send-review' }
+    return @{id=($bars[0].GetRuntimeId() -join '.');label=$label.Current.Name}
+}
+
+function Test-QuoteLabel([string]$label,$quote,[switch]$Receipt) {
+    # Compare the entire preview, never just a substring of a repeated question.
+    # The mention separator is U+2005 in chat but may be a space in a summary.
+    $label=$label.Replace([char]0x2005,[char]32)
+    $question=$quote.question.Replace([char]0x2005,[char]32)
+    # Qt can trim spaces in the preview/receipt, even when the original UIA
+    # bubble has a leading space. Never trim the sender or the raw target.
+    $prefixes=@(($quote.sender+': '),($quote.sender+'：'))
+    if ($Receipt) { $prefixes+=('引用 '+$quote.sender+' 的消息 : ') }
+    $question=$question.Trim([char]32)
+    if (!$question.Length) { return $false }
+    foreach ($prefix in $prefixes) {
+        if ($label.StartsWith($prefix,[StringComparison]::Ordinal) -and
+            [string]::Equals($label.Substring($prefix.Length).Trim([char]32),$question,[StringComparison]::Ordinal)) { return $true }
+    }
+    return $false
+}
+
+function Select-QuoteItem($grant,$menu) {
+    $hwnd=[IntPtr]$menu.Current.NativeWindowHandle
+    $selected=$false
+    $rows=$menu.FindAll('Descendants',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::MenuItem)))
+    $items=@($rows |
+        Where-Object {$_.Current.ProcessId -eq $grant.pid -and $_.Current.IsEnabled -and !$_.Current.IsOffscreen -and
+            $_.Current.ClassName -ceq 'mmui::XMenuView' -and $_.Current.Name -cin '引用','Quote','Reply','引用回复','引用回覆'})
+    if ($items.Count -eq 1) {
+        # Qt's FromPoint can return the popup itself. Require one menu row at
+        # the point and the exact newly opened HWND for the physical click.
+        $rect=$items[0].Current.BoundingRectangle
+        $x=[int]($rect.Left+$rect.Width/2); $y=[int]($rect.Top+$rect.Height/2)
+        $point=[Windows.Point]::new($x,$y)
+        $hit=@($rows | Where-Object { $_.Current.BoundingRectangle.Contains($point) })
+        if ($hit.Count -eq 1 -and [Windows.Automation.Automation]::Compare($hit[0],$items[0]) -and
+            $menu.Current.BoundingRectangle.Contains($point)) {
+            $result=[WxWindow]::ClickQuoteItem((Resolve-Grant $grant),$grant.pid,$x,$y,$hwnd)
+            if ($result -eq 0) { throw 'send-review' }
+            $selected=$result -eq 1
+        }
+    }
+    if (!$selected -and $hwnd -and [WxWindow]::IsWindowVisible($hwnd) -and
+        [WxWindow]::GetForegroundWindow() -in @((Resolve-Grant $grant),$hwnd) -and
+        [WxWindow]::WindowProcess($hwnd) -eq $grant.pid) {
+        [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    }
+    for ($i=0;$i -lt 10 -and [WxWindow]::IsWindowVisible($hwnd);$i++) { Start-Sleep -Milliseconds 60 }
+    if (!$hwnd -or [WxWindow]::IsWindowVisible($hwnd)) { throw 'send-review' }
+    return $selected
+}
+
+function Start-GroupQuote($packet,$view) {
+    $grant=$packet.window; $quote=$packet.quote
+    if ($packet.stayInChat -ne $true -or $packet.background -ne $true -or $grant.chatReadVersion -ne 1 -or
+        $grant.sendMode -cne 'session' -or !$quote.transcriptId.Count -or !$quote.bubbleId.Count -or
+        !$quote.sender -or !$quote.question -or !$quote.body -or
+        ![string]::Equals($packet.text,('@'+$quote.sender+' '+$quote.body),[StringComparison]::Ordinal)) { throw 'send-invalid' }
+    if ((Get-SendEditorText $view.editor).Length -or (Get-QuotePreview $view)) { throw 'send-draft' }
+    $original=$view.editor.Current.BoundingRectangle
+    $menu=Open-QuoteMenu $grant $view $quote
+    $selected=$false
+    if ($menu) {
+        [void](Get-QuoteTarget $view $quote)
+        if ((Get-SendEditorText $view.editor).Length -or (Get-QuotePreview $view)) { throw 'send-draft' }
+        $selected=Select-QuoteItem $grant $menu
+    }
+    for ($i=0;$i -lt 12;$i++) {
+        Start-Sleep -Milliseconds 80
+        $preview=Get-QuotePreview $view
+        if ($preview -or !$selected) { break }
+    }
+    $fresh=Get-SendView $grant $packet.recipient
+    [void](Get-QuoteTarget $fresh $quote)
+    if (![Windows.Automation.Automation]::Compare($view.editor,$fresh.editor) -or
+        [WxWindow]::GetForegroundWindow() -ne (Resolve-Grant $grant) -or
+        (Get-SendEditorText $fresh.editor).Length) { throw 'send-draft' }
+    if ($preview) {
+        if (!$selected -or !$preview.id -or !(Test-QuoteLabel $preview.label $quote)) { throw 'send-review' }
+        return $preview.id
+    }
+    # Only an unchanged empty composer permits the original text mention.
+    if (!$original.Equals($fresh.editor.Current.BoundingRectangle) -or (Get-QuotePreview $fresh)) { throw 'send-review' }
+}
+
+function Confirm-GroupQuote($view,$quote,$previewId) {
+    [void](Get-QuoteTarget $view $quote)
+    $current=Get-QuotePreview $view
+    if ($previewId) {
+        if ($current.id -cne $previewId -or !(Test-QuoteLabel $current.label $quote)) { throw 'send-review' }
+    } elseif ($current) { throw 'send-review' }
+}
+
+function Get-MessageEvidence($view,[string]$message,$quote=$null) {
     $ae=[Windows.Automation.AutomationElement]
     $items=$view.list.FindAll('Children',(Property-Is $ae::ControlTypeProperty ([Windows.Automation.ControlType]::ListItem)))
     $matching=@(); $lastId=$null
     foreach ($item in $items) {
         $lastId=$null
         if ($item.Current.ProcessId -ne $view.processId -or $item.Current.IsOffscreen -or
-            $item.Current.ClassName -cne 'mmui::ChatTextItemView' -or
-            $item.Current.AutomationId -cnotmatch '(?:^|\.)chat_bubble_item_view$' -or
-            ![string]::Equals($item.Current.Name,$message,[StringComparison]::Ordinal)) { continue }
+            $item.Current.AutomationId -cnotmatch '(?:^|\.)chat_bubble_item_view$') { continue }
+        $name=$item.Current.Name
+        if ($quote) {
+            if ($item.Current.ClassName -cnotin 'mmui::ChatTextItemView','mmui::ChatReferItemView') { continue }
+            if (![string]::Equals($name,$message,[StringComparison]::Ordinal)) {
+                if (!$name.StartsWith($message,[StringComparison]::Ordinal)) { continue }
+                $suffix=$name.Substring($message.Length)
+                if ($suffix -notmatch '^\r?\n' -or !(Test-QuoteLabel ($suffix -replace '^\r?\n','') $quote -Receipt)) { continue }
+            }
+        } elseif ($item.Current.ClassName -cne 'mmui::ChatTextItemView' -or
+            ![string]::Equals($name,$message,[StringComparison]::Ordinal)) { continue }
         $id=$item.GetRuntimeId() -join '.'
         if (!$id) { continue }
         $matching+=$id
@@ -380,6 +547,7 @@ function Get-MessageEvidence($view,[string]$message) {
 
 function Send-WindowMessage($packet) {
     $recipient=$packet.recipient; $message=$packet.text; $grant=$packet.window
+    if ($packet.quote -and $packet.stayInChat -ne $true) { throw 'send-invalid' }
     if ($recipient -isnot [string] -or $message -isnot [string] -or
         [String]::IsNullOrWhiteSpace($recipient) -or [String]::IsNullOrWhiteSpace($message) -or
         $recipient.Length -gt 100 -or $message.Length -gt 12000 -or
@@ -419,9 +587,15 @@ function Send-WindowMessage($packet) {
         if (!$confirmedSearch) { Open-SendRecipient $grant $recipient }
     }
     $view=Get-SendView $grant $recipient
+    $previewId=$null; $quoted=$null
+    if ($packet.quote) {
+        $previewId=Start-GroupQuote $packet $view
+        if ($previewId) { $quoted=$packet.quote; $message=$quoted.body }
+    }
     $draft=Get-SendEditorText $view.editor
+    if ($packet.quote -and $draft.Length) { throw 'send-draft' }
     if ($draft.Length -ne 0 -and ![string]::Equals($draft,$message,[StringComparison]::Ordinal)) { throw 'send-draft' }
-    $before=Get-MessageEvidence $view $message
+    $before=Get-MessageEvidence $view $message $quoted
     if ($draft.Length -eq 0) { Set-SendEditorText $view.editor $message }
     $checked=Get-SendView $grant $recipient
     if (![Windows.Automation.Automation]::Compare($checked.editor,$view.editor) -or
@@ -429,6 +603,11 @@ function Send-WindowMessage($packet) {
         ![Windows.Automation.Automation]::Compare($checked.send,$view.send) -or
         ![string]::Equals((Get-SendEditorText $checked.editor),$message,[StringComparison]::Ordinal)) { throw 'send-review' }
     if (!$checked.send.Current.IsEnabled) { throw 'send-button' }
+    if ($packet.quote) {
+        Confirm-GroupQuote $checked $packet.quote $previewId
+        if (!(Test-RecipientTitle (Get-SendRoot $grant) $grant.pid $recipient) -or
+            ![string]::Equals((Get-SendEditorText $checked.editor),$message,[StringComparison]::Ordinal)) { throw 'send-review' }
+    }
     Click-SendElement $grant $checked.send
     # After button-down, a lost receipt must never result in another click.
     try {
@@ -437,10 +616,15 @@ function Send-WindowMessage($packet) {
             Start-Sleep -Milliseconds 180
             $after=Get-SendView $grant $recipient
             if (![Windows.Automation.Automation]::Compare($after.list,$checked.list)) { throw 'send-unverified' }
-            $now=Get-MessageEvidence $after $message
+            $now=Get-MessageEvidence $after $message $quoted
             if ($now.matching.Count -gt $before.matching.Count -and $now.lastId -and $now.lastId -notin $before.matching -and
                 (Get-SendEditorText $after.editor).Length -eq 0) {
-                return @{verified=$true;recipient=$recipient;requestedRecipient=$requested;text=$message}
+                $receipt=@{verified=$true;recipient=$recipient;requestedRecipient=$requested;text=$message}
+                if ($quoted) {
+                    if (Get-QuotePreview $after) { continue }
+                    $receipt.quotedBubbleId=$quoted.bubbleId
+                }
+                return $receipt
             }
         } while ([DateTime]::UtcNow -lt $until)
     } catch { throw 'send-unverified' }

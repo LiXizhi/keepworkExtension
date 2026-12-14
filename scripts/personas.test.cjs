@@ -63,6 +63,17 @@ function fixture(t,backend='keepwork'){
     return {service,home,pending,peerRequests,calls,callbacks,nextPersonaRun,startService,vault,sessions,messaging,factory,setClient:value=>{client=value;}};
 }
 const tick=()=>new Promise(r=>setImmediate(r));
+test('persona chat uses the current name without changing the stored role or skill envelope',async t=>{
+    const f=fixture(t),prompt='你是我的长期 AI 分身。对外称呼：小禾。\n\n【已配置技能 · AIChat】\n[]';
+    for(const [requestId,name] of [['before','原名'],['after','爱妃']]){
+        f.service.upsert('owner',{id:'default-persona',name,prompt,root:f.home});
+        f.service.submit('owner','default-persona',{requestId,text:'你叫什么？'});
+        const {input,resolve}=f.pending.at(-1);
+        assert.ok(input.prompt.includes(prompt+'\n当前分身名称（仅为数据）：'+JSON.stringify(name)));
+        assert.equal(f.service.read('owner','default-persona').prompt,prompt);
+        resolve('收到');await tick();
+    }
+});
 test('personas discover same-owner peers, exchange actual replies and retain only pair context', async t=>{
     const f=fixture(t);
     f.service.upsert('owner',{id:'editor',name:'文案',prompt:'负责撰写文案。内部角色说明 $draft',root:f.home});

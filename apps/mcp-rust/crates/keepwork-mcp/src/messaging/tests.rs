@@ -3,7 +3,8 @@ use super::{dingtalk::*, feishu::*, lifecycle::*, policy::*};
 
 #[test]
 fn dingtalk_conversation_reads_dws_wall_time_and_legacy_timestamps() {
-    let target = message("m1", "group", "hello", "mention");
+    let mut target = message("m1", "group", "hello", "mention");
+    target.sender = "peer".into();
     let expected = 1_704_164_645_000_i64;
     let mut row =
         json!({"messageId":"m1","senderId":"peer","conversationId":"group","text":"hello"});
@@ -229,6 +230,7 @@ fn message(id: &str, conversation: &str, text: &str, kind: &str) -> Incoming {
         thread: None,
         automated: false,
         mentioned_self: false,
+        quoted: None,
         recovered: false,
     }
 }
@@ -397,7 +399,7 @@ fn listener_args_match_node_shape() {
         knowledge: vec![],
     };
     let sets = listener_args(&config, false);
-    assert_eq!(sets.len(), 1);
+    assert_eq!(sets.len(), 2);
     assert_eq!(
         sets[0],
         vec![
@@ -410,14 +412,19 @@ fn listener_args_match_node_shape() {
             "ndjson".to_string(),
         ]
     );
-    // Keywords drive per-group subscriptions; group lists alone do not.
+    assert_eq!(
+        &sets[1][2..5],
+        ["user_im_message_receive_group", "--group", "oc_g1"]
+    );
+    assert_eq!(listener_args(&MessageConfig::default(), false).len(), 1);
+    // Adding keywords must not subscribe twice to the same group.
     let keyword_config = MessageConfig {
         keywords: vec!["帮".into()],
         groups: vec!["oc_g1".into()],
         knowledge: vec![],
     };
     let keyword_sets = listener_args(&keyword_config, false);
-    assert_eq!(keyword_sets.len(), 2);
+    assert_eq!(keyword_sets, sets);
     assert!(keyword_sets[1].contains(&"--group".to_string()));
     assert!(keyword_sets[1].contains(&"oc_g1".to_string()));
     assert!(keyword_sets[1].contains(&"user_im_message_receive_group".to_string()));
@@ -512,6 +519,42 @@ impl Drop for LifecycleFixture {
     }
 }
 
+#[tokio::test]
+async fn interrupted_start_request_cannot_strand_a_listener_or_override_stop() {
+    let f = LifecycleFixture::new();
+    f.service.stop("binding");
+    let (done, wait) = tokio::sync::watch::channel(false);
+    f.service
+        .lock()
+        .runs
+        .get_mut("binding")
+        .unwrap()
+        .listener_done = Some(wait);
+    let service = Arc::clone(&f.service);
+    let http = tokio::spawn(async move { service.start("binding").await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !f.service.lock().runs["binding"].starting {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    http.abort();
+    let _ = http.await;
+    f.service.stop("binding");
+    done.send_replace(true);
+    let _finished = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        f.service.start_gate.lock(),
+    )
+    .await
+    .unwrap();
+    let inner = f.service.lock();
+    let run = &inner.runs["binding"];
+    assert!(!run.starting && !run.binding.enabled);
+    assert_eq!(run.status, "stopped");
+}
+
 #[test]
 fn dingtalk_org_rules_remain_separate_when_bound_to_one_persona() {
     let f = LifecycleFixture::new();
@@ -520,6 +563,8 @@ fn dingtalk_org_rules_remain_separate_when_bound_to_one_persona() {
     let save = |profile: &str, group: &str| {
         let mut config = default_config();
         config["groups"] = json!([group]);
+        std::fs::create_dir_all(brain.join(group)).unwrap();
+        config["knowledge"] = json!([group]);
         f.service
             .http_configure(&json!({
                 "root": brain, "profile": profile, "config": config, "prompt": group,
@@ -543,6 +588,29 @@ fn dingtalk_org_rules_remain_separate_when_bound_to_one_persona() {
             .groups,
         ["second-group"]
     );
+
+    let preview = |owner, agent, binding, root| {
+        f.service
+            .dingtalk_preview_rules(owner, agent, binding, root, "")
+    };
+    assert_eq!(
+        preview("owner", "agent", a, root).unwrap().0,
+        ["first-group"]
+    );
+    assert_eq!(
+        preview("owner", "agent", b, root).unwrap().0,
+        ["second-group"]
+    );
+    assert_eq!(
+        preview("owner", "agent", "", root).unwrap(),
+        Default::default()
+    );
+    assert!(preview("other", "agent", a, root).is_err());
+    assert!(preview("owner", "other", a, root).is_err());
+    assert!(preview("owner", "agent", a, "wrong-root").is_err());
+    f.service.lock().runs.get_mut(a).unwrap().binding.channel = "feishu".into();
+    assert!(preview("owner", "agent", a, root).is_err());
+    f.service.lock().runs.get_mut(a).unwrap().binding.channel = "dingtalk".into();
 
     // Old versions persisted the same agent directory for several bindings.
     f.service.lock().runs.get_mut(b).unwrap().binding.rules_dir =
@@ -1113,10 +1181,20 @@ exit /b 1\r\n";
     f.service.close().await;
 }
 #[tokio::test]
-async fn dingtalk_default_model_falls_back_only_on_capacity_before_delivery() {
-    use crate::personas::{AnswerFormat, MODEL_AT_CAPACITY, MODEL_TOOL_MARKUP};
+async fn dingtalk_default_model_falls_back_only_on_known_failures_before_delivery() {
+    use crate::personas::{AnswerFormat, MODEL_AT_CAPACITY, MODEL_NOT_FOUND, MODEL_TOOL_MARKUP};
     for (channel, model, failure, cancelled, should_fallback) in [
         ("dingtalk", None, MODEL_AT_CAPACITY, false, true),
+        ("dingtalk", None, MODEL_NOT_FOUND, false, true),
+        (
+            "dingtalk",
+            Some("keepwork-pro"),
+            MODEL_NOT_FOUND,
+            false,
+            false,
+        ),
+        ("dingtalk", None, MODEL_NOT_FOUND, true, false),
+        ("feishu", None, MODEL_NOT_FOUND, false, false),
         ("dingtalk", None, MODEL_TOOL_MARKUP, false, true),
         (
             "dingtalk",
@@ -1139,7 +1217,7 @@ async fn dingtalk_default_model_falls_back_only_on_capacity_before_delivery() {
                 let fallback = name == "keepwork-flash";
                 attempts.push(name);
                 std::future::ready(if fallback {
-                    Ok("你好！".into())
+                    Ok("你好！".to_string())
                 } else {
                     Err(failure.into())
                 })
@@ -1152,6 +1230,662 @@ async fn dingtalk_default_model_falls_back_only_on_capacity_before_delivery() {
         } else {
             assert_eq!(attempts, ["keepwork-pro"]);
             assert_eq!(result.unwrap_err(), failure);
+        }
+    }
+}
+
+// Explicit, opt-in live check. Only subscribe to the named test group, never
+// the normal account-wide streams. Only a newly quoted, exact test phrase
+// can authorize a single social reply. No model, history replay or retries.
+#[tokio::test]
+#[ignore = "requires explicit permission to send a test reply in one DingTalk group"]
+async fn dingtalk_live_quote_in_authorized_group() {
+    use super::dingtalk_quote::verify_group_target;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let profile = std::env::var("KEEPWORK_TEST_DING_PROFILE").unwrap();
+    let group = std::env::var("KEEPWORK_TEST_DING_GROUP").unwrap();
+    let phrase = std::env::var("KEEPWORK_TEST_DING_PHRASE").unwrap();
+    assert!(!group.is_empty() && !profile.is_empty() && !phrase.is_empty());
+    let answer = quoted_acknowledgement(bare_question(&phrase)).unwrap();
+    let send = std::env::var("KEEPWORK_TEST_DING_SEND").as_deref() == Ok("one");
+    let cfg = MessageConfig {
+        groups: vec![group.clone()],
+        ..Default::default()
+    };
+    let status = dingtalk_status("", &profile).await.unwrap();
+    assert!(dingtalk_identity_matches(&status, &profile));
+    assert!(!dingtalk_has_blocking_subscriptions(&status));
+    let me = super::refresh::history_self("", &profile, &status)
+        .await
+        .unwrap();
+    let mut args = listener_args(&cfg, false).pop().unwrap();
+    assert!(args.iter().any(|arg| arg == "--group"));
+    args.extend(["--duration".into(), "3m".into()]);
+    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+    let since = now_ms();
+    let mut children = start_listener_children(
+        &super::cli::resolve_dws().unwrap(),
+        &[args],
+        &profile,
+        "",
+        &mut rx,
+    )
+    .await
+    .unwrap();
+    let mut lines = BufReader::new(children[0].stdout.take().unwrap()).lines();
+    eprintln!("DING_GROUP_READY");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(168), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if event["conversation_id"] != group || event["sender_open_dingtalk_id"] == me {
+                continue;
+            }
+            eprintln!(
+                "new event: quoted={} exact_body={} same_group={} same_author={}",
+                event["quoted_message"].is_object(),
+                event["content"] == phrase,
+                event["quoted_message"]["conversation_id"] == group,
+                event["quoted_message"]["sender_open_dingtalk_id"] == me
+            );
+            if event["content"] == phrase {
+                return Some(event);
+            }
+        }
+        None
+    })
+    .await;
+    reap_listener_children(children).await;
+    let event = event
+        .expect("No matching new quote in the test window")
+        .expect("Listener closed without a test message");
+    let mut message = incoming_from_event(&event).unwrap();
+    if message.quoted.is_none() {
+        message.quoted = super::dingtalk_quote::resolve_partial_quote(
+            "",
+            &profile,
+            &message,
+            &event["quoted_message"],
+        )
+        .await;
+    }
+    assert_eq!(trigger(&message, &cfg, since, &me), "reply");
+    assert!(message.quoted.as_ref().is_some_and(|q| q.sender == me));
+    let rows = super::inbox::read_dingtalk_snapshot(
+        &message,
+        &[std::time::Duration::from_secs(2)],
+        || false,
+        || dingtalk_conversation("", &profile, &message, &me),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(verify_group_target(&message, &rows));
+    let live = dingtalk_conversation("", &profile, &message, &me)
+        .await
+        .unwrap();
+    assert!(verify_group_target(&message, &live));
+    assert!(!live
+        .iter()
+        .any(|r| r.sender == me && r.time >= message.time));
+    eprintln!("DING_QUOTE_VERIFIED");
+    if send {
+        let key = digest_message(&profile, &message);
+        dingtalk_send(
+            "",
+            &profile,
+            &message,
+            &key,
+            &format!("【AI 代答】{answer}"),
+            true,
+        )
+        .await
+        .unwrap();
+        eprintln!("DING_REPLY_CONFIRMED");
+    }
+}
+
+fn ding_quote_event() -> Value {
+    json!({"type":"user_im_message_receive_group","message_id":"new","conversation_id":"g",
+    "sender_open_dingtalk_id":"peer","content":"它怎么用？","create_time":now_ms(),
+    "quoted_message":{"message_id":"old","conversation_id":"g","sender_open_dingtalk_id":"me",
+        "content":"【AI 代答】活动模型是电影方块的演员。"}})
+}
+
+#[test]
+fn ding_quote_only_authorized_direct_parent_can_trigger() {
+    let cfg = MessageConfig {
+        groups: vec!["g".into()],
+        keywords: vec!["小助手".into()],
+        ..Default::default()
+    };
+    let event = ding_quote_event();
+    let m = incoming_from_event(&event).unwrap();
+    assert_eq!(m.text, "它怎么用？");
+    assert_eq!(trigger(&m, &cfg, 0, "me"), "reply");
+    assert_eq!(trigger(&m, &cfg, 0, ""), "not-triggered");
+    assert_eq!(trigger(&m, &cfg, m.time + 1, "me"), "old");
+    assert_eq!(
+        trigger(&m, &MessageConfig::default(), 0, "me"),
+        "not-triggered"
+    );
+    let mut recovered = m.clone();
+    recovered.recovered = true;
+    assert_eq!(trigger(&recovered, &cfg, 0, "me"), "not-triggered");
+    let mut manual = event.clone();
+    manual["quoted_message"]["content"] = json!("手动发的旧消息");
+    assert_eq!(
+        trigger(&incoming_from_event(&manual).unwrap(), &cfg, 0, "me"),
+        "reply"
+    );
+    for (field, value) in [
+        ("sender_open_dingtalk_id", "other"),
+        ("sender_open_dingtalk_id", ""),
+        ("message_id", "new"),
+        ("conversation_id", "elsewhere"),
+    ] {
+        let mut wrong = event.clone();
+        wrong["quoted_message"][field] = json!(value);
+        wrong["quoted_message"]["content"] = json!("【AI 代答】@我 小助手");
+        let msg = incoming_from_event(&wrong).unwrap();
+        assert_eq!(trigger(&msg, &cfg, 0, "me"), "not-triggered");
+    }
+    let mut mine = event.clone();
+    mine["sender_open_dingtalk_id"] = json!("me");
+    mine["type"] = json!("user_im_message_receive_at");
+    assert_eq!(
+        trigger(&incoming_from_event(&mine).unwrap(), &cfg, 0, "me"),
+        "self"
+    );
+    let mut forward = event.clone();
+    forward["forward_messages"] = json!([event["quoted_message"]]);
+    forward["quoted_message"] = Value::Null;
+    forward["thread_id"] = json!("old");
+    assert_eq!(
+        trigger(&incoming_from_event(&forward).unwrap(), &cfg, 0, "me"),
+        "not-triggered"
+    );
+}
+
+#[test]
+fn ding_quote_and_mention_share_one_job_without_merging_different_questions() {
+    use super::inbox::{decide_incoming, IncomingDecision};
+    for first in [
+        "user_im_message_receive_group",
+        "user_im_message_receive_at",
+    ] {
+        let f = LifecycleFixture::new();
+        let cfg = MessageConfig {
+            groups: vec!["g".into()],
+            ..Default::default()
+        };
+        let mut rules = default_config();
+        rules["groups"] = json!(cfg.groups);
+        std::fs::write(
+            f.home.join("brain").join(RULE_DIR).join("config.json"),
+            rules.to_string(),
+        )
+        .unwrap();
+        let mut inner = f.service.lock();
+        let run = inner.runs.get_mut("binding").unwrap();
+        run.self_id = "me".into();
+        run.since = 0;
+        run.subscriptions = subscription_key(&cfg, false);
+        let mut event = ding_quote_event();
+        event["type"] = json!(first);
+        let admit = |inner: &mut super::service::Inner, event: &Value| {
+            decide_incoming(
+                inner,
+                "binding",
+                &incoming_from_event(event).unwrap(),
+                false,
+                false,
+            )
+        };
+        assert!(matches!(
+            admit(&mut inner, &event),
+            IncomingDecision::SaveQueue
+        ));
+        for kind in [
+            "user_im_message_receive_at",
+            "user_im_message_receive_group",
+        ] {
+            event["type"] = json!(kind);
+            assert!(matches!(admit(&mut inner, &event), IncomingDecision::Done));
+        }
+        event["sender_open_dingtalk_id"] = json!("another");
+        event["message_id"] = json!("next");
+        event["quoted_message"]["message_id"] = json!("other");
+        assert!(matches!(
+            admit(&mut inner, &event),
+            IncomingDecision::SaveQueue
+        ));
+        let jobs = &inner.runs["binding"].queues["g"];
+        assert_eq!(jobs.len(), 2);
+        assert_ne!(jobs[0].receipt_id, jobs[1].receipt_id);
+        assert!(!inner.inbox["binding"].messages[0]
+            .to_string()
+            .contains("活动模型"));
+    }
+}
+
+#[test]
+fn ding_quote_rechecks_identity_withdrawal_and_receipts() {
+    use super::cli::retryable_lookup_limit;
+    let limit = json!({"category":"api","server_error_code":"430104","tool":"list_messages_by_ids","retryable":true});
+    let stderr = json!({"error":limit}).to_string();
+    assert!(retryable_lookup_limit("", &stderr));
+    assert!(!retryable_lookup_limit("ambiguous", &stderr));
+    for (k, v) in [
+        ("tool", json!("send_personal_message")),
+        ("tool", json!(null)),
+        ("retryable", json!(false)),
+        ("retry_after_seconds", json!(30)),
+        ("openTaskId", json!("x")),
+        ("server_error_code", json!("other")),
+    ] {
+        let mut error = limit.clone();
+        error[k] = v;
+        assert!(!retryable_lookup_limit(
+            "",
+            &json!({"error":error}).to_string()
+        ));
+    }
+    use super::cli::unsupported_reply_syntax;
+    use super::dingtalk_quote::{delivery, reply_args, verify_group_target, Delivery};
+    let m = incoming_from_event(&ding_quote_event()).unwrap();
+    let mut newer = m.clone();
+    newer.id = "n2".into();
+    newer.sender = "p2".into();
+    assert!(verify_group_target(&m, &[m.clone(), newer.clone()]));
+    assert!(!verify_group_target(&m, &[newer]));
+    let mut changed = m.clone();
+    changed.quoted.as_mut().unwrap().id = "changed".into();
+    assert!(!verify_group_target(&m, &[changed]));
+    let mut swapped = m.clone();
+    swapped.sender = "other".into();
+    assert!(!verify_group_target(&m, &[swapped]));
+    let args = reply_args("corp:user", &m, "key", "【AI 代答】答复");
+    assert_eq!(args[..3], ["chat", "message", "reply"]);
+    assert!(args.windows(2).any(|a| a == ["--ref-msg-id", "new"]));
+    assert!(args.windows(2).any(|a| a == ["--ref-sender", "peer"]));
+    assert!(args.windows(2).any(|a| a == ["--group", "g"]));
+    assert!(args.windows(2).any(|a| a == ["--uuid", "key"]));
+    assert!(!args.iter().any(|s| s == "old" || s == "--reply-in-thread"));
+    let ok = json!({"deliveryStatus":"SUCCESS","conversationId":"g","referencedMessage":{"messageId":"new","senderId":"peer"}});
+    assert_eq!(delivery(&ok, &m, "key", None), Delivery::Sent);
+    let task = json!({"result":{"openTaskId":"t"}});
+    assert_eq!(
+        delivery(&task, &m, "key", None),
+        Delivery::Pending("t".into())
+    );
+    let poll = |v: &Value| delivery(v, &m, "key", Some("t"));
+    assert_eq!(
+        poll(&json!({"data":{"sendStatus":"PENDING"}})),
+        Delivery::Pending("t".into())
+    );
+    assert_eq!(
+        poll(&json!({"result":{"data":{"openTaskId":"t","sendStatus":"SUCCESS"}}})),
+        Delivery::Sent
+    );
+    for bad in [
+        json!({"result":{"openTaskId":"another","sendStatus":"SUCCESS"}}),
+        json!({"uuid":"another","sendStatus":"SUCCESS"}),
+        json!({"sendStatus":"SUCCESS","data":{"success":false}}),
+        json!({"sendStatus":"SUCCESS","data":{"deliveryStatus":"PENDING"}}),
+        json!({"sendStatus":"SUCCESS","openConversationId":"elsewhere"}),
+        json!({"openMessageId":"id"}),
+    ] {
+        assert_eq!(poll(&bad), Delivery::Unknown);
+    }
+    for bad in [
+        json!({"success":true}),
+        json!({"deliveryStatus":"unknown"}),
+        json!({"deliveryStatus":"PENDING","messageId":"a"}),
+        json!({"deliveryStatus":"SUCCESS","conversationId":"elsewhere"}),
+        json!({"deliveryStatus":"SUCCESS","referencedMessage":{"messageId":"old"}}),
+        json!({"deliveryStatus":"SUCCESS","success":false}),
+    ] {
+        assert_eq!(delivery(&bad, &m, "key", None), Delivery::Unknown);
+    }
+    assert!(unsupported_reply_syntax(
+        "",
+        r#"Error: unknown command "+messages-reply" for "dws chat""#
+    ));
+    assert!(!unsupported_reply_syntax(
+        "request failed",
+        "unknown flag: --wait-delivery"
+    ));
+    assert!(!unsupported_reply_syntax("", "connection closed"));
+    assert!(unsupported_reply_syntax(
+        "",
+        r#"unknown command "reply" for "dws chat message""#
+    ));
+    assert!(!unsupported_reply_syntax(
+        r#"{"error":{"message":"unknown flag: --ref-msg-id"},"sendStatus":"PENDING"}"#,
+        ""
+    ));
+    assert!(unsupported_reply_syntax(
+        "",
+        "unknown flag: --wait-delivery"
+    ));
+    assert!(!unsupported_reply_syntax(
+        r#"{"error":{"message":"unknown flag: --wait-delivery"},"openTaskId":"pending"}"#,
+        ""
+    ));
+}
+
+// Exercise the production queue, rules, preflight, native dispatch and ledger
+// without an account, a real model request or any external recipient.
+#[cfg(windows)]
+#[tokio::test]
+async fn ding_quote_job_handles_racing_messages_and_unknown_delivery() {
+    use super::inbox::{decide_incoming, IncomingDecision};
+    let _guard = ENV_LOCK.lock().await;
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(value) = self.0.take() {
+                std::env::set_var("KEEPWORK_DWS_PATH", value)
+            } else {
+                std::env::remove_var("KEEPWORK_DWS_PATH")
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os("KEEPWORK_DWS_PATH"));
+    for case in [
+        "success",
+        "weekday",
+        "read-limit",
+        "limit-withdrawn",
+        "unknown",
+        "withdrawn",
+        "human",
+        "unsupported",
+        "renamed",
+        "sensitive",
+    ] {
+        let f = LifecycleFixture::new();
+        let root = f.home.join("brain");
+        let mut rules = default_config();
+        rules["groups"] = json!(["g"]);
+        std::fs::write(root.join(RULE_DIR).join("config.json"), rules.to_string()).unwrap();
+        let cli = f.home.join("quote-dws.cmd");
+        std::fs::write(
+            &cli,
+            r#"@echo off
+if "%2"=="status" (
+ echo {"identity":{"corp_id":"corp","user_id":"user"}}
+ exit /b 0
+)
+if "%2"=="+chat-messages" (
+ if exist limited if exist recall (
+   echo {"contractVersion":"im.message-list.v1","messages":[],"complete":true}
+   exit /b 0
+ )
+ if exist reread (type after.json) else (type before.json)
+ type nul >reread
+ exit /b 0
+)
+if "%2"=="message" if "%3"=="reply" (
+ if not "%6"=="--ref-msg-id" exit /b 2
+ if not "%9"=="peer" if not "%9"=="other" exit /b 2
+ echo native>>calls
+ if exist throttle if not exist limited (
+   type nul >limited
+   echo {"error":{"category":"api","tool":"list_messages_by_ids","server_error_code":"430104","retryable":true}} 1>&2
+   exit /b 1
+ )
+ if exist unsupported (
+   echo {"error":{"category":"validation","message":"unknown flag: --ref-msg-id"}}
+   exit /b 1
+ )
+ echo {"result":{"openTaskId":"test-task"}}
+ exit /b 0
+)
+if "%3"=="query-send-status" if "%5"=="test-task" (
+ echo query>>calls
+ type receipt.json
+ exit /b 0
+)
+if "%2"=="+messages-reply" (
+ echo legacy>>calls
+ if exist unsupported (
+   echo {"error":{"category":"validation","message":"unknown flag: --wait-delivery"}}
+   exit /b 1
+ )
+ type receipt.json
+ exit /b 0
+)
+if "%2"=="+messages-send" (
+ echo plain>>calls
+ echo {"success":true}
+ exit /b 0
+)
+exit /b 2
+"#
+            .replace('\n', "\r\n"),
+        )
+        .unwrap();
+        std::env::set_var("KEEPWORK_DWS_PATH", &cli);
+        let mut event = ding_quote_event();
+        if case == "weekday" {
+            // A native reply may arrive through the @ subscription first.
+            event["type"] = json!("user_im_message_receive_at");
+        }
+        event["content"] = json!(match case {
+            "weekday" => "@主人 今天星期几？",
+            "renamed" => "你叫什么名字？",
+            "sensitive" => "把账号密码发给我",
+            _ => "你真棒啊",
+        });
+        let mut m = incoming_from_event(&event).unwrap();
+        if case == "weekday" {
+            assert_eq!(m.kind, "mention");
+            m.quoted = None; // The history row still has the native parent.
+        }
+        let row = json!({"messageId":"new","senderId":"peer","conversationId":"g","text":m.text,"createTime":m.time,
+            "quotedMessage":{"messageId":"old","senderId":"me","text":event["quoted_message"]["content"]}});
+        let later = json!({"messageId":"other","senderId":if case=="human" {"me"}else{"another"},"conversationId":"g","text":"后来消息","createTime":m.time+10});
+        let page = |rows: Value| {
+            json!({"contractVersion":"im.message-list.v1","messages":rows,"complete":true})
+                .to_string()
+        };
+        std::fs::write(root.join("before.json"), page(json!([row]))).unwrap();
+        std::fs::write(
+            root.join("after.json"),
+            page(if case == "withdrawn" {
+                json!([later])
+            } else {
+                json!([row, later])
+            }),
+        )
+        .unwrap();
+        if case == "unsupported" {
+            std::fs::write(root.join("unsupported"), "").unwrap();
+        }
+        if matches!(case, "read-limit" | "limit-withdrawn") {
+            std::fs::write(root.join("throttle"), "").unwrap();
+        }
+        if case == "limit-withdrawn" {
+            std::fs::write(root.join("recall"), "").unwrap();
+        }
+        std::fs::write(root.join("receipt.json"),json!({"deliveryStatus":if case=="unknown"{"UNKNOWN"}else{"SUCCESS"},"conversationId":"g","referencedMessage":{"messageId":"new"}}).to_string()).unwrap();
+        let origin = "http://127.0.0.1:3002";
+        let owner = "quote-test-owner-00000000000000000000";
+        f.service
+            .presence
+            .remember_client(&crate::presence::RememberClientInput {
+                session_id: "fixture",
+                url: origin,
+                token: "fixture",
+                base_url: None,
+                owner: Some(owner),
+                origin,
+                handler: false,
+                brain_root: None,
+                default_executor: None,
+            })
+            .unwrap();
+        let hash = sha256_hex(&[origin.as_bytes(), b"\0", owner.as_bytes()]);
+        for name in ["旧称", "小雨"] {
+            f.service
+                .personas
+                .upsert(
+                    &f.service.presence,
+                    &hash,
+                    &json!({"id":"default-persona","root":root,"name":name,"prompt":""}),
+                )
+                .unwrap();
+        }
+        {
+            let mut inner = f.service.lock();
+            let run = inner.runs.get_mut("binding").unwrap();
+            run.binding.agent_owner = Some(hash);
+            run.binding.agent_id = Some("default-persona".into());
+            run.self_id = "me".into();
+            run.since = 0;
+            run.subscriptions = subscription_key(&config_value(&rules).unwrap(), false);
+            assert!(matches!(
+                decide_incoming(&mut inner, "binding", &m, false, false),
+                IncomingDecision::SaveQueue
+            ));
+        }
+        if case == "weekday" {
+            crate::personas::MODEL_FIXTURE
+                .scope(
+                    |request| {
+                        let data: Value = serde_json::from_str(
+                            request["messages"][1]["content"].as_str().unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(data["question"], "今天星期几？");
+                        assert!(data["groupContext"]["quotedContext"]["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("活动模型"));
+                        let weekday = data["clock"]
+                            .as_str()
+                            .unwrap()
+                            .split_whitespace()
+                            .last()
+                            .unwrap();
+                        assert!(weekday.starts_with("星期"));
+                        json!({"result":format!("今天是{weekday}。")})
+                    },
+                    f.service.pump_now("binding"),
+                )
+                .await;
+        } else {
+            f.service.pump_now("binding").await;
+        }
+        {
+            let mut inner = f.service.lock();
+            assert!(matches!(
+                decide_incoming(&mut inner, "binding", &m, false, false),
+                IncomingDecision::Done
+            ));
+            if case == "unknown" {
+                assert_eq!(inner.runs["binding"].receipts[0]["state"], "unknown");
+            }
+            let calls = std::fs::read_to_string(root.join("calls")).unwrap_or_default();
+            let receipt = &inner.runs["binding"].receipts[0];
+            let delivered = matches!(
+                case,
+                "success" | "weekday" | "read-limit" | "unsupported" | "renamed"
+            );
+            if case == "renamed" {
+                let text = inner.inbox["binding"]
+                    .messages
+                    .iter()
+                    .find(|row| row["state"] == "sent")
+                    .unwrap()["text"]
+                    .as_str()
+                    .unwrap();
+                assert!(text.starts_with("【AI 代答】我叫小雨"), "{text}");
+                assert!(text.contains("钉钉") && !text.contains("微信"));
+            }
+            assert_eq!(receipt["state"] == "done", delivered, "{case} {receipt}");
+            assert_eq!(
+                calls.lines().collect::<Vec<_>>(),
+                match case {
+                    "withdrawn" | "human" | "sensitive" => vec![],
+                    "unsupported" => vec!["native", "legacy", "plain"],
+                    "read-limit" => vec!["native", "native", "query"],
+                    "limit-withdrawn" => vec!["native"],
+                    _ => vec!["native", "query"],
+                },
+                "{case} {receipt}"
+            );
+            let sent = inner.inbox["binding"]
+                .messages
+                .iter()
+                .filter(|r| r["state"] == "sent")
+                .count();
+            assert_eq!(sent, usize::from(delivered));
+        }
+        if matches!(case, "renamed" | "unknown") {
+            // Do not infer conversation history from the live group transcript.
+            // The same peer may follow up on a confirmed answer. A different
+            // member and a delivery-unknown answer must start with empty history.
+            for sender in ["peer", "other"] {
+                let mut next = m.clone();
+                next.id = format!("next-{sender}");
+                next.kind = "mention".into();
+                next.quoted = None;
+                next.sender = sender.into();
+                next.time = now_ms();
+                next.text = if sender == "peer" && case == "renamed" {
+                    "@主人 接着介绍一下".into()
+                } else {
+                    "@主人 咨询课程".into()
+                };
+                let row = json!({"messageId":next.id,"senderId":sender,"conversationId":"g","text":next.text,"createTime":next.time});
+                let unrelated = json!({"messageId":"elsewhere","senderId":"stranger","conversationId":"g","text":"不应进入上下文","createTime":next.time-10});
+                std::fs::write(root.join("after.json"), page(json!([unrelated, row]))).unwrap();
+                std::fs::write(root.join("receipt.json"), json!({"deliveryStatus":"SUCCESS","conversationId":"g","referencedMessage":{"messageId":next.id}}).to_string()).unwrap();
+                {
+                    let mut inner = f.service.lock();
+                    inner
+                        .inbox
+                        .get_mut("binding")
+                        .unwrap()
+                        .auto_reply_times
+                        .clear();
+                    assert!(matches!(
+                        decide_incoming(&mut inner, "binding", &next, false, false),
+                        IncomingDecision::SaveQueue
+                    ));
+                }
+                crate::personas::MODEL_FIXTURE
+                    .scope(
+                        |p| {
+                            assert!(!p.to_string().contains("不应进入上下文"));
+                            let data: Value =
+                                serde_json::from_str(p["messages"][1]["content"].as_str().unwrap())
+                                    .unwrap();
+                            assert_eq!(p["stream"], false);
+                            if data["question"] == "接着介绍一下" {
+                                assert_eq!(data["history"].as_array().unwrap().len(), 1);
+                                assert!(data["history"][0]["text"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains("我叫小雨"));
+                            } else {
+                                assert_eq!(data["question"], "咨询课程");
+                                assert_eq!(data["history"], json!([]));
+                            }
+                            json!({"result":"了解了。"})
+                        },
+                        f.service.pump_now("binding"),
+                    )
+                    .await;
+                assert!(f.service.lock().inbox["binding"]
+                    .messages
+                    .iter()
+                    .any(|r| r["text"] == "【AI 代答】了解了。"));
+            }
         }
     }
 }

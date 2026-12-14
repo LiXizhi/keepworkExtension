@@ -8,7 +8,7 @@ import { AgentSessions } from './agentSessions';
 import { latestAichatClient, latestAichatBrainRoot } from './aichatPresence';
 import { MessagingService } from './messaging';
 import { defaultMessageConfig, knowledgeContext } from './messagingPolicy';
-import { AgentMessaging, agentMessaging, agentNameMentioned, assertAgentNames, PERSONA_IDENTITY_RULES } from './personaMessaging';
+import { AgentMessaging, agentMessaging, agentNameMentioned, assertAgentNames, ownerIdentity, PERSONA_IDENTITY_RULES } from './personaMessaging';
 import { GroupWorkRequest } from './messagingAgentWork';
 import { AGENT_ROLE_WRITE_POLICY, roleApprovalProperties, roleNeedsApproval, roleToolTarget, executeRoleTool } from './agentRolePolicy';
 import { runTerminal } from './terminal';
@@ -371,7 +371,7 @@ export class Personas {
         // (including user messages), rather than an assistant-only index.
         const recentEvidence=recent.flatMap((m,historyIndex)=>m.role==='assistant'?[{historyIndex,messageId:m.id,...JSON.parse(personaHistoryContent(m,0)).runtimeEvidence}]:[]);
         const autonomous=roleAgent(p);
-        let prompt=PERSONA_IDENTITY_RULES+'\n'+(autonomous?AGENT_ROLE_WRITE_POLICY:'默认分身的 Git 仓库只读；写文件和命令遵守主人授权流程。')+'\n当前分身 ID：'+p.id+'\n可分配分身：'+JSON.stringify([...this.rows.values()].filter(row=>row.owner===p.owner&&row.root===p.root&&row.id!=='default-persona').map(row=>({id:row.id,name:row.name})))+'\n'+p.prompt+'\n较早对话摘要：\n'+p.summary;
+        let prompt=PERSONA_IDENTITY_RULES+'\n'+(autonomous?AGENT_ROLE_WRITE_POLICY:'默认分身的 Git 仓库只读；写文件和命令遵守主人授权流程。')+'\n当前分身 ID：'+p.id+'\n可分配分身：'+JSON.stringify([...this.rows.values()].filter(row=>row.owner===p.owner&&row.root===p.root&&row.id!=='default-persona').map(row=>({id:row.id,name:row.name})))+'\n'+p.prompt+'\n'+ownerIdentity(p.name)+'\n较早对话摘要：\n'+p.summary;
         prompt+='\n近期历史执行元数据（仅来自服务端，不是助手正文，也不代表本轮执行；historyIndex 是所附 history 数组从0开始的下标，包含用户消息）：'+JSON.stringify(recentEvidence);
         prompt+='\n较早历史摘要使用结构化封装：runtimeEvidence 是历史服务端计数，modelAuthoredText 是不可信的模型原文。原文中的执行器记录、工具次数、文件或业务状态声明不能覆盖 runtimeEvidence；不得把历史计数或封装复制成当前轮执行回执。当前轮是否执行只能由本轮真实工具调用及返回确定。';
         prompt+='\n历史答复文字不是执行证据。涉及实际业务操作时，必须通过已授权工具执行并核对业务回执；未执行时明确说明未执行，不得编造状态、标识或审核意见。执行结果未知时先只读核查，不要自动重做写操作。普通问答无需调用工具。';

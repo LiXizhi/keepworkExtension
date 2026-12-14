@@ -484,6 +484,7 @@ impl MessagingService {
                 thread: None,
                 automated: false,
                 mentioned_self: false,
+                quoted: None,
                 recovered: false,
             };
             if target.kind == "direct" && target.sender.is_empty() {

@@ -6,10 +6,11 @@ use super::*;
 
 #[cfg(test)]
 tokio::task_local! {
-    pub(super) static MODEL_FIXTURE: fn(&Value) -> Value;
+    pub(crate) static MODEL_FIXTURE: fn(&Value) -> Value;
 }
 
-/// Prompt/model pair for messaging auto answers (`personaLookup` equivalent).
+/// Snapshot used to discard replies if the owner changes the persona mid-turn.
+#[derive(PartialEq)]
 pub(crate) struct ModelReply {
     pub(crate) name: String,
     pub(crate) prompt: String,
@@ -17,7 +18,25 @@ pub(crate) struct ModelReply {
 }
 
 pub(crate) const MODEL_AT_CAPACITY: &str = "当前模型服务繁忙，暂时无法生成回复";
+pub(crate) const MODEL_NOT_FOUND: &str = "模型服务未找到指定的模型";
 pub(crate) const MODEL_TOOL_MARKUP: &str = "模型未返回可发送的正文";
+
+fn provider_error(status: u16, body: &[u8]) -> Option<&'static str> {
+    let diagnostic = String::from_utf8_lossy(body);
+    if matches!(status, 429 | 500 | 503) && diagnostic.contains("free_campaign_global_limit") {
+        return Some(MODEL_AT_CAPACITY);
+    }
+    // CoreService embeds the upstream JSON in a text error. Only recognize
+    // the provider code, never an arbitrary mention in a prompt or message.
+    if matches!(status, 404 | 500)
+        && regex::Regex::new(r#""code"\s*:\s*"model_not_found""#)
+            .unwrap()
+            .is_match(&diagnostic)
+    {
+        return Some(MODEL_NOT_FOUND);
+    }
+    None
+}
 
 /// One tool call accumulated from a streamed model turn.
 #[derive(Debug, Clone)]
@@ -163,9 +182,7 @@ async fn post_model(
             return Err("需要重新登录 AIChat".into());
         }
         if !status.is_success() {
-            if matches!(status.as_u16(), 429 | 500 | 503) {
-                // CoreService can wrap a provider's model-specific capacity error
-                // in HTTP 500. Account limits and generic failures stay distinct.
+            if matches!(status.as_u16(), 404 | 429 | 500 | 503) {
                 let mut diagnostic = Vec::new();
                 while diagnostic.len() < 8192 {
                     let Ok(Some(chunk)) = response.chunk().await else {
@@ -174,8 +191,8 @@ async fn post_model(
                     let size = chunk.len().min(8192 - diagnostic.len());
                     diagnostic.extend_from_slice(&chunk[..size]);
                 }
-                if String::from_utf8_lossy(&diagnostic).contains("free_campaign_global_limit") {
-                    return Err(MODEL_AT_CAPACITY.into());
+                if let Some(reason) = provider_error(status.as_u16(), &diagnostic) {
+                    return Err(reason.into());
                 }
             }
             return Err(format!(
@@ -345,9 +362,22 @@ fn model_payload(model: String, messages: Vec<Value>, tools: Option<Vec<Value>>)
     payload
 }
 
-/// Legacy text-only parse kept for the messaging pump path: tool calls are an
-/// error, never silently dropped.
-pub(crate) fn parse_model_output(content_type: &str, body: &str) -> Result<String, String> {
+// Keep DingTalk on completed responses. Only the read-only generation loop
+// accepts structured calls. Text-only callers must reject all tool calls.
+pub(super) async fn dingtalk_turn(
+    client: AichatClient,
+    model: String,
+    messages: Vec<Value>,
+    tools: Option<Vec<Value>>,
+) -> Result<ModelTurn, String> {
+    let (_keep, mut cancel) = tokio::sync::watch::channel(false);
+    let mut payload = model_payload(model, messages, tools);
+    payload["stream"] = json!(false);
+    let (content_type, body) = post_model(client, payload, &mut cancel, None).await?;
+    completed_turn(&content_type, &body, true)
+}
+
+fn completed_turn(content_type: &str, body: &str, allow_tools: bool) -> Result<ModelTurn, String> {
     let turn = if content_type
         .to_ascii_lowercase()
         .contains("text/event-stream")
@@ -360,7 +390,14 @@ pub(crate) fn parse_model_output(content_type: &str, body: &str) -> Result<Strin
         // and `matchDocs`. Honor explicit provider stop/tool metadata if present.
         for pointer in ["/finish_reason", "/stop_reason", "/choices/0/finish_reason"] {
             if let Some(reason) = value.pointer(pointer).and_then(Value::as_str) {
-                if !matches!(reason, "stop" | "STOP" | "end_turn") {
+                if !matches!(reason, "stop" | "STOP" | "end_turn")
+                    && !(allow_tools
+                        && reason == "tool_calls"
+                        && value
+                            .pointer("/choices/0/message/tool_calls")
+                            .and_then(Value::as_array)
+                            .is_some_and(|calls| !calls.is_empty()))
+                {
                     return Err("Keepwork model did not return a complete text answer".into());
                 }
             }
@@ -378,10 +415,10 @@ pub(crate) fn parse_model_output(content_type: &str, body: &str) -> Result<Strin
         }
         parse_json_turn(&value)?
     };
-    if !turn.tool_calls.is_empty() || turn.tool_stop {
+    if !allow_tools && (!turn.tool_calls.is_empty() || turn.tool_stop) {
         return Err("本机 Rust 分身尚不支持工具调用，操作未执行。".into());
     }
-    if turn.content.trim().is_empty() {
+    if turn.content.trim().is_empty() && turn.tool_calls.is_empty() {
         return Err("执行器未返回答案".into());
     }
     static TOOL_MARKUP: OnceLock<Regex> = OnceLock::new();
@@ -392,7 +429,11 @@ pub(crate) fn parse_model_output(content_type: &str, body: &str) -> Result<Strin
     if pattern.is_match(&turn.content) {
         return Err(MODEL_TOOL_MARKUP.into());
     }
-    Ok(turn.content)
+    Ok(turn)
+}
+
+pub(crate) fn parse_model_output(content_type: &str, body: &str) -> Result<String, String> {
+    completed_turn(content_type, body, false).map(|turn| turn.content)
 }
 
 /// Grok-family chat endpoints stream tool calls as DSML markup inside the
@@ -688,6 +729,26 @@ pub(crate) fn consume_turn_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_model_not_found_is_distinct_from_account_and_gateway_errors() {
+        let wrapped = br#"Error: {"error":{"type":"invalid_request_error","param":null,"code":"model_not_found"}}"#;
+        assert_eq!(provider_error(500, wrapped), Some(MODEL_NOT_FOUND));
+        assert_eq!(
+            provider_error(404, br#"{"code": "model_not_found"}"#),
+            Some(MODEL_NOT_FOUND)
+        );
+        assert_eq!(
+            provider_error(500, br#"{"message":"model_not_found"}"#),
+            None
+        );
+        assert_eq!(provider_error(429, wrapped), None);
+        assert_eq!(provider_error(500, b"internal server error"), None);
+        assert_eq!(
+            provider_error(429, b"free_campaign_global_limit"),
+            Some(MODEL_AT_CAPACITY)
+        );
+    }
 
     #[tokio::test]
     async fn dingtalk_text_answer_uses_completed_json_without_stream_or_tools() {

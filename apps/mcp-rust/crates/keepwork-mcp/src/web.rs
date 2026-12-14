@@ -406,9 +406,27 @@ fn decode_body(bytes: &[u8], content_type: &str) -> String {
     text.into_owned()
 }
 
+pub(crate) async fn public_json(url: &str) -> Option<Value> {
+    let doc = fetch_document(url, &[("Accept", "application/json")], true)
+        .await
+        .ok()?;
+    if !doc.final_url.starts_with("https://") {
+        return None;
+    }
+    serde_json::from_str(&doc.body).ok()
+}
+
 async fn fetch_public_doc(
     start_url: &str,
     extra_headers: &[(&str, &str)],
+) -> Result<FetchedDoc, (String, String)> {
+    fetch_document(start_url, extra_headers, false).await
+}
+
+async fn fetch_document(
+    start_url: &str,
+    extra_headers: &[(&str, &str)],
+    https_only: bool,
 ) -> Result<FetchedDoc, (String, String)> {
     let client = reqwest::Client::builder()
         .redirect(Policy::none())
@@ -423,6 +441,9 @@ async fn fetch_public_doc(
     let mut current = start_url.trim().to_string();
     for _ in 0..=MAX_REDIRECTS {
         let parsed = assert_public_url(&current).await?;
+        if https_only && (parsed.scheme() != "https" || parsed.port().is_some()) {
+            return Err(("blocked".into(), "only-public-https".into()));
+        }
         let mut request = client
             .get(parsed.clone())
             .header("User-Agent", USER_AGENT)
@@ -818,12 +839,20 @@ fn content_kind(content_type: &str, body: &str) -> &'static str {
 }
 
 pub async fn fetch_url(url: &str, max_chars: Option<f64>) -> Value {
+    fetch_text(url, max_chars, false).await
+}
+
+pub(crate) async fn read_search_page(url: &str) -> Value {
+    fetch_text(url, Some(3500.), true).await
+}
+
+async fn fetch_text(url: &str, max_chars: Option<f64>, https_only: bool) -> Value {
     let raw = url.trim().to_string();
     if raw.is_empty() {
         return json_error("invalid", Some("url-required"));
     }
     let cap = clamp_text_chars(max_chars);
-    match fetch_public_doc(&raw, &[]).await {
+    match fetch_document(&raw, &[], https_only).await {
         Ok(doc) => {
             let kind = content_kind(&doc.content_type, &doc.body);
             if kind == "reject" {

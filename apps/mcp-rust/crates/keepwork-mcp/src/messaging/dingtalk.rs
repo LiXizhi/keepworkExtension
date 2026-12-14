@@ -1,5 +1,8 @@
 //! DingTalk side: `dws` login, the ndjson event listener child, subscription args and DingTalk data calls.
 
+use super::dingtalk_quote::{
+    confirm_delivery, event_quote, history_quote, legacy_reply_args, reply_args,
+};
 use super::*;
 use super::{cli::*, feishu::*, policy::*};
 
@@ -46,8 +49,8 @@ pub(crate) async fn login_dws(root: &str, profile: Option<&str>) -> Result<(), M
 
 /// Per-key `event consume` argument sets (`listenerArgs`).
 /// Per-key `event consume` argument sets (`listenerArgs`). Group subscriptions
-/// follow Node: an available agent listens to every group, otherwise keywords
-/// listen per configured group, otherwise only the base at/o2o stream.
+/// A configured group needs quote events even without nickname keywords.
+/// Do not widen the existing all-groups subscription for agents.
 pub fn listener_args(config: &MessageConfig, all_groups: bool) -> Vec<Vec<String>> {
     let mut sets: Vec<Vec<String>> = vec![vec![
         "event".into(),
@@ -61,7 +64,7 @@ pub fn listener_args(config: &MessageConfig, all_groups: bool) -> Vec<Vec<String
             "consume".into(),
             "user_im_message_receive_group_all".into(),
         ]);
-    } else if !config.keywords.is_empty() {
+    } else {
         for group in &config.groups {
             sets.push(vec![
                 "event".into(),
@@ -608,7 +611,14 @@ pub(crate) async fn dingtalk_conversation(
         .as_str()
         .or(identity["userId"].as_str())
         .unwrap_or("");
-    let open_id = identity["open_dingtalk_id"].as_str().unwrap_or("");
+    let open_id = identity["open_dingtalk_id"]
+        .as_str()
+        .or_else(|| identity["openDingTalkId"].as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(self_open_id);
+    if !self_open_id.is_empty() && open_id != self_open_id {
+        return Err(MessageError::bad("钉钉账号身份已变化"));
+    }
     let read = |selector: Vec<String>| {
         let mut args = vec!["chat".to_string()];
         args.extend(selector);
@@ -725,6 +735,12 @@ pub(super) fn conversation_messages(
         } else {
             sender_id.clone()
         };
+        if target.kind != "direct"
+            && message_id == target.id
+            && (row["conversationId"] != target.conversation || sender != target.sender)
+        {
+            return Err(MessageError::bad("钉钉群消息身份不匹配"));
+        }
         messages.insert(
             message_id.clone(),
             Incoming {
@@ -737,6 +753,11 @@ pub(super) fn conversation_messages(
                 thread: row["threadId"].as_str().map(str::to_string),
                 automated,
                 mentioned_self: false,
+                quoted: if target.kind == "direct" {
+                    None
+                } else {
+                    history_quote(row, &target.conversation)
+                },
                 recovered: false,
             },
         );
@@ -772,12 +793,20 @@ pub(crate) fn parse_message_time(raw: i64) -> i64 {
     }
 }
 
+fn unknown_delivery() -> MessageError {
+    MessageError {
+        code: Some("DELIVERY_UNKNOWN"),
+        ..MessageError::bad("钉钉引用回复投递状态未确认，未重发")
+    }
+}
+
 pub(crate) async fn dingtalk_send(
     root: &str,
     profile: &str,
     target: &Incoming,
     id: &str,
     text: &str,
+    auto_reply: bool,
 ) -> Result<(), MessageError> {
     let marker = if marker_tag(text).is_empty() {
         "【AI 代答】".to_string()
@@ -798,7 +827,39 @@ pub(crate) async fn dingtalk_send(
             .map(|part| format!("{marker}{part}"))
             .collect::<Vec<_>>()
     };
+    let mut native_reply = auto_reply && target.kind != "direct";
     for (index, part) in parts.iter().enumerate() {
+        if native_reply {
+            let key = format!("{id}-{index}");
+            let args = reply_args(profile, target, &key, part);
+            let result = match dws_call(&args, root).await {
+                Err(e) if !e.uncertain && e.message == REPLY_UNSUPPORTED => {
+                    dws_call(&legacy_reply_args(profile, target, &key, part), root).await
+                }
+                other => other,
+            };
+            match result {
+                Ok(receipt) if confirm_delivery(root, profile, &receipt, target, &key).await => {
+                    continue
+                }
+                Ok(_) => return Err(unknown_delivery()),
+                Err(error) if !error.uncertain && error.message == REPLY_UNSUPPORTED => {
+                    // The command parser refused the invocation before dispatch.
+                    native_reply = false;
+                }
+                Err(error) if !error.uncertain && error.message == REPLY_LOOKUP_BUSY => {
+                    if index != 0 {
+                        return Err(unknown_delivery());
+                    }
+                    return Err(MessageError {
+                        code: Some("REPLY_LOOKUP_BUSY"),
+                        ..MessageError::bad(error.message)
+                    });
+                }
+                Err(error) if error.uncertain => return Err(unknown_delivery()),
+                Err(error) => return Err(MessageError::bad(error.message)),
+            }
+        }
         let args = if target.kind == "direct" {
             vec![
                 "chat".to_string(),
@@ -1131,6 +1192,13 @@ pub fn incoming_from_event(event: &Value) -> Option<Incoming> {
         return None;
     }
     let conversation = event["conversation_id"].as_str().unwrap_or(sender);
+    if kind != "direct"
+        && ![event["message_id"].as_str()?, sender, conversation]
+            .into_iter()
+            .all(super::dingtalk_quote::valid_id)
+    {
+        return None;
+    }
     Some(Incoming {
         id: id.to_string(),
         conversation: conversation.to_string(),
@@ -1148,6 +1216,9 @@ pub fn incoming_from_event(event: &Value) -> Option<Incoming> {
                     .unwrap_or(event["message_type"].as_str().unwrap_or("")),
             ),
         mentioned_self: false,
+        quoted: (kind != "direct")
+            .then(|| event_quote(event, conversation))
+            .flatten(),
         recovered: false,
     })
 }

@@ -147,19 +147,32 @@ public static class WxWindow {
     return ClickVerifiedClient(main,pid,physicalX,physicalY,false);
   }
   public static int ClickVerifiedSearchResult(IntPtr main,int pid,int physicalX,int physicalY) {
+    return ClickPhysical(main,pid,physicalX,physicalY,false,IntPtr.Zero);
+  }
+  public static int ClickQuoteItem(IntPtr main,int pid,int x,int y,IntPtr menu) {
+    if (menu == IntPtr.Zero) return -1;
+    return ClickPhysical(main,pid,x,y,false,menu);
+  }
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  public static int RightClickBubble(IntPtr main,int pid,int physicalX,int physicalY) {
+    return ClickPhysical(main,pid,physicalX,physicalY,true,IntPtr.Zero);
+  }
+  static int ClickPhysical(IntPtr main,int pid,int physicalX,int physicalY,bool right,IntPtr menu) {
     Point screen = new Point { X=physicalX, Y=physicalY };
     Point previous;
     IntPtr hit=WindowFromPhysicalPoint(screen);
-    if (!HitMatches(main,pid,screen,hit,true) || !GetPhysicalCursorPos(out previous) ||
-        (GetAsyncKeyState(1) & 0x8000) != 0) return -1;
+    if ((menu != IntPtr.Zero && GetAncestor(hit,2) != menu) ||
+        !HitMatches(main,pid,screen,hit,!right) || !GetPhysicalCursorPos(out previous) ||
+        ((GetAsyncKeyState(1) | GetAsyncKeyState(2)) & 0x8000) != 0) return -1;
     if (!SetPhysicalCursorPos(physicalX,physicalY)) return -1;
     Point current;
     try {
-      if (!HitMatches(main,pid,screen,hit,true) || !GetPhysicalCursorPos(out current) ||
+      if ((menu != IntPtr.Zero && GetAncestor(hit,2) != menu) ||
+          !HitMatches(main,pid,screen,hit,!right) || !GetPhysicalCursorPos(out current) ||
           current.X != physicalX || current.Y != physicalY) return -1;
       var events=new [] {
-        new Input { data = new InputData { mouse = new MouseInput { flags = 2 } } },
-        new Input { data = new InputData { mouse = new MouseInput { flags = 4 } } }
+        new Input { data = new InputData { mouse = new MouseInput { flags = right ? 8u : 2u } } },
+        new Input { data = new InputData { mouse = new MouseInput { flags = right ? 16u : 4u } } }
       };
       int size=Marshal.SizeOf(typeof(Input));
       uint sent=SendInput(2,events,size);

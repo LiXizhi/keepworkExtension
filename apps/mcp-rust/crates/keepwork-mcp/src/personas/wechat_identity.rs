@@ -1,5 +1,6 @@
 //! Keep a contact's question about the speaker separate from questions about
 //! people or products described in the persona's knowledge base.
+use super::identity::{declaration, public_field, public_name, role};
 use super::{OnceLock, Regex};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -120,47 +121,19 @@ impl<'a> IdentityQuestion<'a> {
         (!topics.is_empty()).then_some(Self { topics, remaining })
     }
 
-    pub(super) fn introduction(&self, display_name: &str, portrait: &str) -> String {
-        // Only complete, affirmative profile declarations can be copied into
-        // an external reply. A mention of a colleague or an example is not a name.
-        let name = public_field(
-            portrait,
-            &[
-                "分身对外称呼",
-                "对外称呼",
-                "对外名称",
-                "对外昵称",
-                "对外名字",
-                "对外叫",
-            ],
-        )
-        .or_else(|| {
-            public_field(
-                portrait,
-                &[
-                    "你的名字叫",
-                    "你的名字是",
-                    "你的昵称是",
-                    "分身名字叫",
-                    "你对外叫",
-                    "你叫",
-                ],
-            )
-        });
-        let name = name.filter(|n| *n != "我的分身").or_else(|| {
-            let n = display_name.trim();
-            (!n.is_empty()
-                && n != "我的分身"
-                && !n.chars().any(char::is_control)
-                && !n.contains("【分身代答】")
-                && !n.contains("://"))
-            .then_some(n)
-        });
+    pub(super) fn introduction(
+        &self,
+        display_name: &str,
+        portrait: &str,
+        default_owner: &str,
+    ) -> String {
+        let portrait = role(portrait);
+        let name = public_name(display_name, portrait);
         let owner = public_field(
             portrait,
             &["主人的对外称呼", "主人对外称呼", "主人公开称呼"],
         )
-        .unwrap_or("这个微信号主人");
+        .unwrap_or(default_owner);
         let relation = format!("{owner}的 AI 分身");
         let duties = declaration(
             portrait,
@@ -197,55 +170,6 @@ impl<'a> IdentityQuestion<'a> {
     }
 }
 
-fn public_field<'a>(portrait: &'a str, prefixes: &[&str]) -> Option<&'a str> {
-    declaration(portrait, prefixes, |s| {
-        s.chars().count() <= 40
-            && s.chars()
-                .all(|ch| ch.is_alphanumeric() || " ·_-".contains(ch))
-    })
-}
-
-fn declaration<'a>(
-    portrait: &'a str,
-    prefixes: &[&str],
-    valid: impl Fn(&str) -> bool,
-) -> Option<&'a str> {
-    portrait
-        .split(['。', '；', ';', '\n'])
-        .filter(|sentence| {
-            ![
-                "不要透露",
-                "不要对外",
-                "不要告诉",
-                "仅限内部",
-                "不公开",
-                "保密",
-                "例如",
-                "比如",
-                "假设",
-                "如果",
-            ]
-            .iter()
-            .any(|restriction| sentence.contains(restriction))
-        })
-        .flat_map(|sentence| sentence.split(['，', ',']))
-        .find_map(|clause| {
-            let clause = clause.trim();
-            let prefix = prefixes.iter().copied().find(|p| clause.starts_with(p))?;
-            let rest = clause.strip_prefix(prefix)?.trim();
-            let rest = if prefix.ends_with(['叫', '是']) || prefix.ends_with("负责") {
-                if prefix == "你叫" && rest.starts_with(['我', '他', '她']) {
-                    return None;
-                }
-                rest
-            } else {
-                rest.strip_prefix([':', '：', '是', '为'])?
-            };
-            let value = rest.trim().trim_matches(['「', '」', '“', '”', '"']).trim();
-            (!value.is_empty() && valid(value)).then_some(value)
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,13 +191,17 @@ mod tests {
         ] {
             let identity = IdentityQuestion::parse(question, None).unwrap();
             assert_eq!(identity.remaining, "");
-            assert_eq!(identity.introduction("其他名字", portrait), expected);
+            assert_eq!(
+                identity.introduction("其他名字", portrait, "这个微信号主人"),
+                expected
+            );
         }
         let question = IdentityQuestion::parse("你的名字是什么？", None).unwrap();
         assert!(question
             .introduction(
                 "小白",
-                "例如，你叫小肖。你叫甲，但不要对外透露。对外称呼应当自然。你叫我老师。"
+                "例如，你叫小肖。你叫甲，但不要对外透露。对外称呼应当自然。你叫我老师。",
+                "这个微信号主人"
             )
             .starts_with("我叫小白"));
     }

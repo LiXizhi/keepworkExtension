@@ -1,4 +1,5 @@
 //! Read-only structural snapshot of an already open, authorized WeChat conversation.
+use super::super::wechat::{mentions_nickname, GroupMessage};
 use super::PersonaError;
 use serde_json::{json, Value};
 use windows::Win32::{
@@ -29,7 +30,13 @@ pub(super) fn snapshot(input: &Value) -> Result<Value, PersonaError> {
         let result = if private {
             read_private_state(hwnd, pid, &input["contacts"])
         } else if input["action"] == "observe-group-notice" {
-            read_group_notice(hwnd, pid, recipient, input["nickname"].as_str())
+            read_group_notice(
+                hwnd,
+                pid,
+                recipient,
+                input["nickname"].as_str(),
+                input["includeOpenChat"] == true,
+            )
         } else {
             let hash = (input["action"] == "verify-group-preview")
                 .then(|| input["previewHash"].as_str())
@@ -189,6 +196,7 @@ unsafe fn read_group_notice(
     pid: u64,
     recipient: &str,
     nickname: Option<&str>,
+    include_open_chat: bool,
 ) -> windows::core::Result<Option<Value>> {
     let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
     automation.SetConnectionTimeout(1500)?;
@@ -241,9 +249,23 @@ unsafe fn read_group_notice(
     if row.CurrentAutomationId()? != target_id.as_str() || row.CurrentIsOffscreen()?.as_bool() {
         return Ok(None);
     }
-    Ok(Some(group_notice_from_row(
-        &name, recipient, group_open, nickname,
-    )))
+    let mut notice = group_notice_from_row(&name, recipient, group_open, nickname);
+    // Read both views inside the same pair of signed-window checks. Reject
+    // mixed snapshots if the session preview advanced during enumeration.
+    if include_open_chat
+        && group_open
+        && nickname.is_some()
+        && notice["groupMentionBadge"].is_null()
+    {
+        let Some(chat) = read_snapshot(hwnd, pid, recipient, None)? else {
+            return Ok(None);
+        };
+        if row.CurrentName()? != name.as_str() || row.CurrentIsOffscreen()?.as_bool() {
+            return Ok(None);
+        }
+        notice["openChat"] = chat;
+    }
+    Ok(Some(notice))
 }
 
 pub(in crate::personas) fn group_notice_from_row(
@@ -256,31 +278,20 @@ pub(in crate::personas) fn group_notice_from_row(
     let preview = group_row_preview(name, recipient);
     let mention_preview = mention_badge.filter(|count| *count <= 20).and(preview);
     let mut notice = json!({"verified":true,"recipient":recipient,"groupMentionBadge":mention_badge,"mentionPreview":mention_preview.map(|(_,body)| body),"mentionSender":mention_preview.and_then(|(sender,_)| sender),"noticeKey":mention_preview.map(|_| name),"groupOpen":group_open});
-    if let (false, None, Some(nickname), Some((Some(sender), body))) =
-        (group_open, mention_badge, nickname, preview)
-    {
-        if mentions_nickname(body, nickname) {
-            notice["nicknameMention"] = json!({"sender":sender,"text":body});
-            notice["rowUnread"] =
-                json!(group_row_content(name, recipient).is_some_and(|(count, _)| count.is_some()));
+    if let (None, Some(nickname), Some((Some(sender), body))) = (mention_badge, nickname, preview) {
+        // The session list omits native quotes. A changed sender/body is a
+        // candidate for inspection only; never authorize a reply from it.
+        let candidate = json!({"sender":sender,"text":body});
+        if !group_open && mentions_nickname(body, nickname) {
+            notice["nicknameMention"] = candidate;
+        } else {
+            notice["quoteCandidate"] = candidate;
         }
+        let count = group_row_content(name, recipient).and_then(|(count, _)| count);
+        notice["rowUnread"] = json!(count.is_some());
+        notice["rowUnreadCount"] = json!(count);
     }
     notice
-}
-
-fn mentions_nickname(body: &str, nickname: &str) -> bool {
-    !nickname.is_empty()
-        && body.match_indices(['@', '＠']).any(|(index, marker)| {
-            // Exclude email/user identifiers and longer nicknames with a common prefix.
-            let embedded = body[..index]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-            !embedded
-                && body[index + marker.len()..]
-                    .strip_prefix(nickname)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        })
 }
 
 unsafe fn read_snapshot(
@@ -572,7 +583,8 @@ fn group_row_preview<'a>(row: &'a str, recipient: &str) -> Option<(Option<&'a st
 
 fn latest_group_sender<'a>(row: &'a str, recipient: &str, question: &str) -> Option<&'a str> {
     let (sender, body) = group_row_preview(row, recipient)?;
-    sender.filter(|_| super::super::wechat::group_preview_matches(body, question))
+    let message = GroupMessage::parse(question)?;
+    sender.filter(|_| super::super::wechat::group_preview_matches(body, message.body))
 }
 
 // WeChat surfaces this as a conversation-level summary. The badge is
@@ -789,6 +801,32 @@ mod tests {
     }
 
     #[test]
+    fn quote_author_is_distinct_from_the_incoming_sender() {
+        let raw = "你真棒啊\n引用 独角戏 的消息 : 【分身代答】Live Model (活动模型)";
+        let row = "测试群\nQZ-001: 你真棒啊\n22:30";
+        assert_eq!(latest_group_sender(row, "测试群", raw), Some("QZ-001"));
+        assert_eq!(latest_group_sender(row, "测试群", "其他内容"), None);
+        assert_eq!(
+            latest_group_sender(
+                "测试群\nQZ-001: 你真棒啊 引用 独角戏 的消息 : 旧文",
+                "测试群",
+                raw
+            ),
+            None
+        );
+        assert_eq!(
+            latest_group_sender(row, "测试群", "你真棒啊\n引用 独角戏 的消息 : "),
+            None
+        );
+        let notice = super::group_notice_from_row(row, "测试群", false, Some("独角戏"));
+        assert!(notice["nicknameMention"].is_null());
+        assert_eq!(notice["quoteCandidate"]["sender"], "QZ-001");
+        assert!(
+            super::group_notice_from_row(row, "测试群", false, None)["quoteCandidate"].is_null()
+        );
+    }
+
+    #[test]
     fn avatar_direction_requires_one_textured_side_and_one_blank_side() {
         assert_eq!(direction(118, 1), Some("incoming"));
         assert_eq!(direction(1, 104), Some("outgoing"));
@@ -879,4 +917,31 @@ fn wechat_private_rows_visible_on_real_window() {
             .as_str()
             .is_some_and(|s| !s.trim().is_empty()));
     }
+}
+
+// No selection, wake, generation or sending. The group and incoming text must
+// both match the opt-in test environment. Do not log conversation contents.
+#[cfg(test)]
+#[test]
+#[ignore = "requires a visible incoming native quote of the configured nickname"]
+fn wechat_incoming_quote_on_real_window() {
+    let var = |name| std::env::var(name).unwrap();
+    let group = var("KEEPWORK_TEST_WECHAT_GROUP");
+    let nickname = var("KEEPWORK_TEST_WECHAT_NICKNAME");
+    let notice = snapshot(&json!({"action":"observe-group-notice","includeOpenChat":true,"nickname":nickname,"window":{
+        "pid":var("KEEPWORK_TEST_WECHAT_PID").parse::<u64>().unwrap(),
+        "hwnd":var("KEEPWORK_TEST_WECHAT_HWND")
+    },"recipient":group}))
+    .unwrap();
+    assert!(notice["verified"] == true && notice["groupOpen"] == true);
+    let result = &notice["openChat"];
+    assert!(result["verified"] == true && result["isGroup"] == true);
+    assert!(notice["quoteCandidate"]["sender"] == result["latestSender"]);
+    let i = result["questions"].as_array().unwrap().len() - 1;
+    let raw = result["questions"][i].as_str().unwrap();
+    let message = GroupMessage::parse(raw).unwrap();
+    assert!(message.body == var("KEEPWORK_TEST_WECHAT_BODY"));
+    assert!(message.quote.is_some_and(|(author, _)| author == nickname));
+    assert!(result["latestSender"].is_string());
+    assert!(result["directions"][i] == "incoming");
 }

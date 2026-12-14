@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
-import { Incoming, MessageConfig, splitReply, automatedSender, automatedText, dingtalkMessageTime } from './messagingPolicy';
+import { Incoming, MessageConfig, splitReply, automatedSender, automatedText, dingtalkMessageTime, dingTalkEventQuote, dingTalkMessageId } from './messagingPolicy';
 import { cliSearchDirs, globalModuleDirs, cliChildEnv } from './cliPaths';
 
 export function resolveDws(): string {
@@ -15,6 +15,36 @@ export function resolveDws(): string {
     throw new Error('DWS CLI unavailable; install dingtalk-workspace-cli or set KEEPWORK_DWS_PATH to its native executable');
 }
 export class DwsError extends Error { constructor(public uncertain: boolean, public detail?: any, reason = '') { super((uncertain ? 'DWS result unknown; not retried' : 'DWS rejected the operation') + (reason ? ` (${reason})` : '')); } }
+class UnsupportedReplySyntax extends DwsError {}
+class ReplyLookupBusy extends DwsError {}
+function retryableLookupLimit(output: string, diagnostics: string): boolean {
+    if (output.trim() && diagnostics.trim()) return false;
+    let value;
+    try { value = JSON.parse(output.trim() || diagnostics.trim()); } catch { return false; }
+    const error = value?.error, details = error?.details ?? {}, lookup = 'list_messages_by_ids';
+    if (error?.category !== 'api' || error.retryable !== true || !['430104',430104].includes(error.server_error_code) ||
+        (error.tool !== lookup && details.tool !== lookup)) return false;
+    for (const row of [value, error, details]) {
+        if (!row || typeof row !== 'object' || Array.isArray(row) || row.success === true ||
+            ['result','data','openTaskId','messageId','openMessageId','sendStatus','deliveryStatus','dispatched','executed'].some(key=>key in row)) return false;
+        if (row !== value && (('tool' in row && row.tool !== lookup) || 'next_retry_at' in row ||
+            ('retry_after_seconds' in row && (!Number.isInteger(row.retry_after_seconds) || row.retry_after_seconds < 0 || row.retry_after_seconds > 3)))) return false;
+    }
+    return true;
+}
+// Only a CLI parser rejection proves the reply was not dispatched. In
+// particular, an API error or timeout may follow a successful write.
+function unsupportedReplySyntax(output: string): boolean {
+    let text = output.trim();
+    try {
+        const value = JSON.parse(text), error = value?.error;
+        if (!error || (error.category && error.category !== 'validation') || 'result' in value ||
+            'data' in value || 'deliveryStatus' in value || 'sendStatus' in value ||
+            'messageId' in value || 'openMessageId' in value || 'openTaskId' in value) return false;
+        text = error.message || '';
+    } catch { /* older CLIs emit a single-line Cobra error */ }
+    return /^(?:Error:\s*)?(?:unknown command ["'](?:\+messages-reply|message)["'] for ["']dws chat["']|unknown command ["']reply["'] for ["']dws chat message["']|unknown flag: --(?:wait-delivery|message-id|ref-msg-id|ref-sender|uuid))\s*$/i.test(text);
+}
 // DWS writes structured failures to stderr, sometimes after lifecycle messages.
 // Return fixed setup reasons only. CLI output can contain credentials and URLs.
 function dwsSetupFailure(diagnostics: string): string | undefined {
@@ -39,6 +69,12 @@ export function dws(args: string[], cwd: string, timeoutMs = 45000): Promise<any
         child.stderr.setEncoding('utf8'); child.stderr.on('data', s => { diagnostics = (diagnostics + s).slice(-4000); });
         child.on('error', () => finish(new DwsError(false)));
         child.on('close', code => {
+            const reply = args[0] === 'chat' && (args[1] === '+messages-reply' || (args[1] === 'message' && args[2] === 'reply'));
+            if (reply && code != null && (code !== 0 || !output.trim()) && retryableLookupLimit(output, diagnostics))
+                return finish(new ReplyLookupBusy(false, undefined, '钉钉查询引用原消息时限流，未发送'));
+            if (reply && code != null && (code !== 0 || output.trimStart().startsWith('{')) &&
+                (unsupportedReplySyntax(output) || (!output.trim() && unsupportedReplySyntax(diagnostics))))
+                return finish(new UnsupportedReplySyntax(false));
             const setupRead = (args[0] === 'event' && args[1] === 'status') || (args[0] === 'profile' && args[1] === 'list');
             if (setupRead && code !== 0) {
                 const reason = dwsSetupFailure(diagnostics) || dwsSetupFailure(output);
@@ -65,7 +101,7 @@ export function loginDws(root: string, profile?: string): Promise<void> {
 }
 export function listenerArgs(config: MessageConfig & { allGroups?: boolean }): string[][] {
     return [['user_im_message_receive_at', 'user_im_message_receive_o2o_all'],
-        ...(config.allGroups ? [['user_im_message_receive_group_all']] : config.keywords.length ? config.groups.map(group => ['user_im_message_receive_group', '--group', group]) : [])]
+        ...(config.allGroups ? [['user_im_message_receive_group_all']] : config.groups.map(group => ['user_im_message_receive_group', '--group', group]))]
         .map(keys => ['event', 'consume', ...keys, '--flatten', '-f', 'ndjson']);
 }
 export async function listenDws(root: string, profile: string, config: MessageConfig, onEvent: (event: any) => void, onExit: () => void) {
@@ -100,6 +136,37 @@ export async function listenDws(root: string, profile: string, config: MessageCo
         return stop;
     } catch(e) { stop(); throw e; }
 }
+function historyQuote(row: any, conversation: string): Incoming['quoted'] {
+    const ref = row?.quotedMessage;
+    if (!ref || row.conversationId !== conversation || (ref.conversationId && ref.conversationId !== conversation) ||
+        ref.messageId === row.messageId || ![ref.messageId,ref.senderId,ref.text].every(v => typeof v === 'string' && v.trim() && v !== 'null')) return;
+    return {id:ref.messageId, sender:ref.senderId, text:ref.text.slice(0, 16000)};
+}
+
+// Only the native, direct quote is evidence. Forwarded messages, thread IDs,
+// display names, and AI markers in the text cannot establish authorship.
+export async function dingtalkQuote(root: string, profile: string, self: string, event: any, call = dws): Promise<Incoming['quoted']> {
+    const ref = event?.quoted_message;
+    const group = event?.conversation_id;
+    if (!ref || typeof ref !== 'object' || Array.isArray(ref) || !self || !dingTalkMessageId(group) || !dingTalkMessageId(event.message_id) ||
+        (event.corp_id && event.corp_id !== profile.split(':')[0]) || (ref.corp_id && ref.corp_id !== profile.split(':')[0]) ||
+        (ref.conversation_id && ref.conversation_id !== group) || (ref.sender_open_dingtalk_id && ref.sender_open_dingtalk_id !== self) ||
+        (ref.message_id && !dingTalkMessageId(ref.message_id)) || ref.message_id === event.message_id) return;
+    const complete = dingTalkEventQuote(event,profile);
+    if (complete) return complete;
+    // Partial references must agree with the authenticated incoming message.
+    // Never follow a caller-supplied parent ID into an unrelated conversation.
+    const identity = await nicknameIdentity(root, profile, call);
+    if (identity.open_dingtalk_id && identity.open_dingtalk_id !== self) return;
+    const result = await call(['chat','+messages-mget','--msg-ids',event.message_id,'--no-reactions','--no-threads','--profile',profile,'-f','json'],root);
+    if (result.contractVersion !== 'im.message-list.v1' || result.partial || result.failedCount || result.failures?.length ||
+        result.complete === false || result.messagesComplete === false || !Array.isArray(result.messages) || result.messages.length !== 1) return;
+    const row = result.messages[0], original = historyQuote(row, group);
+    if (!original || row.messageId !== event.message_id || row.senderId !== event.sender_open_dingtalk_id || row.text !== event.content ||
+        original.sender !== self || (ref.message_id && ref.message_id !== original.id) || (ref.content && ref.content !== original.text)) return;
+    return original;
+}
+
 // On-demand context reads complement the event listener; they never enqueue replies.
 export async function dingtalkConversation(root: string, profile: string, target: Incoming, signal?: AbortSignal, call = dws, self = ''): Promise<Incoming[]> {
     const check = () => { if(signal?.aborted)throw Error('Cancelled'); };
@@ -108,6 +175,7 @@ export async function dingtalkConversation(root: string, profile: string, target
     // event status may omit open_dingtalk_id; corp/user IDs establish the profile.
     const identity = status.identity;
     if(!identity?.corp_id || !identity.user_id || `${identity.corp_id}:${identity.user_id}`!==profile)throw Error('DWS identity does not match configured profile');
+    if (target.quoted && identity.open_dingtalk_id && self && identity.open_dingtalk_id !== self) throw Error('DWS identity changed during reply');
     const read = async (selector: string[]) => {
         check();
         const result = await call(['chat',...selector,'--limit','50','--order','desc','--no-reactions','--profile',profile,'--format','json'],root);
@@ -123,6 +191,7 @@ export async function dingtalkConversation(root: string, profile: string, target
     const rows = await read(['+chat-messages',...(target.kind==='direct' ? ['--open-dingtalk-id',target.sender] : ['--group',target.conversation]),'--end',end]);
     const thread=target.thread || rows.find((row:any)=>row.messageId===target.id)?.threadId;
     const conversation=rows.find((row:any)=>row.messageId===target.id)?.conversationId;
+    if (target.kind !== 'direct' && conversation && conversation !== target.conversation) throw Error('钉钉群聊与原消息不匹配');
     if(thread)rows.push(...await read(['+thread-replies','--group',conversation || target.conversation,'--thread-id',thread]));
     const messages=new Map<string,Incoming>();
     for(const row of rows) {
@@ -130,12 +199,59 @@ export async function dingtalkConversation(root: string, profile: string, target
         if(typeof row.messageId!=='string' || typeof row.senderId!=='string' || !Number.isFinite(time) || time<=0)throw Error('钉钉消息缺少身份或时间');
         if(conversation && row.conversationId && row.conversationId!==conversation)throw Error('钉钉会话上下文不匹配');
         const text=typeof row.text==='string'?row.text:'[非文本消息]';
+        const sender=row.senderId===identity.user_id?(identity.open_dingtalk_id||self||row.senderId):row.senderId;
+        if (target.kind !== 'direct' && row.messageId === target.id && (row.conversationId !== target.conversation || sender !== target.sender))
+            throw Error('钉钉群消息身份不匹配');
         messages.set(row.messageId,{id:row.messageId,conversation:target.conversation,
-            sender:row.senderId===identity.user_id?(identity.open_dingtalk_id||self||row.senderId):row.senderId,
+            sender, quoted:target.kind === 'direct' ? undefined : historyQuote(row, target.conversation),
             time,text,kind:target.kind,thread:row.threadId || undefined,
             automated:automatedSender(row)||automatedText(text)});
     }
     return [...messages.values()].sort((a,b)=>a.time-b.time || a.id.localeCompare(b.id));
+}
+
+type ReplyDelivery = 'sent' | 'unknown' | { task: string };
+function replyDelivery(result: any, target: Incoming, key: string, expectedTask?: string): ReplyDelivery {
+    let task = expectedTask, delivered = false, pending = false;
+    const envelopes = [{receipt: result, depth: 0}];
+    while (envelopes.length) {
+        const {receipt, depth} = envelopes.pop()!;
+        if (depth > 6 || !receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return 'unknown';
+        for (const child of [receipt.result, receipt.data]) {
+            if (child != null) envelopes.push({receipt:child, depth:depth + 1});
+        }
+        const ref = receipt.referencedMessage;
+        if (receipt.success === false || receipt.error != null || (receipt.conversationId && receipt.conversationId !== target.conversation) ||
+            (receipt.openConversationId && receipt.openConversationId !== target.conversation) ||
+            (ref?.messageId && ref.messageId !== target.id) || (ref?.senderId && ref.senderId !== target.sender) ||
+            (receipt.uuid && receipt.uuid !== key) || (receipt.idempotencyKey && receipt.idempotencyKey !== key)) return 'unknown';
+        if (receipt.openTaskId != null) {
+            if (!dingTalkMessageId(receipt.openTaskId) || (task && task !== receipt.openTaskId)) return 'unknown';
+            task = receipt.openTaskId;
+        }
+        for (const name of ['sendStatus','deliveryStatus']) {
+            if (!(name in receipt)) continue;
+            if (typeof receipt[name] !== 'string') return 'unknown';
+            const status = receipt[name].toUpperCase();
+            if (['SUCCESS','DELIVERED','SENT'].includes(status)) delivered = true;
+            else if (['PENDING','QUEUED','PROCESSING','SENDING'].includes(status)) pending = true;
+            else return 'unknown';
+        }
+    }
+    if (delivered && !pending) return 'sent';
+    return !delivered && task && (!expectedTask || pending) ? {task} : 'unknown';
+}
+
+async function confirmReply(root:string, profile:string, result:any, target:Incoming, key:string) {
+    let state = replyDelivery(result, target, key);
+    // After a write, only query that same task. Never interpret a failed poll as permission to send again.
+    for (let attempt = 0; attempt < 4 && typeof state === 'object'; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, 800));
+        const receipt = await dws(['chat','message','query-send-status','--open-task-id',state.task,
+            '--profile',profile,'--format','json','--timeout','4'], root, 5000).catch(() => undefined);
+        state = replyDelivery(receipt, target, key, state.task);
+    }
+    if (state !== 'sent') throw new DwsError(true);
 }
 
 function bizId(value: any): string {
@@ -157,12 +273,45 @@ export class DingTalkDelivery {
         await this.beforeSend?.();
         return dws(['chat', '+messages-update-card', '--biz-id', card, '--content', text, '--flow-status', String(status), '--profile', this.profile, '-f', 'json', '--yes'], this.root);
     }
-    async send(message: Incoming, id: string, text: string) {
+    async send(message: Incoming, id: string, text: string, autoReply = true, recheck?:()=>Promise<boolean>) {
         const marker = text.match(/^【[^【】\r\n]{1,80}\s*·\s*AI】/)?.[0] || '【AI 代答】';
         const parts = text.startsWith(marker)
             ? splitReply(text.slice(marker.length), 6000 - Buffer.byteLength(marker)).map(part => marker + part)
             : splitReply(text);
-        for (const [index, part] of parts.entries()) {await this.beforeSend?.();await dws(['chat', '+messages-send', '--as', 'user', ...(message.kind === 'direct' ? ['--open-dingtalk-id', message.sender] : ['--group', message.conversation]), '--text', part, '--idempotency-key', `${id}-${index}`, '--profile', this.profile, '-f', 'json', '--yes'], this.root);}
+        let nativeReply = autoReply && message.kind !== 'direct';
+        for (const [index, part] of parts.entries()) {
+            const key = `${id}-${index}`;
+            const options = ['--idempotency-key', key, '--profile', this.profile, '-f', 'json', '--yes'];
+            await this.beforeSend?.();
+            if (nativeReply) {
+                try {
+                    // DWS can still look up this source before dispatch, even with explicit IDs.
+                    const dispatch = () => dws(['chat','message','reply','--group',message.conversation,
+                        '--ref-msg-id',message.id,'--ref-sender',message.sender,'--content',part,
+                        '--uuid',key,'--profile',this.profile,'-f','json','--yes'], this.root).catch(async error => {
+                        if (!(error instanceof UnsupportedReplySyntax)) throw error;
+                        await this.beforeSend?.();
+                        return dws(['chat','+messages-reply','--as','user','--group',message.conversation,
+                            '--message-id',message.id,'--ref-sender',message.sender,'--content',part,'--wait-delivery',...options], this.root);
+                    });
+                    const result = await dispatch().catch(async error => {
+                        if (!(error instanceof ReplyLookupBusy) || index !== 0 || !recheck) throw error;
+                        await new Promise(resolve => setTimeout(resolve, 3000));
+                        await this.beforeSend?.();
+                        if (!await recheck()) throw new DwsError(false, undefined, '聊天已更新，取消过时回复');
+                        await this.beforeSend?.();
+                        return dispatch();
+                    });
+                    await confirmReply(this.root, this.profile, result, message, key);
+                    continue;
+                } catch (error) {
+                    if (!(error instanceof UnsupportedReplySyntax)) throw error;
+                    nativeReply = false;
+                    await this.beforeSend?.();
+                }
+            }
+            await dws(['chat', '+messages-send', '--as', 'user', ...(message.kind === 'direct' ? ['--open-dingtalk-id', message.sender] : ['--group', message.conversation]), '--text', part, ...options], this.root);
+        }
     }
 }
 

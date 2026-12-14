@@ -3,6 +3,105 @@
 use super::*;
 use super::{cli::*, dingtalk::*, feishu::*, inbox::*, policy::*, service::*};
 
+struct DingStart<'a> {
+    owner: &'a str,
+    agent: &'a str,
+    profile: &'a str,
+    previous: Option<&'a str>,
+}
+
+#[test]
+fn dingtalk_start_requires_stopped_explicit_peer_and_unchanged_owner() {
+    let mut run = MessagingService::new_runtime(Binding {
+        channel: "dingtalk".into(),
+        root: "brain".into(),
+        profile: "sz:user".into(),
+        agent_owner: Some("old".into()),
+        agent_id: Some("default-persona".into()),
+        ..Default::default()
+    });
+    let mut actor = DingStart {
+        owner: "new",
+        agent: "default-persona",
+        profile: "sz:user",
+        previous: Some("old"),
+    };
+    assert!(actor.check(&run, "brain").is_err());
+    run.binding
+        .peers
+        .push(json!({"owner":"new","agentId":"default-persona"}));
+    assert!(actor.check(&run, "other").is_err());
+    actor.profile = "other:user";
+    assert!(actor.check(&run, "brain").is_err());
+    actor.profile = "sz:user";
+    actor.previous = None;
+    assert!(actor.check(&run, "brain").is_err());
+    actor.previous = Some("stale");
+    assert!(actor.check(&run, "brain").is_err());
+    actor.previous = Some("old");
+    run.binding.enabled = true;
+    assert!(actor.check(&run, "brain").is_err());
+    run.binding.enabled = false;
+    assert_eq!(run.binding.agent_owner.as_deref(), Some("old"));
+    actor.check(&run, "brain").unwrap();
+    actor.activate(&mut run, "new profile".into());
+    assert_eq!(run.binding.agent_owner.as_deref(), Some("new"));
+    assert_eq!(run.binding.agent_prompt.as_deref(), Some("new profile"));
+    assert_eq!(
+        run.binding.peers,
+        [json!({"owner":"old","agentId":"default-persona"})]
+    );
+}
+
+impl DingStart<'_> {
+    fn check(&self, run: &Runtime, root: &str) -> Result<(), MessageError> {
+        let b = &run.binding;
+        if b.channel != "dingtalk"
+            || b.root != root
+            || b.profile != self.profile
+            || b.agent_id.as_deref() != Some(self.agent)
+            || b.agent_owner.is_none()
+        {
+            return Err(MessageError::bad("钉钉账号不属于此分身"));
+        }
+        if b.agent_owner.as_deref() == Some(self.owner) && self.previous.is_none() {
+            return Ok(());
+        }
+        if b.agent_owner.as_deref() != self.previous
+            || self.previous == Some(self.owner)
+            || !MessagingService::peer_present(b, self.owner, self.agent)
+            || b.enabled
+            || run.starting
+            || run.status != "stopped"
+            || !run.active.is_empty()
+            || run.queues.values().any(|q| !q.is_empty())
+        {
+            return Err(MessageError::bad(
+                "请先停止原来的钉钉监听，再确认由当前分身代答。",
+            ));
+        }
+        Ok(())
+    }
+
+    // Called under the same lock as check(). Keep the previous login linked
+    // without reusing its model, profile or follow-up context.
+    fn activate(self, run: &mut Runtime, prompt: String) {
+        let b = &mut run.binding;
+        if let Some(previous) = self.previous {
+            b.peers.retain(|peer| {
+                !(peer["agentId"] == self.agent
+                    && (peer["owner"] == self.owner || peer["owner"] == previous))
+            });
+            b.peers
+                .push(json!({"owner":previous, "agentId":self.agent}));
+            b.agent_owner = Some(self.owner.into());
+            run.history.clear();
+            run.ding_history = Default::default();
+        }
+        b.agent_prompt = Some(prompt);
+    }
+}
+
 fn write_binding_rules(
     root: &str,
     directory: &str,
@@ -505,6 +604,7 @@ impl MessagingService {
             last_poll_at: None,
             wake: HashMap::new(),
             history: HashMap::new(),
+            ding_history: Default::default(),
         }
     }
 
@@ -607,6 +707,7 @@ impl MessagingService {
         if let Some(run) = inner.runs.get_mut(&id) {
             run.binding.rules_dir = (rules_dir != RULE_DIR).then_some(rules_dir);
             run.history.clear();
+            run.ding_history = Default::default();
         }
         self.persist_run_and_notify(inner, &id);
         Ok((id, woke))
@@ -872,11 +973,28 @@ impl MessagingService {
     // -----------------------------------------------------------------------
 
     pub async fn start(self: &Arc<Self>, id: &str) -> Result<(), MessageError> {
-        self.start_generation(id, None, true).await
+        self.start_generation(id, None, true, None).await
     }
 
     pub(crate) async fn start_passive(self: &Arc<Self>, id: &str) -> Result<(), MessageError> {
-        self.start_generation(id, None, false).await
+        self.start_generation(id, None, false, None).await
+    }
+
+    pub(crate) async fn start_dingtalk_for_persona(
+        self: &Arc<Self>,
+        owner: &str,
+        agent: &str,
+        input: &Value,
+    ) -> Result<Value, MessageError> {
+        let id = input["binding"].as_str().unwrap_or_default();
+        let request = DingStart {
+            owner,
+            agent,
+            profile: input["profile"].as_str().unwrap_or_default(),
+            previous: input["confirmedPreviousOwner"].as_str(),
+        };
+        self.start_generation(id, None, true, Some(request)).await?;
+        self.view(id)
     }
 
     async fn start_generation(
@@ -884,10 +1002,29 @@ impl MessagingService {
         id: &str,
         expected: Option<u64>,
         clear_stale_subscriptions: bool,
+        responder: Option<DingStart<'_>>,
     ) -> Result<(), MessageError> {
         // A replacement must wait for the previous consumers to be reaped.
         // stop() remains synchronous and can cancel a start waiting for ready.
-        let _start = self.start_gate.lock().await;
+        let start = self.start_gate.clone().lock_owned().await;
+        // Resolve the caller before locking messaging, never from request data.
+        let identity = if let Some(ref actor) = responder {
+            if self.presence.owner_client(actor.owner).is_none() {
+                return Err(MessageError::bad("需要登录 AIChat"));
+            }
+            let root = self
+                .personas
+                .agent_root(actor.owner, actor.agent)
+                .filter(|root| !root.is_empty())
+                .ok_or_else(|| MessageError::bad("请先为第二大脑选择本机目录"))?;
+            let prompt = self
+                .personas
+                .persona_prompt(actor.owner, actor.agent)
+                .unwrap_or_default();
+            Some((root, prompt))
+        } else {
+            None
+        };
         let (generation, previous) = {
             let mut inner = self.lock();
             if inner.closed {
@@ -897,6 +1034,9 @@ impl MessagingService {
                 Some(run) => {
                     if expected.is_some_and(|generation| generation != run.generation) {
                         return Ok(());
+                    }
+                    if let (Some(actor), Some((root, _))) = (&responder, &identity) {
+                        actor.check(run, root)?;
                     }
                     if run.starting || run.status == "listening" {
                         return Ok(());
@@ -922,6 +1062,9 @@ impl MessagingService {
                 self.persist_bindings(&inner);
                 return Err(MessageError::occupied(conflict));
             }
+            if responder.is_some() {
+                self.claim_channel(&mut inner, &channel, &root)?;
+            }
             let binding = &inner.runs[id].binding;
             let current = binding.rules_dir.as_deref().unwrap_or(RULE_DIR);
             let directory = Self::binding_rules_dir(&inner, &root, id, current.to_string(), None);
@@ -931,6 +1074,9 @@ impl MessagingService {
                 inner.runs.get_mut(id).unwrap().binding.rules_dir = Some(directory);
             }
             let (generation, previous) = if let Some(run) = inner.runs.get_mut(id) {
+                if let (Some(actor), Some((_, prompt))) = (responder, identity) {
+                    actor.activate(run, prompt);
+                }
                 run.generation = run.generation.wrapping_add(1);
                 run.retrying = false;
                 run.next_retry_at = None;
@@ -952,6 +1098,28 @@ impl MessagingService {
             self.persist_bindings(&inner);
             (generation, completions)
         };
+        // Once connecting is persisted, the helper owns the transition. A page
+        // reload or request timeout must not leave starting=true indefinitely.
+        // A real Stop still invalidates the generation and signals the children.
+        let service = Arc::clone(self);
+        let binding = id.to_owned();
+        tokio::spawn(async move {
+            let _gate = start;
+            service
+                .finish_start(&binding, generation, clear_stale_subscriptions, previous)
+                .await
+        })
+        .await
+        .map_err(|_| MessageError::bad("Listener startup interrupted"))?
+    }
+
+    async fn finish_start(
+        self: &Arc<Self>,
+        id: &str,
+        generation: u64,
+        clear_stale_subscriptions: bool,
+        previous: Vec<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<(), MessageError> {
         for mut done in previous {
             loop {
                 let finished = *done.borrow();
@@ -1226,11 +1394,17 @@ impl MessagingService {
                     "已有个人消息桥正在监听此身份，或存在个人事件订阅；等待占用释放后自动连接，不会抢占或删除订阅",
                 ));
             }
-            let identity = status["identity"].clone();
-            let open_id = identity["open_dingtalk_id"]
-                .as_str()
-                .or(identity["openDingTalkId"].as_str())
-                .unwrap_or("");
+            // Some DWS versions only expose the organization's user ID.
+            // Resolve that precise profile before admitting native quotes.
+            let open_id = if config.groups.is_empty() {
+                status["identity"]["open_dingtalk_id"]
+                    .as_str()
+                    .or(status["identity"]["openDingTalkId"].as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                super::refresh::history_self(&binding.root, &binding.profile, &status).await?
+            };
             {
                 let mut guard = self.lock();
                 let inner: &mut Inner = &mut guard;
@@ -1245,7 +1419,7 @@ impl MessagingService {
                 inner.identities.insert(binding.profile.clone());
                 run.owns_identity = true;
                 run.identity = binding.profile.clone();
-                run.self_id = open_id.to_string();
+                run.self_id = open_id;
                 run.since = now_ms();
                 if let Some(rules) = &rules {
                     run.subscriptions = subscription_key(&rules.0, all_groups);
@@ -1486,7 +1660,9 @@ pub(crate) async fn reconnect_task(service: Arc<MessagingService>, id: String, g
             return;
         }
     }
-    let _ = service.start_generation(&id, Some(generation), false).await;
+    let _ = service
+        .start_generation(&id, Some(generation), false, None)
+        .await;
 }
 
 pub(crate) fn channel_conflict(channel: &str, occupied: &str, root: String) -> Value {

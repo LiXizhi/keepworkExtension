@@ -21,6 +21,7 @@
 
 mod cli;
 mod dingtalk;
+mod dingtalk_quote;
 mod feishu;
 mod http;
 mod image_reply;
@@ -38,6 +39,7 @@ pub(crate) use cli::{dws_call, lark_call};
 pub(crate) use dingtalk::dingtalk_group_name;
 pub(crate) use feishu::feishu_identity_checked;
 pub use http::handle_messaging_http;
+pub(crate) use inbox::generate_reply;
 pub use service::MessagingService;
 
 pub(crate) use crate::personas::{PersonaError, PersonaStore};

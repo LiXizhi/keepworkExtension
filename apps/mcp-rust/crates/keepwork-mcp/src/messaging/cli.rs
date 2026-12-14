@@ -352,6 +352,85 @@ pub(crate) fn dws_setup_failure(diagnostics: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) const REPLY_UNSUPPORTED: &str = "DWS does not support native message replies";
+pub(crate) const REPLY_LOOKUP_BUSY: &str = "钉钉查询引用原消息时限流，未发送";
+
+// Only the CLI's structured failure of the read *before* dispatch qualifies.
+// A rate limit on the send itself or on a status poll is never replayable.
+pub(super) fn retryable_lookup_limit(output: &str, diagnostics: &str) -> bool {
+    let raw = match (output.trim(), diagnostics.trim()) {
+        ("", raw) | (raw, "") => raw,
+        _ => return false,
+    };
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let error = &value["error"];
+    let details = &error["details"];
+    let lookup = "list_messages_by_ids";
+    error["category"] == "api"
+        && error["retryable"] == true
+        && (error["server_error_code"] == "430104" || error["server_error_code"] == 430104)
+        && (error["tool"] == lookup || details["tool"] == lookup)
+        && [error, details].iter().all(|row| {
+            row.get("tool").is_none_or(|tool| tool == lookup)
+                && row.get("next_retry_at").is_none()
+                && row
+                    .get("retry_after_seconds")
+                    .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 3))
+        })
+        && [&value, error, details].iter().all(|row| {
+            [
+                "result",
+                "data",
+                "openTaskId",
+                "messageId",
+                "openMessageId",
+                "sendStatus",
+                "deliveryStatus",
+                "dispatched",
+                "executed",
+            ]
+            .iter()
+            .all(|name| row.get(name).is_none())
+                && row["success"] != true
+        })
+}
+
+pub(super) fn unsupported_reply_syntax(output: &str, diagnostics: &str) -> bool {
+    let raw = if output.trim().is_empty() {
+        diagnostics
+    } else {
+        output
+    };
+    let syntax = |s: &str| {
+        regex_is_match(
+            r#"(?i)^(?:error:\s*)?(?:unknown command ["'](?:\+messages-reply|message)["'] for ["']dws chat["']|unknown command ["']reply["'] for ["']dws chat message["']|unknown flag: --(?:message-id|ref-msg-id|ref-sender|uuid|wait-delivery))$"#,
+            s.trim(),
+        )
+    };
+    if syntax(raw) {
+        return true;
+    }
+    serde_json::from_str::<Value>(raw).ok().is_some_and(|v| {
+        v["error"]["message"].as_str().is_some_and(syntax)
+            && v["error"]
+                .get("category")
+                .is_none_or(|category| category == "validation")
+            && [
+                "result",
+                "data",
+                "deliveryStatus",
+                "sendStatus",
+                "openMessageId",
+                "messageId",
+                "openTaskId",
+            ]
+            .iter()
+            .all(|field| v.get(field).is_none())
+    })
+}
+
 pub(crate) fn classify_cli_error(output: &str, diagnostics: &str, feishu: bool) -> DwsError {
     let error_text = format!("{output} {diagnostics}");
     if !feishu
@@ -495,6 +574,30 @@ pub(crate) async fn cli_call(
         .unwrap_or(None);
     if code.is_none() {
         return Err(DwsError::uncertain("CLI exited without a status code"));
+    }
+    let reply = !feishu
+        && matches!(args, [chat, action, rest @ ..] if chat=="chat" &&
+        (action=="+messages-reply" || (action=="message" && rest.first().is_some_and(|s|s=="reply"))));
+    // A Windows launcher can return zero with only a structured stderr failure.
+    if reply
+        && (code != Some(0) || output.trim().is_empty())
+        && retryable_lookup_limit(&output, &diagnostics)
+    {
+        return Err(DwsError {
+            uncertain: false,
+            message: REPLY_LOOKUP_BUSY.into(),
+        });
+    }
+    // Windows launchers can mask a validation failure with exit code 0.
+    // Accept only an explicit parser rejection with no delivery evidence.
+    if reply
+        && (code != Some(0) || output.trim_start().starts_with('{'))
+        && unsupported_reply_syntax(&output, &diagnostics)
+    {
+        return Err(DwsError {
+            uncertain: false,
+            message: REPLY_UNSUPPORTED.into(),
+        });
     }
     let setup_read = !feishu
         && matches!(args, [command, action, ..] if

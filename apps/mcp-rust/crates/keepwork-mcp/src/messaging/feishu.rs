@@ -434,6 +434,7 @@ pub fn feishu_incoming(row: &Value, chat: &Value, self_id: &str) -> Option<Incom
         thread: row["thread_id"].as_str().map(str::to_string),
         automated,
         mentioned_self,
+        quoted: None,
         recovered: false,
     })
 }

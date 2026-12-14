@@ -492,7 +492,8 @@ test('Qt send clicks only the verified button once and requires a new matching m
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowSend} = require('../src/core/wechatWindowSend.ts');
     // Keep the actual recipient, draft, hit-test and receipt checks. Replace the OS lookup and clock.
-    const names = ['Test-RecipientTitle','Get-MessageEvidence','Click-SendElement','Send-WindowMessage'];
+    const names = ['Test-RecipientTitle','Get-MessageEvidence','Click-SendElement','Send-WindowMessage',
+        'Get-QuoteTarget','Test-QuoteLabel','Start-GroupQuote','Confirm-GroupQuote'];
     const selected = names.map(name => {
         const definition = wechatWindowSend.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'));
         assert.ok(definition, name);
@@ -511,7 +512,7 @@ test('Qt send clicks only the verified button once and requires a new matching m
         {input:fixture.replace('# NATIVE_TEST_FUNCTIONS', () => selected), encoding:'utf8', timeout:15000, windowsHide:true}));
     const cases = Object.fromEntries(rows.map(row => [row.name,row]));
     for (const row of rows) {
-        assert.equal(row.confirmations, row.name.startsWith('session-') || row.name === 'ambiguous' ? 0 : 1, row.name);
+        assert.equal(row.confirmations, /^(session-|quote-|ambiguous)/.test(row.name) ? 0 : 1, row.name);
         assert.equal(row.invokes, 0, row.name);
     }
     for (const name of ['button','same-draft','explicit-confirm','invalid-mode','forged-packet','tray-delay']) {
@@ -544,6 +545,28 @@ test('Qt send clicks only the verified button once and requires a new matching m
         assert.equal(row.attempts, name === 'win32-blocked' ? 1 : 0, name);
     }
     assert.equal(cases['wrong-draft'].draft, 'same literal ');
+    const quotedCases = ['quote-ok','quote-summary','quote-space','quote-native-receipt','quote-followup','quote-followup-trim'];
+    for (const name of [...quotedCases,'quote-unsupported','quote-noop','quote-followup-fallback']) {
+        const row = cases[name];
+        const native = quotedCases.includes(name);
+        assert.equal(row.verified, true, name + ' ' + row.error);
+        assert.equal(row.text, native ? '[avatar] answer' : '@Alice [avatar] answer');
+        assert.deepEqual(row.quoted, native ? [7] : null);
+        assert.equal(row.clicks, 1);
+    }
+    for (const name of ['quote-same-text','quote-recalled','quote-switch','quote-wrong-sender',
+        'quote-insert','quote-lost','quote-existing','quote-draft','quote-followup-changed','quote-followup-trim-inner','quote-followup-old-preview']) {
+        assert.equal(cases[name].clicks, 0, name);
+        assert.match(cases[name].error, /^send-(review|draft|target)$/, name);
+    }
+    assert.equal(cases['quote-draft'].draft, 'user text');
+    assert.equal(cases['quote-existing'].writes, 0);
+    assert.equal(cases['quote-followup-old-preview'].writes, 0);
+    assert.equal(cases['quote-followup-changed'].writes, 1);
+    for (const name of ['quote-unknown','quote-no-receipt','quote-bad-receipt','quote-followup-bad-author','quote-followup-bad-text']) {
+        assert.equal(cases[name].error, 'send-unverified', name);
+        assert.equal(cases[name].attempts, 1, name);
+    }
     assert.equal(cases['wrong-draft'].writes, 0);
     for (const name of ['unknown-after-down','no-new-message','recycled-id']) {
         const row = cases[name];

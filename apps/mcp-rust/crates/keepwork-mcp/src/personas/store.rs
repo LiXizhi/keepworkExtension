@@ -1116,7 +1116,7 @@ impl PersonaStore {
             )
         };
         let peers = peer_names(&inner, &owner_hash, &persona_hint);
-        let (prompt, persona_id, root, summary, history, model) = {
+        let (prompt, identity, persona_id, root, summary, history, model) = {
             let row = inner.rows.get_mut(&spec.key)?;
             row["job"]["state"] = json!("running");
             let isolated = spec.context_mode == "isolated";
@@ -1134,6 +1134,7 @@ impl PersonaStore {
             };
             (
                 row["prompt"].as_str().unwrap_or("").to_string(),
+                identity::owner_identity(row["name"].as_str().unwrap_or("")),
                 row["id"].as_str().unwrap_or("").to_string(),
                 row["root"].as_str().unwrap_or("").to_string(),
                 summary,
@@ -1150,7 +1151,7 @@ impl PersonaStore {
             "本运行时没有工具，不能发消息、不能改文件、不能操作钉钉、飞书或微信。未实际执行时必须说明未执行，不得编造已发送、已修改或已完成。"
         };
         let mut system = format!(
-            "{IDENTITY_RULES}\n当前分身 ID：{persona_id}\n{tool_rules}\n{prompt}\n较早对话摘要：\n{summary}\n同账号其他分身：{peers}"
+            "{IDENTITY_RULES}\n当前分身 ID：{persona_id}\n{tool_rules}\n{prompt}\n{identity}\n较早对话摘要：\n{summary}\n同账号其他分身：{peers}"
         );
         if (spec.text.contains("微信") || spec.text.to_ascii_lowercase().contains("wechat"))
             && self.wechat.view(&spec.owner, &spec.id)["windowsConnectVersion"] == 1

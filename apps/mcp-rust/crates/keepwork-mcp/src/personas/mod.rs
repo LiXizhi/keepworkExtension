@@ -11,9 +11,12 @@ mod circle_channels;
 mod circle_model;
 mod circles;
 mod http;
+pub(crate) mod identity;
 mod local_tools;
 mod model;
 mod naming;
+pub(crate) mod reply_context;
+mod reply_profile;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -21,18 +24,23 @@ mod util;
 mod view;
 mod wechat;
 mod wechat_command;
-#[cfg(all(windows, not(target_vendor = "win7")))]
 mod wechat_identity;
 mod wechat_native;
 mod wechat_tools;
+pub(crate) mod wechat_weather;
 
 pub(crate) use circles::Circles;
+pub(crate) use http::auto_reply;
 pub use http::handle;
 pub use store::PersonaStore;
 pub use util::next_persona_run;
 
 pub(crate) use local_tools::LocalToolEnv;
-pub(crate) use model::{keepwork_answer, AnswerFormat, MODEL_AT_CAPACITY, MODEL_TOOL_MARKUP};
+#[cfg(all(windows, test))]
+pub(crate) use model::MODEL_FIXTURE;
+pub(crate) use model::{
+    keepwork_answer, AnswerFormat, MODEL_AT_CAPACITY, MODEL_NOT_FOUND, MODEL_TOOL_MARKUP,
+};
 
 pub(crate) use crate::http::{json_response, AppState};
 pub(crate) use crate::messaging::{MessageError, MessagingService};
@@ -78,13 +86,19 @@ pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
     let mut cursor: usize = 0;
     let mut prefer_focused = true;
     let mut next_poll = tokio::time::Instant::now();
+    let mut next_group = next_poll;
     loop {
         interval.tick().await;
         let now = tokio::time::Instant::now();
-        if now < next_poll && !state.personas.wechat.attention_pending() {
+        let regular = now >= next_poll || state.personas.wechat.attention_pending();
+        if !regular && now < next_group {
             continue;
         }
-        next_poll = now + Duration::from_secs(12);
+        if regular {
+            next_poll = now + Duration::from_secs(12);
+        } else {
+            next_group = now + Duration::from_secs(5);
+        }
         let Some((owner, id, contacts)) = state.personas.wechat.background_targets() else {
             continue;
         };
@@ -92,7 +106,16 @@ pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
             continue;
         }
         let store = &state.personas;
-        let priority = store.wechat.next_alert_target(&owner, &id);
+        // The open chat gets no unread badge. Check it between normal polls
+        // without consuming the round-robin slot for another conversation.
+        let group = store.wechat.focused_group(&owner, &id);
+        let priority = if regular {
+            store.wechat.next_alert_target(&owner, &id)
+        } else if group.is_some() {
+            group.clone()
+        } else {
+            continue;
+        };
         let recipient = priority.unwrap_or_else(|| {
             let focused = prefer_focused
                 .then(|| store.wechat.focused_private(&owner, &id))
@@ -104,6 +127,9 @@ pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
                 name
             })
         });
+        if group.as_ref() == Some(&recipient) {
+            next_group = now + Duration::from_secs(5);
+        }
         if store.wechat.background_tick(
             &owner, &id, &recipient,
             || store.contains_persona(&owner, &id),

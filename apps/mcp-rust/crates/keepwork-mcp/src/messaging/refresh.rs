@@ -181,9 +181,14 @@ fn history_page(
     Ok((messages, next))
 }
 
-async fn history_self(root: &str, profile: &str, status: &Value) -> Result<String, MessageError> {
+pub(super) async fn history_self(
+    root: &str,
+    profile: &str,
+    status: &Value,
+) -> Result<String, MessageError> {
     if let Some(id) = status["identity"]["open_dingtalk_id"]
         .as_str()
+        .or_else(|| status["identity"]["openDingTalkId"].as_str())
         .filter(|id| !id.is_empty())
     {
         return Ok(id.to_string());

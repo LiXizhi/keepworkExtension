@@ -90,6 +90,7 @@ pub(crate) struct Runtime {
     pub(crate) last_poll_at: Option<i64>,
     pub(crate) wake: HashMap<String, i64>,
     pub(crate) history: HashMap<String, Vec<(String, String)>>,
+    pub(crate) ding_history: crate::personas::reply_context::History,
 }
 
 #[derive(Default)]
@@ -194,7 +195,7 @@ pub struct MessagingService {
     pub(crate) presence: Arc<PresenceState>,
     pub(crate) inner: Mutex<Inner>,
     pub(crate) login_gate: tokio::sync::Mutex<()>,
-    pub(crate) start_gate: tokio::sync::Mutex<()>,
+    pub(crate) start_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) metadata_gate: tokio::sync::Semaphore,
     pub(crate) refresh_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Bumped on every persistence write; `/messaging/events` frames full
@@ -291,6 +292,7 @@ impl MessagingService {
                                 last_poll_at: None,
                                 wake: HashMap::new(),
                                 history: HashMap::new(),
+                                ding_history: Default::default(),
                             },
                         );
                     }
@@ -348,7 +350,7 @@ impl MessagingService {
                 metadata_reads: HashSet::new(),
             }),
             login_gate: tokio::sync::Mutex::new(()),
-            start_gate: tokio::sync::Mutex::new(()),
+            start_gate: Arc::new(tokio::sync::Mutex::new(())),
             metadata_gate: tokio::sync::Semaphore::new(4),
             refresh_gates: Mutex::new(HashMap::new()),
             events: tokio::sync::watch::channel(0u64).0,
