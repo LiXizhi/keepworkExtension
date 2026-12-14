@@ -21,6 +21,7 @@ pub mod fs;
 pub mod grep;
 pub mod http;
 pub mod identity;
+pub mod macos_control;
 pub mod mcp;
 pub mod messaging;
 pub mod paths;

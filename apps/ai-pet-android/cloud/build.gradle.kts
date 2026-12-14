@@ -10,6 +10,10 @@ val brandSection = brandConfig["brand"] as Map<String, Any?>
 @Suppress("UNCHECKED_CAST")
 val webSection = brandConfig["web"] as Map<String, Any?>
 @Suppress("UNCHECKED_CAST")
+val apiSection = brandConfig["api"] as? Map<String, Any?> ?: emptyMap()
+@Suppress("UNCHECKED_CAST")
+val speechSection = brandConfig["speech"] as? Map<String, Any?> ?: emptyMap()
+@Suppress("UNCHECKED_CAST")
 val cdnSection = brandConfig["cdn"] as Map<String, Any?>
 @Suppress("UNCHECKED_CAST")
 val localSection = brandConfig["local"] as Map<String, Any?>
@@ -22,6 +26,8 @@ val chatUri = URI(chatEntryUrl)
 val chatOrigin = "${chatUri.scheme}://${chatUri.rawAuthority}"
 val chatAuthority = chatUri.rawAuthority ?: ""
 val chatPath = if (chatUri.rawPath.isNullOrEmpty()) "/" else chatUri.rawPath
+val apiBaseUrl = (apiSection["defaultBaseUrl"] as? String) ?: "https://api.keepwork.com/core/v0"
+val speechEndpoint = (speechSection["endpoint"] as? String) ?: "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000"
 val cdnOrigin = cdnSection["origin"] as String
 val cdnHost = URI(cdnOrigin).host ?: ""
 val appIconConfigUrl = cdnSection["appIconConfigUrl"] as String
@@ -64,8 +70,8 @@ android {
             ?: listOf("arm64-v8a")
         ndk { abiFilters += requestedAbis }
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.2.211"
+        versionCode = 21
+        versionName = "0.2.214"
         buildConfigField("String", "BRAND_DISPLAY_NAME", buildConfigStr(brandDisplayName))
         buildConfigField("String", "BRAND_DISPLAY_NAME_EN", buildConfigStr(brandDisplayNameEn))
         buildConfigField("boolean", "HIDE_ORIGIN_IN_UI", hideOriginInUi.toString())
@@ -73,6 +79,8 @@ android {
         buildConfigField("String", "CHAT_ORIGIN", buildConfigStr(chatOrigin))
         buildConfigField("String", "CHAT_AUTHORITY", buildConfigStr(chatAuthority))
         buildConfigField("String", "CHAT_PATH", buildConfigStr(chatPath))
+        buildConfigField("String", "API_BASE_URL", buildConfigStr(apiBaseUrl))
+        buildConfigField("String", "SPEECH_ENDPOINT", buildConfigStr(speechEndpoint))
         buildConfigField("String", "CDN_ORIGIN", buildConfigStr(cdnOrigin))
         buildConfigField("String", "CDN_HOST", buildConfigStr(cdnHost))
         buildConfigField("String", "APP_ICON_CONFIG_URL", buildConfigStr(appIconConfigUrl))

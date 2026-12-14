@@ -1,0 +1,17 @@
+{
+  "name": "baifan-cloud-tunnel",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-knowledge E2EE reverse WSS tunnel & iOS APNs ActivityKit push forwarder for Baifan AI Pet.",
+  "main": "src/server.cjs",
+  "bin": {
+    "baifan-cloud-tunnel": "src/cli.cjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/cli.cjs",
+    "test": "node --test tests/*.test.cjs"
+  }
+}

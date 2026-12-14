@@ -16,7 +16,9 @@ import android.webkit.*;
 import android.widget.*;
 import org.json.JSONObject;
 import java.io.*;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import static com.keepwork.mobile.PhoneUi.*;
 
 public final class MainActivity extends Activity {
@@ -131,7 +133,8 @@ public final class MainActivity extends Activity {
         pages = new FrameLayout(this);
         shell.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
         workspace = new WorkspacePane(this, () -> selectPage(CHAT_TAB), pet,
-                standby::toggleOverlay, standby::remoteSettings, standby::settings, this::rearmStandby);
+                standby::toggleOverlay, standby::remoteSettings, standby::settings,
+                this::openRealtimeVoice, this::rearmStandby);
         pages.addView(workspace);
         navigation = new LinearLayout(this);
         navigation.setBackgroundColor(WHITE);
@@ -148,6 +151,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void selectPage(int tab) {
+        if (chat != null && !chatFailed) syncKeepworkTokenFromChat(chat, chat.getUrl(), null);
         active = tab >= WORK && tab <= GALLERY ? tab : WORK;
         hideKeyboard();
         View selected = workspace;
@@ -214,6 +218,29 @@ public final class MainActivity extends Activity {
         chatError.setVisibility(View.GONE);
         chatPage.addView(chatError);
         bridge = new ChatWorkspaceBridge(this, chat, pet, this::rearmStandby);
+        chat.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                if (request == null) return;
+                Uri origin = request.getOrigin();
+                String originStr = origin == null ? "" : origin.toString();
+                while (originStr.endsWith("/")) originStr = originStr.substring(0, originStr.length() - 1);
+                if (!BuildConfig.CHAT_ORIGIN.equalsIgnoreCase(originStr)) {
+                    request.deny();
+                    return;
+                }
+                List<String> granted = new ArrayList<>();
+                for (String res : request.getResources()) {
+                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                            && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                            == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        granted.add(res);
+                    }
+                }
+                if (granted.isEmpty()) request.deny();
+                else request.grant(granted.toArray(new String[0]));
+            }
+        });
         chat.setWebViewClient(new WebViewClient() {
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
                 bridge.reset();
@@ -226,6 +253,8 @@ public final class MainActivity extends Activity {
                 if (!chatFailed && url.equals(view.getUrl())) bridge.attach(url, () -> {
                     chat.setVisibility(View.VISIBLE);
                     chatLoading.setVisibility(View.GONE);
+                    syncKeepworkTokenFromChat(view, url, null);
+                    view.postDelayed(() -> syncKeepworkTokenFromChat(view, view.getUrl(), null), 2500L);
                 }, MainActivity.this::displayChatError);
             }
             @Override public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError error) {
@@ -246,6 +275,34 @@ public final class MainActivity extends Activity {
             }
         });
         if (SceneCache.chatAllowed(CHAT)) chat.loadUrl(CHAT);
+    }
+    private void openRealtimeVoice() {
+        Runnable launch = () -> startActivity(new android.content.Intent(this, VoiceInputActivity.class));
+        if (chat != null && !chatFailed) {
+            syncKeepworkTokenFromChat(chat, chat.getUrl(), launch);
+        } else {
+            launch.run();
+        }
+    }
+    private void syncKeepworkTokenFromChat(WebView view, String currentUrl, Runnable onDone) {
+        if (view == null || currentUrl == null || !currentUrl.startsWith(BuildConfig.CHAT_ORIGIN)) {
+            if (onDone != null) onDone.run();
+            return;
+        }
+        view.evaluateJavascript(
+                "(function(){try{return window.localStorage.getItem('token')||'';}catch(e){return '';}})()",
+                raw -> {
+                    if (raw != null && !raw.isEmpty() && !"null".equals(raw) && !"\"\"".equals(raw)) {
+                        try {
+                            String decoded = new org.json.JSONArray("[" + raw + "]").optString(0, "").trim();
+                            if (decoded.length() >= 16) {
+                                new RelayStore(MainActivity.this).saveKeepworkToken(decoded);
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (onDone != null) onDone.run();
+                });
     }
     private void displayChatError() {
         chatFailed = true;
@@ -305,6 +362,7 @@ public final class MainActivity extends Activity {
         rearmStandby();
     }
     @Override protected void onPause() {
+        if (chat != null && !chatFailed) syncKeepworkTokenFromChat(chat, chat.getUrl(), null);
         resumed = false;
         touching = false;
         rearmStandby();

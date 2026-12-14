@@ -21,6 +21,8 @@
   <string>白饭军团通过蓝牙接收语音遥控器按住语音键时的音频，用于本地语音输入。</string>
   <key>NSCameraUsageDescription</key>
   <string>白饭军团需要访问摄像头以用于视频交互。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>白饭军团需要自动化权限以在你授权后打开或控制指定的 Mac 应用。</string>
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © 2026 白饭军团</string>
 </dict>

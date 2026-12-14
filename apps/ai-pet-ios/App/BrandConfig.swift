@@ -14,6 +14,12 @@ struct BrandConfig: Sendable {
     let chatHost: String
     let chatPort: Int
     let chatNormalizedPath: String
+    let authPopupHosts: [String]
+    let authPopupPaths: [String]
+    let apiBaseURL: String
+    let apiDefaultModel: String
+    let apiModelProtocol: String
+    let speechEndpoint: String
     let appIconConfigURL: String
     let mdnsServiceType: String
     let mcpPort: Int
@@ -30,6 +36,16 @@ struct BrandConfig: Sendable {
         }
         struct Web: Decodable {
             let chatEntryUrl: String?
+            let authPopupHosts: [String]?
+            let authPopupPaths: [String]?
+        }
+        struct Api: Decodable {
+            let defaultBaseUrl: String?
+            let defaultModel: String?
+            let modelProtocol: String?
+        }
+        struct Speech: Decodable {
+            let endpoint: String?
         }
         struct Cdn: Decodable {
             let appIconConfigUrl: String?
@@ -43,6 +59,8 @@ struct BrandConfig: Sendable {
         }
         let brand: Brand?
         let web: Web?
+        let api: Api?
+        let speech: Speech?
         let cdn: Cdn?
         let local: Local?
     }
@@ -95,6 +113,18 @@ struct BrandConfig: Sendable {
         let iosKeychainService = raw?.local?.iosKeychainService
             ?? (info["BaifanKeychainService"] as? String)
             ?? "com.baifan.mobile.relay-token"
+        let authPopupHosts = raw?.web?.authPopupHosts
+            ?? ["accounts.google.com", "open.weixin.qq.com", "appleid.apple.com"]
+        let authPopupPaths = raw?.web?.authPopupPaths
+            ?? ["/login", "/auth", "/oauth", "/sso", "/chat"]
+        let apiBaseURL = raw?.api?.defaultBaseUrl
+            ?? "https://api.keepwork.com/core/v0"
+        let apiDefaultModel = raw?.api?.defaultModel
+            ?? "keepwork-pro"
+        let apiModelProtocol = raw?.api?.modelProtocol
+            ?? "keepwork"
+        let speechEndpoint = raw?.speech?.endpoint
+            ?? "wss://speechrtc.keepwork.com/speech?asr_format=pcm&asr_rate=16000"
 
         return BrandConfig(
             displayName: displayName,
@@ -106,6 +136,12 @@ struct BrandConfig: Sendable {
             chatHost: host,
             chatPort: port,
             chatNormalizedPath: trimmedPath,
+            authPopupHosts: authPopupHosts,
+            authPopupPaths: authPopupPaths,
+            apiBaseURL: apiBaseURL,
+            apiDefaultModel: apiDefaultModel,
+            apiModelProtocol: apiModelProtocol,
+            speechEndpoint: speechEndpoint,
             appIconConfigURL: appIconConfigURL,
             mdnsServiceType: mdnsServiceType,
             mcpPort: mcpPort,
@@ -117,6 +153,22 @@ struct BrandConfig: Sendable {
 
     func normalizedPath(_ raw: String) -> String {
         raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+    }
+
+    func isAllowedAuthPopup(_ url: URL) -> Bool {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              comps.scheme?.lowercased() == "https",
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        if authPopupHosts.contains(where: { $0.lowercased() == host }) {
+            return true
+        }
+        if host == chatHost.lowercased() {
+            let path = comps.path
+            return authPopupPaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
+        }
+        return false
     }
 
     var mobileBridgeConfigJS: String {

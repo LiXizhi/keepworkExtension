@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keepwork.com/schemas/ai-pet/realtime-voice-v1.json",
+  "title": "Keepwork Doubao S2S 3.0 Pro Realtime Voice Contract (v1)",
+  "description": "Verified wire contract derived from keepworkSDK S2S3ChatSession for native mobile full-duplex continuous voice with Mac tool calling.",
+  "type": "object",
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "provider": { "const": "keepwork-doubao-s2s3" },
+    "http": {
+      "type": "object",
+      "properties": {
+        "startPath": { "const": "/gpt/voiceChat/start" },
+        "stopPath": { "const": "/gpt/voiceChat/stop" },
+        "authHeader": { "const": "Authorization: Bearer <keepwork_jwt>" },
+        "startRequest": {
+          "type": "object",
+          "required": ["mode", "taskId", "roomId"],
+          "properties": {
+            "mode": { "const": "s2s3" },
+            "taskId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "roomId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "config": {
+              "type": "object",
+              "properties": {
+                "voice": { "type": "string" },
+                "instructions": { "type": "string" }
+              }
+            }
+          }
+        },
+        "startResponse": {
+          "type": "object",
+          "required": ["ticket"],
+          "properties": {
+            "ticket": { "type": "string", "minLength": 1 },
+            "wsUrl": { "type": "string", "format": "uri" }
+          }
+        }
+      },
+      "required": ["startPath", "stopPath", "authHeader"]
+    },
+    "websocket": {
+      "type": "object",
+      "properties": {
+        "defaultUrl": { "const": "wss://speechrtc.keepwork.com/voice/v1/realtime" },
+        "queryParams": {
+          "type": "array",
+          "items": { "type": "string" },
+          "const": ["ticket", "task_id", "session_init", "voice"]
+        },
+        "uplinkAudio": {
+          "type": "object",
+          "properties": {
+            "encoding": { "const": "pcm" },
+            "sampleRateHz": { "const": 16000 },
+            "channels": { "const": 1 },
+            "sampleBits": { "const": 16 },
+            "frameType": { "const": "binary" }
+          }
+        },
+        "downlinkAudio": {
+          "type": "object",
+          "properties": {
+            "encoding": { "const": "pcm" },
+            "sampleRateHz": { "const": 24000 },
+            "channels": { "const": 1 },
+            "sampleBits": { "const": 16 },
+            "event": { "const": "response.output_audio.delta" },
+            "payloadField": { "const": "delta" },
+            "payloadEncoding": { "const": "base64" }
+          }
+        },
+        "clientEvents": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "session.create",
+              "session.update",
+              "conversation.item.create",
+              "speech_text_buffer.commit",
+              "response.cancel",
+              "input_audio_mute.commit",
+              "input_audio_unmute.commit"
+            ]
+          }
+        },
+        "serverEvents": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "gateway.ready",
+              "session.created",
+              "session.updated",
+              "conversation.item.input_audio_transcription.started",
+              "conversation.item.input_audio_transcription.delta",
+              "conversation.item.input_audio_transcription.completed",
+              "conversation.item.created",
+              "response.output_text.delta",
+              "response.output_text.done",
+              "response.output_audio.started",
+              "response.output_audio.delta",
+              "response.output_audio.done",
+              "response.canceled",
+              "response.function_call_arguments.done",
+              "error"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "required": ["schemaVersion", "provider", "http", "websocket"]
+}

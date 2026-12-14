@@ -65,6 +65,109 @@ public enum RelayURLValidator {
     }
 }
 
+public enum RelayRouteKind: String, Codable, Equatable, Hashable, Sendable {
+    case lan
+    case tailscale
+    case cloudTunnel
+
+    public var displayBadge: String {
+        switch self {
+        case .lan: return "Wi-Fi 直连"
+        case .tailscale: return "Tailscale 远程"
+        case .cloudTunnel: return "云端加密隧道"
+        }
+    }
+}
+
+public struct RelayEndpointCandidate: Equatable, Sendable {
+    public let kind: RelayRouteKind
+    public let baseURLString: String
+    public let pinnedCertSha256: String?
+
+    public init(kind: RelayRouteKind, baseURLString: String, pinnedCertSha256: String? = nil) {
+        self.kind = kind
+        self.baseURLString = baseURLString
+        let pin = RelayURLValidator.normalizeSHA256(pinnedCertSha256)
+        self.pinnedCertSha256 = pin.isEmpty ? nil : pin
+    }
+
+    public var usesPinnedTLS: Bool {
+        kind == .lan && (pinnedCertSha256?.count == 64)
+    }
+}
+
+/// Pure route-selection and failover policy shared between unit tests and iOS relay client.
+public enum RelayRouteResolver {
+    public static func candidates(
+        baseURLString: String,
+        certSha256: String?,
+        fallbackURLString: String?,
+        tunnelURLString: String? = nil,
+        preferredKind: RelayRouteKind? = nil
+    ) -> [RelayEndpointCandidate] {
+        var list: [RelayEndpointCandidate] = []
+        let pin = RelayURLValidator.normalizeSHA256(certSha256)
+        if let primaryURL = RelayURLValidator.normalizeHTTPS(baseURLString) {
+            let primaryKind: RelayRouteKind = pin.count == 64 ? .lan : .tailscale
+            list.append(RelayEndpointCandidate(
+                kind: primaryKind,
+                baseURLString: primaryURL.absoluteString,
+                pinnedCertSha256: primaryKind == .lan ? pin : nil
+            ))
+        }
+        if let rawFallback = fallbackURLString,
+           let fallbackURL = RelayURLValidator.normalizeHTTPS(rawFallback),
+           !list.contains(where: { $0.baseURLString == fallbackURL.absoluteString }) {
+            list.append(RelayEndpointCandidate(
+                kind: .tailscale,
+                baseURLString: fallbackURL.absoluteString,
+                pinnedCertSha256: nil
+            ))
+        }
+        if let rawTunnel = tunnelURLString,
+           let tunnelURL = RelayURLValidator.normalizeHTTPS(rawTunnel),
+           !list.contains(where: { $0.baseURLString == tunnelURL.absoluteString }) {
+            list.append(RelayEndpointCandidate(
+                kind: .cloudTunnel,
+                baseURLString: tunnelURL.absoluteString,
+                pinnedCertSha256: nil
+            ))
+        }
+        if let preferredKind,
+           let idx = list.firstIndex(where: { $0.kind == preferredKind }),
+           idx > 0 {
+            let preferred = list.remove(at: idx)
+            list.insert(preferred, at: 0)
+        }
+        return list
+    }
+
+    /// Only failover on unreachable transport failures where the request was not accepted by the peer.
+    public static func shouldFailover(
+        httpStatus: Int?,
+        isTransportUnreachable: Bool,
+        acceptanceUnknown: Bool
+    ) -> Bool {
+        if acceptanceUnknown { return false }
+        if let httpStatus {
+            // Never failover across auth/client/server HTTP errors — the host was reachable.
+            return httpStatus == 0 && isTransportUnreachable
+        }
+        return isTransportUnreachable
+    }
+
+    /// Stale cached session IDs (after Mac MCP restart) return HTTP 404 with acceptanceUnknown=false.
+    public static func shouldAutoRecreateSession(httpStatus: Int, acceptanceUnknown: Bool) -> Bool {
+        httpStatus == 404 && !acceptanceUnknown
+    }
+
+    /// Both "completed" and "idle" signify finished agent turns eligible for optional TTS playback.
+    public static func isSpeakableCompletionStatus(_ status: String) -> Bool {
+        let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "completed" || normalized == "idle"
+    }
+}
+
 public struct FeiyuRole: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
@@ -153,10 +256,17 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
     public let voiceTurns: Bool
     public let lanPairing: Bool
     public let lanInteractivePair: Bool
+    public let macControl: Bool
+    public let screenshots: Bool
+    public let questionApprovals: Bool
+    public let cloudTunnel: Bool
+    public let apnsPush: Bool
 
     public init(approvals: Bool = false, interrupt: Bool = false, streaming: Bool = false,
                 imageTurns: Bool = false, liveSummary: Bool = false, voiceTurns: Bool = false,
-                lanPairing: Bool = false, lanInteractivePair: Bool = false) {
+                lanPairing: Bool = false, lanInteractivePair: Bool = false,
+                macControl: Bool = false, screenshots: Bool = false,
+                questionApprovals: Bool = false, cloudTunnel: Bool = false, apnsPush: Bool = false) {
         self.approvals = approvals
         self.interrupt = interrupt
         self.streaming = streaming
@@ -165,10 +275,16 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
         self.voiceTurns = voiceTurns
         self.lanPairing = lanPairing
         self.lanInteractivePair = lanInteractivePair
+        self.macControl = macControl
+        self.screenshots = screenshots
+        self.questionApprovals = questionApprovals
+        self.cloudTunnel = cloudTunnel
+        self.apnsPush = apnsPush
     }
 
     private enum CodingKeys: String, CodingKey {
         case approvals, interrupt, streaming, imageTurns, liveSummary, voiceTurns, lanPairing, lanInteractivePair
+        case macControl, screenshots, questionApprovals, cloudTunnel, apnsPush
     }
 
     public init(from decoder: Decoder) throws {
@@ -181,6 +297,11 @@ public struct RelayCapabilities: Equatable, Sendable, Decodable {
         voiceTurns = try c.decodeIfPresent(Bool.self, forKey: .voiceTurns) ?? false
         lanPairing = try c.decodeIfPresent(Bool.self, forKey: .lanPairing) ?? false
         lanInteractivePair = try c.decodeIfPresent(Bool.self, forKey: .lanInteractivePair) ?? false
+        macControl = try c.decodeIfPresent(Bool.self, forKey: .macControl) ?? false
+        screenshots = try c.decodeIfPresent(Bool.self, forKey: .screenshots) ?? false
+        questionApprovals = try c.decodeIfPresent(Bool.self, forKey: .questionApprovals) ?? false
+        cloudTunnel = try c.decodeIfPresent(Bool.self, forKey: .cloudTunnel) ?? false
+        apnsPush = try c.decodeIfPresent(Bool.self, forKey: .apnsPush) ?? false
     }
 }
 
@@ -225,6 +346,8 @@ public struct RelayHandshake: Equatable, Sendable, Decodable {
     public let daemonEngine: String
     public let daemonVersion: String
     public let daemonError: String
+    public let tailscaleUrl: String
+    public let cloudTunnelUrl: String
     public let capabilities: RelayCapabilities
     public let workspaces: [RelayWorkspace]
     public let backends: [String: RelayBackendInfo]
@@ -248,7 +371,7 @@ public struct RelayHandshake: Equatable, Sendable, Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion, relayVersion, hostName, daemonOnline, daemonEngine
-        case daemonVersion, daemonError, capabilities, workspaces, backends, roleRoutes
+        case daemonVersion, daemonError, tailscaleUrl, cloudTunnelUrl, capabilities, workspaces, backends, roleRoutes
     }
 
     public init(from decoder: Decoder) throws {
@@ -260,6 +383,8 @@ public struct RelayHandshake: Equatable, Sendable, Decodable {
         daemonEngine = try c.decodeIfPresent(String.self, forKey: .daemonEngine) ?? ""
         daemonVersion = try c.decodeIfPresent(String.self, forKey: .daemonVersion) ?? ""
         daemonError = try c.decodeIfPresent(String.self, forKey: .daemonError) ?? ""
+        tailscaleUrl = try c.decodeIfPresent(String.self, forKey: .tailscaleUrl) ?? ""
+        cloudTunnelUrl = try c.decodeIfPresent(String.self, forKey: .cloudTunnelUrl) ?? ""
         capabilities = try c.decodeIfPresent(RelayCapabilities.self, forKey: .capabilities) ?? RelayCapabilities()
         workspaces = try c.decodeIfPresent([RelayWorkspace].self, forKey: .workspaces) ?? []
 
@@ -306,27 +431,119 @@ public struct RelayWorkHint: Equatable, Sendable, Decodable {
     }
 }
 
+public struct RelayApprovalQuestion: Identifiable, Equatable, Sendable, Decodable {
+    public let id: String
+    public let header: String
+    public let prompt: String
+    public let options: [String]
+
+    private enum CodingKeys: String, CodingKey { case id, header, prompt, question, options }
+
+    public init(id: String, header: String = "", prompt: String, options: [String] = []) {
+        self.id = id
+        self.header = header
+        self.prompt = prompt
+        self.options = options
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        header = try c.decodeIfPresent(String.self, forKey: .header) ?? ""
+        let p = try c.decodeIfPresent(String.self, forKey: .prompt)
+        let q = try c.decodeIfPresent(String.self, forKey: .question)
+        prompt = p ?? q ?? header
+        options = try c.decodeIfPresent([String].self, forKey: .options) ?? []
+    }
+}
+
+public struct MacControlPendingApproval: Identifiable, Equatable, Sendable, Decodable {
+    public let id: String
+    public let tool: String
+    public let action: String
+    public let title: String
+    public let detail: String
+    public let thumbnailBase64: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, approvalId, tool, action, title, detail, summary, thumbnailJpegBase64, thumbnailBase64
+    }
+
+    public init(id: String, tool: String, action: String, title: String,
+                detail: String = "", thumbnailBase64: String? = nil) {
+        self.id = id
+        self.tool = tool
+        self.action = action
+        self.title = title
+        self.detail = detail
+        self.thumbnailBase64 = thumbnailBase64
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawId = try c.decodeIfPresent(String.self, forKey: .id)
+        let altId = try c.decodeIfPresent(String.self, forKey: .approvalId)
+        id = rawId ?? altId ?? ""
+        tool = try c.decodeIfPresent(String.self, forKey: .tool) ?? "computer_use"
+        action = try c.decodeIfPresent(String.self, forKey: .action) ?? ""
+        let rawTitle = try c.decodeIfPresent(String.self, forKey: .title)
+        let rawSummary = try c.decodeIfPresent(String.self, forKey: .summary)
+        title = rawTitle ?? rawSummary ?? "Mac 操控操作确认"
+        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        let jpegB64 = try c.decodeIfPresent(String.self, forKey: .thumbnailJpegBase64)
+        let altB64 = try c.decodeIfPresent(String.self, forKey: .thumbnailBase64)
+        thumbnailBase64 = jpegB64 ?? altB64
+    }
+}
+
+public struct MacScreenshotPayload: Equatable, Sendable, Decodable {
+    public let ok: Bool
+    public let mimeType: String
+    public let width: Int
+    public let height: Int
+    public let bytes: Int
+    public let imageBase64: String
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, mimeType, width, height, bytes, imageBase64, dataBase64
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType) ?? "image/jpeg"
+        width = try c.decodeIfPresent(Int.self, forKey: .width) ?? 0
+        height = try c.decodeIfPresent(Int.self, forKey: .height) ?? 0
+        bytes = try c.decodeIfPresent(Int.self, forKey: .bytes) ?? 0
+        let primary = try c.decodeIfPresent(String.self, forKey: .imageBase64)
+        let fallback = try c.decodeIfPresent(String.self, forKey: .dataBase64)
+        imageBase64 = primary ?? fallback ?? ""
+    }
+}
+
 public struct RelayPendingApproval: Identifiable, Equatable, Sendable, Decodable {
     public let id: String
     public let method: String
     public let title: String
     public let detail: String
     public let decisions: [String]
+    public let questions: [RelayApprovalQuestion]
     public let hasQuestions: Bool
 
-    private struct RawQuestion: Decodable { let id: String? }
     private enum CodingKeys: String, CodingKey {
         case id, method, title, detail, decisions, questions
     }
 
     public init(id: String, method: String, title: String, detail: String,
-                decisions: [String] = ["accept", "decline", "cancel"], hasQuestions: Bool = false) {
+                decisions: [String] = ["accept", "decline", "cancel"],
+                questions: [RelayApprovalQuestion] = [], hasQuestions: Bool = false) {
         self.id = id
         self.method = method
         self.title = title
         self.detail = detail
         self.decisions = decisions
-        self.hasQuestions = hasQuestions
+        self.questions = questions
+        self.hasQuestions = hasQuestions || !questions.isEmpty
     }
 
     public init(from decoder: Decoder) throws {
@@ -336,8 +553,8 @@ public struct RelayPendingApproval: Identifiable, Equatable, Sendable, Decodable
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "需要你的确认"
         detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
         decisions = try c.decodeIfPresent([String].self, forKey: .decisions) ?? ["accept", "decline", "cancel"]
-        let q = try c.decodeIfPresent([RawQuestion].self, forKey: .questions) ?? []
-        hasQuestions = !q.isEmpty
+        questions = try c.decodeIfPresent([RelayApprovalQuestion].self, forKey: .questions) ?? []
+        hasQuestions = !questions.isEmpty
     }
 }
 

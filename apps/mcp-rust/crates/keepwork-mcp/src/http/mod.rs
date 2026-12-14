@@ -32,6 +32,7 @@ pub struct AppState {
     pub personas: Arc<crate::personas::PersonaStore>,
     pub messaging: Arc<crate::messaging::MessagingService>,
     pub agents: Arc<crate::agents::AgentManager>,
+    pub mac_control: Arc<crate::macos_control::MacControlManager>,
     pub(crate) circles: crate::personas::Circles,
 }
 
@@ -92,6 +93,11 @@ impl AppState {
             require_auth,
             shell: Arc::clone(&shell),
         }));
+        let mac_config_dir = persona_dir
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(crate::config::mcp_home_dir);
+        let mac_control = Arc::new(crate::macos_control::MacControlManager::new(mac_config_dir));
         Self {
             port,
             root,
@@ -106,6 +112,7 @@ impl AppState {
             messaging,
             personas,
             agents,
+            mac_control,
             circles,
         }
     }
@@ -151,6 +158,17 @@ impl AppState {
         caps.insert("agentModeApi".into(), serde_json::json!("v1"));
         caps.insert("agentApprovalApi".into(), serde_json::json!("codex-v1"));
         caps.insert("agentImageTurnApi".into(), serde_json::json!("v1"));
+        if crate::macos_control::native::is_supported() {
+            caps.insert(
+                "macControlApi".into(),
+                serde_json::json!(crate::macos_control::MAC_CONTROL_API),
+            );
+            caps.insert("computerUseApi".into(), serde_json::json!("v1"));
+            caps.insert(
+                "screenshotApi".into(),
+                serde_json::json!(crate::macos_control::SCREENSHOT_API),
+            );
+        }
         // Editor-model surfaces and non-Codex history stay unadvertised.
         caps
     }
@@ -568,8 +586,37 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Respo
                 ("GET", "/admin/api-docs") => crate::dashboard::api_docs(&state),
                 ("GET", "/admin/screenshot-permission") => json_response(
                     StatusCode::OK,
-                    &serde_json::json!({ "alwaysAllowScreenshots": false }),
+                    &serde_json::json!({
+                        "alwaysAllowScreenshots": state.mac_control.always_allow_screenshots()
+                    }),
                 ),
+                ("POST", "/admin/screenshot-permission") => {
+                    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+                    if let Some(enabled) = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("alwaysAllowScreenshots"))
+                        .and_then(|v| v.as_bool())
+                    {
+                        match state.mac_control.set_always_allow_screenshots(enabled) {
+                            Ok(val) => json_response(
+                                StatusCode::OK,
+                                &serde_json::json!({ "ok": true, "alwaysAllowScreenshots": val }),
+                            ),
+                            Err(err) => json_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &serde_json::json!({ "ok": false, "error": err }),
+                            ),
+                        }
+                    } else {
+                        json_response(
+                            StatusCode::BAD_REQUEST,
+                            &serde_json::json!({ "error": "alwaysAllowScreenshots boolean required" }),
+                        )
+                    }
+                }
                 ("GET", "/admin/channels") => {
                     let rows = state.messaging.list_binding_rows();
                     if query.get("view").map(String::as_str) == Some("tray") {
@@ -730,6 +777,37 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Respo
             Arc::clone(&state.agents.context)
                 .handle_proxy_boxed(req)
                 .await
+        }
+        (_, path) if path.starts_with("/mac/") => {
+            let origin = headers
+                .get(header::ORIGIN)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            if origin.is_empty() || !origin_allowed(origin) {
+                return crate::personas::error_response(
+                    403,
+                    "Explicit allowed Origin required",
+                    None,
+                );
+            }
+            if let Some(denied) = authorize(&state, &headers, &query) {
+                return denied;
+            }
+            let body_bytes = if method == Method::GET {
+                Vec::new()
+            } else {
+                axum::body::to_bytes(req.into_body(), 512 * 1024)
+                    .await
+                    .map(|b| b.to_vec())
+                    .unwrap_or_default()
+            };
+            crate::macos_control::handle_http(
+                Arc::clone(&state.mac_control),
+                method.as_str(),
+                path,
+                body_bytes,
+            )
+            .await
         }
         (_, path) if path.starts_with("/agents/") => {
             let origin = headers

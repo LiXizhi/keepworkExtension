@@ -467,6 +467,7 @@ async fn dispatch_message(
                 started_at: &state.started_at,
                 require_auth: state.require_auth,
                 session: session_id,
+                mac_control: Some(&state.mac_control),
             };
             let started = Instant::now();
             let result = tools::call(&name, &args, &ctx, &state.shell).await;

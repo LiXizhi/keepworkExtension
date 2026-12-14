@@ -4,8 +4,10 @@
 use keepwork_mcp_protocol::text_result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::grep;
+use crate::macos_control::MacControlManager;
 use crate::shell::ShellRunner;
 use crate::terminal::assert_allowed_command;
 use crate::web;
@@ -17,10 +19,11 @@ pub struct ToolContext<'a> {
     pub started_at: &'a str,
     pub require_auth: bool,
     pub session: &'a str,
+    pub mac_control: Option<&'a Arc<MacControlManager>>,
 }
 
 pub fn list() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "name": "mcp_status",
             "description": "Report Keepwork local MCP daemon status: workspace root, port, ripgrep availability.",
@@ -105,7 +108,82 @@ pub fn list() -> Vec<Value> {
             },
             "execution": { "taskSupport": "forbidden" },
         }),
-    ]
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        tools.extend([
+            json!({
+                "name": "mac_apps",
+                "description": "Inspect or control macOS applications and Shortcuts. Read-only queries and opening safe-listed apps run in-session; quitting apps, non-allowlisted apps, or running Shortcuts require remote mobile approval.",
+                "inputSchema": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "tcc_check", "list_running_apps", "list_windows", "open_app", "focus_app", "quit_app", "run_shortcut"]
+                        },
+                        "app": { "type": "string", "description": "App localized name or bundle identifier" },
+                        "name": { "type": "string", "description": "Shortcut name (for run_shortcut) or app name" },
+                        "input": { "type": "string", "description": "Optional text input for run_shortcut" }
+                    },
+                    "required": ["action"]
+                },
+                "execution": { "taskSupport": "forbidden" }
+            }),
+            json!({
+                "name": "mac_ui",
+                "description": "Inspect or act on the macOS Accessibility (AXUIElement) semantic UI tree of the frontmost or targeted application window. Secure password fields are redacted and never automated.",
+                "inputSchema": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "snapshot_tree", "press_element", "set_value"]
+                        },
+                        "pid": { "type": "number", "description": "Optional target process PID (defaults to frontmost app)" },
+                        "id": { "type": "string", "description": "Element path ID returned by snapshot_tree (e.g. 0.2.1)" },
+                        "value": { "type": "string", "description": "Text value for set_value" },
+                        "maxDepth": { "type": "number", "description": "Tree depth limit (default 5, max 8)" },
+                        "maxNodes": { "type": "number", "description": "Node cap (default 120, max 300)" }
+                    },
+                    "required": ["action"]
+                },
+                "execution": { "taskSupport": "forbidden" }
+            }),
+            json!({
+                "name": "computer_use",
+                "description": "Observe the primary macOS display (normalized screen points) and perform GUI actions (click, right_click, double_click, scroll, drag, type via clipboard-safe paste, key chords). Mutating inputs require remote approval and honor Esc emergency stop.",
+                "inputSchema": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "screenshot", "click", "right_click", "double_click", "scroll", "drag", "type", "key"]
+                        },
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "x1": { "type": "number" },
+                        "y1": { "type": "number" },
+                        "x2": { "type": "number" },
+                        "y2": { "type": "number" },
+                        "dx": { "type": "number" },
+                        "dy": { "type": "number" },
+                        "text": { "type": "string" },
+                        "key": { "type": "string" },
+                        "modifiers": { "type": "array", "items": { "type": "string" } },
+                        "maxWidth": { "type": "number" },
+                        "quality": { "type": "number" }
+                    },
+                    "required": ["action"]
+                },
+                "execution": { "taskSupport": "forbidden" }
+            }),
+        ]);
+    }
+    tools
 }
 
 /// Dispatch one `tools/call`. Unknown tools answer as a tool error, not a
@@ -157,6 +235,42 @@ pub async fn call(name: &str, args: &Value, ctx: &ToolContext<'_>, runner: &Shel
             let result = web::fetch_url(&url, number_arg("maxChars")).await;
             let is_error = result.get("error").is_some();
             Ok(text_result(&result.to_string(), is_error))
+        }
+        "mac_apps" | "mac_ui" | "computer_use" => {
+            let Some(mgr) = ctx.mac_control else {
+                return text_result("Mac control manager is not attached in this tool context", true);
+            };
+            let action = string_arg("action").unwrap_or_else(|| "status".to_string());
+            let mgr_cloned = Arc::clone(mgr);
+            let tool_name = name.to_string();
+            let params = args.clone();
+            match tokio::task::spawn_blocking(move || mgr_cloned.submit_action(&tool_name, &action, params, false)).await {
+                Ok(Ok(val)) => {
+                    if name == "computer_use" && val.get("imageBase64").and_then(Value::as_str).is_some() {
+                        let b64 = val["imageBase64"].as_str().unwrap_or("");
+                        let meta = json!({
+                            "ok": true,
+                            "width": val["width"],
+                            "height": val["height"],
+                            "logicalWidth": val["logicalWidth"],
+                            "logicalHeight": val["logicalHeight"],
+                            "bytes": val["bytes"],
+                            "inputSent": false
+                        });
+                        Ok(json!({
+                            "content": [
+                                { "type": "image", "data": b64, "mimeType": "image/jpeg" },
+                                { "type": "text", "text": meta.to_string() }
+                            ],
+                            "isError": false
+                        }))
+                    } else {
+                        Ok(text_result(&val.to_string(), false))
+                    }
+                }
+                Ok(Err(err)) => Err(err),
+                Err(err) => Err(err.to_string()),
+            }
         }
         other => {
             return text_result(&format!("MCP error -32602: Tool {other} not found"), true);
@@ -238,16 +352,26 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap_or(""))
             .collect();
-        assert_eq!(
-            names,
-            vec![
-                "mcp_status",
-                "run_terminal",
-                "grep_files",
-                "web_search",
-                "fetch_url"
-            ]
-        );
+        #[cfg(not(target_os = "macos"))]
+        let expected = vec![
+            "mcp_status",
+            "run_terminal",
+            "grep_files",
+            "web_search",
+            "fetch_url",
+        ];
+        #[cfg(target_os = "macos")]
+        let expected = vec![
+            "mcp_status",
+            "run_terminal",
+            "grep_files",
+            "web_search",
+            "fetch_url",
+            "mac_apps",
+            "mac_ui",
+            "computer_use",
+        ];
+        assert_eq!(names, expected);
         for tool in &tools {
             assert_eq!(
                 tool["inputSchema"]["$schema"],
@@ -267,6 +391,7 @@ mod tests {
             started_at: "2026-01-01T00:00:00.000Z",
             require_auth: false,
             session: "s",
+            mac_control: None,
         };
         let result = call("nope", &json!({}), &ctx, &ShellRunner::default()).await;
         assert_eq!(result["isError"], true);
@@ -285,6 +410,7 @@ mod tests {
             started_at: "2026-01-01T00:00:00.000Z",
             require_auth: false,
             session: "s",
+            mac_control: None,
         };
         let result = call(
             "run_terminal",

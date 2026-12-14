@@ -1,5 +1,6 @@
 package com.keepwork.mobile;
 
+import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -9,8 +10,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -24,7 +29,11 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
@@ -89,11 +98,18 @@ final class RelayClient {
         final Map<String, BackendInfo> backends;
         final Map<String, String> roleDefaultBackends;
         final boolean supportsPetAssets;
+        final boolean supportsMacControl;
+        final boolean supportsScreenshots;
+        final boolean supportsCloudTunnel;
+        final String tailscaleUrl;
+        final String cloudTunnelUrl;
 
         Handshake(int protocolVersion, String relayVersion, String hostName, boolean daemonOnline,
                   String daemonEngine, String daemonVersion, String daemonError,
                   List<WorkspaceItem> workspaces, Map<String, BackendInfo> backends,
-                  Map<String, String> roleDefaultBackends, boolean supportsPetAssets) {
+                  Map<String, String> roleDefaultBackends, boolean supportsPetAssets,
+                  boolean supportsMacControl, boolean supportsScreenshots, boolean supportsCloudTunnel,
+                  String tailscaleUrl, String cloudTunnelUrl) {
             this.protocolVersion = protocolVersion;
             this.relayVersion = relayVersion;
             this.hostName = hostName;
@@ -105,6 +121,11 @@ final class RelayClient {
             this.backends = backends;
             this.roleDefaultBackends = roleDefaultBackends;
             this.supportsPetAssets = supportsPetAssets;
+            this.supportsMacControl = supportsMacControl;
+            this.supportsScreenshots = supportsScreenshots;
+            this.supportsCloudTunnel = supportsCloudTunnel;
+            this.tailscaleUrl = tailscaleUrl == null ? "" : tailscaleUrl;
+            this.cloudTunnelUrl = cloudTunnelUrl == null ? "" : cloudTunnelUrl;
         }
 
         List<String> availableBackendIds() {
@@ -116,22 +137,70 @@ final class RelayClient {
         }
     }
 
+    static final class ApprovalQuestion {
+        final String id;
+        final String header;
+        final String prompt;
+        final List<String> options;
+
+        ApprovalQuestion(String id, String header, String prompt, List<String> options) {
+            this.id = id;
+            this.header = header == null ? "" : header;
+            this.prompt = prompt == null ? "" : prompt;
+            this.options = options == null ? Collections.emptyList() : options;
+        }
+    }
+
+    static final class MacApproval {
+        final String id;
+        final String tool;
+        final String action;
+        final String title;
+        final String detail;
+        final String thumbnailBase64;
+
+        MacApproval(String id, String tool, String action, String title, String detail, String thumbnailBase64) {
+            this.id = id;
+            this.tool = tool;
+            this.action = action;
+            this.title = title;
+            this.detail = detail == null ? "" : detail;
+            this.thumbnailBase64 = thumbnailBase64 == null ? "" : thumbnailBase64;
+        }
+
+        static MacApproval fromJson(JSONObject obj) {
+            if (obj == null) return null;
+            String id = obj.optString("id", obj.optString("approvalId", "")).trim();
+            if (id.isEmpty()) return null;
+            String thumb = obj.optString("thumbnailJpegBase64", obj.optString("thumbnailBase64", ""));
+            return new MacApproval(
+                    id,
+                    obj.optString("tool", "computer_use"),
+                    obj.optString("action", ""),
+                    obj.optString("title", obj.optString("summary", "Mac 操控操作确认")),
+                    obj.optString("detail", ""),
+                    thumb);
+        }
+    }
+
     static final class PendingApproval {
         final String id;
         final String method;
         final String title;
         final String detail;
         final List<String> decisions;
+        final List<ApprovalQuestion> questions;
         final boolean hasQuestions;
 
         PendingApproval(String id, String method, String title, String detail,
-                        List<String> decisions, boolean hasQuestions) {
+                        List<String> decisions, List<ApprovalQuestion> questions) {
             this.id = id;
             this.method = method;
             this.title = title;
             this.detail = detail;
             this.decisions = decisions;
-            this.hasQuestions = hasQuestions;
+            this.questions = questions == null ? Collections.emptyList() : questions;
+            this.hasQuestions = !this.questions.isEmpty();
         }
     }
 
@@ -460,8 +529,82 @@ final class RelayClient {
         return parseApprovedPairResult(parsed, base, pin);
     }
 
+    static final String ROUTE_LAN = "lan";
+    static final String ROUTE_TAILSCALE = "tailscale";
+    static final String ROUTE_TUNNEL = "cloudTunnel";
+
+    private static final ConcurrentHashMap<String, String> PREFERRED_ROUTE = new ConcurrentHashMap<>();
+
+    static final class RouteTarget {
+        final String kind;
+        final String baseUrl;
+        final String pinnedCertSha256;
+
+        RouteTarget(String kind, String baseUrl, String pinnedCertSha256) {
+            this.kind = kind;
+            this.baseUrl = baseUrl;
+            this.pinnedCertSha256 = pinnedCertSha256 == null ? "" : pinnedCertSha256;
+        }
+
+        boolean usesPinnedTls() {
+            return ROUTE_LAN.equals(kind) && pinnedCertSha256.length() == 64;
+        }
+    }
+
+    static String activeRouteBadge(String hostId) {
+        if (hostId == null || hostId.isEmpty()) return "";
+        String route = PREFERRED_ROUTE.get(hostId);
+        if (ROUTE_LAN.equals(route)) return "Wi-Fi 直连";
+        if (ROUTE_TAILSCALE.equals(route)) return "Tailscale 远程";
+        if (ROUTE_TUNNEL.equals(route)) return "云端加密隧道";
+        return "";
+    }
+
+    static List<RouteTarget> resolveTargets(RelayStore.HostProfile host, boolean preferPrimary) throws RelayException {
+        if (host == null) throw new RelayException("尚未配置远程电脑", 0, "NO_HOST", false);
+        List<RouteTarget> list = new ArrayList<>();
+        String primary = RelayStore.normalizeHttpsUrl(host.baseUrl);
+        if (primary != null) {
+            String kind = host.isPinnedLan() ? ROUTE_LAN : ROUTE_TAILSCALE;
+            list.add(new RouteTarget(kind, primary, host.isPinnedLan() ? host.certSha256 : ""));
+        }
+        if (host.hasFallback()) {
+            String fb = RelayStore.normalizeHttpsUrl(host.fallbackUrl);
+            if (fb != null && !fb.equals(primary)) {
+                list.add(new RouteTarget(ROUTE_TAILSCALE, fb, ""));
+            }
+        }
+        if (host.hasTunnel() && host.deviceId != null && !host.deviceId.isEmpty()) {
+            String tun = RelayStore.normalizeHttpsUrl(host.tunnelUrl);
+            if (tun != null && !tun.equals(primary)) {
+                list.add(new RouteTarget(ROUTE_TUNNEL, tun, ""));
+            }
+        }
+        if (list.isEmpty()) throw new RelayException("仅支持 https:// 中继地址", 0, "INVALID_URL", false);
+        if (!preferPrimary && host.id != null) {
+            String hint = PREFERRED_ROUTE.get(host.id);
+            if (hint != null) {
+                for (int i = 1; i < list.size(); i++) {
+                    if (hint.equals(list.get(i).kind)) {
+                        RouteTarget chosen = list.remove(i);
+                        list.add(0, chosen);
+                        break;
+                    }
+                }
+            }
+        }
+        return list;
+    }
+
+    private static boolean isFailoverTransportFailure(IOException e) {
+        return (e instanceof ConnectException)
+                || (e instanceof SocketTimeoutException)
+                || (e instanceof UnknownHostException)
+                || (e instanceof NoRouteToHostException);
+    }
+
     static Handshake handshake(RelayStore.HostProfile host) throws IOException {
-        JSONObject json = requestJson(host, "GET", "/v1/handshake?probe=executable", null, 15000);
+        JSONObject json = requestJson(host, "GET", "/v1/handshake?probe=executable", null, 15000, true);
         List<WorkspaceItem> workspaces = new ArrayList<>();
         JSONArray wsArr = json.optJSONArray("workspaces");
         if (wsArr != null) {
@@ -508,6 +651,9 @@ final class RelayClient {
         }
         JSONObject caps = json.optJSONObject("capabilities");
         boolean supportsPetAssets = caps != null && caps.optBoolean("petAssets", false);
+        boolean supportsMacControl = caps != null && caps.optBoolean("macControl", false);
+        boolean supportsScreenshots = caps != null && caps.optBoolean("screenshots", false);
+        boolean supportsCloudTunnel = caps != null && caps.optBoolean("cloudTunnel", false);
         return new Handshake(
                 json.optInt("protocolVersion", 1),
                 json.optString("relayVersion", ""),
@@ -519,7 +665,12 @@ final class RelayClient {
                 Collections.unmodifiableList(workspaces),
                 Collections.unmodifiableMap(backends),
                 Collections.unmodifiableMap(roleDefaults),
-                supportsPetAssets);
+                supportsPetAssets,
+                supportsMacControl,
+                supportsScreenshots,
+                supportsCloudTunnel,
+                json.optString("tailscaleUrl", ""),
+                json.optString("cloudTunnelUrl", ""));
     }
 
     static SessionSnapshot createSession(RelayStore.HostProfile host, String conversationId,
@@ -585,52 +736,159 @@ final class RelayClient {
         }
     }
 
+    static SessionSnapshot respondAnswers(RelayStore.HostProfile host, String sessionId,
+                                          String pendingId, Map<String, String> answers) throws IOException {
+        try {
+            String encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name());
+            JSONObject ansObj = new JSONObject();
+            if (answers != null) {
+                for (Map.Entry<String, String> e : answers.entrySet()) {
+                    ansObj.put(e.getKey(), e.getValue());
+                }
+            }
+            JSONObject body = new JSONObject()
+                    .put("id", pendingId)
+                    .put("answers", ansObj);
+            return parseSession(requestJson(host, "POST", "/v1/sessions/" + encoded + "/respond", body, 15000));
+        } catch (JSONException e) {
+            throw new IOException("无法构建问答回复", e);
+        }
+    }
+
+    static JSONObject fetchMacStatus(RelayStore.HostProfile host) throws IOException {
+        return requestJson(host, "GET", "/v1/mac/status", null, 10000);
+    }
+
+    static JSONObject captureMacScreenshot(RelayStore.HostProfile host) throws IOException {
+        try {
+            JSONObject body = new JSONObject()
+                    .put("maxWidth", 960)
+                    .put("quality", 0.62)
+                    .put("maxBytes", 250 * 1024);
+            return requestJson(host, "POST", "/v1/mac/screenshot", body, 20000);
+        } catch (JSONException e) {
+            throw new IOException("无法构建截屏请求", e);
+        }
+    }
+
+    static JSONObject submitMacAction(RelayStore.HostProfile host, JSONObject args) throws IOException {
+        try {
+            JSONObject payload = args == null ? new JSONObject() : new JSONObject(args.toString());
+            String tool = payload.optString("tool", "").trim();
+            String action = payload.optString("action", "").trim();
+            if (tool.isEmpty()) tool = "mac_apps";
+            if (action.isEmpty()) action = "status";
+            if ("computer_use".equals(tool) && "screenshot".equals(action)) {
+                return captureMacScreenshot(host);
+            }
+            payload.put("tool", tool);
+            payload.put("action", action);
+            if (!payload.has("params")) {
+                payload.put("params", new JSONObject(payload.toString()));
+            }
+            return requestJson(host, "POST", "/v1/mac/actions", payload, 30000);
+        } catch (JSONException e) {
+            throw new IOException("无法构建 Mac 操控请求", e);
+        }
+    }
+
+    static JSONObject respondMacApproval(RelayStore.HostProfile host, String approvalId, String decision) throws IOException {
+        try {
+            String encoded = URLEncoder.encode(approvalId, StandardCharsets.UTF_8.name());
+            JSONObject body = new JSONObject().put("decision", decision);
+            return requestJson(host, "POST", "/v1/mac/approvals/" + encoded + "/respond", body, 30000);
+        } catch (JSONException e) {
+            throw new IOException("无法构建 Mac 审批请求", e);
+        }
+    }
+
+    static JSONObject emergencyStopMac(RelayStore.HostProfile host, String reason) throws IOException {
+        try {
+            JSONObject body = new JSONObject().put("reason", reason == null ? "android_emergency_stop" : reason);
+            return requestJson(host, "POST", "/v1/mac/stop", body, 10000);
+        } catch (JSONException e) {
+            throw new IOException("无法构建 Mac 急停请求", e);
+        }
+    }
+
+    static JSONObject resumeMacControl(RelayStore.HostProfile host) throws IOException {
+        return requestJson(host, "POST", "/v1/mac/resume", new JSONObject(), 10000);
+    }
+
     static StreamHandle subscribeEvents(RelayStore.HostProfile host, String sessionId, StreamListener listener) {
         StreamHandle handle = new StreamHandle();
         Thread worker = new Thread(() -> {
             long backoffMs = 2000L;
             while (!handle.isClosed()) {
-                HttpsURLConnection con = null;
+                List<RouteTarget> targets;
                 try {
-                    String encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name());
-                    con = openHttps(host, "GET", "/v1/sessions/" + encoded + "/events", 10000, 45000);
-                    con.setRequestProperty("Accept", "application/x-ndjson");
-                    handle.setConnection(con);
-                    int code = con.getResponseCode();
-                    if (code < 200 || code >= 300) {
-                        String msg = readErrorMessage(con, code);
-                        listener.onStreamError(msg);
-                        if (code == 401 || code == 403 || code == 404) return;
-                    } else {
-                        backoffMs = 2000L;
-                        try (BufferedReader reader = new BufferedReader(
-                                new InputStreamReader(con.getInputStream(), StandardCharsets.UTF_8))) {
-                            String line;
-                            while (!handle.isClosed() && (line = reader.readLine()) != null) {
-                                String trimmed = line.trim();
-                                if (trimmed.isEmpty()) continue;
-                                try {
-                                    JSONObject frame = new JSONObject(trimmed);
-                                    if (frame.has("error")) {
-                                        listener.onStreamError(frame.optString("error", "状态流断开"));
-                                        break;
+                    targets = resolveTargets(host, false);
+                } catch (RelayException re) {
+                    listener.onStreamError(re.getMessage());
+                    return;
+                }
+                boolean reachedAny = false;
+                for (RouteTarget target : targets) {
+                    if (handle.isClosed()) return;
+                    HttpsURLConnection con = null;
+                    try {
+                        String encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name());
+                        con = openHttpsTarget(target, host.token, "GET", "/v1/sessions/" + encoded + "/events", 10000, 45000);
+                        con.setRequestProperty("Accept", "application/x-ndjson");
+                        handle.setConnection(con);
+                        int code = con.getResponseCode();
+                        if (code < 200 || code >= 300) {
+                            String msg = readErrorMessage(con, code);
+                            listener.onStreamError(msg);
+                            if (code == 401 || code == 403 || code == 404) return;
+                            reachedAny = true;
+                            break;
+                        } else {
+                            reachedAny = true;
+                            if (host.id != null) PREFERRED_ROUTE.put(host.id, target.kind);
+                            backoffMs = 2000L;
+                            try (BufferedReader reader = new BufferedReader(
+                                    new InputStreamReader(con.getInputStream(), StandardCharsets.UTF_8))) {
+                                String line;
+                                while (!handle.isClosed() && (line = reader.readLine()) != null) {
+                                    String trimmed = line.trim();
+                                    if (trimmed.isEmpty()) continue;
+                                    try {
+                                        JSONObject frame = new JSONObject(trimmed);
+                                        if (frame.has("error")) {
+                                            listener.onStreamError(frame.optString("error", "状态流断开"));
+                                            break;
+                                        }
+                                        JSONObject sess = frame.optJSONObject("session");
+                                        if (sess != null) listener.onSnapshot(parseSession(sess));
+                                    } catch (JSONException ignored) {
                                     }
-                                    JSONObject sess = frame.optJSONObject("session");
-                                    if (sess != null) listener.onSnapshot(parseSession(sess));
-                                } catch (JSONException ignored) {
                                 }
                             }
+                            break;
                         }
+                    } catch (IOException e) {
+                        if (!handle.isClosed() && isFailoverTransportFailure(e)) {
+                            continue;
+                        }
+                        if (!handle.isClosed()) {
+                            listener.onStreamError("连接重连中… (" + (e.getMessage() == null ? "网络中断" : e.getMessage()) + ")");
+                        }
+                        break;
+                    } catch (Exception e) {
+                        if (!handle.isClosed()) {
+                            listener.onStreamError("连接重连中… (" + (e.getMessage() == null ? "网络中断" : e.getMessage()) + ")");
+                        }
+                        break;
+                    } finally {
+                        handle.setConnection(null);
+                        if (con != null) con.disconnect();
                     }
-                } catch (Exception e) {
-                    if (!handle.isClosed()) {
-                        listener.onStreamError("连接重连中… (" + (e.getMessage() == null ? "网络中断" : e.getMessage()) + ")");
-                    }
-                } finally {
-                    handle.setConnection(null);
-                    if (con != null) con.disconnect();
                 }
                 if (handle.isClosed()) break;
+                if (!reachedAny) {
+                    listener.onStreamError("连接重连中…（LAN 与备用路由均暂不可达）");
+                }
                 try {
                     Thread.sleep(backoffMs);
                 } catch (InterruptedException e) {
@@ -645,18 +903,31 @@ final class RelayClient {
         return handle;
     }
 
-    /** Opens an authenticated GET to a paired relay host (inherits LAN TLS cert pinning automatically). */
+    /** Opens an authenticated GET to a paired relay host (auto-uses active preferred route with LAN TLS cert pinning). */
     static HttpsURLConnection openAuthorizedGet(RelayStore.HostProfile host, String path,
                                                 int connectTimeoutMs, int readTimeoutMs) throws IOException {
-        return openHttps(host, "GET", path, connectTimeoutMs, readTimeoutMs);
+        List<RouteTarget> targets = resolveTargets(host, false);
+        IOException lastErr = null;
+        for (int i = 0; i < targets.size(); i++) {
+            RouteTarget target = targets.get(i);
+            try {
+                HttpsURLConnection con = openHttpsTarget(target, host.token, "GET", path, connectTimeoutMs, readTimeoutMs);
+                if (i + 1 < targets.size()) {
+                    con.connect();
+                }
+                if (host.id != null) PREFERRED_ROUTE.put(host.id, target.kind);
+                return con;
+            } catch (IOException e) {
+                lastErr = e;
+                if (!isFailoverTransportFailure(e) || i + 1 >= targets.size()) throw e;
+            }
+        }
+        throw lastErr != null ? lastErr : new IOException("无法连接中继主机");
     }
 
-    private static HttpsURLConnection openHttps(RelayStore.HostProfile host, String method, String path,
-                                                int connectTimeoutMs, int readTimeoutMs) throws IOException {
-        if (host == null) throw new RelayException("尚未配置远程电脑", 0, "NO_HOST", false);
-        String base = RelayStore.normalizeHttpsUrl(host.baseUrl);
-        if (base == null) throw new RelayException("仅支持 https:// 中继地址", 0, "INVALID_URL", false);
-        URL url = new URL(base + path);
+    private static HttpsURLConnection openHttpsTarget(RouteTarget target, String token, String method, String path,
+                                                      int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        URL url = new URL(target.baseUrl + path);
         if (!"https".equalsIgnoreCase(url.getProtocol())) {
             throw new RelayException("仅支持 https:// 中继地址", 0, "INVALID_URL", false);
         }
@@ -665,10 +936,10 @@ final class RelayClient {
         con.setRequestMethod(method);
         con.setConnectTimeout(connectTimeoutMs);
         con.setReadTimeout(readTimeoutMs);
-        con.setRequestProperty("Authorization", "Bearer " + host.token);
+        con.setRequestProperty("Authorization", "Bearer " + token);
         con.setRequestProperty("Cache-Control", "no-store");
-        if (host.isPinnedLan()) {
-            applyPinnedTls(con, host.certSha256);
+        if (target.usesPinnedTls()) {
+            applyPinnedTls(con, target.pinnedCertSha256);
         }
         return con;
     }
@@ -750,39 +1021,187 @@ final class RelayClient {
 
     private static JSONObject requestJson(RelayStore.HostProfile host, String method, String path,
                                           JSONObject body, int readTimeoutMs) throws IOException {
-        HttpsURLConnection con = openHttps(host, method, path, 10000, readTimeoutMs);
+        return requestJson(host, method, path, body, readTimeoutMs, false);
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        if (hex == null || (hex.length() % 2) != 0) return null;
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    private static JSONObject executeCloudTunnelJson(RouteTarget target, RelayStore.HostProfile host,
+                                                     String method, String path, JSONObject body,
+                                                     int readTimeoutMs) throws IOException {
+        String keyJson = RealtimeCoreBridge.deriveTunnelKeys(host.token, host.deviceId);
+        if (keyJson == null || keyJson.isEmpty()) {
+            throw new RelayException("云端加密隧道密钥派生失败", 0, "TUNNEL_KEY_ERROR", false);
+        }
         try {
+            JSONObject keys = new JSONObject(keyJson);
+            String authKeyHex = keys.optString("authKeyHex", "");
+            byte[] e2eeKey = hexToBytes(keys.optString("e2eeKeyHex", ""));
+            if (authKeyHex.isEmpty() || e2eeKey == null || e2eeKey.length != 32) {
+                throw new RelayException("云端隧道密钥格式无效", 0, "TUNNEL_KEY_INVALID", false);
+            }
+            JSONObject headers = new JSONObject()
+                    .put("Authorization", "Bearer " + host.token)
+                    .put("Content-Type", "application/json; charset=utf-8")
+                    .put("Cache-Control", "no-store");
+            JSONObject inner = new JSONObject()
+                    .put("method", method)
+                    .put("path", path)
+                    .put("headers", headers);
             if (body != null) {
-                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                byte[] bodyBytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                inner.put("bodyBase64", Base64.encodeToString(bodyBytes, Base64.NO_WRAP));
+            }
+            byte[] plain = inner.toString().getBytes(StandardCharsets.UTF_8);
+            byte[] nonce = new byte[12];
+            new SecureRandom().nextBytes(nonce);
+            Cipher enc = Cipher.getInstance("AES/GCM/NoPadding");
+            enc.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(e2eeKey, "AES"), new GCMParameterSpec(128, nonce));
+            byte[] cipherPlusTag = enc.doFinal(plain);
+            int cipherLen = cipherPlusTag.length - 16;
+            byte[] cipherBytes = new byte[cipherLen];
+            byte[] tagBytes = new byte[16];
+            System.arraycopy(cipherPlusTag, 0, cipherBytes, 0, cipherLen);
+            System.arraycopy(cipherPlusTag, cipherLen, tagBytes, 0, 16);
+
+            JSONObject env = new JSONObject()
+                    .put("v", 1)
+                    .put("nonce", Base64.encodeToString(nonce, Base64.NO_WRAP))
+                    .put("ciphertext", Base64.encodeToString(cipherBytes, Base64.NO_WRAP))
+                    .put("tag", Base64.encodeToString(tagBytes, Base64.NO_WRAP));
+
+            String devEnc = URLEncoder.encode(host.deviceId, StandardCharsets.UTF_8.name());
+            HttpsURLConnection con = openHttpsTarget(target, authKeyHex, "POST", "/v1/tunnel/rpc/" + devEnc, 8000, readTimeoutMs);
+            try {
+                byte[] envBytes = env.toString().getBytes(StandardCharsets.UTF_8);
                 con.setDoOutput(true);
                 con.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                con.setFixedLengthStreamingMode(bytes.length);
+                con.setFixedLengthStreamingMode(envBytes.length);
                 try (OutputStream out = con.getOutputStream()) {
-                    out.write(bytes);
+                    out.write(envBytes);
                 }
-            }
-            int code = con.getResponseCode();
-            InputStream stream = (code >= 200 && code < 300) ? con.getInputStream() : con.getErrorStream();
-            String text = stream == null ? "" : readBounded(stream, MAX_JSON_BYTES);
-            JSONObject parsed = null;
-            if (!text.isEmpty()) {
-                try {
-                    parsed = new JSONObject(text);
-                } catch (JSONException ignored) {
+                int code = con.getResponseCode();
+                InputStream stream = (code >= 200 && code < 300) ? con.getInputStream() : con.getErrorStream();
+                String text = stream == null ? "" : readBounded(stream, MAX_JSON_BYTES);
+                JSONObject respEnv = text.isEmpty() ? null : new JSONObject(text);
+                if (code < 200 || code >= 300) {
+                    String errMsg = respEnv != null && respEnv.has("error") ? respEnv.optString("error") : ("云端隧道 HTTP " + code);
+                    throw new RelayException(errMsg, code, respEnv != null ? respEnv.optString("code", "TUNNEL_ERROR") : "TUNNEL_ERROR", false);
                 }
+                if (respEnv == null) throw new RelayException("云端隧道返回空响应", 502, "TUNNEL_EMPTY", false);
+                byte[] rNonce = Base64.decode(respEnv.optString("nonce", ""), Base64.DEFAULT);
+                byte[] rCipher = Base64.decode(respEnv.optString("ciphertext", ""), Base64.DEFAULT);
+                byte[] rTag = Base64.decode(respEnv.optString("tag", ""), Base64.DEFAULT);
+                byte[] combined = new byte[rCipher.length + rTag.length];
+                System.arraycopy(rCipher, 0, combined, 0, rCipher.length);
+                System.arraycopy(rTag, 0, combined, rCipher.length, rTag.length);
+                Cipher dec = Cipher.getInstance("AES/GCM/NoPadding");
+                dec.init(Cipher.DECRYPT_MODE, new SecretKeySpec(e2eeKey, "AES"), new GCMParameterSpec(128, rNonce));
+                JSONObject innerResp = new JSONObject(new String(dec.doFinal(combined), StandardCharsets.UTF_8));
+                int innerStatus = innerResp.optInt("status", 502);
+                String bodyB64 = innerResp.optString("bodyBase64", "");
+                String bodyStr = bodyB64.isEmpty() ? "" : new String(Base64.decode(bodyB64, Base64.DEFAULT), StandardCharsets.UTF_8);
+                JSONObject parsed = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
+                if (innerStatus >= 200 && innerStatus < 300) {
+                    return parsed;
+                }
+                throw new RelayException(
+                        parsed.optString("error", "请求失败 HTTP " + innerStatus),
+                        innerStatus,
+                        parsed.optString("code", ""),
+                        parsed.optBoolean("acceptanceUnknown", false));
+            } finally {
+                con.disconnect();
             }
-            if (code >= 200 && code < 300) {
-                return parsed != null ? parsed : new JSONObject();
-            }
-            String errMsg = parsed != null && parsed.has("error")
-                    ? parsed.optString("error")
-                    : ("请求失败 HTTP " + code);
-            String errCode = parsed != null ? parsed.optString("code", "") : "";
-            boolean unknown = parsed != null && parsed.optBoolean("acceptanceUnknown", false);
-            throw new RelayException(errMsg, code, errCode, unknown);
-        } finally {
-            con.disconnect();
+        } catch (RelayException re) {
+            throw re;
+        } catch (IOException io) {
+            throw io;
+        } catch (Exception e) {
+            throw new IOException("云端加密隧道通信异常：" + e.getMessage(), e);
         }
+    }
+
+    private static JSONObject requestJson(RelayStore.HostProfile host, String method, String path,
+                                          JSONObject body, int readTimeoutMs, boolean preferPrimary) throws IOException {
+        List<RouteTarget> targets = resolveTargets(host, preferPrimary);
+        IOException lastErr = null;
+        boolean isTurnPost = "POST".equalsIgnoreCase(method) && path.contains("/turns");
+        for (int i = 0; i < targets.size(); i++) {
+            RouteTarget target = targets.get(i);
+            if (ROUTE_TUNNEL.equals(target.kind)) {
+                try {
+                    JSONObject res = executeCloudTunnelJson(target, host, method, path, body, readTimeoutMs);
+                    if (host.id != null) PREFERRED_ROUTE.put(host.id, target.kind);
+                    return res;
+                } catch (RelayException re) {
+                    throw re;
+                } catch (IOException io) {
+                    lastErr = io;
+                    if (isFailoverTransportFailure(io) && (i + 1) < targets.size()) continue;
+                    throw io;
+                }
+            }
+            HttpsURLConnection con = openHttpsTarget(target, host.token, method, path, 6000, readTimeoutMs);
+            boolean bodyWritten = false;
+            try {
+                if (body != null) {
+                    byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                    con.setDoOutput(true);
+                    con.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    con.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream out = con.getOutputStream()) {
+                        out.write(bytes);
+                    }
+                    bodyWritten = true;
+                }
+                int code = con.getResponseCode();
+                InputStream stream = (code >= 200 && code < 300) ? con.getInputStream() : con.getErrorStream();
+                String text = stream == null ? "" : readBounded(stream, MAX_JSON_BYTES);
+                JSONObject parsed = null;
+                if (!text.isEmpty()) {
+                    try {
+                        parsed = new JSONObject(text);
+                    } catch (JSONException ignored) {
+                    }
+                }
+                if (code >= 200 && code < 300) {
+                    if (host.id != null) PREFERRED_ROUTE.put(host.id, target.kind);
+                    return parsed != null ? parsed : new JSONObject();
+                }
+                String errMsg = parsed != null && parsed.has("error")
+                        ? parsed.optString("error")
+                        : ("请求失败 HTTP " + code);
+                String errCode = parsed != null ? parsed.optString("code", "") : "";
+                boolean unknown = parsed != null && parsed.optBoolean("acceptanceUnknown", false);
+                throw new RelayException(errMsg, code, errCode, unknown);
+            } catch (RelayException re) {
+                throw re;
+            } catch (IOException io) {
+                lastErr = io;
+                // Never blindly retry a POST /turns once request bytes were flushed to the peer.
+                if (isTurnPost && bodyWritten) {
+                    throw new RelayException("网络连接中断，任务是否提交未知", 0, "ACCEPTANCE_UNKNOWN", true);
+                }
+                if (isFailoverTransportFailure(io) && (i + 1) < targets.size()) {
+                    continue;
+                }
+                throw io;
+            } finally {
+                con.disconnect();
+            }
+        }
+        throw lastErr != null ? lastErr : new IOException("无法连接中继主机");
     }
 
     private static String readErrorMessage(HttpsURLConnection con, int code) {
@@ -832,14 +1251,35 @@ final class RelayClient {
                 if (decArr != null) {
                     for (int j = 0; j < decArr.length(); j++) decisions.add(decArr.optString(j));
                 }
+                List<ApprovalQuestion> questions = new ArrayList<>();
                 JSONArray qArr = p.optJSONArray("questions");
+                if (qArr != null) {
+                    for (int qIdx = 0; qIdx < qArr.length(); qIdx++) {
+                        JSONObject q = qArr.optJSONObject(qIdx);
+                        if (q == null) continue;
+                        List<String> opts = new ArrayList<>();
+                        JSONArray oArr = q.optJSONArray("options");
+                        if (oArr != null) {
+                            for (int oIdx = 0; oIdx < oArr.length(); oIdx++) {
+                                String opt = oArr.optString(oIdx, "").trim();
+                                if (!opt.isEmpty()) opts.add(opt);
+                            }
+                        }
+                        String prompt = q.optString("prompt", q.optString("question", q.optString("header", "")));
+                        questions.add(new ApprovalQuestion(
+                                q.optString("id", String.valueOf(qIdx)),
+                                q.optString("header", ""),
+                                prompt,
+                                Collections.unmodifiableList(opts)));
+                    }
+                }
                 pending.add(new PendingApproval(
                         p.optString("id"),
                         p.optString("method", ""),
                         p.optString("title", "需要你的审批"),
                         p.optString("detail", ""),
                         Collections.unmodifiableList(decisions),
-                        qArr != null && qArr.length() > 0));
+                        Collections.unmodifiableList(questions)));
             }
         }
 

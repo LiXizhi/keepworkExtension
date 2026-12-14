@@ -13,9 +13,11 @@ struct RelayHostProfile: Identifiable, Codable, Equatable, Sendable {
     var certSha256: String?
     var deviceId: String?
     var fallbackURLString: String?
+    var tunnelURLString: String?
 
     init(id: String, label: String, baseURLString: String,
-         certSha256: String? = nil, deviceId: String? = nil, fallbackURLString: String? = nil) {
+         certSha256: String? = nil, deviceId: String? = nil,
+         fallbackURLString: String? = nil, tunnelURLString: String? = nil) {
         self.id = id
         self.label = label
         self.baseURLString = baseURLString
@@ -27,6 +29,11 @@ struct RelayHostProfile: Identifiable, Codable, Equatable, Sendable {
             self.fallbackURLString = normalized.absoluteString
         } else {
             self.fallbackURLString = nil
+        }
+        if let rawTunnel = tunnelURLString, let normalized = RelayURLValidator.normalizeHTTPS(rawTunnel) {
+            self.tunnelURLString = normalized.absoluteString
+        } else {
+            self.tunnelURLString = nil
         }
     }
 
@@ -139,12 +146,14 @@ final class RelayHostStore {
         var preservedPin: String?
         var preservedDeviceId: String?
         var preservedFallback: String?
+        var preservedTunnel: String?
         if let existingID, !existingID.isEmpty,
            let existing = loadHosts().first(where: { $0.id == existingID }),
            existing.baseURLString == normalized.absoluteString {
             preservedPin = existing.certSha256
             preservedDeviceId = existing.deviceId
             preservedFallback = existing.fallbackURLString
+            preservedTunnel = existing.tunnelURLString
         }
         return try saveHostWithPin(
             existingID: existingID,
@@ -153,13 +162,15 @@ final class RelayHostStore {
             token: token,
             certSha256: preservedPin,
             deviceId: preservedDeviceId,
-            fallbackURLString: preservedFallback
+            fallbackURLString: preservedFallback,
+            tunnelURLString: preservedTunnel
         )
     }
 
     @discardableResult
     func saveHostWithPin(existingID: String?, label: String, baseURL: String, token: String,
-                         certSha256: String?, deviceId: String?, fallbackURLString: String?) throws -> RelayHostProfile {
+                         certSha256: String?, deviceId: String?, fallbackURLString: String?,
+                         tunnelURLString: String? = nil) throws -> RelayHostProfile {
         guard let normalized = RelayURLValidator.normalizeHTTPS(baseURL) else {
             throw RelayError(message: "请输入合法的 https:// 中继地址（不允许明文 http 或内嵌凭据）", statusCode: 0, code: "INVALID_URL", acceptanceUnknown: false)
         }
@@ -175,7 +186,8 @@ final class RelayHostStore {
             baseURLString: normalized.absoluteString,
             certSha256: certSha256,
             deviceId: deviceId,
-            fallbackURLString: fallbackURLString
+            fallbackURLString: fallbackURLString,
+            tunnelURLString: tunnelURLString
         )
         var all = loadHosts()
         if let idx = all.firstIndex(where: { $0.id == id }) {
@@ -196,7 +208,8 @@ final class RelayHostStore {
 
     @discardableResult
     func savePairedHost(label: String, baseURL: String, token: String,
-                        certSha256: String, deviceId: String, fallbackURLString: String?) throws -> RelayHostProfile {
+                        certSha256: String, deviceId: String, fallbackURLString: String?,
+                        tunnelURLString: String? = nil) throws -> RelayHostProfile {
         let cleanPin = RelayURLValidator.normalizeSHA256(certSha256)
         guard !cleanPin.isEmpty else {
             throw RelayError(message: "缺少合法的 Mac 证书指纹", statusCode: 0, code: "INVALID_CERT_PIN", acceptanceUnknown: false)
@@ -209,8 +222,32 @@ final class RelayHostStore {
             token: token,
             certSha256: cleanPin,
             deviceId: deviceId,
-            fallbackURLString: fallbackURLString
+            fallbackURLString: fallbackURLString,
+            tunnelURLString: tunnelURLString
         )
+    }
+
+    @discardableResult
+    func updateHostEndpoints(hostID: String, fallbackURLString: String?, tunnelURLString: String?) -> RelayHostProfile? {
+        var all = loadHosts()
+        guard let idx = all.firstIndex(where: { $0.id == hostID }) else { return nil }
+        var updated = all[idx]
+        var changed = false
+        if let rawFallback = fallbackURLString, let norm = RelayURLValidator.normalizeHTTPS(rawFallback),
+           updated.fallbackURLString != norm.absoluteString {
+            updated.fallbackURLString = norm.absoluteString
+            changed = true
+        }
+        if let rawTunnel = tunnelURLString, let norm = RelayURLValidator.normalizeHTTPS(rawTunnel),
+           updated.tunnelURLString != norm.absoluteString {
+            updated.tunnelURLString = norm.absoluteString
+            changed = true
+        }
+        guard changed else { return updated }
+        all[idx] = updated
+        let currentActive = defaults.string(forKey: activeHostKey) ?? ""
+        persistHosts(all, activeID: currentActive.isEmpty ? updated.id : currentActive)
+        return updated
     }
 
     /// Refreshes a paired Mac's DHCP LAN IP only when both deviceId and pinned certSha256 match.
@@ -424,6 +461,7 @@ struct PairApprovedResult: Sendable {
     let certSha256: String
     let lanURL: String
     let tailscaleURL: String
+    let cloudTunnelURL: String
 }
 
 struct PairPollResult: Sendable {
@@ -453,6 +491,7 @@ private struct PairOutcomePayload: Decodable {
     let certSha256: String?
     let lanUrl: String?
     let tailscaleUrl: String?
+    let cloudTunnelUrl: String?
 }
 
 private struct RelayErrorPayload: Decodable {
@@ -475,6 +514,29 @@ private struct LiveSummaryEnvelope: Decodable {
     let error: String?
 }
 
+private final class RouteHintStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var map: [String: RelayRouteKind] = [:]
+
+    func get(_ hostID: String) -> RelayRouteKind? {
+        lock.lock()
+        defer { lock.unlock() }
+        return map[hostID]
+    }
+
+    func set(_ kind: RelayRouteKind, for hostID: String) {
+        lock.lock()
+        map[hostID] = kind
+        lock.unlock()
+    }
+
+    func remove(_ hostID: String) {
+        lock.lock()
+        map.removeValue(forKey: hostID)
+        lock.unlock()
+    }
+}
+
 enum RelayHTTPClient {
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -495,12 +557,153 @@ enum RelayHTTPClient {
     }()
 
     private static let pinnedPool = PinnedSessionPool()
+    private static let routeHints = RouteHintStore()
 
-    private static func urlSession(for host: RelayHostProfile, streaming: Bool) -> URLSession {
-        if host.isPinnedLan {
-            return pinnedPool.session(for: host.normalizedPin, isStream: streaming)
+    static func currentPreferredRoute(for hostID: String) -> RelayRouteKind? {
+        routeHints.get(hostID)
+    }
+
+    static func recordPreferredRoute(_ kind: RelayRouteKind, for hostID: String) {
+        routeHints.set(kind, for: hostID)
+    }
+
+    static func resetPreferredRoute(for hostID: String) {
+        routeHints.remove(hostID)
+    }
+
+    private static func urlSession(for candidate: RelayEndpointCandidate, streaming: Bool) -> URLSession {
+        if candidate.usesPinnedTLS, let pin = candidate.pinnedCertSha256 {
+            return pinnedPool.session(for: pin, isStream: streaming)
         }
         return streaming ? streamSession : session
+    }
+
+    private static func isRetryableTransportError(_ error: Error) -> Bool {
+        guard let urlErr = error as? URLError else { return false }
+        switch urlErr.code {
+        case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .timedOut,
+             .networkConnectionLost, .notConnectedToInternet, .internationalRoamingOff,
+             .dataNotAllowed, .callIsActive:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func candidates(for host: RelayHostProfile, preferPrimary: Bool = false) -> [RelayEndpointCandidate] {
+        let hint = preferPrimary ? nil : currentPreferredRoute(for: host.id)
+        return RelayRouteResolver.candidates(
+            baseURLString: host.baseURLString,
+            certSha256: host.certSha256,
+            fallbackURLString: host.fallbackURLString,
+            tunnelURLString: host.tunnelURLString,
+            preferredKind: hint
+        )
+    }
+
+    private struct DerivedTunnelKeys: Decodable {
+        let authKeyHex: String
+        let e2eeKeyHex: String
+    }
+
+    private static func hexToData(_ hex: String) -> Data? {
+        let chars = Array(hex)
+        guard chars.count % 2 == 0 else { return nil }
+        var out = Data(capacity: chars.count / 2)
+        for idx in stride(from: 0, to: chars.count, by: 2) {
+            guard let byte = UInt8(String(chars[idx...idx+1]), radix: 16) else { return nil }
+            out.append(byte)
+        }
+        return out
+    }
+
+    private static func deriveTunnelKeys(token: String, deviceId: String) -> (authKeyHex: String, e2eeKey: SymmetricKey)? {
+        guard let ptr = kw_tunnel_derive_keys(token, deviceId) else { return nil }
+        defer { kw_extension_free(ptr) }
+        let json = String(cString: ptr)
+        guard let data = json.data(using: .utf8),
+              let parsed = try? JSONDecoder().decode(DerivedTunnelKeys.self, from: data),
+              let rawE2EE = hexToData(parsed.e2eeKeyHex), rawE2EE.count == 32 else {
+            return nil
+        }
+        return (parsed.authKeyHex, SymmetricKey(data: rawE2EE))
+    }
+
+    private static func executeCloudTunnelRequest(
+        candidate: RelayEndpointCandidate,
+        host: RelayHostProfile,
+        token: String,
+        method: String,
+        path: String,
+        body: [String: Any]?
+    ) async throws -> (statusCode: Int, data: Data) {
+        let deviceId = (host.deviceId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !deviceId.isEmpty,
+              let keys = deriveTunnelKeys(token: token, deviceId: deviceId),
+              let base = RelayURLValidator.normalizeHTTPS(candidate.baseURLString),
+              let encodedDev = deviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let rpcURL = URL(string: "\(base.absoluteString)/v1/tunnel/rpc/\(encodedDev)") else {
+            throw RelayError(message: "云端加密隧道缺少设备 ID 或密钥派生失败", statusCode: 0, code: "TUNNEL_CONFIG_INVALID", acceptanceUnknown: false)
+        }
+
+        var inner: [String: Any] = [
+            "method": method.uppercased(),
+            "path": path,
+            "headers": [
+                "Authorization": "Bearer \(token)",
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": "no-store",
+            ],
+        ]
+        if let body {
+            let rawBody = try JSONSerialization.data(withJSONObject: body)
+            inner["bodyBase64"] = rawBody.base64EncodedString()
+        }
+        let plainData = try JSONSerialization.data(withJSONObject: inner)
+        let sealed = try AES.GCM.seal(plainData, using: keys.e2eeKey)
+        let envelope: [String: Any] = [
+            "v": 1,
+            "nonce": Data(sealed.nonce).base64EncodedString(),
+            "ciphertext": sealed.ciphertext.base64EncodedString(),
+            "tag": sealed.tag.base64EncodedString(),
+        ]
+        var req = URLRequest(url: rpcURL)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(keys.authKeyHex)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        req.httpBody = try JSONSerialization.data(withJSONObject: envelope)
+
+        let (respData, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw RelayError(message: "云端隧道响应无效", statusCode: 0, code: "BAD_RESPONSE", acceptanceUnknown: false)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let errObj = try? JSONDecoder().decode(RelayErrorPayload.self, from: respData)
+            throw RelayError(
+                message: errObj?.error ?? "云端隧道错误 HTTP \(http.statusCode)",
+                statusCode: http.statusCode,
+                code: errObj?.code ?? "TUNNEL_ERROR",
+                acceptanceUnknown: false
+            )
+        }
+        guard let respEnv = try JSONSerialization.jsonObject(with: respData) as? [String: Any],
+              let nonceB64 = respEnv["nonce"] as? String,
+              let cipherB64 = respEnv["ciphertext"] as? String,
+              let tagB64 = respEnv["tag"] as? String,
+              let nonceData = Data(base64Encoded: nonceB64),
+              let cipherData = Data(base64Encoded: cipherB64),
+              let tagData = Data(base64Encoded: tagB64) else {
+            throw RelayError(message: "云端隧道加密响应格式无效", statusCode: 502, code: "TUNNEL_ENVELOPE_INVALID", acceptanceUnknown: false)
+        }
+        let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonceData), ciphertext: cipherData, tag: tagData)
+        let decrypted = try AES.GCM.open(box, using: keys.e2eeKey)
+        guard let innerResp = try JSONSerialization.jsonObject(with: decrypted) as? [String: Any] else {
+            throw RelayError(message: "云端隧道解密负载无效", statusCode: 502, code: "TUNNEL_DECRYPT_INVALID", acceptanceUnknown: false)
+        }
+        let innerStatus = (innerResp["status"] as? Int) ?? 502
+        let bodyData = (innerResp["bodyBase64"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
+        return (innerStatus, bodyData)
     }
 
     static func requestInteractivePairing(lanURL: String, expectedCertSha256: String,
@@ -590,13 +793,15 @@ enum RelayHTTPClient {
         }
         let finalLan = RelayURLValidator.normalizeHTTPS(parsed.lanUrl ?? "")?.absoluteString ?? fallbackLanURL
         let tsURL = RelayURLValidator.normalizeHTTPS(parsed.tailscaleUrl ?? "")?.absoluteString ?? ""
+        let tunnelURL = RelayURLValidator.normalizeHTTPS(parsed.cloudTunnelUrl ?? "")?.absoluteString ?? ""
         return PairApprovedResult(
             deviceId: (parsed.deviceId ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             hostName: (parsed.hostName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             pairingToken: token,
             certSha256: expectedPin,
             lanURL: finalLan,
-            tailscaleURL: tsURL
+            tailscaleURL: tsURL,
+            cloudTunnelURL: tunnelURL
         )
     }
 
@@ -634,13 +839,20 @@ enum RelayHTTPClient {
     }
 
     static func handshake(host: RelayHostProfile, token: String) async throws -> RelayHandshake {
-        let data = try await request(host: host, token: token, method: "GET", path: "/v1/handshake?probe=executable", body: nil)
+        // Probe LAN first on explicit handshake so returning home switches back from Tailscale.
+        let data = try await request(host: host, token: token, method: "GET", path: "/v1/handshake?probe=executable", body: nil, preferPrimary: true)
         return try JSONDecoder().decode(RelayHandshake.self, from: data)
     }
 
     static func liveSummary(host: RelayHostProfile, token: String) async throws -> RelayLiveSummary {
         let data = try await request(host: host, token: token, method: "GET", path: "/v1/live-summary", body: nil)
         return try JSONDecoder().decode(RelayLiveSummary.self, from: data)
+    }
+
+    static func getSession(host: RelayHostProfile, token: String, sessionID: String) async throws -> RelaySessionSnapshot {
+        let encodedID = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
+        let data = try await request(host: host, token: token, method: "GET", path: "/v1/sessions/\(encodedID)", body: nil)
+        return try JSONDecoder().decode(RelaySessionSnapshot.self, from: data)
     }
 
     static func createSession(host: RelayHostProfile, token: String, conversationID: String,
@@ -685,44 +897,119 @@ enum RelayHTTPClient {
         return try JSONDecoder().decode(RelaySessionSnapshot.self, from: data)
     }
 
+    static func respondAnswers(host: RelayHostProfile, token: String, sessionID: String,
+                               pendingID: String, answers: [String: String]) async throws -> RelaySessionSnapshot {
+        let encodedID = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
+        let body: [String: Any] = ["id": pendingID, "answers": answers]
+        let data = try await request(host: host, token: token, method: "POST", path: "/v1/sessions/\(encodedID)/respond", body: body)
+        return try JSONDecoder().decode(RelaySessionSnapshot.self, from: data)
+    }
+
+    static func macStatus(host: RelayHostProfile, token: String) async throws -> Data {
+        try await request(host: host, token: token, method: "GET", path: "/v1/mac/status", body: nil)
+    }
+
+    static func macScreenshot(host: RelayHostProfile, token: String, maxWidth: Int = 960, quality: Double = 0.62) async throws -> MacScreenshotPayload {
+        let body: [String: Any] = ["maxWidth": maxWidth, "quality": quality, "maxBytes": 250 * 1024]
+        let data = try await request(host: host, token: token, method: "POST", path: "/v1/mac/screenshot", body: body)
+        return try JSONDecoder().decode(MacScreenshotPayload.self, from: data)
+    }
+
+    static func macAction(host: RelayHostProfile, token: String, tool: String, action: String, params: [String: Any]) async throws -> Data {
+        var payload = params
+        payload["tool"] = tool
+        payload["action"] = action
+        payload["params"] = params
+        return try await request(host: host, token: token, method: "POST", path: "/v1/mac/actions", body: payload)
+    }
+
+    static func macRespondApproval(host: RelayHostProfile, token: String, approvalID: String, decision: String) async throws -> Data {
+        let encoded = approvalID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? approvalID
+        return try await request(host: host, token: token, method: "POST", path: "/v1/mac/approvals/\(encoded)/respond", body: ["decision": decision])
+    }
+
+    static func macStop(host: RelayHostProfile, token: String, reason: String = "ios_emergency_stop") async throws -> Data {
+        try await request(host: host, token: token, method: "POST", path: "/v1/mac/stop", body: ["reason": reason])
+    }
+
+    static func macResume(host: RelayHostProfile, token: String) async throws -> Data {
+        try await request(host: host, token: token, method: "POST", path: "/v1/mac/resume", body: [:])
+    }
+
+    static func registerApnsPushToken(host: RelayHostProfile, token: String, activityID: String, pushTokenHex: String) async {
+        let bundleID = Bundle.main.bundleIdentifier ?? ""
+        _ = try? await request(
+            host: host,
+            token: token,
+            method: "POST",
+            path: "/v1/push/apns/register",
+            body: ["activityId": activityID, "pushToken": pushTokenHex, "bundleId": bundleID]
+        )
+    }
+
     static func streamSessionEvents(
         host: RelayHostProfile,
         token: String,
         sessionID: String,
         onSnapshot: @escaping @MainActor (RelaySessionSnapshot) -> Void,
+        onRouteChanged: (@MainActor (RelayRouteKind) -> Void)? = nil,
+        onSessionMissing: (@MainActor () -> Void)? = nil,
         onError: @escaping @MainActor (String) -> Void
     ) async {
         let encodedID = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
         var backoff: UInt64 = 2
         while !Task.isCancelled {
-            do {
-                let req = try buildRequest(host: host, token: token, method: "GET", path: "/v1/sessions/\(encodedID)/events", body: nil, acceptNDJSON: true)
-                let (bytes, response) = try await urlSession(for: host, streaming: true).bytes(for: req)
-                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-                if !(200..<300).contains(http.statusCode) {
-                    await onError("状态流 HTTP \(http.statusCode)")
-                    if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 404 { return }
-                } else {
-                    backoff = 2
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { return }
-                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, let lineData = trimmed.data(using: .utf8),
-                              let frame = try? JSONDecoder().decode(SessionEventEnvelope.self, from: lineData) else { continue }
-                        if let err = frame.error, !err.isEmpty {
-                            await onError(err)
-                            break
-                        }
-                        if let snap = frame.session {
-                            await onSnapshot(snap)
-                        }
-                    }
-                }
-            } catch {
+            let routeList = candidates(for: host)
+            var connected = false
+            for candidate in routeList {
                 if Task.isCancelled { return }
-                await onError("状态流重连中…")
+                do {
+                    let req = try buildRequest(baseURLString: candidate.baseURLString, token: token, method: "GET", path: "/v1/sessions/\(encodedID)/events", body: nil, acceptNDJSON: true)
+                    let (bytes, response) = try await urlSession(for: candidate, streaming: true).bytes(for: req)
+                    guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                    if http.statusCode == 404 {
+                        await onSessionMissing?()
+                        await onError("会话已过期，下一次发送将自动重建")
+                        return
+                    }
+                    if !(200..<300).contains(http.statusCode) {
+                        await onError("状态流 HTTP \(http.statusCode)")
+                        if http.statusCode == 401 || http.statusCode == 403 { return }
+                        connected = true
+                        break
+                    } else {
+                        connected = true
+                        recordPreferredRoute(candidate.kind, for: host.id)
+                        await onRouteChanged?(candidate.kind)
+                        backoff = 2
+                        for try await line in bytes.lines {
+                            if Task.isCancelled { return }
+                            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty, let lineData = trimmed.data(using: .utf8),
+                                  let frame = try? JSONDecoder().decode(SessionEventEnvelope.self, from: lineData) else { continue }
+                            if let err = frame.error, !err.isEmpty {
+                                await onError(err)
+                                break
+                            }
+                            if let snap = frame.session {
+                                await onSnapshot(snap)
+                            }
+                        }
+                        break
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    if isRetryableTransportError(error) {
+                        continue
+                    }
+                    await onError("状态流重连中…")
+                    break
+                }
             }
             if Task.isCancelled { return }
+            if !connected {
+                await onError("状态流重连中…")
+            }
             try? await Task.sleep(for: .seconds(backoff))
             backoff = min(15, backoff * 2)
         }
@@ -732,52 +1019,71 @@ enum RelayHTTPClient {
         host: RelayHostProfile,
         token: String,
         onSummary: @escaping @MainActor (RelayLiveSummary) -> Void,
+        onRouteChanged: (@MainActor (RelayRouteKind) -> Void)? = nil,
         onUnsupported: @escaping @MainActor () -> Void,
         onError: @escaping @MainActor (String) -> Void
     ) async {
         var backoff: UInt64 = 2
         while !Task.isCancelled {
-            do {
-                let req = try buildRequest(host: host, token: token, method: "GET", path: "/v1/live-summary/events", body: nil, acceptNDJSON: true)
-                let (bytes, response) = try await urlSession(for: host, streaming: true).bytes(for: req)
-                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-                if http.statusCode == 404 {
-                    // Graceful cross-version downgrade when talking to a Phase 1 relay (v0.1.0).
-                    await onUnsupported()
-                    return
-                }
-                if !(200..<300).contains(http.statusCode) {
-                    await onError("灵动岛同步流 HTTP \(http.statusCode)")
-                    if http.statusCode == 401 || http.statusCode == 403 { return }
-                } else {
-                    backoff = 2
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { return }
-                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, let lineData = trimmed.data(using: .utf8),
-                              let frame = try? JSONDecoder().decode(LiveSummaryEnvelope.self, from: lineData) else { continue }
-                        if let err = frame.error, !err.isEmpty {
-                            await onError(err)
-                            break
-                        }
-                        if let summary = frame.summary {
-                            await onSummary(summary)
-                        }
-                    }
-                }
-            } catch {
+            let routeList = candidates(for: host)
+            var connected = false
+            for candidate in routeList {
                 if Task.isCancelled { return }
-                await onError("灵动岛同步重连中…")
+                do {
+                    let req = try buildRequest(baseURLString: candidate.baseURLString, token: token, method: "GET", path: "/v1/live-summary/events", body: nil, acceptNDJSON: true)
+                    let (bytes, response) = try await urlSession(for: candidate, streaming: true).bytes(for: req)
+                    guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                    if http.statusCode == 404 {
+                        // Graceful cross-version downgrade when talking to a Phase 1 relay (v0.1.0).
+                        await onUnsupported()
+                        return
+                    }
+                    if !(200..<300).contains(http.statusCode) {
+                        await onError("灵动岛同步流 HTTP \(http.statusCode)")
+                        if http.statusCode == 401 || http.statusCode == 403 { return }
+                        connected = true
+                        break
+                    } else {
+                        connected = true
+                        recordPreferredRoute(candidate.kind, for: host.id)
+                        await onRouteChanged?(candidate.kind)
+                        backoff = 2
+                        for try await line in bytes.lines {
+                            if Task.isCancelled { return }
+                            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty, let lineData = trimmed.data(using: .utf8),
+                                  let frame = try? JSONDecoder().decode(LiveSummaryEnvelope.self, from: lineData) else { continue }
+                            if let err = frame.error, !err.isEmpty {
+                                await onError(err)
+                                break
+                            }
+                            if let summary = frame.summary {
+                                await onSummary(summary)
+                            }
+                        }
+                        break
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    if isRetryableTransportError(error) {
+                        continue
+                    }
+                    await onError("灵动岛同步重连中…")
+                    break
+                }
             }
             if Task.isCancelled { return }
+            if !connected {
+                await onError("灵动岛同步重连中…")
+            }
             try? await Task.sleep(for: .seconds(backoff))
             backoff = min(15, backoff * 2)
         }
     }
 
-    private static func buildRequest(host: RelayHostProfile, token: String, method: String,
+    private static func buildRequest(baseURLString: String, token: String, method: String,
                                      path: String, body: [String: Any]?, acceptNDJSON: Bool = false) throws -> URLRequest {
-        guard let base = RelayURLValidator.normalizeHTTPS(host.baseURLString),
+        guard let base = RelayURLValidator.normalizeHTTPS(baseURLString),
               let fullURL = URL(string: base.absoluteString + path),
               fullURL.scheme?.lowercased() == "https" else {
             throw RelayError(message: "仅支持 https:// 中继地址", statusCode: 0, code: "INVALID_URL", acceptanceUnknown: false)
@@ -797,27 +1103,90 @@ enum RelayHTTPClient {
     }
 
     private static func request(host: RelayHostProfile, token: String, method: String,
-                                path: String, body: [String: Any]?) async throws -> Data {
-        let req = try buildRequest(host: host, token: token, method: method, path: path, body: body)
-        let (data, response) = try await urlSession(for: host, streaming: false).data(for: req)
-        guard let http = response as? HTTPURLResponse else {
-            throw RelayError(message: "无效响应", statusCode: 0, code: "BAD_RESPONSE", acceptanceUnknown: false)
+                                path: String, body: [String: Any]?, preferPrimary: Bool = false) async throws -> Data {
+        let routeList = candidates(for: host, preferPrimary: preferPrimary)
+        guard !routeList.isEmpty else {
+            throw RelayError(message: "仅支持 https:// 中继地址", statusCode: 0, code: "INVALID_URL", acceptanceUnknown: false)
         }
-        guard (200..<300).contains(http.statusCode) else {
-            let errObj = try? JSONDecoder().decode(RelayErrorPayload.self, from: data)
-            throw RelayError(
-                message: errObj?.error ?? "请求失败 HTTP \(http.statusCode)",
-                statusCode: http.statusCode,
-                code: errObj?.code ?? "",
-                acceptanceUnknown: errObj?.acceptanceUnknown ?? false
-            )
+        var lastError: Error?
+        for (idx, candidate) in routeList.enumerated() {
+            do {
+                let statusCode: Int
+                let data: Data
+                if candidate.kind == .cloudTunnel {
+                    let result = try await executeCloudTunnelRequest(
+                        candidate: candidate,
+                        host: host,
+                        token: token,
+                        method: method,
+                        path: path,
+                        body: body
+                    )
+                    statusCode = result.statusCode
+                    data = result.data
+                } else {
+                    let req = try buildRequest(baseURLString: candidate.baseURLString, token: token, method: method, path: path, body: body)
+                    let (respData, response) = try await urlSession(for: candidate, streaming: false).data(for: req)
+                    guard let http = response as? HTTPURLResponse else {
+                        throw RelayError(message: "无效响应", statusCode: 0, code: "BAD_RESPONSE", acceptanceUnknown: false)
+                    }
+                    statusCode = http.statusCode
+                    data = respData
+                }
+                guard (200..<300).contains(statusCode) else {
+                    let errObj = try? JSONDecoder().decode(RelayErrorPayload.self, from: data)
+                    throw RelayError(
+                        message: errObj?.error ?? "请求失败 HTTP \(statusCode)",
+                        statusCode: statusCode,
+                        code: errObj?.code ?? "",
+                        acceptanceUnknown: errObj?.acceptanceUnknown ?? false
+                    )
+                }
+                recordPreferredRoute(candidate.kind, for: host.id)
+                return data
+            } catch let relayErr as RelayError {
+                // If cloud tunnel says Mac is offline or unreachable, allow moving only on transport errors.
+                throw relayErr
+            } catch {
+                lastError = error
+                let isPostMutation = method.uppercased() == "POST" && path.contains("/turns")
+                let urlCode = (error as? URLError)?.code
+                // On POST /turns, only failover when the peer was clearly unreachable before request acceptance.
+                let preConnectFailure = urlCode == .cannotConnectToHost || urlCode == .cannotFindHost
+                    || urlCode == .dnsLookupFailed || urlCode == .notConnectedToInternet
+                let transportUnreachable = isPostMutation ? preConnectFailure : isRetryableTransportError(error)
+                let canFallback = (idx + 1) < routeList.count
+                    && RelayRouteResolver.shouldFailover(
+                        httpStatus: nil,
+                        isTransportUnreachable: transportUnreachable,
+                        acceptanceUnknown: isPostMutation && !preConnectFailure
+                    )
+                if canFallback {
+                    continue
+                }
+                if isPostMutation && !preConnectFailure && isRetryableTransportError(error) {
+                    throw RelayError(
+                        message: "网络连接中断，任务是否提交未知",
+                        statusCode: 0,
+                        code: "ACCEPTANCE_UNKNOWN",
+                        acceptanceUnknown: true
+                    )
+                }
+                throw error
+            }
         }
-        return data
+        throw lastError ?? RelayError(message: "连接失败", statusCode: 0, code: "UNREACHABLE", acceptanceUnknown: false)
     }
 }
 
+@MainActor
 private enum RemoteLiveActivityBridge {
-    static func push(_ projection: RemoteActivityProjection) async -> (active: Bool, error: String?) {
+    private static var tokenObserverTask: Task<Void, Never>?
+
+    static func push(
+        _ projection: RemoteActivityProjection,
+        onPushToken: (@Sendable (String, String) async -> Void)? = nil
+    ) async -> (active: Bool, error: String?) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             return (false, "系统「实时活动」权限已关闭。")
         }
@@ -830,12 +1199,27 @@ private enum RemoteLiveActivityBridge {
             await existing.update(content)
             return (true, nil)
         }
+        let attrs = PetActivityAttributes(petID: projection.roleID, sessionID: UUID().uuidString, kind: .remoteTask)
         do {
-            _ = try Activity.request(
-                attributes: PetActivityAttributes(petID: projection.roleID, sessionID: UUID().uuidString, kind: .remoteTask),
-                content: content,
-                pushType: nil
-            )
+            let activity: Activity<PetActivityAttributes>
+            do {
+                activity = try Activity.request(attributes: attrs, content: content, pushType: .token)
+            } catch {
+                // Simulator or builds without push-notification entitlement fall back gracefully to local updates.
+                activity = try Activity.request(attributes: attrs, content: content, pushType: nil)
+            }
+            if let onPushToken {
+                tokenObserverTask?.cancel()
+                let activityID = activity.id
+                tokenObserverTask = Task.detached(priority: .utility) {
+                    for await tokenData in activity.pushTokenUpdates {
+                        let hex = tokenData.map { String(format: "%02x", $0) }.joined()
+                        if !hex.isEmpty {
+                            await onPushToken(activityID, hex)
+                        }
+                    }
+                }
+            }
             return (true, nil)
         } catch {
             return (false, "无法开启灵动岛同步：\(error.localizedDescription)")
@@ -843,6 +1227,8 @@ private enum RemoteLiveActivityBridge {
     }
 
     static func endAll() async {
+        tokenObserverTask?.cancel()
+        tokenObserverTask = nil
         for item in Activity<PetActivityAttributes>.activities where item.attributes.isRemoteTask {
             var finalState = item.content.state
             finalState.ended = true
@@ -881,6 +1267,10 @@ final class RemoteRelayCoordinator: ObservableObject {
     @Published var liveActivityActive: Bool = false
     @Published var liveActivityNote: String = ""
     @Published var voiceListening: Bool = false
+    @Published var activeRouteKind: RelayRouteKind = .lan
+    @Published var macPendingApprovals: [MacControlPendingApproval] = []
+    @Published var latestMacScreenshotData: Data?
+    @Published var macControlPaused: Bool = false
 
     private var sessionStreamTask: Task<Void, Never>?
     private var liveSummaryTask: Task<Void, Never>?
@@ -970,14 +1360,16 @@ final class RemoteRelayCoordinator: ObservableObject {
     }
 
     func savePairedHost(label: String, baseURL: String, token: String,
-                        certSha256: String, deviceId: String, fallbackURLString: String?) async throws -> RelayHandshake {
+                        certSha256: String, deviceId: String, fallbackURLString: String?,
+                        tunnelURLString: String? = nil) async throws -> RelayHandshake {
         let profile = try store.savePairedHost(
             label: label,
             baseURL: baseURL,
             token: token,
             certSha256: certSha256,
             deviceId: deviceId,
-            fallbackURLString: fallbackURLString
+            fallbackURLString: fallbackURLString,
+            tunnelURLString: tunnelURLString
         )
         hosts = store.loadHosts()
         activeHost = profile
@@ -1038,7 +1430,21 @@ final class RemoteRelayCoordinator: ObservableObject {
 
     private func applyHandshake(_ hs: RelayHandshake) {
         handshake = hs
+        if let host = activeHost {
+            if let synced = store.updateHostEndpoints(
+                hostID: host.id,
+                fallbackURLString: hs.tailscaleUrl.isEmpty ? nil : hs.tailscaleUrl,
+                tunnelURLString: hs.cloudTunnelUrl.isEmpty ? nil : hs.cloudTunnelUrl
+            ) {
+                activeHost = synced
+                hosts = store.loadHosts()
+            }
+            activeRouteKind = RelayHTTPClient.currentPreferredRoute(for: host.id) ?? (host.isPinnedLan ? .lan : .tailscale)
+        }
         resolveRouting()
+        if hs.capabilities.macControl {
+            Task { await refreshMacStatus() }
+        }
         if !hs.daemonOnline {
             statusMessage = "已连上中继，但电脑端本地 MCP 服务未运行（127.0.0.1:\(BrandConfig.shared.mcpPort)）"
         } else if !isBackendReady(activeBackend) {
@@ -1049,7 +1455,7 @@ final class RemoteRelayCoordinator: ObservableObject {
                 statusMessage = "电脑端未检测到可用 Agent CLI（codex / agy / claude）"
             }
         } else {
-            statusMessage = "已连接 \(hs.hostName) · \(FeiyuRole.backendDisplayName(activeBackend)) 就绪"
+            statusMessage = "已连接 \(hs.hostName)（\(activeRouteKind.displayBadge)）· \(FeiyuRole.backendDisplayName(activeBackend)) 就绪"
         }
         reconnectActiveSession()
         if liveActivityEnabled {
@@ -1090,6 +1496,7 @@ final class RemoteRelayCoordinator: ObservableObject {
         defer { isSubmitting = false }
         do {
             var binding = store.sessionBinding(hostID: host.id, roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID)
+            let reusedExistingSession = !binding.sessionID.isEmpty
             if binding.sessionID.isEmpty {
                 let created = try await RelayHTTPClient.createSession(
                     host: host, token: token, conversationID: binding.conversationID,
@@ -1099,11 +1506,33 @@ final class RemoteRelayCoordinator: ObservableObject {
                 store.saveSessionBinding(binding, hostID: host.id, roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID)
             }
             attachSessionStream(host: host, token: token, sessionID: binding.sessionID)
-            let updated = try await RelayHTTPClient.sendTurn(
-                host: host, token: token, sessionID: binding.sessionID,
-                requestID: reqID, text: text, inputMode: inputMode
-            )
-            applySnapshot(updated)
+            do {
+                let updated = try await RelayHTTPClient.sendTurn(
+                    host: host, token: token, sessionID: binding.sessionID,
+                    requestID: reqID, text: text, inputMode: inputMode
+                )
+                activeRouteKind = RelayHTTPClient.currentPreferredRoute(for: host.id) ?? activeRouteKind
+                applySnapshot(updated)
+            } catch let relayErr as RelayError where reusedExistingSession
+                && RelayRouteResolver.shouldAutoRecreateSession(httpStatus: relayErr.statusCode, acceptanceUnknown: relayErr.acceptanceUnknown) {
+                // Stale cached session after Mac restart (HTTP 404): transparently rebuild once and resend.
+                statusMessage = "原会话已失效，正在自动重建会话…"
+                binding = store.resetSession(hostID: host.id, roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID)
+                let recreated = try await RelayHTTPClient.createSession(
+                    host: host, token: token, conversationID: binding.conversationID,
+                    roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID
+                )
+                binding.sessionID = recreated.id
+                store.saveSessionBinding(binding, hostID: host.id, roleID: roleID, backend: activeBackend, workspaceID: activeWorkspaceID)
+                attachSessionStream(host: host, token: token, sessionID: binding.sessionID)
+                let retryReqID = "ios-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
+                let updated = try await RelayHTTPClient.sendTurn(
+                    host: host, token: token, sessionID: binding.sessionID,
+                    requestID: retryReqID, text: text, inputMode: inputMode
+                )
+                activeRouteKind = RelayHTTPClient.currentPreferredRoute(for: host.id) ?? activeRouteKind
+                applySnapshot(updated)
+            }
         } catch let relayErr as RelayError {
             if relayErr.acceptanceUnknown {
                 statusMessage = "网络中断，任务是否提交未知（未自动重发），正在同步状态…"
@@ -1113,6 +1542,49 @@ final class RemoteRelayCoordinator: ObservableObject {
             }
         } catch {
             statusMessage = "派发异常：\(error.localizedDescription)"
+        }
+    }
+
+    /// Deep-link entry from Dynamic Island / Lock Screen approval badge: attaches to whichever
+    /// remote session (including Mac-initiated sessions) currently holds a pending approval.
+    func focusPendingApprovalFromLiveSummary() async {
+        guard let host = activeHost else { return }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        if handshake == nil {
+            await refreshHandshake()
+        }
+        var targetSessionID = liveSummary?.focus?.sessionId ?? ""
+        if let fresh = try? await RelayHTTPClient.liveSummary(host: host, token: token) {
+            liveSummary = fresh
+            if let focusID = fresh.focus?.sessionId, !focusID.isEmpty {
+                targetSessionID = focusID
+            }
+        }
+        guard !targetSessionID.isEmpty else { return }
+        await attachSessionByID(targetSessionID)
+    }
+
+    func attachSessionByID(_ sessionID: String) async {
+        guard let host = activeHost, !sessionID.isEmpty else { return }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        do {
+            let snap = try await RelayHTTPClient.getSession(host: host, token: token, sessionID: sessionID)
+            activeRouteKind = RelayHTTPClient.currentPreferredRoute(for: host.id) ?? activeRouteKind
+            if !snap.roleId.isEmpty && FeiyuRole.find(snap.roleId) != nil {
+                roleID = snap.roleId
+            }
+            if !snap.backend.isEmpty {
+                activeBackend = snap.backend
+            }
+            if !snap.workspaceId.isEmpty {
+                activeWorkspaceID = snap.workspaceId
+            }
+            applySnapshot(snap)
+            attachSessionStream(host: host, token: token, sessionID: sessionID)
+        } catch {
+            statusMessage = "无法拉取远端会话：\(error.localizedDescription)"
         }
     }
 
@@ -1137,6 +1609,174 @@ final class RemoteRelayCoordinator: ObservableObject {
             applySnapshot(updated)
         } catch {
             statusMessage = "审批提交失败：\(error.localizedDescription)"
+        }
+    }
+
+    func respondApprovalAnswers(pendingID: String, answers: [String: String]) async {
+        guard let host = activeHost, let sid = snapshot?.id, !sid.isEmpty else { return }
+        let token = store.token(for: host.id)
+        statusMessage = "正在提交补充回答…"
+        do {
+            let updated = try await RelayHTTPClient.respondAnswers(host: host, token: token, sessionID: sid, pendingID: pendingID, answers: answers)
+            applySnapshot(updated)
+        } catch {
+            statusMessage = "回答提交失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Native Mac App / AXUIElement / Computer-Use Remote Control
+
+    func refreshMacStatus() async {
+        guard let host = activeHost else { return }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        guard let data = try? await RelayHTTPClient.macStatus(host: host, token: token),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        macControlPaused = (obj["stopped"] as? Bool) ?? false
+        if let rawPending = obj["pendingApprovals"],
+           let pendingData = try? JSONSerialization.data(withJSONObject: rawPending),
+           let decoded = try? JSONDecoder().decode([MacControlPendingApproval].self, from: pendingData) {
+            macPendingApprovals = decoded
+        }
+    }
+
+    func captureMacScreenshot() async {
+        guard let host = activeHost else {
+            statusMessage = "请先绑定远程电脑"
+            return
+        }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        statusMessage = "正在截取 Mac 屏幕…"
+        do {
+            let shot = try await RelayHTTPClient.macScreenshot(host: host, token: token)
+            if let imgData = Data(base64Encoded: shot.imageBase64), !imgData.isEmpty {
+                latestMacScreenshotData = imgData
+                statusMessage = "已获取 Mac 屏幕截图（\(shot.width)×\(shot.height)）"
+            } else {
+                statusMessage = "截图数据为空"
+            }
+        } catch {
+            statusMessage = "截图失败：\(error.localizedDescription)"
+        }
+    }
+
+    func respondMacApproval(approvalID: String, decision: String) async {
+        guard let host = activeHost else { return }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        statusMessage = decision == "accept" ? "已批准 Mac 操控，正在执行…" : "已拒绝该 Mac 操控"
+        do {
+            let data = try await RelayHTTPClient.macRespondApproval(host: host, token: token, approvalID: approvalID, decision: decision)
+            macPendingApprovals.removeAll { $0.id == approvalID }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let res = obj["result"] as? [String: Any],
+               let afterB64 = res["afterScreenshotBase64"] as? String,
+               let imgData = Data(base64Encoded: afterB64) {
+                latestMacScreenshotData = imgData
+            }
+            statusMessage = decision == "accept" ? "Mac 操控已执行" : "已拒绝 Mac 操控"
+        } catch {
+            statusMessage = "Mac 审批提交失败：\(error.localizedDescription)"
+        }
+    }
+
+    func emergencyStopMac() async {
+        guard let host = activeHost else { return }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        do {
+            _ = try await RelayHTTPClient.macStop(host: host, token: token)
+            macControlPaused = true
+            macPendingApprovals.removeAll()
+            statusMessage = "已触发 Mac 急停，所有待审批操控已取消"
+        } catch {
+            statusMessage = "急停请求失败：\(error.localizedDescription)"
+        }
+    }
+
+    func resumeMacControl() async {
+        guard let host = activeHost else { return }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else { return }
+        do {
+            _ = try await RelayHTTPClient.macResume(host: host, token: token)
+            macControlPaused = false
+            statusMessage = "已恢复 Mac 远程控制"
+        } catch {
+            statusMessage = "恢复失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// Invoked by `DoubaoRealtimeEngine` when the realtime voice model calls a Mac tool.
+    func executeVoiceMacTool(name: String, arguments: [String: Any]) async -> String {
+        guard let host = activeHost else {
+            return "尚未绑定 Mac 电脑，请先在「远程控制台」配对你的 Mac。"
+        }
+        let token = store.token(for: host.id)
+        guard !token.isEmpty else {
+            return "缺少 Mac 配对 Token，请重新配对。"
+        }
+        if name == "mac_agent_task" || name == "dispatch_coding_agent" {
+            let prompt = (arguments["prompt"] as? String) ?? (arguments["text"] as? String) ?? ""
+            guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return "未提供要派发给 Mac 编程助手的任务内容。"
+            }
+            await sendTask(prompt, inputMode: "voice")
+            return "已把任务派发给 Mac 上的 \(FeiyuRole.backendDisplayName(activeBackend))：\(prompt.prefix(60))"
+        }
+        if name == "take_screenshot"
+            || (name == "mac_control" && (arguments["tool"] as? String) == "computer_use" && (arguments["action"] as? String) == "screenshot") {
+            do {
+                let shot = try await RelayHTTPClient.macScreenshot(host: host, token: token)
+                if let imgData = Data(base64Encoded: shot.imageBase64) {
+                    latestMacScreenshotData = imgData
+                }
+                return "已成功截取 Mac 当前屏幕（\(shot.width)×\(shot.height)），并同步到手机界面。"
+            } catch {
+                return "截取 Mac 屏幕失败：\(error.localizedDescription)"
+            }
+        }
+        let toolName: String
+        let actionName: String
+        if name == "mac_control" {
+            toolName = (arguments["tool"] as? String) ?? "mac_apps"
+            actionName = (arguments["action"] as? String) ?? "status"
+        } else if name == "mac_apps" || name == "mac_ui" || name == "computer_use" {
+            toolName = name
+            actionName = (arguments["action"] as? String) ?? "status"
+        } else {
+            toolName = "mac_apps"
+            actionName = name
+        }
+        do {
+            let data = try await RelayHTTPClient.macAction(host: host, token: token, tool: toolName, action: actionName, params: arguments)
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return "Mac 已响应操作 \(toolName).\(actionName)。"
+            }
+            let status = (obj["status"] as? String) ?? ""
+            if status == "pending_approval" || status == "approval_required" {
+                if let rawApr = obj["approval"],
+                   let aprData = try? JSONSerialization.data(withJSONObject: rawApr),
+                   let decoded = try? JSONDecoder().decode(MacControlPendingApproval.self, from: aprData) {
+                    if !macPendingApprovals.contains(where: { $0.id == decoded.id }) {
+                        macPendingApprovals.insert(decoded, at: 0)
+                    }
+                    return "该操作属于高敏操控（\(decoded.title)），已把确认卡片与实时缩略图推送到你的手机界面，请点击允许后再执行。"
+                }
+                return "该操作需要你在手机端手动确认，已等待审批。"
+            }
+            if let apps = obj["apps"] as? [[String: Any]] {
+                let names = apps.compactMap { $0["name"] as? String }.prefix(12).joined(separator: "、")
+                return "Mac 当前正在运行的应用包括：\(names.isEmpty ? "无" : names)。"
+            }
+            if let err = obj["error"] as? String, !err.isEmpty {
+                return "Mac 操作失败：\(err)"
+            }
+            let compact = String(data: data, encoding: .utf8) ?? ""
+            return "Mac 操作 \(toolName).\(actionName) 已完成。\(compact.prefix(240))"
+        } catch {
+            return "调用 Mac 操控失败：\(error.localizedDescription)"
         }
     }
 
@@ -1248,6 +1888,9 @@ final class RemoteRelayCoordinator: ObservableObject {
                     let proj = RemoteActivityProjection.from(summary: summary, voiceListening: self.voiceListening)
                     Task { await self.pushLiveActivity(proj) }
                 },
+                onRouteChanged: { route in
+                    self?.activeRouteKind = route
+                },
                 onUnsupported: {
                     self?.liveActivityNote = "电脑端中继暂不支持 /v1/live-summary，已自动降级为本机会话同步。"
                     self?.syncCurrentProjection()
@@ -1295,7 +1938,17 @@ final class RemoteRelayCoordinator: ObservableObject {
         if liveActivityActive && !RemoteActivityProjection.shouldUpdate(previous: lastProjection, next: projection) {
             return
         }
-        let outcome = await RemoteLiveActivityBridge.push(projection)
+        let hostSnapshot = activeHost
+        let tokenSnapshot = hostSnapshot.map { store.token(for: $0.id) } ?? ""
+        let outcome = await RemoteLiveActivityBridge.push(projection) { activityID, hexToken in
+            guard let hostSnapshot, !tokenSnapshot.isEmpty else { return }
+            await RelayHTTPClient.registerApnsPushToken(
+                host: hostSnapshot,
+                token: tokenSnapshot,
+                activityID: activityID,
+                pushTokenHex: hexToken
+            )
+        }
         liveActivityActive = outcome.active
         if outcome.active {
             lastProjection = projection
@@ -1353,6 +2006,10 @@ final class RemoteRelayCoordinator: ObservableObject {
 
     private func attachSessionStream(host: RelayHostProfile, token: String, sessionID: String) {
         stopSessionStream()
+        let boundHostID = host.id
+        let boundRole = roleID
+        let boundBackend = activeBackend
+        let boundWorkspace = activeWorkspaceID
         sessionStreamTask = Task { [weak self] in
             await RelayHTTPClient.streamSessionEvents(
                 host: host,
@@ -1360,6 +2017,19 @@ final class RemoteRelayCoordinator: ObservableObject {
                 sessionID: sessionID,
                 onSnapshot: { snap in
                     self?.applySnapshot(snap)
+                },
+                onRouteChanged: { route in
+                    self?.activeRouteKind = route
+                },
+                onSessionMissing: {
+                    guard let self else { return }
+                    let current = self.store.sessionBinding(hostID: boundHostID, roleID: boundRole, backend: boundBackend, workspaceID: boundWorkspace)
+                    if current.sessionID == sessionID {
+                        _ = self.store.resetSession(hostID: boundHostID, roleID: boundRole, backend: boundBackend, workspaceID: boundWorkspace)
+                    }
+                    if self.snapshot?.id == sessionID {
+                        self.snapshot = nil
+                    }
                 },
                 onError: { err in
                     self?.statusMessage = err

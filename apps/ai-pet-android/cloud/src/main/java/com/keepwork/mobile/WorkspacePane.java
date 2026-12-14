@@ -33,7 +33,8 @@ final class WorkspacePane extends LinearLayout {
     private int nextId;
 
     WorkspacePane(Activity owner, Runnable showChat, WorkingPet pet,
-                  Runnable toggleOverlay, Runnable remoteSettings, Runnable settings, Runnable interaction) {
+                  Runnable toggleOverlay, Runnable remoteSettings, Runnable settings,
+                  Runnable openRealtimeVoice, Runnable interaction) {
         super(owner);
         activity = owner; this.pet=pet;
         root = new File(owner.getFilesDir(), "workspace");
@@ -68,6 +69,9 @@ final class WorkspacePane extends LinearLayout {
         Button preferences = PhoneUi.button(owner, "设置", WHITE, GREEN, false);
         preferences.setOnClickListener(v -> settings.run());
         heading.addView(preferences, btnGap);
+        Button realtimeVoiceBtn = PhoneUi.button(owner, "开启豆包实时语音（后台/锁屏持续监听）", 0xFF0E7490, WHITE, false);
+        realtimeVoiceBtn.setOnClickListener(v -> openRealtimeVoice.run());
+        sheet.addView(realtimeVoiceBtn, spaced(10));
         LinearLayout bar = new LinearLayout(owner);
         sheet.addView(bar, spaced(10));
         files = button(bar, "打开", this::list);
