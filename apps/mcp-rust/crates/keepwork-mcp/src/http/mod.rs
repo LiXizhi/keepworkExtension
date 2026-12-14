@@ -312,9 +312,13 @@ pub async fn cors_layer(req: Request, next: Next) -> Response {
         let headers = response.headers_mut();
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            (if wifi { "X-Bumi-Reading, Content-Type, Authorization" } else { "X-Bumi-Device, X-Bumi-Reading, Authorization" })
-                .parse()
-                .unwrap(),
+            (if wifi {
+                "X-Bumi-Reading, Content-Type, Authorization"
+            } else {
+                "X-Bumi-Device, X-Bumi-Reading, Authorization"
+            })
+            .parse()
+            .unwrap(),
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,

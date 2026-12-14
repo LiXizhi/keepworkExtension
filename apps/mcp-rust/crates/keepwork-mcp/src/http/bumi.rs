@@ -138,7 +138,7 @@ async fn forward_configured(
     let payload = request.to_string();
     let result = match exchange(port, host_key, &payload, Duration::from_secs(45)).await {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     // Only the public result fields cross the desktop boundary.
     let output = if vision && result["text"].is_string() {
@@ -171,7 +171,7 @@ pub(super) async fn exchange(
     host_key: &str,
     payload: &str,
     deadline: Duration,
-) -> Result<Value, Response> {
+) -> Result<Value, Box<Response>> {
     let mut socket = match tokio::time::timeout(
         Duration::from_secs(2),
         TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
@@ -180,10 +180,10 @@ pub(super) async fn exchange(
     {
         Ok(Ok(socket)) => socket,
         _ => {
-            return Err(error(
+            return Err(Box::new(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Bumi desktop bridge unavailable",
-            ))
+            )))
         }
     };
     let _ = socket.set_nodelay(true);
@@ -221,14 +221,14 @@ pub(super) async fn exchange(
     .await;
     match response {
         Ok(Some(result)) => Ok(result),
-        Ok(None) => Err(error(
+        Ok(None) => Err(Box::new(error(
             StatusCode::BAD_GATEWAY,
             "No Bumi reply. Query the original task ID before retrying a command.",
-        )),
-        Err(_) => Err(error(
+        ))),
+        Err(_) => Err(Box::new(error(
             StatusCode::GATEWAY_TIMEOUT,
             "Bumi timed out. Query the original task ID before retrying a command.",
-        )),
+        ))),
     }
 }
 

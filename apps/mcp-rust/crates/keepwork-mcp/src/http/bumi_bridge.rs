@@ -225,7 +225,11 @@ pub(super) async fn wifi(state: &AppState, req: Request) -> Response {
     }
     let vision = match single(headers, "x-bumi-reading") {
         Some("health") => return "bumi-mcp-npl-wifi-bridge/1".into_response(),
-        Some(kind @ ("wifi" | "vision")) if single(headers, "content-type") == Some("application/json") => kind == "vision",
+        Some(kind @ ("wifi" | "vision"))
+            if single(headers, "content-type") == Some("application/json") =>
+        {
+            kind == "vision"
+        }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     let origin = json!(single(headers, "origin"));
@@ -238,9 +242,16 @@ pub(super) async fn wifi(state: &AppState, req: Request) -> Response {
     };
     let op = data.get("op").and_then(|v| v.as_str());
     if vision {
-        if op != Some("vision") || data.len() != 3
-            || !data.get("session").and_then(|v| v.as_str()).is_some_and(|s| s.len() == 36)
-            || !data.get("prompt").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 2000)
+        if op != Some("vision")
+            || data.len() != 3
+            || !data
+                .get("session")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.len() == 36)
+            || !data
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 2000)
         {
             return StatusCode::BAD_REQUEST.into_response();
         }
@@ -274,10 +285,13 @@ pub(super) async fn wifi(state: &AppState, req: Request) -> Response {
                 reply["text"] = json!(result["text"].as_str());
             }
             let mut response = json_response(StatusCode::OK, &reply);
-            response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
             response
         }
         Ok(result) => json_response(StatusCode::OK, &result),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }

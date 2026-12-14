@@ -328,9 +328,21 @@ async fn wifi_accepts_local_and_hosted_classrooms_and_honours_auth() {
     }
     if SUPPORTED {
         for (origin, body, expected) in [
-            ("https://keepwork.com.invalid", r#"{"op":"remote"}"#, StatusCode::FORBIDDEN),
-            (local, r#"{"op":"remote","hex":"55aa"}"#, StatusCode::BAD_REQUEST),
-            (local, r#"{"op":"remote","session":42}"#, StatusCode::BAD_REQUEST),
+            (
+                "https://keepwork.com.invalid",
+                r#"{"op":"remote"}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                local,
+                r#"{"op":"remote","hex":"55aa"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                local,
+                r#"{"op":"remote","session":42}"#,
+                StatusCode::BAD_REQUEST,
+            ),
         ] {
             let req = request("POST", route)
                 .header(header::ORIGIN, origin)
@@ -339,15 +351,43 @@ async fn wifi_accepts_local_and_hosted_classrooms_and_honours_auth() {
             assert_eq!(send(&app, req, body).await.0, expected);
         }
         let session = "12345678-1234-1234-1234-123456789012";
-        let question = |prompt: &str| serde_json::json!({"op":"vision","session":session,"prompt":prompt}).to_string();
+        let question = |prompt: &str| {
+            serde_json::json!({"op":"vision","session":session,"prompt":prompt}).to_string()
+        };
         for (origin, kind, body, expected) in [
-            ("http://emscripten.keepwork.com", "vision", question("图中有什么"), StatusCode::FORBIDDEN),
+            (
+                "http://emscripten.keepwork.com",
+                "vision",
+                question("图中有什么"),
+                StatusCode::FORBIDDEN,
+            ),
             (local, "vision", question("   "), StatusCode::BAD_REQUEST),
-            (local, "vision", question(&"字".repeat(2001)), StatusCode::BAD_REQUEST),
-            (local, "vision", r#"{"op":"vision","prompt":"test"}"#.into(), StatusCode::BAD_REQUEST),
-            (local, "vision", r#"{"op":"connect"}"#.into(), StatusCode::BAD_REQUEST),
+            (
+                local,
+                "vision",
+                question(&"字".repeat(2001)),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                local,
+                "vision",
+                r#"{"op":"vision","prompt":"test"}"#.into(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                local,
+                "vision",
+                r#"{"op":"connect"}"#.into(),
+                StatusCode::BAD_REQUEST,
+            ),
             (local, "wifi", question("test"), StatusCode::BAD_REQUEST),
-            (local, "vision", serde_json::json!({"op":"vision","session":session,"prompt":"test","url":"x"}).to_string(), StatusCode::BAD_REQUEST),
+            (
+                local,
+                "vision",
+                serde_json::json!({"op":"vision","session":session,"prompt":"test","url":"x"})
+                    .to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
         ] {
             let req = request("POST", route)
                 .header(header::ORIGIN, origin)
@@ -389,14 +429,26 @@ async fn remote_and_vision_share_wifi_origins_without_contacting_a_desktop() {
         "https://emscripten.keepwork.com",
         "https://a.b.keepwork.com",
     ] {
-        for (kind, body) in [("wifi", r#"{"op":"remote"}"#), ("vision", question.as_str())] {
-            let req = || request("POST", "/npl/webparacraft/local-api/bumi-wifi")
-                .header(header::ORIGIN, origin)
-                .header("X-Bumi-Reading", kind)
-                .header(header::CONTENT_TYPE, "application/json");
-            let expected = if SUPPORTED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::NOT_IMPLEMENTED };
+        for (kind, body) in [
+            ("wifi", r#"{"op":"remote"}"#),
+            ("vision", question.as_str()),
+        ] {
+            let req = || {
+                request("POST", "/npl/webparacraft/local-api/bumi-wifi")
+                    .header(header::ORIGIN, origin)
+                    .header("X-Bumi-Reading", kind)
+                    .header(header::CONTENT_TYPE, "application/json")
+            };
+            let expected = if SUPPORTED {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::NOT_IMPLEMENTED
+            };
             assert_eq!(send(&app, req(), body).await.0, expected);
-            assert_eq!(send(&secured, req(), body).await.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                send(&secured, req(), body).await.0,
+                StatusCode::UNAUTHORIZED
+            );
         }
     }
 }
