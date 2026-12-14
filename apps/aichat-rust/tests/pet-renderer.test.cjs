@@ -2290,7 +2290,7 @@ test("the pet keeps the entire composer hidden during each phone phase, regardle
       assert.equal(pet.element("panel").hidden, true, source + ": " + state);
       assert.equal(pet.element("bubble").hidden, true);
       assert.equal(pet.element("dialogue-caption").hidden, true);
-      const labels = { starting: "正在连接…", listening: "聆听中", thinking: "正在思考", speaking: "正在说话",
+      const labels = { starting: "正在连接…", listening: "聆听中", thinking: "正在思考", speaking: "讲话中",
         paused: "暂停中", discussing: "学生讨论中…", stopping: "正在结束…" };
       assert.equal(phase.hidden, false, source + ": " + state);
       assert.equal(phase.textContent, labels[state]);
@@ -2318,7 +2318,7 @@ test("the pet keeps the entire composer hidden during each phone phase, regardle
   assert.match(html, /<button\b[^>]*\bid="dialogue-icon"/);
 });
 
-test("both speakers' captions appear by the pet, and a committed utterance clears without touching the draft", async () => {
+test("both speakers' transcripts stay hidden while call status remains visible without touching the draft", async () => {
   const pet = await renderer(petTurn({ expanded: true, draft: "写到一半的草稿" }));
   const bubble = pet.element("dialogue-caption");
   const phase = pet.element("dialogue-status");
@@ -2334,10 +2334,11 @@ test("both speakers' captions appear by the pet, and a committed utterance clear
   for (const text of ["屏幕", "屏幕上的 <公式> 是什么意思？"]) {
     update("listening", { role: "user", text });
     assert.equal(pet.element("panel").hidden, true);
-    assert.equal(bubble.hidden, false);
-    assert.equal(phase.hidden, true, "only the caption occupies the line");
-    assert.equal(bubble.textContent, text);
-    assert.equal(bubble.classList.contains("voice-input-preview"), true);
+    assert.equal(bubble.hidden, true);
+    assert.equal(phase.hidden, false);
+    assert.equal(phase.textContent, "聆听中");
+    assert.equal(bubble.textContent, "");
+    assert.equal(bubble.classList.contains("voice-input-preview"), false);
     assert.equal(draft.value, "写到一半的草稿");
   }
   update("listening", undefined);
@@ -2346,10 +2347,11 @@ test("both speakers' captions appear by the pet, and a committed utterance clear
   assert.equal(phase.textContent, "聆听中");
   assert.equal(bubble.textContent, "");
   update("speaking", { role: "assistant", text: "我来讲解这个公式。" });
-  assert.equal(bubble.hidden, false);
-  assert.match(bubble.textContent, /我来讲解这个公式。/);
+  assert.equal(bubble.hidden, true);
+  assert.equal(bubble.textContent, "");
+  assert.equal(phase.textContent, "讲话中");
   assert.equal(bubble.classList.contains("voice-input-preview"), false);
-  assert.equal(phase.hidden, true);
+  assert.equal(phase.hidden, false);
   update("paused", { role: "assistant", text: "我来讲解这个公式。" });
   assert.equal(bubble.hidden, true);
   assert.equal(phase.hidden, false);
@@ -2383,10 +2385,10 @@ test("repeated live pause snapshots announce the pause only once", async () => {
   }
   assert.deepEqual(speech.utterances.map(u => u.text), ["暂停中"]);
   pet.publish({ remoteDialogue: { id: remoteDialogueId, state: "speaking" } });
-  assert.equal(pet.element("dialogue-status").textContent, "正在说话");
+  assert.equal(pet.element("dialogue-status").textContent, "讲话中");
 });
 
-test("a manually started phone call displays top-level user and assistant captions without the panel", async () => {
+test("a manually started phone call shows only status for user and assistant transcripts", async () => {
   const pet = await renderer(petTurn({ expanded: true }));
   const bubble = pet.element("dialogue-caption");
   for (const role of ["user", "assistant"]) {
@@ -2394,9 +2396,11 @@ test("a manually started phone call displays top-level user and assistant captio
     pet.publish({ voice: { active: true }, phoneState: role === "user" ? "listening" : "speaking",
       phoneCaption: { role, text } });
     assert.equal(pet.element("panel").hidden, true);
-    assert.equal(bubble.hidden, false);
-    assert.ok(bubble.textContent.includes(text));
-    assert.equal(bubble.classList.contains("voice-input-preview"), role === "user");
+    assert.equal(bubble.hidden, true);
+    assert.equal(bubble.textContent, "");
+    assert.equal(pet.element("dialogue-status").hidden, false);
+    assert.equal(pet.element("dialogue-status").textContent, role === "user" ? "聆听中" : "讲话中");
+    assert.equal(bubble.classList.contains("voice-input-preview"), false);
   }
   pet.publish({ phoneState: "", voice: { active: false }, phoneCaption: null });
   assert.equal(pet.element("panel").hidden, false);
@@ -2448,7 +2452,7 @@ test("thinking remains the fallback while a current tool call has its own pet st
   for (const phaseName of ["speaking", "listening", "stopping"]) {
     pet.publish({ phoneState: phaseName });
     assert.notEqual(phase.textContent, "正在工具调用，请稍后");
-    if (phaseName === "speaking") assert.equal(phase.textContent, "正在说话");
+    if (phaseName === "speaking") assert.equal(phase.textContent, "讲话中");
   }
   for (const activity of [null, "unknown"]) {
     pet.publish({ phoneState: "thinking", phoneActivity: activity });
@@ -2474,7 +2478,9 @@ test("subtitle updates leave the live region untouched until the call phase chan
   });
   for (const text of ["你好", "你好，帮我看看"]) {
     pet.publish({ phoneCaption: { role: "user", text } });
-    assert.equal(pet.element("dialogue-caption").textContent, text);
+    assert.equal(pet.element("dialogue-caption").textContent, "");
+    assert.equal(pet.element("dialogue-caption").hidden, true);
+    assert.equal(phase.hidden, false);
   }
   assert.deepEqual(writes, []);
   pet.publish({ phoneState: "thinking", phoneCaption: null });
@@ -2495,15 +2501,15 @@ test("new pet snapshots and remote focus events cannot reopen the call's compose
     pet.publish({ expanded });
     assert.equal(remoteVoiceFocus(pet, ++press), false);
     assert.equal(panel.hidden, true);
-    assert.equal(bubble.hidden, false);
-    assert.equal(bubble.textContent, text);
+    assert.equal(bubble.hidden, true);
+    assert.equal(bubble.textContent, "");
   }
   for (const prompt of [{ permission: { id: "permission-1", client: "QA" } }, { exitPrompt: { id: "exit-1", personas: [] } }]) {
     pet.publish(prompt);
     assert.equal(bubble.hidden, true);
     assert.equal(panel.hidden, true);
     pet.publish({ permission: null, exitPrompt: null });
-    assert.equal(bubble.hidden, false);
+    assert.equal(bubble.hidden, true);
   }
   pet.publish({ context: "session:next", expanded: false, draft: "新对话草稿",
     remoteDialogue: { id: "new-call", state: "starting" } });
@@ -2549,7 +2555,7 @@ test("the on-pet hang-up button ends its current call and safely opens older per
   }
 });
 
-test("an old hang-up acknowledgment cannot remove the next call's captions or button", async () => {
+test("an old hang-up acknowledgment cannot remove the next call's status or button", async () => {
   const first = { id: remoteDialogueId, state: "speaking" };
   const pet = await renderer(petTurn({ remoteDialogue: first }));
   const button = pet.element("dialogue-icon");
@@ -2566,7 +2572,10 @@ test("an old hang-up acknowledgment cannot remove the next call's captions or bu
   assert.equal(button.hidden, false);
   assert.equal(button.disabled, false);
   assert.equal(pet.element("panel").hidden, true);
-  assert.equal(pet.element("dialogue-caption").textContent, next.caption.text);
+  assert.equal(pet.element("dialogue-caption").textContent, "");
+  assert.equal(pet.element("dialogue-caption").hidden, true);
+  assert.equal(pet.element("dialogue-status").hidden, false);
+  assert.equal(pet.element("dialogue-status").textContent, "聆听中");
   assert.equal(pet.calls.length, 1);
 });
 

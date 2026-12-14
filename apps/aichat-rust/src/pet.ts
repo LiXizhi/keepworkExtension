@@ -239,7 +239,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     ["muted", "已静音"],
     ["thinking", "正在思考"],
     ["tool", "正在工具调用，请稍后"],
-    ["speaking", "正在说话"],
+    ["speaking", "讲话中"],
     ["discussing", "学生讨论中…"],
     ["paused", "暂停中"],
     ["stopping", "正在结束…"],
@@ -284,16 +284,11 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     status.hidden = !label;
     if (status.textContent !== label) status.textContent = label;
 
-    const caption = state.remoteDialogue ? state.remoteDialogue.caption : state.phoneCaption;
     const dialogueCaption = $("dialogue-caption");
-    const text = showCall && caption?.text ? (caption.role === "user" ? caption.text : `AI：${caption.text}`) : "";
-    dialogueCaption.classList.toggle("voice-input-preview", !!text && caption?.role === "user");
-    dialogueCaption.hidden = !text || statusPhase !== (caption?.role === "user" ? "listening" : "speaking");
-    if (!dialogueCaption.hidden) status.hidden = true;
-    if (dialogueCaption.textContent !== text) {
-      dialogueCaption.textContent = text;
-      dialogueCaption.scrollLeft = dialogueCaption.scrollWidth;
-    }
+    // Keep calls compact: transcripts belong in AIChat, only the phase appears by the pet.
+    dialogueCaption.hidden = true;
+    dialogueCaption.textContent = "";
+    dialogueCaption.classList.remove("voice-input-preview");
     const errorButton = $("phone-error");
     const collapsedError = !expanded && !phoneState && !thinking && !textVisible && state.phoneError;
     errorButton.hidden = !collapsedError;
