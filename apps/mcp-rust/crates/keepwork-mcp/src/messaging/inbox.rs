@@ -9,6 +9,54 @@ pub(crate) enum IncomingDecision {
     SaveQueue,
 }
 
+pub(super) fn resolve_fallback_model(protocol: &str, default_model: &str) -> Option<String> {
+    if let Ok(explicit) =
+        std::env::var("BAIFAN_FALLBACK_MODEL").or_else(|_| std::env::var("KEEPWORK_FALLBACK_MODEL"))
+    {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() && trimmed != default_model {
+            return Some(trimmed.to_string());
+        }
+    }
+    if protocol.eq_ignore_ascii_case("keepwork") && default_model == "keepwork-pro" {
+        return Some("keepwork-flash".to_string());
+    }
+    None
+}
+
+pub(super) async fn generate_reply<F>(
+    channel: &str,
+    model: Option<&str>,
+    default_model: &str,
+    fallback_model: Option<&str>,
+    cancelled: impl Fn() -> bool,
+    mut generate: impl FnMut(String, crate::personas::AnswerFormat) -> F,
+) -> Result<String, String>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    use crate::personas::{AnswerFormat, MODEL_AT_CAPACITY, MODEL_TOOL_MARKUP};
+    let format = if channel == "dingtalk" {
+        AnswerFormat::Json
+    } else {
+        AnswerFormat::Stream
+    };
+    let answer = generate(model.unwrap_or(default_model).into(), format).await;
+    if channel == "dingtalk"
+        && model.is_none()
+        && answer
+            .as_ref()
+            .err()
+            .is_some_and(|error| matches!(error.as_str(), MODEL_AT_CAPACITY | MODEL_TOOL_MARKUP))
+        && !cancelled()
+    {
+        if let Some(fallback) = fallback_model.filter(|fb| !fb.is_empty() && *fb != default_model) {
+            return generate(fallback.into(), format).await;
+        }
+    }
+    answer
+}
+
 pub(crate) fn trim_inbox(box_: &mut InboxStore) {
     if box_.messages.len() > 1000 {
         let drop_from = box_.messages.len() - 1000;
@@ -562,8 +610,8 @@ impl MessagingService {
         let default_model = crate::brand::default_model();
         let (owner_hash, model) = match (&agent_owner, persona.as_ref()) {
             (Some(owner), Some(profile)) => (Some(owner.clone()), profile.model.clone()),
-            (Some(owner), None) => (Some(owner.clone()), default_model.to_string()),
-            _ => (None, default_model.to_string()),
+            (Some(owner), None) => (Some(owner.clone()), None),
+            _ => (None, None),
         };
         let Some(owner_hash) = owner_hash else {
             self.fail_job(
@@ -585,6 +633,11 @@ impl MessagingService {
             self.save_all(binding_id);
             return;
         };
+        let protocol = client
+            .model_protocol
+            .as_deref()
+            .unwrap_or_else(|| crate::brand::model_protocol());
+        let fallback_model = resolve_fallback_model(protocol, default_model);
         let history_key = sha256_hex(&[
             serde_json::to_string(&config)
                 .unwrap_or_default()
@@ -617,12 +670,29 @@ impl MessagingService {
         } else {
             conversation_context(&snapshot, &self_id)
         };
-        let answer = crate::personas::keepwork_answer(
-            client.clone(),
-            system,
-            turn_history.clone(),
-            question.clone(),
-            model,
+        let answer = generate_reply(
+            &channel,
+            model.as_deref(),
+            default_model,
+            fallback_model.as_deref(),
+            || {
+                let inner = self.lock();
+                inner.closed
+                    || inner
+                        .inbox
+                        .get(binding_id)
+                        .is_some_and(|box_| box_.paused.contains(&conversation))
+            },
+            |selected_model, format| {
+                crate::personas::keepwork_answer(
+                    client.clone(),
+                    system.clone(),
+                    turn_history.clone(),
+                    question.clone(),
+                    selected_model,
+                    format,
+                )
+            },
         )
         .await;
         let answer = match answer {
@@ -1603,4 +1673,111 @@ pub(crate) fn inbox_unread(box_: Option<&InboxStore>, conversation: &str, row: &
 
 pub(crate) fn to_config_value(config: &MessageConfig) -> Value {
     json!({ "keywords": config.keywords, "groups": config.groups, "knowledge": config.knowledge })
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+    use crate::personas::{AnswerFormat, MODEL_AT_CAPACITY, MODEL_TOOL_MARKUP};
+
+    #[tokio::test]
+    async fn dingtalk_uses_json_and_retries_default_model_with_fallback_on_capacity_or_markup() {
+        for err in [MODEL_AT_CAPACITY, MODEL_TOOL_MARKUP] {
+            let mut calls = Vec::new();
+            let result = generate_reply(
+                "dingtalk",
+                None,
+                "keepwork-pro",
+                Some("keepwork-flash"),
+                || false,
+                |model, format| {
+                    calls.push((model.clone(), format));
+                    let first_err = err.to_string();
+                    async move {
+                        if model == "keepwork-pro" {
+                            Err(first_err)
+                        } else {
+                            Ok("fallback reply".into())
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, "fallback reply");
+            assert_eq!(
+                calls,
+                vec![
+                    ("keepwork-pro".into(), AnswerFormat::Json),
+                    ("keepwork-flash".into(), AnswerFormat::Json),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_model_or_missing_fallback_or_feishu_never_switches_silently() {
+        // Explicit persona model stays pinned even on capacity error.
+        let mut explicit_calls = Vec::new();
+        let err = generate_reply(
+            "dingtalk",
+            Some("custom-model"),
+            "deepseek/deepseek-chat",
+            Some("fallback-model"),
+            || false,
+            |model, format| {
+                explicit_calls.push((model, format));
+                async { Err(MODEL_AT_CAPACITY.into()) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, MODEL_AT_CAPACITY);
+        assert_eq!(
+            explicit_calls,
+            vec![("custom-model".into(), AnswerFormat::Json)]
+        );
+
+        // Standalone OpenAI without fallback model does not invent a legacy Keepwork model.
+        let mut standalone_calls = Vec::new();
+        let err = generate_reply(
+            "dingtalk",
+            None,
+            "deepseek/deepseek-chat",
+            None,
+            || false,
+            |model, format| {
+                standalone_calls.push((model, format));
+                async { Err(MODEL_TOOL_MARKUP.into()) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, MODEL_TOOL_MARKUP);
+        assert_eq!(
+            standalone_calls,
+            vec![("deepseek/deepseek-chat".into(), AnswerFormat::Json)]
+        );
+
+        // Feishu stays on AnswerFormat::Stream.
+        let mut feishu_calls = Vec::new();
+        let ok = generate_reply(
+            "feishu",
+            None,
+            "deepseek/deepseek-chat",
+            Some("fallback-model"),
+            || false,
+            |model, format| {
+                feishu_calls.push((model, format));
+                async { Ok("ok".into()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, "ok");
+        assert_eq!(
+            feishu_calls,
+            vec![("deepseek/deepseek-chat".into(), AnswerFormat::Stream)]
+        );
+    }
 }

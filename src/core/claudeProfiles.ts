@@ -1,20 +1,30 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { getSharedSecretVault, isSealedSecret, shouldSealSecretsAtRest, type SecretVault } from './secretVault';
 
 type Profile = {
     id: string; name: string; baseUrl: string; authType: 'apiKey' | 'authToken'; secret: string;
     model?: string; sonnetModel?: string; opusModel?: string; haikuModel?: string;
 };
 type State = { version: 1; revision: number; activeProfileId: string | null; profiles: Profile[] };
+export interface ClaudeProfilesOptions {
+    vault?: SecretVault;
+    sealAtRest?: boolean;
+}
 const fields = ['name', 'baseUrl', 'authType', 'secret', 'model', 'sonnetModel', 'opusModel', 'haikuModel'];
 const models = ['model', 'sonnetModel', 'opusModel', 'haikuModel'] as const;
 const modelEnv = ['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL'];
+const profileSecretScope = (id: string) => `claude-profile:${id}`;
 
 /** Local, write-only credentials for harness-owned Claude processes. No native settings are edited. */
 export class ClaudeProfiles {
     private state: State;
-    constructor(private file: string) {
+    private customVault?: SecretVault;
+    private sealAtRest?: boolean;
+    constructor(private file: string, options: ClaudeProfilesOptions = {}) {
+        this.customVault = options.vault;
+        this.sealAtRest = options.sealAtRest;
         try {
             const stat = fs.statSync(file);
             if (stat.size > 512_000) throw new Error();
@@ -23,6 +33,9 @@ export class ClaudeProfiles {
             const profiles = saved.profiles.map((p: any) => {
                 if (!p || typeof p.id !== 'string' || !/^[\w-]{1,160}$/.test(p.id)) throw new Error();
                 const { id, ...input } = p;
+                if (isSealedSecret(input.secret)) {
+                    input.secret = this.getVault().open(profileSecretScope(id), input.secret);
+                }
                 return { id, ...this.validate(input) };
             });
             if (new Set(profiles.map((p: Profile) => p.id)).size !== profiles.length
@@ -32,6 +45,12 @@ export class ClaudeProfiles {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read Claude profiles; repair the local configuration before changing providers');
             this.state = { version: 1, revision: 0, activeProfileId: null, profiles: [] };
         }
+    }
+    private getVault(): SecretVault {
+        return this.customVault || getSharedSecretVault();
+    }
+    private shouldSeal(): boolean {
+        return this.sealAtRest ?? shouldSealSecretsAtRest();
     }
     private validate(input: any, previous?: Profile): Omit<Profile, 'id'> {
         if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !fields.includes(key))) throw new Error('Invalid Claude profile fields');
@@ -60,7 +79,16 @@ export class ClaudeProfiles {
         fs.mkdirSync(path.dirname(this.file), { recursive: true });
         const temporary = this.file + '.' + randomUUID() + '.tmp';
         try {
-            const serialized = JSON.stringify(next);
+            const persisted: State = this.shouldSeal()
+                ? {
+                    ...next,
+                    profiles: next.profiles.map(p => ({
+                        ...p,
+                        secret: this.getVault().seal(profileSecretScope(p.id), p.secret),
+                    })),
+                }
+                : next;
+            const serialized = JSON.stringify(persisted);
             if (Buffer.byteLength(serialized, 'utf8') > 512_000) throw new Error();
             fs.writeFileSync(temporary, serialized, { mode: 0o600, flag: 'wx' });
             fs.renameSync(temporary, this.file);

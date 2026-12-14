@@ -1,14 +1,28 @@
 //! Keepwork model calls: request building, SSE parsing, single-shot answers,
 //! and tool-call turns for persona runs.
 
+use super::naming::*;
 use super::*;
-use super::{naming::*, store::*};
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static MODEL_FIXTURE: fn(&Value) -> Value;
+}
 
 /// Prompt/model pair for messaging auto answers (`personaLookup` equivalent).
 pub(crate) struct ModelReply {
     pub(crate) name: String,
     pub(crate) prompt: String,
-    pub(crate) model: String,
+    pub(crate) model: Option<String>,
+}
+
+pub(crate) const MODEL_AT_CAPACITY: &str = "当前模型服务繁忙，暂时无法生成回复";
+pub(crate) const MODEL_TOOL_MARKUP: &str = "模型未返回可发送的正文";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnswerFormat {
+    Stream,
+    Json,
 }
 
 /// One tool call accumulated from a streamed model turn.
@@ -36,40 +50,29 @@ pub(crate) struct ModelTurn {
     legacy_function_call: bool,
 }
 
-/// Keepwork single-shot answer used by the messaging pump; the run machinery
-/// cancels via `cancel`, the messaging path runs without a cancel channel.
+/// Generate a text-only answer. DingTalk uses the completed JSON response
+/// because it delivers once and has no consumer for incremental output.
 pub(crate) async fn keepwork_answer(
     client: AichatClient,
     system: String,
     history: Vec<(String, String)>,
     text: String,
     model: String,
+    format: AnswerFormat,
 ) -> Result<String, String> {
-    let prepared = ModelRequest {
-        system,
-        history,
-        text,
-        model,
-    };
     let (_cancel_tx, mut cancel) = tokio::sync::watch::channel(false);
-    call_model(client, prepared, &mut cancel).await
-}
-
-pub(crate) async fn call_model(
-    client: AichatClient,
-    prepared: ModelRequest,
-    cancel: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<String, String> {
-    if *cancel.borrow() {
-        return Err("已取消".into());
-    }
-    let mut messages = vec![json!({ "role": "system", "content": prepared.system })];
-    for (role, content) in &prepared.history {
+    let mut messages = vec![json!({ "role": "system", "content": system })];
+    for (role, content) in history {
         messages.push(json!({ "role": role, "content": content }));
     }
-    messages.push(json!({ "role": "user", "content": prepared.text }));
-    let (content_type, body) =
-        post_model(client, prepared.model, messages, None, cancel, None).await?;
+    messages.push(json!({ "role": "user", "content": text }));
+    let protocol = client
+        .model_protocol
+        .clone()
+        .unwrap_or_else(|| crate::brand::model_protocol().to_string());
+    let mut payload = model_payload_with_protocol(model, messages, None, &protocol);
+    payload["stream"] = json!(matches!(format, AnswerFormat::Stream));
+    let (content_type, body) = post_model(client, payload, &mut cancel, None).await?;
     // The messaging pump has no executor loop; tool calls stay rejected there.
     parse_model_output(&content_type, &body)
 }
@@ -87,17 +90,26 @@ pub(crate) async fn call_model_turn(
     if *cancel.borrow() {
         return Err("已取消".into());
     }
-    let (content_type, body) = post_model(client, model, messages, tools, cancel, output).await?;
+    let protocol = client
+        .model_protocol
+        .clone()
+        .unwrap_or_else(|| crate::brand::model_protocol().to_string());
+    let payload = model_payload_with_protocol(model, messages, tools, &protocol);
+    let (content_type, body) = post_model(client, payload, cancel, output).await?;
     parse_model_turn(&content_type, &body)
+}
+
+fn is_capacity_diagnostic(status: u16, diagnostic: &str) -> bool {
+    matches!(status, 429 | 500 | 503)
+        && (diagnostic.contains("free_campaign_global_limit")
+            || diagnostic.contains("overloaded_error"))
 }
 
 /// Posts one chat-completions request and returns `(content_type, body)`.
 /// Cancel aborts the in-flight request.
 async fn post_model(
     client: AichatClient,
-    model: String,
-    messages: Vec<Value>,
-    tools: Option<Vec<Value>>,
+    payload: Value,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
     output: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<(String, String), String> {
@@ -107,7 +119,10 @@ async fn post_model(
         .unwrap_or_else(|| crate::brand::model_protocol().to_string());
     let url = chat_completions_url(&client.base_url, &protocol)?;
     let token = client.token;
-    let payload = model_payload_with_protocol(model, messages, tools, &protocol);
+    #[cfg(test)]
+    if let Ok(body) = MODEL_FIXTURE.try_with(|reply| reply(&payload)) {
+        return Ok(("application/json".into(), body.to_string()));
+    }
     let payload = payload.to_string();
     let request = async move {
         let http = reqwest::Client::builder()
@@ -115,7 +130,7 @@ async fn post_model(
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|error| error.to_string())?;
-        let response = http
+        let mut response = http
             .post(url)
             .header(header::CONTENT_TYPE.as_str(), "application/json")
             .header(header::AUTHORIZATION.as_str(), format!("Bearer {token}"))
@@ -128,6 +143,21 @@ async fn post_model(
             return Err("需要重新登录 AIChat".into());
         }
         if !status.is_success() {
+            if matches!(status.as_u16(), 429 | 500 | 503) {
+                // Upstream gateways can wrap a model-specific capacity error
+                // in HTTP 500/503/429. Account limits and generic failures stay distinct.
+                let mut diagnostic = Vec::new();
+                while diagnostic.len() < 8192 {
+                    let Ok(Some(chunk)) = response.chunk().await else {
+                        break;
+                    };
+                    let size = chunk.len().min(8192 - diagnostic.len());
+                    diagnostic.extend_from_slice(&chunk[..size]);
+                }
+                if is_capacity_diagnostic(status.as_u16(), &String::from_utf8_lossy(&diagnostic)) {
+                    return Err(MODEL_AT_CAPACITY.into());
+                }
+            }
             return Err(format!(
                 "Keepwork model request failed ({}); not retried",
                 status.as_u16()
@@ -313,12 +343,55 @@ fn model_payload_with_protocol(
     payload
 }
 
-/// Legacy text-only parse kept for the messaging pump path: tool calls are an
-/// error, never silently dropped.
+/// Legacy text-only parse kept for the messaging pump path: tool calls,
+/// incomplete JSON envelopes, empty text, and leaked internal tool markup are
+/// rejected rather than silently delivered to external chat rooms.
 pub(crate) fn parse_model_output(content_type: &str, body: &str) -> Result<String, String> {
-    let turn = parse_model_turn(content_type, body)?;
+    let turn = if content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
+        parse_model_turn(content_type, body)?
+    } else {
+        let value: Value = serde_json::from_str(body)
+            .map_err(|_| "Keepwork model returned an invalid response".to_string())?;
+        // Keepwork's completed JSON envelope normally contains just `result`
+        // and `matchDocs`. Honor explicit OpenAI/provider stop & tool metadata if present.
+        for pointer in ["/finish_reason", "/stop_reason", "/choices/0/finish_reason"] {
+            if let Some(reason) = value.pointer(pointer).and_then(Value::as_str) {
+                if !matches!(reason, "stop" | "STOP" | "end_turn") {
+                    return Err("Keepwork model did not return a complete text answer".into());
+                }
+            }
+        }
+        if value["truncated"] == true
+            || value["is_end"] == false
+            || value["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty())
+            || value
+                .pointer("/choices/0/message/function_call")
+                .is_some_and(|call| !call.is_null())
+        {
+            return Err("Keepwork model did not return a complete text answer".into());
+        }
+        parse_json_turn(&value)?
+    };
     if !turn.tool_calls.is_empty() || turn.tool_stop {
         return Err("本机 Rust 分身尚不支持工具调用，操作未执行。".into());
+    }
+    if turn.content.trim().is_empty() {
+        return Err("执行器未返回答案".into());
+    }
+    static TOOL_MARKUP: OnceLock<Regex> = OnceLock::new();
+    let pattern = TOOL_MARKUP.get_or_init(|| {
+        Regex::new(
+            r"(?i)<\s*/?\s*(?:iquest_tool_call|tool_calls?|function_call|arg_key|arg_value)\b|<\s*/?｜｜DSML｜｜",
+        )
+        .expect("static tool markup pattern")
+    });
+    if pattern.is_match(&turn.content) {
+        return Err(MODEL_TOOL_MARKUP.into());
     }
     Ok(turn.content)
 }
@@ -387,6 +460,10 @@ pub(crate) fn parse_model_turn(content_type: &str, body: &str) -> Result<ModelTu
     }
     let value: Value = serde_json::from_str(body)
         .map_err(|_| "Keepwork model returned an invalid response".to_string())?;
+    parse_json_turn(&value)
+}
+
+fn parse_json_turn(value: &Value) -> Result<ModelTurn, String> {
     if value.get("error").is_some_and(|error| !error.is_null()) {
         return Err("Keepwork model returned an invalid response".into());
     }
@@ -682,6 +759,112 @@ pub(crate) fn consume_turn_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dingtalk_text_answer_uses_completed_json_for_both_openai_and_keepwork_protocols() {
+        for protocol in ["openai", "keepwork"] {
+            let client = AichatClient {
+                url: String::new(),
+                token: "fixture".into(),
+                base_url: crate::brand::default_api_base_url().into(),
+                model_protocol: Some(protocol.into()),
+                seen_at: 0,
+                default_executor: None,
+            };
+            let request = keepwork_answer(
+                client,
+                "回复群内提问".into(),
+                vec![],
+                "你好啊".into(),
+                "deepseek/deepseek-chat".into(),
+                AnswerFormat::Json,
+            );
+            let answer = MODEL_FIXTURE
+                .scope(
+                    |payload| {
+                        assert_eq!(payload["stream"], false);
+                        assert!(payload.get("localTools").is_none());
+                        assert!(payload.get("tools").is_none());
+                        assert_eq!(payload["messages"][1]["content"], "你好啊");
+                        json!({"choices":[{"finish_reason":"stop","message":{"content":"你好！"}}]})
+                    },
+                    request,
+                )
+                .await
+                .unwrap();
+            assert_eq!(answer, "你好！");
+        }
+    }
+
+    #[test]
+    fn incomplete_or_non_text_answers_are_withheld() {
+        for body in [
+            r#"{"result":"partial""#,
+            r#"{"result":" "}"#,
+            r#"{"result":"partial","truncated":true}"#,
+            r#"{"result":"partial","is_end":false}"#,
+            r#"{"result":"partial","stop_reason":"length"}"#,
+            r#"{"result":"partial","choices":[{"finish_reason":"content_filter"}]}"#,
+            r#"{"result":"text","tool_calls":[{}]}"#,
+            r#"{"choices":[{"finish_reason":"stop","message":{"content":"x","function_call":{"name":"f"}}}]}"#,
+        ] {
+            assert!(
+                parse_model_output("application/json", body).is_err(),
+                "expected error for body: {body}"
+            );
+        }
+        assert!(
+            parse_model_output("text/event-stream", "data: {\"result\":\"partial\"}\n\n").is_err()
+        );
+    }
+
+    #[test]
+    fn plain_text_answer_rejects_internal_tool_markup_even_with_surrounding_prose() {
+        for leaked in [
+            "今天是星期五。<iquest_tool_call>bash<arg_key>arguments</arg_key>",
+            "好的 <tool_call>{\"name\":\"run_terminal\"}</tool_call>",
+            "稍等 <function_call>ls</function_call>",
+            "部分标签 <｜｜DSML｜｜ invoke name=\"run_terminal\">",
+        ] {
+            let body = json!({ "result": leaked }).to_string();
+            assert_eq!(
+                parse_model_output("application/json", &body).unwrap_err(),
+                MODEL_TOOL_MARKUP
+            );
+            let sse = format!("data: {}\n\ndata: [DONE]\n\n", json!({ "result": leaked }));
+            assert_eq!(
+                parse_model_output("text/event-stream", &sse).unwrap_err(),
+                MODEL_TOOL_MARKUP
+            );
+        }
+        let clean = json!({"result":"今天是星期五。"}).to_string();
+        assert_eq!(
+            parse_model_output("application/json", &clean).unwrap(),
+            "今天是星期五。"
+        );
+    }
+
+    #[test]
+    fn capacity_diagnostic_distinguishes_overload_from_generic_errors() {
+        assert!(is_capacity_diagnostic(
+            500,
+            r#"{"error":"free_campaign_global_limit"}"#
+        ));
+        assert!(is_capacity_diagnostic(
+            503,
+            r#"{"type":"overloaded_error"}"#
+        ));
+        assert!(is_capacity_diagnostic(
+            429,
+            "free_campaign_global_limit reached"
+        ));
+        assert!(!is_capacity_diagnostic(400, "free_campaign_global_limit"));
+        assert!(!is_capacity_diagnostic(
+            429,
+            r#"{"error":"insufficient_quota"}"#
+        ));
+        assert!(!is_capacity_diagnostic(500, "internal server error"));
+    }
 
     #[tokio::test]
     async fn http_stream_publishes_trailing_text_while_upstream_is_idle() {

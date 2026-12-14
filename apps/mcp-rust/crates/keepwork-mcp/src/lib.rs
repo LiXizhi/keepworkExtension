@@ -27,6 +27,7 @@ pub mod messaging;
 pub mod paths;
 pub mod personas;
 pub mod presence;
+pub mod secret_vault;
 pub mod shell;
 pub mod terminal;
 pub mod tools;

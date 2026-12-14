@@ -2,6 +2,13 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isLoopbackHttpUrl } from './openSourceModels';
+import { getSharedSecretVault, isSealedSecret, shouldSealSecretsAtRest, type SecretVault } from './secretVault';
+
+export interface OpenCodeConfigOptions {
+    vault?: SecretVault;
+    sealAtRest?: boolean;
+}
+const providerSecretScope = (url: string) => `opencode-provider:${url}`;
 
 type Provider = { name: string; baseUrl: string; model: string; models: string[]; apiKey: string };
 type SavedV1 = { name: string; baseUrl: string; model: string; apiKey: string };
@@ -71,26 +78,28 @@ function validate(input: unknown, previous?: Provider | null): Provider {
     return { name, baseUrl: url, model: models[0], models, apiKey };
 }
 
-function providerV1(value: unknown): SavedV1 {
+function providerV1(value: unknown, unseal: (url: string, rawKey: unknown) => unknown): SavedV1 {
     if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['name', 'baseUrl', 'model', 'apiKey'].includes(key))) throw new Error();
     const source = value as Record<string, unknown>;
     if (!safeModel(source.model)) throw new Error();
+    const url = baseUrl(source.baseUrl);
     return {
         name: text(source.name, 80, 'name'),
-        baseUrl: baseUrl(source.baseUrl),
+        baseUrl: url,
         model: source.model,
-        apiKey: text(source.apiKey, 4096, 'apiKey'),
+        apiKey: text(unseal(url, source.apiKey), 4096, 'apiKey'),
     };
 }
 
-function providerV2(value: unknown): SavedV2 {
+function providerV2(value: unknown, unseal: (url: string, rawKey: unknown) => unknown): SavedV2 {
     if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['name', 'baseUrl', 'models', 'apiKey'].includes(key))) throw new Error();
     const source = value as Record<string, unknown>;
+    const url = baseUrl(source.baseUrl);
     return {
         name: text(source.name, 80, 'name'),
-        baseUrl: baseUrl(source.baseUrl),
+        baseUrl: url,
         models: modelList(source),
-        apiKey: text(source.apiKey, 4096, 'apiKey'),
+        apiKey: text(unseal(url, source.apiKey), 4096, 'apiKey'),
     };
 }
 
@@ -145,9 +154,28 @@ function discovered(value: any): DiscoveredModel | null {
 
 export class OpenCodeConfig {
     private modelsFile: string;
+    private customVault?: SecretVault;
+    private sealAtRest?: boolean;
 
-    constructor(private file: string) {
+    constructor(private file: string, options: OpenCodeConfigOptions = {}) {
         this.modelsFile = path.join(path.dirname(file), 'opencode-provider-v2.json');
+        this.customVault = options.vault;
+        this.sealAtRest = options.sealAtRest;
+    }
+
+    private getVault(): SecretVault {
+        return this.customVault || getSharedSecretVault();
+    }
+
+    private shouldSeal(): boolean {
+        return this.sealAtRest ?? shouldSealSecretsAtRest();
+    }
+
+    private unsealKey(url: string, rawKey: unknown): unknown {
+        if (isSealedSecret(rawKey)) {
+            return this.getVault().open(providerSecretScope(url), rawKey);
+        }
+        return rawKey;
     }
 
     private read(file: string): any {
@@ -161,7 +189,7 @@ export class OpenCodeConfig {
         try {
             const stored = this.read(this.file);
             if (stored.version !== 1) throw new Error();
-            return stored.provider === null ? null : providerV1(stored.provider);
+            return stored.provider === null ? null : providerV1(stored.provider, (u, k) => this.unsealKey(u, k));
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
             throw new Error('Could not read the local OpenCode API configuration');
@@ -172,7 +200,7 @@ export class OpenCodeConfig {
         try {
             const stored = this.read(this.modelsFile);
             if (stored.version !== 2) throw new Error();
-            return stored.provider === null ? null : providerV2(stored.provider);
+            return stored.provider === null ? null : providerV2(stored.provider, (u, k) => this.unsealKey(u, k));
         } catch { return null; }
     }
 
@@ -201,9 +229,17 @@ export class OpenCodeConfig {
             return;
         }
         const { name, baseUrl: url, model, models, apiKey } = provider;
-        if (models.length > 1) this.write(this.modelsFile, { version: 2, provider: { name, baseUrl: url, models, apiKey } });
+        let storedApiKey = apiKey;
+        if (this.shouldSeal()) {
+            try {
+                storedApiKey = this.getVault().seal(providerSecretScope(url), apiKey);
+            } catch {
+                throw new Error('Could not save the local OpenCode API configuration');
+            }
+        }
+        if (models.length > 1) this.write(this.modelsFile, { version: 2, provider: { name, baseUrl: url, models, apiKey: storedApiKey } });
         try {
-            this.write(this.file, { version: 1, provider: { name, baseUrl: url, model, apiKey } });
+            this.write(this.file, { version: 1, provider: { name, baseUrl: url, model, apiKey: storedApiKey } });
         } catch (error) {
             if (models.length > 1) try { fs.unlinkSync(this.modelsFile); } catch { /* not written */ }
             throw error;

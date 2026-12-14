@@ -205,15 +205,15 @@ impl PersonaStore {
             .map(str::to_string)
     }
 
-    /// Persona name, prompt and the model the Keepwork channel resolves to;
-    /// used by auto answers for message-channel personas.
+    /// Persona name, prompt and the explicitly configured model; used by auto
+    /// answers for message-channel personas.
     pub(crate) fn persona_reply_profile(&self, owner: &str, id: &str) -> Option<ModelReply> {
         let inner = self.lock();
         let row = inner.rows.get(&file_key(owner, id))?;
         Some(ModelReply {
             name: row["name"].as_str().unwrap_or("").to_string(),
             prompt: row["prompt"].as_str().unwrap_or("").to_string(),
-            model: resolve_model(row),
+            model: configured_model(row).map(str::to_string),
         })
     }
 

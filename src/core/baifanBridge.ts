@@ -2,6 +2,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { getSharedSecretVault, isSealedSecret, type SecretVault } from './secretVault';
 
 export interface BaifanModelProvenance {
     resolvedModel: string | null;
@@ -436,5 +437,117 @@ export class BaifanProactiveSubscriber {
             this.controller = null;
         }
         this.connected = false;
+    }
+}
+
+export function defaultBaifanCredentialsPath(): string {
+    return (
+        process.env.BAIFAN_CREDENTIALS_PATH ||
+        path.join(os.homedir(), '.baifan', 'credentials.json')
+    );
+}
+
+export function sealBaifanCredential(
+    scope: string,
+    secret: string,
+    vault: SecretVault = getSharedSecretVault(),
+): string {
+    return vault.seal(scope, secret);
+}
+
+export function openBaifanCredential(
+    scope: string,
+    value: string,
+    vault: SecretVault = getSharedSecretVault(),
+): string {
+    return vault.openOrPlaintext(scope, value);
+}
+
+/**
+ * OS-keychain / DPAPI sealed credential store for Baifan Control-Plane tokens
+ * and BYOK provider API keys (`~/.baifan/credentials.json`, mode `0600`).
+ */
+export class BaifanCredentialStore {
+    private readonly filePath: string;
+    private readonly vault: SecretVault;
+
+    constructor(options: { filePath?: string; vault?: SecretVault } = {}) {
+        this.filePath = options.filePath || defaultBaifanCredentialsPath();
+        this.vault = options.vault || getSharedSecretVault();
+    }
+
+    private scopeFor(namespace: string, key: string): string {
+        const cleanNs = namespace.replace(/[^A-Za-z0-9._-]/g, '');
+        const cleanKey = key.replace(/[^A-Za-z0-9._-]/g, '');
+        if (!cleanNs || !cleanKey) {
+            throw new Error('Invalid credential namespace or key');
+        }
+        return `baifan:${cleanNs}:${cleanKey}`;
+    }
+
+    private readAll(): Record<string, string> {
+        if (!fs.existsSync(this.filePath)) return {};
+        const stat = fs.statSync(this.filePath);
+        if (stat.size > 256_000) {
+            throw new Error('Baifan credentials file exceeds size limit');
+        }
+        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== 'object') {
+            throw new Error('Invalid Baifan credentials file format');
+        }
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed.entries)) {
+            if (typeof v === 'string') out[k] = v;
+        }
+        return out;
+    }
+
+    private writeAll(entries: Record<string, string>): void {
+        fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+        const temp = `${this.filePath}.${crypto.randomUUID()}.tmp`;
+        try {
+            const payload = JSON.stringify({ version: 1, entries });
+            if (Buffer.byteLength(payload, 'utf8') > 256_000) {
+                throw new Error('Baifan credentials payload exceeds size limit');
+            }
+            fs.writeFileSync(temp, payload, { mode: 0o600, flag: 'wx' });
+            fs.renameSync(temp, this.filePath);
+        } finally {
+            try { fs.unlinkSync(temp); } catch { /* already renamed */ }
+        }
+    }
+
+    set(namespace: string, key: string, secret: string): void {
+        if (typeof secret !== 'string' || !secret.trim() || secret.length > 4096) {
+            throw new Error('Invalid credential secret');
+        }
+        const scope = this.scopeFor(namespace, key);
+        const entries = this.readAll();
+        entries[scope] = this.vault.seal(scope, secret);
+        this.writeAll(entries);
+    }
+
+    get(namespace: string, key: string): string | null {
+        const scope = this.scopeFor(namespace, key);
+        const entries = this.readAll();
+        const raw = entries[scope];
+        if (typeof raw !== 'string') return null;
+        if (!isSealedSecret(raw)) {
+            throw new Error('Refusing to load unsealed entry from BaifanCredentialStore');
+        }
+        return this.vault.open(scope, raw);
+    }
+
+    remove(namespace: string, key: string): boolean {
+        const scope = this.scopeFor(namespace, key);
+        const entries = this.readAll();
+        if (!Object.prototype.hasOwnProperty.call(entries, scope)) return false;
+        delete entries[scope];
+        this.writeAll(entries);
+        return true;
+    }
+
+    listScopes(): string[] {
+        return Object.keys(this.readAll()).sort();
     }
 }

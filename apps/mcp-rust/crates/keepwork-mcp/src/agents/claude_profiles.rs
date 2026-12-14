@@ -1,11 +1,14 @@
 //! Shared Node/Rust profiles-v1 storage. Native Claude settings are never edited.
+use crate::secret_vault::{
+    is_sealed_secret, shared_secret_vault, should_seal_secrets_at_rest, SecretVault,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const MODEL_FIELDS: &[(&str, &str)] = &[
     ("model", "ANTHROPIC_MODEL"),
@@ -30,6 +33,8 @@ pub(super) struct ClaudeProfiles {
     file: PathBuf,
     // Lazy loading keeps a damaged Claude configuration from blocking other CLIs.
     state: Mutex<Option<State>>,
+    vault: Option<Arc<SecretVault>>,
+    seal_at_rest: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -121,7 +126,35 @@ impl ClaudeProfiles {
         Self {
             file,
             state: Mutex::new(None),
+            vault: None,
+            seal_at_rest: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_vault(file: PathBuf, vault: Arc<SecretVault>, seal_at_rest: bool) -> Self {
+        Self {
+            file,
+            state: Mutex::new(None),
+            vault: Some(vault),
+            seal_at_rest: Some(seal_at_rest),
+        }
+    }
+
+    fn vault(&self) -> &SecretVault {
+        match &self.vault {
+            Some(vault) => vault.as_ref(),
+            None => shared_secret_vault(),
+        }
+    }
+
+    fn should_seal(&self) -> bool {
+        self.seal_at_rest
+            .unwrap_or_else(should_seal_secrets_at_rest)
+    }
+
+    fn secret_scope(id: &str) -> String {
+        format!("claude-profile:{id}")
     }
 
     fn load(&self) -> Result<State, String> {
@@ -165,6 +198,18 @@ impl ClaudeProfiles {
                 .ok_or(READ_ERROR)?;
             if !ids.insert(id.clone()) {
                 return Err(READ_ERROR.into());
+            }
+            if let Some(secret) = input
+                .get("secret")
+                .and_then(Value::as_str)
+                .filter(|s| is_sealed_secret(s))
+                .map(str::to_owned)
+            {
+                let plain = self
+                    .vault()
+                    .open(&Self::secret_scope(&id), &secret)
+                    .map_err(|_| READ_ERROR)?;
+                input.insert("secret".to_string(), json!(plain));
             }
             *profile = validate(&Value::Object(input), None).map_err(|_| READ_ERROR)?;
             profile["id"] = json!(id);
@@ -214,7 +259,19 @@ impl ClaudeProfiles {
         std::fs::create_dir_all(parent).map_err(|_| SAVE_ERROR)?;
         let temporary = parent.join(format!("claude-profiles-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| {
-            let bytes = serde_json::to_vec(&next).map_err(|_| SAVE_ERROR)?;
+            let mut persisted = next.clone();
+            if self.should_seal() {
+                for profile in &mut persisted.profiles {
+                    let id = profile["id"].as_str().ok_or(SAVE_ERROR)?.to_owned();
+                    let secret = profile["secret"].as_str().ok_or(SAVE_ERROR)?.to_owned();
+                    let sealed = self
+                        .vault()
+                        .seal(&Self::secret_scope(&id), &secret)
+                        .map_err(|_| SAVE_ERROR)?;
+                    profile["secret"] = json!(sealed);
+                }
+            }
+            let bytes = serde_json::to_vec(&persisted).map_err(|_| SAVE_ERROR)?;
             if bytes.len() > 512_000 {
                 return Err(SAVE_ERROR);
             }
@@ -541,5 +598,42 @@ mod tests {
             assert!(fixture.store().call("create", None, &input()).is_err());
             assert_eq!(std::fs::read_to_string(&file).unwrap(), raw);
         }
+    }
+
+    #[test]
+    fn sealed_storage_hides_secret_on_disk_and_reloads_with_stable_key() {
+        let fixture = Fixture::new();
+        let keyring = Arc::new(crate::secret_vault::test_support::MemoryKeyring::default());
+        let file = fixture.0.join("claude-profiles.json");
+        let store = ClaudeProfiles::with_vault(file.clone(), keyring.vault(), true);
+        let created = store.call("create", None, &input()).unwrap();
+        let id = created["profiles"][0]["id"].as_str().unwrap().to_string();
+        store
+            .call("activate", None, &json!({"profileId": id}))
+            .unwrap();
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(!raw.contains("fixture-only-secret"));
+        assert!(raw.contains("\"secret\":\"gcm1:"));
+
+        let restored = ClaudeProfiles::with_vault(file, keyring.vault(), true);
+        assert_eq!(
+            restored.selection().unwrap().key,
+            store.selection().unwrap().key
+        );
+        let prepared = restored.selection().unwrap().prepare().unwrap();
+        assert_eq!(
+            prepared
+                .environment
+                .get("ANTHROPIC_AUTH_TOKEN")
+                .map(String::as_str),
+            Some("fixture-only-secret")
+        );
+        assert_eq!(
+            prepared
+                .environment
+                .get("ANTHROPIC_API_KEY")
+                .map(String::as_str),
+            Some("")
+        );
     }
 }

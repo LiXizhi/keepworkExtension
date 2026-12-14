@@ -1,10 +1,13 @@
+use crate::secret_vault::{
+    is_sealed_secret, shared_secret_vault, should_seal_secrets_at_rest, SecretVault,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     io::{ErrorKind, Write},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -191,6 +194,8 @@ pub(super) struct OpenCodeConfig {
     file: PathBuf,
     models_file: PathBuf,
     lock: Mutex<()>,
+    vault: Option<Arc<SecretVault>>,
+    seal_at_rest: Option<bool>,
 }
 
 impl OpenCodeConfig {
@@ -203,7 +208,40 @@ impl OpenCodeConfig {
             file,
             models_file,
             lock: Mutex::new(()),
+            vault: None,
+            seal_at_rest: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_vault(file: PathBuf, vault: Arc<SecretVault>, seal_at_rest: bool) -> Self {
+        let models_file = file
+            .parent()
+            .map(|parent| parent.join("opencode-provider-v2.json"))
+            .unwrap_or_else(|| PathBuf::from("opencode-provider-v2.json"));
+        Self {
+            file,
+            models_file,
+            lock: Mutex::new(()),
+            vault: Some(vault),
+            seal_at_rest: Some(seal_at_rest),
+        }
+    }
+
+    fn vault(&self) -> &SecretVault {
+        match &self.vault {
+            Some(vault) => vault.as_ref(),
+            None => shared_secret_vault(),
+        }
+    }
+
+    fn should_seal(&self) -> bool {
+        self.seal_at_rest
+            .unwrap_or_else(should_seal_secrets_at_rest)
+    }
+
+    fn secret_scope(base_url: &str) -> String {
+        format!("opencode-provider:{base_url}")
     }
 
     fn read(&self, file: &PathBuf) -> Result<Value, String> {
@@ -228,13 +266,22 @@ impl OpenCodeConfig {
         match saved.get("provider") {
             Some(Value::Null) => Ok(None),
             Some(value) => {
-                let provider: ProviderV1 =
+                let mut provider: ProviderV1 =
                     serde_json::from_value(value.clone()).map_err(|_| error)?;
+                if normalize_base_url(&provider.base_url).ok().as_deref()
+                    != Some(provider.base_url.as_str())
+                {
+                    return Err(error.into());
+                }
+                if is_sealed_secret(&provider.api_key) {
+                    provider.api_key = self
+                        .vault()
+                        .open(&Self::secret_scope(&provider.base_url), &provider.api_key)
+                        .map_err(|_| error)?;
+                }
                 if provider.name.trim().is_empty()
                     || provider.name.len() > 80
                     || !valid_model(&provider.model)
-                    || normalize_base_url(&provider.base_url).ok().as_deref()
-                        != Some(provider.base_url.as_str())
                     || provider.api_key.trim().is_empty()
                     || provider.api_key.len() > 4096
                 {
@@ -251,14 +298,24 @@ impl OpenCodeConfig {
         if saved["version"] != 2 {
             return None;
         }
-        let provider: ProviderV2 = serde_json::from_value(saved.get("provider")?.clone()).ok()?;
+        let mut provider: ProviderV2 =
+            serde_json::from_value(saved.get("provider")?.clone()).ok()?;
+        if normalize_base_url(&provider.base_url).ok().as_deref()
+            != Some(provider.base_url.as_str())
+        {
+            return None;
+        }
+        if is_sealed_secret(&provider.api_key) {
+            provider.api_key = self
+                .vault()
+                .open(&Self::secret_scope(&provider.base_url), &provider.api_key)
+                .ok()?;
+        }
         if provider.name.trim().is_empty()
             || provider.name.len() > 80
             || provider.models.is_empty()
             || provider.models.len() > MAX_MODELS
             || provider.models.iter().any(|model| !valid_model(model))
-            || normalize_base_url(&provider.base_url).ok().as_deref()
-                != Some(provider.base_url.as_str())
             || provider.api_key.trim().is_empty()
             || provider.api_key.len() > 4096
         {
@@ -325,19 +382,26 @@ impl OpenCodeConfig {
             let _ = std::fs::remove_file(&self.models_file);
             return Ok(());
         };
+        let stored_api_key = if self.should_seal() {
+            self.vault()
+                .seal(&Self::secret_scope(&provider.base_url), &provider.api_key)
+                .map_err(|_| "Could not save the local OpenCode API configuration")?
+        } else {
+            provider.api_key.clone()
+        };
         let extended = provider.models.len() > 1;
         if extended {
             self.write(
                 &self.models_file,
                 &json!({"version":2,"provider":{
-                    "name":provider.name,"baseUrl":provider.base_url,"models":provider.models,"apiKey":provider.api_key
+                    "name":provider.name,"baseUrl":provider.base_url,"models":provider.models,"apiKey":stored_api_key
                 }}),
             )?;
         }
         let written = self.write(
             &self.file,
             &json!({"version":1,"provider":{
-                "name":provider.name,"baseUrl":provider.base_url,"model":provider.models[0],"apiKey":provider.api_key
+                "name":provider.name,"baseUrl":provider.base_url,"model":provider.models[0],"apiKey":stored_api_key
             }}),
         );
         if let Err(error) = written {
@@ -641,5 +705,48 @@ impl Launch {
             ("OPENCODE_CONFIG_CONTENT", native.to_string()),
             (env_key, self.provider.api_key.clone()),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_storage_hides_api_key_in_v1_and_v2_and_reloads_cleanly() {
+        let dir = std::env::temp_dir().join(format!("opencode-vault-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("opencode-provider.json");
+        let v2_file = dir.join("opencode-provider-v2.json");
+        let keyring = Arc::new(crate::secret_vault::test_support::MemoryKeyring::default());
+
+        let config = OpenCodeConfig::with_vault(file.clone(), keyring.vault(), true);
+        config
+            .call(
+                "PATCH",
+                &json!({
+                    "name": "DeepSeek",
+                    "baseUrl": "https://api.deepseek.com/v1",
+                    "models": ["deepseek-chat", "deepseek-reasoner"],
+                    "apiKey": "sk-deepseek-vault-test"
+                }),
+            )
+            .unwrap();
+        let raw_v1 = std::fs::read_to_string(&file).unwrap();
+        let raw_v2 = std::fs::read_to_string(&v2_file).unwrap();
+        assert!(!raw_v1.contains("sk-deepseek-vault-test"));
+        assert!(!raw_v2.contains("sk-deepseek-vault-test"));
+        assert!(raw_v1.contains("\"apiKey\":\"gcm1:"));
+
+        let restored = OpenCodeConfig::with_vault(file, keyring.vault(), true);
+        let snap = restored.call("GET", &json!({})).unwrap();
+        assert_eq!(
+            snap["provider"]["models"],
+            json!(["deepseek-chat", "deepseek-reasoner"])
+        );
+        let launch = restored.launch(None).unwrap().unwrap();
+        let env = launch.environment().unwrap();
+        assert_eq!(env[1].1, "sk-deepseek-vault-test");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
