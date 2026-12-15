@@ -13,6 +13,7 @@ export interface DesktopCapabilities {
   readonly petApprovalReturnVersion?: 1;
   readonly desktopScreenshotVersion?: 1;
   readonly desktopScreenshotFullAccessVersion?: 1;
+  readonly desktopScreenshotToolPolicyVersion?: 1;
   readonly classroomTeacherVersion?: 1;
   readonly bumiClassroomVersion?: 1;
   readonly bumiBoxReadAloudVersion?: 1;

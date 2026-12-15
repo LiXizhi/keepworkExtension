@@ -41,7 +41,7 @@ CEF 首版以云端聊天与登录窗口为范围，尚未移植桌面 Bridge、
 - **双本地 Runtime 守护进程监管**：
   - 监管 MCP（`127.0.0.1:8089`，默认 Rust）与 `keepwork-local-model-node-runtime`（`127.0.0.1:18089`），60 秒心跳巡检。MCP 引擎选择不改变外部 VS Code / Local Helper 实例的所有权保护，也不放宽 Origin、鉴权、路径和任务执行边界。
 - **网页唤起与首次引导**：
-  - macOS 和 Windows WebView2 的受信任 AIChat 主页面可通过 `desktopScreenshotVersion: 1` 和 `captureScreenshot()` 调用 Rust 宿主截取主屏幕。聊天和桌宠共用设置。支持 `desktopScreenshotFullAccessVersion: 1` 时，选择「全部自动批准」的 Keepwork 对话可调用 `captureScreenshot({ fullAccess: true })` 直接截图，即使 MCP 截图开关已关闭。该授权仅限本次截图，不修改保存的设置，也不授权键鼠。其他请求沿用原设置。Windows 默认允许，可按来源关闭。macOS 可选择本次、始终允许或取消，仍需系统“屏幕录制”权限。截图只在内存中编码，返回一个 JPEG（最多 3 MiB）及图像尺寸。macOS 使用主屏幕逻辑坐标，Windows 使用主屏幕像素坐标。
+  - macOS 和 Windows WebView2 的受信任 AIChat 主页面可通过 `desktopScreenshotVersion: 1` 和 `captureScreenshot()` 调用 Rust 宿主截取主屏幕。`desktopScreenshotToolPolicyVersion: 1` 表示 `computer_use` 工具开启即可在所有会话截图，取消独立截图授权选项和应用内截图询问，历史按来源授权或禁止记录不再参与判断。macOS 仍需系统“屏幕录制”权限。旧版 `getScreenshotPermission` / `setScreenshotPermission` 接口保留兼容，始终返回 `alwaysAllowScreenshots: true`、`screenshotPolicy: "computer-use"`，设置接口不再修改权限。旧 `fullAccess` 参数仍可传入，当前策略对所有会话一致。工具开关由网页管理，每次执行和回执前重新核对，鼠标和键盘保持独立授权。截图只在内存中编码，返回一个 JPEG（最多 3 MiB）及图像尺寸。macOS 使用主屏幕逻辑坐标，Windows 使用主屏幕像素坐标。
   - Bridge v1 可选 `launchIntents: true`，使用 `getLaunchIntent` / `onLaunchIntent` / `acknowledgeLaunchIntent` 与现有网页兼容；系统协议只接收 `keepwork-secondbrain://open` 和 `keepwork-secondbrain://onboarding`（可末尾 `/`），不接收query、fragment、目录、令牌或命令。
   - 冷启动与已有实例保留有效意图，直到可信主框架准备好；打开失败不确认消费。普通open只唤回窗口，显式onboarding可恢复向导；首次引导成功确认后不在每次普通启动强制重开。旧网页可忽略能力，新网页在旧宿主仍可手动打开向导，均不需要同步更新MCP。系统协议注册和实际浏览器唤起须用最终安装包单独验收。
 - **透明置顶桌面宠物窗口（`pet.html`）**：

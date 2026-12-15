@@ -33,8 +33,8 @@ export function apiDocs(port: number, requireAuth: boolean) {
     add('Service', 'GET', '/dashboard', 'Browser dashboard HTML.', undefined, undefined, undefined, 'No token required');
     add('Service', 'GET', '/dashboard/skills/keepwork-mcp-assistant/SKILL.md', 'Bundled MCP assistant instructions for the dashboard temporary AIChat. Contains no credentials or private runtime data.', undefined, undefined, undefined, 'No token required');
     add('Service', 'GET', '/', 'Default browser dashboard HTML.', undefined, undefined, undefined, 'No token required');
-    add('Admin', 'GET', '/admin/screenshot-permission', 'Read screenshot-only remembered approval and pending state.');
-    add('Admin', 'POST', '/admin/screenshot-permission', 'Disable immediately or ask the desktop pet to enable remembered screenshot permission. No approval timeout.', 'JSON: alwaysAllowScreenshots boolean. Explicit allowed Origin required.');
+    add('Admin', 'GET', '/admin/screenshot-permission', 'Legacy compatibility endpoint. Returns screenshot availability as always allowed; enable or disable computer_use in the client.');
+    add('Admin', 'POST', '/admin/screenshot-permission', 'Legacy no-op accepting a boolean for older clients; returns always allowed without prompting.', 'JSON: alwaysAllowScreenshots boolean. Explicit allowed Origin required.');
     add('Admin', 'GET', '/admin/status', 'Daemon status, build identity (runtimeVersion/runtimeCommit/runtimeBuiltAt), hostKind/hostVersion, Node.js version, computer hostname, platform/architecture, executable and entry paths, start time and connected MCP sessions. Missing build metadata is omitted. Allowed Origin required when supplied.');
     add('Admin', 'GET', '/admin/history', 'Newest-first tool-call history.', 'Query: offset (default 0), limit (default 20, max 50).', '/admin/history?offset=0&limit=20');
     add('Admin', 'GET', '/admin/messaging-computers', 'Messaging coordination accounts, device ranking, eligibility, leases and availability-first outage status. No credentials or message bodies.');

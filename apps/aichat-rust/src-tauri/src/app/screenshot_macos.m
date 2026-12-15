@@ -4,37 +4,6 @@
 #import <ImageIO/ImageIO.h>
 #import <dlfcn.h>
 
-// runModal creates a standalone alert even when the main AIChat window is hidden.
-int keepwork_screenshot_consent(const char *origin, bool setting) {
-    @autoreleasepool {
-        NSRunningApplication *previous = NSWorkspace.sharedWorkspace.frontmostApplication;
-        NSAlert *alert = [NSAlert new];
-        alert.messageText = @"Keepwork · 主屏幕截图授权";
-        alert.informativeText = [NSString stringWithFormat:@"来源：%s\n允许截取主屏幕并将画面交给当前会话的 AI 吗？截图可能包含其他应用的内容。可在聊天的 MCP 设置中关闭始终允许截图。", origin];
-        if (!setting) [alert addButtonWithTitle:@"允许本次"];
-        [alert addButtonWithTitle:@"始终允许此来源截图"];
-        NSButton *cancel = [alert addButtonWithTitle:@"取消"];
-        cancel.keyEquivalent = @"\e";
-        alert.window.identifier = @"org.keepwork.aichat.screenshot-consent";
-        alert.window.level = NSModalPanelWindowLevel;
-        alert.window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-        [NSApp activateIgnoringOtherApps:YES];
-        NSModalResponse answer = [alert runModal];
-        [alert.window orderOut:nil];
-        if (previous && previous.processIdentifier != NSProcessInfo.processInfo.processIdentifier && NSApp.isActive) {
-            if (@available(macOS 14.0, *)) {
-                [NSApp yieldActivationToApplication:previous];
-                [previous activateWithOptions:0];
-            } else {
-                [previous activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-            }
-        }
-        if (answer == NSAlertFirstButtonReturn) return setting ? 2 : 1;
-        if (!setting && answer == NSAlertSecondButtonReturn) return 2;
-        return 0;
-    }
-}
-
 static NSData *encodeJPEG(CGImageRef image, size_t w, size_t h, size_t cap) {
     CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, color, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);

@@ -1,72 +1,21 @@
-//! Capture-only, document-bound permission for the native desktop bridge.
+//! Capture-only, document-bound access for the native desktop bridge.
 use base64::Engine;
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, WebviewWindow};
-#[cfg(not(any(windows, target_os = "macos")))]
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 
 use super::{launch::trusted_main_document_origin, state::AppCore};
 
 const MAX_JPEG: usize = 3 * 1024 * 1024;
-#[cfg(not(any(windows, target_os = "macos")))]
-const ONCE: &str = "允许本次";
-#[cfg(not(any(windows, target_os = "macos")))]
-const ALWAYS: &str = "始终允许此来源截图";
-#[cfg(not(windows))]
-const DENIED: &str = "桌面截图请求已取消。";
-
 #[derive(Default)]
 pub(super) struct ScreenshotAccess {
-    // A second request must never inherit the decision for the first request.
     busy: tokio::sync::Mutex<()>,
-    revision: Mutex<u64>,
 }
 
-fn permission_path(core: &AppCore) -> PathBuf {
-    let file = if cfg!(windows) {
-        "desktop-screenshot-blocked-origins.json"
-    } else {
-        "desktop-screenshot-origins.json"
-    };
-    core.profile_dir.join(file)
-}
-fn saved_origins(path: &Path) -> Result<BTreeSet<String>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|_| "无法读取本机截图授权记录。".into())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(e) => Err(format!("无法读取本机截图授权记录：{e}")),
-    }
-}
-fn screenshot_allowed(path: &Path, origin: &str) -> Result<bool, String> {
-    let listed = saved_origins(path)?.contains(origin);
-    // Windows lists blocked origins. Other platforms list remembered grants.
-    Ok(if cfg!(windows) { !listed } else { listed })
-}
-
-// Only the authenticated main document can supply the current chat's decision.
-// A single Full Access capture never changes the saved per-origin preference.
-fn capture_allowed(path: &Path, origin: &str, full_access: Option<bool>) -> Result<bool, String> {
-    Ok(full_access == Some(true) || screenshot_allowed(path, origin)?)
-}
-
-fn change_origin_entry(path: &Path, scope: &str, listed: bool) -> Result<(), String> {
-    let mut saved = saved_origins(path)?;
-    let changed = if listed {
-        saved.insert(scope.to_owned())
-    } else {
-        saved.remove(scope)
-    };
-    if changed {
-        crate::files::atomic_json_write(path, &saved)?;
-    }
-    Ok(())
+// Old pages may still call the removed permission API. Its response describes
+// the current capture policy without restoring any per-origin preference.
+fn legacy_permission_status(pending: bool) -> Value {
+    json!({"alwaysAllowScreenshots":true,"pending":pending,"screenshotPolicy":"computer-use"})
 }
 
 struct Caller {
@@ -109,63 +58,6 @@ impl Caller {
     }
 }
 
-#[cfg(target_os = "macos")]
-async fn consent(caller: &Caller, setting: bool) -> Result<bool, String> {
-    let origin = std::ffi::CString::new(caller.origin.as_str()).map_err(|_| DENIED)?;
-    let (send, receive) = tokio::sync::oneshot::channel();
-    caller
-        .app
-        .run_on_main_thread(move || {
-            extern "C" {
-                fn keepwork_screenshot_consent(
-                    origin: *const std::ffi::c_char,
-                    setting: bool,
-                ) -> i32;
-            }
-            let choice = unsafe { keepwork_screenshot_consent(origin.as_ptr(), setting) };
-            let _ = send.send(choice);
-        })
-        .map_err(|e| e.to_string())?;
-    match receive.await.map_err(|_| DENIED)? {
-        1 if !setting => Ok(false),
-        2 => Ok(true),
-        _ => Err(DENIED.into()),
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-async fn consent(caller: &Caller, setting: bool) -> Result<bool, String> {
-    let message = format!("来源：{}\n允许截取主屏幕并将画面交给当前会话的 AI 吗？截图可能包含其他应用中的内容。可在聊天的 MCP 设置中关闭始终允许截图。",caller.origin);
-    let buttons = if setting {
-        MessageDialogButtons::OkCancelCustom(ALWAYS.into(), "取消".into())
-    } else {
-        MessageDialogButtons::YesNoCancelCustom(ONCE.into(), ALWAYS.into(), "取消".into())
-    };
-    // No parent sheet: the main window may be hidden behind another application in pet mode.
-    let (send, receive) = tokio::sync::oneshot::channel();
-    caller
-        .app
-        .dialog()
-        .message(message)
-        .title("Keepwork · 主屏幕截图授权")
-        .buttons(buttons)
-        .show_with_result(move |choice| {
-            let _ = send.send(choice);
-        });
-    match receive.await.map_err(|_| DENIED)? {
-        MessageDialogResult::Custom(s) if s == ALWAYS => Ok(true),
-        MessageDialogResult::Custom(s) if !setting && s == ONCE => Ok(false),
-        _ => Err(DENIED.into()),
-    }
-}
-
-fn check_revision(current: u64, expected: u64) -> Result<(), String> {
-    if current != expected {
-        return Err("截图授权已撤销，请重新发起请求。".into());
-    }
-    Ok(())
-}
-
 #[tauri::command]
 pub(super) async fn desktop_get_screenshot_permission(
     window: WebviewWindow,
@@ -173,12 +65,12 @@ pub(super) async fn desktop_get_screenshot_permission(
     token: String,
 ) -> Result<Value, String> {
     let caller = Caller::bind(window, document, &token)?;
+    caller.validate()?;
     let access = caller.app.state::<ScreenshotAccess>();
-    let core = caller.app.state::<Arc<AppCore>>();
-    let enabled = screenshot_allowed(&permission_path(&core), &caller.origin)?;
-    Ok(json!({"alwaysAllowScreenshots":enabled,"pending":access.busy.try_lock().is_err()}))
+    Ok(legacy_permission_status(access.busy.try_lock().is_err()))
 }
 
+// Compatibility no-op. The computer_use tool is the screenshot permission.
 #[tauri::command]
 pub(super) async fn desktop_set_screenshot_permission(
     window: WebviewWindow,
@@ -186,36 +78,8 @@ pub(super) async fn desktop_set_screenshot_permission(
     token: String,
     enabled: bool,
 ) -> Result<Value, String> {
-    let caller = Caller::bind(window, document, &token)?;
-    let access = caller.app.state::<ScreenshotAccess>();
-    let path = permission_path(&caller.app.state::<Arc<AppCore>>());
-    #[cfg(windows)]
-    {
-        caller.validate()?;
-        let mut current = access.revision.lock().unwrap();
-        change_origin_entry(&path, &caller.origin, !enabled)?;
-        if !enabled {
-            *current = current.wrapping_add(1);
-        }
-    }
-    #[cfg(not(windows))]
-    if enabled {
-        let _active = access
-            .busy
-            .try_lock()
-            .map_err(|_| "已有桌面截图请求正在处理。")?;
-        let revision = *access.revision.lock().unwrap();
-        consent(&caller, true).await?;
-        caller.validate()?;
-        let current = access.revision.lock().unwrap();
-        check_revision(*current, revision)?;
-        change_origin_entry(&path, &caller.origin, true)?;
-    } else {
-        let mut current = access.revision.lock().unwrap();
-        *current = current.wrapping_add(1);
-        change_origin_entry(&path, &caller.origin, false)?;
-    }
-    Ok(json!({"alwaysAllowScreenshots":enabled,"pending":access.busy.try_lock().is_err()}))
+    let _ = enabled;
+    desktop_get_screenshot_permission(window, document, token).await
 }
 
 pub(super) struct Shot {
@@ -266,34 +130,14 @@ pub(super) async fn desktop_capture_screenshot(
         .busy
         .try_lock()
         .map_err(|_| "已有桌面截图请求正在处理。")?;
-    let path = permission_path(&caller.app.state::<Arc<AppCore>>());
-    let revision = *access.revision.lock().unwrap();
-    let allowed = capture_allowed(&path, &caller.origin, full_access)?;
-    #[cfg(windows)]
-    if !allowed {
-        return Err("当前来源的桌面截图已关闭，可在 MCP 设置中重新开启。".into());
-    }
-    #[cfg(not(windows))]
-    if !allowed {
-        let remember = consent(&caller, false).await?;
-        caller.validate()?;
-        {
-            let current = access.revision.lock().unwrap();
-            check_revision(*current, revision)?;
-            if remember {
-                change_origin_entry(&path, &caller.origin, true)?;
-            }
-        }
-        // Allow the window compositor to remove the dismissed consent dialog.
-        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-    }
+    // Accepted for older pages. Screenshot access no longer depends on a
+    // conversation's approval mode or a stored per-origin permission file.
+    let _ = full_access;
     caller.validate()?;
-    check_revision(*access.revision.lock().unwrap(), revision)?;
     let result = tauri::async_runtime::spawn_blocking(|| capture()?.response())
         .await
         .map_err(|_| "无法截取主屏幕。")??;
     caller.validate()?;
-    check_revision(*access.revision.lock().unwrap(), revision)?;
     Ok(result)
 }
 
@@ -332,36 +176,13 @@ fn capture() -> Result<Shot, String> {
 mod tests {
     use super::*;
     #[test]
-    fn full_access_is_per_capture_and_legacy_calls_still_use_the_origin_setting() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let path = root.join("permission.json");
-        let origin = "https://keepwork.com";
-        change_origin_entry(&path, origin, cfg!(windows)).unwrap();
-        assert!(!capture_allowed(&path, origin, None).unwrap());
-        assert!(capture_allowed(&path, origin, Some(true)).unwrap());
-        assert!(!capture_allowed(&path, origin, Some(false)).unwrap());
-        assert!(!screenshot_allowed(&path, origin).unwrap());
-        change_origin_entry(&path, origin, !cfg!(windows)).unwrap();
-        assert!(capture_allowed(&path, origin, None).unwrap());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn screenshot_setting_is_origin_scoped_and_reversible() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let path = root.join("permission.json");
-        let origin = "http://127.0.0.1:3001";
-        let default = cfg!(windows);
-        assert_eq!(screenshot_allowed(&path, origin).unwrap(), default);
-        change_origin_entry(&path, origin, true).unwrap();
-        assert_eq!(screenshot_allowed(&path, origin).unwrap(), !default);
-        assert_eq!(
-            screenshot_allowed(&path, "http://127.0.0.1:3002").unwrap(),
-            default
-        );
-        change_origin_entry(&path, origin, false).unwrap();
-        assert_eq!(screenshot_allowed(&path, origin).unwrap(), default);
-        assert!(check_revision(1, 0).is_err());
-        std::fs::remove_dir_all(root).unwrap();
+    fn removed_permission_api_reports_tool_policy_without_an_origin_preference() {
+        for pending in [false, true] {
+            let value = legacy_permission_status(pending);
+            assert_eq!(value["alwaysAllowScreenshots"], true);
+            assert_eq!(value["pending"], pending);
+            assert_eq!(value["screenshotPolicy"], "computer-use");
+        }
     }
     #[cfg(all(target_os = "macos", feature = "dev-bins"))]
     #[test]

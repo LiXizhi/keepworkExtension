@@ -1,7 +1,6 @@
 const { readDesktopClient } = require('../core/desktopClientIdentity.cjs');
 import { MODEL_STUDIO_UPLOAD_API, handleModelStudioUpload } from '../core/modelStudioUpload';
 import { petPermissionBridge, screenshotPermission } from '../core/petPermissionBridge';
-import { computerController } from '../core/computer';
 import { hostname } from 'node:os';
 import { registerMcpPresence } from './aichatPresence';
 import { attachAichatEvents } from './aichatEvents';
@@ -485,19 +484,14 @@ export async function startHttpServer(opts?: HttpServerOptions): Promise<HttpSer
                 if (!assertAuth(req, url, res)) return;
                 const origin = String(req.headers.origin || '');
                 if ((origin && !originAllowed(origin)) || (req.method === 'POST' && (!origin || !originAllowed(origin)))) { sendJson(res,403,{error:'Explicit allowed Origin required'}); return; }
-                const abort = new AbortController();
-                res.once('close', () => { if (!res.writableFinished) abort.abort(); });
                 try {
                     if (req.method === 'POST') {
                         const body = JSON.parse((await readBody(req)) || '{}');
                         if (typeof body.alwaysAllowScreenshots !== 'boolean' || Object.keys(body).length !== 1) throw Error('Expected alwaysAllowScreenshots boolean');
-                        if (!body.alwaysAllowScreenshots) screenshotPermission.disable();
-                        else {
-                            if (computerController.isBusy) throw Error('Desktop is busy');
-                            try { await screenshotPermission.authorize('settings', 'Keepwork screenshot settings', abort.signal, true); } finally { petPermissionBridge.restorePet(); }
-                        }
                     } else if (req.method !== 'GET') { sendJson(res,405,{error:'Method not allowed'}); return; }
-                    sendJson(res,200,screenshotPermission.status());
+                    // Compatibility endpoint for older clients. Tool enablement
+                    // now controls screenshots; legacy preferences never block capture.
+                    sendJson(res,200,{alwaysAllowScreenshots:true,pending:false});
                 } catch (error) { if (!res.destroyed) sendJson(res,400,{error:error instanceof Error ? error.message : 'Screenshot setting failed'}); }
                 return;
             }

@@ -420,7 +420,6 @@ async fn wait_count(counter: &AtomicUsize, expected: usize, label: &str) -> Resu
 
 extern "C" {
     fn keepwork_startup_smoke_passive_application() -> bool;
-    fn keepwork_startup_smoke_cancel_screenshot_alert();
     fn keepwork_startup_smoke_restore_application();
     fn keepwork_startup_smoke_dock_reopen(expected_visible: bool) -> bool;
     fn keepwork_startup_smoke_capture_main(window: *mut std::ffi::c_void) -> bool;
@@ -984,7 +983,7 @@ async fn check_screenshot_bridge(
 ) -> Result<(), String> {
     let prior = fixture.screenshot_checks.load(Ordering::Relaxed);
     let label = if authorized {
-        "native-screenshot-cancel-with-main-hidden"
+        "native-screenshot-legacy-settings-do-not-block"
     } else {
         "native-screenshot-rejects-foreign-credential"
     };
@@ -992,14 +991,11 @@ async fn check_screenshot_bridge(
         let main = app.get_webview_window("main").ok_or("Missing main window")?;
         let (token, check) = if authorized {
             let token = core.launch_intents.lock().unwrap().capability().to_owned();
-            unsafe { keepwork_startup_smoke_cancel_screenshot_alert(); }
             (token, r#"
                 const initial = await bridge.getScreenshotPermission();
-                try { await bridge.setScreenshotPermission(true); return false; }
-                catch (error) { if (!String(error).includes('桌面截图请求已取消')) return false; }
-                const afterCancel = await bridge.getScreenshotPermission();
-                const revoked = await bridge.setScreenshotPermission(false);
-                return [initial, afterCancel, revoked].every(status => status.alwaysAllowScreenshots === false && status.pending === false);
+                const enabled = await bridge.setScreenshotPermission(true);
+                const disabled = await bridge.setScreenshotPermission(false);
+                return [initial, enabled, disabled].every(status => status.alwaysAllowScreenshots === true && status.pending === false && status.screenshotPolicy === 'computer-use');
             "#)
         } else {
             ("unrelated-smoke-credential".to_owned(), r#"
