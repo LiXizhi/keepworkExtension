@@ -716,6 +716,7 @@ fn two_enterprises() -> LifecycleFixture {
     let f = LifecycleFixture::new();
     let mut inner = f.service.lock();
     let a = inner.runs.get_mut("binding").unwrap();
+    a.binding.root = valid_root(&a.binding.root).unwrap();
     a.binding.agent_id = Some("default-persona".into());
     a.binding.agent_owner = Some("owner".into());
     let mut b = a.binding.clone();

@@ -741,7 +741,11 @@ async fn dingtalk_preview_negotiates_read_only_identity_without_borrowing_anothe
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    for q in ["什么是活动模型", "请问，活动模型是什么？", "介绍一下活动模型"] {
+    for q in [
+        "什么是活动模型",
+        "请问，活动模型是什么？",
+        "介绍一下活动模型",
+    ] {
         let (status, _, body) = send(&state, persona("POST", wiki, Some(&lookup(q)))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(

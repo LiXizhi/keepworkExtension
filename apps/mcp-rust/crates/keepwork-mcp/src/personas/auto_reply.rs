@@ -133,7 +133,10 @@ fn wiki_entry(sources: &str, topic: &str) -> Option<(String, String)> {
         let mut heading = false;
         for line in lines.map(str::trim).filter(|line| !line.is_empty()) {
             if line.starts_with('#') {
-                heading = line.trim_start_matches('#').trim().eq_ignore_ascii_case(topic);
+                heading = line
+                    .trim_start_matches('#')
+                    .trim()
+                    .eq_ignore_ascii_case(topic);
                 continue;
             }
             let fact = line.trim_start_matches(['-', '*', ' ']);
@@ -164,7 +167,15 @@ fn wiki_topic(question: &str) -> Option<String> {
     let trim = |c: char| c.is_whitespace() || "？?。！!，,：:《》「」".contains(c);
     let mut topic = question.trim_matches(trim);
     for prefix in [
-        "请问", "请", "帮我", "介绍一下", "介绍下", "介绍", "解释一下", "什么是", "什么叫",
+        "请问",
+        "请",
+        "帮我",
+        "介绍一下",
+        "介绍下",
+        "介绍",
+        "解释一下",
+        "什么是",
+        "什么叫",
     ] {
         if let Some(rest) = topic.strip_prefix(prefix) {
             topic = rest.trim_matches(trim);
