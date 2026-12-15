@@ -15,7 +15,7 @@ const sources = new Map(["bumi-embodied", "bumi-vision", "bumi-start-camera"].ma
 function load(name, globals = {}) {
   const api = {};
   vm.runInNewContext(sources.get(name), {
-    exports: api, require: id => load(id.slice(2), globals), ...globals,
+    exports: api, require: id => id === "./bumi-robot-camera" ? { openRobotCamera: globals.openRobotCamera } : load(id.slice(2), globals), ...globals,
   });
   return api;
 }

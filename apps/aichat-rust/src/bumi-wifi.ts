@@ -1,17 +1,11 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
+import { openRobotCamera } from "./bumi-robot-camera";
 import { listen } from "@tauri-apps/api/event";
 import type { Request, SavedWifiCredential, Snapshot, WifiRobotDevice } from "./bumi-control-types";
 import { button, text } from "./bumi-workspace";
 
 interface RobotCameraChoice {
   label: string;
-}
-
-interface RobotCameraMessage {
-  image?: string;
-  mime?: string;
-  status?: string;
-  ended?: string;
 }
 
 interface WifiDiscoveryEvent {
@@ -28,40 +22,6 @@ interface WifiAutoConnectEvent {
   connected?: boolean;
   error?: string;
   snapshot?: Snapshot;
-}
-
-export async function subscribeRobotCamera(
-  onFrame: (imageBase64: string, mime?: string) => void,
-  onEnded: (reason: string) => void,
-  onStatus?: (message: string) => void,
-): Promise<{ transport: string; close: () => void }> {
-  let stopped = false;
-  const options = { streamId: crypto.randomUUID() };
-  const frames = new Channel<RobotCameraMessage>();
-  frames.onmessage = message => {
-    if (stopped) return;
-    if (message.ended) onEnded(message.ended);
-    else if (message.image) onFrame(message.image, message.mime);
-    else if (message.status) onStatus?.(message.status);
-  };
-  const transport: string = await invoke("bumi_robot_camera", { enabled: true, frames, options });
-  function close() {
-    if (stopped) return;
-    stopped = true;
-    frames.onmessage = () => {};
-    if (transport === "udp-image") {
-      void invoke("bumi_robot_camera", { enabled: false, frames: new Channel(), options }).catch(() => {});
-    }
-  }
-  return { transport, close };
-}
-
-export async function openRobotCamera(
-  onFrame: (imageBase64: string, mime?: string) => void,
-  onEnded: (reason: string) => void,
-  onStatus?: (message: string) => void,
-): Promise<() => void> {
-  return (await subscribeRobotCamera(onFrame, onEnded, onStatus)).close;
 }
 
 interface WifiControllerOptions {

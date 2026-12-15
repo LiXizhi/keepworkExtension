@@ -1,4 +1,4 @@
-import { subscribeRobotCamera } from "./bumi-wifi";
+import { subscribeRobotCamera } from "./bumi-robot-camera";
 
 interface CameraAttempt {
   close?: () => void;

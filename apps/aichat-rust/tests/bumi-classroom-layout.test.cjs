@@ -64,6 +64,7 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
       export class Channel {}
       export async function invoke(command, args) {
         (window.classroomCalls ??= []).push(command);
+        if (command === "bumi_robot_camera" && window.robotCamera) return window.robotCamera(args);
         if (command === "bumi_simulator_locate") {
           if (!args.imageDataUrl?.startsWith("data:image/jpeg;base64,")) throw new Error("Expected a fresh camera JPEG");
           const result = window.cameraObservations?.shift();
@@ -86,7 +87,7 @@ async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}
         location.assign("/closed");
       }
     ` });
-    if (["src/bumi-simulator.ts", "src/bumi-classroom-blocks", "src/bumi-workspace", "src/bumi-start-camera", "src/bumi-vision", "src/bumi-embodied"].includes(name)) {
+    if (["src/bumi-simulator.ts", "src/bumi-classroom-blocks", "src/bumi-workspace", "src/bumi-start-camera", "src/bumi-robot-camera", "src/bumi-vision", "src/bumi-embodied"].includes(name)) {
       const ts = require("typescript");
       const source = (await readFile(path.join(app, name.endsWith(".ts") ? name : name + ".ts"), "utf8"))
         .replace('"@tauri-apps/api/core"', '"/tauri-core.js"');
@@ -2682,5 +2683,97 @@ test("the desktop classroom restores its saved layout after closing and reopenin
   await closeClassroom();
   frame = await openClassroom(shell);
   assert.deepEqual(await readScene(), initial);
+  assert.deepEqual(errors, []);
+});
+
+test("manual calibration uses the Bumi preview selected in settings without opening a local camera", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t);
+  await page.goto(origin + "/");
+  const image = await page.evaluate(async () => {
+    const setup = document.createElement("div");
+    setup.hidden = true;
+    setup.innerHTML = '<button id="vision-toggle"></button><select id="vision-device"></select><div id="vision-stage"><video id="vision-video"></video><canvas id="vision-overlay"></canvas></div><p id="vision-status"></p>';
+    document.body.appendChild(setup);
+    const sample = document.createElement("canvas");
+    const ctx = sample.getContext("2d");
+    ctx.fillStyle = "#ff0000";
+    ctx.fillRect(0, 0, sample.width, sample.height);
+    const image = sample.toDataURL("image/jpeg").split(",")[1];
+    window.__keepworkRobotCamera = {
+      current: () => ({ label: "Bumi 内置摄像头" }),
+      async open(push) { push(image); return () => {}; },
+    };
+    window.settingsCamera = (await import("/src/bumi-vision")).createBumiVision({});
+    await window.settingsCamera.openExternalCamera("bumi-robot");
+    return image;
+  });
+  await page.waitForFunction(() => window.settingsCamera.externalCameraReady("bumi-robot"), undefined, { timeout: 4000 });
+  const frame = await openClassroom("/bumi-classroom.html");
+  await page.evaluate(image => {
+    window.localRequests = 0;
+    navigator.mediaDevices.getUserMedia = async () => { window.localRequests++; throw Error("wrong camera"); };
+    window.cameraCommands = [];
+    window.robotCamera = ({ enabled, frames, options }) => {
+      window.cameraCommands.push({ enabled, id: options.streamId });
+      if (enabled) frames.onmessage({ image, mime: "image/jpeg" });
+      return "udp-image";
+    };
+  }, image);
+  await frame.locator("#classroom-calibrate").click();
+  await frame.locator("#classroom-calibration-camera").click();
+  const dialog = page.locator("#bumi-start-camera");
+  await dialog.locator("[data-open]").click();
+  assert.equal(await page.evaluate(() => window.localRequests), 0, "calibration requested the PC camera");
+  await dialog.locator("[data-snap]").waitFor({ state: "visible", timeout: 4000 });
+  const red = canvas => canvas.evaluate(el => el.getContext("2d").getImageData(12, 12, 1, 1).data[0]);
+  assert.ok(await red(dialog.locator("canvas:visible")) > 240);
+  await dialog.locator("[data-snap]").click();
+  assert.ok(await red(dialog.locator("canvas:visible")) > 240);
+  const commands = await page.evaluate(() => window.cameraCommands);
+  assert.deepEqual(commands.map(c => c.enabled), [true, false]);
+  assert.ok(commands[0].id && commands[0].id === commands[1].id);
+  assert.deepEqual(errors, []);
+});
+
+test("manual calibration handles Bumi disconnect, retry, source change and late frames", browserOptions, async t => {
+  const { page, errors, openClassroom } = await prepareClassroom(t, { fakeCamera: true });
+  const frame = await openClassroom("/bumi-classroom.html");
+  await page.evaluate(() => {
+    window.channels = [];
+    window.closedStreams = [];
+    window.robotCamera = ({ enabled, frames, options }) => {
+      if (enabled) window.channels.push({ frames, id: options.streamId });
+      else window.closedStreams.push(options.streamId);
+      return "udp-image";
+    };
+  });
+  await frame.locator("#classroom-calibrate").click();
+  await frame.locator("#classroom-calibration-camera").click();
+  const dialog = page.locator("#bumi-start-camera");
+  const select = dialog.locator("select");
+  await select.selectOption("bumi-robot");
+  assert.equal(await page.evaluate(() => window.channels.length), 0);
+  await dialog.locator("[data-open]").click();
+  assert.equal(await dialog.locator("[data-snap]").isVisible(), false);
+  await page.evaluate(() => window.channels[0].frames.onmessage({ ended: "机器人已断开" }));
+  assert.match(await dialog.getByRole("status").textContent(), /机器人已断开/);
+  assert.equal(await select.inputValue(), "bumi-robot");
+  await dialog.locator("[data-open]").click();
+  await page.evaluate(() => {
+    const sample = document.createElement("canvas");
+    window.channels[1].frames.onmessage({ image: sample.toDataURL().split(",")[1], mime: "image/png" });
+  });
+  await dialog.locator("[data-snap]").waitFor({ state: "visible", timeout: 4000 });
+  await select.selectOption({ value: "" });
+  await dialog.locator("video:visible").waitFor({ timeout: 5000 });
+  await dialog.locator("[data-snap]").waitFor({ state: "visible", timeout: 5000 });
+  await page.evaluate(() => window.channels[1].frames.onmessage({ ended: "旧机器人已断开" }));
+  assert.equal(await dialog.locator("video").isVisible(), true);
+  assert.equal(await dialog.locator("canvas").isVisible(), false);
+  await select.selectOption("bumi-robot");
+  await dialog.locator("[data-cancel]").click();
+  const [started, closed] = await page.evaluate(() => [window.channels.map(c => c.id), window.closedStreams]);
+  assert.equal(started.length, 3);
+  assert.deepEqual(closed, started);
   assert.deepEqual(errors, []);
 });

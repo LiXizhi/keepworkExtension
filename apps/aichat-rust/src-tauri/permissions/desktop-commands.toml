@@ -78,7 +78,7 @@ commands.allow = ["bumi_control", "bumi_remote_input", "bumi_remote_voice_status
 
 [[permission]]
 identifier = "allow-bumi-camera"
-description = "Allows the bundled desktop pet to subscribe to the Bumi camera."
+description = "Allows the bundled desktop pet and classroom calibration window to subscribe to the Bumi camera."
 commands.allow = ["bumi_robot_camera"]
 
 [[permission]]

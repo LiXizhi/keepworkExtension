@@ -4,5 +4,5 @@
   "description": "Local virtual classroom window.",
   "local": true,
   "windows": ["bumi-classroom"],
-  "permissions": ["allow-bumi-classroom"]
+  "permissions": ["allow-bumi-classroom", "allow-bumi-camera"]
 }

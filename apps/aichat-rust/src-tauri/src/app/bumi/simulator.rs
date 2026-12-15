@@ -74,6 +74,11 @@ fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
         .visible(false)
         .on_navigation(move |url| {
             if trusted_page(LABEL, url) {
+                navigation_control
+                    .robot_camera
+                    .lock()
+                    .unwrap()
+                    .stop_calibration();
                 pause_input(
                     &navigation_app,
                     &navigation_control,
@@ -113,6 +118,7 @@ fn open_on_window_thread(app: &AppHandle) -> tauri::Result<()> {
             }
             WindowEvent::Destroyed => {
                 session.take();
+                control.robot_camera.lock().unwrap().stop_calibration();
                 drop(session);
                 pause_input(&app, &control, id, &lifetime);
                 #[cfg(any(target_os = "macos", windows))]

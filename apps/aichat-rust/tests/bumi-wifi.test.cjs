@@ -185,6 +185,6 @@ test("Bumi built-in camera matches NOETIX Run 3.2.2 TCP 8888 + UDP 8080 protocol
   // Frontend capability-gated UI & camera source
   assert.match(html, /id="wifi-open-camera"[^>]*\bhidden\b/);
   assert.ok(wifiTs.includes('state.snapshot.robotCameraVersion === 1'));
-  assert.ok(wifiTs.includes('invoke("bumi_robot_camera"'));
+  assert.ok(read("src/bumi-robot-camera.ts").includes('invoke("bumi_robot_camera"'));
   assert.ok(visionTs.includes('ROBOT_CAMERA_ID = "bumi-robot"'));
 });

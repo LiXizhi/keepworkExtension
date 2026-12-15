@@ -48,6 +48,19 @@ type CameraView = CanvasImageSource & { videoWidth: number; videoHeight: number 
 const BOX_CAMERA_ID = "xiaozhi-box";
 export const ROBOT_CAMERA_ID = "bumi-robot";
 
+// Only a user's choice is shared with manual calibration. A pet route can
+// temporarily borrow the robot camera without changing that preference.
+const manualSourceKey = "keepwork.bumi.manual-camera.v1";
+function rememberManualCamera(id: string) {
+  try { window.localStorage.setItem(manualSourceKey, id === ROBOT_CAMERA_ID ? id : ""); }
+  catch { /* The manual source picker still works without storage. */ }
+}
+
+export function prefersRobotCamera(): boolean {
+  try { return window.localStorage.getItem(manualSourceKey) === ROBOT_CAMERA_ID; }
+  catch { return false; }
+}
+
 interface BoxCameraChoice { label: string }
 interface BoxCameraHost {
   current?: () => BoxCameraChoice | null;
@@ -392,6 +405,29 @@ function paintDetections(ctx: CanvasRenderingContext2D, w: number, h: number, mi
 }
 
 type RoutePlanMode = "walk" | "preview" | "unavailable";
+
+export function paintExternalFrame(canvas: HTMLCanvasElement, data: string, mime = "image/jpeg", sourceName = "摄像头"): Promise<void> {
+  if (!data || data.length > 2_000_000) return Promise.reject(new Error(`${sourceName}画面无效。`));
+  const safeMime = mime === "image/png" || mime === "image/webp" ? mime : "image/jpeg";
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => {
+      const width = image.naturalWidth || image.width;
+      const height = image.naturalHeight || image.height;
+      if (!width || !height) { reject(new Error(`${sourceName}没有返回有效画面。`)); return; }
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) { reject(new Error(`${sourceName}画面无法显示。`)); return; }
+      ctx.drawImage(image, 0, 0, width, height);
+      resolve();
+    };
+    image.onerror = () => reject(new Error(`${sourceName}画面无法显示。`));
+    image.src = `data:${safeMime};base64,${data}`;
+  });
+}
 
 export function createBumiVision(bridge: ClassroomVisionBridge) {
   const toggleBtn = document.getElementById("vision-toggle") as HTMLButtonElement | null;
@@ -1022,29 +1058,6 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
     syncUi();
   }
 
-  function paintExternalFrame(canvas: HTMLCanvasElement, data: string, mime = "image/jpeg", sourceName = "摄像头"): Promise<void> {
-    if (!data || data.length > 2_000_000) return Promise.reject(new Error(`${sourceName}画面无效。`));
-    const safeMime = mime === "image/png" || mime === "image/webp" ? mime : "image/jpeg";
-    return new Promise((resolve, reject) => {
-      const image = new Image();
-      image.onload = () => {
-        const width = image.naturalWidth || image.width;
-        const height = image.naturalHeight || image.height;
-        if (!width || !height) { reject(new Error(`${sourceName}没有返回有效画面。`)); return; }
-        if (canvas.width !== width || canvas.height !== height) {
-          canvas.width = width;
-          canvas.height = height;
-        }
-        const ctx = canvas.getContext("2d");
-        if (!ctx) { reject(new Error(`${sourceName}画面无法显示。`)); return; }
-        ctx.drawImage(image, 0, 0, width, height);
-        resolve();
-      };
-      image.onerror = () => reject(new Error(`${sourceName}画面无法显示。`));
-      image.src = `data:${safeMime};base64,${data}`;
-    });
-  }
-
   function externalPreviewStream(deviceId: string): MediaStream {
     const track = {
       readyState: "live" as "live" | "ended",
@@ -1091,6 +1104,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
         return;
       }
       closeBoxCamera = close;
+      rememberManualCamera(BOX_CAMERA_ID);
       stream = externalPreviewStream(BOX_CAMERA_ID);
       if (overlay) overlay.parentElement?.insertBefore(view, overlay);
       if (video) video.srcObject = null;
@@ -1151,6 +1165,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
         return;
       }
       closeBoxCamera = close;
+      if (!routeCameraOwner) rememberManualCamera(ROBOT_CAMERA_ID);
       stream = externalPreviewStream(ROBOT_CAMERA_ID);
       if (overlay) overlay.parentElement?.insertBefore(view, overlay);
       if (video) video.srcObject = null;
@@ -1207,6 +1222,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
         for (const track of acquired.getTracks()) track.stop();
         return;
       }
+      rememberManualCamera("");
       stream = acquired;
       const track = acquired.getVideoTracks?.()[0];
       track?.addEventListener("ended", () => {
@@ -1277,6 +1293,7 @@ export function createBumiVision(bridge: ClassroomVisionBridge) {
   }
 
   deviceSelect?.addEventListener("change", () => {
+    rememberManualCamera(deviceSelect.value);
     if (stream) {
       stop("正在切换摄像头…");
       void start();

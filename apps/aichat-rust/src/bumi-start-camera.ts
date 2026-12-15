@@ -1,4 +1,5 @@
-import { classroomJpeg, projectPoint, solveHomography, validFloorQuad, type FloorQuad, type Point2D } from "./bumi-vision";
+import { openRobotCamera } from "./bumi-robot-camera";
+import { ROBOT_CAMERA_ID, prefersRobotCamera, paintExternalFrame, classroomJpeg, projectPoint, solveHomography, validFloorQuad, type FloorQuad, type Point2D } from "./bumi-vision";
 
 interface Room { roomWidth: number; roomDepth: number }
 interface ReferenceRect { left: number; front: number; width: number; depth: number }
@@ -122,7 +123,7 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
   dialog.setAttribute("aria-labelledby", "bumi-start-camera-title");
   dialog.innerHTML = `
     <h2 id="bumi-start-camera-title">${locate ? "同步 Bumi" : "摄像头校准"}</h2>
-    <p>${locate ? "将摄像头固定并让 Bumi 站稳。首次标出地面四角后，每次同步会拍一张新照片交给 Keepwork 视觉服务识别双脚位置和朝向。" : "让小布米保持静止，用外部摄像头拍到双脚和地面参照区的四个角。拍照后在照片上标出位置。"}</p>
+    <p>${locate ? "将摄像头固定并让 Bumi 站稳。首次标出地面四角后，每次同步会拍一张新照片交给 Keepwork 视觉服务识别双脚位置和朝向。" : "让小布米保持静止，拍到双脚和地面参照区的四个角。内置摄像头朝前，若看不到双脚，请切换到外置摄像头。"}</p>
     <details>
       <summary>地面参照区（默认整个教室）</summary>
       <p>四角无法同时入镜时，可用与墙平行的地垫或地砖矩形。按虚拟教室的场景单位填写尺寸和位置。面向黑板时，黑板一侧为前。</p>
@@ -133,7 +134,7 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
         <label>进深 <input name="depth" type="number" min="0" step="any"></label>
       </div>
     </details>
-    <label class="camera-choice" hidden>摄像头 <select></select></label>
+    <label class="camera-choice" hidden>摄像头 <select><option value="">默认本机摄像头</option><option value="${ROBOT_CAMERA_ID}">Bumi 内置摄像头</option></select></label>
     <video autoplay playsinline muted hidden></video>
     <canvas hidden aria-label="在拍摄的地面照片上标记四角、双脚与朝向"></canvas>
     <p class="camera-note" role="status"></p>
@@ -153,7 +154,12 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
   const select = find<HTMLSelectElement>("select");
   const resetFloor = find<HTMLButtonElement>("[data-reset-floor]");
   let reference = locate ? readReference(room) : undefined;
-  let lastDeviceId = reference?.deviceId;
+  // Automatic sync uses the fixed external floor reference, never a moving first-person view.
+  let lastDeviceId = !locate && prefersRobotCamera() ? ROBOT_CAMERA_ID : reference?.deviceId;
+  if (!locate) {
+    select.value = lastDeviceId || "";
+    choice.hidden = false;
+  }
   let autoSync = Boolean(reference && !forceSetup);
   let reconfigured = false;
   function resetReference() {
@@ -171,6 +177,8 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
 
   let active = true;
   let stream: MediaStream | undefined;
+  let closeRobot: (() => void) | undefined;
+  let robotFrame: HTMLCanvasElement | undefined;
   let generation = 0;
   let captureSize = { videoWidth: 0, videoHeight: 0 };
   let deadline: number | undefined;
@@ -181,6 +189,9 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
   function stopStream() {
     generation++;
     if (deadline !== undefined) { window.clearTimeout(deadline); deadline = undefined; }
+    closeRobot?.();
+    closeRobot = undefined;
+    robotFrame = undefined;
     stream?.getTracks().forEach(track => track.stop());
     stream = undefined;
     video.srcObject = null;
@@ -191,6 +202,8 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
 
   function cameraError(message: string) {
     stopStream();
+    canvas.hidden = true;
+    choice.hidden = !!locate;
     note.textContent = message;
     open.disabled = open.hidden = false;
     open.textContent = "重新开启摄像头";
@@ -221,6 +234,58 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
     }
   }
 
+  async function showSources(ticket: number) {
+    const devices = await navigator.mediaDevices?.enumerateDevices?.().catch(() => []) || [];
+    if (!active || ticket !== generation) return;
+    const cameras = devices.filter(d => d.kind === "videoinput" && d.deviceId);
+    const options = cameras.map((d, index) => new Option(d.label || `摄像头 ${index + 1}`, d.deviceId));
+    if (!locate) {
+      options.unshift(new Option("默认本机摄像头", ""), new Option("Bumi 内置摄像头", ROBOT_CAMERA_ID));
+    }
+    select.replaceChildren(...options);
+    select.value = lastDeviceId || "";
+    choice.hidden = options.length < 2;
+  }
+
+  async function startRobot(ticket: number) {
+    // Decode outside the visible canvas so an old frame cannot overwrite a
+    // still photo or another source after cancellation.
+    const buffer = document.createElement("canvas");
+    let decoding = false;
+    const current = () => active && ticket === generation;
+    const waiting = () => { if (current()) cameraError("没有收到 Bumi 画面，请检查机器人 Wi-Fi 连接后重试。"); };
+    deadline = window.setTimeout(waiting, 20000);
+    note.textContent = "正在等待 Bumi 内置摄像头画面…";
+    const close = await openRobotCamera((image, mime) => {
+      if (!current() || decoding) return;
+      decoding = true;
+      void paintExternalFrame(buffer, image, mime, "Bumi 内置摄像头").then(() => {
+        if (!current()) return;
+        if (canvas.width !== buffer.width || canvas.height !== buffer.height) {
+          canvas.width = buffer.width;
+          canvas.height = buffer.height;
+        }
+        canvas.getContext("2d")!.drawImage(buffer, 0, 0);
+        window.clearTimeout(deadline);
+        deadline = window.setTimeout(waiting, 20000);
+        if (!robotFrame) {
+          robotFrame = canvas;
+          canvas.hidden = snap.hidden = false;
+          open.hidden = true;
+          note.textContent = "正在使用 Bumi 内置摄像头。请确认双脚和参照区入镜后拍照。";
+        }
+      }).catch(() => {
+        if (current()) cameraError("无法显示 Bumi 画面，请重新开启摄像头。");
+      }).finally(() => { decoding = false; });
+    }, reason => {
+      if (current()) cameraError(reason || "Bumi 内置摄像头已断开。");
+    }, message => {
+      if (current() && !robotFrame) note.textContent = message;
+    });
+    if (!current()) close();
+    else closeRobot = close;
+  }
+
   async function startCamera(deviceId = lastDeviceId) {
     stopStream();
     const ticket = generation;
@@ -228,9 +293,15 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
     canvas.hidden = undo.hidden = use.hidden = true;
     open.disabled = true;
     resetFloor.hidden = true;
-    if (locate) deadline = window.setTimeout(() => cameraError("打开摄像头超时。请检查相机权限并重试。"), 20000);
+    choice.hidden = !!locate;
+    lastDeviceId = deviceId;
     note.textContent = "正在打开摄像头…";
     try {
+      if (!locate && deviceId === ROBOT_CAMERA_ID) {
+        await startRobot(ticket);
+        return;
+      }
+      deadline = window.setTimeout(() => cameraError("打开摄像头超时。请检查相机权限并重试。"), 20000);
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("当前窗口无法使用摄像头。");
       const next = await navigator.mediaDevices.getUserMedia({ audio: false,
         video: deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: "environment" } } });
@@ -245,7 +316,7 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
       await video.play();
       // Some touch-panel WebViews resolve play() before the first decoded
       // frame has dimensions. Keep the acquisition timeout and the saved map.
-      while (locate && active && ticket === generation &&
+      while (active && ticket === generation &&
              (!video.videoWidth || !video.videoHeight || video.readyState < 2)) {
         await new Promise(resolve => window.setTimeout(resolve, 32));
       }
@@ -263,15 +334,14 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
       snap.hidden = false;
       open.hidden = true;
       note.textContent = reference && locate ? "当前画面尺寸或摄像头已改变，请拍照重新标定地面。" : "确认机器人和参照区入镜后拍照。";
-      const devices = await navigator.mediaDevices.enumerateDevices?.().catch(() => []) || [];
-      if (!active || ticket !== generation) return;
-      const cameras = devices.filter(d => d.kind === "videoinput" && d.deviceId);
-      select.replaceChildren(...cameras.map((d, index) => new Option(d.label || `摄像头 ${index + 1}`, d.deviceId)));
-      select.value = lastDeviceId || "";
-      choice.hidden = cameras.length < 2;
+      await showSources(ticket);
     } catch (cause) {
       if (active && ticket === generation) {
-        lastDeviceId = undefined;
+        if (deviceId === ROBOT_CAMERA_ID) {
+          cameraError(`无法开启 Bumi 内置摄像头，请检查机器人 Wi-Fi 连接。${cause instanceof Error ? cause.message : String(cause)}`);
+          return;
+        }
+        if (locate) lastDeviceId = undefined;
         cameraError("无法打开摄像头，请检查连接和相机权限。" +
           (cause instanceof Error ? " " + cause.message : ""));
       }
@@ -287,19 +357,28 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
   }
   open.onclick = () => { void startCamera(); };
   resetFloor.onclick = () => { resetReference(); void startCamera(); };
-  select.onchange = () => { autoSync = false; void startCamera(select.value); };
+  select.onchange = () => {
+    autoSync = false;
+    lastDeviceId = select.value;
+    if (stream || robotFrame || open.disabled) void startCamera(lastDeviceId);
+    else note.textContent = "请点击开启摄像头。";
+  };
   function takePhoto() {
-    if (!stream || !video.videoWidth || !video.videoHeight || video.readyState < 2) {
+    if (!robotFrame && (!stream || !video.videoWidth || !video.videoHeight || video.readyState < 2)) {
       note.textContent = "摄像头尚未传来画面，请稍后再拍。";
       return;
     }
     // Scale uniformly before drawing. The preview and clicks then share exactly these pixels.
-    const scale = Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight));
-    captureSize = { videoWidth: video.videoWidth, videoHeight: video.videoHeight };
-    canvas.width = photo.width = Math.max(1, Math.round(video.videoWidth * scale));
-    canvas.height = photo.height = Math.max(1, Math.round(video.videoHeight * scale));
+    const videoWidth = robotFrame?.width ?? video.videoWidth;
+    const videoHeight = robotFrame?.height ?? video.videoHeight;
+    const scale = Math.min(1, 1600 / Math.max(videoWidth, videoHeight));
+    captureSize = { videoWidth, videoHeight };
+    photo.width = Math.max(1, Math.round(videoWidth * scale));
+    photo.height = Math.max(1, Math.round(videoHeight * scale));
     try {
-      photo.getContext("2d")!.drawImage(video, 0, 0, photo.width, photo.height);
+      photo.getContext("2d")!.drawImage(robotFrame || video, 0, 0, photo.width, photo.height);
+      canvas.width = photo.width;
+      canvas.height = photo.height;
       paintPhoto(canvas, photo, points);
     } catch {
       cameraError("拍照失败，请重新开启摄像头。");
@@ -316,7 +395,7 @@ function cameraDialog(room: Room, signal: AbortSignal, locate?: LocateRobot, for
   }
   snap.onclick = takePhoto;
   canvas.onclick = event => {
-    if (points.length >= (locate ? 4 : marks.length)) return;
+    if (robotFrame || points.length >= (locate ? 4 : marks.length)) return;
     const rect = canvas.getBoundingClientRect();
     const point = { x: (event.clientX - rect.left) / rect.width, y: (event.clientY - rect.top) / rect.height };
     try {

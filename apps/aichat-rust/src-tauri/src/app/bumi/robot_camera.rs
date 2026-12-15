@@ -43,6 +43,7 @@ pub(super) struct RobotCamera {
 enum Viewer {
     Control,
     Pet,
+    Calibration,
     #[cfg(windows)]
     Classroom,
 }
@@ -106,6 +107,10 @@ impl RobotCamera {
                 active.stop.send_replace(true);
             }
         }
+    }
+
+    pub(super) fn stop_calibration(&mut self) {
+        self.stop_viewer(Viewer::Calibration, None);
     }
 
     pub(super) fn stop_control(&mut self) {
@@ -337,6 +342,8 @@ pub(in crate::app) async fn bumi_robot_camera(
     let url = window.url().map_err(|error| error.to_string())?;
     let viewer = if trusted_page(window.label(), &url) {
         Viewer::Control
+    } else if super::simulator::trusted_page(window.label(), &url) {
+        Viewer::Calibration
     } else if window.label() == "pet" && url.path() == "/pet.html" && local_page(&url) {
         Viewer::Pet
     } else {
@@ -530,10 +537,11 @@ mod tests {
     use tokio::time::sleep;
 
     #[test]
-    fn pet_and_console_share_frames_and_release_independently() {
+    fn calibration_pet_and_console_share_frames_and_release_independently() {
         let (stop, cancelled) = watch::channel(false);
         let (_done, finished) = watch::channel(());
         let pet_frames = Arc::new(Mutex::new(0));
+        let calibration_frames = Arc::new(Mutex::new(0));
         let console_frames = Arc::new(Mutex::new(0));
         let subscription = |id: &str, received: Arc<Mutex<usize>>| {
             Subscription::stream(
@@ -548,6 +556,10 @@ mod tests {
             active: Some(ActiveSession {
                 connection: "robot".into(),
                 viewers: HashMap::from([
+                    (
+                        Viewer::Calibration,
+                        subscription("manual", Arc::clone(&calibration_frames)),
+                    ),
                     (Viewer::Pet, subscription("pet", Arc::clone(&pet_frames))),
                     (
                         Viewer::Control,
@@ -564,8 +576,11 @@ mod tests {
             status: None,
             ended: None,
         };
+        camera.stop_viewer(Viewer::Calibration, Some("previous-dialog"));
         camera.stop_viewer(Viewer::Control, Some("previous-console"));
         assert!(camera.publish(frame.clone()).is_ok());
+        camera.stop_calibration();
+        assert_eq!(*calibration_frames.lock().unwrap(), 1);
         assert!(camera.control_connected("robot"));
         assert!(!camera.control_connected("old-robot"));
         #[cfg(windows)]
@@ -588,6 +603,7 @@ mod tests {
             assert_eq!(snapshot.try_recv().unwrap(), "data:image/jpeg;base64,frame");
             assert!(snapshot.is_closed());
         }
+        assert_eq!(*calibration_frames.lock().unwrap(), 1);
         assert_eq!(*pet_frames.lock().unwrap(), 2);
         assert_eq!(*console_frames.lock().unwrap(), 1);
         camera.stop_viewer(Viewer::Pet, Some("pet"));

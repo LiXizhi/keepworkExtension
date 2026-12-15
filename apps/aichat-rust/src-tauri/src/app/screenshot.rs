@@ -67,7 +67,8 @@ pub(super) async fn desktop_get_screenshot_permission(
     let caller = Caller::bind(window, document, &token)?;
     caller.validate()?;
     let access = caller.app.state::<ScreenshotAccess>();
-    Ok(legacy_permission_status(access.busy.try_lock().is_err()))
+    let busy = access.busy.try_lock().is_err();
+    Ok(legacy_permission_status(busy))
 }
 
 // Compatibility no-op. The computer_use tool is the screenshot permission.
