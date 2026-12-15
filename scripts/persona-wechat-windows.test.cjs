@@ -681,6 +681,84 @@ test('a native picker deadline is reported separately from cancellation and perm
     assert.deepEqual(actions, ['select','select','select','read']);
 });
 
+test('the classic Windows tray wakes only one verified hidden WeChat with a unique, stable button',
+    {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
+    const restore = wechatWindowScript.match(/^function Restore-TrayCandidate\b.*?^\}/ms)?.[0];
+    const classic = wechatWindowScript.match(/^  static IntPtr ShellChild\(.*?^  public static bool InvokeClassicWechat\(.*?^  \}/ms)?.[0];
+    assert.ok(restore && classic);
+    // Run the actual selection and toolbar lookup against a synthetic Explorer tree.
+    // No native calls or desktop controls are available to the fixture.
+    assert.doesNotMatch(classic, /DllImport/);
+    const probe = `
+$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @'
+using System;
+public class Toolbar {
+  public int accChildCount = 2;
+  int reads;
+  public string get_accName(int id) {
+    if (id != 2) return "Other";
+    if (WxWindow.scenario == "changed" && ++reads > 1) return "Other";
+    return WxWindow.scenario == "partial" ? "微信助手" : "微信";
+  }
+  public int get_accRole(int id) { return WxWindow.scenario == "wrongRole" ? 0 : 43; }
+  public int get_accState(int id) { return WxWindow.scenario == "disabled" ? 1 : 0; }
+  public void accDoDefaultAction(int id) { WxWindow.invoked += id; }
+}
+public static class WxWindow {
+  public static string scenario;
+  public static int invoked;
+  public static IntPtr[] MainHandles(int pid,bool visible) {
+    return scenario == "multiple" ? new [] {(IntPtr)1,(IntPtr)2} : new [] {(IntPtr)1};
+  }
+  public static string ClassName(IntPtr h) { return h == (IntPtr)10 ? "Shell_TrayWnd" : "Qt51514QWindowIcon"; }
+  public static bool IsWindowVisible(IntPtr h) { return h != (IntPtr)1 || scenario == "visible"; }
+  public static string WindowText(IntPtr h) { return scenario == "wrongTitle" ? "Other" : "微信"; }
+  static int WindowProcess(IntPtr h) { return scenario == "foreign" && h == (IntPtr)13 ? 9 : 8; }
+  static IntPtr FindWindow(string cls,IntPtr title) {
+    return scenario == "duplicate" && cls == "NotifyIconOverflowWindow" ? (IntPtr)20 : IntPtr.Zero;
+  }
+  static IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title) {
+    int p = parent.ToInt32();
+    if ((p == 10 && cls == "TrayNotifyWnd") || (p == 11 && cls == "SysPager") ||
+        ((p == 12 || p == 20) && cls == "ToolbarWindow32")) return (IntPtr)(p+1);
+    return IntPtr.Zero;
+  }
+  static int AccessibleObjectFromWindow(IntPtr bar,uint obj,ref Guid iid,out Toolbar items) {
+    items = new Toolbar(); return obj == 0xfffffffc ? 0 : -1;
+  }
+  ${classic.replaceAll("Accessibility.IAccessible", "Toolbar")}
+}
+'@
+function Get-WechatWindowProcesses { @{Id=7} }
+function Is-Official { $case -ne 'unsigned' }
+function Get-Identity($proc,$handle) { @{hwnd=$handle;pid=$proc.Id} }
+function Resolve-Grant($grant) { if ($case -ne 'stale') { $grant.hwnd } }
+function Get-ShellTrayRoot { @{Current=@{NativeWindowHandle=10;ProcessId=8}} }
+function Open-WechatTrayWindow { $script:usedUIA=$true; return $false }
+${restore.replace('[Environment]::OSVersion.Version.Build', '$build')}
+$cases=foreach ($case in 'classic','modern','multiple','unsigned','stale','visible','wrongTitle',
+                        'foreign','partial','duplicate','changed','wrongRole','disabled') {
+    $build=if ($case -eq 'modern') { 22631 } else { 19045 }
+    [WxWindow]::scenario=$case; [WxWindow]::invoked=0; $script:usedUIA=$false
+    $restored=Restore-TrayCandidate
+    @{name=$case; restored=$restored; invoked=[WxWindow]::invoked; uia=$script:usedUIA}
+}
+ConvertTo-Json -InputObject @($cases) -Compress
+`;
+    const bootstrap = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);' +
+        '& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+    const shell = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const rows = JSON.parse(require('node:child_process').execFileSync(shell, ['-NoProfile','-NonInteractive','-Command',bootstrap],
+        {input:probe, encoding:'utf8', timeout:15000, windowsHide:true}));
+    for (const row of rows) {
+        assert.equal(row.invoked, row.name === 'classic' ? 2 : 0, row.name);
+        assert.equal(row.restored, row.name === 'classic', row.name);
+        assert.equal(row.uia, !['classic','unsigned','multiple'].includes(row.name), row.name);
+    }
+});
+
 test('the Windows picker reveals itself, waits for WeChat without refocusing, and reports cancellation or timeout',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');

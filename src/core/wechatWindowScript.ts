@@ -13,7 +13,7 @@ $env:TMP = $wxTemp
 # A daemon launched from pwsh can inherit the PowerShell 7 module search path.
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
 Add-Type -AssemblyName System.Windows.Forms, UIAutomationClient, UIAutomationTypes
-Add-Type @'
+Add-Type -ReferencedAssemblies System.dll,System.Core.dll,Accessibility.dll -TypeDefinition @'
 using System;
 using System.Text;
 using System.Collections.Generic;
@@ -42,6 +42,49 @@ public static class WxWindow {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, IntPtr title);
   public static int WindowProcess(IntPtr h) {
     int pid; GetWindowThreadProcessId(h, out pid); return pid;
+  }
+  // Explorer's classic notification toolbar exposes its items through MSAA,
+  // even when UI Automation sees only a Pane and no NotifyItemIcon buttons.
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+  static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+  [DllImport("oleacc.dll")]
+  static extern int AccessibleObjectFromWindow(IntPtr window,uint objectId,ref Guid iid,
+    [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible accessible);
+  static IntPtr ShellChild(IntPtr parent,string cls,int shellPid) {
+    if (parent == IntPtr.Zero) return IntPtr.Zero;
+    var child = FindWindowEx(parent,IntPtr.Zero,cls,null);
+    return child != IntPtr.Zero && WindowProcess(child) == shellPid ? child : IntPtr.Zero;
+  }
+  public static bool InvokeClassicWechat(IntPtr shell,int shellPid) {
+    if (shell == IntPtr.Zero || WindowProcess(shell) != shellPid || ClassName(shell) != "Shell_TrayWnd") return false;
+    var tray = ShellChild(shell,"TrayNotifyWnd",shellPid);
+    var pager = ShellChild(tray,"SysPager",shellPid);
+    var overflow = FindWindow("NotifyIconOverflowWindow",IntPtr.Zero);
+    if (overflow != IntPtr.Zero && WindowProcess(overflow) != shellPid) return false;
+    Accessibility.IAccessible match = null;
+    IntPtr toolbar = IntPtr.Zero;
+    int child = 0;
+    string name = null;
+    var iid = typeof(Accessibility.IAccessible).GUID;
+    foreach (var parent in new [] {pager,overflow}) {
+      var bar = ShellChild(parent,"ToolbarWindow32",shellPid);
+      if (bar == IntPtr.Zero) continue;
+      Accessibility.IAccessible items;
+      if (AccessibleObjectFromWindow(bar,0xfffffffc,ref iid,out items) != 0 || items == null) return false;
+      int count = items.accChildCount;
+      for (int i=1; i<=count; ++i) {
+        string label = (items.get_accName(i) ?? "").Trim();
+        if (label != "微信" && label != "WeChat" && label != "Weixin") continue;
+        if (match != null) return false;
+        match = items; toolbar = bar; child = i; name = label;
+      }
+    }
+    // Toolbar positions can change between enumeration and the default action.
+    if (match == null || WindowProcess(toolbar) != shellPid || !IsWindowVisible(toolbar) ||
+        (int)match.get_accRole(child) != 0x2b || ((int)match.get_accState(child) & 0x18001) != 0 ||
+        (match.get_accName(child) ?? "").Trim() != name) return false;
+    match.accDoDefaultAction(child);
+    return true;
   }
   delegate bool EnumProc(IntPtr h, IntPtr data);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr data);
@@ -369,6 +412,17 @@ function Restore-TrayCandidate {
     })
     if ($candidates.Count -ne 1) { return $false }
     $candidate=$candidates[0]
+    if ([Environment]::OSVersion.Version.Build -lt 22000) {
+        try {
+            $shell=Get-ShellTrayRoot 'Shell_TrayWnd'
+            $handle=Resolve-Grant $candidate
+            if ($shell -and $handle -and ![WxWindow]::IsWindowVisible($handle) -and
+                [WxWindow]::WindowText($handle).Trim() -in '微信','WeChat','Weixin' -and
+                [WxWindow]::InvokeClassicWechat([IntPtr]$shell.Current.NativeWindowHandle,$shell.Current.ProcessId)) {
+                return $true
+            }
+        } catch { return $false }
+    }
     return Open-WechatTrayWindow $candidate
 }
 function Select-Grant($persona, $offerSessionSend, $offerChatRead) {

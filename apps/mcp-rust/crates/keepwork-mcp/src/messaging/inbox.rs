@@ -1610,17 +1610,13 @@ impl MessagingService {
 
     // This read-only endpoint cannot follow a matching root into another
     // persona's organization. It never starts a listener or reads the inbox.
-    pub(crate) fn dingtalk_preview_rules(
+    pub(crate) fn dingtalk_preview_config(
         &self,
         owner: &str,
         agent_id: &str,
         binding_id: &str,
         root: &str,
-        saved_prompt: &str,
-    ) -> Result<(Vec<String>, String), PersonaError> {
-        if binding_id.is_empty() {
-            return Ok((Vec::new(), String::new()));
-        }
+    ) -> Result<(MessageConfig, String), PersonaError> {
         let rules_dir = {
             let inner = self.lock();
             let binding = &inner
@@ -1636,8 +1632,21 @@ impl MessagingService {
                 .binding;
             binding.rules_dir.clone()
         };
-        let (rules, prompt) =
-            read_rules(root, rules_dir.as_deref()).map_err(|error| error.into_persona_error())?;
+        read_rules(root, rules_dir.as_deref()).map_err(|error| error.into_persona_error())
+    }
+
+    pub(crate) fn dingtalk_preview_rules(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        binding_id: &str,
+        root: &str,
+        saved_prompt: &str,
+    ) -> Result<(Vec<String>, String), PersonaError> {
+        if binding_id.is_empty() {
+            return Ok((Vec::new(), String::new()));
+        }
+        let (rules, prompt) = self.dingtalk_preview_config(owner, agent_id, binding_id, root)?;
         // Only the persisted persona may refer to brain files. A temporary
         // prompt can change advice, never which files are read.
         let brain = agent_brain_instructions(root, saved_prompt).map_err(PersonaError::bad)?;
@@ -1651,6 +1660,7 @@ impl MessagingService {
             "nicknameRoutingVersion": 1,
             "roleWriteVersion": 1,
             "dingtalkAutoReplyPreviewVersion": 1,
+            "dingtalkPreviewWikiVersion": 1,
             "dingtalkResponderVersion": 1,
             "channels": agent_bindings_views(self, owner, agent_id),
         })

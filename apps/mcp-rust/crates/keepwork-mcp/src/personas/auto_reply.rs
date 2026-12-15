@@ -61,6 +61,125 @@ impl Request {
     }
 }
 
+// Owner-only panel lookup. Keep the wiki out of the responder, the settings
+// chat tool, and every model turn, including when an old client reconnects.
+pub(super) async fn preview_wiki(
+    state: &AppState,
+    owner: &str,
+    id: &str,
+    input: &Value,
+) -> Result<Value, PersonaError> {
+    let binding = input["binding"].as_str().unwrap_or_default();
+    let question = input["question"].as_str().unwrap_or_default().trim();
+    if binding.is_empty() || question.is_empty() || question.chars().count() > 2_000 {
+        return Err(PersonaError::bad("请选择有效的钉钉账号并输入试答问题"));
+    }
+    let changed = || PersonaError::bad("画像或知识范围已变化，请重新试答");
+    let wiki_root = || {
+        let root = state
+            .personas
+            .agent_root(owner, id)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(changed)?;
+        let (rules, _) = state
+            .messaging
+            .dingtalk_preview_config(owner, id, binding, &root)?;
+        if !rules.knowledge.is_empty() {
+            return Err(changed());
+        }
+        Ok(root)
+    };
+    let root = wiki_root()?;
+    let Some(topic) = wiki_topic(question) else {
+        return Ok(json!({"matched":false}));
+    };
+    let path = root.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let sources = crate::messaging::policy::scoped_knowledge_context(
+            &path,
+            &["_wiki".into()],
+            "allow",
+            &topic,
+        );
+        wiki_entry(&sources, &topic)
+    })
+    .await
+    .map_err(|_| PersonaError::bad("第二大脑查询失败，请重试"))?;
+    if wiki_root()? != root {
+        return Err(changed());
+    }
+    match found {
+        Some((text, source))
+            if source.starts_with("_wiki/") && !sensitive(&text) && !sensitive(&source) =>
+        {
+            Ok(json!({"matched":true,"text":text,"source":source}))
+        }
+        _ => Ok(json!({"matched":false})),
+    }
+}
+
+// Curated notes also use Markdown headings and labelled facts. Only quote
+// the first short paragraph under an exact heading, never an entire chunk.
+fn wiki_entry(sources: &str, topic: &str) -> Option<(String, String)> {
+    if let Some(entry) = definition_with_source(sources, &[topic.to_owned()]) {
+        return Some(entry);
+    }
+    for block in sources.strip_prefix("来源：")?.split("\n\n来源：") {
+        let mut lines = block.lines();
+        let source = lines.next().unwrap_or_default().trim();
+        if !source.starts_with("_wiki/") || source.chars().count() > 180 {
+            continue;
+        }
+        let mut heading = false;
+        for line in lines.map(str::trim).filter(|line| !line.is_empty()) {
+            if line.starts_with('#') {
+                heading = line.trim_start_matches('#').trim().eq_ignore_ascii_case(topic);
+                continue;
+            }
+            let fact = line.trim_start_matches(['-', '*', ' ']);
+            let labelled = fact.split_once(['：', ':']).is_some_and(|(key, _)| {
+                key.trim_end_matches(['*', ' ']).eq_ignore_ascii_case(topic)
+            });
+            if (heading || labelled)
+                && !line.starts_with(['|', '!', '[', '`', '<'])
+                && (6..=240).contains(&line.chars().count())
+            {
+                return Some((line.to_owned(), source.to_owned()));
+            }
+            heading = false;
+        }
+    }
+    None
+}
+
+// Match the whole subject. A passing mention of a shorter term should not
+// replace a normal reply about a different subject, a price or a decision.
+fn wiki_topic(question: &str) -> Option<String> {
+    if sensitive(question)
+        || owner_decision(question)
+        || wechat_identity::IdentityQuestion::parse(question, None).is_some()
+    {
+        return None;
+    }
+    let trim = |c: char| c.is_whitespace() || "？?。！!，,：:《》「」".contains(c);
+    let mut topic = question.trim_matches(trim);
+    for prefix in [
+        "请问", "请", "帮我", "介绍一下", "介绍下", "介绍", "解释一下", "什么是", "什么叫",
+    ] {
+        if let Some(rest) = topic.strip_prefix(prefix) {
+            topic = rest.trim_matches(trim);
+        }
+    }
+    for suffix in ["呢", "吗", "是什么意思", "什么意思", "是什么", "的定义"] {
+        if let Some(rest) = topic.strip_suffix(suffix) {
+            topic = rest.trim_matches(trim);
+        }
+    }
+    (2..=80)
+        .contains(&topic.chars().count())
+        .then(|| topic.to_owned())
+}
+
 pub(super) async fn preview(
     state: &AppState,
     owner: &str,
@@ -868,6 +987,40 @@ history 是同一提问者最近的已完成对话，引用优先，换话题即
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_wiki_uses_exact_subjects_in_headings_and_facts() {
+        let data = "来源：_wiki/notes/course.md\n## 入门课程\n\n请先安装客户端，再打开示例。\n\n- **上课地点**：一楼教室。\n## 高阶课程\n## 其他\n这里不是课程内容。";
+        for (q, expected) in [
+            ("请介绍一下入门课程", "请先安装客户端，再打开示例。"),
+            ("上课地点？", "- **上课地点**：一楼教室。"),
+        ] {
+            let (text, path) = wiki_entry(data, &wiki_topic(q).unwrap()).unwrap();
+            assert_eq!(text, expected);
+            assert_eq!(path, "_wiki/notes/course.md");
+        }
+        assert!(wiki_entry(data, "课程").is_none());
+        assert!(wiki_entry(data, "高阶课程").is_none());
+        assert!(wiki_topic("你是谁").is_none());
+        assert!(wiki_topic("活动模型报价").is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a local Paracraft brain, no network or model"]
+    fn dingtalk_panel_definition_from_real_wiki() {
+        let root = std::env::var("KEEPWORK_TEST_PARACRAFT_BRAIN").unwrap();
+        let topic = wiki_topic("什么是活动模型").unwrap();
+        let sources = crate::messaging::policy::scoped_knowledge_context(
+            &root,
+            &["_wiki".into()],
+            "allow",
+            &topic,
+        );
+        let (text, source) = wiki_entry(&sources, &topic).unwrap();
+        assert!(text.contains("活动模型") && text.contains("bone hierarchy"));
+        assert_eq!(source, "_wiki/notes/paracraft-features.md");
+        assert!(!sensitive(&text) && !sensitive(&source));
+    }
 
     fn request(question: &str, prompt: &str) -> Request {
         Request {

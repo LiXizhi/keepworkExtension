@@ -6,7 +6,9 @@ For an account that WeChat declines to sign in on the web, open the chat list in
 
 While the page shows the elapsed connection time, use **Alt+Tab** or the taskbar to find **Keepwork · 连接本机微信窗口**. Connecting or manually checking restores the selected window if minimized. You can retry after cancellation or timeout. If the page loses the reply, choose **重新检查** to retrieve the current binding.
 
-If the picker is empty, open WeChat from the taskbar or system tray and show its chat list. The picker searches again every 1.5 seconds until it finds a window or the request times out.
+If WeChat is hidden in the system tray, the picker tries to restore a single verified main window. On Windows 10 this also works with a visible WeChat icon in the classic notification area. The picker preselects a single available window. If several appear, choose one yourself. You still need to confirm the connection.
+
+If the picker stays empty, open WeChat from the taskbar or system tray and show its chat list. The picker searches again every 1.5 seconds until it finds a window or the request times out.
 
 The window grant belongs to the requesting persona for the lifetime of the local helper. After disconnecting, restarting the helper, or replacing the window, select the window again. Hourly monitoring uses the web connection.
 
@@ -45,6 +47,12 @@ All endpoints require `X-Agent-Owner`. Owner keys use the same Origin-bound capa
 | `/:id/remove` | POST | Cancel, detach owned listeners, delete Agent data; preserve brain files |
 
 The channel operations delegate to `MessagingService`, maintaining compatibility with existing `/messaging` settings. Bindings are unique by stable platform identity. Message bodies are in a dedicated `messaging-v1/inbox.json`; ordinary status receipts contain no message text. Clears retain delivery tombstones. Active/queued automatic work is cancelled on takeover; work already submitted to DWS may have completed and cannot be recalled.
+
+### Local references in the DingTalk test panel
+
+When messaging options advertise `dingtalkPreviewWikiVersion: 1`, the owner can test a linked DingTalk account with no public folders against the persona's local wiki. The panel posts only `{binding, question}` to `/agents/personas/:id/dingtalk-preview-wiki`. The helper verifies the owner, persona, binding, brain root and empty public scope before and after lookup. It searches only the saved root's `_wiki` for a concise matching definition, heading or labelled fact. The reply is `{matched:true, text, source}` or `{matched:false}`.
+
+The panel shows a match locally and excludes that turn from future model history. A miss continues with the regular preview. Saved public folders, previous helpers, settings chat tools and live responders retain the existing public scope. This lookup never starts a listener, reads a conversation, invokes a model or changes permissions.
 
 ## Execution and scheduling
 

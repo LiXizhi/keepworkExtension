@@ -586,6 +586,7 @@ async fn dingtalk_preview_negotiates_read_only_identity_without_borrowing_anothe
     assert_eq!(status, StatusCode::OK);
     let options: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(options["dingtalkAutoReplyPreviewVersion"], 1);
+    assert_eq!(options["dingtalkPreviewWikiVersion"], 1);
     let (status, _, body) = send(&state, persona("POST",route, Some(
         r#"{"binding":"","mode":"rules","name":"草稿名","prompt":"对外称呼：小满。禁止联网。","root":"private","knowledge":["secrets"],"knowledgeMode":"exclude"}"#,
     ))).await;
@@ -690,6 +691,86 @@ async fn dingtalk_preview_negotiates_read_only_identity_without_borrowing_anothe
         serde_json::json!(["knowledge", "datetime"])
     );
     assert!(response["rules"].to_string().contains("根据公开资料"));
+    assert_eq!(state.messaging.list_views(), before);
+
+    let wiki = "/agents/personas/default-persona/dingtalk-preview-wiki";
+    // A non-empty saved allowlist always wins, even over a forged empty one.
+    let (status, _, _) = send(&state, persona("POST", wiki, Some(&request))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let notes = brain.join("_wiki/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(
+        notes.join("terms.md"),
+        "# 术语\n\n| Live Model (活动模型) | Full bone hierarchy for use as actor |\n敏感词条是 api_key 的示例。",
+    )
+    .unwrap();
+    let empty = serde_json::json!({
+        "channel":"dingtalk","root":brain,"profile":"two:user",
+        "config":{"version":1,"groups":[],"knowledge":[],"keywords":[]},
+        "prompt":"禁止联网。"
+    })
+    .to_string();
+    let (status, _, body) = send(&state, persona("POST", "/messaging/config", Some(&empty))).await;
+    assert_eq!(status, StatusCode::OK);
+    let row: Value = serde_json::from_slice(&body).unwrap();
+    let bind = serde_json::json!({"binding":row["id"]}).to_string();
+    let (status, _, _) = send(
+        &state,
+        persona("POST", "/agents/personas/default-persona/bind", Some(&bind)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let before = state.messaging.list_views();
+    let lookup = |question: &str| {
+        serde_json::json!({
+            "binding":row["id"], "question":question, "knowledge":["private"],
+            "root":brain.join("private"), "knowledgeMode":"exclude"
+        })
+        .to_string()
+    };
+    let question = lookup("什么是活动模型");
+    let mut other = persona("POST", wiki, Some(&question));
+    other
+        .headers_mut()
+        .insert("x-agent-owner", "b".repeat(32).parse().unwrap());
+    let (status, _, _) = send(&state, other).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = send(
+        &state,
+        persona("POST", wiki, Some(r#"{"question":"什么是活动模型"}"#)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for q in ["什么是活动模型", "请问，活动模型是什么？", "介绍一下活动模型"] {
+        let (status, _, body) = send(&state, persona("POST", wiki, Some(&lookup(q)))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            serde_json::json!({
+                "matched":true,"source":"_wiki/notes/terms.md",
+                "text":"Live Model (活动模型)，Full bone hierarchy for use as actor"
+            })
+        );
+    }
+    for q in [
+        "你是谁",
+        "活动模型的最新价格",
+        "什么是敏感词条",
+        "请介绍活动模型并报价",
+    ] {
+        let (status, _, body) = send(&state, persona("POST", wiki, Some(&lookup(q)))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            serde_json::json!({"matched":false})
+        );
+    }
+    // Neither a previous client nor the settings chat tool can see the local answer.
+    let (status, _, body) = send(&state, persona("POST", route, Some(&question))).await;
+    assert_eq!(status, StatusCode::OK);
+    let public: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(public["sources"], serde_json::json!([]));
+    assert!(!public.to_string().contains("bone hierarchy"));
     assert_eq!(state.messaging.list_views(), before);
     drop(state);
     std::fs::remove_dir_all(home).unwrap();

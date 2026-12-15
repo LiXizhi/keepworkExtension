@@ -154,6 +154,7 @@ async fn post_action_inner(
             .start_dingtalk_for_persona(owner, id, input)
             .await
             .map_err(|error| error.into_persona_error()),
+        "dingtalk-preview-wiki" => auto_reply::preview_wiki(&state, owner, id, input).await,
         "dingtalk-preview" => {
             let binding = match input.get("binding") {
                 Some(Value::String(value)) => value.as_str(),
@@ -688,6 +689,10 @@ fn excerpt_from_sources(sources: &str, question: &str) -> Option<String> {
         .into_iter()
         .filter(|phrase| !phrase_overlaps_question_word(phrase))
         .collect();
+    definition_with_source(sources, &phrases).map(|(line, source)| format!("{line} 来源：{source}"))
+}
+
+fn definition_with_source(sources: &str, phrases: &[String]) -> Option<(String, String)> {
     if phrases.is_empty() {
         return None;
     }
@@ -711,7 +716,7 @@ fn excerpt_from_sources(sources: &str, question: &str) -> Option<String> {
             if cleaned.chars().count() < 8 || cleaned.chars().count() > 240 {
                 continue;
             }
-            for phrase in &phrases {
+            for phrase in phrases {
                 let rank = crate::messaging::policy::definition_rank(line, phrase);
                 if rank == 0 {
                     continue;
@@ -723,7 +728,7 @@ fn excerpt_from_sources(sources: &str, question: &str) -> Option<String> {
             }
         }
     }
-    best.map(|(_, line, source)| format!("{line} 来源：{source}"))
+    best.map(|(_, line, source)| (line, source))
 }
 
 fn cjk_phrases(question: &str, min: usize, max: usize) -> Vec<String> {
