@@ -216,12 +216,15 @@ export function installPetClassroom(api: DesktopPetBridge, host: {
         control.disabled = disabled;
         control.title = draft.value || s.richDraft ? "请先处理当前草稿" : "";
       }
+      const connected = keys?.robot === true;
+      button("teacher-roleplay").hidden = !connected;
+      button("teacher-playback").hidden = !connected;
       const playback = host.playback();
       button("teacher-playback").disabled = !playback;
       button("teacher-playback").textContent = playback === "paused" ? "继续讲解" : "暂停讲解";
-      element("teacher-device").hidden = !keys;
+      element("teacher-device").hidden = !connected;
       button("teacher-robot").title = "打开小布米控制台";
-      button("teacher-stop").hidden = !keys?.robot;
+      button("teacher-stop").hidden = !connected;
       button("teacher-stop").title = "停止小布米移动，请确认机器人已停稳";
     }
     if (!keys?.active) lastEdit = "";

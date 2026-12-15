@@ -444,6 +444,29 @@ test("native robot menu beside pet follows current selection without executing a
   assert.equal(pet.calls.some(c => c.name === "send"), false);
 });
 
+test("classroom panel shows Bumi controls only while the robot is connected", async () => {
+  const disconnected = { ...classroomKeys, robot: false, canDrive: false };
+  const pet = await renderer(classroomState({ teacherKeys: disconnected }), { windowsNative: true });
+  function check(connected) {
+    assert.equal(pet.element("teacher-tools").hidden, false);
+    for (const id of ["teacher-explain", "teacher-question", "teacher-end"]) {
+      assert.equal(pet.element(id).hidden, false, id);
+    }
+    for (const id of ["teacher-roleplay", "teacher-playback", "teacher-device", "teacher-stop"]) {
+      assert.equal(pet.element(id).hidden, !connected, id);
+    }
+  }
+  check(false);
+  pet.publish({ teacherKeys: { ...classroomKeys, canDrive: false } });
+  check(true);
+  pet.publish({ teacherKeys: disconnected });
+  check(false);
+  pet.publish({ teacherKeys: classroomKeys });
+  check(true);
+  pet.publish({ teacherKeys: undefined });
+  check(false);
+});
+
 test("the classroom stop button works during a busy turn without touching the draft", async () => {
   const pet = await renderer(classroomState({ draft: "上课笔记", busy: true }), { windowsNative: true });
   const stop = pet.element("teacher-stop");
@@ -738,7 +761,7 @@ test("iframe handoff sends the draft once and replaces the waiting line with its
   assert.equal(pet.element("reply").textContent, "This slide introduces the lesson.");
 });
 
-test("a local reply shows the spoken text, announces a single pause and returns focus on completion", async t => {
+test("clicking a local reply pauses silently, resumes at the last boundary and returns focus on completion", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const speech = speechBrowser();
   speech.browser.getSelection = () => ({ toString: () => "Selected text" });
@@ -764,15 +787,14 @@ test("a local reply shows the spoken text, announces a single pause and returns 
   assert.equal(reply.textContent, "暂停中");
   pet.publish(final);
   staleEnd();
-  assert.deepEqual(speech.utterances.map(u => u.text), ["Hello!", "暂停中"]);
-  speech.finish();
+  assert.deepEqual(speech.utterances.map(u => u.text), ["Hello!"]);
   t.mock.timers.tick(60_000);
   assert.equal(pet.element("bubble").hidden, false, "paused audio keeps its reply visible");
   assert.equal(reply.textContent, "暂停中");
   assert.equal(pet.calls.some(call => call.name === "release-reply-focus"), false);
   reply.click();
   assert.equal(reply.textContent, "Hello!");
-  assert.deepEqual(speech.utterances.map(u => u.text), ["Hello!", "暂停中", "lo!"]);
+  assert.deepEqual(speech.utterances.map(u => u.text), ["Hello!", "lo!"]);
   assert.equal(pet.calls.some(call => call.name === "open"), false);
   speech.finish();
   await settle();
@@ -780,7 +802,7 @@ test("a local reply shows the spoken text, announces a single pause and returns 
   assert.equal(reply.classList.contains("speech-control"), false);
   pet.publish(final);
   assert.equal(pet.element("bubble").hidden, true);
-  assert.equal(speech.utterances.length, 3);
+  assert.equal(speech.utterances.length, 2);
   assert.deepEqual(pet.calls.filter(call => call.name === "release-reply-focus"), [
     { name: "release-reply-focus", args: { context: "session:fixture" } },
   ]);
@@ -838,7 +860,7 @@ test("main chat pause and resume affect only the current caption", async () => {
   pet.publish({ busy: false, reply: { text: "讲到这一页" }, remoteNarrationToken: "reply:fixture" });
   for (let i = 0; i < 2; ++i) pet.publish({ remoteNarrationPaused: true });
   assert.equal(pet.element("reply").textContent, "暂停中");
-  assert.deepEqual(speech.utterances.map(item => item.text), ["暂停中"]);
+  assert.equal(speech.utterances.length, 0);
   pet.publish({ remoteNarrationPaused: false });
   assert.equal(pet.element("reply").textContent, "讲到这一页");
   pet.publish({ remoteNarrationToken: null });
@@ -1065,7 +1087,7 @@ test("shared pet speech displays live prose before the final reply and controls 
   assert.match(pet.element("reply").title, /继续|恢复/);
   assert.equal(pet.element("reply").textContent, "暂停中");
   pet.publish({ petSpeech: sharedSpeech("paused", more) });
-  assert.deepEqual(system.utterances.map(item => item.text), ["暂停中"]);
+  assert.equal(system.utterances.length, 0);
   pet.element("reply").click();
   await settle();
   const controls = pet.calls.filter(call => call.name.endsWith("-speech"));
@@ -1076,7 +1098,7 @@ test("shared pet speech displays live prose before the final reply and controls 
   assert.equal(pet.element("reply").hidden, false, "receiving the final text must keep ongoing playback visible");
   pet.publish({ petSpeech: sharedSpeech("ended", more) });
   assert.equal(pet.element("bubble").hidden, true);
-  assert.deepEqual(system.utterances.map(item => item.text), ["暂停中"], "never replay shared speech through the system voice");
+  assert.equal(system.utterances.length, 0, "never replay shared speech through the system voice");
   assert.deepEqual(pet.calls.at(-1), { name: "release-reply-focus", args: { context: "session:fixture" } });
 });
 
@@ -1150,7 +1172,7 @@ test("Windows remote OK in the foreground chat pauses the pet's local speech", a
   assert.equal(pet.element("reply").textContent, "暂停中");
   assert.equal(pet.element("reply").hidden, false);
   ok();
-  assert.deepEqual(speech.utterances.map(item => item.text), ["讲解内容", "暂停中", "讲解内容"]);
+  assert.deepEqual(speech.utterances.map(item => item.text), ["讲解内容", "讲解内容"]);
   speech.finish();
   ok();
   await settle();
@@ -1167,7 +1189,7 @@ test("Bumi OK toggles the current lesson narration without sending or opening a 
   const count = pet.calls.length;
   const ok = () => pet.windowEvent("aichat:remote-ok", { detail: { ...claim, narrationOnly: true } });
   ok();
-  assert.deepEqual(speech.utterances.map(x => x.text), ["开始讲解。", "暂停中"]);
+  assert.deepEqual(speech.utterances.map(x => x.text), ["开始讲解。"]);
   ok();
   assert.equal(speech.utterances.at(-1).text, "开始讲解。");
   speech.finish();
@@ -1188,7 +1210,7 @@ test("foreground AIChat can pause an occluded Windows pet reply until the pet is
   ok("local:stale");
   ok(claim.owner);
   ok(claim.owner);
-  assert.deepEqual(speech.utterances.map(item => item.text), ["Keep reading this reply.", "暂停中", "Keep reading this reply."]);
+  assert.deepEqual(speech.utterances.map(item => item.text), ["Keep reading this reply.", "Keep reading this reply."]);
   const actions = speech.actions.length;
   pet.windowEvent("aichat:pet-hidden");
   assert.equal(pet.calls.filter(call => call.name === "reply-narration-keys").at(-1).args.eligible, false);
@@ -1214,20 +1236,20 @@ test("plain keyboard Enter toggles the collapsed reply from outside the reply el
   enter({ shiftKey: true });
   enter({ isComposing: true });
   await settle();
-  assert.deepEqual(speech.utterances.map(item => item.text), ["First sentence.", "暂停中"]);
+  assert.deepEqual(speech.utterances.map(item => item.text), ["First sentence."]);
   allow = false;
   enter(); // The native remote owns this Enter.
   await settle();
   ok("local:old");
-  assert.equal(speech.utterances.length, 2);
+  assert.equal(speech.utterances.length, 1);
   ok(claim.owner);
-  assert.equal(speech.utterances[2].text, "First sentence.");
+  assert.equal(speech.utterances[1].text, "First sentence.");
   allow = true;
   enter();
   await settle();
   enter();
   await settle();
-  assert.deepEqual(speech.utterances.slice(3).map(item => item.text), ["暂停中", "First sentence."]);
+  assert.deepEqual(speech.utterances.slice(2).map(item => item.text), ["First sentence."]);
   speech.finish();
   assert.deepEqual(pet.calls.filter(call => call.name === "reply-narration-keys").map(call => call.args),
     [claim, { ...claim, eligible: false }]);
@@ -2377,13 +2399,14 @@ test("both speakers' transcripts stay hidden while call status remains visible w
   assert.deepEqual(pet.calls, [], "voice previews must never issue an input or send command");
 });
 
-test("repeated live pause snapshots announce the pause only once", async () => {
+test("repeated live pause snapshots display the pause silently", async () => {
   const speech = speechBrowser();
   const pet = await renderer(petTurn({ expanded: false, draft: "" }), { speech });
   for (const state of ["speaking", "paused", "paused", "paused"]) {
     pet.publish({ remoteDialogue: { id: remoteDialogueId, state } });
   }
-  assert.deepEqual(speech.utterances.map(u => u.text), ["暂停中"]);
+  assert.equal(pet.element("dialogue-status").textContent, "暂停中");
+  assert.equal(speech.utterances.length, 0);
   pet.publish({ remoteDialogue: { id: remoteDialogueId, state: "speaking" } });
   assert.equal(pet.element("dialogue-status").textContent, "讲话中");
 });

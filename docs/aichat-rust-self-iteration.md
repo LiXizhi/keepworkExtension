@@ -29,13 +29,13 @@ When the user triggers **自我迭代 (Self-Iteration)** or asks to keep closing
 1. [产品 Agent — 逐模块对标与差距切片 (Gap Analysis)]
    - 对比原版 `apps/aichat-desktop`（`src/main.ts`、`src/preload.cjs`、`src/runtime.cjs`、`src/petWindow.cjs`、`src/permissions.cjs`、`src/trayChannels.cjs`、`src/updateWindow.cjs`、`src/gitSetup.cjs`、`launcher/` 及 `README.md` / `VALIDATION.md`）与当前 `apps/aichat-rust`（`src/*`、`src-tauri/src/*`）。
    - 识别当前尚未完全对齐的交互细节、IPC 契约字段、边缘异常恢复、权限记忆或系统托盘/桌面宠物行为，拆解出本轮最高优先级的【可交付功能切片（Single Iteration Slice）】及明确验收标准。
-2. [程序员 Agent — 最小闭环实现与同步升版 (Implementation & Version Bump)]
+2. [程序员 Agent — 实现本轮功能 (Implementation)]
    - 在 `apps/aichat-rust` 中实现该功能切片，保持与 Web 端 `window.aichatDesktop`（Bridge v1）及 `aichat.desktop-menu.v1` 100% 兼容，严格遵守安全边界（顶层 Frame/Origin 校验、不透明 Root ID、路径防穿越、外部 MCP 进程保护）。
-   - 完成修改后，同步递增 `apps/aichat-rust` 的版本号（同步更新 `apps/aichat-rust/package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `src-tauri/tauri.conf.json`）。
+   - 日常迭代保持桌面版本号不变，复用 `apps/aichat-rust/src-tauri/target/debug`。仅在准备正式发布新版本时，按 [AGENTS.md](../AGENTS.md) 的版本规则同步四处版本号。
 3. [测试 Agent — 契约验证、冒烟测试与迭代复盘 (Verification & Next Backlog)]
    - 补充或更新 `apps/aichat-rust/tests/*.test.cjs`、`apps/aichat-rust/scripts/smoke.cjs` 及 Rust 单元测试（`cargo test --manifest-path apps/aichat-rust/src-tauri/Cargo.toml --features dev-bins`），运行 `pnpm --prefix apps/aichat-rust check` 确保全部通过。
    - 输出本轮自我迭代总结：
      1) 本轮对齐的 `aichat-desktop` 能力点与修改文件；
-     2) 实际执行的测试命令、通过状态与更新后的版本号；
+     2) 实际执行的测试命令、通过状态、源码提交和未提交的改动；
      3) 剩余与 `aichat-desktop` 的差距清单及下一轮自我迭代的推荐切片。
 ```

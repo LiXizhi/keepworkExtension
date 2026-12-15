@@ -170,6 +170,13 @@ for (const implementation of ['injected', 'typescript']) {
       : typescriptBridge();
     const bridge = fixture.window.aichatDesktop;
     assert.equal(bridge.capabilities.desktopScreenshotVersion, 1);
+    assert.equal(bridge.capabilities.desktopScreenshotFullAccessVersion, 1);
+    await bridge.captureScreenshot({ fullAccess: true, token: 'ignored', document: 'ignored' });
+    assert.deepEqual(JSON.parse(JSON.stringify(fixture.calls.at(-1))), {
+      command: 'desktop_capture_screenshot', args: { document: documentId, token: 'fixture-launch-token', fullAccess: true },
+    });
+    await bridge.captureScreenshot({ fullAccess: 'true' });
+    assert.equal(Object.hasOwn(fixture.calls.at(-1).args, 'fullAccess'), false);
     await bridge.getScreenshotPermission();
     await bridge.setScreenshotPermission(false);
     const pending = bridge.captureScreenshot();
@@ -191,6 +198,7 @@ for (const implementation of ['injected', 'typescript']) {
     assert.equal(shell.window.aichatDesktop.capabilities.launchIntents, undefined);
     assert.equal(shell.window.aichatDesktop.getLaunchIntent, undefined);
     assert.equal(shell.window.aichatDesktop.capabilities.desktopScreenshotVersion, undefined);
+    assert.equal(shell.window.aichatDesktop.capabilities.desktopScreenshotFullAccessVersion, undefined);
     assert.equal(shell.window.aichatDesktop.captureScreenshot, undefined);
     assert.equal(shell.window.aichatDesktop.bumiClassroom, undefined);
     assert.equal(shell.window.aichatDesktop.capabilities.bumiClassroomVersion, undefined);

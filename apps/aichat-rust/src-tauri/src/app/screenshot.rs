@@ -50,6 +50,12 @@ fn screenshot_allowed(path: &Path, origin: &str) -> Result<bool, String> {
     Ok(if cfg!(windows) { !listed } else { listed })
 }
 
+// Only the authenticated main document can supply the current chat's decision.
+// A single Full Access capture never changes the saved per-origin preference.
+fn capture_allowed(path: &Path, origin: &str, full_access: Option<bool>) -> Result<bool, String> {
+    Ok(full_access == Some(true) || screenshot_allowed(path, origin)?)
+}
+
 fn change_origin_entry(path: &Path, scope: &str, listed: bool) -> Result<(), String> {
     let mut saved = saved_origins(path)?;
     let changed = if listed {
@@ -252,6 +258,7 @@ pub(super) async fn desktop_capture_screenshot(
     window: WebviewWindow,
     document: String,
     token: String,
+    full_access: Option<bool>,
 ) -> Result<Value, String> {
     let caller = Caller::bind(window, document, &token)?;
     let access = caller.app.state::<ScreenshotAccess>();
@@ -261,12 +268,13 @@ pub(super) async fn desktop_capture_screenshot(
         .map_err(|_| "已有桌面截图请求正在处理。")?;
     let path = permission_path(&caller.app.state::<Arc<AppCore>>());
     let revision = *access.revision.lock().unwrap();
+    let allowed = capture_allowed(&path, &caller.origin, full_access)?;
     #[cfg(windows)]
-    if !screenshot_allowed(&path, &caller.origin)? {
+    if !allowed {
         return Err("当前来源的桌面截图已关闭，可在 MCP 设置中重新开启。".into());
     }
     #[cfg(not(windows))]
-    if !screenshot_allowed(&path, &caller.origin)? {
+    if !allowed {
         let remember = consent(&caller, false).await?;
         caller.validate()?;
         {
@@ -323,6 +331,20 @@ fn capture() -> Result<Shot, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_access_is_per_capture_and_legacy_calls_still_use_the_origin_setting() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = root.join("permission.json");
+        let origin = "https://keepwork.com";
+        change_origin_entry(&path, origin, cfg!(windows)).unwrap();
+        assert!(!capture_allowed(&path, origin, None).unwrap());
+        assert!(capture_allowed(&path, origin, Some(true)).unwrap());
+        assert!(!capture_allowed(&path, origin, Some(false)).unwrap());
+        assert!(!screenshot_allowed(&path, origin).unwrap());
+        change_origin_entry(&path, origin, !cfg!(windows)).unwrap();
+        assert!(capture_allowed(&path, origin, None).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn screenshot_setting_is_origin_scoped_and_reversible() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

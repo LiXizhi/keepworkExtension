@@ -333,7 +333,6 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (!reply || reply.thinking || !speak) return;
     const prose = reply.speechText ?? petSpokenText(reply.text || "");
     if (prose && !state.voice?.active && !state.dictating && !activeRemotePress) {
-      captionLine.stopCue();
       const sequence = presentationSequence;
       let finished = false;
       const speech = startPetNarration(prose, completed => {
@@ -1495,7 +1494,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     } else if (narration) {
       paused = !paused;
       if (paused) narration.pause();
-      else { captionLine.stopCue(); narration.resume(); }
+      else narration.resume();
       paintBubble();
     } else {
       const token = mainReplyNarration();

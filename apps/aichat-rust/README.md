@@ -41,7 +41,7 @@ CEF 首版以云端聊天与登录窗口为范围，尚未移植桌面 Bridge、
 - **双本地 Runtime 守护进程监管**：
   - 监管 MCP（`127.0.0.1:8089`，默认 Rust）与 `keepwork-local-model-node-runtime`（`127.0.0.1:18089`），60 秒心跳巡检。MCP 引擎选择不改变外部 VS Code / Local Helper 实例的所有权保护，也不放宽 Origin、鉴权、路径和任务执行边界。
 - **网页唤起与首次引导**：
-  - macOS 和 Windows WebView2 的受信任 AIChat 主页面可通过 `desktopScreenshotVersion: 1` 和 `captureScreenshot()` 调用 Rust 宿主截取主屏幕。聊天和桌宠共用设置。Windows 默认直接截图，可在 MCP 设置中关闭当前来源的截图。macOS 首次截图可选择本次、始终允许或取消，可在 MCP 设置中撤销授权，并需要系统“屏幕录制”权限。截图只在内存中编码，通过 MCP 返回一个 JPEG（最多 3 MiB）及图像尺寸。macOS 使用主屏幕逻辑坐标，Windows 使用主屏幕像素坐标。
+  - macOS 和 Windows WebView2 的受信任 AIChat 主页面可通过 `desktopScreenshotVersion: 1` 和 `captureScreenshot()` 调用 Rust 宿主截取主屏幕。聊天和桌宠共用设置。支持 `desktopScreenshotFullAccessVersion: 1` 时，选择「全部自动批准」的 Keepwork 对话可调用 `captureScreenshot({ fullAccess: true })` 直接截图，即使 MCP 截图开关已关闭。该授权仅限本次截图，不修改保存的设置，也不授权键鼠。其他请求沿用原设置。Windows 默认允许，可按来源关闭。macOS 可选择本次、始终允许或取消，仍需系统“屏幕录制”权限。截图只在内存中编码，返回一个 JPEG（最多 3 MiB）及图像尺寸。macOS 使用主屏幕逻辑坐标，Windows 使用主屏幕像素坐标。
   - Bridge v1 可选 `launchIntents: true`，使用 `getLaunchIntent` / `onLaunchIntent` / `acknowledgeLaunchIntent` 与现有网页兼容；系统协议只接收 `keepwork-secondbrain://open` 和 `keepwork-secondbrain://onboarding`（可末尾 `/`），不接收query、fragment、目录、令牌或命令。
   - 冷启动与已有实例保留有效意图，直到可信主框架准备好；打开失败不确认消费。普通open只唤回窗口，显式onboarding可恢复向导；首次引导成功确认后不在每次普通启动强制重开。旧网页可忽略能力，新网页在旧宿主仍可手动打开向导，均不需要同步更新MCP。系统协议注册和实际浏览器唤起须用最终安装包单独验收。
 - **透明置顶桌面宠物窗口（`pet.html`）**：
@@ -233,7 +233,7 @@ Bumi/NTXB 的“全身行走”沿用本地 IPC 的 `run` 和 BLE 按键码 `12 
 
 macOS 上，如果前台 Chrome 或 Electron 应用尚未提供输入框位置，首次按键时客户端会请求该应用启用辅助功能树，以获取控件边界。Windows 上，部分自绘编辑器只提供系统光标的位置，高亮会显示在光标旁。
 
-**桌宠文字回复（Tauri）。** 在桌宠中发送问题后，输入框收起，宠物头顶只显示一行字幕。等待提示和回复共用这一行，正文随朗读进度横向滚动。点击字幕或按遥控器 OK 可暂停。暂停时显示「暂停中」，系统语音可用时会播报一次。再次点击或按 OK 继续朗读。播完后字幕自动隐藏，焦点回到课件等原窗口。如果老师已重新打开输入框，仍可继续编辑。无法朗读时，桌宠保留单行文字供阅读。
+**桌宠文字回复（Tauri）。** 在桌宠中发送问题后，输入框收起，宠物头顶只显示一行字幕。等待提示和回复共用这一行，正文随朗读进度横向滚动。点击字幕或按遥控器 OK 可暂停。暂停时只显示「暂停中」，不播报提示。再次点击或按 OK 继续朗读。播完后字幕自动隐藏，焦点回到课件等原窗口。如果老师已重新打开输入框，仍可继续编辑。无法朗读时，桌宠保留单行文字供阅读。
 
 支持流式朗读的 AIChat 页面会在生成答复时用当前配置的语音引擎播放正文，跳过图片、附件和工具输出。较旧页面保留回复结束后的系统朗读。输入框顶部显示当前会话或分身，切换会话请在主窗口操作。快捷回复仅在展开桌宠输入框时显示。
 
@@ -329,7 +329,9 @@ ATVV 只在按住语音键时采集录音。请等识别完成后再录下一段
 
 Rust 开发启动与 Node 一样，每次在 `src-tauri/target/dev-mcp-runtime/rust-*` 独立目录准备运行时；不覆盖仍可能被存活 daemon 使用的资源目录或先前开发运行时。
 
-**开发构建磁盘占用**。VS Code 的 `keepwork Rust Desktop: Start` 和命令行 `pnpm tauri dev` 使用同一份 `src-tauri/target/debug`。已启动时复用 Tauri 的文件监听。直接调试在 `src-tauri` 执行 `cargo build --no-default-features --bin Keepwork`，日常库测试在应用目录执行 `pnpm test:rust`。完整验证保留 `--features dev-bins`，测试程序和普通应用的中间文件会不同。应用开启 Debug 增量编译并保留源码行号。
+**桌面版本号**。日常开发、修复、测试、本地构建和提交均保持版本号不变。用 Git 提交和工作区改动区分开发构建。仅在准备正式发布新版本时，按 [发布流程](../../.github/skills/rust-release/SKILL.md) 一次性同步 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 中的 `aichat-rust` 和 `src-tauri/tauri.conf.json`。同一发布提交的各平台构建和重试沿用该版本。
+
+**开发构建磁盘占用**。VS Code 的 `keepwork Rust Desktop: Start` 和命令行 `pnpm tauri dev` 跨版本复用同一份 `src-tauri/target/debug`，目录路径与版本号无关。已启动时复用 Tauri 的文件监听。直接调试在 `src-tauri` 执行 `cargo build --no-default-features --bin Keepwork`，日常库测试在应用目录执行 `pnpm test:rust`。完整验证保留 `--features dev-bins`，测试程序和普通应用的中间文件会不同。应用开启 Debug 增量编译并保留源码行号。
 
 开发启动、测试及打包入口按对应配置检查 Cargo 1.100 记录的应用版本。发现旧版时，调用 Cargo 刷新该配置下的 `aichat-rust` 包，继续复用依赖。Debug 应用产物及增量缓存达到 12 GiB 也会触发刷新。Release 按目标平台独立维护。热重载期间产生的旧文件在下次构建入口检查。自定义输出路径、MCP 运行时和其他配置保留。Windows 若有正在运行的程序占用文件，先退出它再构建。
 

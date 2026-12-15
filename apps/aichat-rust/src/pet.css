@@ -369,6 +369,7 @@ body.dragging #art{filter:none}
 #teacher-drive[data-direction="left"] [data-key="left"],
 #teacher-drive[data-direction="right"] [data-key="right"] { fill: #dc4600; }
 #teacher-tools { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 5px; }
+#teacher-tools:has(#teacher-device[hidden]) { grid-template-columns: repeat(3,minmax(0,1fr)); }
 #teacher-tools button { min-height: 38px; font-size: var(--desktop-text-body); padding: 5px; }
 #teacher-explain { background: #18684c; color: white; }
 #teacher-explain:hover { background: #11523b; }

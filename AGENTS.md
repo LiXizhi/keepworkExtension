@@ -19,8 +19,8 @@ Three roles collaborate in parallel with independent ownership and on-demand han
 - **测试 Agent**: *Verification* — unit/integration/smoke tests (`node --test`, `cargo test`), cross-version matrix, `aichat-rust` vs `aichat-desktop` parity, honest live vs. mocked reporting (`scripts/*.test.*`, `apps/*/tests/*`, `smoke.cjs`).
 
 Rules:
-1. Cross-boundary changes must satisfy 产品's contract, 程序员's [Non-negotiable rules](#non-negotiable-rules) + checks + version bump, and 测试's target suites.
-2. **No approval bounce-back (已定位缺陷不问用户「改不改」)** *(2026-11-09)*: Once a reproduced defect's root cause is confirmed, 程序员 must not ask the user whether to fix — consult 产品 (contract/UX/fallback) and 测试 (acceptance/test matrix/regression), implement, bump version, and verify. Return to the user only for product trade-offs or irreversible/shared actions (push, publish, delete).
+1. Cross-boundary changes must satisfy 产品's contract, 程序员's [Non-negotiable rules](#non-negotiable-rules) including the product's version policy and checks, and 测试's target suites.
+2. **No approval bounce-back (已定位缺陷不问用户「改不改」)** *(2026-11-09)*: Once a reproduced defect's root cause is confirmed, 程序员 must not ask the user whether to fix — consult 产品 (contract/UX/fallback) and 测试 (acceptance/test matrix/regression), implement, apply rule 8, and verify. Return to the user only for product trade-offs or irreversible/shared actions (push, publish, delete).
 3. **Self-Iteration (`apps/aichat-rust` → `apps/aichat-desktop`)**: When asked for **自我迭代** or desktop parity convergence, follow [docs/aichat-rust-self-iteration.md](docs/aichat-rust-self-iteration.md).
 
 ## Non-negotiable rules
@@ -32,8 +32,10 @@ Rules:
 5. **One daemon**: on `EADDRINUSE`, attach — never start a second HTTP server. Closing VS Code must **not** kill the daemon.
 6. **Keep CommonJS** (`"module": "commonjs"`) so the VS Code extension loads; do not convert to ESM-only.
 7. **AIChat is no-build ESM**: do not bundle `@modelcontextprotocol/sdk`; browser client is a thin Streamable HTTP client in `js/local_mcp.js`.
-8. **Bump version after every modification** of product/runtime files before finishing:
-   - `apps/aichat-rust`: sync `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`.
+8. **Version policy by product**
+   - `apps/aichat-rust` (standing user instruction, 2026-12-14) — increase the desktop version only when preparing a new release build for publication. Keep it unchanged during feature work, fixes, tests, local builds, hot reloads, restarts and ordinary commits. Building the bundled Rust MCP for desktop development also leaves its version unchanged.
+   - For a new desktop publication, check existing releases first, then set the new version once in `package.json`, `src-tauri/Cargo.toml`, the `aichat-rust` entry in `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json` before the release commit, tag and build. Reuse that version for all platforms and retries of the same release commit. Preserve published tags and artifacts.
+   - For the other products below, bump the affected product after modifying its product/runtime files before finishing.
    - Shared `src/` or extension/MCP runtime: bump `package.json` + `package-lock.json` in `apps/vscode-extension` and `apps/mcp-runtime` (`node apps/vscode-extension/scripts/prepare-release-version.cjs`).
    - Standalone apps (`apps/local-helper`, `apps/aichat-desktop`, etc.): bump their `package.json` / `package-lock.json`. Keep root `package.json` at `"0.0.0"` (`private: true`).
    - `apps/mcp-rust`: bump `crates/keepwork-mcp/Cargo.toml` and sync `Cargo.lock` (independent version line).
@@ -99,7 +101,9 @@ Root is a private shared-runtime package; manifests, entry points, tests, and bu
 
 For AIChat Rust, “运行”, “运行下”, “启动” and “重启” mean the development desktop by default. Use the installed or Release version only on explicit request. Launch from `apps/aichat-rust` with `pnpm tauri dev` (VS Code task `keepwork Rust Desktop: Start`) and share the existing Debug cache. Use local AIChat source as in VS Code (AICHAT_DESKTOP_LOCAL_SOURCE=1). Verify the main page uses localhost (loopback AIChat.html from the apps checkout), including when reusing an instance. The public keepwork.com/chat entry is for Release. For a normal launch, reuse a running development instance with the correct page. For a restart, restart that development instance. On Windows, verify the running executable is this checkout’s `src-tauri/target/debug/Keepwork.exe`.
 
-For direct Cargo builds and tests of the desktop app, run `node apps/aichat-rust/scripts/debug-cache.cjs` from the repo root before a build session. The desktop dev launcher, `pnpm check` and `pnpm smoke` already do this. At 12 GiB of app build output it asks Cargo to clean this package's dev artifacts, including debug executables. Set `AICHAT_KEEP_DEBUG_CACHE=1` when retaining binaries for debugging. Preserve `target/dev-mcp-runtime` and release builds.
+Use one `apps/aichat-rust/src-tauri/target/debug` across desktop versions. Never derive a target or build directory from the version. Cargo manages its internal fingerprints. Identify local builds by source commit and working-tree changes.
+
+For direct Cargo builds and tests of the desktop app, run `node apps/aichat-rust/scripts/debug-cache.cjs` from the repo root before a build session. The desktop dev launcher, `pnpm check` and `pnpm smoke` already do this. The helper refreshes the app package in place when it detects stale versions or 12 GiB of app outputs and incremental cache. It keeps shared dependencies. Leave maintenance enabled during normal launches. Reserve `AICHAT_KEEP_DEBUG_CACHE=1` for an explicit request to retain existing binaries. Preserve `target/dev-mcp-runtime` and release builds.
 
 ### Rust desktop release tags (`apps/aichat-rust`)
 

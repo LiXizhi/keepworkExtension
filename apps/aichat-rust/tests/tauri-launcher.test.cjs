@@ -40,6 +40,41 @@ test('ordinary desktop development prepares Rust MCP before starting Tauri', asy
   assert.equal(f.options.env.AICHAT_MCP_ENGINE, undefined);
 });
 
+test('dev launches across releases share the Cargo target and leave all four versions untouched', async t => {
+  const appRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aichat-dev-version-'));
+  t.after(() => fs.rmSync(appRoot, { recursive: true, force: true }));
+  const root = path.join(appRoot, 'src-tauri');
+  const target = path.join(root, 'target');
+  const debug = path.join(target, 'debug');
+  fs.mkdirSync(debug, { recursive: true });
+  const f = fixture();
+  f.options.appRoot = appRoot;
+  const roots = [];
+  f.options.maintainDebugCache = options => roots.push(options.root);
+  for (const version of ['0.2.613', '0.2.614']) {
+    const manifests = {
+      'package.json': JSON.stringify({ version }),
+      'src-tauri/tauri.conf.json': JSON.stringify({ version }),
+      'src-tauri/Cargo.toml': '[package]\nname = "aichat-rust"\nversion = "' + version + '"\n',
+      'src-tauri/Cargo.lock': '[[package]]\nname = "aichat-rust"\nversion = "' + version + '"\n',
+    };
+    for (const [file, content] of Object.entries(manifests)) fs.writeFileSync(path.join(appRoot, file), content);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(await launch(['dev'], f.options), 0);
+      const { args, env } = f.calls.at(-1);
+      assert.deepEqual(args, ['dev']);
+      assert.equal(path.resolve(root, env.CARGO_TARGET_DIR || 'target'), target);
+      assert.equal(path.resolve(root, env.CARGO_BUILD_BUILD_DIR || 'target'), target);
+      assert.equal(env.AICHAT_KEEP_DEBUG_CACHE, undefined);
+      for (const [file, content] of Object.entries(manifests)) {
+        assert.equal(fs.readFileSync(path.join(appRoot, file), 'utf8'), content);
+      }
+    }
+  }
+  assert.deepEqual(roots, [root, root, root, root]);
+  assert.deepEqual(fs.readdirSync(target), ['debug']);
+});
+
 for (const args of [['--help'], ['dev', '--help'], ['dev', '-h'], ['dev', '-V'], ['build', '--target', 'aarch64-apple-darwin'], ['info']]) {
   test(`Tauri ${args.join(' ')} passes through without staging or selecting a runtime`, async () => {
     const f = fixture({ EXISTING: 'preserved' });

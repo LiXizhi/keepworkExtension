@@ -1,4 +1,4 @@
-import { startPetNarration, type PetSpeechProgress } from "./petNarration";
+import type { PetSpeechProgress } from "./petNarration";
 
 // One text node keeps measurement independent of the original Markdown layout.
 // Boundaries are UTF-16 offsets. Some voices report only phrase starts, others
@@ -10,14 +10,6 @@ export function createReplyCaption(line: HTMLElement) {
   let limit = 0;
   let boundary = -1;
   let timer = 0;
-  let paused = false;
-  let cue: ReturnType<typeof startPetNarration> = null;
-
-  function stopCue() {
-    cue?.cancel();
-    cue = null;
-    paused = false;
-  }
 
   function scroll() {
     const node = line.firstChild;
@@ -31,7 +23,7 @@ export function createReplyCaption(line: HTMLElement) {
   }
 
   function schedule() {
-    if (timer || paused || cursor >= limit || !line.clientWidth || line.scrollWidth <= line.clientWidth) return;
+    if (timer || cursor >= limit || !line.clientWidth || line.scrollWidth <= line.clientWidth) return;
     const code = text.codePointAt(cursor);
     if (code === undefined) return;
     timer = window.setTimeout(() => {
@@ -44,7 +36,6 @@ export function createReplyCaption(line: HTMLElement) {
 
   function render(owner: string, content: string, isPaused: boolean, progress?: PetSpeechProgress | null) {
     if (key !== owner) {
-      stopCue();
       window.clearTimeout(timer);
       key = owner;
       timer = cursor = 0;
@@ -57,17 +48,13 @@ export function createReplyCaption(line: HTMLElement) {
       text = content;
       limit = text.length;
     }
-    if (paused !== isPaused) {
-      if (isPaused) {
-        paused = true;
-        window.clearTimeout(timer);
-        timer = 0;
-        cue = startPetNarration("暂停中", () => { cue = null; });
-      } else stopCue();
-    }
-    const visible = paused ? "暂停中" : text;
+    const visible = isPaused ? "暂停中" : text;
     if (line.textContent !== visible) line.textContent = visible;
-    if (paused || !text) return;
+    if (isPaused || !text) {
+      window.clearTimeout(timer);
+      timer = 0;
+      return;
+    }
     if (progress?.text && Number.isSafeInteger(progress.offset) && progress.offset >= 0 &&
         (progress.offset > boundary || (progress.offset === boundary && changed))) {
       // Markdown stripping and sentence joins can change whitespace. Locate
@@ -91,5 +78,5 @@ export function createReplyCaption(line: HTMLElement) {
     scroll();
     schedule();
   }
-  return { render, stopCue };
+  return { render };
 }

@@ -122,7 +122,7 @@ export function startPetNarration(text: string, onEnd: (completed: boolean) => v
       if (closed || paused) return;
       paused = true;
       window.clearTimeout(timer);
-      // pause() freezes the whole Web Speech queue, including the pause cue.
+      // Resume from the last boundary without freezing the whole Web Speech queue.
       // Detach before cancel so a late end cannot advance the interrupted text.
       const current = utterance;
       utterance = undefined;
