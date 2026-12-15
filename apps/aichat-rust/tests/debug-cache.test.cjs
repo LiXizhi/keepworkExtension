@@ -92,3 +92,22 @@ test('a redirected incremental cache prevents cleaning', t => {
   assert.throws(() => checkCache(options), /redirected incremental cache/);
   assert.deepEqual(calls, []);
 });
+
+test('Universal builds refresh stale Mac slices independently and keep debug outputs', t => {
+  const { maintainMacReleaseCache } = require('../../../.github/skills/rust-release/scripts/build-macos.cjs');
+  const { options, target, meta, calls, outputs } = fixture(t);
+  meta.packages[0].version = '0.2.615';
+  const triples = ['aarch64-apple-darwin', 'x86_64-apple-darwin'];
+  for (const triple of triples) {
+    const dir = path.join(target, triple, 'release/build/aichat-rust/1234/out');
+    fs.mkdirSync(dir, { recursive: true });
+    const version = triple === triples[0] ? '0.2.615' : '0.2.543';
+    fs.writeFileSync(path.join(dir, 'aichat_rust_lib.d'), '# env-dep:CARGO_PKG_VERSION=' + version);
+  }
+  maintainMacReleaseCache({ ...options, budget: Infinity });
+  assert.equal(calls.filter(args => args[0] === 'metadata').length, 2);
+  assert.deepEqual(calls.filter(args => args[0] === 'clean'), [
+    ['clean', '--frozen', '--profile', 'release', '--package', 'aichat-rust', '--target-dir', target, '--target', triples[1]],
+  ]);
+  assert.ok(fs.existsSync(outputs));
+});

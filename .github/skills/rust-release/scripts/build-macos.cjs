@@ -9,6 +9,13 @@ const { SIGNING_IDENTITY, COMMIT_KEY, SLICES, verifyMacDmg } = require('./macos-
 const root = path.resolve(__dirname, '../../../..');
 const app = path.join(root, 'apps/aichat-rust');
 
+function maintainMacReleaseCache(options = {}) {
+  const { maintainDebugCache } = require('../../../../apps/aichat-rust/scripts/debug-cache.cjs');
+  for (const { triple } of SLICES) maintainDebugCache({ ...options, release: true, triple });
+}
+
+module.exports = { maintainMacReleaseCache };
+
 function main() {
   const { tag, output } = readArgs(process.argv.slice(2), ['tag', 'output']);
   if (process.platform !== 'darwin' || !/^v\d+\.\d+\.\d+$/.test(tag) || !output) {
@@ -42,6 +49,7 @@ function main() {
     const signingEnv = { ...process.env, APPLE_SIGNING_IDENTITY: SIGNING_IDENTITY };
     for (const key of ['APPLE_CERTIFICATE', 'APPLE_CERTIFICATE_PASSWORD', 'APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID',
       'APPLE_API_KEY', 'APPLE_API_ISSUER', 'APPLE_API_KEY_PATH']) delete signingEnv[key];
+    maintainMacReleaseCache();
     checked('pnpm', ['exec', 'tauri', 'build', '--ci', '--target', 'universal-apple-darwin', '--bundles', 'app,dmg',
       '--config', config, '--', '--locked'], { cwd: app, env: signingEnv });
     if (git('rev-parse', 'HEAD') !== commit || git('status', '--porcelain')) throw Error('Release source changed during build');
