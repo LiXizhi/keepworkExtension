@@ -113,6 +113,11 @@ impl StartupQueue {
         self.bytes -= item.packet.value.len();
         Some(item)
     }
+    pub fn release_queued(&self) -> bool {
+        self.items.iter().any(|item| {
+            item.packet.uuid == CONTROL && matches!(item.packet.value.first(), Some(0x00 | 0x13))
+        })
+    }
     pub fn mic_open_obsolete(&self) -> bool {
         self.items.iter().any(|item| {
             item.packet.uuid == CONTROL

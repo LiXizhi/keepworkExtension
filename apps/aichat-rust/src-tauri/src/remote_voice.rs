@@ -4,6 +4,8 @@
 pub(crate) mod asr;
 #[path = "remote_voice/atvv.rs"]
 mod atvv;
+#[path = "remote_voice/box_mic.rs"]
+pub(crate) mod box_mic;
 #[path = "remote_voice/auto_start.rs"]
 mod auto_start;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -425,6 +427,7 @@ pub struct RemoteVoice {
     recording_focus: std::sync::OnceLock<Box<RecordingFocusCallback>>,
     single_tap: std::sync::OnceLock<Box<SingleTapCallback>>,
     bumi_target: std::sync::OnceLock<Box<BumiTargetCallback>>,
+    box_microphone: std::sync::OnceLock<Box<dyn Fn() -> Option<box_mic::BoxMicrophone> + Send + Sync>>,
     bumi_step_error: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
     composer_focus: std::sync::OnceLock<Box<ComposerFocusCallback>>,
     composer_delivery: std::sync::OnceLock<Box<ComposerDeliveryCallback>>,
@@ -502,6 +505,7 @@ impl RemoteVoice {
             recording_focus: std::sync::OnceLock::new(),
             single_tap: std::sync::OnceLock::new(),
             bumi_target: std::sync::OnceLock::new(),
+            box_microphone: std::sync::OnceLock::new(),
             bumi_step_error: std::sync::OnceLock::new(),
             composer_focus: std::sync::OnceLock::new(),
             composer_delivery: std::sync::OnceLock::new(),
@@ -625,6 +629,12 @@ impl RemoteVoice {
             return None;
         }
         self.single_tap.get()?()
+    }
+    pub(crate) fn set_box_microphone(
+        &self,
+        start: impl Fn() -> Option<box_mic::BoxMicrophone> + Send + Sync + 'static,
+    ) {
+        let _ = self.box_microphone.set(Box::new(start));
     }
     pub(crate) fn set_bumi_target(
         &self,

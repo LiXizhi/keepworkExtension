@@ -102,7 +102,7 @@ async fn mixed_press_selects_one_recipient_and_never_retargets_a_draft() {
         let mut job = None;
         let now = Instant::now();
         let before = focus_count.load(std::sync::atomic::Ordering::Relaxed);
-        handle_record_control(&[8], now, &service.dialogue, target, &mut gesture, &mut ptt, &mut job, &mut None).unwrap();
+        handle_record_control(&[8], now, &service.dialogue, target, &mut gesture, &mut ptt, &mut job, &mut None, || None).unwrap();
         let speech = Arc::new(asr::SpeechConnection::default());
         begin_confirmed_hold(now + Duration::from_millis(299), &service, target, 1,
             &mut ptt, &mut job, &receiver, &speech).unwrap();
@@ -1022,4 +1022,74 @@ async fn wake_restore_retries_transient_failures_while_connected_and_stops_on_li
     drop(cancel_tx);
     assert!(!cancelled_res);
     assert_eq!(cancelled_attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn box_capture_starts_once_on_down_and_only_a_hold_feeds_the_speech_stream() {
+    use crate::remote_voice::box_mic::{BoxMicrophone, BoxPcm};
+    use std::sync::{atomic::AtomicUsize, Mutex};
+    let input = Arc::new(Mutex::new(BoxPcm::default()));
+    let starts = AtomicUsize::new(0);
+    let stops = Arc::new(AtomicUsize::new(0));
+    let start = || {
+        starts.fetch_add(1, Ordering::SeqCst);
+        let stops = stops.clone();
+        Some(BoxMicrophone::new(&input, move || {
+            stops.fetch_add(1, Ordering::SeqCst);
+        }))
+    };
+    let dialogue = Arc::new(super::super::dialogue::Dialogue::default());
+    let mut ptt = Ptt::new(Caps {
+        version: 0x100,
+        frame_size: 120,
+    });
+    let mut gesture = RecordGesture::default();
+    let now = Instant::now();
+    let mut packet = |time, data: &[u8]| {
+        handle_record_control(
+            data,
+            now + Duration::from_millis(time),
+            &dialogue,
+            &VoiceTarget::Desktop,
+            &mut gesture,
+            &mut ptt,
+            &mut None,
+            &mut None,
+            start,
+        )
+        .unwrap();
+    };
+    packet(0, &[8]);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    packet(10, &[4, 0, 2, 1]);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    packet(299, &[0]);
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+    packet(900, &[8]);
+    packet(915, &[4, 0, 2, 2]);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    input.lock().unwrap().push(&[3000, -3000].repeat(640));
+    let (started, mic) = ptt
+        .confirm_hold(now + Duration::from_millis(1200))
+        .unwrap()
+        .unwrap();
+    assert!(started);
+    let mut job = Recognition::with_transcriber(Ok(None), |mut pcm, _| {
+        Box::pin(async move {
+            let mixed = pcm.recv().await.unwrap();
+            assert_eq!(mixed.len(), CHUNK_SAMPLES);
+            assert!(mixed[500] > 900 && mixed[501] < -900);
+            assert_eq!(pcm.recv().await.unwrap(), [111, 222, 333]);
+            assert!(pcm.recv().await.is_none());
+            Ok("完成".into())
+        })
+    });
+    job.box_mic = mic;
+    job.enqueue(vec![0; CHUNK_SAMPLES]);
+    assert!(futures_util::poll!(&mut job.work).is_pending());
+    job.enqueue(vec![111, 222, 333]);
+    job.release();
+    assert_eq!(stops.load(Ordering::SeqCst), 2);
+    assert_eq!(job.work.as_mut().await.unwrap(), "完成");
 }

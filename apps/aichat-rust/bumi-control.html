@@ -539,7 +539,15 @@
               <button id="box-media-listen" class="secondary" type="button" disabled>电脑试听</button>
               <button id="box-media-save" class="secondary" type="button" disabled>保存 WAV</button>
               <button id="box-media-play" class="secondary" type="button" disabled>盒子播放</button>
+              <button id="box-media-play-file" class="secondary" type="button" title="在盒子上播放本地音频，支持 MP3、M4A、WAV 等格式，最长 20 分钟" disabled>播放音频文件</button>
+              <input id="box-media-file" type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus" hidden>
             </div>
+            <div id="box-media-file-player" class="box-file-player" role="group" aria-label="音频文件播放" hidden>
+              <button id="box-media-file-toggle" class="secondary" type="button" disabled>播放</button>
+              <input id="box-media-file-position" type="range" min="0" max="0" value="0" step="0.1" aria-label="音频文件播放进度" disabled>
+              <span id="box-media-file-time" class="hint">0:00 / 0:00</span>
+            </div>
+            <p id="box-media-file-status" class="operation" role="status"></p>
           </div>
           <div class="box-audio-section">
             <h4>电脑麦克风</h4>

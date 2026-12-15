@@ -459,6 +459,12 @@ pub fn run() {
                 #[cfg(windows)]
                 super::bumi::start_npl_listener(app_handle.clone());
                 let bumi_app = app_handle.clone();
+                let box_app = app_handle.clone();
+                core_for_setup.remote_voice.set_box_microphone(move || {
+                    super::membership::require(&box_app).ok()?;
+                    let control = box_app.state::<Arc<super::bumi::Control>>();
+                    super::bumi::box_link::audio::remote_microphone(control.inner())
+                });
                 let feedback_app = app_handle.clone();
                 core_for_setup.remote_voice.set_bumi_step_error(move |reason| {
                     super::bumi::remote_feedback::step_result(&feedback_app, Err(reason.to_owned()));

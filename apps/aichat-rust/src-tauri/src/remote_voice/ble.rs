@@ -25,6 +25,8 @@ use tokio::time::{sleep, timeout};
 #[cfg_attr(target_os = "windows", allow(unused_imports))]
 use uuid::Uuid;
 
+#[path = "ble_audio.rs"]
+mod audio;
 #[path = "ble_startup.rs"]
 mod startup;
 use startup::{NotificationInbox, TimedNotification};
@@ -836,6 +838,7 @@ struct Recognition {
     bumi: Option<super::BumiDelivery>,
     mixed_focus: Option<RecordingFocus>,
     audio: Option<tokio::sync::mpsc::Sender<Vec<i16>>>,
+    box_mic: Option<super::box_mic::BoxMicrophone>,
     feedback: Option<std::sync::Arc<RecordingFeedback>>,
     stream_started: bool,
     received_audio: bool,
@@ -882,6 +885,7 @@ impl Recognition {
             bumi: None,
             mixed_focus: None,
             audio: Some(audio),
+            box_mic: None,
             feedback,
             stream_started: false,
             received_audio: false,
@@ -899,6 +903,7 @@ impl Recognition {
     }
 
     fn set_result(&mut self, result: Result<String, RecognitionError>) {
+        self.box_mic = None;
         if matches!(
             result,
             Err(RecognitionError::Focus(_) | RecognitionError::Cloud(_))
@@ -911,33 +916,12 @@ impl Recognition {
         self.result = Some(result);
     }
 
-    // Report recording only after actual decoded PCM arrives. A stream-start
-    // notification by itself is possible even when a waking mic sends no audio.
-    fn enqueue(&mut self, pcm: Vec<i16>) -> bool {
-        if pcm.is_empty() || self.result.is_some() {
-            return false;
-        }
-        let first = !self.received_audio;
-        if first {
-            self.received_audio = true;
-            if let Some(owner) = &self.feedback {
-                (owner.notify)(RecordingPhase::Recording);
-            }
-        }
-        if let Some(audio) = &self.audio {
-            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = audio.try_send(pcm) {
-                self.interrupted = Some("语音处理积压超过限制。".into());
-                self.audio.take();
-            }
-        }
-        first
-    }
     fn release(&mut self) {
         if let Some(owner) = &self.feedback {
             (owner.notify)(RecordingPhase::Transcribing);
         }
         self.released = true;
-        self.audio.take();
+        self.end_audio();
     }
     fn finish(&mut self) -> Result<String, RecognitionError> {
         let text = self
@@ -1129,6 +1113,7 @@ fn handle_record_control(
     ptt: &mut Ptt,
     recognition: &mut Option<Recognition>,
     press_tap: &mut Option<super::gestures::SingleTapAction>,
+    start_mic: impl FnOnce() -> Option<super::box_mic::BoxMicrophone>,
 ) -> Result<Vec<Action>, String> {
     match target {
         VoiceTarget::Desktop => {}
@@ -1140,7 +1125,7 @@ fn handle_record_control(
             // Two short robot commands must never become a desktop double-tap.
             *gesture = RecordGesture::default();
             if matches!(data, [0x08 | 0x10, ..] | [0x04 | 0x11, _, 2, _, ..]) && data.len() <= 256 {
-                ptt.wait_for_hold(now + super::gestures::HOLD_DELAY);
+                ptt.wait_for_hold(now + super::gestures::HOLD_DELAY, start_mic);
             } else if matches!(data.first(), Some(0x00 | 0x13)) && ptt.hold_deadline().is_some() {
                 ptt.cancel_current();
             }
@@ -1158,12 +1143,12 @@ fn handle_record_control(
             }
             Press::Second => {
                 cancel_utterance(ptt, recognition);
-                ptt.wait_for_hold(now + super::gestures::HOLD_DELAY);
+                ptt.wait_for_hold(now + super::gestures::HOLD_DELAY, start_mic);
             }
             Press::Dictate => {
                 dialogue.interrupt();
                 gesture.single_tap = press_tap.take();
-                ptt.wait_for_hold(now + super::gestures::HOLD_DELAY);
+                ptt.wait_for_hold(now + super::gestures::HOLD_DELAY, start_mic);
             }
             Press::Duplicate => {}
         },
@@ -1212,10 +1197,11 @@ fn begin_confirmed_hold(
     cancel: &watch::Receiver<bool>,
     speech: &std::sync::Arc<asr::SpeechConnection>,
 ) -> Result<(), Failure> {
-    let Some(stream_started) = ptt.confirm_hold(now).map_err(|reason| Failure::temporary(&reason))? else {
+    let Some((stream_started, mic)) = ptt.confirm_hold(now).map_err(|reason| Failure::temporary(&reason))? else {
         return Ok(());
     };
     let mut job = start_hold_recognition(service, target, generation, cancel, speech);
+    job.box_mic = mic;
     job.stream_started = stream_started;
     service.update(generation, "preparing-microphone", "", None);
     while let Some(pcm) = ptt.take_chunk() {
@@ -1714,7 +1700,7 @@ async fn connection(
                         job.enqueue(tail);
                         let message = "单次输入已达到 10 分钟上限，请松开语音键。";
                         job.interrupted = Some(message.into());
-                        job.audio.take();
+                        job.end_audio();
                         service.update(generation, "recording-limit", message, None);
                     }
                 }
@@ -1763,7 +1749,11 @@ async fn connection(
                         ptt.discard_buffered_control(&notification.value)
                     } else {
                         handle_record_control(&notification.value, at, &service.dialogue, &voice_target,
-                            &mut gesture, &mut ptt, &mut recognition, &mut press_tap)
+                            &mut gesture, &mut ptt, &mut recognition, &mut press_tap, || {
+                                // Never open the box for a press that ended during negotiation.
+                                if backlog.release_queued() { return None; }
+                                service.box_microphone.get()?()
+                            })
                     }
                 } else if notification.uuid==AUDIO { ptt.audio(&notification.value).map(|_|vec![]) } else { Ok(vec![]) };
                 let actions=match actions {
@@ -1780,7 +1770,7 @@ async fn connection(
                     Err(message) if recognition.is_some() && ptt.interrupt_capture().is_some() => {
                         let job = recognition.as_mut().unwrap();
                         job.interrupted = Some(message.clone());
-                        job.audio.take();
+                        job.end_audio();
                         service.update(generation, "audio-error", &message, None);
                         continue;
                     }

@@ -516,6 +516,35 @@ async fn box_websocket_waits_for_hello_ok_and_reports_auth_rejection() {
 }
 
 #[tokio::test]
+async fn disconnect_revokes_remote_capture_and_stops_the_box_before_closing() {
+    let (client, server) = tokio::io::duplex(4096);
+    let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let control = Arc::new(Control::default());
+    let (stop, cancelled) = watch::channel(());
+    let (sender, mut receiver) = mpsc::channel(8);
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.connection = Some(stop);
+        link.connected = Some(Device::default());
+        link.socket = Some(sender.clone());
+    }
+    let mut mic = audio::remote_microphone(&control).unwrap();
+    assert!(receiver.try_recv().unwrap().into_text().unwrap().contains("pcm_start"));
+    audio::received(&control, json!({"t":"audio","op":"pcm_ack"}));
+    control.box_link.lock().unwrap().disconnect();
+    assert_eq!(mic.push(vec![123, 456]).unwrap(), [123, 456]);
+    drop(mic);
+    monitor(control.clone(), client, receiver, cancelled, sender).await;
+    let message = server.next().await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&message.into_text().unwrap()).unwrap(),
+        json!({"t":"audio","op":"pcm_stop"})
+    );
+    assert_eq!(control.box_link.lock().unwrap().audio.phase, audio::Phase::Idle);
+}
+
+#[tokio::test]
 async fn monitor_sends_the_audio_stop_matching_the_disconnected_phase() {
     for (phase, expected) in [
         (audio::Phase::Capturing, "pcm_stop"),

@@ -185,6 +185,7 @@ pub enum Action {
 // audio before MIC_OPEN. Retain the short encoded prefix without constructing
 // a decoder or speech request until the physical press qualifies as a hold.
 struct PendingHold {
+    mic: Option<super::box_mic::BoxMicrophone>,
     deadline: Instant,
     acknowledged: bool,
     packets: Vec<PendingPacket>,
@@ -228,7 +229,11 @@ impl Ptt {
             busy: false,
         }
     }
-    pub(super) fn wait_for_hold(&mut self, deadline: Instant) {
+    pub(super) fn wait_for_hold(
+        &mut self,
+        deadline: Instant,
+        start_mic: impl FnOnce() -> Option<super::box_mic::BoxMicrophone>,
+    ) {
         if self.pending_hold.is_none()
             && !self.busy
             && !self.discarding
@@ -236,6 +241,7 @@ impl Ptt {
             && self.open_pending.is_none()
         {
             self.pending_hold = Some(PendingHold {
+                mic: start_mic(),
                 deadline,
                 acknowledged: false,
                 packets: Vec::new(),
@@ -246,8 +252,11 @@ impl Ptt {
     pub(super) fn hold_deadline(&self) -> Option<Instant> {
         self.pending_hold.as_ref().map(|pending| pending.deadline)
     }
-    /// On qualification return whether a stream-start has already arrived.
-    pub(super) fn confirm_hold(&mut self, now: Instant) -> Result<Option<bool>, String> {
+    /// Transfer the optional microphone only when a physical press qualifies.
+    pub(super) fn confirm_hold(
+        &mut self,
+        now: Instant,
+    ) -> Result<Option<(bool, Option<super::box_mic::BoxMicrophone>)>, String> {
         if self.hold_deadline().is_none_or(|deadline| now < deadline) {
             return Ok(None);
         }
@@ -263,7 +272,7 @@ impl Ptt {
                 PendingPacket::Audio(data) => self.audio(&data)?,
             }
         }
-        Ok(Some(self.capture.is_some()))
+        Ok(Some((self.capture.is_some(), hold.mic)))
     }
     pub fn control(&mut self, data: &[u8]) -> Result<Vec<Action>, String> {
         if data.is_empty() || data.len() > 256 {

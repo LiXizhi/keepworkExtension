@@ -156,6 +156,7 @@ impl Link {
     }
 
     pub(super) fn disconnect(&mut self) {
+        self.detach_remote_microphone();
         // Keep only the old monitor's audio and cancellation identity until it
         // has sent the stop frame. A new connection can start independently.
         let audio = std::mem::take(&mut self.audio);
@@ -1162,6 +1163,7 @@ async fn monitor<S: AsyncRead + AsyncWrite + Unpin>(
 ) {
     // A stop control frame goes out before the socket is closed, including when
     // the window has already revoked its audio channel.
+    let mut next_pcm_write = Instant::now();
     let closing = loop {
         let message = tokio::select! {
             biased;
@@ -1189,8 +1191,22 @@ async fn monitor<S: AsyncRead + AsyncWrite + Unpin>(
                 None => break true,
             },
         };
+        // A slow socket can accumulate several correctly paced frames in the
+        // outgoing queue. Limit catch-up at the writer too, without reordering
+        // control messages or delaying disconnect behind the pacing timer.
+        let pcm = matches!(&message, Message::Binary(bytes) if bytes.starts_with(&[1, 0x06]));
+        if pcm && Instant::now() < next_pcm_write {
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => break true,
+                _ = tokio::time::sleep_until(next_pcm_write) => {}
+            }
+        }
         if socket.send(message).await.is_err() {
             break false;
+        }
+        if pcm {
+            next_pcm_write = Instant::now() + audio::MIN_PCM_INTERVAL;
         }
     };
     if closing {

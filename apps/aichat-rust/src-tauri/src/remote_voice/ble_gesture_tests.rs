@@ -24,6 +24,7 @@ impl Remote {
             &mut self.ptt,
             &mut self.recognition,
             &mut self.press_tap,
+            || None,
         )
         .unwrap()
     }
@@ -97,11 +98,15 @@ async fn deadline_qualifies_a_silent_hold_once_and_preserves_the_encoded_prefix(
         remote.ptt.audio(&[0x77; 1200]).unwrap();
         assert!(remote.packet(40, &[4, 0, 2, 1]).is_empty());
         assert!(remote.ptt.take_chunk().is_none(), "no decoded PCM before a hold");
-        assert_eq!(remote.ptt.confirm_hold(remote.now + Duration::from_millis(299)).unwrap(), None);
+        let confirm = |remote: &mut Remote, ms| {
+            remote.ptt.confirm_hold(remote.now + Duration::from_millis(ms))
+                .unwrap().map(|(started, _)| started)
+        };
+        assert_eq!(confirm(&mut remote, 299), None);
         assert_eq!(remote.ptt.hold_deadline(), Some(remote.now + Duration::from_millis(300)));
         // No new device packet is required. Production also polls this deadline.
-        assert_eq!(remote.ptt.confirm_hold(remote.now + Duration::from_millis(300)).unwrap(), Some(true));
-        assert_eq!(remote.ptt.confirm_hold(remote.now + Duration::from_millis(301)).unwrap(), None);
+        assert_eq!(confirm(&mut remote, 300), Some(true));
+        assert_eq!(confirm(&mut remote, 301), None);
         let prefix = remote.ptt.take_chunk().unwrap();
         let finished = remote.packet(380, &[0]);
         let [Action::Recognize { samples }] = finished.as_slice() else { panic!("missing hold result") };

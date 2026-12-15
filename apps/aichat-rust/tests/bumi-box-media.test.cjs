@@ -157,6 +157,20 @@ test("recording becomes a valid WAV for HTML preview, save, and box-only PCM pla
   ui.media.destroy();
 });
 
+test("remote capture keeps manual recording, playback and stop unavailable until released", async () => {
+  const ui = load();
+  for (const phase of ["starting", "capturing", "stopping"]) {
+    await ui.emit({ type: "state", phase, remote: true });
+    for (const id of ["record", "stop", "live", "test"]) assert.equal(ui.field(id).disabled, true);
+    assert.match(ui.field("status").textContent, /遥控器/);
+    assert.doesNotMatch(ui.field("record-time").textContent, /WAV/);
+  }
+  await ui.emit({ type: "state", phase: "idle" });
+  assert.equal(ui.field("record").disabled, false);
+  assert.equal(ui.field("save").disabled, true);
+  ui.media.destroy();
+});
+
 test("recording progress, stopping, and volume confirmation update their controls", async () => {
   const ui = load();
   await ui.click("record");

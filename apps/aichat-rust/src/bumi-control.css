@@ -177,6 +177,14 @@ select {
 .box-audio-section audio { width: 100%; min-height: 38px; }
 .box-audio-section label { display: flex; justify-content: space-between; }
 .box-audio-section output { font-variant-numeric: tabular-nums; }
+.box-file-player {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.box-file-player input { min-width: 0; margin: 0; }
+.box-file-player .hint { font-variant-numeric: tabular-nums; white-space: nowrap; }
 #box-media-record-time { font-variant-numeric: tabular-nums; }
 .operation, .error { font-size: 12px; margin-top: 8px; overflow-wrap: anywhere; }
 .operation { color: var(--text-muted); }

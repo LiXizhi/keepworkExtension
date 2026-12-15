@@ -10,18 +10,40 @@ export interface BoxMediaDevice {
   volume?: number | null;
 }
 interface CameraMessage { jpeg?: string; data?: number[]; ended?: string; }
-type Phase = "idle" | "starting" | "capturing" | "stopping" | "playing" | "live";
+type Phase = "remote" | "idle" | "starting" | "capturing" | "stopping" | "playing" | "live";
 type AudioEvent =
-  | { type: "state"; phase: Phase; message?: string }
+  | { type: "state"; phase: Phase; remote?: boolean; message?: string; fileStreamId?: string }
   | { type: "recording"; wav: string; seconds: number }
   | { type: "progress"; seconds: number }
+  | { type: "fileProgress"; streamId: string; samples: number }
+  | { type: "fileEnded"; streamId: string; samples: number; completed: boolean }
   | { type: "volume"; percent: number };
 type AudioRequest =
   | { operation: "start" | "stop" }
   | { operation: "record"; enabled: boolean }
   | { operation: "play"; live: boolean; samples: number[] }
   | { operation: "send"; samples: number[] }
+  | { operation: "fileStart" | "fileFinish" | "fileStop"; streamId: string }
+  | { operation: "fileChunk"; streamId: string; samples: number[] }
   | { operation: "volume"; percent: number };
+
+interface FilePlayback {
+  streamId: string;
+  offset: number;
+  cancelled: boolean;
+  start?: Promise<void>;
+}
+
+const PCM_SAMPLE_RATE = 16_000;
+const MAX_RECORDING_PLAYBACK_SAMPLES = PCM_SAMPLE_RATE * 120;
+const MAX_FILE_PLAYBACK_SAMPLES = PCM_SAMPLE_RATE * 20 * 60;
+const FILE_CHUNK_SAMPLES = 3_200;
+const MAX_AUDIO_FILE_BYTES = 64 * 1024 * 1024;
+
+function audioTime(seconds: number) {
+  const wholeSeconds = Math.floor(seconds);
+  return `${Math.floor(wholeSeconds / 60)}:${String(wholeSeconds % 60).padStart(2, "0")}`;
+}
 
 function pcmFromWav(wav: Uint8Array): number[] {
   const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
@@ -30,15 +52,37 @@ function pcmFromWav(wav: Uint8Array): number[] {
       || ascii(12, 16) !== "fmt " || ascii(36, 40) !== "data"
       || view.getUint32(4, true) !== wav.length - 8 || view.getUint32(16, true) !== 16
       || view.getUint16(20, true) !== 1 || view.getUint16(22, true) !== 1
-      || view.getUint32(24, true) !== 16000 || view.getUint32(28, true) !== 32000
+      || view.getUint32(24, true) !== PCM_SAMPLE_RATE || view.getUint32(28, true) !== PCM_SAMPLE_RATE * 2
       || view.getUint16(32, true) !== 2 || view.getUint16(34, true) !== 16
       || view.getUint32(40, true) !== wav.length - 44) {
     throw new Error("当前录音不是可播放的 16 kHz 单声道 WAV。");
   }
-  if (wav.length - 44 > 16000 * 2 * 120) throw new Error("盒子单次最多播放 2 分钟，请先保存这段录音。");
+  if (wav.length - 44 > MAX_RECORDING_PLAYBACK_SAMPLES * 2) throw new Error("盒子单次最多回放 2 分钟，请先保存这段录音。");
   const samples: number[] = [];
   for (let offset = 44; offset < wav.length; offset += 2) samples.push(view.getInt16(offset, true));
   return samples;
+}
+
+async function pcmFromAudioFile(file: File): Promise<Float32Array> {
+  if (file.size > MAX_AUDIO_FILE_BYTES) throw new Error("音频文件不能超过 64 MB。");
+  const bytes = await file.arrayBuffer();
+  let decoded: AudioBuffer;
+  try {
+    // decodeAudioData resamples to the context rate.
+    decoded = await new OfflineAudioContext(1, 1, PCM_SAMPLE_RATE).decodeAudioData(bytes);
+  } catch {
+    throw new Error("无法解码此音频文件，请尝试 MP3、AAC 编码的 M4A 或 WAV。");
+  }
+  if (decoded.length > MAX_FILE_PLAYBACK_SAMPLES) throw new Error("单个音频文件最长可播放 20 分钟。");
+  if (decoded.numberOfChannels > 1) {
+    const mono = new OfflineAudioContext(1, decoded.length, PCM_SAMPLE_RATE);
+    const source = mono.createBufferSource();
+    source.buffer = decoded;
+    source.connect(mono.destination);
+    source.start();
+    decoded = await mono.startRendering();
+  }
+  return decoded.getChannelData(0);
 }
 
 function base64Bytes(value: string) {
@@ -72,12 +116,20 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
   const listen = element<HTMLButtonElement>("listen");
   const save = element<HTMLButtonElement>("save");
   const play = element<HTMLButtonElement>("play");
+  const playFile = element<HTMLButtonElement>("play-file");
+  const fileInput = element<HTMLInputElement>("file");
+  const filePlayer = element("file-player");
+  const fileToggle = element<HTMLButtonElement>("file-toggle");
+  const fileRange = element<HTMLInputElement>("file-position");
+  const fileTime = element("file-time");
+  const fileStatus = element("file-status");
   const test = element<HTMLButtonElement>("test");
   const liveButton = element<HTMLButtonElement>("live");
   const stop = element<HTMLButtonElement>("stop");
   const volume = element<HTMLInputElement>("volume");
   const volumeValue = element<HTMLOutputElement>("volume-value");
   const status = element("status");
+  let playbackStatus = status;
   let device = initial;
   let connected = true;
   let destroyed = false;
@@ -86,6 +138,11 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
   let events: Channel<AudioEvent>;
   let actionPending = false;
   let actionGeneration = 0;
+  let filePickerSession = 0;
+  let filePlayback: FilePlayback | null = null;
+  let filePcm: Float32Array | null = null;
+  let filePosition = 0;
+  let fileScrubbing = false;
   let saving = false;
   let recordingBase64 = "";
   let recording: Uint8Array | null = null;
@@ -107,29 +164,52 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
   let endingLink = false;
   let liveInput: ReturnType<typeof createBumiVoiceInput>;
 
+  function updateFilePosition() {
+    if (!filePcm) return;
+    const seconds = filePosition / PCM_SAMPLE_RATE;
+    if (!fileScrubbing) fileRange.value = String(seconds);
+    const position = audioTime(fileScrubbing ? Number(fileRange.value) : seconds);
+    const duration = audioTime(filePcm.length / PCM_SAMPLE_RATE);
+    fileTime.textContent = `${position} / ${duration}`;
+    fileRange.setAttribute("aria-valuetext", `${position}，总长 ${duration}`);
+  }
+
   function updateControls() {
+    const audioBusy = actionPending || filePlayback !== null;
     camera.disabled = !connected || device.camera === false || cameraOpening;
     camera.textContent = cameraOpening ? "正在开启…" : cameraActive ? "关闭预览" : "开启预览";
-    record.disabled = !connected || actionPending || !["idle", "starting", "capturing"].includes(phase) || liveInput.active();
+    record.disabled = !connected || audioBusy || !["idle", "starting", "capturing"].includes(phase) || liveInput.active();
     record.textContent = phase === "capturing" ? "结束收音" : phase === "starting" && !liveInput.active() ? "取消收音" : "开始收音";
     record.setAttribute("aria-pressed", String(phase === "starting" || phase === "capturing"));
     recordTime.textContent = phase === "stopping" ? "正在生成 WAV…" : recordTime.textContent;
     listen.disabled = !recording;
     listen.textContent = preview.paused ? "电脑试听" : "暂停试听";
     save.disabled = !recording || saving;
-    play.disabled = !connected || !recording || phase !== "idle" || actionPending || liveInput.active();
-    test.disabled = !connected || phase !== "idle" || actionPending || liveInput.active();
-    liveButton.disabled = !connected || phase !== "idle" && !liveInput.active() || actionPending;
+    playFile.disabled = !connected || phase !== "idle" || audioBusy || liveInput.active();
+    play.disabled = playFile.disabled || !recording;
+    test.disabled = playFile.disabled;
+    filePlayer.hidden = filePcm === null;
+    fileToggle.disabled = !connected || !filePcm
+      || (filePlayback ? filePlayback.cancelled : phase !== "idle" || actionPending || liveInput.active());
+    fileToggle.textContent = filePlayback ? "暂停" : "播放";
+    fileRange.disabled = !connected || !filePcm || filePlayback?.cancelled === true;
+    updateFilePosition();
+    liveButton.disabled = !connected || phase !== "idle" && !liveInput.active() || audioBusy;
     liveButton.textContent = liveInput.active() ? "停止实时麦克风" : "开始实时麦克风";
     liveButton.setAttribute("aria-pressed", String(liveInput.active()));
-    stop.disabled = !connected || phase === "idle" && !liveInput.active() || phase === "stopping";
+    stop.disabled = !connected || (filePlayback
+      ? filePlayback.cancelled
+      : phase === "remote" || phase === "idle" && !liveInput.active() && filePosition === 0 || phase === "stopping");
     volume.disabled = !connected || volumeBusy;
     volumeValue.textContent = confirmedVolume === null ? "—" : `${confirmedVolume}%`;
   }
 
-  function setPhase(next: Phase, message?: string) {
+  function setPhase(next: Phase, message?: string, fileStreamId?: string) {
+    if (message) (fileStreamId ? fileStatus : playbackStatus).textContent = message;
+    if (next === "idle" && phase === "playing") {
+      playbackStatus = status;
+    }
     phase = next;
-    if (message) status.textContent = message;
     if (["idle", "playing", "live"].includes(next) && !liveInput?.active()) recordTime.textContent = "";
     updateControls();
   }
@@ -160,8 +240,8 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
     updateControls();
   }
 
-  function audio(request: AudioRequest) {
-    return invoke<void>("bumi_box_audio", { request, events });
+  function audio<T = void>(request: AudioRequest) {
+    return invoke<T>("bumi_box_audio", { request, events });
   }
 
   function audioChannel(session: number) {
@@ -169,12 +249,29 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
     channel.onmessage = event => {
       if (!connected || destroyed || session !== audioSession) return;
       if (event.type === "state") {
+        const fileStreamId = event.fileStreamId;
+        if (fileStreamId && (filePlayback ? filePlayback.streamId !== fileStreamId : event.phase !== "idle")) return;
         if (event.phase !== "live" && liveInput.active()) {
           nativeDrivenCancel = true;
           liveInput.cancel();
           nativeDrivenCancel = false;
         }
-        setPhase(event.phase, event.message);
+        const message = fileStreamId && (!filePlayback || filePlayback.cancelled) ? undefined : event.message;
+        setPhase(event.remote ? "remote" : event.phase, message
+          ?? (event.remote ? "遥控器正在收音，松开语音键结束。" : undefined), fileStreamId);
+      } else if (event.type === "fileProgress" || event.type === "fileEnded") {
+        const playing = filePlayback;
+        if (!playing || playing.streamId !== event.streamId || playing.cancelled || !filePcm) return;
+        if (Number.isSafeInteger(event.samples) && event.samples >= 0) {
+          filePosition = Math.max(filePosition, Math.min(filePcm.length, playing.offset + event.samples));
+        }
+        if (event.type === "fileEnded") {
+          if (event.completed) filePosition = filePcm.length;
+          filePlayback = null;
+          updateControls();
+        } else {
+          updateFilePosition();
+        }
       } else if (event.type === "progress") {
         const seconds = Math.floor(event.seconds);
         recordTime.textContent = `已收音 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -213,17 +310,115 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
   }
 
   async function action(request: AudioRequest) {
-    if (actionPending || !connected || destroyed) return;
+    if (actionPending || filePlayback || !connected || destroyed) return;
     const generation = ++actionGeneration;
     actionPending = true;
     updateControls();
-    try { await audio(request); }
-    catch (cause) { if (generation === actionGeneration && connected) status.textContent = String(cause); }
-    finally {
+    try {
+      if (request.operation === "play" && !request.live) {
+        if (phase !== "idle" || liveInput.active()) throw new Error("请先结束当前盒子音频操作。");
+        if (!preview.paused) preview.pause();
+      }
+      await audio(request);
+    } catch (cause) {
+      if (generation === actionGeneration && connected) {
+        status.textContent = cause instanceof Error ? cause.message : String(cause);
+      }
+    } finally {
       if (generation === actionGeneration) {
         actionPending = false;
         updateControls();
       }
+    }
+  }
+
+  async function cancelFilePlayback(playback: FilePlayback): Promise<number> {
+    if (playback.cancelled) return 0;
+    playback.cancelled = true;
+    updateControls();
+    try {
+      if (!playback.start) return 0;
+      // The host drains this stream before another stream can take its place.
+      await playback.start.catch(() => {});
+      return await audio<number>({ operation: "fileStop", streamId: playback.streamId });
+    } finally {
+      if (filePlayback === playback) {
+        filePlayback = null;
+        updateControls();
+      }
+    }
+  }
+
+  async function changeFilePlayback(playback: FilePlayback, change: "pause" | "stop" | { offset: number }) {
+    if (playback.cancelled) return;
+    const session = audioSession;
+    const track = filePcm;
+    fileScrubbing = false;
+    fileStatus.textContent = change === "pause" ? "正在暂停…" : change === "stop" ? "正在停止音频文件…" : "正在跳转…";
+    try {
+      const samples = await cancelFilePlayback(playback);
+      if (session !== audioSession || track !== filePcm) return;
+      if (change === "pause" && track) {
+        if (Number.isSafeInteger(samples) && samples >= 0) {
+          filePosition = Math.max(filePosition, Math.min(track.length, playback.offset + samples));
+        }
+        fileStatus.textContent = "已暂停。";
+      } else if (change === "stop") {
+        filePosition = 0;
+        fileStatus.textContent = "音频文件播放已停止。";
+      } else if (typeof change === "object" && track) {
+        filePosition = change.offset;
+        if (filePosition < track.length) {
+          void playAudioFile();
+          return;
+        }
+        fileStatus.textContent = "已到音频末尾。";
+      }
+      updateControls();
+    } catch (cause) {
+      if (session === audioSession && track === filePcm) fileStatus.textContent = `停止当前播放失败：${String(cause)}`;
+    }
+  }
+
+  async function playAudioFile(file?: File) {
+    if (!file && !filePcm) return;
+    if (file) {
+      filePcm = null;
+      filePosition = 0;
+      fileScrubbing = false;
+      fileStatus.textContent = `正在读取「${file.name}」…`;
+    } else if (filePcm && filePosition >= filePcm.length) {
+      filePosition = 0;
+    }
+    const streamId = crypto.randomUUID();
+    const playback: FilePlayback = { streamId, offset: filePosition, cancelled: false };
+    filePlayback = playback;
+    updateControls();
+    try {
+      const pcm = file ? await pcmFromAudioFile(file) : filePcm;
+      if (!pcm || filePlayback !== playback || playback.cancelled) return;
+      filePcm = pcm;
+      fileRange.max = String(pcm.length / PCM_SAMPLE_RATE);
+      updateControls();
+      if (!preview.paused) preview.pause();
+      playbackStatus = fileStatus;
+      fileStatus.textContent = "正在开始播放…";
+      playback.start = audio({ operation: "fileStart", streamId });
+      await playback.start;
+      for (let offset = playback.offset; offset < pcm.length; offset += FILE_CHUNK_SAMPLES) {
+        if (filePlayback !== playback || playback.cancelled) return;
+        const samples = Array.from(pcm.subarray(offset, offset + FILE_CHUNK_SAMPLES), sample => {
+          const clipped = Math.max(-1, Math.min(1, sample));
+          return Math.round(clipped * (clipped < 0 ? 32_768 : 32_767));
+        });
+        await audio({ operation: "fileChunk", streamId, samples });
+      }
+      if (filePlayback === playback && !playback.cancelled) await audio({ operation: "fileFinish", streamId });
+    } catch (cause) {
+      if (filePlayback !== playback || playback.cancelled) return;
+      playbackStatus = status;
+      fileStatus.textContent = cause instanceof Error ? cause.message : String(cause);
+      void cancelFilePlayback(playback).catch(() => {});
     }
   }
 
@@ -431,23 +626,71 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
     finally { saving = false; if (!destroyed) updateControls(); }
   });
   test.addEventListener("click", () => {
-    if (!preview.paused) preview.pause();
     void action({ operation: "play", live: false, samples: testTone() });
   });
   play.addEventListener("click", () => {
     if (!recording) return;
-    if (!preview.paused) preview.pause();
     try { void action({ operation: "play", live: false, samples: pcmFromWav(recording) }); }
     catch (cause) { status.textContent = String(cause); }
+  });
+  playFile.addEventListener("click", () => {
+    filePickerSession = audioSession;
+    fileInput.click();
+  });
+  fileInput.addEventListener("change", () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = "";
+    if (!file) return;
+    if (filePickerSession !== audioSession) {
+      fileStatus.textContent = "盒子连接已变化，请重新选择音频文件。";
+      return;
+    }
+    if (playFile.disabled) {
+      fileStatus.textContent = "请先结束当前盒子音频操作。";
+      return;
+    }
+    void playAudioFile(file);
+  });
+  fileToggle.addEventListener("click", () => {
+    if (fileToggle.disabled) return;
+    if (filePlayback) void changeFilePlayback(filePlayback, "pause");
+    else void playAudioFile();
+  });
+  fileRange.addEventListener("input", () => {
+    if (fileRange.disabled) return;
+    fileScrubbing = true;
+    updateFilePosition();
+  });
+  fileRange.addEventListener("change", () => {
+    fileScrubbing = false;
+    if (fileRange.disabled || !filePcm) return;
+    const offset = Math.min(filePcm.length, Math.max(0, Math.round(Number(fileRange.value) * PCM_SAMPLE_RATE)));
+    if (filePlayback) void changeFilePlayback(filePlayback, { offset });
+    else {
+      filePosition = offset;
+      fileStatus.textContent = "";
+      updateControls();
+    }
+  });
+  fileRange.addEventListener("blur", () => {
+    if (!fileScrubbing) return;
+    fileScrubbing = false;
+    updateFilePosition();
   });
   liveButton.addEventListener("click", () => {
     if (liveInput.active()) liveInput.cancel("实时麦克风已停止。");
     else { if (!preview.paused) preview.pause(); void liveInput.start(); }
   });
   stop.addEventListener("click", () => {
-    if (liveInput.active()) liveInput.cancel("实时麦克风已停止。");
+    if (filePlayback) void changeFilePlayback(filePlayback, "stop");
+    else if (liveInput.active()) liveInput.cancel("实时麦克风已停止。");
     else if (phase === "capturing" || phase === "starting") void action({ operation: "record", enabled: false });
-    else void action({ operation: "stop" });
+    else if (phase === "idle" && filePcm) {
+      fileScrubbing = false;
+      filePosition = 0;
+      fileStatus.textContent = "音频文件播放已停止。";
+      updateControls();
+    } else void action({ operation: "stop" });
   });
   volume.addEventListener("input", () => { volumeValue.textContent = `${volume.value}%`; });
   volume.addEventListener("change", async () => {
@@ -479,9 +722,17 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
     clearVolumeTimer();
     const live = liveInput.active();
     liveInput.cancel();
-    if (!live && phase !== "idle") void audio({ operation: "stop" }).catch(() => {});
+    const playback = filePlayback;
+    filePlayback = null;
+    filePcm = null;
+    filePosition = 0;
+    fileScrubbing = false;
+    if (playback) void cancelFilePlayback(playback).catch(() => {});
+    else if (!live && phase !== "idle" && phase !== "remote") void audio({ operation: "stop" }).catch(() => {});
     phase = "idle";
+    playbackStatus = status;
     status.textContent = "";
+    fileStatus.textContent = "";
     cameraStatus.textContent = "";
     if (!preview.paused) preview.pause();
     stopPreview();

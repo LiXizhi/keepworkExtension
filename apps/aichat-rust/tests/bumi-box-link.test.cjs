@@ -23,6 +23,7 @@ class Control extends EventTarget {
   replaceChildren(...children) { this.children = children; }
   append(...children) { this.children.push(...children); }
   appendChild(child) { this.children.push(child); return child; }
+  click() { if (!this.disabled) this.fire("click"); }
   focus() {}
   setAttribute(name, value) { this[name] = String(value); }
   removeAttribute(name) { delete this[name]; }
@@ -32,7 +33,7 @@ class Control extends EventTarget {
   fire(type) { this.dispatchEvent(new Event(type, { cancelable: true })); }
 }
 
-function loadRenderer(respond, audio = async () => null) {
+function loadRenderer(respond, audio = async () => null, OfflineAudioContext) {
   const fields = new Map();
   for (const [tag, id] of html.matchAll(/<[^>]+\bid="(box-(?:link|media)-[^"]+|wifi-ssid|wifi-password)"[^>]*>/g)) {
     fields.set(id, Object.assign(new Control(), {
@@ -61,7 +62,7 @@ function loadRenderer(respond, audio = async () => null) {
   vm.runInNewContext(script, {
     exports, document, window,
     URL: { createObjectURL: () => "blob:test-recording", revokeObjectURL() {} },
-    Blob, Uint8Array, TextDecoder, TextEncoder, atob, console,
+    Blob, Uint8Array, TextDecoder, TextEncoder, atob, console, OfflineAudioContext,
     crypto: require("node:crypto").webcrypto,
     require(name) {
       if (name === "./bumi-box-media") return exports;
@@ -830,6 +831,445 @@ test("box test audio can stop and its volume waits for the requested readback", 
   assert.equal(ui.mediaField("status").textContent, "");
   assert.equal(ui.mediaField("test").disabled, true);
   assert.equal(ui.mediaField("volume").disabled, true);
+});
+
+test("a selected audio file plays on the box without a prior recording", async () => {
+  const bytes = new ArrayBuffer(8);
+  const samples = Float32Array.of(-1, -0.5, 0, 0.5, 1);
+  const stereo = { numberOfChannels: 2, length: samples.length, sampleRate: 16_000 };
+  let servedPcm = false;
+  class AudioContext {
+    constructor(channels, length, rate) {
+      assert.equal(channels, 1);
+      assert.equal(rate, 16_000);
+      this.length = length;
+      this.destination = {};
+    }
+    async decodeAudioData(data) {
+      assert.equal(data, bytes);
+      return stereo;
+    }
+    createBufferSource() {
+      const destination = this.destination;
+      return {
+        buffer: null,
+        connect(target) { assert.equal(target, destination); },
+        start() { assert.equal(this.buffer, stereo); },
+      };
+    }
+    async startRendering() {
+      assert.equal(this.length, samples.length);
+      servedPcm = true;
+      return { getChannelData(channel) { assert.equal(channel, 0); return samples; } };
+    }
+  }
+  const ui = loadRenderer(() => ({ connected: routerBox }), async (request, events) => {
+    if (request.operation === "fileStart") events.onmessage({ type: "state", phase: "playing", message: "盒子正在播放…" });
+    if (request.operation === "fileStop") events.onmessage({ type: "state", phase: "idle", message: "音频操作已停止。" });
+  }, AudioContext);
+  await settle();
+  const input = ui.mediaField("file");
+  let pickerOpened = false;
+  input.addEventListener("click", () => { pickerOpened = true; });
+  assert.equal(ui.mediaField("play").disabled, true);
+  assert.equal(ui.mediaField("play-file").disabled, false);
+  await ui.fire("play-file", "click", true);
+  assert.equal(pickerOpened, true);
+  await ui.fire("file", "change", true);
+  assert.deepEqual(ui.audioCalls.map(call => call.request.operation), ["start"]);
+
+  await ui.fire("play-file", "click", true);
+  input.files = [{ name: "test.wav", size: bytes.byteLength, arrayBuffer: async () => bytes }];
+  input.value = "test.wav";
+  await ui.fire("file", "change", true);
+  assert.equal(input.value, "");
+  assert.equal(servedPcm, true);
+  const { streamId } = ui.audioCalls[1].request;
+  assert.ok(streamId);
+  assert.deepEqual(ui.audioCalls.slice(1).map(call => call.request), [
+    { operation: "fileStart", streamId },
+    { operation: "fileChunk", streamId, samples: [-32_768, -16_384, 0, 16_384, 32_767] },
+    { operation: "fileFinish", streamId },
+  ]);
+  assert.equal(ui.mediaField("play").disabled, true);
+  assert.equal(ui.mediaField("play-file").disabled, true);
+  assert.equal(ui.mediaField("stop").disabled, false);
+  assert.match(ui.mediaField("file-status").textContent, /盒子正在播放/);
+  await ui.fire("stop", "click", true);
+  assert.deepEqual(ui.audioCalls.at(-1).request, { operation: "fileStop", streamId });
+  assert.equal(ui.mediaField("play-file").disabled, false);
+  assert.match(ui.mediaField("file-status").textContent, /已停止/);
+});
+
+test("the box file player pauses and seeks from the reported playback position", async () => {
+  const pcm = new Float32Array(2 * 16_000);
+  pcm[0] = 0.25;
+  pcm[0.3 * 16_000] = -1;
+  pcm[0.6 * 16_000] = 0.5;
+  pcm[1.4 * 16_000] = 1;
+  let decodes = 0;
+  class AudioContext {
+    async decodeAudioData() {
+      decodes++;
+      return { length: pcm.length, sampleRate: 16_000, numberOfChannels: 1, getChannelData: () => pcm };
+    }
+  }
+  let stopSamples = 0.6 * 16_000;
+  let holdStop = false;
+  let deferStopEvents = false;
+  let acceptStop;
+  const ui = loadRenderer(() => ({ connected: routerBox }), async (request, events) => {
+    const { operation, streamId } = request;
+    if (operation === "fileStart") {
+      events.onmessage({ type: "state", phase: "playing", fileStreamId: streamId, message: "盒子正在播放…" });
+    }
+    if (operation === "fileStop") {
+      if (holdStop) await new Promise(resolve => { acceptStop = resolve; });
+      if (!deferStopEvents) {
+        events.onmessage({ type: "state", phase: "idle", fileStreamId: streamId });
+        events.onmessage({ type: "fileEnded", streamId, samples: stopSamples, completed: false });
+      }
+      return stopSamples;
+    }
+  }, AudioContext);
+  const player = ui.mediaField("file-player");
+  const position = ui.mediaField("file-position");
+  const toggle = ui.mediaField("file-toggle");
+  const starts = () => ui.audioCalls.filter(call => call.request.operation === "fileStart").map(call => call.request.streamId);
+  const firstSample = streamId => ui.audioCalls.find(call =>
+    call.request.operation === "fileChunk" && call.request.streamId === streamId).request.samples[0];
+  const report = (streamId, samples) => ui.emitAudio({ type: "fileProgress", streamId, samples });
+  const seek = async seconds => {
+    position.value = String(seconds);
+    await ui.fire("file-position", "input", true);
+    await ui.fire("file-position", "change", true);
+  };
+
+  await settle();
+  assert.equal(player.hidden, true);
+  await ui.fire("play-file", "click", true);
+  ui.mediaField("file").files = [{
+    name: "seekable.m4a", size: 1, arrayBuffer: async () => new ArrayBuffer(1),
+  }];
+  await ui.fire("file", "change", true);
+  assert.equal(player.hidden, false);
+  assert.equal(Number(position.max), 2);
+  assert.match(toggle.textContent, /暂停/);
+  const [original] = starts();
+  assert.equal(firstSample(original), 8_192);
+  assert.equal(ui.audioCalls.at(-1).request.operation, "fileFinish");
+  assert.equal(Number(position.value), 0);
+  report(original, 0.4 * 16_000);
+  assert.equal(Number(position.value), 0.4);
+
+  await ui.fire("file-toggle", "click", true);
+  assert.deepEqual(ui.audioCalls.at(-1).request, { operation: "fileStop", streamId: original });
+  assert.equal(Number(position.value), 0.6);
+  assert.match(toggle.textContent, /播放/);
+  await ui.fire("file-toggle", "click", true);
+  const [, resumed] = starts();
+  assert.notEqual(resumed, original);
+  assert.equal(firstSample(resumed), 16_384);
+  report(original, 1.2 * 16_000);
+  ui.emitAudio({ type: "fileEnded", streamId: original, samples: 16_000, completed: true });
+  assert.equal(Number(position.value), 0.6);
+  report(resumed, 0.2 * 16_000);
+  assert.equal(Number(position.value), 0.8);
+
+  holdStop = true;
+  position.value = "0.3";
+  const callsBeforeSeek = ui.audioCalls.length;
+  await ui.fire("file-position", "input", true);
+  report(resumed, 0.3 * 16_000);
+  assert.equal(Number(position.value), 0.3);
+  assert.equal(ui.audioCalls.length, callsBeforeSeek);
+  await ui.fire("file-position", "change", true);
+  assert.deepEqual(starts(), [original, resumed]);
+  assert.deepEqual(ui.audioCalls.at(-1).request, { operation: "fileStop", streamId: resumed });
+  holdStop = false;
+  deferStopEvents = true;
+  acceptStop();
+  await settle();
+  const [, , seeked] = starts();
+  assert.notEqual(seeked, resumed);
+  assert.equal(firstSample(seeked), -32_768);
+  assert.equal(Number(position.value), 0.3);
+  ui.emitAudio({ type: "state", phase: "idle", fileStreamId: resumed, message: "旧播放已停止。" });
+  ui.emitAudio({ type: "fileEnded", streamId: resumed, samples: 16_000, completed: false });
+  assert.match(ui.mediaField("file-status").textContent, /盒子正在播放/);
+  report(resumed, 0.7 * 16_000);
+  assert.equal(Number(position.value), 0.3);
+  report(seeked, 0.2 * 16_000);
+  assert.equal(Number(position.value), 0.5);
+
+  deferStopEvents = false;
+  stopSamples = 0.2 * 16_000;
+  await ui.fire("file-toggle", "click", true);
+  const callsWhilePaused = ui.audioCalls.length;
+  await seek(1.4);
+  assert.equal(Number(position.value), 1.4);
+  assert.equal(ui.mediaField("file-time").textContent, "0:01 / 0:02");
+  assert.equal(ui.audioCalls.length, callsWhilePaused);
+  await ui.fire("file-toggle", "click", true);
+  assert.equal(firstSample(starts().at(-1)), 32_767);
+
+  await ui.fire("stop", "click", true);
+  assert.equal(player.hidden, false);
+  assert.equal(Number(position.value), 0);
+  await ui.fire("file-toggle", "click", true);
+  const restarted = starts().at(-1);
+  assert.equal(firstSample(restarted), 8_192);
+  ui.emitAudio({ type: "state", phase: "idle", fileStreamId: restarted });
+  ui.emitAudio({ type: "fileEnded", streamId: restarted, samples: pcm.length, completed: true });
+  assert.equal(Number(position.value), 2);
+  assert.match(toggle.textContent, /播放/);
+  await ui.fire("file-toggle", "click", true);
+  assert.equal(firstSample(starts().at(-1)), 8_192);
+  await ui.fire("file-toggle", "click", true);
+  assert.equal(Number(position.value), 0.2);
+  const callsBeforePausedStop = ui.audioCalls.length;
+  await ui.fire("stop", "click", true);
+  assert.equal(Number(position.value), 0);
+  assert.equal(ui.audioCalls.length, callsBeforePausedStop);
+  assert.equal(decodes, 1);
+});
+
+test("box file playback handles unreadable and oversized selections", async () => {
+  const sizeLimit = 64 * 1024 * 1024;
+  let decode = async () => { throw new Error("Invalid audio"); };
+  class AudioContext { decodeAudioData(data) { return decode(data); } }
+  const ui = loadRenderer(() => ({ connected: routerBox }), async request => {
+    if (request.operation === "fileStart") throw "盒子音频通道暂时不可用，请重新连接。";
+  }, AudioContext);
+  await settle();
+  const input = ui.mediaField("file");
+  const file = {
+    name: "test.wav", size: 1, arrayBuffer: async () => new ArrayBuffer(1),
+  };
+  const select = async selected => {
+    await ui.fire("play-file", "click", true);
+    input.files = [selected];
+    await ui.fire("file", "change", true);
+  };
+  await select({
+    ...file, size: sizeLimit + 1, arrayBuffer: () => assert.fail("Oversized file should not be read"),
+  });
+  assert.match(ui.mediaField("file-status").textContent, /64/);
+
+  await select(file);
+  assert.match(ui.mediaField("file-status").textContent, /解码|读取|格式/);
+
+  decode = async () => ({ length: 16_000 * 60 * 20 + 1, sampleRate: 16_000, numberOfChannels: 1 });
+  await select(file);
+  assert.match(ui.mediaField("file-status").textContent, /20 分钟/);
+  assert.deepEqual(ui.audioCalls.map(call => call.request.operation), ["start"]);
+  decode = async () => ({
+    length: 1, numberOfChannels: 1, getChannelData: () => Float32Array.of(0.5),
+  });
+  await select(file);
+  assert.match(ui.mediaField("file-status").textContent, /通道暂时不可用/);
+  assert.equal(ui.mediaField("play-file").disabled, false);
+});
+
+test("a file longer than two minutes streams sequential PCM chunks", async () => {
+  const decoded = new Float32Array(16_000 * 120 + 321);
+  decoded[0] = -0.5;
+  decoded[3_200] = 1;
+  decoded[decoded.length - 1] = 0.5;
+  class AudioContext {
+    async decodeAudioData() {
+      return { length: decoded.length, numberOfChannels: 1, sampleRate: 16_000, getChannelData: () => decoded };
+    }
+  }
+  let acceptStart;
+  let acceptFirstChunk;
+  let firstChunk = true;
+  const ui = loadRenderer(() => ({ connected: routerBox }), (request, events) => {
+    if (request.operation === "fileStart") {
+      events.onmessage({ type: "state", phase: "playing", message: "盒子正在播放…" });
+      return new Promise(resolve => { acceptStart = resolve; });
+    }
+    if (request.operation === "fileChunk" && firstChunk) {
+      firstChunk = false;
+      return new Promise(resolve => { acceptFirstChunk = resolve; });
+    }
+  }, AudioContext);
+  await settle();
+  await ui.fire("play-file", "click", true);
+  ui.mediaField("file").files = [{
+    name: "long.m4a", size: 1, arrayBuffer: async () => new ArrayBuffer(1),
+  }];
+  await ui.fire("file", "change", true);
+  const requests = () => ui.audioCalls.slice(1).map(call => call.request);
+  const { streamId } = requests()[0];
+  assert.ok(streamId);
+  assert.deepEqual(requests(), [{ operation: "fileStart", streamId }]);
+  acceptStart();
+  await settle();
+  assert.deepEqual(requests().map(request => request.operation), ["fileStart", "fileChunk"]);
+  assert.equal(ui.mediaField("stop").disabled, false);
+  acceptFirstChunk();
+  await settle();
+
+  const chunks = requests().slice(1, -1);
+  assert.ok(chunks.length > 600);
+  let sampleCount = 0;
+  for (const [index, chunk] of chunks.entries()) {
+    assert.equal(chunk.operation, "fileChunk");
+    assert.equal(chunk.streamId, streamId);
+    assert.ok(chunk.samples.length > 0 && chunk.samples.length <= 3_200);
+    if (index < chunks.length - 1) assert.equal(chunk.samples.length % 320, 0);
+    for (const sample of chunk.samples) {
+      if (sampleCount === 0) assert.equal(sample, -16_384);
+      else if (sampleCount === 3_200) assert.equal(sample, 32_767);
+      else if (sampleCount === decoded.length - 1) assert.equal(sample, 16_384);
+      sampleCount++;
+    }
+  }
+  assert.equal(sampleCount, decoded.length);
+  assert.deepEqual(requests().at(-1), { operation: "fileFinish", streamId });
+});
+
+test("stopping file playback cancels a pending chunk without affecting the next file", async () => {
+  const decoded = new Float32Array(6_400);
+  class AudioContext {
+    async decodeAudioData() {
+      return { length: decoded.length, numberOfChannels: 1, sampleRate: 16_000, getChannelData: () => decoded };
+    }
+  }
+  let resumeChunk;
+  let stoppedStream;
+  const ui = loadRenderer(() => ({ connected: routerBox }), async (request, events) => {
+    if (request.operation === "fileStart") {
+      events.onmessage({ type: "state", phase: "playing", message: "盒子正在播放…" });
+    }
+    if (request.operation === "fileChunk" && !stoppedStream) {
+      await new Promise(resolve => { resumeChunk = resolve; });
+    }
+    if (request.operation === "fileStop") {
+      stoppedStream = request.streamId;
+      events.onmessage({ type: "state", phase: "idle", message: "音频操作已停止。" });
+    }
+  }, AudioContext);
+  const selectFile = async () => {
+    await ui.fire("play-file", "click", true);
+    ui.mediaField("file").files = [{
+      name: "test.mp3", size: 1, arrayBuffer: async () => new ArrayBuffer(1),
+    }];
+    await ui.fire("file", "change", true);
+  };
+  await settle();
+  await selectFile();
+  const requests = () => ui.audioCalls.slice(1).map(call => call.request);
+  const { streamId } = requests()[0];
+  assert.deepEqual(requests().map(request => request.operation), ["fileStart", "fileChunk"]);
+  assert.equal(ui.mediaField("stop").disabled, false);
+  await ui.fire("stop", "click", true);
+  assert.deepEqual(requests().at(-1), { operation: "fileStop", streamId });
+  assert.equal(ui.mediaField("play-file").disabled, false);
+  assert.match(ui.mediaField("file-status").textContent, /已停止/);
+
+  await selectFile();
+  const newRequest = requests().at(-1);
+  assert.equal(newRequest.operation, "fileFinish");
+  assert.notEqual(newRequest.streamId, streamId);
+  const expectedCount = requests().length;
+  resumeChunk();
+  await settle();
+  assert.equal(requests().length, expectedCount);
+  assert.match(ui.mediaField("file-status").textContent, /盒子正在播放/);
+});
+
+test("stopping during file start waits for scoped cleanup before enabling a new operation", async () => {
+  let acceptStart;
+  let acceptStop;
+  class AudioContext {
+    async decodeAudioData() {
+      return { length: 1, numberOfChannels: 1, sampleRate: 16_000, getChannelData: () => Float32Array.of(0.5) };
+    }
+  }
+  const ui = loadRenderer(() => ({ connected: routerBox }), (request, events) => {
+    if (request.operation === "fileStart") {
+      return new Promise(resolve => {
+        acceptStart = () => { events.onmessage({ type: "state", phase: "playing" }); resolve(); };
+      });
+    }
+    if (request.operation === "fileStop") {
+      return new Promise(resolve => {
+        acceptStop = () => { events.onmessage({ type: "state", phase: "idle" }); resolve(); };
+      });
+    }
+  }, AudioContext);
+  await settle();
+  await ui.fire("play-file", "click", true);
+  ui.mediaField("file").files = [{
+    name: "start-pending.mp3", size: 1, arrayBuffer: async () => new ArrayBuffer(1),
+  }];
+  await ui.fire("file", "change", true);
+  const requests = () => ui.audioCalls.slice(1).map(call => call.request);
+  const { streamId } = requests()[0];
+  assert.equal(ui.mediaField("stop").disabled, false);
+  await ui.fire("stop", "click", true);
+  assert.deepEqual(requests(), [{ operation: "fileStart", streamId }]);
+  assert.equal(ui.mediaField("play-file").disabled, true);
+  assert.equal(ui.mediaField("record").disabled, true);
+
+  acceptStart();
+  await settle();
+  assert.deepEqual(requests(), [{ operation: "fileStart", streamId }, { operation: "fileStop", streamId }]);
+  assert.equal(ui.mediaField("play-file").disabled, true);
+  acceptStop();
+  await settle();
+  assert.equal(requests().length, 2);
+  assert.equal(ui.mediaField("play-file").disabled, false);
+  assert.equal(ui.mediaField("record").disabled, false);
+});
+
+test("disconnecting discards a file selected for an earlier box connection", async () => {
+  let finishDecode;
+  class AudioContext {
+    decodeAudioData() { return new Promise(resolve => { finishDecode = resolve; }); }
+  }
+  const ui = loadRenderer(({ operation }) => {
+    if (operation === "status") return { connected: routerBox };
+    if (operation === "disconnect") return null;
+    if (operation === "connect") return hotspotBox;
+    assert.fail(`Unexpected operation ${operation}`);
+  }, undefined, AudioContext);
+  await settle();
+  await ui.fire("play-file", "click", true);
+  ui.mediaField("file").files = [{
+    name: "before-reconnect.wav", size: 1, arrayBuffer: async () => new ArrayBuffer(1),
+  }];
+  await ui.fire("file", "change", true);
+  assert.equal(ui.mediaField("play-file").disabled, true);
+  assert.equal(ui.mediaField("record").disabled, true);
+  await ui.fire("disconnect", "click");
+  assert.equal(ui.mediaField("play-file").disabled, true);
+  ui.field("ip").value = hotspotBox.ip;
+  await ui.fire("form", "submit");
+  assert.equal(ui.mediaField("play-file").disabled, false);
+  finishDecode({
+    numberOfChannels: 1, length: 1, sampleRate: 16_000,
+    getChannelData: () => Float32Array.of(0.5),
+  });
+  await settle();
+  assert.deepEqual(ui.audioCalls.map(call => call.request.operation), ["start", "start"]);
+  assert.equal(ui.mediaField("play-file").disabled, false);
+
+  await ui.fire("play-file", "click", true);
+  await ui.fire("disconnect", "click");
+  await ui.fire("form", "submit");
+  let staleFileRead = false;
+  ui.mediaField("file").files = [{
+    name: "stale-picker.wav", size: 1,
+    async arrayBuffer() { staleFileRead = true; return new ArrayBuffer(1); },
+  }];
+  await ui.fire("file", "change", true);
+  assert.equal(staleFileRead, false);
+  assert.match(ui.mediaField("file-status").textContent, /连接已变化/);
+  assert.deepEqual(ui.audioCalls.map(call => call.request.operation), ["start", "start", "start"]);
+  assert.equal(ui.mediaField("play-file").disabled, false);
 });
 
 test("box volume failures remain visible, restore confirmed values and can be retried", async () => {
