@@ -36,7 +36,7 @@ function writeBindingRules(root: string, directory: string, config: MessageConfi
         fs.writeFileSync(file, data, {mode: 0o600});
     }
 }
-type InboxMessage = Incoming & { direction: string; state?: string; image?: ReplyImageMetadata; error?: string; remoteTaskId?: string; remoteMessageId?: string; remoteConversationId?: string; remoteEvent?: boolean };
+type InboxMessage = Incoming & { direction: string; state?: string; needsAttention?: boolean; image?: ReplyImageMetadata; error?: string; remoteTaskId?: string; remoteMessageId?: string; remoteConversationId?: string; remoteEvent?: boolean };
 interface Receipt { id: string; time: number; state: string; reason?: string; executor?: string; model?: string; server?: 'cli' | 'client' | 'headless'; card?: string; workKey?: string }
 interface RecentMessage { binding: string; channel: string; persona: string; profile: string; conversation: string; sender: string; direction: string; kind: string; relevant: boolean; text: string; reply: string; receipt: Receipt }
 interface Runtime { historyStop?: () => void; historySync?: { status: string; since?: number; error?: string }; admitting?: number; inbound?: Promise<void>; pollAbort?: AbortController; lastPollAt?: number; binding: Binding; status: string; error: string; identity: string; ownsIdentity?: boolean; self: string; since: number; stop?: () => void; starting?: Promise<void>; queues: Map<string, { message: Incoming; receipt: Receipt; agent?: MessageAgent }[]>; active: Map<string, AbortController>; receipts: Receipt[]; seen: string[]; history: Map<string, { role: string; content: string }[]>; subscriptions: string; retry?: NodeJS.Timeout; retries: number; nextRetryAt?: number }
@@ -153,6 +153,20 @@ export function messagingNeedsLogin(error: any): boolean {
     return /Select a current DingTalk CLI account|invalid.?grant|invalid.?token|token.*expired|unauthenticated|unauthorized|login.required|未登录/i.test(String(error?.message || error) + ' ' + JSON.stringify(error?.detail || ''));
 }
 type Channel = 'dingtalk' | 'feishu';
+// DWS has one local event bus per enterprise. Keep the single Feishu poller.
+function listenerSlot(binding: Binding) {
+    return binding.channel === 'feishu' ? 'feishu' : 'dingtalk:' + String(binding.profile).split(':')[0];
+}
+function sharedGroupKey(b:Binding, m:Incoming) {
+    if (b.channel === 'feishu' || !b.agentOwner || !b.agentId || m.kind === 'direct') return '';
+    // Same persisted key in the Rust helper. Neither text nor an organization-local
+    // message ID on its own identifies a shared physical message.
+    return 'ding-group:' + createHash('sha256').update(
+        [b.agentOwner,b.agentId,b.root,m.conversation,m.id,m.sender].join('\0')).digest('hex');
+}
+type GroupDecision = 'reply' | 'duplicate-enterprise' | 'ambiguous-enterprise' | 'cancelled';
+type GroupCandidate = {explicit:boolean; resolve:(decision:GroupDecision)=>void};
+type GroupBallot = {candidates:Map<Runtime,GroupCandidate>; timer:NodeJS.Timeout};
 export class ChannelOccupiedError extends Error {
     readonly code = 'CHANNEL_OCCUPIED';
     readonly confirmationRequired: boolean;
@@ -594,8 +608,15 @@ export class MessagingService {
         }
         this.saveInbox();this.persist();
     }
+    private singleDingtalkBinding(root:string) {
+        // A user can save a configuration before binding it to the persona.
+        const available=[...this.runs.values()].filter(r=>r.binding.channel!=='feishu' && r.binding.root===root);
+        if (available.length>1) throw Error('Multiple DingTalk bindings; select the account in settings');
+        return available[0]?.binding;
+    }
     private async reuseChannel(channel:Channel,owner:string,agentId:string,root:string,prompt:string) {
-        const binding=[...this.runs.values()].find(r=>(r.binding.channel||'dingtalk')===channel&&r.binding.root===root&&r.binding.agentId)?.binding;
+        const binding=channel==='dingtalk' ? this.singleDingtalkBinding(root) :
+            [...this.runs.values()].find(r=>r.binding.channel==='feishu'&&r.binding.root===root&&r.binding.agentId)?.binding;
         if(!binding)return null;
         this.bindAgent(owner,agentId,binding.id,true);
         this.setAgentPrompt(owner,agentId,prompt);
@@ -786,6 +807,8 @@ export class MessagingService {
     }
     private runs = new Map<string, Runtime>();
     private identities = new Set<string>();
+    private groupBallots = new Map<string,GroupBallot>();
+    private listeners = new WeakMap<Runtime,symbol>();
     private closed = false;
     private watchers = new Map<() => void, () => void>();
     readonly workers: MessagingWorkers;
@@ -809,12 +832,13 @@ export class MessagingService {
             const saved = JSON.parse(fs.readFileSync(path.join(home, 'channel-roots.json'), 'utf8'));
             for (const channel of ['dingtalk','feishu'] as Channel[]) if (typeof saved[channel] === 'string' && path.isAbsolute(saved[channel])) this.channelPaths[channel] = saved[channel];
         } catch { /* Upgrade: retain the first enabled binding, never follow chat presence. */ }
-        const restored = new Set<Channel>();
+        const restored = new Set<string>();
         for (const r of this.runs.values()) if (r.binding.enabled) {
             const channel = r.binding.channel || 'dingtalk';
+            const slot = listenerSlot(r.binding);
             if (!this.channelPaths[channel]) { try { this.channelPaths[channel] = this.validRoot(r.binding.root); } catch { r.binding.enabled = false; } }
-            if (this.channelPaths[channel] !== r.binding.root || restored.has(channel)) r.binding.enabled = false;
-            if (r.binding.enabled) restored.add(channel);
+            if (this.channelPaths[channel] !== r.binding.root || restored.has(slot)) r.binding.enabled = false;
+            if (r.binding.enabled) restored.add(slot);
         }
         this.saveChannelRoots();
         try{const settings=JSON.parse(fs.readFileSync(path.join(home,'coordination-settings.json'),'utf8'));if(!settings||Array.isArray(settings)||typeof settings!=='object'||Object.values(settings).some(v=>typeof v!=='boolean'))throw Error('Invalid coordination settings');this.coordinationEnabled=settings;}catch(error:any){if(error.code!=='ENOENT')this.coordinationConfigurationError='Coordination settings unreadable; automatic messaging paused';}
@@ -842,12 +866,22 @@ export class MessagingService {
         return { ...r.binding, ...(r.binding.channel!=='feishu'?{inboxRefreshVersion:1}:{}), nicknameErrors:[...(this.nicknameReadErrors.has(r.binding.id)?[this.nicknameReadErrors.get(r.binding.id)!]:[]),...[...this.nicknameErrors.entries()].filter(([key])=>(this.messageAgents?.()||[]).some(p=>p.root===r.binding.root&&p.messaging?.groups.some(g=>g.channel===(r.binding.channel||'dingtalk')&&g.account===r.binding.profile&&nicknameKey({channel:g.channel,account:g.account,group:g.id,root:p.root,names:[]})===key))).map(([,error])=>error)], transitioning: !!r.starting, channel:r.binding.channel||'dingtalk', historySync:r.historySync, transport:r.binding.channel==='feishu'?'polling':'events', pollIntervalMs:r.binding.channel==='feishu'?600000:undefined, lastPollAt:r.lastPollAt||null, status: r.status, error: r.error, nextRetryAt: r.nextRetryAt || null, needsRepair: r.status === 'error', active: r.active.size, queued: [...r.queues.values()].reduce((n,q) => n + q.length,0), recent: r.receipts.slice(-40).reverse(), accountConnected: !!r.identity, listening: r.status === 'listening', executor: [...r.receipts].reverse().find(x => x.executor)?.executor || '', serving: this.servingView(r), autoReply: r.binding.enabled };
     }
     rules(id: string) { const b=this.get(id).binding;return readRules(b.root,b.rulesDir); }
+    private replyChoice(r:Runtime,config:MessageConfig,agent?:MessageAgent) {
+        const {agentOwner,agentId,channel}=r.binding;
+        const persona=agent ? {backend:agent.executor,model:agent.model} :
+            agentOwner && agentId ? this.personaLookup?.(agentOwner,agentId) : null;
+        const preference=agent?.owner || agentOwner;
+        const selected=persona && persona.backend!=='auto' ? persona : null;
+        // Group roles and Feishu retain their own routing. Ordinary DingTalk
+        // replies can override the shared persona's model per enterprise.
+        const override=!agent && channel!=='feishu' && (config.executor!=='auto' || config.model);
+        if (selected && !override) return selected;
+        return messagingExecutorChoice(config,selected || (preference ? latestAichatClient(preference)?.defaultExecutor || null : undefined));
+    }
     private replyPlan(r: Runtime) {
         let config = defaultMessageConfig();
         try { config = this.rules(r.binding.id).config; } catch { /* Unreadable rules still have a visible default route. */ }
-        const looked = r.binding.agentOwner && r.binding.agentId ? this.personaLookup?.(r.binding.agentOwner, r.binding.agentId) : null;
-        const preference = r.binding.agentOwner ? latestAichatClient(r.binding.agentOwner)?.defaultExecutor || null : undefined;
-        const choice = looked && looked.backend !== 'auto' ? { backend: looked.backend, model: looked.model || '' } : messagingExecutorChoice(config, preference);
+        const choice = this.replyChoice(r,config);
         const connected = (r.binding.agentOwner ? latestAichatClient(r.binding.agentOwner) : null) || anyAichatClient?.() || null;
         if (!['keepwork','aichat'].includes(choice.backend)) return { server: 'cli' as const, executor: choice.backend, model: choice.model || '' };
         if (connected?.token) return { server: 'client' as const, executor: choice.backend, model: 'keepwork-pro' };
@@ -895,41 +929,70 @@ export class MessagingService {
         if (directory !== RULE_DIR) r.binding.rulesDir = directory;
         r.history.clear(); this.persist(r); return this.view(id);
     }
-    async loginAgent(owner: string, agentId: string, root: string, prompt: string) {
-        if (!path.isAbsolute(root) || !fs.statSync(root).isDirectory()) throw new Error('Existing local second-brain directory required');
-        root = this.claimChannel('dingtalk', root);
-        const key = owner + '\0' + agentId;
-        if (this.logins.has(key)) return this.logins.get(key);
-        const existing = this.list().filter(b => this.hasAgent(b,owner,agentId) && b.root === root && (b.channel||'dingtalk') === 'dingtalk');
-        if (existing.length > 1) throw new Error('Multiple DingTalk bindings; select the account in settings');
-        const pending = loginDws(root, existing[0]?.profile).then(() => {
+    // Keep the profile-list snapshots and the interactive OAuth prompt together.
+    // A repeated click shares the same result. Do not queue a different
+    // browser prompt that might open after the user has left this dialog.
+    private loginExclusive<T>(key:string, root:string, login:()=>Promise<T>):Promise<T> {
+        const current = this.logins.get(key);
+        if (current) return current;
+        if (this.logins.size) throw Error('已有钉钉授权正在进行，请完成后刷新账号列表');
+        const pending = Promise.resolve().then(() => {
             if (this.closed) throw new Error('Service closed');
-            return this.connectAgent(owner, agentId, root, prompt);
+            this.claimChannel('dingtalk',root);
+            return login();
         }).finally(() => this.logins.delete(key));
         this.logins.set(key, pending); return pending;
+    }
+    async authorizeDingtalk(owner:string,agentId:string,root:string,profile?:unknown) {
+        root = this.claimChannel('dingtalk',root);
+        if (profile !== undefined && (typeof profile !== 'string' || !/^[^\s,:]+:[^\s,:]+$/.test(profile)))
+            throw Error('请选择当前分身关联的钉钉账号。');
+        const target = typeof profile === 'string' ? profile : undefined;
+        const verify = () => {
+            if (this.closed || this.agentRoot && this.validRoot(this.agentRoot(owner,agentId)) !== root)
+                throw Error('分身或第二大脑已切换，请重新打开设置。');
+            if (target && ![...this.runs.values()].some(({binding:b}) =>
+                b.channel !== 'feishu' && b.root === root && b.profile === target &&
+                (b.agentOwner === owner && b.agentId === agentId || b.peers?.some(p => p.owner===owner && p.agentId===agentId))))
+                throw Error('请选择当前分身关联的钉钉账号。');
+            this.claimChannel('dingtalk',root);
+        };
+        return this.loginExclusive(JSON.stringify(['authorize',owner,agentId,root,target]),root,async()=>{
+            verify();
+            const known = new Set((await this.profiles(root)).map(p=>p.id));
+            verify();
+            await loginDws(root,target);
+            verify();
+            const profiles = await this.profiles(root);
+            verify();
+            if (target && !profiles.some(p=>p.id===target)) throw Error('授权结果与所选钉钉账号不一致');
+            return {profiles,added:profiles.map(p=>p.id).filter(id=>!known.has(id))};
+        });
+    }
+    async loginAgent(owner: string, agentId: string, root: string, prompt: string) {
+        root = this.claimChannel('dingtalk', root);
+        return this.loginExclusive(JSON.stringify(['login',owner,agentId,root]),root,async()=>{
+            const existing = this.singleDingtalkBinding(root);
+            await loginDws(root, existing?.profile);
+            if (this.closed) throw new Error('Service closed');
+            return this.connectAgent(owner, agentId, root, prompt);
+        });
     }
     async connectAgent(owner: string, agentId: string, root: string, prompt: string) {
         if (!path.isAbsolute(root) || !fs.statSync(root).isDirectory()) throw new Error('Existing local second-brain directory required');
         root = this.claimChannel('dingtalk', root);
-        const shared=await this.reuseChannel('dingtalk',owner,agentId,root,prompt);if(shared)return shared;
-        const existing = this.list().filter(b => this.hasAgent(b,owner,agentId) && b.root === root && (b.channel||'dingtalk') === 'dingtalk');
-        if (existing.length > 1) throw new Error('Multiple DingTalk bindings; select the account in settings');
-        let binding = existing[0];
-        if (!binding) {
+        if (!this.singleDingtalkBinding(root)) {
             const profiles = await this.profiles(root);
             this.claimChannel('dingtalk',root);
-            const current = profiles.filter(p => p.current);
-            const selected = current.length === 1 ? current[0] : profiles.length === 1 ? profiles[0] : null;
-            if (!selected) throw new Error('Select a current DingTalk CLI account before connecting');
-            const occupied = this.list().find(b => b.root === root && (b.channel || 'dingtalk') === 'dingtalk' && b.profile === selected.id && b.agentId && (b.agentOwner !== owner || b.agentId !== agentId));
-            if (occupied) return this.reuseChannel('dingtalk',owner,agentId,root,prompt);
-            binding = this.list().find(b => b.root === root && b.profile === selected.id)!;
-            if (!binding) binding = this.configure({ root, profile: selected.id, ...this.defaults(root) });
-            this.bindAgent(owner, agentId, binding.id,true);
+            // The user may have saved settings while profile discovery ran.
+            if (!this.singleDingtalkBinding(root)) {
+                const current = profiles.filter(p => p.current);
+                const selected = current.length === 1 ? current[0] : profiles.length === 1 ? profiles[0] : null;
+                if (!selected) throw new Error('Select a current DingTalk CLI account before connecting');
+                this.configure({root,profile:selected.id,...this.defaults(root)});
+            }
         }
-        this.setAgentPrompt(owner, agentId, prompt);
-        try { await this.start(binding.id); } catch(error) { if (this.get(binding.id).status !== 'reconnecting') throw error; }
-        return this.view(binding.id);
+        return this.reuseChannel('dingtalk',owner,agentId,root,prompt);
     }
     async connectFeishuAgent(owner:string,agentId:string,root:string,prompt:string) {
         if(!path.isAbsolute(root)||!fs.statSync(root).isDirectory())throw Error('Existing local second-brain directory required');
@@ -961,9 +1024,16 @@ export class MessagingService {
         }
         if (this.closed) throw new Error('Service closed');
         // Deliberately project identifiers, never return arbitrary credential fields.
-        const found: any[] = [];
-        const walk = (v: any) => { if (!v || typeof v !== 'object') return; const corp = v.corpId || v.corp_id, user = v.userId || v.user_id; if (corp && user) found.push({ id: `${corp}:${user}`, name: String(v.corpName || v.corp_name || corp) + ' / ' + String(v.userName || v.user_name || user), current: v.isCurrent === true || result.currentProfile === `${corp}:${user}` }); else for (const child of Object.values(v)) walk(child); };
-        walk(result); return found;
+        const found = new Map<string,{id:string;name:string;current:boolean}>();
+        const walk = (v: any) => {
+            if (!v || typeof v !== 'object') return;
+            const corp = v.corpId || v.corp_id, user = v.userId || v.user_id;
+            if (corp && user) {
+                const id = `${corp}:${user}`;
+                if (!found.has(id)) found.set(id,{id,name:String(v.corpName || v.corp_name || corp) + ' / ' + String(v.userName || v.user_name || user),current:v.isCurrent===true || result.currentProfile===id});
+            } else for (const child of Object.values(v)) walk(child);
+        };
+        walk(result); return [...found.values()];
     }
     async groups(root: string, profile: string, query: string) {
         if (!path.isAbsolute(root) || !fs.statSync(root).isDirectory()) throw new Error('Local second-brain directory required');
@@ -990,7 +1060,7 @@ export class MessagingService {
         const clearStaleSubscriptions = options?.clearStaleSubscriptions !== false;
         const r = this.get(id);
         this.claimChannel(r.binding.channel || 'dingtalk', r.binding.root);
-        for (const other of this.runs.values()) if (other !== r && (other.binding.channel || 'dingtalk') === (r.binding.channel || 'dingtalk') && (other.binding.enabled || other.starting))
+        for (const other of this.runs.values()) if (other !== r && listenerSlot(other.binding) === listenerSlot(r.binding) && (other.binding.enabled || other.starting))
             throw new ChannelOccupiedError(r.binding.channel || 'dingtalk', other.binding.root, r.binding.root);
         if (r.starting) return r.starting;
         if (r.status === 'listening') return;
@@ -1089,9 +1159,14 @@ export class MessagingService {
                 if (!this.canRun(r) || this.closed) throw new Error('Start cancelled');
                 r.since = Date.now(); r.subscriptions = this.subscriptionKey(r,config);
                 try {
-                    r.stop = await listenDws(r.binding.root, r.binding.profile, this.subscriptionConfig(r,config), e => this.receive(r,e), () => this.disconnected(r));
+                    const listener = Symbol();
+                    this.listeners.set(r,listener);
+                    r.stop = await listenDws(r.binding.root, r.binding.profile, this.subscriptionConfig(r,config),
+                        e => { if (this.listeners.get(r) === listener) return this.receive(r,e); },
+                        () => { if (this.listeners.get(r) === listener) this.disconnected(r); });
                     break;
                 } catch (error) {
+                    this.listeners.delete(r);
                     this.releaseIdentity(r);
                     const message = error instanceof Error ? error.message : String(error || '');
                     const retryable = clearStaleSubscriptions
@@ -1193,6 +1268,7 @@ export class MessagingService {
         this.persist(r);
     }
     private disconnected(r: Runtime) {
+        this.listeners.delete(r);
         r.historyStop?.(); r.historyStop = undefined; r.pollAbort?.abort(); r.stop?.(); r.stop = undefined; this.releaseIdentity(r);
         if (this.closed || !this.canRun(r)) return;
         r.error = 'Listener disconnected';
@@ -1205,6 +1281,7 @@ export class MessagingService {
         this.halt(r); this.persist(r);
     }
     private halt(r: Runtime) {
+        this.listeners.delete(r);
         this.inboxRefreshEpoch.set(r,(this.inboxRefreshEpoch.get(r)||0)+1);
         clearTimeout(r.retry); r.retry = undefined; r.nextRetryAt = undefined; r.retries = 0;
         r.historyStop?.(); r.historyStop = undefined; r.pollAbort?.abort(); r.stop?.(); r.stop = undefined; this.releaseIdentity(r);
@@ -1212,7 +1289,50 @@ export class MessagingService {
         r.queues.clear(); for (const controller of r.active.values()) controller.abort();
         r.status = 'stopped'; r.error = '';
     }
+    // Wait only while this persona is listening in multiple enterprises. An
+    // admission is durable before any model or delivery work, even if the
+    // daemon exits while waiting. A late delivery cannot reopen the ballot.
+    private groupDecision(key:string,r:Runtime,message:Incoming):GroupDecision|Promise<GroupDecision> {
+        let ballot = this.groupBallots.get(key);
+        if (!ballot) {
+            let parallel = false;
+            for (const other of this.runs.values()) {
+                if (other.seen.includes(key)) return 'duplicate-enterprise';
+                const b = other.binding;
+                if (other !== r && b.channel !== 'feishu' && b.root === r.binding.root &&
+                    b.agentOwner === r.binding.agentOwner && b.agentId === r.binding.agentId &&
+                    this.canRun(other)) parallel = true;
+            }
+            if (!parallel) return 'reply';
+            if (this.groupBallots.size >= 100) return 'ambiguous-enterprise';
+            const candidates = new Map<Runtime,GroupCandidate>();
+            const timer = setTimeout(() => {
+                this.groupBallots.delete(key);
+                const rows = [...candidates.values()];
+                const explicit = rows.filter(row=>row.explicit);
+                const preferred = explicit.length ? explicit : rows;
+                const winner = preferred.length === 1 ? preferred[0] : null;
+                for (const row of rows) row.resolve(!winner ? 'ambiguous-enterprise' : row === winner ? 'reply' : 'duplicate-enterprise');
+            },1500);
+            ballot = {candidates,timer};
+            this.groupBallots.set(key,ballot);
+        }
+        const {candidates} = ballot;
+        if (candidates.has(r)) return 'duplicate-enterprise';
+        const explicit = message.kind==='mention' || !!message.mentionedSelf || (!message.recovered && !!message.quoted);
+        return new Promise(resolve=>candidates.set(r,{explicit,resolve}));
+    }
     private receive(r:Runtime,event:any,recovered=false):Promise<void>{
+        // The group and @ subscriptions may overlap, even while a coordinated
+        // listener is waiting for another company's event on its admission queue.
+        if (this.groupBallots.size && r.binding.channel !== 'feishu' && !recovered) {
+            const message = incoming(event,r.binding.profile);
+            if (message && message.time>=r.since && !message.automated && (message.kind==='mention' ||
+                (r.self && message.quoted?.sender===r.self && message.sender!==r.self))) {
+                const candidate=this.groupBallots.get(sharedGroupKey(r.binding,message))?.candidates.get(r);
+                if(candidate)candidate.explicit=true;
+            }
+        }
         if(!this.coordinated(r))return this.receiveOne(r,event,recovered);
         r.admitting=(r.admitting||0)+1;
         const next=(r.inbound||Promise.resolve()).then(()=>this.receiveOne(r,event,recovered)).finally(()=>{r.admitting!--;});
@@ -1220,6 +1340,7 @@ export class MessagingService {
     }
     private async receiveOne(r: Runtime, event: any, recovered=false) {
         if (!this.canRun(r) || this.closed || !this.gatewayAllowed(r,true)) return;
+        const listener = this.listeners.get(r);
         const message: Incoming | null = r.binding.channel==='feishu' ? event : incoming(event,r.binding.profile); if (!message) return;
         if(r.binding.channel!=='feishu'&&message.sender===r.self&&this.box(r.binding.id).messages.some(m=>m.direction==='out'&&m.image&&(m.conversation===message.conversation||m.remoteConversationId===message.conversation)&&m.remoteMessageId===message.id))return;
         if (!recovered && this.box(r.binding.id).messages.some(m=>['recovered','recovery-claimed','synced'].includes(m.state||'')&&m.id===message.id&&m.conversation===message.conversation)) return;
@@ -1242,7 +1363,7 @@ export class MessagingService {
                     } finally {
                         r.seen = r.seen.filter(key => key !== reservation);
                     }
-                    if (this.closed || !this.canRun(r) || !this.gatewayAllowed(r,true)) { receipt.state='cancelled'; return; }
+                    if (this.closed || !this.canRun(r) || this.listeners.get(r)!==listener || !this.gatewayAllowed(r,true)) { receipt.state='cancelled'; return; }
                     if (r.seen.includes(id)) { receipt.reason='duplicate'; this.persist(r); return; }
                 }
             }
@@ -1266,6 +1387,30 @@ export class MessagingService {
             // An ignored group event must not consume the accepted message's dedup key.
             r.seen.push(receipt.reason === 'reply' ? id : id + ':' + message.kind); r.seen = r.seen.slice(-10000);
             if (receipt.reason !== 'reply') { this.persist(r); return; }
+            const groupKey = sharedGroupKey(r.binding,message);
+            if (groupKey) {
+                const decision = this.groupDecision(groupKey,r,message);
+                r.seen.push(groupKey);
+                r.seen = r.seen.slice(-10000);
+                this.persist(r);
+                const result = typeof decision === 'string' ? decision : await decision;
+                if (this.closed) return;
+                const box = this.box(r.binding.id);
+                if (this.listeners.get(r)!==listener || !this.canRun(r) || !this.gatewayAllowed(r,true) ||
+                    groupKey!==sharedGroupKey(r.binding,message) || box.paused.includes(message.conversation)) {
+                    receipt.state='cancelled'; this.persist(r); return;
+                }
+                if (result !== 'reply') {
+                    receipt.reason = result;
+                    if (result === 'ambiguous-enterprise') {
+                        const row = box.messages.find(m=>m.direction==='in' && m.conversation===message.conversation &&
+                            m.id===message.id && m.sender===message.sender);
+                        if (row) { row.needsAttention=true; this.saveInbox(); }
+                    }
+                    this.persist(r);
+                    return;
+                }
+            }
             const q = r.queues.get(message.conversation) || [];
             const total = [...this.runs.values()].reduce((n,run) => n + [...run.queues.values()].reduce((sum,rows) => sum+rows.length,0),0);
             if (total >= 100 || q.length >= 20) { receipt.state = 'rejected'; receipt.reason = 'Queue limit reached'; this.persist(r); return; }
@@ -1436,11 +1581,8 @@ export class MessagingService {
                 input.prompt += '\n系统日期（助手所在设备）：' + localDate + '。日期类问题可直接使用。回复只输出给收件人看的自然语言正文，不输出工具调用、命令或内部标签。';
             }
             let answer = localAnswer;
-            const looked = agent ? {backend:agent.executor,model:agent.model} : r.binding.agentOwner && r.binding.agentId ? this.personaLookup?.(r.binding.agentOwner, r.binding.agentId) : null;
             const replyOwner=agent?.owner || r.binding.agentOwner;
-            const preference = replyOwner ? latestAichatClient(replyOwner)?.defaultExecutor || null : undefined;
-            // A client persona is answered by its own page. Every other persona uses its agent CLI.
-            const choice = looked && looked.backend !== 'auto' ? { backend: looked.backend, model: looked.model || '' } : messagingExecutorChoice(config, preference);
+            const choice = this.replyChoice(r,config,agent);
             const clientPersona = ['keepwork','aichat'].includes(choice.backend);
             const mark = (server: 'cli' | 'client' | 'headless', executor: string, model: string) => { receipt.server = server; receipt.executor = executor; receipt.model = model; this.persist(r); };
             if (!answer && !clientPersona) {
@@ -1535,6 +1677,13 @@ export class MessagingService {
             if (!signal.aborted) r.error = receipt.reason || 'Task failed';
         } finally { if(workKey){const count=(this.agentWorkCounts.get(workKey)||1)-1;if(count)this.agentWorkCounts.set(workKey,count);else this.agentWorkCounts.delete(workKey);}this.persist(r); }
     }
-    close() { this.circles.close(); this.closed = true; clearInterval(this.coordinationTimer);for(const c of this.coordinators.values())c.close(); clearTimeout(this.replyTimer); for (const end of this.watchers.values()) end(); this.watchers.clear(); for (const r of this.runs.values()) { clearTimeout(r.retry); r.historyStop?.(); r.historyStop = undefined; r.pollAbort?.abort(); r.stop?.(); for (const c of r.active.values()) c.abort(); } this.workers.close(); }
+    close() {
+        this.circles.close(); this.closed = true;
+        for (const {timer,candidates} of this.groupBallots.values()) {
+            clearTimeout(timer);
+            for (const candidate of candidates.values()) candidate.resolve('cancelled');
+        }
+        this.groupBallots.clear();
+        clearInterval(this.coordinationTimer);for(const c of this.coordinators.values())c.close(); clearTimeout(this.replyTimer); for (const end of this.watchers.values()) end(); this.watchers.clear(); for (const r of this.runs.values()) { clearTimeout(r.retry); r.historyStop?.(); r.historyStop = undefined; r.pollAbort?.abort(); r.stop?.(); for (const c of r.active.values()) c.abort(); } this.workers.close(); }
 }
 export { defaultMessageConfig, DEFAULT_PROMPT };

@@ -6,10 +6,20 @@ import { Incoming, automatedText, dingtalkMessageTime } from './messagingPolicy'
 // Resolve the authenticated stable user ID; never infer identity from a name.
 export async function dingtalkHistorySelf(root:string, profile:string, call=dws):Promise<string> {
     const userId=profile.split(':')[1];
-    const value=await call(['chat','+search-msg','--senders',userId,'--limit','1','--no-reactions','--profile',profile,'--format','json'],root);
-    const matches=value.resolvedFilters?.senders;
+    const args=['chat','+search-msg','--senders',userId,'--limit','1','--no-reactions','--profile',profile,'--format','json'];
+    let value=await call(args,root);
+    const senders=value?.resolvedFilters?.senders;
+    // A newly opened DWS profile can return an empty resolution once. Never
+    // retry explicit denials, ambiguous matches, or conflicting identities.
+    if (value && !value.error && value.success!==false && value.ok!==false &&
+        (senders==null || (Array.isArray(senders) && !senders.length))) {
+        await new Promise(resolve=>setTimeout(resolve,300));
+        value=await call(args,root);
+    }
+    const matches=value?.resolvedFilters?.senders;
     const row=Array.isArray(matches)&&matches.length===1?matches[0]:null;
-    if(row?.status!=='resolved'||row.profile!==profile||row.selected?.userId!==userId||!row.selected?.openDingTalkId)
+    if(value?.error||value?.success===false||value?.ok===false||row?.status!=='resolved'||row.profile!==profile||row.selected?.userId!==userId||
+        typeof row.selected?.openDingTalkId!=='string'||!row.selected.openDingTalkId)
         throw Error('无法核实本人钉钉身份，暂不自动补答');
     return row.selected.openDingTalkId;
 }
@@ -20,7 +30,7 @@ export interface DingTalkSyncState { since: number; pending?: { start: number; e
 export interface RecoveredMessage extends Incoming { direction: string }
 // DWS list-all uses China-local wall times, independent of the daemon's timezone.
 function wallTime(time: number) { return new Date(time + 8 * 3600000).toISOString().slice(0,19).replace('T',' '); }
-export function historyPage(value: any, self: string, userId: string): { messages: RecoveredMessage[]; next: string } {
+export function historyPage(value: any, self: string, userId: string, corp?: string): { messages: RecoveredMessage[]; next: string } {
     const result = value?.result;
     if (value?.success !== true || !result || !Array.isArray(result.conversationMessagesList) || typeof result.hasMore !== 'boolean' || value.partial || value.failures?.length)
         throw Error('钉钉历史消息读取不完整，保留补收位置');
@@ -28,6 +38,7 @@ export function historyPage(value: any, self: string, userId: string): { message
     for (const chat of result.conversationMessagesList) {
         if (typeof chat.singleChat !== 'boolean' || !Array.isArray(chat.messages)) throw Error('钉钉历史会话格式无法识别');
         for (const row of chat.messages) {
+            if (corp && [chat.corpId,chat.corp_id,row.corpId,row.corp_id].some(id => id != null && id !== '' && id !== corp)) continue;
             const conversation = row.openConversationId || chat.openConversationId;
             const time = dingtalkMessageTime(row.createTime);
             if (!row.openMessageId || !conversation || !row.senderOpenDingTalkId || !Number.isFinite(time) || time <= 0)
@@ -72,7 +83,8 @@ export class DingTalkHistorySync {
         const value = await this.call(['chat','message','list-all','--start',wallTime(p.start),'--end',wallTime(p.end),
             '--cursor',p.cursor,'--limit','100','--profile',this.profile,'--format','json'],this.root);
         if (!active()) return false;
-        const page = historyPage(value,this.self,this.profile.split(':')[1]);
+        const [corp,user] = this.profile.split(':');
+        const page = historyPage(value,this.self,user,corp);
         if (page.next && (page.next===p.cursor || p.visited?.includes(page.next))) throw Error('钉钉历史消息分页没有前进');
         await this.store(page.messages.filter(m=>m.time>=p.start && m.time<=p.end));
         if (!active()) return false;

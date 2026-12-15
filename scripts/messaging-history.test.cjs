@@ -32,6 +32,12 @@ test('China wall timestamps, self direction, and nontext history are preserved',
  assert.throws(()=>historyPage({success:false},'', 'user'));
  assert.throws(()=>historyPage(page([{...row(),createTime:'invalid'}]),'', 'user'));
 });
+test('enterprise history rejects rows explicitly reporting another enterprise',()=>{
+ const data=page([{...row('foreign'),corpId:'other'}, {...row('ours'),corp_id:'corp'}, row('legacy')]);
+ assert.deepEqual(historyPage(data,'','user','corp').messages.map(m=>m.id),['ours','legacy']);
+ data.result.conversationMessagesList[0].corpId='other';
+ assert.deepEqual(historyPage(data,'','user','corp').messages,[]);
+});
 test('restart resumes exact page; failed read/store cannot advance coverage; overlap is incremental',async t=>{
  const f=file(t), inbox=[],args=[];let fail=true;
  let sync=new DingTalkHistorySync(f,now-3600000,'corp:user','/brain','self',async rows=>inbox.push(...rows),async a=>{args.push(a);return page([row()],'next-page');});
@@ -60,6 +66,20 @@ test('self identity requires exact authenticated user and profile, not a matchin
  assert.equal(await dingtalkHistorySelf('/brain','corp:user',async()=>result),'self-open');
  result.resolvedFilters.senders[0].selected.userId='someone-else';
  await assert.rejects(dingtalkHistorySelf('/brain','corp:user',async()=>result));
+});
+
+test('DWS retries a missing sender resolution only once without changing profile or broadening the search',async()=>{
+ const valid={resolvedFilters:{senders:[{status:'resolved',profile:'corp:user',selected:{userId:'user',openDingTalkId:'self'}}]}};
+ const calls=[];
+ assert.equal(await dingtalkHistorySelf('/brain','corp:user',async args=>{calls.push(args.slice());return calls.length===1?{}:valid;}),'self');
+ assert.deepEqual(calls,[calls[0],calls[0]]);
+ assert.equal(calls[0][calls[0].indexOf('--profile')+1],'corp:user');
+ assert.equal(calls[0][calls[0].indexOf('--limit')+1],'1');
+ for (const result of [{error:{category:'permission'}},{success:false},{resolvedFilters:{senders:[{...valid.resolvedFilters.senders[0],profile:'other:user'}]}}]) {
+   let count=0;
+   await assert.rejects(dingtalkHistorySelf('/brain','corp:user',async()=>{count++;return result;}));
+   assert.equal(count,1);
+ }
 });
 
 test('Node resumes Rust refresh checkpoints without changing the fixed window or opaque continuation',async t=>{

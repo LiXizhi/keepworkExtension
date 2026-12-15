@@ -23,7 +23,7 @@ function load(name, mocks = {}) {
 const policy = load('messagingPolicy');
 const { dingtalkQuote } = load('messagingDingtalk');
 const message = (id='1', conversation='dm', sender='sender') => ({type:'user_im_message_receive_o2o_all',message_id:id,conversation_id:conversation,sender_open_dingtalk_id:sender,content:'课程怎么学习',create_time:Date.now()+1000});
-function fixture(t, channel = 'dingtalk', historyDelay, statusWithoutOpenId = false) {
+function fixture(t, channel = 'dingtalk', historyDelay, statusWithoutOpenId = false, {dingOverrides,executorOverrides,configure=true}={}) {
     const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'keepwork-messaging-test-'))); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
     const root=path.join(dir,'brain');fs.mkdirSync(path.join(root,'public'),{recursive:true});fs.writeFileSync(path.join(root,'public','lesson.md'),'课程学习计划：先读教材，再练习。');
     const historyCalls=[]; const logins=[], exits=[], events=[], sent=[], cards=[], updates=[], pending=[]; let historyResponse={success:true,result:{conversationMessagesList:[],hasMore:false}}; let remoteRows=null, contextError=false, answerText='课程学习答案'; let conflict=false, failure=false, active=0, max=0, connectionFailures=0, statusChecks=0, deferAbort=false, sendHook;
@@ -37,15 +37,193 @@ function fixture(t, channel = 'dingtalk', historyDelay, statusWithoutOpenId = fa
                 assert.equal(events.length, 0, 'the configured group listener must wait for identity resolution');
                 return {resolvedFilters:{senders:[{status:'resolved',profile:'corp:user',selected:{userId:'user',openDingTalkId:'owner'}}]}};
             }
-            if(args[0]==='chat'&&args[1]==='message'&&args[2]==='list-all'){historyCalls.push(args);return typeof historyResponse==='function'?historyResponse(args):historyResponse;}statusChecks++;if(connectionFailures-->0)throw Error('temporary connection reset');if(args[0]==='profile')return {currentProfile:'corp:user',profiles:[{corpId:'corp',userId:'user'}]};return {identity:{corp_id:'corp',user_id:'user',open_dingtalk_id:statusWithoutOpenId ? undefined : 'owner'},bus:{live:{consumers:conflict?[{}]:[]}}};},listenDws:async(_r,_p,_c,event,exit)=>{events.push(event);exits.push(exit);return()=>{};},DingTalkDelivery:class{async create(){cards.push('created');return 'test-card';}async update(...args){updates.push(args);}async send(...args){sent.push(args);await sendHook?.();}}},
-        './messagingExecutor':{BeforeSubmission,messagingExecutorChoice:()=>({backend:'copilot',model:''}),restrictedCliAnswer:async()=>{throw new BeforeSubmission();},MessagingWorkers:class{answer(input,signal,_login,executeTool){active++;max=Math.max(max,active);return new Promise((resolve,reject)=>{const end=()=>{active--;failure?reject(Error('unknown')):resolve(answerText);};const fail=error=>{active--;reject(error);};pending.push({input,end,fail,executeTool});signal.addEventListener('abort',()=>{if(!deferAbort)fail(Error('cancelled'));},{once:true});});}close(){}}},
+            if(args[0]==='chat'&&args[1]==='message'&&args[2]==='list-all'){historyCalls.push(args);return typeof historyResponse==='function'?historyResponse(args):historyResponse;}statusChecks++;if(connectionFailures-->0)throw Error('temporary connection reset');if(args[0]==='profile')return {currentProfile:'corp:user',profiles:[{corpId:'corp',userId:'user'}]};return {identity:{corp_id:'corp',user_id:'user',open_dingtalk_id:statusWithoutOpenId ? undefined : 'owner'},bus:{live:{consumers:conflict?[{}]:[]}}};},listenDws:async(_r,_p,_c,event,exit)=>{events.push(event);exits.push(exit);return()=>{};},DingTalkDelivery:class{async create(){cards.push('created');return 'test-card';}async update(...args){updates.push(args);}async send(...args){sent.push(args);await sendHook?.();}},...dingOverrides},
+        './messagingExecutor':{BeforeSubmission,messagingExecutorChoice:()=>({backend:'copilot',model:''}),restrictedCliAnswer:async()=>{throw new BeforeSubmission();},MessagingWorkers:class{answer(input,signal,_login,executeTool){active++;max=Math.max(max,active);return new Promise((resolve,reject)=>{const end=()=>{active--;failure?reject(Error('unknown')):resolve(answerText);};const fail=error=>{active--;reject(error);};pending.push({input,end,fail,executeTool});signal.addEventListener('abort',()=>{if(!deferAbort)fail(Error('cancelled'));},{once:true});});}close(){}},...executorOverrides},
     });
     const createService=()=>{const instance=new serviceModule.MessagingService(path.join(dir,'state'),8089);instance.nicknameReader=async()=>({nickname:'',name:'Owner'});t.after(()=>instance.close());return instance;};
     const service=createService();
-    const binding=service.configure({channel,root,profile:'corp:user',config:{...policy.defaultMessageConfig(),knowledge:['public']},prompt:policy.DEFAULT_PROMPT});
+    const binding=configure && service.configure({channel,root,profile:'corp:user',config:{...policy.defaultMessageConfig(),knowledge:['public']},prompt:policy.DEFAULT_PROMPT});
     return {historyCalls,set historyResponse(v){historyResponse=v;},set remoteRows(v){remoteRows=v;},set contextError(v){contextError=v;},set answerText(v){answerText=v;},set deferAbort(v){deferAbort=v;},set sendHook(v){sendHook=v;},service,createService,binding,root,events,exits,logins,sent,pending,updates,cards,get statusChecks(){return statusChecks;},set connectionFailures(v){connectionFailures=v;},get max(){return max;},set conflict(v){conflict=v;},set failure(v){failure=v;}};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+
+function enterpriseFixture(t,executorOverrides) {
+    const listeners = new Map(), sends = [], logins = [], profiles = [{corpId:'corp',userId:'user',corpName:'Alpha',userName:'One'}];
+    const other = {corpId:'other',userId:'user',corpName:'Beta',userName:'Two'};
+    let cancelled = false;
+    const f = fixture(t, 'dingtalk', undefined, false, {executorOverrides,dingOverrides:{
+        loginDws:async (_root,profile) => {
+            logins.push(profile);
+            if (cancelled) throw Error('Cancelled');
+            if (!profile) profiles.push(other);
+        },
+        dws:async args => {
+            if (args[0]==='profile') return {currentProfile:'corp:user',profiles,privateMetadata:'not-for-client'};
+            assert.ok(args.includes('--profile'));
+            const profile = args[args.indexOf('--profile')+1];
+            if (args[0]==='event' && args[1]==='status') {
+                const [corp_id,user_id] = profile.split(':');
+                return {identity:{corp_id,user_id,open_dingtalk_id:'self-'+corp_id},bus:{live:{consumers:[]}}};
+            }
+            assert.deepEqual(args.slice(0,3),['chat','message','list-all']);
+            return {success:true,result:{conversationMessagesList:[],hasMore:false}};
+        },
+        listenDws:async (_root,profile,_config,event,exit) => {
+            assert.equal(listeners.has(profile),false);
+            listeners.set(profile,{event,exit});
+            return () => listeners.delete(profile);
+        },
+        DingTalkDelivery:class {
+            constructor(_root,profile){this.profile=profile;}
+            async send(message){sends.push([this.profile,message.id]);}
+        },
+    }});
+    function bind(profile) {
+        const saved = f.service.configure({profile,root:f.root,config:{...policy.defaultMessageConfig(),groups:['shared'],keywords:['课程']},prompt:'rules '+profile});
+        return f.service.bindAgent('owner','agent',saved.id);
+    }
+    const a = bind('corp:user');
+    return {f, a, bind, listeners, logins, sends, profiles, set cancelled(value) {cancelled=value;}};
+}
+
+test('DingTalk enterprise OAuth adds an identity without changing the first listener or selecting a sender',async t=>{
+    const env=enterpriseFixture(t), {f,a,logins,listeners}=env;
+    await f.service.start(a.id);
+    const first=listeners.get(a.profile);
+    const authorize=profile=>f.service.authorizeDingtalk('owner','agent',f.root,profile);
+    await assert.rejects(authorize('other:user'),/关联/);
+    env.cancelled=true;
+    await assert.rejects(authorize(),/Cancelled/);
+    env.cancelled=false;
+    const [one,two]=await Promise.all([authorize(),authorize()]);
+    assert.deepEqual(one,two);
+    assert.deepEqual(one,{profiles:[{id:'corp:user',name:'Alpha / One',current:true},{id:'other:user',name:'Beta / Two',current:false}],added:['other:user']});
+    assert.deepEqual((await authorize()).added,[]);
+    assert.deepEqual((await authorize(a.profile)).added,[]);
+    assert.deepEqual(logins,[undefined,undefined,undefined,'corp:user']);
+    env.profiles.shift();
+    await assert.rejects(authorize(a.profile),/账号不一致/);
+    assert.equal(f.service.list().length,1);
+    assert.equal(listeners.get(a.profile),first);
+    assert.equal(f.service.view(a.id).listening,true);
+});
+
+test('DingTalk enterprise listeners start, save, stop and resume independently while one enterprise stays exclusive',async t=>{
+    const {f,a,bind,listeners}=enterpriseFixture(t);
+    const b=bind('other:user'), same=bind('corp:second');
+    await Promise.all([f.service.start(a.id),f.service.start(b.id)]);
+    const first=listeners.get(a.profile);
+    await assert.rejects(f.service.start(same.id),{code:'CHANNEL_OCCUPIED'});
+    await assert.rejects(f.service.connectAgent('owner','agent',f.root,'prompt'),/Multiple DingTalk/);
+    await assert.rejects(f.service.loginAgent('owner','agent',f.root,'prompt'),/Multiple DingTalk/);
+    assert.equal(listeners.size,2);
+    listeners.get(b.profile).exit();
+    assert.equal(f.service.view(b.id).status,'reconnecting');
+    assert.equal(listeners.get(a.profile),first);
+    await f.service.start(b.id);
+    const stale=listeners.get(b.profile);
+    f.service.configure({profile:b.profile,root:f.root,...f.service.defaults()});
+    assert.equal(listeners.has(b.profile),false);
+    assert.equal(listeners.get(a.profile),first);
+    await f.service.start(b.id);
+    stale.exit();
+    stale.event(message('wrong-generation'));
+    assert.equal(listeners.size,2);
+    assert.equal(f.pending.length,0);
+    f.service.close();
+    const restarted=f.createService();
+    restarted.resume(); await tick();
+    assert.deepEqual(restarted.list().filter(r=>r.listening).map(r=>r.profile).sort(),[a.profile,b.profile]);
+    assert.equal(restarted.rules(a.id).prompt,'rules corp:user');
+    assert.deepEqual(restarted.rules(b.id),restarted.defaults());
+    restarted.stop(b.id);restarted.close();
+    const final=f.createService();
+    final.resume();await tick();
+    assert.deepEqual([...listeners.keys()],[a.profile]);
+});
+
+test('DingTalk enterprise model overrides are honored by both the status and the reply executor',async t=>{
+    const calls=[];
+    const {f,a,bind,listeners}=enterpriseFixture(t,{
+        messagingExecutorChoice:load('messagingExecutor',{'./acpHarness':{},'./config':{},'./aichatPresence':{latestAichatClient:()=>null}}).messagingExecutorChoice,
+        restrictedCliAnswer:async (_home,{executor,model})=>{calls.push([executor,model]);return 'answer';},
+    });
+    const b=bind('other:user');
+    f.service.setPersonaLookup(()=>({backend:'codex',model:'common'}));
+    const save=(executor,model)=>f.service.configure({profile:b.profile,root:f.root,config:{...policy.defaultMessageConfig(),executor,model},prompt:'B'});
+    save('claude','specific');
+    await Promise.all([f.service.start(a.id),f.service.start(b.id)]);
+    assert.equal(f.service.view(a.id).serving.model,'common');
+    assert.equal(f.service.view(b.id).serving.model,'specific');
+    listeners.get(a.profile).event(message('a'));await tick();
+    listeners.get(b.profile).event(message('b'));await tick();
+    save('auto','second');
+    await f.service.start(b.id);
+    listeners.get(b.profile).event(message('second'));await tick();
+    assert.deepEqual(calls,[['codex','common'],['claude','specific'],['codex','second']]);
+    assert.equal(f.service.view(a.id).serving.model,'common');
+});
+
+test('DingTalk enterprise mentions and verified quotes outrank keywords, ties require owner, delayed copies cannot replay',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const {f,a,bind,listeners,sends}=enterpriseFixture(t);
+    const b=bind('other:user');
+    await Promise.all([f.service.start(a.id),f.service.start(b.id)]);
+    const left=listeners.get(a.profile).event,right=listeners.get(b.profile).event;
+    const group=id=>({...message(id,'shared'),type:'user_im_message_receive_group'});
+    const mention=id=>({...group(id),type:'user_im_message_receive_at'});
+    const quote=id=>({...group(id),quoted_message:{message_id:'parent',sender_open_dingtalk_id:'self-other',conversation_id:'shared',content:'target'}});
+    async function decide() {
+        await tick();
+        t.mock.timers.tick(1500);
+        await tick();
+    }
+    left(group('first'));right(group('first'));right(mention('first'));
+    assert.equal(f.pending.length,0);
+    await decide();
+    assert.equal(f.pending.length,1);f.pending[0].end();await tick();
+    assert.deepEqual(sends,[[b.profile,'first']]);
+    left(group('second'));right(quote('second'));
+    await decide();
+    assert.equal(f.pending.length,2);f.pending[1].end();await tick();
+    assert.deepEqual(sends.at(-1),[b.profile,'second']);
+    left(mention('ambiguous'));right(mention('ambiguous'));
+    left(group('tie'));right(group('tie'));
+    await decide();assert.equal(f.pending.length,2);
+    for (const row of [a,b]) {
+        assert.equal(f.service.view(row.id).recent[0].reason,'ambiguous-enterprise');
+        const box=f.service.inboxView('owner','agent',row.id,'shared');
+        assert.deepEqual(box.messages.filter(m=>m.needsAttention).map(m=>m.id),['ambiguous','tie']);
+    }
+    left(mention('delayed'));
+    await decide();
+    assert.equal(f.pending.length,3);f.pending[2].end();await tick();
+    assert.deepEqual(sends.at(-1),[a.profile,'delayed']);
+    f.service.close();
+    const restarted=f.createService();
+    restarted.resume();await tick();
+    await listeners.get(b.profile).event(mention('delayed'));
+    assert.equal(restarted.view(b.id).recent[0].reason,'duplicate-enterprise');
+    assert.equal(f.pending.length,3);
+});
+
+test('DingTalk identical message IDs remain independent across conversations and mismatched enterprises cannot reach inbox',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const {f,a,bind,listeners}=enterpriseFixture(t);
+    const b=bind('other:user');
+    await Promise.all([f.service.start(a.id),f.service.start(b.id)]);
+    for(const row of [a,b]) {
+        const event=listeners.get(row.profile).event;
+        event({...message('wrong-dm'),corpId:'elsewhere'});
+        event({...message('wrong-group'),type:'user_im_message_receive_at',corp_id:'elsewhere'});
+        assert.equal(f.service.inboxView('owner','agent',row.id).conversations.length,0);
+        event(message('same','dm'));
+        event({...message('same','group-'+row.id),type:'user_im_message_receive_at'});
+    }
+    await tick();assert.equal(f.pending.length,2);
+    t.mock.timers.tick(1500);await tick();assert.equal(f.pending.length,4);
+    for(const row of f.pending)row.end();await tick();
+});
 
 test('DingTalk direct auto-reply supplies the local date and withholds internal tool markup', async t => {
     const f = fixture(t);
@@ -315,7 +493,7 @@ test('DingTalk quoted follow-ups use only the configured group and verified send
     const event = quoteEvent(), ref = event.quoted_message;
     assert.equal(policy.trigger(policy.incoming(event),{...policy.defaultMessageConfig(),groups:['group']},0,'owner'),'reply');
     assert.equal(policy.incoming({...event,type:'user_im_message_receive_o2o_all'}).quoted,undefined);
-    assert.equal(policy.incoming({...event,corp_id:'other'},'corp:user').quoted,undefined);
+    assert.equal(policy.incoming({...event,corp_id:'other'},'corp:user'),null);
     const bad = [
         {quoted_message:{...ref,sender_open_dingtalk_id:'peer'}},
         {quoted_message:{...ref,conversation_id:'other'}},
@@ -507,6 +685,25 @@ test('DWS group auto-reply quotes the incoming ID once, falling back only on loc
     assert.deepEqual(calls.map(args=>args[1]),['+messages-send']);
 });
 
+test('DWS status normalizes camel-case enterprise identities and rejects contradictory ones', async () => {
+    const { PassThrough } = require('node:stream');
+    const identity={corpId:'corp',userId:'user',openDingTalkId:'self'};
+    const adapter=load('messagingDingtalk',{
+        'node:fs':{...fs,existsSync:()=>true,statSync:()=>({isFile:()=>true})},
+        'node:child_process':{spawn(){
+            const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough()});
+            process.nextTick(()=>{
+                child.stdout.end(JSON.stringify({identity}));
+                child.emit('close',0);
+            });
+            return child;
+        }},
+    });
+    const status=()=>adapter.dws(['event','status','--profile','corp:user','-f','json'],os.tmpdir());
+    assert.deepEqual((await status()).identity,{...identity,corp_id:'corp',user_id:'user',open_dingtalk_id:'self'});
+    identity.corp_id='elsewhere';
+    await assert.rejects(status(),/identity does not match/);
+});
 test('DWS status and listener classify structured stderr without disclosing diagnostics', async () => {
     const { PassThrough } = require('node:stream');
     const { messagingNeedsLogin, messagingNeedsRepair } = load('messaging', {'./messagingExecutor': {}});
@@ -898,17 +1095,20 @@ test('real headless browser completes sequential worker handshakes and retains t
 });
 
 
-test('connectAgent reuses current CLI account and saved rules, starts once and preserves binding',async t=>{
+test('connectAgent binds a saved DingTalk configuration even if a different CLI account is current',async t=>{
     const f=fixture(t);let profiles=0;
-    f.service.profiles=async()=>{profiles++;return [{id:'corp:user',current:true},{id:'other:user',current:false}];};
+    f.service.profiles=async()=>{profiles++;return [{id:'corp:user',current:false},{id:'other:user',current:true}];};
     const first=await f.service.connectAgent('owner','default-persona',f.root,'Persona prompt');
     assert.equal(first.listening,true);assert.equal(first.autoReply,true);assert.equal(first.agentId,'default-persona');
     assert.deepEqual(f.service.rules(first.id).config.knowledge,['public']);
     const again=await f.service.connectAgent('owner','default-persona',f.root,'Persona prompt');
-    assert.equal(again.id,first.id);assert.equal(f.events.length,1);assert.equal(profiles,1);
+    assert.equal(again.id,first.id);assert.equal(f.events.length,1);assert.equal(profiles,0);
     const shared=await f.service.connectAgent('another','default-persona',f.root,'Other');
-    assert.equal(shared.id,first.id);assert.equal(f.events.length,1);assert.equal(profiles,1);
+    assert.equal(shared.id,first.id);assert.equal(f.events.length,1);assert.equal(profiles,0);
     assert.equal(shared.agentOwner,'owner');assert.equal(shared.agentPrompt,'Persona prompt');
+    f.service.configure({profile:'other:user',root:f.root,...f.service.defaults()});
+    await assert.rejects(f.service.connectAgent('owner','default-persona',f.root,'Persona prompt'),/Multiple DingTalk/);
+    assert.equal(f.service.view(first.id).listening,true);
 });
 test('empty public selection allows personal-event replies without reading any brain files',async t=>{
     const f=fixture(t);
@@ -980,7 +1180,7 @@ test('authorization and missing CLI need repair; transient transport failures re
 
 test('initial profile discovery retries read-only failures before asking AI for repair',async t=>{
     t.mock.timers.enable({apis:['setTimeout']});
-    const f=fixture(t);f.connectionFailures=2;
+    const f=fixture(t,'dingtalk',undefined,false,{configure:false});f.connectionFailures=2;
     const connecting=f.service.connectAgent('owner','default-persona',f.root,'Persona');
     await tick();t.mock.timers.tick(1000);await tick();t.mock.timers.tick(2000);await tick();
     assert.equal((await connecting).listening,true);assert.equal(f.statusChecks,4);
@@ -1567,6 +1767,17 @@ test('custom fork HTTP capabilities and group search require owned persona and p
         await handlePersonaHttp(req,res,new URL('http://localhost/agents/personas'+route),personas,f.service);return {status,value};
     };
     const options=await request('GET','/default-persona/messaging-options');assert.equal(options.status,200);assert.equal(options.value.version,1);
+    assert.equal(options.value.dingtalkMultiAccountVersion,1);
+    assert.deepEqual(options.value.dingtalkNewAccountDefaults,f.service.defaults());
+    assert.deepEqual(options.value.dingtalkNewAccountDefaults.config.knowledge,[]);
+    const authorization='/default-persona/dingtalk-authorize';
+    assert.equal((await request('POST',authorization,{},'other')).status,400);
+    assert.equal((await request('POST',authorization,{profile:'unknown:user'})).status,400);
+    assert.equal((await request('POST',authorization,{profile:''})).status,400);
+    assert.equal(f.logins.length,0);
+    assert.deepEqual((await request('POST',authorization,{root:'ignored-other-directory'})).value.added,[]);
+    assert.deepEqual(f.logins,[{root:f.root,profile:undefined}]);
+    assert.equal(f.events.length,0);
     assert.deepEqual(Object.keys(options.value.channels[0]).sort(),['account','binding','channel','error','listening','nicknameErrors','status']);
     assert.equal((await request('GET','/default-persona/messaging-options',null,'other')).status,400);
     f.service.groups=async()=>[{id:'group',name:'Team'}];

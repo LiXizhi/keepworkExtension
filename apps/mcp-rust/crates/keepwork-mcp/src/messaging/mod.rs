@@ -22,6 +22,7 @@
 mod cli;
 mod dingtalk;
 mod dingtalk_quote;
+mod enterprise;
 mod feishu;
 mod http;
 mod image_reply;

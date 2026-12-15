@@ -681,12 +681,13 @@ test('a native picker deadline is reported separately from cancellation and perm
     assert.deepEqual(actions, ['select','select','select','read']);
 });
 
-test('the classic Windows tray wakes only one verified hidden WeChat with a unique, stable button',
+test('the classic Windows tray expands once and rechecks the hidden WeChat window and unique icon',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
     const restore = wechatWindowScript.match(/^function Restore-TrayCandidate\b.*?^\}/ms)?.[0];
-    const classic = wechatWindowScript.match(/^  static IntPtr ShellChild\(.*?^  public static bool InvokeClassicWechat\(.*?^  \}/ms)?.[0];
-    assert.ok(restore && classic);
+    const open = wechatWindowScript.match(/^function Open-ClassicWechatTray\b.*?^\}/ms)?.[0];
+    const classic = wechatWindowScript.match(/^  static IntPtr ShellChild\(.*?^  public static int InvokeClassicWechat\(.*?^  \}/ms)?.[0];
+    assert.ok(restore && open && classic);
     // Run the actual selection and toolbar lookup against a synthetic Explorer tree.
     // No native calls or desktop controls are available to the fixture.
     assert.doesNotMatch(classic, /DllImport/);
@@ -696,37 +697,72 @@ Add-Type -TypeDefinition @'
 using System;
 public class Toolbar {
   public int accChildCount = 2;
+  readonly int window;
+  readonly bool expanded;
   int reads;
+  public Toolbar(IntPtr handle) { window = handle.ToInt32(); expanded = WxWindow.expanded; }
   public string get_accName(int id) {
-    if (id != 2) return "Other";
-    if (WxWindow.scenario == "changed" && ++reads > 1) return "Other";
-    return WxWindow.scenario == "partial" ? "微信助手" : "微信";
+    string scenario = WxWindow.scenario;
+    if (window == 13 && WxWindow.hasOverflow && scenario != "duplicate" &&
+        !(expanded && scenario == "duplicateAfter")) return "Other";
+    // Expanding the flyout moves the icon to a new index. Cached toolbar items are stale.
+    if (id != (window == 21 && expanded ? 1 : 2)) return "Other";
+    if (scenario == "changed" && ++reads > 1) return "Other";
+    if (scenario == "partial" || (scenario == "renamed" && expanded)) return "微信助手";
+    return "微信";
   }
-  public int get_accRole(int id) { return WxWindow.scenario == "wrongRole" ? 0 : 43; }
-  public int get_accState(int id) { return WxWindow.scenario == "disabled" ? 1 : 0; }
-  public void accDoDefaultAction(int id) { WxWindow.invoked += id; }
+  public int get_accRole(int id) {
+    return WxWindow.scenario == (window == 14 ? "wrongArrowRole" : "wrongRole") ? 0 : 43;
+  }
+  public int get_accState(int id) {
+    if (window == 14) return WxWindow.scenario == "disabledArrow" ? 1 : WxWindow.scenario == "offscreenArrow" ? 0x10000 : 0;
+    if (window == 21 && (!expanded || WxWindow.scenario == "hiddenIcon")) return 0x8000;
+    return WxWindow.scenario == "disabled" ? 1 : 0;
+  }
+  public void accDoDefaultAction(int id) {
+    WxWindow.actions += window + ":" + id + ";";
+    if (window == 14 && id == 0) WxWindow.requested = true;
+  }
 }
 public static class WxWindow {
-  public static string scenario;
-  public static int invoked;
+  // Shell (10) -> tray (11) -> pager (12) -> toolbar (13), or tray -> chevron (14).
+  // The overflow window (20) and its toolbar (21) already exist when collapsed.
+  public static string scenario, actions;
+  public static bool hasOverflow, requested, expanded;
+  public static int waits;
+  public static void Wait() {
+    if (requested && ++waits >= 2 && scenario != "stuck") expanded = true;
+  }
   public static IntPtr[] MainHandles(int pid,bool visible) {
     return scenario == "multiple" ? new [] {(IntPtr)1,(IntPtr)2} : new [] {(IntPtr)1};
   }
   public static string ClassName(IntPtr h) { return h == (IntPtr)10 ? "Shell_TrayWnd" : "Qt51514QWindowIcon"; }
-  public static bool IsWindowVisible(IntPtr h) { return h != (IntPtr)1 || scenario == "visible"; }
+  public static bool IsWindowVisible(IntPtr h) {
+    if (h == (IntPtr)1) return scenario == "visible" || (requested && scenario == "becameVisible");
+    if (h == (IntPtr)14) return scenario != "hiddenArrow";
+    if (h == (IntPtr)20) return expanded;
+    if (h == (IntPtr)21) return expanded && scenario != "hiddenBar";
+    return true;
+  }
   public static string WindowText(IntPtr h) { return scenario == "wrongTitle" ? "Other" : "微信"; }
-  static int WindowProcess(IntPtr h) { return scenario == "foreign" && h == (IntPtr)13 ? 9 : 8; }
+  static int WindowProcess(IntPtr h) {
+    if (scenario == "foreign" && h == (IntPtr)13 || scenario == "foreignArrow" && h == (IntPtr)14 ||
+        scenario == "foreignOverflow" && h == (IntPtr)20 || scenario == "newShell" && requested) return 9;
+    return 8;
+  }
+  static int GetDlgCtrlID(IntPtr h) { return h == (IntPtr)14 && scenario != "wrongArrowId" ? 1502 : 1; }
   static IntPtr FindWindow(string cls,IntPtr title) {
-    return scenario == "duplicate" && cls == "NotifyIconOverflowWindow" ? (IntPtr)20 : IntPtr.Zero;
+    return hasOverflow && cls == "NotifyIconOverflowWindow" ? (IntPtr)20 : IntPtr.Zero;
   }
   static IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title) {
     int p = parent.ToInt32();
+    if (p == 11 && cls == "Button" && scenario != "missingArrow") return (IntPtr)14;
     if ((p == 10 && cls == "TrayNotifyWnd") || (p == 11 && cls == "SysPager") ||
         ((p == 12 || p == 20) && cls == "ToolbarWindow32")) return (IntPtr)(p+1);
     return IntPtr.Zero;
   }
   static int AccessibleObjectFromWindow(IntPtr bar,uint obj,ref Guid iid,out Toolbar items) {
-    items = new Toolbar(); return obj == 0xfffffffc ? 0 : -1;
+    items = new Toolbar(bar); return obj == 0xfffffffc ? 0 : -1;
   }
   ${classic.replaceAll("Accessibility.IAccessible", "Toolbar")}
 }
@@ -734,16 +770,26 @@ public static class WxWindow {
 function Get-WechatWindowProcesses { @{Id=7} }
 function Is-Official { $case -ne 'unsigned' }
 function Get-Identity($proc,$handle) { @{hwnd=$handle;pid=$proc.Id} }
-function Resolve-Grant($grant) { if ($case -ne 'stale') { $grant.hwnd } }
+function Resolve-Grant($grant) {
+    if ($case -eq 'stale' -or ($case -eq 'newIdentity' -and [WxWindow]::requested)) { return }
+    $grant.hwnd
+}
 function Get-ShellTrayRoot { @{Current=@{NativeWindowHandle=10;ProcessId=8}} }
 function Open-WechatTrayWindow { $script:usedUIA=$true; return $false }
+function Start-Sleep([int]$Milliseconds) { [WxWindow]::Wait() }
+${open}
 ${restore.replace('[Environment]::OSVersion.Version.Build', '$build')}
-$cases=foreach ($case in 'classic','modern','multiple','unsigned','stale','visible','wrongTitle',
-                        'foreign','partial','duplicate','changed','wrongRole','disabled') {
+$direct='classic','modern','multiple','unsigned','stale','visible','wrongTitle','foreign','partial','changed','wrongRole','disabled'
+$overflow='collapsed','expanded','stuck','duplicate','duplicateAfter','renamed','newIdentity','becameVisible',
+    'newShell','foreignOverflow','hiddenBar','hiddenIcon','wrongArrowId','wrongArrowRole','disabledArrow',
+    'hiddenArrow','offscreenArrow','foreignArrow','missingArrow'
+$cases=foreach ($case in ($direct + $overflow)) {
     $build=if ($case -eq 'modern') { 22631 } else { 19045 }
-    [WxWindow]::scenario=$case; [WxWindow]::invoked=0; $script:usedUIA=$false
+    [WxWindow]::scenario=$case; [WxWindow]::actions=''; $script:usedUIA=$false
+    [WxWindow]::hasOverflow=$case -in $overflow; [WxWindow]::expanded=$case -eq 'expanded'
+    [WxWindow]::requested=$false; [WxWindow]::waits=0
     $restored=Restore-TrayCandidate
-    @{name=$case; restored=$restored; invoked=[WxWindow]::invoked; uia=$script:usedUIA}
+    @{name=$case; restored=$restored; actions=[WxWindow]::actions; uia=$script:usedUIA}
 }
 ConvertTo-Json -InputObject @($cases) -Compress
 `;
@@ -752,10 +798,12 @@ ConvertTo-Json -InputObject @($cases) -Compress
     const shell = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
     const rows = JSON.parse(require('node:child_process').execFileSync(shell, ['-NoProfile','-NonInteractive','-Command',bootstrap],
         {input:probe, encoding:'utf8', timeout:15000, windowsHide:true}));
+    const success = {classic:'13:2;', expanded:'21:1;', collapsed:'14:0;21:1;'};
+    const expandOnly = ['stuck','duplicateAfter','renamed','newIdentity','becameVisible','newShell','hiddenBar','hiddenIcon'];
     for (const row of rows) {
-        assert.equal(row.invoked, row.name === 'classic' ? 2 : 0, row.name);
-        assert.equal(row.restored, row.name === 'classic', row.name);
-        assert.equal(row.uia, !['classic','unsigned','multiple'].includes(row.name), row.name);
+        assert.equal(row.actions, success[row.name] ?? (expandOnly.includes(row.name) ? '14:0;' : ''), row.name);
+        assert.equal(row.restored, !!success[row.name], row.name);
+        assert.equal(row.uia, !success[row.name] && !['unsigned','multiple'].includes(row.name), row.name);
     }
 });
 
@@ -786,13 +834,11 @@ function Get-Candidates {
     $script:scans++
     if (!([WxWindow]::IsWindowVisible([IntPtr]::Zero))) { throw 'premature candidate scan' }
     if ($scenario -eq 'missing') { return }
-    if ($scenario -eq 'late') {
-        if ($script:scans -lt 3) { return }
-        @{pid=2; hwnd='1'}
-    }
+    if ($scenario -in 'late','woken' -and $script:scans -lt 3) { return }
+    if ($scenario -eq 'late') { @{pid=2; hwnd='1'} }
     @{pid=1; hwnd='0'}
 }
-function Restore-TrayCandidate { return $false }
+function Restore-TrayCandidate { $script:wakeAttempts++; return $scenario -eq 'woken' }
 function Resolve-Grant($grant) { return $grant.pid -eq 1 -and $grant.hwnd -eq '0' }
 function Invoke-FixtureDialog($form,$timer,$scanTimer) {
     $script:taskbar=$form.ShowInTaskbar
@@ -803,7 +849,7 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
     $fixtureCombo=$form.Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] }
     $fixtureLabel=$form.Controls | Where-Object { $_ -is [Windows.Forms.Label] } | Select-Object -First 1
     $onTick.Invoke($scanTimer,@([EventArgs]::Empty))
-    if ($scenario -in 'late','missing') {
+    if ($scenario -in 'late','missing','woken') {
         $script:waitingText=$fixtureLabel.Text
         $script:waitingForWindow=(!$form.IsDisposed -and $scanTimer.Enabled -and !$fixtureAllow.Enabled)
         for ($i=0; $i -lt 2 -and $scanTimer.Enabled; $i++) {
@@ -811,6 +857,7 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
         }
         $script:available=$fixtureCombo.Items.Count
         $script:needsSelection=(!$fixtureAllow.Enabled -and $fixtureCombo.SelectedIndex -lt 0)
+        $script:preselected=($fixtureAllow.Enabled -and $fixtureCombo.SelectedIndex -eq 0 -and !$scanTimer.Enabled)
         if ($fixtureCombo.Items.Count -gt 1) { $fixtureCombo.SelectedIndex=1; $script:canApprove=$fixtureAllow.Enabled }
     }
     if ($scenario -in 'timeout','missing') {
@@ -830,17 +877,18 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
     return [Windows.Forms.DialogResult]::Cancel
 }
 ${hiddenPicker}
-$cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','grant-legacy','grant-default','grant-session','grant-invalid','grant-chat') {
+$cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken','grant-legacy','grant-default','grant-session','grant-invalid','grant-chat') {
     $request=@{action='select';persona='fixture'}
     if ($scenario -in 'grant-default','grant-session') { $request.offerSessionSend=$true }
     if ($scenario -in 'grant-default','grant-session','grant-chat') { $request.offerChatRead=$true }
     if ($scenario -eq 'grant-invalid') { $request.offerSessionSend='true'; $request.sendMode='session'; $request.offerChatRead='true'; $request.chatReadVersion=1 }
-    $script:scans=0; $script:activations=0
+    $script:scans=0; $script:activations=0; $script:wakeAttempts=0
     $script:canApprove=$false
     [WxWindow]::foregroundRequests=0
     [WxWindow]::shows=0; [WxWindow]::flashed=$false; [WxWindow]::blocked=$scenario -eq 'hidden'
     $packet=& { ${dispatch} } | ConvertFrom-Json
-    @{ok=$packet.ok; error=$packet.error; taskbar=$script:taskbar; defaultButton=$script:defaultButton;
+    @{name=$scenario; ok=$packet.ok; error=$packet.error; taskbar=$script:taskbar; defaultButton=$script:defaultButton;
+      wakeAttempts=$script:wakeAttempts; preselected=$script:preselected;
       scans=$script:scans; flashed=[WxWindow]::flashed; shows=[WxWindow]::shows;
       activations=$script:activations; foregroundRequests=[WxWindow]::foregroundRequests;
       waitingText=$script:waitingText; waitingForWindow=$script:waitingForWindow; available=$script:available;
@@ -878,7 +926,16 @@ ConvertTo-Json -InputObject @($cases) -Compress
     assert.equal(missing.canApprove, false);
     assert.match(missing.error, /微信.*超时/);
     assert.match(missing.error, /任务栏|系统托盘/);
-    const selections = result.slice(5);
+    const woken = result[5];
+    assert.equal(woken.waitingForWindow, true);
+    assert.match(woken.waitingText, /唤醒/);
+    assert.equal(woken.scans, 3);
+    assert.equal(woken.available, 1);
+    assert.equal(woken.preselected, true);
+    assert.equal(woken.activations, 1);
+    assert.equal(woken.foregroundRequests, 1);
+    assert.match(woken.error, /取消/);
+    const selections = result.slice(6);
     for (const row of selections) assert.ok(row.ok, JSON.stringify(row));
     assert.deepEqual(selections.map(row => row.hasOption), [false,true,true,false,false]);
     assert.deepEqual(selections.map(row => row.initiallyChecked), [false,true,true,false,false]);
@@ -887,7 +944,8 @@ ConvertTo-Json -InputObject @($cases) -Compress
     assert.deepEqual(selections.map(row => row.initialChat), [false,true,true,false,true]);
     assert.deepEqual(selections.map(row => row.chatVersion), [null,null,1,null,1]);
     for (const [index, response] of result.entries()) {
-        assert.equal(response.ok, index >= 5, response.error);
+        assert.equal(response.ok, index >= 6, response.error);
+        assert.equal(response.wakeAttempts, ['late','missing','woken'].includes(response.name) ? 1 : 0, response.name);
         assert.equal(response.taskbar, true);
         assert.equal(response.defaultButton, 'Cancel');
         assert.equal(response.scans > 0, index !== 2);

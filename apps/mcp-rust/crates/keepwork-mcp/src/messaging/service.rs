@@ -18,6 +18,17 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// DWS owns a personal event bus per organization. Other channels
+    /// continue to have a single listener for the whole channel.
+    pub(crate) fn listener_slot(&self) -> (&str, &str) {
+        let organization = if self.channel == "dingtalk" {
+            self.profile.split_once(':').map_or("", |(corp, _)| corp)
+        } else {
+            ""
+        };
+        (&self.channel, organization)
+    }
+
     pub(crate) fn from_json(value: &Value) -> Binding {
         let channel = value["channel"].as_str().unwrap_or("dingtalk").to_string();
         let peers = value["peers"].as_array().cloned().unwrap_or_default();
@@ -66,6 +77,7 @@ impl Binding {
 pub(crate) struct MessageJob {
     pub(crate) message: Incoming,
     pub(crate) receipt_id: String,
+    pub(super) pending_group: Option<String>,
 }
 
 pub(crate) struct Runtime {
@@ -178,6 +190,7 @@ impl InboxStore {
 }
 
 pub(crate) struct Inner {
+    pub(super) pending_groups: HashMap<String, super::enterprise::GroupDecision>,
     pub(crate) runs: HashMap<String, Runtime>,
     pub(crate) inbox: HashMap<String, InboxStore>,
     pub(crate) channel_paths: HashMap<String, String>,
@@ -310,7 +323,7 @@ impl MessagingService {
                 }
             }
         }
-        let mut restored: HashSet<String> = HashSet::new();
+        let mut restored = HashSet::new();
         for run in runs.values_mut() {
             if !run.binding.enabled {
                 continue;
@@ -324,14 +337,10 @@ impl MessagingService {
                     Err(_) => run.binding.enabled = false,
                 }
             }
-            if channel_paths.get(&channel).map(|p| p.as_str()) != Some(run.binding.root.as_str())
-                || restored.contains(&channel)
-            {
-                run.binding.enabled = false;
-            }
-            if run.binding.enabled {
-                restored.insert(channel);
-            }
+            let (_, organization) = run.binding.listener_slot();
+            run.binding.enabled = run.binding.enabled
+                && channel_paths.get(&channel) == Some(&run.binding.root)
+                && restored.insert((channel, organization.to_owned()));
         }
         write_json_private(&home.join("channel-roots.json"), &json!(channel_paths));
         let service = Arc::new(Self {
@@ -339,6 +348,7 @@ impl MessagingService {
             personas,
             presence,
             inner: Mutex::new(Inner {
+                pending_groups: HashMap::new(),
                 runs,
                 inbox,
                 channel_paths,

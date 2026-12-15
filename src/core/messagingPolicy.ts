@@ -77,6 +77,11 @@ export function incoming(event: any, profile?: string): Incoming | null {
     const type = event?.type || event?.event_type;
     const kind = type === 'user_im_message_receive_at' ? 'mention' : /^user_im_message_receive_o2o(?:_all)?$/.test(type) ? 'direct' : /^user_im_message_receive_group(?:_all)?$/.test(type) ? 'group' : null;
     if (!kind || typeof event.content !== 'string' || !event.content.trim()) return null;
+    if (profile) {
+        const corp = profile.split(':')[0];
+        if ([event.corp_id,event.corpId,event.quoted_message?.corp_id,event.quoted_message?.corpId]
+            .some(id => id != null && id !== '' && id !== corp)) return null;
+    }
     const time = [event.create_time, event.event_time, event.timestamp]
         .map(dingtalkMessageTime).find(value => Number.isFinite(value) && value > 0);
     const id = event.message_id || event.event_id;

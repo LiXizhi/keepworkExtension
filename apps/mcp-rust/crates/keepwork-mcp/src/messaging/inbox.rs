@@ -257,6 +257,7 @@ pub(crate) fn decide_incoming(
     let job = MessageJob {
         message: message.clone(),
         receipt_id: digest.clone(),
+        pending_group: None,
     };
     if let Some(receipt) = run
         .receipts
@@ -290,29 +291,35 @@ impl MessagingService {
         generation: u64,
         event: Value,
     ) {
+        let binding = {
+            let inner = self.lock();
+            let Some(run) = inner.runs.get(binding_id).filter(|run| {
+                run.generation == generation
+                    && run.binding.enabled
+                    && run.binding.channel == "dingtalk"
+            }) else {
+                return;
+            };
+            let (_, corp) = run.binding.listener_slot();
+            if !belongs_to_organization(&event, corp)
+                || !belongs_to_organization(&event["quoted_message"], corp)
+            {
+                return;
+            }
+            run.binding.clone()
+        };
         let Some(mut message) = incoming_from_event(&event) else {
             return;
         };
         if message.kind != "direct" && event["quoted_message"].is_object() {
-            let binding = {
-                let inner = self.lock();
-                let Some(run) = inner.runs.get(binding_id).filter(|run| {
-                    run.generation == generation
-                        && run.binding.enabled
-                        && run.binding.channel == "dingtalk"
-                }) else {
-                    return;
-                };
-                let corp = run.binding.profile.split(':').next().unwrap_or_default();
-                if run.self_id == message.sender
-                    || [&event["corp_id"], &event["quoted_message"]["corp_id"]]
-                        .iter()
-                        .any(|value| value.as_str().is_some_and(|v| v != corp))
-                {
-                    return;
-                }
-                run.binding.clone()
-            };
+            if self
+                .lock()
+                .runs
+                .get(binding_id)
+                .is_none_or(|run| run.self_id == message.sender)
+            {
+                return;
+            }
             let configured = read_rules(&binding.root, binding.rules_dir.as_deref())
                 .is_ok_and(|(config, _)| config.groups.contains(&message.conversation));
             if !configured {
@@ -350,7 +357,7 @@ impl MessagingService {
                 None => false,
             }
         };
-        let decision = {
+        let (decision, pending) = {
             let mut inner = self.lock();
             if generation.is_some_and(|value| {
                 inner
@@ -360,8 +367,12 @@ impl MessagingService {
             }) {
                 return;
             }
-            decide_incoming(&mut inner, binding_id, &message, recovered, all_groups)
+            let decision = decide_incoming(&mut inner, binding_id, &message, recovered, all_groups);
+            enterprise::admit(&mut inner, binding_id, &message, decision)
         };
+        if let Some(key) = pending {
+            self.schedule_group_decision(key);
+        }
         match decision {
             IncomingDecision::Done => {}
             IncomingDecision::Save => self.save_all(binding_id),
@@ -417,7 +428,9 @@ impl MessagingService {
         }
         let mut pick: Option<(String, i64)> = None;
         for (conversation, queue) in &run.queues {
-            if queue.is_empty() || run.active.contains_key(conversation) {
+            if queue.front().is_none_or(|job| job.pending_group.is_some())
+                || run.active.contains_key(conversation)
+            {
                 continue;
             }
             let times = inner
@@ -729,9 +742,14 @@ impl MessagingService {
             .map_or(("我的分身", binding_prompt.as_str()), |reply| {
                 (reply.name.as_str(), reply.prompt.as_str())
             });
-        let model = persona
+        let persona_model = persona
             .as_ref()
             .and_then(|profile| profile.model.as_deref());
+        let model = if channel == "dingtalk" {
+            config.dingtalk_model().or(persona_model)
+        } else {
+            persona_model
+        };
         let Some(owner_hash) = agent_owner.as_ref() else {
             self.fail_job(
                 binding_id,
@@ -789,9 +807,8 @@ impl MessagingService {
                     return false;
                 }
             }
-            read_rules(&root, rules_dir.as_deref()).is_ok_and(|(live, rules)| {
-                to_config_value(&live) == to_config_value(&config) && rules == prompt
-            })
+            read_rules(&root, rules_dir.as_deref())
+                .is_ok_and(|(live, rules)| live == config && rules == prompt)
         };
         let mut turn_history = Vec::new();
         let mut forecast = None;
@@ -1642,15 +1659,16 @@ impl MessagingService {
         binding_id: &str,
         root: &str,
         saved_prompt: &str,
-    ) -> Result<(Vec<String>, String), PersonaError> {
+    ) -> Result<(Vec<String>, String, Option<String>), PersonaError> {
         if binding_id.is_empty() {
-            return Ok((Vec::new(), String::new()));
+            return Ok(Default::default());
         }
         let (rules, prompt) = self.dingtalk_preview_config(owner, agent_id, binding_id, root)?;
         // Only the persisted persona may refer to brain files. A temporary
         // prompt can change advice, never which files are read.
         let brain = agent_brain_instructions(root, saved_prompt).map_err(PersonaError::bad)?;
-        Ok((rules.knowledge, ding_guidance(&brain, &prompt)))
+        let model = rules.dingtalk_model().map(str::to_owned);
+        Ok((rules.knowledge, ding_guidance(&brain, &prompt), model))
     }
 
     pub fn messaging_options(&self, owner: &str, agent_id: &str) -> Value {
@@ -1662,6 +1680,8 @@ impl MessagingService {
             "dingtalkAutoReplyPreviewVersion": 1,
             "dingtalkPreviewWikiVersion": 1,
             "dingtalkResponderVersion": 1,
+            "dingtalkMultiAccountVersion": 1,
+            "dingtalkNewAccountDefaults": { "config": default_config(), "prompt": DEFAULT_PROMPT },
             "channels": agent_bindings_views(self, owner, agent_id),
         })
     }
@@ -1955,8 +1975,4 @@ pub(crate) fn inbox_unread(box_: Option<&InboxStore>, conversation: &str, row: &
         .map(|rows| rows.iter().any(|claimed| claimed == id))
         .unwrap_or(false);
     direction_in && !automated && !claimed && time > read
-}
-
-pub(crate) fn to_config_value(config: &MessageConfig) -> Value {
-    json!({ "keywords": config.keywords, "groups": config.groups, "knowledge": config.knowledge })
 }

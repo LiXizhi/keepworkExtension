@@ -6,7 +6,7 @@ For an account that WeChat declines to sign in on the web, open the chat list in
 
 While the page shows the elapsed connection time, use **Alt+Tab** or the taskbar to find **Keepwork · 连接本机微信窗口**. Connecting or manually checking restores the selected window if minimized. You can retry after cancellation or timeout. If the page loses the reply, choose **重新检查** to retrieve the current binding.
 
-If WeChat is hidden in the system tray, the picker tries to restore a single verified main window. On Windows 10 this also works with a visible WeChat icon in the classic notification area. The picker preselects a single available window. If several appear, choose one yourself. You still need to confirm the connection.
+If WeChat is hidden in the system tray, the picker tries to restore a single verified main window. On Windows 10, if the only matching WeChat icon is under **Show hidden icons**, the picker expands the notification area once and checks the window and icon again before opening WeChat. The picker preselects a single available window. If several appear, choose one yourself. You still need to confirm the connection.
 
 If the picker stays empty, open WeChat from the taskbar or system tray and show its chat list. The picker searches again every 1.5 seconds until it finds a window or the request times out.
 

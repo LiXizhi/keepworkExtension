@@ -50,19 +50,22 @@ public static class WxWindow {
   [DllImport("oleacc.dll")]
   static extern int AccessibleObjectFromWindow(IntPtr window,uint objectId,ref Guid iid,
     [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible accessible);
+  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr window);
   static IntPtr ShellChild(IntPtr parent,string cls,int shellPid) {
     if (parent == IntPtr.Zero) return IntPtr.Zero;
     var child = FindWindowEx(parent,IntPtr.Zero,cls,null);
     return child != IntPtr.Zero && WindowProcess(child) == shellPid ? child : IntPtr.Zero;
   }
-  public static bool InvokeClassicWechat(IntPtr shell,int shellPid) {
-    if (shell == IntPtr.Zero || WindowProcess(shell) != shellPid || ClassName(shell) != "Shell_TrayWnd") return false;
+  // 0: unavailable, 1: invoked WeChat, 2: expanded the overflow (rescan before invoking).
+  public static int InvokeClassicWechat(IntPtr shell,int shellPid,bool allowExpand) {
+    if (shell == IntPtr.Zero || WindowProcess(shell) != shellPid || ClassName(shell) != "Shell_TrayWnd") return 0;
     var tray = ShellChild(shell,"TrayNotifyWnd",shellPid);
     var pager = ShellChild(tray,"SysPager",shellPid);
     var overflow = FindWindow("NotifyIconOverflowWindow",IntPtr.Zero);
-    if (overflow != IntPtr.Zero && WindowProcess(overflow) != shellPid) return false;
+    if (overflow != IntPtr.Zero && WindowProcess(overflow) != shellPid) return 0;
     Accessibility.IAccessible match = null;
     IntPtr toolbar = IntPtr.Zero;
+    bool inOverflow = false;
     int child = 0;
     string name = null;
     var iid = typeof(Accessibility.IAccessible).GUID;
@@ -70,21 +73,37 @@ public static class WxWindow {
       var bar = ShellChild(parent,"ToolbarWindow32",shellPid);
       if (bar == IntPtr.Zero) continue;
       Accessibility.IAccessible items;
-      if (AccessibleObjectFromWindow(bar,0xfffffffc,ref iid,out items) != 0 || items == null) return false;
+      if (AccessibleObjectFromWindow(bar,0xfffffffc,ref iid,out items) != 0 || items == null) return 0;
       int count = items.accChildCount;
       for (int i=1; i<=count; ++i) {
         string label = (items.get_accName(i) ?? "").Trim();
         if (label != "微信" && label != "WeChat" && label != "Weixin") continue;
-        if (match != null) return false;
+        if (match != null) return 0;
         match = items; toolbar = bar; child = i; name = label;
+        inOverflow = parent == overflow;
       }
     }
     // Toolbar positions can change between enumeration and the default action.
-    if (match == null || WindowProcess(toolbar) != shellPid || !IsWindowVisible(toolbar) ||
-        (int)match.get_accRole(child) != 0x2b || ((int)match.get_accState(child) & 0x18001) != 0 ||
-        (match.get_accName(child) ?? "").Trim() != name) return false;
+    if (match == null || WindowProcess(toolbar) != shellPid ||
+        (int)match.get_accRole(child) != 0x2b || ((int)match.get_accState(child) & 1) != 0 ||
+        (match.get_accName(child) ?? "").Trim() != name) return 0;
+    if (inOverflow && !IsWindowVisible(overflow)) {
+      // Win10 exposes the chevron as a plain Button (1502), sometimes only a Pane in UIA.
+      // Use its own default action. Never invoke a hidden icon or reuse its old index.
+      if (!allowExpand) return 0;
+      var button = ShellChild(tray,"Button",shellPid);
+      Accessibility.IAccessible chevron;
+      if (button == IntPtr.Zero || GetDlgCtrlID(button) != 1502 || !IsWindowVisible(button) ||
+          AccessibleObjectFromWindow(button,0xfffffffc,ref iid,out chevron) != 0 || chevron == null ||
+          (int)chevron.get_accRole(0) != 0x2b || ((int)chevron.get_accState(0) & 0x18001) != 0 ||
+          WindowProcess(button) != shellPid || IsWindowVisible(overflow)) return 0;
+      chevron.accDoDefaultAction(0);
+      return 2;
+    }
+    if (!IsWindowVisible(toolbar) || ((int)match.get_accState(child) & 0x18001) != 0 ||
+        (match.get_accName(child) ?? "").Trim() != name) return 0;
     match.accDoDefaultAction(child);
-    return true;
+    return 1;
   }
   delegate bool EnumProc(IntPtr h, IntPtr data);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr data);
@@ -400,6 +419,22 @@ function Open-WechatTrayWindow($grant) {
     return $false
 }
 
+function Open-ClassicWechatTray($candidate) {
+    $shell=Get-ShellTrayRoot 'Shell_TrayWnd'
+    if (!$shell) { return $false }
+    $tray=[IntPtr]$shell.Current.NativeWindowHandle
+    $explorer=$shell.Current.ProcessId
+    for ($attempt=0; $attempt -lt 9; $attempt++) {
+        if ($attempt) { Start-Sleep -Milliseconds 100 }
+        $handle=Resolve-Grant $candidate
+        if (!$handle -or [WxWindow]::IsWindowVisible($handle) -or
+            [WxWindow]::WindowText($handle).Trim() -notin '微信','WeChat','Weixin') { return $false }
+        $action=[WxWindow]::InvokeClassicWechat($tray,$explorer,($attempt -eq 0))
+        if ($action -eq 1) { return $true }
+        if (!$attempt -and $action -ne 2) { return $false }
+    }
+    return $false
+}
 function Restore-TrayCandidate {
     $candidates=@(foreach ($proc in @(Get-WechatWindowProcesses $false)) {
         if (!(Is-Official $proc)) { continue }
@@ -414,13 +449,7 @@ function Restore-TrayCandidate {
     $candidate=$candidates[0]
     if ([Environment]::OSVersion.Version.Build -lt 22000) {
         try {
-            $shell=Get-ShellTrayRoot 'Shell_TrayWnd'
-            $handle=Resolve-Grant $candidate
-            if ($shell -and $handle -and ![WxWindow]::IsWindowVisible($handle) -and
-                [WxWindow]::WindowText($handle).Trim() -in '微信','WeChat','Weixin' -and
-                [WxWindow]::InvokeClassicWechat([IntPtr]$shell.Current.NativeWindowHandle,$shell.Current.ProcessId)) {
-                return $true
-            }
+            if (Open-ClassicWechatTray $candidate) { return $true }
         } catch { return $false }
     }
     return Open-WechatTrayWindow $candidate
@@ -488,13 +517,15 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
                 }
                 $selection.choices = @(Get-Candidates)
                 if (!$selection.choices.Count) {
-                    if ($selection.wakeUntil -eq [DateTime]::MinValue -and (Restore-TrayCandidate)) {
-                        $selection.wakeUntil=[DateTime]::UtcNow.AddSeconds(6)
+                    if ($selection.wakeUntil -eq [DateTime]::MinValue) {
+                        # A failed wake must not toggle the overflow on every scan.
+                        $selection.wakeUntil=[DateTime]::UtcNow
+                        if (Restore-TrayCandidate) { $selection.wakeUntil=[DateTime]::UtcNow.AddSeconds(6) }
                     }
                     $label.Text = if ([DateTime]::UtcNow -lt $selection.wakeUntil) {
                         '正在唤醒托盘中的微信，找到后会自动选中唯一窗口。'
                     } else {
-                        '正在等待可选择的官方微信主窗口。请从系统托盘打开微信，窗口出现后会自动刷新。'
+                        '正在等待微信主窗口。请双击任务栏右下角的微信图标，打开聊天列表。如果图标已折叠，请先点「显示隐藏的图标」箭头。窗口出现后会自动刷新。'
                     }
                     $scanTimer.Interval=1500
                     $scanTimer.Start()

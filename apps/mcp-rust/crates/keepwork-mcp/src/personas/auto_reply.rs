@@ -216,7 +216,7 @@ pub(super) async fn preview(
         let root = store.agent_root(owner, id).unwrap_or_default();
         match ding_binding {
             Some(binding) => {
-                let (paths, guidance) = state.messaging.dingtalk_preview_rules(
+                let (paths, guidance, model) = state.messaging.dingtalk_preview_rules(
                     owner,
                     id,
                     binding,
@@ -227,15 +227,21 @@ pub(super) async fn preview(
                     root,
                     (paths, "allow".to_string()),
                     Channel::DingTalk { guidance },
+                    model.or_else(|| saved.model.clone()),
                 ))
             }
             #[cfg(all(windows, not(target_vendor = "win7")))]
-            None => Ok((root, store.wechat.preview_scope(owner, id), Channel::Wechat)),
+            None => Ok((
+                root,
+                store.wechat.preview_scope(owner, id),
+                Channel::Wechat,
+                saved.model.clone(),
+            )),
             #[cfg(not(all(windows, not(target_vendor = "win7"))))]
             None => Err(PersonaError::unsupported("当前本机助手不支持此操作。")),
         }
     };
-    let (root, scope, channel) = settings()?;
+    let (root, scope, channel, model) = settings()?;
     let (history, previous) = reply_context::preview(&input["history"], now_ms());
     let req = Request {
         channel: channel.clone(),
@@ -247,7 +253,7 @@ pub(super) async fn preview(
         root: root.clone(),
         name: name.into(),
         prompt: prompt.into(),
-        model: saved.model.clone(),
+        model: model.clone(),
         client: state.presence.owner_client(owner),
     };
     if rules_only {
@@ -261,8 +267,9 @@ pub(super) async fn preview(
         );
     }
     generate(req, || {
-        let (current_root, current_scope, current_channel) = settings()?;
+        let (current_root, current_scope, current_channel, current_model) = settings()?;
         if current_scope != scope
+            || current_model != model
             || current_root != root
             || current_channel != channel
             || store.persona_reply_profile(owner, id).as_ref() != Some(&saved)

@@ -662,6 +662,8 @@ pub(crate) async fn dingtalk_conversation(
         validate_message_list(&result)?;
         result["messages"].as_array().cloned().unwrap_or_default()
     };
+    let corp = profile.split(':').next().unwrap_or_default();
+    rows.retain(|row| belongs_to_organization(row, corp));
     let thread = target.thread.clone().or_else(|| {
         rows.iter()
             .find(|row| row["messageId"].as_str() == Some(target.id.as_str()))
@@ -688,7 +690,12 @@ pub(crate) async fn dingtalk_conversation(
         .await?;
         validate_message_list(&result)?;
         if let Some(messages) = result["messages"].as_array() {
-            rows.extend(messages.iter().cloned());
+            rows.extend(
+                messages
+                    .iter()
+                    .filter(|row| belongs_to_organization(row, corp))
+                    .cloned(),
+            );
         }
     }
     conversation_messages(
@@ -1083,7 +1090,11 @@ pub(crate) async fn dingtalk_group_name(
     profile: &str,
     group: &str,
 ) -> Result<String, MessageError> {
-    dingtalk_status(root, profile).await?;
+    if !dingtalk_identity_matches(&dingtalk_status(root, profile).await?, profile) {
+        return Err(MessageError::bad(
+            "DWS identity does not match configured profile",
+        ));
+    }
     let result = dingtalk_call_checked(
         root,
         &[
@@ -1157,6 +1168,15 @@ pub(crate) fn collect_conversation_name(
 // ---------------------------------------------------------------------------
 // Incoming message model and trigger policy
 // ---------------------------------------------------------------------------
+
+/// Older DWS payloads can omit the organization. Never accept an explicit
+/// mismatch, including when only one of the two spellings matches.
+pub(super) fn belongs_to_organization(row: &Value, corp: &str) -> bool {
+    ["corp_id", "corpId"].iter().all(|field| {
+        row.get(*field)
+            .is_none_or(|value| value.is_null() || value.as_str() == Some(corp))
+    })
+}
 
 /// ndjson event → Incoming for DingTalk listeners.
 pub fn incoming_from_event(event: &Value) -> Option<Incoming> {

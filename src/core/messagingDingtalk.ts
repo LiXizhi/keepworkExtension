@@ -80,7 +80,22 @@ export function dws(args: string[], cwd: string, timeoutMs = 45000): Promise<any
                 const reason = dwsSetupFailure(diagnostics) || dwsSetupFailure(output);
                 if (reason) return finish(new DwsError(false, undefined, reason));
             }
-            try { const result = JSON.parse(output); if (code || result.error) finish(new DwsError(false, result.error)); else finish(undefined, result); } catch {
+            try {
+                const result = JSON.parse(output);
+                if (code || result.error) return finish(new DwsError(false, result.error));
+                // DWS versions expose the same event-bus identity in camel or
+                // snake case. Reject contradictory identities before using it.
+                const identity = result.identity;
+                if (setupRead && args[0] === 'event' && identity && typeof identity === 'object') {
+                    for (const [key, alias] of [['corp_id','corpId'],['user_id','userId'],['open_dingtalk_id','openDingTalkId']]) {
+                        if (identity[alias] == null) continue;
+                        if (identity[key] != null && identity[key] !== identity[alias])
+                            return finish(new DwsError(false, undefined, 'DWS identity does not match configured profile'));
+                        identity[key] = identity[alias];
+                    }
+                }
+                finish(undefined, result);
+            } catch {
             // Never surface raw stderr: URLs and diagnostics can contain credentials.
             const reason = /proxy/i.test(diagnostics) && /connection|connect|dial/i.test(diagnostics)
                 ? 'proxy connection failed; check daemon proxy settings'

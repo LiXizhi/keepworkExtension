@@ -116,6 +116,191 @@ test('DingTalk connect reports structured DWS errors without scheduling a reconn
   }
 });
 
+test('DingTalk enterprises authorize separately, listen in parallel and survive restarts', async t => {
+  const home = h.isolatedHome();
+  roots.push(home);
+  const root = path.join(fs.realpathSync.native(home), 'brain');
+  fs.mkdirSync(root);
+  const marker = key => path.join(root, '.dws-' + key);
+  fs.writeFileSync(marker('multi'), '1');
+  const env = {
+    KEEPWORK_DWS_PATH: dws, KEEPWORK_CLI_BIN: '', KEEPWORK_FIXTURE_REQUIRE_NO_CONSOLE: '1',
+    PATH: path.dirname(dws), Path: path.dirname(dws), APPDATA: path.join(home, 'appdata'),
+    npm_config_prefix: '', NPM_CONFIG_PREFIX: '',
+  };
+  let daemon = await h.startRust({ home, env });
+  t.after(() => daemon.stop());
+  const restart = async () => {
+    await daemon.stop();
+    // Keep the same Origin, which is part of the persona owner identity.
+    daemon = await h.startRust({ home, env, port: daemon.port });
+  };
+  const agent = '/agents/personas/multi';
+  async function request(route, body, status = 200) {
+    const response = await fetch(daemon.base + route, {
+      method: body ? 'POST' : 'GET',
+      headers: { origin: daemon.base, 'x-agent-owner': ownerA, 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      // A second start must never wait for the first enterprise to stop.
+      signal: AbortSignal.timeout(10_000),
+    });
+    const value = await response.json();
+    assert.equal(response.status, status, route + ' ' + JSON.stringify(value));
+    assert.doesNotMatch(JSON.stringify(value), /private-fixture-detail/);
+    return value;
+  }
+  async function eventually(check) {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      try { await check(); return; }
+      catch (error) {
+        if (error.code !== 'ERR_ASSERTION' || Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    }
+  }
+  const profiles = ['corp1:user1', 'corp2:user2'];
+  const authorize = (body = {}, status) => request(agent + '/dingtalk-authorize', body, status);
+  const status = async () => (await request('/messaging/status')).bindings;
+  const pid = n => fs.readFileSync(marker('pid-' + n), 'utf8');
+  const states = async (...enabled) => {
+    const rows = await status();
+    assert.deepEqual(rows.map(b => [b.profile, b.autoReply, b.listening]),
+      enabled.map((value, i) => [profiles[i], value, value]));
+  };
+
+  // Preserve the old single-account connection contract, including preexisting
+  // root rules. The second enterprise must be offered clean defaults instead.
+  await request('/agents/personas', { id: 'multi', name: 'Tester', root, prompt: 'fixture' });
+  fs.mkdirSync(path.join(root, 'a-only'));
+  const first = {
+    root, channel: 'dingtalk', profile: profiles[0], prompt: 'A only',
+    config: { version: 1, groups: ['cid1'], keywords: ['A'], knowledge: ['a-only'], executor: 'auto', model: '' },
+  };
+  const initial = await request('/messaging/config', first);
+  await request(agent + '/bind', { binding: initial.id });
+  const a = await request(agent + '/channel-connect', { root });
+  assert.equal(a.profile, profiles[0]);
+  assert.equal((await request(agent + '/channel-connect', { root })).id, a.id);
+  const firstPid = pid(1);
+  const options = await request(agent + '/messaging-options');
+  assert.equal(options.dingtalkMultiAccountVersion, 1);
+  const defaults = options.dingtalkNewAccountDefaults;
+  assert.deepEqual(defaults.config, { version: 1, groups: [], keywords: [], knowledge: [], executor: 'auto', model: '' });
+  assert.ok(defaults.prompt && defaults.prompt !== first.prompt);
+
+  await authorize({ profile: profiles[1] }, 400);
+  assert.equal(fs.existsSync(marker('last-login')), false);
+  fs.writeFileSync(marker('cancel'), '1');
+  await authorize({}, 400);
+  fs.unlinkSync(marker('cancel'));
+  await states(true);
+  const result = await authorize();
+  assert.deepEqual(result.added, [profiles[1]]);
+  assert.deepEqual(result.profiles.map(p => [p.id, p.name, p.current]), [
+    [profiles[0], 'Acme / Tester', true], [profiles[1], 'Beta / Tester', false],
+  ]);
+  assert.equal(fs.readFileSync(marker('last-login'), 'utf8'), 'new');
+  assert.deepEqual((await authorize()).added, []);
+  await states(true);
+  assert.equal(fs.existsSync(marker('pid-2')), false);
+  assert.equal(pid(1), firstPid);
+  for (const [i, profile] of profiles.entries()) {
+    const groups = await request('/messaging/groups', { root, profile, query: 'Group' });
+    assert.deepEqual(groups.groups, [{ id: 'cid' + (i + 1), name: 'Group ' + (i + 1) }]);
+  }
+
+  const second = { root, channel: 'dingtalk', profile: profiles[1], ...defaults };
+  const b = await request('/messaging/config', second);
+  assert.notEqual(b.id, a.id);
+  await request(agent + '/bind', { binding: b.id });
+  await states(true, false);
+  assert.deepEqual((await status()).map(row => [row.agentId, row.root, row.profile]),
+    profiles.map(profile => ['multi', root, profile]));
+  assert.equal((await request(agent)).channels.length, 2);
+  // A legacy client without a selector must not silently start either account.
+  await request(agent + '/channel-connect', { root }, 400);
+  await request(agent + '/channel-login', { root }, 400);
+  await states(true, false);
+  // The current settings drawer uses the persona-specific responder route.
+  const { session } = await h.mcpInitialize(daemon.base);
+  const presence = await fetch(daemon.base + '/aichat/presence', {
+    method: 'POST',
+    headers: { origin: daemon.base, 'mcp-session-id': session, 'content-type': 'application/json' },
+    body: JSON.stringify({ owner: ownerA, url: daemon.base + '/AIChat.html', token: 'test-only', baseURL: daemon.base }),
+  });
+  assert.equal(presence.status, 200);
+  await request(agent + '/dingtalk-start', { binding: b.id, profile: profiles[0] }, 400);
+  await states(true, false);
+  const started = await request(agent + '/dingtalk-start', { binding: b.id, profile: profiles[1] });
+  assert.equal(started.listening, true);
+  assert.equal(started.id, b.id);
+  await states(true, true);
+  assert.deepEqual((await authorize({ profile: profiles[1] })).added, []);
+  assert.equal(fs.readFileSync(marker('last-login'), 'utf8'), profiles[1]);
+  await states(true, true);
+  assert.equal(pid(1), firstPid);
+  assert.notEqual(pid(1), pid(2));
+
+  await request('/messaging/config', { ...second, prompt: 'B only' });
+  await states(true, false);
+  const { bindings } = await request('/messaging/config?root=' + encodeURIComponent(root));
+  assert.notEqual(bindings[0].rulesDir, bindings[1].rulesDir);
+  assert.deepEqual(bindings[0].config, first.config);
+  assert.equal(bindings[0].prompt, first.prompt);
+  assert.equal(bindings[1].prompt, 'B only');
+  await request('/messaging/start', { id: b.id });
+  await states(true, true);
+  assert.equal(pid(1), firstPid);
+
+  await restart();
+  await eventually(() => states(true, true));
+  const secondPid = pid(2);
+
+  // Deliver one ordinary event to each consumer and deliberately misroute an
+  // event through the other enterprise. Duplicate IDs in unrelated groups
+  // must stay local to each account. A shared group @ delivered to both is
+  // ambiguous and needs human attention, without generating a reply.
+  const inbox = async (id, conversation) =>
+    (await request(agent + '/inbox?binding=' + id + '&conversation=' + conversation)).messages;
+  const event = {
+    type: 'user_im_message_receive_group', sender_open_dingtalk_id: 'peer',
+    create_time: Date.now(), message_id: 'same-id', content: 'ordinary',
+  };
+  for (const n of [1, 2]) {
+    const local = { ...event, corp_id: 'corp' + n, conversation_id: 'cid' + n };
+    const events = [
+      { ...local, corp_id: 'corp' + (3 - n), message_id: 'wrong-enterprise' },
+      local, local,
+      { ...local, type: 'user_im_message_receive_at', conversation_id: 'shared', message_id: 'shared-id' },
+    ];
+    const file = marker('events-' + n);
+    fs.writeFileSync(file + '.tmp', events.map(e => JSON.stringify(e) + '\n').join(''));
+    fs.renameSync(file + '.tmp', file);
+  }
+  await eventually(async () => {
+    const [left, right] = await Promise.all([inbox(a.id, 'shared'), inbox(b.id, 'shared')]);
+    assert.ok([...left, ...right].some(row => row.needsAttention));
+    assert.ok((await status()).some(row => row.recent.some(r => r.reason === 'ambiguous-enterprise')));
+  });
+  for (const [i, row] of [a, b].entries()) {
+    assert.deepEqual((await inbox(row.id, 'cid' + (i + 1))).map(m => m.id), ['same-id']);
+    assert.deepEqual(await inbox(row.id, 'cid' + (2 - i)), []);
+  }
+
+  await request(agent + '/channel-stop', { binding: a.id });
+  await states(false, true);
+  assert.equal(pid(2), secondPid);
+  await restart();
+  await eventually(() => states(false, true));
+  const sameCompany = await request('/messaging/config', { ...second, profile: 'corp2:another' });
+  const conflict = await request('/messaging/start', { id: sameCompany.id }, 409);
+  assert.equal(conflict.code, 'CHANNEL_OCCUPIED');
+  assert.equal(conflict.confirmationRequired, false);
+  assert.deepEqual((await status()).filter(row => row.listening).map(row => row.id), [b.id]);
+  assert.equal(fs.existsSync(marker('unexpected-write')), false);
+});
+
 for (const variable of ['npm_config_prefix', 'NPM_CONFIG_PREFIX']) {
   test(`DWS profiles discover ${variable} without an inherited bin PATH`, async () => {
     const prefix = path.join(cliDir, variable);

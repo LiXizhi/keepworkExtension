@@ -723,15 +723,24 @@ impl MessagingService {
     ) -> Result<Option<Value>, MessageError> {
         let shared = {
             let inner = self.lock();
-            inner
+            let mut matches = inner
                 .runs
                 .values()
-                .find(|run| {
+                .filter(|run| {
                     run.binding.channel == channel
                         && run.binding.root == root
-                        && run.binding.agent_id.is_some()
+                        // A saved but not yet linked enterprise is also a
+                        // candidate. Bind the sole choice or require selection.
+                        && (channel == "dingtalk" || run.binding.agent_id.is_some())
                 })
-                .map(|run| run.binding.id.clone())
+                .map(|run| run.binding.id.clone());
+            let first = matches.next();
+            if channel == "dingtalk" && matches.next().is_some() {
+                return Err(MessageError::bad(
+                    "Multiple DingTalk bindings; select the account in settings",
+                ));
+            }
+            first
         };
         let Some(shared) = shared else {
             return Ok(None);
@@ -930,6 +939,85 @@ impl MessagingService {
         self.view(&binding_id)
     }
 
+    /// Additional enterprises are authorized independently of connect_agent:
+    /// connecting would reuse a running listener or start the default identity.
+    pub(crate) async fn authorize_dingtalk(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        input: &Value,
+    ) -> Result<Value, MessageError> {
+        let _gate = self
+            .login_gate
+            .try_lock()
+            .map_err(|_| MessageError::bad("已有钉钉授权正在进行，请完成后刷新账号列表"))?;
+        let target = match input.get("profile") {
+            None => None,
+            Some(Value::String(id)) if regex_is_match(r"^[^\s,:]+:[^\s,:]+$", id) => {
+                Some(id.as_str())
+            }
+            _ => return Err(MessageError::bad("请选择有效的钉钉账号")),
+        };
+        let current_root = || {
+            let raw = self
+                .personas
+                .agent_root(owner, agent_id)
+                .unwrap_or_default();
+            valid_root(&raw)
+        };
+        let root = current_root()?;
+        let verify = || {
+            if current_root()? != root {
+                return Err(MessageError::bad("第二大脑已切换，请重新打开钉钉设置"));
+            }
+            let mut inner = self.lock();
+            if inner.closed {
+                return Err(MessageError::bad("Service closed"));
+            }
+            if let Some(profile) = target {
+                let linked = inner.runs.values().any(|run| {
+                    let b = &run.binding;
+                    b.root == root
+                        && b.channel == "dingtalk"
+                        && b.profile == profile
+                        && ((b.agent_owner.as_deref() == Some(owner)
+                            && b.agent_id.as_deref() == Some(agent_id))
+                            || Self::peer_present(b, owner, agent_id))
+                });
+                if !linked {
+                    return Err(MessageError::bad("钉钉账号不属于此分身"));
+                }
+            }
+            self.claim_channel(&mut inner, "dingtalk", &root)?;
+            Ok(())
+        };
+        verify()?;
+        let before = dingtalk_profiles(&root).await?;
+        verify()?;
+        login_dws(&root, target).await?;
+        let mut after = dingtalk_profiles(&root).await?;
+        verify()?;
+        let old_ids: HashSet<_> = before["profiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        let profiles = after["profiles"]
+            .as_array()
+            .ok_or_else(|| MessageError::bad("无法确认钉钉授权结果，请刷新账号列表"))?;
+        if target.is_some_and(|id| !profiles.iter().any(|row| row["id"] == id)) {
+            return Err(MessageError::bad("授权结果与所选钉钉账号不一致"));
+        }
+        let added: Vec<_> = profiles
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .filter(|id| !old_ids.contains(id))
+            .collect();
+        after["added"] = json!(added);
+        Ok(after)
+    }
+
     pub async fn login_agent(
         self: &Arc<Self>,
         owner: &str,
@@ -1045,12 +1133,15 @@ impl MessagingService {
                 }
                 None => return Err(MessageError::bad("Messaging configuration not found")),
             };
+            let target = &inner.runs[id].binding;
             if let Some(other) = inner
                 .runs
                 .values()
                 .find(|other| {
                     other.binding.id != *id
                         && other.binding.channel == channel
+                        && (other.binding.root != root
+                            || other.binding.listener_slot() == target.listener_slot())
                         && (other.binding.enabled || other.starting)
                 })
                 .map(|other| other.binding.root.clone())
@@ -1062,9 +1153,7 @@ impl MessagingService {
                 self.persist_bindings(&inner);
                 return Err(MessageError::occupied(conflict));
             }
-            if responder.is_some() {
-                self.claim_channel(&mut inner, &channel, &root)?;
-            }
+            self.claim_channel(&mut inner, &channel, &root)?;
             let binding = &inner.runs[id].binding;
             let current = binding.rules_dir.as_deref().unwrap_or(RULE_DIR);
             let directory = Self::binding_rules_dir(&inner, &root, id, current.to_string(), None);
@@ -1088,10 +1177,13 @@ impl MessagingService {
             } else {
                 unreachable!()
             };
+            let slot = inner.runs[id].binding.listener_slot();
             let mut completions: Vec<_> = inner
                 .runs
                 .values()
-                .filter(|run| run.binding.channel == channel)
+                // Only a replacement must wait for old children. A live
+                // listener for a different company should never exit here.
+                .filter(|run| run.binding.listener_slot() == slot)
                 .filter_map(|run| run.listener_done.clone())
                 .collect();
             completions.extend(previous);

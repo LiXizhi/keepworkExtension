@@ -347,11 +347,20 @@ pub(crate) fn agent_brain_instructions(root: &str, persona_prompt: &str) -> Resu
     Ok(result)
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MessageConfig {
     pub keywords: Vec<String>,
     pub groups: Vec<String>,
     pub knowledge: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+}
+
+impl MessageConfig {
+    pub(super) fn dingtalk_model(&self) -> Option<&str> {
+        let model = self.model.trim();
+        (!model.is_empty()).then_some(model)
+    }
 }
 
 pub(crate) fn config_value(value: &Value) -> Result<MessageConfig, MessageError> {
@@ -382,6 +391,7 @@ pub(crate) fn config_value(value: &Value) -> Result<MessageConfig, MessageError>
         keywords,
         groups,
         knowledge,
+        model: value["model"].as_str().unwrap_or_default().into(),
     })
 }
 
@@ -390,7 +400,7 @@ pub(crate) fn default_config() -> Value {
 }
 
 /// Node `configValue` keeps the whole input object (version / executor / model
-/// survive) and only replaces the three validated arrays. The 3-field
+/// survive) and only replaces the three validated arrays. The
 /// `MessageConfig` projection is for the reply engine; persisted config.json
 /// and the `/messaging/config` defaults must keep the full shape.
 pub(crate) fn normalize_config(value: &Value) -> Result<Value, MessageError> {

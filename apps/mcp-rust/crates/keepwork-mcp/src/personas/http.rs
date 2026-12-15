@@ -150,6 +150,10 @@ async fn post_action_inner(
         "respond" => Err(PersonaError::bad("没有待处理请求")),
         "schedules" => store.schedule(owner, id, input),
         "remove" => store.remove(owner, id),
+        "dingtalk-authorize" => messaging
+            .authorize_dingtalk(owner, id, input)
+            .await
+            .map_err(|error| error.into_persona_error()),
         "dingtalk-start" => messaging
             .start_dingtalk_for_persona(owner, id, input)
             .await

@@ -115,6 +115,7 @@ fn history_page(
     value: &Value,
     self_id: &str,
     user_id: &str,
+    corp: &str,
 ) -> Result<(Vec<Value>, String), MessageError> {
     let incomplete = || MessageError::bad("钉钉历史消息读取不完整，保留补收位置");
     let result = &value["result"];
@@ -132,8 +133,14 @@ fn history_page(
         .ok_or_else(incomplete)?;
     let mut messages = Vec::new();
     for chat in chats {
+        if !super::dingtalk::belongs_to_organization(chat, corp) {
+            continue;
+        }
         let direct = chat["singleChat"].as_bool().ok_or_else(incomplete)?;
         for row in chat["messages"].as_array().ok_or_else(incomplete)? {
+            if !super::dingtalk::belongs_to_organization(row, corp) {
+                continue;
+            }
             let id = row["openMessageId"]
                 .as_str()
                 .filter(|id| !id.is_empty())
@@ -194,37 +201,72 @@ pub(super) async fn history_self(
         return Ok(id.to_string());
     }
     let user = profile.split(':').nth(1).unwrap_or("");
-    let value = dingtalk_call_checked(
-        root,
-        &[
-            "chat".into(),
-            "+search-msg".into(),
-            "--senders".into(),
-            user.into(),
-            "--limit".into(),
-            "1".into(),
-            "--no-reactions".into(),
-            "--profile".into(),
-            profile.into(),
-            "--format".into(),
-            "json".into(),
-        ],
-    )
-    .await?;
-    let sender = value["resolvedFilters"]["senders"]
+    let args = [
+        "chat".into(),
+        "+search-msg".into(),
+        "--senders".into(),
+        user.into(),
+        "--limit".into(),
+        "1".into(),
+        "--no-reactions".into(),
+        "--profile".into(),
+        profile.into(),
+        "--format".into(),
+        "json".into(),
+    ];
+    // Retry one incomplete read during startup, never an error or a different identity.
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        }
+        let value = dingtalk_call_checked(root, &args).await?;
+        if let Some(open_id) = resolved_self_id(&value, profile, user)? {
+            return Ok(open_id.to_string());
+        }
+    }
+    Err(MessageError::bad("无法核实本人钉钉身份，暂不补收"))
+}
+
+fn resolved_self_id<'a>(
+    value: &'a Value,
+    profile: &str,
+    user: &str,
+) -> Result<Option<&'a str>, MessageError> {
+    let Some(rows) = value["resolvedFilters"]["senders"]
         .as_array()
-        .filter(|rows| rows.len() == 1)
-        .map(|rows| &rows[0]);
-    sender
-        .filter(|row| {
-            row["status"] == "resolved"
-                && row["profile"] == profile
-                && row["selected"]["userId"] == user
-        })
-        .and_then(|row| row["selected"]["openDingTalkId"].as_str())
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| MessageError::bad("无法核实本人钉钉身份，暂不补收"))
+        .filter(|r| !r.is_empty())
+    else {
+        return Ok(None);
+    };
+    let row = &rows[0];
+    if rows.len() != 1
+        || (!row["profile"].is_null() && row["profile"] != profile)
+        || (!row["selected"]["userId"].is_null() && row["selected"]["userId"] != user)
+    {
+        return Err(MessageError::bad(
+            "无法核实本人钉钉身份，返回的身份与所选企业账号不一致",
+        ));
+    }
+    if row["status"] != "resolved" || row["profile"] != profile || row["selected"]["userId"] != user
+    {
+        return Ok(None);
+    }
+    Ok(row["selected"]["openDingTalkId"]
+        .as_str()
+        .filter(|id| !id.is_empty()))
+}
+
+#[test]
+fn enterprise_self_resolution_distinguishes_incomplete_and_wrong_identity() {
+    let check = |value: &Value| {
+        resolved_self_id(value, "corp:user", "user").map(|id| id.map(str::to_owned))
+    };
+    assert_eq!(check(&json!({})).unwrap(), None);
+    let mut value = json!({"resolvedFilters":{"senders":[{"profile":"corp:user","status":"resolved",
+        "selected":{"userId":"user","openDingTalkId":"verified"}}]}});
+    assert_eq!(check(&value).unwrap().as_deref(), Some("verified"));
+    value["resolvedFilters"]["senders"][0]["profile"] = json!("other:user");
+    assert!(check(&value).is_err());
 }
 
 fn still_current(inner: &Inner, binding: &Binding, generation: u64) -> bool {
@@ -339,6 +381,7 @@ impl MessagingService {
             &value,
             &self_id,
             binding.profile.split(':').nth(1).unwrap_or(""),
+            binding.listener_slot().1,
         )?;
         if !next.is_empty() && (next == window.cursor || window.visited.contains(&next)) {
             return Err(MessageError::bad("钉钉历史消息分页没有前进"));

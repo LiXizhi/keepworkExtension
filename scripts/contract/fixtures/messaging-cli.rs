@@ -1,5 +1,75 @@
 //! Native fake DWS/Lark CLI for the wire tests, including Windows CreateProcess.
-use std::{env, ffi::OsStr, io::Write, path::Path, thread, time::Duration};
+use std::{env, ffi::OsStr, fs, io::Write, path::Path, thread, time::Duration};
+
+// Opt-in only. Login remembers a second enterprise without switching the CLI
+// default. Per-consumer files let the test deliver events to the real child
+// process that the daemon chose for a particular --profile.
+fn multi_enterprise(args: &[String], command: &str, subcommand: &str) {
+    let profile = args
+        .windows(2)
+        .find(|args| args[0] == "--profile")
+        .map(|args| args[1].as_str());
+    if (command, subcommand) == ("auth", "login") {
+        fs::write(".dws-last-login", profile.unwrap_or("new")).unwrap();
+        if Path::new(".dws-cancel").exists() {
+            eprintln!("private-fixture-detail");
+            std::process::exit(1);
+        }
+        if profile.is_none() {
+            fs::write(".dws-second", "authorized").unwrap();
+        }
+        println!("private-fixture-detail");
+        return;
+    }
+    let has_second = Path::new(".dws-second").exists();
+    if (command, subcommand) == ("profile", "list") {
+        let second = if has_second {
+            r#",{"corpId":"corp2","userId":"user2","corpName":"Beta","userName":"Tester","isCurrent":false}"#
+        } else {
+            ""
+        };
+        println!(r#"{{"currentProfile":"corp1:user1","profiles":[{{"corpId":"corp1","userId":"user1","corpName":"Acme","userName":"Tester","isCurrent":true}}{second}]}}"#);
+        return;
+    }
+    let n = match profile {
+        Some("corp1:user1") => 1,
+        Some("corp2:user2") if has_second => 2,
+        _ => panic!("missing or unknown --profile"),
+    };
+    match (command, subcommand) {
+        ("event", "status") => {
+            println!(r#"{{"identity":{{"corpId":"corp{n}","userId":"user{n}","openDingTalkId":"oid-{n}"}},"bus":{{"live":{{"consumers":[]}}}},"subscriptions":[]}}"#);
+        }
+        ("chat", "+chat-search") => {
+            println!(r#"[{{"openConversationId":"cid{n}","name":"Group {n}"}}]"#);
+        }
+        ("event", "consume") => {
+            let primary = args.iter().any(|a| a == "user_im_message_receive_at");
+            if primary {
+                fs::write(format!(".dws-pid-{n}"), std::process::id().to_string()).unwrap();
+            }
+            let input = format!(".dws-events-{n}");
+            eprintln!("[event] ready");
+            let mut out = std::io::stdout().lock();
+            while out.write_all(b"\n").and_then(|_| out.flush()).is_ok() {
+                if primary {
+                    if let Ok(bytes) = fs::read(&input) {
+                        fs::remove_file(&input).unwrap();
+                        if out.write_all(&bytes).and_then(|_| out.flush()).is_err() {
+                            break;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+        ("event", "stop") | ("chat", "+messages-send" | "+messages-reply") => {
+            fs::write(".dws-unexpected-write", subcommand).unwrap();
+            std::process::exit(2);
+        }
+        _ => println!("{{}}"),
+    }
+}
 
 fn main() {
     #[cfg(windows)]
@@ -43,6 +113,9 @@ fn main() {
         return;
     }
 
+    if Path::new(".dws-multi").exists() {
+        return multi_enterprise(&args, command, subcommand);
+    }
     if command == "event" && matches!(subcommand, "status" | "consume") {
         if let Ok(error) = std::fs::read_to_string(format!(".dws-{subcommand}-error")) {
             eprintln!("{error}");

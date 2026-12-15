@@ -41,11 +41,18 @@ export async function handlePersonaHttp(req:http.IncomingMessage,res:http.Server
             send(400,{error:'Unknown WeChat operation'});return;
         }
         if(action==='messaging-options'&&req.method==='GET'){
-            send(200,{version:1,nicknameVersion:1,nicknameRoutingVersion:1,roleWriteVersion:1,channels:messaging.agentBindings(owner,id).map(b=>({binding:b.id,channel:b.channel,account:b.profile,status:b.status,error:b.error,nicknameErrors:b.nicknameErrors,listening:b.listening}))});return;
+            send(200,{version:1,nicknameVersion:1,nicknameRoutingVersion:1,roleWriteVersion:1,
+                dingtalkMultiAccountVersion:1,dingtalkNewAccountDefaults:messaging.defaults(),
+                channels:messaging.agentBindings(owner,id).map(b=>({binding:b.id,channel:b.channel,account:b.profile,status:b.status,error:b.error,nicknameErrors:b.nicknameErrors,listening:b.listening}))});return;
         }
         if(action==='inbox'&&req.method==='GET'){send(200,await messaging.namedInboxView(owner,id,url.searchParams.get('binding')||'',url.searchParams.get('conversation')||'',Number(url.searchParams.get('before')||Infinity)));return;}
         if(req.method!=='POST'){send(405,{error:'Method not allowed',code:'UNSUPPORTED_FEATURE'});return;}
         switch(action){
+            case 'dingtalk-authorize':{
+                const agent = personas.read(owner,id);
+                send(200,await messaging.authorizeDingtalk(owner,id,agent.root,input.profile));
+                return;
+            }
             case 'inbox-refresh':send(200,await messaging.refreshInbox(owner,id,String(input.binding||'')));return;
             case 'messaging-groups':send(200,{groups:await messaging.agentGroups(owner,id,String(input.binding||''),String(input.query||''))});return;
             case 'messages':send(200,personas.submit(owner,id,input));return;
