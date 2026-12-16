@@ -1159,10 +1159,9 @@ pub(super) fn desktop_publish_pet_state(
     let editing = incoming["classroomEditing"] == true;
     let snapshot = state_mgr.pet.update_raw_state(incoming);
     #[cfg(any(target_os = "macos", windows))]
-    super::bumi::conversation_motion::observe(&app, &snapshot);
-    #[cfg(any(target_os = "macos", windows))]
     {
         use crate::remote_voice::teacher_keys as keys;
+        super::bumi::conversation_motion::observe(&app, &snapshot);
         if previous_teacher["context"] != snapshot["context"]
             || previous_teacher["classroomTeaching"] == true && snapshot["classroomTeaching"] != true {
             keys::dismiss();
@@ -1177,9 +1176,8 @@ pub(super) fn desktop_publish_pet_state(
         if requested || (previous_teacher["phoneState"].is_null() && !snapshot["phoneState"].is_null()) {
             keys::activate();
         }
+        sync_reply_keys(&app, &snapshot);
     }
-    #[cfg(any(target_os = "macos", windows))]
-    sync_reply_keys(&app, &snapshot);
     if previous_pet_input != (snapshot["iframePetInput"] == true) {
         super::main_window::sync_main_window_voice_state(&app, &state_mgr);
     }
@@ -1547,15 +1545,13 @@ pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
         crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
         crate::remote_voice::home_windows::set_pet_voice_ok(std::ptr::null_mut());
         ShowWindow(window.hwnd()?.0, SW_HIDE);
-        crate::remote_voice::teacher_keys::robot_visible(false);
     }
     #[cfg(not(windows))]
     window.hide()?;
     #[cfg(target_os = "macos")]
-    {
-        crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
-        crate::remote_voice::teacher_keys::robot_visible(false);
-    }
+    crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
+    #[cfg(any(target_os = "macos", windows))]
+    crate::remote_voice::teacher_keys::robot_visible(false);
     #[cfg(target_os = "macos")]
     watch_pet_ok(window);
     let app = window.app_handle();
