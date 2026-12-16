@@ -31,7 +31,7 @@ pub(super) async fn request(input: Value) -> Result<Value, PersonaError> {
 mod observe;
 
 #[cfg(all(test, windows, not(target_vendor = "win7")))]
-pub(super) use observe::group_notice_from_row;
+pub(super) use observe::group_notice_with_aliases;
 
 #[cfg(windows)]
 mod windows {
@@ -246,12 +246,13 @@ try {
             return Ok(before);
         }
         let window = input["window"].clone();
+        let aliases = input["groupAliases"].clone();
         let confirmed = tokio::task::spawn_blocking(move || {
             candidates
                 .into_iter()
                 .filter(|n| {
                     let probe = json!({"action":"verify-group-preview","window":window,
-                    "recipient":n["conversation"],"previewHash":n["previewHash"]});
+                    "recipient":n["conversation"],"previewHash":n["previewHash"],"groupAliases":aliases});
                     super::observe::snapshot(&probe)
                         .is_ok_and(|snapshot| snapshot["ordinaryGroupNotice"] == true)
                 })

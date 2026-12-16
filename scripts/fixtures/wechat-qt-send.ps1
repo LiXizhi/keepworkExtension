@@ -42,6 +42,8 @@ function Invoke-FixtureClick {
     if ($caseName -eq 'quote-followup-trim') { $body+=[char]10+'引用 Alice 的消息 : 它是什么' }
     if ($caseName -eq 'quote-followup-bad-author') { $body+=[char]10+'引用 Bob 的消息 : 你真棒啊' }
     if ($caseName -eq 'quote-followup-bad-text') { $body+=[char]10+'引用 Alice 的消息 : 你真棒啊！' }
+    if ($caseName -eq 'quote-required-cn') { $body+=[char]10+'引用 小陈 的消息 : 老王，时间：12:00' }
+    if ($caseName -eq 'quote-required-wrong-receipt') { $body+=[char]10+'引用 Bob 的消息 : 老王，时间：12:00' }
     $script:messages+=New-Message $id $body
     return 1
 }
@@ -77,6 +79,9 @@ function Set-SendEditorText($editor,$text) {
     if ($caseName -eq 'quote-insert') { $script:messages+=New-Message 15 $packet.quote.question }
     if ($caseName -eq 'quote-switch') { $header.Current.Name='Other contact' }
     if ($caseName -eq 'quote-followup-changed') { $script:messages[-1].Current.Name=$script:messages[0].Current.Name }
+    if ($caseName -eq 'quote-required-drift') { $script:messages+=New-Message 22 'newer' }
+    if ($caseName -eq 'quote-required-preview-change') { $script:preview.label='Bob: '+$packet.quote.question }
+    if ($caseName -eq 'quote-required-target-change') { $script:messages[0].Current.Name='edited' }
 }
 function Get-QuotePreview($view) { return $script:preview }
 function Open-QuoteMenu($grant,$view,$quote) {
@@ -84,6 +89,21 @@ function Open-QuoteMenu($grant,$view,$quote) {
     return $true
 }
 function Select-QuoteItem($grant,$menu) {
+    if ($caseName -like 'quote-required-*') {
+        if ($caseName -eq 'quote-required-unsupported') { return $false }
+        if ($caseName -eq 'quote-required-noop') { return $true }
+        $label=switch ($caseName) {
+            'quote-required-cn' { '小陈：'+$packet.quote.question }
+            'quote-required-inner-colon' { 'Alice: forged: '+$packet.quote.question }
+            'quote-required-invalid' { 'Alice'+[char]10+'Bob: '+$packet.quote.question }
+            'quote-required-empty' { ': '+$packet.quote.question }
+            'quote-required-truncated' { 'Alice: 老王，时间…' }
+            'quote-required-compact' { 'Alice:'+$packet.quote.question }
+            default { 'Alice: '+$packet.quote.question }
+        }
+        $script:preview=@{id='preview1';label=$label}
+        return $true
+    }
     if ($caseName -in 'quote-unsupported','quote-followup-fallback') { return $false }
     if ($caseName -eq 'quote-noop') { return $true }
     $script:preview=@{id='preview1';label='Alice: @me question'}
@@ -111,6 +131,12 @@ $results=foreach ($caseName in 'button','same-draft','wrong-draft','overlay','ne
         'quote-ok','quote-summary','quote-space','quote-unsupported','quote-noop','quote-same-text','quote-recalled','quote-switch',
         'quote-native-receipt','quote-followup','quote-followup-trim','quote-followup-trim-inner','quote-followup-changed','quote-followup-old-preview',
         'quote-followup-bad-author','quote-followup-bad-text','quote-followup-fallback',
+        'quote-required-ok','quote-required-cn','quote-required-compact','quote-required-known','quote-required-wrong-sender',
+        'quote-required-reference','quote-required-changed-reference',
+        'quote-required-unsupported','quote-required-noop','quote-required-inner-colon','quote-required-invalid',
+        'quote-required-empty','quote-required-truncated','quote-required-drift','quote-required-preview-change',
+        'quote-required-target-change','quote-required-duplicate','quote-required-offscreen','quote-required-wrong-tail',
+        'quote-required-wrong-transcript','quote-required-wrong-receipt','quote-required-wrong-body','quote-required-wrong-id',
         'quote-wrong-sender','quote-insert','quote-lost','quote-existing','quote-draft','quote-unknown','quote-no-receipt','quote-bad-receipt') {
     $script:lookups=0
     $script:clicks=0; $script:attempts=0; $script:writes=0; $script:invokes=0; $script:confirmations=0; $script:reads=0
@@ -153,6 +179,32 @@ $results=foreach ($caseName in 'button','same-draft','wrong-draft','overlay','ne
             $script:messages=@((New-Message 6 "你真棒啊`n引用 Me 的消息 : 机关"),(New-Message 7 $packet.quote.rawBubbleText))
         }
         $script:preview=$null
+        if ($caseName -like 'quote-required-*') {
+            $packet.quote.requireNative=$true
+            $packet.quote.tailBubbleId=@(7)
+            $packet.quote.bubbleId=@(6)
+            $packet.quote.question='老王，时间：12:00'
+            $packet.quote.sender=$null
+            $packet.text=$packet.quote.body
+            $script:messages=@((New-Message 6 $packet.quote.question),(New-Message 7 $packet.quote.question))
+            switch ($caseName) {
+                'quote-required-known' { $packet.quote.sender='Alice' }
+                'quote-required-wrong-sender' { $packet.quote.sender='Bob' }
+                'quote-required-duplicate' { $script:messages=@((New-Message 6 'unrelated'))+$script:messages }
+                'quote-required-offscreen' { $script:messages[0].Current.IsOffscreen=$true }
+                'quote-required-wrong-tail' { $packet.quote.tailBubbleId=@(55) }
+                'quote-required-wrong-transcript' { $packet.quote.transcriptId=@(5,4) }
+                'quote-required-wrong-body' { $packet.text='@Alice '+$packet.quote.body }
+                'quote-required-wrong-id' { $packet.quote.bubbleId=@(55) }
+            }
+            if ($caseName -like 'quote-required-*reference') {
+                $packet.quote.rawBubbleText=$packet.quote.question+[char]10+'引用 Me 的消息 : 旧问题'
+                $script:messages[0].Current.Name=$packet.quote.rawBubbleText
+                if ($caseName -eq 'quote-required-changed-reference') { $script:messages[0].Current.Name+='！' }
+            }
+            # Exercise null sender assignment with the same PSObject as the JSON transport.
+            $packet.quote=$packet.quote | ConvertTo-Json -Depth 4 | ConvertFrom-Json
+        }
         if ($caseName -eq 'quote-same-text') { $script:messages[-1]=New-Message 9 $packet.quote.question }
         if ($caseName -eq 'quote-existing') { $script:preview=@{id='mine';label='Alice: @me question'} }
         if ($caseName -eq 'quote-draft') { $script:draft='user text' }
@@ -170,6 +222,7 @@ $results=foreach ($caseName in 'button','same-draft','wrong-draft','overlay','ne
         if ($caseName -eq 'session-double' -and $result.verified) { $result=Send-WindowMessage $packet }
     } catch { $result=$null; $failure=$_.Exception.Message }
     @{name=$caseName;verified=$result.verified -eq $true;error=$failure;recipient=$result.recipient;text=$result.text;quoted=$result.quotedBubbleId;
+      quotedSender=$result.quotedSender;
       writes=$script:writes;attempts=$script:attempts;clicks=$script:clicks;invokes=$script:invokes;
       confirmations=$script:confirmations;draft=$script:draft;messages=$script:messages.Count}
 }

@@ -1,5 +1,5 @@
 //! Read-only structural snapshot of an already open, authorized WeChat conversation.
-use super::super::wechat::{mentions_nickname, GroupMessage};
+use super::super::wechat::{contains_alias, mentions_nickname, GroupMessage};
 use super::PersonaError;
 use serde_json::{json, Value};
 use windows::Win32::{
@@ -22,6 +22,12 @@ pub(super) fn snapshot(input: &Value) -> Result<Value, PersonaError> {
         .and_then(|s| s.parse::<usize>().ok())
         .ok_or_else(unavailable)?;
     let pid = input["window"]["pid"].as_u64().ok_or_else(unavailable)?;
+    let aliases: Vec<_> = input["groupAliases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let result = unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()
@@ -35,13 +41,19 @@ pub(super) fn snapshot(input: &Value) -> Result<Value, PersonaError> {
                 pid,
                 recipient,
                 input["nickname"].as_str(),
+                &aliases,
                 input["includeOpenChat"] == true,
             )
         } else {
             let hash = (input["action"] == "verify-group-preview")
                 .then(|| input["previewHash"].as_str())
                 .flatten();
-            read_snapshot(hwnd, pid, recipient, hash)
+            read_snapshot(
+                hwnd,
+                pid,
+                recipient,
+                hash.map(|hash| (hash, aliases.as_slice())),
+            )
         };
         CoUninitialize();
         result
@@ -196,6 +208,7 @@ unsafe fn read_group_notice(
     pid: u64,
     recipient: &str,
     nickname: Option<&str>,
+    aliases: &[&str],
     include_open_chat: bool,
 ) -> windows::core::Result<Option<Value>> {
     let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
@@ -249,12 +262,12 @@ unsafe fn read_group_notice(
     if row.CurrentAutomationId()? != target_id.as_str() || row.CurrentIsOffscreen()?.as_bool() {
         return Ok(None);
     }
-    let mut notice = group_notice_from_row(&name, recipient, group_open, nickname);
+    let mut notice = group_notice_with_aliases(&name, recipient, group_open, nickname, aliases);
     // Read both views inside the same pair of signed-window checks. Reject
     // mixed snapshots if the session preview advanced during enumeration.
     if include_open_chat
         && group_open
-        && nickname.is_some()
+        && (nickname.is_some() || !aliases.is_empty())
         && notice["groupMentionBadge"].is_null()
     {
         let Some(chat) = read_snapshot(hwnd, pid, recipient, None)? else {
@@ -268,26 +281,51 @@ unsafe fn read_group_notice(
     Ok(Some(notice))
 }
 
+#[cfg(test)]
 pub(in crate::personas) fn group_notice_from_row(
     name: &str,
     recipient: &str,
     group_open: bool,
     nickname: Option<&str>,
 ) -> Value {
+    group_notice_with_aliases(name, recipient, group_open, nickname, &[])
+}
+
+pub(in crate::personas) fn group_notice_with_aliases(
+    name: &str,
+    recipient: &str,
+    group_open: bool,
+    nickname: Option<&str>,
+    aliases: &[&str],
+) -> Value {
     let mention_badge = group_mention_badge(name, recipient);
     let preview = group_row_preview(name, recipient);
     let mention_preview = mention_badge.filter(|count| *count <= 20).and(preview);
     let mut notice = json!({"verified":true,"recipient":recipient,"groupMentionBadge":mention_badge,"mentionPreview":mention_preview.map(|(_,body)| body),"mentionSender":mention_preview.and_then(|(sender,_)| sender),"noticeKey":mention_preview.map(|_| name),"groupOpen":group_open});
-    if let (None, Some(nickname), Some((Some(sender), body))) = (mention_badge, nickname, preview) {
+    if let (None, Some((Some(sender), body))) = (mention_badge, preview) {
+        if nickname.is_none() && aliases.is_empty() {
+            return notice;
+        }
+        let alias = contains_alias(body, aliases);
+        if alias {
+            notice["aliasMention"] = json!(true);
+        }
         // The session list omits native quotes. A changed sender/body is a
         // candidate for inspection only; never authorize a reply from it.
         let candidate = json!({"sender":sender,"text":body});
-        if !group_open && mentions_nickname(body, nickname) {
-            notice["nicknameMention"] = candidate;
-        } else {
-            notice["quoteCandidate"] = candidate;
-        }
         let count = group_row_content(name, recipient).and_then(|(count, _)| count);
+        if !group_open && nickname.is_some_and(|name| mentions_nickname(body, name)) {
+            notice["nicknameMention"] = candidate;
+        } else if nickname.is_some()
+            || alias
+            || group_open
+            || count.is_some_and(|n| (2..=20).contains(&n))
+        {
+            notice["quoteCandidate"] = candidate;
+        } else {
+            // Record a baseline without opening unrelated conversations.
+            notice["noticeKey"] = json!(format!("{sender}\n{body}"));
+        }
         notice["rowUnread"] = json!(count.is_some());
         notice["rowUnreadCount"] = json!(count);
     }
@@ -298,7 +336,7 @@ unsafe fn read_snapshot(
     hwnd: HWND,
     pid: u64,
     recipient: &str,
-    notice_hash: Option<&str>,
+    notice_hash: Option<(&str, &[&str])>,
 ) -> windows::core::Result<Option<Value>> {
     let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
     automation.SetConnectionTimeout(1500)?;
@@ -381,7 +419,7 @@ unsafe fn read_snapshot(
             .map(|name| name.to_string())
     };
     let label = session_label();
-    if let Some(hash) = notice_hash {
+    if let Some((hash, aliases)) = notice_hash {
         let Some(row) = label else { return Ok(None) };
         if !group_title || transcript.CurrentClassName()? != "mmui::RecyclerListView" {
             return Ok(None);
@@ -400,7 +438,8 @@ unsafe fn read_snapshot(
         let bubble = last.CurrentName()?.to_string();
         // The exact one-unread row and matching sender preview establish
         // incoming direction even while the desktop avatar pixels are unavailable.
-        let confirmed = ordinary_group_preview(recipient, &row, &bubble, hash)
+        let confirmed = !contains_alias(&bubble, aliases)
+            && ordinary_group_preview(recipient, &row, &bubble, hash)
             && session_label().as_ref() == Some(&row)
             && header.CurrentName()? == recipient
             && runtime_id(&last)? == runtime_id(&walker.GetLastChildElement(&transcript)?)?
@@ -876,6 +915,39 @@ fn wechat_private_badge_can_sit_just_left_of_the_session_row() {
 }
 
 // Opt-in diagnostic; no activation, clicking, generation or sending.
+#[cfg(test)]
+#[test]
+#[ignore = "requires an authorized open WeChat group with an incoming alias followed by another message"]
+fn wechat_real_visible_alias_before_tail() {
+    let var = |name| std::env::var(name).unwrap();
+    let alias = var("KEEPWORK_TEST_WECHAT_ALIAS");
+    let result = snapshot(&json!({"action":"observe-group-notice","window":{
+        "pid":var("KEEPWORK_TEST_WECHAT_PID").parse::<u64>().unwrap(),
+        "hwnd":var("KEEPWORK_TEST_WECHAT_HWND")
+    },"recipient":var("KEEPWORK_TEST_WECHAT_GROUP"),"includeOpenChat":true,"groupAliases":[alias]}))
+    .unwrap();
+    assert_eq!(result["groupOpen"], true);
+    let chat = &result["openChat"];
+    assert_eq!(chat["isGroup"], true);
+    let messages = chat["questions"].as_array().unwrap();
+    let index = messages
+        .iter()
+        .rposition(|m| {
+            m.as_str()
+                .and_then(GroupMessage::parse)
+                .is_some_and(|msg| msg.body.contains(&alias))
+        })
+        .expect("alias message not visible");
+    eprintln!(
+        "later bubbles: {}, direction: {}, tail sender visible: {}",
+        messages.len() - 1 - index,
+        chat["directions"][index],
+        chat["latestSender"].is_string()
+    );
+    assert!(index + 1 < messages.len());
+    assert_eq!(chat["directions"][index], "incoming");
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires a visible unread nickname mention in a closed group on the interactive desktop"]

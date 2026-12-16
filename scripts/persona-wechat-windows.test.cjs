@@ -493,7 +493,7 @@ test('Qt send clicks only the verified button once and requires a new matching m
     const {wechatWindowSend} = require('../src/core/wechatWindowSend.ts');
     // Keep the actual recipient, draft, hit-test and receipt checks. Replace the OS lookup and clock.
     const names = ['Test-RecipientTitle','Get-MessageEvidence','Click-SendElement','Send-WindowMessage',
-        'Get-QuoteTarget','Test-QuoteLabel','Start-GroupQuote','Confirm-GroupQuote'];
+        'Get-QuoteTarget','Get-NativeQuoteSender','Test-QuoteLabel','Start-GroupQuote','Confirm-GroupQuote'];
     const selected = names.map(name => {
         const definition = wechatWindowSend.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'));
         assert.ok(definition, name);
@@ -552,8 +552,26 @@ test('Qt send clicks only the verified button once and requires a new matching m
         assert.equal(row.verified, true, name + ' ' + row.error);
         assert.equal(row.text, native ? '[avatar] answer' : '@Alice [avatar] answer');
         assert.deepEqual(row.quoted, native ? [7] : null);
+        assert.equal(row.quotedSender, null);
         assert.equal(row.clicks, 1);
     }
+    for (const suffix of ['ok','cn','compact','known','reference']) {
+        const row = cases['quote-required-' + suffix];
+        assert.equal(row.verified, true, suffix + ' ' + row.error);
+        assert.deepEqual(row.quoted, [6]);
+        assert.equal(row.quotedSender, suffix === 'cn' ? '小陈' : 'Alice');
+        assert.equal(row.text, '[avatar] answer');
+        assert.equal(row.clicks, 1);
+    }
+    for (const suffix of ['wrong-sender','unsupported','noop','inner-colon','invalid','empty','truncated',
+        'drift','preview-change','target-change','duplicate','offscreen','wrong-tail','wrong-transcript','wrong-body','wrong-id','changed-reference']) {
+        const row = cases['quote-required-' + suffix];
+        assert.match(row.error, /^send-(review|invalid)$/, suffix);
+        assert.equal(row.attempts, 0, suffix);
+        if (!['drift','preview-change','target-change'].includes(suffix)) assert.equal(row.writes, 0, suffix);
+    }
+    assert.equal(cases['quote-required-wrong-receipt'].error, 'send-unverified');
+    assert.equal(cases['quote-required-wrong-receipt'].attempts, 1);
     for (const name of ['quote-same-text','quote-recalled','quote-switch','quote-wrong-sender',
         'quote-insert','quote-lost','quote-existing','quote-draft','quote-followup-changed','quote-followup-trim-inner','quote-followup-old-preview']) {
         assert.equal(cases[name].clicks, 0, name);

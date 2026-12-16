@@ -2,6 +2,10 @@ use super::*;
 use std::sync::Arc;
 use tokio::sync::oneshot::{Receiver, Sender};
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_group_alias_tests.rs"]
+mod group_aliases;
+
 struct Gate {
     action: &'static str,
     started: Sender<()>,
@@ -254,7 +258,16 @@ impl Mock {
             "observe-group-notice" => {
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 if let Some(row) = self.group_notice.as_ref().and_then(Value::as_str) {
-                    return wechat_native::group_notice_from_row(row, packet["recipient"].as_str().unwrap(), false, packet["nickname"].as_str());
+                    let aliases: Vec<_> = packet["groupAliases"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    return wechat_native::group_notice_with_aliases(
+                        row, packet["recipient"].as_str().unwrap(), false,
+                        packet["nickname"].as_str(), &aliases,
+                    );
                 }
                 let mut notice = self.group_notice.clone().unwrap_or_else(|| json!({"verified":true,"recipient":packet["recipient"]}));
                 if packet["includeOpenChat"] == true && notice["groupOpen"] == true {

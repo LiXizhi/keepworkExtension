@@ -91,7 +91,16 @@ function Enter-SendWindow($grant, [bool]$allowListFocus=$false) {
         try {
             $root=[Windows.Automation.AutomationElement]::FromHandle($handle)
             if ($root.Current.ProcessId -eq $grant.pid) {
-                $list=Find-SessionList $root
+                # Restoring a covered group must not activate a different session.
+                # Focus the verified transcript itself, never the editor.
+                if ($request.background -eq $true -and $request.recipient -and
+                    ($request.ifCurrent -ceq $request.recipient -or $request.quote)) {
+                    if (!(Test-RecipientTitle $root $grant.pid $request.recipient)) { throw 'chat-changed' }
+                    $list=Find-SendElement $root ([Windows.Automation.AutomationElement]::AutomationIdProperty) 'chat_message_list' $grant.pid
+                    if (!$list -or $list.Current.ControlType -ne [Windows.Automation.ControlType]::List) { throw 'chat-changed' }
+                } else {
+                    $list=Find-SessionList $root
+                }
                 if ($list -and $list.Current.ProcessId -eq $grant.pid) { $list.SetFocus() }
             }
         } catch {
@@ -368,16 +377,34 @@ function Get-QuoteTarget($view,$quote) {
     if (($view.list.GetRuntimeId() -join '.') -cne ($quote.transcriptId -join '.')) { throw 'send-review' }
     $rows=$view.list.FindAll('Children',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)))
     if (!$rows.Count) { throw 'send-review' }
-    $last=$rows[$rows.Count-1]
-    $c=$last.Current
+    $target=$rows[$rows.Count-1]
+    if ($quote.requireNative -is [bool] -and $quote.requireNative) {
+        # Match the Rust observer's visible bubbles, ignoring day separators.
+        # Earlier questions may have identical text. Only the observed ID can win.
+        $target=$null; $tail=$null
+        $wanted=$quote.bubbleId -join '.'
+        foreach ($row in $rows) {
+            $info=$row.Current
+            if ($info.ProcessId -ne $view.processId -or $info.IsOffscreen -or
+                $info.AutomationId -cnotmatch '(?:^|\.)chat_bubble_item_view$') { continue }
+            $tail=$row.GetRuntimeId() -join '.'
+            if (!$tail) { throw 'send-review' }
+            if ($tail -ceq $wanted) {
+                if ($target) { throw 'send-review' }
+                $target=$row
+            }
+        }
+        if (!$target -or $tail -cne ($quote.tailBubbleId -join '.')) { throw 'send-review' }
+    }
+    $c=$target.Current
     # A reply can itself quote an older message. Verify the entire incoming UIA
     # name, even though the composer previews only the newly written question.
     $bubble=if ($null -ne $quote.rawBubbleText) { $quote.rawBubbleText } else { $quote.question }
     if ($c.ProcessId -ne $view.processId -or $c.IsOffscreen -or $c.ClassName -cne 'mmui::ChatTextItemView' -or
         $c.AutomationId -cnotmatch '(?:^|\.)chat_bubble_item_view$' -or
-        ($last.GetRuntimeId() -join '.') -cne ($quote.bubbleId -join '.') -or
+        ($target.GetRuntimeId() -join '.') -cne ($quote.bubbleId -join '.') -or
         !$bubble -or ![string]::Equals($c.Name,$bubble,[StringComparison]::Ordinal)) { throw 'send-review' }
-    return $last
+    return $target
 }
 
 function Open-QuoteMenu($grant,$view,$quote) {
@@ -426,6 +453,19 @@ function Get-QuotePreview($view) {
     return @{id=($bars[0].GetRuntimeId() -join '.');label=$label.Current.Name}
 }
 
+function Get-NativeQuoteSender([string]$label,[string]$question) {
+    # Split once. An inner colon belongs to the question, never to the sender.
+    $separator=$label.IndexOfAny([char[]]':：')
+    if ($separator -lt 1 -or $separator -gt 100) { throw 'send-review' }
+    $sender=$label.Substring(0,$separator)
+    if ($sender.Trim().Length -ne $sender.Length -or $sender -match '[\p{Cc}\p{Zl}\p{Zp}]' -or
+        $sender.StartsWith('[') -or $sender.StartsWith('@') -or $sender.StartsWith('＠')) { throw 'send-review' }
+    $body=$label.Substring($separator+1).Replace([char]0x2005,[char]32).Trim([char]32)
+    $expected=$question.Replace([char]0x2005,[char]32).Trim([char]32)
+    if (!$expected.Length -or ![string]::Equals($body,$expected,[StringComparison]::Ordinal)) { throw 'send-review' }
+    return $sender
+}
+
 function Test-QuoteLabel([string]$label,$quote,[switch]$Receipt) {
     # Compare the entire preview, never just a substring of a repeated question.
     # The mention separator is U+2005 in chat but may be a space in a summary.
@@ -434,6 +474,7 @@ function Test-QuoteLabel([string]$label,$quote,[switch]$Receipt) {
     # Qt can trim spaces in the preview/receipt, even when the original UIA
     # bubble has a leading space. Never trim the sender or the raw target.
     $prefixes=@(($quote.sender+': '),($quote.sender+'：'))
+    if ($quote.requireNative -is [bool] -and $quote.requireNative) { $prefixes+=($quote.sender+':') }
     if ($Receipt) { $prefixes+=('引用 '+$quote.sender+' 的消息 : ') }
     $question=$question.Trim([char]32)
     if (!$question.Length) { return $false }
@@ -477,9 +518,16 @@ function Select-QuoteItem($grant,$menu) {
 
 function Start-GroupQuote($packet,$view) {
     $grant=$packet.window; $quote=$packet.quote
+    $native=$quote.requireNative -is [bool] -and $quote.requireNative
     if ($packet.stayInChat -ne $true -or $packet.background -ne $true -or $grant.chatReadVersion -ne 1 -or
         $grant.sendMode -cne 'session' -or !$quote.transcriptId.Count -or !$quote.bubbleId.Count -or
-        !$quote.sender -or !$quote.question -or !$quote.body -or
+        !$quote.question -or !$quote.body -or
+        ($null -ne $quote.requireNative -and $quote.requireNative -isnot [bool])) { throw 'send-invalid' }
+    if ($native) {
+        if (!$quote.tailBubbleId.Count -or $quote.body -isnot [string] -or $quote.question -isnot [string] -or
+            ($null -ne $quote.sender -and ($quote.sender -isnot [string] -or !$quote.sender.Length)) -or
+            ![string]::Equals($packet.text,$quote.body,[StringComparison]::Ordinal)) { throw 'send-invalid' }
+    } elseif (!$quote.sender -or
         ![string]::Equals($packet.text,('@'+$quote.sender+' '+$quote.body),[StringComparison]::Ordinal)) { throw 'send-invalid' }
     if ((Get-SendEditorText $view.editor).Length -or (Get-QuotePreview $view)) { throw 'send-draft' }
     $original=$view.editor.Current.BoundingRectangle
@@ -501,9 +549,15 @@ function Start-GroupQuote($packet,$view) {
         [WxWindow]::GetForegroundWindow() -ne (Resolve-Grant $grant) -or
         (Get-SendEditorText $fresh.editor).Length) { throw 'send-draft' }
     if ($preview) {
-        if (!$selected -or !$preview.id -or !(Test-QuoteLabel $preview.label $quote)) { throw 'send-review' }
+        if (!$selected -or !$preview.id) { throw 'send-review' }
+        if ($native -and $null -eq $quote.sender) {
+            $quote.sender=Get-NativeQuoteSender $preview.label $quote.question
+        }
+        if (!(Test-QuoteLabel $preview.label $quote)) { throw 'send-review' }
+        if ($native) { Confirm-GroupQuote $fresh $quote $preview.id }
         return $preview.id
     }
+    if ($native) { throw 'send-review' }
     # Only an unchanged empty composer permits the original text mention.
     if (!$original.Equals($fresh.editor.Current.BoundingRectangle) -or (Get-QuotePreview $fresh)) { throw 'send-review' }
 }
@@ -513,7 +567,7 @@ function Confirm-GroupQuote($view,$quote,$previewId) {
     $current=Get-QuotePreview $view
     if ($previewId) {
         if ($current.id -cne $previewId -or !(Test-QuoteLabel $current.label $quote)) { throw 'send-review' }
-    } elseif ($current) { throw 'send-review' }
+    } elseif ($current -or $quote.requireNative) { throw 'send-review' }
 }
 
 function Get-MessageEvidence($view,[string]$message,$quote=$null) {
@@ -623,6 +677,7 @@ function Send-WindowMessage($packet) {
                 if ($quoted) {
                     if (Get-QuotePreview $after) { continue }
                     $receipt.quotedBubbleId=$quoted.bubbleId
+                    if ($quoted.requireNative) { $receipt.quotedSender=$quoted.sender }
                 }
                 return $receipt
             }
