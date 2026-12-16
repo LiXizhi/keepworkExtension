@@ -231,7 +231,6 @@ async fn mixed_press_inserts_literal_text_in_the_bound_main_composer() {
     let revision = service.main_window_voice_state().revision;
     let edits = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = edits.clone();
-    service.inner.lock().unwrap().snapshot.config.auto_send_after_hold = true;
     service.set_composer_delivery(move |_, bound, text, auto_send| {
         assert_eq!(bound, Some(revision));
         recorded.lock().unwrap().push((text.to_owned(), auto_send));
@@ -240,8 +239,15 @@ async fn mixed_press_inserts_literal_text_in_the_bound_main_composer() {
         Ok(Some(ack))
     });
     let target = VoiceTarget::ChatAndBumi(Some(Arc::new(|_| panic!("dictation reached robot"))));
-    for (ready, text) in [(true, "今天深圳的天气多少度？"), (true, "清除提示词"), (false, "输入框已切换")]
-    {
+    let question = "今天深圳的天气多少度？";
+    for (auto_send, ready, text) in [
+        (false, true, question),
+        (true, true, question),
+        (true, true, "清除提示词"),
+        (true, true, "发送提示词"),
+        (true, false, "输入框已切换"),
+    ] {
+        service.inner.lock().unwrap().snapshot.config.auto_send_after_hold = auto_send;
         let (send, ack) = tokio::sync::oneshot::channel();
         send.send(ready).unwrap();
         let owner = RecordingFeedback {
@@ -260,7 +266,15 @@ async fn mixed_press_inserts_literal_text_in_the_bound_main_composer() {
         );
         assert!(job.finish_mixed(&service, 1, &Ok(text.into())).await);
     }
-    assert_eq!(*edits.lock().unwrap(), [("今天深圳的天气多少度？".into(), cfg!(windows)), ("清除提示词".into(), false)]);
+    assert_eq!(
+        *edits.lock().unwrap(),
+        [
+            (question.into(), false),
+            (question.into(), true),
+            ("清除提示词".into(), false),
+            ("发送提示词".into(), false),
+        ]
+    );
 }
 
 #[tokio::test]
