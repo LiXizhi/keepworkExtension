@@ -1194,159 +1194,157 @@ impl PersonaWechat {
                 }
             }
         }
-        if notice["groupOpen"] == true && notice["groupMentionBadge"].is_null() {
-            if inspect_group {
-                let observed = notice["openChat"].take();
-                if observed["verified"] != true || observed["recipient"] != recipient {
-                    return Ok(false);
-                }
-                let mut snapshot: ReplySnapshot = serde_json::from_value(observed)
-                    .map_err(|_| PersonaError::bad("无法核对已打开的群聊"))?;
-                if !snapshot.is_group || !snapshot.is_consistent() {
-                    return Ok(false);
-                }
-                let mut baseline = GroupNoticeBaseline::from_notice(&notice);
-                let tail = snapshot
-                    .questions
-                    .last()
-                    .and_then(Option::as_deref)
-                    .and_then(GroupMessage::parse);
-                let tail_addressed = tail.as_ref().is_some_and(|m| {
-                    m.addressed_to(nickname.as_deref(), 0) || m.matches_alias(&aliases)
-                });
-                let needs_sender = tail.as_ref().is_some_and(|m| {
-                    (m.quote.is_some() && m.addressed_to(nickname.as_deref(), 0))
-                        || m.matches_alias(&aliases)
-                });
-                let (fresh, pending, may_focus, earlier) = {
-                    let state = self.lock();
-                    let Some(binding) = state.binding.as_ref().filter(|b| b.belongs_to(owner, id))
-                    else {
-                        return Ok(false);
-                    };
-                    let previous = binding.auto_reply_snapshots.get(recipient);
-                    let old = binding.group_notice_baselines.get(recipient);
-                    let pending = old.and_then(|b| b.pending.clone());
-                    // A rebuilt list may expose the bubble even before the
-                    // session row catches up. Do not consume the new ID yet.
-                    if needs_sender
-                        && !snapshot.latest_seen_in(previous)
-                        && snapshot.latest_sender.is_none()
-                        && !pending.as_ref().is_some_and(|row| row.matches(&snapshot))
-                    {
-                        return Ok(false);
-                    }
-                    let fresh = if let Some(row) = &pending {
-                        row.matches_text(&snapshot) && !snapshot.latest_seen_in(previous)
-                    } else {
-                        snapshot.fresh_group_tail(previous, old, &baseline)
-                            || (previous.is_none()
-                                && snapshot.latest_group_message().is_some_and(|m| {
-                                    m.quote.is_none() && m.addressed_to(nickname.as_deref(), 0)
-                                }))
-                    };
-                    let earlier = if fresh && !tail_addressed && pending.is_none() {
-                        snapshot.earlier_alias_candidate(previous, &aliases)
-                    } else {
-                        None
-                    };
-                    (
-                        fresh,
-                        pending,
-                        binding.auto_reply.background_send
-                            && window.send_mode.as_deref() == Some("session"),
-                        earlier,
-                    )
-                };
-                // The session row and UIA name can be read while another window
-                // covers the avatars. Only raise the same authorized chat for a
-                // fresh quote or alias, then verify direction on the same ID.
-                let covered = earlier.map_or_else(
-                    || snapshot.directions.last().is_some_and(Option::is_none),
-                    |i| snapshot.directions[i..].iter().any(Option::is_none),
-                );
-                if fresh && covered {
-                    if !may_focus
-                        || (!needs_sender && earlier.is_none())
-                        || snapshot.latest_sender.is_none()
-                        || !baseline
-                            .pending
-                            .as_ref()
-                            .is_some_and(|row| row.matches_text(&snapshot))
-                    {
-                        return Ok(false);
-                    }
-                    {
-                        let mut state = self.lock();
-                        let Some(old) = state
-                            .binding
-                            .as_mut()
-                            .filter(|b| b.belongs_to(owner, id))
-                            .and_then(|b| b.group_notice_baselines.get_mut(recipient))
-                        else {
-                            return Ok(false);
-                        };
-                        if old.focus_attempt.as_ref() == snapshot.bubble_ids.last() {
-                            return Ok(false);
-                        }
-                        old.focus_attempt = snapshot.bubble_ids.last().cloned();
-                    }
-                    let Some(visible) = operation
-                        .recheck_covered_quote(&window, recipient, &snapshot)
-                        .await?
-                    else {
-                        return Ok(false);
-                    };
-                    if let Some(index) = earlier {
-                        if visible.bubble_ids != snapshot.bubble_ids
-                            || visible.questions[index] != snapshot.questions[index]
-                        {
-                            return Ok(false);
-                        }
-                    }
-                    snapshot = visible;
-                }
-                if let Some(expected) = pending.filter(|p| p.matches(&snapshot)) {
-                    snapshot.latest_sender = Some(expected.sender);
-                }
-                snapshot.earlier_alias = earlier.filter(|&i| {
-                    snapshot.directions[i..]
-                        .iter()
-                        .all(|d| d.as_deref() == Some("incoming"))
-                });
-                let question = if let Some(index) = snapshot.earlier_alias {
-                    snapshot.group_message_at(index)
-                } else {
-                    snapshot
-                        .latest_group_message()
-                        .filter(|_| fresh && tail_addressed)
-                }
-                .map(|m| m.body.to_owned());
-                let mut state = self.lock();
-                let Some(binding) = state.binding.as_mut().filter(|b| {
-                    b.belongs_to(owner, id)
-                        && b.auto_reply.enabled
-                        && b.auto_reply.background_drafts
-                        && b.auto_reply.groups.iter().any(|group| group == recipient)
-                        && b.auto_reply.group_nicknames.get(recipient) == nickname.as_ref()
-                        && b.auto_reply.group_aliases == aliases
-                }) else {
-                    return Ok(false);
-                };
-                baseline.pending = None;
-                binding
-                    .group_notice_baselines
-                    .insert(recipient.into(), baseline);
-                binding
-                    .auto_reply_snapshots
-                    .insert(recipient.into(), snapshot);
-                if let Some(question) = question {
-                    binding.group_previews.remove(recipient);
-                    binding.reply_questions.insert(recipient.into(), question);
-                    return Ok(true);
-                }
+        if inspect_group && notice["groupOpen"] == true && notice["groupMentionBadge"].is_null() {
+            let observed = notice["openChat"].take();
+            if observed["verified"] != true || observed["recipient"] != recipient {
                 return Ok(false);
             }
+            let mut snapshot: ReplySnapshot = serde_json::from_value(observed)
+                .map_err(|_| PersonaError::bad("无法核对已打开的群聊"))?;
+            if !snapshot.is_group || !snapshot.is_consistent() {
+                return Ok(false);
+            }
+            let mut baseline = GroupNoticeBaseline::from_notice(&notice);
+            let tail = snapshot
+                .questions
+                .last()
+                .and_then(Option::as_deref)
+                .and_then(GroupMessage::parse);
+            let tail_addressed = tail.as_ref().is_some_and(|m| {
+                m.addressed_to(nickname.as_deref(), 0) || m.matches_alias(&aliases)
+            });
+            let needs_sender = tail.as_ref().is_some_and(|m| {
+                (m.quote.is_some() && m.addressed_to(nickname.as_deref(), 0))
+                    || m.matches_alias(&aliases)
+            });
+            let (fresh, pending, may_focus, earlier) = {
+                let state = self.lock();
+                let Some(binding) = state.binding.as_ref().filter(|b| b.belongs_to(owner, id))
+                else {
+                    return Ok(false);
+                };
+                let previous = binding.auto_reply_snapshots.get(recipient);
+                let old = binding.group_notice_baselines.get(recipient);
+                let pending = old.and_then(|b| b.pending.clone());
+                // A rebuilt list may expose the bubble even before the
+                // session row catches up. Do not consume the new ID yet.
+                if needs_sender
+                    && !snapshot.latest_seen_in(previous)
+                    && snapshot.latest_sender.is_none()
+                    && !pending.as_ref().is_some_and(|row| row.matches(&snapshot))
+                {
+                    return Ok(false);
+                }
+                let fresh = if let Some(row) = &pending {
+                    row.matches_text(&snapshot) && !snapshot.latest_seen_in(previous)
+                } else {
+                    snapshot.fresh_group_tail(previous, old, &baseline)
+                        || (previous.is_none()
+                            && snapshot.latest_group_message().is_some_and(|m| {
+                                m.quote.is_none() && m.addressed_to(nickname.as_deref(), 0)
+                            }))
+                };
+                let earlier = if fresh && !tail_addressed && pending.is_none() {
+                    snapshot.earlier_alias_candidate(previous, &aliases)
+                } else {
+                    None
+                };
+                (
+                    fresh,
+                    pending,
+                    binding.auto_reply.background_send
+                        && window.send_mode.as_deref() == Some("session"),
+                    earlier,
+                )
+            };
+            // The session row and UIA name can be read while another window
+            // covers the avatars. Only raise the same authorized chat for a
+            // fresh quote or alias, then verify direction on the same ID.
+            let covered = earlier.map_or_else(
+                || snapshot.directions.last().is_some_and(Option::is_none),
+                |i| snapshot.directions[i..].iter().any(Option::is_none),
+            );
+            if fresh && covered {
+                if !may_focus
+                    || (!needs_sender && earlier.is_none())
+                    || snapshot.latest_sender.is_none()
+                    || !baseline
+                        .pending
+                        .as_ref()
+                        .is_some_and(|row| row.matches_text(&snapshot))
+                {
+                    return Ok(false);
+                }
+                {
+                    let mut state = self.lock();
+                    let Some(old) = state
+                        .binding
+                        .as_mut()
+                        .filter(|b| b.belongs_to(owner, id))
+                        .and_then(|b| b.group_notice_baselines.get_mut(recipient))
+                    else {
+                        return Ok(false);
+                    };
+                    if old.focus_attempt.as_ref() == snapshot.bubble_ids.last() {
+                        return Ok(false);
+                    }
+                    old.focus_attempt = snapshot.bubble_ids.last().cloned();
+                }
+                let Some(visible) = operation
+                    .recheck_covered_quote(&window, recipient, &snapshot)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if let Some(index) = earlier {
+                    if visible.bubble_ids != snapshot.bubble_ids
+                        || visible.questions[index] != snapshot.questions[index]
+                    {
+                        return Ok(false);
+                    }
+                }
+                snapshot = visible;
+            }
+            if let Some(expected) = pending.filter(|p| p.matches(&snapshot)) {
+                snapshot.latest_sender = Some(expected.sender);
+            }
+            snapshot.earlier_alias = earlier.filter(|&i| {
+                snapshot.directions[i..]
+                    .iter()
+                    .all(|d| d.as_deref() == Some("incoming"))
+            });
+            let question = if let Some(index) = snapshot.earlier_alias {
+                snapshot.group_message_at(index)
+            } else {
+                snapshot
+                    .latest_group_message()
+                    .filter(|_| fresh && tail_addressed)
+            }
+            .map(|m| m.body.to_owned());
+            let mut state = self.lock();
+            let Some(binding) = state.binding.as_mut().filter(|b| {
+                b.belongs_to(owner, id)
+                    && b.auto_reply.enabled
+                    && b.auto_reply.background_drafts
+                    && b.auto_reply.groups.iter().any(|group| group == recipient)
+                    && b.auto_reply.group_nicknames.get(recipient) == nickname.as_ref()
+                    && b.auto_reply.group_aliases == aliases
+            }) else {
+                return Ok(false);
+            };
+            baseline.pending = None;
+            binding
+                .group_notice_baselines
+                .insert(recipient.into(), baseline);
+            binding
+                .auto_reply_snapshots
+                .insert(recipient.into(), snapshot);
+            if let Some(question) = question {
+                binding.group_previews.remove(recipient);
+                binding.reply_questions.insert(recipient.into(), question);
+                return Ok(true);
+            }
+            return Ok(false);
         }
         let unread_count = notice["groupMentionBadge"]
             .as_u64()
