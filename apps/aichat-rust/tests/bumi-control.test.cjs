@@ -66,7 +66,18 @@ test("Bumi IPC is limited to the bundled local robot and virtual classroom windo
   const host = read("src-tauri/src/app/bumi.rs");
   assert.match(host, /fn trusted_page\(label: &str, url: &Url\)/);
   assert.ok(host.includes("trusted_page(window.label(), &url)"));
-  assert.match(host, /NewWindowResponse::Deny/);
+  const remoteVoiceHost = read("src-tauri/src/app/remote_voice_host.rs");
+  for (const panel of [host, remoteVoiceHost]) {
+    assert.match(panel, /\.on_new_window\(\|url, _\| super::platform::hardware_guide_popup\(&url\)\)/);
+  }
+  const platform = read("src-tauri/src/app/platform.rs");
+  const popup = platform.match(/fn hardware_guide_popup\([\s\S]+?\r?\n\}/)?.[0];
+  assert.ok(popup, "the shared hardware guide popup handler exists");
+  assert.match(platform, /const HARDWARE_GUIDE: &str = "https:\/\/cdn\.keepwork\.com\/keepwork\/cdn\/aichat-hardware\/index\.html";/);
+  assert.match(popup, /if url\.as_str\(\) == HARDWARE_GUIDE \{\s+if let Err\(error\) = open_in_system_browser\(HARDWARE_GUIDE\)/);
+  assert.equal(popup.match(/open_in_system_browser\(/g)?.length, 1);
+  assert.match(popup, /\n    tauri::webview::NewWindowResponse::Deny\s*\}$/);
+  assert.doesNotMatch(popup, /NewWindowResponse::(?:Allow|Create)/);
   const classroomHost = read("src-tauri/src/app/bumi/simulator.rs");
   assert.match(classroomHost, /fn trusted_page\(label: &str, url: &Url\)/);
   assert.match(classroomHost, /NewWindowResponse::Deny/);
