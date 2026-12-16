@@ -1,0 +1,419 @@
+<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AIChat 硬件控制手册</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1420px;background:#f3f6f7;color:#1a3142;font:16px/1.8 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;display:grid;grid-template-columns:286px minmax(0,1fr)}nav{position:sticky;top:0;height:100vh;overflow:auto;padding:25px 18px}nav a{display:flex;line-height:1.55;padding:8px 6px;color:#244456;text-decoration:none;font-size:14px;border-radius:6px}nav a:hover,nav a.on{background:#d5eee9;color:#005848}b{font:600 13px/1.7 monospace;color:#0c766a;margin-right:11px}input,button{font:inherit;border:1px solid #bccdd2;border-radius:8px;background:white;padding:6px 12px;color:#124451}input{width:100%;margin:12px 0 4px}button{cursor:pointer;font-size:14px}main{min-width:0;padding:24px}header,section{padding:clamp(18px,3vw,44px);border-radius:16px;background:white;margin-bottom:20px;overflow-wrap:anywhere}header{background:#103544;color:white}header div{color:#8ce5cf;letter-spacing:2px;font-size:13px}h1{font-size:clamp(28px,3.5vw,46px);margin:12px 0}h2{display:flex;align-items:baseline;gap:14px;line-height:1.4;margin:0 0 24px;font-size:25px}small{color:#087667;font:600 20px monospace}h3,strong{color:#096859}h3{margin:26px 0 10px}aside{background:#fff5de;border-left:4px solid #c97e1d;padding:14px 18px;color:#724417;margin:16px 0}table{border-collapse:collapse;width:100%;font-size:15px;line-height:1.65}th,td{text-align:left;vertical-align:top;padding:12px;border:1px solid #dce6e9}th{background:#18475a;color:white}tr:nth-child(even){background:#f4f8fa}td:first-child{font-weight:600;width:21%}.t2 td:first-child{width:29%}.wrap{overflow:auto;margin:18px 0}li{margin:9px 0}li::marker{color:#088074;font-weight:bold}ol,ul{padding-left:24px}figure{display:flex;align-items:center;justify-content:center;gap:8%;margin:16px 0;background:#eef5f5;border-radius:14px;padding:14px}img{width:110px;height:auto}figure p{margin:8px 0}#count{font-size:13px;color:#456977}footer{position:fixed;bottom:14px;right:15px}footer a{background:#0b695e;color:white;text-decoration:none;padding:8px 12px;border-radius:8px}
+@media(max-width:940px){body{display:block}nav{position:static;height:auto;padding:15px}#links{max-height:180px;overflow:auto}main{padding:8px}table{min-width:540px}.t5{min-width:750px}figure{font-size:13px;gap:10px;padding:8px}img{width:76px}h2{font-size:21px}}
+@media print{@page{size:A4;margin:15mm 13mm}body{display:block;background:white;font-size:10pt;line-height:1.55;print-color-adjust:exact;-webkit-print-color-adjust:exact}nav,footer,button{display:none}main{padding:0}header,section{padding:0;border-radius:0;margin:0}header{padding:14px 18px;margin-bottom:22px}h1{font-size:23pt}h2{font-size:17pt}section+section{break-before:page}section[hidden]{display:block!important}h2,h3{break-after:avoid}tr,figure,aside,li{break-inside:avoid}.wrap{overflow:visible;margin:9px 0}table,.t5{min-width:0;font-size:9pt;line-height:1.48}th,td{padding:5px}figure{font-size:10pt}img{width:66px}figure p{margin:3px 0}}
+
+header{position:relative;padding-right:170px;background:linear-gradient(118deg,#103544,#11545a)}
+header img{position:absolute;right:35px;top:50%;transform:translateY(-50%);width:106px}
+header a{color:white;margin-left:16px;font-size:14px}
+nav{scrollbar-width:thin}
+nav a{padding:6px 4px}
+nav b{min-width:20px}
+#remote{position:relative;flex:none;width:158px}
+#remote img{display:block;width:100%}
+#remote button{position:absolute;width:23%;height:6%;padding:0;border-radius:50%;background:transparent;border:2px solid transparent;transform:translate(-50%,-50%)}
+#remote button:hover,#remote button[aria-pressed=true],#remote button:focus-visible{border-color:#ffb644;box-shadow:0 0 0 3px #ffb64466}
+figure .readout{width:min(345px,55%)}
+#details{padding:16px;background:white;border-radius:10px;margin-top:16px;border-left:4px solid #eb9d25}
+#details p{min-height:4em}
+.path,.levels{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:18px 0}
+.path div,.levels div{background:#eaf4f3;padding:16px;border-radius:10px;line-height:1.65}
+.path span,.levels span{font-size:27px;color:#0a7063;display:block;letter-spacing:2px}
+.levels{grid-template-columns:repeat(4,1fr)}
+.levels div{border-top:5px solid #21927d}
+.levels div:first-child{border-color:#9baeb8}
+.levels div:last-child{border-color:#e39936;background:#fff3dd}
+.path small,.levels small{display:block;font:inherit;font-size:14px;color:#385365}
+#s09 figure img{width:95px}
+#s09 figure{gap:6%}
+@media(max-width:760px){header{padding:22px}header img{width:52px;top:12px;right:16px;transform:none}header h1,header div{max-width:calc(100% - 54px)}header div{font-size:11px;letter-spacing:0}header h1{font-size:23px}#remote{width:121px}figure{gap:10px}figure h3{font-size:15px;margin:0}#details{padding:8px}#s09 figure img{width:66px}.path{grid-template-columns:1fr}.levels{grid-template-columns:1fr 1fr}.path div,.levels div{padding:10px}header a{display:inline-block}}
+@media print{header{padding-right:110px}header img{width:63px}header a,#details,#remote button{display:none}#remote{width:83px}.path,.levels{break-inside:avoid}.path{grid-template-columns:repeat(3,1fr)}.levels{grid-template-columns:repeat(4,1fr)}.path div,.levels div{padding:6px}.levels small,.path small{font-size:9pt}}
+</style><body id="top">
+<nav><strong>AIChat　/　硬件控制</strong><input type="search" placeholder="搜索章节或正文，如 挥手" aria-label="搜索手册"><div id="count"></div><div id="links">
+<a href="#s00"><b>00</b>设备总览与一分钟速查</a>
+<a href="#s01"><b>01</b>认识全部按键</a>
+<a href="#s02"><b>02</b>连接和设置</a>
+<a href="#s03"><b>03</b>怎样判断按键发给谁</a>
+<a href="#s04"><b>04</b>全局拦截、普通键盘和按键演示</a>
+<a href="#s05"><b>05</b>菜单、动作与行走</a>
+<a href="#s06"><b>06</b>OK、录音键和对话模式</a>
+<a href="#s07"><b>07</b>返回、取消、清空和隐藏</a>
+<a href="#s08"><b>08</b>课堂实操与排查</a>
+<a href="#s09"><b>09</b>小布米真机从开机到收纳</a>
+<a href="#s10"><b>10</b>屏幕摇杆、速度与动作库</a>
+<a href="#s11"><b>11</b>倾听、思考与说话时会做什么</a>
+<a href="#s12"><b>12</b>为什么会招手，什么时候不会动</a>
+<a href="#s13"><b>13</b>机器人口令、聊天与控制权</a>
+<a href="#s14"><b>14</b>摄像头、行走与课堂任务</a>
+<a href="#s15"><b>15</b>感知盒子、电脑麦克风与机器人喇叭</a>
+<a href="#s16"><b>16</b>虚拟教室、屏幕手柄与键盘</a>
+<a href="#s17"><b>17</b>现场快速排查和结束清单</a>
+<a href="#s18"><b>18</b>适用版本与核对依据</a></div></nav><main>
+<header><img src="https://cdn.keepwork.com/keepwork/cdn/aichat-hardware/bumi-robot.svg#still" alt="小布米机器人"><div>KEEPWORK　 /　 桌面端使用指南</div><h1>AIChat 硬件控制手册</h1>
+<p>小米遥控器　·　小布米机器人　·　感知盒子　·　虚拟教室</p>
+<p>2026-12-16 · Windows / macOS · 小米蓝牙语音遥控器 2 / 2 Pro，语音适配 RC001 / RC003，实体按键和机器人遥控按 RC003 说明。适用 Keepwork AIChat Rust 桌面端 0.2.618 源码。浏览器单独打开网页没有这些桌面全局按键能力。</p><button onclick="window.print()">打印全册 / 存为 PDF</button>
+<a href="#s01">按键图解</a>
+<a href="#s11">自主动作</a></header>
+<aside>先看三个地方。快捷菜单在不在？小布米是否已接管？哪个窗口有输入焦点？Windows 用右下角 TV 返回，Mac 用 TV 或方向盘下方的 ‹ 返回。Windows 真机已连接且桌宠可见时，请把电脑键盘方向键也当作可能驱动真机的按键。</aside>
+<section id="s00">
+<h2><small>00</small>设备总览与一分钟速查</h2><div class="wrap">
+<table class="t3"><thead>
+<tr><th>要做什么</th><th>先看哪里</th><th>操作</th></tr></thead><tbody>
+<tr><td>只想用遥控器翻页</td><td>第 03、04、08 节</td><td>两端都要关菜单、退出互动、隐藏连机桌宠。再让课件获得焦点</td></tr>
+<tr><td>只想听写到文档</td><td>第 06、07 节</td><td>退出通话及机器人口令，检查桌宠是否优先收音，定位文档光标，长按录音，松开核对</td></tr>
+<tr><td>让机器人只说不动</td><td>第 11、12 节</td><td>自主动作调到 0%，关闭朗读联动，退出课堂任务、遥控和口令。只需电脑声音时可断开真机</td></tr>
+<tr><td>需要讲课时招手</td><td>第 05、12 节</td><td>课堂讲解成功后可触发。要指定时刻，直接选择「挥手」</td></tr>
+<tr><td>让机器人走动、示教</td><td>第 09、10、13 节</td><td>先核对连接和姿态，行走等步态确认，示教先停止遥控</td></tr>
+<tr><td>使用摄像头、语音盒子、虚拟手柄</td><td>第 14～16 节</td><td>区分机载画面、固定机位、感知盒子和虚拟教室</td></tr></tbody></table></div>
+<p>本册覆盖桌面端已找到的控制入口，包括小米遥控器、电脑键盘与鼠标、屏幕摇杆、虚拟教室手柄、麦克风、摄像头、感知盒子和小布米真机。未找到通用 Xbox、PlayStation 或其他 USB 游戏手柄的专用键位映射。模拟键盘的设备按它发出的键值处理。RC001 可用于支持的语音功能，不能据此推定具备 RC003 的独立机器人遥控能力。</p>
+<p>请在 AIChat 主窗口登录并确认 Keepwork SVIP 验证通过。若出现未登录、无会员或暂时无法验证提示，先处理账号状态。退出登录、切换账号或连接中断后重新检查设备，不依赖旧窗口状态。</p></section>
+<section id="s01">
+<h2><small>01</small>认识全部按键</h2>
+<p>正面朝向自己，电源在左上。语音、录音和麦克风指同一个键。音量是一个上下两端都能按的长键。Windows 和 Mac 的实体位置相同。</p>
+<figure><div id="remote"><img alt="小米遥控器正面" src="https://cdn.keepwork.com/keepwork/cdn/aichat-hardware/remote-control.png"></div><div class="readout">
+<h3>点选图中按键</h3>
+<p>左上电源　｜　右上录音</p>
+<p>四向圆环　｜　中央 OK</p>
+<p>左侧返回　｜　右侧音量 ＋</p>
+<p>左侧主页　｜　右侧音量 －</p>
+<p>左下菜单　｜　右下 TV</p><strong>Windows 返回用 TV<br>Mac 返回用 ‹ 或 TV</strong><div id="details" aria-live="polite"><strong></strong>
+<p></p></div></div></figure><div class="wrap">
+<table class="t3"><thead>
+<tr><th>位置与按键</th><th>Windows</th><th>Mac</th></tr></thead><tbody>
+<tr><td>左上 ⏻</td><td>电视红外电源，电脑无法保证拦截</td><td>同左，演示中也可能开关电视</td></tr>
+<tr><td>右上 ●</td><td>空闲轻按开合桌宠编辑框，长按听写，双击发起通话</td><td>同左，朗读中轻按可打断</td></tr>
+<tr><td>圆环上 ↑</td><td>前台上键／菜单上一项／机器人前进</td><td>同三种用途，按 Mac 接管条件判断</td></tr>
+<tr><td>圆环下 ↓</td><td>前台下键／菜单下一项／机器人后退</td><td>同左</td></tr>
+<tr><td>圆环左 ←</td><td>前台左键／菜单内不换项／左转或左移</td><td>同左</td></tr>
+<tr><td>圆环右 →</td><td>前台右键／确认菜单项／右转或右移</td><td>同左</td></tr>
+<tr><td>中心 OK</td><td>回车、确认、朗读暂停续播、发送听写或停步</td><td>同左</td></tr>
+<tr><td>圆环下左 ‹</td><td>此型号通常读不到，不能靠它退出</td><td>短按返回，与 TV 相同</td></tr>
+<tr><td>中左 ⌂</td><td>切换独立桌宠和聊天窗口</td><td>同左，其他应用原生全屏或铺满时可开合桌宠并保留原焦点</td></tr>
+<tr><td>中右 ＋ / －</td><td>增大／减小电脑系统音量</td><td>同左，机器人和盒子的音量另设</td></tr>
+<tr><td>左下 ≡</td><td>短按开关课堂菜单，临时隐藏时可唤回桌宠</td><td>同左，短按进入课堂菜单</td></tr>
+<tr><td>右下 TV</td><td>短按返回、取消、挂断、清空或显隐</td><td>与 ‹ 返回键相同</td></tr>
+<tr><td>⌂ 与 ≡ 一起长按</td><td>配对 3～5 秒</td><td>配对 3～5 秒</td></tr></tbody></table></div></section>
+<section id="s02">
+<h2><small>02</small>连接和设置</h2><ol>
+<li>打开桌面客户端，从标题栏遥控器图标选「连接遥控器」，或从「编辑 → 遥控器语音输入」及托盘进入详细设置。先确认型号。多只设备时选中实际使用的一只。</li>
+<li>Windows 点「启动语音输入」，同时长按小房子和三条线 3～5 秒。Mac 在系统蓝牙设置中配对，再启动语音输入。按提示给正在运行的客户端蓝牙、输入监控及辅助功能权限。</li>
+<li>等「已就绪」。未发现时按键唤醒、刷新、重新选择。系统蓝牙已配对、语音麦克风就绪、物理按键可识别、机器人已连接是四个独立状态。</li>
+<li>打开「进入演示」，逐个点按并松开，核对高亮。按 Esc 退出。再到空白草稿试听写。验证翻页前先断开真机。仅排查方向键也可到小布米控制台点「检查按键」，结束后点「结束检查」。</li></ol><div class="wrap">
+<table class="t2"><thead>
+<tr><th>设置</th><th>作用和边界</th></tr></thead><tbody>
+<tr><td>检测到已配对遥控器时自动开启</td><td>初始开启。下次使用仍需查看是否就绪</td></tr>
+<tr><td>与 AI 互动时接管遥控器和键盘的方向键、回车（OK）</td><td>Windows 默认接管模式。取消后普通聊天依赖窗口焦点。不会解除机器人、菜单、F5 的专用处理</td></tr>
+<tr><td>长按录音后直接发送</td><td>两端支持时显示，默认关。仅适用于可提交的 AIChat 或桌宠输入，外部编辑器不会因此自动提交</td></tr>
+<tr><td>连接小布米时，将录音键用于机器人口令</td><td>默认关。先停止语音输入，在「设备与使用说明」修改，再启动。另查控制台的「启用小米遥控器行走口令」</td></tr></tbody></table></div></section>
+<section id="s03">
+<h2><small>03</small>怎样判断按键发给谁</h2><div class="path"><div><span>≡</span><strong>先看菜单</strong><small>已打开 → ↑ ↓ 选项<br>OK 或 → 确认</small></div><div><span>↑ ↓ ← →</span><strong>再看机器人</strong><small>已连且桌宠可见 → 控制真机<br>OK 请求停步</small></div><div><span>▣</span><strong>最后看前台</strong><small>没有接管 → 交给当前窗口<br>Windows 还需核对互动开关</small></div></div>
+<p><strong>前台</strong>指电脑当前接收键盘输入的窗口。可能是 WPS、浏览器、记事本，也可能是 AIChat 自己。<strong>应用接管</strong>指 AIChat 收到操作，其他程序收不到相同按键。<strong>机器人</strong>指桌面端处理后向真机请求动作。<strong>拦截</strong>只表示按键没交给前台，动作可能因条件不足被拒绝。</p>
+<p>先排除演示，再看菜单、机器人、普通互动。下面的表以单键按下并完整松开为准。录音另走语音通道，打开动作菜单不会把录音键变成确认键。桌宠是悬浮角色，收起输入框后角色仍可能可见。</p>
+<h3>Windows 场景表</h3><div class="wrap">
+<table class="t5"><thead>
+<tr><th>当前状态</th><th>↑ ↓</th><th>← →</th><th>OK / 电脑回车</th><th>录音键</th></tr></thead><tbody>
+<tr><td>未连真机，WPS 前台，未互动</td><td>交给 WPS</td><td>交给 WPS</td><td>WPS 回车</td><td>桌面语音</td></tr>
+<tr><td>未连，已开启接管，互动中，WPS 前台</td><td>拦截，不翻页</td><td>拦截，不翻页</td><td>有朗读则暂停或继续，否则可能只拦截</td><td>桌面语音</td></tr>
+<tr><td>未连，取消接管，WPS 前台</td><td>WPS</td><td>WPS</td><td>WPS，可能翻页</td><td>仍可用</td></tr>
+<tr><td>未连，AIChat 主输入框聚焦</td><td>前台编辑</td><td>移动光标等</td><td>按主输入框发送／换行设置处理，留意朗读优先</td><td>写入选定目标</td></tr>
+<tr><td>未连，桌宠编辑中</td><td>编辑框处理</td><td>编辑框处理</td><td>先看朗读和听写草稿，详见第 06 节</td><td>轻按收起保留，长按听写</td></tr>
+<tr><td>课堂菜单已开，无论是否连接</td><td>上一项／下一项</td><td>左无操作，右确认</td><td>确认选项，不切换朗读</td><td>独立语音通道</td></tr>
+<tr><td>已连，桌宠可见，无菜单</td><td>前进／后退</td><td>转向或侧移</td><td>每次请求停步，有朗读同时暂停或继续</td><td>按语音设置</td></tr>
+<tr><td>同上，步态未确认、动作刚结束或有受保护提示</td><td>仍被占用，不能据此翻页</td><td>同左</td><td>菜单外仍走停步分支，不能靠它发草稿</td><td>不绕过权限和忙碌限制</td></tr>
+<tr><td>已连，临时隐藏桌宠，无菜单，WPS 前台</td><td>WPS</td><td>WPS</td><td>按前台回车规则</td><td>仍可能唤起聊天或进入口令</td></tr>
+<tr><td>未连，停止监听，无菜单或演示</td><td>前台</td><td>前台</td><td>前台</td><td>没有正常听写</td></tr>
+<tr><td>已连，停止监听，桌宠可见，独立遥控仍就绪</td><td>仍可能控制真机</td><td>仍可能控制真机</td><td>仍按机器人规则</td><td>听写停止</td></tr></tbody></table></div>
+<aside>课堂上最容易误操作的是「只有角色，输入框已经关了」。两端只要真机已接管且角色可见，方向键就可能使机器人移动。即使 WPS 在最前、取消接管、朗读播完或停止听写，也不要直接试翻页。</aside>
+<h3>Mac 场景表</h3><div class="wrap">
+<table class="t5"><thead>
+<tr><th>当前状态</th><th>↑ ↓</th><th>← →</th><th>遥控器 OK</th><th>录音键</th></tr></thead><tbody>
+<tr><td>未连，外部程序前台，无通话</td><td>前台</td><td>前台</td><td>通常是前台回车</td><td>轻按开合桌宠或打断、长按听写、双击通话</td></tr>
+<tr><td>AIChat 活跃，无机器人接管</td><td>前台编辑或导航</td><td>前台编辑或导航</td><td>朗读优先，其后处理可用听写草稿</td><td>轻按开合输入框，长按听写</td></tr>
+<tr><td>实时通话占用，未接管真机</td><td>前台</td><td>前台</td><td>可交给通话，讲话时打断，其他状态可能结束</td><td>通话控制</td></tr>
+<tr><td>课堂菜单打开</td><td>上一项／下一项</td><td>左不操作，右确认</td><td>执行所选项并关闭菜单</td><td>独立语音通道</td></tr>
+<tr><td>真机已连、桌宠可见、无菜单</td><td>前进／后退</td><td>转向或侧移</td><td>请求停步，有朗读时同时暂停或继续</td><td>看口令开关</td></tr>
+<tr><td>同上，步态未确认</td><td>仍被占用</td><td>仍被占用</td><td>请求停步，不能用来发草稿</td><td>不绕过限制</td></tr>
+<tr><td>已连、桌宠隐藏、无菜单，课件在前</td><td>前台</td><td>前台</td><td>无通话等占用时交给前台</td><td>仍可唤起输入</td></tr></tbody></table></div>
+<p>Mac 按所选遥控器的来源过滤。普通电脑键盘方向键、Return、F5 通常仍归前台。真机接管的 OK 不向外部程序发送回车，也不用于发草稿。若要翻页，用 ‹ 或 TV 逐层退出直至桌宠隐藏，让课件重新获得焦点。</p></section>
+<section id="s04">
+<h2><small>04</small>全局拦截、普通键盘和按键演示</h2><div class="wrap">
+<table class="t3"><thead>
+<tr><th>场景</th><th>拦截范围</th><th>怎样恢复</th></tr></thead><tbody>
+<tr><td>Windows 正在监听</td><td>全局保留 F5 和应用菜单键 VK_APPS，包括电脑键盘。实体录音键会报告 F5，电脑 F5 本身不提供遥控器音频</td><td>停止语音输入可恢复 F5。放映可点 WPS 按钮。系统上下文菜单可用鼠标右键或 Shift+F10</td></tr>
+<tr><td>Windows 独立课堂监听或真机连接</td><td>即使停了语音，菜单键仍可能打开课堂菜单。普通键盘菜单键也可能触发</td><td>退出菜单，结束相应遥控或课堂监听，必要时完全退出客户端</td></tr>
+<tr><td>Windows 普通互动全局接管</td><td>监听中、已勾选、未连真机、互动有效、未编辑主框或桌宠、无阻塞提示、外部窗口前台时，拦截四向和 Enter。暂停朗读仍可能保持接管</td><td>用 TV 逐层退出互动，或取消该复选框。编辑时按前台控件规则</td></tr>
+<tr><td>Windows 菜单或真机可见接管</td><td>四向、OK、主回车和小键盘回车可被全局占用。长按及松键也可能被过滤</td><td>关菜单并隐藏桌宠，或断开真机后再检查普通互动</td></tr>
+<tr><td>Mac 日常监听</td><td>识别到的遥控器 F5、Home、TV 字符按专用逻辑过滤。机器人占用时过滤该遥控器四向和 OK。无 Windows 式全局五键开关</td><td>退出对应会话或停止遥控</td></tr>
+<tr><td>Windows 按键演示</td><td>演示窗口活动时广泛过滤普通键盘、快捷组合、音量、浏览器侧键及滚轮。方向、回车、空格等可交给演示页作反馈。保留 Tab、Shift+Tab、Esc 等界面操作</td><td>按 Esc 或点退出，失焦后核实演示已结束</td></tr>
+<tr><td>Mac 按键演示</td><td>演示活动时广泛过滤键盘、组合键和多媒体键。保留无修饰 Esc、空格和 Tab／Shift+Tab 等操作</td><td>按 Esc、点退出或切走窗口</td></tr></tbody></table></div>
+<p><strong>没有日常模式会锁死整台电脑的所有按键。</strong> 演示最接近整机范围的过滤，也有退出通道，无法阻止直达电视的红外信号。不要用演示状态判断实际翻页、录音或运动是否生效。</p>
+<p><strong>Windows 实体键盘风险，待真机验证。</strong> 随附旧说明称电脑方向键不会驱动机器人。当前桌面端的全局处理先根据物理方向键调用机器人逻辑，没有在这条路径上先区分普通键盘和 RC003。按保守方式操作，连机且桌宠可见时避免用电脑方向键翻页。普通反引号键也不能当作 TV 使用。</p></section>
+<section id="s05">
+<h2><small>05</small>菜单、动作与行走</h2>
+<h3>Windows 课堂快捷菜单</h3><ol>
+<li>启用桌宠并确认遥控器就绪。短按 ≡，临时隐藏的桌宠会同时显示。无需先进入教学模式。连接真机时会请求停步。</li>
+<li>从首项开始，↑ 向上、↓ 向下，到头停住。← 不返回。松开方向键后单按 → 或 OK 确认，电脑 Enter 也可确认。再按 ≡ 或短按 TV 退出。确认动作的这一次 → 不会同时右转。</li>
+<li>未连接时只有「讲解这页内容」「大家安静」。前者把当前屏幕和教案交给 AI 讲解，先把课件置前并检查屏幕隐私。后者随机选一句课堂提醒让 AI 朗读。草稿、生成中或缺少授权都可能阻止提交。</li>
+<li>已连接时继续向下依次为挥手、握手、欢呼、可用的自定义动作、跳舞。执行前检查连接、停步、姿态及动作是否仍有效。课堂讲解成功后可能额外挥手，详见机器人手册。</li></ol>
+<h3>Mac 课堂快捷菜单</h3>
+<p>新版与 Windows 的选项顺序相同。短按 ≡ 打开，↑ ↓ 选择，OK 或 → 确认。按 ‹、TV 或再按 ≡ 退出。左右方式在控制台切换。若旧版短按只能切换转向／侧移，长按约 0.6 秒松开可尝试打开旧版动作菜单，旧版用 OK 确认。</p>
+<h3>方向键动作速查</h3><div class="wrap">
+<table class="t3"><thead>
+<tr><th>按法</th><th>转向模式</th><th>侧移模式</th></tr></thead><tbody>
+<tr><td>↑ / ↓ 按住</td><td>沿机头前进／后退，松手请求停步</td><td>相同</td></tr>
+<tr><td>← / → 短按</td><td>等待双击判断后，向左／右转约 0.25 秒</td><td>立即向左／右平移，松手请求停步</td></tr>
+<tr><td>← / → 按住</td><td>约 0.2 秒后持续转向，松手请求停步</td><td>持续侧移，松手请求停步</td></tr>
+<tr><td>同侧快速双击</td><td>首次按下后不足 0.2 秒松开，距首次按下约 0.28 秒内再按。真机侧移约 1.2 秒，第二次松手不会立即取消该点动</td><td>按普通侧移处理，不用双击触发定时动作</td></tr>
+<tr><td>同时按多个方向</td><td>可能中断移动，先全部松开再单按</td><td>同左</td></tr></tbody></table></div>
+<p>两端到「手动遥控 → 左右键」切换。真机应已站稳且步态已确认。方向以机头为准，面对操作者时左右会与观看方向相反。动作结束等新步态确认后重新按键。</p>
+<p>虚拟教室单独接管时，同侧双击侧移约 0.37 秒。模拟菜单外 OK 可挥手。与真机并行时，模拟器可能跟随真机，菜单外 OK 按停止处理。做纯模拟演示前先断开真机。</p></section>
+<section id="s06">
+<h2><small>06</small>OK、录音键和对话模式</h2>
+<h3>OK 到底会不会发送</h3><div class="wrap">
+<table class="t2"><thead>
+<tr><th>按下时的状态</th><th>结果</th></tr></thead><tbody>
+<tr><td>菜单已开</td><td>确认高亮项。两端也可用 →。不要用 OK 试图停步或暂停解说</td></tr>
+<tr><td>两端真机接管，菜单已关</td><td>停步优先，同时切换当前可控朗读。没有朗读就只请求停步，不默认挥手、不发草稿。长按只算一次，松开再按才算下一次</td></tr>
+<tr><td>普通朗读或暂停中，AIChat 获得此键</td><td>按一次暂停，再按恢复。桌宠可显示「暂停中」，也可点字幕。Windows 后台需要互动接管，Mac 后台不能假定 OK 会回到 AIChat</td></tr>
+<tr><td>两端桌宠里有已完成、可发送的听写</td><td>在聊天获得焦点且无上述占用时，短按发送。正在录音、识别、切会话、授权或忙碌时等待。手工改过的草稿不要依赖听写快捷发送</td></tr>
+<tr><td>两端桌宠编辑框聚焦，无待发送听写</td><td>短按可收起，保留手输文字。要确定发送手输内容，点发送按钮</td></tr>
+<tr><td>外部程序收到 OK</td><td>就是回车。聊天软件可能发送，表格可能换行，放映可能翻页。先确认焦点</td></tr></tbody></table></div>
+<h3>录音键手势</h3><ol>
+<li><strong>轻按</strong>。普通桌面模式按住不足约 300 毫秒即松开。朗读时可打断，不等于可续播的暂停。两端空闲时展开并聚焦桌宠，已聚焦可收起保留草稿并还原焦点。为判断双击，单击反馈可能稍晚。</li>
+<li><strong>长按</strong>。按住约 300 毫秒以上，看到录音提示再说完整一句，松开后等识别。每次最多 10 分钟。连接且空闲的感知盒子可同步收音，两路本地合成后送 Keepwork 云端识别。盒子不可用时只用遥控器。轻按不上传录音。客户端说明为不保存录音。</li>
+<li><strong>双击</strong>。第一次轻按松开后约 400 毫秒内再按并迅速松开。普通桌面模式发起实时通话，需登录、可用的实时语音服务和电脑麦克风。机器人专用及混合口令模式会跳过桌面双击识别。</li>
+<li><strong>通话已经开始</strong>。按下录音键即交给通话处理，长按也不会另开一段听写。AI 正在说话时先尝试打断本轮并继续听。等待、思考、倾听或无法打断时可能直接结束通话。虽然设置页概括为双击开始／结束，通话中第一下就可能生效。想明确挂断用 Windows TV 或 Mac 返回，机器人占用时可直接点击通话挂断按钮。</li>
+<li><strong>通话中的 OK</strong>。Mac 未被机器人占用时，已识别的遥控器 OK 可进入通话控制，AI 讲话时尝试打断，其他阶段可结束通话。Windows 不要把 OK 当统一挂断键，先按菜单、真机和焦点规则判断。普通朗读的暂停续播与实时通话的打断不同。</li></ol>
+<h3>语音文字发往哪里</h3><div class="wrap">
+<table class="t2"><thead>
+<tr><th>使用场景</th><th>实际目标与注意事项</th></tr></thead><tbody>
+<tr><td>普通桌面听写</td><td>主聊天或桌宠接收时默认写草稿。两端开启直接发送后可提交完整听写。Mac 当前桌面可见桌宠可能优先于外部光标</td></tr>
+<tr><td>外部普通编辑器</td><td>只有未被桌宠、主聊天或口令占用且有有效输入焦点时才写入。粘贴可能替换剪贴板。先松开修饰键，录音到识别完成期间不要切换窗口</td></tr>
+<tr><td>整句「发送提示词」</td><td>普通听写下请求回车，外部程序可能直接提交。与自动发送复选框相互独立</td></tr>
+<tr><td>整句「清除提示词」</td><td>识别成功后请求清空目标输入框。无法即时取消尚未识别完的录音。两个特殊口令本身不作为正文粘贴</td></tr>
+<tr><td>真机已连，未启用机器人语音和课堂行走口令</td><td>仍走普通听写。若随后把明确指令发到已授权的主聊天或桌宠，聊天入口仍可能启动机器人任务</td></tr>
+<tr><td>已启用口令，控制台在后台且主聊天或桌宠活跃</td><td>普通内容走受绑定的聊天输入。「小布米，向前走一步」「停止」等交给机器人分支。缺少有效遥控连接时可能提示失败，不要盲目重复</td></tr>
+<tr><td>控制台接管口令，或不满足混合输入条件</td><td>按机器人口令处理，不能假定普通文字会送给外部应用。需要外部听写时关闭两处口令、退出通话并先用空白文档测试</td></tr></tbody></table></div></section>
+<section id="s07">
+<h2><small>07</small>返回、取消、清空和隐藏</h2><div class="path"><div><span>01</span><strong>有字先清空</strong><small>留草稿请改为轻按录音键</small></div><div><span>02</span><strong>空框再收起</strong><small>若互动仍接管，继续按返回</small></div><div><span>03</span><strong>隐藏后再翻页</strong><small>先看角色消失，再确认课件焦点</small></div></div>
+<p>每次短按后看屏幕再决定下一步。不要连续盲按，特别是外部文档中有内容时。通话与菜单同时存在时优先用屏幕专用按钮。</p><div class="wrap">
+<table class="t2"><thead>
+<tr><th>当前状态</th><th>按 Windows TV 或 Mac ‹ / TV 的效果</th></tr></thead><tbody>
+<tr><td>在动作菜单</td><td>关闭菜单。Windows 仍可能处在互动中</td></tr>
+<tr><td>普通实时通话</td><td>挂断，本次不再清稿、隐藏</td></tr>
+<tr><td>录音或识别中</td><td>取消这次听写，丢弃迟到结果，随后还可能按当前目标执行返回。录音键没松开时先松手</td></tr>
+<tr><td>两端桌宠框有文字</td><td>清空整段并保留焦点。若要保留，请改用轻按录音键收起</td></tr>
+<tr><td>两端空框、只有空白、中点或省略号</td><td>清理残留点号、收起框，还焦点给原窗口，角色仍可见</td></tr>
+<tr><td>Windows 输入框已收起但互动还占键</td><td>先交还互动按键，朗读可以继续。真机可见接管仍独立有效</td></tr>
+<tr><td>桌宠可见且无上述状态</td><td>临时隐藏。再次短按可恢复，重新聚焦主窗口也可能恢复</td></tr>
+<tr><td>托盘关闭「显示桌面宠物」</td><td>不会强制打开桌宠。可能清空已聚焦的主聊天框或外部可编辑框。密码、只读、权限及退出提示不按普通文本处理</td></tr></tbody></table></div>
+<p>Windows TV 与反引号键共享扫描码。若中文输入法留下「·」，只有点时可一次收起，夹在正文里时按 TV 会清掉整段。未确认按键来源时先检查设备，勿拿重要草稿试键。</p></section>
+<section id="s08">
+<h2><small>08</small>课堂实操与排查</h2>
+<h3>用同一只遥控器讲解再翻页</h3><ol>
+<li>Windows 打开课件，点放映按钮。确认没有无关窗口或敏感信息。未连真机时，先让 WPS 持有焦点，试一次 →。</li>
+<li>按 ≡，核对高亮为「讲解这页内容」，按 OK。需要时在电脑上批准截屏。等桌宠字幕出现，按 OK 暂停，再按继续。真机接管时这两次都会同时请求停步。</li>
+<li>要继续翻页，按 TV 逐层退出。草稿需要保留时先轻按录音键收起。真机已连要看到角色完全隐藏，再将焦点放回 WPS。下一页可直接按 ≡ 恢复课堂菜单。</li>
+<li>Mac 先确认真机未接管，用 WPS 自己的方向键规则。需要问 AI 时长按听写，核对输入目标后点发送。要恢复翻页，用 ‹ 或 TV 逐层收起输入并隐藏桌宠，再确认遥控是否已释放。</li></ol><div class="wrap">
+<table class="t2"><thead>
+<tr><th>现象</th><th>先检查和处理</th></tr></thead><tbody>
+<tr><td>Windows F5 无效</td><td>停止语音监听或用课件放映按钮，取消五键接管不能恢复 F5</td></tr>
+<tr><td>能录音但方向键无效</td><td>退出演示和检查，确认唯一设备、是否在菜单、桌宠显隐、步态、授权及机器人控制状态</td></tr>
+<tr><td>能移动却不能录音</td><td>检查语音服务和设备选择，方向键与麦克风独立。看是否显示无音频、录音太短、云端识别中断</td></tr>
+<tr><td>按 OK 没发出或突然翻页</td><td>先看菜单、真机、朗读，再看草稿是否完成及当前焦点。用屏幕发送按钮验证</td></tr>
+<tr><td>Mac 短按菜单没弹出列表</td><td>检查版本、物理按键识别和桌宠开关，旧版见第 05 节</td></tr>
+<tr><td>希望完全交还电脑</td><td>退出演示、结束通话和课堂任务，确认真机停稳后断开，停止语音监听。若独立监听仍在，完全退出客户端</td></tr></tbody></table></div></section>
+<section id="s09">
+<h2><small>09</small>小布米真机从开机到收纳</h2>
+<figure><img src="https://cdn.keepwork.com/keepwork/cdn/aichat-hardware/bumi-robot.png" alt="小布米机身正面"><div>
+<h3>从连接到第一步</h3>
+<p>① 核对设备名称与电量</p>
+<p>② 按控制台提示起身，等机身站稳</p>
+<p>③ 确认行走步态，再低速试走</p><strong>方向以机头为准</strong></div></figure>
+<aside>现场优先看机身。桌面端「已请求」「指令已写入」「步态已确认」描述的是不同阶段。软件停步通常是请求零速，不能保证机身已静止，也未必能中断固件已经开始的舞蹈或姿态动作。</aside>
+<h3>第一次连接</h3><ol>
+<li>打开「视图 → Bumi 机器人…」或托盘同名入口。标题栏小布米图标也可连接。先区分遥控器、机器人、感知盒子三台设备，分别核对设备名和连接状态。关闭控制台窗口可能只是隐藏，连接及后台遥控可能仍在。</li>
+<li><strong>Windows</strong> 的「连接机器人」优先打开 Wi-Fi 设置，可单选「蓝牙直连」。<strong>Mac</strong> 的主连接按钮走蓝牙发现。Wi-Fi、摄像头和自动重连等功能以当前窗口实际显示为准。</li>
+<li><strong>蓝牙</strong>。确认机器人已开机且未被手机 App 占用。点击查找，单台可自动连接，多台选定目标。有取消、重新查找及断开连接按钮。一次查找约 20 秒，自动重试最多 3 次。多个设备在场时先确认操控对象。</li>
+<li><strong>Wi-Fi</strong>。已有同网设备先点「查找同一网络的机器人」，确认名称及地址再连接。未配网时选择热点或当前 Wi-Fi、核对网络后点「蓝牙配网并连接」。自动重连启用时恢复网络可能重新上线。要结束使用请主动断开并查看自动重连状态。</li>
+<li>查询电量和机器人状态。看不到有效回报时不要依据上一次界面继续操作。若只想先看画面，使用内置摄像头预览或感知盒子，不启动行走任务。</li></ol>
+<h3>起身、行走、停步、收纳</h3><div class="wrap">
+<table class="t3"><thead>
+<tr><th>阶段</th><th>操作</th><th>继续条件</th></tr></thead><tbody>
+<tr><td>起身前</td><td>按控制台提示检查正面朝上平躺、双臂在腰侧、双腿伸直、脚底无异物。平坦防滑地面，周围 3 米 × 3 米 内无人、无杂物</td><td>以当前机型及界面提示为准，姿态不符先停止</td></tr>
+<tr><td>起身</td><td>点「一键起身」，等待机身动作完成</td><td>查询状态，现场确认站稳。不重复连按</td></tr>
+<tr><td>选步态</td><td>如果已经自动进入行走模式，核对确认标志。否则选择「进入行走模式」或「进入全身行走模式」</td><td>等待当前连接的新回报。Windows 桌宠绿色步态图标表示已确认</td></tr>
+<tr><td>试走</td><td>低速、单一方向，短时按住后松手</td><td>观察实际朝向、脚步、停稳情况再继续</td></tr>
+<tr><td>停步</td><td>松开持续方向键或摇杆，点控制台「停止」。导航时点「停止导航」。支持口令时可说「停止」</td><td>不要等待语音识别来代替现场确认。出现橙色、停步未确认或失联，停止追加指令</td></tr>
+<tr><td>收纳</td><td>结束导航、示教、语音和遥控。确认空间及当前姿态符合提示，按「一键收纳」并按提示扶稳</td><td>核实收纳完成，断开机器人、盒子及不再使用的监听</td></tr></tbody></table></div></section>
+<section id="s10">
+<h2><small>10</small>屏幕摇杆、速度与动作库</h2>
+<p>「手动遥控」里，按住方向按钮或拖动摇杆，松开请求停步。摇杆推得越远，指令幅度越大。左右选择「转向」会改变机头方向，选择「侧移」保持朝向。切换前先停稳。屏幕摇杆和遥控器共用手动速度设置。</p><div class="wrap">
+<table class="t4"><thead>
+<tr><th>手动速度</th><th>方向键与屏幕方向按钮幅度</th><th>摇杆满幅</th><th>建议用法</th></tr></thead><tbody>
+<tr><td>低速</td><td>64 / 127</td><td>102 / 127</td><td>第一次核对方向</td></tr>
+<tr><td>中速</td><td>72 / 127</td><td>114 / 127</td><td>熟悉场地后再试</td></tr>
+<tr><td>标准</td><td>80 / 127</td><td>127 / 127</td><td>留足移动空间后使用</td></tr></tbody></table></div>
+<p>这些数值表示控制指令幅度，无法换算成固定米数。课堂点动另有档位，对话自主动作也有自己的固定幅度。方向键的单击、长按及双击时机见第 05 节。</p>
+<h3>动作库与示教</h3><ul>
+<li><strong>挥手／招手</strong>。界面名称是「挥手」。可直接点按钮、用菜单选中或在有效的机器人口令模式说「挥手」。需要明确时刻时用手动动作，避免依赖随机触发。</li>
+<li><strong>握手</strong>。等停稳后再触发。如果支持在单次点动期间接收握手请求，系统会等本次点动结束并核对静止和姿态。未确认、切换连接或中途取消时不会补做。</li>
+<li><strong>欢呼／跳舞</strong>。由固件执行。先确认手臂和身体周围有空间。不要用连续按键测试是否已经结束。动作完成后检查步态，再恢复方向控制。</li>
+<li><strong>自定义动作</strong>。停止其他任务，在「动作库 → 手臂示教与自定义动作库」点「开始示教录制」，确认进入录制后轻缓引导手臂。点「命名并结束录制」，名称最多 48 个 UTF-8 字节，纯常用汉字约 16 字。点「保存动作」完成，或点「放弃」。若仍提示录制中，不要以为打开命名框已经停止。</li>
+<li>最长录制 60 秒。到时自动停止后仍需命名保存。若提示停止未确认，按提示重试停止或断开核对。重新连接后可刷新动作库，按名称核对再播放。删除动作不可撤销。列表变化后关闭并重新打开遥控菜单。</li></ul></section>
+<section id="s11">
+<h2><small>11</small>倾听、思考与说话时会做什么</h2><div class="levels"><div><strong>0%</strong><span>—</span><small>关闭自主动作</small></div><div><strong>1～69%</strong><span>↶ ↷</span><small>轻转回正 · 默认 50%</small></div><div><strong>70～99%</strong><span>↑ ↓</span><small>增加前后小步</small></div><div><strong>100%</strong><span>👋</span><small>另有机会挥手</small></div></div>
+<p>在「手动遥控 → 对话时自主动作」调整 0%～100%，初始值 50%。等「正在保存」消失并核对档位。设置可跨启动保留。出现「不可用」表示当前宿主没有提供此设置。保存失败时重新核对，尤其要在下次启动后检查。</p>
+<p><strong>先选想要的效果。</strong> 只想轻微转身选 50%。能接受前后位移再升到 70%。希望对话里偶尔挥手选 100%。需要静止讲解选 0%，并检查第 12 节的其他动作来源。</p><div class="wrap">
+<table class="t3"><thead>
+<tr><th>档位</th><th>持续思考或播报期间可能做的动作</th><th>不会由普通随机对话产生的动作</th></tr></thead><tbody>
+<tr><td>0%</td><td>不发起自主动作，仍可手动控制</td><td>轻转、前后小步、随机挥手均关闭</td></tr>
+<tr><td>1%～69%</td><td>轻向左转再向右回正，或先右后左。首次方向随机，之后交替</td><td>不前后走，不随机挥手。课堂讲解问候另算</td></tr>
+<tr><td>70%～99%</td><td>轻转回正，另有机会向前小步再向后小步。同一轮最多选择一组前后步</td><td>不随机挥手，不自动侧移</td></tr>
+<tr><td>100%</td><td>轻转、前后小步，偶尔挥手。挥手后本次连续动作循环结束，需重新核对步态</td><td>不因普通对话随机握手、跳舞、欢呼或播放自定义动作</td></tr></tbody></table></div>
+<h3>一轮对话按时间看</h3><div class="wrap">
+<table class="t2"><thead>
+<tr><th>屏幕或声音状态</th><th>机器人可能做什么</th></tr></thead><tbody>
+<tr><td>桌宠仅显示、普通文字编辑、一般后台忙碌</td><td>这些状态本身不触发自主动作</td></tr>
+<tr><td>收到有效录音开始、听写中、实时通话启动中</td><td>只尝试简短的原地轻转和回正。即使 100% 也不在这个短阶段随机迈步或挥手</td></tr>
+<tr><td>通话显示「倾听」</td><td>有用户发言字幕时可有轻转回应。空等、没有用户发言标记时不会持续转动</td></tr>
+<tr><td>AI 思考、桌宠等待讲解</td><td>符合有效会话状态就可能开始动作，因此有时还没听见声音，机身已经转动</td></tr>
+<tr><td>实时回答、桌宠播报、有朗读标识的主聊天、有效盒子音频</td><td>按档位选择动作。长回答可能多次轻转。字幕每次更新不会必然触发新动作</td></tr>
+<tr><td>朗读自然结束</td><td>不再开始下一组，已经开始的轻转或前进在条件仍有效时会尝试完成反向回位</td></tr>
+<tr><td>按暂停、停步、切换会话、断开或手动接管</td><td>优先中断，反向回位可能取消。恢复播放不补发旧动作。手动接管后同轮不再自动动</td></tr>
+<tr><td>下一轮新的提问或回答</td><td>重新按当前设置判断。松开方向键本身不会立即恢复本轮自主动作</td></tr></tbody></table></div>
+<h3>幅度、频率和概率怎样理解</h3><ul>
+<li>档位调高主要增加频率和允许的动作种类。轻转单程指令幅度 34 / 127、约 240 毫秒。前后步单程 30 / 127、约 200 毫秒。完成第一段后等待约 600 毫秒，再复核并尝试反向动作。没有实测位姿闭环，回正后仍可能偏移。</li>
+<li>同一有效阶段首次等待约为 450 ＋ 12 ×（100 − 档位数值）毫秒。默认 50% 约 1.05 秒，70% 约 0.81 秒，100% 约 0.45 秒。相邻自主动作组开始至少约隔 4 秒。短回复可能完全没有动作。</li>
+<li>持续状态中，完成一组后默认 50% 再等约 10～13 秒，70% 约 8～11 秒，100% 约 5～8 秒。单次连续调度超过约 120 秒不再开始下一组。状态更换和设备忙碌会改变节奏。</li>
+<li>源码把随机字节对 100 取余。70% 以上且本轮尚未选过前后步时，余数 0～24 可选小步。100% 时先把 0～9 分给挥手，10～24 才是小步，其余轻转。小步用过后只剩符合档位的挥手或轻转。余数分布不完全均匀，不能把滑块读成每句话的命中概率。</li></ul></section>
+<section id="s12">
+<h2><small>12</small>为什么会招手，什么时候不会动</h2><div class="wrap">
+<table class="t3"><thead>
+<tr><th>来源</th><th>需要满足的条件</th><th>动作和例外</th></tr></thead><tbody>
+<tr><td>普通对话随机动作</td><td>自主动作 100%，进入持续思考或播报，真机行走步态确认且空闲</td><td>可能挥手一次，也可能只有轻转或小步。没有按关键词必定挥手的规则</td></tr>
+<tr><td>课堂「讲解这页内容」</td><td>从课堂菜单选讲解，当前会话真正发出请求，原连接和选择仍有效，步态已确认，档位大于 0</td><td>可额外挥手一次。50% 也能挥手。约 4 秒内有效，忙碌、暂停、录音、手动接管或停步未确认时跳过，不排队。「大家安静」没有这次专用问候</td></tr>
+<tr><td>感知盒子「小布米朗读联动动作」</td><td>全局设置开启该项，默认关闭。输出包含盒子，支持整段播放，遇到至少约 2 秒的合格音频。当前桌面端还要求自主动作 100%、本轮未手动接管</td><td>实体蓝牙连接、准备状态、未设行走模式、无遥控采集、课堂任务、移动或示教时，整次朗读最多申请一次随机挥手或欢呼。短句、仅电脑输出或已在行走模式时不会走这条联动</td></tr>
+<tr><td>手动动作、菜单、指令、导航到达后问候</td><td>操作者明确请求，当前动作和姿态可用</td><td>独立于随机档位。0% 仍能执行授权的手动动作。任务要求「打招呼」时可能同时挥手和发问候语</td></tr></tbody></table></div>
+<p><strong>两种姿态要分清。</strong> 普通对话轻转、前后步和 课堂讲解挥手要求确认行走步态。盒子专用随机挥手或欢呼反而要求准备状态且未进入行走模式。关闭盒子联动后，普通对话档位仍可能让真机轻转。</p>
+<h3>自主动作没有发生时逐项检查</h3><ol>
+<li>当前是否为有效真机连接，账号通过验证，窗口仍持有这次连接？纯仿真、仅连接遥控器或只连盒子不会让实体机动作。Wi-Fi 画面可见也不能证明行走通道就绪。</li>
+<li>查看「对话时自主动作」的已保存值。普通对话是否真的到达第 11 节列出的语音状态？很短的回答、空等倾听、普通文字生成和单独播放本地文件都不能保证触发。</li>
+<li>当前是否在走动、示教、课堂任务、桌宠导航、方向键检查、动作菜单、按键尚未松开或控制通道正忙？自动动作会让位。还会检查停步结果和是否有新的手动输入。</li>
+<li>是否刚按过方向键或停止？手动接管会覆盖本轮后续字幕、思考与回复。录音松开后约 15 秒内迟到的识别或回答也可能归入同轮。不要靠暂停再继续来强行恢复。等待下一轮。</li>
+<li>是否刚做完挥手等固件动作？旧步态可能已经失效。等待自动查询，必要时查询状态并重新进入行走模式。若提示「停步未确认」，优先现场核对，不继续试动作。</li></ol>
+<p><strong>静止讲解配置</strong>。调至 0% 并确认保存，关闭「小布米朗读联动动作」，结束导航与课堂控制，关闭机器人口令，避免菜单动作和方向键。若不需要机身参与，确认停稳后主动断开真机，朗读输出选「仅电脑」。单独静音或隐藏桌宠不能保证机身不动。</p></section>
+<section id="s13">
+<h2><small>13</small>机器人口令、聊天与控制权</h2>
+<h3>三种说话入口</h3><div class="wrap">
+<table class="t3"><thead>
+<tr><th>入口</th><th>如何使用</th><th>结果</th></tr></thead><tbody>
+<tr><td>遥控器录音键</td><td>设置中打开机器人口令，或在课堂任务启用遥控器行走口令。确认麦克风和遥控按键来自同一只设备。松开所有方向键，长按说一句再松开</td><td>有效口令可直接执行。混合输入时普通话语进入聊天草稿。短按和双击不再按普通桌面手势处理</td></tr>
+<tr><td>控制台电脑麦克风</td><td>打开「课堂任务」，用电脑麦克风转写或手填，核对指令再点「执行指令」。只检查画面先选「只识别，不移动」</td><td>可先确认识别结果，避免把识别测试变成行走。电脑收音进行中先结束，再用遥控器口令</td></tr>
+<tr><td>AIChat 主聊天或桌宠</td><td>在控制台按需允许本次连接及摄像头访问。用明确称呼发出指令，查看任务回执。主聊天和已配对 Leio 页面使用相应授权</td><td>提交、执行中、等待选择、停止中、完成、失败为不同阶段。重复发送可能启动新任务</td></tr></tbody></table></div>
+<h3>可以怎么说</h3><div class="wrap">
+<table class="t3"><thead>
+<tr><th>意图</th><th>示例</th><th>使用条件</th></tr></thead><tbody>
+<tr><td>选择步态</td><td>「进入行走模式」「进入全身行走模式」</td><td>在支持的遥控器口令入口使用，站稳后等确认</td></tr>
+<tr><td>前进、后退</td><td>「小布米，向前走一步」「小布米，后退一步」</td><td>先确认步态及目标方向通路</td></tr>
+<tr><td>转向、侧移</td><td>「向左转一下」「向右转一下」「向左移一步」「向右移一步」</td><td>在支持方向口令的控制台使用。主聊天可用的词表可能更小</td></tr>
+<tr><td>动作</td><td>「小布米，挥手」「握手」「欢呼」「跳舞」</td><td>使用支持动作口令的遥控会话。后台优先带上「小布米」。主聊天可先用挥手或握手测试</td></tr>
+<tr><td>多步</td><td>「小布米，向前走三步」「小布米，向后走两步」</td><td>需要支持计步路线的宿主和可核对的通路。多步通常为 2～10 步。方向或数量不明确时补充完整指令</td></tr>
+<tr><td>观察／寻找</td><td>「看看垃圾桶」「走到讲台旁边」「跟着靠门的人」</td><td>先确认摄像头及当前版本支持观察、目标行走或跟随。多个候选时先选择</td></tr>
+<tr><td>到达后问候</td><td>「走到讲台旁边再挥手」</td><td>支持的课堂场景会在到达后重新观察位置，条件不足可只停步</td></tr>
+<tr><td>停止</td><td>「停止」「小布米，停止」</td><td>必须有接收该口令的有效通道。普通听写可能只留下文字，请优先使用屏幕停止控件</td></tr></tbody></table></div>
+<p>先确定正在使用哪个入口。普通聊天收到一段动作描述、回答里出现「挥手」或电视正在播放语音，都不能据此判断真机已执行。观察任务状态与机身反馈。转写错误、来源不唯一、权限不足或连接变化时先查状态，不要连续重发。</p></section>
+<section id="s14">
+<h2><small>14</small>摄像头、行走与课堂任务</h2>
+<h3>选择视角</h3><ul>
+<li><strong>固定教室摄像头</strong>。在控制台「课堂任务 → 教室画面」选择摄像头，开启并检查镜像。被动视角要求看见机器人、地面和目标。需要时标定地面四角、场地宽深和机头朝向。移动相机后重新标定。</li>
+<li><strong>机器人前方视角</strong>。机载镜头通常需 Wi-Fi，先用「查看内置摄像头」确认画面。主导视角把镜头朝向当作前方。目标不在画面中、附近允许转身时，任务可能主动转身寻找，再拍照判断。这类转身不受对话动作 0% 限制。</li>
+<li><strong>桌宠导航</strong>。支持时后台可按需读取机载画面，关闭视频预览仍可能执行已授权的导航。手动开的预览在任务结束后可能保留。要结束任务点「停止导航」，不能只关预览。</li></ul>
+<h3>第一次视觉任务</h3><ol>
+<li>检查画面是否新鲜，确保允许拍摄及交给所选服务处理课堂画面。先点「只识别，不移动」，核对目标、方向和最近识别画面。若方向错误，先检查镜像、视角与标定。</li>
+<li>在「行走设置」查看招呼距离、置信度和点动档位。界面默认置信度 0.75，部分宿主仅接受此值。可先试走一步、测量实际步幅和转角，再按多次平均值填入。换档会清空手动标定值。</li>
+<li>常规逐步模式会在点动停稳后重新观察。启用「前进后自动截屏，由 AI 判断是否继续行走」可能连续发起后续判断。单图规划用一张图估算路线，无法保证后续环境不会改变。</li>
+<li>选择「单图规划并行走」前核对目标及路线。目标不明、视野遮挡、图像过期、置信度低、通路不足或位移与预期不符时，先查看原因。跟随任务可能持续运行，应主动结束。</li>
+<li>指定距离、固定机位及目标选择优先在前台控制台操作。等待显示任务结束并核对机身。自动问候与手动握手都需要停稳后再执行。</li></ol><div class="wrap">
+<table class="t3"><thead>
+<tr><th>课堂点动档位</th><th>指令幅度</th><th>单次标称时间</th></tr></thead><tbody>
+<tr><td>轻柔</td><td>40 / 127</td><td>0.4 秒</td></tr>
+<tr><td>标准</td><td>64 / 127</td><td>0.8 秒</td></tr>
+<tr><td>加强</td><td>80 / 127</td><td>1.0 秒</td></tr></tbody></table></div></section>
+<section id="s15">
+<h2><small>15</small>感知盒子、电脑麦克风与机器人喇叭</h2>
+<h3>感知盒子连接</h3><ol>
+<li>到「感知盒子」。同一网络可留空地址自动查找，也可填写盒子 IPv4 和已设置的配对码。直连 xiaozhi-box-XXXX 热点时可尝试 192.168.5.1。核对扫描结果再连接。</li>
+<li>支持蓝牙配网的盒子固件为 v2.2.3 及以上。首次配网开机，重新配网按页面提示长按 BOOT 3～10 秒后松开，扫描并选择 BUMI_ 设备，优先使用 2.4 GHz 网络。界面提示凭据通过蓝牙明文发送，请在可信环境中操作。</li>
+<li>查看连接日志，点「开启预览」核对画面，再用「盒子试音」听约两秒提示音。拖动音量后等待盒子回读。盒子可独立工作，能看到画面不代表机器人已连接。</li></ol><div class="wrap">
+<table class="t2"><thead>
+<tr><th>设备或功能</th><th>用法与区别</th></tr></thead><tbody>
+<tr><td>盒子收音</td><td>「开始收音」后可电脑试听、保存 WAV 或在盒子播放。最长 5 分钟，16 kHz 单声道。此手动录音与第 06 节的遥控听写分开</td></tr>
+<tr><td>电脑麦克风转播</td><td>点「开始实时麦克风」并授权，声音送到盒子。用「停止音频」结束，避免与实时通话、电脑扬声器相互回授</td></tr>
+<tr><td>盒子播放</td><td>可选择音频文件播放并调整盒子音量。普通文件播放不能当作自动招手测试</td></tr>
+<tr><td>AIChat 朗读输出</td><td>全局设置可选「电脑和机器人」「仅电脑」「仅机器人」。在盒子朗读通道中，「机器人」对应连接的音视频盒子输出。联动动作另见第 12 节</td></tr>
+<tr><td>机身文字说话</td><td>在动作库或「机器人喇叭与音频播放」输入文本。最多 120 个 UTF-8 字节，纯常用汉字约 40 字。试用入口需本次连接明确开启，发送成功不代表固件支持或已经出声</td></tr>
+<tr><td>机身 Wi-Fi 音频</td><td>刷新机器人本地音频列表后播放、停止或删除。支持时可用喜马拉雅故事控制的曲目、专辑、上一首、暂停、下一首和停止，留意设备回包</td></tr>
+<tr><td>机身音量</td><td>选择 0～100% 后点「设置音量」，协议不回读当前值。遥控器音量键只调整电脑，不能用它判断机身或盒子音量</td></tr></tbody></table></div></section>
+<section id="s16">
+<h2><small>16</small>虚拟教室、屏幕手柄与键盘</h2>
+<p>从「视图 → 虚拟教室…」或托盘打开。首次试验建议只用仿真，核对底栏分别显示的真机和遥控器状态。标题栏「已连接」与教室「已就绪」不同。返回前台后松开全部按键，等待输入恢复。</p><div class="wrap">
+<table class="t3"><thead>
+<tr><th>虚拟操作</th><th>屏幕手柄／鼠标／触屏</th><th>键盘或 RC003</th></tr></thead><tbody>
+<tr><td>前进／后退</td><td>按住上／下，松开结束</td><td>W / S，或 ↑ / ↓</td></tr>
+<tr><td>左转／右转</td><td>按左／右</td><td>A / D，或 ← / →</td></tr>
+<tr><td>左右侧走</td><td>双击同侧方向</td><td>遥控器双击相同方向</td></tr>
+<tr><td>打开动作列表</td><td>点 ⋯，停止当前虚拟动作</td><td>按 ≡。↑ ↓ 选，OK 执行，← → 保持选项</td></tr>
+<tr><td>挥手</td><td>点中央圆键或菜单项</td><td>仅仿真时菜单外 OK 可挥手，真机联动时用菜单明确选择</td></tr>
+<tr><td>歪头、庆祝、复位</td><td>点对应图标</td><td>没有为这些操作单独分配遥控器键</td></tr>
+<tr><td>指定位置与视角</td><td>点地面或顶部视角按钮，全景或跟拍时可拖动虚拟机器人</td><td>用屏幕完成</td></tr>
+<tr><td>沙盒物品</td><td>拖入物品，选中后删除</td><td>Delete 删除，Esc 取消拖动或选择</td></tr></tbody></table></div><ul>
+<li>虚拟教室与沙盒保存各自的虚拟位置。切场景或复位会停止正在运行的积木。复位不会命令真机走回原位。使用积木前看清「仅虚拟」或联动状态。</li>
+<li>教室黑板电视可在屏幕遥控按下、实体方向／OK／菜单按下时刷新主屏截图，双击可能刷新两次。Mac 可能需屏幕录制权限。截图失败时可能保留上一张。沙盒不刷新课堂电视。</li>
+<li>真机并行时同一 RC003 可能同时控制两边。教室失焦可暂停仿真，实体遥控仍可能继续。Windows 全局课堂菜单、机器人接管可能先于教室处理方向和确认键。单独使用键盘仿真优先选 WASD，并先断开真机。</li></ul></section>
+<section id="s17">
+<h2><small>17</small>现场快速排查和结束清单</h2><div class="wrap">
+<table class="t2"><thead>
+<tr><th>看到的情况</th><th>先做什么</th></tr></thead><tbody>
+<tr><td>机器人转了一下却没转回来</td><td>确认是否暂停、手动接管、换档、切会话或断连。核对实际朝向，不依赖自动补偿</td></tr>
+<tr><td>自主动作 50% 仍挥手</td><td>看是否刚选择 「讲解这页内容」、明确菜单或问候任务</td></tr>
+<tr><td>自主动作 0% 仍转身</td><td>查看视觉寻找、导航、手动控制、后台口令与已下发的固件动作。先停止任务，核对保存结果</td></tr>
+<tr><td>能听到声音但完全不动</td><td>看声音来自电脑、盒子还是机身。检查第 11～12 节对应的步态和忙碌条件，勿通过反复提高档位排错</td></tr>
+<tr><td>机器人动作后方向键失效</td><td>松开所有键，关菜单，等步态新回报。必要时查询状态，重新选择行走模式</td></tr>
+<tr><td>关了窗口仍能控制</td><td>后台连接没有释放。回到控制台主动停止并断开，核对自动重连</td></tr>
+<tr><td>有图像但不能导航</td><td>确认选对视角、权限、画面时效、通路及任务能力。先仅识别再试</td></tr>
+<tr><td>遥控掉线或机器人失联</td><td>松开按键，现场核对机身。掉线时软件会尝试停止或清理待执行输入，链路中断后无法确认结果。重连后先核对设备、姿态和步态</td></tr>
+<tr><td>需要排查蓝牙指令</td><td>在「蓝牙消息监听」点开始监听，区分电脑写出与机器人返回。只在当前窗口保留，可清空。写出记录不能证明动作完成</td></tr></tbody></table></div>
+<p><strong>结束一堂课</strong>。先停止行走、跟随和导航，退出菜单并结束示教。核对机身，结束实时通话、麦克风转播、摄像头及课堂共享。按现场需要收纳、断开真机和盒子，退出演示与遥控监听。最后让课件获得焦点，核对电脑方向键、回车、F5 和音量恢复。</p></section>
+<section id="s18">
+<h2><small>18</small>适用版本与核对依据</h2>
+<p>按 2026-12-16 本地工作区整理，桌面端 keepworkExtension 0170e9b，AIChat 网页侧按 12 月 16 日本地源码核对。未用两台实机及 RC003、真机联测。兼容版 CEF、旧版客户端、其他遥控器或仅网页访问，功能可能不同。Windows 7 / 8 兼容端不具备此原版蓝牙语音服务。</p>
+<p>主要核对文件位于 apps/aichat-rust 下的 remote-voice.html、src/remote-voice.ts、src/pet.ts、src/bumi-control.ts、src-tauri/src/remote_voice/ 下的 native_input.rs、native_input_macos.m、teacher_keys.rs、directions.rs、gestures.rs、ble.rs、ble_routing.rs、dialogue.rs，以及 app/ 下的 remote_demo_windows.rs、startup.rs、pet_host.rs。网页侧核对 js/integrations/desktop_pet.js 和 remote_dialogue.js。
+机器人和音视频部分核对了 bumi-control.html、src/bumi-conversation-motion.ts、src/bumi-control-teach.ts、src/bumi-simulator.ts、public/bumi-classroom-scene.js、src-tauri/src/app/bumi/ 中的 conversation_motion.rs 及其测试、classroom.rs、teacher.rs、remote_input.rs、bluetooth.rs、box_link/audio.rs，以及 AIChat 的 js/integrations/bumi_classroom.js、js/voice/bumi_read_aloud.js 和 js/app/global_settings.js。文中的时间是程序控制值，实际动作、延迟、距离及固件行为以现场为准。</p></section></main><footer><a href="#top">↑ 目录</a></footer>
+<script>
+const chapters=[...document.querySelectorAll('section')],links=[...document.querySelectorAll('nav a')],q=document.querySelector('input');
+function search(){let n=0;chapters.forEach((s,i)=>{let match=s.textContent.toLowerCase().includes(q.value.trim().toLowerCase());s.hidden=links[i].hidden=!match;links[i].style.display=match?'flex':'none';if(match)n++});document.querySelector('#count').textContent=n+' / 19 章 · 清空搜索恢复全册'}
+q.oninput=search;search();addEventListener('hashchange',()=>links.forEach(a=>a.classList.toggle('on',a.hash===location.hash)));
+
+const remote = document.getElementById('remote');
+const rows = document.querySelectorAll('#s01 tbody tr');
+const keys = [[25,7],[75,7],[50,15],[50,30],[21,22.5],[79,22.5],[50,22.5],[29,38],[29,47.7],[70,38],[29,57],[70,57],[70,48]];
+keys.forEach(([x,y],i)=>{
+ const [label,win,mac] = Array.from(rows[i===12?9:i].cells, c=>c.textContent);
+ const key=document.createElement('button');
+ key.type='button';
+ key.style.left=x+'%';
+ key.style.top=y+'%';
+ key.title=i===12?'音量减':i===9?'音量加':label;
+ key.setAttribute('aria-label',key.title);
+ key.onclick=()=>{
+   remote.querySelectorAll('button').forEach(k=>k.setAttribute('aria-pressed',String(k===key)));
+   document.querySelector('#details strong').textContent=key.title;
+   document.querySelector('#details p').textContent=mac==='同左'?win:'Windows　'+win+'。 Mac　'+mac;
+ };
+ remote.append(key);
+ if(i===1)key.click();
+});
+document.querySelectorAll('header a').forEach(a=>a.onclick=()=>{q.value='';search()});
+</script></body></html>

@@ -925,7 +925,7 @@ fn open_on_window_thread(
             }
             allowed
         })
-        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .on_new_window(|url, _| super::platform::hardware_guide_popup(&url))
         .on_page_load(device_connection_on_load(
             connect_device,
             trusted_page,

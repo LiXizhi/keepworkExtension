@@ -413,3 +413,7 @@ summary { font-weight: var(--desktop-weight-heading); cursor: pointer; color: va
   :root:not([data-theme="light"]) details { border-color: #434b59; }
   :root:not([data-theme="light"]) .remote-photo { filter: drop-shadow(0 8px 20px rgba(0, 0, 0, 0.5)); }
 }
+
+.voice-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+
+.hardware-guide { color: inherit; font-size: 13px; text-underline-offset: 3px; padding: 3px 0; }

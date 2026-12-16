@@ -836,3 +836,5 @@ input[type="range"] { width: 100%; accent-color: var(--primary); }
     --primary-label: #181818;
   }
 }
+
+.hardware-guide { color: inherit; font-size: 13px; text-underline-offset: 3px; padding: 3px 0; }

@@ -11,6 +11,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+const HARDWARE_GUIDE: &str = "https://cdn.keepwork.com/keepwork/cdn/aichat-hardware/index.html";
+
+// Both hardware panels stay local. Only the published guide may leave the app.
+pub(super) fn hardware_guide_popup(url: &url::Url) -> tauri::webview::NewWindowResponse<tauri::Wry> {
+    if url.as_str() == HARDWARE_GUIDE {
+        if let Err(error) = open_in_system_browser(HARDWARE_GUIDE) {
+            eprintln!("Failed to open hardware guide: {error}");
+        }
+    }
+    tauri::webview::NewWindowResponse::Deny
+}
+
 pub fn open_in_system_browser(raw_url: &str) -> Result<(), String> {
     let valid = external_url(raw_url).ok_or("Invalid external URL")?;
     #[cfg(target_os = "macos")]

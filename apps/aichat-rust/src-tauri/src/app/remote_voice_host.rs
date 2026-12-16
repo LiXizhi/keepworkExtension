@@ -793,7 +793,7 @@ fn build_voice_settings(
         }
         trusted
     })
-    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+    .on_new_window(|url, _| super::platform::hardware_guide_popup(&url))
     .on_page_load(device_connection_on_load(
         connect_device,
         trusted_voice_settings,
