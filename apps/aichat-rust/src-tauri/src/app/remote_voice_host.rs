@@ -908,10 +908,7 @@ pub(super) fn remote_voice_set_auto_send_after_hold(
     if enabled {
         state.membership.access().require()?;
     }
-    #[cfg(windows)]
-    return state.remote_voice.set_auto_send_after_hold(enabled);
-    #[cfg(not(windows))]
-    Err("此设置仅适用于 Windows。".into())
+    state.remote_voice.set_auto_send_after_hold(enabled)
 }
 
 #[tauri::command]

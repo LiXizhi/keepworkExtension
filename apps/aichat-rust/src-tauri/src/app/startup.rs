@@ -445,7 +445,7 @@ pub fn run() {
             let dialogue_app = app_handle.clone();
             core_for_setup.remote_voice.dialogue.install(move |background| super::remote_dialogue::surface(&dialogue_app, background));
             let pet_app = app_handle.clone();
-            #[cfg(windows)]
+            #[cfg(any(target_os = "macos", windows))]
             {
                 let tap_app = app_handle.clone();
                 core_for_setup.remote_voice.set_single_tap(move || super::pet_host::prepare_pet_single_tap(&tap_app));
@@ -491,7 +491,7 @@ pub fn run() {
             core_for_setup.remote_voice.set_key_activity_callback(move |activity, non_back_press| {
                 // Menu has its own reveal operation. A slideshow Enter must
                 // never wake a hidden robot and claim the following arrows.
-                #[cfg(windows)]
+                #[cfg(any(target_os = "macos", windows))]
                 let non_back_press = non_back_press.filter(|_| {
                     !activity.pressed_keys.iter().any(|k| k == "menu"
                         || k == "ok" && (crate::remote_voice::teacher_keys::connected()
@@ -515,7 +515,7 @@ pub fn run() {
             });
             #[cfg(windows)]
             crate::remote_voice::home_windows::install();
-            #[cfg(windows)]
+            #[cfg(any(target_os = "macos", windows))]
             super::teacher::install(&app_handle);
             let back_app = app_handle.clone();
             core_for_setup.remote_voice.set_back_route(move |generation| {
@@ -637,7 +637,7 @@ pub fn run() {
                 // Finished can arrive after the new page has published its pet
                 // snapshot, so it must leave that state intact.
                 if payload.event() == PageLoadEvent::Started {
-                    #[cfg(windows)]
+                    #[cfg(any(target_os = "macos", windows))]
                     {
                         crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
                         crate::remote_voice::reply_keys_windows::clear_main();
@@ -647,7 +647,7 @@ pub fn run() {
                     super::remote_phone_view::sync(window.app_handle());
                     core_for_page_load.pet_approval_return.lock().unwrap().take();
                     core_for_page_load.launch_intents.lock().unwrap().invalidate_document();
-                    #[cfg(windows)]
+                    #[cfg(any(target_os = "macos", windows))]
                     crate::remote_voice::teacher_keys::dismiss();
                     super::bumi::chat::invalidate_main(window.app_handle());
                     #[cfg(any(target_os = "macos", windows))]

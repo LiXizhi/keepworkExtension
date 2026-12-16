@@ -5,7 +5,7 @@ use tauri::WebviewWindow;
 
 type Reporter = Arc<dyn Fn(&'static str, bool) + Send + Sync>;
 
-const DEVICE_KEYS: [&str; 3] = ["home", "menu", "power"];
+const DEVICE_KEYS: [&str; 5] = ["home", "menu", "power", "back", "tv"];
 
 #[derive(Default)]
 struct Held {

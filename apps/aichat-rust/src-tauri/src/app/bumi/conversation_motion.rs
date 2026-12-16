@@ -81,7 +81,6 @@ struct Run {
     brief: bool,
     paused: bool,
     cancellation: u64,
-    #[cfg(windows)]
     manual_revision: u64,
 }
 
@@ -147,7 +146,6 @@ impl Turn {
             active: active && !self.run.manual && level != 0,
             level,
             paused: self.speech.paused,
-            #[cfg(windows)]
             manual_revision: crate::remote_voice::teacher_keys::manual_revision(),
             brief: self.press.is_some() || self.speech.listening || self.speech.dictating,
             ..self.run
@@ -367,14 +365,12 @@ async fn return_due(events: &watch::Receiver<Run>, start: Run) -> bool {
     }
 }
 
-#[cfg(windows)]
 pub(in crate::app) fn manual_override(app: &AppHandle) {
     app.state::<Arc<Control>>().conversation.interrupt();
 }
 
 // An accepted "explain" selection is a single-use greeting, never a
 // renderer-supplied motor command. Do not queue it behind other activity.
-#[cfg(windows)]
 pub(in crate::app) fn lesson_greeting(app: &AppHandle, ticket: u64) {
     use crate::remote_voice::{buttons::directions, teacher_keys};
     let Some(link) = directions::live_bumi_link() else { return };
@@ -499,7 +495,6 @@ fn allowed(
     start: Run,
     paired: bool,
 ) -> bool {
-    #[cfg(windows)]
     if !crate::remote_voice::teacher_keys::stop_ready()
         || crate::remote_voice::teacher_keys::menu_open()
         || start.manual_revision != crate::remote_voice::teacher_keys::manual_revision() {
@@ -568,7 +563,6 @@ async fn perform(
         // A firmware gesture invalidates the previous gait, even on uncertain writes.
         if result.is_ok() || bluetooth.snapshot().gait_confirmed != Some(true) {
             report(app, link, "wave");
-            #[cfg(windows)]
             if result.is_ok() {
                 let revision = crate::remote_voice::teacher_keys::stop_revision();
                 super::teacher::refresh_after_gesture(app, link, revision, bluetooth.mark_gesture(), 450);

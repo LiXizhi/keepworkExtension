@@ -104,11 +104,9 @@ fn slide_keys_never_reveal_a_hidden_pet_even_when_back_is_still_held() {
     assert!(!has_non_back_key_press(&keys(&["back"]), &keys(&[])));
     assert!(!has_non_back_key_press(&keys(&["up"]), &keys(&["up"])));
     assert!(!has_non_back_key_press(&keys(&["up"]), &keys(&[])));
-    if cfg!(windows) {
-        assert!(!has_non_back_key_press(&keys(&[]), &keys(&["tv"])));
-        assert!(!has_non_back_key_press(&keys(&["tv"]), &keys(&[])));
-        assert!(has_non_back_key_press(&keys(&["tv"]), &keys(&["tv", "ok"])));
-    }
+    assert!(!has_non_back_key_press(&keys(&[]), &keys(&["tv"])));
+    assert!(!has_non_back_key_press(&keys(&["tv"]), &keys(&[])));
+    assert!(has_non_back_key_press(&keys(&["tv"]), &keys(&["tv", "ok"])));
     for key in ["up", "down", "left", "right"] {
         for previous in [&[][..], &["back"], &["tv"], &["left"]] {
             assert!(!has_non_back_key_press(&keys(previous), &keys(&[key])));
@@ -479,7 +477,7 @@ fn hold_auto_send_defaults_off_and_persists_without_interrupting_the_session() {
     let enabled = voice.set_auto_send_after_hold(true).unwrap();
     assert!(enabled.running && enabled.config.auto_send_after_hold);
     assert!(!*stop.borrow());
-    assert_eq!(voice.auto_send_after_hold(), cfg!(windows));
+    assert!(voice.auto_send_after_hold());
     let reopened = RemoteVoice::new(&profile);
     assert!(reopened.snapshot().config.auto_send_after_hold);
     assert_eq!(reopened.snapshot().config.device, "legacy-device");
@@ -1011,7 +1009,7 @@ async fn pet_final_edits_use_the_press_owner_including_partial_commands_and_reje
         .deliver_recognition(1, Some(&owner), "late", true)
         .await;
     assert_eq!(edits.lock().unwrap().len(), 5);
-    assert_eq!(auto_sends.load(std::sync::atomic::Ordering::Relaxed), usize::from(cfg!(windows)));
+    assert_eq!(auto_sends.load(std::sync::atomic::Ordering::Relaxed), 1);
     std::fs::remove_dir_all(profile).unwrap();
 }
 

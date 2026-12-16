@@ -28,7 +28,6 @@ impl Readings {
         self.battery
     }
 
-    #[cfg(any(windows, test))]
     pub(super) fn status(self) -> Option<i8> {
         self.status
     }

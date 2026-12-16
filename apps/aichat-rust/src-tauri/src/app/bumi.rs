@@ -12,9 +12,9 @@ use url::Url;
 mod bluetooth;
 #[cfg(windows)]
 pub(super) use bluetooth::start_npl_listener;
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 mod teacher;
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) use teacher::{teacher_action, teacher_gait, teacher_stop};
 pub(super) mod box_link;
 pub(super) mod chat;
@@ -64,7 +64,7 @@ const UNSUPPORTED: &str = "Bumi 蓝牙控制需要 macOS 或 Windows 桌面版�
 
 #[derive(Default)]
 pub(super) struct Control {
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     menu_wave: Mutex<Option<teacher::MenuWave>>,
     window: Mutex<Option<watch::Sender<()>>>,
     simulator: Mutex<Option<simulator::Session>>,
@@ -1040,7 +1040,7 @@ pub(super) async fn bumi_control(
     request: Request,
     menu_ticket: Option<u64>,
 ) -> Result<Snapshot, String> {
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     if menu_ticket.is_some() { return Err("此平台不支持桌宠动作菜单。".into()); }
     if !window
         .url()
@@ -1074,7 +1074,6 @@ pub(super) async fn bumi_control(
     }
     #[cfg(any(target_os = "macos", windows))]
     {
-        #[cfg(windows)]
         let wave = menu_ticket.map(|ticket| teacher::claim_wave(&control, ticket, &request)).transpose()?;
         let attempt_id = match &request {
             Request::Scan { attempt_id }
@@ -1291,7 +1290,6 @@ pub(super) async fn bumi_control(
             } if voice_action.is_none() => command.remote_direction()?.map(|key| (*id, key)),
             _ => None,
         };
-        #[cfg(windows)]
         if let Some(wave) = &wave {
             bluetooth.check_menu_owner(&wave.link)?;
         }
@@ -1303,11 +1301,9 @@ pub(super) async fn bumi_control(
             _ => Ok(()),
         };
         let verify = || {
-            #[cfg(windows)]
             if let Some(wave) = &wave { return wave.verify(&control); }
             verify_input()
         };
-        #[cfg(windows)]
         let gesture = teacher::console_gesture(&request);
         let settings = matches!(request, Request::Status);
         let result = bluetooth
@@ -1320,12 +1316,10 @@ pub(super) async fn bumi_control(
                 verify,
             )
             .await;
-        #[cfg(windows)]
         if let Some(wave) = wave {
             let _ = wave.done.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
         }
         let mut result = result?;
-        #[cfg(windows)]
         if let Some((link, delay)) = gesture.filter(|(link, _)| result.connection_id.as_ref() == Some(&link.id)) {
             teacher::refresh_after_gesture(window.app_handle(), &link, crate::remote_voice::teacher_keys::stop_revision(),
                 bluetooth.mark_gesture(), delay);

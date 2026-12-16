@@ -306,8 +306,16 @@ pub(crate) fn link_changed(link: &BumiLink) {
     ENTER.last_make.store(0, SeqCst);
     ENTER.last_break.store(0, SeqCst);
     // Keep the same native listener while either voice input or a robot needs it.
+    #[cfg(windows)]
     STOP_LISTENER.store(super::native_input::robot_listener(true).is_ok(), SeqCst);
 }
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_listener(ready: bool) {
+    if STOP_LISTENER.swap(ready, SeqCst) && !ready && connected() {
+        request_stop();
+    }
+}
+
 pub(crate) fn robot_visible(visible: bool) {
     transition(ROBOT_VISIBLE, if visible { ROBOT_VISIBLE } else { 0 });
 }
@@ -316,8 +324,11 @@ pub(crate) fn update_robot(connected: bool, remote: bool, gait: Option<(Option<i
     if !connected && directions::live_bumi_link().is_none() && ROBOT.swap(false, SeqCst) {
         READY.store(false, SeqCst);
         *GAIT.lock().unwrap() = (None, false, false);
-        STOP_LISTENER.store(false, SeqCst);
-        let _ = super::native_input::robot_listener(false);
+        #[cfg(windows)]
+        {
+            STOP_LISTENER.store(false, SeqCst);
+            let _ = super::native_input::robot_listener(false);
+        }
         direction(None);
         MENU_OPEN.store(false, SeqCst);
         *MENU.lock().unwrap() = (None, vec![]);
@@ -368,7 +379,13 @@ pub(crate) fn guard_changed(enabled: bool) {
 // alone commits a row. Still account for both reports of the same press,
 // including a late Raw Input make after the hook has closed the menu.
 pub(crate) fn enter(stamp: u32, extended: bool, release: bool, raw: bool) {
-    if ENTER.stop_edge(stamp, extended, release, raw, menu_open()) && owns_robot_keys() {
+    if ENTER.stop_edge(stamp, extended, release, raw, menu_open()) {
+        stop_and_toggle();
+    }
+}
+
+fn stop_and_toggle() {
+    if owns_robot_keys() {
         if let Some(revision) = queue_stop() {
             super::reply_keys_windows::robot_ok(revision);
         }
@@ -410,6 +427,100 @@ impl EnterPress {
     }
 }
 
+// Both native adapters supply these bits in the same order. Only the Windows
+// adapter needs to deduplicate hook and Raw Input reports before calling us.
+const RIGHT: u8 = 8;
+const OK: u8 = 16;
+pub(super) const MENU_BIT: u8 = 32;
+const ARROWS: [(u8, &str); 4] = [(1, "up"), (2, "down"), (4, "left"), (RIGHT, "right")];
+
+#[derive(Debug, PartialEq, Eq)]
+enum Control {
+    Ignore,
+    Menu,
+    Confirm,
+    Navigate(&'static str),
+    Arrows { enabled: bool, pressed: u8 },
+}
+
+fn classify(before: u8, held: u8, visible: bool, menu: bool, demo: bool) -> Control {
+    let changed = before ^ held;
+    if changed == 0 || demo { return Control::Ignore; }
+    let make = held & changed;
+    if make & MENU_BIT != 0 { return Control::Menu; }
+    if menu && before == 0 && matches!(make, RIGHT | OK) { return Control::Confirm; }
+    if changed & 15 == 0 { return Control::Ignore; }
+    if menu && before == 0 {
+        if let Some((_, name)) = ARROWS.iter().find(|(bit, _)| *bit == make) {
+            return Control::Navigate(name);
+        }
+    }
+    Control::Arrows {
+        enabled: visible && !menu && held & (MENU_BIT | OK) == 0,
+        pressed: held & 15,
+    }
+}
+
+pub(super) fn control_edge(before: u8, held: u8, visible: bool, menu: bool, demo: bool) {
+    match classify(before, held, visible, menu, demo) {
+        Control::Ignore => {}
+        Control::Menu => toggle_menu(),
+        Control::Confirm => choose_shortcut(),
+        Control::Navigate(name) => {
+            navigate_menu(name);
+            directions::robot_arrows(&[name.into()], false);
+        }
+        Control::Arrows { enabled, pressed } => {
+            let arrows: Vec<String> = ARROWS.iter().filter(|(bit, _)| pressed & bit != 0)
+                .map(|(_, name)| String::from(*name)).collect();
+            if enabled && held & !before != 0 { manual_input(); }
+            direction(if enabled && arrows.len() == 1 { Some(&arrows[0]) } else { None });
+            directions::robot_arrows(&arrows, enabled);
+        }
+    }
+}
+
+// RemoteButton in buttons_macos.m has Menu before the four arrows and OK.
+#[cfg(any(target_os = "macos", test))]
+fn hid_controls(mask: u32) -> u8 {
+    ((mask >> 3) & 31) as u8 | if mask & (1 << 2) != 0 { MENU_BIT } else { 0 }
+}
+
+#[cfg(target_os = "macos")]
+static MAC_HELD: AtomicU8 = AtomicU8::new(0);
+#[cfg(target_os = "macos")]
+static MAC_CLAIM: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(target_os = "macos")]
+pub(super) fn mac_control_held() -> bool {
+    MAC_CLAIM.load(SeqCst) != 0
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn hid_report(mask: u32, demo: bool) {
+    let held = hid_controls(mask);
+    let before = MAC_HELD.swap(held, SeqCst);
+    let menu = menu_open();
+    let visible = owns_robot_keys();
+    let ready = STOP_LISTENER.load(SeqCst) && !demo;
+    // Remember ownership across a menu confirmation, including its release.
+    MAC_CLAIM.fetch_and(held, SeqCst);
+    if before == held { return; }
+    if !ready {
+        // Release any motion latch even when a demo or lost listener owns key-up.
+        if (before ^ held) & 15 != 0 {
+            direction(None);
+            directions::robot_arrows(&[], false);
+        }
+        return;
+    }
+    if visible || menu {
+        MAC_CLAIM.fetch_or(held & !before, SeqCst);
+    }
+    if held & !before & OK != 0 && !menu { stop_and_toggle(); }
+    control_edge(before, held, visible, menu, demo);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +536,38 @@ mod tests {
             assert!(press.first_make(30, false, false, false));
         }
     }
+    #[test]
+    fn windows_hook_and_mac_hid_apply_identical_classroom_edges() {
+        use Control::*;
+        for (win, hid) in [(1, 3), (2, 4), (4, 5), (8, 6), (16, 7), (32, 2)] {
+            let mac = hid_controls(1 << hid);
+            assert_eq!(win, mac);
+            for key in [win, mac] {
+                assert_eq!(classify(key, key, true, true, false), Ignore);
+                assert_eq!(classify(0, key, true, true, true), Ignore);
+                let pressed = classify(0, key, true, true, false);
+                match key {
+                    RIGHT | OK => assert_eq!(pressed, Confirm),
+                    MENU_BIT => assert_eq!(pressed, Menu),
+                    1 => assert_eq!(pressed, Navigate("up")),
+                    2 => assert_eq!(pressed, Navigate("down")),
+                    _ => assert_eq!(pressed, Navigate("left")),
+                }
+                assert_ne!(classify(2, 2 | key, true, true, false), Confirm);
+                assert_ne!(classify(key, 0, true, true, false), Confirm);
+                assert_ne!(classify(0, key, true, false, false), Confirm);
+                if key < OK {
+                    for visible in [false, true] {
+                        assert_eq!(classify(0, key, visible, false, false),
+                            Arrows { enabled: visible, pressed: key });
+                    }
+                }
+            }
+        }
+        // Back, TV, Home and volume must never become motion.
+        assert_eq!(hid_controls(1 | 2 | (1 << 12) | (7 << 8)), 0);
+    }
+
     #[test]
     fn robot_arrows_follow_visibility_independently_of_conversation_focus() {
         for flags in 0..=u8::MAX {

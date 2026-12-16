@@ -89,6 +89,8 @@ bool keepwork_remote_tv_sender(uint64_t sender) { return sender == 42; }
 #include "../../src-tauri/src/remote_voice/native_input_macos.m"
 CFTypeRef fixtureCopyHID(CGEventRef event) { return CFRetain(event); }
 uint64_t fixtureSenderID(CFTypeRef hid) { return fixtureSender; }
+static bool voiceArmed = true;
+bool keepwork_remote_voice_armed(void) { return voiceArmed; }
 static bool bumiOwnsRemote;
 bool keepwork_bumi_owns_remote(void) { return bumiOwnsRemote; }
 static unsigned bumiOKDownEdges, bumiOKUpEdges;
@@ -294,6 +296,9 @@ static void home_does_not_type_into_the_foreground_app(void) {
         fixtureSender = 7; // Ordinary keyboard Home keeps its navigation behavior.
         assert(voiceKey(NULL, type, home, &tap) == home);
         fixtureSender = 42;
+        voiceArmed = false;
+        assert(voiceKey(NULL, type, home, &tap) == home);
+        voiceArmed = true;
         assert(voiceKey(NULL, type, home, &tap) == NULL);
         atomic_store(&tap.enabled, false);
         assert(voiceKey(NULL, type, home, &tap) == home);

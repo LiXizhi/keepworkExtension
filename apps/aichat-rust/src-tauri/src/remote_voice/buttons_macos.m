@@ -21,7 +21,7 @@ typedef enum {
     BackButton, HomeButton, MenuButton,
     UpButton, DownButton, LeftButton, RightButton, OkButton,
     VolumeUpButton, VolumeDownButton, MuteButton, PowerButton,
-    ButtonCount
+    TVButton, ButtonCount
 } RemoteButton;
 static const uint32_t buttonUsage[ButtonCount] = {
     [BackButton] = 0xF1, [HomeButton] = 0x4A, [MenuButton] = 0x65,
@@ -29,7 +29,7 @@ static const uint32_t buttonUsage[ButtonCount] = {
     [RightButton] = 0x4F, [OkButton] = 0x28,
     [VolumeUpButton] = kHIDUsage_KeyboardVolumeUp, [VolumeDownButton] = kHIDUsage_KeyboardVolumeDown,
     [MuteButton] = kHIDUsage_KeyboardMute,
-    [PowerButton] = 0x66,
+    [PowerButton] = 0x66, [TVButton] = 0x35,
 };
 
 static int buttonForUsage(uint32_t usage) {
@@ -91,9 +91,8 @@ typedef struct {
     bool cancelled;
     bool detached;
     CFRunLoopRef runloop;
-    void (*reportPressed)(uint32_t);
+    void (*reportPressed)(uint32_t, bool);
     void (*sourceChanged)(void);
-    bool (*ownsBack)(void);
 } ButtonContext;
 
 static pthread_mutex_t buttonsLifecycle = PTHREAD_MUTEX_INITIALIZER;
@@ -126,7 +125,7 @@ static void clearEdges(ButtonContext *context) {
     memset(context->edges, 0, sizeof(context->edges));
     context->tapHead = 0;
     context->tapCount = 0;
-    if (context->reportPressed) context->reportPressed(0);
+    if (context->reportPressed) context->reportPressed(0, context->demoMode);
 }
 
 static uint32_t pressedMask(const ButtonContext *context) {
@@ -207,6 +206,10 @@ static void applySources(ButtonContext *context, const ButtonSource *sources, si
     pthread_mutex_unlock(&context->mutex);
 }
 
+static bool isBackButton(RemoteButton button) {
+    return button == BackButton || button == TVButton;
+}
+
 static void buttonEdge(ButtonContext *context, uint64_t registry, uint32_t page,
                        uint32_t usage, bool down, uint64_t now) {
     pthread_mutex_lock(&context->mutex);
@@ -243,14 +246,13 @@ static void buttonEdge(ButtonContext *context, uint64_t registry, uint32_t page,
     } else if (down) {
         if (!edges->downMask) {
             edges->pressedAt = now;
-            edges->suppressTap = context->demoMode
-                || (button == BackButton && context->ownsBack && context->ownsBack());
+            edges->suppressTap = context->demoMode;
         }
         edges->downMask |= bit;
     } else if (edges->downMask & bit) {
         edges->downMask &= ~bit;
         if (!edges->downMask && !edges->suppressTap && now >= edges->pressedAt && now - edges->pressedAt < 1000
-            && (button == BackButton || button == HomeButton)) {
+            && (isBackButton(button) || button == HomeButton)) {
             if (context->tapCount == TAP_CAPACITY) {
                 context->tapHead = (context->tapHead + 1) % TAP_CAPACITY;
                 context->tapCount--;
@@ -258,11 +260,11 @@ static void buttonEdge(ButtonContext *context, uint64_t registry, uint32_t page,
             size_t tail = (context->tapHead + context->tapCount) % TAP_CAPACITY;
             context->taps[tail] = (ButtonTap){ .button = button, .releasedAt = now };
             context->tapCount++;
-            if (button == BackButton) context->snapshot.code = 1;
+            if (isBackButton(button)) context->snapshot.code = 1;
         }
     }
     if (context->reportPressed && wasPressed != (edges->downMask != 0)) {
-        context->reportPressed(pressedMask(context));
+        context->reportPressed(pressedMask(context), context->demoMode);
     }
     pthread_mutex_unlock(&context->mutex);
 }
@@ -277,15 +279,16 @@ static bool pollTapAt(ButtonContext *context, RemoteButton button, uint64_t now)
         bool fresh = now >= tap.releasedAt && now - tap.releasedAt < 1000;
         bool armed = context->enabled && context->ready && !context->blocked
             && !context->edges[tap.button].releaseMask;
-        if (fresh && armed && tap.button != button) break;
+        RemoteButton action = isBackButton(tap.button) ? BackButton : tap.button;
+        if (fresh && armed && action != button) break;
         context->tapHead = (context->tapHead + 1) % TAP_CAPACITY;
         context->tapCount--;
         if (fresh && armed) {
             pressed = true;
-            if (tap.button == BackButton) context->snapshot.code = 1;
+            if (action == BackButton) context->snapshot.code = 1;
             break;
         }
-        if (!fresh && armed && tap.button == BackButton) context->snapshot.code = 9;
+        if (!fresh && armed && action == BackButton) context->snapshot.code = 9;
     }
     pthread_mutex_unlock(&context->mutex);
     return pressed;
@@ -383,7 +386,8 @@ static bool sourceFromDevice(IOHIDDeviceRef device, ButtonSource *out) {
     if (!knownRemote(numberProperty(device, kIOHIDVendorIDKey), numberProperty(device, kIOHIDProductIDKey), transport, keyboard ? 1 : 0, keyboard ? 6 : 0)) return false;
     memset(out, 0, sizeof(*out));
     if (!sampleButton(device, BackButton, &out->needsRelease[BackButton])) return false;
-    for (RemoteButton key = MenuButton; key <= RightButton; key++) {
+    sampleButton(device, TVButton, &out->needsRelease[TVButton]);
+    for (RemoteButton key = MenuButton; key <= OkButton; key++) {
         sampleButton(device, key, &out->needsRelease[key]);
     }
     out->hasHome = sampleButton(device, HomeButton, &out->needsRelease[HomeButton]);
@@ -539,7 +543,7 @@ static void *buttonsThread(void *raw) {
     }
 }
 
-int keepwork_remote_buttons_start(void (*reportPressed)(uint32_t), void (*sourceChanged)(void), bool (*ownsBack)(void)) {
+int keepwork_remote_buttons_start(void (*reportPressed)(uint32_t, bool), void (*sourceChanged)(void)) {
     if (!listenAllowed()) return 2;
     pthread_mutex_lock(&buttonsLifecycle);
     if (activeButtons) { pthread_mutex_unlock(&buttonsLifecycle); return 1; }
@@ -550,7 +554,6 @@ int keepwork_remote_buttons_start(void (*reportPressed)(uint32_t), void (*source
     context->enabled = true;
     context->reportPressed = reportPressed;
     context->sourceChanged = sourceChanged;
-    context->ownsBack = ownsBack;
     context->snapshot.code = 2;
     if (pthread_create(&context->thread, NULL, buttonsThread, context) != 0) {
         freeContext(context); pthread_mutex_unlock(&buttonsLifecycle); return 3;
@@ -568,7 +571,6 @@ int keepwork_remote_buttons_start(void (*reportPressed)(uint32_t), void (*source
         context->detached = true;
         context->reportPressed = NULL;
         context->sourceChanged = NULL;
-        context->ownsBack = NULL;
         clearEdges(context);
         pthread_detach(context->thread);
         pthread_mutex_unlock(&context->mutex);
@@ -621,6 +623,7 @@ static void setDemoMode(ButtonContext *context, bool active) {
         context->tapHead = 0;
         context->tapCount = 0;
         context->edges[BackButton].suppressTap = true;
+        context->edges[TVButton].suppressTap = true;
         context->edges[HomeButton].suppressTap = true;
     }
     pthread_mutex_unlock(&context->mutex);
@@ -687,7 +690,8 @@ bool keepwork_remote_directions_released(bool menuSwitch, bool includeOk, bool i
         for (RemoteButton key = menuSwitch ? MenuButton : UpButton; key <= (includeOk ? OkButton : RightButton); key++) {
             if (activeButtons->edges[key].releaseMask || activeButtons->edges[key].downMask) released = false;
         }
-        if (includeBack && (activeButtons->edges[BackButton].releaseMask || activeButtons->edges[BackButton].downMask)) {
+        if (includeBack && (activeButtons->edges[BackButton].releaseMask || activeButtons->edges[BackButton].downMask
+            || activeButtons->edges[TVButton].releaseMask || activeButtons->edges[TVButton].downMask)) {
             released = false;
         }
         pthread_mutex_unlock(&activeButtons->mutex);

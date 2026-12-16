@@ -553,7 +553,7 @@ pub fn sanitize_pet_state(
     }
     snapshot["classroomTeaching"] = Value::Bool(raw["classroomTeaching"] == true);
     snapshot["classroomInteractionRequested"] = json!(raw["classroomInteractionRequested"].as_u64().unwrap_or_default());
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     { snapshot["teacherKeys"] = crate::remote_voice::teacher_keys::snapshot(); }
     snapshot["iframePetInput"] = Value::Bool(raw["iframePetInput"].as_bool().unwrap_or(false));
     snapshot

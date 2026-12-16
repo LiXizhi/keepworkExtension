@@ -116,7 +116,7 @@ pub struct ButtonStatus {
 
 fn default_clear_key() -> String {
     if cfg!(target_os = "macos") {
-        "返回键".into()
+        "返回键 / TV 键".into()
     } else if cfg!(windows) {
         "TV 键".into()
     } else {
@@ -137,9 +137,34 @@ fn shared_listener() -> Result<Arc<platform::Listener>, String> {
     Ok(listener)
 }
 
-#[cfg(windows)]
-pub(crate) fn classroom_source() -> Result<Arc<super::home_windows::HomeListener>, String> {
-    shared_listener()
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) struct ClassroomSource(Arc<platform::Listener>);
+
+#[cfg(any(target_os = "macos", windows))]
+impl ClassroomSource {
+    pub(crate) fn ready(&self) -> bool {
+        let status = platform::status(&self.0);
+        #[cfg(target_os = "macos")]
+        // Individual startup latches are enforced per key by the HID reader.
+        if !status.home_ready { return false; }
+        !status.device.is_empty()
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stale(&self) -> bool {
+        // A disconnected or ambiguous HID session requires a fresh registration.
+        // Only release our passive handle. Never replace a live voice/robot session.
+        Arc::strong_count(&self.0) == 1 && matches!(platform::snapshot().code, 3..=8)
+    }
+    pub(crate) fn back(&self) -> bool {
+        // Keep order in the tap queue when the voice loop is stopped.
+        platform::poll_home(&self.0);
+        platform::poll_clear(&self.0)
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn classroom_source() -> Result<ClassroomSource, String> {
+    shared_listener().map(ClassroomSource)
 }
 
 // Hold the same passive, device-scoped HID registration while the diagram
@@ -159,6 +184,7 @@ pub(crate) mod demo_keys {
 
     pub(crate) fn subscribe(callback: Arc<Callback>) -> Result<Subscription, String> {
         let listener = shared_listener()?;
+        platform::set_demo_mode(&listener, true);
         *SUBSCRIBER.lock().unwrap() = Some(Arc::downgrade(&callback));
         Ok(Subscription {
             _listener: listener,
@@ -261,6 +287,14 @@ impl Buttons {
     }
 
     pub fn set_demo_mode(&self, active: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            platform::set_shared_demo_mode(active);
+            if active && super::teacher_keys::owns_robot_keys() {
+                super::teacher_keys::request_stop();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Some(listener) = self.listener.lock().unwrap().as_ref() {
             platform::set_demo_mode(listener, active);
         }
@@ -327,8 +361,8 @@ mod platform {
     use super::ButtonStatus;
     use std::ffi::{c_char, CStr};
     #[repr(C)]
-    struct Snapshot {
-        code: u32,
+    pub(super) struct Snapshot {
+        pub(super) code: u32,
         ready: u32,
         registry: u64,
         device: [c_char; 128],
@@ -338,9 +372,8 @@ mod platform {
     #[link(name = "Foundation", kind = "framework")]
     extern "C" {
         fn keepwork_remote_buttons_start(
-            report: extern "C" fn(u32),
+            report: extern "C" fn(u32, bool),
             changed: extern "C" fn(),
-            owns_back: extern "C" fn() -> bool,
         ) -> i32;
         fn keepwork_remote_buttons_stop();
         fn keepwork_remote_buttons_poll() -> bool;
@@ -366,7 +399,7 @@ mod platform {
 
     pub fn start() -> Result<Listener, String> {
         match unsafe {
-            keepwork_remote_buttons_start(report_pressed_keys, report_source_change, owns_back)
+            keepwork_remote_buttons_start(report_pressed_keys, report_source_change)
         } {
             0 => Ok(Listener),
             1 => Err("另一个遥控器按键监听正在运行".into()),
@@ -389,18 +422,18 @@ mod platform {
         unsafe { keepwork_remote_buttons_poll() }
     }
     pub fn set_demo_mode(_: &Listener, active: bool) {
+        set_shared_demo_mode(active);
+    }
+    pub(super) fn set_shared_demo_mode(active: bool) {
         unsafe { keepwork_remote_buttons_set_demo_mode(active) };
     }
     extern "C" fn report_source_change() {
         super::directions::source_changed();
     }
 
-    extern "C" fn report_pressed_keys(mask: u32) {
+    extern "C" fn report_pressed_keys(mask: u32, demo: bool) {
+        super::super::teacher_keys::hid_report(mask, demo);
         super::record_activity(pressed_keys(mask));
-    }
-
-    extern "C" fn owns_back() -> bool {
-        super::directions::owns_background_remote()
     }
 
     fn pressed_keys(mask: u32) -> Vec<String> {
@@ -416,6 +449,7 @@ mod platform {
             (1 << 7, "ok"),
             (0b111 << 8, "volume"),
             (1 << 11, "power"),
+            (1 << 12, "tv"),
         ]
         .into_iter()
         .filter(|(bits, _)| mask & bits != 0)
@@ -426,6 +460,8 @@ mod platform {
     #[cfg(test)]
     #[test]
     fn direction_reports_never_share_a_hotspot() {
+        assert_eq!(pressed_keys(1), ["back"]);
+        assert_eq!(pressed_keys(1 << 12), ["tv"]);
         assert_eq!(pressed_keys(1 << 3), ["up"]);
         assert_eq!(pressed_keys(1 << 4), ["down"]);
         assert_eq!(pressed_keys(1 << 5), ["left"]);
@@ -434,7 +470,7 @@ mod platform {
         assert_eq!(pressed_keys((1 << 3) | (1 << 6)), ["up", "right"]);
         assert!(pressed_keys(0).is_empty());
     }
-    pub fn status(_: &Listener) -> ButtonStatus {
+    pub(super) fn snapshot() -> Snapshot {
         let mut out = Snapshot {
             code: 0,
             ready: 0,
@@ -445,6 +481,10 @@ mod platform {
         unsafe {
             keepwork_remote_buttons_status(&mut out);
         }
+        out
+    }
+    pub fn status(_: &Listener) -> ButtonStatus {
+        let out = snapshot();
         let device = unsafe { CStr::from_ptr(out.device.as_ptr()) }
             .to_string_lossy()
             .into_owned();
@@ -452,7 +492,7 @@ mod platform {
             supported: true,
             ready: out.ready != 0,
             home_ready: out.home_ready != 0,
-            clear_key: "返回键".into(),
+            clear_key: "返回键 / TV 键".into(),
             device,
             error: match out.code {
                 0 | 1 => "",

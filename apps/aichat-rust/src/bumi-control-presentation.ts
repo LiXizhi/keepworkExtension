@@ -83,12 +83,12 @@ export function renderRemoteControls(snapshot: Snapshot, remote: RemoteSession |
   text("remote-strafe-report", remote?.strafeReport ?? "");
   const lateralRemote = !!remote && lateralSupported && lateral;
   const legacyKeys = connected && snapshot.remoteClassroomKeysVersion !== 1;
-  const windows = /^Win/i.test(globalThis.navigator?.platform ?? "");
   text("remote-help", lateralRemote ? "上下控制前后，按住左、右键侧移。"
     : legacyKeys ? "上下控制前后，左右控制方向。" : "上下控制前后，左右转向，双击左或右键侧移。");
-  const holdMenu = !windows && !remote?.nativeConfirm && (!remote?.classroomKeys || lateralSupported);
+  const nativeMenu = !remote || remote.nativeConfirm;
+  const holdMenu = !nativeMenu && (!remote.classroomKeys || lateralSupported);
   text("remote-menu-help", legacyKeys ? "此版本请在电脑的「动作库」选动作。"
-    : windows || remote?.nativeConfirm ? "短按打开菜单，上下选择，OK 或右键确认。菜单外按 OK 停步并暂停或继续朗读。"
+    : nativeMenu ? "短按打开菜单，上下选择，OK 或右键确认。菜单外按 OK 停步并暂停或继续朗读。"
     : holdMenu ? "长按约 0.6 秒再松开，上下选动作，按 OK 执行。短按切换转向或侧移。"
       : "短按打开动作菜单。上下选动作，按 OK 执行。");
   syncRemoteMenu("remote-action-menu", remote?.automatic ? remote.menuIndex : null,

@@ -1811,10 +1811,15 @@ mod tests {
     }
 
     #[test]
-    fn menu_never_queues_clear_while_tv_and_home_remain_independent() {
+    fn only_tv_queues_clear_not_back_escape_or_menu() {
         let now = Instant::now();
         let mut presses = RemotePresses::default();
         presses.select(unique(11), false, false);
+        for key in [VK_BROWSER_BACK, VK_ESCAPE, 0x08 /* Backspace */] {
+            presses.edge(11, key, false, now);
+            presses.edge(11, key, true, now);
+            assert!(!presses.poll(RemoteButton::Clear, now));
+        }
         presses.edge(11, VK_APPS, false, now);
         presses.edge(11, VK_APPS, false, now);
         presses.edge(11, VK_APPS, true, now);

@@ -23,7 +23,7 @@ const snapshot = (extra = {}) => ({
   ...extra,
 });
 
-async function renderer(initial = snapshot(), { speech, readiness = () => "", windowsNative = false, startupState } = {}) {
+async function renderer(initial = snapshot(), { speech, readiness = () => "", windowsNative = false, macNative = false, startupState } = {}) {
   const elements = new Map();
   const documentListeners = new Map();
   const windowListeners = new Map();
@@ -167,11 +167,11 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "", wi
     exports: {},
     require(name) {
       if (name === "@tauri-apps/api/core") return {
-        isTauri: () => windowsNative,
+        isTauri: () => windowsNative || macNative,
         async invoke(command, args) { nativeCalls.push({ command, args: JSON.parse(JSON.stringify(args)) }); },
       };
       if (name === "./petAudio") return { installPetAudioCapture() {} };
-      if (windowsNative && name === "./petBumiCamera") return { installPetBumiCamera() {} };
+      if ((windowsNative || macNative) && name === "./petBumiCamera") return { installPetBumiCamera() {} };
       if (name === "markdown-it") return require(name);
       if (!name.startsWith("./")) return {};
       if (!modules.has(name)) {
@@ -187,7 +187,7 @@ async function renderer(initial = snapshot(), { speech, readiness = () => "", wi
     },
     window, setTimeout, clearTimeout, Date, Event, ...speech?.browser,
     document, NodeFilter: { SHOW_TEXT: 4 },
-    navigator: { userAgent: windowsNative ? "Windows NT 10.0" : "" },
+    navigator: { userAgent: windowsNative ? "Windows NT 10.0" : macNative ? "Macintosh" : "" },
     HTMLButtonElement: class { static [Symbol.hasInstance](target) { return target?.id === "send"; } },
     performance: { timeOrigin: performance.timeOrigin, now: () => performance.now() + elapsed },
     ResizeObserver,
@@ -1589,9 +1589,9 @@ function remoteBack(pet, context = "persona:alice") {
   pet.windowEvent("aichat:remote-back", { detail: { context } });
 }
 
-test("Windows TV collapses blank and dot-only drafts in one press without timing metadata", async () => {
+for (const windowsNative of [true, false]) test((windowsNative ? "Windows TV" : "Mac TV / Back") + " collapses blank and dot-only drafts in one press without timing metadata", async () => {
   for (const draft of ["·", "·".repeat(24), "·· ·", "  ", "...", "…"]) {
-    const pet = await renderer(snapshot({ ready: true, draft }), { windowsNative: true });
+    const pet = await renderer(snapshot({ ready: true, draft }), { windowsNative, macNative: !windowsNative });
     remoteBack(pet);
     await settle();
     assert.equal(pet.element("draft").value, "");
@@ -1710,7 +1710,7 @@ test("Windows TV collapses an empty editor without waiting for a pending draft u
   assert.equal(pet.element("panel").hidden, true);
 });
 
-test("Mac Back collapses the composer without discarding whitespace or a ready draft", async () => {
+test("legacy non-native Back collapses the composer without discarding whitespace or a ready draft", async () => {
   for (const draft of ["", "  ", "···", "准备继续的草稿"]) {
     const pet = await renderer(snapshot({ ready: true, draft }));
     remoteBack(pet);
@@ -1741,26 +1741,26 @@ test("remote Back retains offline edits and leaves an already collapsed draft al
   assert.equal(pet.element("draft").value, "本地草稿");
 });
 
-test("Windows TV clears then collapses during a pending write and Mac Back preserves the draft", async () => {
+test("Windows TV and Mac TV or Back clear then collapse during a pending write", async () => {
   for (const windowsNative of [true, false]) {
-    const pet = await renderer(snapshot({ ready: true }), { windowsNative });
+    const pet = await renderer(snapshot({ ready: true }), { windowsNative, macNative: !windowsNative });
     let acknowledge;
     pet.handle((name, args) => name === "input" && args.text
       ? new Promise(resolve => { acknowledge = resolve; }) : snapshot({ ready: true, expanded: true }));
     pet.input("新输入");
     await settle();
     remoteBack(pet);
-    if (windowsNative) remoteBack(pet);
+    remoteBack(pet);
     await settle();
     assert.equal(pet.element("panel").hidden, true);
-    assert.equal(pet.element("draft").value, windowsNative ? "" : "新输入");
+    assert.equal(pet.element("draft").value, "");
     assert.deepEqual(pet.calls.map(call => call.name), ["input", "expand"]);
     acknowledge(snapshot({ ready: true, expanded: true, draft: "新输入" }));
     await settle();
     assert.equal(pet.element("panel").hidden, true);
-    assert.equal(pet.element("draft").value, windowsNative ? "" : "新输入");
+    assert.equal(pet.element("draft").value, "");
     assert.deepEqual(pet.calls.filter(c => c.name === "input").map(c => c.args.text),
-      windowsNative ? ["新输入", ""] : ["新输入"]);
+      ["新输入", ""]);
   }
 });
 

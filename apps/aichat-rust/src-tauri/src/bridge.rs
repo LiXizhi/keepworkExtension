@@ -206,7 +206,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     desktopBrainFolderVersion: 1,
     gitSetup: true,
     floatingPet: true,
-    ...(launchEnabled && bootstrap.platform === "win32" ? {{ classroomTeacherVersion: 1 }} : {{}}),
+    ...(launchEnabled && ["darwin", "win32"].includes(bootstrap.platform) ? {{ classroomTeacherVersion: 1 }} : {{}}),
     petReplyPresentationVersion: 1,
     iframePetSendVersion: 1,
     remoteVoicePetSendVersion: 1,

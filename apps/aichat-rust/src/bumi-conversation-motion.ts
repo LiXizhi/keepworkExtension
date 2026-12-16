@@ -7,7 +7,7 @@ function label(level: number) {
     level >= 70 ? level + "% · 轻转身和前后小步" : level + "% · 轻转身回正";
 }
 
-export function bindConversationMotion(windows: boolean, report: (kind: string, note?: string) => void,
+export function bindConversationMotion(report: (kind: string, note?: string) => void,
   syncGait: (next: Snapshot) => void, menuWave: (ticket: number) => void) {
   const slider = document.getElementById("conversation-motion") as HTMLInputElement;
   const output = document.getElementById("conversation-motion-value")!;
@@ -30,7 +30,7 @@ export function bindConversationMotion(windows: boolean, report: (kind: string, 
       }
     }
   }
-  if (windows) void listen<{ connectionId: string; revision: number; kind: string; note: string; ticket?: number }>(
+  void listen<{ connectionId: string; revision: number; kind: string; note: string; ticket?: number }>(
     "bumi:teacher-control", ({ payload }) => {
       if (!link || link !== payload.connectionId || payload.revision < teacherRevision) return;
       if (payload.kind === "menu-wave") {

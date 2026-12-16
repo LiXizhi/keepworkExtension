@@ -658,12 +658,12 @@ test('selecting an unpaired Windows remote after refresh starts pairing the chos
   ]);
 });
 
-test('the list and diagram explain Windows TV clearing and Mac Back preserving drafts', async () => {
+test('both platforms use the same classroom and draft rules with Mac TV and Back aliases', async () => {
   for (const windows of [true, false]) {
     const config = { device: deviceA.id, autoStart: true, ...(windows ? { windowsKeyMode: 'focus' } : {}) };
     const view = await renderer(snapshot({ running: true, state: 'ready', config, buttons: { ready: true } }));
-    assert.equal(view.get('clear-key').textContent, windows ? 'TV 键' : '返回键');
-    const steps = windows ? /有文字时先清空，再按收起.*空框或只有点时直接收起/ : /取消焦点并保留草稿，再按隐藏，隐藏后按一次显示/;
+    assert.equal(view.get('clear-key').textContent, windows ? 'TV 键' : '返回 / TV');
+    const steps = /有文字时先清空，再按收起.*空框或只有点时直接收起/;
     assert.match(view.get('clear-help').textContent, steps);
     assert.match(view.get('back-help').textContent, steps);
     assert.match(view.get('pairing-help').textContent, windows ? /启动语音输入/ : /Mac 蓝牙设置/);
@@ -674,9 +674,12 @@ test('the list and diagram explain Windows TV clearing and Mac Back preserving d
     assert.doesNotMatch(view.get('remote-key-desc').textContent, /400 毫秒|双按|双击/);
     if (windows) assert.match(view.get('remote-key-desc').textContent, /菜单中返回.*隐藏桌宠后翻页/);
     view.hotspot(windows ? 'back' : 'tv').click();
-    assert.match(view.get('remote-key-desc').textContent, windows ? /Windows 无法读取.*TV 键/ : /Mac.*返回键/);
+    assert.match(view.get('remote-key-desc').textContent, windows ? /Windows 无法读取.*TV 键/ : steps);
     view.hotspot('voice').click();
-    assert.equal(view.get('remote-key-desc').textContent.includes('聚焦'), windows);
+    assert.match(view.get('remote-key-desc').textContent, /轻按聚焦/);
+    assert.match(view.get('ok-help').textContent, /菜单外 OK .*停步.*暂停或继续朗读/);
+    view.hotspot('menu').click();
+    assert.match(view.get('remote-key-desc').textContent, /课堂菜单.*上下选择.*OK 或右键确认/);
     await view.poll(snapshot({ config, buttons: { ready: false } }));
     assert.match(view.get('clear-help').textContent, /未就绪.*清除提示词/);
   }

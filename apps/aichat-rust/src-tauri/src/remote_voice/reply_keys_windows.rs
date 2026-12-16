@@ -65,8 +65,13 @@ pub(crate) fn can_control_narration(robot_stop: Option<u64>) -> bool {
         return super::teacher_keys::owns_robot_keys() && !super::teacher_keys::menu_open()
             && super::teacher_keys::stop_revision() == revision;
     }
-    !super::teacher_keys::owns_robot_keys()
-        && (super::native_input::exclusive_keys_active() || super::home_windows::chat_is_foreground())
+    #[cfg(target_os = "macos")]
+    return false; // Ordinary macOS Return uses the selected-device AppKit monitor.
+    #[cfg(windows)]
+    {
+        !super::teacher_keys::owns_robot_keys()
+            && (super::native_input::exclusive_keys_active() || super::home_windows::chat_is_foreground())
+    }
 }
 
 pub(crate) fn offer() -> Option<(String, String)> {

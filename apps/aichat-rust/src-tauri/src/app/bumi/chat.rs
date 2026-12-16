@@ -87,7 +87,7 @@ pub(super) struct Bridge {
     pending: HashMap<String, Pending>,
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 impl Bridge {
     // A ticket awaiting its WebView must not become a new walk after OK.
     // Keep the connection grant, status queries and independent stops intact.
@@ -431,7 +431,7 @@ pub(in crate::app) use private_api::start_private_listener;
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn teacher_stop_revokes_only_unclaimed_motion_on_the_same_connection() {
         let mut chat = Bridge {

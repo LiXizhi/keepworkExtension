@@ -123,6 +123,16 @@ pub(super) fn missing_permission() -> Option<&'static str> {
     platform::permission(false)
 }
 
+// A classroom-only tap must leave ordinary voice shortcuts to the foreground app.
+#[cfg(target_os = "macos")]
+static VOICE_ARMED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn keepwork_remote_voice_armed() -> bool {
+    VOICE_ARMED.load(Ordering::Acquire)
+}
+
 impl NativeInput {
     #[cfg(target_os = "macos")]
     pub(super) fn request_permissions() -> Result<(), String> {
@@ -160,6 +170,8 @@ impl NativeInput {
         }
         self.platform.start()?;
         self.back_enabled.store(true, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        VOICE_ARMED.store(true, Ordering::Release);
         self.enabled.store(true, Ordering::Release);
         Ok(())
     }
@@ -189,6 +201,8 @@ impl NativeInput {
         if let Ok(_gate) = self.gate.lock() {
             self.enabled.store(false, Ordering::Release);
             self.back_enabled.store(false, Ordering::Release);
+            #[cfg(target_os = "macos")]
+            VOICE_ARMED.store(false, Ordering::Release);
             self.platform.stop();
         }
     }
@@ -291,7 +305,9 @@ mod platform {
         (result != 0).then(|| permission_error(result))
     }
 
-    // The native event tap is process-wide; only the owning object may stop it.
+    // Voice and classroom share the process-wide tap. A voice reconnect
+    // must not release the guard while the classroom still owns it.
+    static USERS: Mutex<usize> = Mutex::new(0);
     pub struct Input {
         owned: Mutex<bool>,
     }
@@ -306,8 +322,10 @@ mod platform {
             if *owned {
                 return Ok(());
             }
-            let result = unsafe { keepwork_voice_input_start() };
+            let mut users = USERS.lock().map_err(|_| "遥控器监听状态不可用")?;
+            let result = if *users == 0 { unsafe { keepwork_voice_input_start() } } else { 0 };
             if result == 0 {
+                *users += 1;
                 *owned = true;
                 return Ok(());
             }
@@ -320,7 +338,9 @@ mod platform {
         pub fn stop(&self) {
             if let Ok(mut owned) = self.owned.lock() {
                 if *owned {
-                    unsafe { keepwork_voice_input_stop() };
+                    let mut users = USERS.lock().unwrap();
+                    *users -= 1;
+                    if *users == 0 { unsafe { keepwork_voice_input_stop() }; }
                     *owned = false;
                 }
             }
@@ -357,6 +377,15 @@ mod platform {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn classroom_listener(enabled: bool) {
+    static TAP: std::sync::OnceLock<platform::Input> = std::sync::OnceLock::new();
+    let tap = TAP.get_or_init(|| platform::Input::new().unwrap());
+    let ready = enabled && platform::permission(false).is_none() && tap.start().is_ok();
+    super::teacher_keys::mac_listener(ready);
+    if !ready { tap.stop(); }
 }
 
 #[cfg(windows)]
@@ -510,7 +539,7 @@ mod platform {
 
     // The hook sees physical controls before Windows decides whether to
     // deliver WM_INPUT. Do not wait for a second report or replay one.
-    const MENU_BIT: u8 = 32;
+    use super::super::teacher_keys::MENU_BIT;
     thread_local! {
         static ROBOT_HELD: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     }
@@ -527,12 +556,8 @@ mod platform {
         }
     }
 
-    fn confirms_menu(vk: u16, menu: bool, release: bool, held: u8) -> bool {
-        menu && !release && held == 0 && matches!(vk, VK_RETURN | VK_RIGHT)
-    }
-
     fn robot_control(vk: u16, kb: &KBDLLHOOKSTRUCT) -> bool {
-        use super::super::{buttons::directions, home_windows, teacher_keys as keys};
+        use super::super::{home_windows, teacher_keys as keys};
         let mask = if vk == VK_APPS { MENU_BIT } else { dpad_mask(vk) };
         if mask == 0 { return false; }
         let release = kb.flags & LLKHF_UP != 0;
@@ -556,26 +581,7 @@ mod platform {
                 unsafe { GetAsyncKeyState(i32::from(vk)) < 0 });
             if edge == ExclusiveEdge::Pass { return false; }
             if held.get() == before { return true; }
-            if mask == MENU_BIT {
-                if !release { keys::toggle_menu(); }
-            } else if confirms_menu(vk, menu, release, before) {
-                keys::choose_shortcut();
-            } else if vk != VK_RETURN {
-                let arrows = [(1, "up"), (2, "down"), (4, "left"), (8, "right")];
-                let pressed: Vec<String> = arrows.iter().filter(|(bit, _)| held.get() & bit != 0)
-                    .map(|(_, key)| String::from(*key)).collect();
-                let single = pressed.len() == 1 && held.get() == mask;
-                if menu && single && !release {
-                    keys::navigate_menu(&pressed[0]);
-                }
-                // A selection may close the menu on this very make.
-                // Never reuse it as a walking command.
-                let enabled = visible && !menu && !home_windows::demo_owns_ok()
-                    && held.get() & (MENU_BIT | dpad_mask(VK_RETURN)) == 0;
-                if enabled && !release { keys::manual_input(); }
-                keys::direction(if enabled && pressed.len() == 1 { Some(&pressed[0]) } else { None });
-                directions::robot_arrows(&pressed, enabled);
-            }
+            keys::control_edge(before, held.get(), visible, menu, home_windows::demo_owns_ok());
             true
         })
     }
@@ -705,19 +711,6 @@ mod platform {
         use super::{listener_reserves_key, VK_APPS, VK_F5};
         use super::{dpad_mask, exclusive_dpad_edge, paired_control_edge, ExclusiveEdge, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
         use std::cell::Cell;
-
-        #[test]
-        fn only_fresh_menu_ok_or_right_confirms_and_never_a_chord() {
-            for vk in [VK_RETURN, VK_RIGHT] {
-                assert!(super::confirms_menu(vk, true, false, 0));
-                assert!(!super::confirms_menu(vk, true, true, 0));
-                assert!(!super::confirms_menu(vk, true, false, dpad_mask(VK_DOWN)));
-                assert!(!super::confirms_menu(vk, false, false, 0));
-            }
-            for vk in [VK_UP, VK_DOWN, VK_LEFT, VK_APPS] {
-                assert!(!super::confirms_menu(vk, true, false, 0));
-            }
-        }
 
         #[test]
         fn robot_claims_all_five_keys_and_menu_without_chat_or_raw_input() {

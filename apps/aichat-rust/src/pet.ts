@@ -319,7 +319,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     if (keys?.owner !== narrationKeys?.owner || keys?.context !== narrationKeys?.context) {
       const claim = keys || narrationKeys;
       narrationKeys = keys;
-      if (claim && windowsDesktop) {
+      if (claim && isTauri()) {
         void api.action("reply-narration-keys", { ...claim, eligible: !!keys }).catch(() => {});
       }
     }
@@ -1304,17 +1304,21 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     const detail = (event as CustomEvent<{
       context?: string;
       voiceDraftOnly?: boolean;
+      dismissEditor?: boolean;
       narrationOnly?: boolean;
       owner?: string;
     }>).detail;
     const context = detail?.context;
-    const ownsNarration = windowsDesktop && detail?.narrationOnly && !!detail.owner && detail.owner === narrationKeys?.owner;
+    const ownsNarration = isTauri() && detail?.narrationOnly && !!detail.owner && detail.owner === narrationKeys?.owner;
     if (!context || context !== state.context || explicitlyHidden || (document.hidden && !detail?.voiceDraftOnly && !ownsNarration) ||
         state.permission || state.exitPrompt ||
         activeRemotePress || callPhase()) return;
     if (detail.owner !== undefined && detail.owner !== narrationKeys?.owner) return;
     if (controlNarration() || detail.narrationOnly || draftEl.disabled) return;
-    if (detail?.voiceDraftOnly && !isRemoteVoiceDraft()) return;
+    if (detail?.voiceDraftOnly && !isRemoteVoiceDraft()) {
+      if (detail.dismissEditor && expanded) void expand(false, context).catch(() => {});
+      return;
+    }
     if (!draftEl.value.trim()) {
       // A prompt or conversation change can supersede this press in the host.
       void expand(!expanded, context)
@@ -1333,7 +1337,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
       !state.exitPrompt && !state.permission && !callPhase() ? state.context : undefined,
     async (context, current, tvEcho) => {
       if (!current() || panel.hidden || state.dictating) return;
-      if (windowsDesktop && !draftEl.disabled && draftEl.value) {
+      if (isTauri() && !draftEl.disabled && draftEl.value) {
         draftEl.value = "";
         void syncDraftEdit();
         // A real draft consumes this press. Keep focus and classroom keys

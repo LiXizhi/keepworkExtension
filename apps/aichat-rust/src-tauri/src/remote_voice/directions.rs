@@ -74,7 +74,6 @@ static BUMI_CONNECTIONS: Mutex<BumiConnections> = Mutex::new(BumiConnections {
 
 pub(crate) fn set_bumi_link(link: BumiLink) {
     BUMI_CONNECTIONS.lock().unwrap().bluetooth = Some(link.clone());
-    #[cfg(windows)]
     crate::remote_voice::teacher_keys::link_changed(&link);
 }
 
@@ -288,11 +287,8 @@ pub(crate) struct Directions {
     revoked: bool,
     // A fresh make must follow any stop or loss of control. Never turn
     // a held slide key into a robot movement when the teacher opens the pet.
-    #[cfg(windows)]
     teacher_blocked: bool,
-    #[cfg(windows)]
     teacher_managed: bool,
-    #[cfg(windows)]
     pub(crate) teacher_epoch: u64,
 }
 
@@ -366,7 +362,6 @@ impl Directions {
             && !matches!(direction, "menu" | "ok" | "back")
     }
 
-    #[cfg(windows)]
     fn cancel_teacher_keys(&mut self, held: bool) -> bool {
         self.teacher_blocked = held;
         let changed = !self.keys.is_empty()
@@ -387,7 +382,6 @@ impl Directions {
         changed
     }
 
-    #[cfg(windows)]
     fn teacher_edge(
         &mut self,
         keys: &[String],
@@ -490,10 +484,7 @@ impl Feeds {
         let simulator = self.simulator.upgrade();
         let (lateral, dedicated_menu) = self.robot.upgrade().map_or((None, false), |robot| {
             let state = robot.state.lock().unwrap();
-            #[cfg(windows)]
             let dedicated_menu = state.teacher_managed;
-            #[cfg(not(windows))]
-            let dedicated_menu = false;
             (state.lateral_mode(), dedicated_menu)
         });
         let paired_mode = lateral.is_some();
@@ -530,10 +521,8 @@ impl Feeds {
                         });
                 }
             }
-            // The keyboard hook is the single source for a live Windows
-            // robot. Raw Input may arrive twice or not at all. It still
-            // drives the device guide, simulator and diagnostic captures.
-            #[cfg(windows)]
+            // The classroom controller already owns the physical robot. Keep
+            // raw samples for the guide, simulator and diagnostic captures.
             if state.teacher_managed {
                 menu_owned |= !state.revoked && feed.link.as_ref().is_some_and(BumiLink::is_live);
                 continue;
@@ -581,9 +570,29 @@ static ACTIVE: Mutex<Feeds> = Mutex::new(Feeds {
     observer: Weak::new(),
 });
 
+// The diagram keeps physical labels. Simulator and diagnostic captures use the
+// same logical Back as the pet. Windows Browser Back / Escape are not RC003 TV.
+fn capture_keys(keys: &[String], physical_back: bool) -> std::borrow::Cow<'_, [String]> {
+    if !keys.iter().any(|k| matches!(k.as_str(), "tv" | "back")) {
+        return std::borrow::Cow::Borrowed(keys);
+    }
+    let mut mapped = Vec::with_capacity(keys.len());
+    let mut back = false;
+    for key in keys {
+        match key.as_str() {
+            "back" if !physical_back => continue,
+            "tv" | "back" => back = true,
+            _ => mapped.push(key.clone()),
+        }
+    }
+    if back { mapped.push("back".into()); }
+    std::borrow::Cow::Owned(mapped)
+}
+
 /// Returns whether this report belongs to a capture that owns the Menu key.
 pub(super) fn record(keys: &[String]) -> bool {
-    if ACTIVE.lock().unwrap().record(keys, Instant::now()) {
+    let controls = capture_keys(keys, cfg!(target_os = "macos"));
+    if ACTIVE.lock().unwrap().record(&controls, Instant::now()) {
         return true;
     }
     // Windows TV is the desktop Clear key. Menu stays dedicated to Bumi and
@@ -603,7 +612,6 @@ pub(in super::super) fn source_changed() {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn robot_arrows(keys: &[String], enabled: bool) {
     use crate::remote_voice::teacher_keys;
     let Some(feed) = ACTIVE.lock().unwrap().robot.upgrade() else { return };
@@ -619,7 +627,6 @@ pub(crate) fn robot_arrows(keys: &[String], enabled: bool) {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn clear_teacher_controls() {
     if let Some(feed) = ACTIVE.lock().unwrap().robot.upgrade() {
         let mut state = feed.state.lock().unwrap();
@@ -640,7 +647,8 @@ pub(crate) fn owns_background_remote() -> bool {
 #[cfg(target_os = "macos")]
 #[no_mangle]
 extern "C" fn keepwork_bumi_owns_remote() -> bool {
-    owns_background_remote()
+    use crate::remote_voice::teacher_keys;
+    teacher_keys::owns_robot_keys() || teacher_keys::menu_open() || teacher_keys::mac_control_held()
 }
 
 // Windows can retain a stale global VK_HOME after a filtered release.
@@ -703,10 +711,7 @@ impl DirectionReader {
             classroom.menu_changes_lateral = true;
             classroom.lateral = lateral;
         }
-        #[cfg(windows)]
-        {
-            state.teacher_managed = !simulation && link.is_some();
-        }
+        state.teacher_managed = !simulation && link.is_some();
         let feed = Arc::new(Feed {
             state: Mutex::new(state),
             sender,
@@ -783,7 +788,21 @@ mod tests {
         names.iter().map(|s| s.to_string()).collect()
     }
 
-    #[cfg(windows)]
+    #[test]
+    fn classroom_capture_uses_tv_on_windows_and_either_back_key_on_mac() {
+        for (mac, button, closes) in [(false, "back", false), (false, "tv", true),
+                                      (true, "back", true), (true, "tv", true)] {
+            let mut state = Directions::for_capture(false, true, true, false);
+            state.update(&keys(&["menu"]));
+            state.update(&[]);
+            assert_eq!(state.menu_index(), Some(0));
+            state.update(&capture_keys(&keys(&[button]), mac));
+            assert_eq!(state.menu_index().is_none(), closes);
+            assert!(state.motion_at(Instant::now()).is_none());
+        }
+        assert_eq!(&*capture_keys(&keys(&["back", "tv"]), true), ["back"]);
+    }
+
     #[test]
     fn classroom_does_not_borrow_a_held_slide_key_or_resume_after_stop() {
         let mut state = Directions::for_capture(false, false, true, true);
@@ -805,7 +824,6 @@ mod tests {
         assert_eq!(state.motion_at(now), Some(Motion::Forward));
     }
 
-    #[cfg(windows)]
     #[test]
     fn dedicated_menu_and_ok_never_replay_raw_keys_into_a_live_robot() {
         let (_window, window) = watch::channel(());
@@ -834,7 +852,6 @@ mod tests {
         assert!(state.motion_at(Instant::now()).is_none());
     }
 
-    #[cfg(windows)]
     #[test]
     fn tv_discards_pending_turn_and_stop_prevents_held_arrows_from_restarting() {
         let mut state = Directions::for_capture(false, false, true, true);

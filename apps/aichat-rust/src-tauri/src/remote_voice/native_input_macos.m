@@ -32,6 +32,7 @@ extern CFTypeRef CGEventCopyIOHIDEvent(CGEventRef) __attribute__((weak_import));
 extern uint64_t IOHIDEventGetSenderID(CFTypeRef) __attribute__((weak_import));
 extern bool keepwork_remote_home_sender(uint64_t sender);
 extern bool keepwork_remote_tv_sender(uint64_t sender);
+extern bool keepwork_remote_voice_armed(void) __attribute__((weak_import));
 extern bool keepwork_bumi_owns_remote(void) __attribute__((weak_import));
 extern bool keepwork_remote_dialogue_ok_edge(bool down) __attribute__((weak_import));
 extern void keepwork_remote_bumi_ok_edge(bool down) __attribute__((weak_import));
@@ -84,7 +85,8 @@ static CGEventRef voiceKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e
     if (!atomic_load_explicit(&tap->enabled, memory_order_acquire)) return event;
     if (type == kCGEventKeyDown || type == kCGEventKeyUp) {
         int64_t key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-        if ((key == kVK_F5 || key == kVK_Home) && keepwork_remote_event_from_selected_remote(event)) return NULL;
+        bool voice = !keepwork_remote_voice_armed || keepwork_remote_voice_armed();
+        if (voice && (key == kVK_F5 || key == kVK_Home) && keepwork_remote_event_from_selected_remote(event)) return NULL;
         // RC003 TV sends keyboard usage 0x35. Match its ANSI/ISO key code
         // before the input source can turn it into a character or start composition.
         if ((key == kVK_ANSI_Grave || key == kVK_ISO_Section)
@@ -97,7 +99,7 @@ static CGEventRef voiceKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e
                 keepwork_remote_bumi_ok_edge(type == kCGEventKeyDown);
             return NULL;
         }
-        if ((key == 36 || key == 76) && keepwork_remote_dialogue_ok_edge && keepwork_remote_event_from_selected_remote(event)
+        if (voice && (key == 36 || key == 76) && keepwork_remote_dialogue_ok_edge && keepwork_remote_event_from_selected_remote(event)
             && keepwork_remote_dialogue_ok_edge(type == kCGEventKeyDown)) return NULL;
     }
     return event;
@@ -310,8 +312,12 @@ static bool ordinaryTextField(AXUIElementRef input) {
     return editable;
 }
 
-static pid_t backFrontmostPid(void) {
+pid_t keepwork_remote_frontmost_pid(void) {
     return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+}
+
+static pid_t backFrontmostPid(void) {
+    return keepwork_remote_frontmost_pid();
 }
 
 static _Atomic(uint64_t) backEpoch;

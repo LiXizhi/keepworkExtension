@@ -551,7 +551,6 @@ impl Bluetooth {
                 }
                 // Applies to the professional console, chat and classroom
                 // steps as well as remote input. Reads and zero remain usable.
-                #[cfg(windows)]
                 if !crate::remote_voice::teacher_keys::stop_ready()
                     && (command.motion_active() == Some(true)
                         || matches!(command, Command::Dance | Command::Wave | Command::Handshake
@@ -1057,7 +1056,6 @@ impl Bluetooth {
             .await
     }
 
-    #[cfg(windows)]
     pub(super) fn teacher_gait(&self, latest: Option<i8>) -> (Option<i8>, bool, bool) {
         let Some(c) = self.connection.as_ref() else { return (None, false, false) };
         let status = latest.or(c.status);
@@ -1067,7 +1065,6 @@ impl Bluetooth {
         (status, ready, recovering)
     }
 
-    #[cfg(windows)]
     pub(super) fn check_menu_owner(&self, link: &BumiLink) -> Result<(), String> {
         if !self.owned_by(&link.window) { return Err(CLOSED.into()); }
         let connection = self.connection.as_ref().filter(|c| c.id == link.id).ok_or(DISCONNECTED)?;
@@ -1077,7 +1074,6 @@ impl Bluetooth {
         Ok(())
     }
 
-    #[cfg(windows)]
     pub(super) async fn menu_posture(
         &mut self,
         app: &AppHandle,

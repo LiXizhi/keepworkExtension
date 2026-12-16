@@ -661,7 +661,7 @@ test("the native monitor starts after all window event subscriptions are ready",
   await settle();
   assert.deepEqual(ui.monitorRequests, [true]);
   assert.deepEqual([...ui.listeners].map(({ event }) => event).sort(), [
-    "bumi:listener", "bumi:message", "bumi:wifi-auto-connect", "bumi:wifi-discovery",
+    "bumi:listener", "bumi:message", "bumi:teacher-control", "bumi:wifi-auto-connect", "bumi:wifi-discovery",
   ]);
   for (const { target } of ui.listeners) assert.equal(target, "bumi-control");
 });
@@ -693,7 +693,7 @@ test("an event registration failure is visible and a retry registers each listen
   toggle.click();
   await settle();
   assert.deepEqual(ui.monitorRequests, [true]);
-  assert.equal(ui.listeners.size, 4);
+  assert.equal(ui.listeners.size, 5);
   assert.equal(ui.document.getElementById("error").textContent, "");
 });
 
@@ -1424,8 +1424,9 @@ test("conversation motion ignores stale links, shows manual takeover and clears 
   assert.ok(!ui.actions.includes("wave"), "a wave receipt must not trigger another wave");
 });
 
-test("Windows lesson wave and OK keep the same capture and unlock only on a fresh matching gait", async t => {
-  const ui = await renderer(t, { platform: "Win32", remote: true, robotStatus: 2, initial: {
+for (const platform of ["Win32", "MacIntel"]) {
+test(platform + " lesson wave and OK keep the same capture and unlock only on a fresh matching gait", async t => {
+  const ui = await renderer(t, { platform, remote: true, robotStatus: 2, initial: {
     remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1, remoteNativeMotionVersion: 1,
     conversationMotion: 50, locomotionMode: "walk", gaitConfirmed: true, walkMode: true, status: 2,
   } });
@@ -1462,8 +1463,8 @@ test("Windows lesson wave and OK keep the same capture and unlock only on a fres
   assert.ok(!ui.actions.some(action => ["wave", "walk", "run"].includes(action)));
 });
 
-async function windowsWaveConsole(t, hiddenAtStart) {
-  const ui = await renderer(t, { platform: "Win32", hiddenAtStart, remote: true, robotStatus: 2, initial: {
+async function waveConsole(t, hiddenAtStart) {
+  const ui = await renderer(t, { platform, hiddenAtStart, remote: true, robotStatus: 2, initial: {
     remoteAutoRoute: true, remoteClassroomKeysVersion: 1, remoteBackgroundVersion: 1, remoteNativeMotionVersion: 1,
     conversationMotion: 0, walkMode: true, locomotionMode: "walk", gaitConfirmed: true, status: 2,
   } });
@@ -1480,9 +1481,9 @@ async function windowsWaveConsole(t, hiddenAtStart) {
 }
 
 for (const source of ["action library", "pet menu"]) {
-  test(`Windows wave from the ${source} sends exactly one gesture and restores automatic RC003 capture`, async t => {
+  test(`${platform} wave from the ${source} sends exactly one gesture and restores automatic RC003 capture`, async t => {
     const menu = source === "pet menu";
-    const { ui, report, sample } = await windowsWaveConsole(t, menu);
+    const { ui, report, sample } = await waveConsole(t, menu);
     const [original] = ui.captures;
     if (menu) {
       report("stop", 9);
@@ -1532,8 +1533,8 @@ for (const source of ["action library", "pet menu"]) {
 }
 
 for (const delayed of [false, true]) {
-  test("Windows first menu wave after walking ignores a stale native " + (delayed ? "motion sample" : "held key"), async t => {
-    const { ui, report } = await windowsWaveConsole(t, true);
+  test(platform + " first menu wave after walking ignores a stale native " + (delayed ? "motion sample" : "held key"), async t => {
+    const { ui, report } = await waveConsole(t, true);
     const [old] = ui.captures;
     pushClassroomKeys(old, ["up"], "forward");
     report("stop", 10);
@@ -1561,8 +1562,8 @@ for (const delayed of [false, true]) {
   });
 }
 
-test("Windows menu wave ignores old stop revisions, previous connections and replayed tickets", async t => {
-  const { ui, report } = await windowsWaveConsole(t, true);
+test(platform + " menu wave ignores old stop revisions, previous connections and replayed tickets", async t => {
+  const { ui, report } = await waveConsole(t, true);
   report("stop", 10);
   report("written", 10);
   report("menu-wave", 9, 22);
@@ -1585,6 +1586,7 @@ test("Windows menu wave ignores old stop revisions, previous connections and rep
   assert.deepEqual(ui.menuTickets, [24]);
   assert.equal(ui.captureStops.length, 1);
 });
+}
 
 test("a v1 RC003 capture uses the supported low axis when the selected middle axis is unavailable", async t => {
   const updates = [];

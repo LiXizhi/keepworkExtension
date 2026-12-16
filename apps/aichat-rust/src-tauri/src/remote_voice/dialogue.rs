@@ -52,10 +52,11 @@ fn remote_ok_edge(down: bool, robot_owned: bool) -> bool {
     }
     let consumed = if DEMO_MODE.load(Ordering::Acquire) {
         true
+    } else if robot_owned {
+        // The HID edge already owns the stop/menu and its narration claim.
+        true
     } else if CONTROLS.load(Ordering::Acquire) {
-        if !robot_owned {
-            OK_PRESSED.store(true, Ordering::Release);
-        }
+        OK_PRESSED.store(true, Ordering::Release);
         true
     } else {
         extern "C" {

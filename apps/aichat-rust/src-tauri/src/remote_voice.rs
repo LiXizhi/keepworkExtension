@@ -23,10 +23,10 @@ mod gestures;
 #[cfg(windows)]
 #[path = "remote_voice/home_windows.rs"]
 pub mod home_windows;
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 #[path = "remote_voice/teacher_keys.rs"]
 pub(crate) mod teacher_keys;
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 #[path = "remote_voice/reply_keys_windows.rs"]
 pub(crate) mod reply_keys_windows;
 #[path = "remote_voice/native_input.rs"]
@@ -450,11 +450,7 @@ pub(crate) fn trace_home(stage: &str, detail: std::fmt::Arguments<'_>) {
 }
 
 fn is_pet_back_key(key: &str) -> bool {
-    if cfg!(windows) {
-        matches!(key, "back" | "tv")
-    } else {
-        key == "back"
-    }
+    matches!(key, "back" | "tv")
 }
 
 fn has_non_back_key_press(previous: &[String], current: &[String]) -> bool {
@@ -553,7 +549,7 @@ impl RemoteVoice {
         let inner = self.inner.lock().unwrap();
         Self::snapshot_locked(&inner)
     }
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn teacher_ready(&self) -> bool {
         self.toolbar_status().state == "connected"
     }
@@ -619,7 +615,7 @@ impl RemoteVoice {
     ) {
         let _ = self.recording_focus.set(Box::new(callback));
     }
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn set_single_tap(&self, callback: impl Fn() -> Option<gestures::SingleTapAction> + Send + Sync + 'static) {
         let _ = self.single_tap.set(Box::new(callback));
     }
@@ -1089,7 +1085,7 @@ impl RemoteVoice {
     }
 
     pub(crate) fn auto_send_after_hold(&self) -> bool {
-        cfg!(windows) && self.inner.lock().unwrap().snapshot.config.auto_send_after_hold
+        self.inner.lock().unwrap().snapshot.config.auto_send_after_hold
     }
 
     pub fn set_auto_send_after_hold(&self, enabled: bool) -> Result<VoiceSnapshot, String> {

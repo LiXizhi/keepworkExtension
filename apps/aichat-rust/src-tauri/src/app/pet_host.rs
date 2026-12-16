@@ -13,7 +13,7 @@ mod monitors;
 #[path = "pet_window.rs"]
 mod pet_window;
 pub(super) use pet_window::pet_is_active;
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) use pet_window::dismiss_focused_pet_chat;
 use pet_window::{present_pet_window, set_pet_pointer_passthrough};
 use monitors::{initial_pet_work_area, logical_cursor, logical_monitors};
@@ -46,7 +46,7 @@ extern "system" {
 
 pub(super) fn broadcast_pet_state(app: &AppHandle, core: &AppCore) {
     let snap = core.pet.snapshot();
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     {
         crate::remote_voice::teacher_keys::blocked(!snap["permission"].is_null() || !snap["exitPrompt"].is_null());
         sync_reply_keys(app, &snap);
@@ -332,7 +332,7 @@ pub(super) fn route_remote_back(app: &AppHandle) -> Result<PetBackDisposition, S
     #[cfg(windows)]
     crate::remote_voice::trace_home("tv-route", format_args!("expanded={} empty={} collapsed={collapsed}",
         snapshot["expanded"], snapshot["draft"].as_str().unwrap_or("").is_empty()));
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     {
         use crate::remote_voice::{teacher_keys as keys, buttons::directions};
         if keys::menu_open() {
@@ -409,7 +409,7 @@ pub(super) fn route_pet_ok(app: &AppHandle, robot_owned: bool) -> Result<bool, S
         return Ok(false);
     }
     let snapshot = core.pet.snapshot();
-    let foreground = cfg!(windows) && super::main_window::main_window_voice_foreground(app);
+    let foreground = super::main_window::main_window_voice_foreground(app);
     if snapshot["permission"].is_null() && snapshot["exitPrompt"].is_null()
         && !matches!(snapshot["petSpeech"]["state"].as_str(), Some("waiting" | "speaking" | "paused"))
         && (foreground || app.get_webview_window("pet").is_some_and(|pet| pet_is_active(&pet).unwrap_or(false)))
@@ -417,7 +417,7 @@ pub(super) fn route_pet_ok(app: &AppHandle, robot_owned: bool) -> Result<bool, S
     {
         return Ok(true);
     }
-    // Windows' native Enter still belongs to the focused main composer.
+    // Native Enter still belongs to the focused main composer.
     let narration_only = robot_owned || (foreground && snapshot["iframePetInput"] != true);
     route_pet_button(app, "aichat:remote-ok", narration_only)
 }
@@ -448,7 +448,8 @@ fn route_pet_button(app: &AppHandle, event: &'static str, narration_only: bool) 
         let tv_make_ms: Option<u64> = None;
         let detail = json!({
             "context": snapshot["context"],
-            "voiceDraftOnly": cfg!(windows),
+            "voiceDraftOnly": true,
+            "dismissEditor": cfg!(target_os = "macos") && pet.is_focused().unwrap_or(false),
             "narrationOnly": narration_only,
             "tvMakeMs": tv_make_ms,
         });
@@ -459,7 +460,7 @@ fn route_pet_button(app: &AppHandle, event: &'static str, narration_only: bool) 
     Ok(true)
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 fn reply_key_owner_valid(snapshot: &Value, context: &str, owner: &str) -> bool {
     if snapshot["context"] != context || context.is_empty()
         || !snapshot["permission"].is_null() || !snapshot["exitPrompt"].is_null()
@@ -477,7 +478,7 @@ fn reply_key_owner_valid(snapshot: &Value, context: &str, owner: &str) -> bool {
     owner.starts_with("reply:") && snapshot["remoteNarrationToken"] == owner
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 fn main_reply_key_owner(snapshot: &Value) -> Option<(&str, &str)> {
     let context = snapshot["context"].as_str().filter(|ctx| !ctx.is_empty())?;
     let token = snapshot["remoteNarrationToken"].as_str().filter(|token| token.starts_with("reply:"))?;
@@ -490,7 +491,7 @@ fn main_reply_key_owner(snapshot: &Value) -> Option<(&str, &str)> {
     Some((context, token))
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 fn install_reply_key_offers(app: &AppHandle) {
     use crate::remote_voice::reply_keys_windows as keys;
     let app = app.clone();
@@ -500,7 +501,7 @@ fn install_reply_key_offers(app: &AppHandle) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 fn publish_reply_key_offers(app: &AppHandle) {
     let offer = crate::remote_voice::reply_keys_windows::offer()
         .map(|(context,owner)| json!({"context":context,"owner":owner}));
@@ -514,7 +515,7 @@ fn publish_reply_key_offers(app: &AppHandle) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 fn sync_reply_keys(app: &AppHandle, snapshot: &Value) {
     use crate::remote_voice::reply_keys_windows as keys;
     install_reply_key_offers(app);
@@ -551,7 +552,7 @@ fn sync_reply_keys(app: &AppHandle, snapshot: &Value) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 async fn set_reply_keys(app: &AppHandle, args: &Value) -> Result<Value, String> {
     use crate::remote_voice::reply_keys_windows as keys;
     let context = args["context"].as_str().ok_or("缺少朗读会话")?.to_owned();
@@ -646,7 +647,10 @@ fn watch_pet_ok(window: &WebviewWindow) {
     extern "C" fn deliver(device_epoch: u64, robot_owned: bool) {
         if crate::remote_voice::dialogue::pet_ok_current(device_epoch) {
             if let Some(app) = HOST.get() {
-                let _ = route_pet_ok(app, robot_owned);
+                if !robot_owned && !crate::remote_voice::teacher_keys::owns_robot_keys()
+                    && !crate::remote_voice::teacher_keys::menu_open() {
+                    let _ = route_pet_ok(app, false);
+                }
             }
         }
     }
@@ -689,16 +693,16 @@ pub(super) fn focus_pet_for_remote_voice(app: &AppHandle) -> RecordingTarget {
 }
 
 /// Bind the quiet single-tap toggle to the window and conversation at key-down.
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn prepare_pet_single_tap(app: &AppHandle) -> Option<Box<dyn FnOnce() + Send + Sync>> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let core = app.state::<Arc<AppCore>>();
     let generation = core.remote_voice.active_generation()?;
     let pressed = std::time::Instant::now();
     if !core.settings().pet_visible || core.pet_visibility.temporarily_hidden() {
         return None;
     }
-    let foreground = unsafe { GetForegroundWindow() } as usize;
+    let foreground = pet_window::foreground_owner();
+    if foreground == 0 { return None; }
     let before = core.pet.snapshot();
     let context = before["context"].clone();
     let expanded = before["expanded"] == true;
@@ -709,7 +713,7 @@ pub(super) fn prepare_pet_single_tap(app: &AppHandle) -> Option<Box<dyn FnOnce()
             let core = handle.state::<Arc<AppCore>>();
             let current = core.pet.snapshot();
             if !core.remote_voice.input_allowed(generation, pressed)
-                || unsafe { GetForegroundWindow() } as usize != foreground
+                || pet_window::foreground_owner() != foreground
                 || current["context"] != context || current["expanded"] != expanded
                 || core.remote_voice.dialogue.active() || !current["phoneState"].is_null()
                 || !current["remoteDialogue"].is_null() {
@@ -783,7 +787,7 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool)
     {
         return Err("桌宠输入框当前不可编辑，请先完成当前操作再录音。".into());
     }
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     crate::remote_voice::teacher_keys::activate();
     let context = snap["context"].clone();
     let expanded = if snap["expanded"] == true {
@@ -835,7 +839,7 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool)
     let (reply, focused) = tokio::sync::oneshot::channel();
     let reply = std::sync::Mutex::new(Some(reply));
     let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
-    let remote_ok_draft = cfg!(windows);
+    let remote_ok_draft = cfg!(any(windows, target_os = "macos"));
     #[cfg(any(target_os = "macos", windows))]
     let conversation = core.remote_voice.auto_send_after_hold()
         .then(|| app.try_state::<Arc<super::bumi::Control>>().map(|c| c.inner().clone())).flatten();
@@ -1002,7 +1006,7 @@ pub(super) fn ensure_pet_window_on_ui(
             } else {
                 // Claim the very first control after TV restores the pet,
                 // without waiting for the next classroom status refresh.
-                #[cfg(windows)]
+                #[cfg(any(target_os = "macos", windows))]
                 crate::remote_voice::teacher_keys::robot_visible(true);
                 let _ = window.eval("window.dispatchEvent(new Event('aichat:pet-shown'))");
             }
@@ -1024,7 +1028,7 @@ fn create_pet_window(
     core.pet.set_work_area(area);
 
     let builder = WebviewWindowBuilder::new(app, "pet", WebviewUrl::App("pet.html".into()));
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     let builder = builder.on_page_load(|_, payload| {
         if payload.event() == tauri::webview::PageLoadEvent::Started {
             crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
@@ -1095,11 +1099,11 @@ fn create_pet_window(
                 crate::remote_voice::home_windows::clear_pet_enter_makes();
             }
             if matches!(event, WindowEvent::Destroyed) {
-                #[cfg(windows)]
+                #[cfg(any(target_os = "macos", windows))]
                 crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
                 #[cfg(windows)]
                 crate::remote_voice::home_windows::set_pet_window(std::ptr::null_mut());
-                #[cfg(windows)]
+                #[cfg(any(target_os = "macos", windows))]
                 crate::remote_voice::teacher_keys::robot_visible(false);
                 super::bumi::robot_camera::stop_pet(&audio_app);
                 if let Some(identity) = audio.stop(None) {
@@ -1151,12 +1155,12 @@ pub(super) fn desktop_publish_pet_state(
     let previous_phone = state_mgr.pet.active_phone_id();
     let previous_teacher = state_mgr.pet.snapshot();
     let previous_pet_input = previous_teacher["iframePetInput"] == true;
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     let editing = incoming["classroomEditing"] == true;
     let snapshot = state_mgr.pet.update_raw_state(incoming);
     #[cfg(any(target_os = "macos", windows))]
     super::bumi::conversation_motion::observe(&app, &snapshot);
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     {
         use crate::remote_voice::teacher_keys as keys;
         if previous_teacher["context"] != snapshot["context"]
@@ -1174,7 +1178,7 @@ pub(super) fn desktop_publish_pet_state(
             keys::activate();
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     sync_reply_keys(&app, &snapshot);
     if previous_pet_input != (snapshot["iframePetInput"] == true) {
         super::main_window::sync_main_window_voice_state(&app, &state_mgr);
@@ -1548,6 +1552,11 @@ pub(super) fn dismiss_pet_view(window: &WebviewWindow) -> tauri::Result<()> {
     #[cfg(not(windows))]
     window.hide()?;
     #[cfg(target_os = "macos")]
+    {
+        crate::remote_voice::reply_keys_windows::clear_if(|_, _| true);
+        crate::remote_voice::teacher_keys::robot_visible(false);
+    }
+    #[cfg(target_os = "macos")]
     watch_pet_ok(window);
     let app = window.app_handle();
     super::bumi::robot_camera::stop_pet(app);
@@ -1610,7 +1619,7 @@ pub(super) fn stop_legacy_media_on_main_hidden(app: &AppHandle, core: &AppCore) 
 }
 
 pub(super) fn finish_pet_hide(app: &AppHandle, core: &AppCore) {
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     {
         crate::remote_voice::teacher_keys::robot_visible(false);
         crate::remote_voice::teacher_keys::dismiss();
@@ -1704,7 +1713,7 @@ pub(super) async fn desktop_pet_action(
             super::host_menu::execute_host_command(&app,&state,"bumi-control",false).await?;
             Ok(state.pet.snapshot())
         }
-        #[cfg(windows)]
+        #[cfg(any(target_os = "macos", windows))]
         "teacher-stop" => {
             if !crate::remote_voice::teacher_keys::request_stop() {
                 return Err("小布米未连接，请现场核对。".into());
@@ -1712,7 +1721,7 @@ pub(super) async fn desktop_pet_action(
             crate::remote_voice::buttons::directions::clear_teacher_controls();
             Ok(state.pet.snapshot())
         }
-        #[cfg(windows)]
+        #[cfg(any(target_os = "macos", windows))]
         "teacher-interaction" => {
             use crate::remote_voice::teacher_keys as keys;
             if !pet_back_context_matches(&state.pet.snapshot(), &args["context"]) || !pet_is_active(&window).unwrap_or(false) {
@@ -1727,7 +1736,7 @@ pub(super) async fn desktop_pet_action(
             broadcast_pet_state(&app, &state);
             Ok(state.pet.snapshot())
         }
-        #[cfg(windows)]
+        #[cfg(any(target_os = "macos", windows))]
         "reply-narration-keys" => set_reply_keys(&app, &args).await,
         #[cfg(windows)]
         "tv-held" => {
@@ -1818,7 +1827,7 @@ pub(super) async fn desktop_pet_action(
                     return Err("桌宠状态已改变。".into());
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(target_os = "macos", windows))]
             if expanded {crate::remote_voice::teacher_keys::activate();}
             let snap = state.pet.set_expanded(expanded);
             #[cfg(windows)]
@@ -1976,7 +1985,7 @@ pub(super) async fn desktop_pet_action(
             }
             let result = request_pet_command(&app, &state, &name, &args).await?;
             if name == "send" {
-                #[cfg(windows)]
+                #[cfg(any(target_os = "macos", windows))]
                 super::teacher::accepted(&app, &args, &result);
                 Ok(result)
             } else {

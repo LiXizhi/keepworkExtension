@@ -81,7 +81,7 @@ static void only_selected_back_releases_trigger_once(void) {
     applySources(&context, &remote, 1);
     assert(context.ready && !context.blocked);
     for (uint32_t usage = 0; usage < 0x100; usage++) {
-        if (usage == 0xF1) continue; // Includes OK/Enter (0x28), Escape and Backspace.
+        if (usage == 0xF1 || usage == 0x35) continue; // Includes OK/Enter (0x28), Escape and Backspace.
         buttonEdge(&context, 1, 7, usage, true, 10);
         buttonEdge(&context, 1, 7, usage, false, 20);
         assert(!pollContextAt(&context, 21));
@@ -267,7 +267,9 @@ static void home_taps_remain_distinct_and_independent_of_back(void) {
         buttonEdge(&context, 1, 7, usage, false, 20);
         assert(!pollHomeAt(&context, 21));
     }
-    assert(pollContextAt(&context, 21)); // Back still routes exclusively to clear.
+    assert(pollContextAt(&context, 21)); // TV
+    assert(pollContextAt(&context, 21)); // Back
+    assert(!pollContextAt(&context, 21));
     homeTap(&context, 999, 30);
     buttonEdge(&context, 1, 0x0C, 0x4A, true, 65);
     buttonEdge(&context, 1, 0x0C, 0x4A, false, 70);
@@ -367,7 +369,7 @@ static void status_reports_home_availability_separately(void) {
     finish(&context);
 }
 
-static void pressed_state_tracks_each_visual_key_without_queuing_actions(void) {
+static void pressed_state_tracks_visual_keys_and_only_tv_queues_back(void) {
     ButtonContext context; initialize(&context);
     ButtonSource remote = source(1, "physical-remote-A");
     applySources(&context, &remote, 1);
@@ -377,7 +379,7 @@ static void pressed_state_tracks_each_visual_key_without_queuing_actions(void) {
         assert(pressedMask(&context) == (1u << button));
         buttonEdge(&context, 1, 7, buttonUsage[button], false, 120);
         assert(pressedMask(&context) == 0);
-        assert(!pollContextAt(&context, 121));
+        assert(pollContextAt(&context, 121) == (button == TVButton));
         assert(!pollHomeAt(&context, 121));
     }
     buttonEdge(&context, 1, 7, buttonUsage[UpButton], true, 200);
@@ -441,7 +443,8 @@ static void volume_feedback_uses_the_selected_remote_keyboard_page(void) {
 static uint32_t reportedDirections[8];
 static size_t reportedDirectionCount;
 
-static void recordDirectionMask(uint32_t mask) {
+static void recordDirectionMask(uint32_t mask, bool demo) {
+    (void)demo;
     assert(reportedDirectionCount < sizeof(reportedDirections) / sizeof(reportedDirections[0]));
     reportedDirections[reportedDirectionCount++] = mask;
 }
@@ -449,26 +452,38 @@ static void recordDirectionMask(uint32_t mask) {
 static int sourceChangeCount;
 static void countSourceChange(void) { sourceChangeCount++; }
 
-static bool backgroundOwnsBack;
-static bool ownsBack(void) { return backgroundOwnsBack; }
-
-static void background_back_stays_claimed_until_release(void) {
+static void tv_and_back_share_one_action_but_have_independent_edges(void) {
     ButtonContext context;
     initialize(&context);
     ButtonSource remote = source(7, "remote");
+    remote.needsRelease[TVButton] = true;
     applySources(&context, &remote, 1);
     activeButtons = &context;
-    context.ownsBack = ownsBack;
-    backgroundOwnsBack = true;
-    buttonEdge(&context, 7, 7, buttonUsage[BackButton], true, 100);
-    assert(!keepwork_remote_directions_released(true, true, true));
-    backgroundOwnsBack = false;
-    buttonEdge(&context, 7, 7, buttonUsage[BackButton], false, 120);
-    assert(keepwork_remote_directions_released(true, true, true));
-    assert(!pollTapAt(&context, BackButton, 125));
-    buttonEdge(&context, 7, 7, buttonUsage[BackButton], true, 130);
-    buttonEdge(&context, 7, 7, buttonUsage[BackButton], false, 150);
-    assert(pollTapAt(&context, BackButton, 155));
+    buttonEdge(&context, 7, 7, 0x35, true, 0);
+    buttonEdge(&context, 7, 7, 0x35, false, 1);
+    assert(!pollContextAt(&context, 2));
+    for (int i = 0; i < 2; ++i) {
+        uint32_t usage = i ? 0x35 : 0xF1;
+        buttonEdge(&context, 99, 7, usage, true, 1);
+        buttonEdge(&context, 99, 7, usage, false, 2);
+        assert(!pollContextAt(&context, 3));
+        buttonEdge(&context, 7, 7, usage, true, 100);
+        buttonEdge(&context, 7, 7, usage, true, 110);
+        assert(!keepwork_remote_directions_released(true, true, true));
+        assert(pressedMask(&context) == (1u << (i ? TVButton : BackButton)));
+        buttonEdge(&context, 7, 7, usage, false, 120);
+        assert(keepwork_remote_directions_released(true, true, true));
+        assert(pollContextAt(&context, 125));
+        assert(!pollContextAt(&context, 126));
+        buttonEdge(&context, 7, 7, usage, true, 200);
+        buttonEdge(&context, 7, 7, usage, false, 1300);
+        assert(!pollContextAt(&context, 1301));
+        setDemoMode(&context, true);
+        buttonEdge(&context, 7, 7, usage, true, 1400);
+        setDemoMode(&context, false);
+        buttonEdge(&context, 7, 7, usage, false, 1450);
+        assert(!pollContextAt(&context, 1451));
+    }
     activeButtons = NULL;
     finish(&context);
 }
@@ -560,13 +575,13 @@ int main(void) {
     collections_share_one_press_and_reordering_drops_partial_edges();
     startup_held_or_unknown_state_requires_release_before_a_new_click();
     source_changes_and_shutdown_invalidate_pressed_and_pending_actions();
-    pressed_state_tracks_each_visual_key_without_queuing_actions();
+    pressed_state_tracks_visual_keys_and_only_tv_queues_back();
     demo_mode_keeps_visual_feedback_and_discards_taps();
     volume_feedback_uses_the_selected_remote_keyboard_page();
     rapid_directions_report_every_device_scoped_edge();
     horizontal_double_click_reports_both_presses_and_releases();
     direction_capture_requires_neutral_and_expires_on_reenumeration();
-    background_back_stays_claimed_until_release();
+    tv_and_back_share_one_action_but_have_independent_edges();
     assert(activeButtons == NULL);
     puts("device-scoped remote button fixtures passed");
     return 0;

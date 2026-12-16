@@ -91,14 +91,14 @@ for (const implementation of ['injected', 'typescript']) {
     assert.equal(fixture.calls.length, callsBeforePagehide);
   });
 
-  test(`${implementation} Windows classroom controls are scoped to a live trusted main document`, async () => {
+  for (const platform of ["win32", "darwin"]) test(`${implementation} ${platform} classroom controls are scoped to a live trusted main document`, async () => {
     const create = platform => implementation === 'injected'
       ? renderer('rust', platform, false, false, { crypto, entryUrl })
       : typescriptBridge({ platform });
-    const fixture = create('win32');
+    const fixture = create(platform);
     const bridge = fixture.window.aichatDesktop;
     assert.equal(bridge.capabilities.classroomTeacherVersion, 1);
-    assert.equal(create('darwin').window.aichatDesktop.enterClassroomPetMode, undefined);
+    assert.equal(create('linux').window.aichatDesktop.enterClassroomPetMode, undefined);
     await bridge.getClassroomStatus();
     await bridge.enterClassroomPetMode();
     await bridge.openClassroomDevice('remote-voice');

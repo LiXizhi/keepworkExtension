@@ -4,13 +4,13 @@ use super::AppCore;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, WebviewWindow};
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 use {
     crate::remote_voice::{buttons::directions, teacher_keys as keys},
     std::time::Duration,
 };
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 fn status(app: &AppHandle, core: &AppCore) -> Value {
     let access = core.membership.access();
     let granted = access == super::membership::Access::Granted;
@@ -33,7 +33,7 @@ fn status(app: &AppHandle, core: &AppCore) -> Value {
 
 // Deliver a single physical selection only to the current trusted pet.
 // Pet snapshots can be replayed during reload, so they never carry a command.
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 fn dispatch_shortcut(app: &AppHandle, core: &AppCore, choice: keys::Shortcut) {
     let Some(pet) = app.get_webview_window("pet") else { return };
     if core.membership.access().require().is_err() || core.pet_visibility.temporarily_hidden()
@@ -59,7 +59,7 @@ fn dispatch_shortcut(app: &AppHandle, core: &AppCore, choice: keys::Shortcut) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn accepted(app: &AppHandle, args: &Value, result: &Value) {
     let Some(ticket) = args["lessonTicket"].as_u64() else { return };
     if result["sentRequestId"].is_string() && args["context"] == result["context"] {
@@ -67,7 +67,7 @@ pub(super) fn accepted(app: &AppHandle, args: &Value, result: &Value) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn install(app: &AppHandle) {
     let Some(mut receiver) = keys::take_stop_receiver() else {
         return;
@@ -84,6 +84,8 @@ pub(super) fn install(app: &AppHandle) {
         let mut previous = Value::Null;
         let mut manual = keys::manual_revision();
         let mut source = None;
+        #[cfg(target_os = "macos")]
+        let mut retry_after = std::time::Instant::now();
         while !core.quitting.load(std::sync::atomic::Ordering::Relaxed) {
             if manual != keys::manual_revision() {
                 manual = keys::manual_revision();
@@ -92,14 +94,40 @@ pub(super) fn install(app: &AppHandle) {
             // Share the passive RC003 listener with dictation. A paired
             // classroom remote works even before voice or Bumi is started.
             if core.settings().pet_visible && core.membership.access().require().is_ok() {
-                if source.is_none() {
+                #[cfg(target_os = "macos")]
+                let retry = std::time::Instant::now() >= retry_after;
+                #[cfg(windows)]
+                let retry = true;
+                if source.is_none() && retry {
                     source = crate::remote_voice::buttons::classroom_source().ok();
                 }
             } else {
                 source = None;
             }
-            crate::remote_voice::native_input::classroom_listener(
-                source.as_ref().is_some_and(|s| !s.status().device.is_empty()));
+            let ready = source.as_ref().is_some_and(|s| s.ready());
+            crate::remote_voice::native_input::classroom_listener(ready);
+            #[cfg(target_os = "macos")]
+            if !ready && source.as_ref().is_some_and(|s| s.stale()) {
+                source = None;
+                retry_after = std::time::Instant::now() + Duration::from_secs(2);
+            }
+            // While dictation is running its BLE loop owns cancellation and Back.
+            // With voice off only the trusted pet may handle a physical tap.
+            if ready && core.remote_voice.active_generation().is_none()
+                && source.as_ref().is_some_and(|s| s.back()) {
+                let handle = app.clone();
+                let context = core.pet.snapshot()["context"].clone();
+                let received = std::time::Instant::now();
+                let _ = super::main_window::run_on_window_thread(&app, move || {
+                    let core = handle.state::<Arc<AppCore>>();
+                    if received.elapsed() < Duration::from_secs(1)
+                        && core.pet.snapshot()["context"] == context
+                        && core.remote_voice.active_generation().is_none() && core.settings().pet_visible
+                        && core.membership.access().require().is_ok() {
+                        let _ = super::pet_host::route_remote_back(&handle);
+                    }
+                });
+            }
             let connected = directions::live_bumi_link().is_some();
             let visible = core.settings().pet_visible
                 && app.get_webview_window("pet").is_some_and(|pet|
@@ -161,7 +189,7 @@ pub(super) async fn desktop_teacher_session(
 ) -> Result<Value, String> {
     let core = app.state::<Arc<AppCore>>();
     super::pet_approval::authenticate(&window, &core, &document, &token)?;
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     {
         match operation.as_str() {
             "status" => return Ok(status(&app, &core)),
@@ -215,7 +243,7 @@ pub(super) async fn desktop_teacher_session(
                         &handle,
                         &core,
                         super::pet_host::PetPresentation::NonActivating,
-                        #[cfg(feature = "dev-bins")]
+                        #[cfg(all(feature = "dev-bins", windows))]
                         None,
                     );
                     let usable = handle.get_webview_window("pet").is_some_and(|pet| {
@@ -233,7 +261,7 @@ pub(super) async fn desktop_teacher_session(
         .map_err(|e| e.to_string())?;
         return Ok(json!(rx.await.map_err(|e| e.to_string())??));
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = operation;
         Err("当前平台不支持课堂桌宠切换".into())

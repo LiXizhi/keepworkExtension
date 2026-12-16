@@ -553,7 +553,7 @@ function handleSceneTask(phrase: string, session?: RemoteSession, voiceId?: numb
 }
 
 const pulseSettings = createPulseSettings();
-const conversationMotion = bindConversationMotion(preferWifi, receiveNativeMotion, next => {
+const conversationMotion = bindConversationMotion(receiveNativeMotion, next => {
   if (leaving || disconnecting || snapshot.connectionId !== next.connectionId || motionFailed) return;
   acceptSnapshot({ ...snapshot, status: next.status, gaitConfirmed: next.gaitConfirmed,
     locomotionMode: next.locomotionMode, walkMode: next.walkMode });
@@ -1167,7 +1167,7 @@ function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, pre
     } else {
       session.allowMotion = false;
       const key = sample.keys[0];
-      // The Windows host handles OK at make, including when this WebView is
+      // The native host handles OK at make, including when this WebView is
       // hidden. Never replay the selection or substitute a default wave.
       if (key === "ok" && session.nativeConfirm) { render(); return; }
       const action = key === "ok" ? (priorSelection === null ? "wave" :

@@ -2,7 +2,7 @@ use super::{pet_back_context_matches, AppCore};
 use serde_json::Value;
 use std::sync::Arc;
 use tauri::{Manager, WebviewWindow};
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 use tauri::{AppHandle, Emitter};
 
 pub(in crate::app) fn pet_is_active(pet: &WebviewWindow) -> tauri::Result<bool> {
@@ -19,12 +19,28 @@ pub(in crate::app) fn pet_is_active(pet: &WebviewWindow) -> tauri::Result<bool> 
     }
 }
 
-/// Collapse only the foreground conversation. The draft and pet sprite remain available.
 #[cfg(windows)]
+pub(super) fn foreground_owner() -> usize {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as usize }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn foreground_owner() -> usize {
+    extern "C" { fn keepwork_remote_frontmost_pid() -> i32; }
+    unsafe { keepwork_remote_frontmost_pid().max(0) as usize }
+}
+
+/// Collapse only the foreground conversation. The draft and pet sprite remain available.
+#[cfg(any(target_os = "macos", windows))]
 pub(in crate::app) fn dismiss_focused_pet_chat(app: &AppHandle) -> bool {
     let core = app.state::<Arc<AppCore>>();
     let Some(pet) = app.get_webview_window("pet") else { return false };
+    #[cfg(windows)]
     let Ok(hwnd) = pet.hwnd() else { return false };
+    #[cfg(windows)]
+    let focused = crate::app::remote_voice_host::window_owns_keyboard(hwnd.0);
+    #[cfg(target_os = "macos")]
+    let focused = pet.is_focused().unwrap_or(false) && pet_is_active(&pet).unwrap_or(false);
     let snapshot = core.pet.snapshot();
     if snapshot["expanded"] != true
         || !snapshot["permission"].is_null()
@@ -32,13 +48,16 @@ pub(in crate::app) fn dismiss_focused_pet_chat(app: &AppHandle) -> bool {
         || !snapshot["phoneState"].is_null()
         || !snapshot["remoteDialogue"].is_null()
         || core.remote_voice.dialogue.active()
-        || !crate::app::remote_voice_host::window_owns_keyboard(hwnd.0)
+        || !focused
     {
         return false;
     }
     let collapsed = core.pet.set_expanded(false);
     let _ = app.emit("aichat-desktop:pet-state", &collapsed);
+    #[cfg(windows)]
     crate::app::pet_focus_windows::return_focus(hwnd.0);
+    #[cfg(target_os = "macos")]
+    release_focus(&pet, &snapshot["context"], false);
     true
 }
 
@@ -49,6 +68,8 @@ pub(super) fn owns_input(window: &WebviewWindow) -> bool {
         crate::remote_voice::teacher_keys::is_active()
             || window.hwnd().is_ok_and(|hwnd| unsafe { GetForegroundWindow() == hwnd.0 })
     }
+    #[cfg(target_os = "macos")]
+    if crate::remote_voice::teacher_keys::is_active() { return true; }
     #[cfg(not(windows))]
     window.is_focused().unwrap_or(false)
 }
@@ -74,7 +95,7 @@ pub(super) fn release_focus(window: &WebviewWindow, context: &Value, after_reply
     {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     {
         use crate::remote_voice::teacher_keys as keys;
         if after_reply && keys::menu_open() {
@@ -84,6 +105,7 @@ pub(super) fn release_focus(window: &WebviewWindow, context: &Value, after_reply
             keys::dismiss();
             super::broadcast_pet_state(window.app_handle(), &core);
         }
+        #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
             crate::app::pet_focus_windows::return_focus(hwnd.0);
         }

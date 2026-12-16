@@ -89,7 +89,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     desktopBrainFolderVersion: 1,
     gitSetup: true,
     floatingPet: true,
-    ...(launchEnabled && window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "win32" ? { classroomTeacherVersion: 1 as const } : {}),
+    ...(launchEnabled && ["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform ?? "") ? { classroomTeacherVersion: 1 as const } : {}),
     petReplyPresentationVersion: 1,
     petStreamingSpeechVersion: 1,
     petSpeechProgressVersion: 1,

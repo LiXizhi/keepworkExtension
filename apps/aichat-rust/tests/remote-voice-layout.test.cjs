@@ -134,13 +134,13 @@ test('Windows TV and Mac Back fit the settings list and key guide without clippi
   await page.setViewportSize({ width: 940, height: 740 });
   for (const windows of [true, false]) {
     state = { ...stopped, state: 'ready', running: true, buttons: { ready: true, homeReady: true },
-      config: { ...stopped.config, ...(windows ? { windowsKeyMode: 'hook', autoSendAfterHold: false } : {}) } };
+      config: { ...stopped.config, autoSendAfterHold: false, ...(windows ? { windowsKeyMode: 'hook' } : {}) } };
     await page.goto('https://remote.test/remote-voice.html');
     await page.locator('#status[data-state="ready"]').waitFor();
     await page.locator('[data-key="' + (windows ? 'tv' : 'back') + '"]').click();
-    assert.equal(await page.locator('#clear-key').innerText(), windows ? 'TV 键' : '返回键');
-    assert.match(await page.locator('#remote-key-desc').innerText(), windows
-      ? /有文字时先清空，再按收起.*空框或只有点时直接收起/ : /取消焦点并保留草稿，再按隐藏，隐藏后按一次显示/);
+    assert.ok(await page.locator('#auto-send-after-hold').isVisible());
+    assert.equal(await page.locator('#clear-key').innerText(), windows ? 'TV 键' : '返回 / TV');
+    assert.match(await page.locator('#remote-key-desc').innerText(), /有文字时先清空，再按收起.*空框或只有点时直接收起/);
     assert.ok(await page.locator('#remote-key-card').evaluate(el => el.scrollHeight <= el.clientHeight));
     const help = await page.locator('#platform-help').textContent();
     assert.equal(help.includes('全局拦截 F5 和菜单键（含电脑键盘）'), windows);

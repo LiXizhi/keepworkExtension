@@ -106,7 +106,7 @@ test("Back releases focus, hides or restores the pet immediately without changin
   assert.doesNotMatch(state + route, /DOUBLE_BACK|WaitForDouble|PendingDouble|reveal_after_hide|hide_pending/);
 
   const remoteVoice = read("src-tauri/src/remote_voice.rs");
-  assert.match(remoteVoice, /fn is_pet_back_key\(key: &str\) -> bool[\s\S]*cfg!\(windows\)[\s\S]*matches!\(key, "back" \| "tv"\)/);
+  assert.match(remoteVoice, /fn is_pet_back_key\(key: &str\) -> bool\s*\{\s*matches!\(key, "back" \| "tv"\)/);
   assert.match(remoteVoice, /has_non_back_key_press\(\s*&inner\.key_activity\.pressed_keys,\s*&pressed_keys,?\s*\)/);
 
   const startup = read("src-tauri/src/app/startup.rs");

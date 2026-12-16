@@ -1,6 +1,5 @@
 use super::{Command, LocomotionMode, CLOSED, PERMISSION};
 use std::time::Instant;
-#[cfg(any(windows, test))]
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -138,7 +137,6 @@ impl super::Connection {
         self.send(command, lifetime, monitor, remote_capture_id).await
     }
 
-    #[cfg(any(windows, test))]
     pub(super) async fn check_menu_status(
         &mut self,
         lifetime: &mut watch::Receiver<()>,
@@ -200,13 +198,11 @@ impl super::Connection {
 
 // Same settling allowance as the console handshake. Time spent choosing
 // the menu entry counts. Never hold the transport lock during the wait.
-#[cfg(any(windows, test))]
 fn settle_remaining(end: Option<Instant>, now: Instant) -> Duration {
     end.map_or(Duration::ZERO, |end| Duration::from_millis(700)
         .saturating_sub(now.saturating_duration_since(end)))
 }
 
-#[cfg(windows)]
 impl super::Bluetooth {
     pub(in crate::app::bumi) fn wave_settle_remaining(&self, link: &super::BumiLink) -> Result<Duration, String> {
         self.check_menu_owner(link)?;

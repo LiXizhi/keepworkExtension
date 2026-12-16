@@ -364,7 +364,6 @@ impl Sessions {
         }
     }
 
-    #[cfg(windows)]
     pub(super) fn interrupt_teacher(&mut self, link: &BumiLink) -> Option<u64> {
         let active = self.active.as_mut()?;
         if active.link.as_ref()?.id != link.id {
@@ -870,17 +869,9 @@ pub(super) fn cancel_drive(control: &Control, capture_id: u64) {
 
 #[cfg(any(target_os = "macos", windows))]
 fn teacher_permits(state: &Directions) -> bool {
-    #[cfg(windows)]
-    {
-        use crate::remote_voice::teacher_keys;
-        teacher_keys::drive_allowed() && teacher_keys::stop_ready()
-            && state.teacher_epoch == teacher_keys::stop_revision()
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = state;
-        true
-    }
+    use crate::remote_voice::teacher_keys;
+    teacher_keys::drive_allowed() && teacher_keys::stop_ready()
+        && state.teacher_epoch == teacher_keys::stop_revision()
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -1226,7 +1217,7 @@ pub(crate) async fn bumi_remote_input(
             initial.strafe = state
                 .lateral_mode()
                 .or_else(|| menu_switch.then_some(false));
-            initial.native_confirm = cfg!(windows) && drive && !simulation;
+            initial.native_confirm = drive && !simulation;
             initial.motion = normalized_keys.then_some(None);
             initial.menu_index = normalized_keys.then_some(state.menu_index());
             initial.parallel_robot = simulation && owns_background_remote();
@@ -1480,7 +1471,7 @@ pub(crate) async fn bumi_remote_input(
                 sample.follows_command_pose = sample.parallel_robot;
                 sample.native_stopped = (native_motion || native_strafe) && motion_ended;
                 sample.menu_stopped = menu_stopped;
-                sample.native_confirm = cfg!(windows) && drive && !simulation;
+                sample.native_confirm = drive && !simulation;
                 if channel.send(sample).is_err() && !native_motion {
                     break "方向键接收通道已断开。";
                 }
