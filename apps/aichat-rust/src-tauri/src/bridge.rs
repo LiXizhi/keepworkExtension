@@ -59,6 +59,8 @@ pub fn build_main_window_init_script_with_launch_capability(
         include_str!("../../src/menuChrome.js").replacen("export function", "function", 1);
     let classroom_toolbar =
         include_str!("../../src/classroomToolbar.js").replacen("export function", "function", 1);
+    let bumi_action_voice =
+        include_str!("../../src/bumiActionVoice.js").replacen("export function", "function", 1);
 
     let chrome_theme =
         include_str!("../../src/chromeTheme.js").replacen("export function", "function", 1);
@@ -74,6 +76,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   const launchCapability = {launch_capability};
   {menu_chrome}
   {classroom_toolbar}
+  {bumi_action_voice}
   {chrome_theme}
   {page_theme}
   {local_mcp_fetch}
@@ -171,6 +174,9 @@ pub fn build_main_window_init_script_with_launch_capability(
   const invokeLaunch = (command, args = {{}}) => launchLive
     ? invoke(command, {{ document: launchDocument, token: launchCapability, ...args }})
     : Promise.reject(new Error("Launch document is no longer active"));
+  const playActionCue = launchEnabled && ["darwin", "win32"].includes(bootstrap.platform)
+    ? createBumiActionVoice(request => invokeLaunch("bumi_box_read_aloud", {{ request }}))
+    : null;
 
   window.addEventListener("__aichat_desktop_event__", (e) => {{
     const detail = e.detail || {{}};
@@ -182,6 +188,8 @@ pub fn build_main_window_init_script_with_launch_capability(
       setChatPetAppearance(detail.payload, "data:image/svg+xml;base64,{bumi_sheet}", "data:image/webp;base64,{bumi_still}");
     }} else if (detail.event === "bumi-action-menu" && chatPage) {{
       if (presentChatBumiActions(detail.payload, detail.source === "robot" ? "robot" : "simulator")) e.preventDefault();
+    }} else if (detail.event === "bumi-action-cue" && launchLive && playActionCue) {{
+      void playActionCue(detail.payload).catch(() => {{}});
     }} else if (detail.event === "classroom-status" && launchLive) {{
       for (const cb of classroomListeners) {{ try {{ cb(detail.payload); }} catch {{}} }}
     }} else if (detail.event === "pet-command") {{

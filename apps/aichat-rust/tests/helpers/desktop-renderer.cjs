@@ -14,6 +14,7 @@ const bridgeSource = fs.readFileSync(path.join(appRoot, "src-tauri/src/bridge.rs
 const rawBridge = bridgeSource.match(/r#"([\s\S]*?)"#/)[1];
 const menuSource = fs.readFileSync(path.join(appRoot, "src/menuChrome.js"), "utf8").replace("export function", "function");
 const classroomToolbarSource = fs.readFileSync(path.join(appRoot, "src/classroomToolbar.js"), "utf8").replace("export function", "function");
+const bumiActionVoice = fs.readFileSync(path.join(appRoot, "src/bumiActionVoice.js"), "utf8").replace("export function", "function");
 const themeSource = fs.readFileSync(path.join(appRoot, "src/chromeTheme.js"), "utf8").replace("export function", "function");
 const pageThemeSource = fs.readFileSync(path.join(appRoot, "src/pageTheme.js"), "utf8").replace("export function", "function");
 const chatPetSource = fs.readFileSync(path.join(appRoot, "src/chatPetAppearance.js"), "utf8").replace("export function", "function");
@@ -26,6 +27,7 @@ function rustInitScript(bootstrap, launchCapability = "fixture-launch-token") {
   return rawBridge.replaceAll("{{", "{").replaceAll("}}", "}")
     .replace("{bootstrap}", JSON.stringify(bootstrap)).replace("{menu_chrome}", menuSource)
     .replace("{classroom_toolbar}", () => classroomToolbarSource)
+    .replace("{bumi_action_voice}", () => bumiActionVoice)
     .replace("{chrome_theme}", themeSource).replace("{page_theme}", pageThemeSource)
     .replace("{local_mcp_fetch}", localMcpSource).replace("{chat_pet_appearance}", () => chatPetSource)
     .replace("{chat_pet_size_menu}", () => chatPetSizeMenu)

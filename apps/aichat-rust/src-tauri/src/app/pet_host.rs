@@ -742,8 +742,12 @@ pub(super) fn reveal_pet_editor_for_main_hold(app: &AppHandle) {
     let _ = app.emit("aichat-desktop:pet-state", core.pet.set_expanded(true));
 }
 
-fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool) -> RecordingTarget {
+pub(super) fn next_recording_press() -> u64 {
     static NEXT_PRESS: AtomicU64 = AtomicU64::new(1);
+    NEXT_PRESS.fetch_add(1, Ordering::Relaxed)
+}
+
+fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool) -> RecordingTarget {
     const UNAVAILABLE: &str = "无法聚焦桌宠输入框，请打开桌宠聊天后重新录音。";
     let Some(pet) = app.get_webview_window("pet") else {
         return Ok(None);
@@ -838,7 +842,7 @@ fn focus_pet_for_remote_voice_on_window_thread(app: &AppHandle, recording: bool)
     }
     let (reply, focused) = tokio::sync::oneshot::channel();
     let reply = std::sync::Mutex::new(Some(reply));
-    let press = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
+    let press = next_recording_press();
     let remote_ok_draft = cfg!(any(windows, target_os = "macos"));
     #[cfg(any(target_os = "macos", windows))]
     let conversation = core.remote_voice.auto_send_after_hold()

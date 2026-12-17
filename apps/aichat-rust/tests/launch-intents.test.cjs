@@ -13,6 +13,104 @@ const documentId = '42b7c128-a171-44c9-b226-85ff87bde647';
 const crypto = { randomUUID: () => documentId };
 const entryUrl = 'http://localhost:57175/';
 
+for (const platform of ['win32', 'darwin']) {
+  test(platform + ' Bumi gestures synthesize the selected AIChat voice once per phrase and voice', async () => {
+    const ui = renderer('rust', platform, false, false, { crypto, entryUrl });
+    const yueyue = 'zh_female_tianmeiyueyue_moon_bigtts';
+    let voice;
+    ui.window.localStorage = { getItem(key) {
+      assert.equal(key, 'aichat_app_settings');
+      return JSON.stringify({ readAloudVoice: voice });
+    } };
+    const voices = [];
+    const texts = [];
+    ui.window.keepwork = {
+      speech: { getSupportedVoices: () => [{ id: 'another-voice', name: 'Other' }] },
+      speechRTC: { createSession(options) {
+        voices.push(options.voiceType);
+        assert.equal(options.autoPlay, false);
+        assert.equal(options.sampleRate, 16000);
+        assert.equal(options.audioFormat, 'pcm');
+        let onAudio;
+        return {
+          on(event, callback) { if (event === 'audioChunk') onAudio = callback; },
+          async synthesize(text, { voiceType }) {
+            assert.equal(voiceType, options.voiceType);
+            texts.push(text);
+            for (const bytes of [Uint8Array.of(1), Uint8Array.of(0, 254, 255)]) {
+              onAudio({ format: 'pcm', sampleRate: 16000, bytes });
+            }
+          },
+        };
+      } },
+    };
+    const cue = async (action, sessionId) => {
+      ui.fire(ui.window, '__aichat_desktop_event__', {
+        detail: { event: 'bumi-action-cue', payload: { action, sessionId } },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await cue('wave', 'first');
+    voice = yueyue;
+    await cue('wave', 'cached');
+    voice = 'another-voice';
+    await cue('wave', 'changed');
+    await cue('handshake', 'handshake');
+    await cue('cheer', 'cheer');
+    await cue('dance', 'dance');
+    await cue('unexpected', 'unknown');
+    voice = 'system';
+    await cue('wave', 'system');
+    ui.fire(ui.window, 'pagehide');
+    voice = yueyue;
+    await cue('wave', 'stale');
+    assert.deepEqual(voices, [yueyue, ...Array(4).fill('another-voice')]);
+    assert.deepEqual(texts, ['你好呀！', '你好呀！', '很高兴认识你！', '你很棒！', '一起跳舞吧！']);
+    const ids = ['first', 'cached', 'changed', 'handshake', 'cheer', 'dance'];
+    assert.deepEqual(ui.calls, ids.map(sessionId => ({
+      command: 'bumi_box_read_aloud',
+      args: { document: documentId, token: 'fixture-launch-token',
+        request: { operation: 'actionCue', sessionId, samples: [1, -2] } },
+    })));
+  });
+}
+
+test('a replaced or malformed gesture cue cannot start late playback', async () => {
+  const ui = renderer('rust', 'win32', false, false, { crypto, entryUrl });
+  ui.window.localStorage = { getItem: () => null };
+  const sessions = [];
+  ui.window.keepwork = { speechRTC: { createSession() {
+    const session = {
+      on(_, callback) { this.audio = callback; },
+      synthesize() { return new Promise(resolve => { this.finish = resolve; }); },
+      async interrupt() { this.stopped = true; },
+    };
+    sessions.push(session);
+    return session;
+  } } };
+  const cue = sessionId => ui.fire(ui.window, '__aichat_desktop_event__', {
+    detail: { event: 'bumi-action-cue', payload: { action: 'cheer', sessionId } },
+  });
+  cue('first');
+  sessions[0].audio({ format: 'pcm', sampleRate: 16000, bytes: Uint8Array.of(1, 2) });
+  cue('second');
+  sessions[0].finish();
+  sessions[1].audio({ format: 'pcm', sampleRate: 24000, bytes: Uint8Array.of(1, 2) });
+  sessions[1].finish();
+  await new Promise(resolve => setImmediate(resolve));
+  cue('partial');
+  sessions[2].audio({ format: 'pcm', sampleRate: 16000, bytes: Uint8Array.of(1, 2) });
+  sessions[2].finish({ status: 'canceled' });
+  await new Promise(resolve => setImmediate(resolve));
+  cue('voice-changed');
+  sessions[3].audio({ format: 'pcm', sampleRate: 16000, bytes: Uint8Array.of(1, 2) });
+  ui.window.localStorage.getItem = () => JSON.stringify({ readAloudVoice: 'system' });
+  sessions[3].finish({ status: 'finished' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(sessions.every(session => session.stopped));
+  assert.deepEqual(ui.calls, []);
+});
+
 function typescriptBridge({ shell = false, subframe = false, url = entryUrl, capability = 'fixture-launch-token', platform = 'darwin' } = {}) {
   const calls = [], listeners = new Map();
   const window = {

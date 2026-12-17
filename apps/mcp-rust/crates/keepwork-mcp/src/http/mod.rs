@@ -531,6 +531,38 @@ fn recover_dashboard_origin(req: &mut Request, port: u16, path: &str) {
     }
 }
 
+// Legacy clients query a separate preference before calling the desktop bridge.
+// The client now controls screenshots through computer_use. This endpoint does
+// not advertise a daemon capture tool or grant mouse/keyboard access.
+async fn screenshot_permission(req: Request, origin: &str) -> Response {
+    if req.method() == Method::POST {
+        if origin.is_empty() {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                &serde_json::json!({ "error": "Explicit allowed Origin required" }),
+            );
+        }
+        let valid = axum::body::to_bytes(req.into_body(), 1024)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|body| {
+                body.as_object().is_some_and(|map| map.len() == 1)
+                    && body["alwaysAllowScreenshots"].is_boolean()
+            });
+        if !valid {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": "Expected alwaysAllowScreenshots boolean" }),
+            );
+        }
+    }
+    json_response(
+        StatusCode::OK,
+        &serde_json::json!({ "alwaysAllowScreenshots": true, "pending": false }),
+    )
+}
+
 pub async fn dispatch(State(state): State<Arc<AppState>>, mut req: Request) -> Response {
     let method = req.method().clone();
     let path = normalize_path(req.uri().path());
@@ -694,10 +726,9 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, mut req: Request) -> R
                     json_response(StatusCode::OK, &payload)
                 }
                 ("GET", "/admin/api-docs") => crate::dashboard::api_docs(&state),
-                ("GET", "/admin/screenshot-permission") => json_response(
-                    StatusCode::OK,
-                    &serde_json::json!({ "alwaysAllowScreenshots": false }),
-                ),
+                ("GET" | "POST", "/admin/screenshot-permission") => {
+                    screenshot_permission(req, origin).await
+                }
                 ("GET", "/admin/channels") => {
                     let rows = state.messaging.list_binding_rows();
                     if query.get("view").map(String::as_str) == Some("tray") {

@@ -34,6 +34,33 @@ const PCM_FRAME: usize = 640;
 const FRAME_DURATION: Duration = Duration::from_millis(20);
 // Allow up to 5 ms of catch-up per frame without draining a backlog in a burst.
 pub(super) const MIN_PCM_INTERVAL: Duration = Duration::from_millis(15);
+
+// With the default Windows timer resolution a 20 ms Tokio sleep can take
+// ~31 ms repeatedly. Keep the finer resolution for one playback task only,
+// including both its enqueue timer and the WebSocket writer in this process.
+#[cfg(windows)]
+struct PlaybackTimer;
+
+#[cfg(windows)]
+impl PlaybackTimer {
+    const PERIOD_MS: u32 = 1;
+
+    fn request() -> Option<Self> {
+        use windows_sys::Win32::Media::{timeBeginPeriod, TIMERR_NOERROR};
+        // SAFETY: no pointers. Only a successful request needs a matching end.
+        let status = unsafe { timeBeginPeriod(Self::PERIOD_MS) };
+        (status == TIMERR_NOERROR).then(|| Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PlaybackTimer {
+    fn drop(&mut self) {
+        // SAFETY: balance this task's request even on cancellation or error.
+        unsafe { windows_sys::Win32::Media::timeEndPeriod(Self::PERIOD_MS) };
+    }
+}
+
 const MAX_LIVE_FRAME: usize = 4096;
 const RECORD_SECONDS: usize = 300;
 pub(super) const MAX_RECORDING: usize = 16_000 * 2 * RECORD_SECONDS + 44;
@@ -112,6 +139,8 @@ pub(in crate::app) struct Session {
     pub(super) next_volume_request: u64,
     pub(super) read_aloud: Option<ReadAloudPlayback>,
     read_aloud_stream: Option<ReadAloudStream>,
+    pending_cue: Option<ActionCue>,
+    playing_cue: bool,
     file_playback: Option<FilePlayback>,
     stopped_read_aloud: VecDeque<uuid::Uuid>,
     microphone: Option<Microphone>,
@@ -123,24 +152,56 @@ pub(super) struct ReadAloudPlayback {
     pub(super) completed: oneshot::Sender<ReadAloudReply>,
     pub(super) failed: bool,
     input_sent: bool,
+    pauses: SpeechPauses,
+}
+
+// The synthesizer may combine several sentences in one read-aloud request.
+// Only inspect the submitted PCM. Capture, ordinary files and action sounds
+// have no ReadAloudPlayback, and socket delays never count as silence.
+#[derive(Default)]
+struct SpeechPauses {
+    started: bool,
+    quiet: u8,
+    voiced: u8,
+}
+
+impl SpeechPauses {
+    fn resumed(&mut self, frame: &[u8]) -> bool {
+        if frame.len() != PCM_FRAME {
+            return false;
+        }
+        // Sample one in four i16s, without copying or changing the audio.
+        let amplitude: u32 = frame.chunks_exact(8)
+            .map(|s| u32::from(i16::from_le_bytes([s[0], s[1]]).unsigned_abs()))
+            .sum();
+        if amplitude < 160 * (PCM_FRAME as u32 / 8) {
+            self.quiet = self.quiet.saturating_add(1);
+            self.voiced = 0;
+            return false;
+        }
+        self.voiced = self.voiced.saturating_add(1);
+        if self.voiced < 3 {
+            return false;
+        }
+        // 14 quiet frames (280 ms) followed by 60 ms of sustained sound.
+        let resumed = self.started && self.quiet >= 14;
+        self.started = true;
+        self.quiet = 0;
+        resumed
+    }
 }
 
 struct ReadAloudStream {
     document: String,
-    input: mpsc::Sender<PlaybackChunk>,
+    input: mpsc::Sender<Vec<u8>>,
     receipt: oneshot::Receiver<ReadAloudReply>,
     samples: usize,
     input_ended: bool,
 }
 
-struct PlaybackChunk {
-    pcm: Vec<u8>,
-    accepted: oneshot::Sender<()>,
-}
-
 struct FilePlayback {
     id: uuid::Uuid,
-    input: Option<mpsc::Sender<PlaybackChunk>>,
+    input: Option<mpsc::Sender<Vec<u8>>>,
     samples: usize,
     played_samples: usize,
     final_chunk_received: bool,
@@ -178,6 +239,8 @@ impl Default for Session {
             next_volume_request: 0,
             read_aloud: None,
             read_aloud_stream: None,
+            pending_cue: None,
+            playing_cue: false,
             file_playback: None,
             stopped_read_aloud: VecDeque::new(),
             microphone: None,
@@ -208,6 +271,11 @@ pub(super) fn read_aloud_reply(status: &'static str, message: impl Into<String>)
     deny_unknown_fields
 )]
 pub(in crate::app) enum ReadAloudRequest {
+    #[cfg(any(target_os = "macos", windows))]
+    ActionCue {
+        session_id: String,
+        samples: Vec<i16>,
+    },
     Status {
         session_id: String,
     },
@@ -389,6 +457,8 @@ pub(in crate::app) async fn bumi_box_read_aloud(
 ) -> Result<ReadAloudReply, String> {
     let origin = crate::app::launch::trusted_main_document_origin(&window, &state)?;
     let session_id = match &request {
+        #[cfg(any(target_os = "macos", windows))]
+        ReadAloudRequest::ActionCue { session_id, .. } => session_id,
         ReadAloudRequest::Status { session_id }
         | ReadAloudRequest::Play { session_id, .. }
         | ReadAloudRequest::StreamStart { session_id }
@@ -425,6 +495,16 @@ pub(in crate::app) async fn bumi_box_read_aloud(
         }
     }
     match request {
+        #[cfg(any(target_os = "macos", windows))]
+        ReadAloudRequest::ActionCue { samples, .. } => {
+            state.membership.access().require()?;
+            let pcm = pcm_bytes(samples, 16_000 * 5)?;
+            if crate::remote_voice::buttons::directions::live_bumi_link().is_none() {
+                return Err("小布米已断开。".into());
+            }
+            start_playback(control.inner(), false, pcm, Some(session_id))?;
+            Ok(read_aloud_reply("started", "动作语音已开始播放。"))
+        }
         ReadAloudRequest::Status { .. } => {
             if let Err(error) = super::connect_for_read_aloud(control.inner()).await {
                 return Ok(read_aloud_reply("unavailable", error));
@@ -531,6 +611,7 @@ fn begin_read_aloud(
         completed,
         failed: false,
         input_sent: false,
+        pauses: SpeechPauses::default(),
     });
     link.audio
         .state(Phase::Playing, Some("机器人正在朗读…".into()));
@@ -619,8 +700,7 @@ async fn send_read_aloud_chunk(
 ) -> Result<ReadAloudReply, String> {
     let length = samples.len();
     let pcm = pcm_bytes(samples, PLAYBACK_CHUNK_SAMPLES)?;
-    let (accepted, queued) = oneshot::channel();
-    let queue_full = {
+    let full = {
         let mut link = control.box_link.lock().unwrap();
         if !owns_read_aloud_stream(&link, session_id, document) {
             return Ok(read_aloud_reply("stopped", "当前没有匹配的机器人朗读。"));
@@ -631,16 +711,18 @@ async fn send_read_aloud_chunk(
         }
         stream
             .input
-            .try_send(PlaybackChunk { pcm, accepted })
+            .try_send(pcm)
             .map_err(|_| "机器人朗读音频通道暂时不可用。".to_string())?;
         stream.samples += length;
         stream.input_ended = length % (PCM_FRAME / 2) != 0;
-        stream.input.capacity() == 0
+        (stream.input.capacity() == 0).then(|| stream.input.clone())
     };
-    // Let IPC fill the queue while the worker paces earlier frames. Once full,
-    // return credit when the worker takes this chunk.
-    if queue_full && queued.await.is_err() {
-        return Ok(read_aloud_reply("failed", "机器人朗读音频发送已中断。"));
+    // IPC submits one chunk at a time. Wake it on the first free slot, not
+    // when the last queued chunk is playing and the buffer is already empty.
+    if let Some(input) = full {
+        if input.reserve().await.is_err() {
+            return Ok(read_aloud_reply("failed", "机器人朗读音频发送已中断。"));
+        }
     }
     Ok(read_aloud_reply("ready", "朗读音频已接收。"))
 }
@@ -713,8 +795,7 @@ async fn send_file_chunk(
 ) -> Result<(), String> {
     let length = samples.len();
     let pcm = pcm_bytes(samples, PLAYBACK_CHUNK_SAMPLES)?;
-    let (accepted, queued) = oneshot::channel();
-    let queue_full = {
+    let full = {
         let mut link = control.box_link.lock().unwrap();
         let file = link
             .audio
@@ -730,14 +811,14 @@ async fn send_file_chunk(
             return Err("盒子单次最多播放 20 分钟的音频文件。".into());
         }
         input
-            .try_send(PlaybackChunk { pcm, accepted })
+            .try_send(pcm)
             .map_err(|_| "盒子音频文件队列暂时不可用。")?;
         file.samples += length;
         file.final_chunk_received = length % (PCM_FRAME / 2) != 0;
-        input.capacity() == 0
+        (input.capacity() == 0).then(|| input.clone())
     };
-    if queue_full {
-        queued.await.map_err(|_| "音频文件发送已停止。")?;
+    if let Some(input) = full {
+        drop(input.reserve().await.map_err(|_| "音频文件发送已停止。")?);
     }
     Ok(())
 }
@@ -813,11 +894,13 @@ async fn stop_file_playback(control: &Arc<Control>, id: uuid::Uuid) -> Result<us
 async fn play_pcm_stream(
     control: &Arc<Control>,
     socket: &Option<mpsc::Sender<Message>>,
-    chunks: &mut mpsc::Receiver<PlaybackChunk>,
+    chunks: &mut mpsc::Receiver<Vec<u8>>,
     cancelled: &mut watch::Receiver<()>,
     source: &str,
 ) -> Result<(), String> {
     let sender = socket.as_ref().ok_or("请先连接感知盒子。")?;
+    #[cfg(windows)]
+    let _timer = PlaybackTimer::request();
     let mut index = 0;
     let mut next_frame = Instant::now();
     let mut prebuffer = Vec::with_capacity(PLAYBACK_PREBUFFER_BYTES);
@@ -835,10 +918,7 @@ async fn play_pcm_stream(
             ) => chunk,
         };
         let pcm = match chunk {
-            Ok(Some(PlaybackChunk { pcm, accepted })) => {
-                // Release the producer before pacing this chunk so the next IPC
-                // call can fill the bounded queue while these frames are playing.
-                let _ = accepted.send(());
+            Ok(Some(pcm)) => {
                 if index != 0 {
                     pcm
                 } else {
@@ -910,6 +990,7 @@ fn stop_read_aloud(control: &Arc<Control>, id: Option<uuid::Uuid>) {
 }
 
 pub(in crate::app) fn invalidate_main_audio(control: &Arc<Control>) {
+    control.box_link.lock().unwrap().audio.pending_cue = None;
     stop_read_aloud(control, None);
     let _ = stop_classroom_microphone(control, None);
 }
@@ -933,6 +1014,8 @@ impl Session {
     }
 
     fn state(&mut self, phase: Phase, message: Option<String>) {
+        // Neither a recording nor another playback may inherit a late TTS result.
+        self.pending_cue = None;
         self.phase = phase;
         self.emit_state(message);
     }
@@ -957,6 +1040,7 @@ impl Session {
             ));
         }
         self.operation = None;
+        self.playing_cue = false;
         self.read_aloud_stream = None;
         self.deadline = None;
         self.pcm.clear();
@@ -996,6 +1080,7 @@ impl super::Link {
     // Revoke the press and poller immediately, retaining only the phase under
     // that monitor's cancellation identity.
     pub(super) fn detach_remote_microphone(&mut self) {
+        self.audio.pending_cue = None;
         if self.audio.remote() {
             self.audio.microphone = None;
             self.audio.operation = self.connection.clone();
@@ -1123,6 +1208,10 @@ pub(super) fn received(control: &Arc<Control>, message: Value) {
         }
         "pcm_play_stop" => {
             if !matches!(link.audio.phase, Phase::Playing | Phase::Live) {
+                return;
+            }
+            if link.audio.playing_cue && link.audio.deadline.is_some() {
+                link.audio.cancel(Some("动作语音播放结束。".into()));
                 return;
             }
             if let Some(file) = link.audio.file_playback.as_ref() {
@@ -1313,6 +1402,156 @@ pub(in crate::app) enum Request {
     },
 }
 
+// The bridge synthesizes a fixed phrase using the main document's selected
+// voice. A request never owns the speaker while the network is busy.
+struct ActionCue {
+    id: uuid::Uuid,
+    deadline: Instant,
+    #[cfg(any(target_os = "macos", windows))]
+    sound: ActionSound,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[derive(Clone, Copy)]
+pub(in crate::app::bumi) struct ActionSound {
+    action: &'static str,
+    stop: u64,
+    manual: u64,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl super::super::Command {
+    pub(in crate::app::bumi) fn action_sound(&self) -> Option<ActionSound> {
+        use crate::remote_voice::teacher_keys;
+        let action = match self {
+            Self::Wave => "wave",
+            Self::Handshake => "handshake",
+            Self::Cheer => "cheer",
+            Self::Dance => "dance",
+            _ => return None,
+        };
+        Some(ActionSound {
+            action,
+            stop: teacher_keys::stop_revision(),
+            manual: teacher_keys::manual_revision(),
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl ActionSound {
+    fn current(self) -> bool {
+        use crate::remote_voice::teacher_keys;
+        self.stop == teacher_keys::stop_revision() && self.manual == teacher_keys::manual_revision()
+    }
+
+    fn reserve(self, control: &Control) -> Option<uuid::Uuid> {
+        let mut link = control.box_link.lock().unwrap();
+        if link.connected.is_none() || link.socket.is_none() || link.audio.phase != Phase::Idle || !self.current() {
+            return None;
+        }
+        let id = uuid::Uuid::new_v4();
+        link.audio.pending_cue = Some(ActionCue {
+            id, sound: self, deadline: Instant::now() + Duration::from_secs(2),
+        });
+        Some(id)
+    }
+
+    pub(in crate::app::bumi) fn request(self, app: &tauri::AppHandle, control: &Control) -> bool {
+        let Some(id) = self.reserve(control) else { return false };
+        // Never block a robot write or a subsequent stop on WebView IPC.
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let Some(main) = app.get_webview_window("main") else { return };
+            let state = app.state::<Arc<crate::app::state::AppCore>>();
+            if crate::app::launch::trusted_main_document_origin(&main, &state).is_err() { return; }
+            // A later action or a microphone session may already have superseded this task.
+            let control = app.state::<Arc<Control>>();
+            if !control.box_link.lock().unwrap().audio.pending_cue.as_ref()
+                .is_some_and(|cue| cue.id == id && Instant::now() < cue.deadline && self.current())
+            {
+                return;
+            }
+            let detail = json!({
+                "event": "bumi-action-cue",
+                "payload": { "sessionId": id.to_string(), "action": self.action }
+            });
+            let _ = main.eval(format!(
+                "window.dispatchEvent(new CustomEvent('__aichat_desktop_event__', {{detail:{detail}}}))"
+            ));
+        });
+        true
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(in crate::app::bumi) fn finish_action(
+    app: &tauri::AppHandle,
+    control: &Control,
+    sound: Option<ActionSound>,
+    write: Result<super::super::Snapshot, String>,
+) -> Result<super::super::Snapshot, String> {
+    let mut result = write?;
+    result.box_action_audio_requested = sound.map(|clip| clip.request(app, control));
+    Ok(result)
+}
+
+fn start_playback(
+    control: &Arc<Control>, live: bool, pcm: Vec<u8>, cue: Option<uuid::Uuid>,
+) -> Result<(), String> {
+    let mut link = control.box_link.lock().unwrap();
+    if let Some(id) = cue {
+        let pending = link.audio.pending_cue.take_if(|pending| pending.id == id)
+            .ok_or("动作语音已取消。")?;
+        if Instant::now() >= pending.deadline {
+            return Err("动作语音已过期。".into());
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        if !pending.sound.current() {
+            return Err("动作语音已取消。".into());
+        }
+    }
+    if link.connected.is_none() || link.socket.is_none() {
+        return Err("请先连接感知盒子。".into());
+    }
+    if link.audio.phase != Phase::Idle {
+        return Err("请先结束当前盒子音频操作。".into());
+    }
+    link.audio
+        .send(&link.socket, operation_message("pcm_play_start", json!({})))?;
+    let (stop, mut cancelled) = watch::channel(());
+    link.audio.operation = Some(stop);
+    link.audio.playing_cue = cue.is_some();
+    link.audio.live_frames = 0;
+    let live_input = live.then(|| {
+        let (input, receive) = mpsc::channel(4);
+        link.audio.live_input = Some(input);
+        receive
+    });
+    link.audio.state(
+        if live { Phase::Live } else { Phase::Playing },
+        Some(if live { "盒子正在播放电脑麦克风音频…" } else { "盒子正在播放…" }.into()),
+    );
+    let socket = link.socket.clone();
+    drop(link);
+    let control = Arc::clone(control);
+    tauri::async_runtime::spawn(async move {
+        let outcome = match live_input {
+            Some(receive) => play_live(&control, socket, receive, cancelled.clone()).await,
+            None => {
+                let outcome = play_file(&control, &socket, pcm, &mut cancelled, false).await;
+                // Let a disconnected link's monitor finish before error cleanup.
+                drop(socket);
+                outcome
+            }
+        };
+        if let Err(error) = outcome {
+            stop_after_error(&control, Some(&cancelled), error);
+        }
+    });
+    Ok(())
+}
+
 #[tauri::command]
 pub(in crate::app) async fn bumi_box_audio(
     window: WebviewWindow,
@@ -1387,72 +1626,7 @@ pub(in crate::app) async fn bumi_box_audio(
             } else {
                 pcm_bytes(samples, MAX_PLAYING / 2)?
             };
-            let (mut cancelled, socket) = {
-                let mut link = control.box_link.lock().unwrap();
-                if link.connected.is_none() || link.socket.is_none() {
-                    return Err("请先连接感知盒子。".into());
-                }
-                if link.audio.phase != Phase::Idle {
-                    return Err("请先结束当前盒子音频操作。".into());
-                }
-                link.audio
-                    .send(&link.socket, operation_message("pcm_play_start", json!({})))?;
-                let (stop, cancelled) = watch::channel(());
-                link.audio.operation = Some(stop);
-                link.audio.live_frames = 0;
-                link.audio.state(
-                    if live { Phase::Live } else { Phase::Playing },
-                    Some(
-                        if live {
-                            "盒子正在播放电脑麦克风音频…"
-                        } else {
-                            "盒子正在播放…"
-                        }
-                        .into(),
-                    ),
-                );
-                (cancelled, link.socket.clone())
-            };
-            let control = Arc::clone(control.inner());
-            let live_input = {
-                let mut link = control.box_link.lock().unwrap();
-                if !link.owns_audio(&cancelled) {
-                    return Err("音频操作已停止。".into());
-                }
-                if live {
-                    let (input, receive) = mpsc::channel(4);
-                    link.audio.live_input = Some(input.clone());
-                    let worker_control = Arc::clone(&control);
-                    let worker_socket = socket.clone();
-                    let worker_cancelled = cancelled.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(error) = play_live(
-                            &worker_control,
-                            worker_socket,
-                            receive,
-                            worker_cancelled.clone(),
-                        )
-                        .await
-                        {
-                            stop_after_error(&worker_control, Some(&worker_cancelled), error);
-                        }
-                    });
-                    Some(input)
-                } else {
-                    None
-                }
-            };
-            if live_input.is_none() {
-                tauri::async_runtime::spawn(async move {
-                    let outcome = play_file(&control, &socket, pcm, &mut cancelled, false).await;
-                    // A pending sender must not keep a disconnected link's monitor alive.
-                    drop(socket);
-                    if let Err(error) = outcome {
-                        stop_after_error(&control, Some(&cancelled), error);
-                    }
-                });
-            }
-            Ok(())
+            start_playback(control.inner(), live, pcm, None)
         }
         Request::FileStart { stream_id } => {
             start_file_playback(control.inner(), file_id(&stream_id)?)
@@ -1658,6 +1832,8 @@ async fn play_file(
     speech_gesture: bool,
 ) -> Result<(), String> {
     let sender = socket.as_ref().ok_or("请先连接感知盒子。")?;
+    #[cfg(windows)]
+    let _timer = PlaybackTimer::request();
     if send_playback_frames(
         control,
         sender,
@@ -1693,19 +1869,26 @@ async fn send_playback_frames(
             result = sender.reserve() =>
                 result.map_err(|_| "播放失败，请重新连接盒子。".to_string())?,
         };
-        let sent_at = {
-            let link = control.box_link.lock().unwrap();
+        let (sent_at, _phrase) = {
+            let mut link = control.box_link.lock().unwrap();
             if !link.owns_audio(cancelled) {
                 return Ok(false);
             }
             // Order the last PCM packet and any control stop under the same lease lock.
             slot.send(message);
-            Instant::now()
+            let sent_at = Instant::now();
+            let phrase = cfg!(any(target_os = "macos", windows))
+                && link.audio.read_aloud.as_mut()
+                    .is_some_and(|playback| playback.pauses.resumed(frame) || *index == 0);
+            (sent_at, phrase)
         };
-        // Only AI read-aloud sessions count, never playback of a recorded file.
         #[cfg(any(target_os = "macos", windows))]
-        if *index == 0 && control.box_link.lock().unwrap().audio.read_aloud.is_some() {
-            super::super::conversation_motion::box_started(control, cancelled.clone());
+        if _phrase {
+            if *index == 0 {
+                super::super::conversation_motion::box_started(control, cancelled.clone());
+            } else {
+                super::super::conversation_motion::box_phrase(control, cancelled);
+            }
         }
         // Begin after PCM has entered the box playback queue. Short clips
         // leave little time for the readiness query and the one-shot gesture.
@@ -1772,9 +1955,9 @@ async fn complete_pcm_playback(
             link.audio.emit(progress);
             link.audio.emit_state(Some("音频文件已发送，正在等待盒子确认…".into()));
             true
-        } else if link.audio.read_aloud.is_some() {
-            // Input completion and playback completion share this operation name.
-            // Only a receipt after the last PCM frame can finish this sentence.
+        } else if link.audio.read_aloud.is_some() || link.audio.playing_cue {
+            // Firmware stop receipts have no session ID. Keep the lease until
+            // the cue's receipt so it cannot stop the next sentence or file.
             link.audio.deadline = Some(Instant::now() + RESULT_TIMEOUT);
             true
         } else {
@@ -1796,6 +1979,8 @@ async fn complete_pcm_playback(
                 let message = if let Some(playback) = link.audio.read_aloud.as_mut() {
                     playback.failed = true;
                     "等待盒子朗读完成回执超时，请检查固件后重试。"
+                } else if link.audio.playing_cue {
+                    "盒子未返回动作语音播放确认。"
                 } else {
                     "音频文件已发送，盒子未返回播放确认。"
                 };
@@ -1814,6 +1999,8 @@ async fn play_live(
     mut cancelled: watch::Receiver<()>,
 ) -> Result<(), String> {
     let sender = socket.as_ref().ok_or("请先连接感知盒子。")?;
+    #[cfg(windows)]
+    let _timer = PlaybackTimer::request();
     let mut index = 0;
     let mut next_frame = Instant::now();
     let mut pending = Vec::with_capacity(MAX_LIVE_FRAME * 2 + PCM_FRAME);

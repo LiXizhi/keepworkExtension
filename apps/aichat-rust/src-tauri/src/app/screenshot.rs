@@ -220,6 +220,23 @@ mod tests {
         assert!(r > 245 && g < 8 && b < 8, "encoded pixel {r} {g} {b}");
     }
     #[test]
+    #[cfg(windows)]
+    #[ignore = "captures the interactive Windows desktop in memory"]
+    fn windows_primary_capture_returns_decodable_mcp_image_without_input() {
+        let result = capture().unwrap().response().unwrap();
+        let info: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info["inputSent"], false);
+        let block = &result["content"][1];
+        assert_eq!(block["mimeType"], "image/jpeg");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(block["data"].as_str().unwrap())
+            .unwrap();
+        let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(info["width"], image.width());
+        assert_eq!(info["height"], image.height());
+    }
+    #[test]
     fn image_contract_bounds_and_labels_pixels() {
         let shot = |jpeg| Shot {
             width: 800,

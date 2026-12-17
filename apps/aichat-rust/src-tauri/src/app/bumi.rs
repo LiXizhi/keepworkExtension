@@ -64,8 +64,6 @@ const UNSUPPORTED: &str = "Bumi 蓝牙控制需要 macOS 或 Windows 桌面版�
 
 #[derive(Default)]
 pub(super) struct Control {
-    #[cfg(any(target_os = "macos", windows))]
-    menu_wave: Mutex<Option<teacher::MenuWave>>,
     window: Mutex<Option<watch::Sender<()>>>,
     simulator: Mutex<Option<simulator::Session>>,
     layout_requests: simulator_layout::Requests,
@@ -499,6 +497,8 @@ pub(super) struct ToolbarConnection {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
+    box_action_audio_requested: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     conversation_motion: Option<u8>,
     available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -630,6 +630,7 @@ impl Snapshot {
     ) -> Self {
         Self {
             available: true,
+            box_action_audio_requested: None,
             conversation_motion: None,
             guided_motion_version: Some(1),
             remote_motion_version: Some(2),
@@ -1040,8 +1041,9 @@ pub(super) async fn bumi_control(
     request: Request,
     menu_ticket: Option<u64>,
 ) -> Result<Snapshot, String> {
-    #[cfg(not(any(target_os = "macos", windows)))]
-    if menu_ticket.is_some() { return Err("此平台不支持桌宠动作菜单。".into()); }
+    // The native menu owns the write. Never interpret a stale WebView
+    // confirmation as an independent action-library button press.
+    if menu_ticket.is_some() { return Err("本次菜单动作已失效。".into()); }
     if !window
         .url()
         .is_ok_and(|url| trusted_page(window.label(), &url))
@@ -1074,7 +1076,6 @@ pub(super) async fn bumi_control(
     }
     #[cfg(any(target_os = "macos", windows))]
     {
-        let wave = menu_ticket.map(|ticket| teacher::claim_wave(&control, ticket, &request)).transpose()?;
         let attempt_id = match &request {
             Request::Scan { attempt_id }
             | Request::Connect { attempt_id, .. }
@@ -1103,12 +1104,14 @@ pub(super) async fn bumi_control(
             reply.conversation_motion = Some(control.conversation.configure(window.app_handle(), level)?);
             return Ok(reply);
         }
-        // Revoke the timer before waiting for an in-flight pulse's final zero.
+        // A console stop or another operator command also supersedes a menu
+        // selection that is still settling or waiting for a status reply.
         if matches!(&request, Request::Disconnect | Request::Guide { .. }
             | Request::BeginClassroom { .. } | Request::ClassroomStop { .. })
             || matches!(&request, Request::Send { command, .. } if !command.is_audio()
                 && !matches!(command, Command::Battery | Command::Status | Command::TeachList))
         {
+            crate::remote_voice::teacher_keys::manual_input();
             if control.conversation.interrupt() {
                 drop(control.bluetooth.lock().await);
             }
@@ -1290,21 +1293,18 @@ pub(super) async fn bumi_control(
             } if voice_action.is_none() => command.remote_direction()?.map(|key| (*id, key)),
             _ => None,
         };
-        if let Some(wave) = &wave {
-            bluetooth.check_menu_owner(&wave.link)?;
-        }
-        let verify_input = || match (direction, voice_action) {
+        let verify = || match (direction, voice_action) {
             (Some((id, key)), _) => remote_input::verify_direction(&window, &control, id, key),
             (_, Some((id, voice_id, scope))) => {
                 remote_input::verify_voice_write(&window, &control, id, voice_id, false, scope)
             }
             _ => Ok(()),
         };
-        let verify = || {
-            if let Some(wave) = &wave { return wave.verify(&control); }
-            verify_input()
-        };
         let gesture = teacher::console_gesture(&request);
+        let sound = match &request {
+            Request::Send { command, .. } => command.action_sound(),
+            _ => None,
+        };
         let settings = matches!(request, Request::Status);
         let result = bluetooth
             .request(
@@ -1316,10 +1316,7 @@ pub(super) async fn bumi_control(
                 verify,
             )
             .await;
-        if let Some(wave) = wave {
-            let _ = wave.done.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
-        }
-        let mut result = result?;
+        let mut result = box_link::audio::finish_action(window.app_handle(), &control, sound, result)?;
         if let Some((link, delay)) = gesture.filter(|(link, _)| result.connection_id.as_ref() == Some(&link.id)) {
             teacher::refresh_after_gesture(window.app_handle(), &link, crate::remote_voice::teacher_keys::stop_revision(),
                 bluetooth.mark_gesture(), delay);
@@ -1335,6 +1332,7 @@ pub(super) async fn bumi_control(
         if matches!(request, Request::Status) {
             return Ok(Snapshot {
                 available: false,
+                box_action_audio_requested: None,
                 conversation_motion: None,
                 guided_motion_version: None,
                 remote_motion_version: None,

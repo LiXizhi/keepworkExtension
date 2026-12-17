@@ -1240,7 +1240,10 @@ async function runRemoteAction(session: RemoteSession, action: Gesture | TeachAc
     else if (!await sendPostureCommand(action, session)) return;
     if (!drivingHere(session)) return;
     remoteNote = commandLabels[action];
-    if (action === "wave") playRemoteGreeting();
+    // Only older hosts rely on the control panel's bundled greeting.
+    if (action === "wave" && snapshot.boxActionAudioRequested === undefined && !snapshot.boxActionAudioStarted) {
+      playRemoteGreeting();
+    }
   } catch (cause) {
     if (remote === session) remoteNote = String(cause);
   } finally {

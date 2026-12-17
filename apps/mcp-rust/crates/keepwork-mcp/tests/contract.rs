@@ -469,6 +469,59 @@ async fn auth_guards_admin_but_not_health() {
 }
 
 #[tokio::test]
+async fn legacy_screenshot_permission_matches_desktop_and_node_policy() {
+    const PATH: &str = "/admin/screenshot-permission";
+    let state = test_state(true);
+    assert_eq!(send(&state, get(PATH)).await.0, StatusCode::UNAUTHORIZED);
+    let request = |method: &str, origin: Option<&str>, body: &'static str| {
+        let mut req = Request::builder()
+            .uri(PATH)
+            .method(method)
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(value) = origin {
+            req = req.header(header::ORIGIN, value);
+        }
+        req.body(Body::from(body)).unwrap()
+    };
+    let origin = Some("https://keepwork.com");
+    let enable = r#"{"alwaysAllowScreenshots":true}"#;
+    let disable = r#"{"alwaysAllowScreenshots":false}"#;
+    let mut unauthenticated = request("POST", origin, enable);
+    unauthenticated.headers_mut().remove(header::AUTHORIZATION);
+    assert_eq!(
+        send(&state, unauthenticated).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for req in [
+        request("GET", None, ""),
+        request("POST", origin, enable),
+        request("POST", origin, disable),
+        request("GET", origin, ""),
+    ] {
+        let (status, headers, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["alwaysAllowScreenshots"], true);
+        assert_eq!(value["pending"], false);
+    }
+    for forbidden in [None, Some("https://evil.invalid")] {
+        let req = request("POST", forbidden, enable);
+        assert_eq!(send(&state, req).await.0, StatusCode::FORBIDDEN);
+    }
+    for invalid in [
+        "{}",
+        "not json",
+        r#"{"alwaysAllowScreenshots":"true"}"#,
+        r#"{"alwaysAllowScreenshots":true,"fullAccess":true}"#,
+    ] {
+        let req = request("POST", origin, invalid);
+        assert_eq!(send(&state, req).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
 async fn exists_and_fs_stat_keep_node_shapes() {
     let state = test_state(false);
     let temp = std::env::temp_dir();

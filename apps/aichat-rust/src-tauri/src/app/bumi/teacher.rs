@@ -1,12 +1,14 @@
 //! Opening the menu requests a stop. A fresh confirmation can select one
 //! action. Outside the menu OK always cancels outstanding work and stops.
+use super::bluetooth::{GesturePoll, GESTURE_START_WINDOW};
 use super::{classroom, pet_route, remote_input, Command, Control, Request, LABEL};
 use crate::remote_voice::teacher_keys::{MenuAction, Shortcut};
 use crate::remote_voice::{buttons::directions::BumiLink, teacher_keys};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
 use tauri::{AppHandle, Emitter, Manager};
+
+const MENU_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub(in crate::app) fn teacher_gait(app: &AppHandle) -> Option<(Option<i8>, bool, bool)> {
     let control = app.state::<Arc<Control>>();
@@ -47,21 +49,131 @@ pub(super) fn refresh_after_gesture(
             if !link.is_live() || teacher_keys::stop_revision() != revision
                 || super::super::membership::require(&app).is_err() { return; }
             let mut bluetooth = core.bluetooth.lock().await;
-            let done = bluetooth.refresh_gesture(&link, stamp, revision).await;
+            let result = bluetooth.refresh_gesture(&link, stamp, revision, Some(&app)).await;
+            if matches!(result, GesturePoll::Superseded) { return; }
             #[cfg(debug_assertions)]
-            if done.is_some() {
+            if matches!(result, GesturePoll::Status(_)) {
                 let (status, confirmed, _) = bluetooth.teacher_gait(None);
                 eprintln!("[bumi] gait +{}ms status={status:?} confirmed={confirmed}", stamp.elapsed().as_millis());
             }
-            drop(bluetooth);
-            match done {
-                None => return,
-                Some(true) => break,
-                Some(false) => continue,
-            }
+            if bluetooth.pending_gesture().is_none() { break; }
         }
         report(&app, &link, revision, "gait", "");
     });
+}
+
+#[derive(Default)]
+pub(super) struct MenuObservation {
+    pub(super) status: Option<i8>,
+    recovered: bool,
+}
+
+impl MenuObservation {
+    pub(super) fn matches(&self, command: &Command) -> bool {
+        self.status.is_some_and(|code| command.matches_gesture_status(code))
+    }
+}
+
+fn reported_since(core: &Control, link: &BumiLink, stamp: Instant) -> Option<i8> {
+    let twin = core.twin.lock().unwrap();
+    let source = twin.as_ref().filter(|s| s.link.id == link.id && s.link.is_live())?;
+    let code = source.readings.borrow().non_ready_since(stamp);
+    code
+}
+
+// Capture the reply and the pending gesture together under the transport
+// lock. A later battery query must not discard an already observed start.
+async fn observe_menu_start(
+    core: &Control, app: Option<&AppHandle>, link: &BumiLink, stamp: Instant,
+    revision: u64, current: impl Fn() -> bool, window: Duration,
+) -> MenuObservation {
+    let mut last = MenuObservation::default();
+    let observation = async {
+        for delay in [120, 180, 200, 250, 340] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if !current() { break; }
+            let mut radio = core.bluetooth.lock().await;
+            if !current() { break; }
+            if radio.pending_gesture() == Some(stamp) {
+                if let Some(code) = reported_since(core, link, stamp) {
+                    last.status = Some(code);
+                    break;
+                }
+            }
+            match radio.refresh_gesture(link, stamp, revision, app).await {
+                GesturePoll::Superseded => {
+                    last.recovered = radio.pending_gesture().is_none();
+                    break;
+                }
+                GesturePoll::NoReply => continue,
+                GesturePoll::Status(status) => {
+                    last.status = Some(status);
+                    last.recovered = radio.pending_gesture().is_none();
+                    #[cfg(debug_assertions)]
+                    eprintln!("[bumi] menu +{}ms status={status}", stamp.elapsed().as_millis());
+                    if !matches!(status, 1..=3) || last.recovered { break; }
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout_at((stamp + window).into(), observation).await;
+    last
+}
+
+// The first successful write starts the one-second confirmation window.
+// Never retry a failed write, a different selection, or an unverified pose.
+pub(super) async fn confirm_menu_action(
+    core: &Control, app: Option<&AppHandle>, link: &BumiLink, stamp: Instant,
+    revision: u64, command: &Command, verify: impl Fn() -> Result<(), String>,
+) -> Result<(Instant, MenuObservation), String> {
+    let current = || verify().is_ok();
+    // Leave the existing gait recovery window intact. After it elapses,
+    // wait for late notifications without issuing another gait query until
+    // we can decide on the retry under the transport lock.
+    let mut first = observe_menu_start(core, app, link, stamp, revision, current, GESTURE_START_WINDOW).await;
+    if first.recovered || !matches!(first.status, None | Some(1..=3)) {
+        return Ok((stamp, first));
+    }
+    verify()?;
+    tokio::time::sleep_until((stamp + MENU_RETRY_DELAY).into()).await;
+    verify()?;
+    let retry = {
+        let mut radio = tokio::time::timeout(Duration::from_millis(750), core.bluetooth.lock())
+            .await.map_err(|_| "小布米正在处理其他指令，已取消重试。")?;
+        verify()?;
+        if radio.pending_gesture() != Some(stamp) {
+            first.recovered = radio.pending_gesture().is_none();
+            return Ok((stamp, first));
+        }
+        if let Some(code) = reported_since(core, link, stamp) {
+            first.status = Some(code);
+            return Ok((stamp, first));
+        }
+        // Hold the same lock through the last query and write. A fresh 2/3
+        // can clear pending_gesture here, but no other action can take over.
+        let poll = radio.refresh_gesture(link, stamp, revision, app).await;
+        first.recovered = radio.pending_gesture().is_none();
+        match poll {
+            GesturePoll::Status(code) => first.status = Some(code),
+            GesturePoll::NoReply => first.status = None,
+            GesturePoll::Superseded => return Ok((stamp, first)),
+        }
+        if matches!(first.status, Some(1..=3)) {
+            radio.wait_menu_tick(&verify).await?;
+        }
+        if let Some(code) = reported_since(core, link, stamp) {
+            first.status = Some(code);
+        }
+        if !matches!(first.status, Some(1..=3)) {
+            return Ok((stamp, first));
+        }
+        radio.write_menu_gesture(app, link, command.clone(), &verify).await?
+    };
+    if let Some(app) = app {
+        report(app, link, revision, "action", "首次未确认动作，已重试一次。");
+    }
+    let observed = observe_menu_start(core, app, link, retry, revision, current, Duration::from_millis(1400)).await;
+    Ok((retry, observed))
 }
 
 fn posture(action: &MenuAction) -> Option<(Command, &str)> {
@@ -88,66 +200,7 @@ fn verify_action(core: &Control, choice: &Shortcut, link: &BumiLink, revision: u
     Ok(())
 }
 
-// A menu confirmation may authorize exactly one action-library write on its
-// original connection. The WebView releases the automatic capture first.
-pub(super) struct MenuWave {
-    choice: Shortcut,
-    pub(super) link: BumiLink,
-    revision: u64,
-    expires: Instant,
-    pub(super) done: oneshot::Sender<Result<(), String>>,
-}
-
-impl MenuWave {
-    pub(super) fn verify(&self, core: &Control) -> Result<(), String> {
-        if Instant::now() >= self.expires || self.done.is_closed() {
-            return Err("本次挥手已过期。".into());
-        }
-        verify_action(core, &self.choice, &self.link, self.revision)
-    }
-}
-
-fn wave_target(request: &Request) -> Option<&str> {
-    match request {
-        Request::Send { command: Command::Wave, connection_id: Some(id), remote_capture_id: None, voice_id: None } => Some(id),
-        _ => None,
-    }
-}
-
-pub(super) fn claim_wave(core: &Control, ticket: u64, request: &Request) -> Result<MenuWave, String> {
-    let wave = core.menu_wave.lock().unwrap().take_if(|wave| {
-        wave.choice.ticket == ticket && wave_target(request) == Some(wave.link.id.as_str())
-    }).ok_or("本次挥手已取消。")?;
-    wave.verify(core)?;
-    Ok(wave)
-}
-
-async fn console_wave(app: &AppHandle, core: &Control, link: BumiLink, choice: &Shortcut, revision: u64) -> Result<(), String> {
-    let (done, result) = oneshot::channel();
-    let ticket = choice.ticket;
-    let payload = serde_json::json!({
-        "kind":"menu-wave", "ticket":ticket, "connectionId":link.id, "revision":revision, "note":""
-    });
-    *core.menu_wave.lock().unwrap() = Some(MenuWave {
-        choice: choice.clone(), link, revision, expires: Instant::now() + Duration::from_secs(2), done,
-    });
-    let outcome = if app.emit_to(LABEL, "bumi:teacher-control", payload).is_err() {
-        Err("无法联系小布米动作库。".to_owned())
-    } else {
-        match tokio::time::timeout(Duration::from_secs(3), result).await {
-            Ok(Ok(write)) => write,
-            Ok(Err(_)) => Err("挥手已中断，请检查小布米状态。".into()),
-            Err(_) => Err("未收到动作库的挥手结果，请检查小布米状态。".into()),
-        }
-    };
-    core.menu_wave.lock().unwrap().take_if(|wave| wave.choice.ticket == ticket);
-    #[cfg(debug_assertions)]
-    eprintln!("[bumi] menu wave #{ticket} written={}", outcome.is_ok());
-    outcome
-}
-
-// Both the settings buttons and menu wave invalidate the previous gait.
-// Refresh only after a successful write, without issuing any gait command.
+// The control panel also invalidates the previous gait after a successful write.
 pub(super) fn console_gesture(request: &Request) -> Option<(BumiLink, u64)> {
     let Request::Send { command, .. } = request else { return None };
     let delay = match command {
@@ -175,50 +228,45 @@ pub(in crate::app) async fn teacher_action(
         }
         Ok(())
     };
-    // The release edge and the native stop can finish a few samples after
-    // confirmation. Never queue an action across a new input or stop.
-    if matches!(command, Command::Wave) {
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while (!teacher_keys::stop_ready() || !remote_input::conversation_idle(&core))
-            && choice.current() && link.is_live() && Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+    // A quick confirmation can beat the stop write or the last key-up sample.
+    // Only the original, still current selection may wait for these to drain.
+    let deadline = Instant::now() + Duration::from_millis(700);
+    while (!teacher_keys::stop_ready() || !remote_input::conversation_idle(&core))
+        && choice.current() && link.is_live() && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
     verify()?;
     core.conversation.interrupt();
-    let mut bluetooth = tokio::time::timeout(std::time::Duration::from_millis(350), core.bluetooth.lock())
-        .await.map_err(|_| "小布米正在处理其他指令，请稍后再试。")?;
-    verify()?;
-    if matches!(command, Command::Wave) {
-        let remaining = bluetooth.wave_settle_remaining(&link)?;
-        #[cfg(debug_assertions)]
-        eprintln!("[bumi] menu wave #{} settling={}ms", choice.ticket, remaining.as_millis());
-        if !remaining.is_zero() {
-            drop(bluetooth);
-            tokio::time::sleep(remaining).await;
-            verify()?;
-            bluetooth = tokio::time::timeout(Duration::from_millis(350), core.bluetooth.lock())
-                .await.map_err(|_| "小布米正在处理其他指令，请稍后再试。")?;
-            verify()?;
-            if !bluetooth.wave_settle_remaining(&link)?.is_zero() {
-                return Err("机器人刚刚移动，已取消本次挥手。".into());
-            }
+    let sound = command.action_sound();
+    let stamp = core.menu_posture(Some(app), &link, command.clone(), verify).await?;
+    report(app, &link, revision, "action", &format!("已发送「{name}」，正在检查动作状态。"));
+    let current = || choice.current() && link.is_live() && super::super::membership::require(app).is_ok();
+    let (last, observed) = match confirm_menu_action(&core, Some(app), &link, stamp, revision, &command, verify).await {
+        Ok(result) => result,
+        Err(error) => {
+            refresh_after_gesture(app, &link, revision, Some(stamp), 350);
+            return Err(error);
         }
-        bluetooth.menu_posture(app, &link, None, &verify).await?;
-        verify()?;
-        // Releasing the remote also takes the transport lock. Never hold it
-        // while waiting for the action library, and never retry on timeout.
-        drop(bluetooth);
-        console_wave(app, &core, link, choice, revision).await?;
-        return Ok(format!("已发送「{name}」指令。"));
+    };
+    if !link.is_live() || teacher_keys::stop_revision() != revision {
+        return Err("本次动作已中断。".into());
     }
-    bluetooth.menu_posture(app, &link, Some(command), verify).await?;
-    let gesture = bluetooth.mark_gesture();
-    drop(bluetooth);
-    let note = format!("已发送「{name}」指令。");
-    report(app, &link, revision, "action", &note);
-    refresh_after_gesture(app, &link, revision, gesture, 450);
+    if !observed.recovered {
+        refresh_after_gesture(app, &link, revision, Some(last), 350);
+    }
+    let attempt = if last == stamp { "已发送" } else { "已重试一次" };
+    let note = match observed.status {
+        Some(code) if observed.matches(&command) && current() => {
+            if let Some(clip) = sound { clip.request(app, &core); }
+            format!("{attempt}，小布米已回报「{name}」状态（{code}）。")
+        }
+        Some(code) => format!("「{name}」{attempt}，未确认动作开始（状态 {code}）。请现场核对。"),
+        None if last == stamp => format!("「{name}」已发送，复查时未收到状态，已取消重试。请现场核对。"),
+        None => format!("「{name}」已重试一次，未收到动作状态，请现场核对。"),
+    };
+    if current() { report(app, &link, revision, "feedback", &note); }
+    if observed.recovered { report(app, &link, revision, "gait", ""); }
     Ok(note)
 }
 
@@ -281,17 +329,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_wave_only_accepts_an_unscoped_wave_for_the_selected_connection() {
-        let request = |value| serde_json::from_value::<Request>(value).unwrap();
-        let mut body = serde_json::json!({"operation":"send","command":{"action":"wave"}});
-        assert_eq!(wave_target(&request(body.clone())), None);
-        body["connectionId"] = "robot".into();
-        assert_eq!(wave_target(&request(body.clone())), Some("robot"));
-        body["command"]["action"] = "cheer".into();
-        assert_eq!(wave_target(&request(body.clone())), None);
-        body["command"]["action"] = "wave".into();
-        body["remoteCaptureId"] = 12.into();
-        assert_eq!(wave_target(&request(body)), None);
+    fn menu_audio_needs_the_selected_gesture_not_an_idle_or_different_mode() {
+        for (action, modes) in [
+            (Command::Wave, &[8][..]), (Command::Handshake, &[9][..]),
+            (Command::Cheer, &[10][..]), (Command::Dance, &[5, 31, 32][..]),
+            (Command::PlayTeach { id: 8 }, &[23][..]),
+        ] {
+            for code in -1..=40 {
+                assert_eq!(action.matches_gesture_status(code), modes.contains(&code));
+            }
+        }
     }
 
     #[test]

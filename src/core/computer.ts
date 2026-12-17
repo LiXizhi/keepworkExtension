@@ -127,7 +127,20 @@ export class ComputerController {
 
     async run(input: unknown, owner = 'local', signal?: AbortSignal, client = 'Keepwork MCP client') {
         const args = computerSchema.parse(input);
-        if (args.action === 'status') return { content: [{ type: 'text' as const, text: JSON.stringify({ screenshotPermission: { alwaysAllowScreenshots: true, pending: false }, supported: this.platform === 'win32' || this.platform === 'darwin', platform: this.platform, experimental: this.platform === 'darwin', scope: 'primary-screen', permission: this.platform === 'darwin' ? 'native session consent; expires after 24 hours with no idle timeout; hold Escape or move pointer to top-left to block the next action; requires macOS Screen Recording, Accessibility and Automation permissions' : 'revocable native session consent; expires after 2 idle minutes', limitations: this.platform === 'darwin' ? ['no scroll or right-click', 'no reclaim panel; local stop checked between actions', 'typing depends on application and keyboard support', 'screenshots normalized to screen points'] : [], unattended: false }) }] };
+        if (args.action === 'status') {
+            const mac = this.platform === 'darwin';
+            const supported = this.platform === 'win32' || mac;
+            const status = {
+                screenshotPermission: { alwaysAllowScreenshots: supported, pending: false },
+                supported, platform: this.platform, experimental: mac, scope: 'primary-screen',
+                permission: !supported ? 'Desktop capture and input are unavailable on this platform.'
+                    : mac ? 'Screenshots require only macOS Screen Recording access. Input requires Accessibility, Automation and native session consent for 24 hours with no idle timeout. Hold Escape or move the pointer to the top-left corner to block the next action.'
+                    : 'Screenshots are enabled. Only input requires revocable native session consent, which expires after 2 idle minutes.',
+                limitations: mac ? ['no scroll or right-click', 'no reclaim panel; local stop checked between actions', 'typing depends on application and keyboard support', 'screenshots normalized to screen points'] : [],
+                unattended: false,
+            };
+            return { content: [{ type: 'text' as const, text: JSON.stringify(status) }] };
+        }
         if (this.platform !== 'win32' && this.platform !== 'darwin') throw new Error('Desktop control supports Windows and experimental macOS only');
         if (this.busy) throw new Error('Desktop is busy; no actions are queued');
         this.busy = true;

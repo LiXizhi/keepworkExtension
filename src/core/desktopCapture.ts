@@ -23,7 +23,16 @@ try {
 `;
 function run(file: string, args: string[], signal?: AbortSignal): Promise<string> {
     return new Promise((resolve, reject) => execFile(file, args, { signal, windowsHide: true, timeout: 30000, maxBuffer: 5 * 1024 * 1024 },
-        (error, stdout) => error ? reject(new Error(signal?.aborted ? 'Screenshot cancelled' : 'Screen capture failed. Check OS Screen Recording permission on macOS.')) : resolve(stdout.trim())));
+        (error, stdout) => {
+            if (!error) return resolve(stdout.trim());
+            if (signal?.aborted) return reject(new Error('Screenshot cancelled'));
+            if (error.killed) return reject(new Error('Screen capture timed out.'));
+            // A command failure alone is not evidence of a denied permission.
+            const message = file === 'powershell.exe' ? 'Windows primary screen capture failed.'
+                : file === '/usr/sbin/screencapture' ? 'macOS screen capture failed. Check Screen Recording access.'
+                : 'macOS display measurement or image processing failed.';
+            reject(new Error(message));
+        }));
 }
 export async function captureDesktop(signal?: AbortSignal, platform = process.platform, command = run): Promise<string> {
     signal?.throwIfAborted();

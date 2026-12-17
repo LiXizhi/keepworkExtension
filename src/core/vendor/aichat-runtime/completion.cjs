@@ -166,7 +166,11 @@ async function runCompletion(options, { request, execute, emit = () => { } }) {
         // verified progress instead of failing the whole turn. Callers may opt
         // out explicitly with reserveFinalResponse:false (e.g. loops that own
         // their own continuation budget).
-        const finalSummary = options.reserveFinalResponse !== false && iteration === limit - 1;
+        // A classroom capture adds its pixels after the tool batch. The gateway
+        // accepts that image only in a request without local tool definitions.
+        const finalSummary = (options.reserveFinalResponse !== false && iteration === limit - 1)
+            || (options.finishWithDesktopImage === true && iteration > 0 && messages.some(m => m._desktopObservation
+                && Array.isArray(m.content) && m.content.some(part => part.type === 'image_url')));
         const response = await abortable(request({ ...options, ...(finalSummary ? { tools: [] } : {}), messages, onToolCall: call => {
                 // Keep the mutable SDK snapshot until the response has completed.
                 const key = call?.id || `index:${call?.index ?? announced.size}`;

@@ -159,6 +159,39 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
                 steps.push(("get_status", Some(2)));
                 steps.extend([("motion", None), ("move", None), ("get_status", Some(1)), ("get_status", Some(code))]);
             }
+            // One native menu write per confirmation. Only the status query
+            // should reach the wire for a protected robot.
+            steps.push(("get_status", Some(26)));
+            steps.extend([("get_status", Some(2)), ("hand_shake", None)]);
+            // A stale gait reply, then the real handshake mode.
+            steps.extend([("get_status", Some(2)), ("get_status", Some(9))]);
+            // Recovery, settling, recheck, one cheer.
+            steps.extend([("get_status", Some(2)), ("get_status", Some(2)), ("cheer", None)]);
+            // A second selection during recovery may only read, never write.
+            steps.extend([("get_status", Some(1)); 5]);
+            steps.extend([("get_status", Some(2)), ("get_status", Some(2)), ("wave_hand", None)]);
+            steps.push(("get_status", Some(8)));
+            steps.extend([("get_status", Some(2)), ("get_status", Some(2)), ("dance", None)]);
+            steps.push(("get_status", Some(26)));
+            // No confirmation for one second. Recheck the gait, write the
+            // same wave once, then receive its start on the second attempt.
+            steps.extend([("get_status", Some(2)), ("wave_hand", None)]);
+            steps.extend([("get_status", Some(2)); 5]);
+            steps.extend([("wave_hand", None), ("get_status", Some(8))]);
+            // A late handshake at the final check must prevent the retry.
+            steps.extend([("get_status", Some(2)), ("get_status", Some(2)), ("hand_shake", None)]);
+            steps.extend([("get_status", Some(1)); 4]);
+            steps.push(("get_status", Some(9)));
+            // No third write even if both attempts only see ready.
+            steps.extend([("get_status", Some(2)), ("get_status", Some(2)), ("cheer", None)]);
+            steps.extend([("get_status", Some(1)); 5]);
+            steps.push(("cheer", None));
+            steps.extend([("get_status", Some(1)); 5]);
+            // The last query reaches a robot that has gone silent. No
+            // second dance is allowed without rechecking the current pose.
+            steps.extend([("get_status", Some(2)), ("get_status", Some(2)), ("dance", None)]);
+            steps.extend([("get_status", Some(3)); 4]);
+            steps.push(("get_status", None));
         }
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -167,6 +200,10 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
             for (command, status) in steps {
                 let frame = read_tcp_frame(&mut socket).await.unwrap();
                 let request: Value = serde_json::from_slice(&frame.payload).unwrap();
+                if matches!(command, "hand_shake" | "cheer" | "wave_hand") {
+                    assert_eq!(request, json!({"cmd":"motion","data":{"motion_id":command}}));
+                    continue;
+                }
                 assert_eq!(request["cmd"], command);
                 if command == "motion" {
                     assert_eq!(request["data"]["motion_id"], "wave_hand");
@@ -267,12 +304,129 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
                 connection.send(Command::Status, &mut lifetime, None, None).await.unwrap();
                 assert_eq!(connection.status, Some(1));
                 assert!(!connection.gait_confirmed);
+                connection.pending_gesture = Some(std::time::Instant::now() - Duration::from_secs(1));
                 connection.send(Command::Status, &mut lifetime, None, None).await.unwrap();
                 assert_eq!(connection.gait_confirmed, mode.is_some());
                 assert_eq!(connection.locomotion_mode, mode);
                 assert!(connection.pending_gesture.is_none());
                 assert!(!connection.moving);
             }
+            let link = super::BumiLink {
+                id: connection.id.clone(),
+                device_name: connection.device.name.clone(),
+                window: lifetime.clone(),
+                disconnected: connection.cancel_link_monitor.subscribe(),
+                lost: connection.link_lost.clone(),
+                teach_actions: connection.teach_actions.subscribe(),
+            };
+            let core = super::Control::default();
+            {
+                let mut radio = core.bluetooth.lock().await;
+                radio.owner = Some(lifetime.clone());
+                radio.connection = Some(connection);
+            }
+            // New input during lock contention must cancel before even a status query.
+            let held = core.bluetooth.lock().await;
+            let cancelled = std::cell::Cell::new(false);
+            let pending = core.menu_posture(None, &link, Command::Cheer, || {
+                if cancelled.get() { Err("cancelled".into()) } else { Ok(()) }
+            });
+            let interrupt = async {
+                tokio::task::yield_now().await;
+                cancelled.set(true);
+                drop(held);
+            };
+            let (result, _) = tokio::join!(pending, interrupt);
+            assert_eq!(result.unwrap_err(), "cancelled");
+            let protected = core.menu_posture(None, &link, Command::Wave, || Ok(())).await;
+            assert!(protected.unwrap_err().contains("26"));
+            let stopped = std::time::Instant::now();
+            let mut radio = core.bluetooth.lock().await;
+            radio.connection.as_mut().unwrap().last_walk_end = Some(stopped);
+            // Simulate the previous gait refresh holding the transport beyond
+            // the old 350 ms timeout. It must be free during the settling wait.
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                drop(radio);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                assert!(core.bluetooth.try_lock().is_ok());
+            };
+            let handshake = core.menu_posture(None, &link, Command::Handshake, || Ok(()));
+            let (_, sent) = tokio::join!(release, handshake);
+            let stamp = sent.unwrap();
+            assert!(stamp.duration_since(stopped) >= Duration::from_millis(700));
+            use super::super::teacher::confirm_menu_action;
+            let rev = crate::remote_voice::teacher_keys::stop_revision();
+            let (last, observed) = confirm_menu_action(&core, None, &link, stamp, rev, &Command::Handshake, || Ok(())).await.unwrap();
+            assert_eq!(last, stamp);
+            assert!(observed.matches(&Command::Handshake));
+            assert!(!observed.matches(&Command::Wave));
+            {
+                let mut radio = core.bluetooth.lock().await;
+                let connection = radio.connection.as_mut().unwrap();
+                assert_eq!(connection.pending_gesture, Some(stamp));
+                assert!(!connection.gait_confirmed);
+                connection.pending_gesture = Some(stamp - Duration::from_secs(1));
+            }
+            let before_cheer = std::time::Instant::now();
+            let cheer = core.menu_posture(None, &link, Command::Cheer, || Ok(())).await.unwrap();
+            assert!(cheer.duration_since(before_cheer) >= Duration::from_millis(700));
+            let blocked = core.menu_posture(None, &link, Command::Wave, || Ok(())).await;
+            assert!(blocked.unwrap_err().contains("上一动作"));
+            assert_eq!(core.bluetooth.lock().await.pending_gesture(), Some(cheer));
+            let wave = core.menu_posture(None, &link, Command::Wave, || Ok(())).await.unwrap();
+            assert!(confirm_menu_action(&core, None, &link, wave, rev, &Command::Wave, || Err("stop".into())).await.is_err());
+            let (last, observed) = confirm_menu_action(&core, None, &link, wave, rev, &Command::Wave, || Ok(())).await.unwrap();
+            assert_eq!(last, wave);
+            assert!(observed.matches(&Command::Wave));
+            core.bluetooth.lock().await.connection.as_mut().unwrap().pending_gesture = Some(wave - Duration::from_secs(1));
+            let dance = core.menu_posture(None, &link, Command::Dance, || Ok(())).await.unwrap();
+            let (last, protected) = confirm_menu_action(&core, None, &link, dance, rev, &Command::Dance, || Ok(())).await.unwrap();
+            assert_eq!(last, dance);
+            assert_eq!(protected.status, Some(26));
+            assert!(!protected.matches(&Command::Dance));
+            assert!(core.bluetooth.lock().await.pending_gesture().is_none());
+            for (command, retry, confirmed) in [
+                (Command::Wave, true, true),
+                (Command::Handshake, false, true),
+                (Command::Cheer, true, false),
+                (Command::Dance, false, false),
+            ] {
+                let stamp = core.menu_posture(None, &link, command.clone(), || Ok(())).await.unwrap();
+                let (last, observed) = confirm_menu_action(&core, None, &link, stamp, rev, &command, || Ok(())).await.unwrap();
+                assert_eq!(last != stamp, retry);
+                if retry { assert!(last.duration_since(stamp) >= Duration::from_secs(1)); }
+                assert_eq!(observed.matches(&command), confirmed);
+                if matches!(command, Command::Dance) { assert_eq!(observed.status, None); }
+                let mut radio = core.bluetooth.lock().await;
+                assert_eq!(radio.pending_gesture(), Some(last));
+                radio.connection.as_mut().unwrap().pending_gesture = Some(last - Duration::from_secs(1));
+            }
+            // Both a manual override during the wait and a passive start
+            // notification between queries must leave the wire untouched.
+            let stamp = core.bluetooth.lock().await.mark_gesture().unwrap();
+            let cancelled = std::cell::Cell::new(false);
+            let check = confirm_menu_action(&core, None, &link, stamp, rev, &Command::Wave, || {
+                if cancelled.get() { Err("stop".into()) } else { Ok(()) }
+            });
+            let interrupt = async {
+                tokio::task::yield_now().await;
+                cancelled.set(true);
+            };
+            let (result, _) = tokio::join!(check, interrupt);
+            assert!(matches!(result, Err(reason) if reason == "stop"));
+            let (notifications, readings) = watch::channel(twin::Readings::default());
+            *core.twin.lock().unwrap() = Some(twin::Source {
+                link: link.clone(), readings, drive: Default::default(),
+            });
+            notifications.send_modify(|state| {
+                state.set_status(8);
+                state.set_status(2);
+            });
+            let (last, observed) = confirm_menu_action(&core, None, &link, stamp, rev, &Command::Wave, || Ok(())).await.unwrap();
+            assert_eq!(last, stamp);
+            assert!(observed.matches(&Command::Wave));
+            connection = core.bluetooth.lock().await.connection.take().unwrap();
         }
         let LinkTransport::Wifi { tcp } = connection.transport else {
             unreachable!()

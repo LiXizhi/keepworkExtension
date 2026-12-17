@@ -53,6 +53,189 @@ fn only_high_levels_translate_and_wave_is_one_shot() {
     assert!(interval(50, 255) < interval(10, 0));
 }
 
+#[tokio::test(start_paused = true)]
+async fn disabled_stays_still_and_a_focused_hold_only_turns_at_maximum() {
+    for level in [0, 100] {
+        let s = session(level);
+        s.recording(1, true);
+        let state = *s.changes.borrow();
+        assert_eq!(state.active, level == 100);
+        if state.active {
+            let mut schedule = Schedule::default();
+            let now = Instant::now();
+            assert_eq!(schedule.begin(state, now) - now, Duration::from_millis(450));
+            assert_eq!(schedule.choose(state, [0; 16]), Plan::Turn(true));
+            assert_eq!(schedule.choose(state, [15; 16]), Plan::Turn(false));
+        }
+        s.recording(1, false);
+        assert!(!s.changes.borrow().active);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_wave_does_not_use_up_gentle_motion_during_the_same_reply() {
+    let s = session(100);
+    let state = publish(&s, json!({"petSpeech":{"requestId":"r","state":"speaking"}}));
+    assert!(state.active && !state.brief);
+    let mut schedule = Schedule::default();
+    let now = Instant::now();
+    let due = schedule.begin(state, now);
+    assert_eq!(schedule.choose(state, [0; 16]), Plan::Wave);
+    schedule.sent(Plan::Wave, due);
+    assert_eq!(schedule.begin(state, due), due + Duration::from_secs(4));
+    assert_eq!(schedule.choose(state, [0; 16]), Plan::Turn(true));
+    assert_eq!(schedule.choose(state, [15; 16]), Plan::Step);
+    schedule.sent(Plan::Step, due + Duration::from_secs(6));
+    assert_eq!(schedule.choose(state, [15; 16]), Plan::Turn(false));
+    schedule.sent(Plan::Turn(false), due + Duration::from_secs(13));
+    assert_eq!(schedule.choose(state, [80; 16]), Plan::Turn(true));
+    let next = publish(&s, json!({"petSpeech":{"requestId":"next","state":"speaking"}}));
+    schedule.begin(next, now + Duration::from_secs(19));
+    assert_eq!(schedule.choose(next, [15; 16]), Plan::Step);
+    assert_eq!(schedule.choose(next, [0; 16]), Plan::Wave);
+}
+
+#[tokio::test(start_paused = true)]
+async fn narration_advances_once_per_spoken_segment_without_changing_the_motion_owner() {
+    for pet in [true, false] {
+        let s = session(100);
+        let segment = |state, offset, text| {
+            let progress = json!({"offset":offset,"text":text});
+            publish(&s, if pet {
+                json!({"petSpeech":{"requestId":"one","state":state,"progress":progress}})
+            } else {
+                json!({"remoteNarrationToken":"reply:one","remoteNarrationPaused":state == "paused",
+                       "remoteNarrationProgress":progress})
+            })
+        };
+        let start = segment("speaking", 0, "早上好。");
+        let events = s.changes.subscribe();
+        let mut phrases = s.phrases.subscribe();
+        assert!(phrases.borrow().is_some());
+        segment("speaking", 0, "早上好。今天");
+        assert!(!phrases.has_changed().unwrap());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        segment("speaking", 4, "今天真暖和。");
+        assert!(phrases.has_changed().unwrap());
+        phrases.borrow_and_update();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        segment("speaking", 2, "迟到的字幕");
+        segment("speaking", 4, "今天真暖和。");
+        segment("speaking", 5, " ");
+        assert!(!phrases.has_changed().unwrap());
+        assert!(!events.has_changed().unwrap());
+        assert!(can_finish(start, *events.borrow()));
+        segment("paused", 4, "今天真暖和。");
+        assert!(phrases.borrow().is_none());
+        assert!(!s.interrupt());
+        assert!(!segment("speaking", 10, "下一句。").active);
+        assert!(phrases.borrow().is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_assistant_sentence_starts_advance_live_captions() {
+    let s = session(100);
+    let caption = |role, text| publish(&s, json!({"remoteDialogue":{
+        "id":"phone","state":"speaking","caption":{"role":role,"text":text}
+    }}));
+    let initial = caption("assistant", "听");
+    let mut phrases = s.phrases.subscribe();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for text in ["听我说", "听我说！", "听我说！？ ”"] {
+        assert_eq!(caption("assistant", text), initial);
+        assert!(!phrases.has_changed().unwrap());
+    }
+    assert_eq!(caption("assistant", "听我说！？ 今"), initial);
+    assert!(phrases.has_changed().unwrap());
+    phrases.borrow_and_update();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    caption("assistant", "听我说！？ 今天好。");
+    caption("user", "一。二。三。");
+    assert!(!phrases.has_changed().unwrap());
+    publish(&s, json!({}));
+    assert!(phrases.borrow().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_phrase_only_rearms_preflight_failures_and_never_replays_uncertain_writes() {
+    for result in [Attempt::Busy, Attempt::Recovering, Attempt::NoGait] {
+        assert!(result.can_wait_for_phrase());
+    }
+    for result in [Attempt::Blocked, Attempt::WriteFailed, Attempt::StopFailed, Attempt::Sent] {
+        assert!(!result.can_wait_for_phrase());
+    }
+    let s = session(0);
+    let read = |offset| publish(&s, json!({
+        "remoteNarrationToken":"reply:off",
+        "remoteNarrationProgress":{"offset":offset, "text":"继续。"}
+    }));
+    assert!(!read(0).active);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(!read(3).active);
+    assert!(s.phrases.borrow().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sentence_cues_coalesce_and_do_not_increase_step_or_wave_frequency() {
+    let s = session(100);
+    let state = publish(&s, json!({"petSpeech":{"requestId":"one","state":"speaking"}}));
+    let mut schedule = Schedule::default();
+    let now = Instant::now();
+    let normal = schedule.begin(state, now);
+    let (first, choice) = schedule.next(state, [80; 16], normal, *s.phrases.borrow());
+    assert!(first < normal);
+    assert_eq!(choice, Plan::Turn(true));
+    schedule.sent(choice, first);
+    let regular = first + Duration::from_secs(7);
+    let hint = |ms| Some(first + Duration::from_millis(ms));
+    for roll in [0, 15] {
+        let next = |cue| schedule.next(state, [roll; 16], regular, cue);
+        assert_eq!(next(None).0, regular);
+        assert_eq!(next(hint(300)).0, regular);
+        assert_eq!(next(hint(1100)), (first + Duration::from_millis(1700), Plan::Turn(false)));
+        assert_eq!(next(hint(3300)), (first + Duration::from_millis(3420), Plan::Turn(false)));
+    }
+    let half = Run { level: 50, ..state };
+    assert_eq!(schedule.next(half, [80; 16], regular, hint(1800)).0, first + Duration::from_millis(2800));
+    schedule.settled = Some(first + Duration::from_millis(1950));
+    assert_eq!(schedule.next(state, [80; 16], regular, hint(1100)).0, schedule.settled.unwrap());
+    for action in [Plan::Wave, Plan::Step] {
+        schedule.sent(action, first);
+        assert_eq!(schedule.next(state, [80; 16], regular, hint(1500)).0, regular);
+        assert_eq!(schedule.next(state, [80; 16], regular, hint(3300)).0, first + Duration::from_secs(4));
+    }
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert_eq!(schedule.next(state, [80; 16], regular, hint(3300)).0, regular);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_current_read_aloud_can_signal_a_new_phrase() {
+    let core = Arc::new(Control::default());
+    let s = &core.conversation;
+    *s.level.lock().unwrap() = Some(100);
+    let (_a, first) = watch::channel(());
+    let (b, second) = watch::channel(());
+    box_started(&core, first.clone());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    box_started(&core, second.clone());
+    let mut phrases = s.phrases.subscribe();
+    let changes = s.changes.subscribe();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    box_phrase(&core, &first);
+    assert!(!phrases.has_changed().unwrap());
+    box_phrase(&core, &second);
+    assert!(phrases.has_changed().unwrap());
+    phrases.borrow_and_update();
+    assert!(!changes.has_changed().unwrap());
+    assert!(s.interrupt());
+    box_phrase(&core, &second);
+    assert!(phrases.borrow().is_none());
+    b.send_replace(());
+    box_phrase(&core, &second);
+    assert!(phrases.borrow().is_none());
+}
+
 #[test]
 fn manual_takeover_survives_streamed_captions_thinking_and_pauses() {
     let s = session(50);

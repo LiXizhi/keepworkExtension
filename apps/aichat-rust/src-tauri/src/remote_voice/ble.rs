@@ -962,6 +962,7 @@ async fn recognize_for_focus(
                 }
             }
         }
+        let mut listening = None;
         while window.as_ref().is_none_or(|window| window.current()) {
             let chunk = tokio::select! {
                 biased;
@@ -971,6 +972,9 @@ async fn recognize_for_focus(
             let Some(chunk) = chunk else {
                 break;
             };
+            if listening.is_none() {
+                listening = window.as_mut().and_then(|w| w.on_audio.take()).map(|start| start());
+            }
             if gate.send(chunk).await.is_err() {
                 break;
             }

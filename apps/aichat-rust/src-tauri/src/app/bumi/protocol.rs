@@ -144,6 +144,10 @@ pub(super) fn describe_write(bytes: &[u8]) -> Description {
         }
         [_, _, _, 0x12, 1, _] => "请求行走模式".into(),
         [_, _, _, 0x12, 2, _] => "请求全身行走模式".into(),
+        [_, _, _, 0x12, 3, _] => "请求挥手".into(),
+        [_, _, _, 0x12, 4, _] => "请求握手".into(),
+        [_, _, _, 0x12, 5, _] => "请求欢呼".into(),
+        [_, _, _, 0x1e, id, _] => format!("请求跳舞 #{id}"),
         [_, _, _, 0x16, payload @ .., _] => {
             text = std::str::from_utf8(payload)
                 .ok()
