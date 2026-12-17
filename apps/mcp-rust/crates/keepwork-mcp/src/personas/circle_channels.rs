@@ -418,6 +418,52 @@ impl CircleChannels {
         Ok(Value::Null)
     }
 
+    // Confirm the exact OpenDingTalkId under the host profile. Names and
+    // organization-local user IDs cannot establish cross-organization identity.
+    pub(crate) async fn verify_guests(
+        &self,
+        root: &str,
+        b: &Value,
+        guests: &[Value],
+    ) -> Result<(), PersonaError> {
+        let mut missing: HashSet<_> = guests.iter().map(|i| text(i, "id")).collect();
+        let me = Box::pin(self.operator(root, b)).await?;
+        missing.remove(text(&me, "id"));
+        let mut cursor = String::new();
+        let mut seen = HashSet::new();
+        for _ in 0..20 {
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let mut arguments = args(&["contact", "+friend-list", "--size", "100"]);
+            if !cursor.is_empty() {
+                arguments.extend(args(&["--cursor", &cursor]));
+            }
+            let raw = Box::pin(self.call(root, b, arguments, false)).await?;
+            for friend in rows(&raw, &["friends"])? {
+                missing.remove(text(friend, "openDingTalkId"));
+            }
+            let page = data(&raw);
+            if page["hasMore"] != true {
+                break;
+            }
+            let Some(next) = page["cursor"].as_u64() else {
+                break;
+            };
+            if !seen.insert(next) {
+                break;
+            }
+            cursor = next.to_string();
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(PersonaError::bad(
+                "无法核对部分外部联系人，请先用发起账号添加对方为钉钉好友，或切换发起账号再试。",
+            ))
+        }
+    }
+
     pub(crate) async fn search(
         &self,
         root: &str,
@@ -425,6 +471,16 @@ impl CircleChannels {
         query: &str,
         contacts: bool,
     ) -> Result<Value, PersonaError> {
+        if !contacts && text(b, "channel") == "dingtalk" && query.trim().is_empty() {
+            // DWS chat search rejects a blank --query. joined verifies the profile.
+            let groups = Box::pin(self.joined(root, b)).await?;
+            return Ok(Value::Array(
+                groups
+                    .iter()
+                    .map(|g| json!({"id":g["id"],"name":g["name"]}))
+                    .collect(),
+            ));
+        }
         Box::pin(self.verify(root, b)).await?;
         let feishu = text(b, "channel") == "feishu";
         let arguments = if feishu && !contacts {
@@ -483,7 +539,13 @@ impl CircleChannels {
             let id = scalar(first(
                 row,
                 if contacts {
-                    &["open_id", "openDingtalkId", "userId", "user_id"]
+                    &[
+                        "open_id",
+                        "openDingtalkId",
+                        "openDingTalkId",
+                        "userId",
+                        "user_id",
+                    ]
                 } else {
                     &["openConversationId", "chat_id", "conversationId"]
                 },
@@ -651,8 +713,11 @@ impl CircleChannels {
                 check()?;
                 for row in rows(&raw, &["deptUserList", "users", "members", "list"])? {
                     let user = row.get("userInfo").filter(|v| !v.is_null()).unwrap_or(row);
-                    let member =
-                        person(user, &["openDingtalkId", "userId"], &["name", "userName"])?;
+                    let member = person(
+                        user,
+                        &["openDingtalkId", "openDingTalkId", "userId"],
+                        &["name", "userName"],
+                    )?;
                     upsert_person(&mut members, member);
                     if members.len() == 100 {
                         limited = true;
@@ -855,7 +920,7 @@ impl CircleChannels {
                     &mut members,
                     person(
                         row,
-                        &["openDingtalkId", "userId", "userid"],
+                        &["openDingtalkId", "openDingTalkId", "userId", "userid"],
                         &["name", "nick", "memberEmpName"],
                     )?,
                 );
@@ -914,10 +979,11 @@ impl CircleChannels {
                 text(snapshot, "description"),
             ])
         } else {
+            // DWS 1.0.70's atomic group create tries to read a userId from
+            // a dry-run profile response. Use the same shortcut for both phases.
             args(&[
                 "chat",
-                "group",
-                "create",
+                "+chat-create",
                 "--name",
                 text(snapshot, "name"),
                 "--users",

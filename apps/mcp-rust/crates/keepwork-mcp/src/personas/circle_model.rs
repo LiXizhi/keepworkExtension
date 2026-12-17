@@ -223,6 +223,16 @@ pub(super) fn organization(value: &Value) -> Result<Value, PersonaError> {
         }
         if truthy(&circle["binding"]) {
             normalized["binding"] = identity(&circle["binding"])?;
+            if normalized["binding"]["channel"] == "dingtalk"
+                && !rows(&circle["externalContacts"]).is_empty()
+            {
+                normalized["externalContacts"] = Value::Array(
+                    list(&circle["externalContacts"], 1000)?
+                        .iter()
+                        .map(identity)
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
         }
         circles.push(normalized);
     }
@@ -358,16 +368,59 @@ pub(super) fn circle_description(org: &Value, circle: &Value) -> String {
     lines.join("\n")
 }
 
+// The binding owns the allowlist. Draft edits must never grant a new identity.
+pub(super) fn group_contact(circle: &Value, member: &Value) -> bool {
+    let i = &member["identity"];
+    let b = &circle["binding"];
+    i.is_object()
+        && b.is_object()
+        && i["channel"] == b["channel"]
+        && (i["account"] == b["account"]
+            || (b["channel"] == "dingtalk" && rows(&circle["externalContacts"]).contains(i)))
+}
+
+pub(super) fn external_contacts(org: &Value, c: &Value) -> Result<Vec<Value>, PersonaError> {
+    let b = &c["binding"];
+    if b["channel"] != "dingtalk" {
+        return Ok(vec![]);
+    }
+    let humans: Vec<_> = circle_members(org, c)
+        .into_iter()
+        .filter(|m| m["kind"] == "human")
+        .collect();
+    let mut orgs = HashSet::new();
+    let mut ids = HashSet::new();
+    let mut guests = Vec::new();
+    for m in &humans {
+        let i = &m["identity"];
+        let Some((corp, user)) = text(&i["account"]).split_once(':') else {
+            return Ok(vec![]);
+        };
+        if i["channel"] != "dingtalk" || corp.is_empty() || user.is_empty() || user.contains(':') {
+            return Ok(vec![]);
+        }
+        orgs.insert(corp);
+        ids.insert(text(&i["id"]));
+        if i["account"] != b["account"] {
+            guests.push(i.clone());
+        }
+    }
+    if orgs.len() < 2 {
+        return Ok(vec![]);
+    }
+    if !org["im"].is_object() && guests.len() == humans.len() {
+        return Err(PersonaError::bad("请选择成员所属的钉钉账号"));
+    }
+    if ids.len() != humans.len() {
+        return Err(PersonaError::bad("跨组织成员身份重复，请核对联系人"));
+    }
+    Ok(guests)
+}
+
 pub(super) fn circle_snapshot(org: &Value, circle: &Value) -> Value {
     let members = circle_members(org, circle)
         .iter()
-        .filter(|member| {
-            member["kind"] == "human"
-                && member.get("identity").is_some()
-                && circle.get("binding").is_some()
-                && member["identity"]["channel"] == circle["binding"]["channel"]
-                && member["identity"]["account"] == circle["binding"]["account"]
-        })
+        .filter(|member| member["kind"] == "human" && group_contact(circle, member))
         .map(|member| json!({"id":member["identity"]["id"],"name":member["name"]}))
         .collect::<Vec<_>>();
     json!({"name":circle["name"],"description":circle_description(org,circle),"members":members})

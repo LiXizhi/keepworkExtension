@@ -34,6 +34,24 @@ test('persona roles are scoped to their circle without parent inheritance',()=>{
 });
 test('preview is non-mutating, apply revision checks and isolates owners',async t=>{const f=fixture(t),p=await f.request('preview',{organization:f.initial,expectedRevision:0});assert.equal((await f.request('read')).organization.revision,0);await f.request('apply',{ticket:p.ticket});await assert.rejects(f.request('preview',{organization:f.initial,expectedRevision:0}),/变化/);await assert.rejects(f.service.request('other','read',{}));});
 for(const channel of ['feishu','dingtalk'])test(channel+' deploy and messages: one group, no historical reply triggers, deduplicated send',async t=>{const f=fixture(t,channel);const s=await deploy(f,channel);assert.equal(s.organization.circles[0].binding.id,'group');assert.equal(f.creates,1);assert.equal(f.service.assignments({id:'writer',owner:'owner',root:f.brain}).length,1);await f.request('history',{circleId:'product'});assert.equal(f.sends,0);await f.request('send',{circleId:'product',text:'Hello',requestId:'same'});await f.request('send',{circleId:'product',text:'Hello',requestId:'same'});assert.equal(f.sends,1);});
+test('confirmed unbind preserves the circle and permits a fresh identical deployment',async t=>{
+ const f=fixture(t,'dingtalk'),first=await deploy(f,'dingtalk');
+ const original=structuredClone(first.organization.circles[0]);delete original.binding;
+ const args={circleId:'product',expectedRevision:first.organization.revision};
+ await assert.rejects(f.request('unbind',args),/确认/);
+ f.setActive(false);
+ const unbound=await f.request('unbind',{...args,confirm:true});
+ assert.deepEqual(unbound.organization.circles[0],original);
+ assert.equal(f.creates,1);
+ f.setActive(true);
+ const create=f.adapter.create;
+ f.adapter.create=async(...args)=>{const id=await create(...args);return id?'replacement':'';};
+ const preview=await f.request('deployPreview',{...args,channel:'dingtalk',account:'tenant:user',expectedRevision:unbound.organization.revision});
+ assert.equal(f.creates,1);
+ const next=await f.request('deploy',{circleId:'product',ticket:preview.ticket});
+ assert.equal(next.organization.circles[0].binding.id,'replacement');
+ assert.equal(f.creates,2);
+});
 test('unknown creation is not replayed after another preview',async t=>{const f=fixture(t);await save(f);f.failCreate();for(let i=0;i<2;i++){const p=await f.request('deployPreview',{circleId:'product',channel:'feishu',account:'tenant:user',expectedRevision:1});await assert.rejects(f.request('deploy',{circleId:'product',ticket:p.ticket}));}assert.equal(f.creates,1);});
 test('remote rename imports, member removal waits, gateway loss prevents writes',async t=>{const f=fixture(t);await deploy(f);f.setRemote({...f.remote(),name:'Renamed'});let s=await f.request('refresh');assert.equal(s.organization.circles[0].name,'Renamed');f.setRemote({...f.remote(),members:[]});s=await f.request('refresh');assert.equal(Object.values(s.sync)[0].conflicts[0].kind,'removal');f.setActive(false);await assert.rejects(f.request('send',{circleId:'product',text:'no',requestId:'blocked'}),/gateway/);assert.equal(f.sends,0);});
 test('read-only refresh does not invalidate previews and multiple conflict decisions accumulate',async t=>{
@@ -53,6 +71,75 @@ test('Feishu adapter uses explicit user identity, safe literal content, stable I
  const call=async args=>{calls.push(args);if(args[0]==='auth')return {appId:'app',identities:{user:{status:'ready',available:true,verified:true,openId:'ou_me'}}};if(args.includes('+chat-messages-list'))return {data:{messages:[{message_id:'m',sender:{id:'ou_sender'},create_time:'1700000000',msg_type:'text',content:'{"text":"hello"}'}],page_token:'next'}};return {code:0,data:{}};};
  const channel=new CircleChannels(async()=>{throw Error('wrong channel');},call);await channel.send('root',b,'request','@private-file');const send=calls.find(a=>a.includes('+messages-send'));assert.ok(send.includes('--as')&&send.includes('user'));assert.deepEqual(JSON.parse(send[send.indexOf('--content')+1]),{text:'@private-file'});assert.ok(!send.includes('--text'));
  const page=await channel.history('root',b,'previous');assert.equal(page.messages[0].time,1700000000000);assert.equal(page.cursor,'next');assert.ok(calls.at(-1).includes('previous'));
+});
+test('DingTalk previews and creates once with the same shortcut, members, type and profile',async()=>{
+ const {CircleChannels}=load('circleChannels'),calls=[],b={channel:'dingtalk',account:'corp:user',id:'new'};
+ const adapter=new CircleChannels(async args=>{
+  if(args[0]==='event')return {identity:{corp_id:'corp',user_id:'user'}};
+  calls.push(args);
+  return args.includes('--dry-run')?{dry_run:true,executed:false}:{result:{openConversationId:'group-id'}};
+ });
+ const snapshot={name:'X-Team',members:[{id:'a'},{id:'b'}]};
+ for(const type of ['INTERNAL','EXTERNAL']){
+  const base=['chat','+chat-create','--name','X-Team','--users','a,b','--type',type],profile=['--profile','corp:user','-f','json'];
+  assert.equal(await adapter.create('root',b,snapshot,type,undefined,true),'');
+  assert.deepEqual(calls.splice(0),[[...base,'--dry-run',...profile]]);
+  assert.equal(await adapter.create('root',b,snapshot,type),'group-id');
+  assert.deepEqual(calls.splice(0),[[...base,...profile,'--yes']]);
+ }
+});
+test('mixed DingTalk membership requires host proof and forces EXTERNAL through preview, deploy and sync',async t=>{
+ const f=fixture(t,'dingtalk'),other={channel:'dingtalk',account:'other:user',id:'open-guest'};
+ f.initial.members.push({kind:'human',name:'Guest',id:'guest',identity:other});
+ f.initial.circles[0].roles[0].holders.push('guest');
+ await save(f);
+ const args={circleId:'product',expectedRevision:1,channel:'dingtalk',account:'tenant:user',type:'INTERNAL'};
+ await assert.rejects(f.request('deployPreview',{...args,groupId:'existing'}),/目标渠道/);
+ const calls=[],create=f.adapter.create;
+ f.adapter.create=async(...a)=>{calls.push([a[3],!!a[5]]);return create(...a);};
+ f.adapter.verifyGuests=async()=>{throw Error('unverified');};
+ await assert.rejects(f.request('deployPreview',args),/unverified/);
+ assert.deepEqual(calls,[]);
+ f.adapter.verifyGuests=async(root,b,guests)=>{assert.equal(b.account,args.account);assert.deepEqual(guests,[other]);};
+ const p=await f.request('deployPreview',args);
+ assert.equal(p.type,'EXTERNAL');
+ assert.deepEqual(p.desired.members.map(m=>m.id),['u1','open-guest']);
+ await f.request('deploy',{circleId:'product',ticket:p.ticket,type:'INTERNAL'});
+ assert.deepEqual(calls,[['EXTERNAL',true],['EXTERNAL',false]]);
+ const {organization:o}=await f.request('refresh');
+ assert.equal(o.members.length,3);
+ assert.deepEqual(o.circles[0].members,['human']);
+ assert.deepEqual(o.circles[0].roles[0].holders,['bot','guest']);
+ assert.deepEqual(o.circles[0].externalContacts,[other]);
+ const pub=await f.request('publishPreview',{circleId:'product',expectedRevision:o.revision});
+ assert.deepEqual(pub.desired.members.map(m=>m.id),['u1','open-guest']);
+ o.circles[0].externalContacts.push({...other,id:'forged'});
+ await assert.rejects(f.request('preview',{expectedRevision:o.revision,organization:o}),/外部联系人/);
+ const unbound=await f.request('unbind',{circleId:'product',expectedRevision:o.revision,confirm:true});
+ assert.equal(unbound.organization.circles[0].externalContacts,undefined);
+});
+test('host friend verification paginates and rejects names or local user IDs as proof',async()=>{
+ const {CircleChannels}=load('circleChannels');
+ const api=new CircleChannels(async args=>{
+   assert.equal(args[args.indexOf('--profile')+1],'tenant:host');
+   if(args[0]==='event')return {identity:{corp_id:'tenant',user_id:'host',open_dingtalk_id:'me'}};
+   assert.deepEqual(args.slice(0,2),['contact','+friend-list']);
+   return args.includes('--cursor')?{friends:[{openDingTalkId:'guest'}],hasMore:false}:{friends:[{openDingTalkId:'different',nick:'guest',userId:'unknown'}],cursor:3,hasMore:true};
+ });
+ const b={account:'tenant:host',channel:'dingtalk',id:'new'};
+ await api.verifyGuests('.',b,[{id:'guest'},{id:'me'}]);
+ await assert.rejects(api.verifyGuests('.',b,[{id:'unknown'}]),/钉钉好友/);
+});
+test('DingTalk blank group search lists joined groups and keeps keyword search scoped',async()=>{
+ const {CircleChannels}=load('circleChannels'),calls=[],b={channel:'dingtalk',account:'corp:user',id:'search'};
+ const adapter=new CircleChannels(async args=>{
+  if(args[0]==='event')return {identity:{corp_id:'corp',user_id:'user'}};
+  calls.push(args);
+  return {groups:[{conversationId:'g',name:'Team',myRole:'群主'}],hasMore:false};
+ });
+ for(const query of ['  ','Team'])assert.deepEqual(await adapter.search('root',b,query),[{id:'g',name:'Team'}]);
+ assert.deepEqual(calls.map(args=>args.slice(0,-4)),[['chat','group','list-all','--limit','100'],['chat','search','--query','Team']]);
+ assert.ok(calls.every(args=>args.includes('corp:user')&&!args.includes('--yes')));
 });
 test('DingTalk adapter rejects account mismatch before any mutation',async()=>{
  const {CircleChannels}=load('circleChannels');let calls=0;const c=new CircleChannels(async()=>{calls++;return {identity:{corp_id:'other',user_id:'user'}};});await assert.rejects(c.create('root',{channel:'dingtalk',account:'corp:user',id:'new'},{name:'Test',members:[{id:'u',name:'A'}]},'INTERNAL'),/account/);assert.equal(calls,1);
