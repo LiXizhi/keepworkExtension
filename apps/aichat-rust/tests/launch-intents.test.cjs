@@ -14,7 +14,7 @@ const crypto = { randomUUID: () => documentId };
 const entryUrl = 'http://localhost:57175/';
 
 for (const platform of ['win32', 'darwin']) {
-  test(platform + ' Bumi gestures synthesize the selected AIChat voice once per phrase and voice', async () => {
+  test(platform + ' Bumi gestures and the dance introduction synthesize the selected voice', async () => {
     const ui = renderer('rust', platform, false, false, { crypto, entryUrl });
     const yueyue = 'zh_female_tianmeiyueyue_moon_bigtts';
     let voice;
@@ -61,6 +61,7 @@ for (const platform of ['win32', 'darwin']) {
     await cue('unexpected', 'unknown');
     voice = 'system';
     await cue('wave', 'system');
+    await cue('dance', 'system-dance');
     ui.fire(ui.window, 'pagehide');
     voice = yueyue;
     await cue('wave', 'stale');

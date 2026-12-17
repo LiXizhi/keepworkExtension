@@ -1,18 +1,20 @@
 use crate::remote_voice::box_mic::{BoxMicrophone, BoxPcm};
-use super::pcm::{decode_wav, make_wav, pack_frame, pcm_bytes, write_wav};
+#[cfg(any(target_os = "macos", windows))]
+use crate::remote_voice::buttons::directions::{live_bumi_link, BumiLink};
+use super::pcm::{decode_wav, make_wav, pack_frame, pcm_bytes, write_audio_file};
 #[cfg(test)]
 use super::pcm::{enhance, resample_to_16k, samples};
 use super::{trusted_page, Control};
-#[cfg(test)]
 use base64::{engine::general_purpose::STANDARD, Engine};
 #[cfg(test)]
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-#[cfg(test)]
-use std::fs;
 use std::{
     collections::VecDeque,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -77,6 +79,8 @@ const PLAYBACK_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const FILE_PROGRESS_FRAMES: usize = 5;
 // Leave room below the box wire format's 16-bit frame sequence limit.
 const MAX_FILE_SAMPLES: usize = 16_000 * 60 * 20;
+const MAX_DANCE_MUSIC_BYTES: usize = 16_000 * 2 * 60 * 5;
+const MAX_DANCE_MUSIC_BASE64: usize = MAX_DANCE_MUSIC_BYTES.div_ceil(3) * 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +128,9 @@ pub(in crate::app) enum AudioEvent {
     Volume {
         percent: u8,
     },
+    DanceMusic {
+        name: Option<String>,
+    },
 }
 
 pub(in crate::app) struct Session {
@@ -140,7 +147,7 @@ pub(in crate::app) struct Session {
     pub(super) read_aloud: Option<ReadAloudPlayback>,
     read_aloud_stream: Option<ReadAloudStream>,
     pending_cue: Option<ActionCue>,
-    playing_cue: bool,
+    playing_cue: Option<PlaybackCue>,
     file_playback: Option<FilePlayback>,
     stopped_read_aloud: VecDeque<uuid::Uuid>,
     microphone: Option<Microphone>,
@@ -240,7 +247,7 @@ impl Default for Session {
             read_aloud: None,
             read_aloud_stream: None,
             pending_cue: None,
-            playing_cue: false,
+            playing_cue: None,
             file_playback: None,
             stopped_read_aloud: VecDeque::new(),
             microphone: None,
@@ -499,10 +506,13 @@ pub(in crate::app) async fn bumi_box_read_aloud(
         ReadAloudRequest::ActionCue { samples, .. } => {
             state.membership.access().require()?;
             let pcm = pcm_bytes(samples, 16_000 * 5)?;
-            if crate::remote_voice::buttons::directions::live_bumi_link().is_none() {
-                return Err("小布米已断开。".into());
-            }
-            start_playback(control.inner(), false, pcm, Some(session_id))?;
+            let robot = live_bumi_link().ok_or("小布米已断开。")?;
+            start_action_cue(control.inner(), session_id, pcm, robot, || {
+                DanceMusic::load(&dance_music_path(&state.profile_dir))
+                    .ok()
+                    .flatten()
+                    .map(|(_, pcm)| pcm)
+            })?;
             Ok(read_aloud_reply("started", "动作语音已开始播放。"))
         }
         ReadAloudRequest::Status { .. } => {
@@ -1040,7 +1050,7 @@ impl Session {
             ));
         }
         self.operation = None;
-        self.playing_cue = false;
+        self.playing_cue = None;
         self.read_aloud_stream = None;
         self.deadline = None;
         self.pcm.clear();
@@ -1210,8 +1220,8 @@ pub(super) fn received(control: &Arc<Control>, message: Value) {
             if !matches!(link.audio.phase, Phase::Playing | Phase::Live) {
                 return;
             }
-            if link.audio.playing_cue && link.audio.deadline.is_some() {
-                link.audio.cancel(Some("动作语音播放结束。".into()));
+            if link.audio.playing_cue.is_some() && link.audio.deadline.is_some() {
+                link.audio.cancel(Some("动作音频播放结束。".into()));
                 return;
             }
             if let Some(file) = link.audio.file_playback.as_ref() {
@@ -1372,6 +1382,11 @@ fn finish_recording(link: &mut super::Link) {
 )]
 pub(in crate::app) enum Request {
     Start,
+    DanceMusicSave {
+        name: String,
+        data: String,
+    },
+    DanceMusicClear,
     Record {
         enabled: bool,
     },
@@ -1402,6 +1417,58 @@ pub(in crate::app) enum Request {
     },
 }
 
+#[derive(Deserialize, Serialize)]
+struct DanceMusic {
+    name: String,
+    data: String,
+}
+
+fn dance_music_path(profile: &Path) -> PathBuf {
+    profile.join("bumi-dance-music.json")
+}
+
+impl DanceMusic {
+    fn decode(&self) -> Result<Vec<u8>, String> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 1024
+            || self.name.chars().any(char::is_control)
+            || self.data.len() > MAX_DANCE_MUSIC_BASE64
+        {
+            return Err("跳舞配乐名称无效或音频超过 5 分钟。".into());
+        }
+        let pcm = STANDARD.decode(&self.data).map_err(|_| "跳舞配乐数据无效。")?;
+        if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > MAX_DANCE_MUSIC_BYTES {
+            return Err("跳舞配乐数据无效或超过 5 分钟。".into());
+        }
+        Ok(pcm)
+    }
+
+    fn load(path: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("无法读取跳舞配乐：{error}")),
+        };
+        let limit = MAX_DANCE_MUSIC_BASE64 + 4096;
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("无法读取跳舞配乐：{error}"))?;
+        if bytes.len() > limit {
+            return Err("跳舞配乐超过大小限制。".into());
+        }
+        let music: Self = serde_json::from_slice(&bytes).map_err(|_| "已保存的跳舞配乐数据无效。")?;
+        let pcm = music.decode()?;
+        Ok(Some((music.name, pcm)))
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        self.decode()?;
+        let bytes = serde_json::to_vec(self).map_err(|_| "无法保存跳舞配乐。")?;
+        write_audio_file(path, &bytes).map_err(|error| format!("无法保存跳舞配乐：{error}"))
+    }
+}
+
 // The bridge synthesizes a fixed phrase using the main document's selected
 // voice. A request never owns the speaker while the network is busy.
 struct ActionCue {
@@ -1409,6 +1476,50 @@ struct ActionCue {
     deadline: Instant,
     #[cfg(any(target_os = "macos", windows))]
     sound: ActionSound,
+}
+
+enum PlaybackCue {
+    Voice(uuid::Uuid),
+    #[cfg(any(target_os = "macos", windows))]
+    Dance { id: uuid::Uuid, sound: ActionSound, robot: BumiLink },
+}
+
+impl PlaybackCue {
+    fn id(&self) -> uuid::Uuid {
+        match self {
+            Self::Voice(id) => *id,
+            #[cfg(any(target_os = "macos", windows))]
+            Self::Dance { id, .. } => *id,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn start_action_cue(
+    control: &Arc<Control>,
+    id: uuid::Uuid,
+    mut pcm: Vec<u8>,
+    robot: BumiLink,
+    load_music: impl FnOnce() -> Option<Vec<u8>>,
+) -> Result<(), String> {
+    let sound = {
+        let link = control.box_link.lock().unwrap();
+        link.audio.pending_cue.as_ref()
+            .filter(|cue| cue.id == id && Instant::now() < cue.deadline && cue.sound.current())
+            .ok_or("动作语音已取消。")?
+            .sound
+    };
+    let cue = if sound.action == "dance" {
+        if let Some(music) = load_music() {
+            // Speech, a brief pause, and music share one box playback lease.
+            pcm.resize(pcm.len().next_multiple_of(PCM_FRAME) + PCM_FRAME * 6, 0);
+            pcm.extend(music);
+        }
+        PlaybackCue::Dance { id, sound, robot }
+    } else {
+        PlaybackCue::Voice(id)
+    };
+    start_playback(control, false, pcm, Some(cue))
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -1482,6 +1593,7 @@ impl ActionSound {
         });
         true
     }
+
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -1497,11 +1609,11 @@ pub(in crate::app::bumi) fn finish_action(
 }
 
 fn start_playback(
-    control: &Arc<Control>, live: bool, pcm: Vec<u8>, cue: Option<uuid::Uuid>,
+    control: &Arc<Control>, live: bool, pcm: Vec<u8>, cue: Option<PlaybackCue>,
 ) -> Result<(), String> {
     let mut link = control.box_link.lock().unwrap();
-    if let Some(id) = cue {
-        let pending = link.audio.pending_cue.take_if(|pending| pending.id == id)
+    if let Some(cue) = &cue {
+        let pending = link.audio.pending_cue.take_if(|pending| pending.id == cue.id())
             .ok_or("动作语音已取消。")?;
         if Instant::now() >= pending.deadline {
             return Err("动作语音已过期。".into());
@@ -1509,6 +1621,12 @@ fn start_playback(
         #[cfg(any(target_os = "macos", windows))]
         if !pending.sound.current() {
             return Err("动作语音已取消。".into());
+        }
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if let Some(PlaybackCue::Dance { sound, robot, .. }) = &cue {
+        if !sound.current() || !robot.is_live() {
+            return Err("跳舞配乐已取消。".into());
         }
     }
     if link.connected.is_none() || link.socket.is_none() {
@@ -1521,7 +1639,13 @@ fn start_playback(
         .send(&link.socket, operation_message("pcm_play_start", json!({})))?;
     let (stop, mut cancelled) = watch::channel(());
     link.audio.operation = Some(stop);
-    link.audio.playing_cue = cue.is_some();
+    let message = match &cue {
+        #[cfg(any(target_os = "macos", windows))]
+        Some(PlaybackCue::Dance { .. }) => "盒子正在播放跳舞音频…",
+        _ if live => "盒子正在播放电脑麦克风音频…",
+        _ => "盒子正在播放…",
+    };
+    link.audio.playing_cue = cue;
     link.audio.live_frames = 0;
     let live_input = live.then(|| {
         let (input, receive) = mpsc::channel(4);
@@ -1530,7 +1654,7 @@ fn start_playback(
     });
     link.audio.state(
         if live { Phase::Live } else { Phase::Playing },
-        Some(if live { "盒子正在播放电脑麦克风音频…" } else { "盒子正在播放…" }.into()),
+        Some(message.into()),
     );
     let socket = link.socket.clone();
     drop(link);
@@ -1568,6 +1692,8 @@ pub(in crate::app) async fn bumi_box_audio(
     if matches!(
         request,
         Request::Start
+            | Request::DanceMusicSave { .. }
+            | Request::DanceMusicClear
             | Request::Record { enabled: true, .. }
             | Request::Play { .. }
             | Request::FileStart { .. }
@@ -1578,8 +1704,13 @@ pub(in crate::app) async fn bumi_box_audio(
     let file_id = |stream_id: &str| {
         uuid::Uuid::parse_str(stream_id).map_err(|_| "音频文件播放会话参数无效。".to_string())
     };
+    let track_path = || {
+        let core = window.state::<Arc<crate::app::state::AppCore>>();
+        dance_music_path(&core.profile_dir)
+    };
     let result = match request {
         Request::Start => {
+            let music = DanceMusic::load(&track_path());
             let mut link = control.box_link.lock().unwrap();
             if link.connected.is_none() || link.socket.is_none() {
                 return Err("请先连接感知盒子。".into());
@@ -1589,6 +1720,27 @@ pub(in crate::app) async fn bumi_box_audio(
             if let Some(volume) = link.connected.as_ref().and_then(|device| device.volume) {
                 link.audio.emit(AudioEvent::Volume { percent: volume });
             }
+            match music {
+                Ok(music) => link.audio.emit(AudioEvent::DanceMusic {
+                    name: music.map(|(name, _)| name),
+                }),
+                Err(error) => link.audio.emit_state(Some(error)),
+            }
+            Ok(())
+        }
+        Request::DanceMusicSave { name, data } => {
+            let music = DanceMusic { name, data };
+            music.save(&track_path())?;
+            let _ = events.send(AudioEvent::DanceMusic { name: Some(music.name) });
+            Ok(())
+        }
+        Request::DanceMusicClear => {
+            match fs::remove_file(track_path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("无法清除跳舞配乐：{error}")),
+            }
+            let _ = events.send(AudioEvent::DanceMusic { name: None });
             Ok(())
         }
         Request::Record { enabled } => {
@@ -1874,6 +2026,13 @@ async fn send_playback_frames(
             if !link.owns_audio(cancelled) {
                 return Ok(false);
             }
+            #[cfg(any(target_os = "macos", windows))]
+            if let Some(PlaybackCue::Dance { sound, robot, .. }) = &link.audio.playing_cue {
+                if !sound.current() || !robot.is_live() {
+                    // End through the usual stop handshake before releasing the box.
+                    break;
+                }
+            }
             // Order the last PCM packet and any control stop under the same lease lock.
             slot.send(message);
             let sent_at = Instant::now();
@@ -1955,7 +2114,7 @@ async fn complete_pcm_playback(
             link.audio.emit(progress);
             link.audio.emit_state(Some("音频文件已发送，正在等待盒子确认…".into()));
             true
-        } else if link.audio.read_aloud.is_some() || link.audio.playing_cue {
+        } else if link.audio.read_aloud.is_some() || link.audio.playing_cue.is_some() {
             // Firmware stop receipts have no session ID. Keep the lease until
             // the cue's receipt so it cannot stop the next sentence or file.
             link.audio.deadline = Some(Instant::now() + RESULT_TIMEOUT);
@@ -1979,8 +2138,8 @@ async fn complete_pcm_playback(
                 let message = if let Some(playback) = link.audio.read_aloud.as_mut() {
                     playback.failed = true;
                     "等待盒子朗读完成回执超时，请检查固件后重试。"
-                } else if link.audio.playing_cue {
-                    "盒子未返回动作语音播放确认。"
+                } else if link.audio.playing_cue.is_some() {
+                    "盒子未返回动作音频播放确认。"
                 } else {
                     "音频文件已发送，盒子未返回播放确认。"
                 };
@@ -2085,7 +2244,7 @@ pub(in crate::app) async fn bumi_box_save_recording(
     {
         return Err("请选择以 .wav 结尾的文件名。".into());
     }
-    write_wav(&path, &wav).map_err(|e| format!("无法保存盒子录音：{e}"))?;
+    write_audio_file(&path, &wav).map_err(|e| format!("无法保存盒子录音：{e}"))?;
     Ok(true)
 }
 

@@ -125,7 +125,7 @@ pub(super) fn decode_wav(data: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub(super) fn write_wav(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_audio_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_file_name(format!(".keepwork-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);

@@ -104,7 +104,7 @@ fn wav_writer_uses_a_complete_atomic_file() {
     };
     let bytes = STANDARD.decode(wav).unwrap();
     let path = std::env::temp_dir().join(format!("keepwork-box-{}.wav", uuid::Uuid::new_v4()));
-    write_wav(&path, &bytes).unwrap();
+    write_audio_file(&path, &bytes).unwrap();
     assert_eq!(fs::read(&path).unwrap(), bytes);
     fs::remove_file(path).unwrap();
 }
@@ -157,7 +157,7 @@ async fn social_actions_play_only_the_current_synthesized_pcm_once_on_an_idle_bo
     assert!(Command::Status.action_sound().is_none());
     control.box_link.lock().unwrap().audio.phase = Phase::Idle;
 
-    let play = |id, pcm| start_playback(&control, false, pcm, Some(id));
+    let play = |id, pcm| start_playback(&control, false, pcm, Some(PlaybackCue::Voice(id)));
     let expired = cheer.reserve(&control).unwrap();
     control.box_link.lock().unwrap().audio.pending_cue.as_mut().unwrap().deadline = Instant::now();
     assert!(play(expired, vec![0; 640]).is_err());
@@ -172,7 +172,7 @@ async fn social_actions_play_only_the_current_synthesized_pcm_once_on_an_idle_bo
     }
     assert!(play(interrupted, vec![0; 640]).is_err());
 
-    for (index, action) in ["cheer", "wave", "handshake", "dance"].into_iter().enumerate() {
+    for (index, action) in ["cheer", "wave", "handshake"].into_iter().enumerate() {
         let command: Command = serde_json::from_value(json!({ "action": action })).unwrap();
         let sound = command.action_sound().unwrap();
         assert_eq!(sound.action, action);
@@ -198,6 +198,92 @@ async fn social_actions_play_only_the_current_synthesized_pcm_once_on_an_idle_bo
         assert!(frames.try_recv().is_err());
     }
 }
+
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn dance_speaks_before_the_saved_music_and_drains_after_robot_disconnect() {
+    use crate::app::bumi::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let control = Arc::new(Control::default());
+    let (_window, window) = watch::channel(());
+    let (_disconnect, disconnected) = watch::channel(());
+    let (_actions, teach_actions) = watch::channel(Arc::from([]));
+    let lost = Arc::new(AtomicBool::new(false));
+    let robot = BumiLink {
+        id: "test-robot".into(),
+        device_name: "Bumi".into(),
+        window,
+        disconnected,
+        teach_actions,
+        lost: Arc::clone(&lost),
+    };
+    let dance = Command::Dance.action_sound().unwrap();
+    let speech = vec![23; PCM_FRAME];
+    let song = vec![47; 12 * 32_000];
+    let path = std::env::temp_dir().join(format!("bumi-dance-{}.json", uuid::Uuid::new_v4()));
+    assert!(DanceMusic::load(&path).unwrap().is_none());
+    DanceMusic { name: "POWER.mp3".into(), data: STANDARD.encode(&song) }.save(&path).unwrap();
+    let loaded = DanceMusic::load(&path).unwrap().unwrap();
+    assert_eq!(loaded, ("POWER.mp3".into(), song));
+    fs::remove_file(&path).unwrap();
+
+    let start = |id| start_action_cue(&control, id, speech.clone(), robot.clone(), || {
+        Some(loaded.1.clone())
+    });
+    assert!(dance.reserve(&control).is_none());
+    assert!(start(uuid::Uuid::new_v4()).is_err());
+
+    let (socket, mut frames) = mpsc::channel(8);
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.connected = Some(super::super::Device::default());
+        link.socket = Some(socket);
+        link.audio.phase = Phase::Capturing;
+    }
+    assert!(dance.reserve(&control).is_none());
+    assert!(frames.try_recv().is_err());
+    control.box_link.lock().unwrap().audio.phase = Phase::Idle;
+
+    let id = dance.reserve(&control).unwrap();
+    start(id).unwrap();
+    assert!(start(id).is_err());
+    assert!(matches!(frames.try_recv(), Ok(Message::Text(start)) if start.contains("pcm_play_start")));
+    let frames_in_order = [
+        speech.as_slice(),
+        &[0; PCM_FRAME], &[0; PCM_FRAME], &[0; PCM_FRAME],
+        &[0; PCM_FRAME], &[0; PCM_FRAME], &[0; PCM_FRAME],
+        &loaded.1[..PCM_FRAME],
+    ];
+    timeout(Duration::from_secs(2), async {
+        for (index, audio) in frames_in_order.into_iter().enumerate() {
+            assert_eq!(
+                frames.recv().await,
+                Some(Message::Binary(pack_frame(audio, index as u16, index as u32 * 20, 6)))
+            );
+        }
+    }).await.unwrap();
+
+    lost.store(true, Ordering::Release);
+    // A frame already in the socket queue may precede the stop.
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match frames.recv().await {
+                Some(Message::Binary(_)) => {}
+                Some(Message::Text(stop)) if stop.contains("pcm_play_stop") => break,
+                message => panic!("unexpected dance audio message: {message:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the robot disconnected before the dance clip ended");
+    assert!(start_file_playback(&control, uuid::Uuid::new_v4()).is_err());
+    received(&control, json!({"t":"audio","op":"pcm_play_stop"}));
+    assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
+    assert!(start(dance.reserve(&control).unwrap()).is_err());
+    assert!(frames.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn file_playback_sends_framed_pcm_to_the_box() {
     let (sender, mut receive) = mpsc::channel(64);
@@ -922,7 +1008,7 @@ async fn measure_windows_pcm(frames_per_chunk: usize) {
         if frames_per_chunk == 0 {
             let cue = crate::app::bumi::Command::Wave.action_sound().unwrap();
             let ticket = cue.reserve(&control).unwrap();
-            return start_playback(&control, false, input, Some(ticket));
+            return start_playback(&control, false, input, Some(PlaybackCue::Voice(ticket)));
         }
         let id = uuid::Uuid::new_v4();
         let reading = frames_per_chunk == 1;
