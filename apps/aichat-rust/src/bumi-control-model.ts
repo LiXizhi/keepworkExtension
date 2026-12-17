@@ -47,6 +47,19 @@ export interface SinglePulse {
 
 export type HeldLeg = { session: RemoteSession; pressId: number; timer?: number; deadline?: number; writing: boolean; pulse: SinglePulse; foregroundVoiceStep: boolean };
 
+export function remoteSupportsLateralMode(session: RemoteSession, snapshot: Snapshot) {
+  return session.nativeMotion && snapshot.remoteLateralModeVersion === 1;
+}
+
+export function remoteSupportsManualSpeed(session: RemoteSession, snapshot: Snapshot) {
+  return session.nativeMotion && snapshot.remoteManualSpeedVersion === 1;
+}
+
+export function supportedRemoteAxis(axis: number, snapshot: Snapshot) {
+  const axes = snapshot.remoteManualSpeedAxes;
+  return axis === 72 && !(Array.isArray(axes) && axes.includes(72)) ? 64 : axis;
+}
+
 export function supportsAutomaticRemote(snapshot: Snapshot) {
   return snapshot.remoteAutoRoute === true && snapshot.remoteMotionVersion === 2 &&
     (!snapshot.connected || !!snapshot.connectionId);
