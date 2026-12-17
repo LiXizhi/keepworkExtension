@@ -32,6 +32,10 @@
           </div>
         </div>
         <div class="connection-actions">
+          <button id="open-paracraft" type="button" title="在 AIChat 中用 Paracraft 打开小布米虚拟仿真教室">
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>
+            虚拟仿真
+          </button>
           <button id="connect" class="primary" type="button">连接机器人</button>
           <button id="connect-ble" class="secondary" type="button" hidden>蓝牙直连</button>
           <button id="cancel-connect" class="secondary" type="button" hidden>取消连接</button>
@@ -39,6 +43,7 @@
           <button id="disconnect" class="secondary" type="button" hidden>断开连接</button>
         </div>
       </header>
+      <p id="paracraft-error" class="error" role="alert" hidden></p>
       <section id="device-metrics" hidden class="telemetry" aria-label="机器人状态">
         <div class="metric">
           <span>电量</span>

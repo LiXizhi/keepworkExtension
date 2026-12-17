@@ -62,7 +62,12 @@
             </select>
           </label>
           <button id="scene-reset" type="button" title="只将虚拟 Bumi 送回当前场景起点" disabled>↺ 机器人复位</button>
+          <button id="open-paracraft" type="button" title="在 AIChat 中用 Paracraft 打开小布米虚拟仿真教室">
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>
+            虚拟仿真
+          </button>
         </div>
+        <p id="paracraft-error" role="alert" hidden></p>
         <div id="simulator-stage"></div>
       </section>
     </div>

@@ -1,5 +1,5 @@
 import type { Gesture, LocomotionMode, Motion, PostureAction, RemoteSample, RemoteSession, Request, Snapshot, TeachAction } from "./bumi-control-types";
-import { arrowDirections, bindControlButtons, bindManualSpeed, bindManualStick, bindSectionShortcuts, bindStickHorizontal, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, pressControl, remoteActions, renderConnectionPanel, stopRemoteGreeting, text } from "./bumi-workspace";
+import { arrowDirections, bindControlButtons, bindManualSpeed, bindManualStick, bindParacraftWorld, bindSectionShortcuts, bindStickHorizontal, button, commandLabels, createRemoteShield, createTeachPanel, playRemoteGreeting, pressControl, remoteActions, renderConnectionPanel, stopRemoteGreeting, text } from "./bumi-workspace";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createBumiVision, ROBOT_CAMERA_ID } from "./bumi-vision";
@@ -31,6 +31,7 @@ const actionButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[
 const queryButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-query]"));
 const moveButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-move]"));
 
+bindParacraftWorld(() => invoke("bumi_open_paracraft"));
 bindSectionShortcuts();
 const stickHorizontal = bindStickHorizontal(updateRemoteLateralMode);
 let remoteLateralPending = false;

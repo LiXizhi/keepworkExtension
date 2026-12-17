@@ -66,7 +66,7 @@ async function renderer(t, {
   readVoiceModeStatus = mode => mode === "walk" ? 2 : 3,
   readTeachList = actions => actions, classroom, platform, setManualAxis = () => {}, manualSpeedStorage, microphone = false,
   readRemoteVoiceStatus = () => { throw new Error("Unexpected classroom remote voice status read"); }, beforeVoiceStep = () => {},
-  hiddenAtStart = false,
+  hiddenAtStart = false, openParacraft,
 } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   const ids = new Map();
@@ -202,6 +202,7 @@ async function renderer(t, {
     }
   }
   async function invoke(name, args) {
+    if (name === "bumi_open_paracraft") return openParacraft(args);
     if (name === "bumi_box_link") {
       assert.equal(args.request.operation, "status");
       return { bleProvisionVersion: 1 };
@@ -698,6 +699,7 @@ test("an event registration failure is visible and a retry registers each listen
 });
 
 function simulatorRenderer(t, {
+  openParacraft,
   remote = true, beforeCapture = () => {}, useExistingTimers = false,
   screenshot = () => { throw new Error("Screen recording is unavailable in this fixture"); },
   readTwin = () => ({ connected: false, deviceName: null, battery: null, status: null }),
@@ -722,6 +724,7 @@ function simulatorRenderer(t, {
   const simulatorMenus = [];
   let closeRequests = 0;
   async function invoke(name, args) {
+    if (name === "bumi_open_paracraft") return openParacraft(args);
     if (name === "bumi_simulator_twin") {
       assert.equal(args, undefined);
       return readTwin();
@@ -772,6 +775,30 @@ function simulatorRenderer(t, {
     get closeRequests() { return closeRequests; },
     async tick(ms) { t.mock.timers.tick(ms); await settle(); },
   };
+}
+
+for (const [surface, render] of [["settings", renderer], ["classroom", simulatorRenderer]]) {
+  test("Bumi " + surface + " opens the fixed Paracraft tool once per click and supports retry", async t => {
+    const calls = [];
+    const ui = await render(t, { remote: false, initial: { connected: null }, openParacraft(args) {
+      calls.push(args);
+      if (calls.length === 1) return Promise.reject("AIChat 工具尚未就绪");
+    } });
+    const entry = ui.document.getElementById("open-paracraft");
+    const error = ui.document.getElementById("paracraft-error");
+    entry.click();
+    entry.click();
+    await settle();
+    assert.deepEqual(calls, [undefined]);
+    assert.equal(error.hidden, false);
+    assert.match(error.textContent, /AIChat/);
+    entry.click();
+    await settle();
+    assert.deepEqual(calls, [undefined, undefined]);
+    assert.equal(error.hidden, true);
+    assert.equal(entry.disabled, false);
+    if (surface === "classroom") assert.equal(ui.closeRequests, 0);
+  });
 }
 
 test("classroom layout storage is limited to the active sandbox with bounded messages", t => {

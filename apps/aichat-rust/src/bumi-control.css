@@ -133,6 +133,15 @@ select {
 .hint:empty, .error:empty { display: none; }
 .connection-actions, .mode-row, .monitor-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .connection-actions button { font-weight: 600; }
+#open-paracraft {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--primary);
+  background: var(--success-soft);
+  border-color: transparent;
+}
+#open-paracraft:enabled:hover { border-color: var(--primary); }
 .box-link-panel form, .box-link-addresses { display: grid; gap: 8px; }
 .box-link-addresses { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
 .box-link-panel label input, .box-link-panel label select { margin-top: 4px; }

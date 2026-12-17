@@ -1,6 +1,25 @@
 import type { Motion, PostureAction, RemoteSession, Snapshot, TeachAction } from "./bumi-control-types";
 
 export function button(id: string) { return document.getElementById(id) as HTMLButtonElement; }
+
+export function bindParacraftWorld(open: () => Promise<void>) {
+  const entry = button("open-paracraft");
+  const error = document.getElementById("paracraft-error")!;
+  entry.addEventListener("click", async () => {
+    if (entry.disabled) return;
+    entry.disabled = true;
+    error.hidden = true;
+    try {
+      await open();
+    } catch (reason) {
+      error.textContent = typeof reason === "string" ? reason : "无法打开虚拟仿真，请检查 AIChat 主窗口。";
+      error.hidden = false;
+    } finally {
+      entry.disabled = false;
+    }
+  });
+}
+
 export const remoteActions = ["dance", "wave", "handshake", "cheer"] as const;
 
 export function syncRemoteMenu(id: string, selection: number | null, actions: TeachAction[] = []) {

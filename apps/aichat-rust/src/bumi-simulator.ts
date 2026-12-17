@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { bindClassroomBlocks } from "./bumi-classroom-blocks";
 import type { RemoteMotion } from "./bumi-control-types";
-import { bleStatusLabels, remoteActions } from "./bumi-workspace";
+import { bindParacraftWorld, bleStatusLabels, remoteActions } from "./bumi-workspace";
 import { cameraReferenceFingerprint, captureStartPose, syncStartPose } from "./bumi-start-camera";
 
 const directionCodes = new Map([
@@ -739,6 +739,7 @@ function changeScene(next: string, reset: boolean) {
 }
 sceneSelect.addEventListener("change", () => changeScene(sceneSelect.value, false));
 sceneReset.addEventListener("click", () => changeScene(scene, true));
+bindParacraftWorld(() => invoke("bumi_open_paracraft"));
 
 function updateSyncButtons() {
   updateSceneControls();

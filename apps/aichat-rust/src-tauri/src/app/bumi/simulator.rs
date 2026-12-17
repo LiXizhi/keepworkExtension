@@ -25,6 +25,49 @@ pub(in crate::app) fn trusted_page(label: &str, url: &Url) -> bool {
     label == LABEL && url.path() == "/bumi-classroom.html" && local_page(url)
 }
 
+// Both local Bumi windows may open this one catalog world. Neither supplies
+// a URL, a script, or a general-purpose AIChat command.
+#[tauri::command]
+pub(in crate::app) async fn bumi_open_paracraft(window: WebviewWindow) -> Result<(), String> {
+    if !window.url().is_ok_and(|url| {
+        trusted_page(window.label(), &url) || super::trusted_page(window.label(), &url)
+    }) {
+        return Err("请从小布米设置或虚拟教室打开仿真。".into());
+    }
+    let app = window.app_handle();
+    super::super::membership::require(app)?;
+    let core = app.state::<Arc<AppCore>>();
+    let main = app.get_webview_window("main").ok_or("请先打开 AIChat。")?;
+    super::super::launch::trusted_main_document_origin(&main, &core)?;
+    let page = serde_json::json!(main.url().map_err(|_| "无法确认 AIChat 页面。")?.as_str());
+    let script = format!(
+        r#"(() => {{
+            if (window !== window.top || location.href !== {page} ||
+                typeof window.AIChatHostCommands?.openUserTool !== 'function') return false;
+            window.AIChatHostCommands.openUserTool({{
+                tool: 'paracraft', pid: '5380789', mode: 'web', name: '小布米 · 虚拟仿真'
+            }}).catch(() => window.alert('无法打开小布米虚拟仿真，请检查 AIChat 是否已启用 Paracraft 工具。'));
+            return true;
+        }})()"#
+    );
+    let (reply, result) = oneshot::channel();
+    let reply = std::sync::Mutex::new(Some(reply));
+    main.eval_with_callback(script, move |value| {
+        if let Some(reply) = reply.lock().unwrap().take() {
+            let _ = reply.send(value == "true");
+        }
+    })
+    .map_err(|_| "无法连接 AIChat 主窗口。")?;
+    match tokio::time::timeout(std::time::Duration::from_secs(3), result).await {
+        Ok(Ok(true)) => {
+            super::super::show_main_window(app, &core);
+            Ok(())
+        }
+        Ok(Ok(false)) => Err("AIChat 工具尚未就绪，请刷新主窗口后重试。".into()),
+        _ => Err("AIChat 未响应，请在主窗口检查仿真页面是否已打开。".into()),
+    }
+}
+
 pub(in crate::app) async fn open(app: &AppHandle) -> Result<(), String> {
     let handle = app.clone();
     let (done, result) = oneshot::channel();

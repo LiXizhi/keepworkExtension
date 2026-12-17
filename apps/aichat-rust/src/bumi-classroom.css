@@ -131,7 +131,7 @@ button:hover { border-color: currentColor; }
   font-weight: 600;
 }
 .scene-bar {
-  justify-content: space-between;
+  flex-wrap: wrap;
   background: #182b26;
   color: #eefbf6;
   border-radius: 12px 12px 0 0;
@@ -149,6 +149,17 @@ button:hover { border-color: currentColor; }
   touch-action: manipulation;
 }
 .scene-bar select { min-width: 96px; color: #ffcf49; }
+#open-paracraft {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+  background: #99edd0;
+  color: #10392f;
+  border-color: transparent;
+}
+#open-paracraft:enabled:hover { background: #bcf8e3; }
+#paracraft-error { margin: 4px; font-size: .875rem; }
 .scene-bar :enabled:hover { border-color: #93dcc5; cursor: pointer; }
 .scene-bar :disabled { opacity: .6; }
 #simulator-status[data-live="true"] { color: #086346; }
