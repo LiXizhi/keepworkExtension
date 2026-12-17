@@ -44,7 +44,7 @@ function gaitLabel(keys: TeacherKeys) {
 }
 
 const lessonActions = ["讲解这页内容", "大家安静"];
-const explainPage = "请立即使用截屏工具查看老师当前展示的屏幕，重点看正在放映的课件。结合本次对话中的教案和学生年级，直接面向同学们讲解这一页。先点明重点，再结合画面举一个简短易懂的例子，最后用一句话总结。不要朗读操作步骤、桌面通知或无关的个人信息。没有教案时只依据本页内容讲解。如果看不到课件，请直接告诉老师，不要猜测。";
+const explainPage = "请讲解这一页。每次讲解前必须先截屏，取得本轮主屏幕的新截图后才能开讲。请先核对画面中的课件标题和要点。没有本轮截图或看不清课件时，请告诉老师并停止，不要根据上次讲解猜测。只讲本页可见的内容，可参考本次对话中与本页相符的教学设计和学生年级。直接面向同学们点明重点，结合画面举一个简短易懂的例子，最后用一个短句总结。不要朗读操作步骤、桌面通知或无关的个人信息。";
 const quietLines = [
   "同学们，请先停下讨论，眼睛看向老师，我们继续上课。",
   "谢谢大家的分享。现在请安静下来，听听接下来的重点。",
@@ -67,7 +67,7 @@ export function installPetClassroom(api: DesktopPetBridge, host: {
   canSubmit(shortcut?: boolean): boolean;
   playback(): "playing" | "paused" | undefined;
   togglePlayback(): boolean;
-  submit(prompt: string, ticket?: number): Promise<boolean>;
+  submit(prompt: string, shortcut?: { lessonTicket: number; lessonAction: "explain-page" | "quiet" }): Promise<boolean>;
   onError(message: string): void;
   positionLayers(): void;
 }) {
@@ -152,7 +152,9 @@ export function installPetClassroom(api: DesktopPetBridge, host: {
     pending = true;
     try {
       showFeedback(d.index === 0 ? "正在请求讲解这页内容…" : "正在发送课堂提醒…");
-      const sent = await host.submit(d.index === 0 ? explainPage : quietPrompt(), d.ticket);
+      const sent = await host.submit(d.index === 0 ? explainPage : quietPrompt(), {
+        lessonTicket: d.ticket, lessonAction: d.index === 0 ? "explain-page" : "quiet",
+      });
       if (lastTicket === d.ticket && d.context === host.state().context) {
         if (sent) clearFeedback();
         else showFeedback("发送未确认，请检查 AIChat 会话和草稿。");

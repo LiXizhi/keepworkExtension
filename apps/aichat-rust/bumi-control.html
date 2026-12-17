@@ -546,6 +546,7 @@
               <button id="box-media-save" class="secondary" type="button" disabled>保存 WAV</button>
               <button id="box-media-play" class="secondary" type="button" disabled>盒子播放</button>
               <button id="box-media-play-file" class="secondary" type="button" title="在盒子上播放本地音频，支持 MP3、M4A、WAV 等格式，最长 20 分钟" disabled>播放音频文件</button>
+              <button id="box-media-stop" class="secondary" type="button" disabled>停止音频</button>
               <input id="box-media-file" type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus" hidden>
             </div>
             <div id="box-media-file-player" class="box-file-player" role="group" aria-label="音频文件播放" hidden>
@@ -564,12 +565,11 @@
               <span id="box-media-dance-status" class="operation" role="status">未设置配乐</span>
             </div>
           </div>
-          <div class="box-audio-section">
+          <div class="box-audio-section" hidden>
             <h4>电脑麦克风</h4>
             <p class="movement-note">将电脑麦克风声音发送到盒子播放。每次开始需允许使用电脑麦克风，可随时停止。</p>
             <div class="connection-actions">
               <button id="box-media-live" class="secondary" type="button" aria-pressed="false" disabled>开始实时麦克风</button>
-              <button id="box-media-stop" class="secondary" type="button" disabled>停止音频</button>
             </div>
           </div>
           <div class="box-audio-section">

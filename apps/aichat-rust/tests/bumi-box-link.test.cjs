@@ -772,6 +772,15 @@ test("a connected xiaozhi box camera is offered under its device name and can be
   assert.equal(ui.boxCamera().current(), null);
 });
 
+test("box microphone relay stays hidden while playback keeps its stop button", () => {
+  const sections = html.split('<div class="box-audio-section"');
+  const relay = sections.find(section => section.includes('id="box-media-live"'));
+  const playback = sections.find(section => section.includes('id="box-media-play-file"'));
+  assert.match(relay, /^[^>]*\bhidden\b[^>]*>\s*<h4>电脑麦克风<\/h4>/);
+  assert.doesNotMatch(playback, /^[^>]*\bhidden\b/);
+  assert.match(playback, /id="box-media-stop"/);
+});
+
 test("box test audio can stop and its volume waits for the requested readback", async () => {
   const ui = loadRenderer(({ operation }) => {
     if (operation === "status") return { connected: { ...routerBox, volume: 55 } };
@@ -795,7 +804,6 @@ test("box test audio can stop and its volume waits for the requested readback", 
   assert.ok(play.request.samples.some(sample => sample !== 0));
   assert.match(html, /id="box-media-test"[^>]*>盒子试音<\/button>/);
   assert.match(html, /id="box-media-play"[^>]*>盒子播放<\/button>/);
-  assert.match(html, /将电脑麦克风声音发送到盒子播放/);
   assert.match(read("src/bumi-box-media.ts"), /盒子正在播放电脑麦克风音频/);
   // The native command reports playback through its audio event channel.
   ui.emitAudio({ type: "state", phase: "playing", message: "盒子正在播放…" });
