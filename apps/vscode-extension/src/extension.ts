@@ -37,10 +37,10 @@ async function changeMcpWorkspace(context: vscode.ExtensionContext): Promise<voi
         vscode.ConfigurationTarget.Global,
     );
     writeConfigFile({ workspaceRoot: dir });
-    await stopDaemon();
-    await new Promise(r => setTimeout(r, 400));
     const result = await ensureDaemon(context);
-    if (result.ok) vscode.window.showInformationMessage(`Keepwork MCP directory: ${dir}`);
+    if (result.ok && result.workspaceRoot && path.resolve(result.workspaceRoot) !== path.resolve(dir)) {
+        vscode.window.showInformationMessage(`Saved ${dir}. The shared MCP still uses ${result.workspaceRoot} until restarted.`);
+    } else if (result.ok) vscode.window.showInformationMessage(`Keepwork MCP directory: ${dir}`);
     else vscode.window.showErrorMessage(`Keepwork MCP: ${result.error || 'failed to restart'}`);
 }
 
@@ -138,8 +138,6 @@ export function activate(context: vscode.ExtensionContext) {
     const poll = setInterval(() => { void refreshStatusBar(status); }, 3000);
     const onCfg = vscode.workspace.onDidChangeConfiguration(async (e) => {
         if (!e.affectsConfiguration('keepwork.mcp.workspaceRoot')) return;
-        await stopDaemon();
-        await new Promise(r => setTimeout(r, 400));
         if (mcpEnabled()) await ensureDaemon(context);
         await refreshStatusBar(status);
     });

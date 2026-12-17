@@ -22,6 +22,7 @@ function fixture(overrides = {}, options = {}) {
             if (!options.stuck) health = null;
         } },
         fetch: async url => {
+            if (!url.endsWith('/health')) calls.push(['admin', url]);
             assert.ok(url.endsWith('/health'), 'unexpected admin stop');
             probes++;
             if (probes === 2 && options.race) health = options.race;
@@ -67,6 +68,16 @@ test('newer shared runtime is preserved even with a different workspace preferen
     const f = fixture({ runtimeVersion: '3.0.0', workspaceRoot: 'another-root' });
     assert.equal((await f.run()).runtimeVersion, '3.0.0');
     assert.deepEqual(f.calls, []);
+});
+
+test('desktop Rust keeps the shared endpoint across version and workspace changes', async () => {
+    const rust = { name: 'keepwork-mcp', pid: 32100, runtimeEngine: 'rust', hostKind: 'rust-node-runtime',
+        runtimeVersion: '0.2.224', workspaceRoot: 'another-root' };
+    for (const f of [fixture(rust), fixture({}, { race: rust }),
+        fixture({ runtimeVersion: '2.0.0', workspaceRoot: 'another-root' }, { race: rust })]) {
+        assert.equal((await f.run()).runtimeEngine, 'rust');
+        assert.deepEqual(f.calls, []);
+    }
 });
 
 test('unknown services, missing local CLI and invalid PID cannot trigger termination', async () => {
