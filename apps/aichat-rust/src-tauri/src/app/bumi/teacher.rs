@@ -139,7 +139,10 @@ pub(super) async fn confirm_menu_action(
     verify()?;
     let retry = {
         let mut radio = tokio::time::timeout(Duration::from_millis(750), core.bluetooth.lock())
-            .await.map_err(|_| "小布米正在处理其他指令，已取消重试。")?;
+            .await.map_err(|_| {
+                eprintln!("[bumi] 小布米正在处理其他指令，已取消重试。");
+                "小布米正在处理其他指令，未确认动作开始。请现场核对。"
+            })?;
         verify()?;
         if radio.pending_gesture() != Some(stamp) {
             first.recovered = radio.pending_gesture().is_none();
@@ -169,9 +172,7 @@ pub(super) async fn confirm_menu_action(
         }
         radio.write_menu_gesture(app, link, command.clone(), &verify).await?
     };
-    if let Some(app) = app {
-        report(app, link, revision, "action", "首次未确认动作，已重试一次。");
-    }
+    eprintln!("[bumi] 首次未确认动作，已重试一次。");
     let observed = observe_menu_start(core, app, link, retry, revision, current, Duration::from_millis(1400)).await;
     Ok((retry, observed))
 }
@@ -255,15 +256,13 @@ pub(in crate::app) async fn teacher_action(
     if !observed.recovered {
         refresh_after_gesture(app, &link, revision, Some(last), 350);
     }
-    let attempt = if last == stamp { "已发送" } else { "已重试一次" };
     let note = match observed.status {
         Some(code) if observed.matches(&command) && current() => {
             if let Some(clip) = sound { clip.request(app, &core); }
-            format!("{attempt}，小布米已回报「{name}」状态（{code}）。")
+            format!("已发送，小布米已回报「{name}」状态（{code}）。")
         }
-        Some(code) => format!("「{name}」{attempt}，未确认动作开始（状态 {code}）。请现场核对。"),
-        None if last == stamp => format!("「{name}」已发送，复查时未收到状态，已取消重试。请现场核对。"),
-        None => format!("「{name}」已重试一次，未收到动作状态，请现场核对。"),
+        Some(code) => format!("「{name}」已发送，未确认动作开始（状态 {code}）。请现场核对。"),
+        None => format!("「{name}」已发送，未收到动作状态，请现场核对。"),
     };
     if current() { report(app, &link, revision, "feedback", &note); }
     if observed.recovered { report(app, &link, revision, "gait", ""); }

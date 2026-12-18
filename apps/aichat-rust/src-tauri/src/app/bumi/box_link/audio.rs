@@ -119,6 +119,7 @@ pub(in crate::app) struct Session {
     playing_cue: Option<PlaybackCue>,
     file_playback: Option<FilePlayback>,
     stopped_read_aloud: VecDeque<uuid::Uuid>,
+    read_stop_receipt: Option<oneshot::Sender<()>>,
     microphone: Option<Microphone>,
     resampler: Resampler,
 }
@@ -128,6 +129,7 @@ pub(super) struct ReadAloudPlayback {
     pub(super) completed: oneshot::Sender<ReadAloudReply>,
     pub(super) failed: bool,
     input_sent: bool,
+    played_samples: usize,
     pauses: SpeechPauses,
 }
 
@@ -219,6 +221,7 @@ impl Default for Session {
             playing_cue: None,
             file_playback: None,
             stopped_read_aloud: VecDeque::new(),
+            read_stop_receipt: None,
             microphone: None,
             resampler: Resampler::default(),
         }
@@ -228,12 +231,15 @@ impl Default for Session {
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::app) struct ReadAloudReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    played_samples: Option<usize>,
     status: &'static str,
     message: String,
 }
 
 pub(super) fn read_aloud_reply(status: &'static str, message: impl Into<String>) -> ReadAloudReply {
     ReadAloudReply {
+        played_samples: None,
         status,
         message: message.into(),
     }
@@ -512,10 +518,7 @@ pub(in crate::app) async fn bumi_box_read_aloud(
             }
             Ok(read_aloud_reply("ready", "感知盒子已连接。"))
         }
-        ReadAloudRequest::Stop { .. } => {
-            stop_read_aloud(control.inner(), Some(session_id));
-            Ok(read_aloud_reply("stopped", "朗读已停止。"))
-        }
+        ReadAloudRequest::Stop { .. } => stop_read_aloud_reply(control.inner(), session_id).await,
         ReadAloudRequest::Play {
             samples,
             speech_gesture,
@@ -590,6 +593,7 @@ fn begin_read_aloud(
         completed,
         failed: false,
         input_sent: false,
+        played_samples: 0,
         pauses: SpeechPauses::default(),
     });
     link.audio
@@ -870,7 +874,27 @@ async fn stop_file_playback(control: &Arc<Control>, id: uuid::Uuid) -> Result<us
     Ok(samples)
 }
 
-fn stop_read_aloud(control: &Arc<Control>, id: Option<uuid::Uuid>) {
+async fn stop_read_aloud_reply(
+    control: &Arc<Control>,
+    id: uuid::Uuid,
+) -> Result<ReadAloudReply, String> {
+    let mut reply = read_aloud_reply("stopped", "朗读已停止。");
+    if let Some((samples, receipt)) = stop_read_aloud(control, Some(id))? {
+        // Firmware stop receipts have no UUID. Let a quick resume wait for the
+        // old receipt without holding the audio lock or delaying cancellation.
+        tokio::time::timeout(RESULT_TIMEOUT, receipt)
+            .await
+            .map_err(|_| "盒子未确认停止朗读。")?
+            .map_err(|_| "盒子朗读已切换或断开。")?;
+        reply.played_samples = Some(samples);
+    }
+    Ok(reply)
+}
+
+fn stop_read_aloud(
+    control: &Arc<Control>,
+    id: Option<uuid::Uuid>,
+) -> Result<Option<(usize, oneshot::Receiver<()>)>, String> {
     let mut link = control.box_link.lock().unwrap();
     if let Some(id) = id {
         if !link.audio.stopped_read_aloud.contains(&id) {
@@ -880,26 +904,23 @@ fn stop_read_aloud(control: &Arc<Control>, id: Option<uuid::Uuid>) {
             }
         }
     }
-    if !link
-        .audio
-        .read_aloud
-        .as_ref()
-        .is_some_and(|active| id.is_none_or(|id| active.id == id))
-    {
-        return;
-    }
-    let op = stop_operation(link.audio.phase);
+    let Some(active) = link.audio.read_aloud.as_ref().filter(|active| id.is_none_or(|id| active.id == id)) else {
+        return Ok(None);
+    };
+    let samples = active.played_samples;
+    let input_sent = active.input_sent;
     link.audio.cancel(None);
-    if let Some(op) = op {
-        let _ = link
-            .audio
-            .send(&link.socket, operation_message(op, json!({})));
+    if !input_sent {
+        link.audio.send(&link.socket, operation_message("pcm_play_stop", json!({})))?;
     }
+    let (sender, receipt) = oneshot::channel();
+    link.audio.read_stop_receipt = Some(sender);
+    Ok(Some((samples, receipt)))
 }
 
 pub(in crate::app) fn invalidate_main_audio(control: &Arc<Control>) {
     control.box_link.lock().unwrap().audio.pending_cue = None;
-    stop_read_aloud(control, None);
+    let _ = stop_read_aloud(control, None);
     let _ = stop_classroom_microphone(control, None);
 }
 
@@ -924,6 +945,7 @@ impl Session {
     fn state(&mut self, phase: Phase, message: Option<String>) {
         // Neither a recording nor another playback may inherit a late TTS result.
         self.pending_cue = None;
+        self.read_stop_receipt = None;
         self.phase = phase;
         self.emit_state(message);
     }
@@ -1115,6 +1137,10 @@ pub(super) fn received(control: &Arc<Control>, message: Value) {
             }
         }
         "pcm_play_stop" => {
+            if let Some(receipt) = link.audio.read_stop_receipt.take() {
+                let _ = receipt.send(());
+                return;
+            }
             if !matches!(link.audio.phase, Phase::Playing | Phase::Live) {
                 return;
             }

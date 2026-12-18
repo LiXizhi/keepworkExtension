@@ -295,6 +295,9 @@ pub(super) async fn send_playback_frames(
         if !link.owns_audio(cancelled) {
             return Ok(false);
         }
+        if let Some(playback) = link.audio.read_aloud.as_mut() {
+            playback.played_samples += frame.len() / 2;
+        }
         if let Some(file) = link.audio.file_playback.as_mut() {
             // Count a frame after its pacing interval. A frame interrupted by a
             // stop can be replayed on resume and is at most 20 ms long.

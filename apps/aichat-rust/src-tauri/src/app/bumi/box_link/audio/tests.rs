@@ -563,6 +563,7 @@ fn reading_control() -> (
         completed,
         failed: false,
         input_sent: false,
+        played_samples: 0,
         pauses: SpeechPauses::default(),
     });
     (control, cancelled, receipt, id)
@@ -793,7 +794,7 @@ async fn read_aloud_stream_stop_releases_the_lease_and_rejects_late_input() {
     assert!(
         matches!(frames.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_start"))
     );
-    stop_read_aloud(&control, Some(id));
+    stop_read_aloud(&control, Some(id)).unwrap();
     assert!(
         matches!(frames.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_stop"))
     );
@@ -877,6 +878,7 @@ async fn read_aloud_waits_for_the_final_box_receipt_before_completing() {
         completed: _next_completed,
         failed: false,
         input_sent: false,
+        played_samples: 0,
         pauses: SpeechPauses::default(),
     });
     drop(link);
@@ -895,11 +897,11 @@ async fn read_aloud_stop_and_old_uuid_are_scoped_to_the_current_sentence() {
     control.box_link.lock().unwrap().socket = Some(sender);
     cancelled.mark_unchanged();
 
-    stop_read_aloud(&control, Some(uuid::Uuid::new_v4()));
+    assert!(stop_read_aloud(&control, Some(uuid::Uuid::new_v4())).unwrap().is_none());
     assert!(!cancelled.has_changed().unwrap_or(true));
     assert!(messages.try_recv().is_err());
 
-    stop_read_aloud(&control, Some(id));
+    stop_read_aloud(&control, Some(id)).unwrap();
     assert!(cancelled.has_changed().unwrap_or(true));
     assert!(matches!(messages.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_stop")));
     assert_eq!(receipt.await.unwrap(), read_aloud_reply("stopped", "朗读已停止。"));
@@ -924,6 +926,31 @@ async fn early_stop_failure_and_disconnect_settle_read_aloud_as_failures() {
     let reply = receipt.await.unwrap();
     assert_eq!(reply.status, "failed");
     assert!(reply.message.contains("断开"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_aloud_stop_waits_for_receipt_and_reports_only_paced_samples() {
+    let (sender, mut frames) = mpsc::channel(8);
+    let (control, mut cancelled, receipt, id) = reading_control();
+    control.box_link.lock().unwrap().socket = Some(sender.clone());
+    let worker = control.clone();
+    let playing = tokio::spawn(async move {
+        play_file(&worker, &Some(sender), vec![0; PCM_FRAME * 10], &mut cancelled, false).await
+    });
+    for _ in 0..2 {
+        assert!(matches!(frames.recv().await, Some(Message::Binary(_))));
+    }
+    let worker = control.clone();
+    let stopping = tokio::spawn(async move { stop_read_aloud_reply(&worker, id).await });
+    assert!(matches!(frames.recv().await, Some(Message::Text(m)) if m.contains("pcm_play_stop")));
+    assert_eq!(receipt.await.unwrap().status, "stopped");
+    playing.await.unwrap().unwrap();
+    assert!(!stopping.is_finished());
+    received(&control, json!({"t":"audio","op":"pcm_play_stop"}));
+    let reply = stopping.await.unwrap().unwrap();
+    assert_eq!(reply.status, "stopped");
+    assert_eq!(json!(reply)["playedSamples"], PCM_FRAME / 2);
+    assert!(frames.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]
