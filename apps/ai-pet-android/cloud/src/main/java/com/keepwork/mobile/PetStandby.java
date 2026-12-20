@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -46,7 +47,7 @@ import static com.keepwork.mobile.PhoneUi.surface;
 import static com.keepwork.mobile.PhoneUi.text;
 
 /**
- * Owns the idle standby timer, unified PetOverlayService launch/stop controls,
+ * Owns manual night mode, unified PetOverlayService launch/stop controls,
  * and the personal mobile-relay host pairing dialog.
  */
 final class PetStandby {
@@ -61,9 +62,9 @@ final class PetStandby {
     private final RelayStore relayStore;
     private final Handler timer = new Handler(Looper.getMainLooper());
     private final ExecutorService tester = Executors.newSingleThreadExecutor();
-    private final Runnable timeout = this::enter;
     private PetAnimView local;
-    private boolean pendingOverlayStart;
+    private boolean pendingOverlayStart, fromStage;
+    private View nightView;
     private boolean pendingOverlayPermissionReturn;
 
     PetStandby(Activity owner, FrameLayout root, WorkingPet pet, Runnable chat) {
@@ -73,14 +74,6 @@ final class PetStandby {
         this.chat = chat;
         this.prefs = owner.getSharedPreferences("working-pet", Activity.MODE_PRIVATE);
         this.relayStore = new RelayStore(owner);
-    }
-
-    void arm(boolean active) {
-        timer.removeCallbacks(timeout);
-        int minutes = prefs.getInt("standby-minutes", 1);
-        if (active && local == null && !PetOverlayService.isRunning() && minutes > 0) {
-            timer.postDelayed(timeout, minutes * 60_000L);
-        }
     }
 
     /** Explicitly starts or stops the draggable cross-app AI Pet overlay service. */
@@ -99,14 +92,24 @@ final class PetStandby {
         continueOverlayStart();
     }
 
+    void startFromStage() {
+        fromStage = true;
+        toggleOverlay();
+    }
+
     private void continueOverlayStart() {
         if (!Settings.canDrawOverlays(owner)) return;
         if (Build.VERSION.SDK_INT >= 33
                 && owner.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 && !prefs.getBoolean("asked-post-notifications", false)) {
             prefs.edit().putBoolean("asked-post-notifications", true).apply();
-            pendingOverlayStart = true;
-            owner.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
+            new AlertDialog.Builder(owner).setTitle("在通知中快速返回")
+                    .setMessage("允许通知后可从状态栏返回悬浮伙伴。跳过也可以继续使用。")
+                    .setPositiveButton("允许通知", (d,w) -> {
+                        pendingOverlayStart = true;
+                        owner.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
+                    }).setNegativeButton("跳过", (d,w) -> launchOverlayService(false))
+                    .setOnCancelListener(d -> fromStage = false).show();
             return;
         }
         launchOverlayService(false);
@@ -123,6 +126,9 @@ final class PetStandby {
     }
 
     private void launchOverlayService(boolean backgroundAfter) {
+        backgroundAfter |= fromStage;
+        fromStage = false;
+        if (!Settings.canDrawOverlays(owner)) return;
         String roleId = pet.role().isEmpty() ? "gpt" : pet.role();
         if (PetOverlayService.start(owner, roleId, false)) {
             String msg = PetOverlayService.notificationsAllowed(owner)
@@ -136,8 +142,9 @@ final class PetStandby {
     private void requestOverlayPermission(boolean startOnReturn) {
         new AlertDialog.Builder(owner)
                 .setTitle("需要悬浮窗权限")
-                .setMessage("允许「显示在其他应用的上层」后，Feiyu 桌宠可常驻浮在任意 App 上方，随时给电脑上的 Codex / Antigravity 派活。")
-                .setNegativeButton("取消", null)
+                .setMessage("允许「显示在其他应用的上层」后，伙伴可在其他应用上方陪你对话。不授权也能在应用内使用。")
+                .setNegativeButton("取消", (d,w) -> fromStage = false)
+                .setOnCancelListener(d -> fromStage = false)
                 .setPositiveButton("去开启", (d, w) -> {
                     pendingOverlayPermissionReturn = startOnReturn;
                     try {
@@ -158,22 +165,16 @@ final class PetStandby {
         pad(panel, 22, 10);
         scroll.addView(panel);
 
-        TextView hint = text(owner, "无操作多少分钟后自动待命？输入 0 可关闭。", 14, INK, false);
-        panel.addView(hint);
-        EditText minutes = new EditText(owner);
-        minutes.setContentDescription("待命分钟数");
-        minutes.setInputType(InputType.TYPE_CLASS_NUMBER);
-        minutes.setSingleLine();
-        minutes.setText(String.valueOf(prefs.getInt("standby-minutes", 1)));
-        minutes.setSelectAllOnFocus(true);
-        panel.addView(minutes);
-
         Button overlayBtn = button(owner,
                 PetOverlayService.isRunning() ? "停止常驻悬浮桌宠" : "立即开启常驻悬浮桌宠",
                 MINT, GREEN, false);
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1, -2);
         btnLp.topMargin = dp(owner, 10);
         panel.addView(overlayBtn, btnLp);
+        Button companion = button(owner, "悬浮对话与工作区授权", WHITE, GREEN, true);
+        panel.addView(companion, btnLp);
+        companion.setOnClickListener(v -> owner.startActivity(
+                new Intent(owner, CompanionActivity.class).putExtra("settings", true)));
 
         if (!Settings.canDrawOverlays(owner)) {
             Button allow = button(owner, "授予悬浮窗权限", WHITE, GREEN, true);
@@ -275,14 +276,14 @@ final class PetStandby {
         iconUrlInput.setText(AppIconManager.customRemoteConfigUrl(owner));
         panel.addView(iconUrlInput);
 
-        AlertDialog dialog = new AlertDialog.Builder(owner).setTitle("待命、悬浮窗与图标设置").setView(scroll)
+        AlertDialog dialog = new AlertDialog.Builder(owner).setTitle("悬浮窗与图标设置").setView(scroll)
                 .setNegativeButton("取消", null).setPositiveButton("保存", null).create();
         applyIconBtn.setOnClickListener(v -> {
             int idx = iconSpinner.getSelectedItemPosition();
             if (idx < 0 || idx >= iconPresets.length) return;
             AppIconManager.Preset chosen = iconPresets[idx];
             boolean ok = AppIconManager.selectManual(owner, chosen);
-            autoIconBox.setChecked(false);
+            if (ok) autoIconBox.setChecked(false);
             iconStatusView.setText(AppIconManager.statusSummary(owner));
             Toast.makeText(owner,
                     ok ? "已切换桌面图标为「" + chosen.label + "」，桌面将在数秒内刷新"
@@ -340,27 +341,21 @@ final class PetStandby {
         });
 
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            try {
-                int value = Integer.parseInt(minutes.getText().toString().trim());
-                if (value < 0) throw new NumberFormatException();
-                if (cache != null) {
-                    cache.manifest().setWifiOnlyPrefetch(wifiOnlyBox.isChecked());
-                    if (!cache.manifest().setCustomCdnBase(mirrorInput.getText().toString())) {
-                        mirrorInput.setError("请输入合法的 https:// 地址或留空");
-                        return;
-                    }
-                }
-                if (!AppIconManager.setCustomRemoteConfigUrl(owner, iconUrlInput.getText().toString())) {
-                    iconUrlInput.setError("请输入合法的 https:// 地址或留空");
-                    return;
-                }
-                AppIconManager.setAutoSyncEnabled(owner, autoIconBox.isChecked());
-                prefs.edit().putInt("standby-minutes", value).apply();
-                dialog.dismiss();
-                arm(owner.hasWindowFocus());
-            } catch (NumberFormatException e) {
-                minutes.setError("请输入有效的整分钟数");
+            String mirror = mirrorInput.getText().toString().trim();
+            if (cache != null && !mirror.isEmpty() && RelayStore.normalizeHttpsUrl(mirror) == null) {
+                mirrorInput.setError("请输入合法的 https:// 地址或留空");
+                return;
             }
+            if (!AppIconManager.setCustomRemoteConfigUrl(owner, iconUrlInput.getText().toString())) {
+                iconUrlInput.setError("请输入合法的 https:// 地址或留空");
+                return;
+            }
+            if (cache != null) {
+                cache.manifest().setCustomCdnBase(mirror);
+                cache.manifest().setWifiOnlyPrefetch(wifiOnlyBox.isChecked());
+            }
+            AppIconManager.setAutoSyncEnabled(owner, autoIconBox.isChecked());
+            dialog.dismiss();
         }));
         dialog.show();
     }
@@ -371,6 +366,9 @@ final class PetStandby {
 
     /** Personal mobile-relay pairing UI: 2 Tabs (Wi-Fi Direct default + Manual Config), immediate dismiss + Toast + auto-flow. */
     void remoteSettings() {
+        PhoneScreenService.stopSharing();
+        connectionEpoch++;
+        if (settingsDialog != null) settingsDialog.dismiss();
         LinearLayout container = new LinearLayout(owner);
         container.setOrientation(LinearLayout.VERTICAL);
         pad(container, 18, 10);
@@ -410,7 +408,7 @@ final class PetStandby {
         pad(lanCard, 12, 10);
         lanCard.addView(text(owner, "自动搜索同一 Wi-Fi 下的电脑", 14, GREEN, true));
         lanCard.addView(text(owner,
-                "点选下方发现的电脑后，对应电脑桌面会弹出配对确认窗，点击「允许连接」即可自动授权工作区与会话。",
+                "请选择要配对的电脑。仅当电脑名称和两端的 6 位核对码都一致时，才在电脑上允许连接。",
                 12, INK, false));
         TextView lanStatus = text(owner, "正在自动搜索同一 Wi-Fi 下的电脑…", 12, GREEN, true);
         lanCard.addView(lanStatus, top8);
@@ -438,10 +436,11 @@ final class PetStandby {
                 "异地访问或使用 Tailscale 时，填入 https://*.ts.net:8443 与配对 Token。",
                 12, MUTED, false));
 
-        final String[] editingId = {null};
+        final RelayStore.HostProfile[] editingHost = {null};
         EditText labelInput = styledInput("电脑名称（例如 MacBook Air）", InputType.TYPE_CLASS_TEXT);
         EditText urlInput = styledInput("https://marks-macbook-air-1.tail117efd.ts.net:8443", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         EditText tokenInput = styledInput("配对 Token（64位十六进制）", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        tokenInput.setSaveEnabled(false);
         TextView pinBadge = text(owner, "", 11, GREEN, false);
         pinBadge.setVisibility(View.GONE);
 
@@ -460,18 +459,19 @@ final class PetStandby {
         final Runnable[] rebuildHostListRef = new Runnable[1];
 
         java.util.function.Consumer<RelayStore.HostProfile> populateForm = (RelayStore.HostProfile h) -> {
+            editingHost[0] = h;
             if (h == null) {
-                editingId[0] = null;
                 labelInput.setText("");
                 urlInput.setText("");
                 tokenInput.setText("");
+                tokenInput.setHint("输入此电脑的配对 Token");
                 pinBadge.setVisibility(View.GONE);
                 return;
             }
-            editingId[0] = h.id;
             labelInput.setText(h.label);
             urlInput.setText(h.baseUrl);
-            tokenInput.setText(h.token);
+            tokenInput.setText("");
+            tokenInput.setHint("原地址可留空，沿用已保存的凭据");
             if (h.isPinnedLan()) {
                 pinBadge.setText("🔒 已启用 Wi-Fi 证书固定（SHA-256: " + h.shortPin() + "）");
                 pinBadge.setVisibility(View.VISIBLE);
@@ -507,19 +507,21 @@ final class PetStandby {
                     for (RelayStore.HostProfile h : hosts) {
                         boolean chosen = current != null && h.id.equals(current.id);
                         String tag = h.isPinnedLan() ? "[Wi-Fi直连] " : "[HTTPS] ";
-                        String rowTitle = (chosen ? "✓ " : "") + tag + h.label + " · " + h.maskedToken();
+                        String rowTitle = (chosen ? "✓ " : "") + tag + h.label;
 
                         Button wifiRow = button(owner, rowTitle,
                                 chosen ? MINT : PAPER, chosen ? GREEN : INK, !chosen);
                         wifiRow.setOnClickListener(v -> {
-                            relayStore.setActiveHost(h.id);
-                            populateForm.accept(h);
+                            RelayStore.HostProfile latest = savedHost(h.id);
+                            if (latest == null) return;
+                            relayStore.setActiveHost(latest.id);
+                            populateForm.accept(latest);
                             if (dialogRef[0] != null) dialogRef[0].dismiss();
-                            connectAndProceedWithToast(h);
+                            connectAndProceedWithToast(latest);
                         });
                         wifiRow.setOnLongClickListener(v -> {
                             relayStore.removeHost(h.id);
-                            if (h.id.equals(editingId[0])) populateForm.accept(null);
+                            if (editingHost[0] != null && h.id.equals(editingHost[0].id)) populateForm.accept(null);
                             PetOverlayService.refreshConfig(owner);
                             run();
                             return true;
@@ -529,14 +531,16 @@ final class PetStandby {
                         Button manualRow = button(owner, rowTitle,
                                 chosen ? MINT : PAPER, chosen ? GREEN : INK, !chosen);
                         manualRow.setOnClickListener(v -> {
-                            relayStore.setActiveHost(h.id);
-                            populateForm.accept(h);
+                            RelayStore.HostProfile latest = savedHost(h.id);
+                            if (latest == null) return;
+                            relayStore.setActiveHost(latest.id);
+                            populateForm.accept(latest);
                             PetOverlayService.refreshConfig(owner);
                             run();
                         });
                         manualRow.setOnLongClickListener(v -> {
                             relayStore.removeHost(h.id);
-                            if (h.id.equals(editingId[0])) populateForm.accept(null);
+                            if (editingHost[0] != null && h.id.equals(editingHost[0].id)) populateForm.accept(null);
                             PetOverlayService.refreshConfig(owner);
                             run();
                             return true;
@@ -554,6 +558,7 @@ final class PetStandby {
 
         LanDiscovery discovery = new LanDiscovery(owner, new LanDiscovery.Listener() {
             @Override public void onHostsChanged(List<LanDiscovery.DiscoveredMac> hosts) {
+                if (settingsDialog != dialogRef[0] || !settingsOpen()) return;
                 latestDiscovered.clear();
                 latestDiscovered.addAll(hosts);
                 discoveredList.removeAllViews();
@@ -575,14 +580,15 @@ final class PetStandby {
                             alreadyPaired ? GREEN : WHITE,
                             alreadyPaired);
                     macBtn.setOnClickListener(v -> {
+                        if (settingsDialog != dialogRef[0] || !settingsOpen() || !latestDiscovered.contains(mac)) return;
                         if (alreadyPaired && pairedProfile != null) {
+                            if (!sameBinding(pairedProfile, savedHost(pairedProfile.id))) return;
                             relayStore.setActiveHost(pairedProfile.id);
                             if (dialogRef[0] != null) dialogRef[0].dismiss();
                             connectAndProceedWithToast(pairedProfile);
                         } else {
                             showInteractivePairDialog(mac, paired -> {
                                 if (dialogRef[0] != null) dialogRef[0].dismiss();
-                                connectAndProceedWithToast(paired);
                             });
                         }
                     });
@@ -591,7 +597,7 @@ final class PetStandby {
             }
 
             @Override public void onStatus(String message) {
-                lanStatus.setText(message);
+                if (settingsDialog == dialogRef[0] && settingsOpen()) lanStatus.setText(message);
             }
         });
 
@@ -601,7 +607,7 @@ final class PetStandby {
                 .setNegativeButton("关闭", null)
                 .setPositiveButton("连接并保存", null)
                 .create();
-        dialogRef[0] = dialog;
+        settingsDialog = dialogRef[0] = dialog;
 
         dialog.setOnShowListener(d -> {
             discovery.start();
@@ -616,10 +622,7 @@ final class PetStandby {
                     }
                     if (latestDiscovered.size() == 1) {
                         LanDiscovery.DiscoveredMac only = latestDiscovered.get(0);
-                        showInteractivePairDialog(only, paired -> {
-                            dialog.dismiss();
-                            connectAndProceedWithToast(paired);
-                        });
+                        showInteractivePairDialog(only, paired -> dialog.dismiss());
                         return;
                     }
                     if (latestDiscovered.size() > 1) {
@@ -632,57 +635,160 @@ final class PetStandby {
 
                 String label = labelInput.getText().toString().trim();
                 String url = urlInput.getText().toString().trim();
-                String token = tokenInput.getText().toString().trim();
-                RelayStore.HostProfile candidate;
-                try {
-                    candidate = relayStore.saveHost(editingId[0], label, url, token);
-                } catch (IllegalArgumentException e) {
-                    Toast.makeText(owner, "配置有误：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                String entered = tokenInput.getText().toString().trim();
+                String endpoint = RelayStore.normalizeHttpsUrl(url);
+                if (endpoint == null) { urlInput.setError("请输入合法的 https:// 地址"); return; }
+                RelayStore.HostProfile previous = editingHost[0];
+                String id = previous == null ? null : previous.id;
+                if (!sameBinding(previous, savedHost(id))) {
+                    Toast.makeText(owner, "电脑已变化，请重新选择", Toast.LENGTH_SHORT).show();
                     return;
                 }
+                boolean unchanged = previous != null && endpoint.equals(previous.baseUrl);
+                if (!unchanged && previous != null && (entered.isEmpty() || entered.equals(previous.token))) {
+                    tokenInput.setError("已更改地址，原证书固定和凭据不再沿用，请输入新地址的配对 Token");
+                    return;
+                }
+                String token = unchanged && entered.isEmpty() ? previous.token : entered;
+                if (token.length() < 24) { tokenInput.setError("配对 Token 长度至少 24 位"); return; }
+                // Match saveHost's pin preservation without committing untested credentials.
+                RelayStore.HostProfile candidate = unchanged
+                        ? new RelayStore.HostProfile(id, label, endpoint, token, previous.certSha256,
+                                previous.deviceId, previous.fallbackUrl, previous.tunnelUrl)
+                        : new RelayStore.HostProfile("", label, endpoint, token);
                 dialog.dismiss();
-                connectAndProceedWithToast(candidate);
+                new PairAttempt().verify(candidate, null, () -> {
+                    if (!sameBinding(previous, savedHost(id))) return false;
+                    relayStore.saveHost(id, label, endpoint, token);
+                    return true;
+                });
             });
         });
-        dialog.setOnDismissListener(d -> discovery.stop());
+        dialog.setOnDismissListener(d -> {
+            discovery.stop();
+            if (settingsDialog == dialog) settingsDialog = null;
+        });
         dialog.show();
     }
 
-    /** Connects in background after closing the pairing dialog, notifies via Toast, and proceeds into the next flow on success. */
-    private void connectAndProceedWithToast(RelayStore.HostProfile candidate) {
-        if (candidate == null) return;
-        PetOverlayService.refreshConfig(owner);
-        Toast.makeText(owner, "正在连接 " + candidate.label + "…", Toast.LENGTH_SHORT).show();
+    // Only the main thread owns the dialog, operation epoch and final store write.
+    private AlertDialog settingsDialog;
+    private interface PairCountdown extends Runnable { void clear(); }
+    private PairCountdown visiblePairCode;
+    private long connectionEpoch;
 
-        tester.execute(() -> {
+    private boolean settingsOpen() {
+        return settingsDialog != null && settingsDialog.isShowing() && !owner.isFinishing() && !owner.isDestroyed();
+    }
+
+    private RelayStore.HostProfile savedHost(String id) {
+        if (id != null) for (RelayStore.HostProfile host : relayStore.hosts())
+            if (id.equals(host.id)) return host;
+        return null;
+    }
+
+    private static boolean sameBinding(RelayStore.HostProfile a, RelayStore.HostProfile b) {
+        if (a == null || b == null) return a == b;
+        return a.id.equals(b.id) && a.deviceId.equals(b.deviceId) && a.certSha256.equals(b.certSha256)
+                && a.token.equals(b.token) && a.baseUrl.equals(b.baseUrl);
+    }
+
+    // Older peers may omit the device ID. Every supplied ID must agree.
+    private static String checkedDevice(String expected, String reported) {
+        if (reported == null || reported.isEmpty()) return expected;
+        if (!expected.isEmpty() && !expected.equals(reported))
+            throw new IllegalArgumentException("电脑身份不一致，请重新选择电脑");
+        return reported;
+    }
+
+    private final class PairAttempt {
+        final long epoch = ++connectionEpoch;
+        final RelayStore.HostProfile original = relayStore.activeHost();
+
+        boolean current() {
+            return epoch == connectionEpoch && !owner.isFinishing() && !owner.isDestroyed();
+        }
+
+        boolean open(AlertDialog dialog) {
+            return current() && settingsOpen() && dialog.isShowing();
+        }
+
+        void accept(AlertDialog dialog, LanDiscovery.DiscoveredMac mac, String expectedId,
+                    RelayClient.PairResult result, java.util.function.Consumer<RelayStore.HostProfile> onPaired) {
+            if (!open(dialog)) return;
+            if (!sameBinding(original, relayStore.activeHost()) || !mac.certSha256.equals(result.certSha256)) {
+                dialog.dismiss();
+                Toast.makeText(owner, "电脑或配对信息已变化，请重新选择", Toast.LENGTH_LONG).show();
+                return;
+            }
             try {
-                RelayClient.Handshake hs = RelayClient.handshake(candidate);
-                if (hs.supportsPetAssets && pet.cache() != null) {
-                    pet.cache().prefetchRole(pet.role());
+                String id = checkedDevice(expectedId, result.deviceId);
+                String name = result.hostName.isEmpty() ? mac.hostName : result.hostName;
+                RelayStore.HostProfile existing = relayStore.findByDeviceId(id);
+                RelayStore.HostProfile candidate = new RelayStore.HostProfile("", name, mac.httpsUrl(),
+                        result.pairingToken, result.certSha256, id, result.tailscaleUrl);
+                verify(candidate, dialog, () -> {
+                    if (!sameBinding(existing, relayStore.findByDeviceId(id))) return false;
+                    RelayStore.HostProfile saved = relayStore.savePairedHost(
+                            name, mac.httpsUrl(), result.pairingToken, result.certSha256, id, result.tailscaleUrl);
+                    dialog.dismiss();
+                    onPaired.accept(saved);
+                    return true;
+                });
+            } catch (IllegalArgumentException e) {
+                dialog.dismiss();
+                Toast.makeText(owner, "配对信息不一致，请重新选择电脑", Toast.LENGTH_LONG).show();
+            }
+        }
+
+        void verify(RelayStore.HostProfile candidate, AlertDialog dialog, java.util.function.BooleanSupplier commit) {
+            Toast.makeText(owner, "正在连接 " + candidate.label + "…", Toast.LENGTH_SHORT).show();
+            tester.execute(() -> {
+                RelayClient.Handshake hs;
+                try {
+                    hs = RelayClient.handshake(candidate);
+                    checkedDevice(candidate.deviceId, hs.deviceId);
+                } catch (Exception e) {
+                    owner.runOnUiThread(() -> {
+                        if (!current() || (dialog != null && !open(dialog))) return;
+                        if (dialog != null) dialog.dismiss();
+                        Toast.makeText(owner, "连接失败，请核对电脑、凭据和网络后重试", Toast.LENGTH_LONG).show();
+                    });
+                    return;
                 }
-                int availEngines = hs.availableBackendIds().size();
-                int wsCount = hs.workspaces.size();
-                String msg = hs.daemonOnline
-                        ? ("连接成功 · " + hs.hostName + "（" + availEngines + " 个引擎 · " + wsCount + " 个工作区已就绪）")
-                        : ("已连上 " + hs.hostName + "，但电脑端本地 MCP 服务未运行");
                 owner.runOnUiThread(() -> {
-                    if (owner.isFinishing()) return;
+                    if (!current() || (dialog != null && !open(dialog))) return;
+                    if (!sameBinding(original, relayStore.activeHost()) || !commit.getAsBoolean()) {
+                        if (dialog != null) dialog.dismiss();
+                        Toast.makeText(owner, "配对已变化，请重新选择电脑", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (hs.supportsPetAssets && pet.cache() != null) pet.cache().prefetchRole(pet.role());
+                    String msg = hs.daemonOnline
+                            ? ("连接成功 · " + hs.hostName + "（" + hs.availableBackendIds().size()
+                                + " 个引擎 · " + hs.workspaces.size() + " 个工作区已就绪）")
+                            : ("已连上 " + hs.hostName + "，但电脑端本地 MCP 服务未运行");
                     Toast.makeText(owner, msg, Toast.LENGTH_LONG).show();
                     enterConnectedNextFlow();
                 });
-            } catch (Exception e) {
-                String reason = e.getMessage() == null ? "请确认网络连通且电脑端中继已运行" : e.getMessage();
-                owner.runOnUiThread(() -> {
-                    if (owner.isFinishing()) return;
-                    Toast.makeText(owner, "连接失败：" + reason, Toast.LENGTH_LONG).show();
-                });
-            }
-        });
+            });
+        }
     }
 
-    /** Immediately transitions into the active AI workspace / overlay console after successful pairing. */
+    private void connectAndProceedWithToast(RelayStore.HostProfile candidate) {
+        PairAttempt attempt = new PairAttempt();
+        if (candidate == null || !sameBinding(candidate, attempt.original)) return;
+        PetOverlayService.refreshConfig(owner);
+        attempt.verify(candidate, null, () -> true);
+    }
+
     private void enterConnectedNextFlow() {
         PetOverlayService.refreshConfig(owner);
+        // V5 has its own target picker. Pairing alone must not launch a console or web chat.
+        if (V5Stage.enabled(owner) && owner instanceof MainActivity) {
+            ((MainActivity)owner).selectPage(CompanionNavigation.HOME);
+            return;
+        }
         String roleId = pet.role().isEmpty() ? "gpt" : pet.role();
         if (PetOverlayService.isRunning()) {
             PetOverlayService.expand(owner);
@@ -700,7 +806,7 @@ final class PetStandby {
         box.setOrientation(LinearLayout.VERTICAL);
         pad(box, 20, 12);
 
-        box.addView(text(owner, "局域网地址：" + mac.httpsUrl(), 12, INK, false));
+        box.addView(text(owner, "电脑局域网地址：" + mac.httpsUrl(), 12, INK, false));
         box.addView(text(owner, "证书指纹：" + mac.shortPin(), 12, GREEN, false));
 
         LinearLayout.LayoutParams top10 = new LinearLayout.LayoutParams(-1, -2);
@@ -712,12 +818,13 @@ final class PetStandby {
         codeCard.setBackground(surface(owner, MINT, 14, false));
         pad(codeCard, 12, 14);
         codeCard.addView(text(owner, "6 位安全核对码", 12, MUTED, true));
-        TextView codeDisplay = text(owner, "••• •••", 30, GREEN, true);
+        TextView codeDisplay = text(owner, "", 30, GREEN, true);
+        codeCard.setVisibility(View.GONE);
         codeDisplay.setGravity(Gravity.CENTER);
         codeCard.addView(codeDisplay);
         box.addView(codeCard, top10);
 
-        TextView statusText = text(owner, "正在向 Mac 发送配对请求…", 13, INK, false);
+        TextView statusText = text(owner, "正在等待电脑返回核对码…", 13, INK, false);
         box.addView(statusText, top10);
 
         Button fallbackBtn = button(owner, "改用 6 位码手动配对（备选）", WHITE, MUTED, true);
@@ -740,17 +847,64 @@ final class PetStandby {
             String sec = activeSecret[0];
             activeReqId[0] = "";
             activeSecret[0] = "";
-            if (!rid.isEmpty() && !sec.isEmpty()) {
+            if (!tester.isShutdown() && !rid.isEmpty() && !sec.isEmpty()) {
                 tester.execute(() -> RelayClient.cancelInteractivePairing(mac.httpsUrl(), mac.certSha256, rid, sec));
             }
         };
 
+        // UI only. A delayed poll must not keep an expired code visible.
+        class PairNotice implements PairCountdown {
+            long deadline;
+            PairAttempt attempt;
+
+            @Override public void clear() {
+                if (visiblePairCode == this) visiblePairCode = null;
+                timer.removeCallbacks(this);
+                codeDisplay.setText("");
+                codeCard.setVisibility(View.GONE);
+            }
+
+            void pending(long expiresAt) {
+                deadline = Math.min(deadline, expiresAt);
+                visiblePairCode = this;
+                run();
+            }
+
+            @Override public void run() {
+                if (visiblePairCode != this || closed.get() || !attempt.open(pairDialog)) {
+                    clear();
+                    return;
+                }
+                long ms = deadline - SystemClock.elapsedRealtime();
+                if (ms <= 0) {
+                    clear();
+                    statusText.setText("核对码已过期，正在等待配对结果。可取消后重选电脑。");
+                    return;
+                }
+                timer.removeCallbacks(this);
+                timer.postDelayed(this, ms);
+                statusText.setText("请核对电脑名称和两端的 6 位数字，仅在两者都一致时允许连接。"
+                        + "若电脑未弹窗，请取消后重选电脑。（剩余 " + ((ms + 999) / 1000) + " 秒）");
+                statusText.setTextColor(INK);
+            }
+
+            void fail(String message) {
+                clear();
+                statusText.setText(message);
+                statusText.setTextColor(0xFFB91C1C);
+                Button retry = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                if (retry != null) retry.setEnabled(true);
+            }
+        }
+        PairNotice notice = new PairNotice();
+
         final Runnable[] startRequestRef = new Runnable[1];
         startRequestRef[0] = () -> {
+            PairAttempt attempt = new PairAttempt();
             Button retryBtn = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
             if (retryBtn != null) retryBtn.setEnabled(false);
-            codeDisplay.setText("••• •••");
-            statusText.setText("正在向 " + mac.hostName + " 发送一键配对请求…");
+            notice.clear();
+            statusText.setText("正在等待 " + mac.hostName + " 返回核对码…");
             statusText.setTextColor(MUTED);
 
             Thread worker = new Thread(() -> {
@@ -763,15 +917,23 @@ final class PetStandby {
                         RelayClient.cancelInteractivePairing(mac.httpsUrl(), mac.certSha256, req.requestId, req.claimSecret);
                         return;
                     }
+                    String expectedId = checkedDevice(mac.deviceId, req.deviceId);
                     activeReqId[0] = req.requestId;
                     activeSecret[0] = req.claimSecret;
+                    long expiresAt = SystemClock.elapsedRealtime() + req.expiresInSeconds * 1000L;
                     owner.runOnUiThread(() -> {
-                        if (closed.get()) return;
+                        if (closed.get() || !attempt.open(pairDialog)) return;
+                        if (req.expiresInSeconds <= 0) {
+                            notice.fail("核对码已过期，请重新发送请求");
+                            return;
+                        }
+                        notice.attempt = attempt;
+                        notice.deadline = expiresAt;
                         codeDisplay.setText(req.formattedVerifyCode());
-                        statusText.setText("Mac 桌面已弹出授权窗，请核对上方 6 位码并点击「允许连接」（剩余 "
-                                + req.expiresInSeconds + " 秒）");
-                        statusText.setTextColor(INK);
+                        codeCard.setVisibility(View.VISIBLE);
+                        notice.pending(expiresAt);
                     });
+                    if (req.expiresInSeconds <= 0) return;
 
                     while (!closed.get()) {
                         try {
@@ -783,41 +945,33 @@ final class PetStandby {
                         RelayClient.PairPollResult poll = RelayClient.pollInteractivePairing(
                                 mac.httpsUrl(), mac.certSha256, req.requestId, req.claimSecret);
                         if ("pending".equals(poll.status)) {
-                            int left = poll.remainingSeconds;
+                            // Older relays omit the countdown. Keep the existing deadline.
+                            long until = poll.remainingSeconds == -1 ? expiresAt
+                                    : SystemClock.elapsedRealtime() + poll.remainingSeconds * 1000L;
                             owner.runOnUiThread(() -> {
-                                if (!closed.get() && left > 0) {
-                                    statusText.setText("Mac 桌面已弹出授权窗，请核对上方 6 位码并点击「允许连接」（剩余 "
-                                            + left + " 秒）");
-                                }
+                                if (closed.get() || !attempt.open(pairDialog)) return;
+                                if (poll.remainingSeconds == 0) notice.fail("核对码已过期，请重新发送请求");
+                                else notice.pending(until);
                             });
+                            if (poll.remainingSeconds == 0) return;
                             continue;
                         }
                         activeReqId[0] = "";
                         activeSecret[0] = "";
                         if ("approved".equals(poll.status) && poll.pairResult != null) {
-                            RelayClient.PairResult r = poll.pairResult;
-                            String displayName = r.hostName.isEmpty() ? mac.hostName : r.hostName;
-                            String devId = r.deviceId.isEmpty() ? mac.deviceId : r.deviceId;
-                            RelayStore.HostProfile saved = relayStore.savePairedHost(
-                                    displayName, mac.httpsUrl(), r.pairingToken, r.certSha256, devId, r.tailscaleUrl);
                             owner.runOnUiThread(() -> {
-                                if (closed.get()) return;
-                                closed.set(true);
-                                pairDialog.dismiss();
-                                Toast.makeText(owner, "Wi-Fi 一键配对成功：" + saved.label, Toast.LENGTH_SHORT).show();
-                                onPaired.accept(saved);
+                                if (closed.get() || !attempt.open(pairDialog)) return;
+                                notice.clear();
+                                statusText.setText("已获允许，正在核验电脑身份…");
+                                attempt.accept(pairDialog, mac, expectedId, poll.pairResult, onPaired);
                             });
                             return;
                         }
-                        String msg = (poll.error == null || poll.error.isEmpty())
-                                ? "Mac 端未通过本次配对请求"
-                                : poll.error;
+                        String msg = "expired".equals(poll.status) ? "核对码已过期，请重新发送请求"
+                                : "电脑未批准本次配对。若未弹窗，请取消后重选电脑或改用手动配对。";
                         owner.runOnUiThread(() -> {
-                            if (closed.get()) return;
-                            statusText.setText(msg);
-                            statusText.setTextColor(0xFFB91C1C);
-                            Button rb = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
-                            if (rb != null) rb.setEnabled(true);
+                            if (closed.get() || !attempt.open(pairDialog)) return;
+                            notice.fail(msg);
                         });
                         return;
                     }
@@ -825,7 +979,7 @@ final class PetStandby {
                     if (closed.get()) return;
                     if (re.statusCode == 501 || "INTERACTIVE_PAIR_UNAVAILABLE".equals(re.code)) {
                         owner.runOnUiThread(() -> {
-                            if (closed.get()) return;
+                            if (closed.get() || !attempt.open(pairDialog)) return;
                             closed.set(true);
                             pairDialog.dismiss();
                             Toast.makeText(owner, "当前主机不支持弹窗授权，已切换 6 位码配对", Toast.LENGTH_SHORT).show();
@@ -834,20 +988,15 @@ final class PetStandby {
                         return;
                     }
                     owner.runOnUiThread(() -> {
-                        if (closed.get()) return;
-                        statusText.setText("配对失败：" + re.getMessage());
-                        statusText.setTextColor(0xFFB91C1C);
-                        Button rb = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
-                        if (rb != null) rb.setEnabled(true);
+                        if (closed.get() || !attempt.open(pairDialog)) return;
+                        notice.fail(re.statusCode == 429 ? "请求过于频繁或电脑正忙，请稍后重试"
+                                : "配对请求失败，请取消后重选电脑或重试");
                     });
                 } catch (Exception e) {
                     if (closed.get()) return;
                     owner.runOnUiThread(() -> {
-                        if (closed.get()) return;
-                        statusText.setText("连接中断：" + (e.getMessage() == null ? "请确认手机与 Mac 在同一 Wi-Fi" : e.getMessage()));
-                        statusText.setTextColor(0xFFB91C1C);
-                        Button rb = pairDialog.getButton(AlertDialog.BUTTON_POSITIVE);
-                        if (rb != null) rb.setEnabled(true);
+                        if (closed.get() || !attempt.open(pairDialog)) return;
+                        notice.fail("连接中断，请核对所选电脑和网络后重试");
                     });
                 }
             }, "kw-pair-poll");
@@ -875,6 +1024,7 @@ final class PetStandby {
         });
 
         pairDialog.setOnDismissListener(d -> {
+            notice.clear();
             closed.set(true);
             if (pollThreadRef[0] != null) pollThreadRef[0].interrupt();
             cancelPendingOnMac.run();
@@ -889,7 +1039,7 @@ final class PetStandby {
         box.setOrientation(LinearLayout.VERTICAL);
         pad(box, 20, 10);
 
-        box.addView(text(owner, "局域网地址：" + mac.httpsUrl(), 12, INK, false));
+        box.addView(text(owner, "电脑局域网地址：" + mac.httpsUrl(), 12, INK, false));
         box.addView(text(owner, "证书指纹：" + mac.shortPin(), 12, GREEN, false));
         LinearLayout.LayoutParams top8 = new LinearLayout.LayoutParams(-1, -2);
         top8.topMargin = dp(owner, 8);
@@ -922,6 +1072,7 @@ final class PetStandby {
                     codeInput.setError("请输入 6 位数字");
                     return;
                 }
+                PairAttempt attempt = new PairAttempt();
                 okBtn.setEnabled(false);
                 pairStatus.setText("正在通过 SHA-256 固定证书 TLS 验证 6 位码…");
                 pairStatus.setTextColor(MUTED);
@@ -931,22 +1082,10 @@ final class PetStandby {
                     try {
                         RelayClient.PairResult result = RelayClient.claimPairing(
                                 mac.httpsUrl(), mac.certSha256, code, Build.MODEL);
-                        String displayName = result.hostName.isEmpty() ? mac.hostName : result.hostName;
-                        String devId = result.deviceId.isEmpty() ? mac.deviceId : result.deviceId;
-                        RelayStore.HostProfile saved = relayStore.savePairedHost(
-                                displayName,
-                                mac.httpsUrl(),
-                                result.pairingToken,
-                                result.certSha256,
-                                devId,
-                                result.tailscaleUrl);
-                        owner.runOnUiThread(() -> {
-                            pairDialog.dismiss();
-                            Toast.makeText(owner, "Wi-Fi 配对成功：" + saved.label, Toast.LENGTH_SHORT).show();
-                            onPaired.accept(saved);
-                        });
+                        owner.runOnUiThread(() -> attempt.accept(pairDialog, mac, mac.deviceId, result, onPaired));
                     } catch (Exception e) {
                         owner.runOnUiThread(() -> {
+                            if (!attempt.open(pairDialog)) return;
                             okBtn.setEnabled(true);
                             pairStatus.setText("配对失败：" + (e.getMessage() == null ? "请确认手机与 Mac 在同一 Wi-Fi" : e.getMessage()));
                             pairStatus.setTextColor(0xFFB91C1C);
@@ -974,17 +1113,16 @@ final class PetStandby {
         return edit;
     }
 
-    private void enter() {
+    void night() {
+        if (local != null) return;
+        if (owner instanceof MainActivity && ((MainActivity)owner).blocksStandby()) {
+            Toast.makeText(owner, "请先结束通话或完成当前操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
         CompanionPicker.Role role = CompanionPicker.Role.find(pet.role());
         if (role == null || !owner.hasWindowFocus() || owner.isFinishing()) return;
         InputMethodManager imm = owner.getSystemService(InputMethodManager.class);
         if (imm != null) imm.hideSoftInputFromWindow(root.getWindowToken(), 0);
-        if (Settings.canDrawOverlays(owner)) {
-            if (PetOverlayService.start(owner, role.id, false)) {
-                owner.moveTaskToBack(true);
-                return;
-            }
-        }
         PetAnimView standbyPet = new PetAnimView(owner, pet.cache());
         standbyPet.setRole(role.id);
         standbyPet.setState(PetState.SLEEPING);
@@ -994,32 +1132,47 @@ final class PetStandby {
         local = standbyPet;
         root.getChildAt(0).setVisibility(View.GONE);
         standbyPet.setOnClickListener(v -> restoreLocal());
-        root.addView(standbyPet, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
+        LinearLayout night = new LinearLayout(owner);
+        nightView = night;
+        night.setBackgroundResource(R.drawable.v5_night);
+        night.setOrientation(LinearLayout.VERTICAL);
+        night.setGravity(Gravity.CENTER);
+        night.addView(standbyPet, new LinearLayout.LayoutParams(size, size));
+        Button exit = button(owner, "退出夜间待命", WHITE, GREEN, false);
+        exit.setOnClickListener(v -> restoreLocal(false));
+        night.addView(exit);
+        root.addView(night);
     }
 
-    boolean restoreLocal() {
+    boolean restoreLocal() { return restoreLocal(true); }
+    private boolean restoreLocal(boolean openChat) {
         if (local == null) return false;
         local.destroy();
-        root.removeView(local);
+        root.removeView(nightView);
+        nightView = null;
         local = null;
         root.getChildAt(0).setVisibility(View.VISIBLE);
-        chat.run();
-        arm(owner.hasWindowFocus());
+        if (openChat) chat.run();
+        else if (owner instanceof MainActivity) ((MainActivity)owner).selectPage(CompanionNavigation.HOME);
         return true;
     }
 
     void foreground() {
+        // Handler delays pause during deep sleep. Recheck the elapsed deadline before display.
+        if (visiblePairCode != null) visiblePairCode.run();
         // Keep persistent PetOverlayService alive if the user explicitly enabled it.
         if (pendingOverlayPermissionReturn) {
             pendingOverlayPermissionReturn = false;
             if (Settings.canDrawOverlays(owner) && !PetOverlayService.isRunning()) {
                 continueOverlayStart();
-            }
+            } else fromStage = false;
         }
     }
 
     void close() {
-        timer.removeCallbacks(timeout);
+        connectionEpoch++;
+        if (visiblePairCode != null) visiblePairCode.clear();
+        if (settingsDialog != null) settingsDialog.dismiss();
         if (local != null) {
             local.destroy();
             local = null;

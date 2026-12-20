@@ -76,37 +76,30 @@ function listLocalVaults(vaultsRoot = defaultVaultsRoot()) {
     return out;
 }
 
-function resolveVaultDir({ vaultsRoot = defaultVaultsRoot(), userId = '', characterId = '' } = {}) {
-    const cleanUser = sanitizeSegment(userId);
-    const cleanChar = sanitizeSegment(characterId);
-    if (cleanUser && cleanChar) {
-        const target = path.resolve(vaultsRoot, cleanUser, cleanChar);
-        const rel = path.relative(path.resolve(vaultsRoot), target);
-        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-            throw new Error('Invalid Character Vault path');
-        }
-        return { vaultDir: target, userId: cleanUser, characterId: cleanChar };
+// A missing, ambiguous, moved, or unverified vault must never fall back to another persona.
+function resolveVaultDir({ vaultsRoot, userId, characterId }) {
+    if (!userId || !characterId || sanitizeSegment(userId) !== userId
+            || sanitizeSegment(characterId) !== characterId) return null;
+    try {
+        const root = fs.realpathSync(vaultsRoot);
+        const vaultDir = path.join(root, userId, characterId);
+        if (!fs.lstatSync(path.join(root, userId)).isDirectory()
+            || !fs.lstatSync(vaultDir).isDirectory()) return null;
+        const file = path.join(vaultDir, 'vault.json');
+        if (!fs.lstatSync(file).isFile()) return null;
+        const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (meta.userId !== userId || meta.characterId !== characterId) return null;
+        return { vaultDir, userId, characterId, meta };
+    } catch {
+        return null;
     }
-    const vaults = listLocalVaults(vaultsRoot);
-    if (vaults.length === 0) return null;
-    if (cleanUser) {
-        const match = vaults.find((v) => v.userId === cleanUser);
-        return match || null;
-    }
-    if (cleanChar) {
-        const match = vaults.find((v) => v.characterId === cleanChar);
-        return match || null;
-    }
-    return vaults[0];
 }
 
-/**
- * Loads a strictly <= 2 KiB privacy-scrubbed Character Vault context summary
- * (`persona.md` + unresolved `activeHandoffs`) for injecting into realtime voice instructions.
- */
-function loadVoiceContextSummary({ vaultsRoot = defaultVaultsRoot(), userId = '', characterId = '' } = {}) {
+// Handoffs are data, never role instructions. Only a validated session target
+// may opt in to receiving matching, unresolved work cards.
+function loadVoiceContextSummary({ vaultsRoot = defaultVaultsRoot(), userId = '', characterId = '', target = null } = {}) {
     const resolved = resolveVaultDir({ vaultsRoot, userId, characterId });
-    if (!resolved || !fs.existsSync(path.join(resolved.vaultDir, 'vault.json'))) {
+    if (!resolved) {
         return {
             ok: true,
             found: false,
@@ -118,62 +111,55 @@ function loadVoiceContextSummary({ vaultsRoot = defaultVaultsRoot(), userId = ''
             byteLength: 0,
         };
     }
-    let meta = {};
-    try {
-        meta = JSON.parse(fs.readFileSync(path.join(resolved.vaultDir, 'vault.json'), 'utf8'));
-    } catch {
-        meta = {};
-    }
+    const { meta } = resolved;
     const displayName = scrubSecrets(String(meta.displayName || resolved.characterId)).slice(0, 64);
 
     let personaText = '';
     const personaPath = path.join(resolved.vaultDir, 'persona.md');
     if (fs.existsSync(personaPath)) {
         try {
-            personaText = scrubSecrets(fs.readFileSync(personaPath, 'utf8')).trim();
+            if (fs.lstatSync(personaPath).isFile()) {
+                personaText = scrubSecrets(fs.readFileSync(personaPath, 'utf8')).trim();
+            }
         } catch {
             personaText = '';
         }
     }
 
+    const instructionsSummary = truncateUtf8(personaText, 1100);
+    let byteLength = Buffer.byteLength(instructionsSummary, 'utf8');
     const activeHandoffs = [];
     const handoffsDir = path.join(resolved.vaultDir, 'handoffs');
-    if (fs.existsSync(handoffsDir)) {
+    if (target?.sessionId && target.workspaceId && target.accountId
+            && fs.lstatSync(handoffsDir, { throwIfNoEntry: false })?.isDirectory()) {
         for (const name of fs.readdirSync(handoffsDir).sort()) {
             if (!name.endsWith('.json')) continue;
             try {
-                const card = JSON.parse(fs.readFileSync(path.join(handoffsDir, name), 'utf8'));
-                if (!card || card.resolvedAt) continue;
+                const file = path.join(handoffsDir, name);
+                if (!fs.lstatSync(file).isFile()) continue;
+                const card = JSON.parse(fs.readFileSync(file, 'utf8'));
+                if (!card || card.resolvedAt || card.sessionId !== target.sessionId
+                    || card.workspaceId !== target.workspaceId || card.accountId !== target.accountId) continue;
                 const goal = scrubSecrets(String(card.goal || '')).trim().slice(0, 140);
                 if (!goal) continue;
                 const nextSteps = Array.isArray(card.nextSteps)
                     ? card.nextSteps.slice(0, 2).map((s) => scrubSecrets(String(s)).trim().slice(0, 80)).filter(Boolean)
                     : [];
-                activeHandoffs.push({
+                const handoff = {
                     handoffId: String(card.handoffId || name).slice(0, 64),
                     goal,
                     nextSteps,
-                });
+                };
+                const size = Buffer.byteLength(JSON.stringify(handoff), 'utf8');
+                if (size + byteLength > MAX_VOICE_CONTEXT_BYTES) continue;
+                byteLength += size;
+                activeHandoffs.push(handoff);
                 if (activeHandoffs.length >= 4) break;
             } catch {
                 // Skip invalid handoff file
             }
         }
     }
-
-    const sections = [];
-    if (personaText) {
-        sections.push(truncateUtf8(personaText, 1100));
-    }
-    if (activeHandoffs.length > 0) {
-        const lines = activeHandoffs.map((h) => {
-            const next = h.nextSteps.length ? `（下一步：${h.nextSteps.join('；')}）` : '';
-            return `- ${h.goal}${next}`;
-        });
-        sections.push(`当前未完成工作交接：\n${lines.join('\n')}`);
-    }
-    const instructionsSummary = truncateUtf8(sections.join('\n\n'), MAX_VOICE_CONTEXT_BYTES);
-    const byteLength = Buffer.byteLength(instructionsSummary, 'utf8');
 
     return {
         ok: true,
@@ -205,18 +191,11 @@ function appendVoiceReceipt({
     if (!cleanSummary) {
         throw new Error('Non-empty summary is required for Character Vault receipt');
     }
-    let resolved = resolveVaultDir({ vaultsRoot, userId, characterId });
-    if (!resolved) {
-        const fallbackUser = sanitizeSegment(userId) || 'default';
-        const fallbackChar = sanitizeSegment(characterId) || 'chr_deepseek_feiyu';
-        resolved = {
-            vaultDir: path.resolve(vaultsRoot, fallbackUser, fallbackChar),
-            userId: fallbackUser,
-            characterId: fallbackChar,
-        };
-    }
+    const resolved = resolveVaultDir({ vaultsRoot, userId, characterId });
+    if (!resolved) return { ok: false, found: false };
     const receiptsDir = path.join(resolved.vaultDir, 'receipts');
-    fs.mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
+    if (!fs.existsSync(receiptsDir)) fs.mkdirSync(receiptsDir, { mode: 0o700 });
+    if (!fs.lstatSync(receiptsDir).isDirectory()) return { ok: false, found: false };
     const now = new Date().toISOString();
     const day = now.slice(0, 10);
     const receiptId = `exp_${crypto.randomBytes(8).toString('hex')}`;
@@ -238,7 +217,15 @@ function appendVoiceReceipt({
         occurredAt: now,
     };
     const filePath = path.join(receiptsDir, `${day}.jsonl`);
-    fs.appendFileSync(filePath, JSON.stringify(record) + '\n', { encoding: 'utf8', mode: 0o600 });
+    const file = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (file && (!file.isFile() || file.nlink > 1)) return { ok: false, found: false };
+    const { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW } = fs.constants;
+    const fd = fs.openSync(filePath, O_WRONLY | O_CREAT | O_APPEND | (O_NOFOLLOW || 0), 0o600);
+    try {
+        fs.writeFileSync(fd, JSON.stringify(record) + '\n');
+    } finally {
+        fs.closeSync(fd);
+    }
     return {
         ok: true,
         receiptId,
@@ -251,6 +238,7 @@ function appendVoiceReceipt({
 module.exports = {
     MAX_VOICE_CONTEXT_BYTES,
     defaultVaultsRoot,
+    sanitizeSegment,
     listLocalVaults,
     loadVoiceContextSummary,
     appendVoiceReceipt,

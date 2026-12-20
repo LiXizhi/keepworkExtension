@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.IntFunction;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -106,8 +107,9 @@ final class RelayStore {
             String id = obj.optString("id", "").trim();
             String label = obj.optString("label", "").trim();
             String url = normalizeHttpsUrl(obj.optString("baseUrl", ""));
+            if (id.isEmpty() || url == null) return null;
             String token = TokenCipher.decrypt(obj.optString("token", "")).trim();
-            if (id.isEmpty() || url == null || token.isEmpty()) return null;
+            if (token.isEmpty()) return null;
             String certPin = normalizeSha256(obj.optString("certSha256", ""));
             String devId = obj.optString("deviceId", "").trim();
             String fallback = obj.optString("fallbackUrl", "").trim();
@@ -117,13 +119,13 @@ final class RelayStore {
     }
 
     /** Zero-dependency AndroidKeyStore AES-256-GCM wrapper for relay pairing tokens. */
-    private static final class TokenCipher {
+    static final class TokenCipher {
         private static final String PREFIX = "enc:v1:";
         private static final String ALIAS = "baifan_relay_token_aes_v1";
         private static final String ANDROID_KEYSTORE = "AndroidKeyStore";
         private static final String TRANSFORMATION = "AES/GCM/NoPadding";
 
-        private static SecretKey getOrCreateKey() throws Exception {
+        private static synchronized SecretKey getOrCreateKey() throws Exception {
             KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
             ks.load(null);
             if (ks.containsAlias(ALIAS)) {
@@ -261,8 +263,14 @@ final class RelayStore {
 
     void saveKeepworkToken(String token) {
         String clean = token == null ? "" : token.trim();
-        if (clean.length() < 16) return;
-        prefs.edit().putString(KEY_KEEPWORK_TOKEN, TokenCipher.encrypt(clean)).apply();
+        if ((!clean.isEmpty() && clean.length() < 16) || clean.equals(keepworkToken())) return;
+        if (clean.isEmpty()) prefs.edit().remove(KEY_KEEPWORK_TOKEN).apply();
+        else prefs.edit().putString(KEY_KEEPWORK_TOKEN, TokenCipher.encrypt(clean)).apply();
+        CompanionSession.configurationChanged();
+    }
+
+    boolean hasSavedLogin() {
+        return prefs.contains(KEY_KEEPWORK_TOKEN);
     }
 
     String keepworkToken() {
@@ -286,13 +294,37 @@ final class RelayStore {
     }
 
     HostProfile activeHost() {
-        List<HostProfile> all = hosts();
-        if (all.isEmpty()) return null;
-        String activeId = prefs.getString(KEY_ACTIVE_HOST, "");
-        for (HostProfile profile : all) {
-            if (profile.id.equals(activeId)) return profile;
+        try {
+            String raw = prefs.getString(KEY_HOSTS, "[]");
+            if (raw == null || raw.isEmpty()) return null;
+            JSONArray rows = new JSONArray(raw);
+            String activeId = prefs.getString(KEY_ACTIVE_HOST, "");
+            return selectHost(rows.length(), activeId, i -> {
+                JSONObject row = rows.optJSONObject(i);
+                return row == null ? null : row.optString("id", "");
+            }, i -> HostProfile.fromJson(rows.optJSONObject(i)));
+        } catch (JSONException | ClassCastException malformed) {
+            return null;
         }
-        return all.get(0);
+    }
+
+    // Read IDs before touching AndroidKeyStore. Exhaust matching rows in order,
+    // then consider other rows for the first valid fallback. Never retry a bad token.
+    static HostProfile selectHost(int count, String activeId, IntFunction<String> idAt,
+                                  IntFunction<HostProfile> decode) {
+        for (int pass = 0; pass < 2; pass++) {
+            boolean selectedOnly = pass == 0;
+            if (selectedOnly && (activeId == null || activeId.isEmpty())) continue;
+            for (int i = 0; i < count; i++) {
+                String id = idAt.apply(i);
+                if (id == null) continue;
+                id = id.trim();
+                if (id.isEmpty() || id.equals(activeId) != selectedOnly) continue;
+                HostProfile profile = decode.apply(i);
+                if (profile != null) return profile;
+            }
+        }
+        return null;
     }
 
     HostProfile saveHost(String existingId, String label, String baseUrl, String token) {

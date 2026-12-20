@@ -240,6 +240,11 @@ body.chat-view #view-title,body.chat-view #notice:empty{display:none}body.chat-v
 <section class="view" id="view-overview">
 <nav class="toolbar" aria-label="Service controls"><button id="refresh">Refresh</button><button id="copy">Copy MCP URL</button><a class="btn" href="__BRAND_CHAT_URL__" target="_blank" rel="noopener noreferrer">打开 __BRAND_DISPLAY_NAME__</a><button id="stop" disabled>Stop service</button></nav>
 <h2>服务信息</h2><dl id="meta"><dt>Status</dt><dd>Connecting...</dd></dl>
+<section id="mac-screen" hidden aria-labelledby="mac-screen-title">
+<h2 id="mac-screen-title">Mac 截图权限</h2>
+<p>开启后，获准接入的客户端现在和以后都能获取整个主显示器的画面和审批预览，直到你手动关闭。键鼠权限单独管理。</p>
+<div class="toolbar"><button id="mac-screen-toggle" disabled>读取中…</button><span id="mac-screen-status" role="status"></span></div>
+</section>
 <h2>Clients</h2><div id="overview-clients" class="scroll"></div></section>
 <section class="view" id="view-clients" hidden><div id="clients" class="scroll"></div></section>
 <section class="view" id="view-personas" hidden><p id="persona-summary" role="status"></p><p>这里列出本机保存的全部身份记录，包含历史身份；空闲（idle）表示当前没有任务。网页来源地址或浏览器存储变化后，同一分身配置可能保留多份记录。</p><div id="personas" class="scroll"></div></section>
@@ -340,12 +345,50 @@ function renderApis() {
     details.append(summary, desc, auth, params, ex); byId('api-docs').append(details);
   }
 }
+// This panel is only available on the local Mac dashboard. A stale read
+// must not re-enable a button during a change or overwrite its result.
+let screenRevision = 0, screenSaving = false, screenReading = false, screenAllowed;
+function showScreenPermission(value) {
+  screenAllowed = value;
+  const button = byId('mac-screen-toggle');
+  button.disabled = typeof value !== 'boolean';
+  button.textContent = value ? '关闭截图' : '允许截图…';
+  byId('mac-screen-status').textContent = button.disabled ? '无法确认授权，请刷新后重试。'
+    : value ? '已允许。仍需 macOS 屏幕录制权限。' : '已关闭';
+}
+async function screenPermission(change) {
+  if (screenSaving || (screenReading && change === undefined)) return;
+  screenReading = change === undefined;
+  const revision = ++screenRevision;
+  const path = '/admin/screenshot-permission';
+  try {
+    if (typeof change === 'boolean') {
+      screenSaving = true;
+      byId('mac-screen-toggle').disabled = true;
+      byId('mac-screen-status').textContent = '正在核对设置…';
+      await request(path, 'POST', { alwaysAllowScreenshots: change });
+    }
+    const current = await request(path);
+    if (revision === screenRevision) showScreenPermission(current.alwaysAllowScreenshots);
+  } catch {
+    if (revision === screenRevision) showScreenPermission(undefined);
+  } finally {
+    if (revision === screenRevision) { screenSaving = false; screenReading = false; }
+  }
+}
+byId('mac-screen-toggle').onclick = () => {
+  if (byId('mac-screen').hidden || screenSaving || typeof screenAllowed !== 'boolean') return;
+  if (!screenAllowed && !confirm('允许获准接入的客户端持续获取整个主显示器的画面？可随时在此关闭。')) return;
+  void screenPermission(!screenAllowed);
+};
 async function refresh() {
   if (busy || stopped) return;
   busy = true; byId('refresh').disabled = true;
   const requestedView = view;
   try {
     const status = await request('/admin/status');
+    byId('mac-screen').hidden = status.platform !== 'darwin' || !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+    if (requestedView === 'overview' && !byId('mac-screen').hidden) void screenPermission();
     metadata(serverMetadata(status));
     const clientRows = (status.clients || []).map(c => [c.sessionId.slice(0, 8), c.origin, c.connectedAt, c.lastSeenAt, c.callCount]);
     for (const t of ['clients', 'overview-clients']) table(t, ['Session', 'Origin', 'Connected', 'Last seen', 'Calls'], clientRows, 'No connected sessions.');
@@ -362,6 +405,7 @@ async function refresh() {
     if (['api-docs', 'tools-skills'].includes(requestedView) && !apiCatalog) { apiCatalog = await request('/admin/api-docs'); renderApis(); renderCatalog(); }
     byId('auth').hidden = true; byId('stop').disabled = false; byId('notice').textContent = '';
   } catch (e) {
+    byId('mac-screen').hidden = true;
     metadata({ Status: 'Unavailable' }); byId('stop').disabled = true; byId('notice').textContent = e.message;
   } finally { busy = false; byId('refresh').disabled = false; }
 }

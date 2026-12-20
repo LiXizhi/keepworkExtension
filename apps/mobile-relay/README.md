@@ -97,3 +97,36 @@ node --test apps/mobile-relay/tests/*.test.cjs
 手机通过握手中的 `capabilities.progressSync` 判断能否主动同步。中继检测到 MCP 声明 `agentProgressSyncApi: "v1"` 时，允许已配对的用户向 `POST /v1/sessions/:id/sync` 发送空对象 `{}`。该操作沿用原会话所有者及账号，仅读取已有任务的状态和历史。旧服务缺少能力时，客户端读取现有 GET 会话快照；身份验证失败和网络异常仍向用户报告。同步、重新连接或打开历史记录都不能触发提交任务。
 
 快照中的可选 `progressSync.state` 取值为 `normal`、`delayed`、`recovering` 或 `partial`。模块仍以会话的 `status` 表示任务是否结束。事件流的 `cursor` 允许跳跃，订阅者读取最新完整快照。中断时缺少终态的工具显示为结果未确认。执行详情仅在解锁后的控制台显示，锁屏摘要只包含简短状态。
+
+## 悬浮语音和会话归属（Relay 0.3.4）
+
+- 握手返回 `capabilities.sessionTargetChecks` 时，接入和派发可附带 `workspaceId`、`roleId`、`backend` 与 `accountId`。目标不符会返回 HTTP 409 和 `TARGET_MISMATCH`。请刷新原会话并让用户重新选择。旧客户端仍能省略新增参数。
+- `GET /v1/agents/codex/accounts` 从 MCP 的 `/agents/codex/accounts` 读取默认及命名账号。仅在握手声明账号能力时使用。显式审批策略须取自所选引擎的 `approvalModes`。Codex 使用 `on-request` 或 `read-only` 等该引擎声明的值。服务不支持时返回 501，不自动换账号或改策略。
+- 会话列表和详情返回 `accountId`、`approvalMode`、`title`、`busy` 和 `archived`。原生线程的目录名只供显示。接入时，以 MCP 按所有者返回的正式会话、真实目录和已有工作区授权为准。
+- 任务派发检查 `submission.requestId`、`submission.state` 及 `session.id`。缺少匹配回执或接收连接中断时，按 `acceptanceUnknown` 重新同步原会话。禁止自动换请求 ID 重发。核对 `lastSubmission` 时必须匹配请求 ID。
+- 消息的 `final` 说明文本是否已定稿。恢复语音上下文还需手机端获得工作区授权，只使用完结、未截断、过滤后的问答对，排除执行日志及审批。
+
+### 启用指定角色记忆
+
+角色记忆默认为关闭。电脑所有者可在本机 `mobile-relay.json` 中加入以下字段并重启 Relay。示例 ID 需要对应已有的 `vault.json`。授权范围覆盖持有这台 Relay 配对凭据的设备，只添加允许共享的角色。
+
+```json
+{
+  "voiceVaults": {
+    "deepseek": {
+      "userId": "usr_example",
+      "characterId": "chr_deepseek_feiyu"
+    }
+  }
+}
+```
+
+握手通过 `capabilities.scopedCharacterVault` 和 `voiceVaults` 声明可用的角色绑定。手机访问 `GET /v1/vault/context` 或写入 `POST /v1/vault/receipts` 时提供精确的 `roleId`、`userId`、`characterId`。无角色的旧版读取只会取得空内容。绑定不匹配时拒绝访问，不自动创建或选择其他角色。
+
+`instructionsSummary` 只包含过滤后的角色设定。手机获得同意后，可在查询中同时附加 `workspaceId`、`sessionId`、`accountId`。中继核对会话后，仅在 `activeHandoffs` 中返回带有这三个相同字段的未完成交接。归属不明的旧交接保留在电脑。语音回执仅存必要摘要，普通聊天默认不写入。
+
+## Mac 截图权限与撤销
+
+配套使用中继 0.3.6 和 Rust MCP 0.2.293。可在 Mac 的「帮助 → 打开本地 MCP 面板 → 概览 → Mac 截图权限」中明确授权或关闭。开启后，获准接入的客户端可持续获取整个主显示器画面，直到撤销。macOS 系统屏幕录制授权和键鼠控制各自独立。
+
+手机可以提交布尔值 `false` 撤销。手机请求开启将收到 403，缺失、冲突或非布尔值返回 400。事件流仅含审批元数据，获准时可从即时响应或当前状态读取预览。旧中继可能把请求转成授权，旧 Rust 在审批前后仍可能自行取图。两个组件需要一起更新。

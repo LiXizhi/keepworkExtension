@@ -525,6 +525,10 @@ final class PetManifestStore {
         return new AssetDescriptor(cacheKey, hash, format, true, poseName, candidates);
     }
 
+    synchronized boolean bundledScene(String roleId, String slug) {
+        return lookupScene(baselineManifest, roleId + "/" + slug) != null;
+    }
+
     synchronized AssetDescriptor resolveScene(String roleId, String actionSlug, String fallbackHash, String label) {
         if (roleId == null || roleId.isEmpty() || actionSlug == null || actionSlug.isEmpty()) return null;
         String key = roleId + "/" + actionSlug;

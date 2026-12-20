@@ -57,6 +57,11 @@ class McpClient {
                 (res) => {
                     const chunks = [];
                     let total = 0;
+                    res.on('error', () => reject(new McpUpstreamError('Incomplete MCP response', {
+                        status: 502,
+                        code: 'INCOMPLETE_RESPONSE',
+                        acceptanceUnknown: method === 'POST',
+                    })));
                     res.on('data', (chunk) => {
                         total += chunk.length;
                         if (total > 8 * 1024 * 1024) {
@@ -108,7 +113,8 @@ class McpClient {
                     {
                         status: offline ? 503 : 502,
                         code: offline ? 'DAEMON_OFFLINE' : 'UPSTREAM_ERROR',
-                        acceptanceUnknown: !offline && method === 'POST',
+                        // A reset may occur after the daemon consumed the POST.
+                        acceptanceUnknown: method === 'POST' && !['ECONNREFUSED', 'ENOENT'].includes(err?.code),
                     }
                 ));
             });
@@ -151,7 +157,7 @@ class McpClient {
     }
 
     listAgentAccounts() {
-        return this.requestJson('GET', '/agents/accounts', undefined, 10000);
+        return this.requestJson('GET', '/agents/codex/accounts', undefined, 10000);
     }
 
     listNativeSessions(backend = 'codex', { limit = 40 } = {}) {

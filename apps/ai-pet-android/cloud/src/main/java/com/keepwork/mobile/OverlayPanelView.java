@@ -1,11 +1,8 @@
 package com.keepwork.mobile;
 
 import android.content.Context;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
 import android.text.InputType;
-import android.util.Base64;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -50,6 +47,7 @@ final class OverlayPanelView extends LinearLayout {
     private static final int TEAL_BG = 0xFFE6F6F9;
 
     interface Actions {
+        void onBrowseTargets();
         void onSelectRole(String roleId);
         void onSelectHost(String hostId);
         void onSelectBackend(String backendId);
@@ -70,11 +68,6 @@ final class OverlayPanelView extends LinearLayout {
         void onNewSession();
         void onRespondApproval(String pendingId, String decision);
         void onRespondAnswers(String pendingId, Map<String, String> answers);
-        void onCaptureMacScreenshot();
-        void onRespondMacApproval(String approvalId, String decision);
-        void onEmergencyStopMac();
-        void onResumeMacControl();
-        void onDismissMacScreenshot();
         void onOpenMainApp(boolean openRemoteSettings);
         void onCollapse();
         void onStopOverlay();
@@ -100,7 +93,9 @@ final class OverlayPanelView extends LinearLayout {
     private boolean showDetails;
     private final TextView detailsText;
     private final LinearLayout approvalBox;
-    private String renderedApprovalSession = "";
+    private List<String> renderedApprovalOwner;
+    private final List<View> approvalControls = new ArrayList<>();
+    private TextView approvalReadOnlyReason;
     private final List<String> renderedApprovals = new ArrayList<>();
     private final LinearLayout macControlBox;
     private final ScrollView messageScroll;
@@ -133,10 +128,7 @@ final class OverlayPanelView extends LinearLayout {
     private RelayStore.HostProfile activeHost;
     private RelayClient.Handshake handshake;
     private RelayClient.SessionSnapshot snapshot;
-    private List<RelayClient.MacApproval> macApprovals = new ArrayList<>();
-    private byte[] latestMacScreenshot;
-    private boolean macControlPaused;
-    private boolean busySubmitting;
+    private boolean busySubmitting, tasksReadOnly;
 
     OverlayPanelView(Context context, Actions actions) {
         super(context);
@@ -160,6 +152,8 @@ final class OverlayPanelView extends LinearLayout {
         titles.setPadding(dp(context, 8), 0, dp(context, 6), 0);
         header.addView(titles, new LayoutParams(0, -2, 1));
         title = text(context, "小龙女", 16, INK, true);
+        title.setMaxLines(2);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         subtitle = text(context, "未连接远程电脑", 12, MUTED, false);
         titles.addView(title);
         titles.addView(subtitle);
@@ -488,10 +482,9 @@ final class OverlayPanelView extends LinearLayout {
     }
 
     private void submitInput() {
-        if (snapshot != null && snapshot.blocksSubmission()) return;
+        if (tasksReadOnly || (snapshot != null && snapshot.blocksSubmission())) return;
         String textValue = input.getText().toString().trim();
         if (textValue.isEmpty() || busySubmitting) return;
-        input.setText("");
         hideIme();
         actions.onSendTask(textValue);
     }
@@ -521,7 +514,8 @@ final class OverlayPanelView extends LinearLayout {
         continuousToggleBtn.setBackground(surface(ctx, continuous ? MINT : WHITE, 12, !continuous));
         continuousToggleBtn.setTextColor(continuous ? GREEN : MUTED);
 
-        autoSendToggleBtn.setText("停顿自动发：" + (autoSend ? "开" : "关"));
+        autoSendToggleBtn.setEnabled(!tasksReadOnly);
+        autoSendToggleBtn.setText(tasksReadOnly ? "停顿自动发：不可用" : "停顿自动发：" + (autoSend ? "开" : "关"));
         autoSendToggleBtn.setBackground(surface(ctx, autoSend ? MINT : WHITE, 12, !autoSend));
         autoSendToggleBtn.setTextColor(autoSend ? GREEN : MUTED);
 
@@ -591,12 +585,21 @@ final class OverlayPanelView extends LinearLayout {
         voicePartialView.setVisibility(GONE);
     }
 
-    String currentInputText() {
-        return input.getText() == null ? "" : input.getText().toString().trim();
+    private android.text.TextWatcher watcher;
+    void restoreInput(String saved, java.util.function.Consumer<String> changed) {
+        if (watcher != null) input.removeTextChangedListener(watcher);
+        input.setText(saved);
+        input.setSelection(saved.length());
+        watcher = new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            public void afterTextChanged(android.text.Editable value) { changed.accept(value.toString()); }
+        };
+        input.addTextChangedListener(watcher);
     }
 
-    void clearInputText() {
-        input.setText("");
+    String currentInputText() {
+        return input.getText() == null ? "" : input.getText().toString().trim();
     }
 
     void setAutoSendCountdown(int remainingSeconds) {
@@ -612,7 +615,7 @@ final class OverlayPanelView extends LinearLayout {
                      RelayClient.Handshake hs, String backend, String workspaceId,
                      List<RelayClient.SessionSummary> sessions,
                      RelayClient.SessionSnapshot snap, String statusMessage, boolean submitting,
-                     List<RelayClient.MacApproval> macApprovals, byte[] latestMacScreenshot, boolean macControlPaused) {
+                     CompanionSession owner) {
         this.currentRoleId = roleId == null || roleId.isEmpty() ? "gpt" : roleId;
         this.savedHosts = hosts == null ? new ArrayList<>() : hosts;
         this.activeHost = host;
@@ -623,14 +626,13 @@ final class OverlayPanelView extends LinearLayout {
         if (snapshot == null || snap == null || !snapshot.id.equals(snap.id)) showDetails = false;
         this.snapshot = snap;
         this.busySubmitting = submitting;
-        this.macApprovals = macApprovals == null ? new ArrayList<>() : new ArrayList<>(macApprovals);
-        this.latestMacScreenshot = latestMacScreenshot;
-        this.macControlPaused = macControlPaused;
 
         CompanionPicker.Role role = CompanionPicker.Role.find(this.currentRoleId);
         if (role == null) role = CompanionPicker.Role.GPT;
         avatar.setImageResource(role.portrait);
-        title.setText(role.name);
+        String heading = owner.hasRemote() ? owner.target.title : role.name;
+        title.setText(heading);
+        title.setTooltipText(heading);
         input.setHint("给" + role.name + "发任务…（可用键盘语音输入）");
 
         String wsLabel = workspaceLabel(this.currentWorkspaceId);
@@ -659,7 +661,15 @@ final class OverlayPanelView extends LinearLayout {
         int sessCount = remoteSessions.size();
         sessionChip.setText(sessCount > 0 ? ("会话 (" + sessCount + ") ⌄") : "会话 ⌄");
 
-        if (statusMessage != null && !statusMessage.isEmpty()) {
+        boolean readOnly = host != null && hs != null && !hs.supportsSessionTargetChecks;
+        if (tasksReadOnly != readOnly) {
+            tasksReadOnly = readOnly;
+            updateVoiceToggles(voiceContinuousOn, voiceAutoSendOn, voiceSpeakReplyOn);
+        }
+        if (tasksReadOnly) {
+            statusLine.setText("电脑未提供目标校验，任务只读。可继续编辑草稿。");
+            statusLine.setVisibility(VISIBLE);
+        } else if (statusMessage != null && !statusMessage.isEmpty()) {
             statusLine.setText(statusMessage);
             statusLine.setVisibility(VISIBLE);
         } else if (snap != null && !snap.workSummary.isEmpty()) {
@@ -671,8 +681,8 @@ final class OverlayPanelView extends LinearLayout {
 
         boolean active = snap != null && snap.isActive();
         boolean uncertain = snap != null && "uncertain".equals(snap.status);
-        primaryAction.setText(uncertain ? "待确认" : active ? "中断" : (submitting ? "发送中" : "发送"));
-        primaryAction.setEnabled(!uncertain && (!submitting || active));
+        primaryAction.setText(tasksReadOnly ? "只读" : uncertain ? "待确认" : active ? "中断" : (submitting ? "发送中" : "发送"));
+        primaryAction.setEnabled(!tasksReadOnly && !uncertain && (!submitting || active));
         primaryAction.setTextColor(active ? RED_TEXT : WHITE);
         primaryAction.setBackground(surface(getContext(), active ? RED_BG : GREEN, 10, active));
 
@@ -680,7 +690,7 @@ final class OverlayPanelView extends LinearLayout {
         renderPickerDrawer();
         renderProgress();
         renderApprovals();
-        renderMacControlBox();
+        renderMacControlBox(owner);
         renderMessages();
     }
 
@@ -719,6 +729,7 @@ final class OverlayPanelView extends LinearLayout {
 
     private void togglePicker(PickerMode target) {
         pickerMode = (pickerMode == target) ? PickerMode.NONE : target;
+        if (pickerMode != PickerMode.NONE) actions.onBrowseTargets();
         renderPickerDrawer();
     }
 
@@ -828,9 +839,34 @@ final class OverlayPanelView extends LinearLayout {
         }
     }
 
+    private boolean canAnswerApprovals() {
+        return activeHost != null && handshake != null && handshake.supportsSessionTargetChecks;
+    }
+
+    private void bindApprovalAction(Button button, View.OnClickListener action) {
+        approvalControls.add(button);
+        button.setOnClickListener(v -> {
+            if (canAnswerApprovals() && approvalControls.contains(v)) action.onClick(v);
+        });
+    }
+
+    private void updateApprovalAccess() {
+        if (approvalReadOnlyReason == null) return;
+        boolean enabled = canAnswerApprovals();
+        approvalReadOnlyReason.setVisibility(enabled ? GONE : VISIBLE);
+        for (View control : approvalControls) {
+            if (control.isEnabled() == enabled) continue;
+            control.setEnabled(enabled);
+            control.setAlpha(enabled ? 1f : 0.5f);
+        }
+    }
+
     private void renderApprovals() {
-        // Preserve in-flight answers across unrelated streaming updates.
-        if (snapshot != null && renderedApprovalSession.equals(snapshot.id)
+        // Preserve in-flight answers across unrelated streaming and capability updates.
+        List<String> owner = snapshot == null ? null : java.util.Arrays.asList(
+                activeHost == null ? "" : activeHost.id, currentWorkspaceId, currentBackend,
+                currentRoleId, snapshot.accountId, snapshot.conversationId, snapshot.id);
+        if (owner != null && owner.equals(renderedApprovalOwner)
                 && renderedApprovals.size() == snapshot.pending.size()) {
             boolean unchanged = true;
             for (int i = 0; i < renderedApprovals.size(); i++) {
@@ -839,9 +875,14 @@ final class OverlayPanelView extends LinearLayout {
                     break;
                 }
             }
-            if (unchanged) return;
+            if (unchanged) {
+                updateApprovalAccess();
+                return;
+            }
         }
-        renderedApprovalSession = snapshot == null ? "" : snapshot.id;
+        renderedApprovalOwner = owner;
+        approvalControls.clear();
+        approvalReadOnlyReason = null;
         renderedApprovals.clear();
         approvalBox.removeAllViews();
         if (snapshot == null || snapshot.pending.isEmpty()) {
@@ -850,6 +891,8 @@ final class OverlayPanelView extends LinearLayout {
         }
         Context ctx = getContext();
         approvalBox.setVisibility(VISIBLE);
+        approvalReadOnlyReason = text(ctx, "无法校验任务目标，审批和补问只读。请在电脑上处理。", 12, AMBER_TEXT, true);
+        approvalBox.addView(approvalReadOnlyReason);
         int total = snapshot.pending.size();
         for (int i = 0; i < total; i++) {
             RelayClient.PendingApproval item = snapshot.pending.get(i);
@@ -876,6 +919,7 @@ final class OverlayPanelView extends LinearLayout {
                     String heading = q.header.isEmpty() ? q.prompt : (q.header + "：" + q.prompt);
                     card.addView(text(ctx, heading, 12, INK, true), topMargin(ctx, 6));
                     EditText et = new EditText(ctx);
+                    approvalControls.add(et);
                     et.setBackground(surface(ctx, WHITE, 8, true));
                     pad(et, 8, 6);
                     et.setTextSize(12);
@@ -887,7 +931,7 @@ final class OverlayPanelView extends LinearLayout {
                         LinearLayout optRow = new LinearLayout(ctx);
                         for (String opt : q.options) {
                             Button optBtn = compactChip(ctx, opt, WHITE, GREEN, true);
-                            optBtn.setOnClickListener(v -> et.setText(opt));
+                            bindApprovalAction(optBtn, v -> et.setText(opt));
                             LayoutParams olp = new LayoutParams(-2, -2);
                             if (optRow.getChildCount() > 0) olp.setMarginStart(dp(ctx, 4));
                             optRow.addView(optBtn, olp);
@@ -901,7 +945,7 @@ final class OverlayPanelView extends LinearLayout {
                 LinearLayout qBtns = new LinearLayout(ctx);
                 card.addView(qBtns, topMargin(ctx, 8));
                 Button submitAns = compactChip(ctx, "提交回答", GREEN, WHITE, false);
-                submitAns.setOnClickListener(v -> {
+                bindApprovalAction(submitAns, v -> {
                     Map<String, String> payload = new LinkedHashMap<>();
                     for (Map.Entry<String, EditText> entry : answerInputs.entrySet()) {
                         String val = entry.getValue().getText().toString().trim();
@@ -911,7 +955,7 @@ final class OverlayPanelView extends LinearLayout {
                 });
                 qBtns.addView(submitAns, new LayoutParams(0, -2, 1));
                 Button cancelQ = compactChip(ctx, "取消", WHITE, MUTED, true);
-                cancelQ.setOnClickListener(v -> actions.onRespondApproval(item.id, "cancel"));
+                bindApprovalAction(cancelQ, v -> actions.onRespondApproval(item.id, "cancel"));
                 LayoutParams clp = new LayoutParams(0, -2, 1);
                 clp.setMarginStart(dp(ctx, 6));
                 qBtns.addView(cancelQ, clp);
@@ -920,19 +964,19 @@ final class OverlayPanelView extends LinearLayout {
                 card.addView(btns, topMargin(ctx, 8));
                 if (item.decisions.isEmpty() || item.decisions.contains("accept")) {
                     Button allow = compactChip(ctx, "允许", GREEN, WHITE, false);
-                    allow.setOnClickListener(v -> actions.onRespondApproval(item.id, "accept"));
+                    bindApprovalAction(allow, v -> actions.onRespondApproval(item.id, "accept"));
                     btns.addView(allow, new LayoutParams(0, -2, 1));
                 }
                 if (item.decisions.isEmpty() || item.decisions.contains("decline")) {
                     Button decline = compactChip(ctx, "拒绝", WHITE, RED_TEXT, true);
-                    decline.setOnClickListener(v -> actions.onRespondApproval(item.id, "decline"));
+                    bindApprovalAction(decline, v -> actions.onRespondApproval(item.id, "decline"));
                     LayoutParams lp = new LayoutParams(0, -2, 1);
                     lp.setMarginStart(dp(ctx, 6));
                     btns.addView(decline, lp);
                 }
                 if (item.decisions.contains("cancel")) {
                     Button cancel = compactChip(ctx, "取消", WHITE, MUTED, true);
-                    cancel.setOnClickListener(v -> actions.onRespondApproval(item.id, "cancel"));
+                    bindApprovalAction(cancel, v -> actions.onRespondApproval(item.id, "cancel"));
                     LayoutParams lp = new LayoutParams(0, -2, 1);
                     lp.setMarginStart(dp(ctx, 6));
                     btns.addView(cancel, lp);
@@ -942,99 +986,24 @@ final class OverlayPanelView extends LinearLayout {
             if (i > 0) cardLp.topMargin = dp(ctx, 6);
             approvalBox.addView(card, cardLp);
         }
+        updateApprovalAccess();
     }
 
-    private void renderMacControlBox() {
+    private void renderMacControlBox(CompanionSession owner) {
         macControlBox.removeAllViews();
-        boolean showMac = (handshake != null && handshake.supportsMacControl)
-                || !macApprovals.isEmpty()
-                || (latestMacScreenshot != null && latestMacScreenshot.length > 0);
-        if (!showMac) {
+        if (handshake == null || (!handshake.supportsMacControl && !handshake.supportsScreenshots)) {
             macControlBox.setVisibility(GONE);
             return;
         }
-        Context ctx = getContext();
         macControlBox.setVisibility(VISIBLE);
+        Context ctx = getContext();
         LinearLayout container = new LinearLayout(ctx);
         container.setOrientation(VERTICAL);
         container.setBackground(surface(ctx, WHITE, 12, true));
         pad(container, 10, 8);
-
-        LinearLayout headerRow = new LinearLayout(ctx);
-        headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        headerRow.addView(text(ctx, "Mac 远程操控", 12, INK, true), new LayoutParams(0, -2, 1));
-        Button shotBtn = compactChip(ctx, "Mac 截屏", MINT, GREEN, false);
-        shotBtn.setOnClickListener(v -> actions.onCaptureMacScreenshot());
-        headerRow.addView(shotBtn, marginStart(ctx, 4));
-
-        Button stopBtn = compactChip(ctx, macControlPaused ? "恢复 Mac" : "紧急停止",
-                macControlPaused ? GREEN : RED_BG, macControlPaused ? WHITE : RED_TEXT, !macControlPaused);
-        stopBtn.setOnClickListener(v -> {
-            if (macControlPaused) actions.onResumeMacControl();
-            else actions.onEmergencyStopMac();
-        });
-        headerRow.addView(stopBtn, marginStart(ctx, 4));
-        container.addView(headerRow, new LayoutParams(-1, -2));
-
-        if (latestMacScreenshot != null && latestMacScreenshot.length > 0) {
-            Bitmap bmp = BitmapFactory.decodeByteArray(latestMacScreenshot, 0, latestMacScreenshot.length);
-            if (bmp != null) {
-                ImageView iv = new ImageView(ctx);
-                iv.setImageBitmap(bmp);
-                iv.setAdjustViewBounds(true);
-                iv.setMaxHeight(dp(ctx, 140));
-                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                container.addView(iv, topMargin(ctx, 6));
-                Button dismissShot = compactChip(ctx, "收起截图", PAPER, MUTED, true);
-                dismissShot.setOnClickListener(v -> actions.onDismissMacScreenshot());
-                container.addView(dismissShot, topMargin(ctx, 4));
-            }
-        }
-
-        for (RelayClient.MacApproval apr : macApprovals) {
-            LinearLayout card = new LinearLayout(ctx);
-            card.setOrientation(VERTICAL);
-            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-            bg.setColor(RED_BG);
-            bg.setCornerRadius(dp(ctx, 10));
-            bg.setStroke(dp(ctx, 1), RED_TEXT);
-            card.setBackground(bg);
-            pad(card, 8, 6);
-            card.addView(text(ctx, "⚠ " + apr.title, 12, RED_TEXT, true));
-            if (!apr.detail.isEmpty()) {
-                TextView d = text(ctx, apr.detail, 11, INK, false);
-                d.setTypeface(Typeface.MONOSPACE);
-                d.setMaxLines(3);
-                card.addView(d, topMargin(ctx, 3));
-            }
-            if (!apr.thumbnailBase64.isEmpty()) {
-                try {
-                    byte[] rawThumb = Base64.decode(apr.thumbnailBase64, Base64.DEFAULT);
-                    Bitmap thumbBmp = BitmapFactory.decodeByteArray(rawThumb, 0, rawThumb.length);
-                    if (thumbBmp != null) {
-                        ImageView tiv = new ImageView(ctx);
-                        tiv.setImageBitmap(thumbBmp);
-                        tiv.setAdjustViewBounds(true);
-                        tiv.setMaxHeight(dp(ctx, 110));
-                        tiv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                        card.addView(tiv, topMargin(ctx, 4));
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-            LinearLayout btns = new LinearLayout(ctx);
-            Button allow = compactChip(ctx, "允许执行", GREEN, WHITE, false);
-            allow.setOnClickListener(v -> actions.onRespondMacApproval(apr.id, "accept"));
-            btns.addView(allow, new LayoutParams(0, -2, 1));
-            Button deny = compactChip(ctx, "拒绝", WHITE, RED_TEXT, true);
-            deny.setOnClickListener(v -> actions.onRespondMacApproval(apr.id, "decline"));
-            LayoutParams dlp = new LayoutParams(0, -2, 1);
-            dlp.setMarginStart(dp(ctx, 6));
-            btns.addView(deny, dlp);
-            card.addView(btns, topMargin(ctx, 6));
-            container.addView(card, topMargin(ctx, 6));
-        }
-
+        // The full-screen view and this panel share approvals, preview invalidation
+        // and a single in-flight decision per paired computer.
+        CompanionMac.get().render(owner, container);
         macControlBox.addView(container, new LayoutParams(-1, -2));
     }
 

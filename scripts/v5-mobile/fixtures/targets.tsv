@@ -1,0 +1,8 @@
+case	login	host	role	backend	account	workspace	sameGrant	sameRoute
+A	user1	mac1	gpt	codex	acc1	ws1	true	true
+other-login	user2	mac1	gpt	codex	acc1	ws1	false	false
+other-pair	user1	mac2	gpt	codex	acc1	ws1	false	false
+same-title-other-root	user1	mac1	gpt	codex	acc1	ws2	false	false
+other-role	user1	mac1	claude	codex	acc1	ws1	true	false
+other-engine	user1	mac1	gpt	claude	acc1	ws1	true	false
+other-engine-account	user1	mac1	gpt	codex	acc2	ws1	true	false

@@ -9,6 +9,7 @@ import android.graphics.ImageDecoder;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.drawable.AnimatedImageDrawable;
+import android.graphics.drawable.Animatable2;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
@@ -30,7 +31,7 @@ import static com.keepwork.mobile.PhoneUi.dp;
 
 /**
  * Unified AI Chibi animation view combining:
- * - Layer 0 procedural micro-motion (PetMotionController) so the character is always alive.
+ * - Tap and drag feedback for all roles, automatic micro-motion for legacy poses.
  * - API 28+ native AnimatedImageDrawable streaming for compact Animated WebP (<300 KB RAM).
  * - Legacy 1536x1024 12x8 WebP sprite atlas Canvas playback fallback.
  * - Portrait offline fallback + subtle non-blocking loading indicator.
@@ -46,8 +47,11 @@ final class PetAnimView extends FrameLayout {
     private final SceneCache cache;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService loader = Executors.newSingleThreadExecutor();
+    // Local dialogue must not wait behind an outstanding gallery download.
+    private static final ExecutorService localDecoder = Executors.newSingleThreadExecutor();
     private final FrameLayout stage;
     private final ImageView portrait;
+    private final ImageView previous;
     private final ImageView animImage;
     private final LegacyAtlasView atlasView;
     private final ProgressBar loadingRing;
@@ -58,7 +62,7 @@ final class PetAnimView extends FrameLayout {
     private String activeAssetKey = "";
     private boolean playingScene = false;
     private boolean loopCurrent = true;
-    private boolean visible = true;
+    private boolean visible = true, requestedVisible = true, destroyed;
     private int generation = 0;
     private Future<?> pendingLoad;
     private AnimatedImageDrawable activeDrawable;
@@ -79,6 +83,11 @@ final class PetAnimView extends FrameLayout {
         portrait = new ImageView(context);
         portrait.setScaleType(ImageView.ScaleType.FIT_CENTER);
         stage.addView(portrait, new LayoutParams(-1, -1));
+
+        previous = new ImageView(context);
+        previous.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        previous.setVisibility(GONE);
+        stage.addView(previous, new LayoutParams(-1, -1));
 
         animImage = new ImageView(context);
         animImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -109,17 +118,39 @@ final class PetAnimView extends FrameLayout {
         roleId = role.id;
         portrait.setImageResource(role.portrait);
         if (changed) {
+            motion.setAutomaticMotion(!usesDragon());
             cancelPending();
             activeAssetKey = "";
             playingScene = false;
             clearActiveAnimation();
-            if (cache != null) cache.prefetchRole(roleId);
+            if (cache != null && !usesDragon()) cache.prefetchRole(roleId);
             loadCorePoseForState(state);
         }
     }
 
     String roleId() {
         return roleId;
+    }
+
+    boolean usesDragon() {
+        return Build.VERSION.SDK_INT >= 28 && "gpt".equals(roleId);
+    }
+
+    /** Only an existing gallery ID may be prefetched, never a prompt or arbitrary tool name. */
+    void prepareDragonWork(String slug, Runnable ready) {
+        if (cache == null || destroyed || !cache.manifest().bundledScene("gpt", slug)) return;
+        loader.execute(() -> {
+            try {
+                PetManifestStore.AssetDescriptor asset = cache.manifest().resolveScene("gpt", slug, "", slug);
+                if (asset == null) return;
+                File file = cache.peekCached(asset);
+                if (file == null && (!cache.manifest().isWifiOnlyPrefetch() || cache.isOnWifi()))
+                    file = cache.fetch(asset);
+                if (file != null) main.post(() -> {
+                    if (!destroyed && usesDragon()) ready.run();
+                });
+            } catch (IOException | RuntimeException ignored) { /* Local work clips continue. */ }
+        });
     }
 
     PetState state() {
@@ -196,6 +227,10 @@ final class PetAnimView extends FrameLayout {
     }
 
     private void loadCorePoseForState(PetState targetState) {
+        if (usesDragon()) {
+            if (cache != null) playDragon(DragonMotion.pose(targetState), targetState, true, null);
+            return;
+        }
         if (cache == null) {
             if (activeAssetKey.startsWith("scene:")) {
                 activeAssetKey = "";
@@ -226,6 +261,74 @@ final class PetAnimView extends FrameLayout {
                             activeAssetKey = "";
                             clearActiveAnimation();
                         }
+                    }
+                });
+            }
+        });
+    }
+
+    // The caller only supplies identifiers from the bundled catalog. No external URL,
+    // authentication, mutable cache entry or dialogue text enters the asset path.
+    void playDragon(String id, PetState pose, boolean loop, Runnable onEnd) {
+        playDragon(id, pose, loop, null, onEnd);
+    }
+
+    void playDragon(String id, PetState pose, boolean loop, Runnable onStart, Runnable onEnd) {
+        if (Build.VERSION.SDK_INT < 28 || destroyed || !"gpt".equals(roleId)
+                || id == null || !id.matches("[a-z0-9_]+")) return;
+        cancelPending();
+        int ticket = generation;
+        boolean interrupt = state == PetState.SPEAKING && pose != PetState.SPEAKING;
+        playingScene = false;
+        loopCurrent = loop;
+        if (state != pose || activeAssetKey.isEmpty()) motion.setState(pose);
+        state = pose;
+        if (interrupt && activeDrawable != null) activeDrawable.stop();
+        pendingLoad = localDecoder.submit(() -> {
+            try {
+                ImageDecoder.Source source = ImageDecoder.createSource(getContext().getAssets(), "dragon/" + id + ".webp");
+                Drawable decoded = ImageDecoder.decodeDrawable(source);
+                if (!(decoded instanceof AnimatedImageDrawable)) throw new IOException("Expected animated WebP");
+                AnimatedImageDrawable next = (AnimatedImageDrawable) decoded;
+                main.post(() -> {
+                    if (generation != ticket) return;
+                    boolean dissolve = !interrupt && visible && activeDrawable != null
+                            && ValueAnimator.areAnimatorsEnabled() && !activeAssetKey.equals("dragon:" + id);
+                    AnimatedImageDrawable old = activeDrawable;
+                    clearActiveAnimation();
+                    activeAssetKey = "dragon:" + id;
+                    activeDrawable = next;
+                    next.setRepeatCount(loop ? AnimatedImageDrawable.REPEAT_INFINITE : 0);
+                    if (!loop && onEnd != null) next.registerAnimationCallback(new Animatable2.AnimationCallback() {
+                        @Override public void onAnimationEnd(Drawable drawable) {
+                            if (generation == ticket && visible && activeDrawable == drawable) onEnd.run();
+                        }
+                    });
+                    portrait.setVisibility(INVISIBLE);
+                    animImage.setImageDrawable(next);
+                    animImage.setVisibility(VISIBLE);
+                    if (dissolve) {
+                        previous.setImageDrawable(old);
+                        previous.setVisibility(VISIBLE);
+                        previous.setAlpha(1f);
+                        animImage.setAlpha(0f);
+                        previous.animate().alpha(0f).setDuration(110L).withEndAction(this::clearPrevious).start();
+                        animImage.animate().alpha(1f).setDuration(110L).start();
+                    }
+                    if (visible && ValueAnimator.areAnimatorsEnabled()) {
+                        next.start();
+                        if (onStart != null) onStart.run();
+                    }
+                });
+            } catch (IOException | RuntimeException badAsset) {
+                main.post(() -> {
+                    if (ticket != generation) return;
+                    if (!"idle_breath".equals(id)) {
+                        // The fallback must not trigger the missing clip's sound.
+                        playDragon("idle_breath", PetState.IDLE, loop, onEnd);
+                    } else {
+                        activeAssetKey = "";
+                        clearActiveAnimation();
                     }
                 });
             }
@@ -319,7 +422,19 @@ final class PetAnimView extends FrameLayout {
     }
 
     void setAnimVisible(boolean value) {
+        requestedVisible = value;
+        updateVisibility();
+    }
+
+    private void updateVisibility() {
+        boolean value = requestedVisible && isShown() && getWindowVisibility() == VISIBLE;
+        if (destroyed || visible == value) return;
         visible = value;
+        if (!value) {
+            clearPrevious();
+            animImage.animate().cancel();
+            animImage.setAlpha(1f);
+        }
         motion.setActive(value);
         atlasView.setActive(value);
         if (Build.VERSION.SDK_INT >= 28 && activeDrawable != null) {
@@ -334,8 +449,19 @@ final class PetAnimView extends FrameLayout {
         loadingRing.setVisibility(GONE);
     }
 
+    private void clearPrevious() {
+        previous.animate().cancel();
+        previous.setImageDrawable(null);
+        previous.setVisibility(GONE);
+    }
+
     private void clearActiveAnimation() {
+        clearPrevious();
+        animImage.animate().cancel();
+        animImage.setAlpha(1f);
         if (Build.VERSION.SDK_INT >= 28 && activeDrawable != null) {
+            // Android 15 may already have queued an end callback. Clearing its list while
+            // queued crashes the framework. The ticket and drawable identity reject stale ends.
             activeDrawable.stop();
             activeDrawable = null;
         }
@@ -347,6 +473,7 @@ final class PetAnimView extends FrameLayout {
     }
 
     void destroy() {
+        destroyed = true;
         cancelPending();
         loader.shutdownNow();
         motion.destroy();
@@ -356,7 +483,12 @@ final class PetAnimView extends FrameLayout {
     @Override
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
-        setAnimVisible(visibility == VISIBLE);
+        if (motion != null) updateVisibility();
+    }
+
+    @Override protected void onVisibilityChanged(View changed, int visibility) {
+        super.onVisibilityChanged(changed, visibility);
+        if (motion != null) updateVisibility();
     }
 
     static boolean isAnimatedWebp(File file) {

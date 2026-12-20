@@ -1,0 +1,80 @@
+package com.keepwork.mobile;
+// Test the actual Activity callback and resume gate. Only a notice or closing is allowed on grant.
+class Host {
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] result) {}
+}
+final class PermissionProbe extends Host {
+    static final class PackageManager { static final int PERMISSION_GRANTED=0; }
+    static final class Settings { static final String ACTION_APPLICATION_DETAILS_SETTINGS="app"; }
+    static final class Uri { static String parse(String value) { return value; } }
+    static final class Intent { Intent(String action, String uri) {} }
+    static final class CompanionSurface { enum Page { CHAT_INPUT } }
+    static final class PetOverlayService { static boolean isRunning() { return true; } }
+    static final class android {
+        static class os { static class SystemClock { static long elapsedRealtime() { return 100; } } }
+        static class app {
+            static class AlertDialog {
+                static class Builder {
+                    final PermissionProbe owner;
+                    Builder(PermissionProbe owner) { this.owner = owner; }
+                    Builder setTitle(String value) { return this; }
+                    Builder setMessage(String value) { return this; }
+                    Builder setPositiveButton(String value,Click click) { owner.keyboard = click; return this; }
+                    Builder setNegativeButton(String value,Click click) { owner.settings = click; return this; }
+                    void show() {}
+                }
+            }
+        }
+    }
+    interface Click { void run(Object dialog,int which); }
+    Click keyboard, settings;
+    final PermissionProbe sessions=this, surface=this, target=this;
+    String pendingTarget="A", key="A";
+    final V5VoiceAdmission admission = new V5VoiceAdmission();
+    long pendingTapAt = 99, admissionId=admission.begin(99, "A", 100);
+    boolean requested, permissionPending=true, startRequested, returnToOverlay, closed, editor, system;
+    int attempts;
+    boolean isDestroyed() { return false; }
+    boolean isFinishing() { return closed; }
+    boolean hasWindowFocus() { return true; }
+    void askVoice(long at) { attempts++; }
+    void notice(String msg) {}
+    void show(CompanionSurface.Page page) { editor=true; }
+    String getPackageName() { return "invalid.fixture"; }
+    void startActivity(Intent intent) { system=true; }
+    void finish() { closed=true; }
+    // LIVE_METHODS
+    public static void main(String[] args) {
+        for (boolean overlay : new boolean[]{true,false}) {
+            PermissionProbe p = new PermissionProbe();
+            p.returnToOverlay = overlay;
+            p.onRequestPermissionsResult(112,new String[]{"mic"},new int[]{0});
+            p.continueVoiceRequest();
+            p.onRequestPermissionsResult(112,new String[]{"mic"},new int[]{0});
+            p.continueVoiceRequest();
+            if (p.permissionPending || p.attempts!=0 || p.requested || p.startRequested)
+                throw new AssertionError("first grant started voice");
+        }
+        PermissionProbe p = new PermissionProbe();
+        p.onRequestPermissionsResult(112,new String[]{"mic"},new int[]{-1});
+        p.continueVoiceRequest();
+        if (p.attempts!=0 || p.keyboard==null || p.settings==null) throw new AssertionError("denial");
+        p.keyboard.run(null,0);
+        p.settings.run(null,0);
+        if (!p.editor || !p.system) throw new AssertionError("fallback");
+        p = new PermissionProbe();
+        if (p.admission.begin(100, "A", 100)!=0) throw new AssertionError("pending tap");
+        p.permissionPending=false;
+        p.requested=true;
+        p.continueVoiceRequest();
+        p.continueVoiceRequest();
+        if (p.attempts!=1) throw new AssertionError("pre-authorized foreground handoff");
+        if (p.admission.consume(p.admissionId,"A",101)) throw new AssertionError("replayed");
+        long id = p.admission.begin(101,"A",101);
+        if (p.admission.consume(id,"B",102) || p.admission.consume(id,"A",103))
+            throw new AssertionError("target changed");
+        id = p.admission.begin(110,"A",110);
+        if (p.admission.consume(id,"A",12110)) throw new AssertionError("expired");
+        System.out.println("PASS Android callback + resume gate (stubbed host and permission UI)");
+    }
+}

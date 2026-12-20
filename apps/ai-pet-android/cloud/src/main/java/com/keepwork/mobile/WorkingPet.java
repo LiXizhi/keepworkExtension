@@ -54,6 +54,10 @@ final class WorkingPet extends LinearLayout {
     private String retry = null;
     private long lastTask;
     private boolean foreground = true;
+    private int tapIndex;
+    private static final String[] DRAGON_TAPS = {
+            "click_wave", "click_happy", "click_shy", "click_tickle", "high_five", "finger_heart"
+    };
 
     private final Runnable returnToIdleTask;
 
@@ -118,6 +122,12 @@ final class WorkingPet extends LinearLayout {
             } else {
                 // Playful tap feedback when idle.
                 main.removeCallbacks(returnToIdleTask);
+                if (anim.usesDragon()) {
+                    String id = DRAGON_TAPS[tapIndex];
+                    tapIndex = (tapIndex + 1) % DRAGON_TAPS.length;
+                    anim.playDragon(id, PetState.HAPPY, false, () -> main.post(returnToIdleTask));
+                    return;
+                }
                 anim.setState(PetState.HAPPY);
                 main.postDelayed(returnToIdleTask, 2800L);
             }

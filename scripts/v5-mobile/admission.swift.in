@@ -1,0 +1,63 @@
+// Test doubles only. The runner inserts the current coordinator's login and permission checks.
+import Foundation
+
+@MainActor enum KeepworkAuthBridge {
+    static var currentToken = ""
+    static var resolved = ""
+    static func activeRealtimeProvider() -> KeepworkAuthBridge.Type { Self.self }
+    static func resolveAccessToken() async -> String { resolved }
+}
+@MainActor final class AVAudioApplication {
+    enum State { case undetermined, granted, denied }
+    static let shared = AVAudioApplication()
+    var recordPermission: State = .undetermined
+    var requests = 0
+    var allow = true
+    static func requestRecordPermission() async -> Bool {
+        shared.requests += 1
+        shared.recordPermission = shared.allow ? .granted : .denied
+        return shared.allow
+    }
+}
+@main @MainActor final class AdmissionProbe {
+    var switching = false, requestingMic = false, sendingText = false, connecting = false, loginRequested = false
+    var voiceStart = UUID(), switchID = UUID(), pastPermission = 0
+    var realtime: AdmissionProbe { self }
+    var identityChanged = false
+    func refreshLogin(_ value: String) -> Bool { identityChanged }
+    func showToast(_ message: String, isError: Bool = false) {}
+    // LIVE_LOGIN
+    // LIVE_START_PREFIX
+        pastPermission += 1
+    }
+    static func main() async {
+        let p = AdmissionProbe()
+        let mic = AVAudioApplication.shared
+        await p.startVoice()
+        precondition(p.loginRequested && mic.requests == 0 && p.pastPermission == 0)
+        KeepworkAuthBridge.currentToken = "fixture1"
+        KeepworkAuthBridge.resolved = "fixture2"
+        await p.startVoice()
+        precondition(mic.requests == 0 && p.pastPermission == 0)
+        KeepworkAuthBridge.resolved = "fixture1"
+        p.identityChanged = true
+        await p.startVoice()
+        precondition(mic.requests == 0 && p.pastPermission == 0)
+        p.identityChanged = false
+        p.requestingMic = true
+        await p.startVoice()
+        precondition(mic.requests == 0 && p.pastPermission == 0)
+        p.requestingMic = false
+        mic.allow = false
+        await p.startVoice()
+        await p.startVoice()
+        precondition(mic.requests == 1 && p.pastPermission == 0)
+        mic.allow = true
+        mic.recordPermission = .undetermined
+        await p.startVoice()
+        precondition(mic.requests == 2 && p.pastPermission == 0)
+        await p.startVoice()
+        precondition(mic.requests == 2 && p.pastPermission == 1)
+        print("PASS iOS startVoice prefix + requireLogin (stubbed auth/AV, downstream not run)")
+    }
+}

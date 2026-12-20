@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { loadBrandConfig } = require('../../../scripts/lib/brand-config.cjs');
+const { sanitizeSegment } = require('./vaultBridge.cjs');
 
 const BRAND = loadBrandConfig();
 const PROTOCOL_VERSION = 1;
@@ -125,6 +126,20 @@ function normalizeRoleRoutes(customRoutes) {
     return merged;
 }
 
+// Only the relay owner can opt a role into reading a specific local vault.
+// Ignore unknown keys instead of ever forwarding raw config to a paired phone.
+function normalizeVoiceVaults(value) {
+    const bindings = {};
+    for (const roleId of Object.keys(DEFAULT_ROLE_ROUTES)) {
+        const entry = value?.[roleId];
+        if (typeof entry?.userId !== 'string' || typeof entry.characterId !== 'string') continue;
+        const userId = sanitizeSegment(entry.userId);
+        const characterId = sanitizeSegment(entry.characterId);
+        if (userId && characterId) bindings[roleId] = { userId, characterId };
+    }
+    return bindings;
+}
+
 function initConfig(options = {}) {
     const configPath = path.resolve(options.configPath || defaultConfigPath());
     let existing = {};
@@ -199,6 +214,7 @@ function initConfig(options = {}) {
         agentOwnerKey,
         workspaces,
         roleRoutes,
+        voiceVaults: normalizeVoiceVaults(options.voiceVaults ?? existing.voiceVaults),
     };
 
     atomicWriteJson(configPath, config, 0o600);
@@ -261,6 +277,7 @@ function loadConfig(configPath) {
         agentOwnerKey,
         workspaces: normalizeWorkspaces(raw.workspaces || []),
         roleRoutes: normalizeRoleRoutes(raw.roleRoutes),
+        voiceVaults: normalizeVoiceVaults(raw.voiceVaults),
     };
 }
 

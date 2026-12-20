@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.log
+*.sqlite3*
+*.key
+*.crt
+*.pem
+*.env
+*.lock
+*.stop
+speaker.id
+*.mp3
+*.wav

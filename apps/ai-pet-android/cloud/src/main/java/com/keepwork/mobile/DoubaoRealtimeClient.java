@@ -10,6 +10,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Socket;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -17,9 +19,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Locale;
-import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLSocket;
-import javax.net.ssl.SSLSocketFactory;
+import java.util.function.Consumer;
+import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
+import java.util.function.BooleanSupplier;
 
 /**
  * Zero-dependency realtime voice ticket issuer + RFC 6455 WSS transport for Android `:cloud`.
@@ -27,12 +30,24 @@ import javax.net.ssl.SSLSocketFactory;
  * (`BuildConfig.REALTIME_*`) with zero hardcoded legacy domains.
  */
 final class DoubaoRealtimeClient {
+    static final String PAIR_VOICE = "请到「右上角头像 → 伙伴声音 → 配对个人语音」完成配对";
+    static final String VOICE_LIMIT = "个人语音使用已达上限，请稍后重试";
+    static final String VOICE_OFFLINE = "个人语音连接失败，请确认中继已启动且手机与电脑在同一网络";
     interface RealtimeAuthProvider {
         String providerId();
         String resolveToken(Context context);
-        Ticket requestStartTicket(String token, String taskId, String roomId,
-                                  String voice, String instructions) throws IOException;
-        void requestStopTicket(String token, String taskId, String roomId);
+        default Ticket requestStartTicket(Context app, String token, String taskId, String roomId,
+                                          String voice, String instructions) throws IOException {
+            return requestStartTicket(app, token, taskId, roomId, voice, instructions, () -> true, stage -> {});
+        }
+        default Ticket requestStartTicket(Context app, String token, String taskId, String roomId,
+                                          String voice, String instructions, BooleanSupplier allowed,
+                                          Consumer<String> stage) throws IOException {
+            return postStartTicket(app, token, taskId, roomId, voice, instructions, allowed, stage);
+        }
+        default void requestStopTicket(Context app, String token, String taskId, String roomId) {
+            postStopTicket(app, token, taskId, roomId);
+        }
     }
 
     static final class Ticket {
@@ -58,9 +73,29 @@ final class DoubaoRealtimeClient {
 
     private final Object writeLock = new Object();
     private final SecureRandom rng = new SecureRandom();
-    private volatile SSLSocket socket;
+    private VoiceTransport transport;
+    private boolean connecting;
+    private final BiConsumer<String, Long> timedStage;
+    private final LongSupplier clock;
+    private BooleanSupplier sameNetwork;
+    private boolean tookSpare;
+    private volatile boolean personalAudio;
     private volatile OutputStream out;
     private volatile boolean closed;
+
+    DoubaoRealtimeClient() {
+        this((label, time) -> {}, () -> System.nanoTime() / 1000000L);
+    }
+
+    DoubaoRealtimeClient(BiConsumer<String, Long> observer, LongSupplier now) {
+        timedStage = observer;
+        clock = now;
+    }
+
+    void mark(String label) { timedStage.accept(label, clock.getAsLong()); }
+
+    // The output stream is published only after the upgrade is verified.
+    boolean isOpen() { return !closed && out != null; }
 
     static RealtimeAuthProvider activeAuthProvider() {
         String provider = BuildConfig.REALTIME_PROVIDER == null
@@ -83,16 +118,6 @@ final class DoubaoRealtimeClient {
             return readKeepworkToken(context);
         }
 
-        @Override
-        public Ticket requestStartTicket(String token, String taskId, String roomId,
-                                         String voice, String instructions) throws IOException {
-            return postStartTicket(token, taskId, roomId, voice, instructions);
-        }
-
-        @Override
-        public void requestStopTicket(String token, String taskId, String roomId) {
-            postStopTicket(token, taskId, roomId);
-        }
     }
 
     static final class BaifanJwtAuthProvider implements RealtimeAuthProvider {
@@ -113,16 +138,6 @@ final class DoubaoRealtimeClient {
             return "";
         }
 
-        @Override
-        public Ticket requestStartTicket(String token, String taskId, String roomId,
-                                         String voice, String instructions) throws IOException {
-            return postStartTicket(token, taskId, roomId, voice, instructions);
-        }
-
-        @Override
-        public void requestStopTicket(String token, String taskId, String roomId) {
-            postStopTicket(token, taskId, roomId);
-        }
     }
 
     static String readKeepworkToken(Context context) {
@@ -157,15 +172,16 @@ final class DoubaoRealtimeClient {
 
     static Ticket requestStartTicket(String token, String taskId, String roomId,
                                      String voice, String instructions) throws IOException {
-        return activeAuthProvider().requestStartTicket(token, taskId, roomId, voice, instructions);
+        return activeAuthProvider().requestStartTicket(null, token, taskId, roomId, voice, instructions);
     }
 
     static void requestStopTicket(String token, String taskId, String roomId) {
-        activeAuthProvider().requestStopTicket(token, taskId, roomId);
+        activeAuthProvider().requestStopTicket(null, token, taskId, roomId);
     }
 
-    private static Ticket postStartTicket(String token, String taskId, String roomId,
-                                          String voice, String instructions) throws IOException {
+    private static Ticket postStartTicket(Context app, String token, String taskId, String roomId,
+                                          String voice, String instructions, BooleanSupplier allowed,
+                                          Consumer<String> stage) throws IOException {
         if (token == null || token.trim().isEmpty()) {
             throw new IOException("尚未检测到账号登录态，请先在「聊天」页登录后再开启实时语音。");
         }
@@ -174,16 +190,9 @@ final class DoubaoRealtimeClient {
         String startPath = BuildConfig.REALTIME_START_PATH;
         if (!startPath.startsWith("/")) startPath = "/" + startPath;
         URL url = new URL(base + startPath);
-        HttpsURLConnection con = (HttpsURLConnection) url.openConnection();
-        con.setInstanceFollowRedirects(false);
-        con.setRequestMethod("POST");
-        con.setConnectTimeout(15000);
-        con.setReadTimeout(20000);
-        con.setDoOutput(true);
-        con.setRequestProperty("Authorization", "Bearer " + token.trim());
-        con.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-        con.setRequestProperty("Cache-Control", "no-store");
+        HttpURLConnection con = VoiceTicketHttp.open(app, url, stage);
         try {
+            con.setRequestProperty("Authorization", "Bearer " + token.trim());
             JSONObject cfg = new JSONObject();
             if (voice != null && !voice.isEmpty()) cfg.put("voice", voice);
             if (instructions != null && !instructions.isEmpty()) cfg.put("instructions", instructions);
@@ -194,11 +203,7 @@ final class DoubaoRealtimeClient {
                     .put("roomId", roomId)
                     .put("config", cfg);
             byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-            con.setFixedLengthStreamingMode(payload.length);
-            try (OutputStream os = con.getOutputStream()) {
-                os.write(payload);
-            }
-            int code = con.getResponseCode();
+            int code = VoiceTicketHttp.submit(con, payload, allowed, stage);
             InputStream is = (code >= 200 && code < 300) ? con.getInputStream() : con.getErrorStream();
             String raw = is == null ? "" : readAllBounded(is, 256 * 1024);
             JSONObject json = raw.isEmpty() ? new JSONObject() : new JSONObject(raw);
@@ -233,27 +238,24 @@ final class DoubaoRealtimeClient {
         }
     }
 
-    private static void postStopTicket(String token, String taskId, String roomId) {
+    private static void postStopTicket(Context app, String token, String taskId, String roomId) {
         if (token == null || token.trim().isEmpty()) return;
-        HttpsURLConnection con = null;
+        HttpURLConnection con = null;
         try {
             String base = BuildConfig.REALTIME_TICKET_BASE_URL;
             while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
             String stopPath = BuildConfig.REALTIME_STOP_PATH;
             if (!stopPath.startsWith("/")) stopPath = "/" + stopPath;
-            con = (HttpsURLConnection) new URL(base + stopPath).openConnection();
-            con.setRequestMethod("POST");
-            con.setConnectTimeout(8000);
+            con = VoiceTicketHttp.open(app, new URL(base + stopPath));
             con.setReadTimeout(10000);
-            con.setDoOutput(true);
             con.setRequestProperty("Authorization", "Bearer " + token.trim());
-            con.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             byte[] payload = new JSONObject()
                     .put("roomId", roomId)
                     .put("taskId", taskId)
                     .put("mode", "s2s3")
                     .toString()
                     .getBytes(StandardCharsets.UTF_8);
+            con.setFixedLengthStreamingMode(payload.length);
             try (OutputStream os = con.getOutputStream()) {
                 os.write(payload);
             }
@@ -277,13 +279,75 @@ final class DoubaoRealtimeClient {
     }
 
     void connect(String wsUrl, Listener listener) {
-        closed = false;
-        Thread t = new Thread(() -> runLoop(wsUrl, listener), "kw-doubao-ws");
+        start(wsUrl, null, listener);
+    }
+
+    // Only a dedicated, pinned route can carry a device bearer. Never add it to a ticket URL.
+    void connectPersonal(PersonalVoice.Route route, Listener listener) {
+        start(route.url, route, listener);
+    }
+
+    private synchronized void start(String wsUrl, PersonalVoice.Route route, Listener listener) {
+        if (closed || connecting) return;
+        connecting = true;
+        personalAudio = route != null;
+        Thread t = new Thread(() -> runLoop(wsUrl, route, listener), "kw-doubao-ws");
         t.setDaemon(true);
         t.start();
     }
 
-    private void runLoop(String wsUrl, Listener listener) {
+    // Start only the unauthenticated DNS/TCP/TLS work alongside ticket issuance.
+    // The returned ticket still determines the origin and the single HTTP upgrade.
+    void preconnect(VoiceTransport warm, BooleanSupplier networkCheck) {
+        preconnect(warm, networkCheck, null);
+    }
+
+    synchronized void preconnect(VoiceTransport warm, BooleanSupplier networkCheck, VoiceTransport.Network bound) {
+        if (closed || connecting || transport != null) {
+            if (warm != null) warm.close();
+            return;
+        }
+        if (warm != null) {
+            sameNetwork = networkCheck;
+            tookSpare = true;
+            transport = warm;
+            return;
+        }
+        try {
+            transport = new VoiceTransport(URI.create(BuildConfig.REALTIME_WS_URL),
+                    (k,t) -> {}, bound != null ? bound : new VoiceTransport.Network(), clock);
+            if (bound != null) sameNetwork = networkCheck;
+            transport.preconnect();
+        } catch (IOException | IllegalArgumentException ignored) {
+            // The issuer may supply a valid WSS URL even if the default is absent.
+        }
+    }
+
+    private synchronized VoiceTransport transportFor(URI uri, PersonalVoice.Route route) throws IOException {
+        if (closed) throw new IOException("已取消连接");
+        if (route != null) {
+            // Even an identical host/port in the warm pool has a different trust policy.
+            if (transport != null) transport.close();
+            sameNetwork = null;
+            tookSpare = false;
+            transport = new VoiceTransport(uri, (k,t) -> {}, route.network, clock);
+            return transport;
+        }
+        if (transport == null || !transport.reusable(uri)
+                || (sameNetwork != null && !sameNetwork.getAsBoolean())) {
+            if (transport != null) {
+                if (transport.rejected(uri)) throw new IOException("语音连接验证失败");
+                transport.close();
+                mark("ws-replace");
+            }
+            sameNetwork = null;
+            tookSpare = false;
+            transport = new VoiceTransport(uri, (k,t) -> {}, new VoiceTransport.Network(), clock);
+        }
+        return transport;
+    }
+
+    private void runLoop(String wsUrl, PersonalVoice.Route route, Listener listener) {
         try {
             URI uri = URI.create(wsUrl);
             if (!"wss".equalsIgnoreCase(uri.getScheme())) {
@@ -293,17 +357,46 @@ final class DoubaoRealtimeClient {
             String host = uri.getHost();
             int port = uri.getPort() > 0 ? uri.getPort() : 443;
             String path = uri.getRawPath();
+            if (route != null && (route.network == null || route.token == null
+                    || !route.token.matches("[A-Za-z0-9_-]{43}") || !PersonalVoice.validHost(host) || port != 19761
+                    || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
+                    || !("/rt".equals(path) || "/tts".equals(path)))) {
+                listener.onError(PAIR_VOICE);
+                return;
+            }
             if (path == null || path.isEmpty()) path = "/";
             if (uri.getRawQuery() != null && !uri.getRawQuery().isEmpty()) {
                 path = path + "?" + uri.getRawQuery();
             }
 
-            SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
-            SSLSocket sock = (SSLSocket) factory.createSocket(host, port);
+            VoiceTransport selected = transportFor(uri, route);
+            // A connection made alongside ticket issuance can also sit idle.
+            // Only probe sockets already established before this handoff.
+            boolean wasIdle = selected.handshakeComplete();
+            Socket sock;
+            try { sock = selected.connect(); }
+            catch (IOException failure) {
+                // A bound lookup or dial can fail while waiting on a network
+                // that is no longer active. Never retry a rejected handshake.
+                if (closed || selected.rejected(uri) || sameNetwork == null || sameNetwork.getAsBoolean())
+                    throw failure;
+                sock = null;
+            }
+            // Servers can silently drop an idle TLS socket. Check only before
+            // the first byte of the upgrade, never replay GET or a ticket.
+            if (!closed && (sock == null || (wasIdle && staleBeforeUpgrade(sock))
+                    || (sameNetwork != null && !sameNetwork.getAsBoolean()) || !selected.reusable(uri))) {
+                selected.close();
+                selected = transportFor(uri, route);
+                sock = selected.connect();
+            }
+            if (closed) return;
+            // Report only the route used for the upgrade. A replaced socket
+            // must not turn a legitimate slow trial into duplicate stages.
+            selected.reportTimes(timedStage);
+            if (tookSpare) mark("ws-warm-hit");
             sock.setSoTimeout(30000);
-            sock.startHandshake();
-            this.socket = sock;
-            this.out = sock.getOutputStream();
+            OutputStream stream = sock.getOutputStream();
 
             byte[] nonce = new byte[16];
             rng.nextBytes(nonce);
@@ -312,17 +405,24 @@ final class DoubaoRealtimeClient {
                     + "Host: " + host + (port == 443 ? "" : ":" + port) + "\r\n"
                     + "Upgrade: websocket\r\n"
                     + "Connection: Upgrade\r\n"
+                    + (route == null ? "" : "Authorization: Bearer " + route.token + "\r\n")
                     + "Sec-WebSocket-Key: " + wsKey + "\r\n"
                     + "Sec-WebSocket-Version: 13\r\n\r\n";
-            synchronized (writeLock) {
-                out.write(req.getBytes(StandardCharsets.US_ASCII));
-                out.flush();
-            }
+            if (closed) return;
+            mark("ws-upgrade-start");
+            stream.write(req.getBytes(StandardCharsets.US_ASCII));
+            stream.flush();
+            mark("ws-upgrade-written");
 
             BufferedInputStream in = new BufferedInputStream(sock.getInputStream(), 16384);
             String statusLine = readAsciiLine(in);
-            if (statusLine == null || !statusLine.contains(" 101 ")) {
-                listener.onError("实时语音 WebSocket 握手失败：" + statusLine);
+            if (statusLine != null) mark("ws-upgrade-status");
+            if (statusLine == null || !(route == null ? statusLine.contains(" 101 ")
+                    : statusLine.startsWith("HTTP/1.1 101 "))) {
+                if (route == null) listener.onError("实时语音 WebSocket 握手失败：" + statusLine);
+                else if (statusLine != null && statusLine.startsWith("HTTP/1.1 401 ")) listener.onError(PAIR_VOICE);
+                else if (statusLine != null && statusLine.startsWith("HTTP/1.1 429 ")) listener.onError(VOICE_LIMIT);
+                else listener.onError(VOICE_OFFLINE);
                 close();
                 return;
             }
@@ -342,6 +442,11 @@ final class DoubaoRealtimeClient {
             }
 
             sock.setSoTimeout(0);
+            synchronized (this) {
+                if (closed) return;
+                out = stream;
+            }
+            mark("ws-upgrade-done");
             listener.onOpen();
 
             ByteArrayOutputStream frag = new ByteArrayOutputStream();
@@ -376,9 +481,9 @@ final class DoubaoRealtimeClient {
                     String reason = payload.length > 2
                             ? new String(payload, 2, payload.length - 2, StandardCharsets.UTF_8) : "";
                     listener.onClosed(closeCode, reason);
-                    break;
+                    return;
                 } else if (opcode == 0x9) { // Ping -> Pong
-                    sendFrame(0xA, payload);
+                    if (!sendFrame(0xA, payload)) throw new IOException("实时语音心跳写入失败");
                 } else if (opcode == 0xA) { // Pong
                     continue;
                 } else {
@@ -386,6 +491,7 @@ final class DoubaoRealtimeClient {
                         fragOpcode = opcode;
                         frag.reset();
                     }
+                    if (frag.size() + len > 8 * 1024 * 1024) throw new IOException("消息大小超限");
                     frag.write(payload);
                     if (fin) {
                         byte[] complete = frag.toByteArray();
@@ -401,26 +507,55 @@ final class DoubaoRealtimeClient {
             }
         } catch (Exception e) {
             if (!closed) {
-                listener.onError(e.getMessage() == null ? "实时语音连接异常" : e.getMessage());
+                if (route != null) listener.onError(VOICE_OFFLINE);
+                else listener.onError(e.getMessage() == null ? "实时语音连接异常" : e.getMessage());
             }
         } finally {
             close();
         }
     }
 
-    void sendText(String text) {
-        if (closed || text == null) return;
-        sendFrame(0x1, text.getBytes(StandardCharsets.UTF_8));
+    private static boolean staleBeforeUpgrade(Socket socket) {
+        try {
+            socket.setSoTimeout(3);
+            socket.getInputStream().read(); // EOF or unexpected application data
+            return true;
+        } catch (java.net.SocketTimeoutException healthy) {
+            return false;
+        } catch (IOException gone) {
+            return true;
+        }
     }
 
-    void sendBinary(byte[] pcm) {
-        if (closed || pcm == null || pcm.length == 0) return;
-        sendFrame(0x2, pcm);
+    boolean sendText(String text) {
+        return text != null && sendFrame(0x1, text.getBytes(StandardCharsets.UTF_8));
     }
 
-    private void sendFrame(int opcode, byte[] payload) {
+    boolean sendText(String text, BooleanSupplier allowed) {
+        return text != null && sendFrame(0x1, text.getBytes(StandardCharsets.UTF_8), allowed);
+    }
+
+    boolean sendAudio(byte[] pcm, BooleanSupplier allowed) {
+        if (pcm == null || pcm.length == 0) return false;
+        if (personalAudio) {
+            // Seeduplex expects a text event. Keep the same final mute/epoch check at the write lock.
+            return sendText("{\"type\":\"input_audio_buffer.append\",\"audio\":\""
+                    + Base64.encodeToString(pcm, Base64.NO_WRAP) + "\"}", allowed);
+        }
+        return sendBinary(pcm, allowed);
+    }
+
+    boolean sendBinary(byte[] pcm, BooleanSupplier allowed) {
+        return !personalAudio && pcm != null && pcm.length > 0 && sendFrame(0x2, pcm, allowed);
+    }
+
+    private boolean sendFrame(int opcode, byte[] payload) {
+        return sendFrame(opcode, payload, () -> true);
+    }
+
+    private boolean sendFrame(int opcode, byte[] payload, BooleanSupplier allowed) {
         OutputStream os = this.out;
-        if (closed || os == null) return;
+        if (closed || os == null) return false;
         try {
             byte[] mask = new byte[4];
             rng.nextBytes(mask);
@@ -444,23 +579,30 @@ final class DoubaoRealtimeClient {
             for (int i = 0; i < len; i++) masked[i] = (byte) (payload[i] ^ mask[i & 3]);
             frame.write(masked);
             synchronized (writeLock) {
-                if (!closed && this.out != null) {
-                    this.out.write(frame.toByteArray());
-                    this.out.flush();
+                // A pause or mute can invalidate a frame while it waits for a
+                // control write. The socket itself can survive that transition.
+                if (closed || this.out != os || !allowed.getAsBoolean()) return false;
+                try {
+                    os.write(frame.toByteArray());
+                    os.flush();
+                    return true;
+                } catch (IOException failed) {
+                    // Invalidate the stream before a queued audio writer can
+                    // follow a partial control frame. The caller disconnects.
+                    this.out = null;
+                    return false;
                 }
             }
         } catch (IOException ignored) {
+            return false;
         }
     }
 
-    void close() {
+    synchronized void close() {
         closed = true;
-        SSLSocket s = socket;
-        socket = null;
         out = null;
-        if (s != null) {
-            try { s.close(); } catch (Exception ignored) {}
-        }
+        if (transport != null) transport.close();
+        transport = null;
     }
 
     private static String computeAccept(String key) throws Exception {

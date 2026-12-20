@@ -81,6 +81,7 @@ function startStubMcp({ requireToken = '' } = {}) {
             const created = {
                 id,
                 conversationId: body.conversationId,
+                accountId: body.accountId || 'default',
                 backend: body.backend,
                 roots: body.roots,
                 rootNames: body.rootNames,
@@ -107,6 +108,14 @@ function startStubMcp({ requireToken = '' } = {}) {
                 return json(200, { ...sess, cursor: 9, progressSync: { state: 'recovering', reason: 'EVENT_BACKLOG', recoverable: true } });
             }
             if (req.method === 'POST' && action === 'turns') {
+                if (state.dropReceipt) {
+                    if (state.dropReceipt === 'partial') {
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.write('{"submission":');
+                        setImmediate(() => res.destroy());
+                    } else res.destroy();
+                    return;
+                }
                 if (state.failTurnUncertain) {
                     return json(400, { error: 'Native delivery uncertain', acceptanceUnknown: true });
                 }
@@ -327,6 +336,7 @@ test('end-to-end relay auth, allowlist, session, turn, approval, and NDJSON stre
         });
         assert.equal(created.status, 200);
         assert.equal(created.json.roleId, 'gpt');
+        assert.equal(created.json.accountId, 'default');
         assert.equal(created.json.workspaceId, 'keepwork');
         const sessionId = created.json.id;
         const upstreamCreate = stub.state.requests.find((r) => r.method === 'POST' && r.path === '/agents/sessions');
@@ -419,6 +429,16 @@ test('end-to-end relay auth, allowlist, session, turn, approval, and NDJSON stre
         });
         assert.equal(uncertain.status, 400);
         assert.equal(uncertain.json.acceptanceUnknown, true);
+        for (const drop of ['before_headers', 'partial']) {
+            stub.state.dropReceipt = drop;
+            const requestId = 'lost-' + drop;
+            const lost = await httpJson(relayUrl, 'POST', `/v1/sessions/${sessionId}/turns`, {
+                token, body: { requestId, text: 'check receipt only' },
+            });
+            assert.ok(lost.status >= 500);
+            assert.equal(lost.json.acceptanceUnknown, true);
+            assert.equal(stub.state.requests.filter(r => r.body.requestId === requestId).length, 1);
+        }
     } finally {
         await relay.close();
         await stub.close();

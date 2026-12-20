@@ -1,6 +1,6 @@
 [package]
 name = "keepwork-mcp-mobile"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 regex = "1"
 serde_json = "1"
+sha2 = "0.10"
 keepwork-mcp-protocol = { path = "../keepwork-mcp-protocol" }
 
 [target.'cfg(unix)'.dependencies]

@@ -16,15 +16,13 @@ final class ChatWorkspaceBridge {
     private static final Uri ORIGIN = Uri.parse(BuildConfig.CHAT_ORIGIN);
     private final WebView view;
     private final WorkingPet pet;
-    private final Runnable interaction;
     private final File root;
     private final String script, surface, surfaceFilter;
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private WebMessagePort port;
     private int generation;
 
-    ChatWorkspaceBridge(Context context, WebView view, WorkingPet pet, Runnable interaction) {
-        this.interaction=interaction;
+    ChatWorkspaceBridge(Context context, WebView view, WorkingPet pet) {
         this.pet=pet;this.view=view; root=new File(context.getFilesDir(),"workspace");
         script=asset(context,"mobileMcpBridge.js");
         surface=asset(context,"mobileChatSurface.js");
@@ -79,9 +77,8 @@ final class ChatWorkspaceBridge {
             +"const notify=()=>{const box=document.getElementById('chatInput');const text=(box?.value||box?.innerText||'').trim().slice(0,2048);if(text)port.postMessage(JSON.stringify({petTask:text}));};"
             +"const click=e=>{if(e.isTrusted&&e.target.closest?.('#chatSendBtn'))notify()};"
             +"const key=e=>{if(e.isTrusted&&e.target.closest?.('#chatInput')&&e.key==='Enter'&&!e.isComposing&&!e.shiftKey&&!e.altKey)notify()};"
-            +"const input=e=>{if(e.isTrusted)port.postMessage(JSON.stringify({userInput:true}))};"
-            +"window.__kwPetDetach?.();document.addEventListener('input',input,true);document.addEventListener('click',click,true);document.addEventListener('keydown',key,true);"
-            +"window.__kwPetDetach=()=>{document.removeEventListener('input',input,true);document.removeEventListener('click',click,true);document.removeEventListener('keydown',key,true)};"
+            +"window.__kwPetDetach?.();document.addEventListener('click',click,true);document.addEventListener('keydown',key,true);"
+            +"window.__kwPetDetach=()=>{document.removeEventListener('click',click,true);document.removeEventListener('keydown',key,true)};"
             +script+"\n};addEventListener('message',receive);return true;})()";
         view.evaluateJavascript(bootstrap, ready->{
             if(epoch!=generation||!trusted(view.getUrl()))return;
@@ -95,7 +92,6 @@ final class ChatWorkspaceBridge {
                     String payload=msg.getData();if(payload==null||payload.length()>7*1024*1024)return;
                     final int seq;final String request;
                     try{JSONObject data=new JSONObject(payload);
-                        if(data.optBoolean("userInput")){interaction.run();return;}
                         if(data.has("petTask")){String task=data.optString("petTask");if(pet!=null&&task.length()<=2048)pet.task(task);return;}
                         seq=data.getInt("seq");request=data.getString("request");}catch(Exception e){return;}
                     worker.execute(()->{

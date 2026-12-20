@@ -95,10 +95,14 @@ final class RelayClient {
         final long updatedAt;
         final String source;
         final String workSummary;
+        final String accountId;
+        final boolean unavailable;
 
         SessionSummary(String id, String nativeThreadId, String conversationId, String roleId,
                        String backend, String workspaceId, String workspaceName, String title,
-                       String status, long updatedAt, String source, String workSummary) {
+                       String status, long updatedAt, String source, String workSummary, String accountId, boolean unavailable) {
+            this.accountId = accountId;
+            this.unavailable = unavailable;
             this.id = id;
             this.nativeThreadId = nativeThreadId;
             this.conversationId = conversationId;
@@ -126,7 +130,13 @@ final class RelayClient {
         final String authState;
         final String error;
 
-        BackendInfo(String id, String name, boolean available, boolean protocolSupported, String authState, String error) {
+        final List<String> policies = new ArrayList<>();
+
+        BackendInfo(String id, String name, boolean available, boolean protocolSupported, String authState, String error, JSONArray modes) {
+            if (modes != null) for (int i = 0; i < modes.length(); i++) {
+                String mode = modes.optString(i);
+                if (!mode.isEmpty()) policies.add(mode);
+            }
             this.id = id;
             this.name = name;
             this.available = available;
@@ -155,8 +165,26 @@ final class RelayClient {
         final boolean supportsApprovalPolicies;
         final boolean supportsCharacterVault;
         final boolean supportsProgressSync;
+        final boolean supportsSessionTargetChecks;
         final String tailscaleUrl;
         final String cloudTunnelUrl;
+
+        final JSONObject voiceVaults;
+        final String deviceId;
+
+        Handshake(int protocolVersion, String relayVersion, String hostName, boolean daemonOnline,
+                  String daemonEngine, String daemonVersion, String daemonError,
+                  List<WorkspaceItem> workspaces, Map<String, BackendInfo> backends,
+                  Map<String, String> roleDefaultBackends, boolean supportsPetAssets,
+                  boolean supportsMacControl, boolean supportsScreenshots, boolean supportsCloudTunnel,
+                  boolean supportsAgentAccounts, boolean supportsApprovalPolicies, boolean supportsCharacterVault,
+                  boolean supportsProgressSync, String tailscaleUrl, String cloudTunnelUrl, String deviceId,
+                  JSONObject voiceVaults) {
+            this(protocolVersion, relayVersion, hostName, daemonOnline, daemonEngine, daemonVersion, daemonError,
+                    workspaces, backends, roleDefaultBackends, supportsPetAssets, supportsMacControl,
+                    supportsScreenshots, supportsCloudTunnel, supportsAgentAccounts, supportsApprovalPolicies,
+                    supportsCharacterVault, supportsProgressSync, tailscaleUrl, cloudTunnelUrl, deviceId, voiceVaults, false);
+        }
 
         Handshake(int protocolVersion, String relayVersion, String hostName, boolean daemonOnline,
                   String daemonEngine, String daemonVersion, String daemonError,
@@ -164,7 +192,11 @@ final class RelayClient {
                   Map<String, String> roleDefaultBackends, boolean supportsPetAssets,
                   boolean supportsMacControl, boolean supportsScreenshots, boolean supportsCloudTunnel,
                   boolean supportsAgentAccounts, boolean supportsApprovalPolicies, boolean supportsCharacterVault, boolean supportsProgressSync,
-                  String tailscaleUrl, String cloudTunnelUrl) {
+                  String tailscaleUrl, String cloudTunnelUrl, String deviceId, JSONObject voiceVaults,
+                  boolean supportsSessionTargetChecks) {
+            this.supportsSessionTargetChecks = supportsSessionTargetChecks;
+            this.deviceId = deviceId;
+            this.voiceVaults = voiceVaults;
             this.protocolVersion = protocolVersion;
             this.relayVersion = relayVersion;
             this.hostName = hostName;
@@ -271,10 +303,11 @@ final class RelayClient {
         final String text;
         final String status;
         final String preview;
-        final boolean truncated;
+        final boolean truncated, complete;
 
         ChatMessage(String id, String role, String type, String title, String text,
-                    String status, String preview, boolean truncated) {
+                    String status, String preview, boolean truncated, boolean complete) {
+            this.complete = complete;
             this.id = id;
             this.role = role;
             this.type = type;
@@ -304,12 +337,20 @@ final class RelayClient {
         final List<ChatMessage> messages;
         final String syncState;
         final String lastRequestId;
+        final String accountId, title, policy, receiptState;
+        final boolean unavailable;
 
         SessionSnapshot(String id, String conversationId, String roleId, String backend,
                         String workspaceId, String workspaceName, String status, long cursor,
                         long updatedAt, String error, String workAction, String workPose,
                         String workSummary, String syncState, String lastRequestId,
-                        List<PendingApproval> pending, List<ChatMessage> messages) {
+                        List<PendingApproval> pending, List<ChatMessage> messages, JSONObject source) {
+            this.accountId = source.optString("accountId", "default");
+            this.unavailable = source.optBoolean("busy") || source.optBoolean("archived") || source.optBoolean("externalBusy");
+            this.title = source.optString("title", "");
+            this.policy = source.isNull("approvalMode") ? "" : source.optString("approvalMode");
+            JSONObject last = source.optJSONObject("lastSubmission");
+            this.receiptState = last == null ? "" : last.optString("state");
             this.id = id;
             this.conversationId = conversationId;
             this.roleId = roleId;
@@ -566,7 +607,7 @@ final class RelayClient {
         }
         return new PairPollResult(
                 status,
-                parsed.optInt("remainingSeconds", 0),
+                parsed.has("remainingSeconds") ? Math.max(0, parsed.optInt("remainingSeconds", 0)) : -1,
                 parsed.optString("error", ""),
                 null);
     }
@@ -685,6 +726,10 @@ final class RelayClient {
                 || (e instanceof NoRouteToHostException);
     }
 
+    // JSONObject.optBoolean also accepts the string "true". A scope guarantee
+    // must be an explicit boolean from this handshake.
+    static boolean advertised(Object flag) { return Boolean.TRUE.equals(flag); }
+
     static Handshake handshake(RelayStore.HostProfile host) throws IOException {
         JSONObject json = requestJson(host, "GET", "/v1/handshake?probe=executable", null, 15000, true);
         List<WorkspaceItem> workspaces = new ArrayList<>();
@@ -715,7 +760,7 @@ final class RelayClient {
                             b.optBoolean("available", false),
                             b.optBoolean("protocolSupported", true),
                             b.optString("authState", "unknown"),
-                            b.optString("error", "")));
+                            b.optString("error", ""), b.optJSONArray("approvalModes")));
                 }
             }
         }
@@ -760,7 +805,9 @@ final class RelayClient {
                 supportsCharacterVault,
                 caps != null && caps.optBoolean("progressSync", false),
                 json.optString("tailscaleUrl", ""),
-                json.optString("cloudTunnelUrl", ""));
+                json.optString("cloudTunnelUrl", ""), json.optString("deviceId", ""),
+                caps != null && advertised(caps.opt("scopedCharacterVault")) ? json.optJSONObject("voiceVaults") : null,
+                caps != null && advertised(caps.opt("sessionTargetChecks")));
     }
 
     static SessionSnapshot createSession(RelayStore.HostProfile host, String conversationId,
@@ -792,6 +839,12 @@ final class RelayClient {
         }
     }
 
+    static boolean syncReadFallback(int status, String code) {
+        return status == 405 || status == 501
+                || (status == 404 && ("NOT_FOUND".equals(code) || "UNSUPPORTED_FEATURE".equals(code)))
+                || (status == 400 && "UNSUPPORTED_FEATURE".equals(code));
+    }
+
     static SessionSnapshot syncSession(RelayStore.HostProfile host, String sessionId, boolean supported) throws IOException {
         if (!supported) return getSession(host, sessionId);
         String encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name());
@@ -799,8 +852,7 @@ final class RelayClient {
             return parseSession(requestJson(host, "POST", "/v1/sessions/" + encoded + "/sync", new JSONObject(), 45000));
         } catch (RelayException e) {
             // The paired relay can have been downgraded since the last handshake.
-            if (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501
-                    || "UNSUPPORTED_FEATURE".equals(e.code)) return getSession(host, sessionId);
+            if (syncReadFallback(e.statusCode, e.code)) return getSession(host, sessionId);
             throw e;
         }
     }
@@ -832,16 +884,18 @@ final class RelayClient {
                         s.optString("status", "idle"),
                         s.optLong("updatedAt", 0L),
                         s.optString("source", "mcp"),
-                        s.optString("workSummary", "")));
+                        s.optString("workSummary", ""), s.optString("accountId", "default"),
+                        s.optBoolean("busy") || s.optBoolean("archived") || s.optBoolean("externalBusy")));
             }
         }
         return Collections.unmodifiableList(out);
     }
 
     static SessionSnapshot attachSession(RelayStore.HostProfile host, String sessionId,
-                                         String nativeThreadId, String backend, String roleId) throws IOException {
+                                         String nativeThreadId, String backend, String roleId, String workspace, String account) throws IOException {
         try {
             JSONObject body = new JSONObject();
+            body.put("accountId", account).put("workspaceId", workspace);
             if (sessionId != null && !sessionId.isEmpty()) body.put("sessionId", sessionId);
             if (nativeThreadId != null && !nativeThreadId.isEmpty()) body.put("nativeThreadId", nativeThreadId);
             if (backend != null && !backend.isEmpty()) body.put("backend", backend);
@@ -853,64 +907,132 @@ final class RelayClient {
         }
     }
 
-    static SessionSnapshot sendTurn(RelayStore.HostProfile host, String sessionId,
-                                    String requestId, String text) throws IOException {
-        return sendTurn(host, sessionId, requestId, text, null);
+    static Map<String, String> accounts(RelayStore.HostProfile host) throws IOException {
+        JSONArray rows = requestJson(host, "GET", "/v1/agents/codex/accounts", null, 10000).optJSONArray("accounts");
+        Map<String, String> out = new LinkedHashMap<>();
+        out.put("default", "默认账号");
+        if (rows != null) for (int i = 0; i < rows.length(); i++) {
+            JSONObject item = rows.optJSONObject(i);
+            if (item != null && !item.optString("id").isEmpty())
+                out.put(item.optString("id"), item.optString("name", item.optString("id")));
+        }
+        return out;
     }
 
     static SessionSnapshot sendTurn(RelayStore.HostProfile host, String sessionId,
-                                    String requestId, String text, String inputMode) throws IOException {
-        return sendTurn(host, sessionId, requestId, text, inputMode, null, null);
-    }
-
-    static SessionSnapshot sendTurn(RelayStore.HostProfile host, String sessionId,
-                                    String requestId, String text, String inputMode,
-                                    String accountId, String approvalMode) throws IOException {
+                 String requestId, String text, String inputMode, String accountId, String approvalMode,
+                 String workspaceId, String backend, String roleId) throws IOException {
         try {
-            String encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name());
-            JSONObject body = new JSONObject()
-                    .put("requestId", requestId)
-                    .put("text", text);
-            if ("voice".equals(inputMode) || "text".equals(inputMode)) {
-                body.put("inputMode", inputMode);
-            }
-            if (accountId != null && !accountId.isEmpty() && !"default".equals(accountId)) {
-                body.put("accountId", accountId);
-            }
-            if (approvalMode != null && !approvalMode.isEmpty() && !"default".equals(approvalMode)) {
-                body.put("approvalMode", approvalMode);
-            }
-            JSONObject json = requestJson(host, "POST", "/v1/sessions/" + encoded + "/turns", body, 35000);
-            JSONObject sess = json.optJSONObject("session");
-            return parseSession(sess != null ? sess : json);
+            JSONObject body = new JSONObject().put("requestId", requestId).put("text", text)
+                    .put("inputMode", inputMode).put("accountId", accountId).put("roleId", roleId)
+                    .put("workspaceId", workspaceId).put("backend", backend);
+            if (!approvalMode.isEmpty()) body.put("approvalMode", approvalMode);
+            JSONObject response = requestJson(host, "POST", "/v1/sessions/" +
+                    URLEncoder.encode(sessionId, "UTF-8") + "/turns", body, 35000);
+            JSONObject receipt = response.optJSONObject("submission");
+            JSONObject session = response.optJSONObject("session");
+            if (session == null) session = response;
+            if (receipt == null) receipt = session.optJSONObject("lastSubmission");
+            if (receipt == null || response.optBoolean("acceptanceUnknown") || receipt.optBoolean("acceptanceUnknown"))
+                throw unconfirmed();
+            verifyReceipt(sessionId, requestId, session.optString("id"),
+                    receipt.optString("requestId"), receipt.optString("id"), receipt.optString("state"));
+            return parseSession(session);
         } catch (JSONException e) {
-            throw new IOException("无法构建任务请求", e);
+            throw new IOException("无法解析任务回执", e);
         }
     }
 
-    static String fetchVaultContext(RelayStore.HostProfile host) {
-        if (host == null) return "";
+    static void verifyReceipt(String sessionId, String requestId, String actualSession,
+                              String actualRequest, String legacyId, String state) throws RelayException {
+        if (sessionId.isEmpty() || requestId.isEmpty() || !sessionId.equals(actualSession)
+                || !requestId.equals(actualRequest.isEmpty() ? legacyId : actualRequest)
+                || (!legacyId.isEmpty() && !requestId.equals(legacyId))
+                || !confirmedSubmission(state))
+            throw unconfirmed();
+    }
+
+    static boolean confirmedSubmission(String state) {
+        return java.util.Arrays.asList("accepted", "submitted", "running", "completed", "started", "queued").contains(state);
+    }
+
+    // Use only the pair's advertised role binding. Never issue an unscoped legacy Vault request.
+    private static JSONObject vaultContext(RelayStore.HostProfile host, JSONObject identity, String role,
+                                           String workspace, String session, String account) throws IOException, JSONException {
+        String user = identity.getString("userId"), character = identity.getString("characterId");
+        if (role.isEmpty() || user.isEmpty() || character.isEmpty()) return null;
+        android.net.Uri.Builder uri = new android.net.Uri.Builder().path("/v1/vault/context")
+                .appendQueryParameter("roleId", role).appendQueryParameter("userId", user)
+                .appendQueryParameter("characterId", character);
+        if (!session.isEmpty()) uri.appendQueryParameter("workspaceId", workspace)
+                .appendQueryParameter("sessionId", session).appendQueryParameter("accountId", account);
+        JSONObject reply = requestJson(host, "GET", uri.toString(), null, 5000);
+        return reply.optBoolean("found") && user.equals(reply.getString("userId"))
+                && character.equals(reply.getString("characterId")) ? reply : null;
+    }
+
+    static String persona(RelayStore.HostProfile host, JSONObject identity, String role) {
         try {
-            JSONObject json = requestJson(host, "GET", "/v1/vault/context", null, 5000);
-            if (json.optBoolean("found", false)) {
-                return json.optString("instructionsSummary", "");
-            }
-        } catch (Exception ignored) {
-        }
+            JSONObject reply = vaultContext(host, identity, role, "", "", "");
+            if (reply != null) return reply.optString("instructionsSummary");
+        } catch (Exception ignored) { /* Optional enrichment, never hold up a call. */ }
         return "";
     }
 
-    static void postVaultReceipt(RelayStore.HostProfile host, String title, String summary, String poseHint) {
-        if (host == null || summary == null || summary.trim().isEmpty()) return;
+    // Relay verifies this exact triple against MCP before returning unresolved cards.
+    // Keep them separate from persona instructions and discard untrusted metadata.
+    static String handoffs(RelayStore.HostProfile host, JSONObject identity, String role,
+                           String workspace, String session, String account) {
         try {
-            JSONObject body = new JSONObject()
-                    .put("sourceApp", "android-realtime-voice")
-                    .put("title", title == null || title.isEmpty() ? "Android 实时语音动态" : title)
-                    .put("summary", summary.trim())
-                    .put("poseHint", poseHint == null || poseHint.isEmpty() ? "happy" : poseHint);
+            if (workspace.isEmpty() || session.isEmpty() || account.isEmpty()) return "";
+            JSONObject reply = vaultContext(host, identity, role, workspace, session, account);
+            JSONArray cards = reply == null ? null : reply.optJSONArray("activeHandoffs");
+            if (cards == null) return "";
+            StringBuilder summary = new StringBuilder();
+            for (int i = 0; i < Math.min(4, cards.length()); i++) {
+                JSONObject card = cards.optJSONObject(i);
+                if (card == null || !card.isNull("resolvedAt")) continue;
+                String goal = handoffText(card.opt("goal"), 140);
+                if (goal.isEmpty()) continue;
+                String label = (summary.length() == 0 ? "" : "\n") + "目标：" + goal;
+                if (summary.length() + label.length() > 600) break;
+                summary.append(label);
+                JSONArray steps = card.optJSONArray("nextSteps");
+                if (steps == null) continue;
+                for (int j = 0; j < Math.min(2, steps.length()); j++) {
+                    String step = handoffText(steps.opt(j), 80);
+                    String line = "\n下一步：" + step;
+                    if (!step.isEmpty() && summary.length() + line.length() <= 600) summary.append(line);
+                }
+            }
+            return summary.toString();
+        } catch (Exception ignored) { return ""; }
+    }
+
+    static String handoffText(Object raw, int limit) {
+        if (!(raw instanceof String)) return "";
+        String text = ((String)raw).trim();
+        if (text.length() > limit || !ConversationTimeline.safe(text) || text.contains("[REDACTED]")
+                || text.contains("```")) return "";
+        return text.replaceAll("[\\p{Cntrl}\\p{Cf}\\s]+", " ");
+    }
+
+    static boolean saveVoiceMemory(RelayStore.HostProfile host, JSONObject identity, String role, String summary) {
+        try {
+            JSONObject body = new JSONObject().put("roleId", role)
+                    .put("userId", identity.getString("userId")).put("characterId", identity.getString("characterId"))
+                    .put("sourceApp", "android-realtime-voice").put("title", "手动保存的语音摘要").put("summary", summary);
+            return requestJson(host, "POST", "/v1/vault/receipts", body, 6000).optBoolean("ok");
+        } catch (Exception ignored) { return false; }
+    }
+
+    static void recordAccepted(RelayStore.HostProfile host, JSONObject identity, String role) {
+        try {
+            JSONObject body = new JSONObject().put("roleId", role)
+                    .put("userId", identity.getString("userId")).put("characterId", identity.getString("characterId"))
+                    .put("sourceApp", "android-realtime-voice").put("summary", "电脑已接收语音任务");
             requestJson(host, "POST", "/v1/vault/receipts", body, 6000);
-        } catch (Exception ignored) {
-        }
+        } catch (Exception ignored) { /* A receipt failure must never retry the task. */ }
     }
 
     static SessionSnapshot interrupt(RelayStore.HostProfile host, String sessionId) throws IOException {
@@ -952,6 +1074,35 @@ final class RelayClient {
 
     static JSONObject fetchMacStatus(RelayStore.HostProfile host) throws IOException {
         return requestJson(host, "GET", "/v1/mac/status", null, 10000);
+    }
+
+    static boolean screenshotRevoked(Object ok, Object alwaysAllow, Object pending) {
+        // Rust returns an explicit acknowledgement. Node returns the setting
+        // and pending state without an ok field. Never default a missing grant to false.
+        if (!Boolean.FALSE.equals(alwaysAllow)) return false;
+        if (pending != null && !Boolean.FALSE.equals(pending)) return false;
+        return Boolean.TRUE.equals(ok) || (ok == null && Boolean.FALSE.equals(pending));
+    }
+
+    static boolean screenshotPermissionUnsupported(IOException failure) {
+        if (!(failure instanceof RelayException)) return false;
+        RelayException error = (RelayException)failure;
+        return error.statusCode == 404 || error.statusCode == 405 || error.statusCode == 501
+                || (error.statusCode == 400 && "UNSUPPORTED_FEATURE".equals(error.code));
+    }
+
+    static void revokeScreenshotPermission(RelayStore.HostProfile host) throws IOException {
+        try {
+            JSONObject body = new JSONObject().put("alwaysAllowScreenshots", false);
+            JSONObject reply = requestJson(host, "POST", "/v1/mac/screenshot-permission", body, 10000);
+            if (Boolean.FALSE.equals(reply.opt("supported")))
+                throw new RelayException("电脑端不支持此设置", 501, "UNSUPPORTED_FEATURE", false);
+            if (reply.has("supported") && !Boolean.TRUE.equals(reply.opt("supported"))) throw unconfirmed();
+            if (reply.has("error") || !screenshotRevoked(reply.opt("ok"),
+                    reply.opt("alwaysAllowScreenshots"), reply.opt("pending"))) throw unconfirmed();
+        } catch (JSONException e) {
+            throw new IOException("无法构建截图设置请求", e);
+        }
     }
 
     static JSONObject captureMacScreenshot(RelayStore.HostProfile host) throws IOException {
@@ -1028,6 +1179,13 @@ final class RelayClient {
                     HttpsURLConnection con = null;
                     try {
                         String encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name());
+                        if (ROUTE_TUNNEL.equals(target.kind)) {
+                            SessionSnapshot poll = getSession(host, sessionId);
+                            if (!handle.isClosed()) listener.onSnapshot(poll);
+                            reachedAny = true;
+                            backoffMs = poll.isActive() ? 2500L : 10000L;
+                            break;
+                        }
                         con = openHttpsTarget(target, host.token, "GET", "/v1/sessions/" + encoded + "/events", 10000, 45000);
                         con.setRequestProperty("Accept", "application/x-ndjson");
                         handle.setConnection(con);
@@ -1042,7 +1200,7 @@ final class RelayClient {
                             break;
                         } else {
                             reachedAny = true;
-                            if (host.id != null) PREFERRED_ROUTE.put(host.id, target.kind);
+                            if (host.id != null) { PREFERRED_ROUTE.put(host.id, target.kind); }
                             backoffMs = 2000L;
                             try (BufferedReader reader = new BufferedReader(
                                     new InputStreamReader(con.getInputStream(), StandardCharsets.UTF_8))) {
@@ -1108,11 +1266,12 @@ final class RelayClient {
         for (int i = 0; i < targets.size(); i++) {
             RouteTarget target = targets.get(i);
             try {
+                if (ROUTE_TUNNEL.equals(target.kind)) continue;
                 HttpsURLConnection con = openHttpsTarget(target, host.token, "GET", path, connectTimeoutMs, readTimeoutMs);
                 if (i + 1 < targets.size()) {
                     con.connect();
                 }
-                if (host.id != null) PREFERRED_ROUTE.put(host.id, target.kind);
+                if (host.id != null) { PREFERRED_ROUTE.put(host.id, target.kind); }
                 return con;
             } catch (IOException e) {
                 lastErr = e;
@@ -1124,6 +1283,12 @@ final class RelayClient {
 
     private static HttpsURLConnection openHttpsTarget(RouteTarget target, String token, String method, String path,
                                                       int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        if (ROUTE_TUNNEL.equals(target.kind)) throw new IOException("云端通道仅支持加密请求");
+        return openConnection(target, token, method, path, connectTimeoutMs, readTimeoutMs);
+    }
+
+    private static HttpsURLConnection openConnection(RouteTarget target, String token, String method, String path,
+                                                     int connectTimeoutMs, int readTimeoutMs) throws IOException {
         URL url = new URL(target.baseUrl + path);
         if (!"https".equalsIgnoreCase(url.getProtocol())) {
             throw new RelayException("仅支持 https:// 中继地址", 0, "INVALID_URL", false);
@@ -1233,6 +1398,47 @@ final class RelayClient {
         return out;
     }
 
+    private static RelayException unconfirmed() {
+        return new RelayException("操作结果待确认，请同步原目标", 0, "ACCEPTANCE_UNKNOWN", true);
+    }
+
+    // A gateway timeout can race a successful submission. A POST that reached the
+    // transport must never be reissued over another route, including approvals.
+    static boolean sentMutation(String method, boolean startedWrite) {
+        return startedWrite && !"GET".equalsIgnoreCase(method);
+    }
+
+    private static IOException beforeWriteFailure(String method, IOException failure) {
+        return "GET".equalsIgnoreCase(method) ? failure :
+                new RelayException("未连接到电脑，操作未发送", 0, "NOT_SENT", false);
+    }
+
+    static RelayException responseFailure(String method, int status, String message, String code, boolean unknown) {
+        if (!"GET".equalsIgnoreCase(method)) {
+            boolean rejected = status >= 400 && status < 500 && status != 408 && code.matches("[A-Z][A-Z0-9_]+")
+                    && !"TUNNEL_LOCAL_ERROR".equals(code) && !"SUBMISSION_UNKNOWN".equals(code)
+                    && !"ACCEPTANCE_UNKNOWN".equals(code);
+            boolean unsupported = status == 501 && "UNSUPPORTED_FEATURE".equals(code);
+            unknown |= !rejected && !unsupported;
+        }
+        return new RelayException(message, status, code, unknown);
+    }
+
+    private static JSONObject relayResponse(String method, int status, String text) throws RelayException {
+        JSONObject parsed = null;
+        try {
+            if (!text.isEmpty()) parsed = new JSONObject(text);
+        } catch (JSONException ignored) { }
+        if (status >= 200 && status < 300) {
+            if (!"GET".equalsIgnoreCase(method) && (parsed == null || parsed.length() == 0
+                    || parsed.optBoolean("acceptanceUnknown"))) throw unconfirmed();
+            return parsed != null ? parsed : new JSONObject();
+        }
+        String message = "请求失败 HTTP " + status;
+        throw responseFailure(method, status, parsed == null ? message : parsed.optString("error", message),
+                parsed == null ? "" : parsed.optString("code", ""), parsed != null && parsed.optBoolean("acceptanceUnknown"));
+    }
+
     private static JSONObject executeCloudTunnelJson(RouteTarget target, RelayStore.HostProfile host,
                                                      String method, String path, JSONObject body,
                                                      int readTimeoutMs) throws IOException {
@@ -1240,11 +1446,12 @@ final class RelayClient {
         if (keyJson == null || keyJson.isEmpty()) {
             throw new RelayException("云端加密隧道密钥派生失败", 0, "TUNNEL_KEY_ERROR", false);
         }
+        boolean startedWrite = false;
         try {
             JSONObject keys = new JSONObject(keyJson);
             String authKeyHex = keys.optString("authKeyHex", "");
             byte[] e2eeKey = hexToBytes(keys.optString("e2eeKeyHex", ""));
-            if (authKeyHex.isEmpty() || e2eeKey == null || e2eeKey.length != 32) {
+            if (!authKeyHex.matches("[0-9a-fA-F]{64}") || e2eeKey == null || e2eeKey.length != 32) {
                 throw new RelayException("云端隧道密钥格式无效", 0, "TUNNEL_KEY_INVALID", false);
             }
             JSONObject headers = new JSONObject()
@@ -1278,13 +1485,15 @@ final class RelayClient {
                     .put("tag", Base64.encodeToString(tagBytes, Base64.NO_WRAP));
 
             String devEnc = URLEncoder.encode(host.deviceId, StandardCharsets.UTF_8.name());
-            HttpsURLConnection con = openHttpsTarget(target, authKeyHex, "POST", "/v1/tunnel/rpc/" + devEnc, 8000, readTimeoutMs);
+            // Only this encrypted RPC uses the tunnel route. Never put host.token in the outer headers.
+            HttpsURLConnection con = openConnection(target, authKeyHex, "POST", "/v1/tunnel/rpc/" + devEnc, 8000, readTimeoutMs);
             try {
                 byte[] envBytes = env.toString().getBytes(StandardCharsets.UTF_8);
                 con.setDoOutput(true);
                 con.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                 con.setFixedLengthStreamingMode(envBytes.length);
                 try (OutputStream out = con.getOutputStream()) {
+                    startedWrite = true;
                     out.write(envBytes);
                 }
                 int code = con.getResponseCode();
@@ -1293,12 +1502,15 @@ final class RelayClient {
                 JSONObject respEnv = text.isEmpty() ? null : new JSONObject(text);
                 if (code < 200 || code >= 300) {
                     String errMsg = respEnv != null && respEnv.has("error") ? respEnv.optString("error") : ("云端隧道 HTTP " + code);
-                    throw new RelayException(errMsg, code, respEnv != null ? respEnv.optString("code", "TUNNEL_ERROR") : "TUNNEL_ERROR", false);
+                    throw responseFailure(method, code, errMsg, respEnv == null ? "" : respEnv.optString("code"), false);
                 }
-                if (respEnv == null) throw new RelayException("云端隧道返回空响应", 502, "TUNNEL_EMPTY", false);
+                if (respEnv == null || respEnv.optInt("v") != 1)
+                    throw responseFailure(method, 502, "云端隧道响应无效", "TUNNEL_INVALID", false);
                 byte[] rNonce = Base64.decode(respEnv.optString("nonce", ""), Base64.DEFAULT);
                 byte[] rCipher = Base64.decode(respEnv.optString("ciphertext", ""), Base64.DEFAULT);
                 byte[] rTag = Base64.decode(respEnv.optString("tag", ""), Base64.DEFAULT);
+                if (rNonce.length != 12 || rTag.length != 16 || rCipher.length == 0)
+                    throw responseFailure(method, 502, "云端隧道响应无效", "TUNNEL_INVALID", false);
                 byte[] combined = new byte[rCipher.length + rTag.length];
                 System.arraycopy(rCipher, 0, combined, 0, rCipher.length);
                 System.arraycopy(rTag, 0, combined, rCipher.length, rTag.length);
@@ -1308,24 +1520,18 @@ final class RelayClient {
                 int innerStatus = innerResp.optInt("status", 502);
                 String bodyB64 = innerResp.optString("bodyBase64", "");
                 String bodyStr = bodyB64.isEmpty() ? "" : new String(Base64.decode(bodyB64, Base64.DEFAULT), StandardCharsets.UTF_8);
-                JSONObject parsed = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
-                if (innerStatus >= 200 && innerStatus < 300) {
-                    return parsed;
-                }
-                throw new RelayException(
-                        parsed.optString("error", "请求失败 HTTP " + innerStatus),
-                        innerStatus,
-                        parsed.optString("code", ""),
-                        parsed.optBoolean("acceptanceUnknown", false));
+                return relayResponse(method, innerStatus, bodyStr);
             } finally {
                 con.disconnect();
             }
         } catch (RelayException re) {
             throw re;
         } catch (IOException io) {
+            if (sentMutation(method, startedWrite)) throw unconfirmed();
             throw io;
         } catch (Exception e) {
-            throw new IOException("云端加密隧道通信异常：" + e.getMessage(), e);
+            if (sentMutation(method, startedWrite)) throw unconfirmed();
+            throw new IOException("云端加密隧道通信异常", e);
         }
     }
 
@@ -1333,26 +1539,25 @@ final class RelayClient {
                                           JSONObject body, int readTimeoutMs, boolean preferPrimary) throws IOException {
         List<RouteTarget> targets = resolveTargets(host, preferPrimary);
         IOException lastErr = null;
-        boolean isTurnPost = "POST".equalsIgnoreCase(method) && path.contains("/turns");
         for (int i = 0; i < targets.size(); i++) {
             RouteTarget target = targets.get(i);
             if (ROUTE_TUNNEL.equals(target.kind)) {
                 try {
                     JSONObject res = executeCloudTunnelJson(target, host, method, path, body, readTimeoutMs);
-                    if (host.id != null) PREFERRED_ROUTE.put(host.id, target.kind);
+                    if (host.id != null) { PREFERRED_ROUTE.put(host.id, target.kind); }
                     return res;
                 } catch (RelayException re) {
                     throw re;
                 } catch (IOException io) {
                     lastErr = io;
-                    if (isTurnPost) throw new RelayException("任务提交结果待确认", 0, "ACCEPTANCE_UNKNOWN", true);
                     if (isFailoverTransportFailure(io) && (i + 1) < targets.size()) continue;
-                    throw io;
+                    throw beforeWriteFailure(method, io);
                 }
             }
-            HttpsURLConnection con = openHttpsTarget(target, host.token, method, path, 6000, readTimeoutMs);
+            HttpsURLConnection con = null;
             boolean bodyWritten = false;
             try {
+                con = openHttpsTarget(target, host.token, method, path, 6000, readTimeoutMs);
                 if (body != null) {
                     byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
                     con.setDoOutput(true);
@@ -1362,41 +1567,24 @@ final class RelayClient {
                         bodyWritten = true; // A partial write can also reach the relay.
                         out.write(bytes);
                     }
-                }
+                } else bodyWritten = true;
                 int code = con.getResponseCode();
                 InputStream stream = (code >= 200 && code < 300) ? con.getInputStream() : con.getErrorStream();
                 String text = stream == null ? "" : readBounded(stream, MAX_JSON_BYTES);
-                JSONObject parsed = null;
-                if (!text.isEmpty()) {
-                    try {
-                        parsed = new JSONObject(text);
-                    } catch (JSONException ignored) {
-                    }
-                }
-                if (code >= 200 && code < 300) {
-                    if (host.id != null) PREFERRED_ROUTE.put(host.id, target.kind);
-                    return parsed != null ? parsed : new JSONObject();
-                }
-                String errMsg = parsed != null && parsed.has("error")
-                        ? parsed.optString("error")
-                        : ("请求失败 HTTP " + code);
-                String errCode = parsed != null ? parsed.optString("code", "") : "";
-                boolean unknown = parsed != null && parsed.optBoolean("acceptanceUnknown", false);
-                throw new RelayException(errMsg, code, errCode, unknown);
+                JSONObject parsed = relayResponse(method, code, text);
+                if (host.id != null) { PREFERRED_ROUTE.put(host.id, target.kind); }
+                return parsed;
             } catch (RelayException re) {
                 throw re;
             } catch (IOException io) {
                 lastErr = io;
-                // Never blindly retry a POST /turns once request bytes were flushed to the peer.
-                if (isTurnPost && bodyWritten) {
-                    throw new RelayException("网络连接中断，任务是否提交未知", 0, "ACCEPTANCE_UNKNOWN", true);
-                }
+                if (sentMutation(method, bodyWritten)) throw unconfirmed();
                 if (isFailoverTransportFailure(io) && (i + 1) < targets.size()) {
                     continue;
                 }
-                throw io;
+                throw beforeWriteFailure(method, io);
             } finally {
-                con.disconnect();
+                if (con != null) con.disconnect();
             }
         }
         throw lastErr != null ? lastErr : new IOException("无法连接中继主机");
@@ -1431,7 +1619,7 @@ final class RelayClient {
     static SessionSnapshot parseSession(JSONObject json) {
         if (json == null) {
             return new SessionSnapshot("", "", "", "", "", "", "idle", 0, 0, "", "", "", "",
-                    "", "", Collections.emptyList(), Collections.emptyList());
+                    "", "", Collections.emptyList(), Collections.emptyList(), new JSONObject());
         }
         String status = json.optString("status", "idle");
         JSONObject progress = json.optJSONObject("progressSync");
@@ -1499,7 +1687,8 @@ final class RelayClient {
                         m.optString("text", ""),
                         m.optString("status", ""),
                         m.optString("preview", ""),
-                        m.optBoolean("truncated", false)));
+                        m.optBoolean("truncated", false), m.optBoolean("final",
+                        "completed".equals(json.optString("status")) && (progress == null || "normal".equals(progress.optString("state"))))));
             }
         }
 
@@ -1518,8 +1707,10 @@ final class RelayClient {
                 workPose,
                 workSummary,
                 progress != null ? progress.optString("state", "") : "",
-                receipt != null ? receipt.optString("requestId", "") : "",
+                receipt != null && (receipt.optString("id").isEmpty()
+                        || receipt.optString("id").equals(receipt.optString("requestId")))
+                        ? receipt.optString("requestId", "") : "",
                 Collections.unmodifiableList(pending),
-                Collections.unmodifiableList(messages));
+                Collections.unmodifiableList(messages), json);
     }
 }

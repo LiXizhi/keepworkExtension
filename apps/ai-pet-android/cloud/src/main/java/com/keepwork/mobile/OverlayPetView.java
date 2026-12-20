@@ -47,6 +47,8 @@ final class OverlayPetView extends FrameLayout {
 
     private final SceneCache cache;
     private final PetAnimView anim;
+    private DragonPlayback dragon;
+    private boolean dragonQuiet;
     private final TextView badge;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Random random = new Random();
@@ -87,7 +89,7 @@ final class OverlayPetView extends FrameLayout {
         addView(badge, badgeLp);
 
         setRole("gpt");
-        scheduleNextRotation(AMBIENT_INITIAL_DELAY_MS);
+        if (dragon == null) scheduleNextRotation(AMBIENT_INITIAL_DELAY_MS);
     }
 
     void setStatusListener(StatusListener listener) {
@@ -100,6 +102,18 @@ final class OverlayPetView extends FrameLayout {
         boolean changed = !role.id.equals(anim.roleId());
         anim.setRole(role.id);
         setContentDescription(role.name + "悬浮桌宠，轻点展开控制台，长按切换角色与动作");
+        if (anim.usesDragon()) {
+            if (dragon == null) {
+                cancelTimers();
+                activeWorkSlot = activeContextText = lastActionSlug = "";
+                dragon = new DragonPlayback(anim);
+                dragon.visible(animVisible);
+                dragon.quiet(dragonQuiet);
+            }
+            return;
+        }
+        if (dragon != null) dragon.visible(false);
+        dragon = null;
         if (changed) {
             lastActionSlug = "";
             cancelTimers();
@@ -112,12 +126,45 @@ final class OverlayPetView extends FrameLayout {
         return anim.roleId();
     }
 
+    boolean syncDragon(CompanionSession session) {
+        if (dragon == null) return false;
+        dragon.sync(session);
+        return true;
+    }
+
+    void setDragonQuiet(boolean quiet) {
+        dragonQuiet = quiet;
+        if (dragon != null) dragon.quiet(quiet);
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        if (dragon != null) dragon.silence();
+        super.onDetachedFromWindow();
+    }
+
+    @Override protected void onVisibilityChanged(android.view.View changed, int visibility) {
+        super.onVisibilityChanged(changed, visibility);
+        if (visibility != VISIBLE && dragon != null) dragon.silence();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused && dragon != null && getContext() instanceof android.app.Activity) dragon.silence();
+    }
+
+    void peekDragon() { if (dragon != null) dragon.peek(); }
+
+    void legacyVoice(boolean listening, boolean speaking) {
+        if (dragon != null) dragon.legacyVoice(listening, speaking);
+    }
+
     void retryCorePose() {
         anim.retryCurrentPose();
     }
 
     /** Called by PetOverlayService when remote task state / tool / dialogue changes (dsh-pet workStatus loop). */
     void setWorkContext(String workSlot, String contextText, boolean terminal) {
+        if (dragon != null) return; // syncDragon consumes the consolidated snapshot once.
         String nextSlot = workSlot == null ? "" : workSlot.trim();
         String nextText = contextText == null ? "" : contextText.trim();
         boolean slotChanged = !nextSlot.equals(activeWorkSlot);
@@ -169,6 +216,7 @@ final class OverlayPetView extends FrameLayout {
     }
 
     void setPetState(PetState next) {
+        if (dragon != null) return;
         PetState target = next == null ? PetState.IDLE : next;
         switch (target) {
             case IDLE:
@@ -201,6 +249,7 @@ final class OverlayPetView extends FrameLayout {
     }
 
     void playShowcasePose(PetState pose) {
+        if (dragon != null) { dragon.showcase(pose); return; }
         cancelTimers();
         PetState target = pose == null ? PetState.IDLE : pose;
         anim.setState(target);
@@ -212,6 +261,10 @@ final class OverlayPetView extends FrameLayout {
     }
 
     void playShowcaseAction(String actionSlug) {
+        if (dragon != null) {
+            if (!dragon.localShowcase(actionSlug)) anim.playScene(actionSlug, "", actionSlug, false, null);
+            return;
+        }
         if (cache == null || actionSlug == null || actionSlug.isEmpty()) {
             playShowcasePose(PetState.HAPPY);
             return;
@@ -222,6 +275,7 @@ final class OverlayPetView extends FrameLayout {
     }
 
     void playRandomShowcaseAction() {
+        if (dragon != null) { dragon.surprise(); return; }
         if (cache == null) {
             anim.playTapBounce();
             return;
@@ -242,7 +296,8 @@ final class OverlayPetView extends FrameLayout {
     void onDragMove(float dxPx) {
         if (!draggingActive) {
             draggingActive = true;
-            if (cache != null) {
+            if (dragon != null) dragon.drag();
+            else if (cache != null) {
                 PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
                 String dragClip = pool.pickDrag(random, lastActionSlug);
                 if (!dragClip.isEmpty()) {
@@ -254,8 +309,14 @@ final class OverlayPetView extends FrameLayout {
     }
 
     void onDragEnd() {
+        onDragEnd(false);
+    }
+
+    void onDragEnd(boolean edge) {
+        if (!draggingActive) return;
         draggingActive = false;
         anim.onDragEnd();
+        if (dragon != null) { dragon.drop(edge); return; }
         if (activeWorkSlot.isEmpty()) {
             scheduleNextRotation(2400L);
         } else {
@@ -264,6 +325,7 @@ final class OverlayPetView extends FrameLayout {
     }
 
     void playTapBounce() {
+        if (dragon != null) { dragon.tap(); return; }
         anim.playTapBounce();
         if (cache != null) {
             PetManifestStore.DshRotationPool pool = cache.manifest().dshPoolForRole(anim.roleId());
@@ -501,6 +563,7 @@ final class OverlayPetView extends FrameLayout {
     void setAnimVisible(boolean visible) {
         animVisible = visible;
         anim.setAnimVisible(visible);
+        if (dragon != null) { dragon.visible(visible); return; }
         if (visible) {
             scheduleNextRotation(activeWorkSlot.isEmpty() ? AMBIENT_INITIAL_DELAY_MS : ACTIVE_ROTATE_INTERVAL_MS);
         } else {
@@ -510,6 +573,7 @@ final class OverlayPetView extends FrameLayout {
 
     void destroy() {
         cancelTimers();
+        if (dragon != null) dragon.visible(false);
         anim.destroy();
     }
 }

@@ -40,7 +40,7 @@ import static com.keepwork.mobile.PhoneUi.text;
  * Translucent foreground bottom-sheet Activity for Android 14/15-compliant continuous voice input.
  * Always releases microphone and audio focus on onStop(); never records silently in the background.
  */
-public final class VoiceInputActivity extends Activity {
+public final class VoiceInputActivity extends Activity implements CompanionSession.Observer {
     private static final int REQ_RECORD_AUDIO = 942;
     private static final int TEAL_LISTEN = 0xFF0E7490;
     private static final int TEAL_BG = 0xFFE6F6F9;
@@ -52,6 +52,44 @@ public final class VoiceInputActivity extends Activity {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private RelayStore relayStore;
+    private CompanionSession sessions;
+    private String draftKey = "";
+    private long dictationEpoch = -1;
+    private boolean resumed;
+    private final InlineAutoSend autoSend = new InlineAutoSend();
+    private android.app.AlertDialog review;
+    private void cancelReview() {
+        if (review != null) review.dismiss();
+        review = null;
+    }
+    @Override public void beforeNavigation() {
+        dictationEpoch = -1;
+        cancelReview();
+        cancelAutoSendCountdown(false);
+        replies.reset(voice);
+        if (voice != null && voice.isListening()) voice.stopByUser("任务目标已切换");
+    }
+
+    @Override public void changed() {
+        if (isFinishing() || isDestroyed()) return;
+        CompanionSession.Target t = sessions.target;
+        if (!t.key.equals(draftKey) || (dictationEpoch >= 0 && dictationEpoch != sessions.selectionEpoch())) {
+            beforeNavigation();
+            draftKey = t.key;
+        }
+        String saved = sessions.draft(true);
+        if (!draftInput.getText().toString().equals(saved)) {
+            draftInput.setText(saved);
+            draftInput.setSelection(saved.length());
+        }
+        applyRemoteState(new PetOverlayService.LiveState(t.role, t.host == null ? "" : t.host.label,
+                t.backend, t.workspace, sessions.workspaceName(t.workspace), t.host != null,
+                sessions.handshake != null && sessions.handshake.daemonOnline, sessions.backendReady(t.backend),
+                sessions.busy() || sessions.stale, sessions.status, sessions.snapshot));
+        if (autoSend.pending() && !canDispatchNow()) cancelAutoSendCountdown(false);
+        replies.update(sessions, voice, resumed && hasWindowFocus() && review == null
+                && !autoSend.pending() && speakReplyMode);
+    }
     private SceneCache sceneCache;
     private VoiceSessionController voice;
     private VoiceSessionController.State voiceState = VoiceSessionController.State.IDLE;
@@ -81,12 +119,12 @@ public final class VoiceInputActivity extends Activity {
     private boolean realtimeActive;
     private boolean realtimeMuted;
     private boolean realtimePaused;
-    private boolean pendingStartRealtimeAfterPerm;
 
     private final VoiceSessionService.StateListener realtimeListener =
             (st, active, muted, paused, statusLine, liveUser, liveAi, rms) -> runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 realtimeActive = active;
+                if (active && autoSend.pending()) cancelAutoSendCountdown(false);
                 realtimeMuted = muted;
                 realtimePaused = paused;
                 if (realtimeStatusView != null) {
@@ -125,16 +163,16 @@ public final class VoiceInputActivity extends Activity {
     private boolean autoSendMode;
     private boolean speakReplyMode;
     private int autoSendRemaining;
-    private String lastSpokenMessageId = "";
+    private final TaskReplySpeech replies = new TaskReplySpeech();
     private PetOverlayService.LiveState remoteState;
 
     private final Runnable autoSendTick = new Runnable() {
         @Override
         public void run() {
-            if (isFinishing() || isDestroyed()) return;
+            if (!autoSend.pending()) return;
+            if (!canDispatchNow()) { cancelAutoSendCountdown(false); return; }
             if (autoSendRemaining <= 0) {
-                cancelAutoSendCountdown(false);
-                dispatchCurrentDraft();
+                dispatchAutoSend();
                 return;
             }
             autoSendLabel.setText(autoSendRemaining + " 秒后自动发送给电脑…");
@@ -160,18 +198,30 @@ public final class VoiceInputActivity extends Activity {
         autoSendMode = relayStore.voiceAutoSend();
         speakReplyMode = relayStore.voiceSpeakReply();
 
+        sessions = CompanionSession.get(this);
         buildUi();
+        draftInput.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int b, int e, int i) {}
+            public void onTextChanged(CharSequence c, int b, int e, int i) {}
+            public void afterTextChanged(android.text.Editable value) {
+                cancelReview();
+                if (autoSend.pending()) cancelAutoSendCountdown(false);
+                if (sessions.target.key.equals(draftKey)) sessions.draft(true, value.toString());
+            }
+        });
         voice = new VoiceSessionController(this, new VoiceSessionController.Listener() {
             @Override
             public void onStateChanged(VoiceSessionController.State state, String message) {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     voiceState = state;
+                    if (autoSend.pending() && !canDispatchNow()) cancelAutoSendCountdown(false);
                     PetOverlayService.setVoiceState(
                             state == VoiceSessionController.State.LISTENING,
-                            state == VoiceSessionController.State.SPEAKING);
+                            voice.replyAudible());
                     syncAvatarState();
                     renderVoiceState(state, message);
+                    renderLatestReply(sessions.snapshot);
                 });
             }
 
@@ -191,11 +241,19 @@ public final class VoiceInputActivity extends Activity {
             @Override
             public void onFinalUtterance(String utterance) {
                 runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
+                    if (!acceptsUtterance(utterance) || !voice.ownsDictation()) return;
                     appendUtterance(utterance);
-                    if (autoSendMode && canDispatchNow()) {
-                        startAutoSendCountdown();
-                    }
+                    if (canDispatchNow()) startAutoSendCountdown();
+                });
+            }
+
+            @Override
+            public void onRecoveredUtterance(String utterance) {
+                runOnUiThread(() -> {
+                    if (!acceptsUtterance(utterance)) return;
+                    // Recognition failed. Keep the partial text for manual review only.
+                    dictationEpoch = -1;
+                    appendUtterance(utterance);
                 });
             }
 
@@ -230,14 +288,38 @@ public final class VoiceInputActivity extends Activity {
         super.onStart();
         PetOverlayService.setVoiceSheetOpen(true);
         if (avatar != null) avatar.setAnimVisible(true);
-        PetOverlayService.addStateListener(remoteListener);
+        sessions.observe(this);
         VoiceSessionService.setListener(realtimeListener);
     }
 
     @Override
-    protected void onStop() {
+    protected void onResume() {
+        super.onResume();
+        resumed = true;
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        dictationEpoch = -1;
+        cancelReview();
         cancelAutoSendCountdown(false);
-        PetOverlayService.removeStateListener(remoteListener);
+        replies.reset(voice);
+        if (voice != null) voice.pauseForBackground();
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && autoSend.pending()) cancelAutoSendCountdown(false);
+    }
+
+    @Override
+    protected void onStop() {
+        cancelReview();
+        cancelAutoSendCountdown(false);
+        sessions.detach(this);
         VoiceSessionService.setListener(null);
         if (voice != null) voice.pauseForBackground();
         PetOverlayService.setVoiceState(false, false);
@@ -263,14 +345,8 @@ public final class VoiceInputActivity extends Activity {
         boolean granted = grantResults != null && grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (granted) {
-            if (pendingStartRealtimeAfterPerm) {
-                pendingStartRealtimeAfterPerm = false;
-                startRealtimeVoiceService();
-            } else {
-                voice.startByUser();
-            }
+            renderVoiceState(VoiceSessionController.State.IDLE, "已授权，点「开始说话」后听写");
         } else {
-            pendingStartRealtimeAfterPerm = false;
             boolean showRationale = shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO);
             renderVoiceState(VoiceSessionController.State.PAUSED,
                     showRationale ? "未授予麦克风权限，仍可手动输入文字任务"
@@ -366,9 +442,7 @@ public final class VoiceInputActivity extends Activity {
         realtimeMuteButton = compactChip("静音", WHITE, TEAL_LISTEN, true);
         realtimeMuteButton.setVisibility(View.GONE);
         realtimeMuteButton.setOnClickListener(v -> {
-            Intent svc = new Intent(this, VoiceSessionService.class)
-                    .setAction(realtimePaused ? VoiceSessionService.ACTION_RESUME : VoiceSessionService.ACTION_TOGGLE_MUTE);
-            startService(svc);
+            sessions.voiceAction(realtimePaused ? VoiceSessionService.ACTION_RESUME : VoiceSessionService.ACTION_TOGGLE_MUTE);
         });
         rtTop.addView(realtimeMuteButton, marginStart(6));
         realtimeCallButton = compactChip("开启豆包实时语音", TEAL_LISTEN, WHITE, false);
@@ -422,13 +496,10 @@ public final class VoiceInputActivity extends Activity {
         autoSendLabel = text(this, "", 12, GREEN, true);
         autoSendBar.addView(autoSendLabel, new LinearLayout.LayoutParams(0, -2, 1));
         Button cancelAuto = compactChip("取消", WHITE, RED_TEXT, true);
-        cancelAuto.setOnClickListener(v -> cancelAutoSendCountdown(true));
+        cancelAuto.setOnClickListener(v -> cancelAutoSendCountdown(false));
         autoSendBar.addView(cancelAuto, marginStart(6));
         Button nowAuto = compactChip("立即发", GREEN, WHITE, false);
-        nowAuto.setOnClickListener(v -> {
-            cancelAutoSendCountdown(false);
-            dispatchCurrentDraft();
-        });
+        nowAuto.setOnClickListener(v -> dispatchAutoSend());
         autoSendBar.addView(nowAuto, marginStart(6));
         sheet.addView(autoSendBar, topMargin(6));
 
@@ -480,6 +551,12 @@ public final class VoiceInputActivity extends Activity {
         latestReplyView.setBackground(surface(this, WHITE, 12, true));
         pad(latestReplyView, 10, 8);
         latestReplyView.setMaxLines(4);
+        latestReplyView.setOnClickListener(v -> {
+            if (!resumed || !hasWindowFocus() || voice == null) return;
+            if (voice.state() == VoiceSessionController.State.SPEAKING) voice.stopSpeaking();
+            else if (TaskReplySpeech.hasReply(sessions) && !autoSend.pending() && review == null)
+                replies.replay(sessions, voice);
+        });
         latestReplyView.setVisibility(View.GONE);
         sheet.addView(latestReplyView, topMargin(6));
 
@@ -512,32 +589,21 @@ public final class VoiceInputActivity extends Activity {
     }
 
     private void handleRealtimeCallToggle() {
+        cancelAutoSendCountdown(false);
         if (realtimeActive || VoiceSessionService.isRunning()) {
-            startService(new Intent(this, VoiceSessionService.class).setAction(VoiceSessionService.ACTION_STOP));
+            sessions.hangup();
             return;
         }
+        replies.reset(voice);
         if (voice != null && voice.isListening()) {
             voice.stopByUser("已切换至豆包实时语音通话");
         }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            pendingStartRealtimeAfterPerm = true;
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
-            return;
-        }
-        startRealtimeVoiceService();
-    }
-
-    private void startRealtimeVoiceService() {
-        Intent svc = new Intent(this, VoiceSessionService.class).setAction(VoiceSessionService.ACTION_START);
-        if (android.os.Build.VERSION.SDK_INT >= 26) {
-            startForegroundService(svc);
-        } else {
-            startService(svc);
-        }
+        CompanionActivity.launch(this, true, "");
+        finish();
     }
 
     private void handleMicButton() {
-        cancelAutoSendCountdown(false);
+        if (autoSend.pending()) { cancelAutoSendCountdown(false); return; }
         if (voice == null) return;
         if (voice.isListening()) {
             voice.stopByUser("已暂停收音，可继续编辑或发送");
@@ -550,16 +616,39 @@ public final class VoiceInputActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
             return;
         }
-        voice.startByUser();
+        if (!resumed || sessions.switching || !sessions.target.key.equals(draftKey)) return;
+        dictationEpoch = sessions.selectionEpoch();
+        if (!voice.startByUser()) dictationEpoch = -1;
     }
 
     private void handleSendOrInterrupt() {
         cancelAutoSendCountdown(false);
+        if (!sessions.supportsTargetChecks()) { sessions.notice("请连接支持目标校验的电脑"); return; }
         if (remoteState != null && remoteState.snapshot != null && remoteState.snapshot.isActive()) {
-            PetOverlayService.interruptFromUi();
+            sessions.interrupt();
             return;
         }
-        dispatchCurrentDraft();
+        String value = draftInput.getText().toString().trim();
+        if (!V5Stage.enabled(this) || value.isEmpty()) { dispatchCurrentDraft(); return; }
+        if (sessions.switching || review != null) return;
+        if (voice != null && voice.isListening()) voice.stopByUser("暂停听写，请核对任务");
+        long epoch = sessions.selectionEpoch();
+        String owner = sessions.target.key;
+        String policy = sessions.policy();
+        review = new android.app.AlertDialog.Builder(this).setTitle("核对电脑任务")
+                .setMessage(sessions.label(sessions.target) + "\n目录标识  " + sessions.target.workspace + "\n\n" + value)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认派发", (dialog, which) -> {
+                    if (review == dialog && resumed && !isFinishing() && !isDestroyed()
+                            && sessions.currentSelection(epoch, owner) && sessions.supportsTargetChecks()
+                            && policy.equals(sessions.policy()) && value.equals(sessions.draft(true).trim())
+                            && value.equals(draftInput.getText().toString().trim()))
+                        dispatchCurrentDraft();
+                    else sessions.notice("任务或目标已变化，请重新核对");
+                }).create();
+        review.setOnDismissListener(dialog -> { if (review == dialog) review = null; });
+        review.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        review.show();
     }
 
     private void dispatchCurrentDraft() {
@@ -570,26 +659,26 @@ public final class VoiceInputActivity extends Activity {
             Toast.makeText(this, "请先说出或输入任务内容", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!PetOverlayService.isRunning()) {
-            Toast.makeText(this, "请先开启悬浮桌宠并连接远程电脑", Toast.LENGTH_LONG).show();
-            return;
-        }
-        if (voice != null && voice.isListening()) {
-            voice.stopByUser("任务已派发，执行期间已暂停收音");
-        }
-        if (PetOverlayService.submitTaskFromVoice(textValue)) {
-            draftInput.setText("");
-        }
+        if (voice != null && voice.isListening()) voice.stopByUser("暂停听写，等待电脑接收");
+        sessions.submit(textValue, "voice", null);
+    }
+
+    private boolean acceptsUtterance(String utterance) {
+        return resumed && !isFinishing() && !isDestroyed() && !autoSend.pending()
+                && utterance != null && !utterance.trim().isEmpty()
+                && sessions.currentSelection(dictationEpoch, draftKey);
     }
 
     private boolean canDispatchNow() {
-        return remoteState != null
-                && remoteState.hostConfigured
-                && remoteState.daemonOnline
-                && remoteState.backendReady
-                && !remoteState.workspaceId.isEmpty()
-                && !remoteState.submitting
-                && (remoteState.snapshot == null || !remoteState.snapshot.blocksSubmission());
+        if (!resumed || !hasWindowFocus() || isFinishing() || isDestroyed() || review != null
+                || voice == null || !voice.ownsDictation() || !InlineAutoSend.canContinue(this, voice.state())
+                || !InlineAutoSend.allowed(autoSendMode && relayStore.voiceAutoSend(),
+                        sessions.supportsTargetChecks(), sessions.blocked())
+                || !sessions.hasRemote() || !sessions.backendReady(sessions.target.backend)
+                || !sessions.currentSelection(dictationEpoch, draftKey)) return false;
+        String value = draftInput.getText().toString().trim();
+        return !value.isEmpty() && value.equals(sessions.draft(true).trim())
+                && (!autoSend.pending() || autoSend.matches(dictationEpoch, draftKey, sessions.policy(), value));
     }
 
     private void appendUtterance(String utterance) {
@@ -602,22 +691,45 @@ public final class VoiceInputActivity extends Activity {
 
     private void startAutoSendCountdown() {
         main.removeCallbacks(autoSendTick);
-        if (voice != null) voice.setPausedForAutoSend(true);
+        autoSend.arm(dictationEpoch, draftKey, sessions.policy(), draftInput.getText().toString().trim());
+        voice.setPausedForAutoSend(true);
         autoSendRemaining = 2;
         autoSendBar.setVisibility(View.VISIBLE);
         autoSendTick.run();
     }
 
+    private void dispatchAutoSend() {
+        if (!autoSend.pending()) return;
+        String payload = autoSend.take(canDispatchNow(), sessions.selectionEpoch(), sessions.target.key,
+                sessions.policy(), sessions.draft(true).trim());
+        finishCountdown(false);
+        if (payload != null) sessions.submit(payload, "voice", null);
+    }
+
     private void cancelAutoSendCountdown(boolean resumeMicIfListening) {
+        if (!autoSend.pending()) return;
+        autoSend.cancel();
+        finishCountdown(resumeMicIfListening);
+    }
+
+    private void finishCountdown(boolean resumeMicIfListening) {
         main.removeCallbacks(autoSendTick);
         autoSendBar.setVisibility(View.GONE);
-        if (voice != null) voice.setPausedForAutoSend(!resumeMicIfListening && voice.isListening());
-        if (resumeMicIfListening && voice != null) voice.setPausedForAutoSend(false);
+        if (resumeMicIfListening && resumed && continuousMode && voice.isListening()
+                && voice.ownsDictation() && InlineAutoSend.canContinue(this, voice.state())) {
+            voice.setPausedForAutoSend(false);
+        } else {
+            dictationEpoch = -1;
+            if (voice.isListening()) voice.stopByUser("已暂停听写");
+        }
     }
 
     private void refreshToggleChips() {
         styleToggle(continuousToggle, "连续监听：" + (continuousMode ? "开" : "关"), continuousMode);
-        styleToggle(autoSendToggle, "停顿自动发：" + (autoSendMode ? "开" : "关"), autoSendMode);
+        boolean available = sessions.supportsTargetChecks();
+        autoSendToggle.setEnabled(available);
+        styleToggle(autoSendToggle, available ? "停顿自动发：" + (autoSendMode ? "开" : "关") : "停顿自动发：不可用",
+                available && autoSendMode);
         styleToggle(speakReplyToggle, "播报回复：" + (speakReplyMode ? "开" : "关"), speakReplyMode);
     }
 
@@ -640,6 +752,8 @@ public final class VoiceInputActivity extends Activity {
                 break;
             case SPEAKING:
                 stateBadge.setText("播报中");
+                micButton.setEnabled(true);
+                micButton.setAlpha(1f);
                 stateBadge.setTextColor(GREEN);
                 stateBadge.setBackground(surface(this, MINT, 10, false));
                 micButton.setText("打断并说话");
@@ -694,7 +808,7 @@ public final class VoiceInputActivity extends Activity {
             return;
         }
         if (voiceState == VoiceSessionController.State.SPEAKING) {
-            avatar.setState(PetState.SPEAKING);
+            avatar.setState(voice.replyAudible() ? PetState.SPEAKING : PetState.THINKING);
             return;
         }
         if (remoteState != null && remoteState.snapshot != null) {
@@ -734,7 +848,14 @@ public final class VoiceInputActivity extends Activity {
             routeView.setText(state.hostLabel + " · " + RelayStore.backendDisplayName(state.backendId) + " · " + ws);
         }
 
-        if (state.statusMessage != null && !state.statusMessage.isEmpty()) {
+        boolean readOnly = state.hostConfigured && !sessions.supportsTargetChecks();
+        autoSendMode = relayStore.voiceAutoSend();
+        speakReplyMode = relayStore.voiceSpeakReply();
+        refreshToggleChips();
+        if (readOnly && sessions.handshake != null) {
+            remoteStatusView.setText("电脑未提供目标校验，任务只读。可继续听写和编辑草稿。");
+            remoteStatusView.setVisibility(View.VISIBLE);
+        } else if (state.statusMessage != null && !state.statusMessage.isEmpty()) {
             remoteStatusView.setText("远端状态：" + state.statusMessage);
             remoteStatusView.setVisibility(View.VISIBLE);
         } else {
@@ -743,8 +864,8 @@ public final class VoiceInputActivity extends Activity {
 
         boolean active = state.snapshot != null && state.snapshot.isActive();
         boolean uncertain = state.snapshot != null && "uncertain".equals(state.snapshot.status);
-        sendButton.setEnabled(!uncertain && (!state.submitting || active));
-        sendButton.setText(uncertain ? "待确认" : active ? "中断任务" : (state.submitting ? "发送中" : "发送任务"));
+        sendButton.setEnabled(state.hostConfigured && !readOnly && !uncertain && (!state.submitting || active));
+        sendButton.setText(readOnly ? "只读" : uncertain ? "待确认" : active ? "中断任务" : (state.submitting ? "发送中" : "发送任务"));
         sendButton.setTextColor(active ? RED_TEXT : WHITE);
         sendButton.setBackground(surface(this, active ? RED_BG : GREEN, 12, active));
 
@@ -778,15 +899,15 @@ public final class VoiceInputActivity extends Activity {
             detail.setMaxLines(3);
             card.addView(detail, topMargin(4));
 
-            if (!item.hasQuestions) {
+            if (!item.hasQuestions && sessions.supportsTargetChecks()) {
                 LinearLayout btns = new LinearLayout(this);
                 card.addView(btns, topMargin(8));
                 Button allow = compactChip("允许", GREEN, WHITE, false);
-                allow.setOnClickListener(v -> PetOverlayService.respondApprovalFromUi(item.id, "accept"));
+                allow.setOnClickListener(v -> sessions.answer(item.id, "accept", null));
                 btns.addView(allow, new LinearLayout.LayoutParams(0, -2, 1));
 
                 Button decline = compactChip("拒绝", WHITE, RED_TEXT, true);
-                decline.setOnClickListener(v -> PetOverlayService.respondApprovalFromUi(item.id, "decline"));
+                decline.setOnClickListener(v -> sessions.answer(item.id, "decline", null));
                 LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(0, -2, 1);
                 gap.setMarginStart(dp(this, 6));
                 btns.addView(decline, gap);
@@ -814,17 +935,11 @@ public final class VoiceInputActivity extends Activity {
             latestReplyView.setVisibility(View.GONE);
             return;
         }
-        latestReplyView.setText("最近回复：" + latestAssistant.text);
+        boolean available = snap == sessions.snapshot && TaskReplySpeech.hasReply(sessions);
+        String label = voiceState == VoiceSessionController.State.SPEAKING ? "点按停止播报" : "点按朗读";
+        latestReplyView.setText((available ? "最近回复 · " + label + "\n" : "最近回复：") + latestAssistant.text);
+        latestReplyView.setClickable(available);
         latestReplyView.setVisibility(View.VISIBLE);
-
-        if (speakReplyMode
-                && ("completed".equals(snap.status) || "idle".equals(snap.status))
-                && !latestAssistant.id.isEmpty()
-                && !latestAssistant.id.equals(lastSpokenMessageId)
-                && voice != null) {
-            lastSpokenMessageId = latestAssistant.id;
-            voice.speakReply(latestAssistant.text);
-        }
     }
 
     private Button compactChip(String label, int fill, int color, boolean border) {

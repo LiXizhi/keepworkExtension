@@ -1,0 +1,211 @@
+"""One personal voice, two pinned TLS endpoints, no Keepwork tickets or app credentials."""
+import argparse
+import asyncio
+from collections import deque
+from contextlib import nullcontext, suppress
+import ipaddress
+import logging
+import os
+from pathlib import Path
+import signal
+import ssl
+import tempfile
+import time
+from aiohttp import web
+
+from access import Access, PORT, STATE, app_speaker, check_path, config_key
+from streams import BadFrame, Doubao, race, relay_rt, relay_tts, upstream_session
+
+SESSION_SECONDS = 3600
+MAX_CONNECTIONS = 2
+
+
+def tls_context(root=STATE):
+    check_path(root, True)
+    for name in ("server.crt", "server.key"):
+        check_path(root / name)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(root / "server.crt", root / "server.key")
+    return context
+
+
+def safe_origin(request):
+    try:
+        addr = ipaddress.ip_address(request.remote)
+    except ValueError:
+        return False
+    return (request.secure and addr.is_loopback
+            and "Origin" not in request.headers and "Cookie" not in request.headers
+            and not request.query_string and "Content-Encoding" not in request.headers)
+
+
+class Window:
+    """A rolling global limit protects against swapping peer addresses."""
+    def __init__(self, count):
+        self.limit, self.events = count, deque()
+
+    def accept(self):
+        now = time.monotonic()
+        while self.events and self.events[0] < now - 60:
+            self.events.popleft()
+        if len(self.events) >= self.limit:
+            return False
+        self.events.append(now)
+        return True
+
+
+class VoiceRelay:
+    def __init__(self, db, provider):
+        self.db, self.provider = db, provider
+        self.connections = set()
+        self.starts = {"/rt": Window(10), "/tts": Window(30)}
+        self.auth_attempts = Window(100)
+        self.pair_attempts = Window(15)
+
+    def application(self):
+        app = web.Application(client_max_size=512)
+        app.router.add_post("/pair", self.pair)
+        for path in self.starts:
+            app.router.add_get(path, self.voice, allow_head=False)
+        return app
+
+    async def pair(self, req):
+        if not safe_origin(req) or "Authorization" in req.headers:
+            raise web.HTTPForbidden()
+        if not self.pair_attempts.accept():
+            raise web.HTTPTooManyRequests()
+        if req.content_type != "application/json":
+            raise web.HTTPBadRequest()
+        try:
+            async with asyncio.timeout(4):
+                body = await req.json()
+            if type(body) is not dict or set(body) != {"code"}:
+                raise ValueError
+        except (ValueError, LookupError, RecursionError, TimeoutError):
+            raise web.HTTPBadRequest() from None
+        token = self.db.pair(body["code"])
+        if not token:
+            raise web.HTTPUnauthorized()
+        return web.json_response({"token": token}, headers={"Cache-Control": "no-store"})
+
+    async def voice(self, req):
+        if not safe_origin(req):
+            raise web.HTTPForbidden()
+        if not self.auth_attempts.accept():
+            raise web.HTTPTooManyRequests()
+        headers = req.headers.getall("Authorization", [])
+        fingerprint = self.db.authorize(headers[0]) if len(headers) == 1 else None
+        if fingerprint is None:
+            raise web.HTTPUnauthorized()
+        ws = web.WebSocketResponse(timeout=1, heartbeat=15, compress=False, max_msg_size=256 * 1024)
+        if not ws.can_prepare(req).ok:
+            raise web.HTTPBadRequest()
+        if len(self.connections) >= MAX_CONNECTIONS or not self.starts[req.path].accept():
+            raise web.HTTPTooManyRequests()
+
+        async def monitor():
+            while self.db.paired(fingerprint):
+                await asyncio.sleep(0.75)
+
+        self.connections.add(ws)
+        try:
+            await ws.prepare(req)
+            stream = relay_rt if req.path == "/rt" else relay_tts
+            try:
+                async with asyncio.timeout(SESSION_SECONDS if stream is relay_rt else 90):
+                    await race(stream(ws, self.provider), monitor())
+            except Exception as error:
+                if isinstance(error, (BadFrame, KeyError, ValueError, TypeError)):
+                    reason = "请检查音色、模型和语音消息格式"
+                elif isinstance(error, TimeoutError):
+                    reason = "个人语音会话已超时"
+                else:
+                    reason = "个人豆包语音不可用，请检查网络、服务开通和额度"
+                with suppress(Exception):
+                    await ws.send_json({"type": "error", "message": reason})
+        finally:
+            self.connections.discard(ws)
+            with suppress(Exception):
+                await ws.close()
+        return ws
+
+
+async def serve(db, options):
+    simulate = options.command == "simulate"
+    host = "127.0.0.1"
+    port = options.port if simulate else PORT
+    done = asyncio.Event()
+    generation = db.generation()
+    if getattr(options, 'trial', False):
+        asyncio.get_running_loop().call_later(8 * 3600, done.set)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, done.set)
+    context = tls_context()
+    speaker = app_speaker()
+    async with (nullcontext() if simulate else upstream_session(speaker)) as session:
+        if simulate:
+            from simulated import Offline
+            provider = Offline(speaker)
+        else:
+            provider = Doubao(session, config_key(speaker), speaker)
+        relay = VoiceRelay(db, provider)
+        runner = web.AppRunner(relay.application(), access_log=None, shutdown_timeout=1,
+                               handler_cancellation=True, auto_decompress=False)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, host, port, ssl_context=context, backlog=16).start()
+            print(f"个人语音中继已启动 {host}:{port}", flush=True)
+            if simulate:
+                print("离线模拟配对码", db.issue(), flush=True)
+            while not done.is_set() and generation == db.generation():
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(done.wait(), 0.75)
+        finally:
+            await runner.cleanup()
+
+
+def main():
+    os.umask(0o077)
+    # Prevent request targets, response bodies, authentication fields and exception
+    # data from reaching any library access/debug/error log.
+    logging.disable(logging.CRITICAL)
+    cli = argparse.ArgumentParser()
+    cmd = cli.add_subparsers(dest="command", required=True)
+    server = cmd.add_parser("serve")
+    # Kept for older USB launchers. All modes now bind exclusively to loopback.
+    server.add_argument("--loopback-only", action="store_true", help=argparse.SUPPRESS)
+    server.add_argument("--trial", action="store_true", help="八小时后自动退出")
+    cmd.add_parser("simulate").add_argument("--port", type=int, default=19762)
+    for name in ("code", "status", "revoke", "stop"):
+        cmd.add_parser(name)
+    options = cli.parse_args()
+    simulate = options.command == "simulate"
+    with (tempfile.TemporaryDirectory() if simulate else nullcontext(STATE)) as root:
+        db = Access(Path(root))
+        try:
+            if options.command in ("serve", "simulate"):
+                with db.single_instance():
+                    asyncio.run(serve(db, options))
+            elif options.command == "code":
+                print("一次性配对码", db.issue(), "，10 分钟内有效。新码会替换旧码。")
+            elif options.command == "revoke":
+                db.revoke()
+                print("已撤销所有配对和未用配对码。")
+            elif options.command == "stop":
+                db.request_stop()
+                print("已请求关闭中继并作废未用配对码。")
+            else:
+                print("中继运行中" if db.running() else "中继未运行", "配对设备", db.count())
+        finally:
+            db.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BlockingIOError:
+        raise SystemExit("中继已经在运行。请使用「获取配对码」或 status。")
+    except Exception as error:
+        raise SystemExit(f"中继未就绪（{type(error).__name__}），请核对私有配置、证书、端口和本机地址。") from None

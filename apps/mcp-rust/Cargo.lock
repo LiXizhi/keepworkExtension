@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "keepwork-mcp"
-version = "0.2.292"
+version = "0.2.293"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -868,12 +868,13 @@ dependencies = [
 
 [[package]]
 name = "keepwork-mcp-mobile"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "keepwork-mcp-protocol",
  "regex",
  "rustix",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

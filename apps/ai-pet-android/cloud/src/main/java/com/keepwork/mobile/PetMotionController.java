@@ -18,8 +18,10 @@ final class PetMotionController {
     private final float density;
     private final Handler main = new Handler(Looper.getMainLooper());
     private ValueAnimator loopAnimator;
+    private ValueAnimator shakeAnimator;
     private PetState state = PetState.IDLE;
     private boolean active = true;
+    private boolean automaticMotion = true;
     private boolean dragging = false;
     private float voiceLevel = 0f;
     private float dragTilt = 0f;
@@ -39,6 +41,16 @@ final class PetMotionController {
 
     private boolean animEnabled() {
         return active && ValueAnimator.areAnimatorsEnabled();
+    }
+
+    // Authored clips supply their own breathing, speech and state transitions.
+    // Keep explicit tap and drag feedback independent of automatic movement.
+    void setAutomaticMotion(boolean enabled) {
+        if (automaticMotion == enabled) return;
+        automaticMotion = enabled;
+        voiceLevel = 0f;
+        resetTransformsImmediate();
+        restartLoop();
     }
 
     void setActive(boolean value) {
@@ -61,6 +73,7 @@ final class PetMotionController {
             resetTransformsImmediate();
             return;
         }
+        if (!automaticMotion) return;
         if (changed) {
             if (resolved == PetState.HAPPY) {
                 playHappyHop();
@@ -74,6 +87,7 @@ final class PetMotionController {
     }
 
     void setVoiceLevel(float normalized) {
+        if (!automaticMotion) return;
         float clamped = Math.max(0f, Math.min(1f, normalized));
         voiceLevel = voiceLevel * 0.45f + clamped * 0.55f;
         if (animEnabled() && (state == PetState.LISTENING || state == PetState.SPEAKING) && !dragging) {
@@ -116,7 +130,7 @@ final class PetMotionController {
         playJellyBounce(1.11f, 0.89f, 360L);
     }
 
-    void playHappyHop() {
+    private void playHappyHop() {
         if (!animEnabled()) return;
         target.animate().cancel();
         float lift = -7f * density;
@@ -150,17 +164,18 @@ final class PetMotionController {
                 .start();
     }
 
-    void playErrorShake() {
+    private void playErrorShake() {
         if (!animEnabled()) return;
-        ValueAnimator shake = ValueAnimator.ofFloat(0f, 1f);
-        shake.setDuration(380L);
-        shake.addUpdateListener(anim -> {
+        if (shakeAnimator != null) shakeAnimator.cancel();
+        shakeAnimator = ValueAnimator.ofFloat(0f, 1f);
+        shakeAnimator.setDuration(380L);
+        shakeAnimator.addUpdateListener(anim -> {
             if (dragging || !animEnabled()) return;
             float t = (float) anim.getAnimatedValue();
             float damp = 1f - t;
             target.setTranslationX((float) Math.sin(t * Math.PI * 5.0) * 5.5f * density * damp);
         });
-        shake.start();
+        shakeAnimator.start();
     }
 
     private void playJellyBounce(float stretchX, float stretchY, long durationMs) {
@@ -180,7 +195,7 @@ final class PetMotionController {
 
     private void restartLoop() {
         stopLoop();
-        if (!animEnabled() || dragging) return;
+        if (!automaticMotion || !animEnabled() || dragging) return;
 
         final long periodMs;
         switch (state) {
@@ -294,6 +309,13 @@ final class PetMotionController {
     }
 
     private void resetTransformsImmediate() {
+        main.removeCallbacks(clearDragTilt);
+        dragging = false;
+        dragTilt = 0f;
+        if (shakeAnimator != null) {
+            shakeAnimator.cancel();
+            shakeAnimator = null;
+        }
         target.animate().cancel();
         target.setScaleX(1f);
         target.setScaleY(1f);
@@ -304,7 +326,6 @@ final class PetMotionController {
 
     void destroy() {
         active = false;
-        main.removeCallbacks(clearDragTilt);
         stopLoop();
         resetTransformsImmediate();
     }

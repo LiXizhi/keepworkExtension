@@ -38,3 +38,15 @@ Cases cover query-only unknown recovery, terminal deletion with stale imported d
 `asset-bundle.json` has format `ai-pet.dev.asset-fixture.v1`. Convert `resourcesBase64` entries to a Map of decoded bytes and pass `manifest` plus `{approval, nowMs, resources}` to `verifyAssetBundle` in `asset-verifier.cjs`. All approval identities/evidence are synthetic test context, not actual catalog rights. The image is generated colored pixels, not a real character.
 
 `asset-negative.json` is a list of JSON Pointer mutations of that manifest: set `value`, or delete when `remove` is true. Tests may recompute the synthetic approval's manifest digest after mutation to exercise semantic admission rather than only immutable-manifest binding. Every listed mutation must still reject. The executable asset tests additionally generate bad CRC/truncated/overinflating/non-supported-profile data, recompute their file digests and synthetic approval, and require atomic rejection.
+
+## Realtime voice scenarios
+
+`realtime-voice-scenarios.json` exercises the shared mobile Rust engine. Native clients set `requireHistoryWriteAck: true` and pass `contextTurns` in chronological order for the selected account, workspace and session. Include only finalized, untruncated user/assistant pairs. The engine accepts up to six adjacent pairs within 6,000 Unicode characters. Rebuild context for each connection, including `network_reconnected`.
+
+On `history_write_pending`, write every outbound frame in order on that connection. Submit the local event `history_write_complete` only after the whole batch succeeds. This confirms a transport write, without guaranteeing model ingestion. On failure, pause or terminate the connection and discard late completions from the old generation. Wait for `session_ready` before starting capture or sending queued text. An empty batch can become ready immediately.
+
+Merge `subtitle` updates by target, connection generation, `isUser` and `itemId`. Each `text` replaces the previous draft. Only `definite: true` closes a message. Clients that display their own local text should leave `emitTextSubtitle` disabled to avoid duplicate bubbles.
+
+For a call with a current local screen grant, set `enablePhoneScreen: true` independently of `enableMacTools`. Without a grant omit this flag. The core registers `read_phone_screen` in `session.create` or in a tools-only `session.update` if the gateway created the session first. The latter path waits for `session.updated` before restoring history.
+
+Handle `phone_screen_call` only for the authorized call, account and target. The native adapter rechecks the grant and frame age before sending one JPEG in the current HTTPS vision request. Return a local `phone_screen_result` with the corresponding `call_id` and a short `text` observation or unavailability message. Only text reaches the voice socket. A new question, mute, interruption or reconnection invalidates outstanding results. The unpaired and legacy scenarios use synthetic descriptions and never capture a device screen.

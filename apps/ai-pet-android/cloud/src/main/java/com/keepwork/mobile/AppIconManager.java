@@ -12,10 +12,10 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.util.EnumSet;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.HttpsURLConnection;
 
 /**
@@ -47,7 +47,9 @@ final class AppIconManager {
         t.setDaemon(true);
         return t;
     });
-    private static final AtomicBoolean SYNCING = new AtomicBoolean(false);
+    // Compare by identity so A -> B -> A cannot revive a request from the first A.
+    private static volatile Object source = new Object();
+    private static Object syncing;
 
     enum Preset {
         DEFAULT("default", "糖醋大厨（默认）", ".LauncherDefault"),
@@ -87,7 +89,7 @@ final class AppIconManager {
         return prefs(ctx).getBoolean(KEY_AUTO, true);
     }
 
-    static void setAutoSyncEnabled(Context ctx, boolean enabled) {
+    static synchronized void setAutoSyncEnabled(Context ctx, boolean enabled) {
         prefs(ctx).edit().putBoolean(KEY_AUTO, enabled).apply();
         if (enabled) {
             reevaluateCachedSchedule(ctx);
@@ -106,14 +108,21 @@ final class AppIconManager {
         return custom == null ? "" : custom;
     }
 
-    static boolean setCustomRemoteConfigUrl(Context ctx, String raw) {
+    static synchronized boolean setCustomRemoteConfigUrl(Context ctx, String raw) {
         String trimmed = raw == null ? "" : raw.trim();
-        if (trimmed.isEmpty()) {
-            prefs(ctx).edit().remove(KEY_REMOTE_URL).remove(KEY_REMOTE_ETAG).apply();
-            return true;
+        if (!trimmed.isEmpty() && (!trimmed.startsWith("https://") || RelayStore.normalizeHttpsUrl(trimmed) == null))
+            return false;
+        String next = trimmed.isEmpty() ? DEFAULT_REMOTE_CONFIG_URL : trimmed;
+        SharedPreferences.Editor editor = prefs(ctx).edit();
+        if (trimmed.isEmpty()) editor.remove(KEY_REMOTE_URL);
+        else editor.putString(KEY_REMOTE_URL, trimmed);
+        if (!next.equals(remoteConfigUrl(ctx))) {
+            source = new Object();
+            editor.remove(KEY_REMOTE_ETAG).remove(KEY_REMOTE_JSON).remove(KEY_REMOTE_ICON)
+                    .remove(KEY_REMOTE_CAMPAIGN).remove(KEY_PENDING_ID)
+                    .remove(KEY_LAST_SYNC_MS).remove(KEY_LAST_STATUS);
         }
-        if (!trimmed.startsWith("https://")) return false;
-        prefs(ctx).edit().putString(KEY_REMOTE_URL, trimmed).remove(KEY_REMOTE_ETAG).apply();
+        editor.apply();
         return true;
     }
 
@@ -122,19 +131,36 @@ final class AppIconManager {
         return s == null ? "" : s;
     }
 
+    private static ComponentName alias(Context app, Preset preset) {
+        // The package is the installed application ID (possibly suffixed). The alias
+        // class is resolved against the manifest namespace, just like MainActivity.
+        return new ComponentName(app.getPackageName(), MainActivity.class.getPackage().getName() + preset.aliasSuffix);
+    }
+
+    private static boolean enabled(Context app, Preset preset) {
+        int state = app.getPackageManager().getComponentEnabledSetting(alias(app, preset));
+        return state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && preset == Preset.DEFAULT);
+    }
+
+    private static EnumSet<Preset> enabledAliases(Context app) {
+        EnumSet<Preset> result = EnumSet.noneOf(Preset.class);
+        for (Preset preset : Preset.values()) {
+            if (enabled(app, preset)) result.add(preset);
+        }
+        return result;
+    }
+
+    private static Preset preferred(Context app, EnumSet<Preset> active) {
+        if (active.size() == 1) return active.iterator().next();
+        Preset saved = Preset.byId(prefs(app).getString(KEY_MANUAL_ID, ""));
+        if (saved != null && (active.isEmpty() || active.contains(saved))) return saved;
+        return active.isEmpty() ? Preset.DEFAULT : active.iterator().next();
+    }
+
     static Preset activePreset(Context ctx) {
         Context app = ctx.getApplicationContext();
-        PackageManager pm = app.getPackageManager();
-        String pkg = app.getPackageName();
-        for (Preset preset : Preset.values()) {
-            ComponentName cn = new ComponentName(pkg, pkg + preset.aliasSuffix);
-            int state = pm.getComponentEnabledSetting(cn);
-            if (state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
-                return preset;
-            }
-        }
-        Preset saved = Preset.byId(prefs(app).getString(KEY_MANUAL_ID, ""));
-        return saved != null ? saved : Preset.DEFAULT;
+        return preferred(app, enabledAliases(app));
     }
 
     static Preset pendingPreset(Context ctx) {
@@ -159,15 +185,15 @@ final class AppIconManager {
     }
 
     /** Manually pins a bundled expression and applies it immediately. */
-    static boolean selectManual(Context ctx, Preset preset) {
-        if (preset == null) return false;
+    static synchronized boolean selectManual(Context ctx, Preset preset) {
+        if (preset == null || !applyAliasNow(ctx, preset)) return false;
         prefs(ctx).edit()
                 .putBoolean(KEY_AUTO, false)
                 .putString(KEY_MANUAL_ID, preset.id)
                 .remove(KEY_PENDING_ID)
                 .putString(KEY_LAST_STATUS, "已手动切换为「" + preset.label + "」")
                 .apply();
-        return applyAliasNow(ctx, preset);
+        return true;
     }
 
     /** Schedules an icon switch for next background transition (safe against OEM launcher restarts). */
@@ -182,44 +208,40 @@ final class AppIconManager {
     }
 
     /** Applies any pending icon switch; call from MainActivity.onStop(). */
-    static boolean applyPendingIfNeeded(Context ctx) {
-        Preset pending = pendingPreset(ctx);
-        if (pending == null) return false;
-        prefs(ctx).edit().remove(KEY_PENDING_ID).apply();
-        return applyAliasNow(ctx, pending);
+    static synchronized boolean applyPendingIfNeeded(Context ctx) {
+        Preset pending = isAutoSyncEnabled(ctx) ? pendingPreset(ctx) : null;
+        if (!applyAliasNow(ctx, pending)) return false;
+        if (pending != null) prefs(ctx).edit().remove(KEY_PENDING_ID).apply();
+        return true;
     }
 
     /**
      * Enables the target alias FIRST and then disables all sibling aliases so the launcher
      * never observes zero active entries even if interrupted mid-call.
      */
-    static boolean applyAliasNow(Context ctx, Preset target) {
-        if (target == null) return false;
+    private static boolean applyAliasNow(Context ctx, Preset target) {
         Context app = ctx.getApplicationContext();
         PackageManager pm = app.getPackageManager();
-        String pkg = app.getPackageName();
         try {
-            ComponentName targetCn = new ComponentName(pkg, pkg + target.aliasSuffix);
-            pm.setComponentEnabledSetting(
-                    targetCn,
-                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-                    PackageManager.DONT_KILL_APP
-            );
-            for (Preset other : Preset.values()) {
-                if (other == target) continue;
-                ComponentName otherCn = new ComponentName(pkg, pkg + other.aliasSuffix);
-                int state = pm.getComponentEnabledSetting(otherCn);
-                if (state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
-                    pm.setComponentEnabledSetting(
-                            otherCn,
-                            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                            PackageManager.DONT_KILL_APP
-                    );
-                }
+            EnumSet<Preset> active = enabledAliases(app);
+            // No pending campaign: only repair missing or duplicate launchers.
+            if (target == null) {
+                if (active.size() == 1) return false;
+                target = preferred(app, active);
             }
-            prefs(app).edit().putString(KEY_MANUAL_ID, target.id).apply();
+            if (!active.remove(target)) {
+                pm.setComponentEnabledSetting(alias(app, target),
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP);
+                if (!enabled(app, target)) throw new IllegalStateException("Launcher did not activate");
+            }
+            for (Preset other : active) {
+                pm.setComponentEnabledSetting(alias(app, other),
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP);
+                if (enabled(app, other)) throw new IllegalStateException("Launcher did not deactivate");
+            }
             return true;
         } catch (RuntimeException e) {
+            prefs(app).edit().putString(KEY_LAST_STATUS, "桌面图标切换失败，请稍后重试").apply();
             return false;
         }
     }
@@ -276,36 +298,46 @@ final class AppIconManager {
      * When auto-sync is enabled, schedules any changed supported preset for next onStop().
      */
     static void syncRemoteAsync(Context ctx, boolean force, Runnable onDone) {
-        final Context app = ctx.getApplicationContext();
-        if (!force && !isAutoSyncEnabled(app)) {
-            if (onDone != null) onDone.run();
-            return;
-        }
+        Runnable request = prepareSync(ctx.getApplicationContext(), force, onDone);
+        if (request != null) IO.execute(request);
+        else if (onDone != null) onDone.run();
+    }
+
+    private static synchronized Runnable prepareSync(Context app, boolean force, Runnable onDone) {
+        if (!force && !isAutoSyncEnabled(app)) return null;
         long now = System.currentTimeMillis();
         long last = prefs(app).getLong(KEY_LAST_SYNC_MS, 0L);
         if (!force && (now - last) < SYNC_COOLDOWN_MS) {
             reevaluateCachedSchedule(app);
-            if (onDone != null) onDone.run();
-            return;
+            return null;
         }
-        if (!SYNCING.compareAndSet(false, true)) {
-            if (onDone != null) onDone.run();
-            return;
-        }
-        IO.execute(() -> {
+        if (syncing == source) return null;
+        Object expected = source;
+        String url = remoteConfigUrl(app);
+        String etag = prefs(app).getString(KEY_REMOTE_ETAG, "");
+        syncing = expected;
+        return () -> {
             try {
-                syncRemoteBlocking(app);
+                if (source == expected) syncRemoteBlocking(app, expected, url, etag);
             } finally {
-                SYNCING.set(false);
+                synchronized (AppIconManager.class) {
+                    if (syncing == expected) syncing = null;
+                }
                 if (onDone != null) onDone.run();
             }
-        });
+        };
     }
 
-    private static void syncRemoteBlocking(Context app) {
-        String urlText = remoteConfigUrl(app);
+    private static synchronized void commit(Context app, Object expected, SharedPreferences.Editor editor,
+                                           boolean updateSchedule) {
+        if (source != expected) return;
+        editor.apply();
+        if (updateSchedule && isAutoSyncEnabled(app)) reevaluateCachedSchedule(app);
+    }
+
+    private static void syncRemoteBlocking(Context app, Object expected, String urlText, String etag) {
         if (!urlText.startsWith("https://")) {
-            prefs(app).edit().putString(KEY_LAST_STATUS, "远程配置地址必须使用 https://").apply();
+            commit(app, expected, prefs(app).edit().putString(KEY_LAST_STATUS, "远程配置地址必须使用 https://"), false);
             return;
         }
         HttpsURLConnection conn = null;
@@ -317,25 +349,21 @@ final class AppIconManager {
             conn.setReadTimeout(6000);
             conn.setInstanceFollowRedirects(false);
             conn.setRequestProperty("Accept", "application/json");
-            String etag = prefs(app).getString(KEY_REMOTE_ETAG, "");
             if (etag != null && !etag.isEmpty()) {
                 conn.setRequestProperty("If-None-Match", etag);
             }
             int code = conn.getResponseCode();
             long now = System.currentTimeMillis();
             if (code == 304) {
-                prefs(app).edit()
+                commit(app, expected, prefs(app).edit()
                         .putLong(KEY_LAST_SYNC_MS, now)
-                        .putString(KEY_LAST_STATUS, "官网表情配置已是最新（304）")
-                        .apply();
-                if (isAutoSyncEnabled(app)) reevaluateCachedSchedule(app);
+                        .putString(KEY_LAST_STATUS, "官网表情配置已是最新（304）"), true);
                 return;
             }
             if (code != 200) {
-                prefs(app).edit()
+                commit(app, expected, prefs(app).edit()
                         .putLong(KEY_LAST_SYNC_MS, now)
-                        .putString(KEY_LAST_STATUS, "官网配置暂未发布或不可达（HTTP " + code + "），保留当前图标")
-                        .apply();
+                        .putString(KEY_LAST_STATUS, "官网配置暂未发布或不可达（HTTP " + code + "），保留当前图标"), false);
                 return;
             }
             byte[] body = readBounded(conn.getInputStream(), MAX_CONFIG_BYTES);
@@ -356,21 +384,17 @@ final class AppIconManager {
                 editor.putString(KEY_REMOTE_ICON, resolved.id);
                 editor.putString(KEY_LAST_STATUS, "官网推荐「" + resolved.label + "」"
                         + (campaign.isEmpty() ? "" : "（" + campaign + "）"));
-                editor.apply();
-                if (isAutoSyncEnabled(app)) {
-                    schedulePreset(app, resolved);
-                }
+                commit(app, expected, editor, true);
             } else {
                 String raw = obj.optString("activeIcon", "");
                 editor.putString(KEY_LAST_STATUS, raw.isEmpty()
                         ? "官网配置未指定图标，保留当前图标"
                         : "当前版本未预置「" + raw + "」，已自动保持现有图标");
-                editor.apply();
+                commit(app, expected, editor, false);
             }
         } catch (Exception e) {
-            prefs(app).edit()
-                    .putString(KEY_LAST_STATUS, "同步跳过（离线或网络异常），保留当前图标")
-                    .apply();
+            commit(app, expected, prefs(app).edit()
+                    .putString(KEY_LAST_STATUS, "同步跳过（离线或网络异常），保留当前图标"), false);
         } finally {
             if (conn != null) conn.disconnect();
         }

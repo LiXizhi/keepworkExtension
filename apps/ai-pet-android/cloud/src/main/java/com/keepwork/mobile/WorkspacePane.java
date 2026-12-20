@@ -34,7 +34,7 @@ final class WorkspacePane extends LinearLayout {
 
     WorkspacePane(Activity owner, Runnable showChat, WorkingPet pet,
                   Runnable toggleOverlay, Runnable remoteSettings, Runnable settings,
-                  Runnable openRealtimeVoice, Runnable interaction) {
+                  Runnable openRealtimeVoice) {
         super(owner);
         activity = owner; this.pet=pet;
         root = new File(owner.getFilesDir(), "workspace");
@@ -50,12 +50,9 @@ final class WorkspacePane extends LinearLayout {
         sheet.setFocusableInTouchMode(true);
         scroll.addView(sheet);
 
-        TextView title = text(owner, "工作区", 25, INK, true);
-        if (android.os.Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         LinearLayout heading = new LinearLayout(owner);
         heading.setGravity(Gravity.CENTER_VERTICAL);
         sheet.addView(heading);
-        heading.addView(title, new LayoutParams(0, -2, 1));
         overlayBtn = PhoneUi.button(owner, "悬浮宠", MINT, GREEN, false);
         overlayBtn.setOnClickListener(v -> toggleOverlay.run());
         heading.addView(overlayBtn);
@@ -69,8 +66,15 @@ final class WorkspacePane extends LinearLayout {
         Button preferences = PhoneUi.button(owner, "设置", WHITE, GREEN, false);
         preferences.setOnClickListener(v -> settings.run());
         heading.addView(preferences, btnGap);
-        Button realtimeVoiceBtn = PhoneUi.button(owner, "开启豆包实时语音（后台/锁屏持续监听）", 0xFF0E7490, WHITE, false);
+        Button realtimeVoiceBtn = PhoneUi.button(owner, "开始语音对话", 0xFF0E7490, WHITE, false);
+        VoiceWarmup.onPress(realtimeVoiceBtn);
         realtimeVoiceBtn.setOnClickListener(v -> openRealtimeVoice.run());
+        if (owner instanceof MainActivity) {
+            MainActivity main = (MainActivity) owner;
+            Button control = PhoneUi.button(owner, "电脑任务、审批与 Mac 控制", MINT, GREEN, false);
+            control.setOnClickListener(v -> main.openTasks());
+            sheet.addView(control, spaced(10));
+        }
         sheet.addView(realtimeVoiceBtn, spaced(10));
         LinearLayout bar = new LinearLayout(owner);
         sheet.addView(bar, spaced(10));
@@ -128,13 +132,6 @@ final class WorkspacePane extends LinearLayout {
             clipboard.setPrimaryClip(ClipData.newPlainText(name.getText(), editor.getText().toString()));
             showChat.run();
         });
-        android.text.TextWatcher editing = new android.text.TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            public void onTextChanged(CharSequence s, int start, int before, int count) { interaction.run(); }
-            public void afterTextChanged(android.text.Editable s) {}
-        };
-        name.addTextChangedListener(editing);
-        editor.addTextChangedListener(editing);
         setFocusableInTouchMode(true); requestFocus();
     }
 
@@ -160,6 +157,10 @@ final class WorkspacePane extends LinearLayout {
         opened = path; saved = text; name.setText(path); editor.setText(text);
         feedback(path.isEmpty() ? "" : "已打开 " + path);
     }
+    boolean dirty() {
+        return !editor.getText().toString().equals(saved) || !name.getText().toString().equals(opened);
+    }
+    void confirmExit(Runnable exit) { discardOr(exit); }
     private void discardOr(Runnable next) {
         if (editor.getText().toString().equals(saved) && name.getText().toString().equals(opened)) { next.run(); return; }
         new AlertDialog.Builder(activity).setMessage("放弃尚未保存的更改？")
@@ -209,37 +210,114 @@ final class WorkspacePane extends LinearLayout {
         call("workspace_list",args(null,null), text -> choose("",names(text)));
     }
     private void choose(String directory,String[] entries) {
-        AlertDialog.Builder picker=new AlertDialog.Builder(activity)
-            .setTitle(directory.isEmpty()?"工作区文件":directory)
-            .setNegativeButton("取消",null);
-        if(entries.length==0) picker.setMessage("此目录还没有文件");
-        else picker.setItems(entries,(dialog,index)->{
-            String path=directory.isEmpty()?entries[index]:directory+"/"+entries[index];
-            if(path.endsWith("/")){
-                String folder=path.substring(0,path.length()-1);
-                call("workspace_list",args(folder,null),text->choose(folder,names(text)));
-            } else {
-                discardOr(()->call("read_file",args(path,null),content->replace(path,content)));
+        java.util.Arrays.sort(entries, String.CASE_INSENSITIVE_ORDER);
+        LinearLayout content = new LinearLayout(activity);
+        content.setOrientation(VERTICAL);
+        EditText query = new EditText(activity);
+        query.setHint("搜索此目录");
+        query.setSingleLine();
+        content.addView(query);
+        ListView results = new ListView(activity);
+        content.addView(results, new LayoutParams(-1, dp(activity, 270)));
+        AlertDialog.Builder builder = new AlertDialog.Builder(activity)
+                .setTitle(directory.isEmpty() ? "本机文件" : directory)
+                .setView(content).setNegativeButton("取消", null);
+        if (!directory.isEmpty()) builder.setNeutralButton("上一级", (d,w) -> {
+            int split = directory.lastIndexOf('/');
+            if (split < 0) list();
+            else {
+                String parent = directory.substring(0, split);
+                call("workspace_list", args(parent,null), text -> choose(parent,names(text)));
             }
         });
-        if(!directory.isEmpty()) picker.setNeutralButton("工作区根目录",(d,w)->list());
-        picker.show();
+        AlertDialog dialog = builder.create();
+        ArrayAdapter<String> items = new ArrayAdapter<>(activity, android.R.layout.simple_list_item_1);
+        items.addAll(entries);
+        results.setAdapter(items);
+        query.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(android.text.Editable s) {
+                String key = s.toString().toLowerCase(java.util.Locale.ROOT);
+                items.setNotifyOnChange(false);
+                items.clear();
+                for (String file : entries)
+                    if (file.toLowerCase(java.util.Locale.ROOT).contains(key)) items.add(file);
+                items.notifyDataSetChanged();
+            }
+        });
+        results.setOnItemClickListener((parent,view,index,id) -> {
+            String entry = items.getItem(index);
+            String path = directory.isEmpty() ? entry : directory + "/" + entry;
+            dialog.dismiss();
+            if (path.endsWith("/")) {
+                String folder = path.substring(0,path.length()-1);
+                call("workspace_list",args(folder,null),text->choose(folder,names(text)));
+            } else discardOr(()->call("read_file",args(path,null),contentText->replace(path,contentText)));
+        });
+        dialog.show();
     }
     private void saveFile() {
-        String path=name.getText().toString();
-        if(path.trim().isEmpty()){name.setError("请输入文件名");return;}
-        String value=editor.getText().toString();
-        Runnable write=()->call("write_file",args(path,value), result->{opened=path;saved=value;feedback("已保存 "+path);});
-        if(path.equals(opened)){write.run();return;}
-        int slash=path.lastIndexOf('/');
-        String directory=slash<0?"":path.substring(0,slash);
-        String leaf=path.substring(slash+1);
-        call("workspace_list",args(directory,null),text->{
-            if(java.util.Arrays.asList(names(text)).contains(leaf))
-                new AlertDialog.Builder(activity).setMessage("覆盖已有文件 "+path+"？")
-                    .setPositiveButton("覆盖",(d,w)->write.run()).setNegativeButton("取消",null).show();
-            else write.run();
-        },write);
+        String path = name.getText().toString();
+        if (path.trim().isEmpty()) { name.setError("请输入文件名"); return; }
+        String value = editor.getText().toString();
+        if (value.indexOf('\0') >= 0 || value.getBytes(StandardCharsets.UTF_8).length > 1024 * 1024) {
+            feedback("操作失败 · 仅支持 1 MiB 以内的文本文件，草稿已保留。");
+            return;
+        }
+
+        // Null means create-only. Even an empty string is an exact overwrite precondition.
+        java.util.function.Consumer<String> write = original -> {
+            JSONObject request = args(path, value);
+            try {
+                if (original == null) {
+                    request.put("createOnly", true);
+                } else {
+                    byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(original.getBytes(StandardCharsets.UTF_8));
+                    StringBuilder hex = new StringBuilder(64);
+                    for (byte b : digest) {
+                        hex.append(Character.forDigit((b >>> 4) & 15, 16));
+                        hex.append(Character.forDigit(b & 15, 16));
+                    }
+                    request.put("expectedSha256", hex.toString());
+                }
+            } catch (org.json.JSONException | java.security.NoSuchAlgorithmException e) {
+                feedback("操作失败 · 无法建立保存条件，草稿已保留。");
+                return;
+            }
+            call("write_file", request, result -> {
+                opened = path;
+                saved = value;
+                feedback("已保存 " + path);
+            }, () -> feedback("操作失败 · 文件可能已变化或无法确认写入，草稿已保留。请核对文件或另存。"));
+        };
+
+        boolean editing = path.equals(opened);
+        Runnable readExisting = () -> call("read_file", args(path, null), original -> {
+            if (original.indexOf('\0') >= 0 || original.getBytes(StandardCharsets.UTF_8).length > 1024 * 1024) {
+                feedback("操作失败 · 仅支持覆盖 1 MiB 以内的文本文件，草稿已保留。");
+            } else if (editing) {
+                if (!saved.equals(original)) feedback("文件已被修改，编辑内容已保留。请另存为新文件。");
+                else write.accept(original);
+            } else {
+                // Bind approval to the version observed before the dialog, not a later read.
+                new AlertDialog.Builder(activity).setMessage("覆盖已有文件 " + path + "？")
+                        .setPositiveButton("覆盖", (d,w) -> write.accept(original))
+                        .setNegativeButton("取消", null).show();
+            }
+        }, () -> feedback("操作失败 · 无法读取原文件，请确认它是 1 MiB 以内的 UTF-8 文本。草稿已保留。"));
+        if (editing) {
+            readExisting.run();
+            return;
+        }
+        int slash = path.lastIndexOf('/');
+        String directory = slash < 0 ? "" : path.substring(0, slash);
+        String leaf = path.substring(slash + 1);
+        call("workspace_list", args(directory, null), text -> {
+            if (java.util.Arrays.asList(names(text)).contains(leaf)) readExisting.run();
+            else write.accept(null);
+        });
     }
     void syncOverlayButton() {
         boolean active = PetOverlayService.isRunning();

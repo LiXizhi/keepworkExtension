@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+unset SSLKEYLOGFILE SSL_CERT_FILE SSL_CERT_DIR
+python="${BAIFAN_PYTHON:-$PWD/.venv/bin/python}"
+if [[ ! -x "$python" ]]; then
+    echo "请先安装本目录的 Python 依赖，或指定已有环境的 BAIFAN_PYTHON 路径。" >&2
+    exit 2
+fi
+case "${1:-}" in
+    usb) shift; exec "$python" -E -s -B voice_usb.py "$@" ;;
+    test) shift; exec "$python" -E -s -B -m unittest discover -s . -p 'test_*.py' "$@" ;;
+    *) exec "$python" -E -s -B relay.py "$@" ;;
+esac

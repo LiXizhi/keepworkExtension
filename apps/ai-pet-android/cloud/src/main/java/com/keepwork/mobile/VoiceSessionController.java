@@ -21,6 +21,7 @@ import android.speech.tts.UtteranceProgressListener;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /**
  * Foreground continuous speech-input controller backed by Android SpeechRecognizer + optional TTS.
@@ -38,6 +39,8 @@ final class VoiceSessionController {
         void onStateChanged(State state, String message);
         void onPartialTranscript(String partial);
         void onFinalUtterance(String utterance);
+        // Timeout/error partials are editable text only, never a send trigger.
+        default void onRecoveredUtterance(String utterance) { onPartialTranscript(utterance); }
         void onLevelChanged(float normalizedLevel);
     }
 
@@ -56,6 +59,11 @@ final class VoiceSessionController {
     private TextToSpeech tts;
     private boolean ttsReady;
     private String pendingTtsText;
+    private String utteranceId;
+    private DragonNarrator narrator;
+    private static DragonNarrator audible;
+    private boolean rolePlayback;
+    private long playbackEpoch;
     private boolean receiversRegistered;
     private Object modeChangedListener; // AudioManager.OnModeChangedListener on API 31+
 
@@ -66,28 +74,20 @@ final class VoiceSessionController {
     private int consecutiveSilence;
     private int transientRetryCount;
     private int generation;
+    private long dictationEpoch = -1;
     private String latestPartial = "";
     private boolean destroyed;
 
     private final Runnable restartTask = this::beginRecognitionCycle;
 
-    // AudioFocus is requested ONLY for local TTS playback, never during SpeechRecognizer capture.
+    // AudioFocus is requested ONLY for reply playback, never during SpeechRecognizer capture.
     // External RecognitionService processes (e.g. GoogleTTSRecognitionService) request their own
     // transient focus when opening the microphone; holding EXCLUSIVE focus ourselves causes an
     // immediate self-inflicted AUDIOFOCUS_LOSS_TRANSIENT loop.
-    private final AudioManager.OnAudioFocusChangeListener focusListener = focusChange -> {
-        if (destroyed || state != State.SPEAKING) return;
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS
-                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            main.post(() -> {
-                if (state == State.SPEAKING) {
-                    stopTtsInternal();
-                    abandonAudioFocus();
-                    transition(State.IDLE, "语音播报已被其他音频打断");
-                }
-            });
-        }
-    };
+    private void focusChanged(long epoch, int change) {
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            finishPlayback(epoch, "语音播报已被其他音频打断");
+    }
 
     private final BroadcastReceiver systemReceiver = new BroadcastReceiver() {
         @Override
@@ -117,6 +117,14 @@ final class VoiceSessionController {
         return state == State.LISTENING;
     }
 
+    boolean ownsDictation() {
+        if (destroyed || dictationEpoch < 0) return false;
+        VoiceArbiter leases = VoiceArbiter.shared();
+        return state == State.LISTENING
+                ? leases.dictationEpoch(arbiterOwnerId) == dictationEpoch
+                : state == State.IDLE && leases.acquisitionEpoch() == dictationEpoch;
+    }
+
     boolean isSpeechServiceAvailable() {
         if (SpeechRecognizer.isRecognitionAvailable(appContext)) return true;
         return Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext);
@@ -136,6 +144,7 @@ final class VoiceSessionController {
     /** Starts capture strictly from a deliberate foreground user tap. */
     boolean startByUser() {
         if (destroyed) return false;
+        stopSpeaking();
         if (appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             transition(State.PAUSED, "需要麦克风权限才能使用连续语音输入");
             return false;
@@ -144,8 +153,6 @@ final class VoiceSessionController {
             transition(State.UNAVAILABLE, "当前设备未安装系统语音识别服务，可直接编辑下方草稿或使用输入法听写");
             return false;
         }
-        stopTtsInternal();
-        abandonAudioFocus();
         if (isInCallAudioMode()) {
             transition(State.PAUSED, "当前正在通话中，挂断后轻点「继续说话」");
             return false;
@@ -153,12 +160,14 @@ final class VoiceSessionController {
         VoiceArbiter.Result arbitration = VoiceArbiter.shared().acquireDictation(
                 arbiterOwnerId,
                 false,
-                () -> main.post(() -> stopByUser("已切换至实时语音通话，连续听写已释放麦克风"))
+                () -> stopByUser("已切换语音入口，连续听写已释放麦克风")
         );
         if (arbitration == VoiceArbiter.Result.BLOCKED_BY_REALTIME_CALL) {
             transition(State.PAUSED, "实时语音通话进行中，请先挂断通话后再开启连续听写");
             return false;
         }
+        dictationEpoch = VoiceArbiter.shared().dictationEpoch(arbiterOwnerId);
+        if (dictationEpoch < 0) return false;
         pausedForAutoSend = false;
         consecutiveSilence = 0;
         transientRetryCount = 0;
@@ -185,6 +194,7 @@ final class VoiceSessionController {
         consecutiveSilence = 0;
         main.removeCallbacks(restartTask);
         teardownRecognizer();
+        stopTtsInternal();
         abandonAudioFocus();
         VoiceArbiter.shared().release(VoiceArbiter.Mode.DICTATION, arbiterOwnerId);
         listener.onPartialTranscript("");
@@ -195,7 +205,7 @@ final class VoiceSessionController {
     /** Pauses immediately on Activity onStop / backgrounding. Never auto-resumes. */
     void pauseForBackground() {
         if (destroyed) return;
-        if (state == State.LISTENING || state == State.SPEAKING) {
+        if (state == State.LISTENING || state == State.SPEAKING || ownsDictation()) {
             generation++;
             pausedForAutoSend = false;
             main.removeCallbacks(restartTask);
@@ -209,29 +219,124 @@ final class VoiceSessionController {
         }
     }
 
-    /** Speaks a short summary reply via system TTS while pausing capture to prevent echo. */
-    void speakReply(String text) {
-        if (destroyed || text == null || text.trim().isEmpty()) return;
-        String clean = sanitizeForSpeech(text);
-        if (clean.isEmpty()) return;
+    /** Invalidate in-flight synthesis immediately on voice or consent changes. */
+    static void stopDragonNarration() {
+        VoiceArbiter.shared().stopPlayback();
+    }
+
+    static boolean dragonAudible() { return audible != null; }
+
+    boolean replyAudible() {
+        return state == State.SPEAKING && (!rolePlayback || (narrator != null && audible == narrator));
+    }
+
+    private void setAudible(DragonNarrator source) {
+        if (audible == source) return;
+        audible = source;
+        CompanionSession session = CompanionSession.current();
+        if (session != null) main.post(session::publish);
+    }
+
+    /** Only this fixed phrase may be sent without enabling cloud task narration. */
+    void previewDragon() {
+        CompanionSession session = CompanionSession.current();
+        DragonVoice.Profile profile = DragonVoice.forRole(appContext, "gpt");
+        if (session == null || profile == null || !"gpt".equals(session.target.role)) {
+            replyNotice("请先选择小龙女并启用角色声线");
+            return;
+        }
+        String key = session.target.key;
+        long epoch = session.selectionEpoch();
+        BooleanSupplier allowed = () -> !session.calling() && !session.connecting
+                && session.currentSelection(epoch, key) && session.signedIn();
+        if (!allowed.getAsBoolean()) {
+            replyNotice("请确认已登录，结束通话后再试听");
+            return;
+        }
+        play("嗨，我在这儿！你看，是这样。", profile, allowed);
+    }
+
+    void speakReply(String text, String roleId, BooleanSupplier current) {
+        if (destroyed || text == null || text.trim().isEmpty() || !current.getAsBoolean()) return;
+        DragonVoice.Profile profile = DragonVoice.forRole(appContext, roleId);
+        if (profile != null && !DragonVoice.canNarrate(appContext)) {
+            replyNotice("请先在「右上角头像 → 伙伴声音」允许联网播报");
+            return;
+        }
+        String clean = profile == null ? sanitizeForSpeech(text) : TaskReplySpeech.forCloud(text);
+        if (clean.isEmpty()) {
+            replyNotice("回复含敏感内容或没有可朗读的正文，已保留文字");
+            return;
+        }
+        play(clean, profile, () -> DragonVoice.canNarrate(appContext) && current.getAsBoolean());
+    }
+
+    private boolean canPlay() {
+        android.os.PowerManager power = appContext.getSystemService(android.os.PowerManager.class);
+        android.app.KeyguardManager lock = appContext.getSystemService(android.app.KeyguardManager.class);
+        return power != null && power.isInteractive() && lock != null && !lock.isDeviceLocked()
+                && audioManager != null && audioManager.getMode() == AudioManager.MODE_NORMAL;
+    }
+
+    private void play(String clean, DragonVoice.Profile profile, BooleanSupplier allowed) {
+        if (destroyed) return;
+        if (!canPlay()) {
+            replyNotice("锁屏或通话中，暂不播报");
+            return;
+        }
+        stopSpeaking();
+        final long epoch = ++playbackEpoch;
+        if (!VoiceArbiter.shared().acquirePlayback(arbiterOwnerId, () -> finishPlayback(epoch, "已停止播报"))) {
+            replyNotice("其他语音入口正在使用中，暂不播报");
+            return;
+        }
         generation++;
         main.removeCallbacks(restartTask);
         teardownRecognizer();
-        stopTtsInternal();
-        abandonAudioFocus();
         listener.onPartialTranscript("");
         listener.onLevelChanged(0f);
-        transition(State.SPEAKING, "正在播报回复…（轻点「开始说话」可随时打断）");
-        requestAudioFocus();
-        ensureTtsAndSpeak(clean);
+        rolePlayback = profile != null;
+        transition(State.SPEAKING, profile == null ? "正在播报回复，可随时打断" : "小龙女正在准备播报，可随时打断");
+        if (epoch != playbackEpoch || destroyed) return;
+        try {
+            if (!requestAudioFocus(epoch)) {
+                finishPlayback(epoch, "其他音频正在使用中，暂不播报");
+                return;
+            }
+            if (profile == null) {
+                ensureTtsAndSpeak(clean);
+                return;
+            }
+            narrator = new DragonNarrator(appContext, profile, clean,
+                    () -> epoch == playbackEpoch && !destroyed && canPlay() && allowed.getAsBoolean(),
+                    ok -> {
+                        if (epoch == playbackEpoch && narrator != null)
+                            finishPlayback(epoch, ok ? "播报完成" : narrator.failureHint());
+                    });
+            narrator.onAudioStart(() -> {
+                if (epoch != playbackEpoch || destroyed || narrator == null) return;
+                setAudible(narrator);
+                replyNotice("小龙女正在播报，可随时打断");
+            });
+            narrator.start();
+        } catch (RuntimeException unavailable) {
+            finishPlayback(epoch, "语音播报暂不可用，已保留文字");
+        }
+    }
+
+    void replyNotice(String message) {
+        if (!destroyed) listener.onStateChanged(state, message);
+    }
+
+    private void finishPlayback(long epoch, String message) {
+        if (destroyed || state != State.SPEAKING || epoch != playbackEpoch) return;
+        stopTtsInternal();
+        abandonAudioFocus();
+        transition(State.IDLE, message);
     }
 
     void stopSpeaking() {
-        if (destroyed) return;
-        stopTtsInternal();
-        if (state == State.SPEAKING) {
-            transition(State.IDLE, "已停止播报");
-        }
+        finishPlayback(playbackEpoch, "已停止播报");
     }
 
     void destroy() {
@@ -240,6 +345,7 @@ final class VoiceSessionController {
         generation++;
         main.removeCallbacks(restartTask);
         teardownRecognizer();
+        stopTtsInternal();
         abandonAudioFocus();
         VoiceArbiter.shared().release(VoiceArbiter.Mode.DICTATION, arbiterOwnerId);
         unregisterReceivers();
@@ -255,7 +361,7 @@ final class VoiceSessionController {
     }
 
     private void pauseByInterruption(String reason) {
-        if (destroyed || (state != State.LISTENING && state != State.SPEAKING)) return;
+        if (destroyed || (state != State.LISTENING && state != State.SPEAKING && !ownsDictation())) return;
         generation++;
         pausedForAutoSend = false;
         main.removeCallbacks(restartTask);
@@ -270,6 +376,10 @@ final class VoiceSessionController {
 
     private void beginRecognitionCycle() {
         if (destroyed || state != State.LISTENING || pausedForAutoSend) return;
+        if (VoiceArbiter.shared().webCaptureOutstanding()) {
+            pauseByInterruption("正在结束网页收音，请稍后再点一次");
+            return;
+        }
         if (isInCallAudioMode()) {
             pauseByInterruption("检测到通话进行中，已暂停收音（挂断后轻点恢复）");
             return;
@@ -333,7 +443,10 @@ final class VoiceSessionController {
                     listener.onLevelChanged(0f);
 
                     String text = bestResult(results);
-                    if (text.isEmpty()) text = fallbackPartial;
+                    if (text.isEmpty() && !fallbackPartial.isEmpty()) {
+                        recoverPartial(fallbackPartial);
+                        return;
+                    }
                     if (!text.isEmpty()) {
                         consecutiveSilence = 0;
                         transientRetryCount = 0;
@@ -343,7 +456,7 @@ final class VoiceSessionController {
                     if (continuousMode) {
                         scheduleRestart(CONTINUOUS_RESTART_DELAY_MS);
                     } else {
-                        transition(State.IDLE, "识别完成，可继续说话或发送");
+                        transition(State.IDLE, "识别完成，可继续说话或发送", !text.isEmpty());
                     }
                 }
 
@@ -358,15 +471,7 @@ final class VoiceSessionController {
 
                     // Never silently discard already-recognized partial speech on end/timeout/error.
                     if (!rescued.isEmpty()) {
-                        consecutiveSilence = 0;
-                        transientRetryCount = 0;
-                        listener.onFinalUtterance(rescued);
-                        if (state != State.LISTENING || pausedForAutoSend) return;
-                        if (continuousMode) {
-                            scheduleRestart(CONTINUOUS_RESTART_DELAY_MS);
-                        } else {
-                            transition(State.IDLE, "识别完成，可继续说话或发送");
-                        }
+                        recoverPartial(rescued);
                         return;
                     }
 
@@ -429,6 +534,12 @@ final class VoiceSessionController {
         }
     }
 
+    private void recoverPartial(String text) {
+        if (!ownsDictation()) return;
+        listener.onRecoveredUtterance(text);
+        stopByUser("未收到完整识别结果，请核对草稿后手动发送");
+    }
+
     private SpeechRecognizer createRecognizer() {
         if (preferOnDevice && Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)) {
             return SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext);
@@ -450,6 +561,8 @@ final class VoiceSessionController {
 
     private void teardownRecognizer() {
         if (recognizer != null) {
+            // Invalidate this cycle before cancel() can synchronously report an error.
+            generation++;
             try {
                 recognizer.cancel();
                 recognizer.destroy();
@@ -459,7 +572,7 @@ final class VoiceSessionController {
         }
     }
 
-    private boolean requestAudioFocus() {
+    private boolean requestAudioFocus(long epoch) {
         if (audioManager == null) return true;
         abandonAudioFocus();
         AudioAttributes attrs = new AudioAttributes.Builder()
@@ -468,7 +581,7 @@ final class VoiceSessionController {
                 .build();
         focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                 .setAudioAttributes(attrs)
-                .setOnAudioFocusChangeListener(focusListener, main)
+                .setOnAudioFocusChangeListener(change -> focusChanged(epoch, change), main)
                 .build();
         return audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
     }
@@ -483,9 +596,15 @@ final class VoiceSessionController {
         }
     }
 
+    private void speakLocal(String text) {
+        utteranceId = "kw-reply-" + UUID.randomUUID();
+        if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId) == TextToSpeech.ERROR)
+            finishPlayback(playbackEpoch, "系统语音播报不可用");
+    }
+
     private void ensureTtsAndSpeak(String text) {
         if (ttsReady && tts != null) {
-            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "kw-reply-" + UUID.randomUUID());
+            speakLocal(text);
             return;
         }
         pendingTtsText = text;
@@ -499,20 +618,14 @@ final class VoiceSessionController {
                     }
                     tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                         @Override public void onStart(String utteranceId) {}
-                        @Override public void onDone(String utteranceId) {
+                        @Override public void onDone(String id) {
                             main.post(() -> {
-                                abandonAudioFocus();
-                                if (!destroyed && state == State.SPEAKING) {
-                                    transition(State.IDLE, "播报完成，轻点「开始说话」继续对话");
-                                }
+                                if (id != null && id.equals(utteranceId)) finishPlayback(playbackEpoch, "播报完成");
                             });
                         }
-                        @Override public void onError(String utteranceId) {
+                        @Override public void onError(String id) {
                             main.post(() -> {
-                                abandonAudioFocus();
-                                if (!destroyed && state == State.SPEAKING) {
-                                    transition(State.IDLE, "语音播报中断");
-                                }
+                                if (id != null && id.equals(utteranceId)) finishPlayback(playbackEpoch, "语音播报中断");
                             });
                         }
                     });
@@ -520,18 +633,25 @@ final class VoiceSessionController {
                     String queued = pendingTtsText;
                     pendingTtsText = null;
                     if (queued != null && state == State.SPEAKING) {
-                        tts.speak(queued, TextToSpeech.QUEUE_FLUSH, null, "kw-reply-" + UUID.randomUUID());
+                        speakLocal(queued);
                     }
                 } else {
-                    pendingTtsText = null;
-                    if (state == State.SPEAKING) transition(State.IDLE, "系统语音播报不可用");
+                    if (pendingTtsText != null) finishPlayback(playbackEpoch, "系统语音播报不可用");
                 }
             }));
         }
     }
 
     private void stopTtsInternal() {
+        playbackEpoch++;
+        VoiceArbiter.shared().release(VoiceArbiter.Mode.REPLY_PLAYBACK, arbiterOwnerId);
+        utteranceId = null;
         pendingTtsText = null;
+        if (narrator != null) {
+            if (narrator == audible) setAudible(null);
+            narrator.stop();
+            narrator = null;
+        }
         if (tts != null) {
             try {
                 tts.stop();
@@ -584,7 +704,15 @@ final class VoiceSessionController {
     }
 
     private void transition(State next, String message) {
+        transition(next, message, false);
+    }
+
+    private void transition(State next, String message, boolean completedSingle) {
+        if (next != State.LISTENING && !completedSingle) dictationEpoch = -1;
         state = next;
+        if (next == State.IDLE || next == State.PAUSED || next == State.UNAVAILABLE) {
+            VoiceArbiter.shared().release(VoiceArbiter.Mode.DICTATION, arbiterOwnerId);
+        }
         listener.onStateChanged(next, message == null ? "" : message);
     }
 

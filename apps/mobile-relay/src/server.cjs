@@ -48,7 +48,7 @@ const {
 
 const MAX_BODY_BYTES = 512 * 1024;
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,160}$/;
-const VALID_ACCOUNT_ID_RE = /^[a-zA-Z0-9._-]{1,120}$/;
+const VALID_ACCOUNT_ID_RE = /^(?:default|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|grokx-[0-9a-f]{32})$/;
 const VALID_DECISIONS = new Set(['accept', 'decline', 'cancel']);
 const VALID_MODES = new Set(['craft', 'ask', 'plan']);
 const VALID_APPROVAL_MODES = new Set([
@@ -56,6 +56,43 @@ const VALID_APPROVAL_MODES = new Set([
     'app', 'never', 'on-request', 'untrusted', 'read-only',
 ]);
 const VALID_INPUT_MODES = new Set(['text', 'voice']);
+
+// Stream frames can wait for drain across a permission change. Never queue
+// image fields, including legacy aliases. Direct authorized previews are separate.
+const MAC_PREVIEW = /^(?:thumbnail(?:jpeg)?|afterScreenshot|image|data|screenshot)Base64$/i;
+function macMetadata(key, value) {
+    return MAC_PREVIEW.test(key) ? undefined : value;
+}
+
+function targetMismatch() {
+    throw new McpUpstreamError('The selected session target changed. Refresh and select it again.', {
+        status: 409, code: 'TARGET_MISMATCH',
+    });
+}
+
+function verifyTarget(session, requested, { allowInitialRole = false } = {}) {
+    if (!session || !VALID_ID_RE.test(session.id) || session.archived || session.busy) targetMismatch();
+    for (const key of ['sessionId', 'workspaceId', 'backend', 'accountId', 'roleId']) {
+        if (requested[key] === undefined || requested[key] === '') continue;
+        if (allowInitialRole && key === 'roleId' && !session.roleId && VALID_ID_RE.test(requested.roleId)) continue;
+        if (requested[key] !== session[key === 'sessionId' ? 'id' : key]) targetMismatch();
+    }
+}
+
+// Native MCP replies often have {state, turnId} without an ID. Bind that
+// direct receipt to its POST, but never manufacture acceptance from HTTP 200.
+function submissionFor(reply, sessionId, requestId) {
+    const session = reply?.session || reply;
+    const direct = reply?.submission;
+    const receipt = direct || (session?.lastSubmission?.requestId === requestId ? session.lastSubmission : null);
+    if (session?.id !== sessionId || !receipt || typeof receipt.state !== 'string' || !receipt.state
+            || (receipt.id && receipt.id !== requestId) || (receipt.requestId && receipt.requestId !== requestId)) {
+        throw new McpUpstreamError('Missing or mismatched task receipt. Synchronize the original session.', {
+            status: 502, code: 'SUBMISSION_UNKNOWN', acceptanceUnknown: true,
+        });
+    }
+    return { ...receipt, id: requestId, requestId };
+}
 
 function sendJson(res, status, data) {
     if (res.headersSent) return;
@@ -107,6 +144,31 @@ function createRelayServer(config, options = {}) {
         throw new Error(`Refusing to bind non-loopback host: ${config.listenHost}`);
     }
     const mcp = options.mcpClient || new McpClient(config);
+
+    // Some earlier Mac daemons report permission without checking it at capture.
+    // No version checks: retain peers with no such field and their own consent UI.
+    let macPreviewRevision = 0;
+    let macRevoking = 0;
+    function canShowMacPreview(revision, status) {
+        return revision === macPreviewRevision && !macRevoking && status && typeof status === 'object'
+            && !Array.isArray(status) && status.ok !== false
+            && !status.error && status.stopped !== true && status.paused !== true
+            && (status.alwaysAllowScreenshots === undefined || status.alwaysAllowScreenshots === true);
+    }
+    async function checkMacCapture(revision) {
+        if (!canShowMacPreview(revision, await mcp.macStatus())) {
+            throw new McpUpstreamError('请先在 Mac 上明确允许截图后重试', {
+                status: 403, code: 'SCREENSHOT_FORBIDDEN',
+            });
+        }
+    }
+    // Never report a completed action as failed just because its preview is unavailable.
+    async function macActionReceipt(revision, data) {
+        if (!data?.approval?.thumbnailJpegBase64 && !data?.approval?.thumbnailBase64
+                && !data?.result?.afterScreenshotBase64) return data;
+        const status = await mcp.macStatus().catch(() => null);
+        return canShowMacPreview(revision, status) ? data : JSON.parse(JSON.stringify(data, macMetadata));
+    }
     const petAssets = options.petAssets !== undefined
         ? options.petAssets
         : createPetAssetStore(options.petAssetsOptions || {});
@@ -138,6 +200,7 @@ function createRelayServer(config, options = {}) {
     const NATIVE_CACHE_TTL_MS = 120 * 1000;
     const workspaceDiscoveryOptions = options.workspaceDiscoveryOptions || {};
     const vaultsRoot = options.vaultsRoot || defaultVaultsRoot();
+    const voiceVaults = config.voiceVaults || {};
     let tunnelClient = options.tunnelClient || null;
     const apnsTokens = new Map(); // activityId -> { token, updatedAt }
 
@@ -408,9 +471,9 @@ function createRelayServer(config, options = {}) {
             : null;
         return {
             roleId: stored.roleId || '',
-            workspaceId: stored.workspaceId || (matchedWs ? matchedWs.id : ''),
-            workspaceName: stored.workspaceName || (matchedWs ? matchedWs.name : ''),
-            accountId: stored.accountId || (rawSession && rawSession.accountId ? String(rawSession.accountId) : ''),
+            workspaceId: root ? (matchedWs?.id || '') : (stored.workspaceId || ''),
+            workspaceName: root ? (matchedWs?.name || '') : (stored.workspaceName || ''),
+            accountId: rawSession && Object.hasOwn(rawSession, 'accountId') ? (rawSession.accountId || 'default') : stored.accountId,
             lastInputMode: stored.lastInputMode || 'text',
             turnStartedAt: Number(stored.turnStartedAt || 0),
             updatedAt: Number(stored.updatedAt || 0),
@@ -420,6 +483,48 @@ function createRelayServer(config, options = {}) {
     function sessionUsesAccountRoute(sessionId) {
         const stored = sessionId && sessionMeta[sessionId];
         return Boolean(stored && stored.accountId && stored.accountId !== 'default');
+    }
+
+    async function checkedTarget(sessionId, requested, allowInitialRole = false) {
+        if (typeof sessionId !== 'string' || !VALID_ID_RE.test(sessionId)) targetMismatch();
+        const raw = await mcp.getSession(sessionId, { useAccountRoute: sessionUsesAccountRoute(sessionId) });
+        const snapshot = compactSession(raw, metaForSession(raw));
+        verifyTarget(snapshot, { ...requested, sessionId }, { allowInitialRole });
+        return snapshot;
+    }
+
+    async function validatePolicy(backend, policy) {
+        if (policy === undefined || policy === '' || policy === 'default') return;
+        if (!VALID_APPROVAL_MODES.has(policy)) {
+            throw new McpUpstreamError('Invalid approvalMode', { status: 400, code: 'INVALID_REQUEST' });
+        }
+        // Query executable-only metadata. A full login probe on the critical
+        // send path can stall a voice turn for tens of seconds.
+        const backends = await mcp.backends({ probe: 'executable' });
+        const modes = backends?.[backend]?.approvalModes;
+        if (!Array.isArray(modes) || !modes.includes(policy)) {
+            throw new McpUpstreamError('This backend does not support the selected approval policy.', {
+                status: 501, code: 'UNSUPPORTED_FEATURE',
+            });
+        }
+    }
+
+    function vaultIdentity(input) {
+        const entry = typeof input.roleId === 'string' && Object.hasOwn(voiceVaults, input.roleId)
+            ? voiceVaults[input.roleId] : null;
+        if (!entry || !entry.userId || !entry.characterId || entry.userId !== input.userId
+                || entry.characterId !== input.characterId) {
+            throw new McpUpstreamError('No matching authorized character vault.', { status: 403, code: 'VAULT_FORBIDDEN' });
+        }
+        return { vaultsRoot, userId: entry.userId, characterId: entry.characterId };
+    }
+
+    async function vaultTarget(input) {
+        const { sessionId, workspaceId, accountId, roleId } = input;
+        if ([sessionId, workspaceId, accountId].every((value) => value === undefined)) return null;
+        if (!sessionId || !workspaceId || !accountId || !resolveWorkspaceDynamic(workspaceId)?.exists) targetMismatch();
+        await checkedTarget(sessionId, { workspaceId, accountId, roleId });
+        return { sessionId, workspaceId, accountId };
     }
 
     function recordSessionMeta(sessionId, meta) {
@@ -462,7 +567,9 @@ function createRelayServer(config, options = {}) {
         const toInspect = sorted.slice(0, 6);
         const macPendingPromise = health.data && health.data.macControlApi && typeof mcp.macStatus === 'function'
             ? mcp.macStatus()
-                .then((st) => (Array.isArray(st && st.pendingApprovals) ? st.pendingApprovals : []))
+                // compactLiveSummary needs only the count. Avoid retaining images
+                // while other sessions finish loading.
+                .then((st) => new Array(Array.isArray(st?.pendingApprovals) ? Math.min(99, st.pendingApprovals.length) : 0))
                 .catch(() => [])
             : Promise.resolve([]);
 
@@ -810,11 +917,14 @@ function createRelayServer(config, options = {}) {
                         ),
                         unifiedApprovals: true,
                         characterVault: true,
+                        scopedCharacterVault: Object.keys(voiceVaults).length > 0,
+                        sessionTargetChecks: true,
                         cloudTunnel: Boolean(tunnelClient && tunnelClient.connected),
                         apnsPush: Boolean(config.cloudTunnelUrl),
                     },
                     workspaces,
                     roleRoutes: config.roleRoutes,
+                    voiceVaults,
                     backends,
                     ...(backendsError ? { backendsError } : {}),
                 });
@@ -943,9 +1053,16 @@ function createRelayServer(config, options = {}) {
 
             // GET /v1/vault/context (<= 2 KiB scrubbed Character Vault summary for realtime voice)
             if (method === 'GET' && parts.length === 3 && parts[1] === 'vault' && parts[2] === 'context') {
-                const userId = url.searchParams.get('userId') || '';
-                const characterId = url.searchParams.get('characterId') || '';
-                const summary = loadVoiceContextSummary({ vaultsRoot, userId, characterId });
+                const query = Object.fromEntries(url.searchParams);
+                // Older clients did not include an explicit role. Never
+                // resolve them to the first vault found on this machine.
+                if (!query.roleId) {
+                    sendJson(res, 200, loadVoiceContextSummary({ vaultsRoot }));
+                    return;
+                }
+                const identity = vaultIdentity(query);
+                const target = await vaultTarget(query);
+                const summary = loadVoiceContextSummary({ ...identity, target });
                 sendJson(res, 200, summary);
                 return;
             }
@@ -958,16 +1075,20 @@ function createRelayServer(config, options = {}) {
                     sendJson(res, 400, { error: 'Non-empty summary is required', code: 'INVALID_REQUEST' });
                     return;
                 }
+                const identity = vaultIdentity(body);
+                const target = await vaultTarget(body);
                 const saved = appendVoiceReceipt({
-                    vaultsRoot,
-                    userId: typeof body.userId === 'string' ? body.userId : '',
-                    characterId: typeof body.characterId === 'string' ? body.characterId : '',
+                    ...identity,
                     sourceApp: typeof body.sourceApp === 'string' ? body.sourceApp : 'mobile-realtime-voice',
                     title: typeof body.title === 'string' ? body.title : '移动端实时语音动态',
                     summary,
                     poseHint: typeof body.poseHint === 'string' ? body.poseHint : 'happy',
-                    metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : {},
+                    metadata: { roleId: body.roleId, ...target },
                 });
+                if (!saved.ok) {
+                    sendJson(res, 404, { code: 'VAULT_NOT_FOUND', error: 'Configured vault is unavailable.' });
+                    return;
+                }
                 sendJson(res, 201, saved);
                 return;
             }
@@ -1099,9 +1220,14 @@ function createRelayServer(config, options = {}) {
                         roleId: 'gpt',
                         backend: String(item.backend || 'codex'),
                         workspaceId: matchedWs ? matchedWs.id : '',
-                        workspaceName: matchedWs ? matchedWs.name : (cwd ? path.basename(cwd) : ''),
+                        // Rust native catalog's workspace is a display label only.
+                        workspaceName: matchedWs ? matchedWs.name : path.basename(String(cwd || item.workspace || '')).slice(0, 80),
+                        accountId: String(item.accountId || 'default'),
+                        approvalMode: item.approvalMode || null,
+                        busy: !!(item.busy || item.externalBusy || item.status === 'active'),
+                        archived: !!item.archived,
                         title: String(item.title || item.preview || item.name || 'Codex 会话').slice(0, 120),
-                        status: item.status === 'active' ? 'running' : 'idle',
+                        status: item.busy || item.externalBusy || item.status === 'active' ? 'running' : 'idle',
                         cursor: 0,
                         updatedAt,
                         pendingCount: 0,
@@ -1130,12 +1256,13 @@ function createRelayServer(config, options = {}) {
                         sendJson(res, 400, { error: 'Invalid sessionId', code: 'INVALID_REQUEST' });
                         return;
                     }
-                    const raw = await mcp.getSession(existingSessionId);
-                    const meta = metaForSession(raw);
-                    if (roleId) {
-                        recordSessionMeta(existingSessionId, { roleId, workspaceId: meta.workspaceId, workspaceName: meta.workspaceName });
-                    }
-                    sendJson(res, 200, compactSession(raw, { ...meta, roleId: roleId || meta.roleId }));
+                    const snapshot = await checkedTarget(existingSessionId, body, true);
+                    if (!snapshot.roleId) snapshot.roleId = roleId;
+                    recordSessionMeta(existingSessionId, {
+                        roleId: snapshot.roleId, workspaceId: snapshot.workspaceId,
+                        workspaceName: snapshot.workspaceName, accountId: snapshot.accountId,
+                    });
+                    sendJson(res, 200, snapshot);
                     return;
                 }
 
@@ -1148,8 +1275,14 @@ function createRelayServer(config, options = {}) {
                     sendJson(res, 501, { error: 'Native session attach is not supported by this MCP client', code: 'UNSUPPORTED_FEATURE' });
                     return;
                 }
+                if ((existingSessionId && existingSessionId !== 'native:' + tid)
+                        || (body.accountId && body.accountId !== 'default')) targetMismatch();
                 const opened = await mcp.openNativeSession(backend, tid);
+                if (opened.threadId !== tid || opened.backend !== backend) targetMismatch();
                 const meta = metaForSession(opened);
+                const snapshot = compactSession(opened, meta);
+                verifyTarget(snapshot, { ...body, sessionId: opened.id, accountId: 'default' }, { allowInitialRole: true });
+                if (!snapshot.workspaceId || !resolveWorkspaceDynamic(snapshot.workspaceId)?.exists) targetMismatch();
                 const resolvedRole = roleId || meta.roleId || 'gpt';
                 recordSessionMeta(opened.id, {
                     roleId: resolvedRole,
@@ -1203,7 +1336,11 @@ function createRelayServer(config, options = {}) {
                 };
                 if (typeof body.model === 'string' && body.model.trim()) payload.model = body.model.trim();
                 let useAccountRoute = false;
-                let normalizedAccountId = '';
+                let normalizedAccountId = 'default';
+                if (body.accountId !== undefined && typeof body.accountId !== 'string') {
+                    sendJson(res, 400, { error: 'Invalid accountId', code: 'INVALID_REQUEST' });
+                    return;
+                }
                 if (typeof body.accountId === 'string' && body.accountId.trim()) {
                     const acct = body.accountId.trim();
                     if (!VALID_ACCOUNT_ID_RE.test(acct)) {
@@ -1220,16 +1357,9 @@ function createRelayServer(config, options = {}) {
                         useAccountRoute = true;
                     }
                 }
-                let useApprovalRoute = false;
-                if (typeof body.approvalMode === 'string' && body.approvalMode.trim()) {
-                    const policy = body.approvalMode.trim();
-                    if (!VALID_APPROVAL_MODES.has(policy)) {
-                        sendJson(res, 400, { error: `Unsupported approvalMode "${policy}"`, code: 'INVALID_REQUEST' });
-                        return;
-                    }
-                    payload.approvalMode = policy;
-                    if (policy !== 'default') useApprovalRoute = true;
-                }
+                await validatePolicy(backend, body.approvalMode);
+                const useApprovalRoute = !!body.approvalMode && body.approvalMode !== 'default';
+                if (body.approvalMode) payload.approvalMode = body.approvalMode;
 
                 let created;
                 try {
@@ -1246,19 +1376,22 @@ function createRelayServer(config, options = {}) {
                     }
                     throw err;
                 }
+                const createdMeta = metaForSession(created);
+                if (!created?.id || created.backend !== backend || created.conversationId !== conversationId
+                        || (created.accountId || 'default') !== normalizedAccountId
+                        || (useApprovalRoute && created.approvalMode !== body.approvalMode)
+                        || (createdMeta.roleId && roleId && createdMeta.roleId !== roleId)
+                        || ((createdMeta.workspaceId || created.roots?.length) && createdMeta.workspaceId !== ws.id)) {
+                    targetMismatch();
+                }
                 recordSessionMeta(created.id, {
                     roleId,
                     workspaceId: ws.id,
                     workspaceName: ws.name,
-                    ...(normalizedAccountId ? { accountId: normalizedAccountId } : {}),
+                    accountId: normalizedAccountId,
                 });
                 notifyLiveSummary();
-                sendJson(res, 200, compactSession(created, {
-                    roleId,
-                    workspaceId: ws.id,
-                    workspaceName: ws.name,
-                    ...(normalizedAccountId ? { accountId: normalizedAccountId } : {}),
-                }));
+                sendJson(res, 200, compactSession(created, metaForSession(created)));
                 return;
             }
 
@@ -1329,18 +1462,19 @@ function createRelayServer(config, options = {}) {
                     if (typeof body.model === 'string' && body.model.trim()) payload.model = body.model.trim();
                     if (typeof body.effort === 'string' && body.effort.trim()) payload.effort = body.effort.trim();
                     if (typeof body.mode === 'string' && VALID_MODES.has(body.mode)) payload.mode = body.mode;
-                    let useApprovalRoute = false;
-                    if (typeof body.approvalMode === 'string' && body.approvalMode.trim()) {
-                        const policy = body.approvalMode.trim();
-                        if (!VALID_APPROVAL_MODES.has(policy)) {
-                            sendJson(res, 400, { error: `Unsupported approvalMode "${policy}"`, code: 'INVALID_REQUEST' });
-                            return;
-                        }
-                        payload.approvalMode = policy;
-                        if (policy !== 'default') useApprovalRoute = true;
+                    const check = ['accountId', 'workspaceId', 'backend', 'roleId', 'approvalMode']
+                        .some((key) => Object.hasOwn(body, key)) || sessionUsesAccountRoute(sessionId);
+                    const target = check ? await checkedTarget(sessionId, body) : null;
+                    if (body.workspaceId && !resolveWorkspaceDynamic(body.workspaceId)?.exists) targetMismatch();
+                    if (target?.status === 'uncertain') {
+                        throw new McpUpstreamError('Reconcile the previous submission first.', {
+                            status: 409, code: 'SUBMISSION_UNKNOWN', acceptanceUnknown: true,
+                        });
                     }
-                    const useAccountRoute = sessionUsesAccountRoute(sessionId)
-                        || (typeof body.accountId === 'string' && body.accountId.trim() && body.accountId.trim() !== 'default');
+                    await validatePolicy(target?.backend, body.approvalMode);
+                    const useApprovalRoute = !!body.approvalMode && body.approvalMode !== 'default';
+                    if (body.approvalMode) payload.approvalMode = body.approvalMode;
+                    const useAccountRoute = !!target && target.accountId !== 'default';
 
                     let reply;
                     try {
@@ -1357,11 +1491,12 @@ function createRelayServer(config, options = {}) {
                         }
                         throw err;
                     }
-                    const rawSession = reply.session || reply;
+                    const rawSession = reply?.session || reply;
+                    const submission = submissionFor(reply, sessionId, requestId);
                     recordSessionMeta(sessionId, { lastInputMode: inputMode, turnStartedAt: Date.now() });
                     notifyLiveSummary();
                     sendJson(res, 200, {
-                        submission: reply.submission || { id: requestId, state: 'accepted' },
+                        submission,
                         session: compactSession(rawSession, metaForSession(rawSession)),
                         ...(Array.isArray(reply.warnings) && reply.warnings.length ? { warnings: reply.warnings } : {}),
                     });
@@ -1531,10 +1666,12 @@ function createRelayServer(config, options = {}) {
 
             // /v1/mac/* — native Mac App / AXUIElement / Computer-Use control proxy
             if (parts[1] === 'mac') {
+                const revision = macPreviewRevision;
                 // GET /v1/mac/status
                 if (method === 'GET' && parts.length === 3 && parts[2] === 'status') {
                     const data = await mcp.macStatus();
-                    sendJson(res, 200, data);
+                    sendJson(res, 200, canShowMacPreview(revision, data)
+                        ? data : JSON.parse(JSON.stringify(data, macMetadata)));
                     return;
                 }
 
@@ -1555,7 +1692,9 @@ function createRelayServer(config, options = {}) {
                     if (typeof body.windowTitle === 'string' && body.windowTitle.trim()) {
                         payload.windowTitle = body.windowTitle.trim().slice(0, 120);
                     }
+                    await checkMacCapture(revision);
                     const data = await mcp.macScreenshot(payload);
+                    await checkMacCapture(revision);
                     sendJson(res, 200, data);
                     return;
                 }
@@ -1571,10 +1710,13 @@ function createRelayServer(config, options = {}) {
                         });
                         return;
                     }
+                    const capture = tool === 'computer_use' && String(body.action || '').trim() === 'screenshot';
+                    if (capture) await checkMacCapture(revision);
                     const data = await mcp.macAction(body);
+                    if (capture) await checkMacCapture(revision);
                     const statusCode = data && (data.status === 'pending_approval' || data.status === 'approval_required') ? 202 : 200;
                     if (statusCode === 202) notifyLiveSummary();
-                    sendJson(res, statusCode, data);
+                    sendJson(res, statusCode, await macActionReceipt(revision, data));
                     return;
                 }
 
@@ -1593,7 +1735,7 @@ function createRelayServer(config, options = {}) {
                     }
                     const data = await mcp.macRespondApproval(approvalId, { decision });
                     notifyLiveSummary();
-                    sendJson(res, 200, data);
+                    sendJson(res, 200, await macActionReceipt(revision, data));
                     return;
                 }
 
@@ -1603,8 +1745,15 @@ function createRelayServer(config, options = {}) {
                     const reason = typeof body.reason === 'string' && body.reason.trim()
                         ? body.reason.trim().slice(0, 120)
                         : 'mobile_emergency_stop';
-                    const data = await mcp.macStop({ reason });
-                    sendJson(res, 200, data);
+                    macPreviewRevision++;
+                    macRevoking++;
+                    try {
+                        const data = await mcp.macStop({ reason });
+                        sendJson(res, 200, data);
+                    } finally {
+                        macRevoking--;
+                        macPreviewRevision++;
+                    }
                     return;
                 }
 
@@ -1618,11 +1767,26 @@ function createRelayServer(config, options = {}) {
                 // POST /v1/mac/screenshot-permission
                 if (method === 'POST' && parts.length === 3 && parts[2] === 'screenshot-permission') {
                     const body = await readJsonBody(req);
-                    const enabled = body.alwaysAllowScreenshots !== undefined
-                        ? Boolean(body.alwaysAllowScreenshots)
-                        : Boolean(body.allow);
-                    const data = await mcp.macSetScreenshotPermission({ alwaysAllowScreenshots: enabled });
-                    sendJson(res, 200, data);
+                    const { alwaysAllowScreenshots, allow } = body;
+                    const enabled = alwaysAllowScreenshots === undefined ? allow : alwaysAllowScreenshots;
+                    if (typeof enabled !== 'boolean' || (allow !== undefined && enabled !== allow)) {
+                        sendJson(res, 400, { error: 'Expected an unambiguous boolean', code: 'INVALID_REQUEST' });
+                        return;
+                    }
+                    // The desktop admin endpoint is trusted. Never delegate its grant capability to a paired phone.
+                    if (enabled) {
+                        sendJson(res, 403, { error: '请在 Mac 上允许截图', code: 'SCREENSHOT_PERMISSION_REQUIRES_DESKTOP' });
+                        return;
+                    }
+                    macPreviewRevision++;
+                    macRevoking++;
+                    try {
+                        const data = await mcp.macSetScreenshotPermission({ alwaysAllowScreenshots: false });
+                        sendJson(res, 200, data);
+                    } finally {
+                        macRevoking--;
+                        macPreviewRevision++;
+                    }
                     return;
                 }
 
@@ -1672,12 +1836,12 @@ function createRelayServer(config, options = {}) {
                         flush();
                     });
 
-                    writeText(JSON.stringify({ kind: 'status', status: initialStatus }) + '\n');
+                    writeText(JSON.stringify({ kind: 'status', status: initialStatus }, macMetadata) + '\n');
 
                     const abortUpstream = mcp.openMacEventStream({
                         onEvent(packet) {
                             if (!res.destroyed) {
-                                pendingFrame = JSON.stringify(packet) + '\n';
+                                pendingFrame = JSON.stringify(packet, macMetadata) + '\n';
                                 flush();
                             }
                         },

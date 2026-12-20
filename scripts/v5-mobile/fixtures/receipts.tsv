@@ -1,0 +1,11 @@
+case	requestId	state	currentDraft	acknowledged	pending	clearDraft
+lost	r1	unknown	d1	false	true	false
+foreign	r2	accepted	d1	false	true	false
+future	r1	future	d1	false	true	false
+rejected	r1	rejected	d1	false	false	false
+accepted	r1	accepted	d1	true	false	true
+edited	r1	accepted	d2	true	false	false
+complete	r1	completed	d1	true	false	true
+queued	r1	queued	d1	true	false	true
+running	r1	running	d1	true	false	true
+submitted	r1	submitted	d1	true	false	true

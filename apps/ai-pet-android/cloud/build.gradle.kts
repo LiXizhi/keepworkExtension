@@ -54,6 +54,21 @@ val brandDisplayName = brandSection["displayName"] as String
 val brandDisplayNameEn = (brandSection["displayNameEn"] as? String) ?: "Baifan"
 val hideOriginInUi = (brandSection["hideOriginInUi"] as? Boolean) ?: true
 
+// Both installed apps use this module. Only the explicitly selected debug build
+// gets the local public certificate, offline audition and paired speaker ID.
+val baifanTarget = providers.gradleProperty("baifanTarget").orElse("regular").get()
+require(baifanTarget in setOf("regular", "v5qa")) { "Use -PbaifanTarget=regular or v5qa" }
+val personal = baifanTarget == "v5qa"
+val voiceDir = rootProject.file(".toolchains/personal-voice")
+val speaker = if (personal) {
+    val id = voiceDir.resolve("speaker.id").readText().trim()
+    require(id.matches(Regex("S_[a-zA-Z0-9_-]{4,254}"))) { "Invalid local speaker ID" }
+    val allowed = setOf("raw/baifan_voice.crt", "raw/dragon_yuanqi.mp3")
+    val res = voiceDir.resolve("res")
+    require(res.walk().filter { it.isFile }.map { it.relativeTo(res).invariantSeparatorsPath }.toSet() == allowed)
+    id
+} else ""
+
 val gallery = layout.buildDirectory.dir("generated/cloud-gallery")
 val jni = layout.buildDirectory.dir("generated/cloud-jni")
 val prepareGallery by tasks.registering(Exec::class) {
@@ -82,8 +97,15 @@ android {
             ?: listOf("arm64-v8a")
         ndk { abiFilters += requestedAbis }
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.2.220"
+        versionCode = 101
+        versionName = "0.2.294"
+        buildConfigField("boolean", "PERSONAL_VOICE", "false")
+        buildConfigField("String", "PERSONAL_SPEAKER", "\"\"")
+        buildConfigField("int", "PERSONAL_CERT", "0")
+        buildConfigField("int", "PERSONAL_PREVIEW", "0")
+        // Normal builds keep all paired conversations private. Device QA can
+        // explicitly allow individual throwaway session IDs in a debug build.
+        buildConfigField("String", "OVERLAY_EVIDENCE_SESSIONS", "\"\"")
         buildConfigField("String", "BRAND_DISPLAY_NAME", buildConfigStr(brandDisplayName))
         buildConfigField("String", "BRAND_DISPLAY_NAME_EN", buildConfigStr(brandDisplayNameEn))
         buildConfigField("boolean", "HIDE_ORIGIN_IN_UI", hideOriginInUi.toString())
@@ -113,8 +135,26 @@ android {
         buildConfigField("String", "MCP_SERVICE_NAME", buildConfigStr(mcpServiceName))
         buildConfigField("String", "MCP_RUNTIME_PRODUCT", buildConfigStr(mcpRuntimeProduct))
     }
+    buildTypes {
+        getByName("debug") {
+            if (personal) {
+                applicationIdSuffix = ".v5qa"
+                buildConfigField("boolean", "PERSONAL_VOICE", "true")
+                buildConfigField("String", "PERSONAL_SPEAKER", buildConfigStr(speaker))
+                buildConfigField("int", "PERSONAL_CERT", "com.keepwork.mobile.R.raw.baifan_voice")
+                buildConfigField("int", "PERSONAL_PREVIEW", "com.keepwork.mobile.R.raw.dragon_yuanqi")
+            }
+            providers.gradleProperty("overlayEvidenceSessions").orNull?.let { ids ->
+                require(ids.split(",").all { it.matches(Regex("[a-zA-Z0-9_-]{1,128}")) })
+                buildConfigField("String", "OVERLAY_EVIDENCE_SESSIONS", buildConfigStr(ids))
+            }
+        }
+    }
     signingConfigs {
         getByName("debug") { storeFile = rootProject.file(".toolchains/dev-debug.keystore") }
+    }
+    if (personal) {
+        sourceSets.getByName("debug").res.srcDirs("src/v5qa/res", voiceDir.resolve("res"))
     }
     sourceSets.getByName("main").assets.srcDir(gallery)
     sourceSets.getByName("main").assets.srcDir(bridgeAssets)

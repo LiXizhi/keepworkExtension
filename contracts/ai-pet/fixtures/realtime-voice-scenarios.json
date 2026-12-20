@@ -3,6 +3,50 @@
   "provider": "keepwork-doubao-s2s3",
   "scenarios": [
     {
+      "id": "unpaired-phone-screen-two-turns",
+      "description": "After a local grant, only a new question can request a phone observation. No previous image or late result enters the next turn.",
+      "config": { "enablePhoneScreen": true, "enableMacTools": false },
+      "steps": [
+        { "rx": { "type": "gateway.ready", "client_session_init": true }, "expectTxTypes": ["session.create"] },
+        { "rx": { "type": "session.created" }, "expectState": "listening" },
+        { "rx": { "type": "conversation.item.input_audio_transcription.completed", "item_id": "a", "text": "现在是什么颜色？" } },
+        {
+          "rx": { "type": "response.function_call_arguments.done", "items": [{ "call_id": "p1", "name": "read_phone_screen" }] },
+          "expectAction": "phone_screen_call", "expectNoAction": "mac_tool_call"
+        },
+        {
+          "rx": { "type": "response.function_call_arguments.done", "items": [{ "call_id": "p1", "name": "read_phone_screen" }] },
+          "expectNoAction": "phone_screen_call"
+        },
+        { "rx": { "type": "conversation.item.input_audio_transcription.completed", "item_id": "b", "text": "换页后呢？" } },
+        { "localEvent": { "type": "phone_screen_result", "call_id": "p1", "text": "红色" }, "expectTxTypes": [] },
+        {
+          "rx": { "type": "response.function_call_arguments.done", "items": [{ "call_id": "p2", "name": "read_phone_screen" }] },
+          "expectAction": "phone_screen_call"
+        },
+        { "localEvent": { "type": "phone_screen_result", "call_id": "p2", "text": "蓝色" }, "expectTxTypes": ["conversation.item.create"] },
+        { "localEvent": { "type": "phone_screen_result", "call_id": "p2", "text": "蓝色" }, "expectTxTypes": [] }
+      ]
+    },
+    {
+      "id": "paired-mac-does-not-grant-phone-screen",
+      "description": "Legacy clients without the opt-in can still use the Mac. A phone read cannot be routed to the desktop.",
+      "config": { "enableMacTools": true },
+      "steps": [
+        { "rx": { "type": "session.created" }, "expectState": "listening" },
+        { "rx": { "type": "conversation.item.input_audio_transcription.completed", "item_id": "u", "text": "看手机" } },
+        {
+          "rx": { "type": "response.function_call_arguments.done", "items": [{ "call_id": "p", "name": "read_phone_screen" }] },
+          "expectNoAction": "phone_screen_call", "expectTxTypes": []
+        },
+        { "localEvent": { "type": "phone_screen_result", "call_id": "p", "text": "late" }, "expectTxTypes": [] },
+        {
+          "rx": { "type": "response.function_call_arguments.done", "items": [{ "call_id": "m", "name": "mac_control" }] },
+          "expectMacToolCallId": "m"
+        }
+      ]
+    },
+    {
       "id": "handshake-and-tool-registration",
       "description": "gateway.ready triggers session.create with 16kHz PCM input, 24kHz PCM output, and Mac control tools; session.created transitions session to listening",
       "config": {
@@ -204,6 +248,39 @@
           "expectAction": "session_limit_reached",
           "expectShouldSendUplink": false
         }
+      ]
+    },
+    {
+      "id": "history-write-gate",
+      "description": "Only a successful ordered native history write admits input. History echo events do not produce new bubbles.",
+      "config": {
+        "requireHistoryWriteAck": true,
+        "contextTurns": [
+          { "role": "user", "content": "拍哪里？" },
+          { "role": "assistant", "content": "海边 🌊" }
+        ]
+      },
+      "steps": [
+        { "rx": { "type": "gateway.ready" }, "expectShouldSendUplink": false },
+        { "rx": { "type": "session.created" }, "expectTxTypes": ["conversation.item.create"], "expectAction": "history_write_pending", "expectShouldSendUplink": false },
+        { "rx": { "type": "session.updated" }, "expectTxTypes": [], "expectNoAction": "session_ready", "expectShouldSendUplink": false },
+        { "localEvent": { "type": "send_text", "text": "晚些再发" }, "expectTxTypes": [] },
+        { "localEvent": { "type": "history_write_complete" }, "expectAction": "session_ready", "expectShouldSendUplink": true },
+        { "rx": { "type": "conversation.item.created", "item": { "role": "user", "content": [{ "text": "拍哪里？" }] } }, "expectNoAction": "subtitle" }
+      ]
+    },
+    {
+      "id": "paused-selector-is-still-metered",
+      "description": "An open selector pauses capture and playback, rejects late data and still expires on the configured limit.",
+      "config": { "startedAtMs": 1000, "maxSessionMins": 1 },
+      "steps": [
+        { "rx": { "type": "session.created" }, "expectShouldSendUplink": true },
+        { "localEvent": { "type": "pause_interruption", "reason": "selector" }, "expectShouldSendUplink": false },
+        { "rx": { "type": "response.output_audio.started" }, "expectState": "paused", "expectShouldSendUplink": false },
+        { "rx": { "type": "response.output_text.delta", "delta": "stale" }, "expectNoAction": "subtitle" },
+        { "localEvent": { "type": "tick_idle", "nowMs": 61000 }, "expectAction": "session_limit_reached", "expectState": "ended" },
+        { "localEvent": { "type": "resume_by_user" }, "expectState": "ended", "expectShouldSendUplink": false },
+        { "rx": { "type": "session.updated" }, "expectNoAction": "session_ready" }
       ]
     }
   ]

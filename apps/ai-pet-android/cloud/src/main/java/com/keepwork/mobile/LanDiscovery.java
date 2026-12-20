@@ -18,8 +18,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
  * Discovers Keepwork mobile-relay instances on the same Wi-Fi LAN via Android NsdManager (mDNS / Bonjour).
@@ -71,15 +69,16 @@ final class LanDiscovery {
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final NsdManager nsdManager;
-    private final Map<String, DiscoveredMac> discovered = new LinkedHashMap<>();
-    private final Map<String, String> serviceNameToKey = new LinkedHashMap<>();
+    // Each active DNS-SD service owns its endpoint. Device IDs deduplicate the UI only.
+    private final Map<String, DiscoveredMac> endpointsByService = new LinkedHashMap<>();
     private final Queue<NsdServiceInfo> legacyResolveQueue = new ArrayDeque<>();
     private final Map<String, NsdManager.ServiceInfoCallback> api34Callbacks = new LinkedHashMap<>();
 
-    private ExecutorService callbackExecutor;
     private WifiManager.MulticastLock multicastLock;
     private final List<NsdManager.DiscoveryListener> discoveryListeners = new ArrayList<>();
-    private boolean started;
+    private volatile long scan;
+    private volatile boolean started;
+    private final Map<String, NsdServiceInfo> legacyFound = new LinkedHashMap<>();
     private boolean legacyResolving;
 
     LanDiscovery(Context context, Listener listener) {
@@ -90,15 +89,13 @@ final class LanDiscovery {
 
     void start() {
         if (started) return;
+        long epoch = ++scan;
         if (nsdManager == null) {
             notifyStatus("当前设备不支持局域网自动发现");
             return;
         }
         started = true;
         acquireMulticastLock();
-        if (Build.VERSION.SDK_INT >= 34) {
-            callbackExecutor = Executors.newSingleThreadExecutor();
-        }
         notifyStatus("正在自动搜索同一 Wi-Fi 下的电脑…");
 
         List<String> types = new ArrayList<>();
@@ -111,9 +108,10 @@ final class LanDiscovery {
         for (String svcType : types) {
             NsdManager.DiscoveryListener dl = new NsdManager.DiscoveryListener() {
                 @Override public void onDiscoveryStarted(String regType) {
-                    if (discovered.isEmpty()) {
-                        notifyStatus("正在自动搜索同一 Wi-Fi 下的电脑…");
-                    }
+                    main.post(() -> {
+                        if (epoch == scan && started && endpointsByService.isEmpty())
+                            notifyStatus("正在自动搜索同一 Wi-Fi 下的电脑…");
+                    });
                 }
 
                 @Override public void onServiceFound(NsdServiceInfo serviceInfo) {
@@ -122,13 +120,13 @@ final class LanDiscovery {
                     if (type == null || (!type.contains(BuildConfig.MDNS_SERVICE_TYPE) && !type.contains("_keepwork-relay._tcp"))) {
                         return;
                     }
-                    main.post(() -> handleServiceFound(serviceInfo));
+                    main.post(() -> { if (epoch == scan) handleServiceFound(serviceInfo); });
                 }
 
                 @Override public void onServiceLost(NsdServiceInfo serviceInfo) {
                     if (!started || serviceInfo == null) return;
                     String name = serviceInfo.getServiceName();
-                    main.post(() -> handleServiceLost(name));
+                    main.post(() -> { if (epoch == scan) handleServiceLost(name); });
                 }
 
                 @Override public void onDiscoveryStopped(String serviceType) {
@@ -136,9 +134,10 @@ final class LanDiscovery {
 
                 @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {
                     Log.w(TAG, "NSD startDiscovery failed (" + serviceType + "): " + errorCode);
-                    if (discovered.isEmpty() && discoveryListeners.size() <= 1) {
-                        notifyStatus("局域网扫描启动失败（错误码 " + errorCode + "）");
-                    }
+                    main.post(() -> {
+                        if (epoch == scan && started && endpointsByService.isEmpty() && discoveryListeners.size() <= 1)
+                            notifyStatus("局域网扫描启动失败（错误码 " + errorCode + "）");
+                    });
                 }
 
                 @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {
@@ -154,14 +153,17 @@ final class LanDiscovery {
             }
         }
         if (startedCount == 0) {
-            notifyStatus("无法开启局域网发现，请确认已连接 Wi-Fi");
             stop();
+            notifyStatus("无法开启局域网发现，请确认已连接 Wi-Fi");
         }
     }
 
     void stop() {
+        scan++;
         if (!started) return;
         started = false;
+        endpointsByService.clear();
+        legacyFound.clear();
         legacyResolveQueue.clear();
         legacyResolving = false;
 
@@ -182,10 +184,6 @@ final class LanDiscovery {
                 }
             }
             api34Callbacks.clear();
-        }
-        if (callbackExecutor != null) {
-            callbackExecutor.shutdownNow();
-            callbackExecutor = null;
         }
         releaseMulticastLock();
     }
@@ -218,13 +216,15 @@ final class LanDiscovery {
         if (Build.VERSION.SDK_INT >= 34) {
             registerApi34Resolver(info);
         } else {
+            legacyFound.put(info.getServiceName(), info);
             legacyResolveQueue.add(info);
             drainLegacyResolveQueue();
         }
     }
 
     private void handleServiceLost(String serviceName) {
-        if (serviceName == null) return;
+        if (!started || serviceName == null) return;
+        legacyFound.remove(serviceName);
         if (Build.VERSION.SDK_INT >= 34) {
             NsdManager.ServiceInfoCallback cb = api34Callbacks.remove(serviceName);
             if (cb != null && nsdManager != null) {
@@ -234,31 +234,32 @@ final class LanDiscovery {
                 }
             }
         }
-        String key = serviceNameToKey.remove(serviceName);
-        if (key != null && discovered.remove(key) != null) {
-            notifyHostsChanged();
-        }
+        if (endpointsByService.remove(serviceName) != null) notifyHostsChanged();
     }
 
     private void registerApi34Resolver(NsdServiceInfo serviceInfo) {
-        if (Build.VERSION.SDK_INT < 34 || callbackExecutor == null) return;
+        if (Build.VERSION.SDK_INT < 34 || !started) return;
+        final long epoch = scan;
         String name = serviceInfo.getServiceName();
         if (name == null || api34Callbacks.containsKey(name)) return;
         NsdManager.ServiceInfoCallback cb = new NsdManager.ServiceInfoCallback() {
+            private boolean current() {
+                return started && scan == epoch && api34Callbacks.get(name) == this;
+            }
+
             @Override public void onServiceInfoCallbackRegistrationFailed(int errorCode) {
+                if (!current()) return;
+                api34Callbacks.remove(name);
                 Log.w(TAG, "ServiceInfoCallback registration failed for " + name + ": " + errorCode);
             }
 
             @Override public void onServiceUpdated(NsdServiceInfo updated) {
-                if (!started || updated == null) return;
-                DiscoveredMac mac = parseServiceInfoApi34(updated);
-                if (mac != null) {
-                    main.post(() -> upsertDiscovered(mac));
-                }
+                if (!current() || updated == null) return;
+                updateEndpoint(name, parseServiceInfoApi34(updated));
             }
 
             @Override public void onServiceLost() {
-                main.post(() -> handleServiceLost(name));
+                if (current()) handleServiceLost(name);
             }
 
             @Override public void onServiceInfoCallbackUnregistered() {
@@ -266,7 +267,9 @@ final class LanDiscovery {
         };
         api34Callbacks.put(name, cb);
         try {
-            nsdManager.registerServiceInfoCallback(serviceInfo, callbackExecutor, cb);
+            // Android may enqueue callbacks after unregister returns. Keep the executor
+            // alive and discard obsolete results on the same looper that owns the scan.
+            nsdManager.registerServiceInfoCallback(serviceInfo, main::post, cb);
         } catch (RuntimeException e) {
             api34Callbacks.remove(name);
             Log.w(TAG, "registerServiceInfoCallback failed", e);
@@ -278,11 +281,13 @@ final class LanDiscovery {
         if (!started || legacyResolving || nsdManager == null) return;
         NsdServiceInfo next = legacyResolveQueue.poll();
         if (next == null) return;
+        long epoch = scan;
         legacyResolving = true;
         try {
             nsdManager.resolveService(next, new NsdManager.ResolveListener() {
                 @Override public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
                     main.post(() -> {
+                        if (epoch != scan) return;
                         legacyResolving = false;
                         drainLegacyResolveQueue();
                     });
@@ -291,8 +296,9 @@ final class LanDiscovery {
                 @Override public void onServiceResolved(NsdServiceInfo resolved) {
                     DiscoveredMac mac = parseServiceInfoLegacy(resolved);
                     main.post(() -> {
+                        if (epoch != scan) return;
                         legacyResolving = false;
-                        if (started && mac != null) upsertDiscovered(mac);
+                        if (legacyFound.get(next.getServiceName()) == next) updateEndpoint(next.getServiceName(), mac);
                         drainLegacyResolveQueue();
                     });
                 }
@@ -366,19 +372,24 @@ final class LanDiscovery {
         }
     }
 
-    private void upsertDiscovered(DiscoveredMac mac) {
-        if (!started || mac == null) return;
-        String key = mac.key();
-        discovered.put(key, mac);
-        if (!mac.serviceName.isEmpty()) serviceNameToKey.put(mac.serviceName, key);
-        notifyHostsChanged();
+    private void updateEndpoint(String service, DiscoveredMac mac) {
+        if (!started || service == null) return;
+        // Prefer the latest announcement. A lost service may still have a live sibling.
+        DiscoveredMac previous = endpointsByService.remove(service);
+        if (mac != null && service.equals(mac.serviceName)) endpointsByService.put(service, mac);
+        if (previous != null || mac != null) notifyHostsChanged();
     }
 
     private void notifyHostsChanged() {
         if (listener == null) return;
-        List<DiscoveredMac> snapshot = Collections.unmodifiableList(new ArrayList<>(discovered.values()));
+        long epoch = scan;
+        Map<String, DiscoveredMac> devices = new LinkedHashMap<>();
+        for (DiscoveredMac endpoint : endpointsByService.values()) devices.put(endpoint.key(), endpoint);
+        List<DiscoveredMac> snapshot = Collections.unmodifiableList(new ArrayList<>(devices.values()));
         main.post(() -> {
+            if (!started || scan != epoch) return;
             listener.onHostsChanged(snapshot);
+            if (!started || scan != epoch) return;
             listener.onStatus(snapshot.isEmpty()
                     ? "正在自动搜索同一 Wi-Fi 下的电脑…"
                     : ("发现 " + snapshot.size() + " 台同一 Wi-Fi 下的电脑，请选择要连接哪一台："));
@@ -387,6 +398,7 @@ final class LanDiscovery {
 
     private void notifyStatus(String msg) {
         if (listener == null) return;
-        main.post(() -> listener.onStatus(msg));
+        long epoch = scan;
+        main.post(() -> { if (epoch == scan) listener.onStatus(msg); });
     }
 }

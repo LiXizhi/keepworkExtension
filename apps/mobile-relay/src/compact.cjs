@@ -341,7 +341,7 @@ function compactPendingItem(raw) {
     };
 }
 
-function compactMessageItem(item, sessionStatus) {
+function compactMessageItem(item, sessionStatus, hasLaterOutput) {
     if (!item || typeof item !== 'object') return null;
     const type = String(item.type || '');
     const id = String(item.id || '');
@@ -350,13 +350,19 @@ function compactMessageItem(item, sessionStatus) {
         const raw = extractUserText(item).trim();
         if (!raw) return null;
         const cut = truncate(raw, MAX_TEXT_CHARS);
-        return { id, role: 'user', type, text: cut.text, truncated: cut.truncated };
+        return { id, role: 'user', type, text: cut.text, truncated: cut.truncated || !!item.truncated,
+            final: item.final !== false && !item.interrupted && (!item.status || item.status === 'completed') };
     }
     if (type === 'agentMessage') {
         const raw = extractAssistantText(item).trim();
         if (!raw) return null;
         const cut = truncate(raw, MAX_TEXT_CHARS);
-        return { id, role: 'assistant', type, text: cut.text, truncated: cut.truncated };
+        // Partial replies and intermediate narration remain visible in history
+        // but never become input to the voice model as completed answers.
+        const final = !hasLaterOutput && ['completed', 'idle'].includes(sessionStatus)
+            && !item.interrupted && item.final !== false && (!item.status || item.status === 'completed')
+            && (!item.phase || item.phase === 'final_answer');
+        return { id, role: 'assistant', type, text: cut.text, truncated: cut.truncated || !!item.truncated, final };
     }
     if (type === 'commandExecution' || type === 'fileChange' || type === 'mcpToolCall') {
         let title = String(item.command || item.tool || item.name || type);
@@ -405,35 +411,37 @@ function compactSession(raw, meta = {}) {
     // Work backwards to avoid re-rendering every old tool for each progress frame.
     const recent = [];
     let currentTurn = true;
+    let hasLaterOutput = false;
     for (let i = items.length - 1; i >= 0 && recent.length < MAX_MESSAGES; i--) {
         const item = items[i];
-        const compacted = compactMessageItem(item, currentTurn ? status : 'idle');
+        const compacted = compactMessageItem(item, currentTurn ? status : 'idle', hasLaterOutput);
+        if (compacted?.role === 'assistant' && (progressSync?.state === 'partial' || raw.externalBusy)) {
+            compacted.final = false;
+        }
         if (compacted) recent.push(compacted);
-        if (item?.type === 'userMessage') currentTurn = false;
+        if (item?.type === 'userMessage') {
+            currentTurn = false;
+            hasLaterOutput = false;
+        } else if (compacted || item?.type === 'agentMessage') {
+            hasLaterOutput = true;
+        }
     }
     recent.reverse();
 
     const out = {
-        id: String(raw.id || ''),
-        conversationId: String(raw.conversationId || ''),
-        roleId: String(meta.roleId || inferRoleFromConversationId(raw.conversationId) || ''),
-        backend: String(raw.backend || 'codex'),
-        workspaceId: String(meta.workspaceId || ''),
-        workspaceName: String(meta.workspaceName || (Array.isArray(raw.rootNames) && raw.rootNames[0]) || ''),
+        ...compactSessionSummary(raw, meta),
         model: raw.model ? String(raw.model) : null,
         mode: String(raw.mode || 'craft'),
-        approvalMode: raw.approvalMode ? String(raw.approvalMode) : null,
-        ...(raw.accountId || meta.accountId ? { accountId: String(raw.accountId || meta.accountId) } : {}),
-        status,
         cursor: Number(raw.cursor || 0),
-        updatedAt: Number(raw.updatedAt || 0),
         error,
         workHint: inferWorkHint(status, items, error, progressSync, pending.length > 0),
         ...(progressSync ? { progressSync } : {}),
-        ...(typeof raw.lastSubmission?.requestId === 'string' ? {
+        ...(typeof raw.lastSubmission?.requestId === 'string'
+                && (!raw.lastSubmission.id || raw.lastSubmission.id === raw.lastSubmission.requestId) ? {
             lastSubmission: {
                 requestId: raw.lastSubmission.requestId.slice(0, 256),
                 state: String(raw.lastSubmission.state || 'unknown').slice(0, 32),
+                ...(raw.lastSubmission.turnId ? { turnId: String(raw.lastSubmission.turnId).slice(0, 256) } : {}),
             },
         } : {}),
         pending,
@@ -466,6 +474,10 @@ function compactSessionSummary(raw, meta = {}) {
         workspaceId: String(meta.workspaceId || ''),
         workspaceName: String(meta.workspaceName || (Array.isArray(raw.rootNames) && raw.rootNames[0]) || ''),
         title: truncate(raw.title || '', 120).text,
+        accountId: String(raw.accountId || meta.accountId || 'default'),
+        approvalMode: raw.approvalMode ? String(raw.approvalMode) : null,
+        busy: !!(raw.busy || raw.externalBusy),
+        archived: !!raw.archived,
         status: String(raw.status || 'idle'),
         updatedAt: Number(raw.updatedAt || 0),
     };

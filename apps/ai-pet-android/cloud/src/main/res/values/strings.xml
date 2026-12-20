@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">白饭军团</string>
+    <string name="app_build_label">%1$s %2$s（%3$d）</string>
+    <string name="work_pending">工作 · %1$d 待审批</string>
+    <string name="call_sharing">%1$s · 屏幕共享中</string>
 </resources>

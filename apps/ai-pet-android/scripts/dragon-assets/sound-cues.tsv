@@ -1,0 +1,190 @@
+id	kind	line	tts	voice_ms	sfx_ms	sfx_duration_ms	sfx_prompt
+idle_breath	出声	轻轻呼气	[soft exhale] 呼……	320	100	2600	Peaceful bedroom in spring, a warm breeze barely lifts a cotton curtain and distant leaves gently sway. Quiet warm low room tone. No speech, hiss, music or clicks.
+idle_look	出声	好奇轻咦	咦？	780	230	2350	Two whispers of fine hair swaying to opposite sides, a short pause between them, then a faint collar rustle. Soft isolated foley, no speech or music.
+drag_lift	说话	欸，飞起来啦！		250	80	1700	Quick upward puff of air under a tiny pair of wings, followed by two dangling slipper flutters, gentle airy stop. Soft isolated foley, no speech or music.
+click_happy	说话	嘿嘿，真棒！		680	540	1000	Two small soft hand claps in quick succession ending on a tiny bubbly upward chirp. Cute dry foley, no voices or music.
+click_shy	说话	别夸啦。		530	610	1840	Tiny fingertip pat on a cheek, then a bashful long silk cuff being straightened in two soft tugs. Soft isolated foley, no speech or music.
+click_angry	说话	我生气了！		420	270	1100	Two sleeves fold firmly across each other with one fluffy thump, a tiny rubbery puff, then stillness. Soft isolated foley, no speech or music.
+click_tickle	说话	哈哈，好痒！		280	300	2110	Quick irregular series of ruffled skirt swishes and playful soft squeaky fluffs, one brief pause, then a final wiggle. Soft isolated foley, no speech or music.
+click_wave	说话	嗨，我在这儿！		290	240	2120	Bright silk sleeve sweeps upward once, then two smaller friendly wrist swishes with soft edges. Soft isolated foley, no speech or music.
+walk	出声	走路时轻笑	哼哼，哼哼哼～	570	260	2380	Three light, evenly spaced little flat shoe steps on smooth wood, a faint trailing hem swish after each. Soft isolated foley, no speech or music.
+run	说话	我来啦！		220	190	2260	Quick tiny footsteps running across a wooden floor in soft shoes, six fast little steps steadily gaining pace. Cartoon foley, isolated, no voices, no music.
+float_step	说话	飘起来喽。		630	220	2230	A low warm updraft lifts two little wings, two airy marching pulses float above it and dissolve. Soft isolated foley, no speech or music.
+curious	说话	咦，什么呀？		350	270	1550	Light close-up rush of fine hair moving closer, then a tiny stretch of a soft cloth seam as the motion stops. Soft isolated foley, no speech or music.
+think	说话	你等一下。		360	520	1350	One muted fingertip tap against a padded palm, a second much softer tap after a thoughtful gap. Soft isolated foley, no speech or music.
+sigh	出声	叹气	[sighs] 唉……	300	330	2200	Slow descending whisper of air through a loose fabric fold, shoulders settling, faint soft fur brushing the floor. Soft isolated foley, no speech or music.
+surprise	说话	哇，真的？		570	460	1230	Sudden small airy bubble pop with a soft pair of cuff pats close together, a delicate bouncing tail. Soft isolated foley, no speech or music.
+proud	说话	我才聪明呢！		460	200	2120	Two little hands pat a cloth waistband almost together, pause, a tiny proud whip through the air from a tail tip. Soft isolated foley, no speech or music.
+sleepy	出声	打哈欠	[yawns] 哈啊……	410	430	2260	Fuzzy hood dipping twice, a tiny catch of velvet against cotton, then a sleepy soft rubbing sound. Soft isolated foley, no speech or music.
+work_think	出声	思索的低哼	唔……	570	230	1990	Fingertip slowly tracing a curved line on textured paper, a brief pause at a corner, one tiny tap. Soft isolated foley, no speech or music.
+work_busy	说话	马上就好！		290	130	2280	Two brisk stacks of small index cards shuffled aside, then one noticeably slower slide across a desk. Soft isolated foley, no speech or music.
+work_wait	说话	我等你呀。		610	310	1410	Fingers gently interlace under loose cuffs, a tiny cloth squeak as one finger lifts, immediate hush. Soft isolated foley, no speech or music.
+work_done	说话	瞧，这里！		690	850	1780	A neat pencil check stroke then a light upward flutter of a small sheet of paper, ends with a soft desk tap. Soft isolated foley, no speech or music.
+work_error	说话	哎，拐错弯了。		350	160	2410	A short wooden pencil skid, stops abruptly, then a much shorter correction stroke going back the other way. Soft isolated foley, no speech or music.
+read	出声	翻页时轻笑	嘿嘿……	920	340	2200	Small clothbound book opens, a single fine paper page lifts, turns carefully and lands softly on the stack. Soft isolated foley, no speech or music.
+coffee	出声	满足地轻哼	嗯哼～	1300	600	1840	Quiet porcelain handle tap, a small measured liquid sip and a subdued cup settling on a felt coaster. Soft isolated foley, no speech or music.
+stretch	出声	伸懒腰的长音	嘿呀——！	570	350	2290	Soft cotton knit stretching slowly upward, a short tension hold, then a long airy release of the fabric. Soft isolated foley, no speech or music.
+mirror	说话	今天也可爱！		550	190	1990	Tiny metal hand mirror handle shifts against a fingernail, one soft glassy tick when tilted, muted by a palm. Soft isolated foley, no speech or music.
+fixhair	说话	翘起来了。		630	360	1900	One smooth sweep of fine dry hair passing over an ear, then a softer strand tucked behind it. Soft isolated foley, no speech or music.
+write	说话	记下来啦。		440	270	1840	Small notebook lifted from a pocket, fingertip tracing a short dry stroke on its grainy cover, gentle hug against cloth. Soft isolated foley, no speech or music.
+scratch_head	说话	诶，哪儿呢？		510	470	1780	Three quiet little scratching strokes through fluffy hair beside a smooth horn, then a soft settling rustle. Soft isolated foley, no speech or music.
+talk_small	说话	我悄悄说。		190	480	1150	One restrained palm-up movement in a loose lace cuff, a soft whisper of fabric and a very short airy tail. Soft isolated foley, no speech or music.
+talk_big	说话	你看，是这样！		150	130	2060	Two silk sleeves drawing one broad arc in the air together, then a smaller inward gathering swish. Soft isolated foley, no speech or music.
+listen	出声	轻声回应	嗯哼？	450	180	1290	One delicate tiny long soft rustle of sweater fabric gently brushing a cheek in a quiet room. Subtle and muffled, no sharp transients, no voice, no music.
+sleep	出声	小呼噜	[snores] 呼噜……	430	460	2280	A small padded seat compresses, soft hands folding onto a pillow, downy fabric settling into quiet room air. Soft isolated foley, no speech or music.
+shrug	说话	我也不知道呀。		530	300	2160	A gentle double lift of loose shoulder fabric followed by a lower soft cotton flop as it relaxes. Soft isolated foley, no speech or music.
+nod_agree	说话	嗯，懂啦。		1380	1650	1600	Fine bangs swishing downward in one definite nod, a tiny padded stop and a soft upward rebound. Soft isolated foley, no speech or music.
+shake_no	说话	唔，换一个吧。		1040	620	3270	Two slow distinct left-to-right waves of silky hair, with soft deceleration at each turn, followed by quiet. Soft isolated foley, no speech or music.
+finger_heart	说话	一颗小心心。		920	620	2140	Tiny soft finger rub, pause, one rounded soap bubble bloop with a short airy sparkle as it floats forward. Soft isolated foley, no speech or music.
+hand_heart	说话	这么大，送你！		1260	410	2720	Two matching fabric swirls joining into a warm, rounded double heartbeat through a soft cushion. Soft isolated foley, no speech or music.
+blow_kiss	出声	飞吻	[kiss] 啾！	1440	1780	1800	Single delicate fingertip kiss pop, a light puff of air carrying it outward, soft flutter at the very end. Soft isolated foley, no speech or music.
+bow_thanks	说话	谢谢你呀。		720	420	2800	Gentle pleated dress rustle bending forward, held pause, then a quieter upward swish with a soft fabric settle. Soft isolated foley, no speech or music.
+salute	说话	小龙报到！		470	180	1140	A pair of very light heels clicking together, then one quick crisp sleeve snap near a forehead. Soft isolated foley, no speech or music.
+beckon	说话	来，挨着我坐。		770	930	2870	Two little beckoning sleeve curls, a pause, then a soft shoe sliding aside to make space. Soft isolated foley, no speech or music.
+shush	说话	嘘，小点声。		550	300	1360	Faint finger passing through air followed by a soft downward brush of cotton, ending in near silence. Soft isolated foley, no speech or music.
+promise_pinky	说话	拉钩，说好啦。		1190	1020	2240	Fine soft cord curling once, two tiny wooden beads touching gently, a playful little elastic tug. Soft isolated foley, no speech or music.
+thumb_down	说话	这个不行哦。		1020	1350	1740	A soft downward rubber button thunk, pause, and a quick velvety flick as a palm opens again. Soft isolated foley, no speech or music.
+high_five	说话	来，击个掌！		470	1590	1090	One friendly palm slap with a rounded soft attack, brief springy rebound, close and low in volume. Soft isolated foley, no speech or music.
+air_quote	说话	打个小引号。		820	1200	1570	Two pairs of tiny dry fingertip clicks, light double accents with a clean space between the pairs. Soft isolated foley, no speech or music.
+count_three	说话	一、二，等于三！		690	760	2380	Three evenly spaced little felt-tipped taps on a wooden block, each slightly brighter than the last. Soft isolated foley, no speech or music.
+point_up	说话	抬头看！		920	1420	1540	A thin pointed upward air sweep, a soft feathery spin at its peak, gentle decay. Soft isolated foley, no speech or music.
+present_palms	说话	你选哪一个？		1560	390	3080	Two separate open-handed swishes, first a soft satin fold, then a slightly higher paper fan flutter and a pause. Soft isolated foley, no speech or music.
+sidestep	说话	这边给你留着。		620	790	2640	Sleeves gathered with a rustle, two small sideways shoe slides on a wooden floor, a soft heel tap to finish. Soft isolated foley, no speech or music.
+backstep	说话	慢一点，慢一点。		630	1050	2400	Quiet look-back swish, one cautious shoe landing toe first then heel, brief flutter of sleeves for balance. Soft isolated foley, no speech or music.
+tiptoe	出声	踮脚的嘘声	嘘……	430	530	2580	Two spaced, almost silent padded toe touches on floorboards with a faint wood creak under the second step. Soft isolated foley, no speech or music.
+march	说话	一二，一二！		510	410	3230	Four neat alternating miniature marching footfalls on a wooden floor, end with a soft double stamp. Soft isolated foley, no speech or music.
+skip_rope_step	说话	交叉，跳！		530	340	2730	Two springy low shoe hops crossing then opening apart, a short sharp lace flick between soft landings. Soft isolated foley, no speech or music.
+hop_one_leg	出声	嘿咻两声	嘿咻，嘿咻！	1030	1290	2520	Two short bouncy landings on a single rubber sole, a quick balancing flutter, then one firmer foot plant. Soft isolated foley, no speech or music.
+bunny_hop	说话	我是小兔龙！		970	420	2310	Padded crouch, one springy airy bunny jump with a gentle rubber rise, land on two fluffy paws together. Soft isolated foley, no speech or music.
+turn_full	说话	转一圈儿！		510	460	3350	Four soft turning steps on hardwood under one continuous circular swish of a pleated skirt, gentle final stop. Soft isolated foley, no speech or music.
+pirouette	说话	小裙子飞起来啦！		710	510	2580	One satin toe shoe pivot squeak and a smooth rising skirt whirl, then two light heels settling together. Soft isolated foley, no speech or music.
+moonwalk	说话	看，倒着飘！		920	570	3410	Two long smooth backward leather sole glides, each ending with a soft lifted heel tick, slightly slippery texture. Soft isolated foley, no speech or music.
+sneak_peek	说话	找到我没？		1190	610	3630	Two separated soft peeking sounds, a quick fluffy hair swish, a quiet gap, and a smaller playful reverse swish. Soft isolated foley, no speech or music.
+stumble_recover	说话	哎哟，站稳啦。		390	220	2830	A little toe catches with a short scuff, frantic double sleeve flutter, one soft recovery step and an embarrassed cuff tug. Soft isolated foley, no speech or music.
+heel_click	出声	腾空欢呼	耶！	690	330	2150	Short air lift, a single clear click of two little shoe heels midair, then a hushed double landing on wood. Soft isolated foley, no speech or music.
+knee_slide_mime	出声	滑出时惊呼	哇哦！	760	510	2530	A padded knee makes gentle contact and slips briefly across a smooth floor, an outward sleeve flourish and stop. Soft isolated foley, no speech or music.
+sit_down	出声	坐下后轻笑	呼，嘿嘿。	1070	610	3620	Skirt edges gather in two folds, a low settling rustle onto a floor cushion, soft tail brushes the side. Soft isolated foley, no speech or music.
+stand_up	出声	起身使劲声	嘿——咻！	640	860	2760	Two soft palm pats on knees, a gradual upward fabric pull, light slippers adjusting into a balanced stance. Soft isolated foley, no speech or music.
+shoulder_roll	说话	肩膀松一松。		790	380	2780	Thick jersey collar shifting backward in a slow circle, soft seam friction, then two sleeves slacken together. Soft isolated foley, no speech or music.
+neck_tilt	说话	耳朵靠肩膀。		690	380	3410	A silky lock slides over a soft shoulder, returns through a quiet center, then slides the other way a little slower. Soft isolated foley, no speech or music.
+wrist_rotate	说话	小手转呀转。		1070	580	3250	Two loose sleeve cuffs circling very softly, ending with a pair of short loose hand flutters. Soft isolated foley, no speech or music.
+ankle_rotate	说话	脚尖画个圈。		890	1020	2660	Round scuff of a slipper toe on a soft mat, gentle weight shift, a second quieter circular scuff. Soft isolated foley, no speech or music.
+side_bend	说话	再远一点点。		640	430	3010	Smooth side seam tension rising slowly under a lifted sleeve, a held beat, then a soft stretch releasing. Soft isolated foley, no speech or music.
+forward_fold	说话	够到脚尖啦！		1220	510	3360	Layered fabric folds slowly downward, hair tips barely whisk a woven mat, soft sweep back up. Soft isolated foley, no speech or music.
+squat	说话	蹲下，起来！		580	630	2900	Two soft shoes pressing into a foam exercise mat, a gentle low compression sound followed by a springy release. Soft isolated foley, no speech or music.
+lunge	说话	后脚别动哦。		830	420	2810	One light shoe sliding forward onto rubber, gradual weight settling with a short soft squeak, controlled step back. Soft isolated foley, no speech or music.
+jumping_jack	说话	打开，合上！		460	630	3120	Two sets of out-and-in jumps with four soft paired shoe landings, quick sleeve sweeps overhead, steady pace. Soft isolated foley, no speech or music.
+boxing_jab	说话	看我的小龙拳！		430	1160	1370	One compact padded fist cutting through air with a fast forward whoosh and shorter retreating swish, no impact. Soft isolated foley, no speech or music.
+karate_chop	出声	出掌短喝	嘿！哈！	720	510	1650	A crisp open hand slicing downward through empty air, a tight airy stop just above a waiting palm. Soft isolated foley, no speech or music.
+tai_chi	说话	慢慢推。		710	570	3440	A slow broad forward silk sleeve sweep, an overlapping softer returning stroke, thin moving air settling evenly. Soft isolated foley, no speech or music.
+yoga_tree	说话	我是小树，不摇。		1100	310	2940	One small shoe lifting off a yoga mat, a delicate brush of two sleeves opening, the faintest leaf tremor. Soft isolated foley, no speech or music.
+balance_scale	说话	尾巴，稳住！		870	640	2940	One foot pressing into felt, a little rising wing flutter balancing a wobble, soft tail sweep on recovery. Soft isolated foley, no speech or music.
+rowing	说话	嘿哟，划呀！		580	490	3100	Two measured miniature wooden oar pulls through placid water, each followed by a few quiet droplets. Soft isolated foley, no speech or music.
+breath_release	出声	深呼吸	[inhales deeply] 呼——	530	420	3990	One quiet natural relaxing breath in through the nose followed by a very soft longer sigh of relief. Close and warm. No words, music, or background noise.
+waltz_box	说话	能请你跳支舞吗？		510	420	3860	Four graceful little ballroom shoe steps forming a box on wood, lilting weight changes, a brief soft bow rustle. Soft isolated foley, no speech or music.
+swing_step	说话	左一下，右一下。		720	1010	3060	Loose heel-to-toe shuffles swinging left then right, two playful syncopated sole brushes, finish balanced. Soft isolated foley, no speech or music.
+robot_dance	说话	小龙，咔哒！		600	460	2950	Three playful miniature mechanical servo motions at stepped pitches, tiny plastic ratchet stops, a pause, then a slack spring. Soft isolated foley, no speech or music.
+wave_arms	说话	小浪花来啦。		780	670	3250	One continuous rippling swish of satin passing from one sleeve to the other, rises in the middle and falls away softly. Soft isolated foley, no speech or music.
+tap_dance	出声	踢踏节奏	哒哒，哒哒哒！	560	430	2380	Two light clear metal toe taps close together on maple floor, a deliberate pause, then one brighter final tap. Soft isolated foley, no speech or music.
+ballet_plie	说话	轻轻蹲，踮脚尖。		850	490	2980	A soft sigh of tulle compressing near the knees, satin soles flex against wood, the tulle opens slowly again. Soft isolated foley, no speech or music.
+ribbon_twirl	说话	画道小彩虹！		1120	680	2720	Narrow satin ribbon tracing one quick airy loop, delicate flutter along its edge, a tiny catch in the hand. Soft isolated foley, no speech or music.
+fan_dance	说话	猜猜我是谁？		1360	860	2140	Bamboo fan opens with a quick ripple of slender ribs clicking in sequence, one smooth open paper sweep to the side. Soft isolated foley, no speech or music.
+umbrella_turn	说话	伞下还有个位子。		810	1320	2340	A little open parasol rotates on a wooden handle, taut paper canopy whirs softly with one tiny spoke creak. Soft isolated foley, no speech or music.
+conductor	说话	预备，起！		340	1050	3020	One rising baton air flick, two evenly spaced soft conducting swishes, then a short decisive hush. Soft isolated foley, no speech or music.
+pretend_guitar	出声	哼唱吉他	当当当，当当！	1030	1230	2120	Two bright yet gentle downstrums on a tiny acoustic guitar, fingers damp the strings immediately after the second. Isolated instrument effect, no vocals or backing track.
+beatbox_pose	出声	嘴巴打拍子	噗次哒，噗次哒！	960	1060	2700	A soft dry kick pop, light brushed hiss and muted rim tap, then a palm taps a fabric-covered thigh twice. Playful pocket percussion. Soft isolated foley, no speech or music.
+jazz_hands	出声	亮相欢呼	锵锵！	1150	530	2900	A light step outward, brief pause, rapid tiny seed shaker flutter at each hand in one bright flourish, quick clean stop. Soft isolated foley, no speech or music.
+dance_freeze	说话	定住！		2350	420	2100	Two soft shoulder shuffles and one playful shoe squeak cut abruptly into complete silence. Very dry stop. Soft isolated foley, no speech or music.
+bite_cookie	说话	留一半给你。		2300	970	1590	One small crisp butter biscuit bite, tiny flaky crumbs landing softly on paper, light and delicate. Soft isolated foley, no speech or music.
+peel_banana	说话	剥好啦，给你。		1220	690	2260	A banana stem snaps very softly, one peel strip pulling down in a slightly fibrous papery rip, gentle fold at the end. Soft isolated foley, no speech or music.
+eat_noodles	说话	好长一根呀！		2350	950	2570	A tiny ceramic bowl shifts, one short polite noodle slurp, quiet sleeve brushing the bowl on the way down. Soft isolated foley, no speech or music.
+rice_ball	出声	嚼完后满足地哼	嗯嗯～	2250	940	2430	Dry seaweed crinkling as a small rice ball turns in hand, one soft rice bite, a couple of light crumbs falling. Soft isolated foley, no speech or music.
+ice_cream	说话	冰到小龙牙啦！		1770	850	1430	A wafer cone rotates with a delicate crunchy creak, then one very short swipe across smooth ice cream. Soft isolated foley, no speech or music.
+blow_soup	出声	吹气两声	呼，呼……	850	810	2650	Small gentle puff across the rim of a warm ceramic cup, a pause, then one tentative sip and quiet ceramic movement. Soft isolated foley, no speech or music.
+pour_tea	说话	请喝茶。		1690	710	2920	Porcelain teapot lid lightly shifts, a narrow warm stream of tea pours, tapers to two drops, lid settles. Soft isolated foley, no speech or music.
+knead_dough	说话	揉个小团子。		820	570	3010	Two gentle dough squeezes with soft floury squishes, followed by a light rolling rub between palms. Soft isolated foley, no speech or music.
+season_food	说话	只放一丢丢。		1040	650	1950	Two restrained downward shakes of fine salt in a little wooden shaker, a final isolated grain rolls inside. Soft isolated foley, no speech or music.
+share_snack	说话	第一口给你。		950	600	1630	A small wrapped biscuit shifts in a palm, one soft wrapper crinkle, a delicate offering swish forward. Soft isolated foley, no speech or music.
+hot_food	说话	烫烫烫！		1520	1280	2290	A tiny bun wrapper pulls back suddenly with a crisp rustle, pause, then two quick cooling air puffs. Soft isolated foley, no speech or music.
+full_belly	说话	肚子圆滚滚。		1190	650	3090	One gentle cloth-covered tummy pat and a slow circular rub, a soft cushioned settle after a pause. Soft isolated foley, no speech or music.
+sweep	说话	灰尘，走开！		790	740	2920	Fine straw bristles sweep one short arc across a smooth floor and return with a lighter brush, handle rests softly. Soft isolated foley, no speech or music.
+wipe_glass	说话	这下看清啦。		1370	810	3200	Soft cotton sleeve polishing a small glass surface in a continuous circle, one quiet squeak when the cloth lifts. Soft isolated foley, no speech or music.
+sew_button	说话	别扎到手指头。		1190	610	2210	A short thread pulls through woven cotton, then a tiny wooden button nudged twice against thick fabric. Soft isolated foley, no speech or music.
+water_plant	说话	慢慢喝，小叶子。		1160	860	2590	A miniature watering can pours a light continuous stream of water onto potting soil, slowing to clear watery droplets. No voices, no music.
+prune_leaf	说话	咔嚓，剪好啦。		850	890	1970	One dry leaf tip pinched free with a delicate snap, two tender leaves lightly brushing apart. Soft isolated foley, no speech or music.
+brush_shoes	说话	刷刷小鞋子。		840	920	2690	A small leather shoe gently buffed with a cloth sleeve, two clear parallel strokes then a low leather creak. Soft isolated foley, no speech or music.
+lint_roll	说话	有一根小毛毛。		1190	740	2620	Small adhesive roller travels down a wool sleeve once, soft continuous sticky crackles and a quick peel away. Soft isolated foley, no speech or music.
+sort_laundry	说话	白的放这边。		720	530	3090	Two cotton folds unroll across the forearms, a soft shake separates them, they pat back into a tidy stack. Soft isolated foley, no speech or music.
+hang_towel	说话	晒晒太阳吧。		1250	910	3040	A folded terrycloth towel opens with one wide soft flap, textured fabric pulled gently taut at both corners. Soft isolated foley, no speech or music.
+pack_bag	说话	小包也装得下！		1230	680	2790	Thin bag lining tucked inside a soft canvas pouch, then one padded flap closure and a reassuring little pat. Soft isolated foley, no speech or music.
+zip_pouch	说话	拉好，别掉啦。		1720	780	2390	A small nylon zipper pulled in one smooth line, the metal pull tab clicks against the stop, one tiny checking tug. Soft isolated foley, no speech or music.
+tie_bow	说话	看，蝴蝶结！		1550	1260	1990	Two short satin ribbon pulls with a subtle tightening squeak, a tiny flick as the finished bow springs open. Soft isolated foley, no speech or music.
+polish_spoon	说话	勺子里也有我！		1570	820	2360	Quiet cloth rubbing around a teaspoon bowl, then a fine metallic tick as a fingernail turns the handle. Soft isolated foley, no speech or music.
+shake_rug	出声	抖垫子时用力	嗨哟，嘿！	870	780	2530	A miniature woven rug opens, one hollow soft flap shakes it out, a low textured fold finishes the motion. Soft isolated foley, no speech or music.
+check_pocket	说话	我找什么来着？		1620	490	3160	Two separate soft pocket pats, first left then right, followed by a puzzled rustle inside a loose cuff. Soft isolated foley, no speech or music.
+solve_cube	说话	还差一面。		1350	1460	1440	One ninety-degree turn of a tiny mechanical puzzle cube, textured plastic glide locking into place with a soft clack. Soft isolated foley, no speech or music.
+chess_move	说话	就走这一步。		1260	1120	1880	One small polished chess pawn rolling between fingertips then set decisively onto a wooden surface with a muted knock. Soft isolated foley, no speech or music.
+shuffle_cards	说话	抽一张吧。		1210	590	2460	A miniature card deck cut cleanly into two packets, stacked together, then squared with a crisp papery tap. Soft isolated foley, no speech or music.
+paper_plane	说话	飞吧，小飞机！		1460	1410	2000	Paper wing crease pressed firmly with a fingertip, a light paper flutter lifting upward, steady held finish. Soft isolated foley, no speech or music.
+origami_crane	说话	小翅膀，展开！		830	660	2480	Two folded origami wings eased open carefully, fine paper creases crackling with a slight flutter at full spread. Soft isolated foley, no speech or music.
+paint_stroke	说话	这里添点蓝。		760	790	2140	A single broad stroke of soft fine paintbrush bristles, starts light, thickens through the curve and tapers off. Soft isolated foley, no speech or music.
+sketch_face	说话	眼睛画大一点。		1080	780	3310	One looping fingertip stroke tracing a rounded shape on coarse sketch paper, slight gritty texture, short paper tilt. Soft isolated foley, no speech or music.
+camera_snap	说话	笑一个，茄子！		410	2370	970	A tiny mechanical camera shutter clicks once, two closely spaced parts of a single exposure, then a soft spring reset. Soft isolated foley, no speech or music.
+magnify	说话	哇，好大呀！		1350	1090	2360	A tiny lens handle shifts with a fine wood tick, close fabric fibers rustle, then the lens draws back through air. Soft isolated foley, no speech or music.
+binoculars	说话	那边有朵小云！		1580	710	2650	Small binocular hinge gently opens, a few quiet focus wheel clicks and a soft horizontal sweep of air. Soft isolated foley, no speech or music.
+knit	说话	一针，两针。		830	750	2270	Two short wooden knitting needles touch softly, one wool loop slides across, a tiny tap as the stitch settles. Soft isolated foley, no speech or music.
+ball_juggle	说话	看我接住它！		1050	1040	1740	A soft cloth ball tossed a short distance, quick upward fabric flutter, quiet gap, then a two-handed padded catch. Soft isolated foley, no speech or music.
+yoyo	说话	回来喽！		1280	790	2740	One tiny wooden yoyo unspools in a descending whir, string pulls taut, whir rises back into a muffled palm catch. Soft isolated foley, no speech or music.
+harmonica	说话	来听。		120	1200	2080	Tiny acoustic harmonica plays a single gentle two-note breath with a slight sideways slide, intimate and clean. Solo instrument effect, no vocals or accompaniment.
+flute	说话	听哦。		120	920	2400	Delicate miniature bamboo flute sounding one airy note with two light fingering changes and a natural breathy release. Solo effect, no backing track or vocals.
+drum_taps	出声	小鼓节奏	[playful] 咚咚，咚咚锵！	980	970	2420	Two soft open-palm taps on a small frame drum, followed by a quieter damped third beat, natural short skin resonance. Soft isolated foley, no speech or music.
+open_laptop	说话	开工喽！		740	790	2120	A miniature laptop opens in one smooth hinge movement, quiet magnetic release and soft mechanical stop, no startup tone. Soft isolated foley, no speech or music.
+plug_cable	说话	插好啦。		1460	860	2330	Two tiny plastic cable connectors align, slide together with one soft positive click, a gentle check tug on rubber. Soft isolated foley, no speech or music.
+turn_screw	说话	再拧半圈。		1190	880	2360	A precision screwdriver seats with a fine metal tick, makes one slow controlled turn and lifts free. Soft isolated foley, no speech or music.
+inspect_chip	说话	这么小一块儿！		1420	880	2020	A tiny hard ceramic component turned gently between fingertips, two delicate edge clicks with a pause for inspection. Soft isolated foley, no speech or music.
+measure_ruler	说话	从零开始量。		1040	790	2580	Short wooden ruler sliding against a soft sleeve, two light fingertip taps marking the ends, ruler lifts away. Soft isolated foley, no speech or music.
+caliper	说话	再仔细量量。		1240	860	2490	Small metal caliper jaws slide open with a faint machined rasp, glide back and meet with a precise soft tick. Soft isolated foley, no speech or music.
+stamp_approve	说话	通过！		1360	1850	1170	A single rubber stamp presses into a stack of paper with a muted thump, brief compressed hold, soft suction release. Soft isolated foley, no speech or music.
+erase_mistake	说话	擦掉重来。		760	1020	2230	Three short soft eraser strokes across paper, then a quick airy hand sweep brushing away tiny crumbs. Soft isolated foley, no speech or music.
+sticky_note	说话	别忘了这张。		1200	1420	1880	A small sticky note lightly pressed onto a palm, one corner smoothed down with a soft tacky paper crackle. Soft isolated foley, no speech or music.
+paper_clip	说话	夹紧啦。		1160	1070	1820	A slender metal paper clip slides along a folded page, a tiny spring tick at the edge, a checking paper flutter. Soft isolated foley, no speech or music.
+fold_blueprint	说话	边边要对齐。		890	820	3170	One stiff drafting paper flap opens slowly with fine crackles, pause, then folds firmly along the same crease. Soft isolated foley, no speech or music.
+checklist_tick	说话	又好了一项！		1120	810	1810	Two spaced fingertip taps on a little stiff paper checklist, the second a bit lighter, silence after the second. Soft isolated foley, no speech or music.
+abacus	说话	我来算一算。		960	890	1740	One row of tiny polished wooden abacus beads slides along a rod in a compact cascade of gentle clacks. Soft isolated foley, no speech or music.
+mental_map	说话	拆开来想。		870	560	2570	A broad soft sweep opening a space, one clean downward paper-like swish dividing it, then a small near tap. Soft isolated foley, no speech or music.
+compare_options	说话	哪边更好呢？		1750	670	2340	Two equally soft wooden token sounds in succession, one low and one high, with a clear pause between them. Soft isolated foley, no speech or music.
+backup_drive	说话	存好啦，放心吧。		1470	770	2270	A little hard drive case held gently in two palms, a muffled plastic shift then one protective padded pat, no beeps. Soft isolated foley, no speech or music.
+relieved	说话	呼，松口气。		530	440	2930	A long quiet release of tension in a cloth grip, palms parting, a fluffy tail brushing softly over felt. Soft isolated foley, no speech or music.
+skeptical	说话	你才笨笨。		1230	670	2380	Soft backward lean in creaky fabric, one sleeve folds in, then a tiny rising rubbery squeak of doubt. Soft isolated foley, no speech or music.
+hopeful	说话	可以吗？		1630	820	1710	A single eager rubbing of two small dry palms, quickening very slightly then pausing, crisp but quiet. Soft isolated foley, no speech or music.
+frustrated	说话	差一点点。		730	480	2730	Two little fists tightening in cloth with a muffled creak, brief stop, then fingers releasing with a softer rustle. Soft isolated foley, no speech or music.
+determined	说话	再试一次！		1160	710	2440	Two little shoes planting firmly together, a resolving sleeve sweep inward followed by a padded tap against the chest. Soft isolated foley, no speech or music.
+lonely	出声	抱膝轻哼	[quietly] 唔……	970	620	3230	Very quiet fabric lowering onto a cushion, a soft wrap around bent knees, the faintest tail brush and room tone. Soft isolated foley, no speech or music.
+comfort_self	说话	抱抱自己。		860	420	3000	A warm double fold of plush sleeves, one hand gently rubbing an upper arm, slow and reassuring. Soft isolated foley, no speech or music.
+apologize	说话	对不起，我急了。		690	440	2790	A raised sleeve lowers, hair swings gently forward in a small bow, then a soft open palm turns upward. Soft isolated foley, no speech or music.
+forgive	说话	没关系，来吧。		1020	660	2880	A quiet hand wave drifting down, an arm unfolding with a cotton brush, soft step aside to make room. Soft isolated foley, no speech or music.
+puzzled_squint	出声	看不清的疑问声	嗯？咦？	1130	1140	2180	Faint fabric shift moving closer, a subtle curved squeak like a rubber lens focusing, then a quiet tilt of fine hair. Soft isolated foley, no speech or music.
+anticipation	出声	屏息前吸气	[gasps softly] 嗯……	825	450	2620	Two small palms clasp into soft cuffs, a held silent moment, then a gentle airy release as the grip relaxes. Soft isolated foley, no speech or music.
+tear_wipe	出声	吸鼻子	[sniffles] 呜……	910	750	2260	One soft cotton sleeve dab, a tiny damp cloth brush, a quiet pause, then a delicate rustle lowering the sleeve. Soft isolated foley, no speech or music.
+laugh_bend	说话	哈哈，停不下来！		430	580	3040	A playful flutter of pleated fabric bending forward, two little palm pats on soft cloth, sleeve smoothed on the way up. Soft isolated foley, no speech or music.
+startled_guard	说话	哎呀，吓我一跳！		450	180	2690	One sudden light slipper scuff backward, quick crossed-sleeve flap, pause, both cuffs softly lowering together. Soft isolated foley, no speech or music.
+peaceful_close	出声	安心地轻哼	[hums softly] 嗯……	760	510	3240	Two very light palm touches on a soft woven top, a long calm cloth settle into warm barely audible room air. Soft isolated foley, no speech or music.
+birthday_candle	说话	生日快乐！		490	2220	1650	A nearly silent tiny wick flicker, a single gentle puff across it, brief soft extinguishing sound and stillness. Soft isolated foley, no speech or music.
+unwrap_gift	说话	给我的？		1720	730	2440	A small paper-wrapped box turns gently, a single loose crinkly gift wrap flap lifted, tissue rustles inside. Soft isolated foley, no speech or music.
+red_envelope	说话	谢谢，沾沾喜气！		1350	1480	1840	Thick red packet paper flexing, flap pressed flat with a fingertip, then the envelope tucked gently against fabric. Soft isolated foley, no speech or music.
+lantern	说话	跟着小灯笼走。		990	710	2590	A tiny bamboo lantern handle rocks once, fine paper sides crinkle softly, a light tassel sweep as it is raised. Soft isolated foley, no speech or music.
+pumpkin	说话	它在冲我笑！		1070	720	2490	A miniature hollow pumpkin turning in two hands with a soft rind rub and one funny hollow wooden knock. Soft isolated foley, no speech or music.
+snow_globe	说话	里面下雪啦！		1420	810	3470	One restrained shake of a little glass snow globe, a gentle watery swirl, delicate granular shimmer slowly falling away. Soft isolated foley, no speech or music.
+snowball	说话	捏个圆圆的。		1540	790	2650	A small handful of fresh snow gently squeezed into a ball, fine frosty crunches soften into a final padded pat. Soft isolated foley, no speech or music.
+scarf_wrap	说话	暖乎乎的。		1320	480	3160	A long wool scarf draped around a collar, two soft ends tugged together, a faint fringe brushing fine hair. Soft isolated foley, no speech or music.
+warm_hands	出声	向手心哈气	哈……哈……	530	540	3150	Palms slowly rubbing together, a gentle puff of warm air into cupped hands, final relaxed soft brush. Soft isolated foley, no speech or music.
+fan_cool	说话	分你一半风。		1620	690	2800	Two small hand fan strokes close to fabric, then a softer wider breeze moving toward the listener and fading. Soft isolated foley, no speech or music.
+rain_check	说话	咦，下雨了。		1210	850	3640	A few distinct little raindrops hitting an upturned palm above very soft distant drizzle, then withdrawing to quiet. Soft isolated foley, no speech or music.
+flower_smell	说话	好香呀。		1450	770	2490	A flower stem brushes fingertips, petals flutter softly in a short inward breeze, then settle in calm air. Soft isolated foley, no speech or music.
+leaf_catch	说话	接住秋天啦。		1320	710	2300	A single dry leaf lifts with a papery flutter, drifts down and is caught gently between two palms with a soft crunch. Soft isolated foley, no speech or music.
+shell_listen	说话	里面有海浪。		1580	1090	3230	A seashell brushing fine hair, then a very soft hollow ocean hush swelling once inside a small resonant shell. Soft isolated foley, no speech or music.
+star_wish	说话	愿望要保密。		750	660	2790	Two palms meet very softly under a chin, one delicate high trail of fine glass dust dissolves into still air. Soft isolated foley, no speech or music.
+calendar_flip	说话	早呀，新的一天！		1260	760	2210	A tiny desk calendar page turns once over wire loops, flutters briefly and settles flat on the next sheet. Soft isolated foley, no speech or music.
+share_notebook	说话	我们一起看吧。		1090	940	2740	An open clothbound notebook turns toward the listener, the pages shift as a stack, one fingertip touches the margin. Soft isolated foley, no speech or music.
+budget_coin	说话	又攒了一枚！		1310	830	2320	One small coin shifting across a palm, a quiet metal edge tick against a fingernail, then a muffled catch. Soft isolated foley, no speech or music.
+helping_hand	说话	来，搭把手！		970	560	2080	A short kneeling fabric fold and a gentle warm sleeve swish extending forward, palm opens with a faint airy release. Soft isolated foley, no speech or music.

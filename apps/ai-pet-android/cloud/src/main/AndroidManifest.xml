@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -25,6 +26,9 @@
                 android:value="User-started cross-app AI Pet floating overlay and remote agent task console with persistent stop notification."/>
         </service>
         <service android:name=".VoiceSessionService" android:exported="false" android:foregroundServiceType="microphone"/>
+        <service android:name=".PhoneScreenService" android:exported="false" android:foregroundServiceType="mediaProjection"/>
+        <activity android:name=".PhoneScreenActivity" android:exported="false" android:theme="@style/VoiceSheetTheme" android:configChanges="keyboardHidden|orientation|screenSize"/>
+        <activity android:name=".CompanionActivity" android:exported="false" android:theme="@style/VoiceSheetTheme" android:windowSoftInputMode="adjustResize|stateHidden"/>
         <activity android:name=".VoiceInputActivity" android:exported="false" android:launchMode="singleTop" android:configChanges="keyboardHidden|orientation|screenSize" android:screenOrientation="portrait" android:theme="@style/VoiceSheetTheme" android:windowSoftInputMode="adjustResize|stateHidden"/>
         <activity android:name=".MainActivity" android:exported="true" android:configChanges="keyboardHidden|orientation|screenSize" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize|stateAlwaysHidden"/>
 

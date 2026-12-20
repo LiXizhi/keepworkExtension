@@ -191,12 +191,33 @@ pub struct PendingMacApproval {
     pub decisions: Vec<String>,
 }
 
+impl PendingMacApproval {
+    fn clear_preview(&mut self) {
+        self.thumbnail_jpeg_base64 = None;
+        self.thumbnail_width = None;
+        self.thumbnail_height = None;
+        self.logical_width = None;
+        self.logical_height = None;
+    }
+}
+
+const SCREENSHOT_FORBIDDEN: &str = "截图未获授权或授权已变更，请先在 Mac 上明确允许截图后重试";
+const CONTROL_STOPPED: &str = "Mac 远程控制已被急停，请在恢复会话后重试";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Epoch {
+    stop: u64,
+    permission: u64,
+}
+
 struct PendingEntry {
+    epoch: Epoch,
     approval: PendingMacApproval,
     expires_at: Instant,
 }
 
 struct Inner {
+    epoch: Epoch,
     stopped: bool,
     stop_reason: Option<String>,
     banner_active: bool,
@@ -217,6 +238,7 @@ impl MacControlManager {
         Self {
             config_path: config_dir.join("config.json"),
             inner: Mutex::new(Inner {
+                epoch: Epoch::default(),
                 stopped: false,
                 stop_reason: None,
                 banner_active: false,
@@ -232,7 +254,15 @@ impl MacControlManager {
         self.events_tx.subscribe()
     }
 
-    fn emit(&self, event: Value) {
+    fn emit(&self, mut event: Value) {
+        // Events may sit in a receiver queue past revocation. Keep previews only
+        // in the checked response and current, authorized status snapshot.
+        if let Some(approval) = event.get_mut("approval").and_then(Value::as_object_mut) {
+            approval.remove("thumbnailJpegBase64");
+        }
+        if let Some(result) = event.get_mut("result").and_then(Value::as_object_mut) {
+            result.remove("afterScreenshotBase64");
+        }
         if let Ok(mut guard) = self.inner.lock() {
             if guard.recent_events.len() >= 32 {
                 guard.recent_events.pop_front();
@@ -260,6 +290,10 @@ impl MacControlManager {
     }
 
     pub fn set_always_allow_screenshots(&self, enabled: bool) -> Result<bool, String> {
+        // Serialize configuration changes and publication of the new epoch.
+        // Release the lock before any native capture or input operation.
+        let mut guard = self.inner.lock().unwrap();
+        let was_enabled = self.always_allow_screenshots();
         let mut root = std::fs::read_to_string(&self.config_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -274,6 +308,12 @@ impl MacControlManager {
             .map_err(|e| format!("serialize config: {e}"))?;
         std::fs::write(&tmp, serialized).map_err(|e| format!("write config tmp: {e}"))?;
         std::fs::rename(&tmp, &self.config_path).map_err(|e| format!("commit config: {e}"))?;
+        if !enabled || !was_enabled {
+            guard.epoch.permission = guard.epoch.permission.wrapping_add(1);
+            for entry in guard.pending.values_mut() {
+                entry.approval.clear_preview();
+            }
+        }
         Ok(enabled)
     }
 
@@ -288,6 +328,7 @@ impl MacControlManager {
     pub fn emergency_stop(&self, reason: &str) -> Value {
         let cancelled_ids: Vec<String> = {
             let mut guard = self.inner.lock().unwrap();
+            guard.epoch.stop = guard.epoch.stop.wrapping_add(1);
             guard.stopped = true;
             guard.stop_reason = Some(reason.to_string());
             guard.banner_active = false;
@@ -325,19 +366,34 @@ impl MacControlManager {
     }
 
     pub fn status_snapshot(&self) -> Value {
+        self.status_with_previews(true)
+    }
+
+    fn status_with_previews(&self, include_previews: bool) -> Value {
         let _ = self.check_hardware_stop();
         let tcc = native::tcc_status();
         let front = native::frontmost_app();
-        let (stopped, stop_reason, pending_list, custom_allow) = {
+        let (stopped, stop_reason, pending_list, custom_allow, enabled) = {
             let mut guard = self.inner.lock().unwrap();
             Self::prune_expired(&mut guard);
-            let pending: Vec<PendingMacApproval> =
-                guard.pending.values().map(|e| e.approval.clone()).collect();
+            let enabled = self.always_allow_screenshots();
+            let pending: Vec<_> = guard
+                .pending
+                .values()
+                .map(|entry| {
+                    let mut item = entry.approval.clone();
+                    if !include_previews || !enabled || entry.epoch != guard.epoch {
+                        item.clear_preview();
+                    }
+                    item
+                })
+                .collect();
             (
                 guard.stopped,
                 guard.stop_reason.clone(),
                 pending,
                 guard.safe_app_allowlist.clone(),
+                enabled,
             )
         };
         json!({
@@ -352,11 +408,50 @@ impl MacControlManager {
             "frontmostApp": front,
             "stopped": stopped,
             "stopReason": stop_reason,
-            "alwaysAllowScreenshots": self.always_allow_screenshots(),
+            "alwaysAllowScreenshots": enabled,
             "pendingApprovals": pending_list,
             "safeAppsDefaultCount": DEFAULT_SAFE_APPS.len(),
             "safeAppsCustom": custom_allow,
         })
+    }
+
+    fn require_control(guard: &Inner, epoch: Epoch) -> Result<(), String> {
+        if guard.stopped || epoch.stop != guard.epoch.stop {
+            return Err(CONTROL_STOPPED.into());
+        }
+        Ok(())
+    }
+
+    fn screenshot_allowed(&self, guard: &Inner, epoch: Epoch) -> bool {
+        !guard.stopped && epoch == guard.epoch && self.always_allow_screenshots()
+    }
+
+    fn authorized_capture<T>(
+        &self,
+        epoch: Epoch,
+        take: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let check = || {
+            let guard = self.inner.lock().unwrap();
+            Self::require_control(&guard, epoch)?;
+            if !self.screenshot_allowed(&guard, epoch) {
+                return Err(SCREENSHOT_FORBIDDEN.to_owned());
+            }
+            Ok(())
+        };
+        check()?;
+        let image = take()?;
+        // A revoke/regrant or stop/resume while capture was running must
+        // invalidate the old frame, even if permissions look identical now.
+        check()?;
+        Ok(image)
+    }
+
+    fn thumbnail(&self, epoch: Epoch) -> Option<native::CapturedScreenshot> {
+        self.authorized_capture(epoch, || {
+            native::capture_primary_jpeg(THUMBNAIL_MAX_WIDTH, 0.58, THUMBNAIL_CAP_BYTES)
+        })
+        .ok()
     }
 
     pub fn capture_screenshot(
@@ -365,26 +460,36 @@ impl MacControlManager {
         quality: f32,
         max_bytes: usize,
     ) -> Result<Value, String> {
-        if let Some(reason) = self.check_hardware_stop() {
-            return Err(format!("已触发 Mac 急停：{reason}"));
-        }
-        if self.inner.lock().unwrap().stopped {
-            return Err("Mac 远程控制处于急停状态，请先恢复后再操作".into());
-        }
-        let cap = native::capture_primary_jpeg(max_width, quality, max_bytes)?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&cap.jpeg_bytes);
-        Ok(json!({
-            "ok": true,
-            "mimeType": "image/jpeg",
-            "width": cap.width,
-            "height": cap.height,
-            "logicalWidth": cap.logical_width,
-            "logicalHeight": cap.logical_height,
-            "bytes": cap.jpeg_bytes.len(),
-            "imageBase64": b64,
-            "inputSent": false,
-            "capturedAtMs": now_ms(),
-        }))
+        let epoch = self.inner.lock().unwrap().epoch;
+        self.capture_at(epoch, max_width, quality, max_bytes)
+    }
+
+    fn capture_at(
+        &self,
+        epoch: Epoch,
+        max_width: u32,
+        quality: f32,
+        max_bytes: usize,
+    ) -> Result<Value, String> {
+        self.authorized_capture(epoch, || {
+            if let Some(reason) = self.check_hardware_stop() {
+                return Err(format!("已触发 Mac 急停：{reason}"));
+            }
+            let cap = native::capture_primary_jpeg(max_width, quality, max_bytes)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&cap.jpeg_bytes);
+            Ok(json!({
+                "ok": true,
+                "mimeType": "image/jpeg",
+                "width": cap.width,
+                "height": cap.height,
+                "logicalWidth": cap.logical_width,
+                "logicalHeight": cap.logical_height,
+                "bytes": cap.jpeg_bytes.len(),
+                "imageBase64": b64,
+                "inputSent": false,
+                "capturedAtMs": now_ms(),
+            }))
+        })
     }
 
     /// Submits a Mac control action: Tier 1 executes immediately; Tier 2 queues
@@ -396,17 +501,32 @@ impl MacControlManager {
         params: Value,
         force_tier1_bypass: bool,
     ) -> Result<Value, String> {
+        let epoch = self.inner.lock().unwrap().epoch;
+        self.submit_at(epoch, tool, action, params, force_tier1_bypass)
+    }
+
+    fn submit_at(
+        &self,
+        epoch: Epoch,
+        tool: &str,
+        action: &str,
+        params: Value,
+        force_tier1_bypass: bool,
+    ) -> Result<Value, String> {
+        // Screenshot requests are read-only. They need neither app discovery
+        // nor action approval, and both routes use the same capture gate.
+        if (tool.trim(), action.trim()) == ("computer_use", "screenshot") {
+            return self.execute_verified_action(epoch, tool, action, &params);
+        }
         if let Some(reason) = self.check_hardware_stop() {
             return Err(format!("已触发 Mac 急停：{reason}"));
         }
-        let (stopped, custom_allow) = {
+        let custom_allow = {
             let mut guard = self.inner.lock().unwrap();
             Self::prune_expired(&mut guard);
-            (guard.stopped, guard.safe_app_allowlist.clone())
+            Self::require_control(&guard, epoch)?;
+            guard.safe_app_allowlist.clone()
         };
-        if stopped {
-            return Err("Mac 远程控制已被急停，请在恢复会话后重试".into());
-        }
         let front = native::frontmost_app();
         let front_id = front["bundleId"]
             .as_str()
@@ -416,12 +536,11 @@ impl MacControlManager {
         let tier = classify_action(tool, action, &params, front_id, &custom_allow);
 
         if tier == RiskTier::Tier1ReadOnlySafeNav || force_tier1_bypass {
-            return self.execute_verified_action(tool, action, &params);
+            return self.execute_verified_action(epoch, tool, action, &params);
         }
 
         // Tier 2: capture lightweight thumbnail preview (best-effort) and require mobile approval.
-        let thumb =
-            native::capture_primary_jpeg(THUMBNAIL_MAX_WIDTH, 0.58, THUMBNAIL_CAP_BYTES).ok();
+        let thumb = self.thumbnail(epoch);
         let id = format!(
             "mac_apr_{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -430,7 +549,7 @@ impl MacControlManager {
         let expires = created + APPROVAL_TTL_SECS * 1000;
         let (title, detail) = summarize_pending(tool, action, &params);
 
-        let approval = PendingMacApproval {
+        let mut approval = PendingMacApproval {
             id: id.clone(),
             tool: tool.to_string(),
             action: action.to_string(),
@@ -451,9 +570,14 @@ impl MacControlManager {
 
         {
             let mut guard = self.inner.lock().unwrap();
+            Self::require_control(&guard, epoch)?;
+            if !self.screenshot_allowed(&guard, epoch) {
+                approval.clear_preview();
+            }
             guard.pending.insert(
                 id.clone(),
                 PendingEntry {
+                    epoch,
                     approval: approval.clone(),
                     expires_at: Instant::now() + Duration::from_secs(APPROVAL_TTL_SECS),
                 },
@@ -485,6 +609,7 @@ impl MacControlManager {
         let Some(entry) = entry else {
             return Err("审批请求不存在或已过期".into());
         };
+        let epoch = entry.epoch;
         let approval = entry.approval;
         if decision != "accept" {
             let payload = json!({
@@ -504,16 +629,17 @@ impl MacControlManager {
         }
         native::set_control_banner(true, "白饭军团 · 手机远程控制中（按 Esc 立即停止）");
         let exec_result =
-            self.execute_verified_action(&approval.tool, &approval.action, &approval.params);
+            self.execute_verified_action(epoch, &approval.tool, &approval.action, &approval.params);
         // Settle 350ms after GUI input then capture post-action thumbnail if possible.
         std::thread::sleep(Duration::from_millis(350));
-        let after_thumb =
-            native::capture_primary_jpeg(THUMBNAIL_MAX_WIDTH, 0.58, THUMBNAIL_CAP_BYTES).ok();
+        let after_thumb = exec_result.is_ok().then(|| self.thumbnail(epoch)).flatten();
         self.maybe_hide_banner();
 
         match exec_result {
             Ok(mut result) => {
-                if let Some(cap) = after_thumb {
+                if let Some(cap) = after_thumb
+                    .filter(|_| self.screenshot_allowed(&self.inner.lock().unwrap(), epoch))
+                {
                     if let Some(obj) = result.as_object_mut() {
                         obj.insert(
                             "afterScreenshotBase64".into(),
@@ -566,10 +692,12 @@ impl MacControlManager {
 
     fn execute_verified_action(
         &self,
+        epoch: Epoch,
         tool: &str,
         action: &str,
         params: &Value,
     ) -> Result<Value, String> {
+        Self::require_control(&self.inner.lock().unwrap(), epoch)?;
         match (tool.trim(), action.trim()) {
             ("mac_apps", "status" | "tcc_check") => Ok(self.status_snapshot()),
             ("mac_apps", "list_running_apps" | "list_windows") => {
@@ -639,7 +767,7 @@ impl MacControlManager {
                     .get("quality")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.72) as f32;
-                self.capture_screenshot(max_width, quality, FULL_SCREENSHOT_CAP_BYTES)
+                self.capture_at(epoch, max_width, quality, FULL_SCREENSHOT_CAP_BYTES)
             }
             ("computer_use", "click" | "right_click" | "double_click") => {
                 let x = params
@@ -851,12 +979,17 @@ pub async fn handle_http(
                 .and_then(Value::as_u64)
                 .unwrap_or(300 * 1024) as usize;
             let mgr = Arc::clone(&manager);
+            let epoch = mgr.inner.lock().unwrap().epoch;
             match tokio::task::spawn_blocking(move || {
-                mgr.capture_screenshot(max_width, quality, max_bytes)
+                mgr.capture_at(epoch, max_width, quality, max_bytes)
             })
             .await
             {
                 Ok(Ok(v)) => json_resp(StatusCode::OK, v),
+                Ok(Err(e)) if e == SCREENSHOT_FORBIDDEN => json_resp(
+                    StatusCode::FORBIDDEN,
+                    json!({"ok": false, "code":"SCREENSHOT_FORBIDDEN", "error":e}),
+                ),
                 Ok(Err(e)) => {
                     json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
                 }
@@ -891,12 +1024,17 @@ pub async fn handle_http(
                 );
             }
             let mgr = Arc::clone(&manager);
+            let epoch = mgr.inner.lock().unwrap().epoch;
             match tokio::task::spawn_blocking(move || {
-                mgr.submit_action(&tool, &action, params, false)
+                mgr.submit_at(epoch, &tool, &action, params, false)
             })
             .await
             {
                 Ok(Ok(v)) => json_resp(StatusCode::OK, v),
+                Ok(Err(e)) if e == SCREENSHOT_FORBIDDEN => json_resp(
+                    StatusCode::FORBIDDEN,
+                    json!({"ok": false, "code":"SCREENSHOT_FORBIDDEN", "error":e}),
+                ),
                 Ok(Err(e)) => {
                     json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
                 }
@@ -930,6 +1068,10 @@ pub async fn handle_http(
                 .await
             {
                 Ok(Ok(v)) => json_resp(StatusCode::OK, v),
+                Ok(Err(e)) if e == SCREENSHOT_FORBIDDEN => json_resp(
+                    StatusCode::FORBIDDEN,
+                    json!({"ok": false, "code":"SCREENSHOT_FORBIDDEN", "error":e}),
+                ),
                 Ok(Err(e)) => {
                     json_resp(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }))
                 }
@@ -951,8 +1093,8 @@ pub async fn handle_http(
         ("POST", ["mac", "resume"]) => json_resp(StatusCode::OK, manager.resume_after_stop()),
         ("GET", ["mac", "events"]) => {
             use futures_util::StreamExt;
-            let initial =
-                json!({ "type": "status", "status": manager.status_snapshot() }).to_string() + "\n";
+            let initial = json!({ "type": "status", "status": manager.status_with_previews(false) })
+                .to_string() + "\n";
             let rx = manager.subscribe();
             let stream = futures_util::stream::unfold(rx, |mut rx| async move {
                 loop {
@@ -985,6 +1127,95 @@ pub async fn handle_http(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // No native capture, input or system permission dialogs in these tests.
+    #[test]
+    fn screenshot_permission_is_independent_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("kw-shot-{}", uuid::Uuid::new_v4()));
+        let mgr = MacControlManager::new(dir.clone());
+        let epoch = || mgr.inner.lock().unwrap().epoch;
+        let denied = || {
+            mgr.authorized_capture(epoch(), || -> Result<(), String> {
+                panic!("capture must not start without a grant")
+            })
+        };
+        assert_eq!(denied().unwrap_err(), SCREENSHOT_FORBIDDEN);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            br#"{"alwaysAllowScreenshots":"true","other":7}"#,
+        )
+        .unwrap();
+        assert!(denied().is_err());
+        mgr.set_always_allow_screenshots(true).unwrap();
+        assert_eq!(mgr.authorized_capture(epoch(), || Ok(7)), Ok(7));
+        let err = mgr.authorized_capture(epoch(), || Err::<(), _>("system refused".to_string()));
+        assert_eq!(err.unwrap_err(), "system refused");
+        mgr.set_always_allow_screenshots(false).unwrap();
+        let reopened = MacControlManager::new(dir.clone());
+        assert!(!reopened.always_allow_screenshots());
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["other"], 7);
+        assert!(denied().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn screenshot_revoke_and_regrant_discards_late_frame() {
+        let dir = std::env::temp_dir().join(format!("kw-shot-{}", uuid::Uuid::new_v4()));
+        let mgr = MacControlManager::new(dir.clone());
+        mgr.set_always_allow_screenshots(true).unwrap();
+        let epoch = mgr.inner.lock().unwrap().epoch;
+        let result = mgr.authorized_capture(epoch, || {
+            mgr.set_always_allow_screenshots(false)?;
+            mgr.set_always_allow_screenshots(true)?;
+            Ok("late")
+        });
+        assert_eq!(result.unwrap_err(), SCREENSHOT_FORBIDDEN);
+        let fresh = mgr.inner.lock().unwrap().epoch;
+        assert_eq!(mgr.authorized_capture(fresh, || Ok("fresh")), Ok("fresh"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn events_do_not_replay_old_screenshots() {
+        let mgr =
+            MacControlManager::new(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut rx = mgr.subscribe();
+        mgr.emit(json!({"type":"approval_requested","approval":{"id":"item","thumbnailJpegBase64":"marker"}}));
+        mgr.emit(json!({"type":"approval_resolved","result":{"afterScreenshotBase64":"marker","inputSent":true}}));
+        let request = rx.try_recv().unwrap();
+        assert_eq!(request["approval"]["id"], "item");
+        assert!(request["approval"]["thumbnailJpegBase64"].is_null());
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["result"]["inputSent"], true);
+        assert!(reply["result"]["afterScreenshotBase64"].is_null());
+        assert!(mgr
+            .inner
+            .lock()
+            .unwrap()
+            .recent_events
+            .iter()
+            .all(|v| !v.to_string().contains("marker")));
+    }
+
+    #[tokio::test]
+    async fn screenshot_routes_require_permission_even_with_client_flags() {
+        let mgr = Arc::new(MacControlManager::new(
+            std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+        ));
+        for path in ["/mac/screenshot", "/mac/actions"] {
+            let body = json!({"tool":"computer_use","action":"screenshot","manual":true,"alwaysAllowScreenshots":true});
+            let resp = handle_http(mgr.clone(), "POST", path, body.to_string().into_bytes()).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["code"], "SCREENSHOT_FORBIDDEN");
+            assert!(value["imageBase64"].is_null());
+            assert!(!mgr.always_allow_screenshots());
+        }
+    }
 
     #[test]
     fn graded_risk_classification_enforces_tier1_vs_tier2() {

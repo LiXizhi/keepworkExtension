@@ -77,39 +77,39 @@ extern int kw_realtime_should_send_uplink(uint64_t handle);
 extern void kw_realtime_destroy(uint64_t handle);
 extern char *kw_tunnel_derive_keys(const char *pairing_token, const char *device_id);
 
-JNIEXPORT jlong JNICALL Java_com_keepwork_mobile_RealtimeCoreBridge_create
-(JNIEnv *env, jclass cls, jstring configJson) {
+static char *read_voice_json(JNIEnv *env, jbyteArray data) {
+    if (!data) return NULL;
+    jsize n = (*env)->GetArrayLength(env, data);
+    if (n <= 0 || n > 8 * 1024 * 1024) return NULL;
+    char *raw = calloc((size_t)n + 1, 1);
+    if (!raw) return NULL;
+    (*env)->GetByteArrayRegion(env, data, 0, n, (jbyte *)raw);
+    if ((*env)->ExceptionCheck(env) || memchr(raw, 0, (size_t)n)) { free(raw); return NULL; }
+    return raw;
+}
+
+JNIEXPORT jlong JNICALL Java_com_keepwork_mobile_RealtimeCoreBridge_createBytes
+(JNIEnv *env, jclass cls, jbyteArray configJson) {
     (void)cls;
-    const char *cfg = configJson ? (*env)->GetStringUTFChars(env, configJson, NULL) : NULL;
-    uint64_t handle = kw_realtime_create(cfg);
-    if (cfg) (*env)->ReleaseStringUTFChars(env, configJson, cfg);
+    char *raw = read_voice_json(env, configJson);
+    if (!raw) return 0;
+    uint64_t handle = kw_realtime_create(raw);
+    free(raw);
     return (jlong)handle;
 }
 
-JNIEXPORT jstring JNICALL Java_com_keepwork_mobile_RealtimeCoreBridge_feedServerJson
-(JNIEnv *env, jclass cls, jlong handle, jstring serverJson) {
+JNIEXPORT jbyteArray JNICALL Java_com_keepwork_mobile_RealtimeCoreBridge_feedBytes
+(JNIEnv *env, jclass cls, jlong handle, jbyteArray json, jboolean local) {
     (void)cls;
-    if (!serverJson) return NULL;
-    const char *raw = (*env)->GetStringUTFChars(env, serverJson, NULL);
+    char *raw = read_voice_json(env, json);
     if (!raw) return NULL;
-    char *out = kw_realtime_feed_server_json((uint64_t)handle, raw);
-    (*env)->ReleaseStringUTFChars(env, serverJson, raw);
+    char *out = local ? kw_realtime_feed_local_event((uint64_t)handle, raw)
+                      : kw_realtime_feed_server_json((uint64_t)handle, raw);
+    free(raw);
     if (!out) return NULL;
-    jstring result = (*env)->NewStringUTF(env, out);
-    kw_extension_free(out);
-    return result;
-}
-
-JNIEXPORT jstring JNICALL Java_com_keepwork_mobile_RealtimeCoreBridge_feedLocalEvent
-(JNIEnv *env, jclass cls, jlong handle, jstring eventJson) {
-    (void)cls;
-    if (!eventJson) return NULL;
-    const char *raw = (*env)->GetStringUTFChars(env, eventJson, NULL);
-    if (!raw) return NULL;
-    char *out = kw_realtime_feed_local_event((uint64_t)handle, raw);
-    (*env)->ReleaseStringUTFChars(env, eventJson, raw);
-    if (!out) return NULL;
-    jstring result = (*env)->NewStringUTF(env, out);
+    jsize size = (jsize)strlen(out);
+    jbyteArray result = (*env)->NewByteArray(env, size);
+    if (result) (*env)->SetByteArrayRegion(env, result, 0, size, (jbyte *)out);
     kw_extension_free(out);
     return result;
 }

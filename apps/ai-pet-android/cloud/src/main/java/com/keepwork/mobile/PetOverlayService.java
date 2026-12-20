@@ -32,8 +32,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 import static com.keepwork.mobile.PhoneUi.GREEN;
 import static com.keepwork.mobile.PhoneUi.INK;
@@ -49,7 +47,7 @@ import static com.keepwork.mobile.PhoneUi.text;
  * Foreground specialUse service owning the cross-app Feiyu AI Pet floating overlay,
  * expandable interactive agent console, approval peek bubble, and mobile-relay stream.
  */
-public final class PetOverlayService extends Service {
+public final class PetOverlayService extends Service implements CompanionSession.Observer {
     static final String ACTION_START = "com.keepwork.mobile.OVERLAY_START";
     static final String ACTION_STOP = "com.keepwork.mobile.OVERLAY_STOP";
     static final String ACTION_EXPAND = "com.keepwork.mobile.OVERLAY_EXPAND";
@@ -111,7 +109,6 @@ public final class PetOverlayService extends Service {
     private enum Mode { COLLAPSED, EXPANDED, ROLE_STRIP }
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService net = Executors.newSingleThreadExecutor();
     private Context uiContext;
     private WindowManager windows;
     private DisplayManager displays;
@@ -130,46 +127,42 @@ public final class PetOverlayService extends Service {
     private String activeWorkspaceId = "";
     private String statusMessage = "";
     private String lastNotifiedApprovalId = "";
+    private final String overlayId = UUID.randomUUID().toString();
+    private String panelId = UUID.randomUUID().toString();
+    private String approvalId;
+    private String noticeVoice = "";
+    private long noticeSelection = -1;
     private RelayClient.Handshake handshake;
     private List<RelayClient.SessionSummary> remoteSessions = java.util.Collections.emptyList();
     private RelayClient.SessionSnapshot snapshot;
-    private RelayClient.StreamHandle streamHandle;
-    private final SessionProgress progress = new SessionProgress();
-    // A slow native history lookup must not hold up approvals or interrupts.
-    private final ExecutorService syncNet = Executors.newSingleThreadExecutor();
-    private boolean syncing;
-    private boolean disconnected;
-    private String stopAcknowledgedFor = "";
-    private final java.util.List<RelayClient.MacApproval> macApprovals = new java.util.ArrayList<>();
-    private byte[] latestMacScreenshot;
-    private boolean macControlPaused;
+    private CompanionSession sessions;
+    private FloatingCompanion floating;
+    private String panelKey = "";
+    private boolean observing;
 
-    static void addMacApprovalFromVoice(RelayClient.MacApproval approval) {
-        PetOverlayService svc = activeInstance;
-        if (svc == null || approval == null) return;
-        svc.main.post(() -> {
-            if (svc.ending) return;
-            for (RelayClient.MacApproval existing : svc.macApprovals) {
-                if (existing.id.equals(approval.id)) return;
-            }
-            svc.macApprovals.add(0, approval);
-            svc.statusMessage = "等待确认 Mac 操控：" + approval.title;
-            svc.refreshPanelUi();
+    static void addMacApprovalFromVoice(String hostId, String voiceTarget, RelayClient.MacApproval approval) {
+        CompanionSession sessions = CompanionSession.current();
+        if (sessions == null || approval == null) return;
+        sessions.main.post(() -> {
+            if (!sessions.matchesCurrent(voiceTarget) || sessions.target.host == null
+                    || !hostId.equals(sessions.target.host.id)) return;
+            CompanionMac.get().add(hostId, approval);
         });
     }
 
-    static void setMacScreenshotFromVoice(String imageBase64) {
-        PetOverlayService svc = activeInstance;
-        if (svc == null || imageBase64 == null || imageBase64.isEmpty()) return;
+    static void setMacScreenshotFromVoice(String hostId, String voiceTarget, String imageBase64) {
+        CompanionSession sessions = CompanionSession.current();
+        if (sessions == null || imageBase64 == null || imageBase64.isEmpty() || imageBase64.length() > 3 * 1024 * 1024) return;
+        long preview = CompanionMac.get().previewVersion();
         try {
-            byte[] decoded = android.util.Base64.decode(imageBase64, android.util.Base64.DEFAULT);
-            svc.main.post(() -> {
-                if (svc.ending) return;
-                svc.latestMacScreenshot = decoded;
-                svc.refreshPanelUi();
+            byte[] bytes = android.util.Base64.decode(imageBase64, android.util.Base64.DEFAULT);
+            sessions.main.post(() -> {
+                if (preview != CompanionMac.get().previewVersion()
+                        || !sessions.matchesCurrent(voiceTarget) || sessions.target.host == null
+                        || !hostId.equals(sessions.target.host.id)) return;
+                CompanionMac.get().screenshot(hostId, bytes);
             });
-        } catch (Exception ignored) {
-        }
+        } catch (IllegalArgumentException ignored) {}
     }
 
     static void respondAnswersFromUi(String pendingId, java.util.Map<String, String> answers) {
@@ -183,19 +176,28 @@ public final class PetOverlayService extends Service {
     private OverlayPetView petView;
     private WindowManager.LayoutParams petParams;
     private OverlayDragHelper dragHelper;
+    private boolean dockedLeft;
     private OverlayPanelView panelView;
     private WindowManager.LayoutParams panelParams;
     private View roleStripView;
     private View approvalPeekView;
     private VoiceSessionController inlineVoice;
     private int inlineAutoSendRemaining;
-    private String lastSpokenAssistantId = "";
+    private InlineVoiceListener inlineVoiceListener;
+    private volatile long dictationGeneration;
+    private long dictationSelection;
+    private final InlineAutoSend inlineAutoSend = new InlineAutoSend();
+
+    private final TaskReplySpeech replies = new TaskReplySpeech();
 
     private final Runnable inlineAutoSendTick = new Runnable() {
         @Override public void run() {
-            if (ending || panelView == null || !panelView.isVoiceDeckVisible()) return;
+            if (!inlineAutoSend.pending()) return;
+            if (!validInlineCountdown()) {
+                pauseInlineAutoSend();
+                return;
+            }
             if (inlineAutoSendRemaining <= 0) {
-                cancelInlineAutoSend(false);
                 dispatchInlineVoiceDraft();
                 return;
             }
@@ -277,25 +279,36 @@ public final class PetOverlayService extends Service {
 
     static void stop(Context context) {
         GATE.cancel();
-        if (!running) return;
-        context.startService(new Intent(context, PetOverlayService.class).setAction(ACTION_STOP));
+        PetOverlayService service = activeInstance;
+        if (running && service != null) context.startService(service.overlayCommand(ACTION_STOP));
     }
 
     static void syncRole(Context context, String roleId) {
-        if (!running || roleId == null || roleId.isEmpty()) return;
+        if (!running) { CompanionSession.configurationChanged(); return; }
+        if (roleId == null || roleId.isEmpty()) return;
         context.startService(new Intent(context, PetOverlayService.class)
                 .setAction(ACTION_SYNC_ROLE)
                 .putExtra(EXTRA_ROLE, roleId));
     }
 
     static void refreshConfig(Context context) {
-        if (!running) return;
+        if (!running) { CompanionSession.configurationChanged(); return; }
         context.startService(new Intent(context, PetOverlayService.class).setAction(ACTION_REFRESH));
     }
 
+    static void openRoleStrip() {
+        PetOverlayService instance = activeInstance;
+        if (instance != null && !instance.ending) instance.showRoleStrip();
+    }
+
+    static void openConsole() {
+        PetOverlayService instance = activeInstance;
+        if (instance != null && !instance.ending) instance.showExpandedPanel();
+    }
+
     static void expand(Context context) {
-        if (!running) return;
-        context.startService(new Intent(context, PetOverlayService.class).setAction(ACTION_EXPAND));
+        PetOverlayService service = activeInstance;
+        if (running && service != null) context.startService(service.overlayCommand(ACTION_EXPAND));
     }
 
     static void setVoiceSheetOpen(boolean open) {
@@ -303,10 +316,13 @@ public final class PetOverlayService extends Service {
         if (svc != null) {
             svc.main.post(() -> {
                 if (svc.ending || svc.petView == null) return;
-                if (open) {
+                boolean hide = open || V5Stage.visible();
+                if (hide) svc.removeRoleStrip();
+                if (svc.floating != null) svc.floating.show(!hide && svc.mode == Mode.COLLAPSED);
+                if (hide) {
                     svc.petView.setVisibility(View.GONE);
                     svc.petView.setAnimVisible(false);
-                } else if (svc.mode == Mode.COLLAPSED) {
+                } else if (svc.mode == Mode.COLLAPSED && (svc.floating == null || svc.floating.surface.tools == null)) {
                     svc.petView.setVisibility(View.VISIBLE);
                     svc.petView.setAnimVisible(true);
                 }
@@ -352,23 +368,6 @@ public final class PetOverlayService extends Service {
         }
     }
 
-    static boolean submitTaskFromVoice(String textValue) {
-        PetOverlayService svc = activeInstance;
-        if (svc == null || textValue == null || textValue.trim().isEmpty()) return false;
-        svc.main.post(() -> svc.submitTask(textValue.trim(), "voice"));
-        return true;
-    }
-
-    static void interruptFromUi() {
-        PetOverlayService svc = activeInstance;
-        if (svc != null) svc.main.post(svc::interruptActiveSession);
-    }
-
-    static void respondApprovalFromUi(String pendingId, String decision) {
-        PetOverlayService svc = activeInstance;
-        if (svc != null) svc.main.post(() -> svc.respondApproval(pendingId, decision));
-    }
-
     static void openVoiceSheet(Context context) {
         Intent launch = new Intent(context, VoiceInputActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -384,6 +383,7 @@ public final class PetOverlayService extends Service {
     public void onCreate() {
         super.onCreate();
         relayStore = new RelayStore(this);
+        sessions = CompanionSession.get(this);
         petPrefs = getSharedPreferences("working-pet", MODE_PRIVATE);
         String savedRole = petPrefs.getString("role", "gpt");
         roleId = CompanionPicker.Role.find(savedRole) != null ? savedRole : "gpt";
@@ -415,6 +415,10 @@ public final class PetOverlayService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if ((ACTION_STOP.equals(action) || ACTION_EXPAND.equals(action)) && !currentCommand(intent)) {
+            if (!running) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         if (ACTION_STOP.equals(action)) {
             GATE.cancel();
             shutdown();
@@ -430,10 +434,15 @@ public final class PetOverlayService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_EXPAND.equals(action) && running) {
-            showExpandedPanel();
+            openMainPanel();
             return START_NOT_STICKY;
         }
         if (ACTION_OPEN_VOICE.equals(action) && running) {
+            if (floating != null && sessions.enabled("overlayV2")) {
+                collapseToPet();
+                floating.surface.askVoice();
+                return START_NOT_STICKY;
+            }
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                 showExpandedPanel();
                 toggleInlineVoiceDeck(true);
@@ -472,11 +481,20 @@ public final class PetOverlayService extends Service {
             running = true;
             activeInstance = this;
             attachPetWindow();
+            if (!observing) {
+                observing = true;
+                sessions.observe(this);
+            }
+            if (floating == null) {
+                floating = new FloatingCompanion(uiContext, sessions, windows, petParams, dragHelper, petView,
+                        this::showExpandedPanel, this::shutdown);
+                floating.onPetMoved = () -> safeUpdateLayout(petView, petParams);
+                if (floating.surface.tools != null) floating.onPetMoved.run();
+            }
             notifyRunningListeners();
-            if (startExpanded) showExpandedPanel();
+            if (startExpanded) openMainPanel();
             main.removeCallbacks(watchdog);
             main.postDelayed(watchdog, 1000L);
-            performHandshake();
         } catch (RuntimeException e) {
             Log.w(TAG, "Failed to start foreground overlay service", e);
             shutdown();
@@ -489,10 +507,13 @@ public final class PetOverlayService extends Service {
         super.onConfigurationChanged(newConfig);
         if (ending || windows == null) return;
         if (petView != null && petParams != null && dragHelper != null) {
-            OverlayDragHelper.Bounds b = dragHelper.safeBounds();
-            petParams.x = b.clampX(petParams.x);
+            if (dragHelper.isDragging()) petView.onDragEnd();
+            dragHelper.cancelPending();
+            OverlayBounds b = dragHelper.safeBounds();
+            petParams.x = b.edgeX(dockedLeft);
             petParams.y = b.clampY(petParams.y);
             safeUpdateLayout(petView, petParams);
+            if (floating != null) floating.move();
         }
         if (panelView != null && panelParams != null) {
             panelParams.width = Math.min(dp(uiContext, 380),
@@ -504,16 +525,21 @@ public final class PetOverlayService extends Service {
     private void attachPetWindow() {
         if (petView != null) {
             petView.setRole(roleId);
+            if (floating != null) floating.move();
             return;
         }
-        int size = dp(uiContext, OverlayPetView.SIZE_DP);
+        // The old task panel is a separate user choice. The home experiment
+        // must not migrate its size or position, or change its gesture model.
+        boolean companion = sessions.enabled("overlayV2");
+        boolean v5 = V5Stage.enabled(uiContext) && companion;
+        int size = dp(uiContext, companion ? V5Placement.size(uiContext, v5, roleId) : OverlayPetView.SIZE_DP);
         petParams = new WindowManager.LayoutParams(
                 size,
                 size,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT);
-        petParams.gravity = Gravity.TOP | Gravity.START;
+        petParams.gravity = Gravity.TOP | (v5 ? Gravity.LEFT : Gravity.START);
         petParams.setTitle("白饭军团 AI 桌宠");
 
         petView = new OverlayPetView(uiContext, sceneCache);
@@ -525,41 +551,90 @@ public final class PetOverlayService extends Service {
             }
         });
 
-        dragHelper = new OverlayDragHelper(uiContext, windows, petParams, size, size, new OverlayDragHelper.Callbacks() {
+        dragHelper = new OverlayDragHelper(uiContext, windows, petParams, size, size, v5, new OverlayDragHelper.Callbacks() {
             @Override public void onMove(int x, int y) {
                 removeApprovalPeek();
                 safeUpdateLayout(petView, petParams);
+                if (floating != null) floating.move();
             }
             @Override public void onDragDelta(float dxPx) {
                 if (petView != null) petView.onDragMove(dxPx);
             }
+            @Override public void onDragCancel() {
+                if (petView != null) petView.onDragEnd();
+                if (floating != null) floating.move();
+            }
             @Override public void onDragEnd(int finalX, int finalY) {
+                if (v5 && floating != null) {
+                    floating.drop(finalX, finalY);
+                    if (petView != null) petView.onDragEnd(sessions.enabled("v5-snap"));
+                    return;
+                }
+                dockedLeft = finalX == 0;
+                petPrefs.edit().putBoolean("overlay-docked-left", dockedLeft).apply();
                 relayStore.saveOverlayPosition(finalX, finalY);
                 safeUpdateLayout(petView, petParams);
+                if (floating != null) floating.move();
                 if (petView != null) petView.onDragEnd();
             }
             @Override public void onTap() {
+                // OverlayDragHelper already dispatched performClick on ACTION_UP.
                 if (petView != null) petView.playTapBounce();
-                showExpandedPanel();
             }
             @Override public void onLongPress() {
-                showRoleStrip();
+                if (v5 && floating != null) floating.surface.show(CompanionSurface.Page.MORE);
+                else showRoleStrip();
             }
         });
 
-        OverlayDragHelper.Bounds b = dragHelper.safeBounds();
-        int initialX = relayStore.hasSavedOverlayPosition() ? relayStore.overlayX(b.right) : b.right;
-        int initialY = relayStore.hasSavedOverlayPosition() ? relayStore.overlayY(b.top + (b.bottom - b.top) / 3)
-                : (b.top + (b.bottom - b.top) / 3);
-        petParams.x = b.clampX(initialX);
-        petParams.y = b.clampY(initialY);
-
+        if (companion) {
+            OverlayBounds viewport = dragHelper.viewport();
+            int edge = Math.max(1, Math.min(size, Math.min(viewport.width, viewport.height)));
+            petParams.width = petParams.height = edge;
+            dragHelper.resize(edge);
+        }
+        OverlayBounds b = dragHelper.safeBounds();
+        // Previous versions persisted a pixel offset for a larger avatar.
+        // Migrate once to an edge so later rotations do not change sides.
+        dockedLeft = petPrefs.getBoolean("overlay-docked-left", b.onLeft(relayStore.overlayX(b.maxX)));
+        if (v5 && !petPrefs.contains("v5-x")) {
+            int oldSize = dp(uiContext, V5OverlayLayout.CLASSIC_DP);
+            int mx = b.width - oldSize, my = b.height - oldSize;
+            V5OverlayLayout.Anchor a = V5OverlayLayout.Anchor.legacy(relayStore.overlayX(mx),
+                    relayStore.overlayY(Math.round(my * .55f)),mx,my,
+                    petPrefs.contains("overlay-docked-left") ? dockedLeft : null);
+            petPrefs.edit().putFloat("v5-x",a.x).putFloat("v5-y",a.y).putBoolean("v5-left",a.lastLeft).apply();
+        }
+        if (!v5 && relayStore.hasSavedOverlayPosition() && !petPrefs.contains("overlay-docked-left"))
+            petPrefs.edit().putBoolean("overlay-docked-left", dockedLeft).apply();
+        petParams.x = b.edgeX(dockedLeft);
+        petParams.y = b.clampY(relayStore.overlayY(b.maxY / 3));
+        petView.setContentDescription("展开角色对话");
+        petView.setOnClickListener(v -> toggleMainPanel());
         petView.setOnTouchListener(dragHelper.listener());
         windows.addView(petView, petParams);
         mode = Mode.COLLAPSED;
     }
 
+    private void toggleMainPanel() {
+        if (floating != null && sessions.enabled("overlayV2")) {
+            removeRoleStrip();
+            removeApprovalPeek();
+            if (floating.surface.tools != null) floating.surface.tapPet();
+            else floating.surface.toggle();
+        } else showExpandedPanel();
+    }
+
+    private void openMainPanel() {
+        if (floating != null && sessions.enabled("overlayV2")) {
+            floating.surface.expanded = true;
+            floating.surface.show(CompanionSurface.Page.CHAT);
+        } else showExpandedPanel();
+    }
+
     private void showExpandedPanel() {
+        if (panelView == null) sessions.browse();
+        if (floating != null) floating.show(false);
         removeRoleStrip();
         removeApprovalPeek();
         if (panelView != null) {
@@ -571,29 +646,33 @@ public final class PetOverlayService extends Service {
             petView.setAnimVisible(false);
         }
         panelView = new OverlayPanelView(uiContext, new OverlayPanelView.Actions() {
+            @Override public void onBrowseTargets() { sessions.browse(); }
             @Override public void onSelectRole(String nextRole) { applyRoleSelection(nextRole); }
             @Override public void onSelectHost(String hostId) {
+                sessions.browse();
                 relayStore.setActiveHost(hostId);
-                closeStream();
-                snapshot = null;
-                handshake = null;
                 performHandshake();
             }
             @Override public void onSelectBackend(String backendId) {
-                RelayStore.HostProfile host = relayStore.activeHost();
-                if (host != null) relayStore.setBackendOverride(host.id, roleId, backendId);
-                activeBackend = backendId;
-                statusMessage = "已切换为 " + RelayStore.backendDisplayName(backendId);
-                reconnectActiveSession();
+                String account = backendId.equals(activeBackend) ? sessions.target.account : "default";
+                if (floating != null && floating.surface.tools != null) {
+                    collapseToPet();
+                    floating.surface.verifyRoute(activeWorkspaceId,backendId,account);
+                } else sessions.choose(activeWorkspaceId, backendId, account);
             }
             @Override public void onSelectWorkspace(String workspaceId) {
-                RelayStore.HostProfile host = relayStore.activeHost();
-                if (host != null) relayStore.setWorkspaceId(host.id, workspaceId);
-                activeWorkspaceId = workspaceId;
-                reconnectActiveSession();
+                if (floating != null && sessions.enabled("overlayV2")) {
+                    collapseToPet();
+                    floating.surface.browseWorkspace(workspaceId);
+                } else sessions.selectWorkspace(workspaceId);
             }
             @Override public void onSelectSession(RelayClient.SessionSummary summary) {
-                attachRemoteSession(summary);
+                if (summary.isNative() || !summary.workspaceId.equals(activeWorkspaceId) || !summary.backend.equals(activeBackend)
+                        || !summary.accountId.equals(sessions.target.account)) {
+                    collapseToPet();
+                    if (floating != null && sessions.enabled("overlayV2")) floating.surface.verify(summary);
+                    else Toast.makeText(PetOverlayService.this, "请先切换到对应工作区、引擎和账号", Toast.LENGTH_SHORT).show();
+                } else sessions.choose(summary);
             }
             @Override public void onRefreshHandshake() { performHandshake(); }
             @Override public void onSyncSession() { syncActiveSession(); }
@@ -601,7 +680,12 @@ public final class PetOverlayService extends Service {
                 cancelInlineAutoSend(false);
                 String mode = (panelView != null && panelView.isVoiceDeckVisible()) ? "voice" : "text";
                 if (inlineVoice != null && inlineVoice.isListening()) {
-                    inlineVoice.stopByUser("任务已派发");
+                    inlineVoice.stopByUser("已暂停听写");
+                }
+                if (floating != null && floating.surface.tools != null) {
+                    collapseToPet();
+                    floating.surface.reviewTask(textValue, mode);
+                    return;
                 }
                 submitTask(textValue, mode);
             }
@@ -626,7 +710,6 @@ public final class PetOverlayService extends Service {
                 cancelInlineAutoSend(true);
             }
             @Override public void onSendNowFromAutoSend() {
-                cancelInlineAutoSend(false);
                 dispatchInlineVoiceDraft();
             }
             @Override public void onToggleVoiceContinuous(boolean enabled) {
@@ -645,14 +728,6 @@ public final class PetOverlayService extends Service {
             @Override public void onNewSession() { resetActiveSession(); }
             @Override public void onRespondApproval(String pendingId, String decision) { respondApproval(pendingId, decision); }
             @Override public void onRespondAnswers(String pendingId, java.util.Map<String, String> answers) { respondAnswers(pendingId, answers); }
-            @Override public void onCaptureMacScreenshot() { captureMacScreenshot(); }
-            @Override public void onRespondMacApproval(String approvalId, String decision) { respondMacApproval(approvalId, decision); }
-            @Override public void onEmergencyStopMac() { emergencyStopMac(); }
-            @Override public void onResumeMacControl() { resumeMacControl(); }
-            @Override public void onDismissMacScreenshot() {
-                latestMacScreenshot = null;
-                refreshPanelUi();
-            }
             @Override public void onOpenMainApp(boolean openRemoteSettings) {
                 collapseToPet();
                 Intent launch = new Intent(PetOverlayService.this, MainActivity.class)
@@ -672,7 +747,8 @@ public final class PetOverlayService extends Service {
                 width,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_SECURE,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
         lp.y = dp(uiContext, 24);
@@ -689,6 +765,8 @@ public final class PetOverlayService extends Service {
         try {
             windows.addView(panelView, lp);
             panelParams = lp;
+            panelKey = sessions.target.key;
+            panelView.restoreInput(sessions.draft(true), this::panelEdited);
             mode = Mode.EXPANDED;
             refreshPanelUi();
         } catch (RuntimeException e) {
@@ -701,6 +779,7 @@ public final class PetOverlayService extends Service {
 
     private void collapseToPet() {
         stopAndReleaseInlineVoice();
+        if (floating != null) { floating.surface.collapse(); floating.show(true); }
         removeRoleStrip();
         if (panelView != null) {
             panelView.hideIme();
@@ -717,42 +796,65 @@ public final class PetOverlayService extends Service {
 
     private void ensureInlineVoiceController() {
         if (inlineVoice != null) return;
-        inlineVoice = new VoiceSessionController(this, new VoiceSessionController.Listener() {
-            @Override public void onStateChanged(VoiceSessionController.State state, String message) {
-                main.post(() -> {
-                    if (ending) return;
-                    applyVoiceState(
-                            state == VoiceSessionController.State.LISTENING,
-                            state == VoiceSessionController.State.SPEAKING);
-                    if (panelView != null) {
-                        panelView.updateVoiceState(state, message);
-                    }
-                });
-            }
-
-            @Override public void onPartialTranscript(String partial) {
-                main.post(() -> {
-                    if (!ending && panelView != null) panelView.updateVoicePartial(partial);
-                });
-            }
-
-            @Override public void onFinalUtterance(String utterance) {
-                main.post(() -> {
-                    if (ending || panelView == null) return;
-                    panelView.appendVoiceUtterance(utterance);
-                    if (relayStore.voiceAutoSend() && canDispatchInlineVoiceNow()) {
-                        startInlineAutoSendCountdown();
-                    }
-                });
-            }
-
-            @Override public void onLevelChanged(float normalizedLevel) {
-                main.post(() -> {
-                    if (!ending && panelView != null) panelView.updateVoiceLevel(normalizedLevel);
-                });
-            }
-        });
+        inlineVoiceListener = new InlineVoiceListener();
+        inlineVoice = new VoiceSessionController(this, inlineVoiceListener);
         inlineVoice.setContinuousMode(relayStore.voiceContinuous());
+    }
+
+    private final class InlineVoiceListener implements VoiceSessionController.Listener {
+        private boolean current(long generation) {
+            return !ending && inlineVoiceListener == this && generation == dictationGeneration
+                    && panelView != null && panelView.isVoiceDeckVisible();
+        }
+
+        @Override public void onStateChanged(VoiceSessionController.State state, String message) {
+            long generation = dictationGeneration;
+            main.post(() -> {
+                if (!current(generation) || inlineVoice.state() != state) return;
+                if (inlineAutoSend.pending() && !canContinueDictation()) pauseInlineAutoSend();
+                applyVoiceState(state == VoiceSessionController.State.LISTENING,
+                        inlineVoice.replyAudible());
+                panelView.updateVoiceState(state, message);
+            });
+        }
+
+        @Override public void onPartialTranscript(String partial) {
+            long generation = dictationGeneration;
+            main.post(() -> {
+                if (current(generation)) panelView.updateVoicePartial(partial);
+            });
+        }
+
+        @Override public void onFinalUtterance(String utterance) {
+            long generation = dictationGeneration;
+            main.post(() -> {
+                if (!current(generation) || !canContinueDictation() || inlineAutoSend.pending()
+                        || utterance == null || utterance.trim().isEmpty()) return;
+                panelView.appendVoiceUtterance(utterance);
+                if (canDispatchInlineVoiceNow()) startInlineAutoSendCountdown();
+            });
+        }
+
+        @Override public void onRecoveredUtterance(String utterance) {
+            // SpeechRecognizer delivers on main. Validate while the controller still
+            // owns the mic, before it stops this failed cycle and releases dictation.
+            if (!current(dictationGeneration) || !canContinueDictation()) return;
+            cancelInlineAutoSend(false);
+            panelView.appendVoiceUtterance(utterance);
+        }
+
+        @Override public void onLevelChanged(float normalizedLevel) {
+            long generation = dictationGeneration;
+            main.post(() -> {
+                if (current(generation)) panelView.updateVoiceLevel(normalizedLevel);
+            });
+        }
+    }
+
+    private void startInlineDictation() {
+        cancelInlineAutoSend(false);
+        dictationSelection = sessions.selectionEpoch();
+        inlineVoice.startByUser();
     }
 
     private void toggleInlineVoiceDeck(boolean forceOpen) {
@@ -773,23 +875,24 @@ public final class PetOverlayService extends Service {
             return;
         }
         if (!inlineVoice.isListening()) {
-            inlineVoice.startByUser();
+            startInlineDictation();
         }
     }
 
     private void toggleInlineVoiceListeningState() {
         if (panelView == null) return;
         ensureInlineVoiceController();
-        cancelInlineAutoSend(false);
         if (inlineVoice.state() == VoiceSessionController.State.SPEAKING) {
+            cancelInlineAutoSend(false);
             inlineVoice.stopSpeaking();
             panelView.updateVoiceState(VoiceSessionController.State.IDLE, "已停止播报");
             return;
         }
         if (inlineVoice.isListening()) {
+            cancelInlineAutoSend(false);
             inlineVoice.stopByUser("已暂停收音，轻点「开始说话」继续");
         } else {
-            inlineVoice.startByUser();
+            startInlineDictation();
         }
     }
 
@@ -802,7 +905,9 @@ public final class PetOverlayService extends Service {
 
     private void stopAndReleaseInlineVoice() {
         cancelInlineAutoSend(false);
+        replies.reset(inlineVoice);
         if (inlineVoice != null) {
+            inlineVoiceListener = null;
             inlineVoice.destroy();
             inlineVoice = null;
         }
@@ -811,46 +916,69 @@ public final class PetOverlayService extends Service {
         }
     }
 
+    private void panelEdited(String value) {
+        if (!panelKey.equals(sessions.target.key)) return;
+        sessions.draft(true, value);
+        if (inlineAutoSend.pending()) pauseInlineAutoSend();
+    }
+
+    private boolean canContinueDictation() {
+        return !ending && panelView != null && panelView.isVoiceDeckVisible()
+                && inlineVoice != null && inlineVoice.ownsDictation()
+                && InlineAutoSend.canContinue(this, inlineVoice.state())
+                && sessions.currentSelection(dictationSelection, panelKey);
+    }
+
+    private boolean validInlineCountdown() {
+        return canDispatchInlineVoiceNow() && inlineAutoSend.matches(sessions.selectionEpoch(),
+                sessions.target.key, sessions.policy(), sessions.draft(true).trim());
+    }
+
     private boolean canDispatchInlineVoiceNow() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        return host != null
-                && handshake != null
-                && handshake.daemonOnline
-                && isBackendReady(activeBackend)
-                && !activeWorkspaceId.isEmpty()
-                && !submitting
-                && (snapshot == null || !snapshot.blocksSubmission());
+        return canContinueDictation()
+                && InlineAutoSend.allowed(relayStore.voiceAutoSend(), sessions.supportsTargetChecks(), sessions.blocked())
+                && sessions.hasRemote() && sessions.backendReady(sessions.target.backend)
+                && !panelView.currentInputText().isEmpty()
+                && panelView.currentInputText().equals(sessions.draft(true).trim());
     }
 
     private void startInlineAutoSendCountdown() {
-        cancelInlineAutoSend(false);
+        inlineAutoSend.arm(sessions.selectionEpoch(), panelKey, sessions.policy(), panelView.currentInputText());
         if (inlineVoice != null) inlineVoice.setPausedForAutoSend(true);
         inlineAutoSendRemaining = 3;
         main.post(inlineAutoSendTick);
     }
 
     private void cancelInlineAutoSend(boolean resumeIfListening) {
+        dictationGeneration++;
+        inlineAutoSend.cancel();
         main.removeCallbacks(inlineAutoSendTick);
         inlineAutoSendRemaining = 0;
         if (panelView != null) panelView.setAutoSendCountdown(0);
-        if (resumeIfListening && inlineVoice != null) {
-            inlineVoice.setPausedForAutoSend(false);
+        if (resumeIfListening && inlineVoice != null && inlineVoice.isListening()) {
+            if (canContinueDictation()) inlineVoice.setPausedForAutoSend(false);
+            else inlineVoice.stopByUser("已暂停听写");
         }
     }
 
+    private void pauseInlineAutoSend() {
+        cancelInlineAutoSend(false);
+        if (inlineVoice != null && inlineVoice.isListening()) inlineVoice.stopByUser("已暂停听写");
+    }
+
     private void dispatchInlineVoiceDraft() {
-        if (panelView == null || !canDispatchInlineVoiceNow()) return;
-        String payload = panelView.currentInputText();
-        if (payload.isEmpty()) return;
-        panelView.clearInputText();
-        if (inlineVoice != null && inlineVoice.isListening()) {
-            inlineVoice.stopByUser("语音任务已派发");
-        }
-        submitTask(payload, "voice");
+        if (!inlineAutoSend.pending()) return;
+        String payload = inlineAutoSend.take(canDispatchInlineVoiceNow(), sessions.selectionEpoch(),
+                sessions.target.key, sessions.policy(), sessions.draft(true).trim());
+        pauseInlineAutoSend();
+        // Only CompanionSession may clear a matching draft after a receipt.
+        // Rejections and uncertain outcomes keep both the editor and its backing draft.
+        if (payload != null) submitTask(payload, "voice");
     }
 
     private void showRoleStrip() {
         if (mode == Mode.EXPANDED) return;
+        if (floating != null) floating.surface.collapse();
         removeApprovalPeek();
         removeRoleStrip();
 
@@ -1014,7 +1142,7 @@ public final class PetOverlayService extends Service {
     }
 
     private void showApprovalPeek(RelayClient.PendingApproval pending) {
-        if (mode == Mode.EXPANDED || pending == null) return;
+        if (mode == Mode.EXPANDED || pending == null || (floating != null && sessions.enabled("overlayV2"))) return;
         removeApprovalPeek();
 
         LinearLayout bubble = new LinearLayout(uiContext);
@@ -1029,10 +1157,7 @@ public final class PetOverlayService extends Service {
 
         CompanionPicker.Role role = CompanionPicker.Role.find(roleId);
         String who = role != null ? role.name : "桌宠";
-        bubble.addView(text(uiContext, "⚠ " + who + "等待审批：" + pending.title, 12, 0xFF8A4B08, true));
-        TextView detail = text(uiContext, pending.detail, 11, INK, false);
-        detail.setMaxLines(2);
-        bubble.addView(detail);
+        bubble.addView(text(uiContext, "⚠ " + who + "有待审批任务", 12, 0xFF8A4B08, true));
         TextView cta = text(uiContext, "轻点查看并允许 / 拒绝", 11, GREEN, true);
         bubble.addView(cta);
         bubble.setOnClickListener(v -> showExpandedPanel());
@@ -1063,620 +1188,89 @@ public final class PetOverlayService extends Service {
     }
 
     private void applyRoleSelection(String nextRole) {
-        roleId = nextRole;
-        petPrefs.edit().putString("role", roleId).apply();
-        if (petView != null) petView.setRole(roleId);
-        resolveRoutingForCurrentRole();
-        updateOngoingNotification();
-        reconnectActiveSession();
+        if (floating != null && floating.surface.tools != null && sessions.calling()) {
+            if (mode == Mode.EXPANDED) collapseToPet();
+            floating.surface.chooseRole(nextRole);
+        } else sessions.setRole(nextRole);
+    }
+    private void performHandshake() { sessions.refresh(); }
+    private boolean isBackendReady(String backendId) { return sessions.backendReady(backendId); }
+    private void submitTask(String textValue, String inputMode) { sessions.submit(textValue, inputMode, null); }
+    private void syncActiveSession() { sessions.sync(); }
+    private void interruptActiveSession() { sessions.interrupt(); }
+    private void respondApproval(String id, String decision) { sessions.answer(id, decision, null); }
+    private void respondAnswers(String id, java.util.Map<String,String> answers) { sessions.answer(id, "", answers); }
+    private void resetActiveSession() { sessions.newSession(); }
+
+    @Override public void beforeNavigation() {
+        cancelInlineAutoSend(false);
+        replies.reset(inlineVoice);
+        if (inlineVoice != null && inlineVoice.isListening()) inlineVoice.stopByUser("已暂停听写");
     }
 
-    private void performHandshake() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null) {
-            handshake = null;
-            snapshot = null;
-            closeStream();
-            statusMessage = "未配对电脑 · 点「配置电脑」绑定 Tailscale 中继";
-            resolveRoutingForCurrentRole();
-            refreshPanelUi();
-            updateOngoingNotification();
-            return;
-        }
-        statusMessage = "正在连接 " + host.label + "…";
-        refreshPanelUi();
-        net.execute(() -> {
-            try {
-                RelayClient.Handshake hs = RelayClient.handshake(host);
-                main.post(() -> {
-                    if (ending) return;
-                    handshake = hs;
-                    resolveRoutingForCurrentRole();
-                    if (!hs.daemonOnline) {
-                        statusMessage = "已连上中继，但电脑端本地 MCP 服务未运行（127.0.0.1:" + BuildConfig.MCP_PORT + "）";
-                    } else if (!isBackendReady(activeBackend)) {
-                        String want = RelayStore.backendDisplayName(activeBackend);
-                        List<String> avail = hs.availableBackendIds();
-                        statusMessage = avail.isEmpty()
-                                ? "电脑端未检测到可用 Agent CLI（请安装 codex / agy / claude）"
-                                : (want + " 在当前电脑未安装 · 点上方引擎徽章可改派给 " + RelayStore.backendDisplayName(avail.get(0)));
-                    } else {
-                        String routeBadge = RelayClient.activeRouteBadge(host.id);
-                        String routeTag = routeBadge.isEmpty() ? "" : ("（" + routeBadge + "）");
-                        statusMessage = "已连接 " + hs.hostName + routeTag + " · " + RelayStore.backendDisplayName(activeBackend) + " 就绪";
-                    }
-                    if (!hs.tailscaleUrl.isEmpty() || !hs.cloudTunnelUrl.isEmpty()) {
-                        relayStore.updateHostEndpoints(host.id, hs.tailscaleUrl, hs.cloudTunnelUrl);
-                    }
-                    if (hs.supportsMacControl) {
-                        refreshMacStatus();
-                    }
-                    updateOngoingNotification();
-                    if (hs.supportsPetAssets && sceneCache != null) {
-                        sceneCache.prefetchRole(roleId);
-                        if (petView != null && (snapshot == null || !snapshot.isActive())) {
-                            petView.setPetState(PetState.IDLE);
-                            main.postDelayed(() -> {
-                                if (!ending && petView != null) petView.retryCorePose();
-                            }, 2500L);
-                        }
-                    }
-                    reconnectActiveSession();
-                    if (hs.daemonOnline) {
-                        fetchRemoteSessions(host);
-                    }
-                });
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending) return;
-                    statusMessage = "连接失败：" + (e.getMessage() == null ? "请检查 Tailscale 与中继服务" : e.getMessage());
-                    refreshPanelUi();
-                    updateOngoingNotification();
-                });
-            }
-        });
-    }
-
-    private void resolveRoutingForCurrentRole() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        String hostId = host != null ? host.id : "";
-        String override = hostId.isEmpty() ? "" : relayStore.backendOverride(hostId, roleId);
-        if (!override.isEmpty()) {
-            activeBackend = override;
-        } else if (handshake != null && handshake.roleDefaultBackends.containsKey(roleId)
-                && !handshake.roleDefaultBackends.get(roleId).isEmpty()) {
-            activeBackend = handshake.roleDefaultBackends.get(roleId);
-        } else {
-            String localDefault = RelayStore.defaultBackendForRole(roleId);
-            if (!localDefault.isEmpty()) activeBackend = localDefault;
-            else if (handshake != null && !handshake.availableBackendIds().isEmpty()) {
-                activeBackend = handshake.availableBackendIds().get(0);
-            } else {
-                activeBackend = "codex";
-            }
-        }
-
-        String savedWs = hostId.isEmpty() ? "" : relayStore.workspaceId(hostId);
-        activeWorkspaceId = savedWs;
-        if (handshake != null && !handshake.workspaces.isEmpty()) {
-            boolean found = false;
-            for (RelayClient.WorkspaceItem w : handshake.workspaces) {
-                if (w.id.equals(activeWorkspaceId) && w.exists) { found = true; break; }
-            }
-            if (!found) {
-                for (RelayClient.WorkspaceItem w : handshake.workspaces) {
-                    if (w.exists) {
-                        activeWorkspaceId = w.id;
-                        if (!hostId.isEmpty()) relayStore.setWorkspaceId(hostId, activeWorkspaceId);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    private boolean isBackendReady(String backendId) {
-        if (handshake == null || !handshake.daemonOnline || backendId == null || backendId.isEmpty()) return false;
-        RelayClient.BackendInfo info = handshake.backends.get(backendId);
-        return info != null && info.available && info.protocolSupported;
-    }
-
-    private void reconnectActiveSession() {
-        closeStream();
-        snapshot = null;
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null || activeBackend.isEmpty() || activeWorkspaceId.isEmpty()) {
-            refreshPanelUi();
-            return;
-        }
-        RelayStore.SessionBinding binding = relayStore.sessionBinding(host.id, roleId, activeBackend, activeWorkspaceId);
-        if (binding.sessionId.isEmpty()) {
-            refreshPanelUi();
-            return;
-        }
-        attachStream(host, binding.sessionId);
-        refreshPanelUi();
-    }
-
-    private void submitTask(String textValue, String inputMode) {
-        if (submitting || (snapshot != null && snapshot.blocksSubmission())) return;
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null) {
-            statusMessage = "请先配置远程电脑中继地址与 Token";
-            refreshPanelUi();
-            return;
-        }
-        if (handshake == null || !handshake.daemonOnline) {
-            statusMessage = "电脑端本地 MCP 服务未在线，请先启动后重试";
-            refreshPanelUi();
-            return;
-        }
-        if (!isBackendReady(activeBackend)) {
-            statusMessage = RelayStore.backendDisplayName(activeBackend) + " 未在当前电脑安装，请点上方引擎徽章改派可用后端";
-            refreshPanelUi();
-            return;
-        }
-        if (activeWorkspaceId.isEmpty()) {
-            statusMessage = "请先在电脑 mobile-relay 配置至少一个白名单工作区";
-            refreshPanelUi();
-            return;
-        }
-
-        submitting = true;
-        statusMessage = "正在派发给 " + RelayStore.backendDisplayName(activeBackend) + "…";
-        if (petView != null) {
-            petView.setBadge(OverlayPetView.BADGE_RUNNING, 0);
-            petView.playTaskText(textValue);
-        }
-        refreshPanelUi();
-
-        final String targetRole = roleId;
-        final String targetBackend = activeBackend;
-        final String targetWs = activeWorkspaceId;
-        final long sourceGeneration = progress.generation();
-        final String effectiveApprovalMode = (handshake != null && handshake.supportsApprovalPolicies) ? "ask" : null;
-        final String requestId = "m-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-
-        net.execute(() -> {
-            try {
-                RelayStore.SessionBinding binding = relayStore.sessionBinding(host.id, targetRole, targetBackend, targetWs);
-                String sessionId = binding.sessionId;
-                if (sessionId.isEmpty()) {
-                    RelayClient.SessionSnapshot created = RelayClient.createSession(
-                            host, binding.conversationId, targetRole, targetBackend, targetWs, "craft",
-                            null, effectiveApprovalMode);
-                    sessionId = created.id;
-                    relayStore.saveSessionBinding(host.id, targetRole, targetBackend, targetWs, binding.conversationId, sessionId);
-                }
-                final String resolvedSessionId = sessionId;
-                final RelayClient.SessionSnapshot finalSnap = RelayClient.sendTurn(
-                        host, resolvedSessionId, requestId, textValue, inputMode, null, effectiveApprovalMode);
-                main.post(() -> {
-                    if (ending) return;
-                    submitting = false;
-                    if (sourceGeneration != progress.generation()) {
-                        refreshPanelUi();
-                        return;
-                    }
-                    if (!progress.current(sourceGeneration, resolvedSessionId)) attachStream(host, resolvedSessionId);
-                    applySnapshot(progress.generation(), finalSnap);
-                    refreshPanelUi();
-                });
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending) return;
-                    submitting = false;
-                    if (sourceGeneration != progress.generation()) {
-                        refreshPanelUi();
-                        return;
-                    }
-                    // Any failure after sending is reconciled by reading only. An
-                    // ambiguous 404 (including a missing route) is not permission
-                    // to submit a new turn against another session or account.
-                    if (e instanceof RelayClient.RelayException && !((RelayClient.RelayException) e).acceptanceUnknown) {
-                        RelayClient.RelayException failure = (RelayClient.RelayException) e;
-                        statusMessage = failure.statusCode == 404 ? "原会话不可用，请检查会话列表（未重发）"
-                                : "派发失败：" + failure.getMessage();
-                        if (petView != null) petView.setBadge(OverlayPetView.BADGE_ERROR, 0);
-                    } else {
-                        statusMessage = "任务是否提交未知（未自动重发），正在同步状态…";
-                        reconnectActiveSession();
-                    }
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void syncActiveSession() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null || snapshot == null || snapshot.id.isEmpty() || syncing) return;
-        long generation = progress.generation();
-        String sid = snapshot.id;
-        boolean supported = handshake != null && handshake.supportsProgressSync && "codex".equals(snapshot.backend);
-        syncing = true;
-        statusMessage = supported ? "正在同步最新执行结果…" : "正在读取电脑端最新状态…";
-        refreshPanelUi();
-        syncNet.execute(() -> {
-            try {
-                RelayClient.SessionSnapshot refreshed = RelayClient.syncSession(host, sid, supported);
-                main.post(() -> {
-                    syncing = false;
-                    if (ending || !progress.current(generation, sid)) return;
-                    if (sid.equals(refreshed.id)) applySnapshot(generation, refreshed);
-                    else {
-                        statusMessage = "未能确认会话，请检查连接后重新同步";
-                        refreshPanelUi();
-                    }
-                });
-            } catch (Exception e) {
-                main.post(() -> {
-                    syncing = false;
-                    if (ending || !progress.current(generation, sid)) return;
-                    statusMessage = "同步失败，已保留原结果（未重发任务）";
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void interruptActiveSession() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null || snapshot == null || snapshot.id.isEmpty()) return;
-        String sid = snapshot.id;
-        String requestId = snapshot.lastRequestId;
-        long generation = progress.generation();
-        statusMessage = "正在请求中断…";
-        refreshPanelUi();
-        net.execute(() -> {
-            try {
-                RelayClient.SessionSnapshot updated = RelayClient.interrupt(host, sid);
-                main.post(() -> {
-                    if (ending || !progress.current(generation, sid)) return;
-                    if (sid.equals(updated.id) && requestId.equals(updated.lastRequestId)) {
-                        stopAcknowledgedFor = requestId;
-                    }
-                    applySnapshot(generation, updated);
-                });
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending || !progress.current(generation, sid)) return;
-                    statusMessage = "中断失败：" + e.getMessage();
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void respondApproval(String pendingId, String decision) {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null || snapshot == null || snapshot.id.isEmpty()) return;
-        String sid = snapshot.id;
-        long generation = progress.generation();
-        statusMessage = "accept".equals(decision) ? "已允许，继续执行…" : "已发送审批决定…";
-        refreshPanelUi();
-        net.execute(() -> {
-            try {
-                RelayClient.SessionSnapshot updated = RelayClient.respond(host, sid, pendingId, decision);
-                main.post(() -> applySnapshot(generation, updated));
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending || !progress.current(generation, sid)) return;
-                    statusMessage = "审批提交失败：" + e.getMessage();
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void respondAnswers(String pendingId, java.util.Map<String, String> answers) {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null || snapshot == null || snapshot.id.isEmpty()) return;
-        String sid = snapshot.id;
-        long generation = progress.generation();
-        statusMessage = "正在提交补充回答…";
-        refreshPanelUi();
-        net.execute(() -> {
-            try {
-                RelayClient.SessionSnapshot updated = RelayClient.respondAnswers(host, sid, pendingId, answers);
-                main.post(() -> applySnapshot(generation, updated));
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending || !progress.current(generation, sid)) return;
-                    statusMessage = "回答提交失败：" + e.getMessage();
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void refreshMacStatus() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null) return;
-        net.execute(() -> {
-            try {
-                org.json.JSONObject st = RelayClient.fetchMacStatus(host);
-                boolean paused = st.optBoolean("stopped", false);
-                java.util.List<RelayClient.MacApproval> parsed = new java.util.ArrayList<>();
-                org.json.JSONArray arr = st.optJSONArray("pendingApprovals");
-                if (arr != null) {
-                    for (int i = 0; i < arr.length(); i++) {
-                        RelayClient.MacApproval item = RelayClient.MacApproval.fromJson(arr.optJSONObject(i));
-                        if (item != null) parsed.add(item);
-                    }
-                }
-                main.post(() -> {
-                    if (ending) return;
-                    macControlPaused = paused;
-                    macApprovals.clear();
-                    macApprovals.addAll(parsed);
-                    refreshPanelUi();
-                });
-            } catch (Exception ignored) {
-            }
-        });
-    }
-
-    private void captureMacScreenshot() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null) return;
-        statusMessage = "正在截取 Mac 屏幕…";
-        refreshPanelUi();
-        net.execute(() -> {
-            try {
-                org.json.JSONObject res = RelayClient.captureMacScreenshot(host);
-                String b64 = res.optString("imageBase64", res.optString("dataBase64", ""));
-                byte[] bytes = b64.isEmpty() ? null : android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
-                int w = res.optInt("width", 0);
-                int h = res.optInt("height", 0);
-                main.post(() -> {
-                    if (ending) return;
-                    latestMacScreenshot = bytes;
-                    statusMessage = bytes != null ? ("已获取 Mac 截图（" + w + "×" + h + "）") : "截图数据为空";
-                    refreshPanelUi();
-                });
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending) return;
-                    statusMessage = "截图失败：" + e.getMessage();
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void respondMacApproval(String approvalId, String decision) {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null) return;
-        statusMessage = "accept".equals(decision) ? "已批准 Mac 操控，正在执行…" : "已拒绝 Mac 操控";
-        refreshPanelUi();
-        net.execute(() -> {
-            try {
-                org.json.JSONObject res = RelayClient.respondMacApproval(host, approvalId, decision);
-                org.json.JSONObject inner = res.optJSONObject("result");
-                String afterB64 = inner != null ? inner.optString("afterScreenshotBase64", "") : "";
-                byte[] afterBytes = afterB64.isEmpty() ? null : android.util.Base64.decode(afterB64, android.util.Base64.DEFAULT);
-                main.post(() -> {
-                    if (ending) return;
-                    for (int i = macApprovals.size() - 1; i >= 0; i--) {
-                        if (macApprovals.get(i).id.equals(approvalId)) macApprovals.remove(i);
-                    }
-                    if (afterBytes != null) latestMacScreenshot = afterBytes;
-                    statusMessage = "accept".equals(decision) ? "Mac 操控已执行" : "已拒绝 Mac 操控";
-                    refreshPanelUi();
-                });
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending) return;
-                    statusMessage = "Mac 审批提交失败：" + e.getMessage();
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void emergencyStopMac() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null) return;
-        net.execute(() -> {
-            try {
-                RelayClient.emergencyStopMac(host, "android_emergency_stop");
-                main.post(() -> {
-                    if (ending) return;
-                    macControlPaused = true;
-                    macApprovals.clear();
-                    statusMessage = "已触发 Mac 急停，所有待审批操控已取消";
-                    refreshPanelUi();
-                });
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending) return;
-                    statusMessage = "急停失败：" + e.getMessage();
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void resumeMacControl() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null) return;
-        net.execute(() -> {
-            try {
-                RelayClient.resumeMacControl(host);
-                main.post(() -> {
-                    if (ending) return;
-                    macControlPaused = false;
-                    statusMessage = "已恢复 Mac 远程控制";
-                    refreshPanelUi();
-                });
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending) return;
-                    statusMessage = "恢复失败：" + e.getMessage();
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void resetActiveSession() {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        closeStream();
-        snapshot = null;
-        if (host != null && !activeBackend.isEmpty() && !activeWorkspaceId.isEmpty()) {
-            relayStore.resetSession(host.id, roleId, activeBackend, activeWorkspaceId);
-        }
-        if (petView != null) {
-            petView.stopAnimation();
-            petView.setBadge(OverlayPetView.BADGE_IDLE, 0);
-        }
-        statusMessage = "已开启新会话";
-        refreshPanelUi();
-        updateOngoingNotification();
-    }
-
-    private void attachStream(RelayStore.HostProfile host, String sessionId) {
-        closeStream();
-        if (snapshot != null && !snapshot.id.equals(sessionId)) snapshot = null;
-        long generation = progress.attach(sessionId);
-        streamHandle = RelayClient.subscribeEvents(host, sessionId, new RelayClient.StreamListener() {
-            // Coalesce full snapshots before posting work to the UI. This bounds
-            // Android's message queue even while the overlay is slow to render.
-            private RelayClient.SessionSnapshot latest;
-            private boolean immediate;
-            private final Runnable draw = () -> {
-                RelayClient.SessionSnapshot frame;
-                synchronized (this) {
-                    frame = latest;
-                    latest = null;
-                    immediate = false;
-                }
-                if (frame != null) applySnapshot(generation, frame);
-            };
-
-            @Override public synchronized void onSnapshot(RelayClient.SessionSnapshot next) {
-                if (!sessionId.equals(next.id) || (latest != null && next.cursor < latest.cursor)) return;
-                boolean scheduled = latest != null;
-                latest = next;
-                if (immediate) return;
-                if (!next.pending.isEmpty() || !"running".equals(next.status)) {
-                    immediate = true;
-                    if (scheduled) main.removeCallbacks(draw);
-                    main.post(draw);
-                } else if (!scheduled) {
-                    main.postDelayed(draw, 80L);
-                }
-            }
-
-            @Override public synchronized void onStreamError(String message) {
-                if (latest != null && !immediate) {
-                    immediate = true;
-                    main.removeCallbacks(draw);
-                    main.post(draw);
-                }
-                main.post(() -> {
-                    if (ending || !progress.current(generation, sessionId)) return;
-                    disconnected = true;
-                    statusMessage = message;
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private void closeStream() {
-        progress.close();
-        stopAcknowledgedFor = "";
-        disconnected = false;
-        if (streamHandle != null) {
-            streamHandle.close();
-            streamHandle = null;
-        }
-    }
-
-    private void fetchRemoteSessions(RelayStore.HostProfile host) {
-        if (host == null) return;
-        net.execute(() -> {
-            try {
-                List<RelayClient.SessionSummary> list = RelayClient.listSessions(host);
-                main.post(() -> {
-                    if (ending) return;
-                    remoteSessions = list;
-                    refreshPanelUi();
-                });
-            } catch (Exception ignored) {
-            }
-        });
-    }
-
-    private void attachRemoteSession(RelayClient.SessionSummary summary) {
-        RelayStore.HostProfile host = relayStore.activeHost();
-        if (host == null || summary == null) return;
-        long sourceGeneration = progress.generation();
-        statusMessage = "正在接入会话「" + summary.title + "」…";
-        refreshPanelUi();
-        final String targetRole = roleId;
-        net.execute(() -> {
-            try {
-                RelayClient.SessionSnapshot attached = RelayClient.attachSession(
-                        host,
-                        summary.isNative() ? "" : summary.id,
-                        summary.isNative() ? summary.nativeThreadId : "",
-                        summary.backend,
-                        targetRole);
-                main.post(() -> {
-                    if (ending || sourceGeneration != progress.generation()) return;
-                    if (!attached.backend.isEmpty()) {
-                        activeBackend = attached.backend;
-                        relayStore.setBackendOverride(host.id, targetRole, activeBackend);
-                    }
-                    if (!attached.workspaceId.isEmpty()) {
-                        activeWorkspaceId = attached.workspaceId;
-                        relayStore.setWorkspaceId(host.id, activeWorkspaceId);
-                    }
-                    String convId = attached.conversationId.isEmpty() ? ("attached-" + attached.id) : attached.conversationId;
-                    if (!activeBackend.isEmpty() && !activeWorkspaceId.isEmpty()) {
-                        relayStore.saveSessionBinding(host.id, targetRole, activeBackend, activeWorkspaceId, convId, attached.id);
-                    }
-                    attachStream(host, attached.id);
-                    applySnapshot(progress.generation(), attached);
-                    fetchRemoteSessions(host);
-                });
-            } catch (Exception e) {
-                main.post(() -> {
-                    if (ending || sourceGeneration != progress.generation()) return;
-                    statusMessage = "接入会话失败：" + (e.getMessage() == null ? "请刷新后重试" : e.getMessage());
-                    refreshPanelUi();
-                });
-            }
-        });
-    }
-
-    private String sessionBanner(RelayClient.SessionSnapshot value) {
-        if ("interrupted".equals(value.status) && value.error.isEmpty() && !stopAcknowledgedFor.isEmpty()
-                && value.lastRequestId.equals(stopAcknowledgedFor)) return "任务已停止";
-        return value.banner();
-    }
-
-    private void applySnapshot(long generation, RelayClient.SessionSnapshot next) {
+    @Override public void changed() {
         if (ending) return;
-        SessionProgress.Change change = progress.accept(generation, next.id, next.cursor);
-        if (change == SessionProgress.Change.STALE) return;
-        boolean wasDisconnected = disconnected;
-        disconnected = false;
-        if (change == SessionProgress.Change.REPEAT && snapshot != null && next.cursor != 0) {
-            statusMessage = (wasDisconnected ? "已重新连接 · " : "") + sessionBanner(snapshot);
-            refreshPanelUi();
-            return;
+        CompanionSession.Target next = sessions.target;
+        if (noticeSelection != sessions.selectionEpoch() || !noticeVoice.equals(sessions.voiceKey)) {
+            noticeSelection = sessions.selectionEpoch();
+            noticeVoice = sessions.voiceKey;
+            panelId = UUID.randomUUID().toString();
+            clearApprovalNotice();
+            updateOngoingNotification();
         }
-        snapshot = next;
-        statusMessage = (wasDisconnected ? "已重新连接 · " : "") + sessionBanner(next);
-        if (next.pending.isEmpty() && !lastNotifiedApprovalId.isEmpty()) {
-            lastNotifiedApprovalId = "";
+        if (!roleId.equals(next.role)) {
+            roleId = next.role;
+            if (petView != null) petView.setRole(roleId);
+        }
+        if (!panelKey.equals(next.key)) {
+            beforeNavigation();
+            panelKey = next.key;
+        }
+        if (inlineAutoSend.pending() && !validInlineCountdown()) {
+            pauseInlineAutoSend();
+        }
+        if (panelView != null && !panelView.currentInputText().equals(sessions.draft(true).trim())) {
+            panelView.restoreInput(sessions.draft(true), this::panelEdited);
+        }
+        if (handshake != sessions.handshake && sessions.handshake != null && sessions.handshake.supportsPetAssets
+                && sceneCache != null) sceneCache.prefetchRole(roleId);
+        handshake = sessions.handshake;
+        remoteSessions = sessions.catalog;
+        activeWorkspaceId = next.workspace;
+        activeBackend = next.backend;
+        submitting = sessions.busy();
+        statusMessage = sessions.status;
+        if (snapshot != sessions.snapshot) {
+            snapshot = sessions.snapshot;
+            if (snapshot != null) renderSnapshot(snapshot);
+            else if (petView != null) {
+                clearApprovalNotice();
+                removeApprovalPeek();
+                petView.setBadge(OverlayPetView.BADGE_IDLE, 0);
+                petView.setWorkContext("", "", false);
+            }
+        }
+        replies.update(sessions, inlineVoice, panelView != null && panelView.isVoiceDeckVisible()
+                && !inlineAutoSend.pending() && relayStore.voiceSpeakReply());
+        boolean listening = sessions.calling() && !sessions.paused && !sessions.muted && ("listening".equals(sessions.state) || "buffering".equals(sessions.state));
+        boolean speaking = sessions.calling() && "speaking".equals(sessions.state);
+        if ((voiceListening != listening || voiceSpeaking != speaking) && inlineVoice == null) applyVoiceState(listening, speaking);
+        if (petView != null && inlineVoice == null) petView.syncDragon(sessions);
+        refreshPanelUi();
+    }
+
+    private void clearApprovalNotice() {
+        if (approvalId == null && lastNotifiedApprovalId.isEmpty()) return;
+        approvalId = null;
+        lastNotifiedApprovalId = "";
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager != null) manager.cancel(NOTIF_APPROVAL);
+    }
+
+    private void renderSnapshot(RelayClient.SessionSnapshot next) {
+        if (next.pending.isEmpty()) {
+            clearApprovalNotice();
             removeApprovalPeek();
-            NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager != null) manager.cancel(NOTIF_APPROVAL);
         }
         String dialogueHint = extractContextHint(next);
 
@@ -1706,7 +1300,6 @@ public final class PetOverlayService extends Service {
                 petView.setWorkContext("success", dialogueHint, true);
                 main.postDelayed(returnToIdleTask, 5500L);
                 main.postDelayed(clearDoneBadgeTask, 6500L);
-                maybeSpeakInlineReply(next);
             } else {
                 petView.setBadge(OverlayPetView.BADGE_IDLE, 0);
                 petView.setWorkContext("", "", false);
@@ -1714,22 +1307,6 @@ public final class PetOverlayService extends Service {
         }
         refreshPanelUi();
         updateOngoingNotification();
-    }
-
-    private void maybeSpeakInlineReply(RelayClient.SessionSnapshot snap) {
-        if (inlineVoice == null || panelView == null || !panelView.isVoiceDeckVisible() || !relayStore.voiceSpeakReply()) {
-            return;
-        }
-        if (snap == null || snap.messages == null) return;
-        for (int i = snap.messages.size() - 1; i >= 0; i--) {
-            RelayClient.ChatMessage m = snap.messages.get(i);
-            if (m != null && "assistant".equals(m.role) && m.text != null && !m.text.trim().isEmpty()) {
-                if (m.id != null && !m.id.isEmpty() && m.id.equals(lastSpokenAssistantId)) return;
-                lastSpokenAssistantId = m.id == null ? "" : m.id;
-                inlineVoice.speakReply(m.text.trim());
-                return;
-            }
-        }
     }
 
     private static String extractContextHint(RelayClient.SessionSnapshot snap) {
@@ -1755,6 +1332,9 @@ public final class PetOverlayService extends Service {
         voiceListening = listening;
         voiceSpeaking = speaking;
         if (petView != null) {
+            if (inlineVoice != null || sessions == null || !sessions.calling() && (listening || speaking))
+                petView.legacyVoice(listening, speaking);
+            else petView.syncDragon(sessions);
             main.removeCallbacks(returnToIdleTask);
             if (listening) {
                 petView.setBadge(OverlayPetView.BADGE_LISTENING, 0);
@@ -1828,9 +1408,7 @@ public final class PetOverlayService extends Service {
                 snapshot,
                 statusMessage,
                 submitting,
-                macApprovals,
-                latestMacScreenshot,
-                macControlPaused);
+                sessions);
     }
 
     private void ensureChannels() {
@@ -1842,22 +1420,36 @@ public final class PetOverlayService extends Service {
                 CHANNEL_APPROVAL, "AI 远程任务审批提醒", NotificationManager.IMPORTANCE_HIGH));
     }
 
+    // PendingIntent identity ignores extras. Use opaque data, never account or task IDs.
+    private Intent overlayCommand(String action) {
+        return new Intent(this, PetOverlayService.class).setAction(action)
+                .setData(android.net.Uri.fromParts("kw-overlay", ACTION_STOP.equals(action) ? overlayId : panelId, null));
+    }
+
+    private boolean currentCommand(Intent intent) {
+        if (!running || ending || activeInstance != this || intent.getData() == null) return false;
+        if (ACTION_STOP.equals(intent.getAction())) return overlayCommand(ACTION_STOP).getData().equals(intent.getData());
+        if (noticeSelection != sessions.selectionEpoch() || !noticeVoice.equals(sessions.voiceKey)) return false;
+        return overlayCommand(ACTION_EXPAND).getData().equals(intent.getData())
+                || (approvalId != null && android.net.Uri.fromParts("kw-overlay", approvalId, null).equals(intent.getData()));
+    }
+
     private Notification buildOngoingNotification() {
         CompanionPicker.Role role = CompanionPicker.Role.find(roleId);
         String name = role != null ? role.name : "AI 桌宠";
         String body = snapshot != null
                 ? snapshot.safeSummary()
-                : (RelayStore.backendDisplayName(activeBackend) + " · 轻点悬浮宠交互");
+                : "轻点悬浮宠交互";
 
         PendingIntent expandPi = PendingIntent.getService(this, 11,
-                new Intent(this, PetOverlayService.class).setAction(ACTION_EXPAND),
+                overlayCommand(ACTION_EXPAND),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent voicePi = PendingIntent.getActivity(this, 14,
                 new Intent(this, VoiceInputActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stopPi = PendingIntent.getService(this, 12,
-                new Intent(this, PetOverlayService.class).setAction(ACTION_STOP),
+                overlayCommand(ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent openPi = PendingIntent.getActivity(this, 13,
                 new Intent(this, MainActivity.class)
@@ -1870,7 +1462,7 @@ public final class PetOverlayService extends Service {
                 .setContentText(body)
                 .setContentIntent(openPi)
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "语音指令", voicePi).build())
+                .addAction(new Notification.Action.Builder(null, "任务听写", voicePi).build())
                 .addAction(new Notification.Action.Builder(null, "展开面板", expandPi).build())
                 .addAction(new Notification.Action.Builder(null, "停止浮层", stopPi).build())
                 .build();
@@ -1885,8 +1477,10 @@ public final class PetOverlayService extends Service {
     private void postApprovalNotification(RelayClient.PendingApproval pending) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm == null || !nm.areNotificationsEnabled()) return;
+        approvalId = UUID.randomUUID().toString();
         PendingIntent expandPi = PendingIntent.getService(this, 21,
-                new Intent(this, PetOverlayService.class).setAction(ACTION_EXPAND),
+                new Intent(this, PetOverlayService.class).setAction(ACTION_EXPAND)
+                        .setData(android.net.Uri.fromParts("kw-overlay", approvalId, null)),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification n = new Notification.Builder(this, CHANNEL_APPROVAL)
                 .setSmallIcon(R.drawable.nav_work)
@@ -1922,13 +1516,15 @@ public final class PetOverlayService extends Service {
         boolean wasRunning = running;
         running = false;
         if (activeInstance == this) activeInstance = null;
+        clearApprovalNotice();
         GATE.cancel();
         main.removeCallbacks(watchdog);
         main.removeCallbacks(hidePeekTask);
         main.removeCallbacks(clearDoneBadgeTask);
         main.removeCallbacks(returnToIdleTask);
         stopAndReleaseInlineVoice();
-        closeStream();
+        if (floating != null) { floating.destroy(); floating = null; }
+        if (observing) { sessions.detach(this); observing = false; }
         if (dragHelper != null) dragHelper.cancelPending();
         removeRoleStrip();
         removeApprovalPeek();
@@ -1952,8 +1548,7 @@ public final class PetOverlayService extends Service {
     public void onDestroy() {
         if (displays != null) displays.unregisterDisplayListener(displayListener);
         shutdown();
-        net.shutdownNow();
-        syncNet.shutdownNow();
+
         super.onDestroy();
     }
 }

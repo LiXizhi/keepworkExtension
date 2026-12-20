@@ -161,6 +161,16 @@ test('relay lists merged MCP + native Codex sessions and attaches native session
                 cwd: ws2,
                 updatedAt: 3000,
                 status: 'idle',
+            }, {
+                threadId: 'thread-active',
+                workspace: 'Alpha',
+                busy: true,
+                updatedAt: 1,
+            }, {
+                threadId: 'thread-archived',
+                workspace: 'Alpha',
+                archived: true,
+                updatedAt: 1,
             }],
         }),
         openNativeSession: async (backend, tid) => ({
@@ -168,6 +178,8 @@ test('relay lists merged MCP + native Codex sessions and attaches native session
             conversationId: `native-${tid}`,
             backend,
             threadId: tid,
+            externalBusy: tid === 'thread-active',
+            archived: tid === 'thread-archived',
             roots: [ws2],
             status: 'idle',
             cursor: 5,
@@ -229,10 +241,28 @@ test('relay lists merged MCP + native Codex sessions and attaches native session
         // GET /v1/sessions merges managed + native threads sorted by recency.
         const list = await httpJson(baseUrl, 'GET', '/v1/sessions', { token });
         assert.equal(list.status, 200);
-        assert.equal(list.json.sessions.length, 2);
+        assert.equal(list.json.sessions.length, 4);
         assert.equal(list.json.sessions[0].source, 'native');
         assert.equal(list.json.sessions[0].nativeThreadId, 'thread-native-99');
-        assert.equal(list.json.sessions[1].source, 'mcp');
+        assert.ok(list.json.sessions.some(s => s.source === 'mcp' && s.accountId === 'default'));
+        const busy = list.json.sessions.find(s => s.nativeThreadId === 'thread-active');
+        assert.equal(busy.busy, true);
+        assert.equal(busy.workspaceName, 'Alpha');
+        // A basename alone must never implicitly authorize another same-named directory.
+        assert.equal(busy.workspaceId, '');
+        for (const candidate of [
+            { nativeThreadId: 'thread-active' },
+            { nativeThreadId: 'thread-archived' },
+            { nativeThreadId: 'thread-native-99', workspaceId: 'alpha' },
+            { nativeThreadId: 'thread-native-99', accountId: '12345678-1234-1234-1234-123456789012' },
+            { sessionId: 'mcp-s1', workspaceId: betaWs.id },
+        ]) {
+            const invalid = await httpJson(baseUrl, 'POST', '/v1/sessions/attach', {
+                token, body: { ...candidate, backend: 'codex', roleId: 'gpt' },
+            });
+            assert.equal(invalid.status, 409);
+            assert.equal(invalid.json.code, 'TARGET_MISMATCH');
+        }
 
         // Attaching native thread returns compacted session transcript.
         const attached = await httpJson(baseUrl, 'POST', '/v1/sessions/attach', {
