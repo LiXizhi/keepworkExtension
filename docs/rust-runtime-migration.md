@@ -77,7 +77,7 @@ node apps/mcp-rust/scripts/package-runtime.cjs --target aarch64-apple-darwin --b
 
 显式 `AICHAT_MCP_BUNDLED_DIR` 优先于 `AICHAT_MCP_RUNTIME_DIR`，必须通过所选引擎的清单与入口验证。开发启动在独立 `src-tauri/target/dev-mcp-runtime/rust-*` 准备候选，不覆盖存活daemon的文件。目录和引擎选择仅下次宿主启动生效，不会动态替换共享8089。
 
-新版本接管仅限已识别为桌面管理的服务，同引擎只有候选严格较新时才考虑。桌面自动启动/心跳对VS Code、Local Helper及其他外部owner的兼容服务保持attach；同引擎较新不是跨owner终止服务的授权，身份不兼容时报告冲突。停止桌面管理的服务前，重新探测并核对真实PID、owner与候选适用条件；身份或所有者变化立即停止接管，不全局按进程名结束。遇到EADDRINUSE先识别/attach，不启动第二个监听器。退出编辑器窗口不能结束共享daemon。
+桌面托管服务在同引擎下只接管严格较旧的版本，停止前复核 PID 和所有者。Rust Desktop 启动时另有一条例外。若 VS Code 启动的 Node MCP 严格较旧，预检本地 Rust 候选后，通过同一条回环连接核对健康信息、实例记录和管理状态，再调用 `/admin/stop` 正常退出，禁止按外部 PID 强制终止。旧版可缺少 `runtimeEngine`。端口释放后启动 Rust，VS Code 复用桌面服务。心跳、其他外部宿主、版本未知或无法复核的实例保持原有连接策略。遇到 EADDRINUSE 先识别服务，不启动第二个监听器。退出编辑器窗口不能结束共享服务。
 
 Vite开发页固定 `127.0.0.1:1430`，只复用身份和真实checkout匹配的服务；未知占用者不被终止、不自动换端口。本地AIChat源码服务为源码目录+入口持久绑定loopback origin；既有浏览器owner记录不因端口/入口变化自动迁移或合并。
 

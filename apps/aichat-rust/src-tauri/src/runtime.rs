@@ -3,6 +3,7 @@
 mod archive;
 mod manifest;
 mod staged_update;
+mod vscode_handoff;
 
 pub use archive::{create_zip_from_dir, extract_zip_archive, extract_zip_bytes, sha256_hex};
 pub use manifest::{
@@ -135,6 +136,8 @@ pub struct RuntimeSupervisor {
     config: RuntimeConfig,
     status: Arc<Mutex<RuntimeStatusSnapshot>>,
     child: Mutex<Option<Child>>,
+    mcp_home: PathBuf,
+    inherited_settings: Mutex<Option<vscode_handoff::Settings>>,
     lifecycle: tokio::sync::Mutex<()>,
     update_operation: tokio::sync::Mutex<()>,
     /// Consecutive Rust MCP launch failures since the last healthy start or manual restart.
@@ -160,6 +163,8 @@ impl RuntimeSupervisor {
             config,
             status: Arc::new(Mutex::new(snap)),
             child: Mutex::new(None),
+            mcp_home: crate::desktop_identity::default_mcp_home(),
+            inherited_settings: Mutex::new(None),
             lifecycle: tokio::sync::Mutex::new(()),
             update_operation: tokio::sync::Mutex::new(()),
             rust_start_failures: AtomicU32::new(0),
@@ -321,9 +326,13 @@ impl RuntimeSupervisor {
             .selected_runtime(&self.config.bundled_dir)
             .ok()
             .map(|manifest| (self.config.bundled_dir.clone(), manifest, None));
+        let mut upgrading_current = false;
         if let Some(current_hash) = record.current.clone() {
             if record.failed.as_deref() != Some(current_hash.as_str()) {
                 if let Ok(manifest) = self.cached_runtime(&current_hash) {
+                    upgrading_current = best.as_ref().is_some_and(|(_, bundled, _)| {
+                        is_version_newer(&bundled.version, &manifest.version)
+                    });
                     if best.as_ref().is_none_or(|(_, current, _)| {
                         !is_version_newer(&current.version, &manifest.version)
                     }) {
@@ -345,6 +354,13 @@ impl RuntimeSupervisor {
                     Ok(manifest) => {
                         let eligible = best.as_ref().is_none_or(|(_, current, _)| {
                             is_version_newer(&manifest.version, &current.version)
+                                // A newly bundled release can coincide with a staged
+                                // upgrade. Promote the verified cache after launch,
+                                // but never replace an equal-version active cache.
+                                || (upgrading_current
+                                    && manifest.is_rust()
+                                    && manifest.version == current.version
+                                    && manifest.commit == current.commit)
                                 || (pending_policy == PendingPolicy::Explicit
                                     && parse_semver(&manifest.version)
                                         == parse_semver(&current.version))
@@ -579,6 +595,7 @@ impl RuntimeSupervisor {
 
     async fn ensure_started_with_policy(&self, policy: PendingPolicy) -> RuntimeStatusSnapshot {
         let promote_pending = policy != PendingPolicy::Ignore;
+        let mut selected = None;
         // 1. Probe existing listener on port
         if let Some(probe) = self.probe_health().await {
             if !probe.compatible {
@@ -586,7 +603,8 @@ impl RuntimeSupervisor {
             }
 
             // Check if we should replace an older compatible MCP runtime on startup
-            let local_runtime = self.select_best_local_runtime(false);
+            selected = self.select_local_runtime(policy);
+            let local_runtime = &selected;
             let engine_switch = local_runtime
                 .as_ref()
                 .map(|(_, m, _)| {
@@ -616,7 +634,25 @@ impl RuntimeSupervisor {
             // or has already used its five automatic attempts.
             let should_takeover = wants_takeover && retry == RustStartRetry::Allow;
 
-            if should_takeover {
+            if policy == PendingPolicy::UpgradeOnly
+                && self.configured_rust_mcp()
+                && probe.host_kind == "vscode-extension"
+            {
+                let Some((dir, candidate, _)) = &selected else {
+                    return self.observe_peer(probe);
+                };
+                if retry != RustStartRetry::Allow || !vscode_handoff::eligible(&probe, candidate) {
+                    return self.observe_peer(probe);
+                }
+                if let Err(reason) = self.handoff_vscode(&probe, dir, candidate).await {
+                    let current = self.probe_health().await.unwrap_or(probe);
+                    self.observe_peer(current);
+                    if let Ok(mut status) = self.status.lock() {
+                        status.error = format!("未切换 VS Code MCP：{reason}");
+                    }
+                    return self.snapshot();
+                }
+            } else if should_takeover {
                 // Re-verify identity & PID before killing
                 if let Some(recheck) = self.probe_health().await {
                     let same_peer = recheck.compatible
@@ -671,7 +707,9 @@ impl RuntimeSupervisor {
         }
 
         // 2. Spawn our local runtime
-        let Some((runtime_dir, manifest, staged_hash)) = self.select_local_runtime(policy) else {
+        let Some((runtime_dir, manifest, staged_hash)) =
+            selected.or_else(|| self.select_local_runtime(policy))
+        else {
             let base = format!("未找到可用的本地运行时（{}）", self.config.product());
             if let Ok(mut st) = self.status.lock() {
                 st.state = "error".to_string();
@@ -840,6 +878,9 @@ impl RuntimeSupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(settings) = self.inherited_settings.lock().unwrap().as_ref() {
+            settings.apply(&mut cmd);
+        }
 
         #[cfg(windows)]
         {

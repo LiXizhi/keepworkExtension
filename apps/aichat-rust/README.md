@@ -36,10 +36,10 @@ CEF 首版以云端聊天与登录窗口为范围，尚未移植桌面 Bridge、
   - `aichat-rust` 默认运行 `apps/mcp-rust`，由 `scripts/bundle-mcp-rust.cjs` 构建原生守护进程并写入 `src-tauri/resources/mcp-runtime/<arch>/{runtime.json,bin/keepwork-mcp}`（Windows 为 `.exe`）。清单 v2 使用 `product: keepwork-mcp-runtime` 与 `engine: rust`；宿主直接执行原生入口。
   - 标准开发与 `make:mac` / `make:win:x64` / `make:win:arm64` 打包入口选择 Rust MCP；`bundle:mcp` 默认捆绑 Rust，`bundle:mcp-rust` 保留为同义入口。`apps/mcp-runtime` 的 Node 版通过 `bundle:mcp-node`、`make:mcp-node:mac` 和 `make:mcp-node:win:x64` 显式选择，仍须先准备并校验对应 Node staging。Rust 构建或校验失败时明确报错，不因缺少可选能力自动改用 Node。
   - Rust 已提供本地文件、文件夹浏览、PTY、五个可移植 MCP 工具、Dashboard/管理目录、原生 Agent CLI 会话与图片轮次、分身本地工具、钉钉/飞书消息与 owner 主动 Circles 操作。CLI 的 provider/账号与图片支持仍取决于原生合同；浏览器、电脑操作、自动多分身路由、无头消息 worker 等未全面移植。按 `/health` 和具体动作的实际能力降级，不能凭引擎或版本号推断支持。详见 [当前能力矩阵](../../docs/rust-capability-matrix.md) 与 [迁移契约](../../docs/rust-runtime-migration.md)。
-  - 既有共享 8089 服务继续按所有权和接管规则处理：桌面自动启动/心跳对 VS Code、Local Helper 等外部 owner 的兼容服务保持 attach，即使同引擎且本地候选较新也不终止；新版本接管仅限桌面管理的服务。身份不兼容时报告冲突。默认候选为 Rust 不代表已有外部服务已被替换，实际引擎须检查 `/health.runtimeEngine` 与进程入口。
+  - 启动时从内置、当前缓存和已暂存更新中选择本机可用的最新 Rust MCP。若共享端口上的 VS Code Node MCP 版本更旧，桌面先预检 Rust 程序，再核对本机实例、健康信息和管理状态，请求旧服务正常退出。端口释放后沿用原工作目录和鉴权要求启动 Rust。切换会断开旧连接，客户端重连后共享同一服务，不自动重放未完成的操作。版本相同、更新或无法确认身份时保留原服务。心跳不会接管 VS Code，Local Helper 等其他外部服务仍按原规则处理。
   - macOS 的 HTTPS 聊天页通过受限原生通道访问 `http://localhost:8089` / `http://127.0.0.1:8089`，避免 WKWebView 混合内容限制导致 MCP 在线但分身不显示。只接受实际受信顶层文档，Origin 取自原生框架，Bearer 认证和分身 owner 保持原协议；不使用 Cookie、代理、重定向或自动重试。响应按需流式读取，单次请求体上限 32 MiB；显式 Cookie 凭据、手动重定向等不支持的语义明确报错。Basic / Digest / NTLM 等系统认证挑战以 `MCP_HTTP_AUTH_CHALLENGE_UNSUPPORTED` 拒绝，不重新发送请求或伪造服务器响应。其他地址、端口和平台沿用浏览器连接，不修改网页存储或迁移分身记录。
 - **双本地 Runtime 守护进程监管**：
-  - 监管 MCP（`127.0.0.1:8089`，默认 Rust）与 `keepwork-local-model-node-runtime`（`127.0.0.1:18089`），60 秒心跳巡检。MCP 引擎选择不改变外部 VS Code / Local Helper 实例的所有权保护，也不放宽 Origin、鉴权、路径和任务执行边界。
+  - 监管 MCP（`127.0.0.1:8089`，默认 Rust）与 `keepwork-local-model-node-runtime`（`127.0.0.1:18089`），60 秒心跳巡检。引擎选择不放宽 Origin、鉴权、路径和任务执行边界。
 - **网页唤起与首次引导**：
   - macOS 和 Windows WebView2 的受信任 AIChat 主页面可通过 `desktopScreenshotVersion: 1` 和 `captureScreenshot()` 调用 Rust 宿主截取主屏幕。`desktopScreenshotToolPolicyVersion: 1` 表示 `computer_use` 工具开启即可在所有会话截图，取消独立截图授权选项和应用内截图询问，历史按来源授权或禁止记录不再参与判断。macOS 仍需系统“屏幕录制”权限。旧版 `getScreenshotPermission` / `setScreenshotPermission` 接口保留兼容，始终返回 `alwaysAllowScreenshots: true`、`screenshotPolicy: "computer-use"`，设置接口不再修改权限。旧 `fullAccess` 参数仍可传入，当前策略对所有会话一致。工具开关由网页管理，每次执行和回执前重新核对，鼠标和键盘保持独立授权。截图只在内存中编码，返回一个 JPEG（最多 3 MiB）及图像尺寸。macOS 使用主屏幕逻辑坐标，Windows 使用主屏幕像素坐标。
   - Bridge v1 可选 `launchIntents: true`，使用 `getLaunchIntent` / `onLaunchIntent` / `acknowledgeLaunchIntent` 与现有网页兼容；系统协议只接收 `keepwork-secondbrain://open` 和 `keepwork-secondbrain://onboarding`（可末尾 `/`），不接收query、fragment、目录、令牌或命令。
@@ -327,6 +327,17 @@ ATVV 只在按住语音键时采集录音。请等识别完成后再录下一段
 
 ## 开发与验证命令
 
+### 本地交互验证与群内同步
+
+AIChat 或 Rust 桌面端新增、调整或修复用户能感知的交互时，**本地代码已实现，且至少一个覆盖该交互的测试用例通过，就立即把相关截图或短视频发到钉钉「X-第二大脑」群**。无需等 Git 提交、推送或正式发版。两端共同完成的同一交互合并发一次。
+
+- 用通过测试时的实际画面展示变化。单个状态用截图，涉及连续操作、窗口切换或动画时用短视频。使用测试数据，避开账号、令牌、私人对话和无关桌面内容。
+- 配文写清改了什么、如何触发、实际看到了什么。标注「本地验证通过」，如有模拟环节说明范围。发送后核对群名和附件回执。
+
+群消息示例
+
+> **【本地验证通过｜Windows 小布米虚拟仿真】** 在「Bumi 机器人」面板中点击「虚拟仿真」，主窗口直接打开 Web Paracraft 仿真世界，原有的客户端偏好保持不变。
+
 ### 日常启动与运行时选择
 
 在 `apps/aichat-rust` 目录执行 `pnpm tauri dev` 启动桌面；默认构建并使用 **`apps/mcp-rust`**。VS Code 任务 `keepwork Rust Desktop: Start` 使用同一入口。直接启动 Debug 程序也使用本地源码服务，标题栏显示 localhost。若源码缺失或本地端口被占用，检查启动日志并解决问题后重试，开发版不会自动切到线上。macOS 上 VS Code 用登录 shell 启动该任务，因此会先采用开发者 shell 中的 pnpm PATH（官方安装脚本、nvm、fnm 通常写在 `~/.zshrc`），再执行同一条 `pnpm tauri dev`。`pnpm dev:rust` 保留为显式 Rust 别名。`pnpm dev` 只启动桌面页面的 Vite 服务，不启动桌面或 MCP。
@@ -355,7 +366,9 @@ Debug 默认启用 AIChat 本地源码服务。Release 可通过 `AICHAT_DESKTOP
 
 固定 origin 为同一浏览器配置下的本地会话选择、工具页和偏好提供稳定的存储边界。当前自动化验证覆盖地址复用与失败处理；浏览器存储及登录状态在真实桌面重启后的恢复仍需单独验收。旧版本随机端口下的本地数据不会自动搬迁；网页与桌面之间沿用现有云同步规则，当前会话选择和已打开工具页仍只保存在各自本地。
 
-修改启动配置不会停止当前运行的服务；新选择在下次桌面进程启动时生效。默认运行时选择决定本次桌面启动使用的候选，不能证明已存在的共享 MCP 已切换。外部 VS Code / Local Helper 的服务仍受所有权与接管规则保护；验收必须检查实际 `127.0.0.1:8089/health` 的引擎与目标能力，不能仅检查打包目录。需要切换已有服务时，先确认所有者和活跃任务，再按实际启动方式受控重启；不能自动重放未确认结果的任务。
+修改启动配置后，新选择在下次桌面进程启动时生效。验收时检查 `127.0.0.1:8089/health` 的 `runtimeEngine`、`runtimeVersion`、`hostKind` 和 PID。VS Code 重新连接后，桌面管理的 Rust 服务应保持同一 PID。在线更新仍在后台下载，下载完成后可重启应用启用。
+
+隔离联调时，将 `KP_TEST_VSCODE_CLI` 指向旧版扩展的 `dist/cli.js`，将 `KP_TEST_RUST_BUNDLE` 指向包含 `runtime.json` 的 Rust 包目录。在本目录运行 `cargo test --manifest-path src-tauri/Cargo.toml --features dev-bins --lib live_vscode_to_rust_handoff -- --ignored --nocapture`。测试使用临时用户目录、独立端口和真实程序，分别覆盖开启和关闭鉴权。
 
 ### Windows 签名与自动安装
 

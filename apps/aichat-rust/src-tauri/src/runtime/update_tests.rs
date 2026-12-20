@@ -1076,7 +1076,7 @@ async fn desktop_owned_legacy_peer_with_unknown_engine_and_version_is_never_repl
 }
 
 #[tokio::test]
-async fn older_vscode_and_local_helper_peers_keep_ownership_even_when_a_newer_bundle_exists() {
+async fn external_peers_reporting_our_own_pid_are_never_stopped() {
     for owner in ["vscode-extension", "local-helper"] {
         let root = root();
         write_bundle(&root.join("bundle"), &fixture_manifest("0.4.0"));
@@ -1930,3 +1930,4 @@ async fn vacancy_probe_rejects_a_listener_and_waits_for_explicit_refusal_after_c
 }
 
 mod download;
+mod vscode;

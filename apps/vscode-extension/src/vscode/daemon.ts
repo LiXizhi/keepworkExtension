@@ -12,6 +12,8 @@ export interface HealthInfo {
     name?: string;
     version?: string;
     runtimeVersion?: string;
+    runtimeEngine?: string;
+    hostKind?: string;
     port?: number;
     pid?: number;
     clients?: number;
@@ -154,6 +156,11 @@ function findNode(): Promise<string> {
 
 let pendingDaemon: Promise<HealthInfo> | undefined;
 
+function isDesktopRust(health: HealthInfo): boolean {
+    return health.ok && health.name === SERVER_NAME && health.runtimeEngine === 'rust'
+        && ['rust-node-runtime', 'tauri-node-runtime', 'desktop'].includes(health.hostKind || '');
+}
+
 export function ensureDaemon(context: vscode.ExtensionContext): Promise<HealthInfo> {
     // Startup and Copilot discovery may arrive together in the same extension host.
     if (!pendingDaemon) {
@@ -168,7 +175,7 @@ async function ensureDaemonOnce(context: vscode.ExtensionContext): Promise<Healt
     let health = await probeHealth();
     // Compare the bundled daemon build, never the protocol or desktop shell version.
     const localVersion = runtimeBuildInfo.version;
-    const newer = (running: HealthInfo) => !!(running.ok && running.name === SERVER_NAME
+    const newer = (running: HealthInfo) => !!(running.ok && running.name === SERVER_NAME && !isDesktopRust(running)
         && valid(localVersion || '') && valid(running.runtimeVersion || '')
         && gt(localVersion!, running.runtimeVersion!));
     if (newer(health)) {
@@ -198,11 +205,16 @@ async function ensureDaemonOnce(context: vscode.ExtensionContext): Promise<Healt
         }
     }
     if (health.ok) {
+        // Desktop owns Rust updates. A newer extension or a workspace change
+        // must not switch the shared endpoint back to the bundled Node CLI.
+        if (isDesktopRust(health)) return health;
         const current = String(health.workspaceRoot || '').trim();
         // A workspace preference must not downgrade a newer shared runtime.
         if (valid(localVersion || '') && valid(health.runtimeVersion || '')
             && gt(health.runtimeVersion!, localVersion!)) return health;
         if (!current || path.resolve(current) === path.resolve(wanted)) return health;
+        const recheck = await probeHealth();
+        if (!recheck.ok || recheck.pid !== health.pid || isDesktopRust(recheck)) return recheck;
         await stopDaemon();
         await new Promise(r => setTimeout(r, 400));
     } else if (health.stranger) {
