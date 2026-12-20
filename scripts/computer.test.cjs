@@ -60,7 +60,9 @@ test('published tool schema exposes action and empty calls default only to statu
     assert.ok(schema.properties.action.enum.includes('screenshot'));
     assert.deepEqual(computerToolSchema.parse({}), { action: 'status' });
     const controller = new ComputerController('win32', () => { throw Error('must not run'); });
-    await controller.run(computerToolSchema.parse({}));
+    const status = JSON.parse((await controller.run(computerToolSchema.parse({}))).content[0].text);
+    assert.deepEqual(status.screenshotPermission, { alwaysAllowScreenshots: true, pending: false });
+    assert.match(status.permission, /Only input requires/);
     assert.equal(computerSchema.safeParse(computerToolSchema.parse({ action: 'click' })).success, false);
     assert.equal(computerSchema.safeParse(computerToolSchema.parse({ text: 'hello' })).success, false);
 });

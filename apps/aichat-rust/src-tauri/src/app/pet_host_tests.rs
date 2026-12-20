@@ -262,7 +262,7 @@ fn macos_button_mask_distinguishes_primary_from_other_buttons() {
         (usize::MAX, true),
     ] {
         assert_eq!(
-            super::primary_button_from_macos_mask(mask),
+            super::pet_pointer::primary_button_from_macos_mask(mask),
             pressed,
             "macOS button mask {mask:#x}"
         );
@@ -280,7 +280,7 @@ fn windows_button_state_uses_current_high_bit_without_historical_low_bit() {
         (0xffff, true),
     ] {
         assert_eq!(
-            super::primary_button_from_windows_state(bits as i16),
+            super::pet_pointer::primary_button_from_windows_state(bits as i16),
             pressed,
             "Windows button state {bits:#x}"
         );

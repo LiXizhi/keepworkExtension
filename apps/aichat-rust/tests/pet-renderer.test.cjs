@@ -268,13 +268,15 @@ test("lesson menu works with a collapsed pet outside teaching mode and never nee
   const sends = () => pet.calls.filter(c => c.name === "send");
   assert.equal(sends().length, 1);
   assert.equal(sends()[0].args.lessonTicket, 1);
-  assert.match(sends()[0].args.expectedDraft, /截屏.*教案.*讲解/);
+  assert.equal(sends()[0].args.lessonAction, "explain-page");
+  assert.match(sends()[0].args.expectedDraft, /讲解前必须先截屏.*本轮.*截图.*停止.*教学设计和学生年级/);
   show(0, 1);
   await settle();
   assert.equal(sends().length, 1);
   for (const ticket of [2, 3]) {
     show(1, ticket);
     await settle();
+    assert.equal(sends().at(-1).args.lessonAction, "quiet");
     assert.match(sends().at(-1).args.expectedDraft, /只回复原句/);
   }
   assert.equal(sends().length, 3);
@@ -317,7 +319,8 @@ test("connected Bumi confirms a lesson once, protects drafts and shows action fe
   const sends = () => pet.calls.filter(c => c.name === "send");
   assert.equal(sends().length, 1);
   assert.equal(sends()[0].args.lessonTicket, 21);
-  assert.match(sends()[0].args.expectedDraft, /截屏.*教案.*讲解/);
+  assert.equal(sends()[0].args.lessonAction, "explain-page");
+  assert.match(sends()[0].args.expectedDraft, /讲解前必须先截屏.*看不清课件.*停止/);
   const report = (ticket, text) => pet.windowEvent("aichat:menu-feedback", { detail: { ticket, text } });
   report(22, "正在确认小布米状态…");
   report(22, "已发送「挥手」指令。");

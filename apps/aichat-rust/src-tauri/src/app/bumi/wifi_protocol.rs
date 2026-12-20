@@ -732,6 +732,13 @@ pub(super) fn describe_tcp_tx(json_text: &str) -> Description {
             Some("get_status") => "Wi-Fi 查询状态".into(),
             Some("walk") => "Wi-Fi 请求行走模式".into(),
             Some("run") => "Wi-Fi 请求全身行走模式".into(),
+            Some("motion") => match value["data"]["motion_id"].as_str() {
+                Some("wave_hand") => "Wi-Fi 请求挥手".into(),
+                Some("hand_shake") => "Wi-Fi 请求握手".into(),
+                Some("cheer") => "Wi-Fi 请求欢呼".into(),
+                _ => "Wi-Fi 请求动作".into(),
+            },
+            Some("dance") => "Wi-Fi 请求跳舞".into(),
             Some("move") => {
                 let d = value.get("data");
                 let vx = d.and_then(|d| d.get("vx")).and_then(Value::as_f64).unwrap_or(0.0);

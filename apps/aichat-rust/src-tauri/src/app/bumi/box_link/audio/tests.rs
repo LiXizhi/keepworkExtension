@@ -1,4 +1,29 @@
 use super::*;
+use super::super::pcm::pack_frame;
+use playback::{complete_pcm_playback, play_live, send_playback_frames, PLAYBACK_PREBUFFER_BYTES};
+use tokio::time::timeout;
+
+#[test]
+fn read_aloud_detects_a_phrase_after_a_pause_without_counting_leading_silence_or_clicks() {
+    let mut pauses = SpeechPauses::default();
+    let quiet = [0; PCM_FRAME];
+    let voiced = (-800_i16).to_le_bytes().repeat(PCM_FRAME / 2);
+    let long_pause = |p: &mut SpeechPauses| {
+        for _ in 0..14 {
+            assert!(!p.resumed(&quiet));
+        }
+    };
+    long_pause(&mut pauses);
+    for _ in 0..8 { assert!(!pauses.resumed(&voiced)); }
+    for _ in 0..13 { assert!(!pauses.resumed(&quiet)); }
+    for _ in 0..3 { assert!(!pauses.resumed(&voiced)); }
+    long_pause(&mut pauses);
+    assert!(!pauses.resumed(&voiced));
+    assert!(!pauses.resumed(&quiet));
+    for _ in 0..2 { assert!(!pauses.resumed(&voiced)); }
+    assert!(pauses.resumed(&voiced));
+    for _ in 0..15 { assert!(!pauses.resumed(&voiced)); }
+}
 
 #[test]
 fn audio_frames_match_the_gui_little_endian_header() {
@@ -82,7 +107,7 @@ fn wav_writer_uses_a_complete_atomic_file() {
     };
     let bytes = STANDARD.decode(wav).unwrap();
     let path = std::env::temp_dir().join(format!("keepwork-box-{}.wav", uuid::Uuid::new_v4()));
-    write_wav(&path, &bytes).unwrap();
+    write_audio_file(&path, &bytes).unwrap();
     assert_eq!(fs::read(&path).unwrap(), bytes);
     fs::remove_file(path).unwrap();
 }
@@ -113,6 +138,153 @@ fn playing_control() -> (Arc<Control>, watch::Receiver<()>) {
     link.audio.phase = Phase::Playing;
     drop(link);
     (control, cancelled)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn social_actions_play_only_the_current_synthesized_pcm_once_on_an_idle_box() {
+    use crate::app::bumi::Command;
+
+    let control = Arc::new(Control::default());
+    let cheer = Command::Cheer.action_sound().unwrap();
+    assert!(cheer.reserve(&control).is_none());
+    let (socket, mut frames) = mpsc::channel(8);
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.connected = Some(super::super::Device::default());
+        link.socket = Some(socket);
+        link.audio.phase = Phase::Capturing;
+    }
+    assert!(cheer.reserve(&control).is_none());
+    assert!(Command::STOP.action_sound().is_none());
+    assert!(Command::Status.action_sound().is_none());
+    control.box_link.lock().unwrap().audio.phase = Phase::Idle;
+
+    let play = |id, pcm| start_playback(&control, false, pcm, Some(PlaybackCue::Voice(id)));
+    let expired = cheer.reserve(&control).unwrap();
+    control.box_link.lock().unwrap().audio.pending_cue.as_mut().unwrap().deadline = Instant::now();
+    assert!(play(expired, vec![0; 640]).is_err());
+    let cancelled = cheer.reserve(&control).unwrap();
+    invalidate_main_audio(&control);
+    assert!(play(cancelled, vec![0; 640]).is_err());
+    let interrupted = cheer.reserve(&control).unwrap();
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.audio.state(Phase::Capturing, None);
+        link.audio.cancel(None);
+    }
+    assert!(play(interrupted, vec![0; 640]).is_err());
+
+    for (index, action) in ["cheer", "wave", "handshake"].into_iter().enumerate() {
+        let command: Command = serde_json::from_value(json!({ "action": action })).unwrap();
+        let sound = command.action_sound().unwrap();
+        assert_eq!(sound.action, action);
+        let old = cheer.reserve(&control).unwrap();
+        let id = sound.reserve(&control).unwrap();
+        assert!(play(old, vec![0; 640]).is_err());
+        assert!(frames.try_recv().is_err());
+        let pcm = vec![index as u8 + 1; PCM_FRAME + 12];
+        play(id, pcm.clone()).unwrap();
+        assert!(matches!(frames.try_recv(), Ok(Message::Text(start)) if start.contains("pcm_play_start")));
+        assert!(cheer.reserve(&control).is_none());
+        for (sequence, data) in pcm.chunks(PCM_FRAME).enumerate() {
+            let frame = timeout(Duration::from_secs(2), frames.recv()).await.unwrap().unwrap();
+            assert_eq!(frame, Message::Binary(pack_frame(data, sequence as u16, sequence as u32 * 20, 6)));
+        }
+        let stop = timeout(Duration::from_secs(2), frames.recv()).await.unwrap();
+        assert!(matches!(stop, Some(Message::Text(end)) if end.contains("pcm_play_stop")));
+        assert!(start_file_playback(&control, uuid::Uuid::new_v4()).is_err());
+        assert!(begin_read_aloud(&mut control.box_link.lock().unwrap(), uuid::Uuid::new_v4()).is_err());
+        received(&control, json!({"t":"audio","op":"pcm_play_stop"}));
+        assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
+        assert!(play(id, pcm).is_err());
+        assert!(frames.try_recv().is_err());
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn dance_speaks_before_the_saved_music_and_drains_after_robot_disconnect() {
+    use crate::app::bumi::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let control = Arc::new(Control::default());
+    let (_window, window) = watch::channel(());
+    let (_disconnect, disconnected) = watch::channel(());
+    let (_actions, teach_actions) = watch::channel(Arc::from([]));
+    let lost = Arc::new(AtomicBool::new(false));
+    let robot = BumiLink {
+        id: "test-robot".into(),
+        device_name: "Bumi".into(),
+        window,
+        disconnected,
+        teach_actions,
+        lost: Arc::clone(&lost),
+    };
+    let dance = Command::Dance.action_sound().unwrap();
+    let speech = vec![23; PCM_FRAME];
+    let song = vec![47; 12 * 32_000];
+    let path = std::env::temp_dir().join(format!("bumi-dance-{}.json", uuid::Uuid::new_v4()));
+    assert!(DanceMusic::load(&path).unwrap().is_none());
+    DanceMusic { name: "POWER.mp3".into(), data: STANDARD.encode(&song) }.save(&path).unwrap();
+    let loaded = DanceMusic::load(&path).unwrap().unwrap();
+    assert_eq!(loaded, ("POWER.mp3".into(), song));
+    fs::remove_file(&path).unwrap();
+
+    let start = |id| start_action_cue(&control, id, speech.clone(), robot.clone(), || {
+        Some(loaded.1.clone())
+    });
+    assert!(dance.reserve(&control).is_none());
+    assert!(start(uuid::Uuid::new_v4()).is_err());
+
+    let (socket, mut frames) = mpsc::channel(8);
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.connected = Some(super::super::Device::default());
+        link.socket = Some(socket);
+        link.audio.phase = Phase::Capturing;
+    }
+    assert!(dance.reserve(&control).is_none());
+    assert!(frames.try_recv().is_err());
+    control.box_link.lock().unwrap().audio.phase = Phase::Idle;
+
+    let id = dance.reserve(&control).unwrap();
+    start(id).unwrap();
+    assert!(start(id).is_err());
+    assert!(matches!(frames.try_recv(), Ok(Message::Text(start)) if start.contains("pcm_play_start")));
+    let frames_in_order = [
+        speech.as_slice(),
+        &[0; PCM_FRAME], &[0; PCM_FRAME], &[0; PCM_FRAME],
+        &[0; PCM_FRAME], &[0; PCM_FRAME], &[0; PCM_FRAME],
+        &loaded.1[..PCM_FRAME],
+    ];
+    timeout(Duration::from_secs(2), async {
+        for (index, audio) in frames_in_order.into_iter().enumerate() {
+            assert_eq!(
+                frames.recv().await,
+                Some(Message::Binary(pack_frame(audio, index as u16, index as u32 * 20, 6)))
+            );
+        }
+    }).await.unwrap();
+
+    lost.store(true, Ordering::Release);
+    // A frame already in the socket queue may precede the stop.
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match frames.recv().await {
+                Some(Message::Binary(_)) => {}
+                Some(Message::Text(stop)) if stop.contains("pcm_play_stop") => break,
+                message => panic!("unexpected dance audio message: {message:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the robot disconnected before the dance clip ended");
+    assert!(start_file_playback(&control, uuid::Uuid::new_v4()).is_err());
+    received(&control, json!({"t":"audio","op":"pcm_play_stop"}));
+    assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
+    assert!(start(dance.reserve(&control).unwrap()).is_err());
+    assert!(frames.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -200,7 +372,7 @@ async fn streamed_file_keeps_order_and_waits_for_the_box_receipt() {
 async fn streamed_file_backpressures_and_cancels_only_its_owner() {
     let (control, _cancelled) = playing_control();
     let (socket, mut frames) = mpsc::channel(8);
-    let (input, chunks) = mpsc::channel(PLAYBACK_QUEUE_CHUNKS);
+    let (input, mut chunks) = mpsc::channel(PLAYBACK_QUEUE_CHUNKS);
     let id = uuid::Uuid::new_v4();
     {
         let mut link = control.box_link.lock().unwrap();
@@ -208,7 +380,7 @@ async fn streamed_file_backpressures_and_cancels_only_its_owner() {
         link.audio.file_playback = Some(FilePlayback {
             id,
             input: Some(input),
-            samples: MAX_FILE_SAMPLES - PLAYBACK_QUEUE_CHUNKS * PLAYBACK_CHUNK_SAMPLES,
+            samples: MAX_FILE_SAMPLES - (PLAYBACK_QUEUE_CHUNKS + 1) * PLAYBACK_CHUNK_SAMPLES,
             played_samples: 320,
             final_chunk_received: false,
             input_sent: false,
@@ -232,6 +404,18 @@ async fn streamed_file_backpressures_and_cancels_only_its_owner() {
     .await
     .unwrap();
     assert!(!blocked.is_finished());
+    chunks.recv().await.unwrap();
+    timeout(Duration::from_secs(1), blocked).await.unwrap().unwrap().unwrap();
+    assert_eq!(chunks.len(), PLAYBACK_QUEUE_CHUNKS - 1);
+    let worker = Arc::clone(&control);
+    let blocked = tokio::spawn(async move {
+        send_file_chunk(&worker, id, vec![0; PLAYBACK_CHUNK_SAMPLES]).await
+    });
+    timeout(Duration::from_secs(1), async {
+        while chunks.len() < PLAYBACK_QUEUE_CHUNKS {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
     let error = send_file_chunk(&control, id, vec![0]).await.unwrap_err();
     assert!(error.contains("20 分钟"));
     assert_eq!(
@@ -379,6 +563,8 @@ fn reading_control() -> (
         completed,
         failed: false,
         input_sent: false,
+        played_samples: 0,
+        pauses: SpeechPauses::default(),
     });
     (control, cancelled, receipt, id)
 }
@@ -427,6 +613,10 @@ async fn read_aloud_stream_sends_pcm_before_finish_and_waits_for_box_receipt() {
         "stopped"
     );
 
+    // A manual gesture cannot preempt narration, even before its first frame.
+    #[cfg(any(target_os = "macos", windows))]
+    assert!(crate::app::bumi::Command::Cheer.action_sound().unwrap().reserve(&control).is_none());
+    assert!(frames.try_recv().is_err());
     let half = PLAYBACK_PREBUFFER_BYTES / 4;
     assert_eq!(
         send_read_aloud_chunk(&control, id, "owner", vec![-1; half])
@@ -527,10 +717,10 @@ async fn read_aloud_stream_queues_ahead_and_backpressures_at_capacity() {
     .await
     .unwrap();
     assert!(!blocked.is_finished());
-    for _ in 0..PLAYBACK_QUEUE_CHUNKS {
-        let _ = chunks.recv().await.unwrap().accepted.send(());
-    }
-    assert_eq!(blocked.await.unwrap().unwrap().status, "ready");
+    chunks.recv().await.unwrap();
+    let reply = timeout(Duration::from_secs(1), blocked).await.unwrap().unwrap().unwrap();
+    assert_eq!(reply.status, "ready");
+    assert_eq!(chunks.len(), PLAYBACK_QUEUE_CHUNKS - 1);
 }
 
 #[tokio::test]
@@ -604,7 +794,7 @@ async fn read_aloud_stream_stop_releases_the_lease_and_rejects_late_input() {
     assert!(
         matches!(frames.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_start"))
     );
-    stop_read_aloud(&control, Some(id));
+    stop_read_aloud(&control, Some(id)).unwrap();
     assert!(
         matches!(frames.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_stop"))
     );
@@ -688,6 +878,8 @@ async fn read_aloud_waits_for_the_final_box_receipt_before_completing() {
         completed: _next_completed,
         failed: false,
         input_sent: false,
+        played_samples: 0,
+        pauses: SpeechPauses::default(),
     });
     drop(link);
     // Firmware receipts have no session ID: an old receipt before the next
@@ -705,11 +897,11 @@ async fn read_aloud_stop_and_old_uuid_are_scoped_to_the_current_sentence() {
     control.box_link.lock().unwrap().socket = Some(sender);
     cancelled.mark_unchanged();
 
-    stop_read_aloud(&control, Some(uuid::Uuid::new_v4()));
+    assert!(stop_read_aloud(&control, Some(uuid::Uuid::new_v4())).unwrap().is_none());
     assert!(!cancelled.has_changed().unwrap_or(true));
     assert!(messages.try_recv().is_err());
 
-    stop_read_aloud(&control, Some(id));
+    stop_read_aloud(&control, Some(id)).unwrap();
     assert!(cancelled.has_changed().unwrap_or(true));
     assert!(matches!(messages.try_recv(), Ok(Message::Text(message)) if message.contains("pcm_play_stop")));
     assert_eq!(receipt.await.unwrap(), read_aloud_reply("stopped", "朗读已停止。"));
@@ -734,6 +926,31 @@ async fn early_stop_failure_and_disconnect_settle_read_aloud_as_failures() {
     let reply = receipt.await.unwrap();
     assert_eq!(reply.status, "failed");
     assert!(reply.message.contains("断开"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_aloud_stop_waits_for_receipt_and_reports_only_paced_samples() {
+    let (sender, mut frames) = mpsc::channel(8);
+    let (control, mut cancelled, receipt, id) = reading_control();
+    control.box_link.lock().unwrap().socket = Some(sender.clone());
+    let worker = control.clone();
+    let playing = tokio::spawn(async move {
+        play_file(&worker, &Some(sender), vec![0; PCM_FRAME * 10], &mut cancelled, false).await
+    });
+    for _ in 0..2 {
+        assert!(matches!(frames.recv().await, Some(Message::Binary(_))));
+    }
+    let worker = control.clone();
+    let stopping = tokio::spawn(async move { stop_read_aloud_reply(&worker, id).await });
+    assert!(matches!(frames.recv().await, Some(Message::Text(m)) if m.contains("pcm_play_stop")));
+    assert_eq!(receipt.await.unwrap().status, "stopped");
+    playing.await.unwrap().unwrap();
+    assert!(!stopping.is_finished());
+    received(&control, json!({"t":"audio","op":"pcm_play_stop"}));
+    let reply = stopping.await.unwrap().unwrap();
+    assert_eq!(reply.status, "stopped");
+    assert_eq!(json!(reply)["playedSamples"], PCM_FRAME / 2);
+    assert!(frames.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -772,6 +989,117 @@ async fn file_playback_stops_sending_when_cancelled() {
     playing.await.unwrap().unwrap();
     assert!(receive.try_recv().is_err());
     assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
+}
+
+// A paused Tokio clock cannot reproduce Windows rounding 20 ms waits up to
+// two timer ticks. Run in isolation so other playback tasks cannot mask it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real-time Windows cadence check, run alone on an idle machine"]
+async fn windows_pcm_websocket_keeps_real_time() {
+    measure_windows_pcm(0).await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real-time Windows streaming cadence, run alone on an idle machine"]
+async fn windows_pcm_streams_keep_real_time_under_ipc_jitter() {
+    measure_windows_pcm(1).await;
+    measure_windows_pcm(10).await;
+}
+
+#[cfg(windows)]
+async fn measure_windows_pcm(frames_per_chunk: usize) {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let (client, server) = tokio::io::duplex(4096);
+    let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let (stop, socket_cancelled) = watch::channel(());
+    let (sender, receiver) = mpsc::channel(64);
+    let control = Arc::new(Control::default());
+    {
+        let mut link = control.box_link.lock().unwrap();
+        link.connected = Some(super::super::Device::default());
+        link.socket = Some(sender.clone());
+    }
+    let monitor = tokio::spawn(super::super::monitor(
+        control.clone(),
+        client,
+        receiver,
+        socket_cancelled,
+        sender.clone(),
+    ));
+    let pcm: Vec<_> = (0..201 * PCM_FRAME).map(|i| i as u8).collect();
+    let input = pcm.clone();
+    let worker = control.clone();
+    let playing = tokio::spawn(async move {
+        let control = worker;
+        if frames_per_chunk == 0 {
+            let cue = crate::app::bumi::Command::Wave.action_sound().unwrap();
+            let ticket = cue.reserve(&control).unwrap();
+            return start_playback(&control, false, input, Some(PlaybackCue::Voice(ticket)));
+        }
+        let id = uuid::Uuid::new_v4();
+        let reading = frames_per_chunk == 1;
+        if reading {
+            assert_eq!(start_read_aloud_stream(&control, id, "owner".into())?.status, "ready");
+        } else {
+            start_file_playback(&control, id)?;
+        }
+        // Submit serially like the WebView, including occasional pauses longer
+        // than one chunk. Exercise the actual IPC queue and backpressure.
+        for (i, pcm) in input.chunks(frames_per_chunk * PCM_FRAME).enumerate() {
+            if reading {
+                assert_eq!(send_read_aloud_chunk(&control, id, "owner", samples(pcm)).await?.status, "ready");
+            } else {
+                send_file_chunk(&control, id, samples(pcm)).await?;
+            }
+            if i > 10 && i % 7 == 0 {
+                tokio::time::sleep(Duration::from_millis(if reading { 45 } else { 250 })).await;
+            }
+        }
+        if reading {
+            assert_eq!(finish_read_aloud_stream(&control, id, "owner").await?.status, "completed");
+        } else {
+            finish_file_playback(&control, id)?;
+        }
+        Ok(())
+    });
+    assert!(matches!(timeout(Duration::from_secs(2), server.next()).await.unwrap(),
+        Some(Ok(Message::Text(t))) if t.contains("pcm_play_start")));
+    let mut arrivals = Vec::new();
+    for (index, frame) in pcm.chunks_exact(PCM_FRAME).enumerate() {
+        let message = timeout(Duration::from_secs(2), server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        arrivals.push(Instant::now());
+        assert_eq!(
+            message,
+            Message::Binary(pack_frame(frame, index as u16, index as u32 * 20, 6))
+        );
+    }
+    assert!(matches!(timeout(Duration::from_secs(2), server.next()).await.unwrap(),
+        Some(Ok(Message::Text(t))) if t.contains("pcm_play_stop")));
+    received(&control, json!({"t":"audio","op":"pcm_play_stop"}));
+    playing.await.unwrap().unwrap();
+    assert_eq!(control.box_link.lock().unwrap().audio.phase, Phase::Idle);
+    drop(stop);
+    monitor.await.unwrap();
+    let elapsed = arrivals[200] - arrivals[0];
+    let mut gaps: Vec<_> = arrivals.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    gaps.sort_unstable();
+    eprintln!(
+        "{frames_per_chunk} frames per chunk, 200 intervals: {elapsed:?}, p95 {:?}, over 25 ms: {}",
+        gaps[189],
+        gaps.iter()
+            .filter(|&&gap| gap > Duration::from_millis(25))
+            .count()
+    );
+    assert!((3800..=4200).contains(&elapsed.as_millis()), "{elapsed:?}");
+    assert!(gaps[189] <= Duration::from_millis(25), "p95 {:?}", gaps[189]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,7 +1,7 @@
 export type CircleIdentity = {channel:'dingtalk'|'feishu';account:string;id:string};
 export type CircleMember = {id:string;name:string;kind:'human'|'persona';personaId?:string;identity?:CircleIdentity};
 export type CircleRole = {id:string;name:string;responsibility:string;skills:string[];holders:string[];primaryHolder?:string|null};
-export type Circle = {id:string;parentId:string|null;name:string;goal:string;publicDescription:string;archived:boolean;members:string[];roles:CircleRole[];binding?:CircleIdentity;platform?:'dingtalk'|'feishu'};
+export type Circle = {id:string;parentId:string|null;name:string;goal:string;publicDescription:string;archived:boolean;members:string[];roles:CircleRole[];binding?:CircleIdentity;externalContacts?:CircleIdentity[];platform?:'dingtalk'|'feishu'};
 export type Organization = {version:1;revision:number;name:string;members:CircleMember[];circles:Circle[];im?:{channel:CircleIdentity['channel'];account:string}};
 export type GroupSnapshot = {name:string;description?:string;members:{id:string;name:string}[]};
 export type CircleConflict = {field:string;kind:'concurrent'|'removal';local:any;remote:any};
@@ -29,7 +29,7 @@ export function organization(value:any):Organization {
             if(primaryHolder&&!holders.includes(primaryHolder))throw Error('Primary owner must be a role holder');
             return {id:id(r.id),name:text(r.name,80),responsibility:text(r.responsibility),skills:list(r.skills,30).map(s=>text(s,256)),holders,...(r.primaryHolder!==undefined?{primaryHolder}:{})};
         });unique(roles);
-        return {id:id(c.id),parentId:c.parentId?id(c.parentId):null,name:text(c.name,80),goal:text(c.goal),publicDescription:text(c.publicDescription||'',100),archived:c.archived===true,members:refs(c.members),roles,...(c.platform?{platform:c.platform}:{}),...(c.binding?{binding:identity(c.binding)}:{})};
+        return {id:id(c.id),parentId:c.parentId?id(c.parentId):null,name:text(c.name,80),goal:text(c.goal),publicDescription:text(c.publicDescription||'',100),archived:c.archived===true,members:refs(c.members),roles,...(c.platform?{platform:c.platform}:{}),...(c.binding?{binding:identity(c.binding)}:{}),...(c.binding?.channel==="dingtalk"&&c.externalContacts?.length?{externalContacts:list(c.externalContacts).map(identity)}:{})};
     });unique(circles);if(circles.some(c=>!c.name.trim()||c.roles.some(r=>!r.name.trim())))throw Error('Circle and role names are required');
     const bindings=new Set<string>();
     for(const c of circles){const seen=new Set([c.id]);let parent=c.parentId;while(parent){if(seen.has(parent))throw Error('Circle nesting cycle');seen.add(parent);const row=circles.find(x=>x.id===parent);if(!row)throw Error('Unknown parent circle');parent=row.parentId;}
@@ -50,8 +50,23 @@ export function circleDescription(org:Organization,c:Circle):string {
 export function validateGroupDescription(b:CircleIdentity,s:GroupSnapshot){
     if(b.channel==='feishu'&&[...(s.description||'')].length>100)throw Error('飞书群描述最多 100 字，请缩短圈子目标或角色名称后重新预览');
 }
+// Only identities verified under this group's host can cross account boundaries.
+export function groupContact(c:Circle,m:CircleMember){
+    const i=m.identity,b=c.binding;
+    return !!(i&&b&&i.channel===b.channel&&(i.account===b.account||
+        (b.channel==='dingtalk'&&c.externalContacts?.some(x=>identityKey(x)===identityKey(i)))));
+}
+export function externalContacts(humans:CircleMember[],b:CircleIdentity){
+    const orgs=new Set<string>();
+    for(const m of humans){
+        const i=m.identity,corp=i?.account.match(/^([^:]+):[^:]+$/)?.[1];
+        if(!corp||i?.channel!=='dingtalk')return [];
+        orgs.add(corp);
+    }
+    return b.channel==='dingtalk'&&orgs.size>1?humans.map(m=>m.identity!).filter(i=>i.account!==b.account):[];
+}
 export function circleSnapshot(org:Organization,c:Circle):GroupSnapshot {
-    return {name:c.name,description:circleDescription(org,c),members:circleMembers(org,c).filter(m=>m.kind==='human'&&m.identity&&c.binding&&m.identity.channel===c.binding.channel&&m.identity.account===c.binding.account).map(m=>({id:m.identity!.id,name:m.name}))};
+    return {name:c.name,description:circleDescription(org,c),members:circleMembers(org,c).filter(m=>m.kind==='human'&&groupContact(c,m)).map(m=>({id:m.identity!.id,name:m.name}))};
 }
 /** Stable-ID three-way merge. Removing a member is never an automatic action. */
 export function reconcile(base:GroupSnapshot,local:GroupSnapshot,remote:GroupSnapshot){

@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHash,randomUUID} from 'node:crypto';
-import {Circle,Organization,CircleIdentity,GroupSnapshot,organization,emptyOrganization,identityKey,circleMembers,circleSnapshot,validateGroupDescription,importCircleDescription,reconcile,circleAgentContext} from './circleModel';
+import {Circle,Organization,CircleIdentity,GroupSnapshot,organization,emptyOrganization,identityKey,circleMembers,circleSnapshot,groupContact,externalContacts,validateGroupDescription,importCircleDescription,reconcile,circleAgentContext} from './circleModel';
 import {CircleChannels,CircleMessage} from './circleChannels';
 import {MessageAgent} from './personaMessaging';
 type Binding={id:string;channel:string;profile:string;root:string;enabled:boolean};
@@ -89,10 +89,10 @@ export class Circles {
     }
     private importMembers(org:Organization,c:Circle,s:GroupSnapshot){
         const desired=new Set(s.members.map(m=>m.id));
-        const matches=(m:any)=>m.identity&&c.binding&&m.identity.channel===c.binding.channel&&m.identity.account===c.binding.account;
+        const matches=(m:any)=>groupContact(c,m);
         const keep=(id:string)=>{const m=org.members.find(m=>m.id===id);return !m||!matches(m)||desired.has(m.identity!.id);};
         c.members=c.members.filter(keep);for(const role of c.roles){role.holders=role.holders.filter(keep);if(role.primaryHolder&&!role.holders.includes(role.primaryHolder))role.primaryHolder=null;}
-        for(const remote of s.members){let member=org.members.find(m=>matches(m)&&m.identity!.id===remote.id);if(!member){member={id:randomUUID(),kind:'human',name:remote.name,identity:{...c.binding!,id:remote.id}};org.members.push(member);}
+        for(const remote of s.members){if(circleMembers(org,c).some(m=>matches(m)&&m.identity!.id===remote.id))continue;let member=org.members.find(m=>matches(m)&&m.identity!.id===remote.id);if(!member){member={id:randomUUID(),kind:'human',name:remote.name,identity:{...c.binding!,id:remote.id}};org.members.push(member);}
             if(!circleMembers(org,c).some(m=>m.id===member!.id))c.members.push(member.id);}
         c.name=s.name;if(s.description!==undefined&&!c.goal.trim()&&!c.roles.length)c.publicDescription=s.description;
     }
@@ -164,7 +164,7 @@ export class Circles {
         }
         if(action==='preview'){
             this.revision(org,input.expectedRevision);const next=organization({...input.organization,revision:org.revision});if(next.im)this.binding(owner,root,{...next.im,id:'organization'});
-            for(const c of org.circles){const changed=next.circles.find(n=>n.id===c.id);if(c.binding&&(!changed?.binding||identityKey(c.binding)!==identityKey(changed.binding)))throw Error('请通过解绑操作解除群关联');}
+            for(const c of org.circles){const changed=next.circles.find(n=>n.id===c.id);if(JSON.stringify(c.externalContacts)!==JSON.stringify(changed?.externalContacts))throw Error('请通过部署操作修改外部联系人');if(c.binding&&(!changed?.binding||identityKey(c.binding)!==identityKey(changed.binding)))throw Error('请通过解绑操作解除群关联');}
             for(const c of next.circles)if(c.binding&&!org.circles.some(o=>o.id===c.id&&o.binding&&identityKey(o.binding)===identityKey(c.binding!)))throw Error('请通过部署操作绑定群');
             const agents=this.deps.agents(owner);for(const m of next.members)if(m.kind==='persona'&&!agents.some(a=>a.id===m.personaId)&&!org.members.some(old=>old.id===m.id&&old.personaId===m.personaId))throw Error('Unknown persona');this.checkNames(owner,next);
             return {ticket:this.ticket(owner,root,org,next),before:org,after:next};
@@ -202,12 +202,21 @@ export class Circles {
             if(org.im&&(org.im.channel!==input.channel||org.im.account!==input.account))throw Error('请选择组织配置的 IM 账号');if(c.platform&&c.platform!==input.channel)throw Error('请选择圈子指定的平台');
             const b={channel:input.channel,account:input.account,id:input.groupId||'new'} as CircleIdentity;this.binding(owner,root,b);if(input.groupId&&this.boundElsewhere(root,b))throw Error('此群已绑定其他组织的圈子');await this.channel.verify(root,b);
             const temp={...c,binding:b};this.checkNames(owner,{...org,circles:org.circles.map(x=>x.id===c.id?temp:x)});const members=circleMembers(org,c),humans=members.filter(m=>m.kind==='human');
-            if(humans.some(m=>!m.identity||m.identity.channel!==b.channel||m.identity.account!==b.account))throw Error('请为所有真人选择目标渠道的联系人');
+            const guests=input.groupId?[]:externalContacts(humans,b);
+            const type=guests.length||input.type==='EXTERNAL'?'EXTERNAL':'INTERNAL';
+            if(guests.length){
+                if(!org.im&&guests.length===humans.length)throw Error('请选择成员所属的钉钉账号');
+                if(new Set(humans.map(m=>m.identity!.id)).size!==humans.length)throw Error('跨组织成员身份重复，请核对联系人');
+                await this.channel.verifyGuests(root,b,guests);
+                this.guard(owner,root,this.binding(owner,root,b));
+                temp.externalContacts=guests;
+            }
+            if(humans.some(m=>!groupContact(temp,m)))throw Error('请为所有真人选择目标渠道的联系人');
             const target=input.groupId?await this.channel.snapshot(root,b):null;
             const desired=await this.projectedGroup(owner,root,org,temp);if(!input.groupId&&!desired.name.startsWith('X-'))desired.name='X-'+desired.name;
             validateGroupDescription(b,desired);
-            if(!input.groupId)await this.channel.create(root,b,desired,input.type,()=>this.guard(owner,root),true);
-            const payload={kind:'deploy',circleId:c.id,binding:b,create:!input.groupId,type:input.type==='EXTERNAL'?'EXTERNAL':'INTERNAL',desired};
+            if(!input.groupId)await this.channel.create(root,b,desired,type,()=>this.guard(owner,root),true);
+            const payload={kind:'deploy',circleId:c.id,binding:b,create:!input.groupId,type,desired,...(guests.length?{externalContacts:guests}:{})};
             return {ticket:this.ticket(owner,root,org,payload),...payload,target,personas:members.filter(m=>m.kind==='persona'),operators:desired.operators};
         }
         if(action==='deploy'){
@@ -215,7 +224,7 @@ export class Circles {
             const key='deploy:'+c.id+':'+hash(JSON.stringify(p));
             if(p.create&&Object.entries(state.receipts).some(([k,r])=>k.startsWith('deploy:'+c.id+':')&&r.status==='unknown'))throw Error('建群结果待核实，请先查找并绑定已经创建的群');
             if(p.create)p.binding.id=await this.effect(owner,root,state,key,()=>this.channel.create(root,p.binding,p.desired,p.type,()=>{this.guard(owner,root,binding);this.revision(this.read(root),org.revision);}));
-            this.guard(owner,root,binding);if(this.boundElsewhere(root,p.binding))throw Error('此群已绑定其他组织的圈子');c.binding=p.binding;c.platform=p.binding.channel;if(p.create)c.name=p.desired.name;org=this.write(root,org,org.revision);
+            this.guard(owner,root,binding);if(this.boundElsewhere(root,p.binding))throw Error('此群已绑定其他组织的圈子');c.binding=p.binding;if(p.externalContacts)c.externalContacts=p.externalContacts;c.platform=p.binding.channel;if(p.create)c.name=p.desired.name;org=this.write(root,org,org.revision);
             if(p.create)await this.channel.requireOwner(root,c.binding!);
             const remote=await this.channel.snapshot(root,c.binding!);this.guard(owner,root,binding);
             if(!p.create){const bound=this.circle(org,c.id);this.importMembers(org,bound,{...remote,name:bound.name,description:bound.publicDescription,members:[...remote.members,...p.desired.members.filter((m:any)=>!remote.members.some(r=>r.id===m.id))]});org=this.write(root,org,org.revision);}
@@ -228,7 +237,22 @@ export class Circles {
             if(!p.create){for(const [key,receipt] of Object.entries(state.receipts))if(key.startsWith('deploy:'+c.id+':')&&receipt.status==='unknown'){receipt.status='linked';receipt.linkedGroup={...c.binding};receipt.verifiedAt=Date.now();}this.save(owner,root,state);}
             org=await this.sync(owner,root,org,this.circle(org,c.id),state);return snapshot();
         }
-        if(action==='unbind'){this.revision(org,input.expectedRevision);if(input.confirm!==true)throw Error('请确认解绑，外部群将保留');if(c.binding){(state.groups[identityKey(c.binding)]||={}).ignored=true;this.save(owner,root,state);}delete c.binding;org=this.write(root,org,org.revision);return snapshot();}
+        if(action==='unbind'){
+            this.revision(org,input.expectedRevision);
+            if(input.confirm!==true)throw Error('请确认解绑，外部群将保留');
+            if(c.binding){
+                (state.groups[identityKey(c.binding)]||={}).ignored=true;
+                // A later, identical create is a new intent. Keep uncertain receipts blocking retries.
+                for(const [key,r] of Object.entries(state.receipts)){
+                    if(key.startsWith('deploy:'+c.id+':')&&r.status==='done'&&r.value===c.binding.id){
+                        state.receipts['unbound:'+org.revision+':'+key]={...r,status:'superseded'};
+                        delete state.receipts[key];
+                    }
+                }
+                this.save(owner,root,state);
+            }
+            delete c.binding;delete c.externalContacts;org=this.write(root,org,org.revision);return snapshot();
+        }
         if(!c.binding||c.archived)throw Error('请选择已部署的活动圈子');const binding=this.binding(owner,root,c.binding),key=identityKey(c.binding),record=state.groups[key]||={};
         if(action==='verifyReceipt'){
             const receipt=state.receipts[input.receiptId];
@@ -254,7 +278,7 @@ export class Circles {
             this.revision(org,input.expectedRevision);await this.channel.requireOwner(root,c.binding);
             const remote=await this.channel.snapshot(root,c.binding);this.guard(owner,root,binding);
             const humans=circleMembers(org,c).filter(m=>m.kind==='human');
-            if(humans.some(m=>!m.identity||m.identity.channel!==c.binding!.channel||m.identity.account!==c.binding!.account))throw Error('请为所有真人选择目标渠道的联系人');
+            if(humans.some(m=>!groupContact(c,m)))throw Error('请为所有真人选择目标渠道的联系人');
             const desired=await this.projectedGroup(owner,root,org,c);if(remote.description===undefined)delete desired.description;
             validateGroupDescription(c.binding!,desired);
             const payload={kind:'publish',circleId:c.id,binding:c.binding,remote,desired,remove:remote.members.filter(m=>!desired.members.some(d=>d.id===m.id)).map(m=>m.id)};

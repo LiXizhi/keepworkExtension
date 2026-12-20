@@ -23,6 +23,20 @@ struct Pulse {
 }
 
 impl Pulse {
+    fn for_conversation(action: Action) -> Result<Self, String> {
+        match action {
+            // Reuse the console's gentle pulse for yaw in both directions.
+            // A 34/127, 240 ms pulse was written but produced no visible turn.
+            Action::Left | Action::Right => Ok(Self::for_profile(Some(Profile::Gentle))),
+            Action::Forward | Action::Backward => Ok(Self {
+                axis: 30,
+                duration: Duration::from_millis(200),
+                repeat: true,
+            }),
+            _ => Err("无效的对话点动。".into()),
+        }
+    }
+
     fn for_single_step(mode: LocomotionMode) -> Self {
         // Match the console's standard walking pulse. Keep the shorter
         // pulse for the remote's full-body gait.
@@ -526,11 +540,13 @@ pub(super) async fn step(
         } else {
             None
         };
-        return tokio::select! {
+        let sound = command.action_sound();
+        let result = tokio::select! {
             biased;
             _ = guard => Err(EXPIRED.into()),
             result = write(&mut bluetooth, window.app_handle(), &lifetime, capture, posture, command, verify) => result,
         };
+        return super::box_link::audio::finish_action(window.app_handle(), core, sound, result);
     }
     run_pulse(
         &mut bluetooth,
@@ -554,13 +570,8 @@ pub(super) async fn conversation_pulse(
     guard: impl Future<Output = ()>,
 ) -> Result<(), String> {
     // Small, fixed limits. The slider affects frequency, never motor speed.
-    let (axis, ms) = match action {
-        Action::Left | Action::Right => (34, 240),
-        Action::Forward | Action::Backward => (30, 200),
-        _ => return Err("无效的对话点动。".into()),
-    };
-    let pulse = Pulse { axis, duration: Duration::from_millis(ms), repeat: true };
-    run_pulse(bluetooth, app, &link.window, None, action.command(axis), pulse,
+    let pulse = Pulse::for_conversation(action)?;
+    run_pulse(bluetooth, app, &link.window, None, action.command(pulse.axis), pulse,
         |_| verify(), guard).await.map(|_| ())
 }
 
@@ -859,6 +870,43 @@ mod tests {
                 .unwrap();
             assert_eq!(frames, [(0, false), (100, true), (200, true), (300, true)]);
             assert_eq!(start.elapsed(), Duration::from_millis(400));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conversation_turn_uses_gentle_pulses_in_both_directions_without_extending_steps() {
+        for (action, expected, millis, writes) in [
+            (Action::Left, (0, 40), 400, &[0, 100, 200, 300][..]),
+            (Action::Right, (0, -40), 400, &[0, 100, 200, 300][..]),
+            (Action::Forward, (30, 0), 200, &[0, 100][..]),
+            (Action::Backward, (-30, 0), 200, &[0, 100][..]),
+        ] {
+            let pulse = Pulse::for_conversation(action).unwrap();
+            assert!(matches!(action.command(pulse.axis), Command::Move { vx, vyaw, vy: 0 }
+                if (vx, vyaw) == expected));
+            let cmd = action.command(pulse.axis);
+            let ble = crate::app::bumi::protocol::frame(cmd.clone()).unwrap();
+            assert_eq!(&ble[3..7], &[0x13, expected.0 as u8, expected.1 as u8, 0]);
+            let tcp = crate::app::bumi::wifi_protocol::command_to_tcp_json(&cmd).unwrap();
+            assert_eq!(tcp["cmd"], "move");
+            assert_eq!(tcp["data"]["vy"], 0.0);
+            for (name, axis) in [("vx", expected.0), ("vyaw", expected.1)] {
+                assert_eq!((tcp["data"][name].as_f64().unwrap() * 127.0).round() as i8, axis);
+            }
+            let start = Instant::now();
+            let clock = PulseClock::new(pulse);
+            let mut times = Vec::new();
+            clock.run(async {
+                loop {
+                    clock.before_write()?;
+                    times.push(start.elapsed().as_millis());
+                    if !clock.wait_for_refresh().await? {
+                        return Ok(());
+                    }
+                }
+            }).await.unwrap();
+            assert_eq!(times, writes);
+            assert_eq!(start.elapsed(), Duration::from_millis(millis));
         }
     }
 

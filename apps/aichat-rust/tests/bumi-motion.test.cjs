@@ -1445,6 +1445,28 @@ test("conversation motion ignores stale links, shows manual takeover and clears 
   assert.equal(ui.forward.disabled, false);
   await report("active");
   assert.doesNotMatch(status.textContent, /手动/);
+  await report("busy");
+  assert.match(status.textContent, /蓝牙正忙/);
+  await report("idle");
+  assert.match(status.textContent, /上次对话.*蓝牙正忙/);
+  await report("turn");
+  assert.match(status.textContent, /已发送轻转身指令/);
+  await report("step", "previous");
+  await report("idle");
+  assert.match(status.textContent, /上次对话.*轻转身/);
+  await report("active");
+  assert.doesNotMatch(status.textContent, /轻转身/);
+  await report("step");
+  assert.match(status.textContent, /小步指令/);
+  await report("recovering");
+  assert.match(status.textContent, /重新确认步态/);
+  await report("no-gait");
+  assert.match(status.textContent, /步态未确认/);
+  await report("blocked");
+  assert.match(status.textContent, /中止/);
+  await report("write-failed");
+  assert.match(status.textContent, /发送未确认/);
+  assert.equal(ui.forward.disabled, false);
   await report("wave");
   assert.equal(ui.forward.disabled, true);
   assert.deepEqual(ui.moves, []);
@@ -2921,6 +2943,28 @@ test("classroom remote opens and dismisses the menu, dispatches all four actions
   assert.deepEqual(ui.moves.filter(nonzero), []);
   assert.deepEqual(ui.captureStops, []);
 });
+
+for (const [label, audioState] of [
+  ["legacy box playback", { boxActionAudioStarted: true }],
+  ["selected voice requested", { boxActionAudioRequested: true }],
+  ["selected voice unavailable or busy", { boxActionAudioRequested: false }],
+]) {
+  test(`remote wave skips the bundled computer greeting for ${label}`, async t => {
+    const ui = await renderer(t, { remote: true, robotStatus: 2,
+      initial: { remoteClassroomKeysVersion: 1, ...audioState } });
+    const audio = ui.document.getElementById("remote-greeting");
+    let greetings = 0;
+    audio.paused = true;
+    audio.play = async () => { greetings += 1; };
+    const capture = await beginRemote(ui);
+    pushClassroomKeys(capture);
+    pushClassroomKeys(capture, ["ok"]);
+    pushClassroomKeys(capture);
+    await settle();
+    assert.equal(ui.actions.filter(item => item === "wave").length, 1);
+    assert.equal(greetings, 0);
+  });
+}
 
 test("classroom remote diagnostics show OK and never send an action or movement", async t => {
   const ui = await renderer(t, { remote: true, initial: { remoteClassroomKeysVersion: 1, connected: null, devices: [] } });

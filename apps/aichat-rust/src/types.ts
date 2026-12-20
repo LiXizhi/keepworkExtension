@@ -63,6 +63,8 @@ export type BumiBoxReadAloudRequest =
   | { operation: "stop"; sessionId: string };
 
 export interface BumiBoxReadAloudResult {
+  /** Stop only. Number of 16 kHz samples paced by the desktop for this segment. */
+  playedSamples?: number;
   status: "ready" | "completed" | "stopped" | "failed" | "unavailable";
   message: string;
 }

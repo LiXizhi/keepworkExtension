@@ -17,7 +17,7 @@ import { createBumiWifi } from "./bumi-wifi";
 import { setupBumiBoxLink } from "./bumi-box-link";
 import { createBumiAudio } from "./bumi-audio";
 import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, isForwardStepPrompt, isStopCommand, normalizeVoice, observationRequest, parseSpokenSteps, remoteVoiceExamples, withoutAddress, type SpokenWalkIntent, type StepDirection } from "./bumi-voice-commands";
-import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, remoteGaitHint, supportsAutomaticRemote, zeroMotion, isZero, sameMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
+import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, remoteGaitHint, remoteSupportsLateralMode, remoteSupportsManualSpeed, supportedRemoteAxis, supportsAutomaticRemote, zeroMotion, isZero, sameMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
 import { renderGaitControls, renderRemoteControls, renderPosture } from "./bumi-control-presentation";
 import { createBumiTeach } from "./bumi-control-teach";
 
@@ -35,8 +35,8 @@ bindParacraftWorld(() => invoke("bumi_open_paracraft"));
 bindSectionShortcuts();
 const stickHorizontal = bindStickHorizontal(updateRemoteLateralMode);
 let remoteLateralPending = false;
-const manualSpeed = bindManualSpeed(DIGITAL_AXIS, axis => remote && remoteSupportsManualSpeed(remote)
-  ? invoke("bumi_remote_input", { enabled: true, captureId: remote.id, manualAxis: supportedRemoteAxis(axis) }) : undefined, render);
+const manualSpeed = bindManualSpeed(DIGITAL_AXIS, axis => remote && remoteSupportsManualSpeed(remote, snapshot)
+  ? invoke("bumi_remote_input", { enabled: true, captureId: remote.id, manualAxis: supportedRemoteAxis(axis, snapshot) }) : undefined, render);
 const stick = bindManualStick({ axis: () => manualSpeed.axis, defaultAxis: DIGITAL_AXIS, directions: moveVectors,
   lateral: () => stickHorizontal.lateral, moving, move: setMotion, stop: stopInput, render });
 let snapshot: Snapshot = { available: true, devices: [], connected: null, battery: null, status: null, moving: false, walkMode: false, listening: false };
@@ -637,15 +637,15 @@ function render() {
   const motionDisabled = classroomBusy || exclusiveRemote || !!motionRemote || !connected || unavailable || !gaitReady || manualSpeed.pending ||
     disconnecting || motionFailed || teachBusy || (pending && !motionBusy);
   manualSpeed.sync(isMoving || motionBusy || stopQueued || remoteLateralPending ||
-    !!(remote && remoteSupportsManualSpeed(remote) && (!remote.ready || remote.held !== "" || remote.stopping)),
+    !!(remote && remoteSupportsManualSpeed(remote, snapshot) && (!remote.ready || remote.held !== "" || remote.stopping)),
     !connected ? "" : snapshot.remoteManualSpeedVersion !== 1 || snapshot.remoteNativeMotionVersion !== 1 || !supportsBackgroundRemote()
       ? "当前桌面版本仅支持调整屏幕摇杆和方向按钮的速度。"
-      : supportedRemoteAxis(manualSpeed.axis) !== manualSpeed.axis ? "当前桌面版本的小米方向键在中速档使用低速。" : "");
+      : supportedRemoteAxis(manualSpeed.axis, snapshot) !== manualSpeed.axis ? "当前桌面版本的小米方向键在中速档使用低速。" : "");
   stick.disabled = motionDisabled || (isMoving && !stick.active);
   const supportsLateral = snapshot.remoteMotionVersion === 1 || snapshot.remoteMotionVersion === 2;
   stickHorizontal.sync({ connected, supportsLateral, gaitSelected: gaitReady,
     locked: motionDisabled || isMoving || motionBusy || stopQueued || remoteLateralPending ||
-      !!(remote && remoteSupportsLateralMode(remote) && (!remote.ready || remote.held !== "")) });
+      !!(remote && remoteSupportsLateralMode(remote, snapshot) && (!remote.ready || remote.held !== "")) });
   for (const control of moveButtons) {
     control.disabled = motionDisabled || stick.active;
     const direction = control.dataset.move!;
@@ -663,7 +663,7 @@ function render() {
   audio.render(classroomBusy || pending || !connected || isMoving || teachBusy);
   const { remoteStatus, lateralRemote } = renderRemoteControls(snapshot, remote, { mode, controlsBusy,
     diagnosticsBusy: classroomBusy || pending || disconnecting || isMoving,
-    motionFailed, error, remoteNote, lateral: stickHorizontal.lateral, lateralSupported: !!remote && remoteSupportsLateralMode(remote) });
+    motionFailed, error, remoteNote, lateral: stickHorizontal.lateral, lateralSupported: !!remote && remoteSupportsLateralMode(remote, snapshot) });
   button("listen-toggle").disabled = classroomBusy || pending || !connected || isMoving || disconnecting;
   text("listen-toggle", bluetoothLog.active ? "停止监听" : "开始监听");
   bluetoothLog.render();
@@ -1075,10 +1075,10 @@ function remoteSample(session: RemoteSession, sample: RemoteSample) {
   session.lastSample = sample.sampledAt;
   if (sample.nativeConfirm) session.nativeConfirm = true;
   if (typeof sample.strafeReport === "string") session.strafeReport = sample.strafeReport;
-  if (remoteSupportsLateralMode(session) && typeof sample.strafe === "boolean" && !remoteLateralPending) {
+  if (remoteSupportsLateralMode(session, snapshot) && typeof sample.strafe === "boolean" && !remoteLateralPending) {
     stickHorizontal.restore(sample.strafe);
   }
-  session.strafe = (session.menuSwitch || remoteSupportsLateralMode(session)) && sample.strafe === true;
+  session.strafe = (session.menuSwitch || remoteSupportsLateralMode(session, snapshot)) && sample.strafe === true;
   const held = sample.keys.join("+");
   if (held === session.held && !(session.classroomKeys && session.drive)) return;
   const previous = session.held;
@@ -1177,7 +1177,7 @@ function classroomRemoteSample(session: RemoteSession, sample: RemoteSample, pre
       if (sample.keys.includes("menu") && !previous?.split("+").includes("menu") && drivingHere(session)) {
         session.blocked ||= !singlePress;
         remoteNote = !singlePress ? "已请求停止移动。请松开全部按键。" :
-          session.menuIndex === null ? (!session.nativeConfirm && remoteSupportsLateralMode(session) && priorSelection === null
+          session.menuIndex === null ? (!session.nativeConfirm && remoteSupportsLateralMode(session, snapshot) && priorSelection === null
             ? "短按菜单键切换转向或侧移，长按后松开打开动作菜单。" : "动作菜单已关闭。")
           : session.nativeConfirm ? "上下选择，OK 确认，再按菜单键关闭。" : "上下选择，按确认执行，再按菜单关闭。";
         stopRemoteGreeting();
@@ -1240,7 +1240,10 @@ async function runRemoteAction(session: RemoteSession, action: Gesture | TeachAc
     else if (!await sendPostureCommand(action, session)) return;
     if (!drivingHere(session)) return;
     remoteNote = commandLabels[action];
-    if (action === "wave") playRemoteGreeting();
+    // Only older hosts rely on the control panel's bundled greeting.
+    if (action === "wave" && snapshot.boxActionAudioRequested === undefined && !snapshot.boxActionAudioStarted) {
+      playRemoteGreeting();
+    }
   } catch (cause) {
     if (remote === session) remoteNote = String(cause);
   } finally {
@@ -1327,23 +1330,10 @@ function tryAutomaticRemote() {
   });
 }
 
-function remoteSupportsLateralMode(session: RemoteSession) {
-  return session.nativeMotion && snapshot.remoteLateralModeVersion === 1;
-}
-
-function remoteSupportsManualSpeed(session: RemoteSession) {
-  return session.nativeMotion && snapshot.remoteManualSpeedVersion === 1;
-}
-
-function supportedRemoteAxis(axis: number) {
-  const axes = snapshot.remoteManualSpeedAxes;
-  return axis === 72 && !(Array.isArray(axes) && axes.includes(72)) ? 64 : axis;
-}
-
 function updateRemoteLateralMode(previous: boolean) {
   const session = remote;
   const lateral = stickHorizontal.lateral;
-  if (session?.ready && remoteSupportsLateralMode(session) && lateral !== previous) {
+  if (session?.ready && remoteSupportsLateralMode(session, snapshot) && lateral !== previous) {
     remoteLateralPending = true;
     void invoke("bumi_remote_input", { enabled: true, captureId: session.id, lateral }).catch(cause => {
       if (remote !== session) return;
@@ -1402,8 +1392,8 @@ async function startRemote(drive: boolean, automatic = false) {
       classroomKeys: classroomKeys || undefined,
       nativeStrafe: session.nativeStrafe || undefined,
       nativeMotion: session.nativeMotion || undefined,
-      lateral: remoteSupportsLateralMode(session) ? stickHorizontal.lateral : undefined,
-      manualAxis: remoteSupportsManualSpeed(session) ? supportedRemoteAxis(manualSpeed.axis) : undefined,
+      lateral: remoteSupportsLateralMode(session, snapshot) ? stickHorizontal.lateral : undefined,
+      manualAxis: remoteSupportsManualSpeed(session, snapshot) ? supportedRemoteAxis(manualSpeed.axis, snapshot) : undefined,
       background: session.background || undefined,
       connectionId: drive ? session.connectionId ?? undefined : undefined,
     });

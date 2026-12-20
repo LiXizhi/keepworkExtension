@@ -14,6 +14,12 @@ for older clients. `GET /admin/screenshot-permission` returns the same value, an
 that value without changing any preference or prompting. Authentication and allowed
 Origin checks still apply. The daemon dashboard no longer offers a screenshot toggle.
 
+Rust MCP implements the same legacy GET and POST responses. These describe the
+absence of an extra permission prompt. They do not imply that the daemon provides
+`computer_use`. AIChat checks the enabled tool and the trusted desktop bridge's
+`desktopScreenshotVersion` before using native capture. OS screen recording
+access and input control remain separate.
+
 Windows returns physical pixels; macOS normalizes to screen points. Both return JPEG
 MCP image blocks with dimensions, capture time and `inputSent:false`. Screenshots
 are not written to chat history by the daemon. Native capture respects cancellation,

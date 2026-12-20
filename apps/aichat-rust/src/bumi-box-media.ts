@@ -17,9 +17,12 @@ type AudioEvent =
   | { type: "progress"; seconds: number }
   | { type: "fileProgress"; streamId: string; samples: number }
   | { type: "fileEnded"; streamId: string; samples: number; completed: boolean }
-  | { type: "volume"; percent: number };
+  | { type: "volume"; percent: number }
+  | { type: "danceMusic"; name: string | null };
 type AudioRequest =
   | { operation: "start" | "stop" }
+  | { operation: "danceMusicSave"; name: string; data: string }
+  | { operation: "danceMusicClear" }
   | { operation: "record"; enabled: boolean }
   | { operation: "play"; live: boolean; samples: number[] }
   | { operation: "send"; samples: number[] }
@@ -37,6 +40,7 @@ interface FilePlayback {
 const PCM_SAMPLE_RATE = 16_000;
 const MAX_RECORDING_PLAYBACK_SAMPLES = PCM_SAMPLE_RATE * 120;
 const MAX_FILE_PLAYBACK_SAMPLES = PCM_SAMPLE_RATE * 20 * 60;
+const MAX_DANCE_MUSIC_SAMPLES = PCM_SAMPLE_RATE * 5 * 60;
 const FILE_CHUNK_SAMPLES = 3_200;
 const MAX_AUDIO_FILE_BYTES = 64 * 1024 * 1024;
 
@@ -92,6 +96,27 @@ function base64Bytes(value: string) {
   return bytes;
 }
 
+function pcmSample(sample: number) {
+  const clipped = Math.max(-1, Math.min(1, sample));
+  return Math.round(clipped * (clipped < 0 ? 32_768 : 32_767));
+}
+
+function encodeDanceMusic(samples: Float32Array) {
+  if (!samples.length || samples.length > MAX_DANCE_MUSIC_SAMPLES) {
+    throw new Error("请选择最长 5 分钟的音频。");
+  }
+  const bytes = new Uint8Array(samples.length * 2);
+  const pcm = new DataView(bytes.buffer);
+  for (let index = 0; index < samples.length; index++) {
+    pcm.setInt16(index * 2, pcmSample(samples[index]), true);
+  }
+  const parts = [];
+  for (let offset = 0; offset < bytes.length; offset += 8192) {
+    parts.push(String.fromCharCode(...bytes.subarray(offset, offset + 8192)));
+  }
+  return btoa(parts.join(""));
+}
+
 function isKeyFrame(data: Uint8Array) {
   for (let offset = 0; offset + 4 < data.length; offset++) {
     if (data[offset] !== 0 || data[offset + 1] !== 0 || data[offset + 2] !== 1
@@ -123,6 +148,10 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
   const fileRange = element<HTMLInputElement>("file-position");
   const fileTime = element("file-time");
   const fileStatus = element("file-status");
+  const danceSelect = element<HTMLButtonElement>("dance-select");
+  const danceClear = element<HTMLButtonElement>("dance-clear");
+  const danceFile = element<HTMLInputElement>("dance-file");
+  const danceStatus = element("dance-status");
   const test = element<HTMLButtonElement>("test");
   const liveButton = element<HTMLButtonElement>("live");
   const stop = element<HTMLButtonElement>("stop");
@@ -143,6 +172,9 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
   let filePcm: Float32Array | null = null;
   let filePosition = 0;
   let fileScrubbing = false;
+  let dancePickerSession = 0;
+  let danceSaving = false;
+  let danceName: string | null = null;
   let saving = false;
   let recordingBase64 = "";
   let recording: Uint8Array | null = null;
@@ -193,6 +225,9 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
       || (filePlayback ? filePlayback.cancelled : phase !== "idle" || actionPending || liveInput.active());
     fileToggle.textContent = filePlayback ? "暂停" : "播放";
     fileRange.disabled = !connected || !filePcm || filePlayback?.cancelled === true;
+    danceSelect.disabled = !connected || danceSaving;
+    danceClear.hidden = danceName === null;
+    danceClear.disabled = danceSelect.disabled || danceName === null;
     updateFilePosition();
     liveButton.disabled = !connected || phase !== "idle" && !liveInput.active() || audioBusy;
     liveButton.textContent = liveInput.active() ? "停止实时麦克风" : "开始实时麦克风";
@@ -291,6 +326,10 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
           recordingBase64 = "";
           status.textContent = String(cause);
         }
+        updateControls();
+      } else if (event.type === "danceMusic") {
+        danceName = event.name;
+        danceStatus.textContent = danceName ? `当前配乐：${danceName}` : "未设置配乐";
         updateControls();
       } else if (event.type === "volume") {
         if (!Number.isInteger(event.percent) || event.percent < 0 || event.percent > 100) return;
@@ -407,10 +446,7 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
       await playback.start;
       for (let offset = playback.offset; offset < pcm.length; offset += FILE_CHUNK_SAMPLES) {
         if (filePlayback !== playback || playback.cancelled) return;
-        const samples = Array.from(pcm.subarray(offset, offset + FILE_CHUNK_SAMPLES), sample => {
-          const clipped = Math.max(-1, Math.min(1, sample));
-          return Math.round(clipped * (clipped < 0 ? 32_768 : 32_767));
-        });
+        const samples = Array.from(pcm.subarray(offset, offset + FILE_CHUNK_SAMPLES), pcmSample);
         await audio({ operation: "fileChunk", streamId, samples });
       }
       if (filePlayback === playback && !playback.cancelled) await audio({ operation: "fileFinish", streamId });
@@ -419,6 +455,30 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
       playbackStatus = status;
       fileStatus.textContent = cause instanceof Error ? cause.message : String(cause);
       void cancelFilePlayback(playback).catch(() => {});
+    }
+  }
+
+  async function configureDanceMusic(file?: File) {
+    if (!connected || destroyed || danceSaving) return;
+    const session = audioSession;
+    danceSaving = true;
+    danceStatus.textContent = file ? "正在保存跳舞配乐…" : "正在清除跳舞配乐…";
+    updateControls();
+    try {
+      if (file) {
+        const samples = await pcmFromAudioFile(file);
+        if (destroyed || session !== audioSession) return;
+        await audio({ operation: "danceMusicSave", name: file.name, data: encodeDanceMusic(samples) });
+      } else {
+        await audio({ operation: "danceMusicClear" });
+      }
+    } catch (cause) {
+      if (!destroyed && session === audioSession) {
+        danceStatus.textContent = cause instanceof Error ? cause.message : String(cause);
+      }
+    } finally {
+      danceSaving = false;
+      if (!destroyed) updateControls();
     }
   }
 
@@ -651,6 +711,16 @@ export function setupBumiBoxMedia(initial: BoxMediaDevice) {
     }
     void playAudioFile(file);
   });
+  danceSelect.addEventListener("click", () => {
+    dancePickerSession = audioSession;
+    danceFile.click();
+  });
+  danceFile.addEventListener("change", () => {
+    const file = danceFile.files?.[0];
+    danceFile.value = "";
+    if (file && dancePickerSession === audioSession) void configureDanceMusic(file);
+  });
+  danceClear.addEventListener("click", () => { void configureDanceMusic(); });
   fileToggle.addEventListener("click", () => {
     if (fileToggle.disabled) return;
     if (filePlayback) void changeFilePlayback(filePlayback, "pause");

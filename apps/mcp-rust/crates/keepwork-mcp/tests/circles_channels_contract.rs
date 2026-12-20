@@ -1,4 +1,4 @@
-//! External circle operations against an argument-recording fake Lark CLI.
+//! External circle operations against argument-recording fake Lark and DWS CLIs.
 //! No real credentials, IM APIs, network listener or user brain are used.
 #![cfg(unix)]
 
@@ -31,6 +31,7 @@ if(is('event','consume')) {process.stderr.write('[event] ready\n');process.stdin
 else if(is('event','status')) output({identity:{corp_id:'corp',user_id:st.wrongAccount?'other-user':'user',open_dingtalk_id:'open-self',user_name:'Ding Human'},bus:{live:{consumers:[]}},subscriptions:[]});
 else if(is('profile','list')) output({currentProfile:'corp:user',profiles:[{profile:'corp:user',corpId:'corp',userId:'user',corpName:'Ding Fixture Company',userName:'Ding Human',isCurrent:true}]});
 else if(is('chat','group','list-all')) output({groups:st.group?[{openConversationId:st.group,name:st.name,myRole:st.role||(st.admin?'群管理员':'普通成员')}]:[],hasMore:false});
+else if(is('chat','+chat-create') && a.includes('--dry-run') && !a.includes('--yes')) output({dry_run:true,executed:false});
 else if(is('chat','+conversation-info')) output({openConversationId:st.group,name:st.name});
 else if(is('chat','group','members')) output({members:st.members.map(m=>({openDingtalkId:m.id,name:m.name})),hasMore:false});
 else if(is('chat','group','notice','list')) output({list:[{dataId:'ordinary-notice'},{dataId:'goal-notice'},...(st.duplicateGoal?[{dataId:'duplicate-goal'}]:[])],hasMore:false});
@@ -486,6 +487,40 @@ async fn dingtalk_goal_notice_and_role_contract() {
     });
     let file = f.brain.join(".aichat/circles/organization.json");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut unbound = organization.clone();
+    unbound["circles"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("binding");
+    std::fs::write(&file, unbound.to_string()).unwrap();
+    let groups = circles(
+        &f,
+        json!({"action":"search","channel":"dingtalk","account":"corp:user","query":" "}),
+    )
+    .await;
+    assert_eq!(
+        groups["items"],
+        json!([{"id":"ding-group","name":"X-Ding team"}])
+    );
+    let deploy = circles(&f, json!({"action":"deployPreview","circleId":"design","expectedRevision":7,"channel":"dingtalk","account":"corp:user","type":"INTERNAL"})).await;
+    assert_eq!(deploy["create"], true);
+    assert_eq!(f.writes(), 0);
+    assert!(f.calls().iter().any(|call| call
+        == &[
+            "chat",
+            "+chat-create",
+            "--name",
+            "X-Ding team",
+            "--users",
+            "open-self",
+            "--type",
+            "INTERNAL",
+            "--dry-run",
+            "--profile",
+            "corp:user",
+            "-f",
+            "json"
+        ]));
     std::fs::write(&file, organization.to_string()).unwrap();
     let snapshot = circles(&f, json!({"action":"read"})).await;
     let preview = publish_preview(&f, &snapshot).await;

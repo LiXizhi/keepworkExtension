@@ -764,6 +764,50 @@ async fn early_recognition_failure_ends_pet_feedback_before_release() {
 }
 
 #[tokio::test]
+async fn main_listening_follows_focused_audio_and_ends_on_window_change() {
+    use crate::remote_voice::{MainWindowVoiceState, RecordingWindow};
+    use tokio::sync::{mpsc, oneshot, watch};
+    let state = MainWindowVoiceState { visible: true, foreground: true, revision: 2 };
+    for accepted in [false, true] {
+        let (window_tx, changes) = watch::channel(state);
+        let mut window = RecordingWindow::from_receiver(changes);
+        let (starts, mut started) = mpsc::unbounded_channel();
+        window.on_audio = Some(Arc::new(move || {
+            let (lease, done) = oneshot::channel();
+            starts.send(done).unwrap();
+            lease
+        }));
+        let (ready, focus) = oneshot::channel();
+        let (tx, pcm) = mpsc::channel(2);
+        let work = recognize_for_focus(Ok(Some(focus)), pcm, Some(window), |mut audio| {
+            Box::pin(async move {
+                while audio.recv().await.is_some() {}
+                Ok(String::new())
+            })
+        });
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+        ready.send(accepted).unwrap();
+        if !accepted {
+            assert!(work.await.is_err());
+            assert!(started.try_recv().is_err());
+            continue;
+        }
+        assert!(futures_util::poll!(&mut work).is_pending());
+        assert!(started.try_recv().is_err());
+        tx.send(vec![1]).await.unwrap();
+        tx.send(vec![2]).await.unwrap();
+        assert!(futures_util::poll!(&mut work).is_pending());
+        let mut done = started.try_recv().expect("first PCM starts listening");
+        assert!(started.try_recv().is_err());
+        assert!(futures_util::poll!(&mut done).is_pending());
+        window_tx.send_modify(|w| w.foreground = false);
+        assert!(work.await.is_err());
+        assert!(done.await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn pet_handshake_is_immediate_but_pcm_waits_for_its_own_focus() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (send_focus, focus) = tokio::sync::oneshot::channel();

@@ -16,6 +16,18 @@ use tokio::{
     time::{sleep, Instant},
 };
 
+#[cfg(debug_assertions)]
+pub(super) mod trace;
+#[cfg(debug_assertions)]
+pub(in crate::app) use trace::start_trace;
+
+fn trace(event: &'static str) {
+    #[cfg(debug_assertions)]
+    trace::record(event);
+    #[cfg(not(debug_assertions))]
+    let _ = event;
+}
+
 #[derive(Default, PartialEq, Debug)]
 struct Speech {
     context: String,
@@ -25,6 +37,25 @@ struct Speech {
     listening: bool,
     paused: bool,
     dictating: bool,
+    // Only playback progress, never the growing model reply.
+    position: Option<u64>,
+}
+
+fn playback_position(progress: &Value) -> u64 {
+    progress["offset"].as_u64().filter(|_| {
+        progress["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+    }).unwrap_or(0)
+}
+
+fn caption_position(caption: &Value) -> u64 {
+    if caption["role"] != "assistant" {
+        return 0;
+    }
+    // Count starts, not punctuation or individual streaming caption updates.
+    caption["text"].as_str().unwrap_or_default()
+        .split(['。', '！', '？', '!', '?', '.', '\n'])
+        .filter(|part| part.chars().any(char::is_alphanumeric))
+        .count().saturating_sub(1) as u64
 }
 
 fn speech(s: &Value) -> Speech {
@@ -49,6 +80,10 @@ fn speech(s: &Value) -> Speech {
         event.user = remote["caption"]["role"] == "user" || s["phoneCaption"]["role"] == "user";
         event.listening = matches!(phase, "starting" | "listening");
         event.paused = phase == "paused";
+        if phase == "speaking" {
+            let caption = if remote["caption"].is_object() { &remote["caption"] } else { &s["phoneCaption"] };
+            event.position = Some(caption_position(caption));
+        }
         event.active = matches!(phase, "thinking" | "speaking" | "starting")
             || (event.user && phase == "listening");
     } else if s["dictating"] == true {
@@ -64,10 +99,16 @@ fn speech(s: &Value) -> Speech {
         event.owner = format!("pet:{id}");
         event.paused = s["petSpeech"]["state"] == "paused";
         event.active = !event.paused;
+        if s["petSpeech"]["state"] == "speaking" {
+            event.position = Some(playback_position(&s["petSpeech"]["progress"]));
+        }
     } else if let Some(id) = s["remoteNarrationToken"].as_str() {
         event.owner = format!("read:{id}");
         event.paused = s["remoteNarrationPaused"] == true;
         event.active = !event.paused;
+        if event.active {
+            event.position = Some(playback_position(&s["remoteNarrationProgress"]));
+        }
     }
     event
 }
@@ -87,6 +128,7 @@ struct Run {
 #[derive(Default)]
 struct Turn {
     speech: Speech,
+    phrase: Option<Instant>,
     audio: Option<watch::Receiver<()>>,
     run: Run,
     // A released microphone can be followed by a delayed ASR / reply.
@@ -102,13 +144,20 @@ impl Turn {
         self.run.manual = false;
         self.answered = false;
         self.dictation_until = None;
+        self.phrase = None;
     }
 
-    fn observe(&mut self, next: Speech, now: Instant) {
+    fn observe(&mut self, mut next: Speech, now: Instant) {
         let old = &self.speech;
+        if old.context == next.context && old.owner == next.owner && next.position.is_some() {
+            // A delayed snapshot must not re-arm a segment already played.
+            next.position = next.position.max(old.position);
+        }
         if *old == next {
             return;
         }
+        let phrase = next.position.is_some()
+            && (next.position != old.position || next.owner != old.owner || next.context != old.context);
         if old.dictating && !next.dictating {
             self.dictation_until = Some(now + Duration::from_secs(15));
         }
@@ -123,6 +172,9 @@ impl Turn {
                     || (!next.owner.is_empty() && old.owner != next.owner && self.audio.is_none())))
         {
             self.next();
+        }
+        if phrase {
+            self.phrase = Some(now);
         }
         if next.active {
             self.dictation_until = None;
@@ -156,6 +208,9 @@ impl Turn {
 pub(super) struct Session {
     turn: Mutex<Turn>,
     changes: watch::Sender<Run>,
+    // A hint may advance the next turn, never interrupt a pulse or its return.
+    // A watch channel coalesces rapid sentences instead of queueing movements.
+    phrases: watch::Sender<Option<Instant>>,
     level: Mutex<Option<u8>>,
 }
 
@@ -164,6 +219,7 @@ impl Default for Session {
         Self {
             turn: Mutex::default(),
             changes: watch::channel(Run::default()).0,
+            phrases: watch::channel(None).0,
             level: Mutex::new(None),
         }
     }
@@ -214,19 +270,37 @@ impl Session {
 
     fn update(&self, change: impl FnOnce(&mut Turn)) -> bool {
         let mut turn = self.turn.lock().unwrap();
+        let old_phrase = turn.phrase;
         change(&mut turn);
         let next = turn.state(self.level.lock().unwrap().unwrap_or(0));
         let mut active = false;
         self.changes.send_if_modified(|old| {
             active = old.active;
             let changed = *old != next;
+            if changed && (active || next.active || old.manual != next.manual) {
+                trace(if next.manual { "manual" } else if next.paused { "paused" }
+                    else if !next.active { "idle" } else if next.brief { "listening" }
+                    else { "answer" });
+            }
             *old = next;
+            changed
+        });
+        if turn.phrase.is_some() && turn.phrase != old_phrase {
+            trace(if turn.audio.is_some() { "box-phrase" } else { "speech-phrase" });
+        }
+        if !next.active || next.brief {
+            turn.phrase = None;
+        }
+        self.phrases.send_if_modified(|old| {
+            let changed = *old != turn.phrase;
+            *old = turn.phrase;
             changed
         });
         active
     }
 
     fn recording(&self, press: u64, started: bool) {
+        trace(if started { "mic-start" } else { "mic-end" });
         self.update(|t| {
             if started && t.press != Some(press) {
                 t.next();
@@ -265,6 +339,17 @@ impl Session {
     }
 }
 
+pub(in crate::app) fn main_listening(core: Arc<Control>) -> tokio::sync::oneshot::Sender<()> {
+    let press = super::super::pet_host::next_recording_press();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    core.conversation.recording(press, true);
+    tauri::async_runtime::spawn(async move {
+        let _ = rx.await;
+        core.conversation.recording(press, false);
+    });
+    tx
+}
+
 pub(in crate::app) fn recording_phase(
     core: &Control,
     press: u64,
@@ -288,6 +373,7 @@ pub(in crate::app) fn observe(app: &AppHandle, snapshot: &Value) {
 }
 
 pub(super) fn box_started(core: &Arc<Control>, mut audio: watch::Receiver<()>) {
+    trace("box-start");
     let now = Instant::now();
     core.conversation.update(|t| {
         // Multiple PCM sentences can belong to a single answer.
@@ -300,6 +386,7 @@ pub(super) fn box_started(core: &Arc<Control>, mut audio: watch::Receiver<()>) {
             t.next();
         }
         t.audio = Some(audio.clone());
+        t.phrase = Some(now);
     });
     let core = core.clone();
     tauri::async_runtime::spawn(async move {
@@ -313,6 +400,16 @@ pub(super) fn box_started(core: &Arc<Control>, mut audio: watch::Receiver<()>) {
                 t.last_box_end = Some(Instant::now());
             }
         });
+    });
+}
+
+pub(super) fn box_phrase(core: &Control, audio: &watch::Receiver<()>) {
+    core.conversation.update(|t| {
+        if !audio.has_changed().unwrap_or(true)
+            && t.audio.as_ref().is_some_and(|current| current.same_channel(audio))
+        {
+            t.phrase = Some(Instant::now());
+        }
     });
 }
 
@@ -381,7 +478,7 @@ pub(in crate::app) fn lesson_greeting(app: &AppHandle, ticket: u64) {
         || state.paused || state.brief || !teacher_keys::stop_ready() { return; }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        perform(&app, &core, &link, &events, state, Action::Wave).await;
+        perform(&app, &core, &link, &events, state, Action::Wave, false).await;
     });
 }
 
@@ -389,17 +486,140 @@ fn interval(level: u8, jitter: u8) -> Duration {
     Duration::from_millis(15_000 - 100 * u64::from(level) + u64::from(jitter) * 12)
 }
 
-fn report(app: &AppHandle, link: &BumiLink, kind: &str) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Attempt {
+    Sent,
+    Busy,
+    Recovering,
+    NoGait,
+    Blocked,
+    WriteFailed,
+    StopFailed,
+}
+
+impl Attempt {
+    fn can_wait_for_phrase(self) -> bool {
+        matches!(self, Self::Busy | Self::Recovering | Self::NoGait)
+    }
+
+    fn status(self) -> &'static str {
+        match self {
+            Self::Sent => "active",
+            Self::Busy => "busy",
+            Self::Recovering => "recovering",
+            Self::NoGait => "no-gait",
+            Self::Blocked => "blocked",
+            Self::WriteFailed => "write-failed",
+            Self::StopFailed => "failed",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Schedule {
+    turn: Option<u64>,
+    stepped: bool,
+    waved: bool,
+    previous: Option<bool>,
+    last: Option<(Plan, Instant)>,
+    settled: Option<Instant>,
+}
+
+impl Schedule {
+    fn begin(&mut self, state: Run, now: Instant) -> Instant {
+        if self.turn != Some(state.turn) {
+            self.turn = Some(state.turn);
+            self.stepped = false;
+            self.waved = false;
+        }
+        let start = now + Duration::from_millis(450 + (100 - state.level as u64) * 12);
+        self.last.map_or(start, |(_, at)| (at + Duration::from_secs(4)).max(start))
+    }
+
+    fn turn_left(&self, random: u8) -> bool {
+        self.previous.map_or(random & 1 == 0, |last| !last)
+    }
+
+    fn choose(&self, state: Run, random: [u8; 16]) -> Plan {
+        let left = self.turn_left(random[0]);
+        if state.brief { return Plan::Turn(left); }
+        match plan(state.level, random[1] % 100, left, self.stepped) {
+            Plan::Wave if self.waved => Plan::Turn(left),
+            choice => choice,
+        }
+    }
+
+    fn next(
+        &self,
+        state: Run,
+        random: [u8; 16],
+        regular: Instant,
+        phrase: Option<Instant>,
+    ) -> (Instant, Plan) {
+        let normal = (regular, self.choose(state, random));
+        let Some(at) = phrase.filter(|_| state.active && !state.brief) else {
+            return normal;
+        };
+        let mut due = at + Duration::from_millis(120 + 4 * u64::from(100 - state.level));
+        if let Some((last, sent)) = self.last {
+            // The renderer can publish progress just before the first box frame.
+            // A very short sentence is already covered by the ongoing movement.
+            if at < sent + Duration::from_millis(850) {
+                return normal;
+            }
+            let gap = match last {
+                Plan::Turn(_) => Duration::from_millis(1700 + 22 * u64::from(100 - state.level)),
+                Plan::Step | Plan::Wave => Duration::from_secs(4),
+            };
+            due = due.max(sent + gap);
+        }
+        if let Some(settled) = self.settled {
+            due = due.max(settled);
+        }
+        // Never catch up on stale speech. Keep the normal timer as fallback for
+        // older renderers, missing progress and unusually long sentences.
+        if due >= regular || due.max(Instant::now()) > at + Duration::from_millis(1200) {
+            return normal;
+        }
+        // Extra sentence cues may only turn in place. The first regular action
+        // still uses the configured step/wave probabilities.
+        let extra = self.last.is_some_and(|(_, sent)| due < sent + Duration::from_secs(4))
+            || regular - due > Duration::from_secs(2);
+        let choice = if extra {
+            Plan::Turn(self.turn_left(random[0]))
+        } else {
+            normal.1
+        };
+        (due, choice)
+    }
+
+    // Only a sent action consumes the step or wave for this turn. A waveform
+    // or caption update need not change Run while an answer is still playing.
+    fn sent(&mut self, choice: Plan, at: Instant) {
+        self.last = Some((choice, at));
+        match choice {
+            Plan::Step => self.stepped = true,
+            Plan::Turn(left) => self.previous = Some(left),
+            Plan::Wave => self.waved = true,
+        }
+    }
+}
+
+fn report(app: &AppHandle, link: &BumiLink, kind: &'static str) {
+    trace(kind);
     if link.is_live() {
-        let _ = app.emit_to(
+        if app.emit_to(
             LABEL,
             "bumi:conversation-motion",
             serde_json::json!({"connectionId":link.id,"kind":kind}),
-        );
+        ).is_err() {
+            trace("emit-failed");
+        }
     }
 }
 
 pub(super) fn connected(app: &AppHandle, link: BumiLink) {
+    trace("link-connected");
     let core = app.state::<Arc<Control>>().inner().clone();
     core.conversation.level(app);
     // A reconnect never inherits an unfinished answer or a queued return step.
@@ -408,6 +628,7 @@ pub(super) fn connected(app: &AppHandle, link: BumiLink) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         run(&app, core, link, events).await;
+        trace("worker-stopped");
     });
 }
 
@@ -419,10 +640,9 @@ async fn run(
 ) {
     let mut disconnect = link.disconnected.clone();
     let mut closed = link.window.clone();
-    let mut turn = None;
-    let mut stepped = false;
-    let mut previous = None;
-    let mut earliest = Instant::now();
+    let mut schedule = Schedule::default();
+    let mut phrases = core.conversation.phrases.subscribe();
+    trace("worker-started");
     while link.is_live() {
         tokio::select! {
             biased;
@@ -435,54 +655,80 @@ async fn run(
             report(app, &link, if state.manual { "manual" } else { "idle" });
             continue;
         }
-        if turn != Some(state.turn) {
-            turn = Some(state.turn);
-            stepped = false;
-        }
         report(app, &link, "active");
         let start = Instant::now();
-        let mut due =
-            earliest.max(start + Duration::from_millis(450 + (100 - state.level as u64) * 12));
+        let deadline = start + Duration::from_secs(120);
+        let mut regular = schedule.begin(state, start);
+        let mut random = *uuid::Uuid::new_v4().as_bytes();
+        let mut retry = None;
+        let mut waits = 0;
         // No indefinite motion on a lost renderer or a stale "listening" state.
         while !events.has_changed().unwrap_or(true) && link.is_live() {
+            let (due, choice) = retry.unwrap_or_else(|| {
+                schedule.next(state, random, regular, *phrases.borrow_and_update())
+            });
             let mut changed = events.clone();
             tokio::select! {
                 biased;
                 _ = disconnect.changed() => return,
                 _ = closed.changed() => return,
                 _ = changed.changed() => break,
+                _ = phrases.changed(), if retry.is_none() => continue,
                 _ = tokio::time::sleep_until(due) => {}
             }
-            if start.elapsed() > Duration::from_secs(120) {
+            if Instant::now() >= deadline {
                 break;
-            }
-            let random = *uuid::Uuid::new_v4().as_bytes();
-            let left = previous.map_or(random[0] & 1 == 0, |last: bool| !last);
-            // Keep initial listening cues in place, before a request is understood.
-            let choice = if state.brief {
-                Plan::Turn(left)
-            } else {
-                plan(state.level, random[1] % 100, left, stepped)
-            };
-            match choice {
-                Plan::Step => stepped = true,
-                Plan::Turn(side) => previous = Some(side),
-                Plan::Wave => {}
             }
             let (first, back) = choice.actions();
-            earliest = Instant::now() + Duration::from_secs(4);
-            if !perform(app, &core, &link, &events, state, first).await {
-                break;
-            }
-            if let Some(back) = back {
-                if !return_due(&events, state).await || !perform(app, &core, &link, &events, state, back).await {
+            let at = Instant::now();
+            let result = perform(app, &core, &link, &events, state, first, false).await;
+            if result != Attempt::Sent {
+                report(app, &link, result.status());
+                // Only wait for transient preflight conditions. A movement
+                // that could have reached the robot is never replayed.
+                if matches!(result, Attempt::Busy | Attempt::Recovering) && waits < 6 {
+                    waits += 1;
+                    retry = Some((Instant::now() + Duration::from_millis(350), choice));
+                    continue;
+                }
+                if state.brief || !result.can_wait_for_phrase() {
                     break;
                 }
+                // Gait may become ready between sentences without a Run change.
+                // Discard this cue and check all preconditions on the next one.
+                phrases.borrow_and_update();
+                tokio::select! {
+                    biased;
+                    _ = disconnect.changed() => return,
+                    _ = closed.changed() => return,
+                    _ = changed.changed() => break,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = phrases.changed() => {}
+                }
+                waits = 0;
+                retry = None;
+                regular = Instant::now() + interval(state.level, random[2]);
+                random = *uuid::Uuid::new_v4().as_bytes();
+                continue;
+            }
+            schedule.sent(choice, at);
+            retry = None;
+            waits = 0;
+            if let Some(back) = back {
+                report(app, &link, if choice == Plan::Step { "step" } else { "turn" });
+                if !return_due(&events, state).await { break; }
+                let result = perform(app, &core, &link, &events, state, back, true).await;
+                if result != Attempt::Sent {
+                    report(app, &link, result.status());
+                    break;
+                }
+                schedule.settled = Some(Instant::now() + Duration::from_millis(400));
             }
             if state.brief {
                 break;
             }
-            due = Instant::now() + interval(state.level, random[2]);
+            regular = Instant::now() + interval(state.level, random[2]);
+            random = *uuid::Uuid::new_v4().as_bytes();
         }
     }
 }
@@ -516,28 +762,34 @@ async fn perform(
     events: &watch::Receiver<Run>,
     start: Run,
     action: Action,
-) -> bool {
+    returning: bool,
+) -> Attempt {
     let paired = !matches!(action, Action::Wave);
     let mut bluetooth = if paired {
         // A short battery/status read between the two halves must not
         // silently discard the return. Revalidate ownership after waiting.
         let Ok(lock) = tokio::time::timeout(Duration::from_millis(300), core.bluetooth.lock()).await
-            else { return false };
+            else { return Attempt::Busy };
         lock
     } else {
-        let Ok(lock) = core.bluetooth.try_lock() else { return false };
+        let Ok(lock) = core.bluetooth.try_lock() else { return Attempt::Busy };
         lock
     };
     let s = bluetooth.snapshot();
     if !bluetooth.owned_by(&link.window)
         || s.connection_id.as_deref() != Some(&link.id)
-        || s.gait_confirmed != Some(true)
-        || s.locomotion_mode.is_none()
         || s.moving
         || s.teach_recording
+        || (!returning && events.has_changed().unwrap_or(true))
         || !allowed(app, core, link, events, start, paired)
     {
-        return false;
+        return Attempt::Blocked;
+    }
+    if bluetooth.pending_gesture().is_some() {
+        return Attempt::Recovering;
+    }
+    if s.gait_confirmed != Some(true) || s.locomotion_mode.is_none() {
+        return Attempt::NoGait;
     }
     let verify = || {
         allowed(app, core, link, events, start, paired)
@@ -568,7 +820,7 @@ async fn perform(
                 super::teacher::refresh_after_gesture(app, link, revision, bluetooth.mark_gesture(), 450);
             }
         }
-        return false;
+        return if result.is_ok() { Attempt::Sent } else { Attempt::WriteFailed };
     }
     let mut cancel = events.clone();
     let guard = async {
@@ -581,10 +833,12 @@ async fn perform(
     };
     let result =
         classroom::conversation_pulse(&mut bluetooth, app, link, action, verify, guard).await;
-    if result.is_err() && bluetooth.snapshot().moving {
-        report(app, link, "failed");
+    match result {
+        Err(_) if bluetooth.snapshot().moving => Attempt::StopFailed,
+        Err(_) => Attempt::WriteFailed,
+        Ok(_) if verify().is_err() => Attempt::Blocked,
+        Ok(_) => Attempt::Sent,
     }
-    result.is_ok() && verify().is_ok()
 }
 
 #[cfg(test)]

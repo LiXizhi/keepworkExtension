@@ -12,6 +12,9 @@ use tokio::sync::watch;
 pub(super) struct Readings {
     battery: Option<u8>,
     status: Option<i8>,
+    // A brief action or protection report can arrive between status queries.
+    // A later walking report must not turn that into a second action write.
+    last_non_ready: Option<(Instant, i8)>,
 }
 
 impl Readings {
@@ -21,6 +24,13 @@ impl Readings {
 
     pub(super) fn set_status(&mut self, value: i8) {
         self.status = Some(value);
+        if !matches!(value, 1..=3) {
+            self.last_non_ready = Some((Instant::now(), value));
+        }
+    }
+
+    pub(super) fn non_ready_since(self, sent: Instant) -> Option<i8> {
+        self.last_non_ready.filter(|(at, _)| *at >= sent).map(|(_, code)| code)
     }
 
     #[cfg(test)]
@@ -75,7 +85,7 @@ pub(super) async fn observe(
             if let Some(reading) = reading(&notification.value) {
                 updates.send_modify(|state| match reading {
                     Reading::Battery(value) => state.battery = Some(value),
-                    Reading::Status(value) => state.status = Some(value),
+                    Reading::Status(value) => state.set_status(value),
                 });
             }
         }
@@ -113,6 +123,19 @@ mod tests {
             },
             updates,
         )
+    }
+
+    #[tokio::test]
+    async fn ble_gesture_between_queries_survives_a_gait_update_only_for_this_attempt() {
+        let (updates, readings) = watch::channel(Readings::default());
+        let before = Instant::now();
+        observe(stream::iter([8, 2].map(|code| ValueNotification {
+            uuid: NOTIFY, service_uuid: SERVICE, value: vec![0x55, 0xaa, 6, 0x51, code, 6],
+        })), updates).await;
+        let state = *readings.borrow();
+        assert_eq!(state.status(), Some(2));
+        assert_eq!(state.non_ready_since(before), Some(8));
+        assert_eq!(state.non_ready_since(Instant::now() + std::time::Duration::from_millis(1)), None);
     }
 
     #[tokio::test]

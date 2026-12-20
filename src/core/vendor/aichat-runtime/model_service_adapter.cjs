@@ -21,7 +21,8 @@ async function completeWithServices(services, options) {
             const reply = await model.complete({ messages: request.messages, tools: request.tools, signal: options.abortController?.signal,
                 onChunk: text => { options.onChunk?.(text); if (typeof text === 'string')
                     options.onMessage?.(text); }, model: options.model });
-            options.onMessage?.(reply.content || '', { choices: [{ message: { content: reply.content || '' } }] });
+            options.onMessage?.(reply.content || '', { choices: [{ message: { content: reply.content || '' } }],
+                ...(Array.isArray(reply.toolCalls) ? { tool_calls: reply.toolCalls } : {}) });
             for (const call of reply.toolCalls || [])
                 options.onToolCallChunk?.(call);
             const metadata = (0, completion_cjs_1.completionMetadata)(reply);

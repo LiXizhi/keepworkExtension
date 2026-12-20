@@ -65,10 +65,24 @@ export class CircleChannels {
             if(!group?.isOwner)throw Error('只有群主或管理员可以更新群；无法核实当前账号权限时禁止写入');
         }
     }
+    // A corp-local userId and a same-name contact are not evidence of identity.
+    async verifyGuests(root:string,b:CircleIdentity,guests:CircleIdentity[]){
+        const missing=new Set(guests.map(i=>i.id)),seen=new Set<string>();
+        missing.delete((await this.operator(root,b)).id);
+        let cursor='';
+        for(let page=0;missing.size&&page<20;page++){
+            const v=data(await this.call(root,b,['contact','+friend-list','--size','100',...(cursor?['--cursor',cursor]:[])]));
+            for(const friend of rows(v,['friends']))missing.delete(friend.openDingTalkId);
+            if(!v.hasMore||!Number.isSafeInteger(v.cursor)||v.cursor<0||seen.has(String(v.cursor)))break;
+            cursor=String(v.cursor);seen.add(cursor);
+        }
+        if(missing.size)throw Error('无法核对部分外部联系人，请先用发起账号添加对方为钉钉好友，或切换发起账号再试。');
+    }
     async search(root:string,b:CircleIdentity,query:string,contacts=false){
+        if(!contacts&&b.channel==='dingtalk'&&!query.trim())return (await this.joined(root,b)).map(({id,name})=>({id,name}));
         await this.verify(root,b);if(!contacts&&b.channel==='feishu')return feishuGroups(root,b.account,query,this.callLark);
         const v=await this.call(root,b,b.channel==='feishu'?['contact','+search-user','--query',query]:contacts?['contact','user','search','--query',query]:['chat','search','--query',query]);
-        return rows(v,contacts?['users','items','list']:['groups','items','list']).map((r:any)=>({id:String(contacts?(r.open_id||r.openDingtalkId||r.userId||r.user_id):(r.openConversationId||r.chat_id||r.conversationId)||''),name:String(r.name||r.title||r.nick||r.display_name||'')})).filter((r:any)=>r.id);
+        return rows(v,contacts?['users','items','list']:['groups','items','list']).map((r:any)=>({id:String(contacts?(r.open_id||r.openDingtalkId||r.openDingTalkId||r.userId||r.user_id):(r.openConversationId||r.chat_id||r.conversationId)||''),name:String(r.name||r.title||r.nick||r.display_name||'')})).filter((r:any)=>r.id);
     }
     /** Exact reserved heading only; never adopt an unrelated group announcement. */
     private async goalNotice(root:string,b:CircleIdentity):Promise<{id:string;description:string}|null>{
@@ -105,7 +119,7 @@ export class CircleChannels {
             guard();const dept=queue.shift()!;if(seen.has(dept))continue;seen.add(dept);if(seen.size>100){limited=true;break;}
             if(b.channel==='dingtalk'){
                 const value=await this.call(root,b,['contact','dept','list-members','--depts',dept]);guard();
-                for(const row of rows(value,['deptUserList','users','members','list'])){const m=row.userInfo||row;const id=m.openDingtalkId||m.userId;if(!id)throw Error('公司成员缺少平台身份');members.set(String(id),{id:String(id),name:String(m.name||m.userName||id)});if(members.size===100){limited=true;break;}}
+                for(const row of rows(value,['deptUserList','users','members','list'])){const m=row.userInfo||row;const id=m.openDingtalkId||m.openDingTalkId||m.userId;if(!id)throw Error('公司成员缺少平台身份');members.set(String(id),{id:String(id),name:String(m.name||m.userName||id)});if(members.size===100){limited=true;break;}}
                 if(members.size===100)break;
                 const children=await this.call(root,b,['contact','dept','list-children','--dept',dept]);guard();
                 for(const d of rows(children,['departments','list','items'])){const id=d.deptId??d.dept_id;if(id===undefined)throw Error('公司部门信息不完整');if(!seen.has(String(id)))queue.push(String(id));}
@@ -134,7 +148,7 @@ export class CircleChannels {
         for(let page=0;page<20;page++){
             check();const v=data(await this.call(root,b,['chat','group','members','--id',b.id,'--cursor',cursor]));
             const bucket=rows(v,['members','list','userList']);
-            for(const m of bucket){const key=m.openDingtalkId||m.userId||m.userid;if(!key)throw Error('Member identity unavailable');members.push({id:String(key),name:String(m.name||m.nick||m.memberEmpName||key)});}
+            for(const m of bucket){const key=m.openDingtalkId||m.openDingTalkId||m.userId||m.userid;if(!key)throw Error('Member identity unavailable');members.push({id:String(key),name:String(m.name||m.nick||m.memberEmpName||key)});}
             const next=String(v.nextCursor??v.next_cursor??'');if(!next||next==='0'||v.hasMore===false)return {name,description:includeDescription?(await this.goalNotice(root,b))?.description||'':undefined,members};if(seen.has(next))throw Error('Repeated member cursor');seen.add(next);cursor=next;
         }throw Error('Incomplete member list; synchronization paused');
     }
@@ -142,7 +156,8 @@ export class CircleChannels {
         await this.verify(root,b);
         const users=s.members.map(m=>m.id).join(',');
         if(b.channel==='dingtalk'&&!users)throw Error('钉钉建群需要至少一名已解析的真人成员');
-        const args=b.channel==='feishu'?['im','+chat-create','--name',s.name,'--owner',b.account.slice(b.account.indexOf(':')+1),'--type','private','--description',s.description||'',...(users?['--users',users]:[])]:['chat','group','create','--name',s.name,'--users',users,'--type',type==='EXTERNAL'?'EXTERNAL':'INTERNAL'];
+        // The atomic DingTalk group create command fails to resolve its owner in DWS 1.0.70 dry runs.
+        const args=b.channel==='feishu'?['im','+chat-create','--name',s.name,'--owner',b.account.slice(b.account.indexOf(':')+1),'--type','private','--description',s.description||'',...(users?['--users',users]:[])]:['chat','+chat-create','--name',s.name,'--users',users,'--type',type==='EXTERNAL'?'EXTERNAL':'INTERNAL'];
         check();if(dryRun){await this.call(root,b,[...args,'--dry-run']);return '';}
         const v=data(await this.call(root,b,args,true)),key=v.chat_id||v.openConversationId||v.conversationId;
         if(!key)throw Error('Creation result unknown; verify group before retrying');return String(key);

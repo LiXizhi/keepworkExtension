@@ -1,4 +1,4 @@
-use super::{Command, LocomotionMode, CLOSED, PERMISSION};
+use super::{Command, GesturePoll, LocomotionMode, CLOSED, PERMISSION};
 use std::time::Instant;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -183,8 +183,10 @@ impl super::Connection {
             3 => Some(LocomotionMode::Run),
             _ => None,
         };
-        if self.pending_gesture.is_some() && !self.teach_recording && !self.moving {
-            if observed.is_some() {
+        if let Some(stamp) = self.pending_gesture.filter(|_| !self.teach_recording && !self.moving) {
+            // A status reply immediately after a write can still reflect the
+            // previous gait. Keep movement disabled during the start window.
+            if observed.is_some() && stamp.elapsed() >= super::GESTURE_START_WINDOW {
                 self.locomotion_mode = observed;
                 self.last_walk_end = Some(Instant::now());
                 self.pending_gesture = None;
@@ -196,6 +198,16 @@ impl super::Connection {
     }
 }
 
+impl Command {
+    // Bumi HighController workmode values. Some transports only report gait.
+    // A matching mode is an indication of start, never a completion receipt.
+    pub(in crate::app::bumi) fn matches_gesture_status(&self, status: i8) -> bool {
+        matches!((self, status),
+            (Self::Wave, 8) | (Self::Handshake, 9) | (Self::Cheer, 10)
+            | (Self::Dance, 5 | 31 | 32) | (Self::PlayTeach { .. }, 23))
+    }
+}
+
 // Same settling allowance as the console handshake. Time spent choosing
 // the menu entry counts. Never hold the transport lock during the wait.
 fn settle_remaining(end: Option<Instant>, now: Instant) -> Duration {
@@ -203,10 +215,84 @@ fn settle_remaining(end: Option<Instant>, now: Instant) -> Duration {
         .saturating_sub(now.saturating_duration_since(end)))
 }
 
+impl super::Control {
+    // A previous gesture's status refresh can own the transport for 550 ms.
+    // Wait through that read, but never queue a write across new operator input.
+    pub(in crate::app::bumi) async fn menu_posture(
+        &self,
+        app: Option<&super::AppHandle>,
+        link: &super::BumiLink,
+        command: Command,
+        verify: impl Fn() -> Result<(), String>,
+    ) -> Result<Instant, String> {
+        let mut lifetime = link.window.clone();
+        let mut waited = false;
+        let mut recovery_reads = 0;
+        loop {
+            verify()?;
+            let mut radio = tokio::time::timeout(Duration::from_millis(750), self.bluetooth.lock())
+                .await.map_err(|_| "小布米正在处理其他指令，请稍后再试。")?;
+            verify()?;
+            radio.check_menu_owner(link)?;
+            let monitor = app.filter(|_| radio.monitoring());
+            let connection = radio.connection.as_mut().ok_or(super::DISCONNECTED)?;
+            // A status read can itself observe the return from the last gesture
+            // to a walking gait. Recheck settling before the single write.
+            let mut remaining = settle_remaining(connection.last_walk_end, Instant::now());
+            if remaining.is_zero() {
+                connection.check_menu_status(&mut lifetime, monitor, &verify).await?;
+                // Ready (1) alone does not release a previous gesture. Never
+                // overwrite it with a second press, which may reset the action.
+                if connection.pending_gesture.is_some_and(|stamp| stamp.elapsed() < Duration::from_secs(12)) {
+                    if recovery_reads >= 4 {
+                        return Err("上一动作尚未恢复行走步态，本次未发送。请确认站稳后再试。".into());
+                    }
+                    recovery_reads += 1;
+                    drop(radio);
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    continue;
+                }
+                remaining = settle_remaining(connection.last_walk_end, Instant::now());
+            }
+            if remaining.is_zero() {
+                radio.wait_menu_tick(&verify).await?;
+                return radio.write_menu_gesture(app, link, command, verify).await;
+            }
+            if waited {
+                return Err("机器人刚刚移动，已取消本次动作。".into());
+            }
+            drop(radio);
+            tokio::time::sleep(remaining).await;
+            waited = true;
+        }
+    }
+}
+
 impl super::Bluetooth {
-    pub(in crate::app::bumi) fn wave_settle_remaining(&self, link: &super::BumiLink) -> Result<Duration, String> {
+    // Keep a status request and the action on separate control ticks.
+    // Both the original write and its single retry yield to a new stop.
+    pub(in crate::app::bumi) async fn wait_menu_tick(&self, verify: impl Fn() -> Result<(), String>) -> Result<(), String> {
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            verify()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::app::bumi) async fn write_menu_gesture(
+        &mut self, app: Option<&super::AppHandle>, link: &super::BumiLink,
+        command: Command, verify: impl Fn() -> Result<(), String>,
+    ) -> Result<Instant, String> {
         self.check_menu_owner(link)?;
-        Ok(settle_remaining(self.connection.as_ref().and_then(|c| c.last_walk_end), Instant::now()))
+        let monitor = app.filter(|_| self.monitoring());
+        let connection = self.connection.as_mut().ok_or(super::DISCONNECTED)?;
+        ensure_ready_for_posture(connection.status)?;
+        connection.send_operator_command(command, &mut link.window.clone(), monitor, None, verify).await?;
+        // The operator already settled before this selection. In particular,
+        // a 2/3 at the retry check ended the first attempt, not a new walk.
+        // Only recovery from this new write should start the next settle.
+        connection.last_walk_end = None;
+        self.mark_gesture().ok_or_else(|| super::DISCONNECTED.to_owned())
     }
 
     pub(in crate::app::bumi) fn mark_gesture(&mut self) -> Option<std::time::Instant> {
@@ -222,31 +308,33 @@ impl super::Bluetooth {
     // No mode, motion or gesture writes. Yield the transport to a new stop
     // even when firmware does not answer its status query.
     pub(in crate::app::bumi) async fn refresh_gesture(
-        &mut self, link: &super::BumiLink, stamp: std::time::Instant, revision: u64,
-    ) -> Option<bool> {
+        &mut self, link: &super::BumiLink, stamp: Instant, revision: u64, app: Option<&super::AppHandle>,
+    ) -> GesturePoll {
         use crate::remote_voice::teacher_keys;
         let current = || link.is_live() && teacher_keys::stop_revision() == revision
             && teacher_keys::stop_ready();
-        if !current() || !self.owned_by(&link.window) { return None; }
-        let c = self.connection.as_mut()?;
+        if !current() || !self.owned_by(&link.window) { return GesturePoll::Superseded; }
+        let monitor = app.filter(|_| self.monitoring());
+        let Some(c) = self.connection.as_mut() else { return GesturePoll::Superseded };
         if c.id != link.id || c.pending_gesture != Some(stamp) || c.moving || c.teach_recording {
-            return None;
+            return GesturePoll::Superseded;
         }
         {
             let mut lifetime = link.window.clone();
-            let query = c.send(Command::Status, &mut lifetime, None, None);
+            let query = c.send(Command::Status, &mut lifetime, monitor, None);
             tokio::pin!(query);
             let deadline = tokio::time::sleep(std::time::Duration::from_millis(550));
             tokio::pin!(deadline);
             loop {
                 tokio::select! {
-                    result = &mut query => { if result.is_err() { return Some(false); } break; }
-                    _ = &mut deadline => return Some(false),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => if !current() { return None; }
+                    result = &mut query => { if result.is_err() { return GesturePoll::NoReply; } break; }
+                    _ = &mut deadline => return GesturePoll::NoReply,
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => if !current() { return GesturePoll::Superseded; }
                 }
             }
         }
-        current().then_some(c.pending_gesture.is_none())
+        if !current() { return GesturePoll::Superseded; }
+        c.status.map_or(GesturePoll::NoReply, GesturePoll::Status)
     }
 }
 

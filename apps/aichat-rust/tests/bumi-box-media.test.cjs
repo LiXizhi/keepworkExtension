@@ -25,6 +25,7 @@ class Control extends EventTarget {
   removeAttribute(name) { delete this[name]; }
   pause() { this.paused = true; this.fire("pause"); }
   play() { this.paused = false; this.fire("play"); return Promise.resolve(); }
+  click() { this.fire("click"); }
   fire(type) { this.dispatchEvent(new Event(type)); }
 }
 
@@ -85,8 +86,15 @@ function load(options = {}) {
     },
     navigator: { mediaDevices: { getUserMedia: async () => ({}) } },
     AudioContext: class {},
+    OfflineAudioContext: class {
+      constructor(channels, _length, rate) {
+        assert.equal(channels, 1);
+        assert.equal(rate, 16_000);
+      }
+      async decodeAudioData(bytes) { return options.decodeAudioData(bytes); }
+    },
     URL: { createObjectURL: () => "blob:recording", revokeObjectURL: url => revoked.push(url) },
-    Blob, Uint8Array, TextDecoder, atob, console,
+    Blob, Uint8Array, TextDecoder, atob, btoa, console,
     crypto: { randomUUID: () => `stream-${++identifier}` },
     EncodedVideoChunk,
     ...(options.webcodecs === false ? {} : { VideoDecoder: Decoder, VideoFrame: class {} }),
@@ -208,6 +216,43 @@ test("test tone sends 32000 PCM samples and stop interrupts box playback", async
   assert.equal(ui.field("stop").disabled, false);
   await ui.click("stop");
   assert.equal(ui.calls.at(-1).request.operation, "stop");
+  ui.media.destroy();
+});
+
+test("dance music is decoded locally and saved without starting playback", async () => {
+  const decoded = new Float32Array(16_000);
+  decoded.set([0.5, -0.5]);
+  const ui = load({ decodeAudioData: () => ({
+    numberOfChannels: 1, length: decoded.length, getChannelData: () => decoded,
+  }) });
+  const picker = ui.field("dance-file");
+  let picks = 0;
+  picker.addEventListener("click", () => { picks++; });
+  await ui.click("dance-select");
+  assert.equal(picks, 1);
+  const name = "G-DRAGON - POWER.mp3";
+  picker.files = [{ name, size: 4, type: "audio/mpeg", arrayBuffer: async () => new ArrayBuffer(4) }];
+  picker.fire("change");
+  await settle();
+
+  const requests = ui.calls.map(call => call.request).filter(request => request.operation !== "start");
+  assert.equal(requests.length, 1);
+  const saved = requests[0];
+  assert.equal(saved.operation, "danceMusicSave");
+  assert.equal(saved.name, name);
+  const pcm = Buffer.from(saved.data, "base64");
+  assert.equal(pcm.length, decoded.length * 2);
+  assert.equal(pcm.readInt16LE(0), 16_384);
+  assert.equal(pcm.readInt16LE(2), -16_384);
+
+  await ui.emit({ type: "danceMusic", name });
+  assert.match(ui.field("dance-status").textContent, /G-DRAGON - POWER\.mp3/);
+  assert.equal(ui.field("dance-clear").disabled, false);
+  await ui.click("dance-clear");
+  assert.deepEqual(plain(ui.calls.at(-1).request), { operation: "danceMusicClear" });
+  await ui.emit({ type: "danceMusic", name: null });
+  assert.doesNotMatch(ui.field("dance-status").textContent, /POWER/);
+  assert.equal(ui.field("dance-clear").disabled, true);
   ui.media.destroy();
 });
 

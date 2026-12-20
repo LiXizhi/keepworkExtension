@@ -88,11 +88,15 @@ pub(crate) struct MainWindowVoiceState {
 pub(crate) struct RecordingWindow {
     expected: MainWindowVoiceState,
     changes: watch::Receiver<MainWindowVoiceState>,
+    on_audio: Option<Arc<MainListening>>,
 }
+// The sender lives only while audio is flowing to the focused composer.
+type MainListening = dyn Fn() -> tokio::sync::oneshot::Sender<()> + Send + Sync;
+
 impl RecordingWindow {
     pub(crate) fn from_receiver(changes: watch::Receiver<MainWindowVoiceState>) -> Self {
         let expected = *changes.borrow();
-        Self { expected, changes }
+        Self { expected, changes, on_audio: None }
     }
     pub(crate) fn visible(&self) -> bool {
         self.expected.visible
@@ -430,6 +434,7 @@ pub struct RemoteVoice {
     box_microphone: std::sync::OnceLock<Box<dyn Fn() -> Option<box_mic::BoxMicrophone> + Send + Sync>>,
     bumi_step_error: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
     composer_focus: std::sync::OnceLock<Box<ComposerFocusCallback>>,
+    main_listening: std::sync::OnceLock<Arc<MainListening>>,
     composer_delivery: std::sync::OnceLock<Box<ComposerDeliveryCallback>>,
     #[cfg(windows)]
     ok_pressed: std::sync::OnceLock<Box<dyn Fn(u64, Instant, bool, bool) + Send + Sync>>,
@@ -504,6 +509,7 @@ impl RemoteVoice {
             box_microphone: std::sync::OnceLock::new(),
             bumi_step_error: std::sync::OnceLock::new(),
             composer_focus: std::sync::OnceLock::new(),
+            main_listening: std::sync::OnceLock::new(),
             composer_delivery: std::sync::OnceLock::new(),
             dialogue: Arc::new(dialogue::Dialogue::default()),
             #[cfg(windows)]
@@ -663,6 +669,10 @@ impl RemoteVoice {
         callback: impl Fn(u64, bool) -> RecordingFocus + Send + Sync + 'static,
     ) {
         let _ = self.composer_focus.set(Box::new(callback));
+    }
+
+    pub(crate) fn set_main_listening(&self, callback: impl Fn() -> tokio::sync::oneshot::Sender<()> + Send + Sync + 'static) {
+        let _ = self.main_listening.set(Arc::new(callback));
     }
 
     /// Called on the window thread. The initial value is hidden until the native

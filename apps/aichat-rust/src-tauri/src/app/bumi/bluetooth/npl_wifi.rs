@@ -388,6 +388,7 @@ async fn dispatch(app: &AppHandle, link: &BumiLink, op: Operation) -> Result<Val
     } else {
         None
     };
+    let sound = command.action_sound();
     let result = radio
         .request(
             app,
@@ -408,7 +409,8 @@ async fn dispatch(app: &AppHandle, link: &BumiLink, op: Operation) -> Result<Val
                 }
             },
         )
-        .await
+        .await;
+    let result = super::super::box_link::audio::finish_action(app, &control, sound, result)
         .map_err(|_| "failed")?;
     let frame = match command {
         Command::Battery => format!("55aa0626{:02x}06", result.battery.ok_or("failed")?),

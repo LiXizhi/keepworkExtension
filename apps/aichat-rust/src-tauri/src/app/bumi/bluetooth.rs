@@ -79,6 +79,14 @@ pub(super) enum RemoteWrite {
     Blocked(&'static str),
 }
 
+pub(super) enum GesturePoll {
+    Superseded,
+    NoReply,
+    Status(i8),
+}
+
+pub(super) const GESTURE_START_WINDOW: Duration = Duration::from_millis(900);
+
 enum LinkTransport {
     Ble {
         peripheral: Peripheral,
@@ -522,11 +530,7 @@ impl Bluetooth {
                 remote_capture_id,
                 ..
             } => {
-                let monitor = self
-                    .listener
-                    .as_ref()
-                    .filter(|listener| listener.active.load(Ordering::Relaxed))
-                    .map(|_| app);
+                let monitor = self.monitoring().then_some(app);
                 let connection = self.connection.as_mut().ok_or(DISCONNECTED)?;
                 // Battery refreshes are opportunistic. A late sample must never
                 // cause Connection::send to stop an ongoing drive.
@@ -576,6 +580,7 @@ impl Bluetooth {
         let locomotion_mode = self.connection.as_ref().and_then(|c| c.locomotion_mode);
         Snapshot {
             available: true,
+            box_action_audio_requested: None,
             conversation_motion: None,
             guided_motion_version: Some(1),
             remote_motion_version: Some(2),
@@ -1011,6 +1016,7 @@ impl Bluetooth {
         if !self.owned_by(lifetime) || !link.is_live() {
             return Ok(RemoteWrite::Blocked("机器人连接已变化"));
         }
+        let monitor = self.monitoring().then_some(app);
         let Some(connection) = self
             .connection
             .as_mut()
@@ -1029,12 +1035,6 @@ impl Bluetooth {
         {
             return Ok(RemoteWrite::Blocked("当前运动控制权已变化"));
         }
-        let monitor = (self
-            .listener
-            .as_ref()
-            .is_some_and(|listener| listener.active.load(Ordering::Relaxed))
-            || self.wifi_monitor.load(Ordering::Relaxed))
-        .then_some(app);
         connection
             .send(
                 remote_motion_command(motion, axis),
@@ -1065,30 +1065,16 @@ impl Bluetooth {
         (status, ready, recovering)
     }
 
-    pub(super) fn check_menu_owner(&self, link: &BumiLink) -> Result<(), String> {
+    fn monitoring(&self) -> bool {
+        self.listener.as_ref().is_some_and(|l| l.active.load(Ordering::Relaxed))
+            || self.wifi_monitor.load(Ordering::Relaxed)
+    }
+
+    fn check_menu_owner(&self, link: &BumiLink) -> Result<(), String> {
         if !self.owned_by(&link.window) { return Err(CLOSED.into()); }
         let connection = self.connection.as_ref().filter(|c| c.id == link.id).ok_or(DISCONNECTED)?;
         if connection.moving || connection.teach_recording {
             return Err("请先停止移动或结束示教录制。".into());
-        }
-        Ok(())
-    }
-
-    pub(super) async fn menu_posture(
-        &mut self,
-        app: &AppHandle,
-        link: &BumiLink,
-        command: Option<Command>,
-        verify: impl Fn() -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.check_menu_owner(link)?;
-        let connection = self.connection.as_mut().ok_or(DISCONNECTED)?;
-        let mut lifetime = link.window.clone();
-        let monitor = (self.listener.as_ref().is_some_and(|l| l.active.load(Ordering::Relaxed))
-            || self.wifi_monitor.load(Ordering::Relaxed)).then_some(app);
-        connection.check_menu_status(&mut lifetime, monitor, &verify).await?;
-        if let Some(command) = command {
-            connection.send_operator_command(command, &mut lifetime, monitor, None, verify).await?;
         }
         Ok(())
     }
@@ -1110,13 +1096,7 @@ impl Bluetooth {
         matches_connection: impl FnOnce(&Connection) -> bool,
     ) -> Result<bool, String> {
         if self.owned_by(lifetime) {
-            let monitor = (self
-                .listener
-                .as_ref()
-                .is_some_and(|listener| listener.active.load(Ordering::Relaxed))
-                || self.wifi_monitor.load(Ordering::Relaxed))
-            .then_some(app)
-            .flatten();
+            let monitor = app.filter(|_| self.monitoring());
             if let Some(connection) = self.connection.as_mut().filter(|c| matches_connection(c)) {
                 if connection.link_lost.load(Ordering::Acquire) {
                     return Err("机器人蓝牙已断开，停止状态未知。".into());
@@ -1888,7 +1868,10 @@ impl Connection {
                 }
                 Ok(())
             }
-        }
+        }?;
+        #[cfg(debug_assertions)]
+        super::conversation_motion::trace::written(self.transport_kind(), command);
+        Ok(())
     }
 
     async fn write_ble_frame(

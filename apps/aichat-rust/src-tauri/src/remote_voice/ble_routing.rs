@@ -98,7 +98,7 @@ impl Recognition {
             VoiceTarget::Bumi(_) | VoiceTarget::Blocked => Ok(None),
             VoiceTarget::Desktop => prepared.unwrap_or_else(editor_target),
         };
-        let window = if matches!(destination, VoiceTarget::ChatAndBumi(Some(_))) {
+        let mut window = if matches!(destination, VoiceTarget::ChatAndBumi(Some(_))) {
             None
         } else {
             target
@@ -106,6 +106,13 @@ impl Recognition {
                 .ok()
                 .and_then(|o| service.recording_window(o.as_ref()))
         };
+        // Pet recordings have their own phase events. Dictation and explicit
+        // robot commands must never acquire a conversational listening cue.
+        if matches!(destination, VoiceTarget::Desktop) && service.auto_send_after_hold() {
+            if let Some(main) = window.as_mut().filter(|w| w.expected.foreground) {
+                main.on_audio = service.main_listening.get().cloned();
+            }
+        }
         let mut job = Self::with_window(target, window, move |pcm, preview| {
             Box::pin(async move { speech.transcribe(pcm, cancel, preview).await })
         });

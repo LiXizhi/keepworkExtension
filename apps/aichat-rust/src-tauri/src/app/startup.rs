@@ -456,9 +456,16 @@ pub fn run() {
             #[cfg(any(target_os = "macos", windows))]
             {
                 super::bumi::chat::start_private_listener(&app_handle);
+                #[cfg(debug_assertions)]
+                super::bumi::conversation_motion::start_trace(&app_handle);
                 #[cfg(windows)]
                 super::bumi::start_npl_listener(app_handle.clone());
                 let bumi_app = app_handle.clone();
+                let listening_app = app_handle.clone();
+                core_for_setup.remote_voice.set_main_listening(move || {
+                    let control = listening_app.state::<Arc<super::bumi::Control>>();
+                    super::bumi::conversation_motion::main_listening(control.inner().clone())
+                });
                 let box_app = app_handle.clone();
                 core_for_setup.remote_voice.set_box_microphone(move || {
                     super::membership::require(&box_app).ok()?;

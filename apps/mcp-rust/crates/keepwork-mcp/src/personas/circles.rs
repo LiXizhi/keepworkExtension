@@ -86,6 +86,26 @@ fn record<'a>(state: &'a mut Value, key: &str) -> &'a mut Value {
     }
     &mut state["groups"][key]
 }
+// Retire only a confirmed creation for this binding. Unknown outcomes must
+// still block a retry, even if a later preview uses exactly the same settings.
+fn retire_creation(state: &mut Value, circle: &Value, revision: &Value) {
+    let prefix = format!("deploy:{}:", s(&circle["id"]));
+    let receipts = state["receipts"].as_object_mut().unwrap();
+    let keys: Vec<_> = receipts
+        .iter()
+        .filter(|(key, r)| {
+            key.starts_with(&prefix)
+                && r["status"] == "done"
+                && r["value"] == circle["binding"]["id"]
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        let mut receipt = receipts.remove(&key).unwrap();
+        receipt["status"] = json!("superseded");
+        receipts.insert(format!("unbound:{revision}:{key}"), receipt);
+    }
+}
 fn safe_path(path: &Path, directory: bool) -> Result<(), PersonaError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta)
@@ -512,11 +532,7 @@ impl Circles {
     }
     fn import_members(org: &mut Value, id: &str, remote: &Value) -> Result<(), PersonaError> {
         let mut c = circle(org, id)?;
-        let matches = |m: &Value| {
-            m["identity"].is_object()
-                && m["identity"]["channel"] == c["binding"]["channel"]
-                && m["identity"]["account"] == c["binding"]["account"]
-        };
+        let matches = |m: &Value| group_contact(&c, m);
         let desired: HashSet<String> = rows(&remote["members"])
             .iter()
             .map(|m| s(&m["id"]).into())
@@ -542,6 +558,12 @@ impl Circles {
             }
         }
         for remote in rows(&remote["members"]) {
+            if circle_members(org, &c)
+                .iter()
+                .any(|m| group_contact(&c, m) && m["identity"]["id"] == remote["id"])
+            {
+                continue;
+            }
             let mut identity = c["binding"].clone();
             identity["id"] = remote["id"].clone();
             let existing = rows(&org["members"]).into_iter().find(|m| {
@@ -782,6 +804,9 @@ impl Circles {
                         continue;
                     }
                     let changed = circle(&next, s(&c["id"])).unwrap_or(Value::Null);
+                    if c["externalContacts"] != changed["externalContacts"] {
+                        return Err(PersonaError::bad("请通过部署操作修改外部联系人"));
+                    }
                     if !changed["binding"].is_object()
                         || identity_key(&changed["binding"]) != identity_key(&c["binding"])
                     {
@@ -1003,7 +1028,15 @@ impl Circles {
             let mut next = org.clone();
             replace_circle(&mut next, c.clone());
             self.check_names(app, scope, &next)?;
-            Self::check_humans(&org, &c, &b)?;
+            if create {
+                let guests = external_contacts(&org, &c)?;
+                if !guests.is_empty() {
+                    Box::pin(channel.verify_guests(&scope.root, &b, &guests)).await?;
+                    Self::binding(app, scope, &b)?;
+                    c["externalContacts"] = Value::Array(guests);
+                }
+            }
+            Self::check_humans(&org, &c)?;
             let guard = || {
                 Self::binding(app, scope, &b)?;
                 revision(&scope.read()?, &org["revision"])
@@ -1018,7 +1051,7 @@ impl Circles {
                 desired["name"] = json!(format!("X-{}", s(&desired["name"])));
             }
             validate_group_description(&b, &desired)?;
-            let type_ = if input["type"] == "EXTERNAL" {
+            let type_ = if c["externalContacts"].is_array() || input["type"] == "EXTERNAL" {
                 "EXTERNAL"
             } else {
                 "INTERNAL"
@@ -1027,7 +1060,10 @@ impl Circles {
                 Box::pin(channel.create(&scope.root, &b, &desired, type_, true, &guard)).await?;
             }
             guard()?;
-            let payload = json!({"kind":"deploy","circleId":id,"binding":b,"create":create,"type":type_,"desired":desired});
+            let mut payload = json!({"kind":"deploy","circleId":id,"binding":b,"create":create,"type":type_,"desired":desired});
+            if c["externalContacts"].is_array() {
+                payload["externalContacts"] = c["externalContacts"].clone();
+            }
             let mut response = payload.clone();
             response["ticket"] = json!(self.ticket(scope, &org, payload));
             response["target"] = target;
@@ -1078,6 +1114,9 @@ impl Circles {
                 return Err(PersonaError::bad("此群已绑定其他组织的圈子"));
             }
             c["binding"] = p["binding"].clone();
+            if p["externalContacts"].is_array() {
+                c["externalContacts"] = p["externalContacts"].clone();
+            }
             c["platform"] = p["binding"]["channel"].clone();
             if p["create"] == true {
                 c["name"] = p["desired"]["name"].clone();
@@ -1167,9 +1206,11 @@ impl Circles {
             }
             if c["binding"].is_object() {
                 record(&mut state, &identity_key(&c["binding"]))["ignored"] = json!(true);
+                retire_creation(&mut state, &c, &org["revision"]);
                 self.save(scope, &state)?;
             }
             c.as_object_mut().unwrap().remove("binding");
+            c.as_object_mut().unwrap().remove("externalContacts");
             replace_circle(&mut org, c);
             org = scope.write(&org, &org["revision"])?;
             return Box::pin(self.snapshot(app, scope, &org, &state, channel)).await;
@@ -1225,7 +1266,7 @@ impl Circles {
                 Box::pin(channel.require_owner(&scope.root, b)).await?;
                 let remote = Box::pin(channel.snapshot(&scope.root, b, &guard)).await?;
                 guard()?;
-                Self::check_humans(&org, &c, b)?;
+                Self::check_humans(&org, &c)?;
                 let mut desired = Box::pin(self.projected(app, scope, &org, &c, channel)).await?;
                 if remote.get("description").is_none() {
                     desired.as_object_mut().unwrap().remove("description");
@@ -1437,15 +1478,11 @@ impl Circles {
             _ => Err(PersonaError::bad("Unknown circles action")),
         }
     }
-    fn check_humans(org: &Value, c: &Value, b: &Value) -> Result<(), PersonaError> {
+    fn check_humans(org: &Value, c: &Value) -> Result<(), PersonaError> {
         if circle_members(org, c)
             .iter()
             .filter(|m| m["kind"] == "human")
-            .any(|m| {
-                !m["identity"].is_object()
-                    || m["identity"]["channel"] != b["channel"]
-                    || m["identity"]["account"] != b["account"]
-            })
+            .any(|m| !group_contact(c, m))
         {
             return Err(PersonaError::bad("请为所有真人选择目标渠道的联系人"));
         }
@@ -1654,5 +1691,59 @@ impl Circles {
         r["lastSynced"] = json!(now_ms());
         r["error"] = json!("");
         self.save(scope, state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_dingtalk_guests_are_scoped_to_the_confirmed_circle() {
+        let mut org = json!({"version":1,"revision":0,"name":"Team","members":[
+            {"id":"a","name":"Alex","kind":"human","identity":{"channel":"dingtalk","account":"corp:user","id":"first"}},
+            {"id":"b","name":"Lee","kind":"human","identity":{"channel":"dingtalk","account":"other:user","id":"second"}}
+        ],"circles":[{"id":"c","name":"Test","goal":"","members":["a"],"roles":[
+            {"id":"r","name":"Owner","responsibility":"","skills":[],"holders":["b"],"primaryHolder":"b"}],
+            "binding":{"channel":"dingtalk","account":"corp:user","id":"group"}}]});
+        let mut c = circle(&org, "c").unwrap();
+        assert!(Circles::check_humans(&org, &c).is_err());
+        let guests = external_contacts(&org, &c).unwrap();
+        assert_eq!(guests, vec![org["members"][1]["identity"].clone()]);
+        c["externalContacts"] = Value::Array(guests);
+        replace_circle(&mut org, c);
+        org = organization(&org).unwrap();
+        let c = circle(&org, "c").unwrap();
+        Circles::check_humans(&org, &c).unwrap();
+        let snapshot = circle_snapshot(&org, &c);
+        assert_eq!(snapshot["members"][1]["id"], "second");
+        Circles::import_members(&mut org, "c", &snapshot).unwrap();
+        assert_eq!(org["circles"][0]["members"], json!(["a"]));
+        assert_eq!(org["circles"][0]["roles"][0]["primaryHolder"], "b");
+        assert_eq!(rows(&org["members"]).len(), 2);
+        org["members"][1]["identity"]["account"] = json!("corp:other");
+        assert!(external_contacts(&org, &c).unwrap().is_empty());
+        assert!(Circles::check_humans(&org, &c).is_err());
+    }
+
+    #[test]
+    fn circle_unbind_retires_only_matching_successful_create() {
+        let mut state = json!({"receipts":{
+            "deploy:c:one":{"status":"done","value":"old"},
+            "deploy:c:two":{"status":"unknown","value":"old"},
+            "deploy:c:three":{"status":"done","value":"other"},
+            "deploy:d:one":{"status":"done","value":"old"}
+        }});
+        retire_creation(
+            &mut state,
+            &json!({"id":"c","binding":{"id":"old"}}),
+            &json!(7),
+        );
+        let receipts = &state["receipts"];
+        assert!(receipts.get("deploy:c:one").is_none());
+        assert_eq!(receipts["unbound:7:deploy:c:one"]["status"], "superseded");
+        assert_eq!(receipts["deploy:c:two"]["status"], "unknown");
+        assert_eq!(receipts["deploy:c:three"]["status"], "done");
+        assert_eq!(receipts["deploy:d:one"]["status"], "done");
     }
 }

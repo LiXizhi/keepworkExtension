@@ -1,6 +1,11 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),ts=require('typescript');
 require.extensions['.ts']=(mod,file)=>mod._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText,file);
 const {captureDesktop}=require('../src/core/desktopCapture.ts');
+test('Windows capture errors do not report a macOS permission denial',async t=>{
+ const childProcess=require('node:child_process');
+ t.mock.method(childProcess,'execFile',(_file,_args,_options,done)=>done(Error('native failure'),''));
+ await assert.rejects(captureDesktop(undefined,'win32'),{message:'Windows primary screen capture failed.'});
+});
 test('macOS capture needs no Accessibility or control commands and cleans temporary image',async()=>{
  let file;const commands=[];
  const command=async(program,args)=>{commands.push([program,args]);if(program.endsWith('osascript'))return JSON.stringify({width:1440,height:900});if(program.endsWith('screencapture')){file=args.at(-1);fs.writeFileSync(file,Buffer.from([255,216,255,217]));}return '';};

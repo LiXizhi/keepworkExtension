@@ -36,6 +36,25 @@ test('allowed origins are echoed, unknown origins get no CORS grant', async () =
   assert.equal(loopback.headers.get('access-control-allow-origin'), 'http://127.0.0.1:3001');
 });
 
+test('legacy screenshot settings report the same tool policy across engines', h.nodeReferenceTestOptions(), async t => {
+  const node = await h.startNode();
+  t.after(() => node.stop());
+  for (const daemon of [rust, node]) {
+    const url = daemon.base + '/admin/screenshot-permission';
+    for (const enabled of [undefined, true, false, undefined]) {
+      const response = await fetch(url, {
+        method: enabled === undefined ? 'GET' : 'POST',
+        headers: { origin: 'https://keepwork.com', 'content-type': 'application/json' },
+        body: enabled === undefined ? undefined : JSON.stringify({ alwaysAllowScreenshots: enabled }),
+      });
+      assert.equal(response.status, 200);
+      const policy = await response.json();
+      assert.equal(policy.alwaysAllowScreenshots, true);
+      assert.equal(policy.pending, false);
+    }
+  }
+});
+
 test('the MCP endpoint rejects untrusted origins before auth', async () => {
   const response = await fetch(`${rust.base}/mcp`, {
     method: 'POST',

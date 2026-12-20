@@ -886,17 +886,16 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     },
     togglePlayback: controlNarration,
     onError: message => { $("error").textContent = localError = message; },
-    async submit(prompt, ticket) {
+    async submit(prompt, shortcut) {
       const { context } = state;
       const revision = draftRevision;
       const current = () => context === state.context && revision === draftRevision &&
         !activeRemotePress && !callPhase() && !edits && !unsynced && !choosing &&
         !state.richDraft && !state.dictating && !state.permission && !state.exitPrompt && !state.busy &&
-        (ticket !== undefined ? !!state.teacherKeys?.quickMenu : !!state.classroomTeaching);
+        (shortcut ? !!state.teacherKeys?.quickMenu : !!state.classroomTeaching);
       if (!await action("input", { text: prompt, expectedDraft: "" }, () => current() && !state.draft && !draftEl.value)) return false;
-      if (!current() || state.draft !== prompt || (ticket === undefined && panel.hidden)) return false;
-      const accepted = await action("send", { expectedDraft: prompt,
-        ...(ticket !== undefined && { lessonTicket: ticket }) });
+      if (!current() || state.draft !== prompt || (!shortcut && panel.hidden)) return false;
+      const accepted = await action("send", { expectedDraft: prompt, ...shortcut });
       // Ending a lesson is local. It has no assistant turn to wait for.
       if (accepted && prompt === "下课" && context === state.context) dismissPresentation();
       return accepted;

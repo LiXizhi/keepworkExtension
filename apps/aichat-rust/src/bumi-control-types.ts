@@ -34,6 +34,8 @@ export interface WifiRobotDevice {
 export type Gesture = "dance" | "wave" | "handshake" | "cheer";
 export type PostureAction = LocomotionMode | Gesture | "standUp" | "standToFall";
 export interface Snapshot {
+  boxActionAudioStarted?: boolean;
+  boxActionAudioRequested?: boolean;
   conversationMotion?: number;
   available: boolean;
   devices: Device[];
