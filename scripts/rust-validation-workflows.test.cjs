@@ -15,16 +15,23 @@ const jobBody = (source, job) => {
   const next = remainder.slice(1).search(/^  [a-z][a-z0-9-]*:$/m);
   return next < 0 ? remainder : remainder.slice(0, next + 1);
 };
+const jobGate = (source, job) => {
+  const gate = /^    if: ([^\n]+)\n((?: {6}[^\n]*\n)*)/m.exec(jobBody(source, job));
+  return gate?.[1] === '>-' ? gate[2].trim().replace(/\s*\n\s*/g, ' ') : gate?.[1];
+};
 const jobSelected = (source, job, context) => {
-  const expression = jobBody(source, job).match(/^    if: (.+)$/m)?.[1];
+  const expression = jobGate(source, job);
   assert.ok(expression, `the ${job} job must have an explicit event/edition gate`);
   // Evaluate the workflow's actual gate for the contexts below. Restrict this
   // tiny expression subset before execution instead of depending on line order.
   const operators = expression.replace(/'[^']*'/g, '')
-    .replace(/github\.(?:event_name|ref)|inputs\.edition|startsWith/g, '');
+    .replace(/github\.(?:event_name|ref)|inputs\.(?:edition|platform)|needs\.(?:build|build-macos)\.result|startsWith|cancelled/g, '');
   assert.match(operators, /^[\s(),!&|=]*$/, 'unsupported workflow gate expression');
-  const evaluate = new Function('github', 'inputs', 'startsWith', `return Boolean(${expression});`);
-  return evaluate(context.github, context.inputs, (value, prefix) => String(value).startsWith(prefix));
+  const jsExpression = expression.replace(/needs\.build-macos\.result/g, "needs['build-macos'].result");
+  const evaluate = new Function('github', 'inputs', 'needs', 'startsWith', 'cancelled', `return Boolean(${jsExpression});`);
+  const defaultNeeds = { build: { result: 'success' }, 'build-macos': { result: 'success' } };
+  return evaluate(context.github, context.inputs, context.needs || defaultNeeds,
+    (value, prefix) => String(value).startsWith(prefix), () => Boolean(context.cancelled));
 };
 
 const pinnedPnpmVersion = manager => {
@@ -97,7 +104,7 @@ test('PRs validate both Rust products without entering installer or publication 
   }
   // Tagged builds only prepare downloadable assets; the local publisher owns CDN writes.
   const prepare = jobBody(desktop, 'prepare-release');
-  assert.match(prepare, /^    if: .*startsWith\(github\.ref, 'refs\/tags\/v'\)/m);
+  assert.match(jobGate(desktop, 'prepare-release'), /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
   assert.match(prepare, /needs: \[build, build-macos\]/);
   assert.match(prepare, /actions\/upload-artifact@v4/);
   assert.match(prepare, /name: aichat-rust-release-packages/);
@@ -124,7 +131,7 @@ test('native CI serializes Node test files while preserving suites and explicit 
 test('release and PR builds share real host Windows tests instead of inheriting macOS skips', () => {
   const validation = workflow('rust-desktop-validation.yml');
   assert.match(validation, /workflow_call:/);
-  assert.match(validation, /os: \[macos-latest, windows-latest\]/);
+  assert.match(validation, /inputs\['windows-only'\] && '\["windows-latest"\]' \|\| '\["macos-latest","windows-latest"\]'/);
   assert.match(validation, /cargo test --locked --manifest-path apps\/aichat-rust\/src-tauri\/Cargo\.toml --features dev-bins/);
   assert.match(validation, /--test-reporter=tap apps\/aichat-rust\/tests\/\*\.test\.cjs/);
   assert.match(validation, /scripts\/smoke\.cjs/);
@@ -132,6 +139,7 @@ test('release and PR builds share real host Windows tests instead of inheriting 
   assert.doesNotMatch(validation, /secrets\.|gh release|contents: write/);
   const release = workflow('aichat-rust-windows-release.yml');
   assert.match(jobBody(release, 'validate'), /uses: \.\/\.github\/workflows\/rust-desktop-validation\.yml/);
+  assert.match(jobBody(release, 'validate'), /windows-only: \$\{\{ inputs\.platform == 'windows' \}\}/);
   for (const job of ['build', 'build-macos']) assert.match(release, new RegExp('  ' + job + ':\\n    needs: validate'));
 });
 
@@ -158,6 +166,26 @@ test('default and all editions include legacy while explicit modern, legacy and 
     const context = { github: { event_name: event, ref }, inputs: { edition } };
     assert.deepEqual(jobs.filter(job => jobSelected(source, job, context)), expected, label);
   }
+});
+
+test('Windows-only releases preserve Windows and legacy packaging without a Mac build', () => {
+  const source = workflow('aichat-rust-windows-release.yml');
+  const context = {
+    github: { event_name: 'workflow_dispatch', ref: 'refs/tags/v0.2.128' },
+    inputs: { edition: 'all', platform: 'windows' },
+    needs: { build: { result: 'success' }, 'build-macos': { result: 'skipped' } },
+  };
+  for (const job of ['validate', 'build-win7-win8', 'build', 'prepare-release']) {
+    assert.ok(jobSelected(source, job, context), job);
+  }
+  assert.equal(jobSelected(source, 'build-macos', context), false);
+  assert.equal(jobSelected(source, 'prepare-release', {
+    ...context, inputs: { ...context.inputs, platform: 'all' },
+  }), false);
+  assert.equal(jobSelected(source, 'prepare-release', { ...context, cancelled: true }), false);
+  assert.equal(jobSelected(source, 'prepare-release', {
+    ...context, needs: { ...context.needs, build: { result: 'failure' } },
+  }), false);
 });
 
 test('the legacy workflow has only a reusable trigger and is selected through the single desktop entry', () => {
