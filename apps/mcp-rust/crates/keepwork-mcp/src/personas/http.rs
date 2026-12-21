@@ -149,6 +149,10 @@ async fn post_action_inner(
         "approval-revoke" => store.read(owner, id, i64::MAX),
         "respond" => Err(PersonaError::bad("没有待处理请求")),
         "schedules" => store.schedule(owner, id, input),
+        "dingtalk-brain" => messaging
+            .change_dingtalk_brain(owner, id, input)
+            .await
+            .map_err(|error| error.into_persona_error()),
         "remove" => store.remove(owner, id),
         "dingtalk-authorize" => messaging
             .authorize_dingtalk(owner, id, input)

@@ -87,8 +87,10 @@ fn npm_global_prefixes_from(
     prefixes
 }
 
+// Match the service's effective home, including isolated profiles. Looking
+// under the OS login instead can select another profile's real DingTalk CLI.
 pub(crate) fn version_prefixes() -> Vec<PathBuf> {
-    let home = crate::config::os_home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let home = crate::config::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let roots: [(PathBuf, &str); 3] = [
         (home.join(".nvm/versions/node"), ""),
         (home.join(".local/share/fnm/node-versions"), "installation"),
@@ -111,7 +113,7 @@ pub(crate) fn version_prefixes() -> Vec<PathBuf> {
 }
 
 pub(crate) fn cli_search_dirs() -> Vec<PathBuf> {
-    let home = crate::config::os_home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let home = crate::config::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let mut dirs = vec![
         home.join(".local/bin"),
         home.join(".npm-global/bin"),
@@ -209,7 +211,7 @@ pub(crate) fn shell_child_path() -> String {
 }
 
 pub(crate) fn global_module_dirs() -> Vec<PathBuf> {
-    let home = crate::config::os_home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let home = crate::config::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let mut dirs = vec![
         home.join(".npm-global/lib"),
         PathBuf::from("/usr/local/lib"),
@@ -431,6 +433,13 @@ pub(super) fn unsupported_reply_syntax(output: &str, diagnostics: &str) -> bool 
     })
 }
 
+const CROSS_ORG_DENIED: &str = "当前企业无权访问此跨组织会话（CrossOrgPermissionDenied）";
+const DINGTALK_DENIED: &str = "DWS rejected the operation (DingTalk permission denied)";
+
+pub(super) fn message_permission_denied(reason: &str) -> bool {
+    matches!(reason, CROSS_ORG_DENIED | DINGTALK_DENIED)
+}
+
 pub(crate) fn classify_cli_error(output: &str, diagnostics: &str, feishu: bool) -> DwsError {
     let error_text = format!("{output} {diagnostics}");
     if !feishu
@@ -441,7 +450,15 @@ pub(crate) fn classify_cli_error(output: &str, diagnostics: &str, feishu: bool) 
     }
     if regex_is_match(r"(?i)scope|permission|9999167[29]|forbidden", &error_text) {
         if !feishu {
-            return DwsError::rejected("DingTalk permission denied");
+            return DwsError {
+                uncertain: false,
+                message: if error_text.contains("CrossOrgPermissionDenied") {
+                    CROSS_ORG_DENIED
+                } else {
+                    DINGTALK_DENIED
+                }
+                .into(),
+            };
         }
         return DwsError {
             uncertain: false,

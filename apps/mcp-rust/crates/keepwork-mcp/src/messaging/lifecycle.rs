@@ -622,6 +622,9 @@ impl MessagingService {
         config: Value,
         prompt: &str,
     ) -> Result<(String, Vec<String>), MessageError> {
+        if inner.closed {
+            return Err(MessageError::bad("Service closed"));
+        }
         let root = valid_root(root_value)?;
         // Node checks the occupied path before the channel whitelist.
         if let Some(occupied) = inner.channel_paths.get(channel) {
@@ -648,13 +651,26 @@ impl MessagingService {
                 knowledge_directory_checked(&root, dir)?;
             }
         }
-        let id = sha256_hex(&[
+        let mut id = sha256_hex(&[
             root.as_bytes(),
             b"\0",
             if channel == "feishu" { b"feishu:" } else { b"" },
             profile.as_bytes(),
         ])[..32]
             .to_string();
+        // A relocated binding keeps its ID, including inbox, receipts, cursors
+        // and scheduled references. Its old path can later be used independently.
+        if channel == "dingtalk" {
+            if let Some(run) = inner.runs.values().find(|run| {
+                run.binding.channel == channel
+                    && run.binding.root == root
+                    && run.binding.profile == profile
+            }) {
+                id.clone_from(&run.binding.id);
+            } else if inner.runs.contains_key(&id) {
+                id = uuid::Uuid::new_v4().simple().to_string();
+            }
+        }
         // Node stops an existing run before rewriting its rules and commits
         // that stop immediately.
         let woke = match inner.runs.get_mut(&id) {
@@ -1083,6 +1099,27 @@ impl MessagingService {
         };
         self.start_generation(id, None, true, Some(request)).await?;
         self.view(id)
+    }
+
+    pub(super) async fn restart_migrated(
+        self: &Arc<Self>,
+        id: &str,
+        generation: u64,
+    ) -> Result<(), MessageError> {
+        let binding = self
+            .lock()
+            .runs
+            .get(id)
+            .map(|run| run.binding.clone())
+            .ok_or_else(|| MessageError::bad("钉钉绑定已失效"))?;
+        let actor = DingStart {
+            owner: binding.agent_owner.as_deref().unwrap_or_default(),
+            agent: binding.agent_id.as_deref().unwrap_or_default(),
+            profile: &binding.profile,
+            previous: None,
+        };
+        self.start_generation(id, Some(generation), true, Some(actor))
+            .await
     }
 
     async fn start_generation(

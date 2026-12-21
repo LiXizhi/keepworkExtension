@@ -301,6 +301,106 @@ test('DingTalk enterprises authorize separately, listen in parallel and survive 
   assert.equal(fs.existsSync(marker('unexpected-write')), false);
 });
 
+test('DingTalk brain move keeps multiple companies and inboxes; fresh switch archives without listening', async t => {
+  const home = h.isolatedHome();
+  roots.push(home);
+  const dir = name => {
+    const root = path.join(fs.realpathSync.native(home), name);
+    fs.mkdirSync(root);
+    for (const key of ['multi', 'second']) fs.writeFileSync(path.join(root, '.dws-' + key), '1');
+    return root;
+  };
+  const from = dir('original'), to = dir('moved'), fresh = dir('unrelated');
+  const env = {
+    KEEPWORK_DWS_PATH: dws, KEEPWORK_CLI_BIN: '', KEEPWORK_FIXTURE_REQUIRE_NO_CONSOLE: '1',
+    PATH: path.dirname(dws), Path: path.dirname(dws), APPDATA: path.join(home, 'appdata'),
+    npm_config_prefix: '', NPM_CONFIG_PREFIX: '',
+  };
+  let daemon = await h.startRust({ home, env });
+  t.after(() => daemon.stop());
+  const agent = '/agents/personas/default-persona';
+  async function request(route, body, status = 200, extra = {}) {
+    const response = await fetch(daemon.base + route, {
+      method: body ? 'POST' : 'GET',
+      headers: { origin: daemon.base, 'x-agent-owner': ownerA, 'content-type': 'application/json', ...extra },
+      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20_000),
+    });
+    const value = await response.json();
+    assert.equal(response.status, status, route + ' ' + JSON.stringify(value));
+    return value;
+  }
+  const login = async () => {
+    const { session } = await h.mcpInitialize(daemon.base);
+    await request('/aichat/presence', { owner:ownerA, url:daemon.base + '/AIChat.html',
+      token:'test-only', baseURL:daemon.base }, 200, { 'mcp-session-id': session });
+  };
+  const persona = root => request('/agents/personas', { id:'default-persona', name:'Mover', root });
+  const plan = async () => (await request(agent + '/messaging-options')).dingtalkBrainConflict;
+  const change = (review, mode, status) => request(agent + '/dingtalk-brain', {
+    fromRoot:review.fromRoot, toRoot:review.toRoot, revision:review.revision, mode,
+  }, status);
+  await login();
+  await persona(from);
+  const ids = [];
+  for (const n of [1, 2]) {
+    const row = await request('/messaging/config', {
+      root:from, channel:'dingtalk', profile:'corp'+n+':user'+n, prompt:'enterprise-'+n,
+      config:{ version:1, groups:['cid'+n], keywords:[], knowledge:[] },
+    });
+    ids.push(row.id);
+    await request(agent + '/bind', { binding:row.id });
+  }
+  await request('/messaging/start', {id:ids[0]});
+  assert.equal(await plan(), null);
+  const eventFile = path.join(from, '.dws-events-1');
+  const incoming = {type:'user_im_message_receive_group',sender_open_dingtalk_id:'peer',corp_id:'corp1',
+    create_time:Date.now(), message_id:'before-move',conversation_id:'cid1',content:'ordinary'};
+  fs.writeFileSync(eventFile + '.tmp', JSON.stringify(incoming)+'\n');
+  fs.renameSync(eventFile + '.tmp',eventFile);
+  const inbox = async () => (await request(agent+'/inbox?binding='+ids[0]+'&conversation=cid1')).messages.map(m=>m.id);
+  const receivedBy = Date.now()+10000;
+  while (!(await inbox()).length && Date.now()<receivedBy) await new Promise(resolve=>setTimeout(resolve,50));
+  assert.deepEqual(await inbox(),['before-move']);
+  const snapshot = await persona(to);
+  const review = await plan();
+  assert.deepEqual(snapshot.dingtalkBrainConflict, review);
+  assert.deepEqual((await request('/agents/personas')).agents[0].dingtalkBrainConflict, review);
+  assert.deepEqual([review.fromRoot,review.toRoot,review.count,review.enabledCount,review.canMigrate],
+    [from,to,2,1,true]);
+  await change({...review, toRoot:fresh}, 'migrate', 400);
+  await change({...review, revision:'stale'}, 'fresh', 400);
+  await change(review, 'unknown', 400);
+  assert.equal((await request('/messaging/status')).bindings.filter(b=>b.listening).length, 1);
+  const moved = await change(review, 'migrate');
+  assert.deepEqual(moved,{mode:'migrate',count:2,enabledCount:1,listeningCount:1,warning:''});
+  assert.equal(await plan(), null);
+  await change(review, 'migrate', 400);
+  assert.deepEqual(await inbox(),['before-move']);
+  const settings = async () => (await request('/messaging/config?root='+encodeURIComponent(to))).bindings;
+  const rows = await settings();
+  assert.deepEqual(rows.map(b=>[b.id,b.root,b.prompt,b.listening]),
+    [[ids[0],to,'enterprise-1',true],[ids[1],to,'enterprise-2',false]]);
+  assert.equal((await request('/messaging/config', {...rows[1], prompt:'updated'})).id, ids[1]);
+  assert.equal((await settings()).length, 2);
+  await daemon.stop();
+  daemon = await h.startRust({ home, env, port:daemon.port });
+  await login();
+  const deadline = Date.now()+10000;
+  while (!(await settings()).some(b=>b.listening) && Date.now()<deadline)
+    await new Promise(resolve=>setTimeout(resolve,50));
+  assert.deepEqual((await settings()).map(b=>[b.id,b.root,b.listening]), [[ids[0],to,true],[ids[1],to,false]]);
+  assert.deepEqual(await inbox(),['before-move']);
+  await persona(fresh);
+  await change(await plan(), 'fresh');
+  await request(agent+'/inbox?binding='+ids[0]+'&conversation=cid1', undefined, 400);
+  assert.equal(await plan(), null);
+  assert.deepEqual((await request(agent)).channels, []);
+  assert.ok((await settings()).every(b=>b.root===to && !b.autoReply && !b.listening));
+  assert.equal(fs.existsSync(path.join(fresh,'.github')), false);
+  assert.equal((await request('/messaging/profiles',{root:fresh})).profiles.length, 2);
+  for (const root of [from,to,fresh]) assert.equal(fs.existsSync(path.join(root,'.dws-unexpected-write')),false);
+});
+
 for (const variable of ['npm_config_prefix', 'NPM_CONFIG_PREFIX']) {
   test(`DWS profiles discover ${variable} without an inherited bin PATH`, async () => {
     const prefix = path.join(cliDir, variable);
@@ -311,6 +411,9 @@ for (const variable of ['npm_config_prefix', 'NPM_CONFIG_PREFIX']) {
     const daemon = await h.startRust({ env: {
       KEEPWORK_DWS_PATH: '', KEEPWORK_CLI_BIN: '', PATH: '', Path: '',
       APPDATA: path.join(cliDir, 'appdata'),
+      // A machine-wide dws.exe in an npm/nvm prefix must not read a real
+      // user's profiles ahead of this fixture's vendored binary.
+      LOCALAPPDATA: cliDir, ProgramFiles: cliDir, NVM_HOME: cliDir, NVM_SYMLINK: cliDir,
       // Windows environment names are case-insensitive; avoid supplying
       // conflicting duplicate keys when Node builds its child environment.
       npm_config_prefix: process.platform === 'win32' ? prefix : '',

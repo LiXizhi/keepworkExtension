@@ -228,6 +228,10 @@ impl MessagingService {
         presence: Arc<PresenceState>,
     ) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&home);
+        let recovery_failed = super::migration::recover(&home).is_err();
+        if recovery_failed {
+            eprintln!("Cannot recover DingTalk migration. Messaging disabled until restart.");
+        }
         let mut runs: HashMap<String, Runtime> = HashMap::new();
         let mut inbox: HashMap<String, InboxStore> = HashMap::new();
         let mut channel_paths: HashMap<String, String> = HashMap::new();
@@ -342,7 +346,12 @@ impl MessagingService {
                 && channel_paths.get(&channel) == Some(&run.binding.root)
                 && restored.insert((channel, organization.to_owned()));
         }
-        write_json_private(&home.join("channel-roots.json"), &json!(channel_paths));
+        if recovery_failed {
+            runs.clear();
+            inbox.clear();
+        } else {
+            write_json_private(&home.join("channel-roots.json"), &json!(channel_paths));
+        }
         let service = Arc::new(Self {
             home,
             personas,
@@ -354,7 +363,7 @@ impl MessagingService {
                 channel_paths,
                 switching: HashSet::new(),
                 identities: HashSet::new(),
-                closed: false,
+                closed: recovery_failed,
                 group_names: HashMap::new(),
                 sender_names: HashMap::new(),
                 metadata_reads: HashSet::new(),
@@ -365,7 +374,9 @@ impl MessagingService {
             refresh_gates: Mutex::new(HashMap::new()),
             events: tokio::sync::watch::channel(0u64).0,
         });
-        service.persist_all();
+        if !recovery_failed {
+            service.persist_all();
+        }
         service
     }
 

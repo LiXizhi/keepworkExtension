@@ -743,6 +743,50 @@ fn two_enterprises() -> LifecycleFixture {
     f
 }
 
+#[test]
+fn private_chat_permission_is_local_to_the_receipt_not_the_listener() {
+    let f = two_enterprises();
+    let incoming = message("shared", "private", "hello", "direct");
+    let mut inner = f.service.lock();
+    for id in ["binding", "second"] {
+        assert!(matches!(
+            inbox::decide_incoming(&mut inner, id, &incoming, false, false),
+            inbox::IncomingDecision::SaveQueue
+        ));
+    }
+    let receipt = |id: &str| {
+        inner.runs[id].receipts[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (first, second) = (receipt("binding"), receipt("second"));
+    drop(inner);
+    f.service.set_receipt("binding", &first, "done", None);
+    let error = cli::classify_cli_error("", "CrossOrgPermissionDenied private-value", false);
+    assert!(!error.uncertain);
+    assert!(error.message.contains("CrossOrgPermissionDenied"));
+    assert!(!error.message.contains("private-value"));
+    assert!(!needs_login_text(&error.message));
+    f.service.fail_job("second", &second, &error.message);
+    let views = f.service.list_views();
+    assert_eq!(views[0]["recent"][0]["state"], "done");
+    assert_eq!(views[1]["recent"][0]["state"], "error");
+    assert_eq!(views[1]["recent"][0]["reason"], error.message);
+    for view in views {
+        assert_eq!(view["listening"], true);
+        assert_eq!(view["error"], "");
+    }
+    let login = cli::classify_cli_error("", "expired token", false);
+    f.service.fail_job("second", &second, &login.message);
+    let generic = cli::classify_cli_error("", "permission denied", false);
+    f.service.fail_job("second", &second, &generic.message);
+    assert_eq!(
+        f.service.lock().runs["second"].error,
+        "DingTalk login required"
+    );
+}
+
 fn admit_group(inner: &mut service::Inner, id: &str, message: &Incoming) -> Option<String> {
     let decision = inbox::decide_incoming(inner, id, message, message.recovered, false);
     enterprise::admit(inner, id, message, decision).1

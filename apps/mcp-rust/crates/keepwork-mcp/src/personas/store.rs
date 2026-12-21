@@ -1268,7 +1268,16 @@ impl PersonaStore {
         let Some(service) = self.messaging_service() else {
             return;
         };
-        view["channels"] = json!(service.agent_bindings(owner, &id));
+        let root = view["root"].as_str().unwrap_or_default();
+        // The persona lock is held here, so agent_bindings falls back to owner.
+        // An archived DingTalk account from another brain must not appear here.
+        let mut channels = service.agent_bindings(owner, &id);
+        channels.retain(|b| b["channel"] != "dingtalk" || root.is_empty() || b["root"] == root);
+        let conflict = service.dingtalk_brain_conflict(owner, &id, root);
+        view["channels"] = json!(channels);
+        if !conflict.is_null() {
+            view["dingtalkBrainConflict"] = conflict;
+        }
         view["groupWorkActive"] = json!(service.is_agent_busy(owner, &id));
     }
 

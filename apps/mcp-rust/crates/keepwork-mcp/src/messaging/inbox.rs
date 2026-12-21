@@ -639,12 +639,7 @@ impl MessagingService {
             Ok(Some(rows)) => rows,
             Ok(None) => return,
             Err(error) => {
-                self.set_receipt(binding_id, &receipt_id, "error", Some(&error.message));
-                let mut inner = self.lock();
-                if let Some(run) = inner.runs.get_mut(binding_id) {
-                    run.error = error.message.clone();
-                }
-                drop(inner);
+                self.fail_job(binding_id, &receipt_id, &error.message);
                 return;
             }
         };
@@ -991,6 +986,12 @@ impl MessagingService {
                         return;
                     }
                 }
+                Err(error)
+                    if channel == "dingtalk" && cli::message_permission_denied(&error.message) =>
+                {
+                    self.fail_job(binding_id, &receipt_id, &error.message);
+                    return;
+                }
                 Err(_) => {
                     // A failed re-read is treated like a stale conversation; the
                     // answer is canceled instead of being sent blind.
@@ -1097,7 +1098,12 @@ impl MessagingService {
     pub(crate) fn fail_job(&self, binding_id: &str, receipt_id: &str, reason: &str) {
         let mut inner = self.lock();
         if let Some(run) = inner.runs.get_mut(binding_id) {
-            run.error = reason.to_string();
+            // Two companies can receive the same private message while only
+            // one may read it. Keep denials on the receipt and preserve any
+            // independent listener failure.
+            if run.binding.channel != "dingtalk" || !cli::message_permission_denied(reason) {
+                run.error = reason.to_string();
+            }
             if let Some(receipt) = run
                 .receipts
                 .iter_mut()
@@ -1681,6 +1687,9 @@ impl MessagingService {
             "dingtalkPreviewWikiVersion": 1,
             "dingtalkResponderVersion": 1,
             "dingtalkMultiAccountVersion": 1,
+            "dingtalkBrainMigrationVersion": 1,
+            "dingtalkBrainConflict": self.dingtalk_brain_conflict(owner, agent_id,
+                &self.personas.agent_root(owner, agent_id).unwrap_or_default()),
             "dingtalkNewAccountDefaults": { "config": default_config(), "prompt": DEFAULT_PROMPT },
             "channels": agent_bindings_views(self, owner, agent_id),
         })

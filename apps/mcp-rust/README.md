@@ -337,7 +337,42 @@ contracts and remaining scope live in the capability matrix.
   and native CLI persona execution remain outside this implementation. Unsupported
   actions fail at their feature boundary while ordinary text remains usable.
 
+## Moving a DingTalk brain
+
+The persona list and detail include `dingtalkBrainConflict` when this persona
+owns bindings at the previously claimed folder. Check
+`GET /agents/personas/:id/messaging-options` for
+`dingtalkBrainMigrationVersion: 1` and read the current conflict again before
+confirmation. Send its `fromRoot`, `toRoot` and opaque `revision` with an
+explicit `mode` to `POST /agents/personas/:id/dingtalk-brain`. A stale or
+unowned request must be reviewed again. Never replay a timed-out POST.
+
+* `migrate` keeps the binding IDs, inbox, receipts, scheduled references and
+  sync checkpoints. Only rule pairs actually referenced by those bindings
+  are copied. For a renamed directory they must already be present. Different
+  files, shared accounts, active replies or missing public directories block
+  migration. Only previously enabled listeners are restarted. Check the
+  returned `listeningCount` and `warning` separately from the migration result.
+* `fresh` releases the source listeners and leaves their bindings disabled
+  at the original root. The target inherits no rules or messages. Users
+  inspect and activate individual accounts afterwards.
+
+State backups stay under `messaging-v1/dingtalk-backup-<uuid>.json` in the
+local helper profile. They contain private rules and should stay local.
+An interrupted state update is restored before listener startup from
+`dingtalk-brain.pending.json`. Existing clients retain their original
+`switchFromRoot` flow, which only changes the channel claim. The migration
+route requires the capable Rust helper. An older helper may still derive IDs
+from folder paths, so avoid editing relocated bindings with it.
+
 ## DingTalk listener lifecycle
+
+Several profiles can receive the same private message with different chat
+history permissions. A denial during reply processing stays in that profile's
+message receipt (`recent` in `/messaging/status`). An explicit
+`CrossOrgPermissionDenied` is preserved without the CLI payload. The job
+stops if it cannot verify the original message. Listener startup failures
+and login failures remain visible on the binding.
 
 The runtime owns only the DWS listener children it starts. Stopping the binding,
 a partial startup failure, a listener disconnect or graceful daemon shutdown

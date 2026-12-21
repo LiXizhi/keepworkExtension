@@ -26,7 +26,7 @@ struct Window {
     visited: Vec<String>,
 }
 
-fn atomic_json(path: &Path, value: &Value) -> Result<(), MessageError> {
+pub(super) fn atomic_json(path: &Path, value: &Value) -> Result<(), MessageError> {
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> std::io::Result<()> {
         let mut options = std::fs::OpenOptions::new();
