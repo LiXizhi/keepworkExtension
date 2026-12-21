@@ -1,5 +1,7 @@
 use super::error::during;
-use super::super::protocol::{self, Reading, TeachListAssembler, NOTIFY};
+use super::super::protocol::{
+    self, Reading, TeachListAssembler, VoiceControlResultAssembler, NOTIFY,
+};
 use super::super::{Command, TeachAction};
 use btleplug::api::ValueNotification;
 use futures_util::{Stream, StreamExt};
@@ -7,6 +9,36 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 pub(super) const TIMED_OUT: &str = "蓝牙操作超时，请检查机器人和系统蓝牙状态。";
+
+pub(super) async fn query_robot_voice(
+    mut notifications: impl Stream<Item = ValueNotification> + Unpin,
+    lifetime: &mut watch::Receiver<()>,
+) -> Result<bool, String> {
+    let mut assembler = VoiceControlResultAssembler::default();
+    let mut saw_voice_reply = false;
+    let result = during(lifetime, 5, async {
+        while let Some(value) = notifications.next().await {
+            if value.uuid != NOTIFY {
+                continue;
+            }
+            saw_voice_reply |= matches!(protocol::frame_data(&value.value), Some([0x55, ..]));
+            if let Some(payload) = assembler.push(&value.value, Instant::now()) {
+                if let Some(enabled) = protocol::robot_voice_status(&payload?) {
+                    return Ok(enabled);
+                }
+            }
+        }
+        Err("Bumi 蓝牙连接已中断。".into())
+    })
+    .await;
+    match result {
+        Err(error) if error == TIMED_OUT && saw_voice_reply =>
+            Err("Bumi 的蓝牙语音回包未包含有效的开关状态。".into()),
+        Err(error) if error == TIMED_OUT =>
+            Err("这台 Bumi 未通过蓝牙回报语音交互状态。请在 NOETIX Run 核对语音开关和固件版本。".into()),
+        other => other,
+    }
+}
 
 pub(super) async fn query_reading(
     mut notifications: impl Stream<Item = ValueNotification> + Unpin,

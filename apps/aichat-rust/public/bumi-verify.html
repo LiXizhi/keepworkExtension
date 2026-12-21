@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com; style-src 'unsafe-inline' https://*.alicdn.com; connect-src https://*.aliyuncs.com https://*.alicdn.com; img-src data: blob: https:; frame-src 'self' about:; base-uri 'none'; form-action 'none'">
+<title>短信安全验证</title>
+<style>body{margin:0}iframe{display:block;border:0;width:100vw;height:100vh}</style>
+<iframe title="阿里云滑块验证" sandbox="allow-scripts" srcdoc='
+  <meta charset="utf-8">
+  <style>body{font:14px system-ui;text-align:center;color:#555;margin:24px 0}</style>
+  <div id="challenge">正在加载安全验证…</div>
+  <script src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"></script>
+  <script>
+    const target = document.getElementById("challenge");
+    const failed = () => target.textContent = "加载失败，请关闭窗口并检查网络。";
+    const timer = setTimeout(failed, 15000);
+    try {
+      window.initAliyunCaptcha({
+        SceneId: "9ty0nwum", prefix: "l66tkz", mode: "popup",
+        element: "#challenge", button: "#challenge", language: "cn",
+        slideStyle: { width: 320, height: 40 }, immediate: true,
+        getInstance(instance) { clearTimeout(timer); instance.show(); },
+        success(result) { parent.postMessage({ verification: result }, "*"); },
+        onClose() { parent.postMessage({ verification: "" }, "*"); }
+      });
+    } catch { failed(); }
+  </script>'></iframe>
+<script>
+  const frame = document.querySelector("iframe");
+  let finished = false;
+  window.addEventListener("message", event => {
+    const result = event.data?.verification;
+    if (finished || event.source !== frame.contentWindow || event.origin !== "null" ||
+        typeof result !== "string" || result.length > 8192) return;
+    finished = true;
+    location.replace("https://bumi-verify.invalid/#" + new URLSearchParams({ result }));
+  });
+</script>
+</html>

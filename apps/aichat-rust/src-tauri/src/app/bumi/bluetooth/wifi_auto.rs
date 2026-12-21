@@ -330,6 +330,14 @@ impl Bluetooth {
         }
     }
 
+    pub(in crate::app::bumi) fn forget_unbound_robot(&mut self, app: &AppHandle, id: &str) {
+        self.ensure_wifi_reconnect_loaded(app);
+        if self.wifi_reconnect.as_ref().and_then(|r| r.name.as_deref())
+            .is_some_and(|name| name.eq_ignore_ascii_case(id)) {
+            self.disable_wifi_reconnect(app);
+        }
+    }
+
     pub(super) fn disable_wifi_reconnect(&mut self, app: &AppHandle) {
         self.ensure_wifi_reconnect_loaded(app);
         if self.wifi_reconnect.take().is_none() {

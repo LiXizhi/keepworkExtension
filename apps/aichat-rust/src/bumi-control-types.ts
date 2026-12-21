@@ -10,6 +10,15 @@ export interface TeachAction {
 }
 export type LocomotionMode = "walk" | "run";
 export type TransportKind = "ble" | "wifi";
+export interface FirmwareState {
+  revision: number;
+  currentVersion: string | null;
+  serverVersion: string | null;
+  hasUpdate: boolean | null;
+  description: string;
+  phase: "idle" | "requested" | "downloading" | "downloaded" | "installing" | "succeeded" | "failed";
+  progress: number | null;
+}
 export interface CurrentWifiInfo {
   available: boolean;
   connected: boolean;
@@ -88,6 +97,14 @@ export interface Snapshot {
   wifiAutoDiscoveryVersion?: number;
   robotCameraVersion?: number;
   robotAudioVersion?: number;
+  robotVoiceVersion?: number;
+  firmwareUpdateVersion?: number;
+  robotUnbindVersion?: number;
+  firmware?: FirmwareState;
+  robotVoiceWriteOnly?: boolean;
+  /** Requested value written on this invocation, independent of the robot's reply. */
+  robotVoiceSent?: boolean;
+  robotVoiceEnabled?: boolean;
   audioFiles?: string[];
   transport?: TransportKind | null;
   wifiIp?: string | null;
@@ -162,6 +179,9 @@ export type Request =
   | { operation: "classroomStep"; taskId: string; sequence: number; petRouteId?: string; action: EmbodiedDirection | "handshake" | "wave" | "greet" | "askDoorOrLectern" | "askWhich" }
   | { operation: "endClassroom"; taskId: string }
   | { operation: "classroomStop"; taskId: string; sequence: number }
+  | { operation: "robotVoice"; connectionId: string; enabled?: boolean }
+  | { operation: "firmwareCheck"; connectionId: string }
+  | { operation: "firmwareUpdate"; connectionId: string; currentVersion: string; targetVersion: string }
   | { operation: "send"; command: Command; connectionId?: string; remoteCaptureId?: number; voiceId?: number };
 export interface Motion { vx: number; vyaw: number; vy?: number }
 export type RemoteKey = "up" | "down" | "left" | "right" | "menu" | "ok" | "back";

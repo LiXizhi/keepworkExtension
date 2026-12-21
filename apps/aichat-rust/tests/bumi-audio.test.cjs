@@ -117,7 +117,7 @@ test("Bumi audio protocol strictly matches NOETIX Run 3.2.2 across BLE and Wi-Fi
   const ble = read("src-tauri/src/app/bumi/protocol.rs");
   const wifiProto = read("src-tauri/src/app/bumi/wifi_protocol.rs");
   const wifi = read("src-tauri/src/app/bumi/wifi.rs");
-  const bluetooth = read("src-tauri/src/app/bumi/bluetooth.rs");
+  const snapshot = read("src-tauri/src/app/bumi/bluetooth/snapshot.rs");
   const host = read("src-tauri/src/app/bumi.rs");
   const html = read("bumi-control.html");
   const audioTs = read("src/bumi-audio.ts");
@@ -157,7 +157,7 @@ test("Bumi audio protocol strictly matches NOETIX Run 3.2.2 across BLE and Wi-Fi
   // Targeted audio event delivery & query_audio_list
   assert.ok(wifi.includes('"bumi:audio"'));
   assert.ok(wifi.includes("query_audio_list"));
-  assert.ok(bluetooth.includes("robot_audio_version: Some(1)"));
+  assert.ok(snapshot.includes("robot_audio_version: Some(1)"));
   assert.ok(host.includes("robot_audio_version"));
   assert.ok(host.includes("audio_files"));
 

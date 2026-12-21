@@ -117,12 +117,163 @@ fn unconfirmed_spoken_gait_allows_another_utterance_but_never_a_step() {
     assert!(confirmed);
 }
 
+async fn test_wifi_connection(port: u16, lifetime: &mut super::watch::Receiver<()>) -> super::Connection {
+    use super::{twin, watch, wifi, Connection, Device, LinkTransport};
+    use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+
+    let tcp = wifi::TcpLink::connect_with_options(
+        Ipv4Addr::LOCALHOST,
+        port,
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        1,
+        Duration::ZERO,
+        lifetime,
+        watch::Sender::new(twin::Readings::default()),
+        None,
+        Arc::default(),
+        || {},
+    )
+    .await
+    .unwrap();
+    Connection {
+        device: Device {
+            id: "test".into(),
+            name: "Bumi".into(),
+            rssi: None,
+        },
+        id: "test-connection".into(),
+        attempt_id: None,
+        link_lost: Arc::clone(&tcp.link_lost),
+        cancel_link_monitor: watch::Sender::new(()),
+        transport: LinkTransport::Wifi { tcp },
+        last_motion_write: None,
+        last_walk_end: None,
+        drive_estimate: Default::default(),
+        battery: None,
+        status: None,
+        moving: false,
+        motion_owner: None,
+        locomotion_mode: None,
+        gait_confirmed: false,
+        pending_gesture: None,
+        voice_posture_owner: None,
+        teach_recording: false,
+        teach_actions: watch::Sender::new(Arc::from([])),
+        teach_saved_at: None,
+        audio_files: Vec::new(),
+        robot_voice_enabled: None,
+    }
+}
+
+#[tokio::test]
+async fn firmware_wifi_verifies_the_offer_and_power_then_sends_one_update() {
+    use super::super::firmware::Phase;
+    use super::super::wifi_protocol::{encode_tcp_json, read_tcp_frame};
+    use super::{watch, LinkTransport};
+    use serde_json::{json, Value};
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let offer = json!({"cmd":"hello","data":{"ota":{
+            "current_version":"3.1","server_version":"3.2","has_update":true
+        }}});
+        for (cmd, reply) in [
+            ("hello", offer.clone()),
+            ("hello", offer.clone()),
+            ("get_status", json!({"cmd":"status","data":{"status":2}})),
+            ("get_battery", json!({"cmd":"battery","data":{"battery_percent":12}})),
+            ("hello", offer),
+            ("get_status", json!({"cmd":"status","data":{"status":2}})),
+            ("get_battery", json!({"cmd":"battery","data":{"battery_percent":75}})),
+            ("ota_update", json!({"cmd":"ota_report","data":{"status":3,"progress":100}})),
+        ] {
+            let frame = read_tcp_frame(&mut socket).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&frame.payload).unwrap(), json!({"cmd":cmd}));
+            socket.write_all(&encode_tcp_json(&reply).unwrap().0).await.unwrap();
+        }
+        done.await.unwrap();
+        let success = json!({"cmd":"ota_report","data":{"status":4}});
+        socket.write_all(&encode_tcp_json(&success).unwrap().0).await.unwrap();
+        assert!(read_tcp_frame(&mut socket).await.is_err());
+    });
+    let (_owner, mut lifetime) = watch::channel(());
+    let mut connection = test_wifi_connection(port, &mut lifetime).await;
+    let LinkTransport::Wifi { tcp } = &connection.transport else { unreachable!() };
+    let mut state = tcp.firmware.subscribe();
+    let wait = Duration::from_secs(3);
+    timeout(wait, state.wait_for(|s| s.has_update == Some(true))).await.unwrap().unwrap();
+    let versions = Some(("3.1", "3.2"));
+    let id = "test-connection";
+    assert!(connection.firmware_action("old", versions, &mut lifetime, None).await.is_err());
+    connection.moving = true;
+    assert!(connection.firmware_action(id, versions, &mut lifetime, None).await.is_err());
+    connection.moving = false;
+    assert!(connection.firmware_action(id, versions, &mut lifetime, None).await.unwrap_err().contains("30%"));
+    connection.firmware_action(id, versions, &mut lifetime, None).await.unwrap();
+    timeout(wait, state.wait_for(|s| s.phase == Phase::Installing)).await.unwrap().unwrap();
+    assert!(connection.firmware_action(id, versions, &mut lifetime, None).await.is_err());
+    assert!(connection.send(Command::Walk, &mut lifetime, None, None).await.is_err());
+    finish.send(()).unwrap();
+    timeout(wait, state.wait_for(|s| s.phase == Phase::Succeeded)).await.unwrap().unwrap();
+    let LinkTransport::Wifi { tcp } = connection.transport else { unreachable!() };
+    tcp.close().await;
+    timeout(wait, server).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn robot_voice_wifi_writes_once_before_reading_even_when_status_is_unknown() {
+    use super::super::wifi_protocol::{encode_tcp_json, read_tcp_frame, TCP_MSG_TYPE_TXT};
+    use super::{watch, LinkTransport};
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        for (expected, reply) in [
+            (json!({"cmd":"hello"}), None),
+            (json!({"cmd":"set_bumi_voice_enabled","data":{"internal_capture_audio_data_to_agent_enable":false}}), None),
+            // As on the live robot, ordinary status traffic does not confirm the voice setting.
+            (json!({"cmd":"get_bumi_voice_enabled"}), Some(json!({"cmd":"status","data":{"status":2}}))),
+            // A subsequent manual read must not repeat SET.
+            (json!({"cmd":"get_bumi_voice_enabled"}), Some(json!({
+                "cmd":"bumi_voice_enabled","data":{"internal_capture_audio_data_to_agent_enable":false}
+            }))),
+        ] {
+            let frame = read_tcp_frame(&mut socket).await.unwrap();
+            assert_eq!(frame.msg_type, TCP_MSG_TYPE_TXT);
+            assert_eq!(serde_json::from_slice::<Value>(&frame.payload).unwrap(), expected);
+            if let Some(reply) = reply {
+                socket.write_all(&encode_tcp_json(&reply).unwrap().0).await.unwrap();
+            }
+        }
+        assert!(read_tcp_frame(&mut socket).await.is_err());
+    });
+    let (_owner, mut lifetime) = watch::channel(());
+    let mut connection = test_wifi_connection(port, &mut lifetime).await;
+    connection.update_robot_voice(Some(false), &mut lifetime, None).await.unwrap();
+    assert_eq!(connection.robot_voice_enabled, None);
+    connection.update_robot_voice(None, &mut lifetime, None).await.unwrap();
+    assert_eq!(connection.robot_voice_enabled, Some(false));
+    let LinkTransport::Wifi { tcp } = connection.transport else { unreachable!() };
+    tcp.close().await;
+    timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion() {
     use super::super::wifi_protocol::{encode_tcp_json, read_tcp_frame};
-    use super::{twin, watch, wifi, Connection, Device, LinkTransport};
+    use super::{twin, watch, LinkTransport};
     use serde_json::{json, Value};
-    use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+    use std::{net::Ipv4Addr, time::Duration};
     use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
 
     for (initial, after_walk, confirmed) in [
@@ -230,48 +381,7 @@ async fn default_walk_waits_for_ready_and_confirms_the_new_gait_without_motion()
             assert!(read_tcp_frame(&mut socket).await.is_err());
         });
         let (_owner, mut lifetime) = watch::channel(());
-        let tcp = wifi::TcpLink::connect_with_options(
-            Ipv4Addr::LOCALHOST,
-            port,
-            Duration::from_secs(10),
-            Duration::from_secs(30),
-            1,
-            Duration::ZERO,
-            &mut lifetime,
-            watch::Sender::new(twin::Readings::default()),
-            None,
-            Arc::default(),
-            || {},
-        )
-        .await
-        .unwrap();
-        let mut connection = Connection {
-            device: Device {
-                id: "test".into(),
-                name: "Bumi".into(),
-                rssi: None,
-            },
-            id: "test-connection".into(),
-            attempt_id: None,
-            link_lost: Arc::clone(&tcp.link_lost),
-            cancel_link_monitor: watch::Sender::new(()),
-            transport: LinkTransport::Wifi { tcp },
-            last_motion_write: None,
-            last_walk_end: None,
-            drive_estimate: Default::default(),
-            battery: None,
-            status: None,
-            moving: false,
-            motion_owner: None,
-            locomotion_mode: None,
-            gait_confirmed: false,
-            pending_gesture: None,
-            voice_posture_owner: None,
-            teach_recording: false,
-            teach_actions: watch::Sender::new(Arc::from([])),
-            teach_saved_at: None,
-            audio_files: Vec::new(),
-        };
+        let mut connection = test_wifi_connection(port, &mut lifetime).await;
 
         let result = connection.select_default_walk(&mut lifetime).await;
         assert_eq!(result.is_ok(), confirmed, "{initial:?} -> {after_walk:?}");
@@ -746,6 +856,23 @@ async fn live_bumi_first_connection() {
             let reading = query_reading(notifications, &command, &mut lifetime).await?;
             println!("{}: {reading:?}", device.name);
         }
+        #[cfg(not(windows))]
+        if std::env::var_os("BUMI_TEST_VOICE_STATUS").is_some() {
+            let notifications = peripheral.notifications().await.map_err(ble_error)?.inspect(|value| {
+                if value.uuid == NOTIFY {
+                    println!("voice probe rx: {}", hex(&value.value));
+                }
+            });
+            let frame = protocol::frame(Command::GetRobotVoice)?;
+            during(
+                &mut lifetime,
+                3,
+                peripheral.write(&tx, &frame, write_type).map(map_error),
+            )
+            .await?;
+            let enabled = query_robot_voice(notifications, &mut lifetime).await?;
+            println!("{}: voice enabled = {enabled}", device.name);
+        }
         Ok(())
     }
     .await;
@@ -947,4 +1074,11 @@ fn scan_combines_names_by_id_and_retains_either_matching_name() {
     );
     assert_eq!(seen["second"].as_deref(), Some("NTXB01"));
     assert_eq!(seen.len(), 2);
+}
+
+#[test]
+fn robot_voice_readback_depends_on_platform_and_transport() {
+    use super::{robot_voice_write_only, TransportKind};
+    assert!(!robot_voice_write_only(TransportKind::Wifi));
+    assert_eq!(robot_voice_write_only(TransportKind::Ble), cfg!(windows));
 }

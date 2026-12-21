@@ -80,6 +80,8 @@ pub(super) fn frame(command: Command) -> Result<Vec<u8>, &'static str> {
         }
         Command::Volume { percent } if percent <= 100 => vec![0x32, percent],
         Command::Volume { .. } => return Err("音量必须在 0–100 之间。"),
+        Command::GetRobotVoice => vec![0x3a],
+        Command::SetRobotVoice { enabled } => vec![0x39, u8::from(enabled)],
         Command::StopSpeak => {
             return Err("停止说话（tts_stop）仅支持 Wi-Fi 连接，蓝牙没有对应操作码。")
         }
@@ -164,6 +166,9 @@ pub(super) fn describe_write(bytes: &[u8]) -> Description {
         [_, _, _, 0x31, _] => "查询状态".into(),
         [_, _, _, 0x32, percent, _] => format!("设置音量：{percent}%（SET_VOLUME 0x32）"),
         [_, _, _, 0x32, _] => "设置音量（SET_VOLUME 0x32）".into(),
+        [_, _, _, 0x39, 0, _] => "关闭语音交互".into(),
+        [_, _, _, 0x39, 1, _] => "开启语音交互".into(),
+        [_, _, _, 0x3a, _] => "查询语音交互状态".into(),
         _ => "蓝牙指令".into(),
     };
     Description {
@@ -175,6 +180,11 @@ pub(super) fn describe_write(bytes: &[u8]) -> Description {
 
 const VOICE_CONTROL_MAX_BYTES: usize = 64 * 1024;
 const VOICE_CONTROL_SLICE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const ROBOT_VOICE_STATE_KEY: &str = "internal_capture_audio_data_to_agent_enable";
+
+pub(super) fn robot_voice_status(value: &serde_json::Value) -> Option<bool> {
+    value.get("data")?.get(ROBOT_VOICE_STATE_KEY)?.as_bool()
+}
 
 /// Reassemble fragmented `DOUBAO_VOICE_CONTROL_RESULT` (0x55) BLE notifications
 /// into UTF-8 JSON payloads, matching NOETIX Run 3.2.2 `RobotVoiceControlHandler`.
@@ -194,7 +204,6 @@ impl VoiceControlResultAssembler {
         self.last_slice_at = None;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn push(
         &mut self,
         bytes: &[u8],
@@ -515,6 +524,9 @@ mod tests {
     fn sends_the_official_app_frames() {
         for (command, expected) in [
             (Command::Battery, &[0x55, 0xaa, 5, 0x22, 5][..]),
+            (Command::GetRobotVoice, &[0x55, 0xaa, 5, 0x3a, 5]),
+            (Command::SetRobotVoice { enabled: false }, &[0x55, 0xaa, 6, 0x39, 0, 6]),
+            (Command::SetRobotVoice { enabled: true }, &[0x55, 0xaa, 6, 0x39, 1, 6]),
             (Command::Status, &[0x55, 0xaa, 5, 0x31, 5]),
             (Command::Dance, &[0x55, 0xaa, 6, 0x1e, 1, 6]),
             (Command::Wave, &[0x55, 0xaa, 6, 0x12, 3, 6]),
@@ -920,7 +932,7 @@ mod tests {
         assert!(vol_desc.summary.contains("75%"));
 
         // Reassemble fragmented DOUBAO_VOICE_CONTROL_RESULT (0x55).
-        let json = br#"{"enabled":true,"status":"ok"}"#;
+        let json = br#"{"cmd":"get_bumi_voice_enabled","data":{"internal_capture_audio_data_to_agent_enable":false}}"#;
         let mid = json.len() / 2;
         let make_voice = |index: u8, total: u8, chunk: &[u8]| {
             let len = (chunk.len() + 7) as u8;
@@ -936,6 +948,8 @@ mod tests {
             .push(&make_voice(1, 2, &json[mid..]), now)
             .unwrap()
             .unwrap();
-        assert_eq!(parsed["enabled"], true);
+        assert_eq!(robot_voice_status(&parsed), Some(false));
+        assert_eq!(robot_voice_status(&serde_json::json!({"data": {"enabled": false}})), None);
+        assert_eq!(robot_voice_status(&serde_json::json!({"data": {"internal_capture_audio_data_to_agent_enable": 0}})), None);
     }
 }

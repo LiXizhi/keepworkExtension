@@ -9,7 +9,7 @@ import { createChatHandoff, reportChat, isLiveChat, type ChatTask } from "./bumi
 import { confirmedGait, executeCountedWalk, executeForwardContinueWalk, requestedMode, verifyWalkIntent } from "./bumi-walk";
 import { bindRouteControls, classroomSettleMs, createRoutePreviewCache, executeSingleFrameRoute, planDirections, supportsRouteWalk } from "./bumi-route";
 import { createPulseSettings, inspectClassroom, observeClassroom, readCalibration } from "./bumi-classroom-vision";
-import { createBumiVoiceControl, syncRemoteVoiceStep } from "./bumi-voice-control";
+import { createBumiVoiceControl, bindRemoteVoiceStep } from "./bumi-voice-control";
 import { bindBluetoothLog } from "./bumi-bluetooth-log";
 import { bindBatteryRefresh, createBumiConnection, createPostureMonitor } from "./bumi-connection";
 import { bindConversationMotion } from "./bumi-conversation-motion";
@@ -20,6 +20,8 @@ import { currentVoiceSample, spokenGestures, commandSentence, inspectionTarget, 
 import { DIGITAL_AXIS, MOTION_REFRESH_MS, moveVectors, remoteKeys, remoteMotions, REMOTE_RETRY_MS, REMOTE_TIMEOUT_MS, remoteGaitHint, remoteSupportsLateralMode, remoteSupportsManualSpeed, supportedRemoteAxis, supportsAutomaticRemote, zeroMotion, isZero, sameMotion, type ClassroomRun, type HeldLeg, type SinglePulse } from "./bumi-control-model";
 import { renderGaitControls, renderRemoteControls, renderPosture } from "./bumi-control-presentation";
 import { createBumiTeach } from "./bumi-control-teach";
+import { firmwareBusy } from "./bumi-firmware";
+import { bindDeviceSettings, requestFailure, robotVoiceResult } from "./bumi-device-settings";
 
 const picker = document.getElementById("device-picker") as HTMLSelectElement;
 const preferWifi = /^Win/i.test(globalThis.navigator?.platform ?? "");
@@ -124,6 +126,11 @@ const bluetoothLog = bindBluetoothLog(() => snapshot.listening, active => {
   snapshot = { ...snapshot, listening: active };
   render();
 });
+const settings = bindDeviceSettings(() => snapshot, request, state => {
+  snapshot = { ...snapshot, firmware: state };
+  if (firmwareBusy(snapshot) && remote) endRemote("固件更新期间暂停遥控。", true);
+  render();
+});
 function onConnected() {
   const diagnosticStop = snapshot.remoteAutoRoute === true && remote && !remote.drive
     ? endRemote("机器人已连接，正在切换到遥控模式。", true) : undefined;
@@ -133,7 +140,7 @@ function onConnected() {
   return diagnosticStop;
 }
 const batteryRefresh = bindBatteryRefresh(() => snapshot,
-  () => pending || leaving || disconnecting || moving() || motionBusy || stopQueued || teaching() ||
+  () => pending || leaving || disconnecting || firmwareBusy(snapshot) || moving() || motionBusy || stopQueued || teaching() ||
     !!postureMonitor.action() || !!remote?.held || !!classroom || !!classroomClosing, render);
 const linkOptions = {
   pageId: connectionPageId, render, request, acceptSnapshot, watchRobotDisconnect, tryAutomaticRemote, onConnected,
@@ -335,6 +342,7 @@ async function startClassroom(command: EmbodiedTask | { singleFrameWalk: Embodie
     classroomNote(message);
     if (chat) reportChat(chat, "failed", message);
   }
+  if (firmwareBusy(snapshot)) { declined("固件更新期间不能启动课堂任务。"); return; }
   const intent = typeof command === "object" && "walkText" in command ? command : undefined;
   const explicitRoute = typeof command === "object" && "singleFrameWalk" in command;
   const countedPetWalk = typeof command === "object" && "countedPetWalk" in command;
@@ -570,6 +578,10 @@ function acceptSnapshot(next: Snapshot) {
       confirmedGait(next, requestedMode(next))) gaitError = "";
   if (next.connectionId !== snapshot.connectionId || next.moving || !supportsRouteWalk(next)) routePreview.clear();
   const changedLink = snapshot.connectionId !== next.connectionId || snapshot.connected?.id !== next.connected?.id;
+  // A progress event can overtake the IPC response that started the update.
+  if (!changedLink && next.firmware && snapshot.firmware && next.firmware.revision < snapshot.firmware.revision) {
+    next.firmware = snapshot.firmware;
+  }
   snapshot = next;
   if (changedLink && (!next.connected || next.transport)) batteryRefresh.connected();
   // An explicit false revokes confirmation immediately. Older hosts omit the field
@@ -610,7 +622,8 @@ function render() {
   wifi.render();
   boxLink.syncWifiCredentials();
   chatHandoff.refresh(connected && !disconnecting && snapshot.sceneVisionVersion === 1);
-  const classroomBusy = !!classroom || !!classroomClosing;
+  const updating = firmwareBusy(snapshot);
+  const classroomBusy = !!classroom || !!classroomClosing || updating;
   pulseSettings.sync(snapshot.connected?.id, snapshot.classroomPulseVersion, classroomBusy || isMoving);
   for (const field of document.querySelectorAll<HTMLInputElement>("#classroom-settings input")) field.disabled = classroomBusy;
   vision.syncConfidenceField(snapshot.sceneConfidenceVersion === 1, classroomBusy);
@@ -619,6 +632,12 @@ function render() {
   const routeWalkSupported = supportsRouteWalk(snapshot);
   vision.syncRoutePlan(routeWalkSupported ? "walk" : snapshot.singleFrameDirectionsVersion === 1 ? "preview" : "unavailable", classroomBusy);
   const controlsBusy = !!postureMonitor.action() || classroomBusy || pending || !connected || disconnecting || isMoving || teachBusy;
+  settings.render({
+    updating, unbindBlocked: connected || pending || disconnecting || connection.connecting() || classroomBusy,
+    voiceBlocked: classroomBusy || pending || disconnecting || isMoving || teachBusy,
+    firmwareBlocked: controlsBusy || unavailable || motionBusy || motionFailed || stopQueued || !!remote?.held ||
+      !!remote?.stopping || !!(remote && !remote.automatic),
+  });
   for (const control of queryButtons) control.disabled = controlsBusy;
   for (const control of actionButtons) control.disabled = controlsBusy || motionFailed;
   teachPanel.render(snapshot, { pending, disconnecting, controlsBusy, motionFailed, namingTeach, teachRemaining, teachNote });
@@ -1288,6 +1307,7 @@ function watchRobotDisconnect() {
     singlePulse?.finish(false);
     cancelHandshake?.();
     const wasWifi = snapshot.transport === "wifi";
+    const updating = firmwareBusy(snapshot);
     cancelClassroom(wasWifi ? "Wi-Fi 连接已断开，请现场确认机器人已停稳。" : "蓝牙连接已断开，请现场确认机器人已停稳。");
     vision.resetTracking();
     resetTeachState();
@@ -1298,7 +1318,7 @@ function watchRobotDisconnect() {
     motionRemote = undefined;
     stopQueued = false;
     stick.reset();
-    operation = wasWifi
+    operation = updating ? "更新期间连接已断开，结果尚未确认。请保持供电，等机器人重启后重新连接核对版本，不要重复更新。" : wasWifi
       ? `机器人 Wi-Fi 连接已断开，停止状态未知。请现场确认机器人已停稳。${wifi.autoReconnectEnabled() ? "将通过 Wi-Fi 自动重连。" : ""}`
       : "机器人蓝牙连接已断开，停止状态未知。请现场确认机器人已停稳。";
     if (remote?.drive) endRemote(operation, snapshot.remoteAutoRoute === true);
@@ -1317,7 +1337,7 @@ function watchRobotDisconnect() {
 function tryAutomaticRemote() {
   window.clearTimeout(automaticRemoteTimer);
   const link = snapshot.connectionId;
-  if (!supportsAutomaticRemote(snapshot) || !snapshot.connected || !link || leaving || remote || remotePaused ||
+  if (firmwareBusy(snapshot) || !supportsAutomaticRemote(snapshot) || !snapshot.connected || !link || leaving || remote || remotePaused ||
       disconnecting || (!supportsBackgroundRemote() && !consoleFocused()) || motionFailed) return;
   if (pending || moving() || motionBusy || stopQueued || manualSpeed.pending || teaching() || classroom || classroomClosing) {
     automaticRemoteTimer = window.setTimeout(tryAutomaticRemote, REMOTE_RETRY_MS);
@@ -1348,7 +1368,7 @@ function updateRemoteLateralMode(previous: boolean) {
 }
 
 async function startRemote(drive: boolean, automatic = false) {
-  if (remotePaused) return;
+  if (remotePaused || firmwareBusy(snapshot)) return;
   if (remote) { closeRemote(); return; }
   if (pending || disconnecting || moving() || manualSpeed.pending) return;
   if (drive && (!snapshot.connected || snapshot.remoteMotionVersion !== 2 ||
@@ -1490,6 +1510,9 @@ button("remote-toggle").addEventListener("click", () => void startRemote(true));
 async function request(request: Request, success = "", activity = "", confirmingGait?: LocomotionMode, menuTicket?: number) {
   if (pending || (disconnecting && request.operation !== "disconnect")) return;
   const link = snapshot.connectionId;
+  if (request.operation === "robotVoice") {
+    snapshot = { ...snapshot, robotVoiceEnabled: undefined, robotVoiceSent: undefined };
+  }
   if (request.operation === "send" && request.command.action === "battery") batteryRefresh.queried();
   pending = true;
   error = "";
@@ -1498,6 +1521,9 @@ async function request(request: Request, success = "", activity = "", confirming
   try {
     if (request.operation === "listen" && request.enabled) await bluetoothLog.register();
     acceptSnapshot(await invoke<Snapshot>("bumi_control", menuTicket ? { request, menuTicket } : { request }));
+    if ((request.operation === "firmwareCheck" || request.operation === "firmwareUpdate") &&
+        request.connectionId !== snapshot.connectionId) return;
+    if (request.operation === "robotVoice") success = robotVoiceResult(request, snapshot, success);
     if (confirmingGait && link && snapshot.connectionId === link && requestedMode(snapshot) === confirmingGait &&
         snapshot.gaitConfirmed === false && snapshot.status === 1) {
       // Some firmware reports Ready while the requested gait is taking effect.
@@ -1518,14 +1544,10 @@ async function request(request: Request, success = "", activity = "", confirming
     }
     if (request.operation === "disconnect") { resetConnectionMotion(); vision.resetTracking(); }
   } catch (cause) {
+    if ((request.operation === "firmwareUpdate" || request.operation === "firmwareCheck") &&
+        request.connectionId !== snapshot.connectionId) return;
     error = String(cause);
-    if (request.operation === "send" && request.command.action === "battery") {
-      operation = "本次电量查询未完成。";
-    } else {
-      operation = snapshot.transport === "wifi"
-        ? "操作未完成，请检查机器人与 Wi-Fi 状态后重试。"
-        : "操作未完成，请检查机器人与蓝牙状态后重试。";
-    }
+    operation = requestFailure(request, snapshot);
   } finally {
     pending = false;
     render();
@@ -1650,7 +1672,6 @@ async function sendPostureCommand(action: PostureAction, fromRemote?: RemoteSess
 
 function voiceNote(message: string) { text("voice-status", message); }
 
-const remoteVoiceStepControl = document.getElementById("class-remote-voice-step") as HTMLInputElement;
 function canSetRemoteVoiceStep(session: RemoteSession | null): session is RemoteSession {
   return snapshot.remoteClassroomVoiceStepVersion === 1 && snapshot.remoteVoiceCommandVersion === 1 &&
     snapshot.guidedMotionVersion === 1 && !!session?.ready && session.drive &&
@@ -1658,27 +1679,9 @@ function canSetRemoteVoiceStep(session: RemoteSession | null): session is Remote
     !session.voiceStepPending && !disconnecting && !pending && !classroom && !moving() && !motionBusy && !stopQueued;
 }
 
-function renderRemoteVoiceStep() {
-  syncRemoteVoiceStep(snapshot, remote, remoteVoiceStepControl, canSetRemoteVoiceStep(remote), supportsRouteWalk(snapshot));
-}
+const renderRemoteVoiceStep = bindRemoteVoiceStep(
+  () => ({ snapshot, remote, routeWalk: supportsRouteWalk(snapshot) }), canSetRemoteVoiceStep, consoleFocused, voiceNote);
 
-remoteVoiceStepControl.addEventListener("change", async () => {
-  const session = remote;
-  if (!canSetRemoteVoiceStep(session) || !consoleFocused()) { renderRemoteVoiceStep(); return; }
-  const voiceStep = remoteVoiceStepControl.checked;
-  session.voiceStepPending = true;
-  session.pendingVoice = undefined;
-  renderRemoteVoiceStep();
-  try {
-    await invoke("bumi_remote_input", { enabled: true, captureId: session.id, voiceStep });
-    if (remote === session) session.voiceStep = voiceStep;
-  } catch (cause) {
-    if (remote === session) voiceNote(String(cause));
-  } finally {
-    session.voiceStepPending = false;
-    renderRemoteVoiceStep();
-  }
-});
 function resetConnectionMotion() {
   stick.reset();
   resetTeachState();
@@ -1971,7 +1974,7 @@ petRoutes = bindPetBumiRoute({
   refresh: () => request({ operation: "status" }),
   ready: () => confirmedGait(snapshot, "walk"),
   singleFrameEnabled: vision.prefersSingleFrameRoute,
-  canStart: () => !classroom && !classroomClosing && !(remote && !remote.automatic) && !pending && !moving() && !motionBusy && !stopQueued && !motionFailed && !teaching() && !voiceInput.active(),
+  canStart: () => !firmwareBusy(snapshot) && !classroom && !classroomClosing && !(remote && !remote.automatic) && !pending && !moving() && !motionBusy && !stopQueued && !motionFailed && !teaching() && !voiceInput.active(),
   openCamera: owner => vision.openExternalCamera(ROBOT_CAMERA_ID, owner),
   releaseCamera: vision.releaseRobotCamera,
   cameraReady: () => vision.externalCameraReady(ROBOT_CAMERA_ID),

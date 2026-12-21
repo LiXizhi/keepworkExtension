@@ -12,6 +12,9 @@ const compileRenderer = name => ts.transpileModule(read("src/" + name + ".ts"), 
 }).outputText;
 const script = compileRenderer("bumi-control");
 const classroomModules = Object.fromEntries([
+  "bumi-firmware",
+  "bumi-unbind",
+  "bumi-device-settings",
   "bumi-workspace", "bumi-chat", "bumi-classroom-vision", "bumi-route", "bumi-walk",
   "bumi-voice-commands", "bumi-voice-input", "bumi-voice-control", "bumi-bluetooth-log", "bumi-connection", "bumi-wifi", "bumi-robot-camera", "bumi-audio", "bumi-control-model",
   "bumi-box-link", "bumi-box-media", "bumi-control-teach", "bumi-control-presentation", "bumi-pet-route", "bumi-conversation-motion",
@@ -36,6 +39,7 @@ class Control extends EventTarget {
   focus() {}
   scrollIntoView() {}
   setAttribute(name, value) { this[name] = value; }
+  removeAttribute(name) { delete this[name]; }
   setPointerCapture(id) { this.captured = id; }
   hasPointerCapture(id) { return this.captured === id; }
   releasePointerCapture(id) { if (this.captured === id) this.captured = undefined; }
@@ -61,12 +65,12 @@ class Control extends EventTarget {
 
 async function renderer(t, {
   beforeMove = () => {}, beforeGuide = () => {}, beforeMode = () => {}, beforeListen = () => {}, legacy = false, initial = {},
-  scanDevices = null, beforeStatus = () => {}, beforeScan = () => {}, beforeConnect = () => {},
+  scanDevices = null, beforeStatus = () => {}, beforeScan = () => {}, beforeConnect = () => {}, robotVoice, firmwareAction,
   remote = false, robotStatus = null, connectSnapshot, beforeCapture = () => {}, beforeCaptureStop = () => {}, readBattery = () => 83,
   readVoiceModeStatus = mode => mode === "walk" ? 2 : 3,
   readTeachList = actions => actions, classroom, platform, setManualAxis = () => {}, manualSpeedStorage, microphone = false,
   readRemoteVoiceStatus = () => { throw new Error("Unexpected classroom remote voice status read"); }, beforeVoiceStep = () => {},
-  hiddenAtStart = false, openParacraft,
+  hiddenAtStart = false, openParacraft, unbindAction,
 } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   const ids = new Map();
@@ -202,6 +206,7 @@ async function renderer(t, {
     }
   }
   async function invoke(name, args) {
+    if (name === "bumi_unbind") return unbindAction(args.request);
     if (name === "bumi_open_paracraft") return openParacraft(args);
     if (name === "bumi_box_link") {
       assert.equal(args.request.operation, "status");
@@ -249,6 +254,16 @@ async function renderer(t, {
     const { request } = args;
     calls.push(request.operation === "connect" ? `connect:${request.id}` : request.operation);
     if (request.operation === "status") await beforeStatus();
+    if (request.operation === "firmwareCheck" || request.operation === "firmwareUpdate") {
+      assert.equal(request.connectionId, snapshot.connectionId);
+      snapshot.firmware = await firmwareAction(request);
+      return { ...snapshot };
+    }
+    if (request.operation === "robotVoice") {
+      assert.equal(request.connectionId, snapshot.connectionId);
+      snapshot.robotVoiceEnabled = await robotVoice(request.enabled);
+      return { ...snapshot, robotVoiceSent: request.enabled };
+    }
     if (request.operation === "conversationMotion") {
       conversationMotionRequests.push(JSON.parse(JSON.stringify(request)));
       assert.ok(Number.isInteger(snapshot.conversationMotion), "older hosts do not support conversation motion");
@@ -408,6 +423,9 @@ async function renderer(t, {
   }
   const audioNode = () => ({ connect() {}, disconnect() {} });
   const context = vm.createContext({ exports: {}, document, window, navigator: { ...media, platform }, Date, Event, crypto, TextEncoder, Image: window.Image, setTimeout, clearTimeout,
+    Option: class extends Control {
+      constructor(label, value) { super(); this.textContent = label; this.value = value; }
+    },
     AudioContext: class {
       state = "running";
       createMediaStreamSource = audioNode;
@@ -2817,6 +2835,194 @@ async function click(ui, id) {
   assert.ok(button && !button.disabled && !button.hidden, id + " should be available");
   button.click();
   await settle();
+}
+
+test("Bumi hides unbind on an older host", async t => {
+  const ui = await renderer(t, { legacy: true });
+  assert.ok(ui.document.getElementById("unbind-panel").hidden);
+});
+
+for (const connected of [true, false]) {
+  test("Bumi unbind prevents a write " + (connected ? "during a local connection" : "after verification expires"), async t => {
+    const calls = [];
+    const ui = await renderer(t, {
+      initial: { robotUnbindVersion: 1, ...(connected ? {} : { connected: null }) },
+      unbindAction(request) {
+        calls.push(request.operation);
+        return { ticket: "once", robots: [{ model: "Bumi", robotId: "NTXB001", shareCount: 0 }] };
+      },
+    });
+    const field = name => ui.document.getElementById("unbind-" + name);
+    field("panel").open = true;
+    field("account").value = "demo@example.org";
+    field("code").value = "123456";
+    field("code").fire("input");
+    await click(ui, "unbind-check");
+    field("robot").value = "NTXB001";
+    field("robot").fire("change");
+    field("open").click();
+    assert.equal(field("confirm").open, !connected);
+    if (!connected) {
+      await ui.tick(300001);
+      assert.match(field("status").textContent, /已过期/);
+      assert.equal(field("confirm").open, false);
+    }
+    field("submit").click();
+    assert.deepEqual(calls, ["login"]);
+  });
+}
+
+const firmwareOffer = {
+  currentVersion: "3.1.0", serverVersion: "3.2.0", description: "<b>更新说明</b>",
+  hasUpdate: true, phase: "idle", progress: null, revision: 1,
+};
+
+test("Bumi firmware requires confirmation, scopes progress to the Wi-Fi link and waits for success", async t => {
+  const calls = [];
+  const ui = await renderer(t, {
+    initial: { firmwareUpdateVersion: 1, transport: "wifi", connectionId: "ota", firmware: firmwareOffer },
+    firmwareAction(request) {
+      calls.push(JSON.parse(JSON.stringify(request)));
+      return { ...firmwareOffer, phase: request.operation === "firmwareCheck" ? "idle" : "requested" };
+    },
+  });
+  const field = id => ui.document.getElementById("firmware-" + id);
+  assert.equal(field("notes").textContent, "<b>更新说明</b>");
+  await click(ui, "firmware-check");
+  await click(ui, "firmware-update");
+  assert.equal(field("confirm").open, true);
+  await click(ui, "firmware-cancel");
+  field("start").click();
+  assert.equal(calls.length, 1);
+  await click(ui, "firmware-update");
+  await click(ui, "firmware-start");
+  field("start").click();
+  assert.deepEqual(calls, [
+    { operation: "firmwareCheck", connectionId: "ota" },
+    { operation: "firmwareUpdate", connectionId: "ota", currentVersion: "3.1.0", targetVersion: "3.2.0" },
+  ]);
+  assert.equal(field("check").disabled, true);
+  assert.equal(ui.document.getElementById("walk-mode").disabled, true);
+  ui.emit("bumi:firmware", { connectionId: "old", firmware: { ...firmwareOffer, phase: "succeeded" } });
+  assert.match(field("status").textContent, /等待/);
+  ui.emit("bumi:firmware", { connectionId: "ota", firmware: { ...firmwareOffer, revision: 3, phase: "installing", progress: 100 } });
+  ui.emit("bumi:firmware", { connectionId: "ota", firmware: { ...firmwareOffer, revision: 2, phase: "downloading", progress: 20 } });
+  assert.equal(field("progress").value, 99);
+  assert.match(field("status").textContent, /正在安装/);
+  t.mock.timers.tick(30000);
+  assert.match(field("hint").textContent, /不要重复更新/);
+  ui.emit("bumi:firmware", { connectionId: "ota", firmware: { ...firmwareOffer, revision: 4, phase: "succeeded" } });
+  assert.match(field("status").textContent, /更新成功/);
+  assert.equal(field("update").hidden, true);
+  assert.equal(field("check").disabled, false);
+});
+
+test("Bumi firmware disconnect leaves the result unconfirmed and never replays a write", async t => {
+  const ui = await renderer(t, {
+    initial: { firmwareUpdateVersion: 1, transport: "wifi", connectionId: "ota",
+      firmware: firmwareOffer, remoteAutoRoute: true },
+    firmwareAction() { return { ...firmwareOffer, revision: 2, phase: "requested" }; },
+  });
+  await click(ui, "firmware-update");
+  await click(ui, "firmware-start");
+  ui.emit("bumi:disconnected", { id: "test-bumi", connectionId: "ota" });
+  ui.emit("bumi:firmware", { connectionId: "ota", firmware: { ...firmwareOffer, revision: 3, phase: "succeeded" } });
+  assert.equal(ui.document.getElementById("firmware-panel").hidden, true);
+  assert.match(ui.document.getElementById("operation").textContent, /结果尚未确认/);
+  assert.equal(ui.calls.filter(call => call === "firmwareUpdate").length, 1);
+});
+
+test("Bumi firmware withdraws stale offers and does not infer availability from versions", async t => {
+  const ui = await renderer(t, {
+    initial: { firmwareUpdateVersion: 1, transport: "wifi", connectionId: "ota", firmware: firmwareOffer },
+  });
+  await click(ui, "firmware-update");
+  ui.emit("bumi:firmware", { connectionId: "ota", firmware: { ...firmwareOffer, hasUpdate: null } });
+  assert.equal(ui.document.getElementById("firmware-confirm").open, false);
+  assert.equal(ui.document.getElementById("firmware-update").hidden, true);
+  ui.document.getElementById("firmware-start").click();
+  assert.ok(!ui.calls.includes("firmwareUpdate"));
+});
+
+for (const transport of ["ble", "legacy"]) {
+  test(`Bumi firmware cannot be started through ${transport}`, async t => {
+    const ui = await renderer(t, {
+      initial: { firmwareUpdateVersion: transport === "ble" ? 1 : undefined, transport: transport === "ble" ? "ble" : "wifi",
+        connectionId: "link", firmware: firmwareOffer },
+    });
+    assert.equal(ui.document.getElementById("firmware-panel").hidden, transport === "legacy");
+    assert.equal(ui.document.getElementById("firmware-update").disabled, true);
+    assert.equal(ui.document.getElementById("firmware-check").disabled, true);
+  });
+}
+
+test("Wi-Fi voice SET without a reply shows the write receipt and keeps the state unknown", async t => {
+  const requests = [];
+  const ui = await renderer(t, {
+    initial: { robotVoiceVersion: 1, transport: "wifi", connectionId: "voice-link" },
+    robotVoice(enabled) {
+      requests.push(enabled);
+      if (enabled === undefined) return false;
+      if (enabled) throw new Error("Bumi Wi-Fi 连接已断开。");
+    },
+  });
+  const status = ui.document.getElementById("robot-voice-status");
+  await click(ui, "robot-voice-off");
+  assert.equal(status.textContent, "关闭指令已发送，状态未确认");
+  assert.match(ui.document.getElementById("operation").textContent, /未回报语音状态/);
+  assert.equal(ui.document.getElementById("error").textContent, "");
+  assert.equal(ui.document.getElementById("robot-voice-read").disabled, false);
+  await click(ui, "robot-voice-read");
+  assert.equal(status.textContent, "已关闭");
+  await click(ui, "robot-voice-on");
+  assert.equal(status.textContent, "状态未确认");
+  assert.match(ui.document.getElementById("error").textContent, /已断开/);
+  assert.deepEqual(requests, [false, undefined, true]);
+});
+
+test("Windows BLE voice interaction only sends explicit writes", async t => {
+  const requests = [];
+  const ui = await renderer(t, {
+    initial: { robotVoiceVersion: 1, robotVoiceWriteOnly: true, transport: "ble", connectionId: "voice-link" },
+    robotVoice(enabled) { requests.push(enabled); },
+  });
+  const read = ui.document.getElementById("robot-voice-read");
+  assert.equal(read.disabled, true);
+  read.dispatchEvent(new Event("click"));
+  for (const action of ["off", "on"]) {
+    await click(ui, "robot-voice-" + action);
+    assert.match(ui.document.getElementById("operation").textContent, /已发送，无法通过蓝牙确认/);
+    assert.match(ui.document.getElementById("robot-voice-status").textContent, /通过 Wi-Fi 读取/);
+    assert.equal(ui.document.getElementById("error").textContent, "");
+  }
+  assert.deepEqual(requests, [false, true]);
+});
+
+for (const transport of ["ble", "wifi"]) {
+  test(`Bumi voice interaction uses the ${transport} robot's confirmed state`, async t => {
+    const requests = [];
+    const ui = await renderer(t, {
+      initial: { robotVoiceVersion: 1, transport, connectionId: "voice-link" },
+      robotVoice(enabled) {
+        requests.push(enabled);
+        if (requests.length === 4) throw new Error("Bumi 未返回语音状态。");
+        if (enabled === true) return false;
+        return enabled ?? true;
+      },
+    });
+    const status = ui.document.getElementById("robot-voice-status");
+    assert.equal(status.textContent, "状态未确认");
+    await click(ui, "robot-voice-read");
+    assert.equal(status.textContent, "已开启");
+    await click(ui, "robot-voice-off");
+    assert.equal(status.textContent, "已关闭");
+    await click(ui, "robot-voice-on");
+    assert.equal(status.textContent, "已关闭");
+    assert.match(ui.document.getElementById("error").textContent, /与设置不同/);
+    await click(ui, "robot-voice-read");
+    assert.equal(status.textContent, "状态未确认");
+    assert.deepEqual(requests, [undefined, false, true, undefined]);
+  });
 }
 
 async function beginRemote(ui) {

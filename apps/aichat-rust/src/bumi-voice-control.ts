@@ -116,3 +116,32 @@ export function syncRemoteVoiceStep(snapshot: Snapshot, remote: RemoteSession | 
       ? `在此窗口按住遥控器语音键说“向前走一步”，松开后点动一次。${routeHint}`
       : "勾选后，在此窗口用口令“向前走一步”点动。");
 }
+
+export function bindRemoteVoiceStep(get: () => { snapshot: Snapshot; remote: RemoteSession | null; routeWalk: boolean },
+    canSetRemoteVoiceStep: (session: RemoteSession | null) => session is RemoteSession,
+    consoleFocused: () => boolean, voiceNote: (message: string) => void) {
+  const remoteVoiceStepControl = document.getElementById("class-remote-voice-step") as HTMLInputElement;
+  function renderRemoteVoiceStep() {
+    const { snapshot, remote, routeWalk } = get();
+    syncRemoteVoiceStep(snapshot, remote, remoteVoiceStepControl, canSetRemoteVoiceStep(remote), routeWalk);
+  }
+
+  remoteVoiceStepControl.addEventListener("change", async () => {
+    const session = get().remote;
+    if (!canSetRemoteVoiceStep(session) || !consoleFocused()) { renderRemoteVoiceStep(); return; }
+    const voiceStep = remoteVoiceStepControl.checked;
+    session.voiceStepPending = true;
+    session.pendingVoice = undefined;
+    renderRemoteVoiceStep();
+    try {
+      await invoke("bumi_remote_input", { enabled: true, captureId: session.id, voiceStep });
+      if (get().remote === session) session.voiceStep = voiceStep;
+    } catch (cause) {
+      if (get().remote === session) voiceNote(String(cause));
+    } finally {
+      session.voiceStepPending = false;
+      renderRemoteVoiceStep();
+    }
+  });
+  return renderRemoteVoiceStep;
+}

@@ -408,3 +408,37 @@ BUMI_WIFI_SSID="你的WiFi" BUMI_WIFI_PWD="你的密码" cargo test --manifest-p
 | 喜马拉雅播放/控制 | `xmlyPlay` / `xmlyPause` / `xmlyStop` / `xmlyNext` / `xmlyPrev` | `xmly_play`（含 `trackId`/`albumId`/`sort`/`currentTime`/`trackTitle`/`duration`）、`xmly_pause`、`xmly_stop`、`xmly_next`、`xmly_prev` | 仅 Wi-Fi | `xmly_return`（TCP `TXT` 原包经 `bumi:audio` 定向投递至 `bumi-control`） |
 
 TCP 二进制消息类型 `WAV_BYTE = 1` 与 `VOICE = 5` 按官方接收行为保持忽略，仅解析 `TXT = 0` JSON 帧；同时兼容识别 `audio_upload_result`、`asr_text` 回包及 BLE `DOUBAO_VOICE_CONTROL_RESULT (0x55)` 分片回包重组。
+
+## 14. 关闭机器人唤醒词
+
+通过 Wi-Fi 或 macOS 蓝牙连接 Bumi 后，在「手动遥控 → 语音交互」点「关闭」。收到机器人回报后显示「已关闭」。可点「开启」恢复唤醒，或点「读取状态」核对当前设置。
+
+Wi-Fi 设置沿用 NOETIX Run 3.2.2 的顺序。点击「关闭」或「开启」会直接发送一次设置指令，两秒后查询状态。即使从未收到语音状态，也不会先发查询阻塞设置。单独点「读取状态」只查询，不重发设置。
+
+若 Wi-Fi 写入成功但未收到语音回包，界面提示「指令已发送，状态未确认」。本次操作的 `robotVoiceSent` 仅表示已发送的目标值，只有 `robotVoiceEnabled` 表示机器人回报的状态。可在 NOETIX Run 中核对语音开关和固件更新。实测一台固件 3.1.0 的 Bumi 可回报电量和步态，但未回报语音状态。不能据此判断开关是否生效，也不能按版本推断其他设备的能力。
+
+Windows 蓝牙只发送开关指令，禁用「读取状态」，设置后也不查询。界面只提示已发送，需通过 Wi-Fi 核对状态。
+
+桌面端按 NOETIX Run 3.2.2 的协议发送指令。BLE 用 `0x39` 加 `0` 或 `1` 设置，仅 macOS 等待两秒后用 `0x3A` 查询，并重组 `0x55` 分片。Wi-Fi 用 `set_bumi_voice_enabled` 设置 `data.internal_capture_audio_data_to_agent_enable`，用 `get_bumi_voice_enabled` 查询。状态以机器人回包中的布尔值为准。
+
+## 15. 通过 Wi-Fi 更新机器人固件
+
+1. 连接 Bumi，展开「Wi-Fi 设置与内置摄像头」下方的「机器人固件」。点「检查更新」可重新向机器人查询版本。蓝牙直连时请先切换到 Wi-Fi。
+2. 机器人明确报告有更新且当前版本、目标版本完整时，面板展示版本变化和机器人提供的说明。点「更新固件」，核对设备和版本，再点「确认更新」。
+3. 请让机器人停稳，结束示教和课堂任务，保持供电和网络畅通。桌面端为防止断电，在发送前要求实测电量至少为 30%。机器人自行下载和安装，期间不要关闭控制台或操作机器人。
+4. 进度百分比只表示当前阶段。只有明确的成功回报才显示成功。若断线或长时间没有回报，请勿重复发起更新。等机器人完成重启，再手动连接核对版本。
+
+桌面端通过快照 `firmwareUpdateVersion: 1` 提供入口。旧宿主缺少该能力时隐藏面板。Bumi 控制窗口使用 `firmwareCheck` 和 `firmwareUpdate`，两者均绑定当前连接。更新前通过同一 TCP 8888 连接重新读取 `hello.data.ota`、状态及电量，核对用户确认的两个版本，只发送一次 `{"cmd":"ota_update"}`。控制台不接收自定义固件地址或文件。握手仅提取显示所需字段，不将设备密钥传给界面。
+
+按 NOETIX Run 3.2.2 的本地 Wi-Fi 协议解析 `ota_report.data.status`。-1 为失败，0 为空闲，1 为下载中，2 为已下载，3 为安装中，4 为成功。`bumi:firmware` 事件按连接 ID 和修订号过滤。更新期间阻止运动写入、保留停止操作，并暂停本次会话的自动重连，避免重启时自动选择步态。不会在超时、断线或重连后重放升级请求。
+
+## 16. 解除 NOETIX 账号绑定
+
+1. 等小布米停稳，结束课堂或示教并断开本地连接。在「Bumi 机器人」窗口顶部展开「解绑机器人」。解绑需要联网，机器人本身无需连接电脑。
+2. 输入所有者的 NOETIX 手机号或邮箱，获取验证码。短信登录需在独立窗口完成滑块验证。输入验证码，点「登录并查看机器人」。
+3. 按型号和机器人 ID 选择设备，核对共享人数后再点「确认解绑」。解绑会收回共享使用权限，其他手机号可以重新激活设备。只想停止本次控制时点「断开连接」即可。
+4. 如果没有明确的成功提示，请先在 NOETIX Run 中核对设备归属。系统不会自动重发解绑请求。成功后仅清除名称与该机器人 ID 相符的 Wi-Fi 自动重连目标，不删除配网密码。
+
+协议依据是用户提供的 NOETIX Run 3.2.2 APK。桌面快照以 `robotUnbindVersion: 1` 声明支持。只有本地控制窗口能调用 `bumi_unbind`。Rust 端通过固定 HTTPS 服务 `api.noetixrobotics.com/robot/api/v1` 登录并读取 `GET /auth/currentUser`，只展示可识别为本人所有的 Bumi。共享设备的「删除」不在本功能范围内。登录令牌只在原生端内存中短时使用，页面拿到的确认凭据限用一次，有效期五分钟。提交前重新读取账号列表，核对设备 ID、型号、所有者权限及共享人数。仅向 `POST /robot/unbind` 提交所选 `robotId`，仅数值 `code: 0` 表示成功。
+
+本地测试使用模拟账号、设备、验证码服务和解绑回包。真实短信、邮件、滑块服务及云端解绑需要所有者账号另行验证。

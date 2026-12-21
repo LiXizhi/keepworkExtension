@@ -1,6 +1,7 @@
 //! Bumi Wi-Fi runtime: Windows current Wi-Fi info, UDP 9090 passive LAN discovery,
 //! and TCP 8888 control client with 15s no-data watchdog, 5s heartbeat, and 3x2s retry.
 
+use super::firmware;
 use super::protocol::{Description, Reading};
 use super::twin;
 use super::wifi_protocol::{
@@ -410,6 +411,7 @@ pub(super) struct IncomingTcpMessage {
 
 #[derive(Clone)]
 pub(super) struct TcpSender {
+    firmware: watch::Receiver<firmware::State>,
     writer: Arc<Mutex<OwnedWriteHalf>>,
     link_lost: Arc<AtomicBool>,
 }
@@ -424,11 +426,12 @@ impl TcpSender {
             return Err("Bumi Wi-Fi 连接已断开，请重新连接。".into());
         }
         let (packet, text) = encode_tcp_json(json)?;
-        let write_result = timeout(Duration::from_secs(3), async {
-            let mut guard = self.writer.lock().await;
-            guard.write_all(&packet).await
-        })
-        .await;
+        let mut guard = timeout(Duration::from_secs(3), self.writer.lock())
+            .await.map_err(|_| "Wi-Fi 正忙，请稍后再试。")?;
+        if self.firmware.borrow().busy() && json["cmd"] != "stop_image" {
+            return Err(firmware::BUSY.into());
+        }
+        let write_result = timeout(Duration::from_secs(3), guard.write_all(&packet)).await;
         match write_result {
             Ok(Ok(())) => {
                 if let Some(app) = monitor {
@@ -446,6 +449,7 @@ impl TcpSender {
 }
 
 pub(super) struct TcpLink {
+    pub(super) firmware: watch::Sender<firmware::State>,
     pub(super) ip: Ipv4Addr,
     writer: Arc<Mutex<OwnedWriteHalf>>,
     rx_tx: broadcast::Sender<IncomingTcpMessage>,
@@ -554,6 +558,8 @@ impl TcpLink {
         let reader_lost = Arc::clone(&link_lost);
         let reader_monitor_active = Arc::clone(&monitor_active);
         let reader_monitor_app = monitor_app.clone();
+        let firmware = watch::Sender::new(firmware::State::default());
+        let reader_firmware = firmware.clone();
         tokio::spawn(async move {
             let mut last_rx = Instant::now();
             loop {
@@ -561,17 +567,44 @@ impl TcpLink {
                 if remaining.is_zero() {
                     break;
                 }
+                // The installer can go quiet longer than the normal 15 s watchdog.
+                // Keep the same in-flight read so a partial frame is never discarded.
+                let read = read_tcp_frame(&mut reader);
+                tokio::pin!(read);
                 let frame = tokio::select! {
                     biased;
                     _ = stop_reader.changed() => return,
-                    res = timeout(remaining, read_tcp_frame(&mut reader)) => res,
+                    res = timeout(remaining, &mut read) => res,
+                };
+                let frame = if frame.is_err() && reader_firmware.borrow().busy() {
+                    tokio::select! {
+                        biased;
+                        _ = stop_reader.changed() => return,
+                        res = timeout(Duration::from_secs(120), &mut read) => res,
+                    }
+                } else {
+                    frame
                 };
                 match frame {
                     Ok(Ok(frame)) => {
                         last_rx = Instant::now();
+                        let mut log_frame = reader_monitor_active.load(Ordering::Relaxed);
                         if frame.msg_type == TCP_MSG_TYPE_TXT {
                             if let Ok(text) = std::str::from_utf8(&frame.payload) {
                                 match parse_tcp_json(text) {
+                                    // A hello reply may contain robot_info.key in both text and hex.
+                                    Some(TcpEvent::Firmware(mut info)) => {
+                                        log_frame = false;
+                                        reader_firmware.send_if_modified(|state| {
+                                            if state.busy() { return false; }
+                                            info.revision = state.revision + 1;
+                                            *state = info;
+                                            true
+                                        });
+                                    }
+                                    Some(TcpEvent::OtaReport(phase, progress)) => {
+                                        reader_firmware.send_modify(|state| state.report(phase, progress));
+                                    }
                                     Some(TcpEvent::Reading(reading)) => {
                                         readings_tx.send_modify(|state| match reading {
                                             Reading::Battery(v) => state.set_battery(v),
@@ -630,7 +663,7 @@ impl TcpLink {
                                 }
                             }
                         }
-                        if reader_monitor_active.load(Ordering::Relaxed) {
+                        if log_frame {
                             if let Some(app) = reader_monitor_app.as_ref() {
                                 let desc = describe_tcp_rx(frame.msg_type, &frame.payload);
                                 emit_wifi_frame(app, "rx", &frame.payload, desc);
@@ -680,6 +713,7 @@ impl TcpLink {
 
         Ok(Self {
             ip,
+            firmware,
             writer,
             rx_tx,
             stop,
@@ -697,6 +731,7 @@ impl TcpLink {
 
     pub(super) fn sender(&self) -> TcpSender {
         TcpSender {
+            firmware: self.firmware.subscribe(),
             writer: Arc::clone(&self.writer),
             link_lost: Arc::clone(&self.link_lost),
         }
@@ -710,6 +745,12 @@ impl TcpLink {
     ) -> Result<(), String> {
         if self.link_lost.load(Ordering::Acquire) {
             return Err("Bumi Wi-Fi 连接已断开，请重新连接。".into());
+        }
+        if self.firmware.borrow().busy() && !matches!(command,
+            Command::Status | Command::Battery | Command::Move { vx: 0, vy: 0, vyaw: 0 }
+            | Command::StopTeach | Command::StopSpeak | Command::StopAudio | Command::XmlyStop
+        ) {
+            return Err(firmware::BUSY.into());
         }
         let json = command_to_tcp_json(command)?;
         let (packet, text) = encode_tcp_json(&json)?;
@@ -733,6 +774,97 @@ impl TcpLink {
                 Err(format!("发送 Wi-Fi 指令失败（{err}）"))
             }
             Err(_) => Err("发送 Wi-Fi 指令超时，请检查网络连接。".into()),
+        }
+    }
+
+    pub(super) async fn check_firmware(
+        &self,
+        lifetime: &mut watch::Receiver<()>,
+        monitor: Option<&AppHandle>,
+    ) -> Result<(), String> {
+        if self.firmware.borrow().busy() {
+            return Err(firmware::BUSY.into());
+        }
+        let mut rx = self.subscribe();
+        self.sender().send_json(&tcp_hello_json(), monitor).await?;
+        tokio::select! {
+            biased;
+            _ = lifetime.changed() => Err("已取消检查固件。".into()),
+            _ = sleep(Duration::from_secs(5)) => Err("未收到固件信息，请检查网络连接。".into()),
+            result = async {
+                loop {
+                    match rx.recv().await {
+                        Ok(msg) if msg.msg_type == TCP_MSG_TYPE_TXT => {
+                            if matches!(std::str::from_utf8(&msg.payload).ok().and_then(parse_tcp_json),
+                                Some(TcpEvent::Firmware(_))) { return Ok(()); }
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => return Err("Bumi Wi-Fi 连接已断开。".to_owned()),
+                    }
+                }
+            } => result,
+        }
+    }
+
+    pub(super) async fn start_firmware(
+        &self,
+        current: &str,
+        target: &str,
+        lifetime: &mut watch::Receiver<()>,
+        monitor: Option<&AppHandle>,
+    ) -> Result<(), String> {
+        let (packet, text) = encode_tcp_json(&serde_json::json!({"cmd":"ota_update"}))?;
+        let mut writer = timeout(Duration::from_secs(3), self.writer.lock())
+            .await.map_err(|_| "Wi-Fi 正忙，请稍后再试。")?;
+        if !self.is_live() || !matches!(lifetime.has_changed(), Ok(false)) {
+            return Err("原 Bumi 连接已失效。".into());
+        }
+        // Latch before the first byte. Even a timed-out write may have reached Bumi.
+        let mut accepted = Ok(());
+        self.firmware.send_if_modified(|state| {
+            accepted = state.begin(current, target);
+            accepted.is_ok()
+        });
+        accepted?;
+        if !matches!(timeout(Duration::from_secs(3), writer.write_all(&packet)).await, Ok(Ok(()))) {
+            return Err("无法确认更新请求是否送达。请保持供电，不要重复更新。".into());
+        }
+        if let Some(app) = monitor {
+            emit_wifi_frame(app, "tx", &packet, describe_tcp_tx(&text));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn query_robot_voice(
+        &self,
+        lifetime: &mut watch::Receiver<()>,
+        monitor: Option<&AppHandle>,
+    ) -> Result<Option<bool>, String> {
+        let mut rx = self.subscribe();
+        self.send_command(&Command::GetRobotVoice, lifetime, monitor).await?;
+        tokio::select! {
+            biased;
+            _ = lifetime.changed() => return Err("Bumi 控制窗口已关闭。".into()),
+            result = timeout(Duration::from_secs(5), async {
+                loop {
+                    match rx.recv().await {
+                        Ok(msg) if msg.msg_type == TCP_MSG_TYPE_TXT => {
+                            let event = std::str::from_utf8(&msg.payload).ok().and_then(parse_tcp_json);
+                            if let Some(TcpEvent::RobotVoice(enabled)) = event {
+                                return Ok(Some(enabled));
+                            }
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Err("Bumi Wi-Fi 连接已断开。".to_owned());
+                        }
+                    }
+                }
+            }) => match result {
+                Ok(reply) => reply,
+                Err(_) if !self.is_live() => Err("Bumi Wi-Fi 连接已断开。".into()),
+                Err(_) => Ok(None),
+            },
         }
     }
 
@@ -1183,6 +1315,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
+            let mut voice_enabled = true;
             loop {
                 let Ok(frame) = read_tcp_frame(&mut stream).await else {
                     break;
@@ -1190,8 +1323,17 @@ mod tests {
                 assert_eq!(frame.msg_type, TCP_MSG_TYPE_TXT);
                 let parsed: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
                 let cmd = parsed["cmd"].as_str().unwrap_or("").to_owned();
-                seen_server.lock().await.push(parsed);
+                seen_server.lock().await.push(parsed.clone());
                 let reply = match cmd.as_str() {
+                    "set_bumi_voice_enabled" => {
+                        voice_enabled = parsed["data"]["internal_capture_audio_data_to_agent_enable"]
+                            .as_bool().unwrap();
+                        None
+                    }
+                    "get_bumi_voice_enabled" => Some(json!({
+                        "cmd": "get_bumi_voice_enabled",
+                        "data": { "internal_capture_audio_data_to_agent_enable": voice_enabled },
+                    })),
                     "show_audio_list" => {
                         Some(json!({"cmd": "audio_list", "data": ["intro.wav", "story.mp3"]}))
                     }
@@ -1237,6 +1379,12 @@ mod tests {
         link.send_command(&Command::Volume { percent: 65 }, &mut lifetime, None)
             .await
             .unwrap();
+
+        assert_eq!(link.query_robot_voice(&mut lifetime, None).await.unwrap(), Some(true));
+        for enabled in [false, true] {
+            link.send_command(&Command::SetRobotVoice { enabled }, &mut lifetime, None).await.unwrap();
+            assert_eq!(link.query_robot_voice(&mut lifetime, None).await.unwrap(), Some(enabled));
+        }
 
         let rx = link.subscribe();
         link.send_command(&Command::AudioList, &mut lifetime, None)

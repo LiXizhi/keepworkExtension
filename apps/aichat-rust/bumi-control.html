@@ -139,6 +139,69 @@
         </div>
         <p id="wifi-status" class="operation" role="status"></p>
       </details>
+      <details class="wifi-panel" id="firmware-panel" hidden>
+        <summary>机器人固件 <span id="firmware-version"></span><span id="firmware-badge"></span></summary>
+        <div class="firmware-body">
+          <div class="wifi-current-row">
+            <strong id="firmware-status" role="status"></strong>
+            <div class="firmware-buttons">
+              <button type="button" id="firmware-check" class="secondary" disabled>检查更新</button>
+              <button type="button" id="firmware-update" class="primary" disabled hidden>更新固件</button>
+            </div>
+          </div>
+          <progress id="firmware-progress" max="100" aria-label="固件更新进度" hidden></progress>
+          <p class="description" id="firmware-notes" hidden></p>
+          <p class="hint" id="firmware-hint"></p>
+        </div>
+      </details>
+      <details class="wifi-panel" id="unbind-panel" hidden>
+        <summary>解绑机器人</summary>
+        <p class="description">解除小布米与 NOETIX 账号的绑定。仅设备所有者可操作，解绑后将收回所有共享权限。</p>
+        <div id="unbind-login">
+          <div class="wifi-history-row">
+            <label>NOETIX 账号
+              <input id="unbind-account" autocomplete="off" maxlength="254" placeholder="已绑定的手机号或邮箱" spellcheck="false">
+            </label>
+            <button type="button" id="unbind-send" disabled>获取验证码</button>
+          </div>
+          <div class="wifi-history-row">
+            <label>验证码
+              <input id="unbind-code" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="短信或邮箱验证码">
+            </label>
+            <button type="button" id="unbind-check" class="primary" disabled>登录并查看机器人</button>
+          </div>
+          <p class="hint">账号和验证码仅用于向 NOETIX 验证身份。请使用已有账号。手机验证将在独立窗口中打开。</p>
+        </div>
+        <div class="wifi-history-row" id="unbind-list" hidden>
+          <label>名下的小布米
+            <select id="unbind-robot"></select>
+          </label>
+          <button type="button" id="unbind-reset">切换账号</button>
+          <button type="button" id="unbind-open" disabled>解绑机器人</button>
+        </div>
+        <p class="operation" role="status" id="unbind-status"></p>
+        <p class="hint" id="unbind-blocked" hidden>请先停止操作并断开机器人连接，再确认解绑。</p>
+      </details>
+      <dialog id="unbind-confirm" class="remote-shield" aria-labelledby="unbind-title" aria-describedby="unbind-effect">
+        <h2 id="unbind-title">确认解绑机器人？</h2>
+        <strong id="unbind-target"></strong>
+        <p id="unbind-shares"></p>
+        <p id="unbind-effect">解绑后，此账号将无法在 NOETIX Run 中直接连接这台机器人。其他手机号可重新激活并使用它。</p>
+        <div class="firmware-buttons">
+          <button type="button" id="unbind-cancel" autofocus>取消</button>
+          <button type="button" id="unbind-submit">确认解绑</button>
+        </div>
+      </dialog>
+      <dialog id="firmware-confirm" class="remote-shield" aria-labelledby="firmware-title">
+        <h2 id="firmware-title">确认更新机器人固件？</h2>
+        <strong id="firmware-target"></strong>
+        <p>请确认机器人已放稳，周围无人，电量至少为 30%。更新期间请保持供电和 Wi-Fi 连接，不要关闭控制台或操作机器人。</p>
+        <p>机器人可能会重启。请等重启完成后重新连接，核对固件版本。</p>
+        <div class="firmware-buttons">
+          <button type="button" id="firmware-cancel" autofocus>取消</button>
+          <button type="button" id="firmware-start" class="primary">确认更新</button>
+        </div>
+      </dialog>
     </section>
 
     <div class="control-toolbar" id="control-toolbar">
@@ -242,6 +305,18 @@
           </details>
         </section>
       </div>
+      <section class="conversation-motion" id="robot-voice-panel" aria-labelledby="robot-voice-title" hidden>
+        <div class="motion-setting">
+          <h3 id="robot-voice-title">语音交互</h3>
+          <output id="robot-voice-status" role="status"></output>
+        </div>
+        <p class="movement-note">关闭后，Bumi 将停止响应自身的唤醒词。</p>
+        <div class="audio-sub-actions">
+          <button id="robot-voice-off" class="secondary" type="button" disabled>关闭</button>
+          <button id="robot-voice-on" class="secondary" type="button" disabled>开启</button>
+          <button id="robot-voice-read" class="secondary" type="button" disabled>读取状态</button>
+        </div>
+      </section>
       <section class="conversation-motion" aria-labelledby="motion-caption">
         <div class="motion-setting">
           <h3 id="motion-caption"><label for="conversation-motion">对话时自主动作</label></h3>

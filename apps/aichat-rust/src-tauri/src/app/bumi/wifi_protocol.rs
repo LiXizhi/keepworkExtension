@@ -2,7 +2,7 @@
 //! UDP 9090 passive LAN discovery, and TCP 8888 control framing & JSON codec.
 //! Verified against NOETIX Run 3.2.2 (`com.noetix.robotics`).
 
-use super::protocol::{frame_data, parse_teach_list, Description, Reading};
+use super::protocol::{frame_data, parse_teach_list, Description, Reading, ROBOT_VOICE_STATE_KEY};
 use super::{Command, TeachAction};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
@@ -461,6 +461,13 @@ pub(super) fn command_to_tcp_json(command: &Command) -> Result<Value, &'static s
             json!({ "cmd": "set_volume", "data": { "volume": volume } })
         }
         Command::Volume { .. } => return Err("音量必须在 0–100 之间。"),
+        Command::GetRobotVoice => json!({ "cmd": "get_bumi_voice_enabled" }),
+        Command::SetRobotVoice { enabled } => {
+            json!({
+                "cmd": "set_bumi_voice_enabled",
+                "data": { (ROBOT_VOICE_STATE_KEY): enabled },
+            })
+        }
         Command::AudioList => json!({ "cmd": "show_audio_list" }),
         Command::PlayAudio { filename } => {
             let name = validate_audio_filename(filename)?;
@@ -545,7 +552,7 @@ pub(super) fn tcp_keepalive_json() -> Value {
 }
 
 pub(super) fn tcp_hello_json() -> Value {
-    json!({ "cmd": "hello", "data": { "name": "keepwork-desktop" } })
+    json!({ "cmd": "hello" })
 }
 
 /// Official `WifiCommand.imageStart` / `CommandNoetix2Util.startImage` on TCP 8888.
@@ -581,6 +588,9 @@ pub(super) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
 
 #[derive(Debug, PartialEq)]
 pub(super) enum TcpEvent {
+    Firmware(super::firmware::State),
+    OtaReport(super::firmware::Phase, Option<u8>),
+    RobotVoice(bool),
     Reading(Reading),
     TeachList(Vec<TeachAction>),
     AudioList(Vec<String>),
@@ -663,6 +673,11 @@ pub(super) fn parse_tcp_json(raw: &str) -> Option<TcpEvent> {
         .to_ascii_lowercase();
     let data = value.get("data");
     match cmd.as_str() {
+        "hello" => Some(TcpEvent::Firmware(super::firmware::State::from_hello(&value["data"]))),
+        "ota_report" => {
+            let (phase, progress) = super::firmware::report(data?)?;
+            Some(TcpEvent::OtaReport(phase, progress))
+        }
         "battery" | "get_battery" => {
             let percent = json_u8(
                 data.and_then(|d| d.get("battery_percent").or_else(|| d.get("battery")))
@@ -690,6 +705,9 @@ pub(super) fn parse_tcp_json(raw: &str) -> Option<TcpEvent> {
                 .or_else(|| data.and_then(parse_audio_name_array))
                 .unwrap_or_default();
             Some(TcpEvent::AudioList(list))
+        }
+        "get_bumi_voice_enabled" | "bumi_voice_enabled" => {
+            super::protocol::robot_voice_status(&value).map(TcpEvent::RobotVoice)
         }
         "audio_upload_result" => Some(TcpEvent::AudioUploadResult(
             data.cloned().unwrap_or_else(|| value.clone()),
@@ -730,6 +748,12 @@ pub(super) fn describe_tcp_tx(json_text: &str) -> Description {
         Ok(value) => match value.get("cmd").and_then(Value::as_str) {
             Some("get_battery") => "Wi-Fi 查询电量".into(),
             Some("get_status") => "Wi-Fi 查询状态".into(),
+            Some("get_bumi_voice_enabled") => "Wi-Fi 查询语音交互状态".into(),
+            Some("set_bumi_voice_enabled") => match super::protocol::robot_voice_status(&value) {
+                Some(true) => "Wi-Fi 请求开启语音交互".into(),
+                Some(false) => "Wi-Fi 请求关闭语音交互".into(),
+                None => "Wi-Fi 设置语音交互".into(),
+            },
             Some("walk") => "Wi-Fi 请求行走模式".into(),
             Some("run") => "Wi-Fi 请求全身行走模式".into(),
             Some("motion") => match value["data"]["motion_id"].as_str() {
@@ -752,6 +776,7 @@ pub(super) fn describe_tcp_tx(json_text: &str) -> Description {
             }
             Some("heartbeat") => "Wi-Fi 心跳".into(),
             Some("hello") => "Wi-Fi 握手".into(),
+            Some("ota_update") => "Wi-Fi 请求更新机器人固件".into(),
             Some("start_image") => "Wi-Fi 开启机器人内置摄像头".into(),
             Some("stop_image") => "Wi-Fi 关闭机器人内置摄像头".into(),
             Some("tts") => "Wi-Fi 文字说话（tts）".into(),
@@ -820,6 +845,12 @@ pub(super) fn describe_tcp_rx(msg_type: u32, payload: &[u8]) -> Description {
     }
     let text = std::str::from_utf8(payload).ok();
     let summary = match text.and_then(parse_tcp_json) {
+        Some(TcpEvent::Firmware(_)) => return Description {
+            opcode: None,
+            summary: "Wi-Fi 握手回报".into(),
+            text: None,
+        },
+        Some(TcpEvent::OtaReport(_, _)) => "Wi-Fi 固件更新进度".into(),
         Some(TcpEvent::Reading(Reading::Battery(p))) => format!("Wi-Fi 电量：{p}%"),
         Some(TcpEvent::Reading(Reading::Status(s))) => format!("Wi-Fi 运行状态码：{s}"),
         Some(TcpEvent::TeachList(list)) => format!("Wi-Fi 示教动作库（{} 项）", list.len()),
@@ -827,6 +858,7 @@ pub(super) fn describe_tcp_rx(msg_type: u32, payload: &[u8]) -> Description {
         Some(TcpEvent::AudioUploadResult(_)) => "Wi-Fi 音频上传结果（audio_upload_result）".into(),
         Some(TcpEvent::XmlyReturn(_)) => "Wi-Fi 喜马拉雅回包（xmly_return）".into(),
         Some(TcpEvent::AsrText(asr)) => format!("Wi-Fi 语音识别（asr_text）：{asr}"),
+        Some(TcpEvent::RobotVoice(enabled)) => format!("Wi-Fi 语音交互：{}", if enabled { "开启" } else { "关闭" }),
         Some(TcpEvent::Other { cmd }) => format!("Wi-Fi 消息（{cmd}）"),
         None => "Wi-Fi 文本帧".into(),
     };
@@ -840,6 +872,17 @@ pub(super) fn describe_tcp_rx(msg_type: u32, payload: &[u8]) -> Description {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn robot_voice_never_confirms_a_set_echo_or_a_default_setting() {
+        for message in [
+            r#"{"cmd":"set_bumi_voice_enabled","data":{"internal_capture_audio_data_to_agent_enable":false}}"#,
+            r#"{"cmd":"get_bumi_voice_enabled","data":{"open_voice_control_default_enabled":true}}"#,
+            r#"{"cmd":"bumi_voice_enabled","data":{"internal_capture_audio_data_to_agent_enable":0}}"#,
+        ] {
+            assert!(!matches!(parse_tcp_json(message), Some(TcpEvent::RobotVoice(_))));
+        }
+    }
 
     #[test]
     fn encodes_v1_plaintext_ble_wifi_frame() {

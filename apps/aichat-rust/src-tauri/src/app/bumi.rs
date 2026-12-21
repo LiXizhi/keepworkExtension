@@ -18,6 +18,8 @@ mod teacher;
 pub(super) use teacher::{teacher_action, teacher_gait, teacher_stop};
 pub(super) mod box_link;
 pub(super) mod chat;
+mod firmware;
+pub(super) mod unbind;
 #[cfg(any(target_os = "macos", windows))]
 mod classroom;
 #[cfg(any(target_os = "macos", windows))]
@@ -64,6 +66,7 @@ const UNSUPPORTED: &str = "Bumi 蓝牙控制需要 macOS 或 Windows 桌面版�
 
 #[derive(Default)]
 pub(super) struct Control {
+    unbind: unbind::Account,
     window: Mutex<Option<watch::Sender<()>>>,
     simulator: Mutex<Option<simulator::Session>>,
     layout_requests: simulator_layout::Requests,
@@ -176,6 +179,19 @@ pub(super) enum Request {
     Disconnect,
     Listen {
         enabled: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    RobotVoice {
+        connection_id: String,
+        enabled: Option<bool>,
+    },
+    #[serde(rename_all = "camelCase")]
+    FirmwareCheck { connection_id: String },
+    #[serde(rename_all = "camelCase")]
+    FirmwareUpdate {
+        connection_id: String,
+        current_version: String,
+        target_version: String,
     },
     LocateVision(vision::LocateInput),
     InterpretWalk(walk_intent::Input),
@@ -335,6 +351,10 @@ pub(super) enum Command {
     Volume {
         percent: u8,
     },
+    #[serde(skip_deserializing)]
+    GetRobotVoice,
+    #[serde(skip_deserializing)]
+    SetRobotVoice { enabled: bool },
     AudioList,
     PlayAudio {
         filename: String,
@@ -586,6 +606,20 @@ pub(super) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     robot_audio_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    robot_voice_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    robot_voice_write_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    robot_voice_sent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firmware_update_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    robot_unbind_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firmware: Option<firmware::State>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    robot_voice_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     audio_files: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transport: Option<TransportKind>,
@@ -673,6 +707,13 @@ impl Snapshot {
             wifi_auto_discovery_version: Some(1),
             robot_camera_version: Some(1),
             robot_audio_version: Some(1),
+            robot_voice_version: None,
+            robot_voice_write_only: None,
+            robot_voice_sent: None,
+            firmware_update_version: None,
+            robot_unbind_version: None,
+            firmware: None,
+            robot_voice_enabled: None,
             audio_files: None,
             transport: None,
             wifi_ip: None,
@@ -903,6 +944,7 @@ fn open_on_window_thread(
                     .is_some_and(|current| current.subscribe().same_channel(&navigation_owner.1))
                 {
                     navigation_owner.0.box_link.lock().unwrap().detach_console();
+                    navigation_owner.0.unbind.clear();
                 }
             }
             #[cfg(any(target_os = "macos", windows))]
@@ -961,6 +1003,7 @@ fn open_on_window_thread(
                         && event_window.hide().is_ok()
                     {
                         api.prevent_close();
+                        control.unbind.clear();
                         control.remote.lock().unwrap().revoke_foreground(&closed);
                         control.robot_camera.lock().unwrap().stop_control();
                         let _ = event_window
@@ -1011,6 +1054,7 @@ impl Control {
             .is_some_and(|current| current.subscribe().same_channel(closed))
         {
             window.take();
+            self.unbind.clear();
             self.box_link.lock().unwrap().detach_console();
             self.robot_camera.lock().unwrap().stop(None);
             *self.chat.lock().unwrap() = Default::default();
@@ -1375,6 +1419,13 @@ pub(super) async fn bumi_control(
                 wifi_auto_discovery_version: None,
                 robot_camera_version: None,
                 robot_audio_version: None,
+                robot_voice_version: None,
+                robot_voice_write_only: None,
+                robot_voice_sent: None,
+                firmware_update_version: None,
+                robot_unbind_version: None,
+                firmware: None,
+                robot_voice_enabled: None,
                 audio_files: None,
                 transport: None,
                 wifi_ip: None,

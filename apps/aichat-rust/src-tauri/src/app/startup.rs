@@ -840,6 +840,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             super::bumi::bumi_control,
+            super::bumi::unbind::bumi_unbind,
             super::bumi::simulator::bumi_open_paracraft,
             super::bumi::simulator::bumi_simulator_close,
             super::bumi::simulator::bumi_simulator_screenshot,

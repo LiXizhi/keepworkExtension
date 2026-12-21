@@ -35,13 +35,14 @@ mod npl_wifi;
 pub(in crate::app) use npl_wifi::listen as start_npl_listener;
 mod provision;
 mod query;
+mod snapshot;
 use error::{ble_error, during, map_error};
 use locomotion::{
     check_teach_recording, confirm_gait, ensure_ready_for_posture, needs_voice_status,
     prepare_locomotion_mode, retry_gait_status,
 };
 use provision::provision_wifi_over_ble;
-use query::{query_reading, query_teach_list, TIMED_OUT};
+use query::{query_reading, query_robot_voice, query_teach_list, TIMED_OUT};
 
 pub(super) type Adapters =
     Shared<futures_util::future::BoxFuture<'static, Result<Vec<Adapter>, String>>>;
@@ -120,9 +121,55 @@ struct Connection {
     teach_actions: watch::Sender<Arc<[TeachAction]>>,
     teach_saved_at: Option<Instant>,
     audio_files: Vec<String>,
+    robot_voice_enabled: Option<bool>,
+}
+
+fn robot_voice_write_only(transport: TransportKind) -> bool {
+    cfg!(windows) && matches!(transport, TransportKind::Ble)
 }
 
 impl Connection {
+    fn firmware(&self) -> Option<super::firmware::State> {
+        match &self.transport {
+            LinkTransport::Wifi { tcp } => Some(tcp.firmware.borrow().clone()),
+            LinkTransport::Ble { .. } => None,
+        }
+    }
+
+    async fn firmware_action(
+        &mut self,
+        id: &str,
+        versions: Option<(&str, &str)>,
+        lifetime: &mut watch::Receiver<()>,
+        monitor: Option<&AppHandle>,
+    ) -> Result<(), String> {
+        if self.id != id || self.link_lost.load(Ordering::Acquire) {
+            return Err("原 Bumi 连接已改变，请重新检查固件。".into());
+        }
+        if self.moving || self.teach_recording {
+            return Err("请先停止移动和示教，再操作固件。".into());
+        }
+        let LinkTransport::Wifi { tcp } = &self.transport else {
+            return Err("更新固件需要通过 Wi-Fi 连接 Bumi。".into());
+        };
+        let Some((current, target)) = versions else {
+            return tcp.check_firmware(lifetime, monitor).await;
+        };
+        tcp.firmware.borrow().check_offer(current, target)?;
+        // Revalidate the offer, posture and battery on this very socket.
+        tcp.check_firmware(lifetime, monitor).await?;
+        self.send(Command::Status, lifetime, monitor, None).await?;
+        if !matches!(self.status, Some(0..=3)) {
+            return Err("请确认 Bumi 处于安全静止状态后再更新固件。".into());
+        }
+        self.send(Command::Battery, lifetime, monitor, None).await?;
+        if !matches!(self.battery, Some(30..=100)) {
+            return Err("为避免更新中断，请先将 Bumi 充电至 30% 以上。".into());
+        }
+        let LinkTransport::Wifi { tcp } = &self.transport else { return Err(DISCONNECTED.into()) };
+        tcp.start_firmware(current, target, lifetime, monitor).await
+    }
+
     fn transport_kind(&self) -> TransportKind {
         match &self.transport {
             LinkTransport::Ble { .. } => TransportKind::Ble,
@@ -524,6 +571,45 @@ impl Bluetooth {
                 self.disconnect().await;
             }
             Request::Listen { enabled } => self.set_listening(app, enabled, &mut lifetime).await?,
+            Request::FirmwareCheck { connection_id } => {
+                let monitor = self.monitoring().then_some(app);
+                self.connection.as_mut().ok_or(DISCONNECTED)?
+                    .firmware_action(&connection_id, None, &mut lifetime, monitor).await?;
+            }
+            Request::FirmwareUpdate { connection_id, current_version, target_version } => {
+                let control = app.state::<Arc<Control>>();
+                if super::classroom::active(&control) || !crate::remote_voice::teacher_keys::stop_ready() {
+                    return Err("请先结束课堂任务并确认机器人已停稳。".into());
+                }
+                let monitor = self.monitoring().then_some(app);
+                let connection = self.connection.as_mut().ok_or(DISCONNECTED)?;
+                let result = connection.firmware_action(
+                    &connection_id, Some((&current_version, &target_version)), &mut lifetime, monitor,
+                ).await;
+                if connection.firmware().is_some_and(|state| state.busy()) {
+                    // Reconnecting normally selects walk mode. Do not do that during an OTA reboot.
+                    self.wifi_reconnect = None;
+                    self.wifi_reconnect_loaded = true;
+                    let _ = app.emit_to(super::LABEL, "bumi:wifi-auto-connect",
+                        serde_json::json!({ "active": false, "disabled": true }));
+                }
+                result?;
+            }
+            Request::RobotVoice { connection_id, enabled } => {
+                let monitor = self.monitoring().then_some(app);
+                let connection = self.connection.as_mut().ok_or(DISCONNECTED)?;
+                if connection_id != connection.id {
+                    return Err("原机器人连接已改变。".into());
+                }
+                if connection.moving || connection.teach_recording {
+                    return Err("请等 Bumi 停稳并结束示教后再操作语音交互。".into());
+                }
+                connection.update_robot_voice(enabled, &mut lifetime, monitor).await?;
+                // A write receipt belongs to this request only. Never replay it on status refresh.
+                let mut result = self.snapshot();
+                result.robot_voice_sent = enabled;
+                return Ok(result);
+            }
             Request::Send {
                 command,
                 connection_id,
@@ -574,113 +660,6 @@ impl Bluetooth {
         }
 
         Ok(self.snapshot())
-    }
-
-    pub(super) fn snapshot(&self) -> Snapshot {
-        let locomotion_mode = self.connection.as_ref().and_then(|c| c.locomotion_mode);
-        Snapshot {
-            available: true,
-            box_action_audio_requested: None,
-            conversation_motion: None,
-            guided_motion_version: Some(1),
-            remote_motion_version: Some(2),
-            remote_auto_route: Some(true),
-            remote_menu_switch: Some(true),
-            remote_classroom_keys_version: Some(1),
-            remote_native_strafe: Some(true),
-            remote_native_motion_version: Some(1),
-            remote_lateral_mode_version: Some(1),
-            remote_manual_speed_version: Some(1),
-            remote_manual_speed_axes: Some(Command::REMOTE_MANUAL_AXES),
-            remote_background_version: Some(1),
-            remote_voice_command_version: Some(1),
-            remote_classroom_voice_step_version: Some(1),
-            remote_classroom_voice_status_version: Some(1),
-            remote_classroom_voice_route_version: Some(2),
-            remote_voice_gestures: Some(true),
-            remote_voice_continue: Some(true),
-            remote_voice_step_directions: Some(true),
-            vision_version: Some(2),
-            scene_vision_version: Some(1),
-            scene_confidence_version: Some(1),
-            scene_walk_path_version: Some(1),
-            walk_path_reference_version: Some(1),
-            automatic_walk_clearance_version: Some(1),
-            walk_floor_scale_version: Some(1),
-            scene_inspection_version: Some(1),
-            search_view_version: Some(1),
-            walk_continue_version: Some(1),
-            single_frame_route_version: Some(1),
-            single_frame_estimated_step_version: Some(1),
-            single_frame_directions_version: Some(1),
-            single_frame_pulse_directions_version: Some(1),
-            single_frame_forward_count_version: Some(1),
-            scene_spoken_choice: Some(true),
-            classroom_pulse_version: Some(1),
-            teach_version: Some(1),
-            wifi_control_version: Some(1),
-            wifi_history_version: Some(1),
-            wifi_auto_discovery_version: Some(1),
-            robot_camera_version: Some(1),
-            robot_audio_version: Some(1),
-            audio_files: Some(
-                self.connection
-                    .as_ref()
-                    .map(|connection| connection.audio_files.clone())
-                    .unwrap_or_default(),
-            ),
-            transport: self.connection.as_ref().map(Connection::transport_kind),
-            wifi_ip: self.connection.as_ref().and_then(Connection::wifi_ip),
-            wifi_auto_reconnect_name: self.wifi_reconnect.as_ref().map(|target| {
-                target.name.clone().unwrap_or_else(|| target.ip.clone())
-            }),
-            wifi_info: self.wifi_info.clone(),
-            wifi_devices: self.wifi_devices.clone(),
-            wifi_credentials: self.wifi_credentials.clone(),
-            walk_intent_version: Some(1),
-            walk_intent: None,
-            vision_pose: None,
-            connection_id: self.connection.as_ref().map(|c| c.id.clone()),
-            devices: self
-                .devices
-                .iter()
-                .map(|(device, _, _)| device.clone())
-                .collect(),
-            connected: self
-                .connection
-                .as_ref()
-                .map(|connection| connection.device.clone()),
-            battery: self
-                .connection
-                .as_ref()
-                .and_then(|connection| connection.battery),
-            status: self
-                .connection
-                .as_ref()
-                .and_then(|connection| connection.status),
-            moving: self
-                .connection
-                .as_ref()
-                .is_some_and(|connection| connection.moving),
-            walk_mode: locomotion_mode == Some(LocomotionMode::Walk),
-            locomotion_mode,
-            gait_confirmed: self.connection.as_ref().map(|c| c.gait_confirmed),
-            teach_recording: self
-                .connection
-                .as_ref()
-                .is_some_and(|connection| connection.teach_recording),
-            teach_actions: Some(
-                self.connection
-                    .as_ref()
-                    .map(|connection| connection.teach_actions.borrow().to_vec())
-                    .unwrap_or_default(),
-            ),
-            listening: self
-                .listener
-                .as_ref()
-                .is_some_and(|listener| listener.active.load(Ordering::Relaxed))
-                || self.wifi_monitor.load(Ordering::Relaxed),
-        }
     }
 
     async fn set_listening(
@@ -829,6 +808,16 @@ impl Bluetooth {
         } else {
             connecting.await?
         };
+        let mut firmware = tcp.firmware.subscribe();
+        let firmware_app = app.clone();
+        let firmware_id = id.clone();
+        tokio::spawn(async move {
+            while firmware.changed().await.is_ok() {
+                let state = firmware.borrow_and_update().clone();
+                let _ = firmware_app.emit_to(super::LABEL, "bumi:firmware",
+                    serde_json::json!({"connectionId": firmware_id, "firmware": state}));
+            }
+        });
         let link_lost = Arc::clone(&tcp.link_lost);
         let mut connection = Connection {
             device,
@@ -852,6 +841,7 @@ impl Bluetooth {
             teach_actions: watch::Sender::new(Arc::from([])),
             teach_saved_at: None,
             audio_files: Vec::new(),
+            robot_voice_enabled: None,
         };
         if saved_address {
             self.confirm_saved_address(app, &mut connection, lifetime).await?;
@@ -1551,6 +1541,7 @@ async fn connect(
                     teach_actions: watch::Sender::new(Arc::from([])),
                     teach_saved_at: None,
                     audio_files: Vec::new(),
+                    robot_voice_enabled: None,
                 },
                 readings,
             ))
@@ -1720,6 +1711,11 @@ impl Connection {
     ) -> Result<(), String> {
         check_teach_recording(self.teach_recording, &command)?;
         let motion_active = command.motion_active();
+        if motion_active == Some(true)
+            && matches!(&self.transport, LinkTransport::Wifi { tcp } if tcp.firmware.borrow().busy())
+        {
+            return Err(super::firmware::BUSY.into());
+        }
         if self.moving && motion_active.is_none() {
             self.write_command(&Command::STOP, lifetime, monitor)
                 .await?;
@@ -1827,6 +1823,46 @@ impl Connection {
                     Reading::Status(status) => self.observe_gait(status),
                 }
             }
+        }
+        Ok(())
+    }
+
+    async fn update_robot_voice(
+        &mut self,
+        enabled: Option<bool>,
+        lifetime: &mut watch::Receiver<()>,
+        monitor: Option<&AppHandle>,
+    ) -> Result<(), String> {
+        self.robot_voice_enabled = None;
+        let write_only = robot_voice_write_only(self.transport_kind());
+        if write_only && enabled.is_none() {
+            return Err("Windows 蓝牙无法读取语音交互状态，请通过 Wi-Fi 查询。".into());
+        }
+        if let Some(enabled) = enabled {
+            // NOETIX Run 3.2.2 sends SET first. Some robots answer get_status but
+            // never answer the voice query, so a preflight GET would block SET.
+            self.write_command(&Command::SetRobotVoice { enabled }, lifetime, monitor)
+                .await?;
+            if write_only {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = lifetime.changed() => return Err(CLOSED.into()),
+                _ = sleep(Duration::from_secs(2)) => {},
+            }
+        }
+        self.robot_voice_enabled = match &self.transport {
+            LinkTransport::Wifi { tcp } => tcp.query_robot_voice(lifetime, monitor).await?,
+            LinkTransport::Ble { peripheral, .. } => {
+                let notifications =
+                    during(lifetime, 2, peripheral.notifications().map(map_error)).await?;
+                self.write_command(&Command::GetRobotVoice, lifetime, monitor).await?;
+                Some(query_robot_voice(notifications, lifetime).await?)
+            }
+        };
+        if enabled.is_none() && self.robot_voice_enabled.is_none() {
+            return Err("Bumi 未通过 Wi-Fi 回报语音状态。请在 NOETIX Run 中核对语音开关和固件更新。".into());
         }
         Ok(())
     }
