@@ -12,6 +12,14 @@ on:
           - all
           - modern
           - win7-win8
+      platform:
+        description: Platforms for modern desktop validation and installers
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - windows
       legacy-signing:
         description: Win7/Win8 manifest signing trust root
         type: choice
@@ -43,6 +51,8 @@ jobs:
   validate:
     if: github.event_name == 'pull_request' || inputs.edition != 'win7-win8'
     uses: ./.github/workflows/rust-desktop-validation.yml
+    with:
+      windows-only: ${{ inputs.platform == 'windows' }}
 
   build-win7-win8:
     name: Windows 7/8 x64 compatibility edition
@@ -211,7 +221,7 @@ jobs:
 
   build-macos:
     needs: validate
-    if: github.event_name != 'pull_request' && inputs.edition != 'win7-win8'
+    if: github.event_name != 'pull_request' && inputs.edition != 'win7-win8' && inputs.platform != 'windows'
     name: macOS Rust (universal)
     runs-on: macos-latest
     env:
@@ -275,7 +285,11 @@ jobs:
   prepare-release:
     name: Prepare assets for the local publisher
     needs: [build, build-macos]
-    if: github.event_name != 'pull_request' && inputs.edition != 'win7-win8' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/aichat-rust-v'))
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (inputs.platform == 'windows' || needs.build-macos.result == 'success') &&
+      github.event_name == 'workflow_dispatch' && inputs.edition != 'win7-win8' &&
+      (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/aichat-rust-v'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -300,11 +314,17 @@ jobs:
       - name: Collect assets and checksums
         env:
           TAG: ${{ github.ref_name }}
+          PLATFORM: ${{ inputs.platform || 'all' }}
         run: |
           version="${{ steps.release.outputs.version }}"
           ls -l dist
-          node apps/aichat-rust/scripts/publish-release.cjs --release-dir dist --version "$version" --tag "$TAG" --dry-run
-          (cd dist && shasum -a 256 *.exe *.dmg release-manifest-${version}-*.json) > "dist/SHA256SUMS-${version}.txt"
+          node apps/aichat-rust/scripts/publish-release.cjs --release-dir dist --version "$version" --tag "$TAG" --platform "$PLATFORM" --dry-run
+          (
+            cd dist
+            installers=( *.exe )
+            if [[ "$PLATFORM" == all ]]; then installers+=( *.dmg ); fi
+            shasum -a 256 "${installers[@]}" release-manifest-${version}-*.json
+          ) > "dist/SHA256SUMS-${version}.txt"
           cat "dist/SHA256SUMS-${version}.txt"
       # CDN publication runs on the operator's device after a proxied download.
       - uses: actions/upload-artifact@v4

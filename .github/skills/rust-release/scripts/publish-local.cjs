@@ -33,8 +33,12 @@ function ensureDesktopRelease({ tag, version, repository, commit, platform = 'al
   }
 }
 
-function desktopBundle(directory, version, commit, publisher) {
-  const entries = publisher.collectReleaseFiles(directory, version);
+function desktopBundle(directory, version, commit, publisher, platform = 'all') {
+  // Older Windows publications downloaded CI bundles that also contained a DMG.
+  // When present, validate it against the original CI checksum list as before.
+  const includesDmg = fs.existsSync(path.join(directory, `Keepwork_${version}_universal.dmg`));
+  const scope = platform === 'windows' && !includesDmg ? 'windows' : 'all';
+  const entries = publisher.collectReleaseFiles(directory, version, scope);
   const manifests = ['x64', 'arm64'].map(arch => {
     const name = `release-manifest-${version}-${arch}.json`;
     const manifest = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'));
@@ -117,7 +121,7 @@ async function publishLocal({ product, artifacts, version, commit, tag, macosRec
   let plan;
   if (product === 'desktop') {
     tag = desktop.resolveReleaseTag(version, tag);
-    plan = desktopBundle(path.join(directory, ARTIFACTS.desktop[0]), version, commit, desktopPublisher);
+    plan = desktopBundle(path.join(directory, ARTIFACTS.desktop[0]), version, commit, desktopPublisher, platform);
     if (publish && platform === 'all' && !macosReceipt) throw Error('Desktop publication requires --macos-receipt for the signed and stapled DMG');
   } else {
     if (tag !== undefined || macosReceipt !== undefined) throw Error('MCP publication does not use a desktop release tag or macOS receipt');

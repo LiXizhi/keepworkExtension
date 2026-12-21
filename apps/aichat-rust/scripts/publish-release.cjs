@@ -34,12 +34,16 @@ function resolveReleaseTag(version, refName) {
   return tag;
 }
 
-function collectReleaseFiles(directory, version) {
+function collectReleaseFiles(directory, version, platform = 'all') {
   qiniu.normalizeVersion(version);
-  const names = INSTALLERS.map(({ suffix }) => `Keepwork_${version}_${suffix}`);
+  updateTargets(platform);
+  const installers = platform === 'windows'
+    ? INSTALLERS.filter(({ suffix }) => suffix.endsWith('.exe'))
+    : INSTALLERS;
+  const names = installers.map(({ suffix }) => `Keepwork_${version}_${suffix}`);
   const unexpected = fs.readdirSync(directory).filter(name => /\.(exe|dmg)$/i.test(name) && !names.includes(name));
   if (unexpected.length) throw new Error(`Unexpected release installers: ${unexpected.join(', ')}`);
-  return INSTALLERS.map(({ label }, index) => {
+  return installers.map(({ label }, index) => {
     const name = names[index];
     const filePath = path.resolve(directory, name);
     const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
@@ -205,7 +209,7 @@ async function publishRelease(entries, config, {
 async function main() {
   const args = qiniu.readArgs(process.argv.slice(2));
   for (const key of Object.keys(args)) {
-    if (!['dryRun', 'release-dir', 'version', 'tag', 'version-from-tag'].includes(key)) throw new Error(`Unknown argument: ${key}`);
+    if (!['dryRun', 'release-dir', 'version', 'tag', 'version-from-tag', 'platform'].includes(key)) throw new Error(`Unknown argument: ${key}`);
   }
   if (Object.hasOwn(args, 'version-from-tag')) {
     if (args.dryRun || Object.keys(args).some(key => !['dryRun', 'version-from-tag'].includes(key))) {
@@ -221,9 +225,10 @@ async function main() {
   resolveReleaseTag(version, args.tag ?? process.env.GITHUB_REF_NAME);
   if (!args.dryRun) throw new Error('Use rust-release publish-local.cjs with a verified --macos-receipt for desktop publication');
   const directory = path.resolve(qiniu.required(args['release-dir'], 'release-dir'));
-  const entries = collectReleaseFiles(directory, version);
-  console.log(updateReleaseBody('', entries));
-  console.log(collectUpdateFeeds(entries, version, new Date().toISOString()).map(feed => feed.url).join('\n'));
+  const platform = args.platform ?? 'all';
+  const entries = collectReleaseFiles(directory, version, platform);
+  console.log(updateReleaseBody('', entries, platform));
+  console.log(collectUpdateFeeds(entries, version, new Date().toISOString(), {}, undefined, platform).map(feed => feed.url).join('\n'));
 }
 
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });

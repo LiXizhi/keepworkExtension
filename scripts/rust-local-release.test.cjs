@@ -174,10 +174,12 @@ const signedDmg = Buffer.from('fixture local Developer ID signed, notarized and 
 function desktopFixture(t, options = {}) {
   const f = fixture(t, 'desktop', {
     populate(directory) {
-      for (const suffix of ['x64-setup.exe', 'arm64-setup.exe', 'universal.dmg']) {
+      const suffixes = ['x64-setup.exe', 'arm64-setup.exe'];
+      if (!options.windowsOnly) suffixes.push('universal.dmg');
+      for (const suffix of suffixes) {
         fs.writeFileSync(path.join(directory, `Keepwork_${version}_${suffix}`), `fixture ${suffix}`);
       }
-      const entries = desktopPublisher.collectReleaseFiles(directory, version);
+      const entries = desktopPublisher.collectReleaseFiles(directory, version, options.windowsOnly ? 'windows' : 'all');
       const files = entries.map(entry => entry.name);
       for (const arch of ['x64', 'arm64']) {
         const name = `release-manifest-${version}-${arch}.json`;
@@ -491,6 +493,15 @@ test('Windows desktop publication verifies both installers and only promotes Win
     'win32-arm64/latest-client.json', 'win32-x64/latest-client.json'].sort());
   f.verifyOriginal();
   await assert.rejects(publishLocal({ ...f.signedRequest, platform: 'windows' }, { env: {} }), /macOS receipt/);
+});
+
+test('a Windows-only CI bundle publishes through the Windows path and fails the all-platform preflight', async t => {
+  const f = desktopPublication(t, { windows: true, windowsOnly: true });
+  await assert.rejects(publishLocal(f.request, { env: {} }), /universal\.dmg/);
+  await f.publish();
+  assert.deepEqual(f.uploads.sort(), [`Keepwork_${version}_x64-setup.exe`, `Keepwork_${version}_arm64-setup.exe`,
+    'win32-arm64/latest-client.json', 'win32-x64/latest-client.json'].sort());
+  f.verifyOriginal();
 });
 
 test('an interrupted real desktop feed upload preserves evidence and permits the same publication to resume', async t => {
