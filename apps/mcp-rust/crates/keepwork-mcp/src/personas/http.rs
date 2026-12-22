@@ -32,6 +32,9 @@ pub(crate) async fn handle_inner(
         let route: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
         if route.len() == 4 && route[3] == "reply-image" {
             read_json_bounded(headers, req, 7 * 1024 * 1024 + 65_536).await?
+        } else if route.len() == 4 && route[3] == "feishu-settings" {
+            // A save includes both the draft and the expected on-disk pair.
+            read_json_bounded(headers, req, 4 * MAX_BODY).await?
         } else {
             read_json(headers, req).await?
         }
@@ -105,7 +108,12 @@ pub(crate) async fn handle_inner(
                 .map_err(|error| error.into_persona_error())
         }
         ("POST", Some(id), Some(action)) => {
-            store.read(&owner, id, i64::MAX)?;
+            if matches!(action, "feishu-preview" | "feishu-settings") {
+                // Neither action needs the persona chat, receipts or inbox.
+                store.require(&store.lock(), &owner, id)?;
+            } else {
+                store.read(&owner, id, i64::MAX)?;
+            }
             let state = Arc::clone(&state);
             Ok(ok_json(
                 &post_action(state, &owner, id, action, &input).await?,
@@ -163,6 +171,11 @@ async fn post_action_inner(
             .await
             .map_err(|error| error.into_persona_error()),
         "dingtalk-preview-wiki" => auto_reply::preview_wiki(&state, owner, id, input).await,
+        "feishu-settings" => messaging
+            .feishu_settings(owner, id, input)
+            .await
+            .map_err(|error| error.into_persona_error()),
+        "feishu-preview" => auto_reply::feishu_preview(&state, owner, id, input).await,
         "dingtalk-preview" => {
             let binding = match input.get("binding") {
                 Some(Value::String(value)) => value.as_str(),

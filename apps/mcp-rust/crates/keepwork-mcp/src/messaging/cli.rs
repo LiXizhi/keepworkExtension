@@ -435,12 +435,32 @@ pub(super) fn unsupported_reply_syntax(output: &str, diagnostics: &str) -> bool 
 
 const CROSS_ORG_DENIED: &str = "当前企业无权访问此跨组织会话（CrossOrgPermissionDenied）";
 const DINGTALK_DENIED: &str = "DWS rejected the operation (DingTalk permission denied)";
+pub(super) const FEISHU_NOT_CONFIGURED: &str =
+    "本机尚未配置飞书应用。请先完成应用配置，再授权个人账号。";
 
 pub(super) fn message_permission_denied(reason: &str) -> bool {
     matches!(reason, CROSS_ORG_DENIED | DINGTALK_DENIED)
 }
 
 pub(crate) fn classify_cli_error(output: &str, diagnostics: &str, feishu: bool) -> DwsError {
+    // Lark CLI can put its JSON error on stderr. Never forward the raw hint
+    // or infer a missing app from an arbitrary network or login failure.
+    if feishu
+        && [output, diagnostics].iter().any(|raw| {
+            serde_json::from_str::<Value>(raw.trim())
+                .ok()
+                .is_some_and(|value| {
+                    value["ok"] == false
+                        && value["error"]["type"] == "config"
+                        && value["error"]["message"] == "not configured"
+                })
+        })
+    {
+        return DwsError {
+            uncertain: false,
+            message: FEISHU_NOT_CONFIGURED.into(),
+        };
+    }
     let error_text = format!("{output} {diagnostics}");
     if !feishu
         && regex_is_match(r"(?i)proxy", diagnostics)
@@ -462,7 +482,7 @@ pub(crate) fn classify_cli_error(output: &str, diagnostics: &str, feishu: bool) 
         }
         return DwsError {
             uncertain: false,
-            message: "Feishu permission denied; authorize personal messaging scopes: contact:user.basic_profile:readonly offline_access search:message im:chat:read im:message:readonly im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user im:message.send_as_user".to_string(),
+            message: "Feishu permission denied; authorize personal messaging scopes: contact:user.basic_profile:readonly offline_access search:message im:chat:read im:message:readonly im:message.reactions:read im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user im:message.send_as_user".to_string(),
         };
     }
     if regex_is_match(r"(?i)token|auth login|unauthorized|未登录", &error_text) {
@@ -493,7 +513,9 @@ pub(crate) async fn drain_stream<S: tokio::io::AsyncRead + Unpin>(
     cap: usize,
 ) -> String {
     let mut text = String::new();
-    let mut buffer = [0u8; 8192];
+    // Keep both pipe buffers off the Tokio worker stack. Nested group
+    // lookups poll both streams inside the persona request future.
+    let mut buffer = vec![0u8; 8192];
     loop {
         match stream.read(&mut buffer).await {
             Ok(0) => break,

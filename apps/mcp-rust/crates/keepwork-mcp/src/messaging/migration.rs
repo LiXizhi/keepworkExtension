@@ -1,7 +1,9 @@
 //! Explicit DingTalk brain relocation. Binding IDs are durable references, not
 //! recomputed on a move: inbox, scheduled targets, receipts and cursors stay put.
 use super::lifecycle::halt_runtime;
-use super::policy::{knowledge_directory_checked, read_rules_raw, sha256_hex, valid_root};
+use super::policy::{
+    checked_path, knowledge_directory_checked, read_rules_raw, sha256_hex, valid_root,
+};
 use super::refresh::atomic_json;
 use super::service::{Binding, Inner};
 use super::*;
@@ -221,32 +223,6 @@ struct Rule {
 
 fn io_error(_: std::io::Error) -> MessageError {
     MessageError::bad("无法读写钉钉配置，请检查目录权限和磁盘空间。")
-}
-
-// Check every component including dangling links. A valid binding directory
-// comes only from the daemon's three layouts, never from the HTTP body.
-fn checked_path(root: &str, relative: &str) -> Result<PathBuf, MessageError> {
-    let mut path = PathBuf::from(root);
-    for part in relative.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']) {
-            return Err(MessageError::bad("钉钉规则路径无效"));
-        }
-        path.push(part);
-        match fs::symlink_metadata(&path) {
-            Ok(m) => {
-                #[cfg(windows)]
-                let linked = std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0;
-                #[cfg(not(windows))]
-                let linked = m.file_type().is_symlink();
-                if linked {
-                    return Err(MessageError::bad("钉钉规则目录或文件不能是链接。"));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error(e)),
-        }
-    }
-    Ok(path)
 }
 
 fn prepare_rules(

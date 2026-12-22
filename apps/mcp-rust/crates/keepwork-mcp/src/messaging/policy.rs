@@ -234,6 +234,31 @@ pub(crate) fn confined(root: &str, relative: &str) -> Result<PathBuf, MessageErr
     Ok(target)
 }
 
+// Check every component including dangling links and Windows junctions.
+pub(super) fn checked_path(root: &str, relative: &str) -> Result<PathBuf, MessageError> {
+    let mut path = PathBuf::from(root);
+    for part in relative.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']) {
+            return Err(MessageError::bad("消息规则路径无效"));
+        }
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) => {
+                #[cfg(windows)]
+                let linked = std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0;
+                #[cfg(not(windows))]
+                let linked = m.file_type().is_symlink();
+                if linked {
+                    return Err(MessageError::bad("消息规则目录或文件不能是链接。"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(MessageError::bad("无法核对消息规则目录，请检查目录权限。")),
+        }
+    }
+    Ok(path)
+}
+
 /// Node `knowledgeDirectory`: every path segment must be a real directory;
 /// symlinks anywhere along the way are rejected before the confined path is
 /// returned.
@@ -1080,10 +1105,22 @@ impl Incoming {
 pub(crate) fn parse_message_time_value(raw: &Value) -> Option<i64> {
     let time = if raw.is_i64() || raw.is_u64() {
         raw.as_i64().or_else(|| raw.as_u64().map(|v| v as i64))?
-    } else if raw.is_string() {
-        chrono::DateTime::parse_from_rfc3339(raw.as_str()?)
-            .ok()?
-            .timestamp_millis()
+    } else if let Some(value) = raw.as_str() {
+        let value = value.trim();
+        if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(value) {
+            instant.timestamp_millis()
+        } else if let Ok(epoch) = value.parse::<i64>() {
+            epoch
+        } else {
+            // lark-cli renders create_time in the local timezone of the CLI
+            // process, often with no seconds. Reject invalid/ambiguous clocks.
+            chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S"))
+                .ok()?
+                .and_local_timezone(chrono::Local)
+                .single()?
+                .timestamp_millis()
+        }
     } else {
         return None;
     };

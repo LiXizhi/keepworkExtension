@@ -24,6 +24,7 @@ mod dingtalk;
 mod dingtalk_quote;
 mod enterprise;
 mod feishu;
+mod feishu_settings;
 mod http;
 mod image_reply;
 mod inbox;

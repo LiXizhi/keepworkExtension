@@ -2,11 +2,18 @@
 
 use super::*;
 use super::{cli::*, policy::*};
+use futures_util::{stream, StreamExt};
+use std::time::Duration;
 
 pub(crate) async fn feishu_identity(
     root: &str,
     profile: Option<&str>,
 ) -> Result<(String, String), DwsError> {
+    let value = feishu_status(root, profile).await?;
+    parse_feishu_identity(&value, profile)
+}
+
+pub(super) async fn feishu_status(root: &str, profile: Option<&str>) -> Result<Value, DwsError> {
     let mut args = vec![
         "auth".into(),
         "status".into(),
@@ -17,8 +24,7 @@ pub(crate) async fn feishu_identity(
         args.push("--profile".into());
         args.push(value.split(':').next().unwrap_or("").to_string());
     }
-    let value = lark_call(&args, root).await?;
-    parse_feishu_identity(&value, profile)
+    lark_call(&args, root).await
 }
 
 pub(crate) fn parse_feishu_identity(
@@ -153,10 +159,14 @@ pub(crate) async fn feishu_conversation(
     }
     let mut messages: HashMap<String, Incoming> = HashMap::new();
     for row in &rows {
+        if row["deleted"].as_bool() == Some(true) {
+            continue;
+        }
+        let automated = automated_sender(row);
         let row = json!({
             "message_id": row["message_id"].as_str().unwrap_or_default(),
             "sender": { "id": row.pointer("/sender/id").or_else(|| row.pointer("/sender/open_id")).cloned().unwrap_or(Value::Null) },
-            "create_time": row["create_time"].as_i64().unwrap_or(0),
+            "create_time": row["create_time"],
             "msg_type": "text",
             "content": if row["content"].is_string() { row["content"].clone() } else { json!("[非文本消息]") },
             "thread_id": row["thread_id"].clone(),
@@ -165,7 +175,7 @@ pub(crate) async fn feishu_conversation(
         let normalized =
             feishu_incoming(&row, &json!({ "chat_id": target.conversation }), &self_id);
         if let Some(mut message) = normalized {
-            message.automated = automated_sender(&row);
+            message.automated |= automated;
             messages.insert(message.id.clone(), message);
         }
     }
@@ -246,6 +256,7 @@ pub(crate) async fn feishu_groups(
     root: &str,
     profile: &str,
     query: &str,
+    metadata_gate: &tokio::sync::Semaphore,
 ) -> Result<Value, MessageError> {
     if query.chars().count() > 64 {
         return Err(MessageError::bad("飞书群名搜索最多 64 个字符"));
@@ -279,17 +290,80 @@ pub(crate) async fn feishu_groups(
     let result = lark_call(&args, root)
         .await
         .map_err(|error| MessageError::bad(error.message))?;
-    let data = feishu_page(&result);
+    let mut chats = feishu_group_rows(&feishu_page(&result))?;
+    fill_missing_group_names(&mut chats, Duration::from_secs(3), |id| async move {
+        let _permit = metadata_gate.acquire().await.ok()?;
+        feishu_group_name(root, profile, &id).await.ok()
+    })
+    .await;
+    Ok(json!({ "groups": chats }))
+}
+
+// A member list can be the actual name of an external chat. Only a blank
+// name or the chat's own ID is a placeholder, regardless of punctuation.
+fn feishu_chat_name(chat: &Value, id: &str) -> Option<String> {
+    if chat.get("chat_id").is_some_and(|actual| actual != id) {
+        return None;
+    }
+    [&chat["name"], &chat["i18n_names"]["zh_cn"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|name| !name.is_empty() && *name != id)
+        .map(|name| name.chars().take(256).collect())
+}
+
+fn feishu_group_rows(data: &Value) -> Result<Vec<Value>, MessageError> {
     let rows = data["chats"]
         .as_array()
         .ok_or_else(|| MessageError::bad("Unexpected Feishu group response"))?;
-    let chats: Vec<Value> = rows
+    Ok(rows
         .iter()
-        .filter(|g| g["chat_id"].is_string() && g["chat_status"].as_str() != Some("dissolved") && g["chat_mode"].as_str() != Some("p2p"))
+        .filter(|g| g["chat_status"] != "dissolved" && g["chat_mode"] != "p2p")
+        .filter_map(|g| {
+            let id = g["chat_id"].as_str().filter(|id| !id.trim().is_empty())?;
+            let name = feishu_chat_name(g, id).unwrap_or_else(|| id.to_owned());
+            let mut row = json!({ "id": id, "name": name });
+            if let Some(external) = g["external"].as_bool() {
+                row["external"] = json!(external);
+            }
+            Some(row)
+        })
         .take(50)
-        .map(|g| json!({ "id": g["chat_id"].as_str().unwrap_or(""), "name": g["name"].as_str().unwrap_or(g["chat_id"].as_str().unwrap_or("")).to_string() }))
+        .collect())
+}
+
+// Best effort only. A slow detail must not delay the whole page indefinitely.
+// Poll the futures here (no detached tasks) so a timeout also drops the CLI
+// children, while successful results already applied remain in list order.
+async fn fill_missing_group_names<F, Fut>(rows: &mut [Value], budget: Duration, read: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let mut seen = HashSet::new();
+    let ids: Vec<_> = rows
+        .iter()
+        .filter(|row| row["name"] == row["id"])
+        .filter_map(|row| row["id"].as_str())
+        .filter(|id| seen.insert(*id))
+        .take(4)
+        .map(str::to_owned)
         .collect();
-    Ok(json!({ "groups": chats }))
+    let mut details = stream::iter(ids)
+        .map(|id| {
+            let request = read(id.clone());
+            async move { (id, request.await) }
+        })
+        .buffer_unordered(2);
+    let deadline = tokio::time::Instant::now() + budget;
+    while let Ok(Some((id, name))) = tokio::time::timeout_at(deadline, details.next()).await {
+        if let Some(name) = name {
+            for row in rows.iter_mut().filter(|r| r["id"] == id && r["name"] == id) {
+                row["name"] = json!(name);
+            }
+        }
+    }
 }
 
 pub(crate) async fn feishu_group_name(
@@ -316,20 +390,108 @@ pub(crate) async fn feishu_group_name(
     )
     .await
     .map_err(|error| MessageError::bad(error.message))?;
-    let data = feishu_page(&result);
-    if (data["chat_id"].is_string() && data["chat_id"].as_str() != Some(group))
-        || !data["name"].is_string()
-        || data["name"].as_str().unwrap_or("").trim().is_empty()
-    {
-        return Err(MessageError::bad("Group name unavailable"));
+    feishu_chat_name(&feishu_page(&result), group)
+        .ok_or_else(|| MessageError::bad("Group name unavailable"))
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn feishu_group_lookups_keep_large_cli_buffers_off_the_worker_stack() {
+        // These futures are nested inside the persona HTTP handler. Unboxed
+        // pipe read buffers caused stack overflow on Windows debug workers.
+        let gate = tokio::sync::Semaphore::new(1);
+        let sizes = [
+            std::mem::size_of_val(&feishu_groups("", "", "", &gate)),
+            std::mem::size_of_val(&feishu_group_name("", "", "oc_group")),
+        ];
+        assert!(sizes.iter().all(|size| *size < 8192), "{sizes:?}");
     }
-    Ok(data["name"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(256)
-        .collect())
+
+    #[tokio::test]
+    async fn named_chats_keep_real_names_and_optional_external_flags_without_detail_reads() {
+        let mut rows = feishu_group_rows(&json!({"chats":[
+            {"chat_id":"oc_a","chat_mode":"group","external":true,"name":"小明、小红",
+             "i18n_names":{"zh_cn":"另一名称"}},
+            {"chat_id":"oc_b","external":false,"name":" ", "i18n_names":{"zh_cn":" 团队 "}},
+            {"chat_id":"oc_c","external":"false","name":"oc_c","i18n_names":{"zh_cn":"产品群"}},
+            {"chat_id":"private","chat_mode":"p2p"},
+            {"chat_id":"old","chat_status":"dissolved"},
+            {"chat_id":""}
+        ]}))
+        .unwrap();
+        fill_missing_group_names(&mut rows, Duration::from_secs(1), |_| async {
+            panic!("Named chats must not require a detail lookup")
+        })
+        .await;
+        assert_eq!(
+            json!(rows),
+            json!([
+                {"id":"oc_a","name":"小明、小红","external":true},
+                {"id":"oc_b","name":"团队","external":false},
+                {"id":"oc_c","name":"产品群"}
+            ])
+        );
+    }
+
+    #[test]
+    fn detail_checks_chat_id_and_rejects_placeholder_names() {
+        let detail =
+            feishu_page(&json!({"data":{"chat_id":"oc_a","i18n_names":{"zh_cn":"研发群"}}}));
+        assert_eq!(feishu_chat_name(&detail, "oc_a").as_deref(), Some("研发群"));
+        assert_eq!(feishu_chat_name(&detail, "oc_b"), None);
+        assert_eq!(
+            feishu_chat_name(
+                &json!({"name":" oc_a ","i18n_names":{"zh_cn":"oc_a"}}),
+                "oc_a"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_reads_are_deduplicated_bounded_and_keep_partial_successes_on_timeout() {
+        use std::cell::Cell;
+        let mut rows = feishu_group_rows(&json!({"chats":[
+            {"chat_id":"slow","name":""}, {"chat_id":"found","name":"found","external":true},
+            {"chat_id":"found"}, {"chat_id":"denied"}, {"chat_id":"also-found"}, {"chat_id":"over-limit"}
+        ]})).unwrap();
+        let calls = Cell::new(0);
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let read = |id: String| {
+            calls.set(calls.get() + 1);
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            let active = &active;
+            async move {
+                if id == "slow" {
+                    std::future::pending::<()>().await;
+                }
+                active.set(active.get() - 1);
+                (id != "denied").then(|| format!("{id} label"))
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            fill_missing_group_names(&mut rows, Duration::from_millis(40), read),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 4);
+        assert_eq!(peak.get(), 2);
+        assert_eq!(rows[0]["name"], "slow");
+        assert_eq!(
+            rows[1],
+            json!({"id":"found","name":"found label","external":true})
+        );
+        assert_eq!(rows[2]["name"], "found label");
+        assert_eq!(rows[3]["name"], "denied");
+        assert_eq!(rows[4]["name"], "also-found label");
+        assert_eq!(rows[5]["name"], "over-limit");
+    }
 }
 
 /// Mirror of Node `feishuSenderName`: resolve a sender's display name through

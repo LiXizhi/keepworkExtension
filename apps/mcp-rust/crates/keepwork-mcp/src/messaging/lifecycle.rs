@@ -915,9 +915,13 @@ impl MessagingService {
             let binding_id = match existing {
                 Some(existing) => existing,
                 None => {
-                    let (id, _self) = feishu_identity(&root, None)
-                        .await
-                        .map_err(|error| MessageError::bad(error.message))?;
+                    let (id, _self) = feishu_identity(&root, None).await.map_err(|error| {
+                        let mut failure = MessageError::bad(error.message);
+                        if failure.message == FEISHU_NOT_CONFIGURED {
+                            failure.code = Some("FEISHU_NOT_CONFIGURED");
+                        }
+                        failure
+                    })?;
                     let mut inner = self.lock();
                     let same = inner
                         .runs
@@ -1335,7 +1339,7 @@ impl MessagingService {
             )
         };
         let binding_id = binding.id.clone();
-        let all_groups = !self.available_agents(&binding).is_empty();
+        let all_groups = Self::has_available_agent(&binding, &self.personas.lock().rows);
         if binding.channel == "feishu" {
             let (identity, self_open_id) =
                 feishu_identity_checked(&binding.root, &binding.profile).await?;

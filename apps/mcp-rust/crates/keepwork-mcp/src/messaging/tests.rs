@@ -203,6 +203,34 @@ fn feishu_identity_requires_verified_personal_login() {
 }
 
 #[test]
+fn feishu_missing_app_is_distinct_from_login_permission_and_generic_errors() {
+    let raw = r#"{"ok":false,"error":{"type":"config","message":"not configured","hint":"private-value token scope"}}"#;
+    for (stdout, stderr) in [(raw, ""), ("", raw)] {
+        let error = cli::classify_cli_error(stdout, stderr, true);
+        assert_eq!(
+            error.message,
+            "本机尚未配置飞书应用。请先完成应用配置，再授权个人账号。"
+        );
+        assert!(!error.uncertain);
+        assert!(!needs_login_text(&error.message));
+        assert_ne!(
+            cli::classify_cli_error(stdout, stderr, false).message,
+            error.message
+        );
+    }
+    for other in [
+        "not configured",
+        r#"{"error":{"type":"config","message":"invalid configuration"}}"#,
+        r#"{"error":{"type":"network","message":"not configured"}}"#,
+    ] {
+        assert_eq!(
+            cli::classify_cli_error("", other, true).message,
+            "Feishu CLI request failed"
+        );
+    }
+}
+
+#[test]
 fn channel_cli_login_errors_keep_their_platform_and_hide_diagnostics() {
     for diagnostic in ["expired token: private-value", "run auth login", "未登录"] {
         let feishu = cli::classify_cli_error("", diagnostic, true);
@@ -215,6 +243,7 @@ fn channel_cli_login_errors_keep_their_platform_and_hide_diagnostics() {
     }
     let permission = cli::classify_cli_error("", "missing scope for private-value", true);
     assert!(permission.message.starts_with("Feishu permission denied;"));
+    assert!(permission.message.contains("im:message.reactions:read"));
     assert!(!needs_login_text(&permission.message));
     assert!(!permission.message.contains("private-value"));
 }
@@ -371,6 +400,41 @@ fn dingtalk_ndjson_event_normalizes() {
 }
 
 #[test]
+fn feishu_cli_local_time_mentions_survive_search_and_snapshot_checks() {
+    use chrono::TimeZone;
+    let expected = chrono::Local
+        .with_ymd_and_hms(2026, 7, 15, 12, 34, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    let chat = json!({"chat_id":"oc_group","chat_mode":"group"});
+    let mut row = json!({
+        "chat_id":"oc_group","message_id":"om_incoming","chat_type":"group",
+        "sender":{"id":"ou_other","type":"user"},"content":"hello","msg_type":"text",
+        "mentions":[{"id":"ou_self"}],"create_time":"2026-07-15 12:34"
+    });
+    let message = feishu_incoming(&row, &chat, "ou_self").unwrap();
+    assert_eq!(message.time, expected);
+    assert_eq!(
+        trigger(&message, &MessageConfig::default(), 0, "ou_self"),
+        "reply"
+    );
+    for (time, expected) in [
+        (json!("2026-07-15 12:34:05"), Some(expected + 5000)),
+        (json!("2026-07-15T12:34:00Z"), Some(1784118840000_i64)),
+        (json!(expected.to_string()), Some(expected)),
+        (json!("2026-02-30 09:17"), None),
+        (json!("not a time"), None),
+    ] {
+        row["create_time"] = time;
+        assert_eq!(
+            feishu_incoming(&row, &chat, "ou_self").map(|m| m.time),
+            expected
+        );
+    }
+}
+
+#[test]
 fn feishu_row_normalizes_mentions() {
     let run_row = json!({
         "message_id": "om-1",
@@ -390,6 +454,12 @@ fn feishu_row_normalizes_mentions() {
     assert_eq!(message.kind, "mention");
     assert!(message.mentioned_self);
     assert_eq!(message.text, "帮我看看");
+    // The selected group list only expands keyword matching. A genuine
+    // mention in an unselected chat must still reach the responder.
+    assert_eq!(
+        trigger(&message, &MessageConfig::default(), 0, "ou_self"),
+        "reply"
+    );
 }
 
 #[test]

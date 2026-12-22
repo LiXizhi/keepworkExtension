@@ -386,43 +386,20 @@ impl MessagingService {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// `availableAgents`: agent personas (excluding the default persona and
-    /// empty prompts) rooted at the binding root whose owner is the bound
-    /// agent's owner or one of the binding peers. Deduplicated by id.
-    pub(crate) fn available_agents(&self, binding: &Binding) -> Vec<String> {
-        let mut owners: Vec<String> = Vec::new();
-        if let Some(owner) = &binding.agent_owner {
-            owners.push(owner.clone());
-        }
-        for peer in &binding.peers {
-            if let Some(owner) = peer["owner"].as_str() {
-                owners.push(owner.to_string());
-            }
-        }
-        owners.sort();
-        owners.dedup();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut available: Vec<String> = Vec::new();
-        for owner in &owners {
-            let agents = self.personas.list(owner)["agents"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            for agent in agents {
-                let id = agent["id"].as_str().unwrap_or("");
-                if id == "default-persona" || seen.contains(id) {
-                    continue;
-                }
-                let prompt = agent["prompt"].as_str().unwrap_or("").trim();
-                let root = agent["root"].as_str().unwrap_or("");
-                if prompt.is_empty() || root != binding.root {
-                    continue;
-                }
-                seen.insert(id.to_string());
-                available.push(id.to_string());
-            }
-        }
-        available
+    /// The subscription flag needs only the presence of a non-default agent.
+    /// Read the same fields under the persona lock for startup, saves and
+    /// incoming messages, without rendering chat history or inbox views.
+    pub(super) fn has_available_agent(binding: &Binding, rows: &HashMap<String, Value>) -> bool {
+        rows.values().any(|row| {
+            let Some(owner) = row["owner"].as_str() else {
+                return false;
+            };
+            row["id"] != "default-persona"
+                && row["root"] == binding.root
+                && !row["prompt"].as_str().unwrap_or("").trim().is_empty()
+                && (binding.agent_owner.as_deref() == Some(owner)
+                    || binding.peers.iter().any(|peer| peer["owner"] == owner))
+        })
     }
 
     pub(crate) fn persist_bindings(&self, inner: &Inner) {

@@ -4,6 +4,11 @@ use super::*;
 use crate::personas::reply_profile::{contains_any, sensitive, Profile};
 use crate::personas::{identity, model, reply_context, wechat_identity, wechat_weather};
 
+#[path = "feishu_reply.rs"]
+mod feishu_reply;
+pub(super) use feishu_reply::preview as feishu_preview;
+pub(crate) use feishu_reply::FeishuPrompt;
+
 const ALL: [&str; 5] = ["knowledge", "web_search", "read_web", "weather", "datetime"];
 const LIMIT: usize = 3;
 const NO_DATA: &str = "未能核实最新信息";
@@ -191,16 +196,18 @@ fn wiki_topic(question: &str) -> Option<String> {
         .then(|| topic.to_owned())
 }
 
-pub(super) async fn preview(
-    state: &AppState,
-    owner: &str,
-    id: &str,
-    input: &Value,
-    ding_binding: Option<&str>,
-) -> Result<Value, PersonaError> {
-    let store = &state.personas;
+struct PreviewInput<'a> {
+    name: &'a str,
+    prompt: &'a str,
+    question: &'a str,
+    rules_only: bool,
+}
+
+fn preview_input<'a>(
+    input: &'a Value,
+    saved: &'a model::ModelReply,
+) -> Result<PreviewInput<'a>, PersonaError> {
     let invalid = || PersonaError::bad("请提供有效的画像和试答问题");
-    let saved = store.persona_reply_profile(owner, id).ok_or_else(invalid)?;
     let name = match input.get("name") {
         None => saved.name.as_str(),
         Some(Value::String(n))
@@ -221,6 +228,44 @@ pub(super) async fn preview(
     {
         return Err(invalid());
     }
+    Ok(PreviewInput {
+        name,
+        prompt,
+        question,
+        rules_only,
+    })
+}
+
+fn preview_rules(
+    mut profile: Profile,
+    name: &str,
+    prompt: &str,
+    tools: Vec<&'static str>,
+) -> Value {
+    if !tools.contains(&"knowledge") {
+        profile.warnings.push("未启用授权知识库");
+    }
+    json!({"rules":profile.rules,"publicFacts":profile.facts,"warnings":profile.warnings,"tools":tools,
+        "publicName":identity::public_name(name, prompt).unwrap_or("分身")})
+}
+
+pub(super) async fn preview(
+    state: &AppState,
+    owner: &str,
+    id: &str,
+    input: &Value,
+    ding_binding: Option<&str>,
+) -> Result<Value, PersonaError> {
+    let store = &state.personas;
+    let saved = store
+        .persona_reply_profile(owner, id)
+        .ok_or_else(|| PersonaError::bad("请提供有效的画像和试答问题"))?;
+    let PreviewInput {
+        name,
+        prompt,
+        question,
+        rules_only,
+    } = preview_input(input, &saved)?;
     // Preview never accepts scope, local paths, model or profile IDs supplied
     // by the caller. The selected organization owns the allowlist.
     let settings = || {
@@ -268,14 +313,9 @@ pub(super) async fn preview(
         client: state.presence.owner_client(owner),
     };
     if rules_only {
-        let mut profile = req.profile();
-        if !req.knowledge() {
-            profile.warnings.push("未启用授权知识库");
-        }
-        return Ok(
-            json!({"rules":profile.rules,"publicFacts":profile.facts,"warnings":profile.warnings,"tools":req.capabilities(&profile),
-                "publicName":identity::public_name(name, prompt).unwrap_or("分身")}),
-        );
+        let profile = req.profile();
+        let tools = req.capabilities(&profile);
+        return Ok(preview_rules(profile, name, prompt, tools));
     }
     generate(req, || {
         let (current_root, current_scope, current_channel, current_model) = settings()?;
@@ -290,6 +330,18 @@ pub(super) async fn preview(
         Ok(())
     })
     .await
+}
+
+// Both IM channels with native delivery use this prefix and silence marker.
+pub(crate) fn message_text(answer: &str) -> Option<String> {
+    if crate::messaging::policy::regex_is_match(r"^(?:【[^【】]*】\s*)?\(\.\.\.\)$", answer.trim())
+    {
+        None
+    } else if answer.starts_with("【AI 代答】") {
+        Some(answer.to_string())
+    } else {
+        Some(format!("【AI 代答】{answer}"))
+    }
 }
 
 #[derive(Default)]
@@ -345,10 +397,21 @@ impl Evidence {
         true
     }
     async fn retrieve(&mut self, req: &Request, query: &str) {
-        if !req.knowledge() || !self.begin("knowledge") {
+        if req.knowledge() {
+            self.retrieve_scope(&req.root, &req.scope.0, &req.scope.1, query)
+                .await;
+        }
+    }
+    async fn retrieve_scope(&mut self, root: &str, paths: &[String], mode: &str, query: &str) {
+        if !self.begin("knowledge") {
             return;
         }
-        let (root, (paths, mode), terms) = (req.root.clone(), req.scope.clone(), query.to_owned());
+        let (root, paths, mode, terms) = (
+            root.to_owned(),
+            paths.to_vec(),
+            mode.to_owned(),
+            query.to_owned(),
+        );
         let data = tokio::task::spawn_blocking(move || {
             crate::messaging::policy::scoped_knowledge_context(&root, &paths, &mode, &terms)
         })
