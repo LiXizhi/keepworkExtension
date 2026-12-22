@@ -34,19 +34,41 @@ final class CompanionTextClient {
         HttpURLConnection open(URL url) throws IOException;
     }
 
+    // Select the wire contract by entry point. The voice connection pool can
+    // also carry an ordinary, non-streaming text request.
+    private enum Reply {
+        CHAT(6000, false), SCREEN(384, false), VIDEO(80, true), VERIFY(80, true), SPOKEN(128, true);
+
+        final int maxTokens;
+        final boolean stream;
+
+        Reply(int maxTokens, boolean stream) {
+            this.maxTokens = maxTokens;
+            this.stream = stream;
+        }
+    }
+
     private final ConnectionFactory connections;
-    private final boolean voice;
-    // Retain only sizes and elapsed times for the instrumentation harness.
+    private final boolean voice, videoFrame;
+    // Preserve the last fixed phase on failure, even when disconnect is slow.
+    private volatile String progress = "prepare";
+    String progress() { return progress; }
     private volatile String timing = "";
     String timingSummary() { return timing; }
+    boolean videoFrame() { return videoFrame; }
 
     CompanionTextClient() {
         this(url -> (HttpsURLConnection) url.openConnection(), false);
     }
 
     CompanionTextClient(ConnectionFactory connections, boolean voice) {
+        this(connections, voice, false);
+    }
+
+    CompanionTextClient(ConnectionFactory connections, boolean voice, boolean videoFrame) {
         this.connections = connections;
         this.voice = voice;
+        this.videoFrame = voice && videoFrame;
     }
 
     static boolean supported() {
@@ -86,25 +108,45 @@ final class CompanionTextClient {
     }
 
     String ask(String token, String instructions, JSONArray history, String question) throws IOException {
-        return send(token, instructions, history, question, null, () -> true);
+        return send(token, instructions, history, question, null, Reply.CHAT, () -> true);
+    }
+
+    String askVoiceText(String token, String question, BooleanSupplier allowed) throws IOException {
+        return send(token, "你是白饭，正在语音对话。只用一句简短中文直接回答，最多60字。"
+                + "当前没有屏幕、工具或设备操作权限，不声称看到画面或执行了操作。",
+                new JSONArray(), question, null, Reply.SPOKEN, allowed);
     }
 
     /** Takes ownership of a one-use JPEG. Release it as soon as the wire body is ready. */
     String askScreen(String token, String instructions, JSONArray history, String question, byte[] jpeg,
                      BooleanSupplier allowed) throws IOException {
+        Reply mode = !voice ? Reply.CHAT : videoFrame ? Reply.VIDEO : Reply.SCREEN;
+        return screen(token, instructions, history, question, jpeg, mode, allowed);
+    }
+
+    /** One isolated video check. The caller must compare the entire answer with a fixed category. */
+    String verifyScreen(String token, String instructions, JSONArray history, String question, byte[] jpeg,
+                        BooleanSupplier allowed) throws IOException {
+        return screen(token, instructions, history, question, jpeg, Reply.VERIFY, allowed);
+    }
+
+    private String screen(String token, String instructions, JSONArray history, String question, byte[] jpeg,
+                          Reply mode, BooleanSupplier allowed) throws IOException {
         try {
+            if (mode == Reply.VERIFY && (!videoFrame || history == null || history.length() != 0))
+                throw new IOException("画面核验不可用");
             if (jpeg == null || jpeg.length < 5 || jpeg.length > MAX_JPEG || jpeg[0] != (byte) 0xff
                     || jpeg[1] != (byte) 0xd8 || jpeg[2] != (byte) 0xff
                     || jpeg[jpeg.length - 2] != (byte) 0xff || jpeg[jpeg.length - 1] != (byte) 0xd9)
                 throw new IOException("屏幕画面不可用");
-            return send(token, instructions + "\n" + SCREEN_RULES, history, question, jpeg, allowed);
+            return send(token, instructions + "\n" + SCREEN_RULES, history, question, jpeg, mode, allowed);
         } finally {
             if (jpeg != null) Arrays.fill(jpeg, (byte) 0);
         }
     }
 
     private String send(String token, String instructions, JSONArray history, String question, byte[] jpeg,
-                        BooleanSupplier allowed) throws IOException {
+                        Reply mode, BooleanSupplier allowed) throws IOException {
         if (!used.compareAndSet(false, true) || !supported()) throw new IOException("文字请求不可用");
         checkActive();
         if (token == null || token.length() > 16384 || !token.matches("[!-~]+")
@@ -117,11 +159,12 @@ final class CompanionTextClient {
         int status = 0, bytes = 0;
         try {
             if (!allowed.getAsBoolean()) throw new IOException();
-            payload = request(instructions, history, question, jpeg, voice && jpeg != null);
+            payload = request(instructions, history, question, jpeg, mode);
             bytes = payload.length;
             prepared = System.nanoTime();
             if (jpeg != null) Arrays.fill(jpeg, (byte) 0);
             checkActive();
+            progress = "connect";
             connection = connections.open(new URL(BuildConfig.API_BASE_URL + "/gpt/chat"));
             active.set(connection);
             checkActive();
@@ -133,13 +176,14 @@ final class CompanionTextClient {
             connection.setDoOutput(true);
             connection.setRequestProperty("Authorization", "Bearer " + token);
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            connection.setRequestProperty("Accept", "application/json, text/event-stream");
+            connection.setRequestProperty("Accept", mode.stream ? "text/event-stream" : "application/json, text/event-stream");
             connection.setRequestProperty("Cache-Control", "no-store");
             connection.setFixedLengthStreamingMode(payload.length);
             checkActive();
             try (OutputStream out = connection.getOutputStream()) {
                 connected = System.nanoTime();
                 checkActive();
+                progress = "write";
                 if (!allowed.getAsBoolean()) throw new IOException();
                 out.write(payload);
             }
@@ -147,18 +191,29 @@ final class CompanionTextClient {
             if (jpeg != null) Arrays.fill(payload, (byte) 0);
             payload = null;
             checkActive();
+            // The caller can cancel while response headers are outstanding.
+            // Publish only byte counts and phase times. Status 0 means pending.
+            if (voice && jpeg != null)
+                timing = phases(jpeg.length, bytes, start, prepared, connected, sent, sent, sent, 0);
+            progress = "wait";
             int code = connection.getResponseCode();
             received = System.nanoTime();
+            progress = "read";
             status = Math.max(0, code);
-            if (code < 200 || code >= 300 || connection.getContentLengthLong() > MAX_RESPONSE)
-                throw new IOException();
+            if (code < 200 || code >= 300) throw new IOException();
+            long expected = connection.getContentLengthLong();
+            if (expected > MAX_RESPONSE) throw new IOException();
             String contentType = connection.getContentType();
-            boolean stream = contentType != null && "text/event-stream".equalsIgnoreCase(contentType.split(";", 2)[0].trim());
+            String media = contentType == null ? "" : contentType.split(";", 2)[0].trim();
+            boolean stream = "text/event-stream".equalsIgnoreCase(media);
+            if (mode == Reply.VERIFY && (code != 200 || !stream && !"application/json".equalsIgnoreCase(media)))
+                throw new IOException();
             String reply;
             try (InputStream in = connection.getInputStream()) {
-                reply = parse(read(in), stream);
+                reply = read(in, stream, mode, expected);
             }
             checkActive();
+            progress = "done";
             return reply;
         } catch (Exception invalid) {
             // Transport and JSON exceptions may contain credentials, user text or response data.
@@ -171,14 +226,19 @@ final class CompanionTextClient {
                 if (sent == 0) sent = received;
                 if (connected == 0) connected = sent;
                 if (prepared == 0) prepared = connected;
-                timing = "jpeg=" + jpeg.length + " body=" + bytes + " prepare=" + (prepared - start) / 1_000_000
-                        + " connect=" + (connected - prepared) / 1_000_000 + " write=" + (sent - connected) / 1_000_000
-                        + " wait=" + (received - sent) / 1_000_000 + " read=" + (end - received) / 1_000_000
-                        + " status=" + status;
+                timing = phases(jpeg.length, bytes, start, prepared, connected, sent, received, end, status);
             }
             if (jpeg != null && payload != null) Arrays.fill(payload, (byte) 0);
             if (connection != null && active.compareAndSet(connection, null)) connection.disconnect();
         }
+    }
+
+    private static String phases(int jpeg, int bytes, long start, long prepared, long connected,
+                                 long sent, long received, long end, int status) {
+        return "jpeg=" + jpeg + " body=" + bytes + " prepare=" + (prepared - start) / 1_000_000
+                + " connect=" + (connected - prepared) / 1_000_000 + " write=" + (sent - connected) / 1_000_000
+                + " wait=" + (received - sent) / 1_000_000 + " read=" + (end - received) / 1_000_000
+                + " status=" + status;
     }
 
     private static JSONObject message(String role, String content) throws JSONException {
@@ -186,7 +246,7 @@ final class CompanionTextClient {
     }
 
     private static byte[] request(String instructions, JSONArray history, String question, byte[] jpeg,
-                                  boolean quickObservation) throws JSONException, IOException {
+                                  Reply mode) throws JSONException, IOException {
         JSONArray messages = new JSONArray();
         if (instructions != null && !instructions.trim().isEmpty()) messages.put(message("system", instructions));
         if (history == null || history.length() % 2 != 0) throw new IOException();
@@ -213,7 +273,7 @@ final class CompanionTextClient {
         JSONObject last = message("user", question.trim());
         messages.put(last);
         JSONObject payload = new JSONObject().put("model", "keepwork-pro").put("messages", messages)
-                .put("stream", false).put("reasoning", false).put("max_tokens", quickObservation ? 384 : 6000);
+                .put("stream", mode.stream).put("reasoning", false).put("max_tokens", mode.maxTokens);
         byte[] text = payload.toString().getBytes(StandardCharsets.UTF_8);
         if (text.length > MAX_REQUEST) throw new IOException();
         if (jpeg == null) return text;
@@ -224,14 +284,7 @@ final class CompanionTextClient {
         return payload.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    private String read(InputStream in) throws IOException {
-        ByteArrayOutputStream data = new ByteArrayOutputStream();
-        byte[] chunk = new byte[8192];
-        for (int n; (n = in.read(chunk)) != -1; ) {
-            checkActive();
-            if (data.size() + n > MAX_RESPONSE) throw new IOException();
-            data.write(chunk, 0, n);
-        }
+    private static String decode(ByteArrayOutputStream data) throws IOException {
         return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data.toByteArray())).toString();
     }
 
@@ -241,50 +294,169 @@ final class CompanionTextClient {
         return calls == null || calls.length() > 0;
     }
 
-    private static boolean append(String frame, StringBuilder text) throws JSONException, IOException {
+    private static boolean finished(JSONObject event, String key) throws IOException {
+        if (event == null || event.isNull(key)) return false;
+        String reason = event.optString(key, "");
+        if (reason.isEmpty()) return false;
+        if (!"stop".equals(reason) && !"end_turn".equals(reason) && !"completed".equals(reason))
+            throw new IOException();
+        return true;
+    }
+
+    // Android's JSONTokener silently overwrites duplicate keys. For verification,
+    // reject any lost members, including an escaped spelling of an existing key.
+    private static int members(String json) throws IOException {
+        boolean quoted = false;
+        int count = 0, depth = 0;
+        for (int i = 0; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (quoted && c == '\\') { i++; continue; }
+            if (c == '"') quoted = !quoted;
+            else if (quoted) {
+                if (c < 32) throw new IOException();
+            } else if (c == ':') count++;
+            else if (c == '{' || c == '[') {
+                if (++depth > 16) throw new IOException();
+            } else if (c == '}' || c == ']') depth--;
+            else if ("'/#=;\0".indexOf(c) >= 0) throw new IOException();
+        }
+        return count;
+    }
+
+    private static boolean append(String frame, StringBuilder text, boolean strict, boolean stream)
+            throws JSONException, IOException {
+        int fields = strict ? members(frame) : 0;
         JSONTokener tokens = new JSONTokener(frame);
         Object value = tokens.nextValue();
         if (!(value instanceof JSONObject) || tokens.nextClean() != 0) throw new IOException();
         JSONObject event = (JSONObject) value;
+        JSONObject data = event.optJSONObject("data");
+        if (strict) {
+            if (fields != members(event.toString()) || !event.isNull("data") && data == null) throw new IOException();
+            verifyEvent(event, data != null, stream);
+            if (data != null) {
+                if (!data.isNull("data")) throw new IOException();
+                verifyEvent(data, false, stream);
+            }
+        }
+        // Validate the outer envelope even when the result is nested.
+        boolean done = appendEvent(event, data == null ? text : null);
+        if (data != null) done |= appendEvent(data, text);
+        return done;
+    }
+
+    // Never pick just the first alternative, or let one channel hide another.
+    private static void verifyEvent(JSONObject event, boolean wrapper, boolean stream) throws IOException {
         JSONArray choices = event.optJSONArray("choices");
         JSONObject choice = choices == null ? null : choices.optJSONObject(0);
         JSONObject delta = choice == null ? null : choice.optJSONObject("delta");
         JSONObject message = choice == null ? null : choice.optJSONObject("message");
-        if ((!event.isNull("error") && !Boolean.FALSE.equals(event.opt("error")))
-                || hasTools(event, "tool_calls") || hasTools(event, "tool_calls_delta")
-                || hasTools(delta, "tool_calls") || hasTools(message, "tool_calls")) throw new IOException();
-        // On Android optString converts explicit JSON null to the literal "null".
-        String reason = event.isNull("stop_reason") ? "" : event.optString("stop_reason", "");
-        if (reason.isEmpty() && choice != null && !choice.isNull("finish_reason"))
-            reason = choice.optString("finish_reason", "");
-        if (!reason.isEmpty() && !"stop".equals(reason)) throw new IOException();
-        Object content = event.isNull("result") && delta != null ? delta.opt("content") : event.opt("result");
-        if (event.isNull("result") && delta == null && message != null) content = message.opt("content");
-        if (content instanceof String) text.append(content);
-        return "stop".equals(reason) || event.optBoolean("is_end");
+        if (wrapper && (!event.isNull("result") || choices != null)) throw new IOException();
+        if (!event.isNull("result") && (!(event.opt("result") instanceof String) || choices != null))
+            throw new IOException();
+        if (!event.isNull("choices") && (choices == null || choices.length() > 1
+                || choices.length() == 1 && choice == null)) throw new IOException();
+        if (choice != null && (!"0".equals(choice.optString("index", "0"))
+                || !choice.isNull("delta") && delta == null
+                || !choice.isNull("message") && message == null
+                || delta != null && (!stream || message != null))) throw new IOException();
+        for (JSONObject part : new JSONObject[]{event, choice, delta, message}) {
+            if (part == null) continue;
+            if (part != event) appendEvent(part, null); // Check failures and tools at every level.
+            if (!part.isNull("truncated") && !Boolean.FALSE.equals(part.opt("truncated"))
+                    || !part.isNull("is_end") && (!(part.opt("is_end") instanceof Boolean)
+                            || !stream && !part.optBoolean("is_end"))
+                    || "error".equalsIgnoreCase(part.optString("status", ""))) throw new IOException();
+            if (!part.isNull("content") && (part == event || part == choice || !(part.opt("content") instanceof String))
+                    || part != event && (!part.isNull("result") || !part.isNull("choices") || !part.isNull("data"))
+                    || part != choice && (!part.isNull("delta") || !part.isNull("message"))) throw new IOException();
+            if (!part.isNull("text") || !part.isNull("refusal") || !part.isNull("reasoning_content")
+                    || !part.isNull("reasoning") || !part.isNull("tool_call_id")
+                    || !"assistant".equals(part.optString("role", "assistant"))) throw new IOException();
+        }
     }
 
-    private static String parse(String body, boolean stream) throws IOException, JSONException {
-        StringBuilder text = new StringBuilder();
-        if (!stream) {
-            append(body, text);
-        } else {
-            body = body.replace("\r\n", "\n");
-            boolean done = false;
-            int start = 0, end;
-            while ((end = body.indexOf("\n\n", start)) >= 0) {
-                StringBuilder data = new StringBuilder();
-                for (String line : body.substring(start, end).split("\n")) {
-                    if (!line.startsWith("data:")) continue;
-                    if (data.length() > 0) data.append('\n');
-                    data.append(line.substring(5).trim());
-                }
-                start = end + 2;
-                if (data.length() == 0) continue;
-                if ("[DONE]".contentEquals(data)) done = true;
-                else done |= append(data.toString(), text);
+    private static boolean appendEvent(JSONObject event, StringBuilder text) throws IOException {
+        JSONArray choices = event.optJSONArray("choices");
+        JSONObject choice = choices == null ? null : choices.optJSONObject(0);
+        JSONObject delta = choice == null ? null : choice.optJSONObject("delta");
+        JSONObject message = choice == null ? null : choice.optJSONObject("message");
+        String status = event.optString("status", "");
+        if ((!event.isNull("error") && !Boolean.FALSE.equals(event.opt("error"))) || "error".equals(event.opt("type"))
+                || event.optBoolean("truncated") || "failed".equals(status) || "incomplete".equals(status)
+                || "cancelled".equals(status) || "canceled".equals(status)
+                || hasTools(event, "tool_calls") || hasTools(event, "tool_calls_delta") || hasTools(event, "function_call")
+                || hasTools(delta, "tool_calls") || hasTools(message, "tool_calls")
+                || hasTools(delta, "function_call") || hasTools(message, "function_call")) throw new IOException();
+        boolean done = event.optBoolean("is_end");
+        done |= finished(event, "stop_reason");
+        done |= finished(event, "finish_reason");
+        done |= finished(choice, "finish_reason");
+        Object content = event.isNull("result") && delta != null ? delta.opt("content") : event.opt("result");
+        if (event.isNull("result") && delta == null && message != null) content = message.opt("content");
+        if (text != null && content instanceof String) text.append(content);
+        return done;
+    }
+
+    private static boolean appendSse(String frame, StringBuilder text, boolean strict) throws IOException, JSONException {
+        StringBuilder data = new StringBuilder();
+        for (String line : frame.split(strict ? "\r?\n" : "\n")) {
+            if (strict) {
+                if (!line.startsWith("data:") && !line.startsWith(":") && !"event: message".equals(line))
+                    throw new IOException();
+                for (int i = 0; i < line.length(); i++) if (line.charAt(i) < 32 && line.charAt(i) != '\t')
+                    throw new IOException();
             }
-            if (!done || !body.substring(start).trim().isEmpty()) throw new IOException();
+            if (line.startsWith("event:") && "error".equalsIgnoreCase(line.substring(6).trim())) throw new IOException();
+            if (!line.startsWith("data:")) continue;
+            if (strict && line.substring(5).trim().isEmpty()) throw new IOException();
+            if (data.length() > 0) data.append('\n');
+            data.append(line.substring(5).trim());
+        }
+        if (data.length() == 0) return false;
+        return "[DONE]".contentEquals(data) || append(data.toString(), text, strict, true);
+    }
+
+    private String read(InputStream in, boolean stream, Reply mode, long expected) throws IOException, JSONException {
+        boolean strict = mode == Reply.VERIFY;
+        StringBuilder text = new StringBuilder();
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int total = 0;
+        boolean done = false, newline = false;
+        for (int n; (n = in.read(chunk)) != -1; ) {
+            checkActive();
+            total += n;
+            if (total > MAX_RESPONSE) throw new IOException();
+            int start = 0;
+            // Split on a blank line before decoding, even if a UTF-8 character
+            // or a CRLF pair spans reads.
+            for (int i = 0; stream && i < n; i++) {
+                if (chunk[i] == '\r') continue;
+                boolean boundary = newline && chunk[i] == '\n';
+                newline = !boundary && chunk[i] == '\n';
+                if (!boundary) continue;
+                data.write(chunk, start, i + 1 - start);
+                int before = text.length();
+                boolean terminal = appendSse(decode(data), text, strict);
+                if (done && text.length() != before) throw new IOException();
+                done |= terminal;
+                data.reset();
+                start = i + 1;
+            }
+            data.write(chunk, start, n - start);
+            // A gateway can keep the body open past the requested SSE terminal.
+            // Check every event in this read, including any pending error tail.
+            if (mode.stream && !strict && done && data.size() == 0) break;
+        }
+        if (strict && expected >= 0 && total != expected) throw new IOException();
+        if (!stream) append(decode(data), text, strict, false);
+        else if (!done || (strict ? data.size() != 0 : !decode(data).trim().isEmpty())) throw new IOException();
+        if (strict) {
+            // No trimming or DSML removal. Even a split tool marker must invalidate the answer.
+            String answer = text.toString();
+            if (!answer.matches("[\\p{L}\\p{N}|]{1,80}")) throw new IOException();
+            return answer;
         }
         // DSML is a private tool envelope, including when its marker spans SSE frames.
         for (String marker : new String[]{"<｜｜DSML｜｜", "</｜｜DSML｜｜"}) {

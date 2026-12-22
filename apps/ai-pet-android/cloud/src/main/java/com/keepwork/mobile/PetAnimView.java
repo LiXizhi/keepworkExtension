@@ -118,12 +118,12 @@ final class PetAnimView extends FrameLayout {
         roleId = role.id;
         portrait.setImageResource(role.portrait);
         if (changed) {
-            motion.setAutomaticMotion(!usesDragon());
+            motion.setAutomaticMotion(motionPack() == null);
             cancelPending();
             activeAssetKey = "";
             playingScene = false;
             clearActiveAnimation();
-            if (cache != null && !usesDragon()) cache.prefetchRole(roleId);
+            if (cache != null && motionPack() == null) cache.prefetchRole(roleId);
             loadCorePoseForState(state);
         }
     }
@@ -132,13 +132,14 @@ final class PetAnimView extends FrameLayout {
         return roleId;
     }
 
-    boolean usesDragon() {
-        return Build.VERSION.SDK_INT >= 28 && "gpt".equals(roleId);
+    MotionPack motionPack() {
+        return Build.VERSION.SDK_INT >= 28 ? MotionPack.forRole(roleId) : null;
     }
 
     /** Only an existing gallery ID may be prefetched, never a prompt or arbitrary tool name. */
     void prepareDragonWork(String slug, Runnable ready) {
-        if (cache == null || destroyed || !cache.manifest().bundledScene("gpt", slug)) return;
+        if (motionPack() != MotionPack.DRAGON || cache == null || destroyed
+                || !cache.manifest().bundledScene("gpt", slug)) return;
         loader.execute(() -> {
             try {
                 PetManifestStore.AssetDescriptor asset = cache.manifest().resolveScene("gpt", slug, "", slug);
@@ -147,7 +148,7 @@ final class PetAnimView extends FrameLayout {
                 if (file == null && (!cache.manifest().isWifiOnlyPrefetch() || cache.isOnWifi()))
                     file = cache.fetch(asset);
                 if (file != null) main.post(() -> {
-                    if (!destroyed && usesDragon()) ready.run();
+                    if (!destroyed && motionPack() == MotionPack.DRAGON) ready.run();
                 });
             } catch (IOException | RuntimeException ignored) { /* Local work clips continue. */ }
         });
@@ -227,8 +228,8 @@ final class PetAnimView extends FrameLayout {
     }
 
     private void loadCorePoseForState(PetState targetState) {
-        if (usesDragon()) {
-            if (cache != null) playDragon(DragonMotion.pose(targetState), targetState, true, null);
+        if (motionPack() != null) {
+            if (cache != null) playBundled(DragonMotion.pose(targetState), targetState, true, null);
             return;
         }
         if (cache == null) {
@@ -269,13 +270,15 @@ final class PetAnimView extends FrameLayout {
 
     // The caller only supplies identifiers from the bundled catalog. No external URL,
     // authentication, mutable cache entry or dialogue text enters the asset path.
-    void playDragon(String id, PetState pose, boolean loop, Runnable onEnd) {
-        playDragon(id, pose, loop, null, onEnd);
+    void playBundled(String id, PetState pose, boolean loop, Runnable onEnd) {
+        playBundled(id, pose, loop, null, onEnd);
     }
 
-    void playDragon(String id, PetState pose, boolean loop, Runnable onStart, Runnable onEnd) {
-        if (Build.VERSION.SDK_INT < 28 || destroyed || !"gpt".equals(roleId)
+    void playBundled(String id, PetState pose, boolean loop, Runnable onStart, Runnable onEnd) {
+        MotionPack pack = motionPack();
+        if (Build.VERSION.SDK_INT < 28 || destroyed || pack == null
                 || id == null || !id.matches("[a-z0-9_]+")) return;
+        String key = pack.folder + ":" + id;
         cancelPending();
         int ticket = generation;
         boolean interrupt = state == PetState.SPEAKING && pose != PetState.SPEAKING;
@@ -286,17 +289,17 @@ final class PetAnimView extends FrameLayout {
         if (interrupt && activeDrawable != null) activeDrawable.stop();
         pendingLoad = localDecoder.submit(() -> {
             try {
-                ImageDecoder.Source source = ImageDecoder.createSource(getContext().getAssets(), "dragon/" + id + ".webp");
+                ImageDecoder.Source source = ImageDecoder.createSource(getContext().getAssets(), pack.folder + "/" + id + ".webp");
                 Drawable decoded = ImageDecoder.decodeDrawable(source);
                 if (!(decoded instanceof AnimatedImageDrawable)) throw new IOException("Expected animated WebP");
                 AnimatedImageDrawable next = (AnimatedImageDrawable) decoded;
                 main.post(() -> {
                     if (generation != ticket) return;
                     boolean dissolve = !interrupt && visible && activeDrawable != null
-                            && ValueAnimator.areAnimatorsEnabled() && !activeAssetKey.equals("dragon:" + id);
+                            && ValueAnimator.areAnimatorsEnabled() && !activeAssetKey.equals(key);
                     AnimatedImageDrawable old = activeDrawable;
                     clearActiveAnimation();
-                    activeAssetKey = "dragon:" + id;
+                    activeAssetKey = key;
                     activeDrawable = next;
                     next.setRepeatCount(loop ? AnimatedImageDrawable.REPEAT_INFINITE : 0);
                     if (!loop && onEnd != null) next.registerAnimationCallback(new Animatable2.AnimationCallback() {
@@ -325,7 +328,7 @@ final class PetAnimView extends FrameLayout {
                     if (ticket != generation) return;
                     if (!"idle_breath".equals(id)) {
                         // The fallback must not trigger the missing clip's sound.
-                        playDragon("idle_breath", PetState.IDLE, loop, onEnd);
+                        playBundled("idle_breath", PetState.IDLE, loop, onEnd);
                     } else {
                         activeAssetKey = "";
                         clearActiveAnimation();

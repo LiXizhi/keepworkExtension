@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "keepwork-mobile-core"
-version = "0.1.10"
+version = "0.1.12"
 dependencies = [
  "serde_json",
  "sha2",

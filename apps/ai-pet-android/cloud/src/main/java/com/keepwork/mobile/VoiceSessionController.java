@@ -237,23 +237,27 @@ final class VoiceSessionController {
         if (session != null) main.post(session::publish);
     }
 
-    /** Only this fixed phrase may be sent without enabling cloud task narration. */
-    void previewDragon() {
+    /** Only fixed phrases may be sent without enabling cloud task narration. */
+    void previewCompanion() {
         CompanionSession session = CompanionSession.current();
-        DragonVoice.Profile profile = DragonVoice.forRole(appContext, "gpt");
-        if (session == null || profile == null || !"gpt".equals(session.target.role)) {
-            replyNotice("请先选择小龙女并启用角色声线");
+        if (session == null || session.target == null) return;
+        String role = session.target.role;
+        DragonVoice.Profile profile = DragonVoice.forRole(appContext, role);
+        if (profile == null) {
+            replyNotice("请先设置伙伴声线");
             return;
         }
         String key = session.target.key;
         long epoch = session.selectionEpoch();
         BooleanSupplier allowed = () -> !session.calling() && !session.connecting
-                && session.currentSelection(epoch, key) && session.signedIn();
+                && session.currentSelection(epoch, key) && session.signedIn()
+                && profile.matches(DragonVoice.forRole(appContext, role));
         if (!allowed.getAsBoolean()) {
             replyNotice("请确认已登录，结束通话后再试听");
             return;
         }
-        play("嗨，我在这儿！你看，是这样。", profile, allowed);
+        play(profile.fishSpeaker == null ? "嗨，我在这儿！你看，是这样。" :
+                "嗨，我是大肥鱼。今天咱们一起解决哪个问题？", profile, allowed);
     }
 
     void speakReply(String text, String roleId, BooleanSupplier current) {
@@ -296,7 +300,7 @@ final class VoiceSessionController {
         listener.onPartialTranscript("");
         listener.onLevelChanged(0f);
         rolePlayback = profile != null;
-        transition(State.SPEAKING, profile == null ? "正在播报回复，可随时打断" : "小龙女正在准备播报，可随时打断");
+        transition(State.SPEAKING, profile == null ? "正在播报回复，可随时打断" : "伙伴正在准备播报，可随时打断");
         if (epoch != playbackEpoch || destroyed) return;
         try {
             if (!requestAudioFocus(epoch)) {
@@ -316,7 +320,7 @@ final class VoiceSessionController {
             narrator.onAudioStart(() -> {
                 if (epoch != playbackEpoch || destroyed || narrator == null) return;
                 setAudible(narrator);
-                replyNotice("小龙女正在播报，可随时打断");
+                replyNotice("伙伴正在播报，可随时打断");
             });
             narrator.start();
         } catch (RuntimeException unavailable) {

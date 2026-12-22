@@ -114,8 +114,12 @@ pub struct RealtimeSession {
     voice: String,
     instructions: String,
     enable_mac_tools: bool,
+    declare_phone_screen: bool,
     enable_phone_screen: bool,
+    phone_revoked: bool,
     phone_turn: PhoneTurn,
+    pending_phone_updates: usize,
+    awaiting_voice_from: Option<u64>,
     waiting_for_tools: bool,
     state: RealtimeState,
     client_create_sent: bool,
@@ -140,6 +144,7 @@ pub struct RealtimeSession {
     round_id: u64,
     current_user_item_id: String,
     current_user_text: String,
+    transcribing: bool,
     current_ai_text: String,
     seen_tool_calls: HashSet<String>,
     pending_mutating_tool_calls: HashSet<String>,
@@ -173,7 +178,7 @@ impl RealtimeSession {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("zh_female_vv_jupiter_bigtts")
             .to_string();
-        let mut instructions = cfg
+        let instructions = cfg
             .get("instructions")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
@@ -183,11 +188,6 @@ impl RealtimeSession {
             .get("enableMacTools")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let enable_phone_screen = cfg["enablePhoneScreen"] == true;
-        if enable_phone_screen {
-            instructions.push('\n');
-            instructions.push_str(PHONE_GUIDANCE);
-        }
         let warn_secs = cfg
             .get("idleSilenceWarnSecs")
             .and_then(Value::as_u64)
@@ -219,8 +219,12 @@ impl RealtimeSession {
             voice,
             instructions,
             enable_mac_tools,
-            enable_phone_screen,
+            declare_phone_screen: cfg["declarePhoneScreen"] == true,
+            enable_phone_screen: cfg["enablePhoneScreen"] == true,
+            phone_revoked: false,
             phone_turn: PhoneTurn::Idle,
+            pending_phone_updates: 0,
+            awaiting_voice_from: None,
             waiting_for_tools: false,
             state: RealtimeState::Idle,
             client_create_sent: false,
@@ -245,6 +249,7 @@ impl RealtimeSession {
             round_id: 1,
             current_user_item_id: String::new(),
             current_user_text: String::new(),
+            transcribing: false,
             current_ai_text: String::new(),
             seen_tool_calls: HashSet::new(),
             pending_mutating_tool_calls: HashSet::new(),
@@ -325,13 +330,46 @@ impl RealtimeSession {
             )
     }
 
+    fn change_phone_screen(&mut self, enabled: bool) {
+        self.enable_phone_screen = enabled;
+        self.phone_revoked = !enabled;
+        self.require_fresh_voice();
+    }
+
+    fn require_fresh_voice(&mut self) {
+        self.phone_turn = PhoneTurn::Idle;
+        // An utterance that started before the grant changed cannot read a
+        // different app or allow a previous screen result to act on the Mac.
+        self.awaiting_voice_from = Some(self.user_sequence + u64::from(self.transcribing));
+    }
+
+    // Native draft prefetch and the final tool must use the same grant boundary.
+    fn fresh_voice(&self) -> bool {
+        !self.muted && self.user_sequence >= self.awaiting_voice_from.unwrap_or(0)
+    }
+
+    // Some providers acknowledge session.update but only dispatch tools that
+    // were present at creation. A server-created session still needs updates.
+    // A declaration never grants access to the phone or to a previous turn.
+    fn phone_declared_at_creation(&self) -> bool {
+        self.declare_phone_screen && self.client_create_sent
+    }
+
+    fn advertises_phone_tool(&self) -> bool {
+        self.enable_phone_screen || self.phone_declared_at_creation()
+    }
+
+    fn handles_phone_tool(&self) -> bool {
+        self.advertises_phone_tool() || self.phone_revoked
+    }
+
     fn session_tools(&self) -> Vec<Value> {
         let mut tools = if self.enable_mac_tools {
             Self::mac_tool_definitions()
         } else {
             Vec::new()
         };
-        if self.enable_phone_screen {
+        if self.advertises_phone_tool() {
             tools.push(json!({
                 "type": "function",
                 "name": PHONE_TOOL,
@@ -349,11 +387,19 @@ impl RealtimeSession {
     }
 
     fn build_session_create(&self) -> Value {
+        let mut instructions = self.instructions.clone();
+        if self.advertises_phone_tool() {
+            instructions.push('\n');
+            instructions.push_str(PHONE_GUIDANCE);
+            if self.phone_declared_at_creation() {
+                instructions.push_str("手机共享授权可随时改变。每次看屏或换页追问都要重新调用工具，以本次结果为准。未授权时提示用户点「看手机屏幕」授权后再问，不沿用上次结果。");
+            }
+        }
         json!({
             "type": "session.create",
             "session": {
                 "model": self.model,
-                "instructions": self.instructions,
+                "instructions": instructions,
                 "audio": {
                     "input": {
                         "format": {
@@ -425,13 +471,18 @@ impl RealtimeSession {
         self.begin_user_turn();
         actions.push(json!({
             "type": "subtitle", "source": source, "isUser": true, "definite": true,
+            "screenEligible": self.enable_phone_screen && source == "voice" && self.fresh_voice(),
             "itemId": format!("u{}", self.user_sequence), "roundId": self.round_id, "text": text,
         }));
-        self.user_sequence += 1;
-        if self.enable_phone_screen && !self.muted && !text.trim().is_empty() {
-            self.phone_turn = PhoneTurn::Available;
+        if source == "voice" && self.fresh_voice() && !text.trim().is_empty() {
+            self.awaiting_voice_from = None;
+            if self.enable_phone_screen {
+                self.phone_turn = PhoneTurn::Available;
+            }
         }
+        self.user_sequence += 1;
         self.last_user_final = Some(text);
+        self.transcribing = false;
         self.current_user_text.clear();
         self.current_user_item_id.clear();
         self.state = RealtimeState::Thinking;
@@ -476,6 +527,27 @@ impl RealtimeSession {
         let mut tx: Vec<Value> = Vec::new();
         let mut actions: Vec<Value> = Vec::new();
         let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
+
+        // The tools-only updates share one ordered socket. Consume old replies
+        // even during a pause so a revoke/regrant cannot acknowledge the wrong grant.
+        if msg_type == "session.updated"
+            && self.pending_phone_updates > 0
+            && (self.history_restored || self.write_pending)
+        {
+            self.pending_phone_updates -= 1;
+            if self.pending_phone_updates == 0
+                && self.enable_phone_screen
+                && !matches!(self.state, RealtimeState::Ended | RealtimeState::Failed)
+                && msg.pointer("/session/tools").is_none_or(|tools| {
+                    tools
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|t| t["name"] == PHONE_TOOL))
+                })
+            {
+                actions.push(json!({"type":"phone_screen_ready"}));
+            }
+            return self.envelope(tx, actions);
+        }
 
         // Paused/closed sessions must never accept a late ready, tool or audio event.
         if matches!(
@@ -615,6 +687,8 @@ impl RealtimeSession {
                 }
                 // A gateway may skip .started. The first delta (or a final
                 // without a draft) must still invalidate the old observation.
+                // A started event may also precede the assignment of an item ID.
+                self.transcribing = !msg_type.ends_with(".completed");
                 self.phone_turn = PhoneTurn::Idle;
                 self.begin_user_turn();
                 self.mark_activity(None);
@@ -646,6 +720,7 @@ impl RealtimeSession {
                     self.current_user_text = delta.to_string();
                     actions.push(json!({
                         "type": "subtitle", "source": "voice", "isUser": true, "definite": false,
+                        "screenEligible": self.enable_phone_screen && self.fresh_voice(),
                         "itemId": format!("u{}", self.user_sequence), "roundId": self.round_id,
                         "text": self.current_user_text,
                     }));
@@ -769,15 +844,14 @@ impl RealtimeSession {
                 }));
             }
             "response.function_call_arguments.done"
-                if self.enable_mac_tools || self.enable_phone_screen =>
+                if self.enable_mac_tools || self.handles_phone_tool() =>
             {
                 self.mark_activity(None);
                 if let Some(items) = msg.get("items").and_then(Value::as_array) {
                     // A mixed batch must be read-only regardless of tool ordering.
-                    let reading_screen = self.enable_phone_screen
-                        && items
-                            .iter()
-                            .any(|item| item["name"].as_str().map(str::trim) == Some(PHONE_TOOL));
+                    let reading_screen = items
+                        .iter()
+                        .any(|item| item["name"].as_str().map(str::trim) == Some(PHONE_TOOL));
                     for item in items {
                         let call_id = item
                             .get("call_id")
@@ -792,7 +866,7 @@ impl RealtimeSession {
                         if call_id.is_empty()
                             || name.is_empty()
                             || (name == PHONE_TOOL
-                                && (!self.enable_phone_screen || call_id.len() > 256))
+                                && (!self.handles_phone_tool() || call_id.len() > 256))
                             || (name != PHONE_TOOL && !self.enable_mac_tools)
                             || self.seen_tool_calls.contains(call_id)
                         {
@@ -800,6 +874,20 @@ impl RealtimeSession {
                         }
                         self.seen_tool_calls.insert(call_id.to_string());
                         if name == PHONE_TOOL {
+                            // This includes both a predeclared tool without a
+                            // grant and a peer still using a revoked tool list.
+                            if !self.enable_phone_screen {
+                                let hint = if self.phone_declared_at_creation() {
+                                    self.require_fresh_voice();
+                                    "请先在悬浮窗点看手机屏幕授权，再重新提问。"
+                                } else {
+                                    "共享已停止，无法查看手机画面。"
+                                };
+                                let unavailable =
+                                    json!({"source":"phone_screen","observation":hint});
+                                tx.push(tool_reply(call_id, &unavailable.to_string()));
+                                continue;
+                            }
                             if !matches!(self.phone_turn, PhoneTurn::Available) || self.muted {
                                 tx.push(tool_reply(call_id, "本轮没有可用的新画面，请勿重试。"));
                                 continue;
@@ -823,8 +911,10 @@ impl RealtimeSession {
                         }
                         // Invalidating a read (mute, partial transcript, reconnect)
                         // cannot unlock a desktop action. Require a new final turn.
-                        if self.enable_phone_screen
-                            && (reading_screen || !matches!(self.phone_turn, PhoneTurn::Available))
+                        if reading_screen
+                            || self.awaiting_voice_from.is_some()
+                            || (self.enable_phone_screen
+                                && !matches!(self.phone_turn, PhoneTurn::Available))
                         {
                             tx.push(tool_reply(
                                 call_id,
@@ -917,10 +1007,33 @@ impl RealtimeSession {
                 }));
                 tx.push(json!({ "type": "response.cancel" }));
             }
+            "set_phone_screen" => {
+                if let Some(enabled) = event["enabled"].as_bool() {
+                    if enabled != self.enable_phone_screen && (!enabled || self.history_restored) {
+                        // A grant is local to this transport. Revoking it invalidates
+                        // reads immediately, including any pending native result.
+                        self.change_phone_screen(enabled);
+                        if self.phone_declared_at_creation() {
+                            if enabled {
+                                actions.push(json!({"type":"phone_screen_ready"}));
+                            }
+                        } else if self.history_restored
+                            || self.write_pending
+                            || self.client_create_sent
+                            || self.waiting_for_tools
+                        {
+                            self.pending_phone_updates += 1;
+                            tx.push(json!({"type":"session.update","session":{"tools":self.session_tools()}}));
+                        }
+                    }
+                }
+            }
             "set_muted" => {
                 let next_muted = event.get("muted").and_then(Value::as_bool).unwrap_or(false);
                 if next_muted != self.muted {
-                    self.phone_turn = PhoneTurn::Idle;
+                    if self.enable_phone_screen {
+                        self.require_fresh_voice();
+                    }
                     self.muted = next_muted;
                     if self.history_restored || self.write_pending {
                         tx.push(json!({
@@ -1084,6 +1197,12 @@ impl RealtimeSession {
             }
             "network_reconnected" => {
                 self.phone_turn = PhoneTurn::Idle;
+                if self.enable_phone_screen {
+                    self.change_phone_screen(false);
+                }
+                self.pending_phone_updates = 0;
+                self.phone_revoked = false;
+                self.transcribing = false;
                 self.waiting_for_tools = false;
                 // Reset transport handshake flags while preserving `seen_tool_calls`
                 // so in-flight or previously seen write tools are NEVER replayed blindly.
@@ -1115,6 +1234,7 @@ impl RealtimeSession {
             }
             "pause_interruption" => {
                 self.phone_turn = PhoneTurn::Idle;
+                self.transcribing = false;
                 // Phone call, competing recorder, or network loss: stop playback & capture,
                 // require deliberate user resume (never silent auto-resume).
                 self.playback_generation += 1;
@@ -1302,10 +1422,352 @@ mod tests {
     }
 
     #[test]
+    fn phone_declaration_does_not_authorize_or_replace_the_local_grant() {
+        let grant = json!({"type":"set_phone_screen","enabled":true});
+        let stop = json!({"type":"set_phone_screen","enabled":false});
+        for mac in [false, true] {
+            let mut s = RealtimeSession::from_config(&json!({
+                "declarePhoneScreen":true,"enableMacTools":mac,"instructions":"原有设置"
+            }));
+            let created =
+                s.feed_server_json(&json!({"type":"gateway.ready","client_session_init":true}));
+            let spec = &created["tx"][0]["session"];
+            let tools = spec["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), if mac { 3 } else { 1 });
+            assert_eq!(tools.last().unwrap()["name"], PHONE_TOOL);
+            let instructions = spec["instructions"].as_str().unwrap();
+            assert!(instructions.starts_with("原有设置") && instructions.contains(PHONE_TOOL));
+            assert!(instructions.contains("授权"));
+            assert_eq!(s.feed_local_event(&grant)["actions"], json!([]));
+            s.feed_server_json(&json!({"type":"session.created"}));
+            let off = s.feed_server_json(&json!({
+                "type":"conversation.item.input_audio_transcription.completed",
+                "item_id":"before","text":"帮我看看我的手机屏幕"
+            }));
+            assert_eq!(off["actions"][0]["screenEligible"], false);
+            let mut mixed = phone_call("off");
+            mixed["items"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"mac_control","call_id":"desktop"}));
+            let denied = s.feed_server_json(&mixed);
+            assert_eq!(denied["actions"], json!([]));
+            assert_eq!(denied["tx"][0]["items"][0]["call_id"], "off");
+            assert!(denied["tx"][0]
+                .to_string()
+                .contains("请先在悬浮窗点看手机屏幕授权，再重新提问"));
+            assert_eq!(s.feed_server_json(&mixed)["tx"], json!([]));
+
+            let ready = s.feed_local_event(&grant);
+            assert_eq!(ready["tx"], json!([]));
+            assert_eq!(ready["actions"], json!([{"type":"phone_screen_ready"}]));
+            assert_eq!(ready["shouldSendUplink"], true);
+            assert_eq!(s.feed_local_event(&grant)["actions"], json!([]));
+            assert_eq!(
+                s.feed_server_json(&phone_call("stale"))["actions"],
+                json!([])
+            );
+            ask_about_screen(&mut s, "after");
+            assert_eq!(
+                s.feed_server_json(&phone_call("live"))["actions"][0]["type"],
+                "phone_screen_call"
+            );
+            assert_eq!(s.feed_local_event(&stop)["tx"], json!([]));
+            let late = json!({"type":"phone_screen_result","call_id":"live","text":"过期"});
+            assert_eq!(s.feed_local_event(&late)["tx"], json!([]));
+            assert_eq!(
+                s.feed_server_json(&phone_call("off2"))["actions"],
+                json!([])
+            );
+            assert_eq!(
+                s.feed_server_json(&json!({"type":"session.updated"}))["actions"],
+                json!([])
+            );
+            assert_eq!(
+                s.feed_local_event(&grant)["actions"][0]["type"],
+                "phone_screen_ready"
+            );
+            s.feed_local_event(&json!({"type":"network_reconnected"}));
+            let restart = s.feed_server_json(&json!({"type":"gateway.ready"}));
+            assert_eq!(restart["tx"][0]["session"]["tools"], spec["tools"]);
+            s.feed_server_json(&json!({"type":"session.created"}));
+            ask_about_screen(&mut s, "new");
+            assert_eq!(s.feed_server_json(&phone_call("new"))["actions"], json!([]));
+        }
+    }
+
+    #[test]
+    fn phone_declaration_keeps_pregrants_but_not_drafts_across_mute_or_regrant() {
+        let mut s = RealtimeSession::from_config(&json!({
+            "declarePhoneScreen":true,"enablePhoneScreen":true,"enableMacTools":false
+        }));
+        let hello = s.feed_server_json(&json!({"type":"gateway.ready"}));
+        assert_eq!(
+            hello["tx"][0]["session"]["tools"].as_array().unwrap().len(),
+            1
+        );
+        s.feed_server_json(&json!({"type":"session.created"}));
+        ask_about_screen(&mut s, "first");
+        assert_eq!(
+            s.feed_server_json(&phone_call("one"))["actions"][0]["type"],
+            "phone_screen_call"
+        );
+        let answer = json!({"type":"phone_screen_result","call_id":"one","text":"第一个页面"});
+        assert!(s.feed_local_event(&answer)["tx"][0]
+            .to_string()
+            .contains("第一个页面"));
+        assert_eq!(s.feed_local_event(&answer)["tx"], json!([]));
+        for (kind, key, on) in [
+            ("set_muted", "muted", true),
+            ("set_phone_screen", "enabled", false),
+        ] {
+            s.feed_server_json(
+                &json!({"type":"conversation.item.input_audio_transcription.started"}),
+            );
+            s.feed_local_event(&json!({"type":kind, (key):on}));
+            s.feed_local_event(&json!({"type":kind, (key):!on}));
+            ask_about_screen(&mut s, kind);
+            assert_eq!(s.feed_server_json(&phone_call(kind))["actions"], json!([]));
+        }
+        ask_about_screen(&mut s, "next");
+        assert_eq!(
+            s.feed_server_json(&phone_call("two"))["actions"][0]["type"],
+            "phone_screen_call"
+        );
+    }
+
+    #[test]
+    fn phone_declaration_preserves_server_created_session_handshakes() {
+        for granted in [false, true] {
+            let mut s = RealtimeSession::from_config(&json!({
+                "declarePhoneScreen":true, "enablePhoneScreen":granted, "enableMacTools":false
+            }));
+            let hello =
+                s.feed_server_json(&json!({"type":"gateway.ready","client_session_init":false}));
+            assert_eq!(hello["tx"], json!([]));
+            let ready = s.feed_server_json(&json!({"type":"session.created"}));
+            let update = if granted {
+                assert!(!s.should_send_uplink());
+                ready
+            } else {
+                assert_eq!(ready["tx"], json!([]));
+                assert!(s.should_send_uplink());
+                s.feed_local_event(&json!({"type":"set_phone_screen","enabled":true}))
+            };
+            assert_eq!(update["tx"][0]["type"], "session.update");
+            assert_eq!(update["tx"][0]["session"]["tools"][0]["name"], PHONE_TOOL);
+            let ack = s.feed_server_json(&json!({"type":"session.updated"}));
+            assert_eq!(
+                ack["actions"][0]["type"],
+                if granted {
+                    "session_ready"
+                } else {
+                    "phone_screen_ready"
+                }
+            );
+            assert!(s.should_send_uplink());
+        }
+    }
+
+    #[test]
+    fn phone_can_join_an_existing_voice_call_only_on_local_grant() {
+        let grant = json!({"type":"set_phone_screen","enabled":true});
+        let ack = json!({"type":"session.updated"});
+        for mac in [false, true] {
+            let mut s = RealtimeSession::from_config(&json!({"enableMacTools":mac}));
+            assert_eq!(s.feed_local_event(&grant)["tx"], json!([]));
+            let opening = s.feed_server_json(&json!({"type":"gateway.ready"}));
+            let original = &opening["tx"][0]["session"]["tools"];
+            assert!(!opening.to_string().contains(PHONE_TOOL));
+            s.feed_server_json(&json!({"type":"session.created"}));
+            assert_eq!(s.feed_server_json(&grant)["tx"], json!([]));
+            assert_eq!(s.feed_server_json(&ack)["actions"], json!([]));
+            ask_about_screen(&mut s, "before");
+            assert_eq!(s.feed_server_json(&phone_call("off"))["actions"], json!([]));
+
+            let update = s.feed_local_event(&grant);
+            assert_eq!(update["tx"][0]["type"], "session.update");
+            let session = &update["tx"][0]["session"];
+            assert_eq!(session.as_object().unwrap().len(), 1);
+            let tools = session["tools"].as_array().unwrap();
+            assert_eq!(&tools[..tools.len() - 1], original.as_array().unwrap());
+            assert_eq!(tools.last().unwrap()["name"], PHONE_TOOL);
+            assert_eq!(update["state"], "thinking");
+            assert_eq!(update["shouldSendUplink"], true);
+            assert_eq!(s.feed_local_event(&grant)["tx"], json!([]));
+            assert_eq!(
+                s.feed_server_json(&ack)["actions"],
+                json!([{"type":"phone_screen_ready"}])
+            );
+            assert_eq!(s.feed_server_json(&ack)["actions"], json!([]));
+            assert_eq!(s.feed_server_json(&phone_call("old"))["actions"], json!([]));
+            ask_about_screen(&mut s, "after");
+            assert_eq!(
+                s.feed_server_json(&phone_call("live"))["actions"][0]["type"],
+                "phone_screen_call"
+            );
+
+            let stop = s.feed_local_event(&json!({"type":"set_phone_screen","enabled":false}));
+            assert_eq!(
+                stop["tx"][0],
+                json!({"type":"session.update","session":{"tools":original}})
+            );
+            let late = json!({"type":"phone_screen_result","call_id":"live","text":"过期"});
+            assert_eq!(s.feed_local_event(&late)["tx"], json!([]));
+            assert_eq!(s.feed_server_json(&ack)["actions"], json!([]));
+            let command = |id: &str| json!({"type":"response.function_call_arguments.done","items":[{"call_id":id,"name":"mac_control"}]});
+            assert_eq!(s.feed_server_json(&command("stale"))["actions"], json!([]));
+            ask_about_screen(&mut s, "ordinary");
+            let disabled = s.feed_server_json(&phone_call("disabled"));
+            assert_eq!(disabled["actions"], json!([]));
+            let reply = &disabled["tx"][0]["items"][0];
+            assert_eq!(reply["call_id"], "disabled");
+            let denial: Value =
+                serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(denial["source"], "phone_screen");
+            assert!(denial["observation"].as_str().unwrap().contains("无法查看"));
+            assert_eq!(s.feed_server_json(&phone_call("disabled"))["tx"], json!([]));
+            assert_eq!(
+                !s.feed_server_json(&command("fresh"))["actions"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                mac
+            );
+        }
+    }
+
+    #[test]
+    fn phone_updates_preserve_mute_and_ignore_stale_acks_and_reconnects() {
+        let grant = json!({"type":"set_phone_screen","enabled":true});
+        let stop = json!({"type":"set_phone_screen","enabled":false});
+        let ack = json!({"type":"session.updated"});
+        let mut s = RealtimeSession::from_config(&json!({"enableMacTools":false,"muted":true}));
+        s.feed_server_json(&json!({"type":"session.created"}));
+        let enabled = s.feed_local_event(&grant);
+        assert_eq!(enabled["tx"][0]["type"], "session.update");
+        assert_eq!(enabled["shouldSendUplink"], false);
+        assert_eq!(enabled["muted"], true);
+        s.feed_local_event(&stop);
+        s.feed_local_event(&grant);
+        assert_eq!(s.feed_server_json(&ack)["actions"], json!([]));
+        assert_eq!(s.feed_server_json(&ack)["actions"], json!([]));
+        assert_eq!(
+            s.feed_server_json(&ack)["actions"][0]["type"],
+            "phone_screen_ready"
+        );
+        ask_about_screen(&mut s, "muted");
+        assert_eq!(
+            s.feed_server_json(&phone_call("mute"))["actions"],
+            json!([])
+        );
+        for mut session in [s, ready_for_screen(true)] {
+            session.feed_local_event(&json!({"type":"network_reconnected"}));
+            let restarted = session.feed_server_json(&json!({"type":"gateway.ready"}));
+            assert!(!restarted.to_string().contains(PHONE_TOOL));
+            session.feed_server_json(&json!({"type":"session.created"}));
+            assert_eq!(session.feed_server_json(&ack)["actions"], json!([]));
+        }
+    }
+
+    #[test]
+    fn phone_revoke_does_not_consume_startup_or_restore_drafts() {
+        let mut s = RealtimeSession::from_config(&json!({"enablePhoneScreen":true}));
+        let stop = json!({"type":"set_phone_screen","enabled":false});
+        let grant = json!({"type":"set_phone_screen","enabled":true});
+        let ack = json!({"type":"session.updated"});
+        s.feed_server_json(&json!({"type":"session.created"}));
+        s.feed_local_event(&stop);
+        assert_eq!(
+            s.feed_server_json(&ack)["actions"][0]["type"],
+            "session_ready"
+        );
+        assert_eq!(s.feed_server_json(&ack)["actions"], json!([]));
+        s.feed_server_json(
+            &json!({"type":"conversation.item.input_audio_transcription.delta",
+            "item_id":"before","delta":"看手机"}),
+        );
+        s.feed_local_event(&grant);
+        let old = s.feed_server_json(
+            &json!({"type":"conversation.item.input_audio_transcription.delta",
+            "item_id":"before","delta":"看手机屏幕上的图形"}),
+        );
+        assert_eq!(old["actions"][0]["screenEligible"], false);
+        ask_about_screen(&mut s, "before");
+        assert_eq!(
+            s.feed_server_json(&phone_call("stale"))["actions"],
+            json!([])
+        );
+        let fresh = s.feed_server_json(
+            &json!({"type":"conversation.item.input_audio_transcription.delta",
+            "item_id":"new","delta":"看手机屏幕上的图形"}),
+        );
+        assert_eq!(fresh["actions"][0]["screenEligible"], true);
+        ask_about_screen(&mut s, "new");
+        assert_eq!(
+            s.feed_server_json(&phone_call("live"))["actions"][0]["type"],
+            "phone_screen_call"
+        );
+        s.feed_local_event(&json!({"type":"pause_interruption"}));
+        s.feed_local_event(&stop);
+        assert_eq!(s.feed_server_json(&ack)["actions"], json!([]));
+        assert_eq!(s.feed_server_json(&ack)["actions"], json!([]));
+        assert!(!s.should_send_uplink());
+        s.feed_local_event(&json!({"type":"resume_by_user"}));
+        ask_about_screen(&mut s, "resumed");
+        assert_eq!(
+            s.feed_server_json(&phone_call("resumed"))["actions"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn phone_rejects_transcription_crossing_mute() {
+        let mut s = ready_for_screen(false);
+        s.feed_server_json(&json!({
+            "type":"conversation.item.input_audio_transcription.delta",
+            "item_id":"old","delta":"请看手机屏幕"
+        }));
+        for muted in [true, false] {
+            s.feed_local_event(&json!({"type":"set_muted","muted":muted}));
+        }
+        ask_about_screen(&mut s, "old");
+        assert_eq!(
+            s.feed_server_json(&phone_call("late"))["actions"],
+            json!([])
+        );
+        ask_about_screen(&mut s, "new");
+        assert_eq!(
+            s.feed_server_json(&phone_call("live"))["actions"][0]["type"],
+            "phone_screen_call"
+        );
+    }
+
+    #[test]
+    fn phone_grant_skips_voice_already_started_without_an_id() {
+        let mut s = RealtimeSession::from_config(&json!({"enableMacTools":false}));
+        s.feed_server_json(&json!({"type":"session.created"}));
+        s.feed_server_json(&json!({"type":"conversation.item.input_audio_transcription.started"}));
+        s.feed_local_event(&json!({"type":"set_phone_screen","enabled":true}));
+        let spoken = s.feed_server_json(&json!({
+            "type":"conversation.item.input_audio_transcription.completed",
+            "text":"看看手机屏幕上的标题"
+        }));
+        assert_eq!(spoken["actions"][0]["screenEligible"], false);
+        assert_eq!(s.feed_server_json(&phone_call("old"))["actions"], json!([]));
+        ask_about_screen(&mut s, "fresh");
+        assert_eq!(
+            s.feed_server_json(&phone_call("new"))["actions"][0]["type"],
+            "phone_screen_call"
+        );
+    }
+
+    #[test]
     fn phone_requires_explicit_capability_even_when_mac_is_paired() {
         for cfg in [
             json!({}),
             json!({"enablePhoneScreen":"true"}),
+            json!({"declarePhoneScreen":"true"}),
             json!({"enablePhoneScreen":false}),
         ] {
             let mut s = RealtimeSession::from_config(&cfg);

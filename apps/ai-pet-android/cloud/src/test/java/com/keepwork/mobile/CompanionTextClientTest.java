@@ -37,7 +37,10 @@ public final class CompanionTextClientTest {
         final CountDownLatch disconnected = new CountDownLatch(1);
         final CountDownLatch reading = new CountDownLatch(1);
         int status = 200;
-        boolean block;
+        boolean block, holdOpen;
+        CompanionTextClient observed;
+        int chunkSize;
+        long expected = -1;
         String type = "application/json";
         final byte[] bytes;
 
@@ -52,8 +55,12 @@ public final class CompanionTextClientTest {
         @Override public String getCipherSuite() { throw new AssertionError(); }
         @Override public Certificate[] getLocalCertificates() { throw new AssertionError(); }
         @Override public Certificate[] getServerCertificates() { throw new AssertionError(); }
-        @Override public OutputStream getOutputStream() { return body; }
+        @Override public OutputStream getOutputStream() {
+            if (observed != null) check("connect".equals(observed.progress()));
+            return body;
+        }
         @Override public int getResponseCode() throws IOException {
+            if (observed != null) check("wait".equals(observed.progress()));
             if (screen != null) {
                 // Neither the source JPEG nor the outgoing body should survive a slow response.
                 check(Arrays.equals(screen, new byte[screen.length]));
@@ -67,13 +74,16 @@ public final class CompanionTextClientTest {
             }
             return status;
         }
-        @Override public long getContentLengthLong() { return -1; }
+        @Override public long getContentLengthLong() { return expected; }
         @Override public String getContentType() { return type; }
         @Override public InputStream getInputStream() {
+            if (observed != null) check("read".equals(observed.progress()));
             check(status == 200);
             return new ByteArrayInputStream(bytes) {
                 @Override public synchronized int read(byte[] b, int off, int len) {
-                    return super.read(b, off, Math.min(bytes.length < 4096 ? 1 : 8192, len));
+                    if (holdOpen && available() == 0) throw new AssertionError("waited for HTTP EOF");
+                    int chunk = chunkSize > 0 ? chunkSize : (bytes.length < 4096 ? 1 : 8192);
+                    return super.read(b, off, Math.min(chunk, len));
                 }
             };
         }
@@ -151,6 +161,7 @@ public final class CompanionTextClientTest {
         check(!body.contains(TOKEN) && sent.isNull("tools") && sent.isNull("localTools"));
         check("keepwork-pro".equals(sent.getString("model")) && !sent.optBoolean("stream",true)
                 && !sent.optBoolean("reasoning",true));
+        check(body.contains("\"max_tokens\":6000"));
         JSONArray rows = sent.optJSONArray("messages");
         check(rows.length()==14 && rows.getJSONObject(0).getString("role").equals("system"));
         check(rows.getJSONObject(1).getString("content").equals("问1"));
@@ -159,6 +170,66 @@ public final class CompanionTextClientTest {
         fails(() -> ask(one));
         check(opens == 1);
     }
+    private static void afterSharing() throws Exception {
+        int before = opens;
+        fails(() -> new CompanionTextClient().askVoiceText(TOKEN, "问", () -> false));
+        check(opens == before);
+        Fake f = new Fake("{\"result\":\"简答\"}");
+        check("简答".equals(new CompanionTextClient().askVoiceText(TOKEN, "新话题", () -> true)));
+        f.verify();
+        String body = f.body.toString("UTF-8");
+        JSONObject sent = new JSONObject(body);
+        check(sent.isNull("tools") && sent.isNull("localTools") && !body.contains("image_url"));
+        check(sent.optBoolean("stream") && !sent.optBoolean("reasoning", true)
+                && body.contains("\"max_tokens\":128"));
+        JSONArray rows = sent.optJSONArray("messages");
+        check(rows.length()==2 && rows.getJSONObject(1).getString("content").equals("新话题"));
+        Fake revoked = new Fake("{}");
+        int[] checks = {0};
+        fails(() -> new CompanionTextClient().askVoiceText(TOKEN, "问", () -> ++checks[0] == 1));
+        check(revoked.body.size()==0);
+    }
+
+    private static void voiceTextStream() throws Exception {
+        String partial = "data: {\"result\":\"答案\"}\r\n\r\ndata: {\"result\":\"是八。\"}\n\n";
+        String complete = partial + "data: [DONE]\n\n";
+        Fake f = new Fake(complete);
+        f.type = "text/event-stream; charset=utf-8";
+        f.holdOpen = true;
+        int[] connections = {0}, checks = {0};
+        // Match VoiceSessionService.newScreenRequest(context) after sharing stops.
+        CompanionTextClient reply = new CompanionTextClient(url -> {
+            connections[0]++;
+            return f;
+        }, true, false);
+        f.observed = reply;
+        check("答案是八。".equals(reply.askVoiceText(TOKEN, "三加五", () -> {
+            check((checks[0]++ == 0 ? "prepare" : "write").equals(reply.progress()));
+            return true;
+        })));
+        f.verify();
+        check("text/event-stream".equals(f.getRequestProperty("Accept")));
+        String body = f.body.toString("UTF-8");
+        check(new JSONObject(body).optBoolean("stream") && body.contains("\"max_tokens\":128"));
+        check("done".equals(reply.progress()) && reply.timingSummary().isEmpty());
+        fails(() -> reply.askVoiceText(TOKEN, "重发", () -> true));
+        check(connections[0] == 1 && checks[0] == 2);
+        for (String bad : new String[]{partial, partial + "data: {\"finish_reason\":\"length\"}\n\n",
+                complete + "data: {\"error\":true}\n\n", complete + "data: {\"tool_calls\":[{}]}\n\n"}) {
+            Fake rejected = new Fake(bad);
+            rejected.type = "text/event-stream";
+            rejected.chunkSize = 8192;
+            CompanionTextClient invalid = new CompanionTextClient(url -> {
+                connections[0]++;
+                return rejected;
+            }, true);
+            int before = connections[0];
+            fails(() -> invalid.askVoiceText(TOKEN, "问", () -> true));
+            check(connections[0] == before + 1 && "read".equals(invalid.progress()));
+            rejected.verify();
+        }
+    }
+
     private static void screenTurn() throws Exception {
         String path = "/voice/v1/realtime", host = "speechrtc.keepwork.com";
         check(CompanionTextClient.trustedScreenSocket("wss://" + host + path + "?ticket=fake"));
@@ -220,6 +291,127 @@ public final class CompanionTextClientTest {
             check("答".equals(ask(new CompanionTextClient())));
         }
     }
+    private static String video(Fake f) throws IOException {
+        f.type = "Text/Event-Stream; charset=UTF-8";
+        f.screen = new byte[]{(byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xff, (byte) 0xd9};
+        CompanionTextClient client = new CompanionTextClient(url -> f, true, true);
+        return client.askScreen(TOKEN, "", new JSONArray(), "视频里在做什么", f.screen, () -> true);
+    }
+    private static void videoStream() throws Exception {
+        String start = ": ping\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\n"
+                + "data: {\"result\":\"滑\"}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"雪⛷\"}}]}\n\n";
+        for (String end : new String[]{"[DONE]", "{\"is_end\":true}", "{\"stop_reason\":\"stop\"}",
+                "{\"choices\":[{\"finish_reason\":\"stop\"}]}", "{\"data\":{\"finish_reason\":\"completed\"}}"}) {
+            Fake f = new Fake(start + "data: " + end + "\r\n\r\n");
+            f.holdOpen = true; // Byte-at-a-time UTF-8 and CRLF, no HTTP EOF.
+            check("滑雪⛷".equals(video(f)));
+            f.verify();
+            JSONObject body = new JSONObject(f.body.toString("UTF-8"));
+            check(body.optBoolean("stream") && !body.optBoolean("reasoning", true));
+            check("keepwork-pro".equals(body.getString("model")) && body.isNull("localTools"));
+            check("text/event-stream".equals(f.getRequestProperty("Accept")));
+        }
+        Fake marker = new Fake("data: {\"result\":\"滑雪<｜｜DSM\"}\n\ndata: {\"result\":\"L｜｜hidden\","
+                + "\"is_end\":true}\n\ndata: [DONE]\n\n");
+        marker.chunkSize = 8192;
+        marker.holdOpen = true;
+        check("滑雪".equals(video(marker)));
+        marker.verify();
+        Fake wrapped = new Fake("data: {\"data\":{\"result\":\"滑雪\",\"stop_reason\":\"end_turn\"}}\n\n");
+        wrapped.holdOpen = true;
+        check("滑雪".equals(video(wrapped)));
+        wrapped.verify();
+        String stop = start + "data: [DONE]\n\n";
+        for (String reply : new String[]{start, start + "data: [DONE]\n", stop + "data: {\"error\":true}\n\n",
+                stop + "data: {\"truncated\":true}\n\n", stop + "data: {\"status\":\"failed\"}\n\n",
+                stop + "data: {\"data\":{\"error\":true}}\n\n", stop + "data: {\"result\":\"extra\"}\n\n",
+                stop + "data: {\"stop_reason\":\"length\"}\n\n", stop + "data: {\"tool_calls_delta\":[{}]}\n\n",
+                stop + "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{}]}}]}\n\n",
+                stop + "event: error\ndata: {\"message\":\"failed\"}\n\n", stop + "data: {\"type\":\"error\"}\n\n",
+                stop + "data: {\"stop_reason\":\"stop\",\"finish_reason\":\"content_filter\"}\n\n",
+                stop + "data: {\"error\":true}", "data: {\"reasoning_content\":\"hidden\",\"is_end\":true}\n\n",
+                start + "data: {\"result\":\"" + "x".repeat(2097152) + "\",\"is_end\":true}\n\n"}) {
+            Fake f = new Fake(reply);
+            f.chunkSize = 8192;
+            fails(() -> video(f));
+            f.verify();
+        }
+        Fake partial = new Fake(stop + "data: {\"error\":true}\n\n");
+        partial.chunkSize = stop.getBytes(StandardCharsets.UTF_8).length + 10;
+        fails(() -> video(partial)); // Error started in the same read as [DONE].
+        partial.verify();
+        Fake broken = new Fake(stop);
+        broken.bytes[0] = (byte) 0xff;
+        fails(() -> video(broken));
+        broken.verify();
+        Fake ordinary = new Fake(stop + "data: {\"error\":true}\n\n");
+        ordinary.type = "text/event-stream";
+        fails(() -> ask(new CompanionTextClient(url -> ordinary, true, true)));
+        ordinary.verify(); // A non-video SSE reply must still be checked through EOF.
+        Fake chat = new Fake("{\"result\":\"答\"}");
+        check("答".equals(ask(new CompanionTextClient(url -> chat, true, true))));
+        check(!new JSONObject(chat.body.toString("UTF-8")).optBoolean("stream", true));
+        chat.verify();
+    }
+    private static String verify(Fake f) throws IOException {
+        f.screen = new byte[]{(byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xff, (byte) 0xd9};
+        CompanionTextClient client = new CompanionTextClient(url -> f, true, true);
+        f.observed = client;
+        return client.verifyScreen(TOKEN, "只核验", new JSONArray(), "画面", f.screen, () -> true);
+    }
+
+    private static void verification() throws Exception {
+        String start = ": ping\r\n\r\ndata: {\"result\":\"单人|\"}\r\n\r\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"直腿\"}}]}\n\n";
+        String stop = "data: [DONE]\n\n";
+        Fake f = new Fake(start + stop);
+        f.type = "text/event-stream; charset=UTF-8";
+        check("单人|直腿".equals(verify(f))); // single-byte reads, UTF-8 and CRLF
+        f.verify();
+        JSONObject sent = new JSONObject(f.body.toString("UTF-8"));
+        check(sent.optBoolean("stream") && !sent.optBoolean("reasoning", true) && sent.isNull("tools"));
+        check(sent.optJSONArray("messages").length() == 2);
+        Fake shortened = new Fake(start + stop);
+        shortened.type = "text/event-stream";
+        shortened.expected = shortened.bytes.length + 1;
+        fails(() -> verify(shortened));
+        check("单人".equals(verify(new Fake("{\"data\":{\"result\":\"单人\",\"is_end\":true}}"))));
+        check("不是单人".equals(verify(new Fake("{\"result\":\"不是单人\"}")))); // exact check is the caller's
+        for (String tail : new String[]{"", "data: [DONE]\n", "event: error\n" + stop,
+                "data: {\"result\":\"<｜｜DSM\"}\n\ndata: {\"result\":\"L｜｜x\"}\n\n" + stop,
+                "unknown: event\n" + stop, "data: {\"choices\":[{},{}]}\n\n" + stop,
+                stop + "data: {\"error\":true}\n\n", stop + "data: {\"result\":\"其他\"}\n\n",
+                stop + "data: {\"data\":{\"truncated\":true}}\n\n", stop + "data: {\"error\":true}"}) {
+            Fake bad = new Fake(start + tail);
+            bad.type = "text/event-stream";
+            fails(() -> verify(bad)); // Also covers a late error in another HTTP read.
+            bad.verify();
+        }
+        for (String reply : new String[]{"{\"result\":\"单人 \"}", "{\"result\":\"单人\\n\"}",
+                "{\"result\":\"单人\\u200b\"}", "{\"result\":\"单人\\u0000\"}",
+                "{\"result\":\"单人<｜｜DSML｜｜x\"}", "{\"result\":\"单人\",\"stop_reason\":\"length\"}",
+                "{\"result\":\"其他\",\"result\":\"单人\"}", "{\"error\":true,\"error\":false,\"result\":\"单人\"}",
+                "{\"result\":\"单人\",\"is_end\":false}", "{\"result\":\"单人\",\"truncated\":1}",
+                "{\"result\":\"单人\",\"status\":\"error\"}", "{\"result\":\"单人\",\"message\":{\"content\":\"其他\"}}",
+                "{\"result\":\"单人\",\"data\":{\"result\":\"单人\"}}",
+                "{\"result\":\"单人\",\"choices\":[{}]}",
+                "{\"choices\":[{\"index\":1,\"message\":{\"content\":\"单人\"}}]}",
+                "{\"choices\":[{\"delta\":{\"content\":\"单人\"},\"message\":{\"content\":\"其他\"}}]}",
+                "{\"choices\":[{\"delta\":{\"content\":\"单人\",\"tool_calls_delta\":[{}]}}]}",
+                "{\"choices\":[{\"message\":{\"content\":\"单人\",\"refusal\":\"拒绝\"}}]}"}) {
+            Fake bad = new Fake(reply);
+            fails(() -> verify(bad));
+            bad.verify();
+        }
+        byte[] jpeg = {(byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xff, (byte) 0xd9};
+        CompanionTextClient denied = new CompanionTextClient(url -> { throw new AssertionError(); }, true, true);
+        fails(() -> denied.verifyScreen(TOKEN, "", new JSONArray(), "画面", jpeg, () -> false));
+        check(Arrays.equals(jpeg, new byte[jpeg.length]));
+        byte[] again = {(byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xff, (byte) 0xd9};
+        fails(() -> f.observed.verifyScreen(TOKEN, "", new JSONArray(), "再次核验", again, () -> true));
+        check(Arrays.equals(again, new byte[again.length]));
+    }
+
     private static void errors() throws Exception {
         for (String reply : new String[]{"{}", "{\"result\":\" \"}", "{\"result\":false}", TOKEN,
                 "{\"error\":\"" + TOKEN + "\",\"result\":\"x\"}", "{\"result\":\"x\",\"tool_calls\":[{}]}",
@@ -261,6 +453,17 @@ public final class CompanionTextClientTest {
         fails(() -> client.askScreen(TOKEN, "", new JSONArray(), "读图", jpeg.clone(), () -> true));
         check(selected[0] == 1 && opens == before);
 
+        Fake video = new Fake("{\"result\":\"一个人在跑步。\"}");
+        video.screen = jpeg.clone();
+        CompanionTextClient observation = new CompanionTextClient(url -> video, true, true);
+        check("一个人在跑步。".equals(observation.askScreen(TOKEN, "", new JSONArray(),
+                "视频里的人在做什么", video.screen, () -> true)));
+        video.verify();
+        String videoBody = video.body.toString("UTF-8");
+        check(videoBody.contains("\"max_tokens\":80") && !videoBody.contains(TOKEN));
+        check(videoBody.indexOf("image_url") >= 0 && !videoBody.contains("\"tools\""));
+        fails(() -> observation.askScreen(TOKEN, "", new JSONArray(), "下一帧", jpeg.clone(), () -> true));
+
         // A slow connection must not turn an expired frame into an upload or a second POST.
         Fake slow = new Fake("{}");
         boolean[] fresh = {true};
@@ -288,9 +491,11 @@ public final class CompanionTextClientTest {
         FutureTask<Void> job = new FutureTask<>(() -> { fails(() -> ask(one)); return null; });
         new Thread(job).start();
         check(f.reading.await(2,TimeUnit.SECONDS));
+        check("wait".equals(one.progress()));
         one.cancel();
         one.cancel();
         job.get(2,TimeUnit.SECONDS);
+        check("wait".equals(one.progress()));
         f.verify();
         fails(() -> ask(one));
     }
@@ -310,8 +515,12 @@ public final class CompanionTextClientTest {
         });
         guards();
         jsonTurn();
+        afterSharing();
+        voiceTextStream();
         screenTurn();
         pooledScreenTurn();
+        videoStream();
+        verification();
         eventStream();
         errors();
         cancelInFlight();

@@ -1,8 +1,10 @@
 package com.keepwork.mobile;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONObject;
 
 /** Runs with the SDK type stubs only. No Android runtime, device or network required. */
@@ -99,7 +101,31 @@ public final class RelayClientTest {
         check(RelayClient.parseSession(session).lastRequestId.isEmpty(), "conflicting snapshot receipt");
     }
 
+    private static void archiveRevocation() throws Exception {
+        AtomicBoolean grant = new AtomicBoolean(true);
+        byte[] body = {1, 2, 3};
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        // The probe passed, but the user revoked the grant while connecting.
+        check(grant.get(), "archive probe allowed");
+        grant.set(false);
+        try {
+            RelayClient.writeBody(out, body, grant::get);
+            throw new AssertionError("revoked archive reached the output stream");
+        } catch (RelayClient.RelayException expected) {
+            check("ARCHIVE_REVOKED".equals(expected.code) && !expected.acceptanceUnknown,
+                    "revocation before writing is a definite cancellation");
+            check(out.size() == 0, "revoked archive wrote bytes");
+        }
+        grant.set(true);
+        RelayClient.writeBody(out, body, grant::get);
+        check(Arrays.equals(out.toByteArray(), body), "approved archive write");
+        out.reset();
+        RelayClient.writeBody(out, body, null);
+        check(Arrays.equals(out.toByteArray(), body), "ordinary relay write");
+    }
+
     public static void main(String[] args) throws Exception {
+        archiveRevocation();
         snapshotReceipts();
         screenshotRevocation();
         capabilityAndDowngrade();

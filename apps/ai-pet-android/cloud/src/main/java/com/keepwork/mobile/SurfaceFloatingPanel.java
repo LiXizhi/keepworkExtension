@@ -2,6 +2,7 @@ package com.keepwork.mobile;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.widget.ImageButton;
@@ -17,10 +18,12 @@ import static com.keepwork.mobile.V5Toolbar.Action;
 final class SurfaceFloatingPanel extends LinearLayout {
     private static final int INK = 0xff201e2c, IRIS = 0xff6843c8;
     private final CompanionSurface surface;
-    private final TextView status, voice, stop;
-    private final ImageButton hangup;
+    private final TextView status, voice, stop, invite;
+    private final ImageButton hangup, share;
+    private final Drawable voiceIcon;
     private PhoneScreenService sharing;
     private String call;
+    private long selection;
     private Action voiceAction;
 
     SurfaceFloatingPanel(Context c, CompanionSurface surface) {
@@ -33,7 +36,8 @@ final class SurfaceFloatingPanel extends LinearLayout {
         header.setGravity(Gravity.CENTER_VERTICAL);
         addView(header,-1,-2);
         status = text(c,"",13,INK,true);
-        status.setCompoundDrawables(RiceUi.icon(c,"voice",19,IRIS),null,null,null);
+        voiceIcon = RiceUi.icon(c,"voice",19,IRIS);
+        status.setCompoundDrawables(voiceIcon,null,null,null);
         status.setCompoundDrawablePadding(d(6));
         status.setPadding(d(4),0,0,0);
         header.addView(status,new LayoutParams(0,-2,1));
@@ -44,6 +48,17 @@ final class SurfaceFloatingPanel extends LinearLayout {
             else surface.s.voiceAction(VoiceSessionService.ACTION_TOGGLE_MUTE);
         });
         header.addView(voice,-2,-2);
+        share = icon("monitor","开始看屏",IRIS,0x00ffffff);
+        share.setOnClickListener(v -> requestScreen(false));
+        header.addView(share,d(44),d(44));
+        // Keep the requested action in the same always-visible row as the
+        // monitor icon. The separate bubble window can be clipped or scrolled.
+        invite = action("看手机屏幕",0xffffffff,IRIS);
+        invite.setVisibility(GONE);
+        invite.setSingleLine(true);
+        invite.setPadding(d(6),0,d(6),0);
+        surface.buttonRole(invite,() -> requestScreen(true));
+        header.addView(invite,-2,-2);
         ImageButton more = icon("more","更多",INK,0x00ffffff);
         more.setOnClickListener(v -> surface.show(CompanionSurface.Page.MORE));
         header.addView(more,d(44),d(44));
@@ -103,9 +118,17 @@ final class SurfaceFloatingPanel extends LinearLayout {
         return surface.s.calling() && surface.s.voiceKey.equals(call);
     }
 
+    private void requestScreen(boolean prompted) {
+        if (!isAttachedToWindow() || !surface.chat() || !validCall()
+                || surface.s.selectionEpoch() != selection || PhoneScreenService.active() != null
+                || prompted != surface.s.showScreenPrompt()) return;
+        surface.requestScreen();
+    }
+
     void bind() {
         CompanionSession s = surface.s;
         call = s.voiceKey;
+        selection = s.selectionEpoch();
         sharing = PhoneScreenService.active();
         V5Toolbar bar = surface.tools.model;
         String state = !s.calling() ? "未开麦" : s.paused ? "语音已暂停" :
@@ -115,6 +138,13 @@ final class SurfaceFloatingPanel extends LinearLayout {
         voice.setVisibility(s.calling() && bar.enabled(voiceAction,s.switching,s.connecting,s.waitingForReply())
                 ? VISIBLE : GONE);
         voice.setText(s.paused ? "继续" : s.muted ? "开麦" : "静音");
+        boolean prompted = s.showScreenPrompt();
+        if (prompted != (invite.getVisibility() == VISIBLE)) {
+            invite.setVisibility(prompted ? VISIBLE : GONE);
+            status.setCompoundDrawables(prompted ? null : voiceIcon,null,null,null);
+        }
+        share.setVisibility(!prompted && sharing == null && s.calling() && !s.paused && !s.connecting
+                && CompanionTextClient.supported() ? VISIBLE : GONE);
         stop.setText(sharing == null ? "打断" : "停止共享");
         stop.setVisibility(sharing != null || bar.actions.contains(Action.INTERRUPT) ? VISIBLE : GONE);
         hangup.setVisibility(s.calling() ? VISIBLE : GONE);

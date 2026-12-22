@@ -360,7 +360,7 @@ final class DoubaoRealtimeClient {
             if (route != null && (route.network == null || route.token == null
                     || !route.token.matches("[A-Za-z0-9_-]{43}") || !PersonalVoice.validHost(host) || port != 19761
                     || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
-                    || !("/rt".equals(path) || "/tts".equals(path)))) {
+                    || !PersonalVoice.validRoute(path, route.fishSpeaker))) {
                 listener.onError(PAIR_VOICE);
                 return;
             }
@@ -406,6 +406,8 @@ final class DoubaoRealtimeClient {
                     + "Upgrade: websocket\r\n"
                     + "Connection: Upgrade\r\n"
                     + (route == null ? "" : "Authorization: Bearer " + route.token + "\r\n")
+                    + (route == null || route.fishSpeaker == null ? "" :
+                            "X-Baifan-Fish-Voice: " + route.fishSpeaker + "\r\n")
                     + "Sec-WebSocket-Key: " + wsKey + "\r\n"
                     + "Sec-WebSocket-Version: 13\r\n\r\n";
             if (closed) return;

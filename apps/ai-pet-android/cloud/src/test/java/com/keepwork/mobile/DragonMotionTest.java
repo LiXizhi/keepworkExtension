@@ -122,7 +122,77 @@ public final class DragonMotionTest {
                 + matched + " distinct topics, all 24 local hours");
     }
 
+    private static void checkFish(String assets) throws Exception {
+        MotionPack fish = MotionPack.forRole("deepseek");
+        check(fish == MotionPack.FISH && !fish.hasSound, "fish pack must be silent");
+        check(MotionPack.forRole("gpt") == MotionPack.DRAGON && MotionPack.DRAGON.hasSound, "dragon audio");
+        check(MotionPack.forRole("other") == null && MotionPack.forRole(null) == null, "legacy pack routing");
+        Set<String> ids = new HashSet<>();
+        Set<String> names = new HashSet<>();
+        for (String row : Files.readAllLines(Paths.get(assets, fish.catalog()))) {
+            String[] fields = row.split("\t");
+            check(fields.length == 3 && names.add(fields[1]) && ids.add(fields[0]), "duplicate fish entry " + row);
+            check(Files.isRegularFile(Paths.get(assets, fish.folder, fields[0] + ".webp")), row);
+        }
+        check(ids.size() == 75, "incomplete fish pack");
+        for (PetState state : PetState.values()) check(ids.contains(DragonMotion.pose(state)), "missing pose " + state);
+        DragonMotion m = new DragonMotion(fish, ids, new Random(19));
+        expect("click_wave", m.update(Mode.IDLE, ""));
+        expect("drag_lift", m.drag());
+        expect("whisper_peek", m.drop(true));
+        check(m.tap(2000) != null && m.tap(2100) == null && m.tap(2400) != null, "fish tap threshold");
+        check(Arrays.asList("click_tickle", "click_shy", "impact_dizzy", "startled_hop").contains(m.tap(2700).id),
+                "fish multi-tap");
+        expect("listen", m.update(Mode.LISTEN, ""));
+        check(m.tap(6000) == null && m.drag() == null && m.drop(false) == null, "fish listening priority");
+        expect("curious", m.update(Mode.SCREEN, ""));
+        expect("talk_small", m.update(Mode.SPEAK, m.topicForPack("敲敲玻璃")));
+        expect("tap_glass", m.advance());
+        expect("listen", m.update(Mode.LISTEN, ""));
+        expect("coding_desk", m.update(Mode.WORK, m.topicForPack("请帮我调试代码")));
+        expect("work_wait", m.update(Mode.APPROVAL, ""));
+        expect("sleep_start", m.update(Mode.SLEEP, ""));
+        expect("sleep_loop", m.advance());
+        expect("sleep_wake", m.update(Mode.IDLE, ""));
+        for (String pair : new String[]{
+                "tail_splash 摇摇尾巴", "whale_bubbles 吹泡泡", "tap_glass 敲屏幕", "maid_curtsy 提裙礼",
+                "sleep_wake 睡醒", "coding_desk 编程", "fest_mooncake 中秋", "fest_snow_globe 圣诞",
+                "fest_pumpkin_treat 万圣节", "fest_red_packet 红包", "fest_lantern_wish 元宵",
+                "eat_hotpot 火锅", "eat_onigiri 饭团", "eat_tanghulu 糖葫芦", "eat_boba 珍珠奶茶",
+                "eat_ramen 拉面", "snack_caught 饼干", "pet_kitten 撸猫", "card_trick 纸牌魔术",
+                "elegant_waltz 跳支舞", "violin_serenade 小提琴", "magic_ribbon 丝带魔术"}) {
+            String[] fields = pair.split(" ", 2);
+            String id = m.topicForPack(fields[1]);
+            check(id.equals(fields[0]), "fish topic " + pair + " got " + id);
+            expect(id, m.reaction(id, PetState.IDLE));
+        }
+        for (String negative : Arrays.asList("别跳舞", "不要吃拉面", "不想吹泡泡", "不用写代码", "任务完成", "出错"))
+            check(m.topicForPack(negative).isEmpty(), "false fish reaction " + negative);
+        expect("listen", m.reaction("unknown", PetState.LISTENING));
+        Set<String> shuffled = new HashSet<>();
+        for (int i = 0; i < ids.size(); i++) check(shuffled.add(m.surprise().id), "fish shuffle repeat");
+        check(shuffled.equals(ids), "fish shuffle missing clips");
+        Set<String> auto = new HashSet<>();
+        for (Mode mode : Mode.values()) {
+            m.update(mode, "");
+            for (int hour = 0; hour < 24; hour++) {
+                for (int i = 0; i < 72; i++) {
+                    Clip c = m.advance(hour);
+                    check(ids.contains(c.id), "wrong fish clip " + c.id);
+                    if (mode == Mode.FOCUS) expect("idle_breath", c);
+                    if (mode == Mode.IDLE && (hour < 6 || hour >= 22))
+                        check(Arrays.asList("idle_breath", "sleepy", "sleep").contains(c.id), "fish night");
+                    auto.add(c.id);
+                }
+            }
+        }
+        check(auto.size() >= 30, "fish idle variety");
+        System.out.println("PASS fish: " + ids.size() + " distinct clips, " + auto.size()
+                + " automatic cycle clips and 24-hour priority/gesture/interrupt checks");
+    }
+
     public static void main(String[] args) throws Exception {
+        checkFish(args[0]);
         Set<String> ids = new HashSet<>();
         Map<String, String> labels = new HashMap<>();
         Set<String> categories = new HashSet<>();

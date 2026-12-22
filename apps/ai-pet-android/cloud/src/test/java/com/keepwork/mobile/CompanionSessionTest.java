@@ -188,6 +188,17 @@ public final class CompanionSessionTest {
         require(!CompanionSession.acceptsSubtitle("call", "old", false, false));
         require(!CompanionSession.acceptsSubtitle("", "", false, false));
         require(CompanionSession.acceptsSubtitle("call", "call", false, false));
+        int[] renders = {0};
+        CompanionSession.Observer transcript = () -> renders[0]++;
+        transcript.sharedUserDraft();
+        require(renders[0] == 1);
+        require(CompanionSession.videoThinking("thinking", true, false, false, "ok", "ok"));
+        require(!CompanionSession.videoThinking("thinking", true, false, false, "ok", "error"));
+        require(!CompanionSession.videoThinking("thinking", true, false, false, "ok", null));
+        require(!CompanionSession.videoThinking("speaking", true, false, false, "ok", "ok"));
+        require(!CompanionSession.videoThinking("thinking", true, true, false, "ok", "ok"));
+        require(!CompanionSession.videoThinking("thinking", true, false, true, "ok", "ok"));
+        require(!CompanionSession.videoThinking("thinking", false, false, false, "ok", "ok"));
         CompanionSession.PendingActions actions = new CompanionSession.PendingActions();
         require(actions.begin(a.key, "approval"));
         require(!actions.begin(a.key, "approval"));
@@ -234,7 +245,63 @@ public final class CompanionSessionTest {
         }
     }
 
+    private static void spokenScreenInvitation() {
+        for (String phrase : new String[]{"开启看屏", "帮我看下手机屏幕", "帮我看看我现在的手机屏幕",
+                "看看我的屏幕", "帮我开一下看屏幕", "小龙女，能不能帮我看屏？",
+                "请看我现在的手机屏幕，直接说出图形的颜色、形状和三位数字。"}) {
+            if (!ScreenInvitation.requested(phrase)) throw new AssertionError(phrase);
+        }
+        for (String phrase : new String[]{"别再看手机屏幕", "不用帮我开看屏了", "不要看我的屏幕",
+                "不能看我的屏幕", "我今天一直在看屏幕", "请帮我打开电视", "看看我的电脑屏幕",
+                "请看手机屏幕上的校验码", "看看我的屏幕，里面是助记词", "请看我手机屏幕，算了"}) {
+            if (ScreenInvitation.requested(phrase)) throw new AssertionError(phrase);
+        }
+        ScreenInvitation invite = new ScreenInvitation();
+        invite.userSpeech("voice1", "看看我的屏幕", false);
+        require(!invite.pending("voice1"));
+        invite.userSpeech("voice1", "看看我的屏幕", true);
+        require(invite.pending("voice1") && !invite.pending("redial"));
+        invite.userSpeech("voice1", "请", false);
+        require(invite.pending("voice1"));
+        invite.userSpeech("voice1", "请不要看了", false);
+        require(!invite.pending("voice1"));
+        invite.userSpeech("voice1", "开启看屏", true);
+        invite.userSpeech("voice1", "今天天气很好", true);
+        require(!invite.pending("voice1"));
+        invite.userSpeech("voice1", "开启看屏", true);
+        invite.clear();
+        require(!invite.pending("voice1"));
+
+        PhoneScreenActivity.Launch start = new PhoneScreenActivity.Launch();
+        require(!start.take(0));
+        long first = start.begin();
+        long retry = start.begin();
+        require(!start.take(first) && start.take(retry) && !start.take(retry));
+        long blocked = start.begin();
+        require(start.take(blocked) && !start.take(blocked)); // timeout wins over a late launch
+    }
+
+    private static void currentScreenVoiceIdentity() {
+        CompanionSession.VoiceLogin login = new CompanionSession.VoiceLogin("provider","example");
+        Target screen = target(login.scope,"pair","gpt","codex","acc","work","a","draft");
+        Target other = target(login.scope,"other","gpt","codex","acc","work","a","draft");
+        require(screen.voiceOwner(login, "gpt",screen.host,screen.host));
+        require(!screen.voiceOwner(login, "gpt",other.host,screen.host));
+        require(!screen.voiceOwner(login, "gpt",screen.host,other.host));
+        require(!screen.voiceOwner(login, "gpt",null,screen.host));
+        require(!screen.voiceOwner(login, "deepseek",screen.host,screen.host));
+        require(!screen.voiceOwner(new CompanionSession.VoiceLogin("provider","new"), "gpt",screen.host,screen.host));
+        require(!screen.voiceOwner(new CompanionSession.VoiceLogin("provider",""), "gpt",screen.host,screen.host));
+        Target local = new Target(null, login.scope, "gpt", "", "default", "", "", "local", "角色聊天");
+        require(local.voiceOwner(login, "gpt",null,null));
+        require(!local.voiceOwner(login, "gpt",null,screen.host));
+        require(!local.voiceOwner(login, "gpt",screen.host,screen.host));
+        require(screen.voiceOwner(login, "gpt",screen.host,null));
+    }
+
     public static void main(String[] args) {
+        currentScreenVoiceIdentity();
+        spokenScreenInvitation();
         pendingVoiceDispatch();
         voiceProposalEndsOnce();
         staleCandidatesAndDuplicateActions();

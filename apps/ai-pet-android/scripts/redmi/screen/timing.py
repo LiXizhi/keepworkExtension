@@ -9,6 +9,15 @@ BASE = Path(__file__).resolve().parent / 'prompts'
 STAGES = ('user-final', 'screen-tool', 'screen-vision', 'screen-sent',
           'screen-audio', 'screen-write', 'screen-playing')
 CARD_NAMES = ('red-circle-583', 'blue-triangle-926', 'green-square-741')
+MAX_TURNS = 5
+
+
+def prompt_number(build, turn, page):
+    if build == 101 and turn in (1, 2):
+        return 1 if turn == 1 else 3 if page == 2 else 2
+    if build == 102 and 1 <= turn <= MAX_TURNS:
+        return 1 if turn == 1 else 2 if turn % 2 == 0 else 3
+    raise ValueError('Unsupported test version or turn')
 
 
 @lru_cache(maxsize=3)
@@ -71,6 +80,10 @@ def check_turn(row):
     if http.get('status') != 200 or http.get('frames', 0) <= 0 or http.get('jpeg', 0) <= 0:
         return 'NO_HTTP_EVIDENCE'
     ts = row['events_phone']
+    # The direct path can publish its full subtitle on the first audio chunk.
+    # A subsequent stream error is explicit evidence of an incomplete reply.
+    if 'screen-direct-interrupted' in ts:
+        return 'DIRECT_INTERRUPTED'
     if not all(k in ts for k in STAGES):
         return 'MISSING_STAGE'
     if not all(len(row['all_events_phone'][k]) == 1 for k in

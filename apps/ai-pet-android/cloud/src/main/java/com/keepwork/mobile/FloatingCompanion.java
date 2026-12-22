@@ -21,10 +21,18 @@ final class FloatingCompanion implements CompanionSurface.Host {
     private final OverlayPetView avatar;
     private int imeHeight;
     private Anchor anchor;
+    private PhoneScreenService sharing;
+    private Anchor sharingAnchor;
+    private boolean sharingControls;
+    private final Runnable hideSharingControls = () -> {
+        sharingControls = false;
+        move();
+    };
     private Result last;
     private final OverlayDragHelper drag;
     private final Runnable console, close;
     private boolean hidden, disposed, editor, imeVisible, wasPeeking, wasCompact;
+    private int screenPrompts;
 
     FloatingCompanion(Context context, CompanionSession s, WindowManager wm, WindowManager.LayoutParams pet,
                       OverlayDragHelper drag, OverlayPetView avatar, Runnable console, Runnable close) {
@@ -98,12 +106,77 @@ final class FloatingCompanion implements CompanionSurface.Host {
         move();
     }
 
+    // All callers run on the main thread. Two Activity lifetimes may overlap,
+    // so only the last release restores the current session's controls.
+    Runnable holdScreenPrompt() {
+        if (++screenPrompts == 1) {
+            if (drag.isDragging()) avatar.onDragEnd();
+            drag.cancelPending();
+            move();
+            onPetMoved.run();
+        }
+        return () -> {
+            if (--screenPrompts == 0 && !disposed) {
+                move();
+                onPetMoved.run();
+            }
+        };
+    }
+
+    // Use a separate window layout even on rotation or late drag callbacks.
+    // The saved anchor, preferred size and normal touch flags stay untouched.
+    WindowManager.LayoutParams petLayout() {
+        if (screenPrompts == 0) return pet;
+        WindowManager.LayoutParams small = new WindowManager.LayoutParams();
+        small.copyFrom(pet);
+        OverlayBounds bounds = drag.viewport();
+        small.width = small.height = Math.max(1, Math.min(dp(context, 56),
+                Math.min(bounds.width, bounds.height / 5)));
+        small.gravity = Gravity.TOP | Gravity.END;
+        small.x = small.y = 0;
+        small.flags |= FLAG_NOT_TOUCHABLE;
+        if (android.os.Build.VERSION.SDK_INT >= 34) small.setCanPlayMoveAnimation(false);
+        return small;
+    }
+
     void move() { layout(editor); }
+
+    boolean toggleSharingControls() {
+        if (sharing == null || sharing != PhoneScreenService.active() || hidden || disposed) return false;
+        sharingControls = !sharingControls;
+        surface.s.main.removeCallbacks(hideSharingControls);
+        if (sharingControls) {
+            int timeout = 6000;
+            android.view.accessibility.AccessibilityManager access =
+                    context.getSystemService(android.view.accessibility.AccessibilityManager.class);
+            if (android.os.Build.VERSION.SDK_INT >= 29 && access != null)
+                timeout = access.getRecommendedTimeoutMillis(timeout,
+                        android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS);
+            surface.s.main.postDelayed(hideSharingControls, timeout);
+        }
+        move();
+        return true;
+    }
+
     @Override public void layout(boolean focus) {
         editor = focus;
         if (disposed) return;
+        PhoneScreenService active = PhoneScreenService.active();
+        if (sharing != active) {
+            if (drag.isDragging()) avatar.onDragEnd();
+            drag.cancelPending();
+            sharing = active;
+            sharingAnchor = active == null ? null : anchor;
+            sharingControls = false;
+            surface.s.main.removeCallbacks(hideSharingControls);
+        }
+        if (sharingControls && (!surface.chat() || hidden || drag.isDragging())) {
+            sharingControls = false;
+            surface.s.main.removeCallbacks(hideSharingControls);
+        }
+        avatar.setSharingMode(sharing != null, sharingControls);
         avatar.setDragonQuiet(hidden || !surface.chat() || surface.peeking());
-        if (hidden || drag.isDragging() || !surface.s.enabled("overlayV2")) {
+        if (screenPrompts != 0 || hidden || drag.isDragging() || !surface.s.enabled("overlayV2")) {
             remove(panel);
             remove(surface.dock);
             remove(surface.popup);
@@ -188,6 +261,12 @@ final class FloatingCompanion implements CompanionSurface.Host {
 
     void drop(int x, int y) {
         if (last == null) return;
+        if (sharing != null) {
+            // Dragging the small pet must not overwrite the usual size or position.
+            sharingAnchor = last.drop(x, y, surface.s.enabled("v5-snap"));
+            move();
+            return;
+        }
         anchor = last.drop(x, y, surface.s.enabled("v5-snap"));
         V5Placement.prefs(context).edit().putFloat("v5-x",anchor.x).putFloat("v5-y",anchor.y)
                 .putBoolean("v5-left",anchor.lastLeft).apply();
@@ -208,7 +287,8 @@ final class FloatingCompanion implements CompanionSurface.Host {
         OverlayBounds b = drag.viewport();
         int height = Math.max(1,b.height - imeHeight);
         int gap = dp(context,6);
-        boolean compact = compactCall();
+        boolean minimal = sharing != null && surface.chat() && !sharingControls;
+        boolean compact = !minimal && compactCall();
         // A size change can move the sharing controls from the panel back to the popup.
         if (wasCompact != compact) {
             wasCompact = compact;
@@ -219,9 +299,10 @@ final class FloatingCompanion implements CompanionSurface.Host {
             int width = Math.min(b.width - gap * 2, dp(context,294));
             panel.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST));
-            height -= panel.getMeasuredHeight() + gap;
+            if (sharing == null) height -= panel.getMeasuredHeight() + gap;
         }
-        V5Placement stage = new V5Placement(surface,b.width,height,anchor,false);
+        V5Placement stage = new V5Placement(surface,b.width,height,
+                sharing == null ? anchor : sharingAnchor, minimal, compact ? panel : null);
         last = stage.layout;
         boolean peek = surface.peeking();
         if (peek && !wasPeeking) avatar.peekDragon();
@@ -246,17 +327,13 @@ final class FloatingCompanion implements CompanionSurface.Host {
             }
         }
         boolean typing = surface.editorBar();
-        Box targets = stage.targets;
         if (compact) {
-            int width = panel.getMeasuredWidth(), h = panel.getMeasuredHeight();
-            int x = position == null ? (b.width - width) / 2 :
-                    Math.min(b.width - gap - width,Math.max(gap,last.left ? position.x : position.right() - width));
-            int y = position == null ? height : position.bottom();
-            present(panel,callWindow,new Box(x,y,width,h),false);
-            if (targets != null) targets = new Box(targets.x,targets.y+h+gap,targets.width,targets.height);
+            Box box = sharing != null ? last.sharingPanel
+                    : last.callPanel(panel.getMeasuredWidth(), panel.getMeasuredHeight(), gap);
+            present(panel, callWindow, box, false);
         } else remove(panel);
         present(surface.tools,tools,peek || (compact && surface.s.calling()) ? null : last.bar,focus && typing);
-        present(surface.dock,controls,peek ? null : targets,false);
+        present(surface.dock,controls,peek ? null : stage.targets,false);
         present(surface.popup,bubbles,peek ? null : stage.popup,focus && !typing);
     }
 
@@ -298,6 +375,7 @@ final class FloatingCompanion implements CompanionSurface.Host {
     }
     void destroy() {
         disposed = true;
+        surface.s.main.removeCallbacks(hideSharingControls);
         remove(panel);
         surface.detach();
         if (surface.tools != null) remove(surface.tools);

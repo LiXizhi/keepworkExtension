@@ -59,6 +59,10 @@ final class WorkingPet extends LinearLayout {
             "click_wave", "click_happy", "click_shy", "click_tickle", "high_five", "finger_heart"
     };
 
+    private static final String[] FISH_TAPS = {
+            "tap_glass", "tail_splash", "whale_bubbles", "click_tickle", "maid_curtsy", "click_wave"
+    };
+
     private final Runnable returnToIdleTask;
 
     WorkingPet(Activity activity, SceneCache cache, Runnable onChangeRole) {
@@ -122,10 +126,11 @@ final class WorkingPet extends LinearLayout {
             } else {
                 // Playful tap feedback when idle.
                 main.removeCallbacks(returnToIdleTask);
-                if (anim.usesDragon()) {
-                    String id = DRAGON_TAPS[tapIndex];
-                    tapIndex = (tapIndex + 1) % DRAGON_TAPS.length;
-                    anim.playDragon(id, PetState.HAPPY, false, () -> main.post(returnToIdleTask));
+                if (anim.motionPack() != null) {
+                    String[] taps = anim.motionPack() == MotionPack.FISH ? FISH_TAPS : DRAGON_TAPS;
+                    String id = taps[tapIndex];
+                    tapIndex = (tapIndex + 1) % taps.length;
+                    anim.playBundled(id, PetState.HAPPY, false, () -> main.post(returnToIdleTask));
                     return;
                 }
                 anim.setState(PetState.HAPPY);
@@ -157,6 +162,7 @@ final class WorkingPet extends LinearLayout {
         if (role.equals(id)) return;
         main.removeCallbacks(returnToIdleTask);
         role = id;
+        tapIndex = 0;
         prefs.edit().putString("role", role).apply();
         retry = null;
         lastTask = 0;

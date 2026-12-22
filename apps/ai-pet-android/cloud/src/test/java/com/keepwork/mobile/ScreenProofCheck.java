@@ -14,7 +14,9 @@ public final class ScreenProofCheck {
         Arrays.fill(initial, (byte) 0);
         if (!proof.check(same, true)) throw new AssertionError("Matching bytes were rejected");
         if (proof.check(other, true)) throw new AssertionError("Changed bytes were accepted");
+        proof.checkButton = proof.foundButton = true;
         proof.clear();
+        if (proof.checkButton || proof.foundButton) throw new AssertionError("Stale button result");
         if (proof.check(same, true)) throw new AssertionError("Previous digest reused after clear");
         System.out.println("PASS local frame proof rejects missing, changed and cleared frames, accepts identical bytes");
     }

@@ -41,6 +41,22 @@ public final class PlaybackBufferTest {
         queue.configure(true);
         byte[] threshold = new byte[PlaybackBuffer.BYTES];
         need(queue.offer(first, threshold, false) == threshold);
+        byte[] quarter = Arrays.copyOf(phrase,12000);
+        need(queue.offer(next, quarter, false, true) == quarter);
+        need(queue.offer(first, quarter, false, false) == null);
+        need(Arrays.equals(queue.offer(first, empty, true, false), quarter));
+        need(queue.offer(next, Arrays.copyOf(quarter,11998), false, true) == null);
+        need(Arrays.equals(queue.offer(next, Arrays.copyOfRange(quarter,11998,12000), false, false), quarter));
+        need(queue.offer(first, tiny, false, true) == null);
+        need(Arrays.equals(queue.offer(first, empty, true, true), tiny));
+        need(queue.offer(next, tiny, false, true) == null);
+        need(queue.offer(first, quarter, false, false) == null && queue.expire(next) == null);
+        need(Arrays.equals(queue.expire(first), quarter));
+        need(PlaybackBuffer.played(75904,75904) == 0);
+        need(PlaybackBuffer.played(75904,78204) == 2300);
+        need(PlaybackBuffer.played(75904,800) == 0);
+        need(PlaybackBuffer.played(-1,3000) == 3000);
+        need(PlaybackBuffer.played(Integer.MAX_VALUE,Integer.MIN_VALUE+10) == 11);
         need(PlaybackBuffer.WAIT_MS <= 300);
         System.out.println("Playback preroll OK: exact threshold, splits, done, timer, replacement, opt-out");
     }

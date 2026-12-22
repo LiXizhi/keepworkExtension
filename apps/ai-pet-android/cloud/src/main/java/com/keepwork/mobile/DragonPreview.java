@@ -63,6 +63,20 @@ final class DragonPreview extends Dialog implements View.OnAttachStateChangeList
         new Clip("sleepy", "休息", PetState.SLEEPING)
     };
 
+    private static final Clip[] FISH_SCENES = {
+        new Clip("click_wave", "打招呼", PetState.HAPPY),
+        new Clip("listen", "倾听", PetState.LISTENING),
+        new Clip("think", "思考", PetState.THINKING),
+        new Clip("coding_desk", "敲代码", PetState.WORKING),
+        new Clip("talk_small", "讲解", PetState.SPEAKING),
+        INTERRUPT,
+        new Clip("tail_splash", "轻拍鲸尾", PetState.HAPPY),
+        new Clip("whale_bubbles", "鲸鱼吹泡泡", PetState.HAPPY),
+        new Clip("maid_curtsy", "提裙礼", PetState.HAPPY),
+        new Clip("sleep_loop", "安稳熟睡", PetState.SLEEPING)
+    };
+
+    private final MotionPack pack;
     private final Context c;
     private final View host;
     private final PetAnimView actor;
@@ -79,15 +93,16 @@ final class DragonPreview extends Dialog implements View.OnAttachStateChangeList
     private boolean playing, focused, closed;
     private final Runnable advance = () -> play((index + 1) % tiles.getCount(), true);
 
-    static void show(Activity owner, Runnable onDismiss) {
+    static void show(Activity owner, MotionPack pack, Runnable onDismiss) {
         if (owner.isFinishing() || owner.isDestroyed()) return;
-        DragonPreview preview = new DragonPreview(owner);
+        DragonPreview preview = new DragonPreview(owner, pack);
         preview.setOnDismissListener(d -> onDismiss.run());
         preview.show();
     }
 
-    private DragonPreview(Activity owner) {
+    private DragonPreview(Activity owner, MotionPack pack) {
         super(owner, R.style.PhoneTheme);
+        this.pack = pack;
         setOwnerActivity(owner);
         host = owner.getWindow().getDecorView();
         c = getContext();
@@ -111,7 +126,7 @@ final class DragonPreview extends Dialog implements View.OnAttachStateChangeList
         head.setGravity(Gravity.CENTER_VERTICAL);
         pad(head, 16, 9);
         LinearLayout title = column();
-        title.addView(text(c, "小龙女 · 动作体验", 21, INK, true));
+        title.addView(text(c, CompanionPicker.Role.find(pack.roleId).name + " · 动作体验", 21, INK, true));
         title.addView(text(c, "离线演示，无需开麦或共享屏幕", 13, MUTED, false));
         head.addView(title, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1));
         sound = new DragonSound(c);
@@ -130,6 +145,7 @@ final class DragonPreview extends Dialog implements View.OnAttachStateChangeList
         LinearLayout stage = column();
         stage.setGravity(Gravity.CENTER_HORIZONTAL);
         actor = new PetAnimView(c, null);
+        actor.setRole(pack.roleId);
         actor.setOnClickListener(v -> {
             actor.playTapBounce();
             if (tiles.getItem(index).state == PetState.SPEAKING) interrupt();
@@ -188,7 +204,7 @@ final class DragonPreview extends Dialog implements View.OnAttachStateChangeList
             caption.setText(Build.VERSION.SDK_INT < 28 ? "本机系统暂不支持动态预览" : "未找到本地动作，请检查安装包");
             return;
         }
-        if (sound.available()) {
+        if (pack.hasSound && sound.available()) {
             SharedPreferences prefs = V5Placement.prefs(c);
             soundToggle.setText("音效");
             soundToggle.setTextColor(GREEN);
@@ -228,11 +244,11 @@ final class DragonPreview extends Dialog implements View.OnAttachStateChangeList
         Map<String,List<Clip>> categories = new LinkedHashMap<>();
         List<Clip> all = new ArrayList<>(), demo = new ArrayList<>();
         try (BufferedReader in = new BufferedReader(new InputStreamReader(
-                assets.open("dragon-catalog.tsv"), StandardCharsets.UTF_8))) {
-            String[] names = assets.list("dragon");
+                assets.open(pack.catalog()), StandardCharsets.UTF_8))) {
+            String[] names = assets.list(pack.folder);
             if (names == null) return;
             Set<String> files = new HashSet<>(Arrays.asList(names));
-            for (Clip clip : SCENES) if (files.contains(clip.id + ".webp")) demo.add(clip);
+            for (Clip clip : pack == MotionPack.FISH ? FISH_SCENES : SCENES) if (files.contains(clip.id + ".webp")) demo.add(clip);
             String row;
             while ((row = in.readLine()) != null) {
                 String[] fields = row.split("\t");
@@ -300,8 +316,8 @@ final class DragonPreview extends Dialog implements View.OnAttachStateChangeList
         if (position < grid.getFirstVisiblePosition() || position > grid.getLastVisiblePosition()) grid.setSelection(position);
         long started = SystemClock.uptimeMillis();
         actor.setAnimVisible(true);
-        actor.playDragon(clip.id, clip.state, false, () -> {
-            if (ticket == generation && soundToggle.isChecked()) sound.play(clip.id);
+        actor.playBundled(clip.id, clip.state, false, () -> {
+            if (pack.hasSound && ticket == generation && soundToggle.isChecked()) sound.play(clip.id);
         }, () -> {
             if (ticket != generation) return;
             sound.stop();

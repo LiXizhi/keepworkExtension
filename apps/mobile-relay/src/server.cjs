@@ -22,6 +22,7 @@ const {
     liveSummaryDigest,
 } = require('./compact.cjs');
 const { McpClient, McpUpstreamError } = require('./mcpClient.cjs');
+const { createVoiceArchive } = require('./voiceArchive.cjs');
 const {
     isPrivateLanIpv4,
     listPrivateLanIps,
@@ -104,7 +105,7 @@ function sendJson(res, status, data) {
     res.end(JSON.stringify(data));
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, { strictUtf8 = false } = {}) {
     return new Promise((resolve, reject) => {
         const contentType = String(req.headers['content-type'] || '');
         if (!contentType.toLowerCase().startsWith('application/json')) {
@@ -124,7 +125,8 @@ function readJsonBody(req) {
         });
         req.on('end', () => {
             try {
-                const raw = Buffer.concat(chunks).toString('utf8').trim();
+                const bytes = Buffer.concat(chunks);
+                const raw = (strictUtf8 ? new TextDecoder('utf-8', { fatal: true }).decode(bytes) : bytes.toString('utf8')).trim();
                 const parsed = raw ? JSON.parse(raw) : {};
                 if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
                     reject(new McpUpstreamError('JSON object body required', { status: 400, code: 'INVALID_JSON' }));
@@ -144,6 +146,7 @@ function createRelayServer(config, options = {}) {
         throw new Error(`Refusing to bind non-loopback host: ${config.listenHost}`);
     }
     const mcp = options.mcpClient || new McpClient(config);
+    const archiveVoice = createVoiceArchive(config);
 
     // Some earlier Mac daemons report permission without checking it at capture.
     // No version checks: retain peers with no such field and their own consent UI.
@@ -848,6 +851,23 @@ function createRelayServer(config, options = {}) {
                 return;
             }
 
+            // Probe the paired host before sending content. Never expose stored messages.
+            if (url.pathname === '/v1/voice-archive') {
+                if (method === 'GET') {
+                    sendJson(res, 200, { deviceId: config.deviceId, voiceArchive: true });
+                    return;
+                }
+                if (method === 'POST') {
+                    if (Number(req.headers['content-length']) > MAX_BODY_BYTES) {
+                        sendJson(res, 413, { error: 'Request body exceeds 512 KiB limit', code: 'BODY_TOO_LARGE' });
+                        return;
+                    }
+                    const batch = await readJsonBody(req, { strictUtf8: true });
+                    sendJson(res, 200, await archiveVoice(batch));
+                    return;
+                }
+            }
+
             // GET /v1/handshake
             if (method === 'GET' && parts.length === 2 && parts[1] === 'handshake') {
                 const health = await mcp.health();
@@ -899,6 +919,7 @@ function createRelayServer(config, options = {}) {
                         imageTurns: Boolean(health.online && health.data.agentImageTurnApi),
                         liveSummary: Boolean(health.online && health.data.agentSessionApi),
                         voiceTurns: true,
+                        voiceArchive: true,
                         lanPairing: true,
                         lanInteractivePair: Boolean(pairApprover),
                         petAssets: Boolean(petAssets && petAssets.isAvailable()),

@@ -18,15 +18,21 @@ classpath = ":".join(str(p) for p in (
 tests = """
 CompanionSessionTest ConversationTimelineTest DragonVoiceTest InlineAutoSendTest
 OverlayBoundsTest PhoneScreenFramesTest PlaybackBufferTest RealtimePCMStreamTest
-ScreenCadenceTest ScreenPreflightTest ScreenProofCheck ScreenRouteTest ScreenSpeechTest
-SessionProgressTest SpeakerBoostTest TaskReplySpeechTest V5InteractionTest
+ScreenCadenceTest ScreenInvitationTest ScreenPreflightTest ScreenProofCheck ScreenRouteTest ScreenSpeechTest VideoBoundsTest VideoButtonTest VideoLabelTest VideoPoseTest VideoPronunciationTest VideoQuestionTest VoiceBoundaryTest VoiceRecoveryTest
+VideoContextTest SessionProgressTest SpeakerBoostTest TaskReplySpeechTest V5InteractionTest
 V5OverlayLayoutTest V5VoiceAdmissionTest VoiceArbiterTest VoiceSessionLimitsTest
-VoiceTransportTest VoiceUplinkTest VoiceWarmupTest
+VoicePlaybackFocusTest VoiceTransportTest VoiceUplinkTest VoiceWarmupTest
 """.split()
 
 
 def run():
     with tempfile.TemporaryDirectory() as d:
+        # Desktop font rasterization is only available in the full JDK.
+        # Keep AWT out of Android compilation and exercise the compiled reader.
+        sources = root / "cloud/src/jvmTest/java/com/keepwork/mobile"
+        subprocess.run([java.with_name("javac"), "-cp", classpath, "-d", d,
+                        sources / "VideoLabelTest.java", sources / "VideoPoseTest.java"],
+                       cwd=root, check=True)
         panels = Path(d) / "panels.tsv"
         lines = []
         for case in json.loads((fixtures / "scenarios.json").read_text()):
@@ -40,7 +46,7 @@ def run():
                   "DragonMotionTest": root / "cloud/src/main/assets"}
         for test in tests + list(params):
             print(test, flush=True)
-            subprocess.run([java, "-cp", classpath, "com.keepwork.mobile." + test]
+            subprocess.run([java, "-Djava.awt.headless=true", "-cp", d + ":" + classpath, "com.keepwork.mobile." + test]
                            + ([params[test]] if test in params else []), check=True, cwd=root)
         for name in ["companion-text", "relay-client"]:
             subprocess.run(["sh", root / f"scripts/check-{name}.sh"], cwd=root, check=True)

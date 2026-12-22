@@ -37,8 +37,9 @@ final class V5Controls extends LinearLayout {
         setBackground(shape(c, WHITE, 22, EDGE, 1));
         setElevation(dp(c, 2));
         surface.dock.setOrientation(HORIZONTAL);
-        surface.dock.setBackground(new android.graphics.drawable.InsetDrawable(shape(c, WHITE, 17, EDGE, 1),
-                0,dp(c,5),0,dp(c,5)));
+        if (inApp) surface.dock.setBackground(new android.graphics.drawable.InsetDrawable(
+                shape(c, WHITE, 17, EDGE, 1), 0,dp(c,5),0,dp(c,5)));
+        surface.dock.setBaselineAligned(false);
         surface.dock.setPadding(0, 0, 0, 0);
         workspace = target(true);
         session = target(false);
@@ -50,16 +51,33 @@ final class V5Controls extends LinearLayout {
 
     private TextView target(boolean folder) {
         Context c = getContext();
-        TextView label = text(c, "", 13, inApp ? StageButton.INK : GREEN, true);
+        TextView label = text(c, "", 13, inApp ? StageButton.INK : RiceUi.INK, true);
         label.setSingleLine();
         label.setEllipsize(TextUtils.TruncateAt.END);
         label.setGravity(Gravity.CENTER);
         label.setPadding(dp(c,6),0,dp(c,4),0);
-        Glyph glyph = new Glyph(null, folder);
-        glyph.setBounds(0,0,dp(c,14),dp(c,14));
+        Drawable glyph;
+        if (inApp) {
+            glyph = new Glyph(null, folder);
+            glyph.setBounds(0,0,dp(c,14),dp(c,14));
+        } else {
+            glyph = RiceUi.icon(c, folder ? "folder" : "chat", 15, RiceUi.PURPLE);
+            // The visual pills have a gap. The entire 44 dp row remains tappable.
+            android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
+            states.addState(new int[]{android.R.attr.state_selected}, shape(c, RiceUi.LILAC, 17, RiceUi.PURPLE, 1));
+            states.addState(new int[0], shape(c, WHITE, 17, 0xffddd4f1, 1));
+            Drawable pill = new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(0x288960ef), states, shape(c, WHITE, 17, 0, 0));
+            label.setBackground(new android.graphics.drawable.InsetDrawable(
+                    pill, dp(c,2), dp(c,5), dp(c,2), dp(c,5)));
+            label.setPadding(dp(c,6),0,dp(c,6),0);
+        }
         label.setCompoundDrawables(glyph,null,null,null);
         label.setCompoundDrawablePadding(dp(c,3));
-        label.setOnClickListener(v -> surface.pick(folder ? CompanionSurface.Page.WORK : CompanionSurface.Page.SESSIONS));
+        surface.buttonRole(label, () -> {
+            if (!inApp && label.isSelected() && surface.picker()) surface.back();
+            else surface.pick(folder ? CompanionSurface.Page.WORK : CompanionSurface.Page.SESSIONS);
+        });
         surface.dock.addView(label,new LayoutParams(0,-1,1));
         return label;
     }
@@ -67,11 +85,13 @@ final class V5Controls extends LinearLayout {
     void update(boolean showTargets, EditText editor) {
         CompanionSession s = surface.s;
         V5Toolbar next = s.calling() ? V5Toolbar.call(s.state,s.connecting,s.paused,s.muted)
-                : V5Toolbar.idle(inApp || surface.expanded,s.resumeRequested);
+                : V5Toolbar.idle(inApp || surface.expanded || PhoneScreenService.active() != null,s.resumeRequested);
         if (editor != null) next = next.editor();
         if (inApp) showTargets &= s.target.host != null && (surface.chat() || surface.picker());
         surface.dock.setVisibility(showTargets && editor == null ? VISIBLE : GONE);
         if (showTargets) {
+            workspace.setSelected(surface.picker() && surface.panel() == V5OverlayLayout.Panel.WORKSPACE);
+            session.setSelected(surface.picker() && surface.panel() == V5OverlayLayout.Panel.SESSION);
             String ws = surface.pickerWorkspace();
             boolean preview = s.target.host != null && !ws.equals(s.target.workspace);
             String name = s.target.host == null ? "工作区" : (preview ? "浏览 · " : "") + surface.workspaceLabel(ws);

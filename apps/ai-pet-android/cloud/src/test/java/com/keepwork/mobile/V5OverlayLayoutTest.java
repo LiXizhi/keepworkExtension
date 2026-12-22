@@ -85,6 +85,106 @@ public final class V5OverlayLayoutTest {
         check(same(normal.icons.get(START), place(phone(393, RIGHT, OPEN)).icons.get(START)), "no zoom");
     }
 
+    private static void callWithShortcuts() {
+        for (boolean enabled : new boolean[]{false, true}) {
+            for (float anchor : new float[]{0f, .5f, 1f}) {
+                for (int available : new int[]{100, 270, 680}) {
+                    int gap = 6, h = 103;
+                    Box viewport = new Box(12, 22, 393, available + h + gap);
+                    Input in = new Input(new Box(viewport.x, viewport.y, viewport.width, available), 1,
+                            new Anchor(anchor, 1f, false), CALL);
+                    in.showTargets = enabled;
+                    Result out = place(in);
+                    Box panel = out.callPanel(294, h, gap);
+                    check(inside(viewport, panel) && apart(out.bar, panel), "call actions inside screen");
+                    if (out.pet != null) {
+                        check(apart(out.pet, panel), "call actions clear of avatar");
+                        if (enabled) {
+                            check(out.workspace.y == out.pet.bottom() + gap, "shortcuts immediately below avatar");
+                            check(out.session.bottom() + gap == panel.y, "call actions below shortcuts");
+                        } else check(out.workspace == null && panel.y == out.pet.bottom() + gap, "no empty row");
+                    } else check(out.workspace == null && panel.y == out.usable.bottom() + gap, "tiny viewport");
+                }
+            }
+        }
+    }
+
+    private static void sharingAvatar() {
+        for (float d : new float[]{1, 1.875f, 2.75f, 3.5f}) {
+            for (int[] screen : new int[][]{{393, 790}, {852, 320}}) {
+                Box safe = new Box(12, 44, Math.round(screen[0]*d), Math.round(screen[1]*d));
+                for (float edge : new float[]{0f, .5f, 1f}) {
+                    for (V5Toolbar bar : new V5Toolbar[]{OPEN, CALL}) {
+                        Input in = new Input(safe, d, new Anchor(edge, edge, false), bar);
+                        in.sizeDp = 240;
+                        Result normal = place(in);
+                        in.sharing = true;
+                        in.keepAvatar = true;
+                        in.replyWidth = in.replyHeight = in.dp(128);
+                        Result tiny = sharingChat(in, false, in.dp(294), in.dp(104));
+                        check(inside(safe, tiny.pet) && tiny.pet.width == 100 && tiny.pet.height == 100,
+                                "sharing uses physical pixels");
+                        check(tiny.workspace == null && tiny.session == null && tiny.bar == null
+                                && tiny.hits.isEmpty() && tiny.reply == null && tiny.sharingPanel == null,
+                                "no invisible targets, toolbar or bubbles");
+                        Anchor drop = tiny.drop(safe.x, safe.bottom() - 100, false);
+                        check(drop.x == 0 && drop.y == 1, "entire display available for sharing drag");
+                        boolean compact = screen[1] >= 400;
+                        Result open = sharingChat(in, true, compact ? in.dp(294) : 0, compact ? in.dp(104) : 0);
+                        check(same(tiny.pet, open.pet) && open.workspace == null && open.session == null,
+                                "tap keeps avatar in place without shortcuts");
+                        check(open.reply != null && inside(safe, open.reply) && apart(open.pet, open.reply),
+                                "notice available on demand");
+                        if (compact) {
+                            Box controls = open.sharingPanel;
+                            check(inside(safe, controls) && apart(controls, open.pet) && apart(controls, open.reply),
+                                    "tap keeps avatar reachable");
+                            check(bar != OPEN || apart(open.bar, controls), "idle controls clear of panel");
+                        } else check(bar != CALL || open.hits.containsKey(HANG_UP), "landscape hang-up");
+                        if (open.bar != null) verify(in, open);
+                        Result menu = liveSheet(in, in.dp(294), in.dp(360));
+                        check(menu.pet.width == 100 && menu.reply != null, "sharing menu keeps small pet");
+                        in.sharing = in.keepAvatar = false;
+                        in.replyWidth = in.replyHeight = 0;
+                        Result restored = place(in);
+                        check(same(normal.pet, restored.pet) && restored.workspace != null && restored.session != null,
+                                "usual size, anchor and both shortcuts restored");
+                    }
+                }
+            }
+        }
+    }
+
+    private static void floatingShare() {
+        for (float d : new float[]{1, 2.75f, 3.5f}) {
+            for (int[] screen : new int[][]{{393, 790}, {320, 500}, {852, 300}, {304, 212}}) {
+                Box bounds = new Box(10, 33, Math.round(screen[0]*d), Math.round(screen[1]*d));
+                for (float x : new float[]{0, .5f, 1}) {
+                    for (V5Toolbar bar : new V5Toolbar[]{CALL, OPEN}) {
+                        Input in = new Input(bounds, d, new Anchor(x, 0, false), bar);
+                        in.sizeDp = 400;
+                        in.keepAvatar = true;
+                        Result normal = place(in);
+                        int w = Math.min(bounds.width, in.dp(336));
+                        Result menu = liveSheet(in, w, in.dp(540));
+                        verify(in, menu);
+                        check(menu.pet != null && menu.reply != null && menu.reply.height >= in.dp(44),
+                                "live menu scrolls without hiding the avatar");
+                        check(bar != CALL || menu.hits.containsKey(HANG_UP), "live hang-up");
+                        check(in.sizeDp == 400 && same(normal.pet, place(in).pet), "restore position and size");
+                        in.fitReply = true;
+                        in.replyWidth = in.dp(260);
+                        in.replyHeight = in.dp(208);
+                        Result reply = place(in);
+                        verify(in, reply);
+                        check(reply.pet != null && reply.reply != null && reply.reply.height >= in.dp(44),
+                                "stop sharing stays reachable beside the avatar");
+                    }
+                }
+            }
+        }
+    }
+
     private static void largeAvatar() {
         for (boolean left : new boolean[]{true, false}) {
             Anchor anchor = new Anchor(left ? 0 : 1, .5f, left);
@@ -318,6 +418,11 @@ public final class V5OverlayLayoutTest {
             if (i % 3 == 0) in.imeTop = safe.bottom() - in.dp(rng.nextInt(350));
             try {
                 verify(in, place(in));
+                if (!in.fullscreen && !in.toolbar.editing() && !in.dragging) {
+                    in.keepAvatar = true;
+                    verify(in, place(in));
+                    verify(in, liveSheet(in, Math.min(safe.width, in.dp(336)), in.dp(540)));
+                }
             } catch (AssertionError e) {
                 throw new AssertionError("matrix case " + i, e);
             }
@@ -326,6 +431,9 @@ public final class V5OverlayLayoutTest {
 
     public static void main(String[] args) {
         controls();
+        callWithShortcuts();
+        sharingAvatar();
+        floatingShare();
         largeAvatar();
         pickers();
         messagesAndIme();

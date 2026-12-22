@@ -1,36 +1,44 @@
-# 红米 101 个人语音与看屏回归
+# 红米 102 个人语音与看屏回归
 
-从 Keepwork 目录运行。应用是 `com.baifan.mobile.v5qa` 0.2.294（101），卡片应用是独立的 `com.baifan.cardcheck101`。测试只适用于已经配对的红米 XIG03。测试源码、三条合成问句均在此目录。测试 APK 只含三张图卡和同签名的测试程序，不含录音或发布代码改动。
+从 Keepwork 目录运行。测试目标是白饭 V5 验收 `com.baifan.mobile.v5qa` 0.2.295（102）。临时测试卡是独立应用 `com.baifan.cardcheck102`，使用与目标一致的调试签名。三条合成问题保存在本目录，测试 APK 只包含图卡和测试程序。
 
 ## 离线校验和打包
 
-先构建个人语音版。下面的脚本使用本机 Android 调试工具链和相同的调试签名。它会校验主 APK 的包名、版本和签名，将两份校验值写到测试输出目录。只想试编译测试程序时，可用 `--compile-only` 替换 APK 路径。
-
 ```sh
 d=keepworkExtension/apps/ai-pet-android/scripts/redmi/screen
-out=work/baifan-101/screen
-python3 -B "$d/test_offline.py"
-bash "$d/build.sh" work/baifan-101/Baifan-0.2.294-101-v5qa.apk "$out"
+out=work/baifan-102/screen
+mkdir -p "$out"
+TMPDIR="$PWD/$out" python3 -B "$d/test_offline.py"
+bash "$d/build.sh" --compile-only "$out"
+bash "$d/build.sh" work/baifan-102/Baifan-0.2.295-102-v5qa.apk "$out"
 ```
 
-## 一通真实通话
+编译依赖主工程已构建的 Android 类。最后一条命令校验正式 APK 包名、版本与签名，输出 `cards.apk`、`cards.label`、`cards.sha256` 和 `target.sha256`。每次打包都会生成带新后缀的测试卡名称。同一批测试保留同一份 APK 和校验文件。
 
-先确认红米已解锁，V5 验收应用已登录、选中元气小龙女，麦克风授权、Mac 个人语音中继、USB 连接及图文网络可用。确保没有进行中的通话和屏幕共享，现场安静、无私人谈话。用 `CARD_DEVICE` 指定已授权红米的序列号。安装卡片前先用 `pm path` 确认该测试包原先不存在。不清空手机数据，不调整音量，不授予麦克风权限。
+## 真机检查
+
+仅在已授权的红米 XIG03 上运行。确认已解锁，V5 验收已登录、选中元气小龙女并有麦克风权限，Mac 上的个人语音中继、USB 连接和图文网络可用。确认没有正在进行的通话或屏幕共享，环境安静且无私人谈话。用环境变量 `CARD_DEVICE` 指定红米，必要时设置 `CARD_PORT`。先用 `pm path` 核对卡片包原本不存在，再安装。脚本不修改系统音量、权限或配对。
 
 ```sh
-adb -s "$CARD_DEVICE" shell pm path com.baifan.cardcheck101
+adb -s "$CARD_DEVICE" shell pm path com.baifan.cardcheck102
 adb -s "$CARD_DEVICE" install "$out/cards.apk"
-python3 -B "$d/run.py" "$out/trial1" --live --page 1 --count 2
-python3 -B "$d/compare.py" "$out/trial1"
+python3 -B "$d/run.py" "$out/trial1" --live --page 0 --count 3
+python3 -B "$d/run.py" "$out/trial2" --live --page 1 --count 3
+python3 -B "$d/run.py" "$out/trial3" --live --page 2 --count 3
+python3 -B "$d/compare.py" "$out/trial1" "$out/trial2" "$out/trial3"
 ```
 
-默认等待测试人员在 Android 系统对话框确认 `A single app` 并点 `Start`。不要点其他选项。程序只会在系统单应用选择器中点唯一的 `Baifan Cards 101`。已明确允许自动操作的测试可增加 `--pick-cards`，仅在单应用已选定时点系统开始。出现整屏选项、应用不唯一、卡片失去可见性或配对不符时测试中止。每次使用新的试验目录，最多两次提问，不自动重试。
+每条 `run.py` 命令发起一通正常的个人语音通话。每通单独获得 Android 单应用共享授权，每个目录只能使用一次。默认等待测试人员在系统提示框确认 `A single app` 并点击 `Start`。已明确授权自动操作时可加 `--pick-cards`，只在单应用已选中时确认。禁止选择整屏。
 
-Mac 用 `afplay -v 0.40` 外放经散列核对的合成问题，红米走真实内置麦克风、个人语音服务、图文接口和 AudioTrack。语音与图卡会通过应用正常网络路径发送，可能产生服务费用和应用内对话记录。测试进程暂时使用应用的会话过期标记隔离既有上下文和电脑工具，检查起始历史为空、未连接电脑工具，挂断时恢复内存标记。程序不保存音频、屏幕、字幕和登录信息。测试不会启动或更换中继。
+系统选择器可能将同一应用列在最近任务和全部应用两处。初始测试卡任务退出时会移除自己，并在清单中排除最近任务。系统选择器必须包含当前测试 APK 内的完整名称 `Baifan Cards 102-xxxxxxxx`。父控件和子标签共享一个点击目标时计为一项，两个独立目标仍会中止。点击前连续两次检查同一控件，之后核对共享状态、前台包名和页码再开麦。卡片失去前台、录音设备不符、异常话语或超时会触发停机。
 
-## 判断结果和清理
+每通可用 `--count 1` 至 `--count 5`，默认 3。首问固定为 1.wav，追问依次用 2.wav、3.wav，第四和第五问分别重复 2.wav、3.wav。图卡由 `--page` 选定起始页，随后依次循环红圆 583、蓝三角 926、绿方形 741。追问前换页并等待约 1.4 秒。多个首问必须来自独立通话。
 
-- 首问读蓝三角 926，换页追问读绿方形 741。换用 `--page 0` 可测红圆 583。逐问核对颜色、形状、三位数字、HTTP 返回、上行帧、播放头推进和事件顺序。
-- `result.json` 中 `verified`、`stopped`、`system_idle` 都为真时整通通过。若只有第一问通过，汇总会保留第二问的失败原因。问题结束到开始播放的时间用录音起点加已知合成问题有效时长估计。只计算可匹配的题目。
-- 超时、异常话语或失去前台会触发手机守护。主机再检查应用服务和系统共享状态，必要时停止本次测试进程。若 USB 断开或出现紧急停止，应在手机上再次确认通话和共享已结束。
-- 测试后核对设备、包名和校验值，仅卸载本次临时安装的卡片应用，保留 V5 验收版及其配对。
+Mac 使用 `afplay -v 0.40` 外放经过散列校验的原始问题。红米走真实内置麦克风、个人语音服务、图文接口和 AudioTrack。语音和图卡经应用正常网络路径发送，可能产生费用和应用内对话历史。测试进程在内存中临时隔离既有会话与电脑工具，检查开始时无历史和电脑工具，结束时恢复原标记。测试不保存录音、截图、字幕或登录数据。已知测试问句的识别差异只输出固定数字标记，`page`、`night`、`liquid` 分别对应换页、换夜、换液，`screen` 表示出现屏字。未匹配模板时不输出这些标记。
+
+## 判定和清理
+
+- `result.json` 中 `verified`、`stopped`、`system_idle` 需全部为真。逐问核对提示音、页码、颜色、图形、三位数字、上行帧、图文 HTTP 200 和手机播放头推进。语音直读事件只用于分析耗时，原有正确性和顺序要求保留。
+- 首问取首次 capture-signal，换页追问取本轮首个 screen-signal，均须在对应外放命令启动后 500 毫秒内。加上已知问题的有效声音时长估计问完时刻。终点为 Android 播放头首次推进。中位数只统计成功轮次，失败和超过时限的轮次单列。至少三通独立首问和三次换页追问全部正确、每次严格低于 2000 毫秒且所有通话正常退出时，`stable_under_2s` 才为真。
+- 回放已经保存的 101 记录可执行 `python3 -B "$d/compare.py" work/baifan-101/screen/trial1`。101 的第二问按原页码选择音频，历史试验不计入 102 达标结果。
+- 结束后确认通话和共享均已停止。若 USB 断开或出现紧急停止，请在手机上再次确认。核对设备、包名和校验值后只卸载本次临时安装的卡片应用，保留 V5 验收版及其配对。

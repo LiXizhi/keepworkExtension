@@ -1,0 +1,25 @@
+// Keep the test variant, output, signing key and resources local to this invocation.
+def output = new File(System.getenv("BAIFAN_TEST_OUT")).canonicalFile
+gradle.beforeProject { project ->
+    project.layout.buildDirectory.set(new File(output, "build/" + project.name))
+    if (project.path != ':cloud') return
+    project.pluginManager.withPlugin('com.android.application') {
+        project.extensions.getByName('androidComponents').finalizeDsl { android ->
+            assert project.findProperty('baifanTarget') == 'regular'
+            def tmp = new File(output, 'tmp')
+            def fixture = project.rootProject.file('scripts/screen-emulator/fixture')
+            android.sourceSets.main.java.setSrcDirs([new File(tmp, 'java')])
+            android.sourceSets.debug.java.srcDir(fixture)
+            android.sourceSets.debug.manifest.srcFile(new File(fixture, 'AndroidManifest.xml'))
+            android.sourceSets.debug.res.srcDir(project.file('src/v5qa/res'))
+            android.sourceSets.debug.res.srcDir(new File(tmp, 'raw-res'))
+            android.signingConfigs.debug.storeFile = new File(tmp, 'debug.keystore')
+            def debug = android.buildTypes.debug
+            debug.applicationIdSuffix = '.offlineqa'
+            debug.buildConfigField('boolean','PERSONAL_VOICE','true')
+            debug.buildConfigField('String','PERSONAL_SPEAKER','"S_EmulatorOnly"')
+            debug.buildConfigField('int','PERSONAL_CERT','com.keepwork.mobile.R.raw.baifan_voice')
+            debug.buildConfigField('int','PERSONAL_PREVIEW','com.keepwork.mobile.R.raw.dragon_yuanqi')
+        }
+    }
+}

@@ -18,13 +18,17 @@ final class V5Placement {
                 prefs(c).getInt("v5-size", 0));
     }
 
-    V5Placement(CompanionSurface surface, int width, int height, Anchor anchor, boolean full) {
+    V5Placement(CompanionSurface surface, int width, int height, Anchor anchor, boolean minimal, View callPanel) {
         Context c = surface.dock.getContext();
+        boolean full = surface.host instanceof V5Stage;
         Input in = new Input(new Box(0,0,width,height), c.getResources().getDisplayMetrics().density,
                 anchor, surface.tools.model);
         int selected = size(c, true, surface.s.target.role);
         in.sizeDp = selected;
         in.fullscreen = full;
+        in.sharing = !full && PhoneScreenService.active() != null;
+        in.keepAvatar = !full && !in.toolbar.editing()
+                && (surface.s.calling() || PhoneScreenService.active() != null);
         in.showTargets = surface.dock.getVisibility() == View.VISIBLE;
         if (surface.picker()) {
             in.panel = surface.panel();
@@ -32,16 +36,30 @@ final class V5Placement {
             in.headerHeight = surface.pickerHeader();
             in.minPanelWidth = in.dp(Math.round(136 * c.getResources().getConfiguration().fontScale));
         }
-        boolean open = surface.popup.getVisibility() == View.VISIBLE;
+        boolean open = !minimal && surface.popup.getVisibility() == View.VISIBLE;
         if (open && (surface.chat() || in.toolbar.editing())) {
             in.fitReply = true;
             in.replyHeight = measure(surface.popup, in.bubbleMaxWidth(), Math.max(1, height - in.dp(56)), false);
             in.replyWidth = surface.popup.getMeasuredWidth();
         }
+        if (in.sharing && surface.chat()) {
+            layout = sharingChat(in, !minimal, callPanel == null ? 0 : callPanel.getMeasuredWidth(),
+                    callPanel == null ? 0 : callPanel.getMeasuredHeight());
+            sheet = false;
+            popup = layout.reply;
+            targets = null;
+            return;
+        }
         Result result = place(in);
         // Inline dialogs and narrow pickers become a bounded sheet. The call bar remains reachable.
         sheet = open && !surface.chat() && result.panel == null && !in.toolbar.editing();
-        if (sheet) {
+        if (sheet && in.keepAvatar) {
+            int w = Math.min(width, in.dp(336));
+            int h = surface.picker() ? height : measure(surface.popup, w, height, true);
+            result = liveSheet(in, w, h);
+            popup = result.reply;
+            if (surface.picker() && popup != null) surface.pickerHeight(popup.height);
+        } else if (sheet) {
             int gap = in.dp(6);
             int available = Math.max(1, height - in.dp(44) - gap);
             int w = Math.min(width, in.dp(full ? 370 : 336));
@@ -51,6 +69,7 @@ final class V5Placement {
                 in = new Input(in.safe, in.density, new Anchor(anchor.x, 1f, anchor.lastLeft), in.toolbar);
                 in.sizeDp = selected;
                 in.fullscreen = full;
+                in.sharing = !full && PhoneScreenService.active() != null;
                 in.showTargets = false;
                 result = place(in);
             }

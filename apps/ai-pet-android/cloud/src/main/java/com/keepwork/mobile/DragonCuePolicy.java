@@ -12,9 +12,10 @@ final class DragonCuePolicy {
     private final Map<String, Long> repeats = new HashMap<>();
     private long nextTouch, nextResponse, nextAmbient;
 
-    static String requested(Map<String,String> names, String prompt) {
+    static String requested(MotionPack pack, Map<String,String> names, String prompt) {
         if (prompt == null || prompt.length() > 32) return "";
-        String text = prompt.trim().replaceFirst("^(小龙女[，, ]*)?(请你?|帮我)?(表演一下|表演|做个|来个|做一个) *", "");
+        String role = pack == MotionPack.FISH ? "大肥鱼" : "小龙女";
+        String text = prompt.trim().replaceFirst("^(" + role + "[，, ]*)?(请你?|帮我)?(表演一下|表演|做个|来个|做一个) *", "");
         if (text.equals(prompt.trim())) return "";
         return names.getOrDefault(text.replaceFirst("[。！？!?]$", "").trim(), "");
     }

@@ -1,4 +1,4 @@
-"""One bounded V5 101 personal voice call. Sound comes only from this Mac's normal output."""
+"""One bounded V5 102 personal voice call. Sound comes only from this Mac's normal output."""
 import argparse
 from hashlib import sha256
 import json
@@ -11,20 +11,21 @@ import subprocess as sp
 import threading
 import time
 if __package__:
-    from .timing import CARD_NAMES, anchor, check_turn, stamps
+    from .timing import CARD_NAMES, MAX_TURNS, anchor, check_turn, prompt_number, stamps
 else:
-    from timing import CARD_NAMES, anchor, check_turn, stamps
+    from timing import CARD_NAMES, MAX_TURNS, anchor, check_turn, prompt_number, stamps
 
 HERE = Path(__file__).resolve().parent
 APP = 'com.baifan.mobile.v5qa'
-CARDS = 'com.baifan.cardcheck101'
+CARDS = 'com.baifan.cardcheck102'
 MAIN = APP + '/com.keepwork.mobile.MainActivity'
 PROMPTS = {
     1: '88610cb125328db75e2b6aa55aae46e6a4c6a08b7a830586955198fea6543b33',
     2: 'ae33117070c045f227f15c9aeb854ef99fc9de74867fd78d8437fb729451738b',
     3: 'd7a4436dff3d4abccf3bfacb4bcb243cedd620f401cbb5f9cebeb07508d2d67e',
 }
-MIC_EVENT = re.compile(r'MIC101 (\d+) R([012]) ([A-Z_]+)(?: ((?:[a-z]+=\d+ ?)+|[A-Z_]+))?')
+MIC_EVENT = re.compile(r'MIC102 (\d+) R([0-5]) ([A-Z_]+)(?: ((?:[a-z]+=\d+ ?)+|[A-Z_]+))?')
+ASR_BITS = re.compile(r'wav=[123] page=[01] night=[01] liquid=[01] screen=[01] phone=[01] again=[01]')
 VOICE_EVENT = re.compile(r'D/PetVoice\s*(?:\(\s*\d+\))?:\s*([a-z0-9-]+) \+(\d+)ms')
 SCREEN_EVENT = re.compile(r'D/PetScreen\s*(?:\(\s*\d+\))?:\s*(t0=\d+|frames=\d+(?: jpeg=\d+ body=\d+ prepare=\d+ connect=\d+ write=\d+ wait=\d+ read=\d+ status=\d+)?)')
 
@@ -101,7 +102,7 @@ class Run:
             have = self.sh("pm path " + pkg + " | cut -d: -f2 | xargs sha256sum | cut -d' ' -f1", 12)
             require(have == expected, 'Missing or mismatched build ' + pkg)
         self.sh('am force-stop ' + CARDS)
-        self.sh('am start -W -n ' + CARDS + '/.Cards --ei page ' + str(self.args.page))
+        self.sh('am start -W -n ' + CARDS + '/.Cards --ez prepareOnly true --ei page ' + str(self.args.page))
         require(self.cards_active(), 'Cards not foreground')
 
     @staticmethod
@@ -135,7 +136,7 @@ class Run:
         require(self.player is None and turn == len(self.plays) + 1 and turn <= self.args.count,
                 'Unexpected prompt')
         page = (self.args.page + turn - 1) % 3
-        require(fields == dict(page=page, wav=1 if turn == 1 else 3 if page == 2 else 2),
+        require(fields == dict(page=page, wav=prompt_number(102,turn,page)),
                 'Unexpected page or question')
         require(self.cards_active(), 'Lost card before playback')
         before = self.sync()
@@ -188,6 +189,8 @@ class Run:
         event = MIC_EVENT.fullmatch(line)
         if not event:
             return  # never persist raw output, stack traces or arbitrary system text
+        if event[3] == 'ASR' and not ASR_BITS.fullmatch(event[4] or ''):
+            return
         self.log(line)
         when, turn, name = int(event[1]), int(event[2]), event[3]
         fields = {k:int(v) for k,v in re.findall(r'([a-z]+)=(\d+)', event[4] or '')}
@@ -222,6 +225,7 @@ class Run:
             timeline, every = stamps(self.voice, t0[0], start, end) if len(t0) == 1 else ({}, {})
             item['events_phone'] = timeline
             item['all_events_phone'] = every
+            item['prompt_flags'] = [f for _, k, f in marks if k == 'ASR' and f['wav'] == item['wav']]
             item['after_afplay_ms'] = {name: t-item['end_phone'] for name, t in timeline.items()} if 'end_phone' in item else {}
             item['http'] = http[i-1] if i <= len(http) else {}
             page = CARD_NAMES.index(item['card'])
@@ -242,7 +246,7 @@ class Run:
               and {'capture-frame', 'uplink-frame', 'personal-route-ready'} <= {k for k,_ in self.voice}
               and sum(k == 'screen-tool' for k,_ in self.voice) == len(rows)
               and len(http) == len(rows) and all(r['verified'] for r in rows))
-        result = dict(build=101, verified=ok, stopped=self.stopped, system_idle=self.system_idle, turns=rows,
+        result = dict(build=102, verified=ok, stopped=self.stopped, system_idle=self.system_idle, turns=rows,
                       requested=self.args.count, error=self.error, emergency=self.emergency)
         (self.folder / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         return ok
@@ -252,7 +256,7 @@ class Run:
         self.folder.mkdir(exist_ok=False)
         self.passed = False
         require(self.idle(), 'Another session started before the test')
-        limit = millis() + (135000 if self.args.pick_cards else 215000)
+        limit = millis() + (135000 if self.args.pick_cards else 215000) + max(0, self.args.count-2)*35000
         try:
             self.instrument = self.spawn('test', ['shell', 'am', 'instrument', '-w', '-e', 'page', str(self.args.page),
                                     '-e', 'count', str(self.args.count), '-e', 'live', 'yes',
@@ -295,13 +299,13 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('folder', type=Path)
     p.add_argument('--live', action='store_true', required=True,
-                   help='one real microphone call with up to two public prompts on the test card')
+                   help='one real microphone call with up to five public prompts on the test card')
     p.add_argument('--pick-cards', action='store_true',
-                   help='accept only the single-app Android prompt for Baifan Cards 101')
+                   help='accept only the single-app Android prompt for Baifan Cards 102')
     p.add_argument('--device', default=os.getenv('CARD_DEVICE', ''))
     p.add_argument('--adb', default=os.getenv('ADB', 'adb'))
     p.add_argument('--page', type=int, choices=[0,1,2], default=0)
-    p.add_argument('--count', type=int, choices=[1,2], default=2)
+    p.add_argument('--count', type=int, choices=range(1,MAX_TURNS+1), default=3)
     p.add_argument('--volume', type=float, default=.40)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:

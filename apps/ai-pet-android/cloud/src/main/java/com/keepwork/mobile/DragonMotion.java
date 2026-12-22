@@ -27,6 +27,7 @@ final class DragonMotion {
     }
 
     private final Random random;
+    private final boolean fish;
     private final Set<String> available;
     private final ArrayDeque<String> recent = new ArrayDeque<>();
     private final ArrayList<String> shuffle = new ArrayList<>();
@@ -38,6 +39,11 @@ final class DragonMotion {
     private int taps;
 
     DragonMotion(Collection<String> ids, Random random) {
+        this(MotionPack.DRAGON, ids, random);
+    }
+
+    DragonMotion(MotionPack pack, Collection<String> ids, Random random) {
+        fish = pack == MotionPack.FISH;
         this.random = random;
         available = new HashSet<>(ids);
     }
@@ -81,6 +87,7 @@ final class DragonMotion {
         hint = "";
         dragging = false;
         recent.clear();
+        shuffle.clear();
         phase = taps = 0;
         lastTap = -1000;
     }
@@ -90,11 +97,13 @@ final class DragonMotion {
         hint = topic;
         if (!first && next == mode) return null;
         boolean welcome = first && next == Mode.IDLE;
+        boolean waking = fish && mode == Mode.SLEEP && next == Mode.IDLE;
         first = false;
         mode = next;
         phase = 0;
         if (dragging && free()) return null;
         if (welcome) return once("click_wave", PetState.IDLE);
+        if (waking) return once("sleep_wake", PetState.IDLE);
         return advance();
     }
 
@@ -131,6 +140,12 @@ final class DragonMotion {
     }
     private Clip once(String id, PetState state) { return clip(id, state, false); }
 
+    String present() {
+        return fish ? pick("point_up curious talk_small") : "present_palms";
+    }
+
+    Clip peek() { return reaction(fish ? "whisper_peek" : "sneak_peek", PetState.IDLE); }
+
     Clip resume() {
         phase = 0;
         dragging = false;
@@ -143,28 +158,31 @@ final class DragonMotion {
     Clip advance(int hourOfDay) {
         int turn = phase++;
         switch (mode) {
-            case CONNECT: return clip("anticipation", PetState.IDLE, true);
+            case CONNECT: return clip(fish ? "idle_look" : "anticipation", PetState.IDLE, true);
             case LISTEN:
                 return once(turn % 2 == 0 ? "listen" : pick("nod_agree curious neck_tilt"), PetState.LISTENING);
             case THINK:
                 return once(turn == 0 ? "think" : pick("think work_think scratch_head mental_map compare_options"), PetState.THINKING);
             case SCREEN:
-                return once(turn == 0 ? "magnify" : pick("curious puzzled_squint magnify idle_look"), PetState.THINKING);
+                return once(turn == 0 ? (fish ? "curious" : "magnify") : pick("curious puzzled_squint magnify idle_look"), PetState.THINKING);
             case SPEAK:
                 if (turn % 2 == 0) return once(turn == 0 && "talk_big".equals(hint) ? "talk_big" : "talk_small", PetState.SPEAKING);
-                String gestures = "present_palms nod_agree air_quote";
+                String gestures = fish ? "point_up curious talk_big" : "present_palms nod_agree air_quote";
                 if (turn == 1 && !hint.isEmpty() && !hint.equals(recent.peekFirst())) return once(hint, PetState.SPEAKING);
                 return once(pick(gestures), PetState.SPEAKING);
             case MUTED:
-                if (turn == 0) return once("shush", PetState.IDLE);
+                if (turn == 0 && !fish) return once("shush", PetState.IDLE);
                 return clip("idle_breath", PetState.IDLE, true);
             case PAUSED: return clip("idle_breath", PetState.IDLE, true);
-            case SLEEP: return clip("sleep", PetState.SLEEPING, true);
+            case SLEEP:
+                if (fish && turn == 0) return once("sleep_start", PetState.SLEEPING);
+                return clip(fish ? "sleep_loop" : "sleep", PetState.SLEEPING, true);
             case APPROVAL:
-                return once(turn % 2 == 0 ? "work_wait" : "anticipation", PetState.WAITING_APPROVAL);
+                return once(turn % 2 == 0 ? "work_wait" : (fish ? "idle_look" : "anticipation"), PetState.WAITING_APPROVAL);
             case WORK:
                 if (turn % 3 == 0 && !hint.isEmpty()) return once(hint, PetState.WORKING);
-                return once(pick("work_busy open_laptop write checklist_tick work_think sticky_note"), PetState.WORKING);
+                return once(pick(fish ? "work_busy coding_desk write work_sort work_think"
+                        : "work_busy open_laptop write checklist_tick work_think sticky_note"), PetState.WORKING);
             case FOCUS: return once("idle_breath", PetState.IDLE);
             default: return idle(turn, hourOfDay);
         }
@@ -178,6 +196,16 @@ final class DragonMotion {
         }
         // Three breaths between movements, with a longer activity only every third movement.
         if (turn % 4 != 3) return once("idle_breath", PetState.IDLE);
+        if (fish) {
+            String pool;
+            if (turn % 12 != 11) pool = "idle_look fixhair stretch whisper_dust whale_bubbles tail_splash coffee read";
+            else if (hour >= 6 && hour < 9) pool = "morning_brush mirror sleep_wake stretch";
+            else if ((hour >= 11 && hour < 14) || (hour >= 17 && hour < 19))
+                pool = "eat_onigiri eat_ramen eat_hotpot eat_boba eat_tanghulu snack_caught";
+            else if (hour >= 19 && hour < 22) pool = "pet_kitten violin_serenade read sleepy";
+            else pool = "whisper_doodle play_cube card_trick pet_kitten magic_ribbon";
+            return once(pick(pool), PetState.IDLE);
+        }
         if (turn % 12 != 11) return once(pick("idle_look fixhair stretch coffee read breath_release "
                 + "neck_tilt shoulder_roll wrist_rotate ankle_rotate peaceful_close flower_smell"), PetState.IDLE);
         String activity;
@@ -200,6 +228,13 @@ final class DragonMotion {
         phase = 0;
         lastTap = now;
         taps = delta < 950 ? taps + 1 : 1;
+        if (fish) {
+            String last = recent.peekFirst();
+            if (last != null && (last.equals("sleep") || last.equals("sleepy") || last.equals("sleep_start")
+                    || last.equals("sleep_loop"))) return once("sleep_wake", PetState.IDLE);
+            if (taps >= 3) return once(pick("click_tickle click_shy impact_dizzy startled_hop"), PetState.HAPPY);
+            return once(pick("click_wave click_happy tap_glass tail_splash whale_bubbles maid_curtsy"), PetState.HAPPY);
+        }
         if (taps >= 3) return once(pick("click_tickle click_shy click_angry laugh_bend"), PetState.HAPPY);
         return once(pick("click_wave click_happy click_shy finger_heart high_five hand_heart salute"), PetState.HAPPY);
     }
@@ -214,7 +249,8 @@ final class DragonMotion {
         dragging = false;
         if (!free()) return null;
         phase = 0;
-        return once(edge ? "sneak_peek" : pick("stumble_recover sidestep float_step tiptoe"), PetState.IDLE);
+        if (edge) return peek();
+        return once(pick(fish ? "float_step tail_splash" : "stumble_recover sidestep float_step tiptoe"), PetState.IDLE);
     }
 
     Clip reaction(String id, PetState pose) {
@@ -424,10 +460,68 @@ final class DragonMotion {
         {"click_wave", "你好", "早安", "挥手", "hello"}
     };
 
-    static String topic(String raw) {
+    // The fish pack shares common reactions with the dragon but has distinct props.
+    // Balance clips illustrate explicit requests only. They never imply an account state.
+    private static final String[][] FISH_TOPICS = {
+        {"fest_lantern_wish", "元宵", "提灯", "灯笼"},
+        {"fest_red_packet", "新年", "春节", "红包"},
+        {"fest_mooncake", "中秋", "月饼"},
+        {"fest_pumpkin_treat", "万圣", "南瓜"},
+        {"fest_snow_globe", "圣诞", "雪景球", "水晶球", "雪球", "下雪"},
+        {"tail_splash", "鲸尾", "拍尾巴", "摇尾巴", "甩尾巴", "撒娇"},
+        {"whale_bubbles", "泡泡", "吹气泡", "吐气泡"},
+        {"tap_glass", "敲屏幕", "敲敲屏幕", "敲玻璃", "敲敲玻璃"},
+        {"maid_curtsy", "提裙", "行个礼", "鞠躬", "谢谢", "感谢", "辛苦了"},
+        {"whisper_peek", "贴屏", "躲猫猫", "探头看看"},
+        {"whisper_doodle", "涂鸦", "画画", "画图"},
+        {"whisper_dust", "围裙", "掸灰"},
+        {"impact_dizzy", "晕头转向", "眩晕", "转晕"},
+        {"startled_hop", "吓一跳", "吓了我一跳", "吓了一跳", "炸毛"},
+        {"sleep_start", "入睡", "晚安", "睡觉"},
+        {"sleep_loop", "熟睡", "睡得香", "酣睡"},
+        {"sleep_wake", "醒来", "睡醒", "起床", "早安"},
+        {"morning_brush", "刷牙"},
+        {"magic_ribbon", "丝带", "彩带", "变朵花"},
+        {"card_trick", "纸牌", "扑克牌", "洗牌", "魔术"},
+        {"play_cube", "魔方"},
+        {"pet_kitten", "撸猫", "小猫", "橘猫", "猫咪"},
+        {"gaming_tilt", "玩游戏", "打游戏", "游戏机"},
+        {"violin_serenade", "小提琴", "演奏", "音乐", "music"},
+        {"elegant_waltz", "华尔兹", "圆舞", "跳舞", "跳支舞", "跳个舞", "dance"},
+        {"eat_boba", "珍珠奶茶", "奶茶"},
+        {"eat_ramen", "拉面", "吃面", "面条"},
+        {"eat_tanghulu", "糖葫芦"},
+        {"eat_hotpot", "火锅", "暖锅", "涮锅"},
+        {"eat_onigiri", "饭团", "吃饭", "饿了"},
+        {"snack_caught", "偷吃", "饼干", "零食"},
+        {"coding_desk", "代码", "写程序", "编程", "调试", "debug", "coding", "code"},
+        {"work_sort", "整理文件", "归档", "排序"},
+        {"work_think", "分析", "思考一下", "算一下", "数学"},
+        {"bal_overflow", "珍珠满罐"},
+        {"bal_plenty", "贝壳叮当"},
+        {"bal_steady", "收支如常"},
+        {"bal_tight", "精打细算"},
+        {"bal_low", "珍珠见底"},
+        {"bal_empty", "空罐叹气"},
+        {"summon", "登场", "召唤大肥鱼"},
+        {"curious", "好奇", "凑近看看"},
+        {"think", "托腮思考"},
+        {"run", "小跑"},
+        {"proud", "得意", "大肥鱼真聪明"}
+    };
+
+    String topicForPack(String raw) {
+        String id = fish ? match(raw, FISH_TOPICS) : "";
+        if (id.isEmpty()) id = topic(raw);
+        return has(id) ? id : "";
+    }
+
+    static String topic(String raw) { return match(raw, TOPICS); }
+
+    private static String match(String raw, String[][] rules) {
         if (raw == null || raw.isEmpty()) return "";
         String text = raw.substring(0, Math.min(raw.length(), 256)).toLowerCase(Locale.ROOT);
-        for (String[] rule : TOPICS) {
+        for (String[] rule : rules) {
             for (int i = 1; i < rule.length; i++) {
                 String word = rule[i];
                 for (int pos = text.indexOf(word); pos >= 0; pos = text.indexOf(word, pos + 1)) {

@@ -16,6 +16,7 @@ import static com.keepwork.mobile.DragonMotion.Mode;
 /** Maps the displayed conversation to a local performance. Only bundled assets; speech always takes priority. */
 final class DragonPlayback {
     private final PetAnimView actor;
+    private final MotionPack pack;
     private final DragonMotion motion;
     private final DragonLive live;
     private final Map<String,String> names = new HashMap<>();
@@ -33,17 +34,19 @@ final class DragonPlayback {
 
     DragonPlayback(PetAnimView actor) {
         this.actor = actor;
-        live = new DragonLive(actor);
+        pack = actor.motionPack();
+        // No dragon cue directory or media player is opened for visual-only packs.
+        live = pack.hasSound ? new DragonLive(actor) : null;
         List<String> ids = new ArrayList<>();
         try {
-            String[] entries = actor.getContext().getAssets().list("dragon");
+            String[] entries = actor.getContext().getAssets().list(pack.folder);
             if (entries != null) for (String file : entries) {
                 if (file.endsWith(".webp")) ids.add(file.substring(0, file.length() - 5));
             }
         } catch (IOException ignored) { /* PetAnimView keeps the static portrait. */ }
-        motion = new DragonMotion(ids, new Random());
+        motion = new DragonMotion(pack, ids, new Random());
         try (BufferedReader in = new BufferedReader(new InputStreamReader(
-                actor.getContext().getAssets().open("dragon-catalog.tsv"), StandardCharsets.UTF_8))) {
+                actor.getContext().getAssets().open(pack.catalog()), StandardCharsets.UTF_8))) {
             String line;
             while ((line = in.readLine()) != null) {
                 String[] parts = line.split("\t");
@@ -53,10 +56,10 @@ final class DragonPlayback {
     }
 
     void sync(CompanionSession s) {
-        live.sync(s);
+        if (live != null) live.sync(s);
         boolean changed = !owner.equals(s.target.key);
         if (changed) {
-            live.reset();
+            if (live != null) live.reset();
             resume = null;
             owner = s.target.key;
             motion.reset();
@@ -84,26 +87,26 @@ final class DragonPlayback {
         String topic = "";
         if (next != null) {
             if (next == Mode.SPEAK) topic = voiceTopic(s);
-        } else if (VoiceSessionController.dragonAudible()) next = Mode.SPEAK;
+        } else if (pack == MotionPack.DRAGON && VoiceSessionController.dragonAudible()) next = Mode.SPEAK;
         else if (s.connecting) next = Mode.CONNECT;
         else if (pending) next = Mode.APPROVAL;
         else if (typing) next = Mode.THINK;
         else if (busy || s.inFlightForDisplay()) {
             next = Mode.WORK;
-            if (task != null) topic = DragonMotion.topic(task.workAction + " " + task.workSummary);
+            if (task != null) topic = motion.topicForPack(task.workAction + " " + task.workSummary);
         } else next = focus() ? Mode.FOCUS : Mode.IDLE;
 
         String scene = next == Mode.WORK && busy && task.workAction != null ? task.workAction : "";
         if (!scene.equals(workScene)) {
             workScene = scene;
             workReady = false;
-            if (visible && !scene.isEmpty() && !motion.has(scene)) {
+            if (pack == MotionPack.DRAGON && visible && !scene.isEmpty() && !motion.has(scene)) {
                 actor.prepareDragonWork(scene, () -> { if (workScene.equals(scene)) workReady = true; });
             }
         }
         DragonMotion.Clip clip = motion.update(next, topic);
         Source source = null;
-        if (clip != null && next != Mode.IDLE) live.reset();
+        if (live != null && clip != null && next != Mode.IDLE) live.reset();
         if (!visible && clip != null) resume = clip;
         if (typing) lastAnswer = latestAnswerKey(s);
         if (motion.acceptsGesture()) {
@@ -112,7 +115,7 @@ final class DragonPlayback {
                 boolean success = "completed".equals(task.status);
                 clip = motion.reaction(success ? "work_done" : "work_error",
                         success ? PetState.HAPPY : PetState.ERROR);
-                if (!s.store.voiceSpeakReply() || !DragonVoice.canNarrate(actor.getContext()))
+                if (live != null && (!s.store.voiceSpeakReply() || !DragonVoice.canNarrate(actor.getContext())))
                     source = Source.RESPONSE;
             } else if (answered) {
                 List<ConversationTimeline.Line> lines = s.history().lines();
@@ -123,14 +126,14 @@ final class DragonPlayback {
                             && last.key.startsWith("text.") && last.key.endsWith(".a") && !last.key.equals(lastAnswer)
                             && question.key.equals(last.key.substring(0, last.key.length()-2) + ".u")) {
                         String prompt = question.text;
-                        String id = DragonCuePolicy.requested(names, prompt);
+                        String id = DragonCuePolicy.requested(pack, names, prompt);
                         if (!id.isEmpty()) source = Source.TOUCH;
                         else {
                             // Never turn an assistant's suggestion or paraphrased refusal into a request.
-                            id = DragonMotion.topic(prompt);
+                            id = motion.topicForPack(prompt);
                             if (DragonCuePolicy.contextual(id, prompt)) source = Source.RESPONSE;
                         }
-                        clip = motion.reaction(id.isEmpty() ? "present_palms" : id, PetState.IDLE);
+                        clip = motion.reaction(id.isEmpty() ? motion.present() : id, PetState.IDLE);
                     }
                 }
                 lastAnswer = "";
@@ -146,12 +149,12 @@ final class DragonPlayback {
         return "";
     }
 
-    private static String voiceTopic(CompanionSession s) {
+    private String voiceTopic(CompanionSession s) {
         List<ConversationTimeline.Line> lines = s.history().lines();
         for (int i = lines.size() - 1; i >= 0; i--) {
             ConversationTimeline.Line line = lines.get(i);
             if (!line.key.startsWith(s.voiceKey + ".")) break;
-            String choice = DragonMotion.topic(line.text);
+            String choice = motion.topicForPack(line.text);
             if (!choice.isEmpty() || line.user) return choice;
         }
         return "";
@@ -162,10 +165,10 @@ final class DragonPlayback {
     }
 
     private void advanceNext() {
-        if (!visible) return;
+        if (!visible || actor.motionPack() != pack) return;
         if (workReady && !workScene.isEmpty()) {
             workReady = false;
-            live.stop();
+            if (live != null) live.stop();
             revision++;
             actor.playScene(workScene, "", workScene, false, null);
             actor.postDelayed(advance, 6100);
@@ -180,12 +183,13 @@ final class DragonPlayback {
 
     private void play(DragonMotion.Clip clip, Source source) {
         if (clip == null) return;
-        live.stop();
+        if (live != null) live.stop();
         actor.removeCallbacks(advance);
         int ticket = ++revision;
-        if (!visible) return;
-        actor.playDragon(clip.id, clip.pose, clip.loop, () -> {
-            if (visible && ticket == revision && source != null) live.start(clip.id, source);
+        if (!visible || actor.motionPack() != pack) return;
+        actor.playBundled(clip.id, clip.pose, clip.loop, () -> {
+            if (live != null && visible && ticket == revision && source != null
+                    && actor.motionPack() == pack) live.start(clip.id, source);
         }, () -> {
             if (visible && ticket == revision) actor.post(advance);
         });
@@ -200,7 +204,7 @@ final class DragonPlayback {
     // A short drag would cut off the lift line and consume the cooldown before landing.
     void drag() { play(motion.drag()); }
     void drop(boolean edge) { play(motion.drop(edge), Source.TOUCH); }
-    void peek() { play(motion.reaction("sneak_peek", PetState.IDLE)); }
+    void peek() { play(motion.peek()); }
     void surprise() { play(motion.surprise(), Source.TOUCH); }
     void showcase(PetState pose) {
         if (pose == PetState.IDLE && motion.free()) { play(motion.advance()); return; }
@@ -213,7 +217,7 @@ final class DragonPlayback {
             return true;
         }
         // Retain explicit, existing work-gallery requests, then resume local playback.
-        live.stop();
+        if (live != null) live.stop();
         revision++;
         actor.removeCallbacks(advance);
         actor.postDelayed(advance, 6500);
@@ -224,13 +228,13 @@ final class DragonPlayback {
         workScene = "";
         play(motion.update(speaking ? Mode.SPEAK : listening ? Mode.LISTEN : Mode.IDLE, ""));
     }
-    void quiet(boolean value) { live.quiet(value); }
-    void silence() { live.reset(); }
+    void quiet(boolean value) { if (live != null) live.quiet(value); }
+    void silence() { if (live != null) live.reset(); }
 
     void visible(boolean value) {
         if (visible == value) return;
         visible = value;
-        live.reset();
+        if (live != null) live.reset();
         actor.removeCallbacks(advance);
         revision++;
         if (value) {

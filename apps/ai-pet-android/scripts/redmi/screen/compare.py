@@ -5,10 +5,11 @@ import re
 import statistics
 import sys
 
-from timing import CARD_NAMES, anchor, check_turn, stamps
+from timing import CARD_NAMES, anchor, check_turn, prompt_number, stamps
 
 MARKERS = ('screen-signal', 'screen-asr-start', 'screen-draft', 'screen-commit',
            'screen-prefetch', 'screen-ignore', 'screen-tool', 'screen-vision',
+           'screen-read-done', 'screen-direct-start', 'screen-direct-play', 'screen-direct-interrupted',
            'screen-sent', 'screen-audio', 'screen-write', 'screen-playing')
 VOICE = re.compile(r'^PetVoice ([a-z0-9-]+) \+(\d+)ms$', re.M)
 
@@ -32,14 +33,16 @@ def check_call(folder):
     label = folder.name
     raw = read(folder / 'result.json')
     log = (folder / 'events.log').read_text()
-    require(raw['build'] == 101, 'Unexpected application build')
+    build = raw['build']
+    require(build in (101, 102), 'Unexpected application build')
+    require(set(re.findall(r'^MIC(\d+) ', log, re.M)) == {str(build)}, 'Mismatched instrumentation log')
     require(raw['stopped'] and raw['system_idle'] and 'SYSTEM_IDLE' in log
             and 'STOPPED ok=1' in log and 'EMERGENCY_STOP' not in log,
             label + ' needs an explicit normal shutdown check')
     times = [(k, int(t)) for k,t in VOICE.findall(log)]
     t0 = [int(t) for t in re.findall(r'^PetScreen t0=(\d+)$',log,re.M)]
     first = {k:t for k,t in reversed(times)}
-    error = re.search(r'^MIC101 \d+ R(\d+) ERROR ([A-Z_]+)$',log,re.M)
+    error = re.search(rf'^MIC{build} \d+ R(\d+) ERROR ([A-Z_]+)$',log,re.M)
     if not raw['turns']:
         yield dict(run=label, turn=1, turn_verified=False, call_verified=False,
                    stopped=raw['stopped'], failure=error[2] if error else 'NO_PROMPT')
@@ -57,8 +60,12 @@ def check_call(folder):
     for idx, row in enumerate(raw['turns'], start=1):
         i = row['turn']
         require(i == idx, 'Unexpected turn number')
-        item = dict(run=label, turn=i, card=row['card'], wav=row['wav'], call_verified=raw['verified'],
+        item = dict(run=label, build=build, turn=i, card=row['card'], wav=row['wav'], call_verified=raw['verified'],
                     stopped=raw['stopped'], turn_verified=row['verified'])
+        if build == 102:
+            flags = re.findall(rf'^MIC102 \d+ R{i} ASR (wav=[123] page=[01] night=[01] liquid=[01] screen=[01] phone=[01] again=[01])$',log,re.M)
+            item['prompt_flags'] = [dict((k,int(v)) for k,v in re.findall(r'([a-z]+)=(\d+)', f)) for f in flags]
+            require(item['prompt_flags'] == row['prompt_flags'], 'Prompt metadata mismatch')
         if not row['verified']:
             reason = error[2] if error and int(error[1]) == i else row.get('failure', 'INCOMPLETE')
             yield dict(**item, failure=reason,
@@ -66,11 +73,11 @@ def check_call(folder):
             continue
         page = CARD_NAMES.index(row['card'])
         number = row['card'].split('-')[-1]
-        expected_wav = 1 if i == 1 else 3 if page == 2 else 2
+        expected_wav = prompt_number(build, i, page)
         require(row['wav'] == expected_wav and
                 (i == 1 or page == (CARD_NAMES.index(raw['turns'][i-2]['card']) + 1) % 3),
                 'Wrong page or test WAV')
-        match = re.search(rf'^MIC101 (\d+) R{i} MATCH page={page} number={number} color=1 shape=1 head=1 recorder=1$',
+        match = re.search(rf'^MIC{build} (\d+) R{i} MATCH page={page} number={number} color=1 shape=1 head=1 recorder=1$',
                           log, re.M)
         require(match and f'R{i} QUESTION match=1' in log and f'R{i} ANSWER match=1' in log
                 and f'R{i} QUESTION match=0' not in log and f'R{i} PLAY page={page} wav={expected_wav}' in log,
@@ -102,6 +109,8 @@ def check_call(folder):
                     prefetch_before_final=prefetch is not None and prefetch < ts['user-final'],
                     prefetch_lead_over_tool=tool-prefetch if prefetch is not None else None,
                     prefetch_to_vision=avail-prefetch if prefetch is not None else None,
+                    direct_start_to_play=ts['screen-direct-play']-ts['screen-direct-start']
+                        if 'screen-direct-play' in ts and 'screen-direct-start' in ts else None,
                     http_total=sum(data[k] for k in ('prepare','connect','write','wait','read')),
                     marker_counts={k:len(all_events.get(k, [])) for k in MARKERS},
                     relative_to_question_end={k:[t-end for t in times] for k,times in all_events.items()
@@ -114,14 +123,23 @@ def check_call(folder):
 
 
 def summary(folders):
-    require(folders and len(set(folders)) == len(folders), 'Need at least one distinct physical trial')
+    require(folders and len({f.resolve() for f in folders}) == len(folders), 'Need distinct physical trials')
     rows = [row for folder in folders for row in check_call(folder)]
+    # A copy of a trial must not create another cold-start measurement.
+    origins = [origin for folder in folders for origin in re.findall(
+        r'^PetScreen t0=(\d+)$', (folder/'events.log').read_text(), re.M)]
+    require(len(set(origins)) == len(origins), 'Repeated call origin')
     first = [r for r in rows if r['turn'] == 1 and r['turn_verified']]
     follow = [r for r in rows if r['turn'] > 1]
+    passed = [r for r in rows if r['turn_verified'] and r['question_end_to_play'] < 2000]
+    builds = sorted({r['build'] for r in rows if 'build' in r})
     d = dict(first_attempts=len(folders), first_verified=len(first), units='ms',
              followup_attempts=len(follow), followup_verified=sum(r['turn_verified'] for r in follow),
              followup_question_end_to_play_median_ms=median(follow,'question_end_to_play'),
-             prefetched_before_final=sum(r.get('prefetch_before_final', False) for r in rows))
+             prefetched_before_final=sum(r.get('prefetch_before_final', False) for r in rows),
+             under_2s_verified=len(passed), builds=builds,
+             stable_under_2s=(builds == [102] and len(first) >= 3 and len(follow) >= 3
+                               and len(passed) == len(rows) and all(r['call_verified'] for r in rows)))
     for key in ('question_end_to_play','first_pcm','asr','routing','vision','voice','write','wait',
                 'prefetch_lead_over_tool','http_total','head'):
         d[key + '_median_ms'] = median(first,key)

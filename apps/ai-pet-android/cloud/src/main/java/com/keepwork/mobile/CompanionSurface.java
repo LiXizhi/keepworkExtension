@@ -83,8 +83,11 @@ final class CompanionSurface implements CompanionSession.Observer {
     @Override public void beforeNavigation() { speech.stop(); }
     void silenceReply() { speech.stop(); }
     void tapPet() {
+        boolean sharing = chat() && host instanceof FloatingCompanion
+                && ((FloatingCompanion) host).toggleSharingControls();
         if (speech.playing()) speech.stop();
         else if (s.calling() && !s.paused && "speaking".equals(s.state)) s.voiceAction(VoiceSessionService.ACTION_BARGE_IN);
+        else if (sharing) return;
         else if (s.calling()) show(Page.CHAT);
         else toggle();
     }
@@ -237,7 +240,7 @@ final class CompanionSurface implements CompanionSession.Observer {
         parent.addView(row);
         return row;
     }
-    private void buttonRole(TextView v, Runnable action) {
+    void buttonRole(TextView v, Runnable action) {
         v.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override public void onInitializeAccessibilityNodeInfo(View view, android.view.accessibility.AccessibilityNodeInfo info) {
                 super.onInitializeAccessibilityNodeInfo(view, info);
@@ -599,6 +602,11 @@ final class CompanionSurface implements CompanionSession.Observer {
         askVoice(android.os.SystemClock.elapsedRealtime());
     }
 
+    private boolean needsVoicePairing(Target t) {
+        DragonVoice.Profile profile = DragonVoice.forRole(c, t.role);
+        return profile != null && profile.personal() && !PersonalVoice.paired(c, t.scope);
+    }
+
     void askVoice(long tapAt) {
         if (s.connecting || s.switching || s.waitingForReply() || (s.calling() && !s.paused)) return;
         VoiceArbiter.shared().quietCue();
@@ -608,8 +616,7 @@ final class CompanionSurface implements CompanionSession.Observer {
         VoiceRequest request = s.voiceRequest(tapAt);
         if (!request.signedIn()) {
             show(Page.LOGIN);
-        } else if ("gpt".equals(s.target.role) && PersonalVoice.isPersonal(DragonVoice.forRole(c, "gpt").voice)
-                && !PersonalVoice.paired(c, s.target.scope)) {
+        } else if (needsVoicePairing(s.target)) {
             show(Page.DRAGON_VOICE);
         } else if (s.needsConsent()) {
             screenAfterConsent = false;
@@ -618,6 +625,11 @@ final class CompanionSurface implements CompanionSession.Observer {
             host.voice(request);
             show(Page.CHAT);
         }
+    }
+
+    @Override public void sharedUserDraft() {
+        // The floating chat never renders transcripts (see bubbleView).
+        if (!(host instanceof FloatingCompanion) || !chat()) changed();
     }
 
     @Override public void changed() {
@@ -646,6 +658,14 @@ final class CompanionSurface implements CompanionSession.Observer {
     }
 
     private void draw() {
+        // A grant from the activity can arrive while a previous overlay menu is hidden.
+        // Only dismiss that old menu. Leave editors and pending confirmations intact.
+        if (host instanceof FloatingCompanion && shownScreen != PhoneScreenService.active()
+                && PhoneScreenService.active() != null && !editing
+                && (page == Page.MORE || page == Page.SETTINGS || picker())) {
+            show(Page.CHAT);
+            return;
+        }
         Target t = s.target;
         boolean expired = (page == Page.CHAT_INPUT || page == Page.TASK_INPUT) && input != null
                 && !s.currentSelection(draftEpoch, t.key);
@@ -693,8 +713,10 @@ final class CompanionSurface implements CompanionSession.Observer {
         boolean call = s.calling();
         boolean alert = (s.tasks.containsKey(t.key) && s.tasks.get(t.key).unknown) || (t.host != null && CompanionMac.get().pending(t.host.id) > 0) || (s.snapshot != null && (!s.snapshot.pending.isEmpty() || s.snapshot.isActive()))
                 || s.tasks.values().stream().anyMatch(x -> !x.owner.key.equals(t.key));
+        // In the overlay both shortcuts also lead to pairing when there is no computer yet.
         boolean showTargets = s.enabled("quickSessionSwitch") && (expanded || s.enabled("pinned") || call)
-                && (t.host != null || picker());
+                && (!(host instanceof FloatingCompanion) || PhoneScreenService.active() == null)
+                && (picker() || (host instanceof FloatingCompanion ? chat() : t.host != null));
         String controls = Arrays.asList(t.key, pickerWorkspace(), workspaceLabel(pickerWorkspace()), t.title, s.switching, s.busy(),
                 s.state, s.paused, s.muted, call, s.waitingForReply(), s.resumeRequested, expanded, showTargets, left, alert, screen()).toString();
         alertPending = alert;
@@ -789,14 +811,17 @@ final class CompanionSurface implements CompanionSession.Observer {
     }
 
     private void bubbleView() {
-        List<ConversationTimeline.Line> local = s.history().lines();
+        // Keep transcripts in the activity and explicit history. Never copy them to a
+        // cross-app window, its accessibility tree or its redraw key.
+        boolean floating = host instanceof FloatingCompanion;
+        List<ConversationTimeline.Line> local = floating ? Collections.emptyList() : s.history().lines();
         String user = "", ai = "";
         // A desktop change affects the next turn. Keep the current subtitle
         // visible while the assistant is thinking or speaking.
         boolean live = s.calling() && !s.paused && !local.isEmpty()
                 && ("thinking".equals(s.state) || "speaking".equals(s.state))
                 && local.get(local.size() - 1).key.startsWith(s.voiceKey + ".");
-        boolean desktop = !live && s.preferDesktop(shown);
+        boolean desktop = !floating && !live && s.preferDesktop(shown);
         boolean userTruncated = false, aiTruncated = false;
         if (desktop) {
             for (ChatMessage m : shown.messages) {
@@ -810,19 +835,20 @@ final class CompanionSurface implements CompanionSession.Observer {
                 else ai = line.text;
             }
         }
-        if (s.waitingForReply()) { user = s.textQuestion(); ai = ""; userTruncated = aiTruncated = false; }
-        if (s.calling() && ai.isEmpty() && "thinking".equals(s.state)) ai = "思考中…";
-        if (s.switching || s.inFlightForDisplay() || s.stale || s.canRetry()) { ai = s.status; aiTruncated = false; }
+        if (!floating && s.waitingForReply()) { user = s.textQuestion(); ai = ""; userTruncated = aiTruncated = false; }
+        if (!floating && s.calling() && ai.isEmpty() && "thinking".equals(s.state)) ai = "思考中…";
+        boolean targetNotice = s.switching || s.inFlightForDisplay() || s.stale || s.canRetry();
+        if (targetNotice) { ai = s.status; aiTruncated = false; }
         boolean waiting = s.calling() && (s.connecting || s.paused);
         String callNotice = waiting || (s.calling() && (s.muted || "listening".equals(s.state)))
                 ? s.voiceStatus : s.waitingForReply() && ai.isEmpty() ? "等待角色回复…" : "";
-        if (ai.isEmpty() && user.isEmpty()) ai = s.calling() ? s.voiceStatus :
+        if (!floating && ai.isEmpty() && user.isEmpty()) ai = s.calling() ? s.voiceStatus :
                 s.resumeRequested ? "已暂停 · 点继续后收音" : s.status.isEmpty() ? "点麦克风，和我说话" : s.status;
         if (host instanceof V5Stage && showingGreeting() && !s.resumeRequested) ai = "今天想聊点什么？";
         long attempt = s.selectionEpoch();
         String callKey = s.voiceKey;
-        boolean compact = host instanceof FloatingCompanion && ((FloatingCompanion)host).compactCall();
-        // Suppress only idle notices already visible on the call controls. Preserve transcripts.
+        boolean compact = floating && ((FloatingCompanion)host).compactCall();
+        // Suppress idle notices already visible on the call controls.
         if ((host instanceof V5Stage || compact) && s.calling() &&
                 ("正在听".equals(callNotice) || "已静音".equals(callNotice))) {
             if (callNotice.equals(ai) && local.isEmpty() && !desktop) ai = "";
@@ -830,7 +856,10 @@ final class CompanionSurface implements CompanionSession.Observer {
         }
         PhoneScreenService sharing = PhoneScreenService.active();
         String capture = sharing == null ? "" : screenState();
+        // Compact calls keep the spoken action on the call panel itself.
+        boolean invite = !compact && s.showScreenPrompt();
         String marker = Arrays.asList("bubble", attempt, callKey, s.muted, s.connecting, desktop, s.calling(), s.status, callNotice, user, ai, userTruncated, aiTruncated, expanded, s.paused, left, s.hasNewContext(), s.canRetry(), s.selectionFailed(), s.needsResultCheck(), alertPending, s.waitingForReply(), screen(), compact, capture).toString();
+        if (invite) marker += ":screen-invite";
         if (marker.equals(cardKey)) return;
         cardKey = marker;
         content.removeAllViews();
@@ -842,6 +871,11 @@ final class CompanionSurface implements CompanionSession.Observer {
         popup.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (!visible) return;
         if (speech.playing()) chip(content, "停止播报", true, speech::stop);
+        if (floating && !compact && s.calling() && sharing == null && !invite && CompanionTextClient.supported())
+            chip(content, "看手机屏幕", true, () -> {
+                if (attached && page == Page.CHAT && callKey.equals(s.voiceKey)
+                        && attempt == s.selectionEpoch() && PhoneScreenService.active() == null) requestScreen();
+            });
         if (host instanceof FloatingCompanion && !compact)
             chip(content, "返回应用",false,this::returnToApp);
         if (sharing != null) {
@@ -861,10 +895,19 @@ final class CompanionSurface implements CompanionSession.Observer {
                 || s.status.contains("未确认") || s.status.contains("重新接入")
                 || s.status.contains("待确认") || s.status.contains("保存") || s.status.contains("点麦克风") || s.status.startsWith("已授权") || s.status.startsWith("请") || s.status.contains("未发送")))
             info(content, s.status, 13, rust).setBackground(shape(c, WHITE, 12, EDGE, 1));
-        if (!user.isEmpty() && (!(host instanceof V5Stage) || ai.isEmpty() || waiting || s.waitingForReply()))
-            bubble(user, true, "我", userTruncated);
-        Role role = Role.find(s.target.role);
-        if (!ai.isEmpty()) bubble(ai, false, desktop ? "电脑" : role == null ? "伙伴" : role.name, aiTruncated);
+        if (floating) {
+            if (targetNotice && !s.status.isEmpty())
+                info(content, s.status, 13, moss).setBackground(shape(c, WHITE, 12, EDGE, 1));
+        } else {
+            if (!user.isEmpty() && (!(host instanceof V5Stage) || ai.isEmpty() || waiting || s.waitingForReply()))
+                bubble(user, true, "我", userTruncated);
+            Role role = Role.find(s.target.role);
+            if (!ai.isEmpty()) bubble(ai, false, desktop ? "电脑" : role == null ? "伙伴" : role.name, aiTruncated);
+        }
+        if (invite) chip(content, "看手机屏幕", true, () -> {
+            if (attached && page == Page.CHAT && callKey.equals(s.voiceKey)
+                    && attempt == s.selectionEpoch() && s.showScreenPrompt()) requestScreen();
+        });
         if (!s.calling() && s.target.host == null && s.handshake != null)
             chip(content, "连接电脑", false, s::refresh);
         boolean uncertain = s.needsResultCheck();
@@ -967,6 +1010,7 @@ final class CompanionSurface implements CompanionSession.Observer {
         if (s.connecting) return "语音连接中 · 等待新画面";
         PhoneScreenService sharing = PhoneScreenService.active();
         if (sharing != null && !sharing.contentVisible()) return "共享应用不可见 · 请回到该应用再提问";
+        if (sharing != null && sharing.awaitingVoiceTool()) return "已共享 · 等待语音服务确认看屏";
         if (!s.calling()) return "未开麦 · 发送文字时附一张画面";
         return "手机画面 · 提问需要时发送一张";
     }
@@ -978,9 +1022,13 @@ final class CompanionSurface implements CompanionSession.Observer {
     }
 
     private boolean canStartScreen() {
-        if (!s.calling() && !s.waitingForReply()) return true;
-        android.widget.Toast.makeText(c, s.calling() ? "请先手动挂断，再选择共享范围" : "请等本次回复结束后再共享",
-                android.widget.Toast.LENGTH_LONG).show();
+        String reason;
+        if (s.waitingForReply()) reason = "请等本次回复结束后再共享";
+        else if (s.switching || s.connecting) reason = "请等会话就绪后再共享";
+        else if (s.calling() && (!VoiceSessionService.canAddScreen(s.voiceKey) || s.needsConsent()))
+            reason = "当前语音连接暂不能看屏，请恢复通话后重试";
+        else return true;
+        Toast.makeText(c, reason, Toast.LENGTH_LONG).show();
         return false;
     }
 
@@ -1021,9 +1069,10 @@ final class CompanionSurface implements CompanionSession.Observer {
         Page origin = page;
         long epoch = s.selectionEpoch();
         String key = s.target.key;
+        String call = s.voiceKey;
         option(content, sharing == null ? "看手机屏幕" : "停止共享手机屏幕", false, () -> {
             if (!attached || page != origin || sharing != PhoneScreenService.active()) return;
-            if (sharing != null || current(epoch, key)) requestScreen();
+            if (sharing != null || (call.equals(s.voiceKey) && current(epoch, key))) requestScreen();
         });
     }
 
@@ -1054,7 +1103,8 @@ final class CompanionSurface implements CompanionSession.Observer {
                 break;
             case CONNECT:
                 heading("连接电脑");
-                info(content, "连接电脑后，可在电脑工作页选择工作区和会话。", 15, MUTED);
+                info(content, host instanceof FloatingCompanion ? "连接电脑后，点角色下方的工作区或会话即可切换。"
+                        : "连接电脑后，可在电脑工作页选择工作区和会话。", 15, MUTED);
                 option(content, "电脑配对与管理", false, () -> openApp(true));
                 option(content, "继续普通聊天", false, () -> show(Page.CHAT));
                 if (s.store.activeHost() != null)
@@ -1302,12 +1352,15 @@ final class CompanionSurface implements CompanionSession.Observer {
                 break;
             }
             case DRAGON_VOICE:
-                dragonSettings(t, epoch);
+                if ("deepseek".equals(t.role)) fishSettings(t, epoch);
+                else dragonSettings(t, epoch);
                 break;
             case SETTINGS:
                 heading("偏好与授权");
-                option(content, "小龙女声线 · " + DragonVoice.forRole(c, "gpt").label(), false,
-                        () -> show(Page.DRAGON_VOICE));
+                DragonVoice.Profile voice = DragonVoice.forRole(c, t.role);
+                String voiceLabel = "deepseek".equals(t.role) ? "大肥鱼声线 · " + (voice == null ? "Vivi" : voice.label())
+                        : voice == null ? "伙伴声音" : "小龙女声线 · " + voice.label();
+                option(content, voiceLabel, false, () -> show(Page.DRAGON_VOICE));
                 screenOption();
                 if (PhoneScreenService.active() != null) info(content, screenState(), 14, moss);
                 else if (CompanionTextClient.supported()) info(content,
@@ -1357,15 +1410,17 @@ final class CompanionSurface implements CompanionSession.Observer {
                 heading("清除本会话语音和文字记录？");
                 ClearRequest request = clearRequest;
                 info(content, loginDestination(t), 15, INK);
-                info(content, "仅清除本机当前会话的角色语音和文字记录，不影响电脑或其他会话。清除后无法恢复。", 14, rust);
+                info(content, "清除手机上本会话的全部语音文字和聊天记录，取消待上传的记录。已存的 Mac 文件和其他会话不受影响。清除后无法恢复。", 14, rust);
                 chip(content, "取消", false, () -> { if (request == clearRequest && page == Page.CLEAR_HISTORY) back(); });
                 chip(content, "确认清除", true, () -> {
                     if (!attached || page != Page.CLEAR_HISTORY || request == null || request != clearRequest) return;
                     clearRequest = null;
-                    boolean cleared = request.lines.equals(request.history.lines())
-                            && s.clearHistory(request.epoch, request.owner, request.history);
+                    boolean started = request.lines.equals(request.history.lines())
+                            && s.clearHistory(request.epoch, request.owner, request.history, cleared ->
+                                android.widget.Toast.makeText(c.getApplicationContext(), cleared ? "本机记录已清除" :
+                                    "清除未完成，本会话同步已暂停，请重试清除", android.widget.Toast.LENGTH_LONG).show());
                     show(Page.SETTINGS);
-                    android.widget.Toast.makeText(c, cleared ? "本机记录已清除" : "状态已变化，未清除，请重新核对",
+                    if (!started) android.widget.Toast.makeText(c, "状态已变化，未清除，请重新核对",
                             android.widget.Toast.LENGTH_LONG).show();
                 });
                 break;
@@ -1434,7 +1489,7 @@ final class CompanionSurface implements CompanionSession.Observer {
                     for (ChatMessage m : shown.messages) if (!m.text.isEmpty() && !"tool".equals(m.role))
                         info(content, ("user".equals(m.role) ? "我  " : "") + desktopText(m), 15, INK);
                 }
-                info(content, "角色对话", 13, MUTED);
+                info(content, "最近的角色对话 · 在小家左上角「历史记录」查看和搜索全部记录", 13, MUTED);
                 for (ConversationTimeline.Line line : s.history().lines())
                     info(content, (line.user ? "我  " : "") + line.text, 15, line.user ? moss : INK);
                 chip(content, "回到最新", true, this::back);
@@ -1497,9 +1552,10 @@ final class CompanionSurface implements CompanionSession.Observer {
                             + RelayStore.backendDisplayName(t.backend) + " · " + s.accountName(t.account)
                             : computer ? RelayStore.backendDisplayName(t.backend) + " · " + s.accountName(t.account)
                             : s.label(t), 14, INK);
-                    if ("gpt".equals(t.role) && !s.calling() && (speech.playing() || TaskReplySpeech.hasReply(s))) {
+                    if (!s.calling() && (speech.playing() || TaskReplySpeech.hasReply(s))
+                            && DragonVoice.forRole(c, t.role) != null) {
                         SessionSnapshot source = shown;
-                        option(content, speech.playing() ? "停止播报" : "小龙女朗读任务回复", speech.playing(), () -> {
+                        option(content, speech.playing() ? "停止播报" : Role.find(t.role).name + "朗读任务回复", speech.playing(), () -> {
                             if (speech.playing()) { speech.stop(); return; }
                             if (!attached || !current(epoch, t.key) || source != s.snapshot) return;
                             if (DragonVoice.canNarrate(c)) speech.replay();
@@ -1649,11 +1705,84 @@ final class CompanionSurface implements CompanionSession.Observer {
     private void authorize(boolean granted) {
         if (page != Page.CONSENT) return;
         boolean share = screenAfterConsent;
-        if (share && (!canStartScreen() || PhoneScreenService.active() != null)) return;
+        if (share && (s.calling() || !canStartScreen() || PhoneScreenService.active() != null)) return;
         s.consent(granted);
         show(Page.CHAT);
         if (share && !s.needsConsent()) PhoneScreenActivity.launch(c, s);
     }
+    private void fishSettings(Target t, long epoch) {
+        heading("大肥鱼声线");
+        DragonVoice.Profile selected = DragonVoice.forRole(c, t.role);
+        info(content, "当前声线 · " + (selected == null ? "Vivi" : selected.label()), 16, INK);
+        if (!BuildConfig.PERSONAL_VOICE) {
+            info(content, "大肥鱼使用豆包默认通话音色。", 14, MUTED);
+            return;
+        }
+        if (s.calling() || s.connecting) {
+            info(content, "结束通话后可试听和更换音色。", 14, MUTED);
+            return;
+        }
+        boolean paired = PersonalVoice.paired(c, t.scope);
+        if (selected == null) {
+            info(content, "可绑定个人豆包项目中已有的 3.0 音色。只对大肥鱼生效，小龙女的声线保持不变。", 14, MUTED);
+        } else if (paired) {
+            info(content, "通话和看屏共用此音色。请保持 Mac 个人语音中继在线，联网试听会使用个人豆包项目额度。", 13, MUTED);
+            if (speech.playing()) chip(row(content), "停止试听", true, speech::stop);
+            else chip(row(content), "联网试听", true, () -> {
+                if (current(epoch, t.key) && selected.matches(DragonVoice.forRole(c, t.role))) speech.audition();
+            });
+        } else {
+            info(content, "已保存音色。请连接 Mac 并完成个人语音配对。", 14, MUTED);
+            option(content, "连接个人语音", false, () -> pairPersonal(t, epoch));
+        }
+        option(content, selected == null ? "绑定专属音色 ID" : "更换专属音色 ID", false,
+                () -> customSpeaker(t, epoch, selected));
+        if (selected != null) {
+            option(content, "恢复 Vivi", false, () -> {
+                if (!current(epoch, t.key) || s.calling() || s.connecting) return;
+                DragonVoice.bindFish(c, t.scope, null);
+                show(Page.DRAGON_VOICE);
+                s.publish();
+            });
+            info(content, "恢复后会清除大肥鱼在本次登录下的音色 ID 和播报授权，保留 Mac 配对。", 13, MUTED);
+            if (paired) {
+                option(content, "重新配对 Mac", false, () -> pairPersonal(t, epoch));
+                narrationSettings(t, epoch, true);
+            }
+        }
+    }
+
+    private void narrationSettings(Target t, long epoch, boolean personal) {
+        boolean allowed = DragonVoice.canNarrate(c);
+        info(content, "开启后可朗读已完成的工作区任务回复。每条最多发送 180 字到" +
+                (personal ? "个人 Mac 和豆包" : "豆包") + "。播报不开麦，点伙伴即可停止。", 13, MUTED);
+        option(content, "允许联网播报任务回复" + (allowed ? "  ·  已开启" : "  ·  已关闭"), allowed, () -> {
+            if (!current(epoch, t.key)) return;
+            if (!allowed && !s.signedIn()) {
+                Toast.makeText(c, "请先登录再开启联网播报", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (!allowed && personal && !PersonalVoice.paired(c, t.scope)) {
+                pairPersonal(t, epoch);
+                return;
+            }
+            DragonVoice.allowNarration(c, t.role, t.scope, !allowed);
+            show(Page.DRAGON_VOICE);
+            s.publish();
+        });
+        if (allowed) {
+            boolean automatic = s.store.voiceSpeakReply();
+            option(content, "自动播报新回复" + (automatic ? "  ·  已开启" : "  ·  已关闭"), automatic, () -> {
+                if (!current(epoch, t.key) || !DragonVoice.canNarrate(c)) return;
+                s.store.setVoiceSpeakReply(!automatic);
+                if (automatic) VoiceSessionController.stopDragonNarration();
+                show(Page.DRAGON_VOICE);
+                s.publish();
+            });
+            info(content, "自动播报与「任务听写」共用开关。关闭时，可在任务页手动点读。", 13, MUTED);
+        }
+    }
+
     private void dragonSettings(Target t, long epoch) {
         heading("小龙女声线");
         if (!"gpt".equals(t.role)) {
@@ -1688,43 +1817,17 @@ final class CompanionSurface implements CompanionSession.Observer {
                 });
             } else if (personal) {
                 option(content, paired ? "重新配对" : "配对个人语音", false, () -> pairPersonal(t, epoch));
+                if (paired) info(content, "小龙女和大肥鱼共用配对。解除或重新配对会关闭两位伙伴的个人语音任务播报授权。", 13, MUTED);
                 if (paired) option(content, "解除本机配对", false, () -> {
                     if (!current(epoch, t.key) || s.calling() || s.connecting) return;
-                    DragonVoice.allowNarration(c, t.scope, false);
+                    DragonVoice.revokePersonalNarration(c);
                     PersonalVoice.forget(c);
                     show(Page.DRAGON_VOICE);
                     s.publish();
                 });
             }
         }
-        boolean allowed = DragonVoice.canNarrate(c);
-        info(content, "开启后可朗读已完成的工作区任务回复。每条最多发送 180 字到" +
-                (personal ? "个人 Mac 和豆包" : "豆包") + "。播报不开麦，点小龙女即可停止。", 13, MUTED);
-        option(content, "允许联网播报任务回复" + (allowed ? "  ·  已开启" : "  ·  已关闭"), allowed, () -> {
-            if (!current(epoch, t.key)) return;
-            if (!allowed && !s.signedIn()) {
-                Toast.makeText(c, "请先登录再开启联网播报", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            if (!allowed && personal && !PersonalVoice.paired(c, t.scope)) {
-                pairPersonal(t, epoch);
-                return;
-            }
-            DragonVoice.allowNarration(c, t.scope, !allowed);
-            show(Page.DRAGON_VOICE);
-            s.publish();
-        });
-        if (allowed) {
-            boolean automatic = s.store.voiceSpeakReply();
-            option(content, "自动播报新回复" + (automatic ? "  ·  已开启" : "  ·  已关闭"), automatic, () -> {
-                if (!current(epoch, t.key) || !DragonVoice.canNarrate(c)) return;
-                s.store.setVoiceSpeakReply(!automatic);
-                if (automatic) VoiceSessionController.stopDragonNarration();
-                show(Page.DRAGON_VOICE);
-                s.publish();
-            });
-            info(content, "自动播报与「任务听写」共用开关。关闭时，可在任务页手动点读。", 13, MUTED);
-        }
+        narrationSettings(t, epoch, personal);
         int level = DragonLive.level(c);
         String[] levels = {"关闭", "仅互动", "低频"};
         info(content, "陪伴与桌宠 · 动作声音", 15, INK);
@@ -1785,7 +1888,7 @@ final class CompanionSurface implements CompanionSession.Observer {
         form.addView(code);
         android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(c)
                 .setTitle("配对个人语音")
-                .setMessage("输入 Mac 个人语音服务生成的 10 分钟内有效的一次性码。通话语音、对话上下文和工具结果经这台 Mac 发给个人豆包项目，用完免费额度后按量计费。")
+                .setMessage("输入 Mac 生成的 10 分钟内有效的一次性码。本机各账号只保留一份配对，小龙女和大肥鱼共用。配对成功会替换原配对并清除两位伙伴的个人任务播报授权。通话语音、对话上下文和工具结果经此 Mac 发给个人豆包项目，可能计费。")
                 .setView(form).setNegativeButton("取消", null).setPositiveButton("配对", null).create();
         speakerDialog = dialog;
         dialog.setOnDismissListener(ignored -> { code.setText(""); speakerDialog = null; });
@@ -1824,7 +1927,9 @@ final class CompanionSurface implements CompanionSession.Observer {
                     try {
                         if (!token.isEmpty()) {
                             PersonalVoice.remember(app, address, token, owner);
-                            DragonVoice.choose(c, new DragonVoice.Profile(PersonalVoice.SPEAKER, true), t.scope);
+                            DragonVoice.revokePersonalNarration(c);
+                            if ("gpt".equals(t.role))
+                                DragonVoice.choose(c, new DragonVoice.Profile(PersonalVoice.SPEAKER, true), t.scope);
                             dialog.dismiss();
                             show(Page.DRAGON_VOICE);
                             s.publish();
@@ -1850,24 +1955,31 @@ final class CompanionSurface implements CompanionSession.Observer {
         speech.stop();
         LinearLayout form = col();
         form.setPadding(d(20), d(6), d(20), 0);
+        boolean fish = "deepseek".equals(t.role);
+        if (fish && !BuildConfig.PERSONAL_VOICE) return;
         EditText id = new EditText(c);
         id.setSingleLine();
         id.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         id.setSaveEnabled(false);
         id.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         id.setHint("S_…  请勿填写密钥");
-        if (selected != null) id.setText(selected.voice);
+        if (fish) {
+            id.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            id.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        } else if (selected != null) id.setText(selected.voice);
         form.addView(id);
         CheckBox version3 = new CheckBox(c);
         version3.setText("豆包 TTS 3.0 设计或复刻音色");
         version3.setChecked(selected == null || selected.clone3);
-        form.addView(version3);
+        if (!fish) form.addView(version3);
         android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(c)
-                .setTitle("小龙女专属音色")
-                .setMessage("仅填写当前语音网关已开通的音色 ID。使用 2.0 复刻音色时取消勾选。此处只绑定音色，不上传录音。")
+                .setTitle(fish ? "大肥鱼专属音色" : "小龙女专属音色")
+                .setMessage(fish ? "填写与小龙女同一豆包项目下的另一个 S_ 音色 ID，须支持全双工和 TTS 3.0。仅在本机保存，使用时经配对的 Mac 调用个人豆包项目，可能计费。"
+                        : "仅填写当前语音网关已开通的音色 ID。使用 2.0 复刻音色时取消勾选。此处只绑定音色，不上传录音。")
                 .setView(form).setNegativeButton("取消", null).setPositiveButton("使用", null).create();
         speakerDialog = dialog;
-        dialog.setOnDismissListener(ignored -> speakerDialog = null);
+        dialog.setOnDismissListener(ignored -> { id.setText(""); speakerDialog = null; });
+        dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         dialog.show();
         dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String value = id.getText().toString().trim();
@@ -1877,9 +1989,15 @@ final class CompanionSurface implements CompanionSession.Observer {
                 return;
             }
             if (!s.signedIn()) { id.setError("请先登录再绑定音色"); return; }
-            DragonVoice.choose(c, new DragonVoice.Profile(value, version3.isChecked()), t.scope);
+            if (fish) {
+                if (!PersonalVoice.validFishSpeaker(value)) { id.setError("请使用区别于元气小龙女的音色 ID"); return; }
+                DragonVoice.bindFish(c, t.scope, value);
+            } else {
+                DragonVoice.choose(c, new DragonVoice.Profile(value, version3.isChecked()), t.scope);
+            }
             dialog.dismiss();
             show(Page.DRAGON_VOICE);
+            s.publish();
         });
     }
 

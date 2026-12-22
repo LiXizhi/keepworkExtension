@@ -37,9 +37,7 @@ val realtimeStartPath = (realtimeSection["startPath"] as? String) ?: "/voice/rea
 val realtimeStopPath = (realtimeSection["stopPath"] as? String) ?: "/voice/realtime/stop"
 val realtimeWsUrl = (realtimeSection["wsUrl"] as? String) ?: "wss://rtc.baifan.app/voice/v1/realtime"
 val realtimeDefaultVoice = (realtimeSection["defaultVoice"] as? String) ?: "zh_female_vv_jupiter_bigtts"
-val realtimeIdleSilenceWarnSecs = (realtimeSection["idleSilenceWarnSecs"] as? Number)?.toInt() ?: 120
 val realtimeIdleSilencePauseSecs = (realtimeSection["idleSilencePauseSecs"] as? Number)?.toInt() ?: 180
-val realtimeMaxSessionMins = (realtimeSection["maxSessionMins"] as? Number)?.toInt() ?: 30
 val cdnOrigin = cdnSection["origin"] as String
 val cdnHost = URI(cdnOrigin).host ?: ""
 val appIconConfigUrl = cdnSection["appIconConfigUrl"] as String
@@ -97,8 +95,8 @@ android {
             ?: listOf("arm64-v8a")
         ndk { abiFilters += requestedAbis }
         targetSdk = 35
-        versionCode = 101
-        versionName = "0.2.294"
+        versionCode = 139
+        versionName = "0.2.332"
         buildConfigField("boolean", "PERSONAL_VOICE", "false")
         buildConfigField("String", "PERSONAL_SPEAKER", "\"\"")
         buildConfigField("int", "PERSONAL_CERT", "0")
@@ -122,9 +120,7 @@ android {
         buildConfigField("String", "REALTIME_STOP_PATH", buildConfigStr(realtimeStopPath))
         buildConfigField("String", "REALTIME_WS_URL", buildConfigStr(realtimeWsUrl))
         buildConfigField("String", "REALTIME_DEFAULT_VOICE", buildConfigStr(realtimeDefaultVoice))
-        buildConfigField("int", "REALTIME_IDLE_SILENCE_WARN_SECS", realtimeIdleSilenceWarnSecs.toString())
         buildConfigField("int", "REALTIME_IDLE_SILENCE_PAUSE_SECS", realtimeIdleSilencePauseSecs.toString())
-        buildConfigField("int", "REALTIME_MAX_SESSION_MINS", realtimeMaxSessionMins.toString())
         buildConfigField("String", "CDN_ORIGIN", buildConfigStr(cdnOrigin))
         buildConfigField("String", "CDN_HOST", buildConfigStr(cdnHost))
         buildConfigField("String", "APP_ICON_CONFIG_URL", buildConfigStr(appIconConfigUrl))

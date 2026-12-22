@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -1439,9 +1440,17 @@ final class RelayClient {
                 parsed == null ? "" : parsed.optString("code", ""), parsed != null && parsed.optBoolean("acceptanceUnknown"));
     }
 
+    // Opening the output stream can block on DNS, TLS or a proxy. Recheck the
+    // grant after that wait, immediately before handing any bytes to either route.
+    static void writeBody(OutputStream out, byte[] bytes, BooleanSupplier authorized) throws IOException {
+        if (authorized != null && !authorized.getAsBoolean())
+            throw new RelayException("归档授权已变更，未发送", 0, "ARCHIVE_REVOKED", false);
+        out.write(bytes);
+    }
+
     private static JSONObject executeCloudTunnelJson(RouteTarget target, RelayStore.HostProfile host,
                                                      String method, String path, JSONObject body,
-                                                     int readTimeoutMs) throws IOException {
+                                                     int readTimeoutMs, BooleanSupplier authorized) throws IOException {
         String keyJson = RealtimeCoreBridge.deriveTunnelKeys(host.token, host.deviceId);
         if (keyJson == null || keyJson.isEmpty()) {
             throw new RelayException("云端加密隧道密钥派生失败", 0, "TUNNEL_KEY_ERROR", false);
@@ -1494,7 +1503,7 @@ final class RelayClient {
                 con.setFixedLengthStreamingMode(envBytes.length);
                 try (OutputStream out = con.getOutputStream()) {
                     startedWrite = true;
-                    out.write(envBytes);
+                    writeBody(out, envBytes, authorized);
                 }
                 int code = con.getResponseCode();
                 InputStream stream = (code >= 200 && code < 300) ? con.getInputStream() : con.getErrorStream();
@@ -1537,13 +1546,51 @@ final class RelayClient {
 
     private static JSONObject requestJson(RelayStore.HostProfile host, String method, String path,
                                           JSONObject body, int readTimeoutMs, boolean preferPrimary) throws IOException {
-        List<RouteTarget> targets = resolveTargets(host, preferPrimary);
+        return requestJson(host, method, path, body, readTimeoutMs, resolveTargets(host, preferPrimary), null);
+    }
+
+    // Probe the same authenticated endpoint we are about to write to. Never
+    // fail over a transcript POST to another route without checking it first.
+    static void archiveVoice(RelayStore.HostProfile host, JSONArray messages,
+                             BooleanSupplier authorized) throws IOException, JSONException {
+        String path = "/v1/voice-archive";
+        List<RouteTarget> routes = resolveTargets(host, false);
+        for (RouteTarget route : routes) {
+            if (!authorized.getAsBoolean()) throw new IOException();
+            List<RouteTarget> one = Collections.singletonList(route);
+            JSONObject probe;
+            try { probe = requestJson(host, "GET", path, null, 9000, one, authorized); }
+            catch (RelayException e) { throw e; }
+            catch (IOException e) {
+                if (isFailoverTransportFailure(e) && route != routes.get(routes.size() - 1)) continue;
+                throw e;
+            }
+            if (host.deviceId.isEmpty() || !host.deviceId.equals(probe.optString("deviceId"))
+                    || !Boolean.TRUE.equals(probe.opt("voiceArchive")))
+                throw new RelayException("请检查电脑中继版本与配对", 409, "ARCHIVE_UNAVAILABLE", false);
+            if (messages.length() == 0) return;
+            JSONObject body = new JSONObject().put("deviceId", host.deviceId).put("messages", messages);
+            if (!authorized.getAsBoolean()) throw new IOException();
+            JSONObject receipt = requestJson(host, "POST", path, body, 12000, one, authorized);
+            JSONArray ids = receipt.optJSONArray("accepted");
+            if (!host.deviceId.equals(receipt.optString("deviceId")) || ids == null
+                    || ids.length() != messages.length()) throw new IOException();
+            for (int i = 0; i < ids.length(); i++)
+                if (!messages.getJSONObject(i).getString("id").equals(ids.getString(i))) throw new IOException();
+            return;
+        }
+        throw new IOException();
+    }
+
+    private static JSONObject requestJson(RelayStore.HostProfile host, String method, String path,
+                                          JSONObject body, int readTimeoutMs, List<RouteTarget> targets,
+                                          BooleanSupplier authorized) throws IOException {
         IOException lastErr = null;
         for (int i = 0; i < targets.size(); i++) {
             RouteTarget target = targets.get(i);
             if (ROUTE_TUNNEL.equals(target.kind)) {
                 try {
-                    JSONObject res = executeCloudTunnelJson(target, host, method, path, body, readTimeoutMs);
+                    JSONObject res = executeCloudTunnelJson(target, host, method, path, body, readTimeoutMs, authorized);
                     if (host.id != null) { PREFERRED_ROUTE.put(host.id, target.kind); }
                     return res;
                 } catch (RelayException re) {
@@ -1565,7 +1612,7 @@ final class RelayClient {
                     con.setFixedLengthStreamingMode(bytes.length);
                     try (OutputStream out = con.getOutputStream()) {
                         bodyWritten = true; // A partial write can also reach the relay.
-                        out.write(bytes);
+                        writeBody(out, bytes, authorized);
                     }
                 } else bodyWritten = true;
                 int code = con.getResponseCode();

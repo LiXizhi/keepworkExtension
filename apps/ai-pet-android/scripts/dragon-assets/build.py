@@ -1,4 +1,4 @@
-"""Rebuild or validate the Android offline dragon pack using the local Feiyu sources."""
+"""Rebuild or validate the Android offline animation packs using the local Feiyu sources."""
 
 import argparse
 import concurrent.futures
@@ -14,6 +14,13 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE.parents[1] / "cloud/src/main/assets/dragon"
 MANIFEST = HERE / "pack.tsv"
+FISH_ASSETS = ASSETS.parent / "fish"
+FISH_MANIFEST = HERE / "fish-pack.tsv"
+FISH_CORE = set("""
+    idle_breath idle_look drag_lift click_wave click_happy click_shy listen think
+    talk_small talk_big work_busy work_wait work_error work_done sleep_loop
+    tap_glass tail_splash whale_bubbles maid_curtsy coding_desk
+""".split())
 # The source catalog has 200 names. These files are absent from this cut.
 MISSING = set("""
     roll_dumpling embarrassed_hide fold_cloth hula_hands flip_pancake
@@ -29,6 +36,9 @@ FREQUENT = set("""
     work_busy click_tickle click_shy click_angry surprise finger_heart
     high_five proud apologize
 """.split())
+# Residual chroma at the start of these source videos survives the VP9 matte.
+SPILL = {"gaming_tilt", "eat_ramen", "fest_red_packet", "play_cube", "eat_tanghulu",
+         "fest_pumpkin_treat", "fest_lantern_wish"}
 FPS = 12
 
 
@@ -66,21 +76,28 @@ def crop_for_clip(path):
     return x, y, size
 
 
-def convert(root, action, binary, out):
+def convert(root, action, binary, out, fish):
     key = action["id"]
-    path = root / f"runs/gpt/webm/{key}.webm"
+    folder = root / "runs" / ("dafeiyu" if fish else "gpt")
+    path = folder / f"webm/{key}.webm"
     source_hash = sha(path)
-    qc = root / f"runs/gpt/qc/{key}.json"
+    qc = folder / f"qc/{key}.json"
+    if fish and not qc.is_file():
+        raise ValueError(f"Missing QC for {key}")
     if qc.exists() and json.loads(qc.read_text())["sha256"] != source_hash:
         raise ValueError(f"{key} does not match source QC file")
     x, y, size = crop_for_clip(path)
     side, quality = (192, 64) if key in FREQUENT else (176, 51)
+    if fish:
+        side, quality = (224, 69) if key in FISH_CORE else (192, 60)
     final = out / (key + ".webp")
     filters = (f"fps={FPS},format=rgba,pad=640:640:0:140:color=black@0,"
                f"crop={size}:{size}:{x}:{y+140}")
     decode = read_source(path, "-v", "error", "-filter_threads", "1", "-vf",
                          filters, "-an", "-threads", "1", "-f", "rawvideo", "-")
     encode = [str(binary), str(size), str(side), str(quality), str(FPS), str(final)]
+    if fish and key in SPILL:
+        encode.append("lantern" if key == "fest_lantern_wish" else "green")
     with subprocess.Popen(decode, stdout=subprocess.PIPE) as ffmpeg:
         process = subprocess.run(encode, stdin=ffmpeg.stdout, stdout=subprocess.PIPE)
         ffmpeg.stdout.close()
@@ -93,17 +110,21 @@ def convert(root, action, binary, out):
                 sha256=sha(final), sourceSHA256=source_hash)
 
 
-def verify(directory, manifest):
+def verify(directory, manifest, fish=False):
     with manifest.open(encoding="utf-8", newline="") as data:
         rows = list(csv.DictReader(data, delimiter="\t"))
     actual = {path.stem for path in directory.glob("*.webp")}
     ids = {row["id"] for row in rows}
-    if ids != actual or len(ids) != len(rows) or not FREQUENT <= ids:
+    required = FISH_CORE if fish else FREQUENT
+    if ids != actual or len(ids) != len(rows) or not required <= ids:
         raise ValueError(f"Unexpected assets or duplicates: {sorted(ids ^ actual)}")
-    if len(ids) != 189 or ids & (MISSING | REJECTED):
+    if fish:
+        if len(ids) != 75:
+            raise ValueError("Expected the 75 dafeiyu sources")
+    elif len(ids) != 189 or ids & (MISSING | REJECTED):
         raise ValueError("Expected the 189 reviewed sources")
-    if directory.resolve() == ASSETS.resolve():
-        catalog = ASSETS.parent / "dragon-catalog.tsv"
+    if directory.resolve() == ASSETS.resolve() or fish:
+        catalog = ASSETS.parent / ("fish-catalog.tsv" if fish else "dragon-catalog.tsv")
         keys = [line.split("\t")[0] for line in catalog.read_text(encoding="utf-8").splitlines()]
         if len(keys) != len(ids) or set(keys) != ids:
             raise ValueError("Android catalog does not match the WebP files")
@@ -122,11 +143,21 @@ def verify(directory, manifest):
 
 def rebuild(args):
     root = args.source
-    actions = json.loads((root / "characters/gpt/actions.json").read_text())
-    items = [a for a in actions if a["id"] not in MISSING | REJECTED]
+    if args.fish:
+        folder = root / "runs/dafeiyu"
+        selected = {line.split("\t")[0] for line in
+                    (ASSETS.parent / "fish-catalog.tsv").read_text(encoding="utf-8").splitlines()}
+        actions = json.loads((folder / "prompts-extra.json").read_text())["actions"]
+        states = json.loads((folder / "state.json").read_text())["actions"]
+        items = [a for a in actions if a["id"] in selected and states[a["id"]]["status"] == "encoded"]
+        count = 75
+    else:
+        actions = json.loads((root / "characters/gpt/actions.json").read_text())
+        items = [a for a in actions if a["id"] not in MISSING | REJECTED]
+        count = 189
     items.sort(key=lambda a: a["id"])
-    if len(items) != 189 or any(not re.fullmatch("[a-z0-9_]+", a["id"]) for a in items):
-        raise ValueError("Unexpected gpt action catalog")
+    if len(items) != count or any(not re.fullmatch("[a-z0-9_]+", a["id"]) for a in items):
+        raise ValueError("Unexpected action catalog")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # Stage all output before replacing anything in the requested directory.
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temp:
@@ -139,7 +170,7 @@ def rebuild(args):
                         "-Wextra", *flags, str(HERE / "transcode.c"), "-o", str(binary),
                         "-lwebpmux", "-lwebpdemux", "-lwebp"], check=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = [pool.submit(convert, root, a, binary, work) for a in items]
+            futures = [pool.submit(convert, root, a, binary, work, args.fish) for a in items]
             records = [f.result() for f in futures]
         manifest = work / "pack.tsv"
         with manifest.open("w", encoding="utf-8", newline="") as file:
@@ -147,7 +178,7 @@ def rebuild(args):
                                     delimiter="\t", lineterminator="\n")
             writer.writeheader()
             writer.writerows(records)
-        verify(work, manifest)
+        verify(work, manifest, args.fish)
         extra = {p.stem for p in args.out.glob("*.webp")} - {r["id"] for r in records}
         if extra:
             raise ValueError(f"Destination has stale animations: {sorted(extra)}")
@@ -164,12 +195,15 @@ def main():
     mode.add_argument("--source", type=Path, help="Path to Feiyu/productions/ai-pets-200")
     mode.add_argument("--verify", action="store_true", help="Check existing WebP hashes only")
     parser.add_argument("--libwebp", type=Path, help="Optional prefix for WebP headers and libraries")
-    parser.add_argument("--out", type=Path, default=ASSETS)
-    parser.add_argument("--manifest", type=Path, default=MANIFEST)
+    parser.add_argument("--fish", action="store_true", help="Use the dafeiyu character and catalog")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    args.out = args.out or (FISH_ASSETS if args.fish else ASSETS)
+    args.manifest = args.manifest or (FISH_MANIFEST if args.fish else MANIFEST)
     if args.verify:
-        verify(args.out, args.manifest)
+        verify(args.out, args.manifest, args.fish)
     else:
         rebuild(args)
 

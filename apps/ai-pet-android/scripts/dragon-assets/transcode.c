@@ -1,3 +1,4 @@
+#include <string.h>
 // Input is a stream of equally sized RGBA frames. Premultiplied resampling
 // avoids bleeding the RGB values of the transparent backdrop into the hair.
 #include <stdint.h>
@@ -51,7 +52,9 @@ static int verify(const WebPData *data, uint32_t side, int duration) {
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc == 6);
+    CHECK(argc == 6 || argc == 7);
+    const int clean = argc == 7, lantern = clean && !strcmp(argv[6], "lantern");
+    CHECK(!clean || lantern || !strcmp(argv[6], "green"));
     const int input = atoi(argv[1]), side = atoi(argv[2]);
     const int quality = atoi(argv[3]), fps = atoi(argv[4]);
     CHECK(input > 0 && input <= 640 && side > 0 && side <= 640 && fps > 0 && fps <= 60);
@@ -75,6 +78,25 @@ int main(int argc, char **argv) {
     size_t count;
     while ((count = fread(buf, 1, bytes, stdin)) > 0) {
         CHECK(count == bytes);
+        // Key the visible spill on the flagged WebMs before premultiplied scaling.
+        // The lantern glow was composited on a green-to-black backing. Separate
+        // its warm emission from that backing, preserving blue hair and costume.
+        if (clean) for (size_t i = 0; i < bytes; i += 4) {
+            int r = buf[i], g = buf[i+1], b = buf[i+2];
+            int excess = g - (r > b ? r : b);
+            if (excess > 12) {
+                int keep = excess < 54 ? 54 - excess : 0;
+                buf[i+3] = buf[i+3] * keep / 42;
+                buf[i+1] -= excess - 12;
+            }
+            if (lantern && frames >= fps && b < 48 && r < 116 &&
+                    (i/4) % input < input * 55 / 100 && (i/4) / input > input * 40 / 100) {
+                int light = (b - 17) * 3;
+                if (r - 39 > light) light = r - 39;
+                if (light < 0) light = 0;
+                if (light < 70) buf[i+3] = buf[i+3] * light / 70;
+            }
+        }
         WebPPicture pic;
         CHECK(WebPPictureInit(&pic));
         pic.use_argb = 1;

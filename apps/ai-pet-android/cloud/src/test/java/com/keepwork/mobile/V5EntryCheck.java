@@ -59,14 +59,20 @@ public final class V5EntryCheck {
         check(CompanionNavigation.route(0) == CompanionNavigation.WORK, "files");
         check(CompanionNavigation.route(1) == CompanionNavigation.CHAT_TAB, "web chat");
         check(CompanionNavigation.route(2) == CompanionNavigation.GALLERY, "gallery");
-        for (int page = 3; page <= 5; page++)
+        for (int page = 3; page <= 7; page++)
             check(CompanionNavigation.route(page) == page, "restored page");
-        for (int page : new int[]{-1, 6, Integer.MAX_VALUE})
+        for (int page : new int[]{-1, 8, Integer.MAX_VALUE})
             check(CompanionNavigation.route(page) == CompanionNavigation.HOME, "unknown routes go home");
         for (int page : new int[]{0, 3, 4, 5})
             check(CompanionNavigation.parentPage(page) == page, "back destination");
-        for (int page : new int[]{1, 2, -1, 6})
+        for (int page : new int[]{1, 2, -1, 6, 7})
             check(CompanionNavigation.parentPage(page) == CompanionNavigation.HOME, "no child loops");
+        for (int page = -1; page < 9; page++) {
+            boolean place = page == 6 || page == 7;
+            check(CompanionNavigation.showTabs(page, true, false) == (place || page == 3), "top-level pages only");
+            check(CompanionNavigation.showTabs(page, false, false) == place, "hidden on home subpages");
+            check(!CompanionNavigation.showTabs(page, true, true), "IME leaves room for input");
+        }
         long pause = CompanionNavigation.Focus.toggle(5000, 1000);
         check(pause == -4000 && CompanionNavigation.Focus.remaining(pause, 9000) == 4000, "pause");
         check(CompanionNavigation.Focus.toggle(pause, 9000) == 13000, "resume");

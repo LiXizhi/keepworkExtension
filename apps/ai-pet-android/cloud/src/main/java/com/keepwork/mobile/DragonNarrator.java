@@ -51,8 +51,10 @@ final class DragonNarrator {
                    Consumer<Boolean> finished) {
         this.app = context.getApplicationContext();
         this.profile = profile;
-        this.personal = profile != null && PersonalVoice.isPersonal(profile.voice);
-        this.failureHint = personal ? "个人播报失败，请检查中继和 TTS 3.0 权限，已保留文字"
+        this.personal = profile != null && profile.personal();
+        this.failureHint = profile != null && profile.fishSpeaker != null
+                ? "大肥鱼语音暂不可用，请检查个人中继、音色 ID 和 TTS 3.0 权限"
+                : personal ? "个人播报失败，请检查中继和 TTS 3.0 权限，已保留文字"
                 : "小龙女语音暂不可用，已保留文字";
         this.text = text;
         this.allowed = allowed;
@@ -105,7 +107,7 @@ final class DragonNarrator {
             if (personal) {
                 PersonalVoice.Route route;
                 try {
-                    route = PersonalVoice.route(app, "/tts");
+                    route = PersonalVoice.route(app, "/tts", profile.fishSpeaker);
                 } catch (IOException unpaired) {
                     failureHint = DoubaoRealtimeClient.PAIR_VOICE;
                     return;

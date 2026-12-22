@@ -40,6 +40,17 @@ final class PersonalVoice {
     private PersonalVoice() {}
     static boolean isPersonal(String id) { return BuildConfig.PERSONAL_VOICE && SPEAKER.equals(id); }
 
+    // A paired fish voice is selected at runtime, never inferred from a gateway S_ ID.
+    static boolean validFishSpeaker(String id) {
+        return BuildConfig.PERSONAL_VOICE && id != null && !SPEAKER.equals(id)
+                && id.matches("S_[a-zA-Z0-9_-]{4,254}");
+    }
+
+    static boolean validRoute(String path, String fishSpeaker) {
+        return fishSpeaker == null ? "/rt".equals(path) || "/tts".equals(path)
+                : validFishSpeaker(fishSpeaker) && ("/fish/rt".equals(path) || "/fish/tts".equals(path));
+    }
+
     // Only endpoints provisioned in this build's public certificate. No URLs from user input.
     static boolean validHost(String ip) {
         return DEFAULT_HOST.equals(ip) || "127.0.0.1".equals(ip) || "10.0.2.2".equals(ip);
@@ -73,8 +84,10 @@ final class PersonalVoice {
     static final class Route {
         final String url;
         final String token;
+        final String fishSpeaker;
         final VoiceTransport.Network network;
-        private Route(String host, String path, String secret, SSLSocketFactory sockets) {
+        private Route(String host, String path, String secret, SSLSocketFactory sockets, String fishSpeaker) {
+            this.fishSpeaker = fishSpeaker;
             url = "wss://" + host + ":" + PORT + path;
             token = secret;
             network = new VoiceTransport.Network() {
@@ -142,9 +155,11 @@ final class PersonalVoice {
     }
 
     // Off the UI thread. An offline pairing binds to the first authenticated login on first use.
-    static synchronized Route route(Context c, String path) throws IOException {
+    static synchronized Route route(Context c, String endpoint, String fishSpeaker) throws IOException {
         try {
-            if (!"/rt".equals(path) && !"/tts".equals(path)) throw new IOException();
+            if (!"/rt".equals(endpoint) && !"/tts".equals(endpoint)) throw new IOException();
+            String path = fishSpeaker == null ? endpoint : "/fish" + endpoint;
+            if (!validRoute(path, fishSpeaker)) throw new IOException();
             String scope = CompanionSession.VoiceLogin.read(c).authenticatedScope();
             if (scope.isEmpty() || !paired(c, scope)) throw new IOException();
             SharedPreferences p = prefs(c);
@@ -157,7 +172,7 @@ final class PersonalVoice {
                     p.getString("encrypted", ""), Base64.NO_WRAP)), StandardCharsets.US_ASCII);
             if (!secret.matches("[A-Za-z0-9_-]{43}")) throw new IOException();
             if (owner.isEmpty()) save(c, ip, secret, scope);
-            return new Route(ip, path, secret, sockets(c));
+            return new Route(ip, path, secret, sockets(c), fishSpeaker);
         } catch (Exception unavailable) {
             throw new IOException("请到「右上角头像 → 伙伴声音」配对个人语音");
         }

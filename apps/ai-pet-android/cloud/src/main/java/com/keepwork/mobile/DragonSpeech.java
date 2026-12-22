@@ -28,8 +28,13 @@ final class DragonSpeech implements VoiceSessionController.Listener {
         return (sample != null && sample.demoPlaying()) || controller != null && controller.state() == VoiceSessionController.State.SPEAKING;
     }
 
+    private boolean enabled() {
+        return "gpt".equals(session.target.role) || ("deepseek".equals(session.target.role)
+                && DragonVoice.forRole(context, session.target.role) != null);
+    }
+
     void update(boolean visible, boolean audition) {
-        if (!visible || session.switching || session.calling() || !"gpt".equals(session.target.role)) {
+        if (!visible || session.switching || session.calling() || !enabled()) {
             if (controller != null || sample != null) detach();
             tasks.update(session, null, false);
             return;
@@ -42,7 +47,7 @@ final class DragonSpeech implements VoiceSessionController.Listener {
 
     void replay() {
         if (playing()) { stop(); return; }
-        if (!"gpt".equals(session.target.role)) return;
+        if (!enabled()) return;
         tasks.replay(session, player());
     }
 
@@ -67,7 +72,7 @@ final class DragonSpeech implements VoiceSessionController.Listener {
         if (playing()) { stop(); return; }
         stop();
         preview = true;
-        player().previewDragon();
+        player().previewCompanion();
     }
 
     void stop() {

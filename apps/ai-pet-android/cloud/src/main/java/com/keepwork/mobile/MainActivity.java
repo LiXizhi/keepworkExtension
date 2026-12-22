@@ -147,6 +147,7 @@ public final class MainActivity extends Activity {
     }
     private void setKeyboard(boolean visible) {
         keyboard = visible;
+        if (companion != null) companion.keyboardVisible(visible);
         if (pet != null) pet.setVisibility(active == WORK && !visible ? View.VISIBLE : View.GONE);
     }
     private void hideKeyboard() {
@@ -219,7 +220,10 @@ public final class MainActivity extends Activity {
         pages.addView(companion.home);
         pages.addView(companion.historyPage);
         pages.addView(companion.profilePage);
+        pages.addView(companion.basePage);
+        pages.addView(companion.cityPage);
         shell.addView(companion.returnBar);
+        shell.addView(companion.tabs, new LinearLayout.LayoutParams(-1, -2));
     }
     void selectPage(int tab) { selectPage(tab, false); }
 
@@ -240,6 +244,8 @@ public final class MainActivity extends Activity {
         if (companion != null) {
             companion.route(active);
             if (active == HOME) selected = companion.home;
+            if (active == BASE) selected = companion.basePage;
+            if (active == CITY) selected = companion.cityPage;
             if (active == HISTORY) selected = companion.historyPage;
             if (active == PROFILE) selected = companion.profilePage;
         }
@@ -732,14 +738,26 @@ public final class MainActivity extends Activity {
         });
         galleryPage = new LinearLayout(this);
         galleryPage.setOrientation(LinearLayout.VERTICAL);
-        Button preview = button(this, "小龙女动作体验", MINT, GREEN, true);
-        preview.setOnClickListener(v -> previewDragon());
-        galleryPage.addView(preview, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout previews = new LinearLayout(this);
+        pad(previews, 8, 5);
+        for (MotionPack pack : MotionPack.values()) {
+            String name = CompanionPicker.Role.find(pack.roleId).name;
+            Button preview = button(this, name + "动作体验", MINT, GREEN, true);
+            preview.setOnClickListener(v -> previewMotion(pack));
+            LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(0, -2, 1);
+            slot.setMargins(dp(this, 4), 0, dp(this, 4), 0);
+            previews.addView(preview, slot);
+        }
+        galleryPage.addView(previews, new LinearLayout.LayoutParams(-1, -2));
         galleryPage.addView(gallery, new LinearLayout.LayoutParams(-1, 0, 1));
         pages.addView(galleryPage);
         gallery.loadUrl(LOCAL + "/index.html?role=" + Uri.encode(pet.role()));
     }
-    void previewDragon() {
+    void previewMotion() {
+        MotionPack current = MotionPack.forRole(companion.session.target.role);
+        previewMotion(current == null ? MotionPack.DRAGON : current);
+    }
+    private void previewMotion(MotionPack pack) {
         if (previewOpen || isFinishing() || isDestroyed()) return;
         if (VoiceSessionService.isRunning() || PhoneScreenService.active() != null) {
             Toast.makeText(this, "请先结束通话和屏幕共享，再体验离线动作", Toast.LENGTH_SHORT).show();
@@ -747,7 +765,7 @@ public final class MainActivity extends Activity {
         }
         previewOpen = true;
         if (companion != null) companion.stage.previewVisible(true);
-        DragonPreview.show(this, () -> {
+        DragonPreview.show(this, pack, () -> {
             previewOpen = false;
             if (companion != null && !isDestroyed()) companion.stage.previewVisible(false);
         });

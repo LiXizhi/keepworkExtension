@@ -3,9 +3,14 @@ package com.keepwork.mobile;
 /** Route IDs 0–2 are persisted by earlier builds. Never persist a voice start or login continuation. */
 final class CompanionNavigation {
     static final int WORK = 0, CHAT_TAB = 1, GALLERY = 2, HOME = 3, HISTORY = 4, PROFILE = 5;
+    static final int BASE = 6, CITY = 7;
     // Both former modes and every device share these routes. IDs 0–2 are child pages.
     static int route(int saved) {
-        return saved >= WORK && saved <= PROFILE ? saved : HOME;
+        return saved >= WORK && saved <= CITY ? saved : HOME;
+    }
+
+    static boolean showTabs(int page, boolean homeChat, boolean keyboard) {
+        return !keyboard && ((page == HOME && homeChat) || page == BASE || page == CITY);
     }
 
     static int parentPage(int saved) {

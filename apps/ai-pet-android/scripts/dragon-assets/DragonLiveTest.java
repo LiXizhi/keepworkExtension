@@ -22,10 +22,10 @@ final class DragonLiveTest {
         }
         check(names.size() == 189, "duplicate display names");
         for (Map.Entry<String,String> e : names.entrySet()) {
-            check(e.getValue().equals(requested(names, "小龙女，表演一下" + e.getKey() + "！")), e.getKey());
-            check(requested(names, "别表演" + e.getKey()).isEmpty(), "negation");
+            check(e.getValue().equals(requested(MotionPack.DRAGON, names, "小龙女，表演一下" + e.getKey() + "！")), e.getKey());
+            check(requested(MotionPack.DRAGON, names, "别表演" + e.getKey()).isEmpty(), "negation");
         }
-        check(requested(names, "表演../../other").isEmpty(), "untrusted input");
+        check(requested(MotionPack.DRAGON, names, "表演../../other").isEmpty(), "untrusted input");
         DragonCuePolicy p = new DragonCuePolicy();
         for (int hour=0; hour<24; hour++) {
             boolean day = hour >= 8 && hour < 22;
@@ -158,12 +158,16 @@ class PetAnimView extends Handler {
     String clip;
     Runnable firstFrame, finish;
     PetAnimView(Context c) { super(null); context = c; }
-    void playDragon(String id, PetState pose, boolean loop, Runnable start, Runnable end) {
+    MotionPack pack = MotionPack.DRAGON;
+    MotionPack motionPack() { return pack; }
+    void playBundled(String id, PetState pose, boolean loop, Runnable start, Runnable end) {
         clip = id;
         firstFrame = start;
         finish = end;
     }
-    void prepareDragonWork(String id, Runnable callback) {}
+    void prepareDragonWork(String id, Runnable callback) {
+        if (pack != MotionPack.DRAGON) throw new AssertionError("cross-role gallery request");
+    }
     void playScene(String id, String path, String name, boolean loop, Runnable end) {}
     Context getContext() { return context; }
     boolean isAttachedToWindow() { return true; }

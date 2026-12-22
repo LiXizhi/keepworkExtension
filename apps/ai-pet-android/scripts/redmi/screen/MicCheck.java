@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** UI driver and passive, metadata-only observer of the normal application service. */
 public final class MicCheck extends Instrumentation implements VoiceSessionService.StateListener {
-    private static final String APP = "com.baifan.mobile.v5qa", CARDS = "com.baifan.cardcheck101";
+    private static final String APP = "com.baifan.mobile.v5qa", CARDS = "com.baifan.cardcheck102";
     private static final String SYS = "com.android.systemui";
     private static final String[] COLORS = {"红|紅", "蓝|藍", "绿|綠"};
     private static final String[] SHAPES = {"圆|圓", "三角", "方形|方块|方塊"};
@@ -26,6 +26,8 @@ public final class MicCheck extends Instrumentation implements VoiceSessionServi
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile long deadline, heartbeat;
     private volatile int page, turn, count;
+    private volatile int playingPrompt;
+    private String cardLabel;
     private volatile boolean ownCall, ownProjection, done, disconnected, busy;
     private boolean pickCards, suppressHistory, previousStale;
     private volatile boolean correctQuestion, correctAnswer, unexpected;
@@ -42,7 +44,7 @@ public final class MicCheck extends Instrumentation implements VoiceSessionServi
 
     private synchronized void note(String name) {
         Bundle data = new Bundle();
-        data.putString("stream", "\nMIC101 " + now() + " R" + turn + " " + name + "\n");
+        data.putString("stream", "\nMIC102 " + now() + " R" + turn + " " + name + "\n");
         sendStatus(0, data);
     }
     private void require(boolean ok, String code) {
@@ -86,7 +88,7 @@ public final class MicCheck extends Instrumentation implements VoiceSessionServi
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
         page = Integer.parseInt(args.getString("page", "0"));
-        count = Integer.parseInt(args.getString("count", "2"));
+        count = Integer.parseInt(args.getString("count", "3"));
         pickCards = "yes".equals(args.getString("pickCards"));
         if (!"yes".equals(args.getString("live"))) {
             finish(Activity.RESULT_CANCELED, new Bundle());
@@ -141,9 +143,21 @@ public final class MicCheck extends Instrumentation implements VoiceSessionServi
         for (int i = 0; i < n.getChildCount(); ++i) count += visibleLabels(n.getChild(i), key);
         return count;
     }
+    private void collectCards(AccessibilityNodeInfo n, CardProbe.Selection<AccessibilityNodeInfo> selection) {
+        if (n == null || !same(n.getPackageName(), SYS)) return;
+        if (n.isVisibleToUser() && (same(n.getText(), cardLabel) || same(n.getContentDescription(), cardLabel))) {
+            AccessibilityNodeInfo tile = n;
+            while (tile != null && same(tile.getPackageName(), SYS) && !tile.isClickable()) tile = tile.getParent();
+            if (tile == null || !same(tile.getPackageName(), SYS) || !tile.isEnabled()
+                    || !tile.isVisibleToUser() || tile.getWindowId() != n.getWindowId()) tile = null;
+            selection.add(tile);
+        }
+        for (int i = 0; i < n.getChildCount(); ++i) collectCards(n.getChild(i), selection);
+    }
     private void singleApplication() {
         // Never choose a sharing mode. Only the single-app system prompt is admissible.
         boolean started = false;
+        AccessibilityNodeInfo prior = null;
         long end = now() + (pickCards ? 12000 : 85000);
         if (!pickCards) note("WAIT_SINGLE_APP");
         while (now() < end) {
@@ -153,12 +167,20 @@ public final class MicCheck extends Instrumentation implements VoiceSessionServi
             require(node(r, SYS, "Entire screen") == null && node(r, SYS, "Entire device") == null,
                     "SINGLE_APP_REQUIRED");
             if (node(r, SYS, "Share or record an app") != null) {
-                int matches = visibleLabels(r, "Baifan Cards 101");
-                require(matches <= 1, "AMBIGUOUS_CARDS");
-                if (matches == 1 && click(node(r, SYS, "Baifan Cards 101"), SYS)) return;
-            } else if (pickCards && !started && visibleLabels(r, "A single app") == 1
+                CardProbe.Selection<AccessibilityNodeInfo> selection = new CardProbe.Selection<>();
+                collectCards(r, selection);
+                require(!selection.ambiguous, "AMBIGUOUS_CARDS");
+                if (selection.ready(prior)) {
+                    require(selection.tile.performAction(AccessibilityNodeInfo.ACTION_CLICK), "CARD_PICK_FAILED");
+                    return;
+                }
+                prior = selection.tile;
+            } else {
+                prior = null;
+                if (pickCards && !started && visibleLabels(r, "A single app") == 1
                     && visibleLabels(r, "Start") == 1) {
-                started = click(node(r, SYS, "Start"), SYS);
+                    started = click(node(r, SYS, "Start"), SYS);
+                }
             }
             SystemClock.sleep(150);
         }
@@ -312,7 +334,8 @@ public final class MicCheck extends Instrumentation implements VoiceSessionServi
         long head = Integer.toUnsignedLong(output.getPlaybackHeadPosition());
         correctQuestion = correctAnswer = false;
         answered = 0;
-        int wav = i == 1 ? 1 : page == 2 ? 3 : 2;
+        int wav = CardProbe.wav(i);
+        playingPrompt = wav;
         note("PLAY page=" + page + " wav=" + wav);
         long stable = now(), last = head;
         boolean moved = false;
@@ -329,6 +352,7 @@ public final class MicCheck extends Instrumentation implements VoiceSessionServi
             if (correctQuestion && correctAnswer && moved && !busy && now() - Math.max(stable, answered) > 700) break;
             SystemClock.sleep(100);
         }
+        playingPrompt = 0;
         note("MATCH page=" + page + " number=" + NUMBERS[page] + " color=1 shape=1 head=1 recorder=1");
     }
     @Override public void onVoiceState(String state, boolean active, boolean muted, boolean paused,
@@ -359,8 +383,11 @@ public final class MicCheck extends Instrumentation implements VoiceSessionServi
     @Override public void onSubtitle(String key, String item, boolean user, boolean complete, String text) {
         if (!complete || closed.get() || !VoiceSessionService.currentTarget().equals(key)) return;
         if (user) {
-            correctQuestion = turn != 0 && question(text);
+            int prompt = playingPrompt;
+            correctQuestion = turn != 0 && prompt != 0 && question(text);
             unexpected |= !correctQuestion;
+            String flags = CardProbe.promptFlags(prompt, text);
+            if (!flags.isEmpty()) note(flags);
             note("QUESTION match=" + (correctQuestion ? 1 : 0));
         } else if (correctQuestion) {
             if (answer(text, page)) { correctAnswer = true; answered = now(); note("ANSWER match=1"); }
@@ -375,10 +402,13 @@ public final class MicCheck extends Instrumentation implements VoiceSessionServi
         boolean success = false;
         try {
             android.content.pm.PackageInfo installed = app.getPackageManager().getPackageInfo(APP, 0);
-            require(APP.equals(app.getPackageName()) && installed.versionCode == 101
-                            && "0.2.294".equals(installed.versionName),
+            require(APP.equals(app.getPackageName()) && installed.versionCode == 102
+                            && "0.2.295".equals(installed.versionName),
                     "WRONG_BUILD");
-            require(page >= 0 && page < 3 && count >= 1 && count <= 2, "BAD_OPTIONS");
+            require(page >= 0 && page < 3 && count >= 1 && count <= CardProbe.MAX_TURNS, "BAD_OPTIONS");
+            cardLabel = String.valueOf(getContext().getApplicationInfo().nonLocalizedLabel);
+            require(CARDS.equals(getContext().getPackageName()) && cardLabel.matches("Baifan Cards 102-[a-f0-9]{8}"),
+                    "BAD_CARD_IDENTITY");
             require(!VoiceSessionService.isRunning() && PhoneScreenService.active() == null, "IN_USE");
             require(app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                     == PackageManager.PERMISSION_GRANTED, "NO_PERMISSION");

@@ -10,24 +10,38 @@ final class VoiceUplink {
     static final int STARTUP_MS = 12000;
     private static final int MAX_FRAMES = STARTUP_MS / 40;
     private final ArrayDeque<byte[]> frames = new ArrayDeque<>();
+    private byte[] boundaryFrame;
+    private Runnable boundaryAction;
     private volatile boolean ready;
     private volatile boolean closed;
 
-    private final boolean reduceIdle;
+    private final boolean personal;
+    private boolean reduceIdle;
     private int quietFrames;
 
     VoiceUplink() { this(false); }
 
-    VoiceUplink(boolean reduceIdle) { this.reduceIdle = reduceIdle; }
+    VoiceUplink(boolean reduceIdle) { this(reduceIdle, false); }
+
+    private VoiceUplink(boolean screen, boolean personal) {
+        this.personal = personal;
+        reduceIdle = screen && !personal;
+    }
+
+    synchronized void setScreenSharing(boolean enabled) {
+        reduceIdle = enabled && !personal;
+        quietFrames = 0;
+    }
 
     // The personal realtime socket uses the PCM sample clock for endpointing.
     // Keep the existing 40 ms startup queue (relay limit 300 frames), then
-    // deliver continuous 20 ms slices, including silence, for screen calls.
+    // deliver continuous 20 ms slices, including silence, to the personal
+    // relay. Attaching or detaching projection must not change its VAD clock.
     static VoiceUplink forCall(boolean screen, boolean personal) {
-        return new VoiceUplink(screen && !personal);
+        return new VoiceUplink(screen, personal);
     }
 
-    int readBytes(boolean personalScreen) { return personalScreen && ready ? 640 : 1280; }
+    int readBytes() { return personal && ready ? 640 : 1280; }
 
     // The voice gateway needs trailing audio for endpointing and regular packets
     // while processing tools. Avoid filling the TCP queue with prolonged silence.
@@ -54,7 +68,9 @@ final class VoiceUplink {
 
     boolean closed() { return closed; }
 
-    synchronized boolean offer(byte[] pcm, int length) {
+    boolean offer(byte[] pcm, int length) { return offer(pcm, length, null); }
+
+    synchronized boolean offer(byte[] pcm, int length, Runnable after) {
         if (closed) return false;
         if (reduceIdle && skipIdle(pcm, length)) return true;
         if (frames.size() >= MAX_FRAMES) {
@@ -62,12 +78,28 @@ final class VoiceUplink {
             return false;
         }
         frames.addLast(Arrays.copyOf(pcm, length));
+        if (after != null) {
+            boundaryFrame = frames.getLast();
+            boundaryAction = after;
+        }
         notifyAll();
         return true;
     }
 
+    // The socket writer invokes the action outside the queue lock. It cannot
+    // overtake the trailing audio, even if the network stalls.
+    synchronized Runnable afterSending(byte[] frame) {
+        if (frame != boundaryFrame) return null;
+        Runnable result = boundaryAction;
+        boundaryFrame = null;
+        boundaryAction = null;
+        return result;
+    }
+
     synchronized void close() {
         closed = true;
+        boundaryFrame = null;
+        boundaryAction = null;
         for (byte[] pcm : frames) Arrays.fill(pcm, (byte) 0);
         frames.clear();
         notifyAll();

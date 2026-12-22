@@ -25,10 +25,18 @@ final class DragonPlaybackTest {
         if (!ok) throw new AssertionError(msg);
     }
 
-    private DragonPlaybackTest(Path root) {
+    private DragonPlaybackTest(Path root) { this(root, MotionPack.DRAGON); }
+
+    private DragonPlaybackTest(Path root, MotionPack pack) {
         AssetManager assets = new AssetManager() {
-            @Override String[] list(String path) { return root.resolve(path).toFile().list(); }
-            @Override InputStream open(String path) throws IOException { return Files.newInputStream(root.resolve(path)); }
+            @Override String[] list(String path) {
+                check(pack.folder.equals(path) || pack.hasSound && path.equals("dragon-sound"), "wrong asset pack " + path);
+                return root.resolve(path).toFile().list();
+            }
+            @Override InputStream open(String path) throws IOException {
+                check(pack.catalog().equals(path), "wrong catalog " + path);
+                return Files.newInputStream(root.resolve(path));
+            }
             @Override AssetFileDescriptor openFd(String path) {
                 check(Files.isRegularFile(root.resolve(path)), "missing " + path);
                 audio = path;
@@ -38,6 +46,7 @@ final class DragonPlaybackTest {
         actor = new PetAnimView(new Activity() {
             @Override AssetManager getAssets() { return assets; }
         });
+        actor.pack = pack;
         playback = new DragonPlayback(actor);
         playback.sync(state);
         frame("click_wave", false);
@@ -163,6 +172,52 @@ final class DragonPlaybackTest {
         System.out.println("PASS live timeline to first frame and matching tracks for 189 actions, refusals, mismatched answers, work, drag, calls and task narration");
     }
 
+    private void fishCases(Path root) throws IOException {
+        V5Placement.level = DragonCuePolicy.OCCASIONAL;
+        for (String row : Files.readAllLines(root.resolve("fish-catalog.tsv"))) {
+            String[] fields = row.split("\t");
+            ask("大肥鱼，请表演一下" + fields[1] + "！", "好呀", true);
+            frame(fields[0], false);
+        }
+        check(seq == 75, "fish catalog size");
+        ask("可以吹泡泡吗", "当然", true);
+        frame("whale_bubbles", false);
+        ask("不要吹泡泡，敲敲玻璃吧", "好", true);
+        frame("tap_glass", false);
+        playback.drag();
+        frame("drag_lift", false);
+        playback.drop(true);
+        frame("whisper_peek", false);
+        state.snapshot = new RelayClient.SessionSnapshot();
+        state.snapshot.pending = Collections.emptyList();
+        state.snapshot.workAction = "coding";
+        playback.sync(state);
+        frame("coding_desk", false);
+        state.snapshot.status = "completed";
+        playback.sync(state);
+        frame("work_done", false);
+        state.calling = true;
+        state.state = "listening";
+        playback.sync(state);
+        frame("listen", false);
+        state.history().put("voice.1", true, "我们吃火锅吧", true);
+        state.state = "speaking";
+        playback.sync(state);
+        frame("talk_small", false);
+        actor.finish.run();
+        Handler.advance(1);
+        frame("eat_hotpot", false);
+        playback.tap();
+        frame("listen", false);
+        Runnable stale = actor.finish;
+        playback.visible(false);
+        actor.pack = MotionPack.DRAGON;
+        stale.run();
+        Handler.advance(1);
+        check(Handler.pending.isEmpty() && MediaPlayer.active == null, "stale fish callback");
+        System.out.println("PASS fish: 75 named reactions, dialogue, drag, task, voice interruption and audio isolation");
+    }
+
     public static void main(String[] args) throws Exception {
         // Only the test JVM's time zone changes.
         Path root = Paths.get(args[0]), pack = Paths.get(args[1]);
@@ -170,6 +225,7 @@ final class DragonPlaybackTest {
         DragonPlaybackTest test = new DragonPlaybackTest(root);
         test.idle(pack, 12);
         test.cases(root);
+        new DragonPlaybackTest(root, MotionPack.FISH).fishCases(root);
     }
 }
 

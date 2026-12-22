@@ -50,6 +50,17 @@ public final class PhoneScreenFramesTest {
         check(frames.complete(frames.begin(at + period), at + period, null));
         check(frames.take(at + period) == null && erased(previous));
 
+        long local = frames.begin(at);
+        check(frames.completeLocal(local, at + ttl - 1) && !frames.capturing());
+        check(!frames.completeLocal(local, at + ttl - 1) && frames.take(at + ttl - 1) == null);
+        check(!frames.completeLocal(frames.begin(at), at + ttl));
+        check(!frames.completeLocal(frames.begin(at), at - 1));
+        long staleLocal = frames.begin(at);
+        frames.clear();
+        long newLocal = frames.begin(at + 50);
+        check(!frames.completeLocal(staleLocal, at + 60) && frames.owns(newLocal));
+        check(frames.completeLocal(newLocal, at + 60));
+
         // Even if the executor is blocked, a revoked/expired task cannot retain or claim a later frame.
         byte[] queued = {2, 7}, over = {3, 9}, newer = {4, 1};
         PhoneScreenFrames.Upload cancelled = new PhoneScreenFrames.Upload(queued, ttl);

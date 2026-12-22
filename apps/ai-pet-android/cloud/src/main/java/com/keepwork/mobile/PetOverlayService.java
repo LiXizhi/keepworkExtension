@@ -311,6 +311,18 @@ public final class PetOverlayService extends Service implements CompanionSession
         if (running && service != null) context.startService(service.overlayCommand(ACTION_EXPAND));
     }
 
+    // Only borrow the existing companion. A late Activity must never start
+    // an overlay, change its session, or restore a replacement service.
+    static Runnable holdScreenPrompt(CompanionSession session) {
+        PetOverlayService svc = activeInstance;
+        if (session == null || svc == null || svc.ending || svc.sessions != session
+                || svc.mode != Mode.COLLAPSED || svc.floating == null || !session.enabled("overlayV2"))
+            return null;
+        svc.removeRoleStrip();
+        svc.removeApprovalPeek();
+        return svc.floating.holdScreenPrompt();
+    }
+
     static void setVoiceSheetOpen(boolean open) {
         PetOverlayService svc = activeInstance;
         if (svc != null) {
@@ -1208,6 +1220,11 @@ public final class PetOverlayService extends Service implements CompanionSession
         if (inlineVoice != null && inlineVoice.isListening()) inlineVoice.stopByUser("已暂停听写");
     }
 
+    @Override public void sharedUserDraft() {
+        if (floating == null || !floating.surface.chat() || inlineVoice != null
+                || mode != Mode.COLLAPSED) changed();
+    }
+
     @Override public void changed() {
         if (ending) return;
         CompanionSession.Target next = sessions.target;
@@ -1495,6 +1512,7 @@ public final class PetOverlayService extends Service implements CompanionSession
     private void safeUpdateLayout(View view, WindowManager.LayoutParams lp) {
         if (windows == null || view == null || lp == null) return;
         try {
+            if (view == petView && floating != null) lp = floating.petLayout();
             windows.updateViewLayout(view, lp);
         } catch (RuntimeException e) {
             Log.w(TAG, "Failed to update overlay window layout", e);

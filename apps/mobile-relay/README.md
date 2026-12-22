@@ -125,6 +125,23 @@ node --test apps/mobile-relay/tests/*.test.cjs
 
 `instructionsSummary` 只包含过滤后的角色设定。手机获得同意后，可在查询中同时附加 `workspaceId`、`sessionId`、`accountId`。中继核对会话后，仅在 `activeHandoffs` 中返回带有这三个相同字段的未完成交接。归属不明的旧交接保留在电脑。语音回执仅存必要摘要，普通聊天默认不写入。
 
+## 手机语音文字归档（Relay 0.3.7）
+
+先在手机上连接要保存记录的电脑。进入「历史记录 → 伙伴 → Mac 归档」，核对电脑名称后点「开启归档」。开启后，手机会向这台电脑发送新定稿的用户和伙伴语音文字。录音、屏幕图像、临时转写和电脑任务不会写入此归档。中继不需要启动 Codex 或连接 MCP 才能保存文字。
+
+在 Mac 的 Finder 按 ⇧⌘G 并输入 `~/.keepwork-mcp/voice-archive/`。如果中继使用自定义配置，打开 `mobile-relay.json` 所在目录下的 `voice-archive`。首次收到内容后才会创建目录。
+
+- 会话和通话分别用一层目录，每层用对应的哈希标识命名。按文件名升序查看同一通话的各段。每个文件覆盖 32 个序号，其他会话占用的序号会产生间隔。用文本编辑器即可查看 `timeMs`（Unix 毫秒）、`role`（伙伴）、`speaker`（`user` 或 `assistant`）和 `text`。
+- Mac 文件为 **UTF-8 明文**。中继以当前用户权限保存，目录模式为 `0700`，文件模式为 `0600`。请勿将目录加入公共仓库或共享文件夹。手机关闭归档或清除历史不会删除已写入电脑的文件。需要删除时，先在手机关闭归档，再在 Mac 删除相关通话目录。
+
+### 客户端协议
+
+两个请求均要求有效配对凭据。握手能力为 `capabilities.voiceArchive`。上传前在同一路由调用 `GET /v1/voice-archive`，核对返回的 `deviceId` 和 `voiceArchive: true`。这个入口只报告设备身份和支持状态，不能读取归档内容。
+
+`POST /v1/voice-archive` 接收 `{deviceId, messages}`，每批 1–32 条、最多 512 KiB。每条提供 `conversationId`、`callId`、`seq`、`timeMs`、`role`、`speaker`、`text` 和 `id`。前两个字段为 64 位小写十六进制哈希。序号和时间为正安全整数。`id` 是 UTF-8 字符串 `conversationId + ":" + callId + ":" + seq` 的 SHA-256 小写十六进制摘要。
+
+成功回执为 `{deviceId, accepted}`，其中 `accepted` 按请求顺序返回消息 ID。回执丢失时用原序号、原时间和原文重试。重复消息只保留一份。同一 ID 对应不同内容或电脑身份不符时返回 409。无法安全写入时返回 503，客户端保留尚未确认的内容。
+
 ## Mac 截图权限与撤销
 
 配套使用中继 0.3.6 和 Rust MCP 0.2.293。可在 Mac 的「帮助 → 打开本地 MCP 面板 → 概览 → Mac 截图权限」中明确授权或关闭。开启后，获准接入的客户端可持续获取整个主显示器画面，直到撤销。macOS 系统屏幕录制授权和键鼠控制各自独立。

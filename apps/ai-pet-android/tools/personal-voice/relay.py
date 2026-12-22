@@ -1,23 +1,26 @@
-"""One personal voice, two pinned TLS endpoints, no Keepwork tickets or app credentials."""
+"""Paired personal voices, pinned TLS endpoints, no Keepwork tickets or app credentials."""
 import argparse
 import asyncio
 from collections import deque
-from contextlib import nullcontext, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 import ipaddress
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import ssl
 import tempfile
 import time
 from aiohttp import web
 
+import recovery
 from access import Access, PORT, STATE, app_speaker, check_path, config_key
-from streams import BadFrame, Doubao, race, relay_rt, relay_tts, upstream_session
+from streams import BadFrame, Doubao, ProviderFailure, race, relay_rt, relay_tts, upstream_session
 
 SESSION_SECONDS = 3600
 MAX_CONNECTIONS = 2
+FISH_HEADER = "X-Baifan-Fish-Voice"
 
 
 def tls_context(root=STATE):
@@ -68,10 +71,11 @@ class VoiceRelay:
         app.router.add_post("/pair", self.pair)
         for path in self.starts:
             app.router.add_get(path, self.voice, allow_head=False)
+            app.router.add_get("/fish" + path, self.voice, allow_head=False)
         return app
 
     async def pair(self, req):
-        if not safe_origin(req) or "Authorization" in req.headers:
+        if not safe_origin(req) or "Authorization" in req.headers or FISH_HEADER in req.headers:
             raise web.HTTPForbidden()
         if not self.pair_attempts.accept():
             raise web.HTTPTooManyRequests()
@@ -89,6 +93,21 @@ class VoiceRelay:
             raise web.HTTPUnauthorized()
         return web.json_response({"token": token}, headers={"Cache-Control": "no-store"})
 
+    @asynccontextmanager
+    async def provider_for(self, speaker):
+        if speaker is None:
+            yield self.provider
+        elif isinstance(self.provider, Doubao):
+            # no_replay pins the TTS URL to one speaker for this socket's lifetime.
+            # Never retarget the dragon's session or keep a cache of client IDs.
+            async with upstream_session(speaker) as session:
+                yield Doubao(session, self.provider.key, speaker)
+        else:
+            from simulated import Offline
+            if not isinstance(self.provider, Offline):
+                raise BadFrame()
+            yield Offline(speaker)
+
     async def voice(self, req):
         if not safe_origin(req):
             raise web.HTTPForbidden()
@@ -98,10 +117,21 @@ class VoiceRelay:
         fingerprint = self.db.authorize(headers[0]) if len(headers) == 1 else None
         if fingerprint is None:
             raise web.HTTPUnauthorized()
+        # Parse only after authentication. The header never reaches either upstream.
+        route = req.path.removeprefix("/fish")
+        voices = req.headers.getall(FISH_HEADER, [])
+        speaker = None
+        if route != req.path:
+            if (len(voices) != 1 or not re.fullmatch(r"S_[A-Za-z0-9_-]{4,254}", voices[0])
+                    or voices[0] == self.provider.speaker):
+                raise web.HTTPBadRequest()
+            speaker = voices[0]
+        elif voices:
+            raise web.HTTPForbidden()
         ws = web.WebSocketResponse(timeout=1, heartbeat=15, compress=False, max_msg_size=256 * 1024)
         if not ws.can_prepare(req).ok:
             raise web.HTTPBadRequest()
-        if len(self.connections) >= MAX_CONNECTIONS or not self.starts[req.path].accept():
+        if len(self.connections) >= MAX_CONNECTIONS or not self.starts[route].accept():
             raise web.HTTPTooManyRequests()
 
         async def monitor():
@@ -111,10 +141,11 @@ class VoiceRelay:
         self.connections.add(ws)
         try:
             await ws.prepare(req)
-            stream = relay_rt if req.path == "/rt" else relay_tts
+            stream = relay_rt if route == "/rt" else relay_tts
             try:
                 async with asyncio.timeout(SESSION_SECONDS if stream is relay_rt else 90):
-                    await race(stream(ws, self.provider), monitor())
+                    async with self.provider_for(speaker) as provider:
+                        await race(stream(ws, provider), monitor())
             except Exception as error:
                 if isinstance(error, (BadFrame, KeyError, ValueError, TypeError)):
                     reason = "请检查音色、模型和语音消息格式"
@@ -122,8 +153,18 @@ class VoiceRelay:
                     reason = "个人语音会话已超时"
                 else:
                     reason = "个人豆包语音不可用，请检查网络、服务开通和额度"
+                # Only this documented end of an idle realtime segment can be
+                # renewed. Never forward raw provider details, IDs or messages.
+                event = {"type": "error", "message": reason}
+                if (stream is relay_rt and isinstance(error, ProviderFailure)
+                        and error.code in (45000003, "45000003")):
+                    # Revocation can precede the monitor's next poll. Close
+                    # without inviting a retired client to restart capture.
+                    if not self.db.paired(fingerprint):
+                        return ws
+                    event = {"type": "error", "code": 45000003, "message": "语音服务因长时间无对话结束了连接"}
                 with suppress(Exception):
-                    await ws.send_json({"type": "error", "message": reason})
+                    await ws.send_json(event)
         finally:
             self.connections.discard(ws)
             with suppress(Exception):
@@ -154,6 +195,9 @@ async def serve(db, options):
         runner = web.AppRunner(relay.application(), access_log=None, shutdown_timeout=1,
                                handler_cancellation=True, auto_decompress=False)
         await runner.setup()
+        # Optional and strictly local. A cold model must never delay the call.
+        model = None if simulate else recovery.engine()
+        warm = asyncio.create_task(model.warmup()) if model else None
         try:
             await web.TCPSite(runner, host, port, ssl_context=context, backlog=16).start()
             print(f"个人语音中继已启动 {host}:{port}", flush=True)
@@ -164,6 +208,11 @@ async def serve(db, options):
                     await asyncio.wait_for(done.wait(), 0.75)
         finally:
             await runner.cleanup()
+            if warm is not None:
+                warm.cancel()
+                await asyncio.gather(warm, return_exceptions=True)
+                with suppress(Exception):
+                    await model.shutdown()
 
 
 def main():

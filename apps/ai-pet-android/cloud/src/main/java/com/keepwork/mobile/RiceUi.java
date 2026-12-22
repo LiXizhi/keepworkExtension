@@ -92,6 +92,15 @@ final class RiceUi {
             c.translate(b.left, b.top);
             c.scale(b.width()/24f, b.height()/24f);
             switch(name) {
+                case "home":
+                    stroke(c,2,11,12,2.5f,22,11); stroke(c,4.5f,9,4.5f,21,9.5f,21,9.5f,14,14.5f,14,14.5f,21,19.5f,21,19.5f,9); break;
+                case "base":
+                    stroke(c,12,8,12,2,18,4.5f,12,6);
+                    stroke(c,2,20.5f,12,8,22,20.5f,2,20.5f); stroke(c,8,20,12,14,16,20); break;
+                case "city":
+                    c.drawCircle(17,5,2.3f,pen);
+                    stroke(c,1.5f,20,9.5f,6,17.5f,20,1.5f,20);
+                    stroke(c,14,14,17,10,22.5f,20,17.5f,20); stroke(c,7,11,9,12,11,10.5f); break;
                 case "account":
                     path.rewind();
                     path.addCircle(12,12,12,Path.Direction.CW);

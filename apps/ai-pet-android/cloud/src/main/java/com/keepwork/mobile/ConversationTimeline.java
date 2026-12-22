@@ -35,6 +35,9 @@ final class ConversationTimeline {
             "|(?<![a-zA-Z0-9_])(?:sk|pk|kwcrm|bf|ghp|gho|xoxb|xoxp)[-_][a-z0-9_-]{12,}|gcm1:|dpapi1:|\\[REDACTED\\]" +
             "|-----BEGIN |data:.*base64|(?:^|\\s)[a-z]:[\\\\/]|/(?:Users|home|private|var|etc|storage|tmp|root)/" +
             "|(?:https?://\\S+\\?\\S+)|(?:^|\\n)\\s*(?:system|developer|tool)\\s*:|\\beyJ[\\w-]+\\.eyJ)");
+    // Keep only the live context and startup preview in memory. HistoryArchive
+    // stores every finalized message independently of this working set.
+    private static final int PREVIEW_LINES = 100;
     private final Map<String, Line> messages = new LinkedHashMap<>();
     private String lastKey;
 
@@ -89,7 +92,7 @@ final class ConversationTimeline {
         if (old != null && (old.complete || (!complete && old.text.equals(text)))) return false;
         messages.put(key, new Line(key, user, text, complete, old == null ? lastKey : old.previousKey));
         if (old == null) lastKey = key;
-        while (messages.size() > 100) messages.remove(messages.keySet().iterator().next());
+        while (messages.size() > PREVIEW_LINES) messages.remove(messages.keySet().iterator().next());
         return true;
     }
 

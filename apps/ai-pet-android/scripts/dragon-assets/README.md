@@ -1,4 +1,6 @@
-# 小龙女离线动作包
+# Android 离线动作包
+
+## 小龙女
 
 动作画面来自已有的 Feiyu 视频，对应角色 `gpt`。`build.py` 只读本地已完成的 WebM 和动作目录，无网络请求，不生成新人物、不取用参考立绘。应用随包提供 [189 个 WebP](../../cloud/src/main/assets/dragon/)、[189 条同名 MP3](../../cloud/src/main/assets/dragon-sound/) 和 [Android 展示目录](../../cloud/src/main/assets/dragon-catalog.tsv)。[转换清单](pack.tsv) 记录源 ID、原中文名、源分组、裁切框（左、上、边长，原画布像素）、输出边长、帧数、时长、体积和输出及输入文件的 SHA-256，供开发复核。手机上的展示名和排序由展示目录单独控制。
 
@@ -73,3 +75,20 @@ sh scripts/check-v5-overlay.sh
 动作测试按主题、状态、任务结果和手势核对 189 个动作的覆盖，另外检查时段、重复和静止效果。声音测试使用实际的 `DragonSound`、`DragonLive`、`DragonCuePolicy`、`VoiceArbiter` 和模拟的 Android 服务，核对 24 小时的发声规则、跨界面间隔、外部音乐与中途取消。[DragonPlaybackTest](DragonPlaybackTest.java) 在实际会话时间线中逐一提交 189 个名称，验证首帧关联的音轨路径，并按素材时长分别模拟白天和夜间的半小时待机。语音测试检查捕获和播报优先级，布局测试检查尺寸与屏幕适配。
 
 **快速切换试听**　在体验页开启「音效」，快速交替点「讲解」「打断」「思考」「看屏幕」，停止操作后只应听到最后一次选择的声音。接着打开「全部 189」，分别选「待机呼吸」「犯困」「睡着」，确认人声随动作起播，关闭音效后没有延迟响起的声音。
+
+
+## 大肥鱼
+
+Android 的 `deepseek` 角色使用本机 Feiyu 项目的 `dafeiyu` 新版原始视频。使用 `runs/dafeiyu/prompts-extra.json`、`state.json`、`qc/` 和 `webm/`，与同项目旧版 `feiyu` 分开。源文件无音轨。播放器按角色选择动作包，只有小龙女播放 dragon-sound。
+
+[手机目录](../../cloud/src/main/assets/fish-catalog.tsv) 固定纳入的动作 ID 和分组，[转换清单](fish-pack.tsv) 保存各段来源和输出摘要。常用动作 224 × 224，其余 192 × 192，均为 12 fps。转换时对 7 段有残余绿幕的素材校正透明边缘，并去掉元宵提灯后方残留的暗底。原始视频保留不变。
+
+从本目录执行以下命令。第一条检查已打包的动作，第二条在有本地源时重建到新临时目录。
+
+```sh
+python3 build.py --fish --verify
+out=$(mktemp -d)
+python3 build.py --fish --source "$FEIYU_ROOT/productions/ai-pets-200" \
+    --libwebp "$(brew --prefix webp)" --out "$out/fish" --manifest "$out/fish-pack.tsv"
+cmp fish-pack.tsv "$out/fish-pack.tsv"
+```

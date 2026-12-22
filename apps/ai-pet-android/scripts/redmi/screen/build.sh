@@ -16,14 +16,22 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 if [[ "$target" != "--compile-only" ]]; then
     test -r "$target" || { echo "Missing final test APK" >&2; exit 1; }
-    aapt2 dump badging "$target" | sed -n '1p' | grep -E "name='com[.]baifan[.]mobile[.]v5qa' versionCode='101' versionName='0[.]2[.]294'"
+    aapt2 dump badging "$target" | sed -n '1p' | grep -E "name='com[.]baifan[.]mobile[.]v5qa' versionCode='102' versionName='0[.]2[.]295'"
 fi
 tmp=$(mktemp -d "$out/build.XXXXXX")
 export HOME="$tmp" TMPDIR="$tmp" JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=$tmp -Duser.home=$tmp -XX:-UsePerfData"
 mkdir "$tmp/classes"
-javac -encoding UTF-8 -proc:none -source 8 -target 8 -classpath "$platform:$classes" -d "$tmp/classes" "$here/Cards.java" "$here/MicCheck.java"
+javac -encoding UTF-8 -proc:none -source 8 -target 8 -classpath "$platform:$classes" -d "$tmp/classes" "$here/Cards.java" "$here/MicCheck.java" "$here/CardProbe.java"
 d8 --min-api 26 --lib "$platform" --classpath "$classes" --output "$tmp" "$tmp"/classes/com/*/*/*.class
-aapt2 link -I "$platform" --manifest "$here/AndroidManifest.xml" -o "$tmp/raw.apk"
+# The system picker reports only the SystemUI package. Give this signed build
+# a unique public label; the driver reads it from its own instrumentation APK.
+label="Baifan Cards 102-$(python3 -B -c 'import secrets; print(secrets.token_hex(4))')"
+sed "s/Baifan Cards 102/$label/g" "$here/AndroidManifest.xml" > "$tmp/AndroidManifest.xml"
+aapt2 link -I "$platform" --manifest "$tmp/AndroidManifest.xml" -o "$tmp/raw.apk"
+aapt2 dump badging "$tmp/raw.apk" > "$tmp/badging"
+grep -qF "name='com.baifan.cardcheck102' versionCode='102' versionName='0.2.295'" "$tmp/badging"
+grep -qF "application: label='$label'" "$tmp/badging"
+grep -qF "launchable-activity: name='com.baifan.cardcheck102.Cards'" "$tmp/badging"
 (cd "$tmp" && zip -q raw.apk classes.dex && zipalign -f 4 raw.apk aligned.apk)
 if [[ "$target" == "--compile-only" ]]; then
     echo "Compiled and aligned only. Rebuild after the signed target APK is available."
@@ -37,4 +45,6 @@ target_cert=$(digest "$target")
 cp "$tmp/cards.apk" "$out/cards.apk"
 (cd "$out" && shasum -a 256 cards.apk > cards.sha256)
 shasum -a 256 "$target" | cut -d' ' -f1 > "$out/target.sha256"
+printf '%s\n' "$label" > "$out/cards.label"
+cat "$out/cards.label"
 cat "$out/cards.sha256"

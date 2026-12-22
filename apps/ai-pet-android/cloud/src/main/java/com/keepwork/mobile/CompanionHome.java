@@ -14,6 +14,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.*;
+import java.util.ArrayDeque;
 import java.util.Locale;
 import static com.keepwork.mobile.PhoneUi.dp;
 import static com.keepwork.mobile.PhoneUi.pad;
@@ -30,9 +31,14 @@ final class CompanionHome implements CompanionSession.Observer {
     final SharedPreferences prefs;
     final LinearLayout home, returnBar;
     final LinearLayout historyPage, profilePage;
+    final View basePage, cityPage;
+    final CompanionTabs tabs;
+    private boolean keyboard;
     private final ScrollView messageScroll;
     final V5Stage stage;
     private final LinearLayout messages;
+    private final LinearLayout historyTools;
+    private final TextView archive, older, newer;
     private final TextView role, focus, account, callState, partner, computer;
     private final EditText search;
     private final Runnable tick = this::refreshClock;
@@ -40,6 +46,9 @@ final class CompanionHome implements CompanionSession.Observer {
     private boolean visible, attached, desktop;
     private int route = -1;
     private String historyKey = "";
+    private final ArrayDeque<Long> newerPages = new ArrayDeque<>();
+    private final Runnable searchRequest = this::loadHistory;
+    private long historyEpoch, historyRequest, before, nextOlder;
     private Object lastSnapshot;
     private ConversationTimeline.Line lastLine;
     private Dialog sheet;
@@ -49,6 +58,9 @@ final class CompanionHome implements CompanionSession.Observer {
         this.standby = standby;
         session = CompanionSession.get(owner);
         prefs = owner.getSharedPreferences("working-pet", 0);
+        tabs = new CompanionTabs(owner);
+        basePage = tabs.destination(BASE);
+        cityPage = tabs.destination(CITY);
         home = column();
         home.setBackground(sky());
         LinearLayout heading = bar(owner);
@@ -75,6 +87,7 @@ final class CompanionHome implements CompanionSession.Observer {
         stage.preview = this::floatStage;
         stage.more = () -> showMenu(false);
         stage.sheetVisibility = expanded -> {
+            updateTabs();
             heading.setVisibility(expanded ? View.GONE : View.VISIBLE);
             focus.setVisibility(!expanded && clockActive() ? View.VISIBLE : View.GONE);
         };
@@ -121,8 +134,41 @@ final class CompanionHome implements CompanionSession.Observer {
         partner = segment(filter, "伙伴", false);
         computer = segment(filter, "电脑", true);
         historyPage.addView(filter, centered(Math.max(160, Math.min(260, owner.getResources().getConfiguration().screenWidthDp-56)), -2, 4));
+        historyTools = new LinearLayout(owner);
+        historyTools.setGravity(Gravity.CENTER_VERTICAL);
+        archive = historyButton("Mac 归档", this::archiveDialog);
+        archive.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        archive.setCompoundDrawablesRelative(icon(owner,"monitor",18,PURPLE),null,null,null);
+        archive.setCompoundDrawablePadding(px(6));
+        archive.setSingleLine();
+        archive.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        historyTools.addView(archive, new LinearLayout.LayoutParams(0,-2,1));
+        older = historyButton("更早", () -> {
+            if (nextOlder == 0) return;
+            newerPages.push(before);
+            before = nextOlder;
+            renderHistory(false);
+        });
+        newer = historyButton("较新", () -> {
+            if (newerPages.isEmpty()) return;
+            before = newerPages.pop();
+            renderHistory(false);
+        });
+        historyTools.addView(older);
+        historyTools.addView(newer);
+        historyPage.addView(historyTools, margins(12,4));
         search = new EditText(owner);
         search.setSingleLine();
+        search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        search.setOnEditorActionListener((v, action, event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) return false;
+            search.clearFocus();
+            android.view.inputmethod.InputMethodManager ime =
+                    owner.getSystemService(android.view.inputmethod.InputMethodManager.class);
+            if (ime != null) ime.hideSoftInputFromWindow(search.getWindowToken(), 0);
+            return true;
+        });
         search.setHint("搜索本次会话");
         search.setTextColor(INK);
         search.setHintTextColor(GRAY);
@@ -141,7 +187,9 @@ final class CompanionHome implements CompanionSession.Observer {
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
             public void onTextChanged(CharSequence s,int start,int before,int count) {}
-            public void afterTextChanged(Editable s) { if (route == HISTORY) renderHistory(); }
+            public void afterTextChanged(Editable s) {
+                if (!historyKey.isEmpty()) firstPage(!desktop && s.length() > 0);
+            }
         });
         returnBar = bar(owner);
         returnBar.setBackgroundColor(PAPER);
@@ -180,24 +228,28 @@ final class CompanionHome implements CompanionSession.Observer {
     private void openPreference(CompanionSurface.Page page) {
         open(() -> stage.surface.showFromProfile(page, () -> owner.selectPage(PROFILE)));
     }
+    void keyboardVisible(boolean visible) {
+        keyboard = visible;
+        updateTabs();
+    }
+    private void updateTabs() {
+        tabs.setVisibility(showTabs(route, stage.surface.chat(), keyboard) ? View.VISIBLE : View.GONE);
+    }
     void route(int next) {
         if (route != next) dismissMenu();
         if (route != next && next != HOME && session.calling() && !session.paused) session.browse();
         route = next;
+        tabs.select(next);
         syncStage();
-        if (next == HISTORY) renderHistory();
-        else {
-            messages.removeAllViews();
-            lastSnapshot = lastLine = null;
-            if (search.getVisibility() == View.VISIBLE) toggleSearch();
-        }
+        updateTabs();
+        if (next != HISTORY && !historyKey.isEmpty()) resetHistoryView();
         changed();
     }
     void visible(boolean next) {
         if (visible == next) return;
         visible = next;
         if (next) session.observe(this);
-        else { dismissMenu(); session.detach(this); }
+        else { resetHistoryView(); session.detach(this); }
         syncStage();
     }
     private void syncStage() {
@@ -226,8 +278,27 @@ final class CompanionHome implements CompanionSession.Observer {
         boolean showCall = route != HOME && session.calling();
         returnBar.setVisibility(showCall ? View.VISIBLE : View.GONE);
         if (showCall) callState.setText(session.paused ? "语音已暂停" : session.muted ? "已静音" : "通话中");
-        if (route == HISTORY && (!historyKey.equals(session.target.key) || !session.sameIdentity()
-                || lastSnapshot != session.snapshot || lastLine != latest())) renderHistory();
+        if (visible && route == HISTORY) {
+            if (!session.currentSelection(session.selectionEpoch(), session.target.key)) {
+                resetHistoryView();
+                return;
+            }
+            if (!historyKey.equals(session.target.key) || historyEpoch != session.selectionEpoch()) {
+                resetHistoryView();
+                historyKey = session.target.key;
+                historyEpoch = session.selectionEpoch();
+                firstPage(false);
+            } else if (desktop) {
+                if (lastSnapshot != session.snapshot) renderHistory(false);
+            } else {
+                updateArchiveLabel();
+                ConversationTimeline.Line line = latest();
+                if (lastLine == line) return;
+                lastLine = line;
+                if (line == null) firstPage(false);
+                else if (before == 0) renderHistory(false);
+            }
+        }
     }
     void destroy() {
         dismissMenu();
@@ -267,7 +338,7 @@ final class CompanionHome implements CompanionSession.Observer {
         panel.addView(items);
         if (tools) {
             menu(items, "history", clockActive() ? focus.getText().toString() : "专注", this::focusDialog);
-            menu(items, "photo", "动作体验", owner::previewDragon);
+            menu(items, "photo", "动作体验", owner::previewMotion);
             menu(items, "tools", "夜间待命", standby::night);
             menu(items, "settings", "伙伴快捷操作", () -> stage.surface.show(CompanionSurface.Page.MORE));
         } else {
@@ -284,10 +355,12 @@ final class CompanionHome implements CompanionSession.Observer {
             if (floating) menu(items,"close","关闭悬浮",() -> {
                 if (PetOverlayService.isRunning()) standby.toggleOverlay();
             });
-            if (!session.calling() && sharing == null && CompanionTextClient.supported()) {
+            if (sharing == null && CompanionTextClient.supported()) {
                 long epoch = session.selectionEpoch();
-                menu(items,"user","看手机屏幕",() -> {
-                    if (epoch == session.selectionEpoch() && PhoneScreenService.active() == null)
+                String call = session.voiceKey;
+                menu(items,"monitor","看手机屏幕",() -> {
+                    if (epoch == session.selectionEpoch() && call.equals(session.voiceKey)
+                            && PhoneScreenService.active() == null)
                         stage.surface.requestScreen();
                 });
             }
@@ -325,13 +398,56 @@ final class CompanionHome implements CompanionSession.Observer {
             if (ime != null) search.post(() -> ime.showSoftInput(search, 0));
         }
     }
+    private TextView historyButton(String label, Runnable click) {
+        TextView action = text(owner,label,14,PURPLE,true);
+        action.setMinWidth(px(54));
+        action.setMinHeight(px(44));
+        action.setGravity(Gravity.CENTER);
+        action.setBackground(ripple(owner,Color.TRANSPARENT,18));
+        pad(action,6,2);
+        action.setOnClickListener(v -> click.run());
+        return action;
+    }
+    private void updateArchiveLabel() {
+        HistoryArchive.Setting setting = session.archiveSetting();
+        String label = "Mac 归档 · " + setting.status;
+        if (!label.contentEquals(archive.getText())) archive.setText(label);
+    }
+    private void archiveDialog() {
+        if (!currentHistory() || desktop || owner.isFinishing() || owner.isDestroyed()) return;
+        HistoryArchive.Setting setting = session.archiveSetting();
+        AlertDialog.Builder dialog = new AlertDialog.Builder(owner)
+                .setTitle("语音文字归档到 Mac")
+                .setNegativeButton("取消",null);
+        if (setting.key.isEmpty()) {
+            dialog.setMessage(setting.status + "\n请先登录，在「小家 → 更多 → 工作」连接电脑。");
+        } else {
+            String details = setting.enabled
+                    ? "关闭后不再上传，尚未上传的记录也会取消发送。再次开启只保存之后的新记录。"
+                    : "开启后，当前账号下与此电脑关联的伙伴会话会自动保存今后定稿的语音文字。离线时先保存在手机，重连后自动补传。";
+            dialog.setMessage(setting.label + "\n" + setting.status + "\n\n" + details
+                    + "\n\n不含录音和截图。Mac 本地文件为明文。关闭归档或清除手机历史都不会删除已存的 Mac 文件。");
+            dialog.setPositiveButton(setting.enabled ? "关闭归档" : "开启归档", (d,w) -> {
+                if (currentHistory() && !session.setArchiveEnabled(setting.key, !setting.enabled))
+                    Toast.makeText(owner, "未更改归档设置，请重新核对电脑", Toast.LENGTH_SHORT).show();
+            });
+            if (setting.enabled) dialog.setNeutralButton("重试上传", (d,w) -> {
+                if (currentHistory() && setting.key.equals(session.archiveSetting().key)) session.retryArchive();
+            });
+        }
+        AlertDialog prompt = dialog.create();
+        prompt.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        prompt.setOnDismissListener(d -> { if (sheet == prompt) sheet = null; });
+        sheet = prompt;
+        prompt.show();
+    }
     private TextView segment(LinearLayout filter,String label,boolean pc) {
         TextView t = text(owner,label,16,INK,true);
         t.setGravity(Gravity.CENTER);
         t.setMinHeight(px(44));
         t.setOnClickListener(v -> {
             desktop = pc;
-            renderHistory();
+            firstPage(false);
             messageScroll.scrollTo(0,0);
         });
         filter.addView(t,new LinearLayout.LayoutParams(0,-2,1));
@@ -344,25 +460,81 @@ final class CompanionHome implements CompanionSession.Observer {
     }
     private ConversationTimeline.Line latest() {
         java.util.List<ConversationTimeline.Line> lines = session.history().lines();
-        return lines.isEmpty() ? null : lines.get(lines.size()-1);
+        for (int i = lines.size() - 1; i >= 0; i--)
+            if (lines.get(i).complete) return lines.get(i);
+        return null;
     }
-    private void renderHistory() {
+    private boolean currentHistory() {
+        return visible && route == HISTORY && !historyKey.isEmpty() && session.currentSelection(historyEpoch,historyKey);
+    }
+    private void resetHistoryView() {
+        historyKey = "";
+        session.cancelHistorySearch();
+        historyRequest++;
+        session.main.removeCallbacks(searchRequest);
+        dismissMenu();
         messages.removeAllViews();
-        historyKey = session.target.key;
+        historyTools.setVisibility(View.GONE);
+        archive.setText("");
+        lastSnapshot = lastLine = null;
+        if (search.getVisibility() == View.VISIBLE) toggleSearch();
+    }
+    private void firstPage(boolean debounce) {
+        newerPages.clear();
+        before = 0;
+        if (!desktop && currentHistory()) updateArchiveLabel();
+        renderHistory(debounce);
+    }
+    private void navigation(long olderCursor, boolean canReturn) {
+        nextOlder = olderCursor;
+        older.setEnabled(olderCursor != 0);
+        newer.setEnabled(canReturn);
+        older.setAlpha(older.isEnabled() ? 1f : .4f);
+        newer.setAlpha(newer.isEnabled() ? 1f : .4f);
+    }
+    private void renderHistory(boolean debounce) {
+        historyRequest++;
+        session.cancelHistorySearch();
+        session.main.removeCallbacks(searchRequest);
+        messages.removeAllViews();
+        if (!currentHistory()) return;
         lastSnapshot = session.snapshot;
-        lastLine = latest();
+        lastLine = desktop ? null : latest();
         selectSegment(partner, !desktop);
         selectSegment(computer, desktop);
-        if (!session.sameIdentity()) return;
+        historyTools.setVisibility(desktop ? View.GONE : View.VISIBLE);
+        navigation(0,false);
+        if (debounce) session.main.postDelayed(searchRequest,250);
+        else loadHistory();
+    }
+    private void loadHistory() {
+        if (!currentHistory()) return;
+        long request = historyRequest;
+        String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+        if (desktop) {
+            showHistory(request,query,null);
+            return;
+        }
+        TextView loading = text(owner,query.isEmpty() ? "正在读取记录…" : "正在搜索…",14,GRAY,false);
+        loading.setGravity(Gravity.CENTER);
+        messages.addView(loading);
+        session.historyPage(query,before,page -> {
+            if (request != historyRequest || !currentHistory()) return;
+            messages.removeAllViews();
+            navigation(page.older,!newerPages.isEmpty());
+            if (page.failed) {
+                messages.addView(historyButton("读取记录失败，点此重试", () -> renderHistory(false)));
+                return;
+            }
+            showHistory(request,query,page);
+        });
+    }
+    private void showHistory(long request,String query,HistoryArchive.Page page) {
         TextView source = text(owner, desktop ? session.target.title : roleName(), 14, GRAY, false);
         source.setGravity(Gravity.CENTER);
         messages.addView(source);
-        String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
         if (!desktop) {
-            for (ConversationTimeline.Line line : session.history().lines()) {
-                if (line.complete && line.text.toLowerCase(Locale.ROOT).contains(query))
-                    entry(line.user, line.text);
-            }
+            for (ConversationTimeline.Line line : page.lines) entry(line.user, line.text);
         } else if (session.snapshot != null && session.target.matches(session.snapshot)) {
             for (RelayClient.ChatMessage m : session.snapshot.messages) {
                 if (!m.text.isEmpty() && ("assistant".equals(m.role) || "user".equals(m.role))
@@ -377,15 +549,18 @@ final class CompanionHome implements CompanionSession.Observer {
             pad(empty,0,44);
             empty.setGravity(Gravity.CENTER);
             messages.addView(empty);
-        } else if (query.isEmpty()) {
-            messageScroll.post(() -> {
-                if (route == HISTORY && search.length() == 0)
-                    messageScroll.scrollTo(0, messages.getHeight());
+        } else if (query.isEmpty() && before == 0) {
+            // Async results replace a short loading message. Wait for the actual page height.
+            messages.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override public void onLayoutChange(View v,int l,int t,int r,int b,int ol,int ot,int or,int ob) {
+                    v.removeOnLayoutChangeListener(this);
+                    if (request == historyRequest && currentHistory()) messageScroll.scrollTo(0,b-t);
+                }
             });
         } else messageScroll.scrollTo(0,0);
         if (desktop || session.target.host != null) {
             LinearLayout actions = group(messages);
-            if (!desktop && !session.memoryExcerpt().isEmpty())
+            if (!desktop && before == 0 && query.isEmpty() && !session.memoryExcerpt().isEmpty())
                 link(actions,"tools","保存到角色记忆",() -> open(stage::showMemory));
             if (session.target.host != null)
                 link(actions,"chat","派发任务",() -> open(stage::showTaskInput));

@@ -13,7 +13,7 @@ for name in DragonLive DragonSound DragonPlayback; do
 done
 "$jdk/bin/javac" --release 8 -encoding UTF-8 -Xlint:all,-auxiliaryclass -Werror -d "$out" \
     "$out/DragonSound.java" "$out/DragonLive.java" "$src/VoiceArbiter.java" "$src/DragonCuePolicy.java" \
-    "$src/PetState.java" "$src/DragonMotion.java" "$src/ConversationTimeline.java" "$out/DragonPlayback.java" \
+    "$src/PetState.java" "$src/MotionPack.java" "$src/DragonMotion.java" "$src/ConversationTimeline.java" "$out/DragonPlayback.java" \
     "$test/DragonSoundTest.java" "$test/DragonLiveTest.java" "$test/DragonPlaybackTest.java"
 "$jdk/bin/java" -cp "$out" com.keepwork.mobile.DragonSoundTest
 "$jdk/bin/java" -cp "$out" com.keepwork.mobile.DragonLiveTest "$root/cloud/src/main/assets/dragon-catalog.tsv"

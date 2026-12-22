@@ -27,6 +27,12 @@ final class PhoneScreenFrames {
     boolean capturing() { return capturing; }
     long expiresAt() { return capturedAt + LIFETIME_MS; }
 
+    // A local result consumes the same single-use capture as an upload.
+    // No placeholder JPEG or later frame can authorize that result.
+    boolean completeLocal(long id, long now) {
+        return complete(id, now, null) && fresh(now);
+    }
+
     /** Takes ownership even when the encoder finished after expiry or revocation. */
     boolean complete(long id, long now, byte[] jpeg) {
         if (!owns(id)) {

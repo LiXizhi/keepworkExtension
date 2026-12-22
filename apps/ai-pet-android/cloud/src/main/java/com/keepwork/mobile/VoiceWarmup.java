@@ -69,8 +69,10 @@ final class VoiceWarmup {
         scheduler.execute(() -> {
             try {
                 CompanionSession session = CompanionSession.current();
-                if (session != null && session.target != null && "gpt".equals(session.target.role)
-                        && PersonalVoice.isPersonal(DragonVoice.forRole(app, "gpt").voice)) return;
+                if (session != null && session.target != null) {
+                    DragonVoice.Profile profile = DragonVoice.forRole(app, session.target.role);
+                    if (profile != null && profile.personal()) return;
+                }
                 if (app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
                         || !new RelayStore(app).hasSavedLogin() || VoiceSessionService.isRunning()) return;
                 Network network = eligibleNetwork(app);
