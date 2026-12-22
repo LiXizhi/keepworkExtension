@@ -8,6 +8,7 @@ mod body;
 mod claude;
 mod claude_profiles;
 mod codex_accounts;
+pub(crate) mod codex_proxy;
 pub mod context;
 pub mod discovery;
 mod events;
@@ -777,6 +778,19 @@ impl AgentManager {
             format!("{backend}\0{}", cwd.display())
         };
         let mut harnesses = self.harnesses.lock().await;
+        let codex_proxy = (backend == "codex")
+            .then(|| codex_proxy::read(&self.codex_proxy_file()))
+            .transpose()?;
+        let key = if let Some(proxy) = &codex_proxy {
+            self.retire_stale_codex(&mut harnesses, proxy);
+            if proxy.is_empty() {
+                key
+            } else {
+                format!("codex-proxy\0{proxy}\0{key}")
+            }
+        } else {
+            key
+        };
         if let Some(provider) = &provider {
             let current = format!("opencode-managed\0{}\0", provider.generation);
             harnesses.retain(|key, harness| {
@@ -855,8 +869,8 @@ impl AgentManager {
         }
         let harness = if let Some(provider) = provider {
             Harness::start_with_opencode(cwd, &provider).await?
-        } else if let Some(home) = codex_home {
-            Harness::start_with_codex_home(home).await?
+        } else if let Some(proxy) = &codex_proxy {
+            Harness::start_with_codex_proxy(cwd, codex_home, proxy).await?
         } else {
             Harness::start_with_claude_profiles(backend, cwd, Arc::clone(&self.claude_profiles))
                 .await?
@@ -892,6 +906,48 @@ impl AgentManager {
         });
         harnesses.insert(key, harness.clone());
         Ok(harness)
+    }
+
+    fn codex_proxy_file(&self) -> PathBuf {
+        self.file.with_file_name("codex-proxy-v1.json")
+    }
+
+    fn retire_stale_codex(&self, harnesses: &mut HashMap<String, Arc<Harness>>, proxy: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        harnesses.retain(|key, harness| {
+            let launched_proxy = key
+                .strip_prefix("codex-proxy\0")
+                .and_then(|scoped| scoped.split_once('\0'))
+                .map_or("", |(url, _)| url);
+            if harness.backend() != "codex" || launched_proxy == proxy {
+                return true;
+            }
+            let bound = |session: &&mut Session| {
+                session
+                    .harness
+                    .as_ref()
+                    .is_some_and(|child| Arc::ptr_eq(child, harness))
+            };
+            let mut count = 0;
+            for session in sessions.values_mut().filter(bound) {
+                if session.restoring
+                    || session.data["externalBusy"] == true
+                    || ACTIVE.contains(&session.data["status"].as_str().unwrap_or(""))
+                {
+                    return true;
+                }
+                count += 1;
+            }
+            // The map and event task own two references. Protect live RPCs too.
+            if Arc::strong_count(harness) > 2 + count {
+                return true;
+            }
+            for session in sessions.values_mut().filter(bound) {
+                session.harness = None;
+            }
+            harness.close();
+            false
+        });
     }
 
     pub async fn close(&self) {
@@ -1018,7 +1074,13 @@ async fn handle_request(
         {
             return error_response("JSON required");
         }
-        let limit = if image_turn { 7_000_000 } else { 2_000_000 };
+        let limit = if image_turn {
+            7_000_000
+        } else if parts.as_slice() == ["agents", "codex", "proxy"] {
+            16_384
+        } else {
+            2_000_000
+        };
         match body::read(req.into_body(), limit).await {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(value) if value.is_object() => value,
@@ -1030,6 +1092,14 @@ async fn handle_request(
         json!({})
     };
     let result: Result<Value, String> = match (method, parts.as_slice()) {
+        ("GET", ["agents", "codex", "proxy"]) => {
+            codex_proxy::read(&manager.codex_proxy_file()).map(|url| codex_proxy::snapshot(&url))
+        }
+        ("PATCH", ["agents", "codex", "proxy"]) => {
+            // Linearize a saved setting with the selection and launch of CLI processes.
+            let _harnesses = manager.harnesses.lock().await;
+            codex_proxy::save(&manager.codex_proxy_file(), &input)
+        }
         ("GET", ["agents", "codex", "accounts"]) => manager.codex_accounts(&owner),
         ("POST", ["agents", "codex", "accounts"]) => manager.create_codex_account(&owner, &input),
         ("POST", ["agents", "codex", "accounts", id, "login"]) => {

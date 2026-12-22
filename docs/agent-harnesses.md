@@ -154,6 +154,19 @@ Dedicated named paths let clients reject a downgrade before attempting a
 mutation with different account semantics. Legacy default session routes
 and the default native history browser remain available.
 
+In AIChat, open **Codex → Settings → Proxy settings** to set the outbound
+proxy for Codex processes launched by Keepwork MCP. It is shared by the
+default, named, and GrokX Codex accounts in this daemon. It accepts an HTTP,
+HTTPS, SOCKS5 or SOCKS5H URL without credentials. Saving a blank address
+restores the daemon's inherited proxy settings. Loopback hosts bypass a
+configured proxy. New connections and subsequent turns use the saved setting.
+An active turn keeps its current process through completion.
+
+Rust MCP advertises `codexProxyApi: "proxy-v1"` in `/health`.
+`GET /agents/codex/proxy` returns `{version: 1, url}`, and
+`PATCH /agents/codex/proxy` accepts `{url}` and returns the same snapshot.
+Both use the existing local agent Origin, owner-header and pairing checks.
+
 The picker uses targeted backend queries. The unfiltered endpoint remains an
 explicit all-provider diagnostic and can wait for a slow provider's handshake.
 For ACP model discovery, targeted queries accept `cwd` and `conversationId` before

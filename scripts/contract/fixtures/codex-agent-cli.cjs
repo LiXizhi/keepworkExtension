@@ -35,6 +35,9 @@ for (const [id, fields] of [
 }
 function log(value) {
   if (accountFixture) Object.assign(value, { codexHome: process.env.CODEX_HOME, inheritedKey: process.env.OPENAI_API_KEY !== undefined, args: process.argv.slice(2) });
+  if (process.env.KEEPWORK_CODEX_PROXY_FIXTURE === '1') {
+    value.proxy = Object.fromEntries(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy'].map(key => [key, process.env[key]]));
+  }
   if (process.env.KEEPWORK_AGENT_FIXTURE_LOG) fs.appendFileSync(process.env.KEEPWORK_AGENT_FIXTURE_LOG, JSON.stringify(value) + '\n');
 }
 function send(message) { process.stdout.write(JSON.stringify(message) + '\n'); }

@@ -161,7 +161,7 @@ impl Harness {
         Ok(call)
     }
     pub async fn start(backend: &str, cwd: &Path) -> Result<Arc<Self>, String> {
-        Self::start_profiled(backend, cwd, None, None, None).await
+        Self::start_profiled(backend, cwd, None, None, None, "").await
     }
 
     pub(super) async fn start_with_claude_profiles(
@@ -169,18 +169,22 @@ impl Harness {
         cwd: &Path,
         profiles: Arc<super::claude_profiles::ClaudeProfiles>,
     ) -> Result<Arc<Self>, String> {
-        Self::start_profiled(backend, cwd, Some(profiles), None, None).await
+        Self::start_profiled(backend, cwd, Some(profiles), None, None, "").await
     }
 
-    pub(super) async fn start_with_codex_home(home: &Path) -> Result<Arc<Self>, String> {
-        Self::start_profiled("codex", home, None, Some(home), None).await
+    pub(super) async fn start_with_codex_proxy(
+        cwd: &Path,
+        home: Option<&Path>,
+        proxy: &str,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_profiled("codex", home.unwrap_or(cwd), None, home, None, proxy).await
     }
 
     pub(super) async fn start_with_opencode(
         cwd: &Path,
         provider: &super::opencode_config::Launch,
     ) -> Result<Arc<Self>, String> {
-        Self::start_profiled("opencode", cwd, None, None, Some(provider)).await
+        Self::start_profiled("opencode", cwd, None, None, Some(provider), "").await
     }
 
     async fn start_profiled(
@@ -189,6 +193,7 @@ impl Harness {
         profiles: Option<Arc<super::claude_profiles::ClaudeProfiles>>,
         codex_home: Option<&Path>,
         provider: Option<&super::opencode_config::Launch>,
+        proxy: &str,
     ) -> Result<Arc<Self>, String> {
         let spec = definition(backend).ok_or_else(|| "Unsupported agent backend".to_string())?;
         if !spec.protocol.supported() {
@@ -209,6 +214,7 @@ impl Harness {
             profiles,
             codex_home,
             provider,
+            proxy,
         )
         .await
     }
@@ -220,9 +226,10 @@ impl Harness {
         launch: CliLaunch,
         cwd: &Path,
     ) -> Result<Arc<Self>, String> {
-        Self::start_launch_profiled(backend, protocol, launch, cwd, None, None, None).await
+        Self::start_launch_profiled(backend, protocol, launch, cwd, None, None, None, "").await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_launch_profiled(
         backend: &str,
         protocol: Protocol,
@@ -231,6 +238,7 @@ impl Harness {
         profiles: Option<Arc<super::claude_profiles::ClaudeProfiles>>,
         codex_home: Option<&Path>,
         provider: Option<&super::opencode_config::Launch>,
+        proxy: &str,
     ) -> Result<Arc<Self>, String> {
         if matches!(
             protocol,
@@ -280,6 +288,7 @@ impl Harness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        super::codex_proxy::apply(&mut command, proxy);
         if let Some(provider) = provider {
             command.envs(provider.environment()?);
         }
