@@ -7,7 +7,7 @@ use crate::personas::{identity, model, reply_context, wechat_identity, wechat_we
 #[path = "feishu_reply.rs"]
 mod feishu_reply;
 pub(super) use feishu_reply::preview as feishu_preview;
-pub(crate) use feishu_reply::FeishuPrompt;
+pub(crate) use feishu_reply::{FeishuEvidence, FeishuPrompt};
 
 const ALL: [&str; 5] = ["knowledge", "web_search", "read_web", "weather", "datetime"];
 const LIMIT: usize = 3;

@@ -36,7 +36,7 @@ pub use store::PersonaStore;
 pub use util::next_persona_run;
 
 pub(crate) use local_tools::LocalToolEnv;
-#[cfg(all(windows, test))]
+#[cfg(test)]
 pub(crate) use model::MODEL_FIXTURE;
 pub(crate) use model::{
     keepwork_answer, AnswerFormat, MODEL_AT_CAPACITY, MODEL_NOT_FOUND, MODEL_TOOL_MARKUP,

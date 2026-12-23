@@ -201,6 +201,7 @@ impl MessagingService {
             halt_runtime(run);
             if migrate {
                 run.binding.root = to.to_owned();
+                super::rule_backup::remember(&self.home, &run.binding);
                 if run.binding.enabled {
                     run.status = "reconnecting".into();
                     restart.push((id.clone(), run.generation));

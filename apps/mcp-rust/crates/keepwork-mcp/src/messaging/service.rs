@@ -9,6 +9,9 @@ pub struct Binding {
     pub id: String,
     pub root: String,
     pub profile: String,
+    // Explicit local consent, scoped to this account binding. Never read
+    // delivery identity from brain rules, generated replies or group names.
+    pub feishu_bot_reply_groups: Vec<String>,
     pub enabled: bool,
     pub agent_owner: Option<String>,
     pub agent_id: Option<String>,
@@ -32,8 +35,14 @@ impl Binding {
     pub(crate) fn from_json(value: &Value) -> Binding {
         let channel = value["channel"].as_str().unwrap_or("dingtalk").to_string();
         let peers = value["peers"].as_array().cloned().unwrap_or_default();
+        let feishu_bot_reply_groups = if channel == "feishu" {
+            serde_json::from_value(value["feishuBotReplyGroups"].clone()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Binding {
             channel,
+            feishu_bot_reply_groups,
             id: value["id"].as_str().unwrap_or("").to_string(),
             root: value["root"].as_str().unwrap_or("").to_string(),
             profile: value["profile"].as_str().unwrap_or("").to_string(),
@@ -54,6 +63,9 @@ impl Binding {
             "profile": self.profile,
             "enabled": self.enabled,
         });
+        if self.channel == "feishu" && !self.feishu_bot_reply_groups.is_empty() {
+            binding["feishuBotReplyGroups"] = json!(self.feishu_bot_reply_groups);
+        }
         if let Some(owner) = &self.agent_owner {
             binding["agentOwner"] = json!(owner);
         }
@@ -100,6 +112,7 @@ pub(crate) struct Runtime {
     pub(crate) receipts: Vec<Value>,
     pub(crate) seen: Vec<String>,
     pub(crate) last_poll_at: Option<i64>,
+    pub(crate) feishu_live: super::feishu_live::LiveStatus,
     pub(crate) wake: HashMap<String, i64>,
     pub(crate) history: HashMap<String, Vec<(String, String)>>,
     pub(crate) ding_history: crate::personas::reply_context::History,
@@ -190,6 +203,7 @@ impl InboxStore {
 }
 
 pub(crate) struct Inner {
+    pub(super) home: PathBuf,
     pub(super) pending_groups: HashMap<String, super::enterprise::GroupDecision>,
     pub(crate) runs: HashMap<String, Runtime>,
     pub(crate) inbox: HashMap<String, InboxStore>,
@@ -307,6 +321,7 @@ impl MessagingService {
                                 receipts,
                                 seen,
                                 last_poll_at: None,
+                                feishu_live: Default::default(),
                                 wake: HashMap::new(),
                                 history: HashMap::new(),
                                 ding_history: Default::default(),
@@ -353,10 +368,11 @@ impl MessagingService {
             write_json_private(&home.join("channel-roots.json"), &json!(channel_paths));
         }
         let service = Arc::new(Self {
-            home,
+            home: home.clone(),
             personas,
             presence,
             inner: Mutex::new(Inner {
+                home,
                 pending_groups: HashMap::new(),
                 runs,
                 inbox,
@@ -375,6 +391,13 @@ impl MessagingService {
             events: tokio::sync::watch::channel(0u64).0,
         });
         if !recovery_failed {
+            // Seed existing installations, including accounts the user has stopped.
+            for run in service.lock().runs.values() {
+                let b = &run.binding;
+                if !b.enabled && read_rules_raw(&b.root, b.rules_dir.as_deref()).is_ok() {
+                    super::rule_backup::remember(&service.home, b);
+                }
+            }
             service.persist_all();
         }
         service
@@ -496,7 +519,7 @@ impl MessagingService {
             "events"
         });
         if run.binding.channel == "feishu" {
-            view["pollIntervalMs"] = json!(POLL_INTERVAL);
+            run.feishu_live.describe(run, &mut view);
         } else if run.binding.channel == "dingtalk" {
             view["inboxRefreshVersion"] = json!(1);
         }
@@ -505,6 +528,9 @@ impl MessagingService {
         view["error"] = json!(run.error);
         view["nextRetryAt"] = json!(run.next_retry_at);
         view["needsRepair"] = json!(run.status == "error");
+        if run.status == "error" && run.error == super::rule_backup::MISSING {
+            view["rebuildRulesVersion"] = json!(1);
+        }
         view["active"] = json!(run.active.len());
         view["queued"] = json!(total);
         view["recent"] = json!(run.receipts.iter().rev().take(40).collect::<Vec<_>>());

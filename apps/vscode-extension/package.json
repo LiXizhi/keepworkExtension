@@ -2,7 +2,7 @@
   "name": "keepwork",
   "displayName": "Second brain(keepwork)",
   "description": "Your digital brain powered by LLM wiki and tools.",
-  "version": "0.1.163",
+  "version": "0.1.164",
   "publisher": "Xizhi",
   "license": "MIT",
   "repository": {

@@ -11,6 +11,55 @@ The daemon's local `~/.keepwork-mcp/messaging-v1/` registry is a service binding
 registry: root/profile/enabled plus body-free receipts and dedup hashes. Secrets remain in DWS or
 CLI-native credential storage; AIChat login stays in process memory. Restart never replays jobs.
 
+### 飞书和钉钉规则恢复（Rust 助手 0.2.244）
+
+助手在绑定账号、保存规则和启动监听时，将校验过的配置与提示词保存在本机 `messaging-v1/<绑定摘要>.rules.json`。副本包含规则文本，不含登录凭据和聊天记录。不要同步此目录。已有账号在升级后首次成功读取规则时建立副本。
+
+启动监听或处理新消息时，如果同步工具移走了规则，助手核对账号、分身、所属用户、大脑目录身份和规则路径，只补回缺失的文件。保留的文件须与副本一致，公开目录须仍然可用。目录链接、冲突、损坏或账号变化都会阻止恢复。不要覆盖现有文件或按默认规则继续代答。
+
+旧版本升级前两份文件都丢失且没有副本时，连接面板提供「重建规则」。原文件仍能取回时，可先恢复原文件再点「重试连接」。重建需绑定所有者确认，保留账号和会话历史，停用自动回复，清除原群机器人代答选择。用户检查「连接设置」中的「自动回复设置」后自行开启。客户端只在绑定声明 `rebuildRulesVersion: 1` 时提供此操作，旧助手仍可显示兼容提示。
+
+### Feishu group replies on behalf of the account owner (Rust MCP)
+
+The default sender is the verified user. Connect the personal account and
+use existing chats. An initial setup without an app can require separate
+scans to create an app and authorize personal messages. After scanning,
+choose 开启自动回复 to start the listener.
+
+For an external group that restricts personal delivery, open 飞书 → 连接设置
+→ 自动回复设置 → 查找群聊 → 外部群设置. Follow the instructions to add the
+same app's bot if needed. Check membership, review the sender and signature,
+then confirm 用机器人代答 for that group. A group administrator or app owner
+may need to allow external access. Use 机器人代答中 → 恢复本人回复 to revoke
+delivery without removing the bot. Both changes take effect immediately
+without restarting, saving a draft or changing any triggers.
+
+Helpers advertising `feishuGroupDeliveryVersion: 1` support `group-check`
+and `group-sender` on the owner-scoped `feishu-settings` route. Enabling
+checks both identities and group membership again before updating
+`feishuBotReplyGroups` on that binding. An older daemon may drop this
+field on save.
+
+Only an automatic response to a real group mention of the bound user can
+select the bot. The listener, persona, knowledge, conversation checks and
+manual takeover use the existing user identity. Each part of the reply quotes
+the original message and carries `【姓名 · AI 代答】` using the verified user name.
+Preview and live generation remove any model-generated signatures before
+delivery adds a single marker per part.
+Private chats, manual sends and other groups keep their existing behavior.
+
+Feishu live replies and previews use the helper's local date, weekday, time
+and UTC offset at generation time. A standalone question such as 今天星期几
+uses the calendar for the answer after the usual silence decision. An
+explicit 北京时间 or 中国时间 prefix selects Asia/Shanghai for these questions.
+From 0.2.243, a turn can ask for several calendar fields together, such as
+今天星期几  几月几号. Each requested day appears once. Explicit historical
+dates or extra non-calendar clauses keep the normal model response.
+Feishu history supplied to the model uses local ISO timestamps with offsets.
+Receipt, ordering and scheduling logic still uses epoch milliseconds.
+A refusal, including 230027, never triggers a second attempt as another identity.
+Inspect the developer console error detail for external-chat policy restrictions.
+
 ## Rust runtime scope
 
 The Rust daemon (`apps/mcp-rust`, 0.2.6) hosts the same DingTalk listener and Feishu
@@ -21,8 +70,9 @@ multi-agent group routing and WeChat; those surfaces keep their `UNSUPPORTED_FEA
 errors. The slice boundary and registered differences live in
 `docs/rust-runtime-migration.md`.
 
-Feishu connection verifies the personal identity and completes one bounded search
-page before reporting `listening`; later polls retain the ten-minute interval.
+Feishu verifies the personal identity and completes one bounded search page
+before reporting `listening`. Rust 0.2.241 adds group event wake-ups and
+five-second personal checks. The Node adapter keeps its original interval.
 An unavailable or unverified personal login returns the same `needs-login` shape
 as Node. Stopping or replacing a connection cancels its pending CLI work; old poll
 generations cannot update a replacement connection, its cursor or its inbox.
@@ -264,13 +314,35 @@ Enabled listeners automatically recover from initial transient connection failur
 Known login failures return `needs-login` from persona channel-connect. Explicit `POST /agents/personas/:id/channel-login` runs native `dws auth login` (existing binding profile if present), deduplicates concurrent requests, discards CLI output, waits for completion and reconnects. Background recovery never repeatedly launches browser authorization. The UI handles authorization without an LLM and offers AI diagnosis only after programmatic recovery fails. New devices and revoked credentials can still require DingTalk approval.
 
 
-## Feishu personal CLI polling
+## Feishu personal checks and group events
+
+### Knowledge scope for the Rust helper
+
+Helpers advertising `feishuPublicBrainVersion: 1` in `messaging-options` support directory exclusions. A new persona connection with default rules starts with `feishuExcludedDirectories: []`. The settings panel lists directories to exclude, including their descendants. The same bound brain supplies answers to both private and group questions. The bounded Markdown and text search visits `_wiki` first and skips hidden entries, links, `account`, `credentials` and `secrets`. Exclude any other private directories before enabling replies.
+
+Existing accounts without the new field retain their saved `knowledge` allowlist. An empty legacy allowlist disables retrieval. Switching modes and removing exclusions require confirmation in the settings panel. In exclusion mode `knowledge` must stay empty so older helpers cannot interpret private paths as public. The panel requires a compatible helper to edit or test this mode.
+
+Preview and live replies use the saved scope. An @ mention is stripped for retrieval only. An exact glossary definition can correct a mistaken claim that the term is missing, with a source path. A standalone `(...)` still suppresses delivery. Test against a local brain by setting `KEEPWORK_TEST_PARACRAFT_BRAIN` to its root and running the ignored Rust test `feishu_live_model_from_real_wiki`. That test uses no model or Feishu credentials.
+
+### Receiving messages
 
 `messagingFeishu.ts` is the personal-user adapter; it never creates a bot, webhook or event subscription. POST `/agents/personas/:id/channel-connect` with `channel: "feishu"` binds the verified appId/userOpenId in the local second brain. Subsequent connections reuse the binding. Enabled bindings resume with the daemon, independently of browser sessions. Snapshots include channel, transport (`polling`), lastPollAt and pollIntervalMs; only a completed sweep sets listening.
 
-Every ten minutes, one tick makes one cross-conversation `im +messages-search` request for the last eleven minutes (one minute of overlap) (50 results maximum), plus identity verification. It never lists chats or polls each conversation. The CLI batch-enriches matching results; one CLI search can therefore involve multiple HTTP requests. Dense windows persist their page token and continue on the next tick, with no auto-pagination burst. Empty windows still cost a search request. Persistent dedup prevents overlap from producing duplicate replies. Transient failures use existing reconnect backoff; scope errors require `search:message` authorization and never fall back to full chat scanning. Search indexing delay can cause missed messages outside the eleven-minute lookback; this is best-effort recent-message polling, not a guaranteed event stream. Downtime is not backfilled except an already pending search page.
+Node verifies the identity every ten minutes and searches the last eleven minutes. Rust targets a five-second cadence. Each scheduled read verifies the personal identity and searches across conversations via `im +messages-search` for up to 50 results. Fast reads cover the last two minutes. At startup and about every two minutes the longer search looks back up to 22 minutes for delayed indexing. Only group messages with a structured mention of the verified user qualify beyond eleven minutes. A search never starts before the initial checkpoint.
 
-Verification: `node --test scripts/messaging.test.cjs scripts/personas.test.cjs`, `npm run check:shared`. Read-only live MCP verification on 2026-10-19 confirmed valid personal user authentication and successful chat/message reads. No real message was sent by acceptance tests.
+For a binding with approved bot groups, the helper starts a local `lark-cli event consume im.message.receive_v1 --as bot` consumer. The [CLI event guide](https://github.com/larksuite/cli/blob/main/skills/lark-event/references/lark-event-im.md) describes its flat event format. A structured mention of the bound person in an approved group wakes an immediate personal history read. Only messages visible through the verified user's CLI enter the inbox. Bot DMs, bot echoes and unrelated chats cannot trigger this path. The consumer never grants permissions, changes subscriptions in the developer console or stops other consumers.
+
+The periodic check also reads the latest page of one approved group in rotation. This covers missed pushes and groups where only mentions of the bot are pushed. A failed group read backs off independently. Private conversations and other groups depend on search indexing. All paths share the original message-ID deduplication, pause, human takeover, pre-send checks and sender rules.
+
+The status fields `feishuEventReady`, `lastFeishuEventAt`, `lastFeishuGroupCheckAt`, `pollIntervalMs`, `lastPollAt` and `feishuReadBackoffMs` distinguish CLI readiness, observed event hints, successful reads and temporary backoff. A ready consumer cannot guarantee that an app receives every event. Five seconds is a scheduling target. Latency also includes indexing, identity checks, AI generation and delivery. The CLI can make several API calls per page, so monitor API usage and limits. A busy window keeps its original range and page token until the next tick. Transient failures back off. Messages indexed after the applicable window can still be missed.
+
+Rust tolerates up to 60 seconds of server clock lead at the query upper bound.
+The lower bound, start checkpoint and page-token range stay fixed. For latency
+measurements, compare the original and quoted reply's server creation times.
+The CLI's formatted timestamps may have only minute resolution and the local
+receipt clock can differ from server time.
+
+Verification: `cargo test --manifest-path apps/mcp-rust/Cargo.toml -p keepwork-mcp --lib feishu`. The isolated event fixture holds both queues and checks duplicate pushes, a missed push, private search, clock skew and shutdown without sending. Node checks: `node --test scripts/messaging.test.cjs scripts/personas.test.cjs`, `npm run check:shared`.
 
 DingTalk uses event subscriptions for triggers; it reads the active conversation on demand before generation and again before delivery, without periodic history polling. Self-authored group @me events are accepted, while ordinary self messages and AI reply echoes remain filtered. Live upstream delivery of self mentions still requires verification.
 
@@ -294,6 +366,10 @@ Dashboard 渠道卡片默认展示账号与公司名。已启用的绑定只提�
 这里的完整指覆盖所有参与者，并非无限历史：更早分页不自动追溯，每条正文最多给模型 1000 字符并标注截断，图片等仅显示 CLI 提供的占位信息，不下载附件。目标消息不在当前窗口或已撤回时保持沉默；读取、授权或身份检查失败时不发送无上下文回复。目标正文以本次读取的最新版本为准。
 
 提示词要求本人已回答、讨论已结束或没有必要补充时仅输出 `(...)`。服务吞掉这个独立输出（兼容前置 `【AI 代答】`），记录“模型判断无需回复”，不会向飞书发送该符号。正文中普通提及 `(...)` 不会被当作静默。
+
+飞书历史的时间可能只精确到分钟。同一分钟内，先按各自列表的 `message_position` 数值还原顺序，缺少位置时沿用飞书返回的倒序并反转。群聊和话题各自定位目标消息，再按消息 ID 去重。生成前和发送前都检查目标之后的本人发言。更早的本人提问和上一轮机器人回复不会遮住新问题。若同分钟的另一页没有共同的目标消息，无法确认先后的本人发言仍按人工接管处理。
+
+Rust 助手把本轮本人 @ 提问标在模型历史里。对“某个对象的作用是什么”等问法，检索时优先使用提问的对象，模型仍收到原问。只允许根据本轮命中的资料标注出处，上一轮的来源不自动适用于下一轮。
 
 非静默答案在发送前再次读取同一聊天及当前话题。若时间线出现新增、修改或撤回，或本机已收到目标消息之后的本人发言，本次答案取消并记录原因；不自动重试旧答案。下一条符合触发规则的新消息按正常队列处理。读取失败同样阻止发送。此机制不能提供飞书服务器上的原子“检查并发送”：最后读取与实际发送之间仍有极短竞态窗口，消息可见性也取决于飞书接口。
 
@@ -337,7 +413,7 @@ Regression cases in `scripts/messaging.test.cjs`: `status is shared...` (both ch
 
 无需创建机器人。飞书使用原个人 CLI 和绑定分身，在单聊（包括平台可读取的自己会话）或群聊中，本人发送且 mentions 指向当前账号 ID 的消息可触发分身；单聊仍按单聊读取上下文。普通本人消息、@其他人、纯文本 @名字、AI 回复回声不触发。重复消息仍按 ID 去重，发送前仍检查会话变化。模型提示明确这是本人向分身提问，避免误判为本人已经回答。
 
-钉钉沿用已有本人 @本人事件入口；CLI 上游是否投递仍待真实账号验证。飞书仍约十分钟轮询，不保证即时响应，自己会话的检索可见性及客户端是否提供真实 @操作也需实测。未增加别名配置或任意 @XXX 文本触发。
+钉钉沿用已有本人 @本人事件入口，CLI 上游是否投递仍待真实账号验证。飞书 Node 适配器约十分钟轮询，Rust 助手从 0.2.241 起约每五秒检查本人消息，已授权机器人群还支持事件唤醒和本人群历史补查。本人会话的检索可见性及客户端是否提供真实 @ 操作仍需实测。未增加别名配置或任意 @XXX 文本触发。
 
 验证：新增飞书单聊/群聊本人 @本人用例均通过，覆盖真实 mention ID、普通本人消息、@其他人、去重和 AI 回声。`npm run check:shared`、`git diff --check` 通过。消息与分身套件 92 项中 91 项通过，既有真实无头浏览器握手用例超过 30 秒超时；不报告整套通过。未发送真实消息，未重启或部署运行中的 MCP。
 
@@ -358,7 +434,7 @@ flowchart LR
 
 Assigned-group messages enter each assigned agent's relevance evaluation; irrelevant messages produce `(...)` and no send. In other groups only a name match activates an agent. Explicit names take priority over unnamed home agents; multiple named agents may each respond. Latin names use NFKC, case-insensitive word matching; Chinese names need no spaces. An owner-authored group message naming an agent is eligible even without an account @mention. Automated messages remain excluded, including `【Name · AI】` replies. Direct messages and unclaimed legacy triggers retain their prior behavior; claimed messages do not additionally invoke the default persona.
 
-DingTalk adds `user_im_message_receive_group_all` to the shared event listener while any custom agent is enabled. Feishu retains its existing account-wide message polling and approximately ten-minute cadence. Permission/CLI failures are surfaced through channel status; neither transport can receive inaccessible chats. Configured group names are display labels; channel/account/group ID determine routing.
+DingTalk adds `user_im_message_receive_group_all` to the shared event listener while any custom agent is enabled. Feishu uses the account-wide checks described above. Permission and CLI failures surface in channel status. Both transports require access to the chat. Configured group names are display labels. Channel, account and group ID determine routing.
 
 Incoming messages are stored once. Each replying agent gets its own queued configuration snapshot, receipt/delivery key, prompt and history key. Queue/rate budgets and manual takeover remain per shared conversation. Before sending, recheck current persona, brain, role, assignments, instruction files, reply rules and conversation snapshot. Changes, deletion, cancellation or takeover withhold stale answers. Unknown sends are never automatically replayed. Removing a custom agent preserves a shared connection used by remaining personas. Duplicate copies of the same stable agent identity in registered clients are routed once, preferring the original transport owner.
 

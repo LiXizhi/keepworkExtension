@@ -36,7 +36,7 @@ pub(crate) fn needs_repair_text(text: &str) -> bool {
 
 pub(crate) fn automated_text(text: &str) -> bool {
     regex_is_match(
-        r"【[^【】\r\n]{1,80}\s*·\s*AI】|【AI\s*代答】|\[interactiveCard\]|暂不支持解析|类型消息暂不支持解析|收到非文本消息，请用文字再说一下",
+        r"【[^【】\r\n]{1,80}\s*·\s*AI(?: 代答)?】|【AI\s*代答】|\[interactiveCard\]|暂不支持解析|类型消息暂不支持解析|收到非文本消息，请用文字再说一下",
         text,
     )
 }
@@ -243,20 +243,26 @@ pub(super) fn checked_path(root: &str, relative: &str) -> Result<PathBuf, Messag
         }
         path.push(part);
         match std::fs::symlink_metadata(&path) {
-            Ok(m) => {
-                #[cfg(windows)]
-                let linked = std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0;
-                #[cfg(not(windows))]
-                let linked = m.file_type().is_symlink();
-                if linked {
-                    return Err(MessageError::bad("消息规则目录或文件不能是链接。"));
-                }
+            Ok(m) if linked_entry(&m) => {
+                return Err(MessageError::bad("消息规则目录或文件不能是链接。"))
             }
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(MessageError::bad("无法核对消息规则目录，请检查目录权限。")),
         }
     }
     Ok(path)
+}
+
+fn linked_entry(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::MetadataExt::file_attributes(metadata) & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 /// Node `knowledgeDirectory`: every path segment must be a real directory;
@@ -377,11 +383,26 @@ pub struct MessageConfig {
     pub keywords: Vec<String>,
     pub groups: Vec<String>,
     pub knowledge: Vec<String>,
+    // Never put excluded paths in the legacy allowlist. Older readers must
+    // see no authorized directories when they cannot interpret exclusions.
+    #[serde(
+        default,
+        rename = "feishuExcludedDirectories",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub feishu_excluded_directories: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
 }
 
 impl MessageConfig {
+    pub(crate) fn feishu_scope(&self) -> (&[String], &'static str) {
+        match &self.feishu_excluded_directories {
+            Some(paths) => (paths, "exclude"),
+            None => (&self.knowledge, "allow"),
+        }
+    }
+
     pub(super) fn dingtalk_model(&self) -> Option<&str> {
         let model = self.model.trim();
         (!model.is_empty()).then_some(model)
@@ -395,6 +416,15 @@ pub(crate) fn config_value(value: &Value) -> Result<MessageConfig, MessageError>
     let keywords = strings_field(value.get("keywords"), "keywords")?;
     let groups = strings_field(value.get("groups"), "groups")?;
     let knowledge = strings_field(value.get("knowledge"), "knowledge")?;
+    let feishu_excluded_directories = value
+        .get("feishuExcludedDirectories")
+        .map(|v| strings_field(Some(v), "feishuExcludedDirectories"))
+        .transpose()?;
+    if feishu_excluded_directories.is_some() && !knowledge.is_empty() {
+        return Err(MessageError::bad(
+            "飞书排除目录不能与旧版公开目录同时设置。",
+        ));
+    }
     let executor = value["executor"].as_str().unwrap_or("auto");
     if !regex_is_match(
         r"^(auto|keepwork|aichat|copilot|codex|claude|workbuddy|cursor|trae|qwen|gemini|kimi|codebuddy|opencode)$",
@@ -409,19 +439,31 @@ pub(crate) fn config_value(value: &Value) -> Result<MessageConfig, MessageError>
         Some(Value::Null) | Some(Value::String(_)) | None => {}
         Some(_) => return Err(MessageError::bad("Invalid model")),
     }
-    for dir in &knowledge {
+    for dir in knowledge
+        .iter()
+        .chain(feishu_excluded_directories.iter().flatten())
+    {
         safe_relative(dir)?;
     }
     Ok(MessageConfig {
         keywords,
         groups,
         knowledge,
+        feishu_excluded_directories,
         model: value["model"].as_str().unwrap_or_default().into(),
     })
 }
 
 pub(crate) fn default_config() -> Value {
     json!({ "version": 1, "keywords": [], "groups": [], "knowledge": [], "executor": "auto", "model": "" })
+}
+
+pub(crate) fn channel_defaults(channel: &str) -> Value {
+    let mut config = default_config();
+    if channel == "feishu" {
+        config["feishuExcludedDirectories"] = json!([]);
+    }
+    config
 }
 
 /// Node `configValue` keeps the whole input object (version / executor / model
@@ -435,6 +477,9 @@ pub(crate) fn normalize_config(value: &Value) -> Result<Value, MessageError> {
     object.insert("keywords".into(), json!(config.keywords));
     object.insert("groups".into(), json!(config.groups));
     object.insert("knowledge".into(), json!(config.knowledge));
+    if let Some(paths) = config.feishu_excluded_directories {
+        object.insert("feishuExcludedDirectories".into(), json!(paths));
+    }
     let executor = match value.get("executor") {
         Some(Value::String(text)) => text.clone(),
         _ => "auto".to_string(),
@@ -463,8 +508,19 @@ pub(crate) fn read_rules_raw(
     rules_dir: Option<&str>,
 ) -> Result<(Value, String), MessageError> {
     let directory = rules_dir.unwrap_or(RULE_DIR);
-    let config_file = confined(root, &format!("{directory}/config.json"))?;
-    let prompt_file = confined(root, &format!("{directory}/SKILL.md"))?;
+    let rule_file = |name: &str| {
+        let relative = format!("{directory}/{name}");
+        let path = checked_path(root, &relative)?;
+        if !path.is_file() {
+            return Err(MessageError::bad(
+                "未能读取自动回复规则，请检查第二大脑是否可用。",
+            ));
+        }
+        confined(root, &relative)
+            .map_err(|_| MessageError::bad("自动回复规则不在当前第二大脑内，请检查目录。"))
+    };
+    let config_file = rule_file("config.json")?;
+    let prompt_file = rule_file("SKILL.md")?;
     if std::fs::metadata(&config_file)
         .map(|m| m.len())
         .unwrap_or(u64::MAX)
@@ -746,6 +802,7 @@ fn public_root_directories(root: &str, excluded: &[String]) -> Vec<String> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.')
             || regex_is_match(r"(?i)^(account|credentials|secrets)$", &name)
+            || std::fs::symlink_metadata(entry.path()).map_or(true, |m| linked_entry(&m))
             || !entry.path().is_dir()
             || path_excluded(root, &entry.path(), excluded)
         {
@@ -761,13 +818,13 @@ fn path_excluded(root: &str, path: &Path, excluded: &[String]) -> bool {
         return false;
     }
     let Ok(base) = std::fs::canonicalize(root) else {
-        return false;
+        return true;
     };
     let Ok(path) = std::fs::canonicalize(path) else {
-        return false;
+        return true;
     };
     let Ok(relative) = path.strip_prefix(&base) else {
-        return false;
+        return true;
     };
     let relative = relative.to_string_lossy().replace('\\', "/");
     let compare = |value: &str| {
@@ -813,8 +870,12 @@ fn knowledge_context_limited(
         }
         visit_knowledge(&directory, &terms, &mut scan, root, 0, limit, excluded);
     }
-    scan.candidates
-        .sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    // Keep the curated Wiki priority on ties when taking the top six.
+    scan.candidates.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| wiki_rank(&a.0).cmp(&wiki_rank(&b.0)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     scan.candidates
         .into_iter()
         .take(6)
@@ -957,9 +1018,7 @@ fn visit_knowledge(
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if std::fs::symlink_metadata(entry.path())
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
+        if std::fs::symlink_metadata(entry.path()).map_or(true, |m| linked_entry(&m))
             || name.starts_with('.')
             || regex_is_match(r"(?i)^(account|credentials|secrets)$", &name)
         {
@@ -1105,8 +1164,8 @@ impl Incoming {
 pub(crate) fn parse_message_time_value(raw: &Value) -> Option<i64> {
     let time = if raw.is_i64() || raw.is_u64() {
         raw.as_i64().or_else(|| raw.as_u64().map(|v| v as i64))?
-    } else if let Some(value) = raw.as_str() {
-        let value = value.trim();
+    } else {
+        let value = raw.as_str()?.trim();
         if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(value) {
             instant.timestamp_millis()
         } else if let Ok(epoch) = value.parse::<i64>() {
@@ -1121,8 +1180,6 @@ pub(crate) fn parse_message_time_value(raw: &Value) -> Option<i64> {
                 .single()?
                 .timestamp_millis()
         }
-    } else {
-        return None;
     };
     if time > 0 {
         Some(parse_message_time(time))
@@ -1179,16 +1236,40 @@ pub(crate) fn trigger(
     "not-triggered".into()
 }
 
-pub(crate) fn conversation_context(messages: &[Incoming], self_id: &str) -> Vec<(String, String)> {
-    let rows: Vec<Value> = messages.iter().map(|m| {
-        let author = if m.automated { "AI/机器人" } else if m.sender == self_id { "本人（人类）" } else { "聊天参与者" };
-        let text = if m.text.chars().count() > 1000 {
-            format!("{}[正文已截断]", m.text.chars().take(1000).collect::<String>())
-        } else {
-            m.text.clone()
-        };
-        json!({ "id": m.id, "time": m.time, "sender": m.sender, "author": author, "text": text })
-    }).collect();
+pub(crate) fn conversation_context(
+    messages: &[Incoming],
+    self_id: &str,
+    target: &Incoming,
+) -> Vec<(String, String)> {
+    let rows: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            let author = if m.automated {
+                "AI/机器人"
+            } else if m.id == target.id && m.sender == self_id && target.mentioned_self {
+                "本人（本轮向分身提问）"
+            } else if m.sender == self_id {
+                "本人（人类）"
+            } else {
+                "聊天参与者"
+            };
+            let text = if m.text.chars().count() > 1000 {
+                format!(
+                    "{}[正文已截断]",
+                    m.text.chars().take(1000).collect::<String>()
+                )
+            } else {
+                m.text.clone()
+            };
+            // This is Feishu model context only. Resolve the CLI timestamp here
+            // instead of asking the model to interpret epoch milliseconds.
+            let sent = chrono::DateTime::from_timestamp_millis(m.time).map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+            });
+            json!({ "id": m.id, "time": sent, "sender": m.sender, "author": author, "text": text })
+        })
+        .collect();
     vec![(
         "user".to_string(),
         format!(

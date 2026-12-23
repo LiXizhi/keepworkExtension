@@ -15,6 +15,34 @@ fn ding_guidance(brain: &str, prompt: &str) -> String {
     }
 }
 
+// Feishu history is chronological even when the CLI rounds several messages
+// to one minute. Compare against the target in this read, not its search time.
+pub(super) fn already_answered(
+    rows: &[Incoming],
+    message: &Incoming,
+    self_id: &str,
+    feishu: bool,
+) -> bool {
+    let later = if feishu {
+        let Some(index) = rows.iter().position(|row| row.id == message.id) else {
+            return true;
+        };
+        &rows[index + 1..]
+    } else {
+        rows
+    };
+    later.iter().any(|row| {
+        row.conversation == message.conversation
+            && row.id != message.id
+            && (feishu || row.time >= message.time)
+            && if row.automated {
+                message.recovered
+            } else {
+                row.sender == self_id
+            }
+    })
+}
+
 pub(crate) enum IncomingDecision {
     Done,
     Save,
@@ -154,13 +182,36 @@ pub(crate) fn decide_incoming(
     {
         return IncomingDecision::Done;
     }
-    let rules = read_rules(&run.binding.root, run.binding.rules_dir.as_deref()).ok();
+    // Only attempt recovery after deduplication and a failed read. Never
+    // dispatch a message with broader defaults if the pair cannot be verified.
+    let config = match read_rules(&run.binding.root, run.binding.rules_dir.as_deref()) {
+        Ok((config, _)) => config,
+        Err(_) => {
+            let b = &inner.runs[binding_id].binding;
+            let restored = super::rule_backup::ensure(&inner.home, inner, b)
+                .and_then(|_| read_rules(&b.root, b.rules_dir.as_deref()));
+            match restored {
+                Ok((config, _)) => config,
+                Err(error) => {
+                    let run = inner.runs.get_mut(binding_id).unwrap();
+                    if run.owns_identity {
+                        inner.identities.remove(&run.identity);
+                    }
+                    halt_runtime(run);
+                    run.status = "error".into();
+                    run.error = error.message;
+                    run.owns_identity = false;
+                    run.identity.clear();
+                    return IncomingDecision::Save;
+                }
+            }
+        }
+    };
+    let run = inner.runs.get_mut(binding_id).unwrap();
+    let box_ = inner.inbox.get_mut(binding_id).unwrap();
     let reason = trigger(
         message,
-        rules
-            .as_ref()
-            .map(|(config, _)| config)
-            .unwrap_or(&MessageConfig::default()),
+        &config,
         if recovered { 0 } else { run.since },
         &run.self_id,
     );
@@ -171,6 +222,12 @@ pub(crate) fn decide_incoming(
         run.receipts.drain(0..drop_from);
     }
     if reason == "self" {
+        // Frequent overlapping personal searches also return our own messages.
+        // A later enriched self-mention has a different kind and remains eligible.
+        if run.binding.channel == "feishu" {
+            run.seen.push(format!("{}:{}", digest, message.kind));
+            run.seen.drain(..run.seen.len().saturating_sub(10_000));
+        }
         if !box_.messages.iter().any(|row| {
             row["id"].as_str() == Some(message.id.as_str())
                 && row["conversation"].as_str() == Some(message.conversation.as_str())
@@ -213,11 +270,7 @@ pub(crate) fn decide_incoming(
         }
         return IncomingDecision::Save;
     }
-    if rules
-        .as_ref()
-        .map(|(config, _)| subscription_key(config, all_groups) != run.subscriptions)
-        .unwrap_or(false)
-    {
+    if subscription_key(&config, all_groups) != run.subscriptions {
         if let Some(receipt) = run
             .receipts
             .iter_mut()
@@ -546,7 +599,17 @@ impl MessagingService {
     ) {
         let mut message = job.message;
         let receipt_id = job.receipt_id;
-        let (channel, root, rules_dir, profile, self_id, agent_owner, agent_id, binding_prompt) = {
+        let (
+            channel,
+            root,
+            rules_dir,
+            profile,
+            self_id,
+            agent_owner,
+            agent_id,
+            binding_prompt,
+            feishu_sender,
+        ) = {
             let mut guard = self.lock();
             let inner: &mut Inner = &mut guard;
             let Some(run) = inner.runs.get_mut(binding_id) else {
@@ -581,6 +644,7 @@ impl MessagingService {
                 run.binding.agent_owner.clone(),
                 run.binding.agent_id.clone(),
                 run.binding.agent_prompt.clone().unwrap_or_default(),
+                FeishuSender::for_auto_reply(&run.binding, &message),
             )
         };
         self.save_all(binding_id);
@@ -612,7 +676,7 @@ impl MessagingService {
         if cancelled() {
             return;
         }
-        let brain_root = if channel == "dingtalk" && agent_id.is_some() {
+        let brain_root = if agent_id.is_some() {
             valid_root(&root).ok()
         } else {
             None
@@ -620,9 +684,13 @@ impl MessagingService {
         let (config, prompt) = match read_rules(&root, rules_dir.as_deref()) {
             Ok(rules) => rules,
             Err(_) => {
-                let parsed: Value = default_config();
-                let config = serde_json::from_value::<MessageConfig>(parsed).unwrap_or_default();
-                (config, DEFAULT_PROMPT.to_string())
+                self.set_receipt(
+                    binding_id,
+                    &receipt_id,
+                    "error",
+                    Some("无法读取自动回复规则，本次未发送。"),
+                );
+                return;
             }
         };
         let snapshot = if channel == "feishu" {
@@ -684,23 +752,7 @@ impl MessagingService {
             );
             return;
         }
-        let human_replied = |rows: &[Incoming]| {
-            rows.iter().any(|row| {
-                row.conversation == message.conversation
-                    && row.sender == self_id
-                    && !row.automated
-                    && row.time >= message.time
-                    && row.id != message.id
-            })
-        };
-        if human_replied(&snapshot)
-            || (message.recovered
-                && snapshot.iter().any(|row| {
-                    row.id != message.id
-                        && row.time >= message.time
-                        && (row.sender == self_id || row.automated)
-                }))
-        {
+        if already_answered(&snapshot, &message, &self_id, channel == "feishu") {
             self.set_receipt(
                 binding_id,
                 &receipt_id,
@@ -791,21 +843,19 @@ impl MessagingService {
             if current_persona() != persona {
                 return false;
             }
-            if channel == "dingtalk" {
-                if let Some(id) = &agent_id {
-                    let Some(expected_root) = &brain_root else {
-                        return false;
-                    };
-                    let bound_root = self
-                        .personas
-                        .agent_root(owner_hash, id)
-                        .and_then(|path| valid_root(&path).ok());
-                    if persona.is_none()
-                        || bound_root.as_ref() != Some(expected_root)
-                        || valid_root(&root).as_ref().ok() != Some(expected_root)
-                    {
-                        return false;
-                    }
+            if let Some(id) = &agent_id {
+                let Some(expected_root) = &brain_root else {
+                    return false;
+                };
+                let bound_root = self
+                    .personas
+                    .agent_root(owner_hash, id)
+                    .and_then(|path| valid_root(&path).ok());
+                if persona.is_none()
+                    || bound_root.as_ref() != Some(expected_root)
+                    || valid_root(&root).as_ref().ok() != Some(expected_root)
+                {
+                    return false;
                 }
                 if read_brain().as_ref().ok() != Some(&brain) {
                     return false;
@@ -888,7 +938,14 @@ impl MessagingService {
                 Err(error) => Err(error.message),
             }
         } else {
-            let knowledge = knowledge_context(&root, &config, &question);
+            let evidence = auto_reply::FeishuEvidence::retrieve(&root, &config, &question).await;
+            if cancelled() {
+                return;
+            }
+            if !unchanged() {
+                self.set_receipt(binding_id, &receipt_id, "ignored", Some("代答规则已变化"));
+                return;
+            }
             turn_history = if snapshot.is_empty() {
                 self.lock()
                     .runs
@@ -897,14 +954,14 @@ impl MessagingService {
                     .cloned()
                     .unwrap_or_default()
             } else {
-                conversation_context(&snapshot, &self_id)
+                conversation_context(&snapshot, &self_id, &message)
             };
             auto_reply::FeishuPrompt {
                 name: persona.as_ref().map(|p| p.name.as_str()),
                 role,
                 brain: &brain,
                 reply_prompt: &prompt,
-                knowledge: &knowledge,
+                evidence: &evidence,
             }
             .generate(client, model, &turn_history, &question)
             .await
@@ -954,14 +1011,8 @@ impl MessagingService {
                                 (row.id.as_str(), row.text.as_str(), row.time, row.automated)
                             }))
                     };
-                    let human_replied = recheck.iter().any(|row| {
-                        row.conversation == message.conversation
-                            && row.sender == self_id
-                            && !row.automated
-                            && row.time >= message.time
-                            && row.id != message.id
-                    });
-                    if !same || human_replied {
+                    if !same || already_answered(&recheck, &message, &self_id, channel == "feishu")
+                    {
                         self.set_receipt(
                             binding_id,
                             &receipt_id,
@@ -1002,9 +1053,11 @@ impl MessagingService {
             }
             self.set_receipt(binding_id, &receipt_id, "sending", None);
             let delivery = if channel == "feishu" {
-                feishu_send(&root, &profile, &message, &receipt_id, &text).await
+                feishu_send(&root, &profile, &message, &receipt_id, &text, feishu_sender).await
             } else {
-                dingtalk_send(&root, &profile, &message, &receipt_id, &text, true).await
+                dingtalk_send(&root, &profile, &message, &receipt_id, &text, true)
+                    .await
+                    .map(|()| text.clone())
             };
             if !lookup_retried
                 && dingtalk_group
@@ -1026,13 +1079,13 @@ impl MessagingService {
             break delivery;
         };
         match delivery {
-            Ok(()) => {
+            Ok(text) => {
                 self.set_receipt(binding_id, &receipt_id, "done", None);
                 {
                     let mut guard = self.lock();
                     let inner: &mut Inner = &mut guard;
                     if let Some(run) = inner.runs.get_mut(binding_id) {
-                        let row = json!({
+                        let mut row = json!({
                             "id": format!("{receipt_id}-answer"),
                             "conversation": message.conversation,
                             "sender": self_id,
@@ -1043,6 +1096,9 @@ impl MessagingService {
                             "direction": "out",
                             "state": "sent",
                         });
+                        if feishu_sender == FeishuSender::Representative {
+                            row["sentAs"] = json!("bot");
+                        }
                         let box_ = inner.inbox.entry(binding_id.to_string()).or_default();
                         box_.messages.push(row);
                         trim_inbox(box_);
@@ -1581,7 +1637,16 @@ impl MessagingService {
             }
         };
         let delivery = if channel == "feishu" {
-            feishu_send(&root, &profile, &message, request_id, text).await
+            feishu_send(
+                &root,
+                &profile,
+                &message,
+                request_id,
+                text,
+                FeishuSender::User,
+            )
+            .await
+            .map(|_| ())
         } else {
             dingtalk_send(&root, &profile, &message, request_id, text, false).await
         };
@@ -1689,7 +1754,9 @@ impl MessagingService {
             "nicknameRoutingVersion": 1,
             "roleWriteVersion": 1,
             "feishuSettingsVersion": 1,
+            "feishuGroupDeliveryVersion": 1,
             "feishuPreviewVersion": 1,
+            "feishuPublicBrainVersion": 1,
             "dingtalkAutoReplyPreviewVersion": 1,
             "dingtalkPreviewWikiVersion": 1,
             "dingtalkResponderVersion": 1,

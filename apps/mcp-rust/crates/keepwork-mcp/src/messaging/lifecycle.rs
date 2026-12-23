@@ -403,6 +403,7 @@ impl MessagingService {
         let run = inner.runs.get_mut(id).unwrap();
         run.binding.agent_owner = Some(owner.to_string());
         run.binding.agent_id = Some(agent_id.to_string());
+        super::rule_backup::remember(&self.home, &run.binding);
         let owners = self.persist_run_and_notify(&mut inner, id);
         drop(inner);
         self.bump_owners(owners);
@@ -488,6 +489,7 @@ impl MessagingService {
                 self.stop(&id);
                 let mut inner = self.lock();
                 if let Some(run) = inner.runs.get_mut(&id) {
+                    super::rule_backup::forget(&self.home, &run.binding);
                     run.binding.agent_owner = None;
                     run.binding.agent_id = None;
                     run.binding.agent_prompt = None;
@@ -544,9 +546,16 @@ impl MessagingService {
         view["error"] = json!(run.error);
         view["nextRetryAt"] = json!(run.next_retry_at);
         view["needsRepair"] = json!(run.status == "error");
+        if run.status == "error" && run.error == super::rule_backup::MISSING {
+            view["rebuildRulesVersion"] = json!(1);
+        }
         view["accountConnected"] = json!(!run.identity.is_empty());
         view["listening"] = json!(run.status == "listening");
         view["autoReply"] = json!(run.binding.enabled);
+        if run.binding.channel == "feishu" {
+            run.feishu_live.describe(run, &mut view);
+            view["lastPollAt"] = json!(run.last_poll_at);
+        }
         let _ = inner;
         view
     }
@@ -566,7 +575,7 @@ impl MessagingService {
         // readable rules falls back to the defaults. New bindings never stop an
         // existing run, so the wake list stays empty here — persona flows wake
         // owners through their own save path.
-        let (config, prompt) = rules_defaults(root).or_else(|error| {
+        let (mut config, prompt) = rules_defaults(root).or_else(|error| {
             if !Path::new(root).is_absolute()
                 || !std::fs::metadata(root).map(|m| m.is_dir()).unwrap_or(false)
             {
@@ -575,6 +584,14 @@ impl MessagingService {
                 Ok((default_config(), DEFAULT_PROMPT.to_string()))
             }
         })?;
+        // A new Feishu account starts with the same scope as WeChat. Do not
+        // reinterpret an existing allowlist or a saved account on reconnect.
+        if channel == "feishu"
+            && config["knowledge"] == json!([])
+            && config.get("feishuExcludedDirectories").is_none()
+        {
+            config["feishuExcludedDirectories"] = json!([]);
+        }
         let (id, woke) = self.configure(inner, channel, root, profile, config, &prompt)?;
         debug_assert!(woke.is_empty());
         let _ = woke;
@@ -602,6 +619,7 @@ impl MessagingService {
             receipts: Vec::new(),
             seen: Vec::new(),
             last_poll_at: None,
+            feishu_live: Default::default(),
             wake: HashMap::new(),
             history: HashMap::new(),
             ding_history: Default::default(),
@@ -711,6 +729,7 @@ impl MessagingService {
                 id: id.clone(),
                 root: root.to_string(),
                 profile: profile.to_string(),
+                feishu_bot_reply_groups: Vec::new(),
                 enabled: false,
                 agent_owner: None,
                 agent_id: None,
@@ -722,6 +741,7 @@ impl MessagingService {
         }
         if let Some(run) = inner.runs.get_mut(&id) {
             run.binding.rules_dir = (rules_dir != RULE_DIR).then_some(rules_dir);
+            super::rule_backup::remember(&self.home, &run.binding);
             run.history.clear();
             run.ding_history = Default::default();
         }
@@ -1330,13 +1350,10 @@ impl MessagingService {
             if inner.closed || !run.binding.enabled || run.generation != generation {
                 return Ok(());
             }
-            (
-                run.binding.clone(),
-                Some(read_rules(
-                    &run.binding.root,
-                    run.binding.rules_dir.as_deref(),
-                )?),
-            )
+            super::rule_backup::ensure(&self.home, &inner, &run.binding)?;
+            let rules = read_rules(&run.binding.root, run.binding.rules_dir.as_deref())?;
+            super::rule_backup::remember(&self.home, &run.binding);
+            (run.binding.clone(), Some(rules))
         };
         let binding_id = binding.id.clone();
         let all_groups = Self::has_available_agent(&binding, &self.personas.lock().rows);
@@ -1359,6 +1376,7 @@ impl MessagingService {
                 run.owns_identity = true;
                 run.self_id = self_open_id;
                 run.since = 0;
+                run.feishu_live = Default::default();
                 if let Some(rules) = &rules {
                     run.subscriptions = subscription_key(&rules.0, all_groups);
                 }
@@ -1381,8 +1399,7 @@ impl MessagingService {
             }
             let cursor_path = self.home.join(format!("{binding_id}.cursor.json"));
             let mut checkpoint = read_feishu_checkpoint(&cursor_path);
-            // Verify reception before reporting a live connection. Further
-            // sweeps wait ten minutes, matching Node's sweep-then-schedule.
+            // Always verify personal reception before starting event hints.
             let first = tokio::select! {
                 biased;
                 _ = listener_stopped(&mut stop_rx) => None,
@@ -1834,36 +1851,132 @@ pub(crate) async fn feishu_poll_task(
     mut stop: tokio::sync::watch::Receiver<bool>,
     done: tokio::sync::watch::Sender<bool>,
 ) {
+    use super::feishu_live as live;
+    use std::time::Duration;
+    use tokio::time::Instant;
+    let (hint_tx, mut hints) = tokio::sync::mpsc::channel(1);
+    let (end_events, event_stop) = tokio::sync::watch::channel(false);
+    let events = tokio::spawn(live::events(
+        service.clone(),
+        binding_id.clone(),
+        generation,
+        hint_tx,
+        event_stop,
+    ));
+    let cadence = Duration::from_millis(POLL_INTERVAL as u64);
+    let mut next = Instant::now() + cadence;
+    let mut backfill = Instant::now() + live::BACKFILL;
+    let mut group_cursor = 0;
+    let mut group_retry = HashMap::<String, Instant>::new();
+    let mut failures = 0u32;
     loop {
-        tokio::select! {
+        let hint = tokio::select! {
             biased;
             _ = listener_stopped(&mut stop) => break,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(POLL_INTERVAL as u64)) => {}
-        }
+            _ = tokio::time::sleep_until(next) => None,
+            Some(group) = hints.recv(), if failures == 0 => Some(group),
+        };
         if *stop.borrow() {
             break;
         }
-        let (root, profile) = {
+        let (root, profile, group) = {
             let inner = service.lock();
             match inner.runs.get(&binding_id) {
                 Some(run)
                     if run.generation == generation && run.binding.enabled && !inner.closed =>
                 {
-                    (run.binding.root.clone(), run.binding.profile.clone())
+                    let group = hint.clone().or_else(|| {
+                        live::next_group(&run.binding.feishu_bot_reply_groups, &mut group_cursor)
+                    });
+                    (run.binding.root.clone(), run.binding.profile.clone(), group)
                 }
                 _ => break,
             }
         };
-        let outcome = tokio::select! {
+        let wake = hint.is_some();
+        group_retry.retain(|_, until| *until > Instant::now());
+        let group = group.filter(|g| !group_retry.contains_key(g));
+        if wake && group.is_none() {
+            continue;
+        }
+        let scheduled = Instant::now();
+        let start_backfill = checkpoint.window.is_none() && scheduled >= backfill;
+        let full = checkpoint.window.is_some() || start_backfill;
+        let work = async {
+            let (_, user) = feishu_identity(&root, Some(&profile))
+                .await
+                .map_err(|e| e.message)?;
+            let since = checkpoint.since;
+            let search = async {
+                if wake {
+                    return Ok(());
+                }
+                feishu_search_page(
+                    &service,
+                    &binding_id,
+                    generation,
+                    &root,
+                    &profile,
+                    &user,
+                    &mut checkpoint,
+                    &cursor_path,
+                    full,
+                )
+                .await
+            };
+            let groups = async {
+                if let Some(g) = group {
+                    let success = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        live::group_page(&service, &binding_id, generation, &g, since),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    group_retry.insert(
+                        g,
+                        Instant::now() + Duration::from_secs(if success { 1 } else { 60 }),
+                    );
+                }
+            };
+            let (result, ()) = tokio::join!(search, groups);
+            result
+        };
+        let outcome: Result<(), String> = tokio::select! {
             biased;
             _ = listener_stopped(&mut stop) => break,
-            result = feishu_sweep(&service, &binding_id, generation, &root, &profile, &mut checkpoint, &cursor_path) => result,
+            result = work => result,
         };
         match outcome {
-            Ok(()) => {}
+            Ok(()) => {
+                if !wake {
+                    if start_backfill {
+                        backfill = Instant::now() + live::BACKFILL;
+                    }
+                    next = (scheduled + cadence).max(Instant::now() + Duration::from_secs(1));
+                }
+                if failures > 0 {
+                    failures = 0;
+                    live::backoff(&service, &binding_id, generation, 0);
+                }
+            }
             Err(message) => {
                 if *stop.borrow() {
                     break;
+                }
+                // Brief network outages and credential renewal should not
+                // turn a five-second check into a five-minute disconnect.
+                let retry = if message == "Feishu login required" && failures == 0 {
+                    Some(5)
+                } else if !needs_repair_text(&message) && failures < 3 {
+                    Some([10, 30, 60][failures as usize])
+                } else {
+                    None
+                };
+                if let Some(seconds) = retry {
+                    failures += 1;
+                    next = Instant::now() + Duration::from_secs(seconds);
+                    live::backoff(&service, &binding_id, generation, seconds * 1000);
+                    continue;
                 }
                 if needs_repair_text(&message) {
                     let mut guard = service.lock();
@@ -1910,6 +2023,8 @@ pub(crate) async fn feishu_poll_task(
             }
         }
     }
+    end_events.send_replace(true);
+    let _ = events.await;
     finish_feishu_poll(&service, &binding_id, generation);
     let _ = done.send(true);
 }
@@ -1966,9 +2081,25 @@ fn save_feishu_checkpoint(
     Ok(())
 }
 
-/// One bounded poll sweep, mirroring Node `pollFeishu` sweep semantics: a
-/// single 50-row search page over the trailing window; `has_more` keeps its
-/// token for the next tick instead of bursting through all pages.
+// Search indexing can lag behind group history. Preserve the legacy 11/22
+// minute recovery windows regardless of how often we check for new messages.
+const FEISHU_RECENT_MS: i64 = 660_000;
+
+pub(super) fn feishu_search_start(since: i64, end: i64) -> i64 {
+    since.max(end.saturating_sub(2 * FEISHU_RECENT_MS))
+}
+
+pub(super) fn feishu_in_window(message: &Incoming, start: i64, end: i64) -> bool {
+    let cutoff = if message.kind == "mention" && message.mentioned_self {
+        start
+    } else {
+        start.max(end.saturating_sub(FEISHU_RECENT_MS))
+    };
+    (cutoff..=end).contains(&message.time)
+}
+
+/// One full startup sweep. Subsequent reads share verified identity with
+/// the optional group history query and never overlap another sweep.
 pub(crate) async fn feishu_sweep(
     service: &Arc<MessagingService>,
     binding_id: &str,
@@ -1981,24 +2112,62 @@ pub(crate) async fn feishu_sweep(
     let identity = feishu_identity(root, Some(profile))
         .await
         .map_err(|error| error.message)?;
+    feishu_search_page(
+        service,
+        binding_id,
+        generation,
+        root,
+        profile,
+        &identity.1,
+        checkpoint,
+        cursor_path,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn feishu_search_page(
+    service: &Arc<MessagingService>,
+    binding_id: &str,
+    generation: u64,
+    root: &str,
+    profile: &str,
+    user: &str,
+    checkpoint: &mut FeishuCheckpoint,
+    cursor_path: &Path,
+    full: bool,
+) -> Result<(), String> {
     let end = now_ms();
     let window = match checkpoint.window.take() {
         Some(window) => window,
         None => {
-            json!({ "start": std::cmp::max(checkpoint.since, end - 660_000), "end": end, "token": "" })
+            let start = if full {
+                feishu_search_start(checkpoint.since, end)
+            } else {
+                checkpoint.since.max(end - super::feishu_live::RECENT_MS)
+            };
+            json!({ "start": start, "end": end, "queryEnd": super::feishu_live::server_end(end), "token": "" })
         }
     };
     checkpoint.window = Some(window.clone());
-    save_feishu_checkpoint(service, binding_id, generation, checkpoint, cursor_path)?;
+    if full {
+        save_feishu_checkpoint(service, binding_id, generation, checkpoint, cursor_path)?;
+    }
     let start = window["start"].as_i64().unwrap_or(0);
     let end_at = window["end"].as_i64().unwrap_or(end);
+    // Older in-flight page tokens must keep the original query bounds.
+    let query_end = window["queryEnd"]
+        .as_i64()
+        .unwrap_or(end_at)
+        .clamp(end_at, super::feishu_live::server_end(end_at));
     let mut args = vec![
         "im".to_string(),
         "+messages-search".to_string(),
         "--start".to_string(),
         iso_ms(start),
         "--end".to_string(),
-        iso_ms(end_at),
+        iso_ms(query_end),
         "--page-size".to_string(),
         "50".to_string(),
         "--no-reactions".to_string(),
@@ -2036,11 +2205,12 @@ pub(crate) async fn feishu_sweep(
         let Some(message) = feishu_incoming(
             row,
             &json!({ "chat_id": chat_id, "chat_mode": chat_type }),
-            &identity.1,
+            user,
         ) else {
             continue;
         };
-        if message.time < start || message.time > end_at {
+        if message.time > query_end || !feishu_in_window(&message, start, end_at.max(message.time))
+        {
             continue;
         }
         service
@@ -2055,7 +2225,9 @@ pub(crate) async fn feishu_sweep(
     } else {
         checkpoint.window = None;
     }
-    save_feishu_checkpoint(service, binding_id, generation, checkpoint, cursor_path)?;
+    if full || has_more {
+        save_feishu_checkpoint(service, binding_id, generation, checkpoint, cursor_path)?;
+    }
     let mut inner = service.lock();
     if let Some(run) = inner.runs.get_mut(binding_id) {
         if run.generation == generation && run.binding.enabled {
@@ -2069,6 +2241,7 @@ pub(crate) async fn feishu_sweep(
 
 // Free function so `decide_incoming` can stop a run without borrowing `self`.
 pub(crate) fn halt_runtime(run: &mut Runtime) {
+    run.feishu_live = Default::default();
     run.generation = run.generation.wrapping_add(1);
     run.retrying = false;
     run.next_retry_at = None;

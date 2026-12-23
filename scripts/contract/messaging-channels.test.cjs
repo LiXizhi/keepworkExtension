@@ -760,10 +760,17 @@ test('feishu connects, polls, reuses a binding, restarts and switches only after
   assert.equal(connected.json.accountConnected, true);
   assert.equal(connected.json.listening, true);
   assert.equal(connected.json.transport, 'polling');
-  assert.equal(connected.json.pollIntervalMs, 600_000);
+  assert.equal(connected.json.pollIntervalMs, 5_000);
+  assert.equal(connected.json.feishuEventReady, false);
   assert.match(connected.json.id, /^[0-9a-f]{32}$/);
   const bindingId = connected.json.id;
   const firstPoll = await waitForPoll(ownerA, bindingId);
+  const options = await persona(ownerA, 'GET', '/feishu-a/messaging-options');
+  assert.equal(options.json.feishuPublicBrainVersion, 1);
+  const inventory = await messaging(ownerA, 'GET', '/config?root=' + encodeURIComponent(brainA));
+  const saved = inventory.json.bindings.find(row => row.id === bindingId).config;
+  assert.deepEqual(saved.feishuExcludedDirectories, []);
+  assert.deepEqual(saved.knowledge, []);
 
   const repeated = await connect(ownerA, 'feishu-a', brainA);
   assert.equal(repeated.status, 200, JSON.stringify(repeated.json));

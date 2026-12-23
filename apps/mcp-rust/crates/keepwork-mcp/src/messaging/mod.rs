@@ -8,8 +8,8 @@
 //! - Implemented: binding lifecycle (`channel-connect` / `channel-login` /
 //!   `bind` / `channel-start` / `channel-stop`), channel claims and explicit
 //!   `switchFromRoot` switching, dedup / trigger / hourly reply budgets, the
-//!   DingTalk ndjson listener with the 5-minute reconnect, Feishu 10-minute
-//!   single-page polls with cursor checkpoints, inbox views and actions,
+//!   DingTalk ndjson listener with the 5-minute reconnect, Feishu event hints
+//!   and personal reads with cursor checkpoints, inbox views and actions,
 //!   manual replies, Keepwork-model auto answers, and the persistence files
 //!   (`bindings.json`, `<id>.json`, `inbox.json`, `channel-roots.json`,
 //!   `<id>.cursor.json`).
@@ -24,6 +24,7 @@ mod dingtalk;
 mod dingtalk_quote;
 mod enterprise;
 mod feishu;
+mod feishu_live;
 mod feishu_settings;
 mod http;
 mod image_reply;
@@ -33,6 +34,7 @@ mod migration;
 pub(crate) mod policy;
 mod read;
 mod refresh;
+mod rule_backup;
 mod service;
 #[cfg(test)]
 mod tests;
@@ -70,7 +72,7 @@ pub(crate) const DEFAULT_PROMPT: &str = "你是用户的第二大脑问答助手
 pub(crate) const REPLY_HOUR: i64 = 3_600_000;
 pub(crate) const REPLY_MAX_WAIT: i64 = 600_000;
 pub(crate) const RECONNECT_DELAY: i64 = 300_000;
-pub(crate) const POLL_INTERVAL: i64 = 600_000;
+pub(crate) const POLL_INTERVAL: i64 = 5_000;
 pub(crate) const CLI_TIMEOUT_MS: u64 = 45_000;
 pub(crate) const LOGIN_TIMEOUT_MS: u64 = 180_000;
 

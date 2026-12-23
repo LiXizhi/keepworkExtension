@@ -102,19 +102,45 @@ export async function feishuConversation(root: string, profile: string, target: 
         if (!Array.isArray(data.messages)) throw Error('Unexpected Feishu conversation response');
         return data.messages;
     };
-    const rows = await read(['+chat-messages-list', '--chat-id', target.conversation]);
-    const thread = target.thread || rows.find((row: any) => row.message_id === target.id)?.thread_id;
-    if (thread) rows.push(...await read(['+threads-messages-list', '--thread', thread]));
+    // CLI timestamps may have minute precision. Positions are local to a page's
+    // conversation or thread. Older CLIs only provide the requested desc order.
+    const chronological = (rows: any[]) => {
+        const page: {message:Incoming; position:number}[] = [];
+        const unpositioned = new Set<number>();
+        for (const row of rows.slice().reverse()) {
+            if (row.chat_id && row.chat_id !== target.conversation) continue;
+            // Include bot/AI messages and media placeholders as context, never as reply triggers.
+            const message = feishuIncoming({...row, sender_type:undefined, senderType:undefined, sender:{id:row.sender?.id || row.sender?.open_id},
+                msg_type:'text', content:typeof row.content === 'string' ? row.content : '[非文本消息]'},
+                {chat_id:target.conversation, chat_mode:target.kind === 'direct' ? 'p2p' : 'group'}, identity.self);
+            if (!message) continue;
+            message.automated = automatedSender(row) || message.automated;
+            const position = /^\d+$/.test(String(row.message_position)) ? Number(row.message_position) : NaN;
+            if (!Number.isSafeInteger(position)) unpositioned.add(message.time);
+            page.push({message,position});
+        }
+        return page.sort((a,b) => a.message.time - b.message.time ||
+            (unpositioned.has(a.message.time) ? 0 : a.position - b.position)).map(entry=>entry.message);
+    };
+    const chat = chronological(await read(['+chat-messages-list', '--chat-id', target.conversation]));
+    const thread = target.thread || chat.find(row => row.id === target.id)?.thread;
+    const pages = [chat];
+    if (thread) pages.push(chronological(await read(['+threads-messages-list', '--thread', thread])));
+    // Anchor each page at the target. An unanchored same-minute row cannot be
+    // proved earlier, so keep it after the target for the human takeover check.
     const messages = new Map<string, Incoming>();
-    for (const row of rows) {
-        // Include bot/AI messages and media placeholders as context, never as reply triggers.
-        const normalized = feishuIncoming({...row, sender_type:undefined, senderType:undefined, sender:{id:row.sender?.id || row.sender?.open_id},
-            msg_type:'text', content:typeof row.content === 'string' ? row.content : '[非文本消息]'},
-            {chat_id:target.conversation, chat_mode:target.kind === 'direct' ? 'p2p' : 'group'}, identity.self);
-        if (normalized) messages.set(normalized.id, {...normalized, automated:automatedSender(row) || normalized.automated});
+    const before = new Set<string>();
+    for (const page of pages) {
+        const index = page.findIndex(row => row.id === target.id);
+        for (const [i,row] of page.entries()) {
+            if (messages.has(row.id)) continue;
+            messages.set(row.id,row);
+            if (i < index) before.add(row.id);
+        }
     }
     if (signal?.aborted) throw Error('Cancelled');
-    return [...messages.values()].sort((a,b) => a.time-b.time || a.id.localeCompare(b.id));
+    const relativeOrder = (row: Incoming) => row.id === target.id ? 0 : before.has(row.id) ? -1 : 1;
+    return [...messages.values()].sort((a,b) => a.time-b.time || relativeOrder(a)-relativeOrder(b));
 }
 export { conversationContext as feishuContext } from './messagingPolicy';
 

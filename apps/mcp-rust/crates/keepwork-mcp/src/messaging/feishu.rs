@@ -37,6 +37,19 @@ pub(crate) fn parse_feishu_identity(
         .unwrap_or(Value::Null);
     let open_id = user["openId"].as_str().unwrap_or("");
     let app_id = value["appId"].as_str().unwrap_or("");
+    // A failed online check with a still-valid local login is inconclusive.
+    // Refuse this operation but let the listener retry verification on backoff.
+    if user["status"] == "verify_failed"
+        && user["tokenStatus"] == "valid"
+        && !open_id.is_empty()
+        && !app_id.is_empty()
+        && profile.is_some_and(|expected| expected == format!("{app_id}:{open_id}"))
+    {
+        return Err(DwsError {
+            uncertain: false,
+            message: "Feishu identity verification temporarily unavailable".into(),
+        });
+    }
     if user["status"].as_str() != Some("ready")
         || user["available"].as_bool() != Some(true)
         || user["verified"].as_bool() != Some(true)
@@ -119,7 +132,7 @@ pub(crate) async fn feishu_conversation(
         ]);
         args
     };
-    let mut rows = {
+    let rows = {
         let result = lark_call(
             &read(vec![
                 "+chat-messages-list".into(),
@@ -138,10 +151,15 @@ pub(crate) async fn feishu_conversation(
     };
     let thread = target.thread.clone().or_else(|| {
         rows.iter()
+            .filter(|row| {
+                row["chat_id"]
+                    .as_str()
+                    .is_none_or(|id| id == target.conversation)
+            })
             .find(|row| row["message_id"].as_str() == Some(target.id.as_str()))
             .and_then(|row| row["thread_id"].as_str().map(str::to_string))
     });
-    if let Some(thread) = thread {
+    let replies = if let Some(thread) = thread {
         let more = lark_call(
             &read(vec![
                 "+threads-messages-list".into(),
@@ -153,60 +171,153 @@ pub(crate) async fn feishu_conversation(
         .await
         .map_err(|error| MessageError::bad(error.message))?;
         let data = feishu_page(&more);
-        if let Some(messages) = data["messages"].as_array() {
-            rows.extend(messages.iter().cloned());
-        }
-    }
-    let mut messages: HashMap<String, Incoming> = HashMap::new();
-    for row in &rows {
-        if row["deleted"].as_bool() == Some(true) {
-            continue;
-        }
-        let automated = automated_sender(row);
-        let row = json!({
-            "message_id": row["message_id"].as_str().unwrap_or_default(),
-            "sender": { "id": row.pointer("/sender/id").or_else(|| row.pointer("/sender/open_id")).cloned().unwrap_or(Value::Null) },
-            "create_time": row["create_time"],
-            "msg_type": "text",
-            "content": if row["content"].is_string() { row["content"].clone() } else { json!("[非文本消息]") },
-            "thread_id": row["thread_id"].clone(),
-            "chat_mode": if target.kind == "direct" { "p2p" } else { "group" },
-        });
-        let normalized =
-            feishu_incoming(&row, &json!({ "chat_id": target.conversation }), &self_id);
-        if let Some(mut message) = normalized {
-            message.automated |= automated;
-            messages.insert(message.id.clone(), message);
-        }
-    }
-    let mut rows: Vec<Incoming> = messages.into_values().collect();
-    rows.sort_by(|a, b| a.time.cmp(&b.time).then_with(|| a.id.cmp(&b.id)));
-    Ok(rows)
+        data["messages"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| MessageError::bad("Unexpected Feishu thread response"))?
+    } else {
+        Vec::new()
+    };
+    Ok(feishu_history(&rows, &replies, target, &self_id))
 }
 
-pub(crate) async fn feishu_send(
+// Both CLI calls request newest first. The display clock can have minute
+// precision and message IDs are opaque. A position belongs to its own page,
+// so order chat and thread independently before merging at the target.
+pub(super) fn feishu_history(
+    chat: &[Value],
+    replies: &[Value],
+    target: &Incoming,
+    self_id: &str,
+) -> Vec<Incoming> {
+    let mut seen = HashSet::new();
+    let mut messages = Vec::new();
+    for page in [chat, replies] {
+        let mut ordered = Vec::new();
+        for row in page.iter().rev() {
+            if row["deleted"].as_bool() == Some(true)
+                || row["chat_id"]
+                    .as_str()
+                    .is_some_and(|id| id != target.conversation)
+            {
+                continue;
+            }
+            let automated = automated_sender(row);
+            let pos = row["message_position"]
+                .as_u64()
+                .or_else(|| row["message_position"].as_str()?.parse::<u64>().ok());
+            let row = json!({
+                "message_id": row["message_id"].as_str().unwrap_or_default(),
+                "sender": { "id": row.pointer("/sender/id").or_else(|| row.pointer("/sender/open_id")).cloned().unwrap_or(Value::Null) },
+                "create_time": row["create_time"],
+                "msg_type": "text",
+                "content": if row["content"].is_string() { row["content"].clone() } else { json!("[非文本消息]") },
+                "thread_id": row["thread_id"].clone(),
+                "chat_mode": if target.kind == "direct" { "p2p" } else { "group" },
+            });
+            let normalized =
+                feishu_incoming(&row, &json!({ "chat_id": target.conversation }), self_id);
+            if let Some(mut message) = normalized {
+                message.automated |= automated;
+                ordered.push((message, pos));
+            }
+        }
+        ordered.sort_by_key(|(m, _)| m.time);
+        for tied in ordered.chunk_by_mut(|a, b| a.0.time == b.0.time) {
+            if tied.iter().all(|(_, pos)| pos.is_some()) {
+                tied.sort_by_key(|(_, pos)| *pos);
+            }
+        }
+        let anchor = ordered.iter().position(|(m, _)| m.id == target.id);
+        for (i, (message, _)) in ordered.into_iter().enumerate() {
+            if seen.insert(message.id.clone()) {
+                // With no common anchor, an equal-minute human post could
+                // be a takeover. Keep it on the later side conservatively.
+                let side = anchor.map_or(std::cmp::Ordering::Greater, |j| i.cmp(&j));
+                messages.push((message, side));
+            }
+        }
+    }
+    messages.sort_by_key(|(m, side)| (m.time, *side));
+    messages.into_iter().map(|(m, _)| m).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FeishuSender {
+    User,
+    Representative,
+}
+
+impl FeishuSender {
+    pub(super) fn for_auto_reply(binding: &service::Binding, target: &Incoming) -> Self {
+        if binding.channel == "feishu"
+            && target.kind == "mention"
+            && target.mentioned_self
+            && !target.automated
+            && !target.conversation.is_empty()
+            && binding
+                .feishu_bot_reply_groups
+                .contains(&target.conversation)
+        {
+            Self::Representative
+        } else {
+            Self::User
+        }
+    }
+
+    pub(super) fn identity(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Representative => "bot",
+        }
+    }
+
+    pub(super) fn signed_text(
+        self,
+        status: &Value,
+        profile: &str,
+        text: &str,
+    ) -> Result<String, MessageError> {
+        parse_feishu_identity(status, Some(profile)).map_err(|e| MessageError::bad(e.message))?;
+        if self == Self::User {
+            return Ok(text.to_owned());
+        }
+        let bot = &status["identities"]["bot"];
+        if bot["available"] != true || bot["verified"] != true || bot["status"] != "ready" {
+            return Err(MessageError::bad("飞书机器人身份未通过验证，未发送代答。"));
+        }
+        let name = status["identities"]["user"]["userName"]
+            .as_str()
+            .unwrap_or_default()
+            .trim();
+        if name.is_empty()
+            || name.chars().count() > 80
+            || name.contains(['【', '】', '<', '>'])
+            || name.chars().any(char::is_control)
+        {
+            return Err(MessageError::bad("无法核实飞书本人署名，未发送代答。"));
+        }
+        let body = text.trim_start_matches("【AI 代答】").trim_start();
+        if body.is_empty() {
+            return Err(MessageError::bad("代答内容为空。"));
+        }
+        Ok(format!("【{name} · AI 代答】{body}"))
+    }
+}
+
+pub(super) async fn feishu_send(
     root: &str,
     profile: &str,
     target: &Incoming,
     id: &str,
     text: &str,
-) -> Result<(), MessageError> {
-    feishu_identity_checked(root, profile).await?;
-    let marker = marker_tag(text);
-    let body = if marker.is_empty() {
-        text
-    } else {
-        &text[marker.len()..]
-    };
-    let parts = if marker.is_empty() {
-        split_reply(body, 6000)
-    } else {
-        let budget = 6000 - marker.len();
-        split_reply(body, budget)
-            .into_iter()
-            .map(|part| format!("{marker}{part}"))
-            .collect::<Vec<_>>()
-    };
+    sender: FeishuSender,
+) -> Result<String, MessageError> {
+    let status = feishu_status(root, Some(profile))
+        .await
+        .map_err(|e| MessageError::bad(e.message))?;
+    let text = sender.signed_text(&status, profile, text)?;
+    let parts = feishu_reply_parts(&text);
     for (index, part) in parts.iter().enumerate() {
         let key = format!("{}:{}", id, index);
         let digest = sha256_hex(&[key.as_bytes()])[..48].to_string();
@@ -214,7 +325,7 @@ pub(crate) async fn feishu_send(
             "im".to_string(),
             "+messages-reply".to_string(),
             "--as".into(),
-            "user".into(),
+            sender.identity().into(),
             "--profile".into(),
             profile.split(':').next().unwrap_or("").to_string(),
             "--message-id".into(),
@@ -226,11 +337,47 @@ pub(crate) async fn feishu_send(
             "--format".into(),
             "json".into(),
         ];
-        lark_call(&args, root)
-            .await
-            .map_err(|error| MessageError::bad(error.message))?;
+        let receipt = lark_call(&args, root).await.map_err(|error| {
+            let mut failure = MessageError::bad(error.message);
+            if error.uncertain && sender == FeishuSender::Representative {
+                failure.code = Some("DELIVERY_UNKNOWN");
+            }
+            failure
+        })?;
+        if sender == FeishuSender::Representative && !confirmed_bot_reply(&receipt) {
+            return Err(MessageError {
+                code: Some("DELIVERY_UNKNOWN"),
+                ..MessageError::bad("未收到飞书机器人发送回执，请先核对群消息。")
+            });
+        }
     }
-    Ok(())
+    Ok(text)
+}
+
+pub(super) fn confirmed_bot_reply(receipt: &Value) -> bool {
+    receipt["identity"] == "bot"
+        && receipt["ok"] == true
+        && receipt["data"]["message_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+}
+
+pub(super) fn feishu_reply_parts(text: &str) -> Vec<String> {
+    let marker = marker_tag(text);
+    let body = if marker.is_empty() {
+        text
+    } else {
+        &text.trim_start()[marker.len()..]
+    };
+    if marker.is_empty() {
+        split_reply(body, 6000)
+    } else {
+        let budget = 6000 - marker.len();
+        split_reply(body, budget)
+            .into_iter()
+            .map(|part| format!("{marker}{part}"))
+            .collect::<Vec<_>>()
+    }
 }
 
 /// Marker tag like `【XX · AI】` / `【AI 代答】` at the start of a reply.
@@ -243,7 +390,7 @@ pub(crate) fn marker_tag(text: &str) -> String {
     // The tag ends at the closing bracket plus its byte length.
     let closing = "】".len();
     let full = &trimmed[..end + closing];
-    if regex_is_match(r"^【[^【】\r\n]{1,80}\s*·\s*AI】$", full) {
+    if regex_is_match(r"^【[^【】\r\n]{1,80}\s*·\s*AI(?: 代答)?】$", full) {
         return full.to_string();
     }
     if full == "【AI 代答】" {
@@ -394,106 +541,6 @@ pub(crate) async fn feishu_group_name(
         .ok_or_else(|| MessageError::bad("Group name unavailable"))
 }
 
-#[cfg(test)]
-mod group_tests {
-    use super::*;
-
-    #[test]
-    fn feishu_group_lookups_keep_large_cli_buffers_off_the_worker_stack() {
-        // These futures are nested inside the persona HTTP handler. Unboxed
-        // pipe read buffers caused stack overflow on Windows debug workers.
-        let gate = tokio::sync::Semaphore::new(1);
-        let sizes = [
-            std::mem::size_of_val(&feishu_groups("", "", "", &gate)),
-            std::mem::size_of_val(&feishu_group_name("", "", "oc_group")),
-        ];
-        assert!(sizes.iter().all(|size| *size < 8192), "{sizes:?}");
-    }
-
-    #[tokio::test]
-    async fn named_chats_keep_real_names_and_optional_external_flags_without_detail_reads() {
-        let mut rows = feishu_group_rows(&json!({"chats":[
-            {"chat_id":"oc_a","chat_mode":"group","external":true,"name":"小明、小红",
-             "i18n_names":{"zh_cn":"另一名称"}},
-            {"chat_id":"oc_b","external":false,"name":" ", "i18n_names":{"zh_cn":" 团队 "}},
-            {"chat_id":"oc_c","external":"false","name":"oc_c","i18n_names":{"zh_cn":"产品群"}},
-            {"chat_id":"private","chat_mode":"p2p"},
-            {"chat_id":"old","chat_status":"dissolved"},
-            {"chat_id":""}
-        ]}))
-        .unwrap();
-        fill_missing_group_names(&mut rows, Duration::from_secs(1), |_| async {
-            panic!("Named chats must not require a detail lookup")
-        })
-        .await;
-        assert_eq!(
-            json!(rows),
-            json!([
-                {"id":"oc_a","name":"小明、小红","external":true},
-                {"id":"oc_b","name":"团队","external":false},
-                {"id":"oc_c","name":"产品群"}
-            ])
-        );
-    }
-
-    #[test]
-    fn detail_checks_chat_id_and_rejects_placeholder_names() {
-        let detail =
-            feishu_page(&json!({"data":{"chat_id":"oc_a","i18n_names":{"zh_cn":"研发群"}}}));
-        assert_eq!(feishu_chat_name(&detail, "oc_a").as_deref(), Some("研发群"));
-        assert_eq!(feishu_chat_name(&detail, "oc_b"), None);
-        assert_eq!(
-            feishu_chat_name(
-                &json!({"name":" oc_a ","i18n_names":{"zh_cn":"oc_a"}}),
-                "oc_a"
-            ),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn detail_reads_are_deduplicated_bounded_and_keep_partial_successes_on_timeout() {
-        use std::cell::Cell;
-        let mut rows = feishu_group_rows(&json!({"chats":[
-            {"chat_id":"slow","name":""}, {"chat_id":"found","name":"found","external":true},
-            {"chat_id":"found"}, {"chat_id":"denied"}, {"chat_id":"also-found"}, {"chat_id":"over-limit"}
-        ]})).unwrap();
-        let calls = Cell::new(0);
-        let active = Cell::new(0);
-        let peak = Cell::new(0);
-        let read = |id: String| {
-            calls.set(calls.get() + 1);
-            active.set(active.get() + 1);
-            peak.set(peak.get().max(active.get()));
-            let active = &active;
-            async move {
-                if id == "slow" {
-                    std::future::pending::<()>().await;
-                }
-                active.set(active.get() - 1);
-                (id != "denied").then(|| format!("{id} label"))
-            }
-        };
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            fill_missing_group_names(&mut rows, Duration::from_millis(40), read),
-        )
-        .await
-        .unwrap();
-        assert_eq!(calls.get(), 4);
-        assert_eq!(peak.get(), 2);
-        assert_eq!(rows[0]["name"], "slow");
-        assert_eq!(
-            rows[1],
-            json!({"id":"found","name":"found label","external":true})
-        );
-        assert_eq!(rows[2]["name"], "found label");
-        assert_eq!(rows[3]["name"], "denied");
-        assert_eq!(rows[4]["name"], "also-found label");
-        assert_eq!(rows[5]["name"], "over-limit");
-    }
-}
-
 /// Mirror of Node `feishuSenderName`: resolve a sender's display name through
 /// the personal access token, returning an empty string when the directory
 /// cannot confirm a name different from the open ID.
@@ -599,4 +646,104 @@ pub fn feishu_incoming(row: &Value, chat: &Value, self_id: &str) -> Option<Incom
         quoted: None,
         recovered: false,
     })
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn feishu_group_lookups_keep_large_cli_buffers_off_the_worker_stack() {
+        // These futures are nested inside the persona HTTP handler. Unboxed
+        // pipe read buffers caused stack overflow on Windows debug workers.
+        let gate = tokio::sync::Semaphore::new(1);
+        let sizes = [
+            std::mem::size_of_val(&feishu_groups("", "", "", &gate)),
+            std::mem::size_of_val(&feishu_group_name("", "", "oc_group")),
+        ];
+        assert!(sizes.iter().all(|size| *size < 8192), "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn named_chats_keep_real_names_and_optional_external_flags_without_detail_reads() {
+        let mut rows = feishu_group_rows(&json!({"chats":[
+            {"chat_id":"oc_a","chat_mode":"group","external":true,"name":"小明、小红",
+             "i18n_names":{"zh_cn":"另一名称"}},
+            {"chat_id":"oc_b","external":false,"name":" ", "i18n_names":{"zh_cn":" 团队 "}},
+            {"chat_id":"oc_c","external":"false","name":"oc_c","i18n_names":{"zh_cn":"产品群"}},
+            {"chat_id":"private","chat_mode":"p2p"},
+            {"chat_id":"old","chat_status":"dissolved"},
+            {"chat_id":""}
+        ]}))
+        .unwrap();
+        fill_missing_group_names(&mut rows, Duration::from_secs(1), |_| async {
+            panic!("Named chats must not require a detail lookup")
+        })
+        .await;
+        assert_eq!(
+            json!(rows),
+            json!([
+                {"id":"oc_a","name":"小明、小红","external":true},
+                {"id":"oc_b","name":"团队","external":false},
+                {"id":"oc_c","name":"产品群"}
+            ])
+        );
+    }
+
+    #[test]
+    fn detail_checks_chat_id_and_rejects_placeholder_names() {
+        let detail =
+            feishu_page(&json!({"data":{"chat_id":"oc_a","i18n_names":{"zh_cn":"研发群"}}}));
+        assert_eq!(feishu_chat_name(&detail, "oc_a").as_deref(), Some("研发群"));
+        assert_eq!(feishu_chat_name(&detail, "oc_b"), None);
+        assert_eq!(
+            feishu_chat_name(
+                &json!({"name":" oc_a ","i18n_names":{"zh_cn":"oc_a"}}),
+                "oc_a"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_reads_are_deduplicated_bounded_and_keep_partial_successes_on_timeout() {
+        use std::cell::Cell;
+        let mut rows = feishu_group_rows(&json!({"chats":[
+            {"chat_id":"slow","name":""}, {"chat_id":"found","name":"found","external":true},
+            {"chat_id":"found"}, {"chat_id":"denied"}, {"chat_id":"also-found"}, {"chat_id":"over-limit"}
+        ]})).unwrap();
+        let calls = Cell::new(0);
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let read = |id: String| {
+            calls.set(calls.get() + 1);
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            let active = &active;
+            async move {
+                if id == "slow" {
+                    std::future::pending::<()>().await;
+                }
+                active.set(active.get() - 1);
+                (id != "denied").then(|| format!("{id} label"))
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            fill_missing_group_names(&mut rows, Duration::from_millis(40), read),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 4);
+        assert_eq!(peak.get(), 2);
+        assert_eq!(rows[0]["name"], "slow");
+        assert_eq!(
+            rows[1],
+            json!({"id":"found","name":"found label","external":true})
+        );
+        assert_eq!(rows[2]["name"], "found label");
+        assert_eq!(rows[3]["name"], "denied");
+        assert_eq!(rows[4]["name"], "also-found label");
+        assert_eq!(rows[5]["name"], "over-limit");
+    }
 }
