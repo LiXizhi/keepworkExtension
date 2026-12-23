@@ -266,15 +266,27 @@ async fn feishu_preview_distinguishes_disabled_lookup_from_no_hits() {
     let brain = f.dir.join("brain");
     fs::write(brain.join("public/topic.md"), "蓝鲸在周末举办讲座。").unwrap();
     fs::create_dir_all(brain.join("_wiki")).unwrap();
-    fs::write(brain.join("_wiki/hidden.md"), "活动模型是未授权的内部词条。").unwrap();
+    fs::write(
+        brain.join("_wiki/hidden.md"),
+        "活动模型是未授权的内部词条。",
+    )
+    .unwrap();
     for paths in [json!([]), json!(["public"])] {
         let mut config = crate::messaging::policy::default_config();
         config["knowledge"] = paths.clone();
         fs::write(f.rules.join("config.json"), config.to_string()).unwrap();
-        let answer = model::MODEL_FIXTURE.scope(|payload| {
-            assert!(!payload.to_string().contains("内部词条"));
-            json!({"result":"公司大脑的 wiki 里目前没有专门条目。"})
-        }, f.post(json!({"binding":BINDING,"question":"活动模型是什么","knowledge":["_wiki"]}))).await.unwrap();
+        let answer = model::MODEL_FIXTURE
+            .scope(
+                |payload| {
+                    assert!(!payload.to_string().contains("内部词条"));
+                    json!({"result":"公司大脑的 wiki 里目前没有专门条目。"})
+                },
+                f.post(
+                    json!({"binding":BINDING,"question":"活动模型是什么","knowledge":["_wiki"]}),
+                ),
+            )
+            .await
+            .unwrap();
         let text = answer["text"].as_str().unwrap();
         assert!(!text.contains("没有专门条目"), "{text}");
         assert_eq!(answer["sources"], json!([]));
@@ -295,7 +307,11 @@ async fn feishu_preview_answers_only_from_an_authorized_exact_definition() {
     fs::create_dir_all(brain.join("_wiki/notes")).unwrap();
     fs::write(brain.join("_wiki/notes/features.md"),
         "## 词表\n\n| Live Model (活动模型) | Advanced rigged character with full bone hierarchy for use as actor |").unwrap();
-    fs::write(f.rules.join("config.json"), json!({"version":1,"keywords":[],"groups":[],"knowledge":["_wiki"]}).to_string()).unwrap();
+    fs::write(
+        f.rules.join("config.json"),
+        json!({"version":1,"keywords":[],"groups":[],"knowledge":["_wiki"]}).to_string(),
+    )
+    .unwrap();
     let body = json!({"binding":BINDING,"question":"@小明 活动模型是什么？"});
     let result = model::MODEL_FIXTURE.scope(|payload| {
         let system = payload["messages"][0]["content"].as_str().unwrap();
@@ -303,12 +319,27 @@ async fn feishu_preview_answers_only_from_an_authorized_exact_definition() {
         json!({"result":"【AI 代答】公司大脑的 wiki 里目前没有专门条目，我不能在未获准资料的情况下编造定义。"})
     }, f.post(body.clone())).await.unwrap();
     let text = result["text"].as_str().unwrap();
-    assert!(text.contains("bone hierarchy") && text.contains("_wiki/notes/features.md"), "{text}");
+    assert!(
+        text.contains("bone hierarchy") && text.contains("_wiki/notes/features.md"),
+        "{text}"
+    );
     assert_eq!(result["sources"], json!(["_wiki/notes/features.md"]));
-    let silent = model::MODEL_FIXTURE.scope(|_| json!({"result":"(...)"}), f.post(body.clone())).await.unwrap();
+    let silent = model::MODEL_FIXTURE
+        .scope(|_| json!({"result":"(...)"}), f.post(body.clone()))
+        .await
+        .unwrap();
     assert_eq!(silent["status"], "needs-owner");
-    let good = model::MODEL_FIXTURE.scope(|_| json!({"result":"活动模型是带有完整骨骼层级的角色。来源：_wiki/notes/features.md"}), f.post(body)).await.unwrap();
-    assert_eq!(good["text"], "【AI 代答】活动模型是带有完整骨骼层级的角色。来源：_wiki/notes/features.md");
+    let good = model::MODEL_FIXTURE
+        .scope(
+            |_| json!({"result":"活动模型是带有完整骨骼层级的角色。来源：_wiki/notes/features.md"}),
+            f.post(body),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        good["text"],
+        "【AI 代答】活动模型是带有完整骨骼层级的角色。来源：_wiki/notes/features.md"
+    );
 }
 
 #[tokio::test]
