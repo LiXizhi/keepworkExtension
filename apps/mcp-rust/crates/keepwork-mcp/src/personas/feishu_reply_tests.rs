@@ -261,6 +261,213 @@ async fn feishu_reply_clock_resists_stale_history_and_preserves_silence() {
 }
 
 #[tokio::test]
+#[ignore = "requires a local Paracraft brain, no network or model"]
+async fn feishu_live_model_from_real_wiki() {
+    let root = std::env::var("KEEPWORK_TEST_PARACRAFT_BRAIN").unwrap();
+    let cfg = crate::messaging::policy::channel_defaults("feishu");
+    let config = crate::messaging::policy::config_value(&cfg).unwrap();
+    for question in ["@小明 活动模型是什么", "什么是活动模型？"] {
+        let evidence = FeishuEvidence::retrieve(&root, &config, question).await;
+        let text = exact_definition(&evidence.0.knowledge, question).unwrap();
+        assert!(text.contains("bone hierarchy"));
+        assert!(text.ends_with("_wiki/notes/paracraft-features.md"));
+    }
+    for question in ["@小明 3d世界种机关的作用是什么", "3D世界中的机关有什么用？"]
+    {
+        let evidence = FeishuEvidence::retrieve(&root, &config, question).await;
+        let example = purpose_example(&evidence.0, question).unwrap();
+        assert!(example.contains("拖动机关打开门"));
+        assert!(example.ends_with("_wiki/notes/open-apps-iot-vr-papers.md"));
+    }
+}
+
+#[tokio::test]
+async fn feishu_preview_uses_matching_exercise_when_model_reuses_an_old_citation() {
+    let f = Fixture::new();
+    let brain = f.dir.join("brain");
+    fs::create_dir_all(brain.join("_wiki")).unwrap();
+    fs::write(
+        brain.join("_wiki/game.md"),
+        "| 项目2：迷宫 | 1 布置场景 / 2 拉动拉杆升起吊桥 |",
+    )
+    .unwrap();
+    fs::write(
+        f.rules.join("config.json"),
+        crate::messaging::policy::channel_defaults("feishu").to_string(),
+    )
+    .unwrap();
+    let body = json!({"binding":BINDING,"question":"@小明 拉杆有什么用？"});
+    let answer = model::MODEL_FIXTURE
+        .scope(
+            |_| json!({"result":"来源：_wiki/previous.md"}),
+            f.post(body.clone()),
+        )
+        .await
+        .unwrap();
+    let text = answer["text"].as_str().unwrap();
+    assert!(
+        text.contains("拉动拉杆升起吊桥") && text.ends_with("_wiki/game.md"),
+        "{text}"
+    );
+    let silent = model::MODEL_FIXTURE
+        .scope(|_| json!({"result":"(...)"}), f.post(body))
+        .await
+        .unwrap();
+    assert_eq!(silent["status"], "needs-owner");
+}
+
+#[tokio::test]
+async fn feishu_exclusion_blocks_nested_sources_and_draft_overrides() {
+    let f = Fixture::new();
+    let brain = f.dir.join("brain");
+    fs::create_dir_all(brain.join("_wiki/hidden")).unwrap();
+    fs::write(brain.join("_wiki/hidden/topic.md"), "蓝鲸活动在内部举行。").unwrap();
+    let mut config = crate::messaging::policy::channel_defaults("feishu");
+    config["feishuExcludedDirectories"] = json!(["private", "_wiki\\hidden"]);
+    fs::write(f.rules.join("config.json"), config.to_string()).unwrap();
+    let answer = model::MODEL_FIXTURE.scope(|payload| {
+        assert!(!payload.to_string().contains("内部"));
+        assert!(payload.to_string().contains("周末举办"));
+        json!({"result":"周末举办。"})
+    }, f.post(json!({"binding":BINDING,"question":"蓝鲸活动什么时候举办？","config":{"feishuExcludedDirectories":[]}}))).await.unwrap();
+    assert_eq!(answer["sources"], json!(["public/topic.md"]));
+}
+
+#[test]
+fn feishu_citations_are_resolved_only_from_this_turn() {
+    let sources = vec!["_wiki/notes/lesson.md".to_owned()];
+    assert_eq!(
+        checked_citation("可用来开门。\n来源：1", &sources).unwrap(),
+        "可用来开门。\n来源：_wiki/notes/lesson.md"
+    );
+    for text in [
+        "来源：0",
+        "来源：[2]",
+        "来源：_wiki/notes/other.md",
+        "见 `_wiki/前一题.md`",
+    ] {
+        assert!(checked_citation(text, &sources).is_none());
+    }
+    assert_eq!(checked_citation("好的。", &[]).as_deref(), Some("好的。"));
+}
+
+#[test]
+fn feishu_purpose_query_keeps_the_subject_and_leaves_other_questions_intact() {
+    for (q, topic) in [
+        ("@小明 3d世界种机关的作用是什么", "机关"),
+        ("在3D世界中的机关有什么用？", "机关"),
+        ("请问，电影方块的作用是什么？", "电影方块"),
+        ("它有什么用", "它有什么用"),
+        ("机关的作用是什么，能演示吗", "机关的作用是什么，能演示吗"),
+        ("今天星期几", "今天星期几"),
+    ] {
+        assert_eq!(knowledge_query(q), topic);
+    }
+}
+
+#[test]
+fn feishu_only_quotes_a_matching_glossary_entry() {
+    let sources = "来源：_wiki/page.md\n| Live Model (活动模型) | Advanced rigged character |";
+    for q in [
+        "活动模型的报价是什么",
+        "活动模型是什么，多少钱",
+        "活动模型怎么用",
+        "活动是什么",
+    ] {
+        assert_eq!(exact_definition(sources, q), None);
+    }
+    assert_eq!(
+        exact_definition(
+            "来源：_wiki/page.md\n| 课堂案例 | 魔方、活动模型和编程 |",
+            "什么是活动模型"
+        ),
+        None
+    );
+}
+
+#[tokio::test]
+async fn feishu_preview_distinguishes_disabled_lookup_from_no_hits() {
+    let f = Fixture::new();
+    let brain = f.dir.join("brain");
+    fs::write(brain.join("public/topic.md"), "蓝鲸在周末举办讲座。").unwrap();
+    fs::create_dir_all(brain.join("_wiki")).unwrap();
+    fs::write(
+        brain.join("_wiki/hidden.md"),
+        "活动模型是未授权的内部词条。",
+    )
+    .unwrap();
+    for paths in [json!([]), json!(["public"])] {
+        let mut config = crate::messaging::policy::default_config();
+        config["knowledge"] = paths.clone();
+        fs::write(f.rules.join("config.json"), config.to_string()).unwrap();
+        let answer = model::MODEL_FIXTURE
+            .scope(
+                |payload| {
+                    assert!(!payload.to_string().contains("内部词条"));
+                    json!({"result":"公司大脑的 wiki 里目前没有专门条目。"})
+                },
+                f.post(
+                    json!({"binding":BINDING,"question":"活动模型是什么","knowledge":["_wiki"]}),
+                ),
+            )
+            .await
+            .unwrap();
+        let text = answer["text"].as_str().unwrap();
+        assert!(!text.contains("没有专门条目"), "{text}");
+        assert_eq!(answer["sources"], json!([]));
+        if paths == json!([]) {
+            assert!(text.contains("未启用"), "{text}");
+            assert_eq!(answer["tools"], json!([]));
+        } else {
+            assert!(text.contains("未找到"), "{text}");
+            assert_eq!(answer["tools"], json!(["knowledge"]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn feishu_preview_answers_only_from_an_authorized_exact_definition() {
+    let f = Fixture::new();
+    let brain = f.dir.join("brain");
+    fs::create_dir_all(brain.join("_wiki/notes")).unwrap();
+    fs::write(brain.join("_wiki/notes/features.md"),
+        "## 词表\n\n| Live Model (活动模型) | Advanced rigged character with full bone hierarchy for use as actor |").unwrap();
+    fs::write(
+        f.rules.join("config.json"),
+        json!({"version":1,"keywords":[],"groups":[],"knowledge":["_wiki"]}).to_string(),
+    )
+    .unwrap();
+    let body = json!({"binding":BINDING,"question":"@小明 活动模型是什么？"});
+    let result = model::MODEL_FIXTURE.scope(|payload| {
+        let system = payload["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("bone hierarchy"));
+        json!({"result":"【AI 代答】公司大脑的 wiki 里目前没有专门条目，我不能在未获准资料的情况下编造定义。"})
+    }, f.post(body.clone())).await.unwrap();
+    let text = result["text"].as_str().unwrap();
+    assert!(
+        text.contains("bone hierarchy") && text.contains("_wiki/notes/features.md"),
+        "{text}"
+    );
+    assert_eq!(result["sources"], json!(["_wiki/notes/features.md"]));
+    let silent = model::MODEL_FIXTURE
+        .scope(|_| json!({"result":"(...)"}), f.post(body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(silent["status"], "needs-owner");
+    let good = model::MODEL_FIXTURE
+        .scope(
+            |_| json!({"result":"活动模型是带有完整骨骼层级的角色。来源：_wiki/notes/features.md"}),
+            f.post(body),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        good["text"],
+        "【AI 代答】活动模型是带有完整骨骼层级的角色。来源：_wiki/notes/features.md"
+    );
+}
+
+#[tokio::test]
 async fn feishu_preview_uses_drafts_saved_scope_and_isolated_history() {
     let f = Fixture::new();
     let events = f.state.messaging.subscribe_events();

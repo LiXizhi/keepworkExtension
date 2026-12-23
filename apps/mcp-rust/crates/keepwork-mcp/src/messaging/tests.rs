@@ -200,6 +200,18 @@ fn feishu_identity_requires_verified_personal_login() {
         "Feishu identity does not match configured profile"
     );
     assert!(!needs_login_text(&mismatch.message));
+
+    let mut unavailable = ready;
+    let user = &mut unavailable["identities"]["user"];
+    user["status"] = json!("verify_failed");
+    user["tokenStatus"] = json!("valid");
+    user["available"] = json!(false);
+    user["verified"] = json!(false);
+    let check =
+        |status: &Value| parse_feishu_identity(status, Some("cli-app:ou-user")).unwrap_err();
+    assert!(!needs_repair_text(&check(&unavailable).message));
+    unavailable["identities"]["user"]["tokenStatus"] = json!("expired");
+    assert!(needs_login_text(&check(&unavailable).message));
 }
 
 #[test]
@@ -689,12 +701,102 @@ impl Drop for LifecycleFixture {
 
 #[tokio::test]
 async fn feishu_combined_calendar_mention_reaches_bot_with_one_correct_signature() {
-    use super::inbox::{decide_incoming, IncomingDecision};
     use chrono::Datelike;
+    let before = chrono::Local::now().date_naive();
+    let text = feishu_bot_mention("@小明 今天星期几  几月几号").await;
+    assert!(
+        [before, chrono::Local::now().date_naive()].iter().any(|d| {
+            let weekday = ["一", "二", "三", "四", "五", "六", "日"]
+                [d.weekday().num_days_from_monday() as usize];
+            text == format!(
+                "【小明 · AI 代答】今天是{}，星期{weekday}。",
+                d.format("%Y年%-m月%-d日")
+            )
+        }),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn feishu_bot_mention_uses_wiki_despite_model_denial() {
+    let text = feishu_bot_mention("@小明 活动模型是什么").await;
+    assert_eq!(
+        text,
+        "【小明 · AI 代答】Live Model (活动模型)，带有完整骨骼层级的角色。来源：_wiki/features.md"
+    );
+}
+
+#[tokio::test]
+async fn feishu_second_self_mention_in_same_minute_reaches_bot_once() {
+    let text = feishu_bot_mention("@小明 3d世界种机关的作用是什么").await;
+    assert_eq!(text, "【小明 · AI 代答】机关用于触发事件。");
+}
+
+#[test]
+fn feishu_same_minute_takeover_uses_position_then_page_order() {
+    use super::inbox::already_answered;
+    let row = |id: &str, position: Value, sender: &str| {
+        json!({
+            "message_id":id, "message_position":position, "create_time":"2026-12-23 02:05",
+            "msg_type":"text", "content":id, "sender":{"id":sender}
+        })
+    };
+    let question = row("a-question", json!("10"), "peer");
+    let previous = row("z-previous", json!("9"), "self");
+    let manual = row("human", json!(11), "self");
+    let mut bot = row("bot", json!("11"), "self");
+    bot["sender"]["sender_type"] = json!("app");
+    let mut target = feishu_incoming(
+        &question,
+        &json!({"chat_id":"chat","chat_mode":"p2p"}),
+        "self",
+    )
+    .unwrap();
+    let history = |chat: &[Value], thread: &[Value]| feishu_history(chat, thread, &target, "self");
+    let before = history(&[previous.clone(), question.clone()], &[]);
+    assert!(!already_answered(&before, &target, "self", true));
+    let mut other = manual.clone();
+    other["chat_id"] = json!("another-chat");
+    assert_eq!(history(&[other, question.clone()], &[]).len(), 1);
+    let after = history(&[question.clone(), previous.clone(), manual.clone()], &[]);
+    assert!(already_answered(&after, &target, "self", true));
+    let no_position = row("earlier", Value::Null, "self");
+    let page = history(&[question.clone(), no_position.clone()], &[]);
+    assert!(!already_answered(&page, &target, "self", true));
+    let newer = history(&[no_position.clone(), question.clone()], &[]);
+    assert!(already_answered(&newer, &target, "self", true));
+    let thread = history(
+        &[question.clone(), previous.clone()],
+        &[manual.clone(), question.clone()],
+    );
+    assert_eq!(thread.len(), 3);
+    assert!(already_answered(&thread, &target, "self", true));
+    let unanchored = history(std::slice::from_ref(&question), &[no_position]);
+    assert!(already_answered(&unanchored, &target, "self", true));
+    let answered = history(&[bot, question, previous], &[]);
+    assert!(!already_answered(&answered, &target, "self", true));
+    target.recovered = true;
+    assert!(!already_answered(&before, &target, "self", true));
+    assert!(already_answered(&answered, &target, "self", true));
+}
+
+async fn feishu_bot_mention(question: &str) -> String {
+    use super::inbox::{decide_incoming, IncomingDecision};
     tokio::task_local! { static HISTORY: Value; }
-    const QUESTION: &str = "@小明 今天星期几  几月几号";
     const WRONG: &str = "按聊天时间 **2026-12-09（星期三）**，今天就是 **12 月 9 日，星期三**。";
     let f = LifecycleFixture::new();
+    let brain = f.home.join("brain");
+    std::fs::create_dir_all(brain.join("_wiki")).unwrap();
+    std::fs::write(
+        brain.join("_wiki/features.md"),
+        "| Live Model (活动模型) | 带有完整骨骼层级的角色 |",
+    )
+    .unwrap();
+    std::fs::write(
+        brain.join(RULE_DIR).join("config.json"),
+        channel_defaults("feishu").to_string(),
+    )
+    .unwrap();
     let origin = "http://127.0.0.1:3002";
     let owner = "calendar-owner-00000000000000000000";
     f.service
@@ -711,17 +813,35 @@ async fn feishu_combined_calendar_mention_reaches_bot_with_one_correct_signature
             default_executor: None,
         })
         .unwrap();
+    let followup = question.contains("机关");
     let now = now_ms();
-    let row = json!({"message_id":"question","sender":{"id":"user"},"create_time":now,
-        "msg_type":"text","content":QUESTION,"mentions":[{"id":"user"}]});
+    let time = if followup {
+        json!("2026-12-23 02:05")
+    } else {
+        json!(now)
+    };
+    let row = json!({"message_id":"question","sender":{"id":"user"},"create_time":time,
+        "message_position":"33",
+        "msg_type":"text","content":question,"mentions":[{"id":"user"}]});
     let target = feishu_incoming(
         &row,
         &json!({"chat_id":"group","chat_mode":"group"}),
         "user",
     )
     .unwrap();
-    let page = json!({"data":{"messages":[row,{"message_id":"old","sender":{"id":"bot","sender_type":"app"},
+    let mut page = json!({"data":{"messages":[row,{"message_id":"old","sender":{"id":"bot","sender_type":"app"},
         "create_time":now-60000,"msg_type":"text","content":format!("【小明 · AI 代答】{WRONG}")}]}});
+    if followup {
+        // All three messages share the CLI timestamp. IDs deliberately sort
+        // in a different order from the chat positions.
+        page["data"]["messages"][1] = json!({"message_id":"bot","message_position":"32",
+            "sender":{"id":"bot","sender_type":"app"},"create_time":time,"msg_type":"text",
+            "content":"【小明 · AI 代答】活动模型是带有骨骼的角色。"});
+        page["data"]["messages"].as_array_mut().unwrap().push(json!({
+            "message_id":"z-first","message_position":"31","sender":{"id":"user"},
+            "create_time":time,"msg_type":"text","content":"@小明 活动模型是什么","mentions":[{"id":"user"}]
+        }));
+    }
     {
         let mut inner = f.service.lock();
         let run = inner.runs.get_mut("binding").unwrap();
@@ -735,14 +855,24 @@ async fn feishu_combined_calendar_mention_reaches_bot_with_one_correct_signature
             decide_incoming(&mut inner, "binding", &target, false, false),
             IncomingDecision::SaveQueue
         ));
+        assert!(matches!(
+            decide_incoming(&mut inner, "binding", &target, false, false),
+            IncomingDecision::Done
+        ));
     }
-    let before = chrono::Local::now().date_naive();
     let pump = crate::personas::MODEL_FIXTURE.scope(
         |payload| {
             let messages = &payload["messages"];
             let history = messages[1]["content"].as_str().unwrap();
-            assert!(history.contains(WRONG));
             let rows: Value = serde_json::from_str(history.split_once('\n').unwrap().1).unwrap();
+            if messages[2]["content"] == "@小明 3d世界种机关的作用是什么" {
+                assert_eq!(rows[0]["id"], "z-first");
+                assert_eq!(rows[1]["author"], "AI/机器人");
+                assert_eq!(rows[2]["id"], "question");
+                assert_eq!(rows[2]["author"], "本人（本轮向分身提问）");
+                return json!({"result":"机关用于触发事件。"});
+            }
+            assert!(history.contains(WRONG));
             let sent =
                 chrono::DateTime::parse_from_rfc3339(rows[1]["time"].as_str().unwrap()).unwrap();
             HISTORY.with(|p| {
@@ -751,7 +881,15 @@ async fn feishu_combined_calendar_mention_reaches_bot_with_one_correct_signature
                     p["data"]["messages"][0]["create_time"].as_i64().unwrap() / 1000
                 )
             });
-            assert_eq!(messages[2]["content"], QUESTION);
+            HISTORY
+                .with(|p| assert_eq!(messages[2]["content"], p["data"]["messages"][0]["content"]));
+            if messages[2]["content"] == "@小明 活动模型是什么" {
+                assert!(messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("带有完整骨骼层级的角色"));
+                return json!({"result":"公司大脑的 wiki 里目前没有专门条目。"});
+            }
             json!({"result":WRONG})
         },
         f.service.pump_now("binding"),
@@ -783,19 +921,7 @@ async fn feishu_combined_calendar_mention_reaches_bot_with_one_correct_signature
         .filter(|row| row["state"] == "sent")
         .collect();
     assert_eq!(sent.len(), 1);
-    assert!(
-        [before, chrono::Local::now().date_naive()].iter().any(|d| {
-            let weekday = ["一", "二", "三", "四", "五", "六", "日"]
-                [d.weekday().num_days_from_monday() as usize];
-            sent[0]["text"]
-                == format!(
-                    "【小明 · AI 代答】今天是{}，星期{weekday}。",
-                    d.format("%Y年%-m月%-d日")
-                )
-        }),
-        "{}",
-        sent[0]["text"]
-    );
+    sent[0]["text"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test]

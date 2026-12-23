@@ -575,7 +575,7 @@ impl MessagingService {
         // readable rules falls back to the defaults. New bindings never stop an
         // existing run, so the wake list stays empty here — persona flows wake
         // owners through their own save path.
-        let (config, prompt) = rules_defaults(root).or_else(|error| {
+        let (mut config, prompt) = rules_defaults(root).or_else(|error| {
             if !Path::new(root).is_absolute()
                 || !std::fs::metadata(root).map(|m| m.is_dir()).unwrap_or(false)
             {
@@ -584,6 +584,14 @@ impl MessagingService {
                 Ok((default_config(), DEFAULT_PROMPT.to_string()))
             }
         })?;
+        // A new Feishu account starts with the same scope as WeChat. Do not
+        // reinterpret an existing allowlist or a saved account on reconnect.
+        if channel == "feishu"
+            && config["knowledge"] == json!([])
+            && config.get("feishuExcludedDirectories").is_none()
+        {
+            config["feishuExcludedDirectories"] = json!([]);
+        }
         let (id, woke) = self.configure(inner, channel, root, profile, config, &prompt)?;
         debug_assert!(woke.is_empty());
         let _ = woke;

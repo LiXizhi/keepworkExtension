@@ -256,7 +256,11 @@ impl MessagingService {
             .map_err(|_| MessageError::bad(SAVE_ERROR))?;
         let run = inner.runs.get_mut(id).unwrap();
         run.binding = disabled;
-        install(&run.binding, &default_config(), DEFAULT_PROMPT)?;
+        install(
+            &run.binding,
+            &channel_defaults(&run.binding.channel),
+            DEFAULT_PROMPT,
+        )?;
         super::lifecycle::halt_runtime(run);
         run.error.clear();
         remember(&self.home, &run.binding);

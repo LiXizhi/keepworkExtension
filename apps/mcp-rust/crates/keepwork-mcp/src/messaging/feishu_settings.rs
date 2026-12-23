@@ -189,8 +189,10 @@ fn save_locked(
     let config = config_value(draft)?;
     let mut next = before.clone();
     for (key, value) in draft.as_object().unwrap() {
-        if !matches!(key.as_str(), "keywords" | "groups" | "knowledge")
-            && before.get(key) != Some(value)
+        if !matches!(
+            key.as_str(),
+            "keywords" | "groups" | "knowledge" | "feishuExcludedDirectories"
+        ) && before.get(key) != Some(value)
         {
             return Err(MessageError::bad("只能修改飞书回复规则和公开目录。"));
         }
@@ -198,6 +200,14 @@ fn save_locked(
     next["keywords"] = json!(config.keywords);
     next["groups"] = json!(config.groups);
     next["knowledge"] = json!(config.knowledge);
+    if let Some(paths) = &config.feishu_excluded_directories {
+        for path in paths {
+            checked_path(root, &path.replace('\\', "/"))?;
+        }
+        next["feishuExcludedDirectories"] = json!(paths);
+    } else if before.get("feishuExcludedDirectories").is_some() {
+        return Err(MessageError::bad("请更新客户端后再修改飞书排除目录。"));
+    }
     let prompt = input["prompt"].as_str().unwrap_or("");
     if prompt.trim().is_empty() || prompt.len() > 32_768 {
         return Err(MessageError::bad(
@@ -477,7 +487,7 @@ mod tests {
         assert_eq!(view["autoReply"], false);
         assert_eq!(
             read_rules_raw(&b.root, b.rules_dir.as_deref()).unwrap(),
-            (default_config(), DEFAULT_PROMPT.to_owned())
+            (channel_defaults("feishu"), DEFAULT_PROMPT.to_owned())
         );
     }
 
@@ -547,6 +557,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feishu_exclusions_are_independent_of_legacy_allowlists() {
+        let f = Fixture::new();
+        let mut input = f.draft();
+        input["config"]["knowledge"] = json!([]);
+        for invalid in [
+            json!(null),
+            json!([42]),
+            json!(["../secret"]),
+            json!(["/outside"]),
+        ] {
+            input["config"]["feishuExcludedDirectories"] = invalid;
+            assert!(f.save(&input).await.is_err());
+        }
+        input["config"]["feishuExcludedDirectories"] = json!(["public", "public"]);
+        f.save(&input).await.unwrap();
+        let mut latest = f.draft();
+        let saved = &latest["expected"]["config"];
+        assert_eq!(saved["knowledge"], json!([]));
+        assert_eq!(saved["feishuExcludedDirectories"], json!(["public"]));
+        assert!(f.save(&latest).await.is_err());
+        latest["config"]["feishuExcludedDirectories"] = json!([]);
+        assert!(f.save(&latest).await.is_err());
+        latest["config"]["knowledge"] = json!([]);
+        f.save(&latest).await.unwrap();
+        assert_eq!(
+            f.draft()["expected"]["config"]["feishuExcludedDirectories"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn feishu_new_account_defaults_to_exclude_only() {
+        let f = Fixture::new();
+        let mut inner = f.service.lock();
+        let root = inner.runs[&f.id].binding.root.clone();
+        for channel in ["feishu", "dingtalk"] {
+            let id = f
+                .service
+                .configure_binding(&mut inner, channel, &root, "other:user")
+                .unwrap();
+            let b = &inner.runs[&id].binding;
+            let (cfg, _) = read_rules(&root, b.rules_dir.as_deref()).unwrap();
+            assert!(cfg.knowledge.is_empty());
+            assert_eq!(
+                cfg.feishu_excluded_directories.is_some(),
+                channel == "feishu"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn save_refreshes_a_running_poll_in_place_and_preserves_legacy_config() {
         let f = Fixture::new();
         f.listen();
@@ -554,6 +615,7 @@ mod tests {
         assert_eq!(options["feishuSettingsVersion"], 1);
         assert_eq!(options["feishuGroupDeliveryVersion"], 1);
         assert_eq!(options["feishuPreviewVersion"], 1);
+        assert_eq!(options["feishuPublicBrainVersion"], 1);
         assert_eq!(options["dingtalkMultiAccountVersion"], 1);
         let input = f.draft();
         let saved = f.save(&input).await.unwrap();

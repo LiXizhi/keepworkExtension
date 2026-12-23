@@ -316,6 +316,16 @@ Known login failures return `needs-login` from persona channel-connect. Explicit
 
 ## Feishu personal checks and group events
 
+### Knowledge scope for the Rust helper
+
+Helpers advertising `feishuPublicBrainVersion: 1` in `messaging-options` support directory exclusions. A new persona connection with default rules starts with `feishuExcludedDirectories: []`. The settings panel lists directories to exclude, including their descendants. The same bound brain supplies answers to both private and group questions. The bounded Markdown and text search visits `_wiki` first and skips hidden entries, links, `account`, `credentials` and `secrets`. Exclude any other private directories before enabling replies.
+
+Existing accounts without the new field retain their saved `knowledge` allowlist. An empty legacy allowlist disables retrieval. Switching modes and removing exclusions require confirmation in the settings panel. In exclusion mode `knowledge` must stay empty so older helpers cannot interpret private paths as public. The panel requires a compatible helper to edit or test this mode.
+
+Preview and live replies use the saved scope. An @ mention is stripped for retrieval only. An exact glossary definition can correct a mistaken claim that the term is missing, with a source path. A standalone `(...)` still suppresses delivery. Test against a local brain by setting `KEEPWORK_TEST_PARACRAFT_BRAIN` to its root and running the ignored Rust test `feishu_live_model_from_real_wiki`. That test uses no model or Feishu credentials.
+
+### Receiving messages
+
 `messagingFeishu.ts` is the personal-user adapter; it never creates a bot, webhook or event subscription. POST `/agents/personas/:id/channel-connect` with `channel: "feishu"` binds the verified appId/userOpenId in the local second brain. Subsequent connections reuse the binding. Enabled bindings resume with the daemon, independently of browser sessions. Snapshots include channel, transport (`polling`), lastPollAt and pollIntervalMs; only a completed sweep sets listening.
 
 Node verifies the identity every ten minutes and searches the last eleven minutes. Rust targets a five-second cadence. Each scheduled read verifies the personal identity and searches across conversations via `im +messages-search` for up to 50 results. Fast reads cover the last two minutes. At startup and about every two minutes the longer search looks back up to 22 minutes for delayed indexing. Only group messages with a structured mention of the verified user qualify beyond eleven minutes. A search never starts before the initial checkpoint.
@@ -356,6 +366,10 @@ Dashboard 渠道卡片默认展示账号与公司名。已启用的绑定只提�
 这里的完整指覆盖所有参与者，并非无限历史：更早分页不自动追溯，每条正文最多给模型 1000 字符并标注截断，图片等仅显示 CLI 提供的占位信息，不下载附件。目标消息不在当前窗口或已撤回时保持沉默；读取、授权或身份检查失败时不发送无上下文回复。目标正文以本次读取的最新版本为准。
 
 提示词要求本人已回答、讨论已结束或没有必要补充时仅输出 `(...)`。服务吞掉这个独立输出（兼容前置 `【AI 代答】`），记录“模型判断无需回复”，不会向飞书发送该符号。正文中普通提及 `(...)` 不会被当作静默。
+
+飞书历史的时间可能只精确到分钟。同一分钟内，先按各自列表的 `message_position` 数值还原顺序，缺少位置时沿用飞书返回的倒序并反转。群聊和话题各自定位目标消息，再按消息 ID 去重。生成前和发送前都检查目标之后的本人发言。更早的本人提问和上一轮机器人回复不会遮住新问题。若同分钟的另一页没有共同的目标消息，无法确认先后的本人发言仍按人工接管处理。
+
+Rust 助手把本轮本人 @ 提问标在模型历史里。对“某个对象的作用是什么”等问法，检索时优先使用提问的对象，模型仍收到原问。只允许根据本轮命中的资料标注出处，上一轮的来源不自动适用于下一轮。
 
 非静默答案在发送前再次读取同一聊天及当前话题。若时间线出现新增、修改或撤回，或本机已收到目标消息之后的本人发言，本次答案取消并记录原因；不自动重试旧答案。下一条符合触发规则的新消息按正常队列处理。读取失败同样阻止发送。此机制不能提供飞书服务器上的原子“检查并发送”：最后读取与实际发送之间仍有极短竞态窗口，消息可见性也取决于飞书接口。
 

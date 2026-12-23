@@ -37,6 +37,19 @@ pub(crate) fn parse_feishu_identity(
         .unwrap_or(Value::Null);
     let open_id = user["openId"].as_str().unwrap_or("");
     let app_id = value["appId"].as_str().unwrap_or("");
+    // A failed online check with a still-valid local login is inconclusive.
+    // Refuse this operation but let the listener retry verification on backoff.
+    if user["status"] == "verify_failed"
+        && user["tokenStatus"] == "valid"
+        && !open_id.is_empty()
+        && !app_id.is_empty()
+        && profile.is_some_and(|expected| expected == format!("{app_id}:{open_id}"))
+    {
+        return Err(DwsError {
+            uncertain: false,
+            message: "Feishu identity verification temporarily unavailable".into(),
+        });
+    }
     if user["status"].as_str() != Some("ready")
         || user["available"].as_bool() != Some(true)
         || user["verified"].as_bool() != Some(true)
@@ -119,7 +132,7 @@ pub(crate) async fn feishu_conversation(
         ]);
         args
     };
-    let mut rows = {
+    let rows = {
         let result = lark_call(
             &read(vec![
                 "+chat-messages-list".into(),
@@ -138,10 +151,15 @@ pub(crate) async fn feishu_conversation(
     };
     let thread = target.thread.clone().or_else(|| {
         rows.iter()
+            .filter(|row| {
+                row["chat_id"]
+                    .as_str()
+                    .is_none_or(|id| id == target.conversation)
+            })
             .find(|row| row["message_id"].as_str() == Some(target.id.as_str()))
             .and_then(|row| row["thread_id"].as_str().map(str::to_string))
     });
-    if let Some(thread) = thread {
+    let replies = if let Some(thread) = thread {
         let more = lark_call(
             &read(vec![
                 "+threads-messages-list".into(),
@@ -153,35 +171,75 @@ pub(crate) async fn feishu_conversation(
         .await
         .map_err(|error| MessageError::bad(error.message))?;
         let data = feishu_page(&more);
-        if let Some(messages) = data["messages"].as_array() {
-            rows.extend(messages.iter().cloned());
+        data["messages"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| MessageError::bad("Unexpected Feishu thread response"))?
+    } else {
+        Vec::new()
+    };
+    Ok(feishu_history(&rows, &replies, target, &self_id))
+}
+
+// Both CLI calls request newest first. The display clock can have minute
+// precision and message IDs are opaque. A position belongs to its own page,
+// so order chat and thread independently before merging at the target.
+pub(super) fn feishu_history(
+    chat: &[Value],
+    replies: &[Value],
+    target: &Incoming,
+    self_id: &str,
+) -> Vec<Incoming> {
+    let mut seen = HashSet::new();
+    let mut messages = Vec::new();
+    for page in [chat, replies] {
+        let mut ordered = Vec::new();
+        for row in page.iter().rev() {
+            if row["deleted"].as_bool() == Some(true)
+                || row["chat_id"]
+                    .as_str()
+                    .is_some_and(|id| id != target.conversation)
+            {
+                continue;
+            }
+            let automated = automated_sender(row);
+            let pos = row["message_position"]
+                .as_u64()
+                .or_else(|| row["message_position"].as_str()?.parse::<u64>().ok());
+            let row = json!({
+                "message_id": row["message_id"].as_str().unwrap_or_default(),
+                "sender": { "id": row.pointer("/sender/id").or_else(|| row.pointer("/sender/open_id")).cloned().unwrap_or(Value::Null) },
+                "create_time": row["create_time"],
+                "msg_type": "text",
+                "content": if row["content"].is_string() { row["content"].clone() } else { json!("[非文本消息]") },
+                "thread_id": row["thread_id"].clone(),
+                "chat_mode": if target.kind == "direct" { "p2p" } else { "group" },
+            });
+            let normalized =
+                feishu_incoming(&row, &json!({ "chat_id": target.conversation }), self_id);
+            if let Some(mut message) = normalized {
+                message.automated |= automated;
+                ordered.push((message, pos));
+            }
+        }
+        ordered.sort_by_key(|(m, _)| m.time);
+        for tied in ordered.chunk_by_mut(|a, b| a.0.time == b.0.time) {
+            if tied.iter().all(|(_, pos)| pos.is_some()) {
+                tied.sort_by_key(|(_, pos)| *pos);
+            }
+        }
+        let anchor = ordered.iter().position(|(m, _)| m.id == target.id);
+        for (i, (message, _)) in ordered.into_iter().enumerate() {
+            if seen.insert(message.id.clone()) {
+                // With no common anchor, an equal-minute human post could
+                // be a takeover. Keep it on the later side conservatively.
+                let side = anchor.map_or(std::cmp::Ordering::Greater, |j| i.cmp(&j));
+                messages.push((message, side));
+            }
         }
     }
-    let mut messages: HashMap<String, Incoming> = HashMap::new();
-    for row in &rows {
-        if row["deleted"].as_bool() == Some(true) {
-            continue;
-        }
-        let automated = automated_sender(row);
-        let row = json!({
-            "message_id": row["message_id"].as_str().unwrap_or_default(),
-            "sender": { "id": row.pointer("/sender/id").or_else(|| row.pointer("/sender/open_id")).cloned().unwrap_or(Value::Null) },
-            "create_time": row["create_time"],
-            "msg_type": "text",
-            "content": if row["content"].is_string() { row["content"].clone() } else { json!("[非文本消息]") },
-            "thread_id": row["thread_id"].clone(),
-            "chat_mode": if target.kind == "direct" { "p2p" } else { "group" },
-        });
-        let normalized =
-            feishu_incoming(&row, &json!({ "chat_id": target.conversation }), &self_id);
-        if let Some(mut message) = normalized {
-            message.automated |= automated;
-            messages.insert(message.id.clone(), message);
-        }
-    }
-    let mut rows: Vec<Incoming> = messages.into_values().collect();
-    rows.sort_by(|a, b| a.time.cmp(&b.time).then_with(|| a.id.cmp(&b.id)));
-    Ok(rows)
+    messages.sort_by_key(|(m, side)| (m.time, *side));
+    messages.into_iter().map(|(m, _)| m).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

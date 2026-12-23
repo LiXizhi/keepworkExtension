@@ -1383,6 +1383,52 @@ for(const change of ['human','peer','failure','recall','local','edit'])test('Fei
   if(change==='local')f.events[0](newer);else f.remoteRows=[target,newer];}
  f.pending[0].end();await tick();await tick();assert.equal(f.sent.length,0);
 });
+for(const mode of ['positions','legacy','thread','recovered','recoveredBot','human','local','during','remoteDuring'])test('Feishu same-minute self mention: '+mode,async t=>{
+ const f=fixture(t,'feishu');await f.service.start(f.binding.id);
+ const {feishuConversation}=load('messagingFeishu');
+ const time=Math.ceil(Date.now()/60000)*60000+60000;
+ const row=(id,pos,text,sender='owner')=>({message_id:id,create_time:new Date(time).toISOString().slice(0,16)+'Z',
+  sender:{id:sender},content:text,mentions:text.startsWith('@')?[{id:'owner'}]:[],
+  ...(mode==='legacy'?{}:{message_position:String(pos)})});
+ const first=row('z-first',9,'@本人 第一个问题'),bot=row('m-bot',10,'【AI 代答】上一轮','bot');
+ const second=row('a-second',11,'@本人 活动模型是什么'),manual=row('manual',12,'我已经回答过了');
+ const target={id:second.message_id,conversation:'chat',sender:'owner',kind:'mention',mentionedSelf:true,time,text:second.content};
+ const chat=[second,bot,first],thread=[];
+ if(mode==='positions')chat.reverse(); // Position wins even if a gateway reordered the page.
+ if(mode==='thread'){
+  second.thread_id='thread';thread.push({...second,message_position:'2'},row('old-thread',1,'早先的本人发言'));
+ }
+ if(mode==='human')chat.unshift(manual);
+ if(mode==='recoveredBot')chat.unshift(row('later-bot',12,'【AI 代答】本轮','bot'));
+ chat.unshift({...manual,chat_id:'another-chat'});
+ const read=()=>feishuConversation('.','app:owner',target,undefined,async args=>{
+  if(args[0]==='auth')return {appId:'app',identities:{user:{status:'ready',available:true,verified:true,openId:'owner'}}};
+  assert.ok(args.includes('desc'));
+  return {data:{messages:structuredClone(args.includes('+threads-messages-list')?thread:chat)}};
+ });
+ const snapshot=await read();
+ assert.deepEqual(snapshot.filter(r=>[first,bot,second].some(m=>m.message_id===r.id)).map(m=>m.id),['z-first','m-bot','a-second']);
+ assert.equal(snapshot.some(r=>r.id==='manual'),mode==='human');
+ // Actually answer the earlier request, leaving both the self mention and
+ // the assistant response in the local inbox when the next poll arrives.
+ const previous={...target,id:first.message_id,text:first.content};
+ f.remoteRows=[previous];f.events[0](previous);await tick();
+ assert.equal(f.pending.length,1);f.pending.shift().end();await tick();await tick();
+ assert.equal(f.sent.shift()[0].id,first.message_id);
+ f.remoteRows=snapshot;
+ const local={...target,id:'manual',kind:'group',mentionedSelf:false,text:manual.content};
+ if(mode==='local')f.events[0](local);
+ if(mode.startsWith('recovered'))target.recovered=true;
+ f.events[0](target);f.events[0](target);await tick();
+ if(mode==='human'||mode==='local'||mode==='recoveredBot'){
+  assert.equal(f.pending.length,0);assert.match(f.service.view(f.binding.id).recent[0].reason,/本人已回复/);return;
+ }
+ assert.equal(f.pending.length,1);assert.equal(f.pending[0].input.question,second.content);
+ if(mode==='during')f.events[0](local);
+ if(mode==='remoteDuring'){chat.unshift(manual);f.remoteRows=await read();}
+ f.pending[0].end();await tick();await tick();
+ assert.deepEqual(f.sent.map(args=>args[0].id),mode==='during'||mode==='remoteDuring'?[]:['a-second']);
+});
 test('Feishu unchanged conversation sends once and echoed AI does not trigger',async t=>{
  const f=fixture(t,'feishu');await f.service.start(f.binding.id);
  const target={id:'target',conversation:'dm',sender:'peer',text:'问题',time:Date.now()+1000,kind:'direct'};

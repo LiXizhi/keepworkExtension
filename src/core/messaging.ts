@@ -1532,11 +1532,25 @@ export class MessagingService {
             if (boundDing) checkDingPolicy = verifyPolicy;
             let snapshot = await readConversation(r.binding.root,r.binding.profile,message,signal);
             const fingerprint = (rows: Incoming[]) => JSON.stringify(rows);
-            const humanReplied = () => this.box(r.binding.id).messages.some(m=>m.conversation===message.conversation && m.sender===r.self && !m.automated && m.time>=message.time && m.id!==message.id);
+            const humanReplied = (rows: Incoming[]) => {
+                const feishu = r.binding.channel === 'feishu';
+                const index = feishu ? rows.findIndex(row=>row.id===message.id) : -1;
+                const earlier = new Set<string>();
+                if (index >= 0) {
+                    // Use the order of this history read, not the timestamp from
+                    // search. Two self mentions can share the same CLI minute.
+                    for (let i=0; i<index; i++) earlier.add(rows[i].id);
+                    if (rows.slice(index+1).some(row => row.conversation === message.conversation &&
+                        (message.recovered ? row.sender === r.self || row.automated : row.sender === r.self && !row.automated))) return true;
+                }
+                // A local human post may not have reached remote history yet.
+                return this.box(r.binding.id).messages.some(m=>m.conversation===message.conversation &&
+                    m.sender===r.self && !m.automated && m.time>=message.time && m.id!==message.id && !earlier.has(m.id));
+            };
             if (r.binding.channel !== 'feishu' && !message.recovered) {
                 for (const ms of [1000, 3000]) {
                     requireCurrent();
-                    if (snapshot.some(row => row.id === message.id) || humanReplied()) break;
+                    if (snapshot.some(row => row.id === message.id) || humanReplied(snapshot)) break;
                     await delay(ms, undefined, {signal});
                     requireCurrent();
                     snapshot = await readConversation(r.binding.root,r.binding.profile,message,signal);
@@ -1555,10 +1569,9 @@ export class MessagingService {
             if (r.binding.channel !== 'feishu' && message.kind !== 'direct' && !validDingTalkGroupTarget(message, snapshot)) {
                 silence('钉钉群消息或引用内容发生变化，取消回复'); return;
             }
-            const alreadyAnswered = snapshot?.some(row => row.id !== message.id && row.time >= message.time &&
-                (message.recovered ? row.sender === r.self || row.automated :
-                    r.binding.channel !== 'feishu' && row.sender === r.self && !row.automated));
-            if(snapshot && (humanReplied() || alreadyAnswered)) { silence('本人已回复，保持沉默');return; }
+            const alreadyAnswered = r.binding.channel !== 'feishu' && snapshot?.some(row => row.id !== message.id && row.time >= message.time &&
+                (message.recovered ? row.sender === r.self || row.automated : row.sender === r.self && !row.automated));
+            if(snapshot && (humanReplied(snapshot) || alreadyAnswered)) { silence('本人已回复，保持沉默');return; }
             // Conversation lookups may outlive a profile change or directory revocation.
             checkDingPolicy?.();
             const question = snapshot?.find(m=>m.id===message.id)?.text || message.text;
@@ -1645,7 +1658,7 @@ export class MessagingService {
                         latest.some(row=>row.id!==message.id && row.sender===r.self && !row.automated && row.time>=message.time) ||
                         fingerprint(latest.filter(row=>row.id===message.id))!==fingerprint(snapshot.filter(row=>row.id===message.id))
                     : fingerprint(latest)!==fingerprint(snapshot);
-                return !humanReplied() && !changed;
+                return !humanReplied(latest) && !changed;
             };
             if(!await stillCurrent()) { silence('聊天已更新，取消过时回复');return; }
             if(agent)await this.refreshNickname(r,message.conversation);

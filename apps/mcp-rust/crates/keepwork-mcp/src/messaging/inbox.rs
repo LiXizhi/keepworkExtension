@@ -15,6 +15,34 @@ fn ding_guidance(brain: &str, prompt: &str) -> String {
     }
 }
 
+// Feishu history is chronological even when the CLI rounds several messages
+// to one minute. Compare against the target in this read, not its search time.
+pub(super) fn already_answered(
+    rows: &[Incoming],
+    message: &Incoming,
+    self_id: &str,
+    feishu: bool,
+) -> bool {
+    let later = if feishu {
+        let Some(index) = rows.iter().position(|row| row.id == message.id) else {
+            return true;
+        };
+        &rows[index + 1..]
+    } else {
+        rows
+    };
+    later.iter().any(|row| {
+        row.conversation == message.conversation
+            && row.id != message.id
+            && (feishu || row.time >= message.time)
+            && if row.automated {
+                message.recovered
+            } else {
+                row.sender == self_id
+            }
+    })
+}
+
 pub(crate) enum IncomingDecision {
     Done,
     Save,
@@ -648,7 +676,7 @@ impl MessagingService {
         if cancelled() {
             return;
         }
-        let brain_root = if channel == "dingtalk" && agent_id.is_some() {
+        let brain_root = if agent_id.is_some() {
             valid_root(&root).ok()
         } else {
             None
@@ -724,23 +752,7 @@ impl MessagingService {
             );
             return;
         }
-        let human_replied = |rows: &[Incoming]| {
-            rows.iter().any(|row| {
-                row.conversation == message.conversation
-                    && row.sender == self_id
-                    && !row.automated
-                    && row.time >= message.time
-                    && row.id != message.id
-            })
-        };
-        if human_replied(&snapshot)
-            || (message.recovered
-                && snapshot.iter().any(|row| {
-                    row.id != message.id
-                        && row.time >= message.time
-                        && (row.sender == self_id || row.automated)
-                }))
-        {
+        if already_answered(&snapshot, &message, &self_id, channel == "feishu") {
             self.set_receipt(
                 binding_id,
                 &receipt_id,
@@ -831,21 +843,19 @@ impl MessagingService {
             if current_persona() != persona {
                 return false;
             }
-            if channel == "dingtalk" {
-                if let Some(id) = &agent_id {
-                    let Some(expected_root) = &brain_root else {
-                        return false;
-                    };
-                    let bound_root = self
-                        .personas
-                        .agent_root(owner_hash, id)
-                        .and_then(|path| valid_root(&path).ok());
-                    if persona.is_none()
-                        || bound_root.as_ref() != Some(expected_root)
-                        || valid_root(&root).as_ref().ok() != Some(expected_root)
-                    {
-                        return false;
-                    }
+            if let Some(id) = &agent_id {
+                let Some(expected_root) = &brain_root else {
+                    return false;
+                };
+                let bound_root = self
+                    .personas
+                    .agent_root(owner_hash, id)
+                    .and_then(|path| valid_root(&path).ok());
+                if persona.is_none()
+                    || bound_root.as_ref() != Some(expected_root)
+                    || valid_root(&root).as_ref().ok() != Some(expected_root)
+                {
+                    return false;
                 }
                 if read_brain().as_ref().ok() != Some(&brain) {
                     return false;
@@ -928,7 +938,14 @@ impl MessagingService {
                 Err(error) => Err(error.message),
             }
         } else {
-            let knowledge = knowledge_context(&root, &config, &question);
+            let evidence = auto_reply::FeishuEvidence::retrieve(&root, &config, &question).await;
+            if cancelled() {
+                return;
+            }
+            if !unchanged() {
+                self.set_receipt(binding_id, &receipt_id, "ignored", Some("代答规则已变化"));
+                return;
+            }
             turn_history = if snapshot.is_empty() {
                 self.lock()
                     .runs
@@ -937,14 +954,14 @@ impl MessagingService {
                     .cloned()
                     .unwrap_or_default()
             } else {
-                conversation_context(&snapshot, &self_id)
+                conversation_context(&snapshot, &self_id, &message)
             };
             auto_reply::FeishuPrompt {
                 name: persona.as_ref().map(|p| p.name.as_str()),
                 role,
                 brain: &brain,
                 reply_prompt: &prompt,
-                knowledge: &knowledge,
+                evidence: &evidence,
             }
             .generate(client, model, &turn_history, &question)
             .await
@@ -994,14 +1011,8 @@ impl MessagingService {
                                 (row.id.as_str(), row.text.as_str(), row.time, row.automated)
                             }))
                     };
-                    let human_replied = recheck.iter().any(|row| {
-                        row.conversation == message.conversation
-                            && row.sender == self_id
-                            && !row.automated
-                            && row.time >= message.time
-                            && row.id != message.id
-                    });
-                    if !same || human_replied {
+                    if !same || already_answered(&recheck, &message, &self_id, channel == "feishu")
+                    {
                         self.set_receipt(
                             binding_id,
                             &receipt_id,
@@ -1745,6 +1756,7 @@ impl MessagingService {
             "feishuSettingsVersion": 1,
             "feishuGroupDeliveryVersion": 1,
             "feishuPreviewVersion": 1,
+            "feishuPublicBrainVersion": 1,
             "dingtalkAutoReplyPreviewVersion": 1,
             "dingtalkPreviewWikiVersion": 1,
             "dingtalkResponderVersion": 1,
