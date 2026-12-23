@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{broadcast, oneshot, watch, Mutex as AsyncMutex, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
 
 const MAX_FRAME: usize = 8_000_000;
 const MAX_IN_FLIGHT: usize = 128;
+const EVENT_CAPACITY: usize = 128;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_STATUS_GRACE: Duration = Duration::from_millis(250);
 
@@ -37,6 +38,32 @@ pub enum HarnessEvent {
     Barrier {
         processed: Arc<Notify>,
     },
+}
+
+enum EventSender {
+    Broadcast(broadcast::Sender<HarnessEvent>),
+    Codex {
+        sender: mpsc::Sender<HarnessEvent>,
+        receiver: Mutex<Option<mpsc::Receiver<HarnessEvent>>>,
+        exit: Mutex<Option<mpsc::OwnedPermit<HarnessEvent>>>,
+    },
+}
+
+pub(super) enum EventReceiver {
+    Broadcast(broadcast::Receiver<HarnessEvent>),
+    Codex(mpsc::Receiver<HarnessEvent>),
+}
+
+impl EventReceiver {
+    pub(super) async fn recv(&mut self) -> Result<HarnessEvent, broadcast::error::RecvError> {
+        match self {
+            Self::Broadcast(receiver) => receiver.recv().await,
+            Self::Codex(receiver) => receiver
+                .recv()
+                .await
+                .ok_or(broadcast::error::RecvError::Closed),
+        }
+    }
 }
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
@@ -82,7 +109,7 @@ pub struct Harness {
     capabilities: Mutex<Value>,
     stdin: AsyncMutex<Option<ChildStdin>>,
     pending: Mutex<Pending>,
-    events: broadcast::Sender<HarnessEvent>,
+    events: EventSender,
     shutdown: watch::Sender<bool>,
     alive: AtomicBool,
     terminated: AtomicBool,
@@ -244,7 +271,7 @@ impl Harness {
             protocol,
             Protocol::Claude | Protocol::Antigravity | Protocol::Trae
         ) {
-            let (events, _) = broadcast::channel(128);
+            let (events, _) = broadcast::channel(EVENT_CAPACITY);
             let (shutdown, _) = watch::channel(false);
             let claude = (protocol == Protocol::Claude)
                 .then(|| super::claude::Claude::new(launch.clone(), cwd, events.clone(), profiles));
@@ -262,7 +289,7 @@ impl Harness {
                 capabilities: Mutex::new(json!({})),
                 stdin: AsyncMutex::new(None),
                 pending: Mutex::new(HashMap::new()),
-                events,
+                events: EventSender::Broadcast(events),
                 shutdown,
                 alive: AtomicBool::new(true),
                 terminated: AtomicBool::new(false),
@@ -332,7 +359,24 @@ impl Harness {
             .stderr
             .take()
             .ok_or_else(|| "CLI stderr unavailable".to_string())?;
-        let (events, _) = broadcast::channel(128);
+        let events = if protocol == Protocol::Codex {
+            // The session manager is the sole reader. Backpressure the native
+            // stdout stream while it catches up with a burst of notifications.
+            let (sender, receiver) = mpsc::channel(EVENT_CAPACITY + 1);
+            // Closing the child is synchronous and must enqueue Exit even when
+            // the regular slots are full, after the events already queued.
+            let exit = sender
+                .clone()
+                .try_reserve_owned()
+                .expect("empty Codex queue");
+            EventSender::Codex {
+                sender,
+                receiver: Mutex::new(Some(receiver)),
+                exit: Mutex::new(Some(exit)),
+            }
+        } else {
+            EventSender::Broadcast(broadcast::channel(EVENT_CAPACITY).0)
+        };
         let (shutdown, mut stop) = watch::channel(false);
         let harness = Arc::new(Self {
             antigravity: None,
@@ -494,8 +538,31 @@ impl Harness {
     pub fn generation(&self) -> &str {
         &self.generation
     }
-    pub fn subscribe(&self) -> broadcast::Receiver<HarnessEvent> {
-        self.events.subscribe()
+    pub(super) fn subscribe(&self) -> EventReceiver {
+        match &self.events {
+            EventSender::Broadcast(events) => EventReceiver::Broadcast(events.subscribe()),
+            EventSender::Codex { receiver, .. } => EventReceiver::Codex(
+                receiver
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one Codex event consumer"),
+            ),
+        }
+    }
+
+    async fn send_event(&self, event: HarnessEvent) -> bool {
+        match &self.events {
+            EventSender::Broadcast(events) => events.send(event).is_ok(),
+            EventSender::Codex { sender, .. } => {
+                let mut stop = self.shutdown.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|closed| *closed) => false,
+                    result = sender.send(event) => result.is_ok(),
+                }
+            }
+        }
     }
 
     /// Reconcile all notifications emitted before a native RPC reply before
@@ -505,20 +572,26 @@ impl Harness {
         let notified = processed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        self.events
-            .send(HarnessEvent::Barrier {
-                processed: Arc::clone(&processed),
-            })
-            .map_err(|_| {
-                "Native CLI event consumer disconnected; inspect session state before retrying"
-                    .to_string()
-            })?;
-        tokio::time::timeout(Duration::from_secs(5), notified)
-            .await
-            .map_err(|_| {
-                "Native CLI event reconciliation timed out; inspect session state before retrying"
-                    .to_string()
-            })
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if !self
+                .send_event(HarnessEvent::Barrier {
+                    processed: Arc::clone(&processed),
+                })
+                .await
+            {
+                return Err(
+                    "Native CLI event consumer disconnected; inspect session state before retrying"
+                        .into(),
+                );
+            }
+            notified.await;
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            "Native CLI event reconciliation timed out; inspect session state before retrying"
+                .to_string()
+        })?
     }
 
     async fn write(&self, message: Value) -> Result<(), String> {
@@ -670,14 +743,13 @@ impl Harness {
                         .reject(id.clone(), -32601, "Client method unsupported")
                         .await;
                 }
-                if self
-                    .events
-                    .send(HarnessEvent::Request {
+                if !self
+                    .send_event(HarnessEvent::Request {
                         id: id.clone(),
                         method: method.to_string(),
                         params,
                     })
-                    .is_err()
+                    .await
                 {
                     self.reject(
                         id.clone(),
@@ -687,10 +759,11 @@ impl Harness {
                     .await?;
                 }
             } else {
-                let _ = self.events.send(HarnessEvent::Notification {
+                self.send_event(HarnessEvent::Notification {
                     method: method.to_string(),
                     params,
-                });
+                })
+                .await;
             }
             return Ok(());
         }
@@ -723,7 +796,17 @@ impl Harness {
         for (_, pending) in self.pending.lock().expect("pending lock").drain() {
             let _ = pending.send(Err(message.clone()));
         }
-        let _ = self.events.send(HarnessEvent::Exit { message });
+        let event = HarnessEvent::Exit { message };
+        match &self.events {
+            EventSender::Broadcast(events) => {
+                let _ = events.send(event);
+            }
+            EventSender::Codex { exit, .. } => {
+                if let Some(permit) = exit.lock().unwrap().take() {
+                    permit.send(event);
+                }
+            }
+        }
         let _ = self.shutdown.send(true);
     }
 
@@ -1166,6 +1249,72 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(count.load(Ordering::Relaxed), 3);
         harness.shutdown().await;
         consumer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_event_burst_preserves_command_completion_and_approval() {
+        let source = r#"const readline = require('node:readline');
+readline.createInterface({input: process.stdin}).on('line', line => {
+    const m = JSON.parse(line);
+    if (m.method === 'initialize') {
+        process.stdout.write(JSON.stringify({id: m.id, result: {userAgent: 'codex-fixture/1'}}) + '\n');
+    }
+});"#;
+        let (harness, _file) = fixture(source, Protocol::Codex).await;
+        let mut events = harness.subscribe();
+        let produce = async {
+            for sequence in 0..256 {
+                harness
+                    .message(json!({"method":"item/commandExecution/outputDelta","params":{"sequence":sequence}}))
+                    .await
+                    .unwrap();
+            }
+            harness
+                .message(json!({"method":"item/completed","params":{"item":{"type":"commandExecution","exitCode":0}}}))
+                .await
+                .unwrap();
+            harness
+                .message(
+                    json!({"id":41,"method":"item/commandExecution/requestApproval","params":{}}),
+                )
+                .await
+                .unwrap();
+            harness.flush_events().await.unwrap();
+            harness.shutdown().await;
+        };
+        let consume = async {
+            for sequence in 0..256 {
+                let HarnessEvent::Notification { method, params } = events.recv().await.unwrap()
+                else {
+                    panic!("expected command output");
+                };
+                assert_eq!(method, "item/commandExecution/outputDelta");
+                assert_eq!(params["sequence"], sequence);
+            }
+            let HarnessEvent::Notification { method, params } = events.recv().await.unwrap() else {
+                panic!("expected completed command");
+            };
+            assert_eq!(method, "item/completed");
+            assert_eq!(params["item"]["exitCode"], 0);
+            let HarnessEvent::Request { id, method, .. } = events.recv().await.unwrap() else {
+                panic!("expected approval request");
+            };
+            assert_eq!(id, 41);
+            assert_eq!(method, "item/commandExecution/requestApproval");
+            let HarnessEvent::Barrier { processed } = events.recv().await.unwrap() else {
+                panic!("expected reconciliation barrier");
+            };
+            processed.notify_one();
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                HarnessEvent::Exit { .. }
+            ));
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(biased; produce, consume);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

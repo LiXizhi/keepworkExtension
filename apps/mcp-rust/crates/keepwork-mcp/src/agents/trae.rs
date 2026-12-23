@@ -469,7 +469,7 @@ mod tests {
     use super::super::harness;
     use super::*;
 
-    async fn completed(events: &mut broadcast::Receiver<HarnessEvent>) -> (Value, Vec<Value>) {
+    async fn completed(events: &mut harness::EventReceiver) -> (Value, Vec<Value>) {
         let mut items = vec![];
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
