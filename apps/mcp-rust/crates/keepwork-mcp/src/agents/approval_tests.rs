@@ -122,11 +122,13 @@ async fn codex_selection_reaches_native_creation_turn_resume_and_explicit_reset(
         assert_eq!(turn["params"]["sandboxPolicy"]["networkAccess"], false);
     }
     complete(&manager, &session_id);
-    consumer.abort();
+    manager.close().await;
+    consumer.await.unwrap();
     drop(manager);
 
     // Restore the on-disk record without assuming a live native thread.
     let manager = AgentManager::open(registry, 0);
+    let (child, _fixture) = harness::fixture(PEER, Protocol::Codex).await;
     let consumer = attach(&manager, &child, &root).await;
     let restored = manager
         .turn(
@@ -176,7 +178,7 @@ async fn codex_selection_reaches_native_creation_turn_resume_and_explicit_reset(
         .get("approvalMode")
         .is_none());
     manager.close().await;
-    consumer.abort();
+    consumer.await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
 
