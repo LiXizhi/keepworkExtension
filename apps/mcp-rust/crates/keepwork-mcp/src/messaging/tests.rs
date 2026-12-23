@@ -663,7 +663,7 @@ impl LifecycleFixture {
         let mut run = MessagingService::new_runtime(super::service::Binding {
             id: "binding".into(),
             channel: "dingtalk".into(),
-            root: root.to_string_lossy().into_owned(),
+            root: valid_root(&root.to_string_lossy()).unwrap(),
             profile: "corp:user".into(),
             enabled: true,
             ..Default::default()
