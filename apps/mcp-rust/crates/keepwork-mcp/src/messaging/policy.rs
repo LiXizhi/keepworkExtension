@@ -36,7 +36,7 @@ pub(crate) fn needs_repair_text(text: &str) -> bool {
 
 pub(crate) fn automated_text(text: &str) -> bool {
     regex_is_match(
-        r"【[^【】\r\n]{1,80}\s*·\s*AI】|【AI\s*代答】|\[interactiveCard\]|暂不支持解析|类型消息暂不支持解析|收到非文本消息，请用文字再说一下",
+        r"【[^【】\r\n]{1,80}\s*·\s*AI(?: 代答)?】|【AI\s*代答】|\[interactiveCard\]|暂不支持解析|类型消息暂不支持解析|收到非文本消息，请用文字再说一下",
         text,
     )
 }
@@ -463,8 +463,19 @@ pub(crate) fn read_rules_raw(
     rules_dir: Option<&str>,
 ) -> Result<(Value, String), MessageError> {
     let directory = rules_dir.unwrap_or(RULE_DIR);
-    let config_file = confined(root, &format!("{directory}/config.json"))?;
-    let prompt_file = confined(root, &format!("{directory}/SKILL.md"))?;
+    let rule_file = |name: &str| {
+        let relative = format!("{directory}/{name}");
+        let path = checked_path(root, &relative)?;
+        if !path.is_file() {
+            return Err(MessageError::bad(
+                "未能读取自动回复规则，请检查第二大脑是否可用。",
+            ));
+        }
+        confined(root, &relative)
+            .map_err(|_| MessageError::bad("自动回复规则不在当前第二大脑内，请检查目录。"))
+    };
+    let config_file = rule_file("config.json")?;
+    let prompt_file = rule_file("SKILL.md")?;
     if std::fs::metadata(&config_file)
         .map(|m| m.len())
         .unwrap_or(u64::MAX)
@@ -1105,8 +1116,8 @@ impl Incoming {
 pub(crate) fn parse_message_time_value(raw: &Value) -> Option<i64> {
     let time = if raw.is_i64() || raw.is_u64() {
         raw.as_i64().or_else(|| raw.as_u64().map(|v| v as i64))?
-    } else if let Some(value) = raw.as_str() {
-        let value = value.trim();
+    } else {
+        let value = raw.as_str()?.trim();
         if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(value) {
             instant.timestamp_millis()
         } else if let Ok(epoch) = value.parse::<i64>() {
@@ -1121,8 +1132,6 @@ pub(crate) fn parse_message_time_value(raw: &Value) -> Option<i64> {
                 .single()?
                 .timestamp_millis()
         }
-    } else {
-        return None;
     };
     if time > 0 {
         Some(parse_message_time(time))
@@ -1180,15 +1189,33 @@ pub(crate) fn trigger(
 }
 
 pub(crate) fn conversation_context(messages: &[Incoming], self_id: &str) -> Vec<(String, String)> {
-    let rows: Vec<Value> = messages.iter().map(|m| {
-        let author = if m.automated { "AI/机器人" } else if m.sender == self_id { "本人（人类）" } else { "聊天参与者" };
-        let text = if m.text.chars().count() > 1000 {
-            format!("{}[正文已截断]", m.text.chars().take(1000).collect::<String>())
-        } else {
-            m.text.clone()
-        };
-        json!({ "id": m.id, "time": m.time, "sender": m.sender, "author": author, "text": text })
-    }).collect();
+    let rows: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            let author = if m.automated {
+                "AI/机器人"
+            } else if m.sender == self_id {
+                "本人（人类）"
+            } else {
+                "聊天参与者"
+            };
+            let text = if m.text.chars().count() > 1000 {
+                format!(
+                    "{}[正文已截断]",
+                    m.text.chars().take(1000).collect::<String>()
+                )
+            } else {
+                m.text.clone()
+            };
+            // This is Feishu model context only. Resolve the CLI timestamp here
+            // instead of asking the model to interpret epoch milliseconds.
+            let sent = chrono::DateTime::from_timestamp_millis(m.time).map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+            });
+            json!({ "id": m.id, "time": sent, "sender": m.sender, "author": author, "text": text })
+        })
+        .collect();
     vec![(
         "user".to_string(),
         format!(

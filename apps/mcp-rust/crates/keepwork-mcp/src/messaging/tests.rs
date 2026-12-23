@@ -231,6 +231,26 @@ fn feishu_missing_app_is_distinct_from_login_permission_and_generic_errors() {
 }
 
 #[test]
+fn feishu_policy_error_preserves_only_the_verified_code_without_forcing_oauth() {
+    let raw = r#"{"ok":false,"error":{"type":"authorization","subtype":"user_unauthorized","code":230027,"message":"missing scope or tenant policy","hint":"auth login --profile private","log_id":"secret"}}"#;
+    for (stdout, stderr) in [(raw, ""), ("", raw)] {
+        let error = cli::classify_cli_error(stdout, stderr, true);
+        assert_eq!(error.message, "Feishu permission denied (230027)");
+        assert!(!error.uncertain);
+        assert!(!needs_login_text(&error.message));
+        assert!(needs_repair_text(&error.message));
+        assert_ne!(
+            cli::classify_cli_error(stdout, stderr, false).message,
+            error.message
+        );
+    }
+    let hint_only = r#"{"ok":false,"error":{"message":"scope 230027"}}"#;
+    let other = cli::classify_cli_error("", hint_only, true);
+    assert!(!other.message.contains("230027"));
+    assert!(other.message.split_whitespace().any(|s| s == "im:message"));
+}
+
+#[test]
 fn channel_cli_login_errors_keep_their_platform_and_hide_diagnostics() {
     for diagnostic in ["expired token: private-value", "run auth login", "未登录"] {
         let feishu = cli::classify_cli_error("", diagnostic, true);
@@ -372,6 +392,80 @@ fn trigger_follows_groups_and_keywords() {
         ),
         "old"
     );
+}
+
+#[test]
+fn feishu_bot_delivery_only_for_authorized_personal_mentions() {
+    use super::service::Binding;
+    let mut raw = json!({"channel":"feishu","id":"b","profile":"app:me","enabled":true});
+    let mut target = message("msg", "chosen", "hello", "mention");
+    target.mentioned_self = true;
+    let route = |b: &Binding, t: &Incoming| FeishuSender::for_auto_reply(b, t).identity();
+    let legacy = Binding::from_json(&raw);
+    assert_eq!(route(&legacy, &target), "user");
+    assert_eq!(legacy.to_json().get("feishuBotReplyGroups"), None);
+    raw["feishuBotReplyGroups"] = json!(["chosen"]);
+    let b = Binding::from_json(&Binding::from_json(&raw).to_json());
+    assert_eq!(route(&b, &target), "bot");
+    for (conversation, kind, at, automated) in [
+        ("different", "mention", true, false),
+        ("chosen", "direct", true, false),
+        ("chosen", "group", false, false),
+        ("chosen", "mention", false, false),
+        ("chosen", "mention", true, true),
+    ] {
+        let mut other = message("id", conversation, "hello", kind);
+        other.mentioned_self = at;
+        other.automated = automated;
+        assert_eq!(route(&b, &other), "user");
+    }
+    raw["channel"] = json!("dingtalk");
+    assert_eq!(route(&Binding::from_json(&raw), &target), "user");
+}
+
+#[test]
+fn feishu_bot_signs_each_part_as_verified_user_and_blocks_echoes() {
+    let mut status = json!({"appId":"app","identities":{
+        "user":{"openId":"me","userName":"小明","verified":true,"available":true,"status":"ready"},
+        "bot":{"verified":true,"available":true,"status":"ready"}
+    }});
+    let bot = FeishuSender::Representative;
+    let text = format!("【AI 代答】{}", "多字节".repeat(1800));
+    let signed = bot.signed_text(&status, "app:me", &text).unwrap();
+    let parts = feishu_reply_parts(&signed);
+    assert!(parts.len() > 1);
+    for part in parts {
+        assert_eq!(marker_tag(&part), "【小明 · AI 代答】");
+        assert!(!part.contains("【AI 代答】"));
+        assert!(automated_text(&part) && part.len() <= 6000);
+    }
+    assert!(bot.signed_text(&status, "other:me", &text).is_err());
+    assert!(bot.signed_text(&status, "app:other", &text).is_err());
+    status["identities"]["user"]["userName"] = json!("<at>假名");
+    assert!(bot.signed_text(&status, "app:me", &text).is_err());
+    status["identities"]["user"]["userName"] = json!("小明");
+    status["identities"]["bot"]["verified"] = json!(false);
+    assert!(bot.signed_text(&status, "app:me", &text).is_err());
+    assert_eq!(
+        FeishuSender::User
+            .signed_text(&status, "app:me", "手动回复")
+            .unwrap(),
+        "手动回复"
+    );
+}
+
+#[test]
+fn feishu_bot_requires_positive_receipt() {
+    let mut value = json!({"ok":true,"identity":"bot","data":{"message_id":"om_reply"}});
+    assert!(confirmed_bot_reply(&value));
+    value["identity"] = json!("user");
+    assert!(!confirmed_bot_reply(&value));
+    value["identity"] = json!("bot");
+    value["data"]["message_id"] = Value::Null;
+    assert!(!confirmed_bot_reply(&value));
+    assert!(!confirmed_bot_reply(
+        &json!({"ok":false,"error":{"code":230027}})
+    ));
 }
 
 #[test]
@@ -594,6 +688,117 @@ impl Drop for LifecycleFixture {
 }
 
 #[tokio::test]
+async fn feishu_combined_calendar_mention_reaches_bot_with_one_correct_signature() {
+    use super::inbox::{decide_incoming, IncomingDecision};
+    use chrono::Datelike;
+    tokio::task_local! { static HISTORY: Value; }
+    const QUESTION: &str = "@小明 今天星期几  几月几号";
+    const WRONG: &str = "按聊天时间 **2026-12-09（星期三）**，今天就是 **12 月 9 日，星期三**。";
+    let f = LifecycleFixture::new();
+    let origin = "http://127.0.0.1:3002";
+    let owner = "calendar-owner-00000000000000000000";
+    f.service
+        .presence
+        .remember_client(&crate::presence::RememberClientInput {
+            session_id: "fixture",
+            url: origin,
+            token: "fixture",
+            base_url: None,
+            owner: Some(owner),
+            origin,
+            handler: false,
+            brain_root: None,
+            default_executor: None,
+        })
+        .unwrap();
+    let now = now_ms();
+    let row = json!({"message_id":"question","sender":{"id":"user"},"create_time":now,
+        "msg_type":"text","content":QUESTION,"mentions":[{"id":"user"}]});
+    let target = feishu_incoming(
+        &row,
+        &json!({"chat_id":"group","chat_mode":"group"}),
+        "user",
+    )
+    .unwrap();
+    let page = json!({"data":{"messages":[row,{"message_id":"old","sender":{"id":"bot","sender_type":"app"},
+        "create_time":now-60000,"msg_type":"text","content":format!("【小明 · AI 代答】{WRONG}")}]}});
+    {
+        let mut inner = f.service.lock();
+        let run = inner.runs.get_mut("binding").unwrap();
+        run.binding.channel = "feishu".into();
+        run.binding.agent_owner = Some(sha256_hex(&[origin.as_bytes(), b"\0", owner.as_bytes()]));
+        run.binding.feishu_bot_reply_groups = vec!["group".into()];
+        run.self_id = "user".into();
+        run.subscriptions = subscription_key(&MessageConfig::default(), false);
+        run.since = 0;
+        assert!(matches!(
+            decide_incoming(&mut inner, "binding", &target, false, false),
+            IncomingDecision::SaveQueue
+        ));
+    }
+    let before = chrono::Local::now().date_naive();
+    let pump = crate::personas::MODEL_FIXTURE.scope(
+        |payload| {
+            let messages = &payload["messages"];
+            let history = messages[1]["content"].as_str().unwrap();
+            assert!(history.contains(WRONG));
+            let rows: Value = serde_json::from_str(history.split_once('\n').unwrap().1).unwrap();
+            let sent =
+                chrono::DateTime::parse_from_rfc3339(rows[1]["time"].as_str().unwrap()).unwrap();
+            HISTORY.with(|p| {
+                assert_eq!(
+                    sent.timestamp(),
+                    p["data"]["messages"][0]["create_time"].as_i64().unwrap() / 1000
+                )
+            });
+            assert_eq!(messages[2]["content"], QUESTION);
+            json!({"result":WRONG})
+        },
+        f.service.pump_now("binding"),
+    );
+    let cli = super::cli::LARK_FIXTURE.scope(|args| {
+        match (args[0].as_str(), args[1].as_str()) {
+            ("auth","status") => json!({"appId":"corp","identities":{
+                "user":{"openId":"user","userName":"小明","verified":true,"available":true,"status":"ready"},
+                "bot":{"verified":true,"available":true,"status":"ready"}
+            }}),
+            ("im","+chat-messages-list") => HISTORY.with(Clone::clone),
+            ("im","+messages-reply") => {
+                assert!(args.windows(2).any(|a| a == ["--as","bot"]));
+                assert!(args.windows(2).any(|a| a == ["--message-id","question"]));
+                let text = &args[args.iter().position(|a| a=="--text").unwrap()+1];
+                assert!(!text.contains("按聊天时间"), "{text}");
+                json!({"identity":"bot","ok":true,"data":{"message_id":"reply"}})
+            }
+            _ => panic!("unexpected Feishu call: {args:?}"),
+        }
+    },pump);
+    HISTORY.scope(page, cli).await;
+    let inner = f.service.lock();
+    let receipt = &inner.runs["binding"].receipts[0];
+    assert_eq!(receipt["state"], "done", "{receipt}");
+    let sent: Vec<_> = inner.inbox["binding"]
+        .messages
+        .iter()
+        .filter(|row| row["state"] == "sent")
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        [before, chrono::Local::now().date_naive()].iter().any(|d| {
+            let weekday = ["一", "二", "三", "四", "五", "六", "日"]
+                [d.weekday().num_days_from_monday() as usize];
+            sent[0]["text"]
+                == format!(
+                    "【小明 · AI 代答】今天是{}，星期{weekday}。",
+                    d.format("%Y年%-m月%-d日")
+                )
+        }),
+        "{}",
+        sent[0]["text"]
+    );
+}
+
+#[tokio::test]
 async fn interrupted_start_request_cannot_strand_a_listener_or_override_stop() {
     let f = LifecycleFixture::new();
     f.service.stop("binding");
@@ -627,6 +832,34 @@ async fn interrupted_start_request_cannot_strand_a_listener_or_override_stop() {
     let run = &inner.runs["binding"];
     assert!(!run.starting && !run.binding.enabled);
     assert_eq!(run.status, "stopped");
+}
+
+#[test]
+fn dingtalk_sync_loss_restores_only_the_correct_organization() {
+    let f = LifecycleFixture::new();
+    f.service.lock().runs.clear();
+    let root = f.home.join("brain");
+    for profile in ["a:user", "b:user"] {
+        let row = f
+            .service
+            .http_configure(
+                &json!({"root":root,"profile":profile,"config":default_config(),"prompt":profile}),
+            )
+            .unwrap();
+        f.service
+            .bind_agent("owner", "agent", row["id"].as_str().unwrap(), false)
+            .unwrap();
+    }
+    std::fs::remove_dir_all(root.join(RULE_DIR)).unwrap();
+    let inner = f.service.lock();
+    for run in inner.runs.values() {
+        let b = &run.binding;
+        super::rule_backup::ensure(&f.service.home, &inner, b).unwrap();
+        assert_eq!(
+            read_rules(&b.root, b.rules_dir.as_deref()).unwrap().1,
+            b.profile
+        );
+    }
 }
 
 #[test]
@@ -707,6 +940,62 @@ fn dingtalk_org_rules_remain_separate_when_bound_to_one_persona() {
         read_rules(root, first["rulesDir"].as_str()).unwrap().1,
         "first-group"
     );
+}
+
+#[test]
+fn feishu_delayed_group_mention_gets_one_more_poll_and_one_queue_entry() {
+    let f = LifecycleFixture::new();
+    let mut inner = f.service.lock();
+    let run = inner.runs.get_mut("binding").unwrap();
+    run.binding.channel = "feishu".into();
+    run.status = "listening".into();
+    run.since = 0;
+    run.subscriptions = subscription_key(&MessageConfig::default(), false);
+    let end = now_ms();
+    let start = feishu_search_start(0, end);
+    let row = json!({
+        "message_id":"om_late", "sender":{"id":"ou_other"}, "msg_type":"text",
+        "mentions":[{"id":"ou_self"}], "content":"hello", "create_time":end - 1_230_000
+    });
+    let chat = json!({"chat_id":"oc_group","chat_mode":"group"});
+    let msg = feishu_incoming(&row, &chat, "ou_self").unwrap();
+    assert!(feishu_in_window(&msg, start, end));
+    assert!(!feishu_in_window(
+        &msg,
+        feishu_search_start(msg.time + 1, end),
+        end
+    ));
+    assert!(!feishu_in_window(&msg, start, msg.time - 1));
+    assert!(!feishu_in_window(
+        &msg,
+        feishu_search_start(0, end + 600_000),
+        end + 600_000
+    ));
+    use super::inbox::{decide_incoming, IncomingDecision};
+    assert!(matches!(
+        decide_incoming(&mut inner, "binding", &msg, false, false),
+        IncomingDecision::SaveQueue
+    ));
+    assert!(matches!(
+        decide_incoming(&mut inner, "binding", &msg, false, false),
+        IncomingDecision::Done
+    ));
+    assert_eq!(inner.runs["binding"].queues["oc_group"].len(), 1);
+    assert_eq!(inner.inbox["binding"].messages.len(), 1);
+}
+
+#[test]
+fn feishu_delayed_lookup_does_not_admit_older_private_or_unmentioned_messages() {
+    let end = now_ms();
+    let start = feishu_search_start(0, end);
+    for kind in ["direct", "group", "mention"] {
+        let mut msg = message("plain", "chat", "@self hello", kind);
+        msg.mentioned_self = kind == "direct";
+        msg.time = end - 660_000;
+        assert!(feishu_in_window(&msg, start, end));
+        msg.time -= 1;
+        assert!(!feishu_in_window(&msg, start, end));
+    }
 }
 
 #[test]
@@ -957,6 +1246,192 @@ async fn enterprise_rejects_misrouted_private_group_and_mention_events() {
         }
     }
     assert!(f.service.lock().inbox.is_empty());
+}
+
+#[tokio::test]
+async fn feishu_event_wakes_verified_group_read_before_timer_and_search_deduplicates() {
+    use tokio::time::{timeout, Duration, Instant};
+    let _guard = ENV_LOCK.lock().await;
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("KEEPWORK_LARK_PATH", value),
+                None => std::env::remove_var("KEEPWORK_LARK_PATH"),
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os("KEEPWORK_LARK_PATH"));
+    let f = LifecycleFixture::new();
+    let started = now_ms() - 2_000;
+    let auth = json!({"appId":"cli_test","identities":{"user":{"openId":"ou_self","available":true,"verified":true,"status":"ready"}}});
+    let event = json!({"type":"im.message.receive_v1","chat_type":"group","message_type":"text","message_id":"om_one",
+                    "sender_type":"user","chat_id":"oc_group","mentions":[{"id":"ou_self"}],"content":"untrusted-event"});
+    // The real workstation clock was about 14s behind the server. Both
+    // history and search must accept the new messages on their first read.
+    let mut row = json!({"message_id":"om_one","chat_id":"oc_group","chat_type":"group","msg_type":"text","create_time":started+16000,
+                        "sender":{"id":"ou_other","sender_type":"user"},"content":"personal-history","mentions":[{"id":"ou_self"}]});
+    let group = json!({"data":{"messages":[row.clone()]}});
+    let mut missed = row.clone();
+    missed["message_id"] = json!("om_no_push");
+    let fallback = json!({"data":{"messages":[missed,row.clone()]}});
+    let first = row.clone();
+    row["message_id"] = json!("om_personal");
+    row["chat_id"] = json!("oc_dm");
+    row["chat_type"] = json!("p2p");
+    row["mentions"] = json!([]);
+    let search = json!({"data":{"messages":[first,row]}});
+    #[cfg(windows)]
+    let cli = {
+        let path = f.home.join("feishu-live.cmd");
+        let script = format!(
+            r#"@echo off
+if "%1"=="event" (
+  >&2 echo [event] ready event_key=im.message.receive_v1
+  echo {event}
+  echo {event}
+  more >nul
+  exit /b 0
+)
+if "%1"=="auth" echo {auth}
+if "%2"=="+chat-messages-list" (
+  if exist .first (
+    echo {fallback}
+  ) else (
+    echo {group}
+    type nul > .first
+  )
+)
+if "%2"=="+messages-search" echo {search}
+exit /b 0
+"#
+        );
+        std::fs::write(&path, script.replace('\n', "\r\n")).unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let cli = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = f.home.join("feishu-live");
+        std::fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+ 'event consume') echo '[event] ready event_key=im.message.receive_v1' >&2
+ echo '{event}'; echo '{event}'; cat >/dev/null ;;
+ 'auth status') echo '{auth}' ;;
+ 'im +chat-messages-list') if test -f .first; then echo '{fallback}'; else echo '{group}'; touch .first; fi ;;
+ 'im +messages-search') echo '{search}' ;;
+ *) exit 1 ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    std::env::set_var("KEEPWORK_LARK_PATH", &cli);
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let (done, mut finished) = tokio::sync::watch::channel(false);
+    let generation = {
+        let mut inner = f.service.lock();
+        let run = inner.runs.get_mut("binding").unwrap();
+        run.binding.channel = "feishu".into();
+        run.binding.profile = "cli_test:ou_self".into();
+        run.binding.feishu_bot_reply_groups = vec!["oc_group".into()];
+        run.self_id = "ou_self".into();
+        run.since = 0; // start_run uses the persistent Feishu checkpoint instead.
+        run.subscriptions = subscription_key(&MessageConfig::default(), false);
+        run.stop = Some(stop.clone());
+        // Pin the two queues. Nothing may invoke a model or deliver a reply.
+        for key in ["oc_group", "oc_dm"] {
+            run.active.insert(key.into(), "hold".into());
+        }
+        run.generation
+    };
+    // The live event must restore this exact pair before dispatching.
+    let b = f.service.lock().runs["binding"].binding.clone();
+    let dir = Path::new(&b.root).join(RULE_DIR);
+    std::fs::write(dir.join("SKILL.md"), "event-specific prompt").unwrap();
+    super::rule_backup::remember(&f.service.home, &b);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let before = Instant::now();
+    let listener = tokio::spawn(feishu_poll_task(
+        f.service.clone(),
+        "binding".into(),
+        generation,
+        super::service::FeishuCheckpoint {
+            since: started,
+            window: None,
+        },
+        f.home.join("cursor.json"),
+        rx,
+        done,
+    ));
+    let wait_for = |count: u64| {
+        let service = f.service.clone();
+        async move {
+            loop {
+                let view = service.view("binding").unwrap();
+                if view["queued"] == count {
+                    return view;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    };
+    let event_view = timeout(Duration::from_secs(4), wait_for(1))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "event must beat the periodic tick: {:?}",
+                f.service.view("binding")
+            )
+        });
+    let event_ms = before.elapsed().as_millis();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("SKILL.md")).unwrap(),
+        "event-specific prompt"
+    );
+    assert_eq!(event_view["feishuEventReady"], true);
+    assert!(event_view["lastFeishuEventAt"].is_number());
+    assert!(event_view["lastPollAt"].is_null());
+    let view = timeout(Duration::from_secs(9), wait_for(3))
+        .await
+        .expect("personal search");
+    eprintln!(
+        "Feishu fixture: event {event_ms}ms, periodic personal read {}ms",
+        before.elapsed().as_millis()
+    );
+    assert_eq!(view["pollIntervalMs"], 5000);
+    assert_eq!(view["recent"].as_array().unwrap().len(), 3);
+    {
+        let inner = f.service.lock();
+        let persona = f
+            .service
+            .binding_status_view(&inner, &inner.runs["binding"]);
+        assert_eq!(persona["pollIntervalMs"], 5000);
+        assert_eq!(persona["feishuEventReady"], true);
+        assert!(persona["lastPollAt"].is_number());
+    }
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), finished.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    listener.await.unwrap();
+    let inner = f.service.lock();
+    let run = &inner.runs["binding"];
+    assert_eq!(run.queues["oc_group"].len(), 2);
+    assert_eq!(run.queues["oc_dm"].len(), 1);
+    assert_eq!(inner.inbox["binding"].messages.len(), 3);
+    assert_eq!(
+        inner.inbox["binding"].messages[0]["text"],
+        "personal-history"
+    );
+    assert_eq!(run.status, "stopped");
 }
 
 #[tokio::test]
@@ -1306,6 +1781,10 @@ exit /b 1\r\n";
         run.binding.enabled = true;
     }
 
+    // Simulate a sync removing the skill between shutdown and passive resume.
+    let b = f.service.lock().runs["binding"].binding.clone();
+    super::rule_backup::remember(&f.service.home, &b);
+    std::fs::remove_dir_all(root.join(RULE_DIR)).unwrap();
     // Passive resume must not delete remote subscriptions.
     f.service.resume().await;
     assert!(

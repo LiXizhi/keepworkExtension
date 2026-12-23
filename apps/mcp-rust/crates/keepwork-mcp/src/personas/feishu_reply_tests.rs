@@ -3,6 +3,89 @@ use crate::personas::http::{handle_inner, owner_hash};
 use crate::presence::RememberClientInput;
 use std::fs;
 
+#[test]
+fn feishu_calendar_uses_the_turn_clock_and_requested_zone() {
+    let now = DateTime::parse_from_rfc3339("2026-12-22T13:15:00-04:00").unwrap();
+    for question in [
+        "@小明 今天星期几",
+        "@小明 今天星期几  几月几号",
+        "今天几月几日星期几",
+        "请问，今天是星期几？今天几号呢？",
+        "今天几月几号、周几？",
+        "今天是几月几号\u{3000}和星期几",
+        "几号\n星期几？",
+        "@_user_1\u{a0}今天是周几？",
+        "请问，今天是几月几号？",
+        "星期几",
+    ] {
+        assert_eq!(
+            clock_answer(question, now).as_deref(),
+            Some("今天是2026年12月22日，星期二。")
+        );
+    }
+    for (question, expected) in [
+        ("昨天是星期几", "昨天是2026年12月21日，星期一。"),
+        ("明天几号", "明天是2026年12月23日，星期三。"),
+        (
+            "北京时间今天星期几",
+            "北京时间今天是2026年12月23日，星期三。",
+        ),
+        ("现在几点了？", "现在是13:15。"),
+        (
+            "今天是星期几，几月几号，现在几点？",
+            "今天是2026年12月22日，星期二。现在是13:15。",
+        ),
+        ("明天几月几日，星期几", "明天是2026年12月23日，星期三。"),
+        (
+            "北京时间今天星期几  几月几号",
+            "北京时间今天是2026年12月23日，星期三。",
+        ),
+    ] {
+        assert_eq!(clock_answer(question, now).as_deref(), Some(expected));
+    }
+    let year_end = DateTime::parse_from_rfc3339("2026-12-31T23:59:59+08:00").unwrap();
+    assert_eq!(
+        clock_answer("今天几号，明天周几", year_end).as_deref(),
+        Some("今天是2026年12月31日，星期四。明天是2027年1月1日，星期五。")
+    );
+    for question in [
+        "2026-12-09 是星期几？",
+        "今天星期几，明天上班吗？",
+        "今天星期几  几月几号，下午几点开会？",
+        "今天和明天的安排",
+        "今天星期几？2026年12月9日又是星期几？",
+        "明天几点了？",
+        "今天几号和",
+        "他说“今天星期几”是什么意思？",
+        "今天几点开会？",
+        "纽约今天星期几？",
+    ] {
+        assert_eq!(clock_answer(question, now), None, "{question}");
+    }
+}
+
+#[test]
+fn feishu_only_the_sender_adds_a_signature() {
+    for response in [
+        "收到！【AI 代答】我在群里了。",
+        "【AI代答】收到！【小明 · AI 代答】我在群里了。",
+        " 【小明 · AI】 收到！我在群里了。 【AI 代答】 ",
+    ] {
+        let body = reply_body_only(response);
+        assert_eq!(body, "收到！我在群里了。");
+        assert_eq!(
+            message_text(&body).unwrap(),
+            "【AI 代答】收到！我在群里了。"
+        );
+    }
+    assert_eq!(
+        reply_body_only("【通知】AI 代答怎么开？"),
+        "【通知】AI 代答怎么开？"
+    );
+    assert!(message_text(&reply_body_only("【AI 代答】 (...)")).is_none());
+    assert!(message_text(&reply_body_only("【AI 代答】")).is_none());
+}
+
 const BINDING: &str = "owned-feishu";
 const ACCOUNT: &str = "fixture-tenant:fixture-account";
 const SAVED: &str = "请礼貌回答。$saved";
@@ -134,6 +217,101 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn feishu_reply_clock_resists_stale_history_and_preserves_silence() {
+    let f = Fixture::new();
+    let body = json!({
+        "binding":BINDING, "action":"preview-auto-reply","question":"@小明 今天星期几  几月几号",
+        "history":[{"question":"今天几号？","text":"今天是2026-12-09，星期三。","at":now_ms()}],
+    });
+    let before = chrono::Local::now().fixed_offset();
+    let answer = model::MODEL_FIXTURE
+        .scope(
+            |payload| {
+                let messages = payload["messages"].as_array().unwrap();
+                let system = messages[0]["content"].as_str().unwrap();
+                assert!(system.contains("本轮助手本机时间"));
+                assert!(system.contains("（UTC"));
+                assert!(messages[2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("2026-12-09"));
+                json!({"result":"【AI 代答】按聊天时间 **2026-12-09** 回你：今天是**星期三**。"})
+            },
+            f.post(body.clone()),
+        )
+        .await
+        .unwrap();
+    let after = chrono::Local::now().fixed_offset();
+    assert_eq!(answer["status"], "draft");
+    assert!([before, after].iter().any(|t| {
+        answer["text"] == format!("【AI 代答】{}", clock_answer("今天星期几", *t).unwrap())
+    }));
+    let silent_replies: [fn(&Value) -> Value; 2] = [
+        |_| json!({"result":"【AI 代答】(...)"}),
+        |_| json!({"result":"【小明 · AI 代答】"}),
+    ];
+    for silent in silent_replies {
+        let decision = model::MODEL_FIXTURE
+            .scope(silent, f.post(body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(decision["status"], "needs-owner");
+        assert_eq!(decision["failure"], "模型判断无需回复");
+    }
+}
+
+#[tokio::test]
+async fn feishu_preview_distinguishes_disabled_lookup_from_no_hits() {
+    let f = Fixture::new();
+    let brain = f.dir.join("brain");
+    fs::write(brain.join("public/topic.md"), "蓝鲸在周末举办讲座。").unwrap();
+    fs::create_dir_all(brain.join("_wiki")).unwrap();
+    fs::write(brain.join("_wiki/hidden.md"), "活动模型是未授权的内部词条。").unwrap();
+    for paths in [json!([]), json!(["public"])] {
+        let mut config = crate::messaging::policy::default_config();
+        config["knowledge"] = paths.clone();
+        fs::write(f.rules.join("config.json"), config.to_string()).unwrap();
+        let answer = model::MODEL_FIXTURE.scope(|payload| {
+            assert!(!payload.to_string().contains("内部词条"));
+            json!({"result":"公司大脑的 wiki 里目前没有专门条目。"})
+        }, f.post(json!({"binding":BINDING,"question":"活动模型是什么","knowledge":["_wiki"]}))).await.unwrap();
+        let text = answer["text"].as_str().unwrap();
+        assert!(!text.contains("没有专门条目"), "{text}");
+        assert_eq!(answer["sources"], json!([]));
+        if paths == json!([]) {
+            assert!(text.contains("未启用"), "{text}");
+            assert_eq!(answer["tools"], json!([]));
+        } else {
+            assert!(text.contains("未找到"), "{text}");
+            assert_eq!(answer["tools"], json!(["knowledge"]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn feishu_preview_answers_only_from_an_authorized_exact_definition() {
+    let f = Fixture::new();
+    let brain = f.dir.join("brain");
+    fs::create_dir_all(brain.join("_wiki/notes")).unwrap();
+    fs::write(brain.join("_wiki/notes/features.md"),
+        "## 词表\n\n| Live Model (活动模型) | Advanced rigged character with full bone hierarchy for use as actor |").unwrap();
+    fs::write(f.rules.join("config.json"), json!({"version":1,"keywords":[],"groups":[],"knowledge":["_wiki"]}).to_string()).unwrap();
+    let body = json!({"binding":BINDING,"question":"@小明 活动模型是什么？"});
+    let result = model::MODEL_FIXTURE.scope(|payload| {
+        let system = payload["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("bone hierarchy"));
+        json!({"result":"【AI 代答】公司大脑的 wiki 里目前没有专门条目，我不能在未获准资料的情况下编造定义。"})
+    }, f.post(body.clone())).await.unwrap();
+    let text = result["text"].as_str().unwrap();
+    assert!(text.contains("bone hierarchy") && text.contains("_wiki/notes/features.md"), "{text}");
+    assert_eq!(result["sources"], json!(["_wiki/notes/features.md"]));
+    let silent = model::MODEL_FIXTURE.scope(|_| json!({"result":"(...)"}), f.post(body.clone())).await.unwrap();
+    assert_eq!(silent["status"], "needs-owner");
+    let good = model::MODEL_FIXTURE.scope(|_| json!({"result":"活动模型是带有完整骨骼层级的角色。来源：_wiki/notes/features.md"}), f.post(body)).await.unwrap();
+    assert_eq!(good["text"], "【AI 代答】活动模型是带有完整骨骼层级的角色。来源：_wiki/notes/features.md");
+}
+
+#[tokio::test]
 async fn feishu_preview_uses_drafts_saved_scope_and_isolated_history() {
     let f = Fixture::new();
     let events = f.state.messaging.subscribe_events();
@@ -175,6 +353,7 @@ async fn feishu_preview_uses_drafts_saved_scope_and_isolated_history() {
                     "请先问年龄",
                     "草稿规则",
                     "蓝鲸活动在周末举办",
+                    "本轮助手本机时间",
                 ] {
                     assert!(system.contains(expected), "missing {expected}");
                 }

@@ -760,7 +760,8 @@ test('feishu connects, polls, reuses a binding, restarts and switches only after
   assert.equal(connected.json.accountConnected, true);
   assert.equal(connected.json.listening, true);
   assert.equal(connected.json.transport, 'polling');
-  assert.equal(connected.json.pollIntervalMs, 600_000);
+  assert.equal(connected.json.pollIntervalMs, 5_000);
+  assert.equal(connected.json.feishuEventReady, false);
   assert.match(connected.json.id, /^[0-9a-f]{32}$/);
   const bindingId = connected.json.id;
   const firstPoll = await waitForPoll(ownerA, bindingId);

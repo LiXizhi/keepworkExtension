@@ -10,6 +10,9 @@ use super::service::{Binding, Inner};
 use super::*;
 use std::fs;
 
+#[path = "feishu_group_delivery.rs"]
+mod group_delivery;
+
 const CHANGED: &str = "飞书绑定或第二大脑已变更，请刷新后重试。";
 const STALE: &str = "飞书规则已变更，请刷新后重新确认。";
 const INCOMPLETE: &str = "无法核实完整的飞书规则，已停用代答。请检查文件后重新开启。";
@@ -84,6 +87,9 @@ impl MessagingService {
     ) -> Result<Value, MessageError> {
         let id = input["binding"].as_str().unwrap_or("");
         match input["action"].as_str() {
+            Some("group-check" | "group-sender") => {
+                Box::pin(self.feishu_group_delivery(owner, agent, id, input)).await
+            }
             Some("account") => {
                 let (root, profile) = self.with_feishu_binding(owner, agent, id, |_, b, _| {
                     Ok((b.root.clone(), b.profile.clone()))
@@ -107,6 +113,7 @@ impl MessagingService {
                     let result = save_locked(inner, b, input, all_groups);
                     match &result {
                         Ok(view) if view["changed"] == true => {
+                            super::rule_backup::remember(&self.home, b);
                             self.bump_events();
                             owners = binding_owners(inner, id);
                         }
@@ -392,6 +399,88 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn saved_rules_survive_restart_and_sync_without_falling_back_to_defaults() {
+        let f = Fixture::new();
+        f.save(&f.draft()).await.unwrap();
+        let b = f.service.lock().runs[&f.id].binding.clone();
+        let dir = Path::new(&b.root).join(b.rules_dir.as_ref().unwrap());
+        let before = read_rules_raw(&b.root, b.rules_dir.as_deref()).unwrap();
+        assert_eq!(before.1, "new");
+        fs::remove_dir_all(&dir).unwrap();
+        let service = MessagingService::open(
+            f.service.home.clone(),
+            f.service.personas.clone(),
+            f.service.presence.clone(),
+        );
+        let inner = service.lock();
+        let restored = &inner.runs[&f.id].binding;
+        assert!(!restored.enabled);
+        crate::messaging::rule_backup::ensure(&service.home, &inner, restored).unwrap();
+        assert_eq!(
+            read_rules_raw(&b.root, b.rules_dir.as_deref()).unwrap(),
+            before
+        );
+        fs::remove_file(dir.join("SKILL.md")).unwrap();
+        crate::messaging::rule_backup::ensure(&service.home, &inner, restored).unwrap();
+        assert_eq!(
+            read_rules_raw(&b.root, b.rules_dir.as_deref()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn never_mix_recovered_rules_with_another_account_or_a_conflicting_file() {
+        let f = Fixture::new();
+        let inner = f.service.lock();
+        let b = &inner.runs[&f.id].binding;
+        let dir = Path::new(&b.root).join(b.rules_dir.as_ref().unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+        let recover =
+            |binding| crate::messaging::rule_backup::ensure(&f.service.home, &inner, binding);
+        let mut other = b.clone();
+        other.profile = "other:user".into();
+        assert!(recover(&other).is_err());
+        let mut other = b.clone();
+        other.agent_owner = Some("peer".into());
+        assert!(recover(&other).is_err());
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "newer").unwrap();
+        assert!(recover(b).is_err());
+        assert!(!dir.join("config.json").exists());
+        assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), "newer");
+    }
+
+    #[tokio::test]
+    async fn missing_legacy_pair_requires_owner_confirmation_and_stays_off() {
+        let f = Fixture::new();
+        let b = f.service.lock().runs[&f.id].binding.clone();
+        let dir = Path::new(&b.root).join(b.rules_dir.as_ref().unwrap());
+        crate::messaging::rule_backup::forget(&f.service.home, &b);
+        fs::remove_dir_all(&dir).unwrap();
+        f.service.start(&f.id).await.unwrap_err();
+        let view = f.service.view(&f.id).unwrap();
+        assert_eq!(view["rebuildRulesVersion"], 1);
+        assert!(!view["error"].as_str().unwrap().contains("escapes"));
+        let mut input = json!({"binding":f.id,"profile":b.profile,"root":b.root});
+        let repair =
+            |owner, input: &Value| f.service.rebuild_rules(owner, "default-persona", input);
+        assert!(repair("owner", &input).is_err());
+        input["confirm"] = json!(true);
+        assert!(repair("peer", &input).is_err());
+        assert!(!dir.exists());
+        repair("owner", &input).unwrap();
+        assert!(repair("owner", &input).is_err());
+        let view = f.service.view(&f.id).unwrap();
+        assert_eq!(view["status"], "stopped");
+        assert_eq!(view["autoReply"], false);
+        assert_eq!(
+            read_rules_raw(&b.root, b.rules_dir.as_deref()).unwrap(),
+            (default_config(), DEFAULT_PROMPT.to_owned())
+        );
+    }
+
     #[test]
     fn account_labels_only_expose_verified_names_for_the_bound_user() {
         let mut status = json!({"appId":"app", "identities":{"user":{
@@ -408,11 +497,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_current_owner_can_revoke_one_group_without_restarting_or_calling_cli() {
+        let f = Fixture::new();
+        f.listen();
+        let mut input = f.draft();
+        {
+            let mut inner = f.service.lock();
+            inner
+                .runs
+                .get_mut(&f.id)
+                .unwrap()
+                .binding
+                .feishu_bot_reply_groups = vec!["oc_a".into(), "oc_b".into()];
+        }
+        input["action"] = json!("group-sender");
+        input["group"] = json!("oc_a");
+        input["sender"] = json!("user");
+        input["expectedBot"] = json!(true);
+        assert!(f.save(&input).await.is_err());
+        input["confirmed"] = json!(true);
+        assert!(f
+            .service
+            .feishu_settings("peer", "default-persona", &input)
+            .await
+            .is_err());
+        let mut changed = input.clone();
+        changed["profile"] = json!("app:other");
+        assert!(f.save(&changed).await.is_err());
+        {
+            let mut inner = f.service.lock();
+            inner
+                .runs
+                .get_mut(&f.id)
+                .unwrap()
+                .active
+                .insert("oc_a".into(), "sending".into());
+        }
+        assert!(f.save(&input).await.is_err());
+        f.service.lock().runs.get_mut(&f.id).unwrap().active.clear();
+        assert_eq!(f.save(&input).await.unwrap()["enabled"], false);
+        assert!(f.save(&input).await.is_err());
+        let rows: Value =
+            serde_json::from_slice(&fs::read(f.service.home.join("bindings.json")).unwrap())
+                .unwrap();
+        assert_eq!(rows[0]["feishuBotReplyGroups"], json!(["oc_b"]));
+        let inner = f.service.lock();
+        assert_eq!(inner.runs[&f.id].generation, 7);
+        assert!(inner.runs[&f.id].binding.enabled);
+    }
+
+    #[tokio::test]
     async fn save_refreshes_a_running_poll_in_place_and_preserves_legacy_config() {
         let f = Fixture::new();
         f.listen();
         let options = f.service.messaging_options("owner", "default-persona");
         assert_eq!(options["feishuSettingsVersion"], 1);
+        assert_eq!(options["feishuGroupDeliveryVersion"], 1);
         assert_eq!(options["feishuPreviewVersion"], 1);
         assert_eq!(options["dingtalkMultiAccountVersion"], 1);
         let input = f.draft();

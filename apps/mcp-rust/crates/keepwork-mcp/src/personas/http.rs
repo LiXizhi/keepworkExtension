@@ -299,6 +299,9 @@ async fn post_action_inner(
                 .await
                 .map_err(|error| error.into_persona_error())
         }
+        "channel-rebuild-rules" => messaging
+            .rebuild_rules(owner, id, input)
+            .map_err(|error| error.into_persona_error()),
         "channel-start" => {
             let binding = input["binding"].as_str().unwrap_or("");
             messaging

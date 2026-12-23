@@ -445,21 +445,29 @@ pub(super) fn message_permission_denied(reason: &str) -> bool {
 pub(crate) fn classify_cli_error(output: &str, diagnostics: &str, feishu: bool) -> DwsError {
     // Lark CLI can put its JSON error on stderr. Never forward the raw hint
     // or infer a missing app from an arbitrary network or login failure.
-    if feishu
-        && [output, diagnostics].iter().any(|raw| {
-            serde_json::from_str::<Value>(raw.trim())
-                .ok()
-                .is_some_and(|value| {
-                    value["ok"] == false
-                        && value["error"]["type"] == "config"
-                        && value["error"]["message"] == "not configured"
-                })
-        })
-    {
-        return DwsError {
-            uncertain: false,
-            message: FEISHU_NOT_CONFIGURED.into(),
-        };
+    if feishu {
+        for raw in [output, diagnostics] {
+            let Ok(value) = serde_json::from_str::<Value>(raw.trim()) else {
+                continue;
+            };
+            if value["ok"] != false {
+                continue;
+            }
+            let error = &value["error"];
+            let message = if error["type"] == "config" && error["message"] == "not configured" {
+                FEISHU_NOT_CONFIGURED
+            } else if error["code"] == 230027 || error["code"] == "230027" {
+                // This can occur with both sending grants enabled. The CLI's
+                // hint includes the word "scope" even for policy denials.
+                "Feishu permission denied (230027)"
+            } else {
+                continue;
+            };
+            return DwsError {
+                uncertain: false,
+                message: message.into(),
+            };
+        }
     }
     let error_text = format!("{output} {diagnostics}");
     if !feishu
@@ -482,7 +490,7 @@ pub(crate) fn classify_cli_error(output: &str, diagnostics: &str, feishu: bool) 
         }
         return DwsError {
             uncertain: false,
-            message: "Feishu permission denied; authorize personal messaging scopes: contact:user.basic_profile:readonly offline_access search:message im:chat:read im:message:readonly im:message.reactions:read im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user im:message.send_as_user".to_string(),
+            message: "Feishu permission denied; authorize personal messaging scopes: contact:user.basic_profile:readonly offline_access search:message im:chat:read im:message:readonly im:message.reactions:read im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user im:message.send_as_user im:message".to_string(),
         };
     }
     if regex_is_match(r"(?i)token|auth login|unauthorized|未登录", &error_text) {
@@ -661,7 +669,16 @@ pub(crate) async fn dws_call(args: &[String], cwd: &str) -> Result<Value, DwsErr
     cli_call(&program, args, cwd, false).await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static LARK_FIXTURE: fn(&[String]) -> Value;
+}
+
 pub(crate) async fn lark_call(args: &[String], cwd: &str) -> Result<Value, DwsError> {
+    #[cfg(test)]
+    if let Ok(response) = LARK_FIXTURE.try_with(|fake| fake(args)) {
+        return Ok(response);
+    }
     let program = resolve_lark()?;
     cli_call(&program, args, cwd, true).await
 }
