@@ -48,6 +48,21 @@ impl MessagingService {
         id: &str,
         action: impl FnOnce(&mut Inner, &Binding, bool) -> Result<T, MessageError>,
     ) -> Result<T, MessageError> {
+        self.with_feishu_persona(owner, agent, id, |inner, b, all_groups, _| {
+            if b.agent_owner.as_deref() != Some(owner) {
+                return Err(MessageError::bad("该飞书账号不属于当前分身或第二大脑。"));
+            }
+            action(inner, b, all_groups)
+        })
+    }
+
+    fn with_feishu_persona<T>(
+        &self,
+        owner: &str,
+        agent: &str,
+        id: &str,
+        action: impl FnOnce(&mut Inner, &Binding, bool, &str) -> Result<T, MessageError>,
+    ) -> Result<T, MessageError> {
         let personas = self.personas.lock();
         let row = self
             .personas
@@ -69,14 +84,67 @@ impl MessagingService {
                     && b.id == id
                     && b.channel == "feishu"
                     && b.root == root
-                    && b.agent_owner.as_deref() == Some(owner)
                     && b.agent_id.as_deref() == Some(agent)
                     && regex_is_match(r"^[^\s,:]+:[^\s,:]+$", &b.profile)
             })
             .ok_or_else(|| MessageError::bad("该飞书账号不属于当前分身或第二大脑。"))?
             .clone();
         let all_groups = Self::has_available_agent(&binding, &personas.rows);
-        action(&mut inner, &binding, all_groups)
+        action(
+            &mut inner,
+            &binding,
+            all_groups,
+            row["prompt"].as_str().unwrap_or(""),
+        )
+    }
+
+    // The Feishu listener polls the same account. Only future jobs should
+    // resolve a new model client, without replaying receipts or restarting it.
+    fn switch_feishu_responder(
+        &self,
+        owner: &str,
+        agent: &str,
+        id: &str,
+        input: &Value,
+    ) -> Result<Value, MessageError> {
+        if !self
+            .presence
+            .owner_client(owner)
+            .is_some_and(|client| !client.token.is_empty())
+        {
+            return Err(MessageError::bad("需要登录 AIChat"));
+        }
+        let owners = self.with_feishu_persona(owner, agent, id, |inner, b, _, prompt| {
+            let previous = b
+                .agent_owner
+                .as_deref()
+                .ok_or_else(|| MessageError::bad(CHANGED))?;
+            if input["confirmed"] != true
+                || previous == owner
+                || input["confirmedPreviousOwner"] != previous
+                || input["profile"] != b.profile
+                || input["root"] != b.root
+                || input["expectedEnabled"] != b.enabled
+                || !Self::peer_present(b, owner, agent)
+            {
+                return Err(MessageError::bad(CHANGED));
+            }
+            let dir = checked_feishu_rules_dir(inner, b)?;
+            read_rules_raw(&b.root, Some(dir))?;
+            let run = inner.runs.get_mut(id).unwrap();
+            if run.starting || !run.active.is_empty() || run.queues.values().any(|q| !q.is_empty())
+            {
+                return Err(MessageError::bad(
+                    "飞书正在连接或处理消息，请稍后再切换代答分身。",
+                ));
+            }
+            run.switch_responder(agent, owner, previous);
+            run.binding.agent_prompt = Some(prompt.into());
+            super::rule_backup::remember(&self.home, &run.binding);
+            Ok(self.persist_run_and_notify(inner, id))
+        })?;
+        self.bump_owners(owners);
+        Ok(json!({"switched":true}))
     }
 
     pub(crate) async fn feishu_settings(
@@ -87,6 +155,7 @@ impl MessagingService {
     ) -> Result<Value, MessageError> {
         let id = input["binding"].as_str().unwrap_or("");
         match input["action"].as_str() {
+            Some("switch-responder") => self.switch_feishu_responder(owner, agent, id, input),
             Some("group-check" | "group-sender") => {
                 Box::pin(self.feishu_group_delivery(owner, agent, id, input)).await
             }
@@ -401,6 +470,91 @@ mod tests {
                 .feishu_settings("owner", "default-persona", input)
                 .await
         }
+    }
+
+    #[tokio::test]
+    async fn confirmed_feishu_peer_switch_preserves_listener_and_rules() {
+        let f = Fixture::new();
+        let service = &f.service;
+        let agent = "default-persona";
+        let origin = "http://127.0.0.1:3002";
+        let login = "fixture-login-00000000000000000000";
+        let peer = sha256_hex(&[origin.as_bytes(), b"\0", login.as_bytes()]);
+        let root = f.draft()["root"].clone();
+        service
+            .personas
+            .upsert(
+                &service.presence,
+                &peer,
+                &json!({"id":agent,"name":"peer","root":root,"prompt":"new persona"}),
+            )
+            .unwrap();
+        let input = json!({"action":"switch-responder","binding":f.id,"profile":"app:user","root":root,
+            "confirmed":true,"confirmedPreviousOwner":"owner","expectedEnabled":true});
+        f.listen();
+        let switch = async |request: Value| service.feishu_settings(&peer, agent, &request).await;
+        service
+            .presence
+            .remember_client(&crate::presence::RememberClientInput {
+                session_id: "fixture",
+                url: origin,
+                token: "fixture",
+                base_url: None,
+                owner: Some(login),
+                origin,
+                handler: false,
+                brain_root: None,
+                default_executor: None,
+            })
+            .unwrap();
+        assert!(switch(input.clone()).await.is_err()); // same root alone is insufficient
+        service.bind_agent(&peer, agent, &f.id, true).unwrap();
+        assert_eq!(
+            service.messaging_options(&peer, agent)["channels"][0]["responder"],
+            "peer"
+        );
+        let before = f.draft();
+        for key in [
+            "confirmed",
+            "confirmedPreviousOwner",
+            "profile",
+            "root",
+            "expectedEnabled",
+        ] {
+            let mut stale = input.clone();
+            stale[key] = Value::Null;
+            assert!(switch(stale).await.is_err());
+        }
+        {
+            let mut inner = service.lock();
+            let run = inner.runs.get_mut(&f.id).unwrap();
+            run.active.insert("chat".into(), "job".into());
+            run.history.insert("old".into(), vec![]);
+            run.binding.feishu_bot_reply_groups = vec!["chat".into()];
+            run.seen.push("old-question".into());
+        }
+        assert!(switch(input.clone()).await.is_err());
+        service.lock().runs.get_mut(&f.id).unwrap().active.clear();
+        assert_eq!(switch(input.clone()).await.unwrap()["switched"], true);
+        assert!(switch(input).await.is_err());
+        assert_eq!(
+            service.messaging_options(&peer, agent)["channels"][0]["responder"],
+            "current"
+        );
+        assert_eq!(
+            service.messaging_options("owner", agent)["channels"][0]["responder"],
+            "peer"
+        );
+        assert!(f.save(&before).await.is_err());
+        assert_eq!(f.draft(), before);
+        let inner = service.lock();
+        let run = &inner.runs[&f.id];
+        assert_eq!(run.binding.agent_prompt.as_deref(), Some("new persona"));
+        assert!(run.history.is_empty() && run.binding.enabled);
+        assert_eq!(run.status, "listening");
+        assert_eq!(run.generation, 7);
+        assert_eq!(run.seen, ["old-question"]);
+        assert_eq!(run.binding.feishu_bot_reply_groups, ["chat"]);
     }
 
     impl Drop for Fixture {

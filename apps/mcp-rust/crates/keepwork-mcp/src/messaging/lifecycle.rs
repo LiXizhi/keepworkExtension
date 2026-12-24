@@ -86,19 +86,24 @@ impl DingStart<'_> {
     // Called under the same lock as check(). Keep the previous login linked
     // without reusing its model, profile or follow-up context.
     fn activate(self, run: &mut Runtime, prompt: String) {
-        let b = &mut run.binding;
         if let Some(previous) = self.previous {
-            b.peers.retain(|peer| {
-                !(peer["agentId"] == self.agent
-                    && (peer["owner"] == self.owner || peer["owner"] == previous))
-            });
-            b.peers
-                .push(json!({"owner":previous, "agentId":self.agent}));
-            b.agent_owner = Some(self.owner.into());
-            run.history.clear();
-            run.ding_history = Default::default();
+            run.switch_responder(self.agent, self.owner, previous);
         }
-        b.agent_prompt = Some(prompt);
+        run.binding.agent_prompt = Some(prompt);
+    }
+}
+
+impl Runtime {
+    // Call only after validating the linked peer and expected owner under lock.
+    pub(super) fn switch_responder(&mut self, agent: &str, owner: &str, previous: &str) {
+        let b = &mut self.binding;
+        b.peers.retain(|peer| {
+            !(peer["agentId"] == agent && (peer["owner"] == owner || peer["owner"] == previous))
+        });
+        b.peers.push(json!({"owner":previous, "agentId":agent}));
+        b.agent_owner = Some(owner.into());
+        self.history.clear();
+        self.ding_history = Default::default();
     }
 }
 
@@ -510,6 +515,9 @@ impl MessagingService {
                 continue;
             }
             let mut view = self.binding_status_view(&inner, run);
+            if run.binding.channel == "feishu" {
+                view["responder"] = json!(super::inbox::binding_responder(&view, owner, agent_id));
+            }
             if run.binding.channel == "dingtalk" {
                 view["inboxReadVersion"] = json!(1);
             }

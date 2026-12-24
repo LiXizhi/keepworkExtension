@@ -162,6 +162,13 @@ pub fn allowed_in_app_popup(raw_url: &str, dev_url: Option<&str>) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
+    // The CLI polls for device approval itself. Unlike SSO, this page needs
+    // no opener or webview cookies and should use the system browser.
+    if matches!(host, "accounts.feishu.cn" | "accounts.larksuite.com")
+        && parsed.path() == "/oauth/v1/device/verify"
+    {
+        return false;
+    }
     if is_login_provider_host(host) {
         return true;
     }
@@ -375,6 +382,22 @@ mod tests {
             "https://evil-open.weixin.qq.com/connect/qrconnect",
             None
         ));
+    }
+
+    #[test]
+    fn feishu_device_flow_uses_the_browser_without_changing_sso_popups() {
+        for host in ["accounts.feishu.cn", "accounts.larksuite.com"] {
+            let url = format!(
+                "https://{host}/oauth/v1/device/verify?flow_id=fixture&user_code=TEST-CODE"
+            );
+            assert!(!allowed_in_app_popup(&url, None));
+            assert_eq!(external_url(&url), Some(url.clone()));
+            assert!(allowed_in_app_popup(
+                &format!("https://{host}/oauth/authorize"),
+                None
+            ));
+            assert!(external_url(&format!("{url}&access_token=private")).is_none());
+        }
     }
 
     #[test]

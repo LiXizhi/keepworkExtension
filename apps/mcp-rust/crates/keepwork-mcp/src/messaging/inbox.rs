@@ -1754,6 +1754,7 @@ impl MessagingService {
             "nicknameRoutingVersion": 1,
             "roleWriteVersion": 1,
             "feishuSettingsVersion": 1,
+            "feishuResponderVersion": 1,
             "feishuGroupDeliveryVersion": 1,
             "feishuPreviewVersion": 1,
             "feishuPublicBrainVersion": 1,
@@ -2007,6 +2008,23 @@ pub(crate) fn role_user() -> String {
     "user".to_string()
 }
 
+pub(super) fn binding_responder(binding: &Value, owner: &str, agent_id: &str) -> &'static str {
+    if binding["agentId"].is_null() && binding["agentOwner"].is_null() {
+        "unbound"
+    } else if binding["agentId"] != agent_id {
+        "other"
+    } else if binding["agentOwner"] == owner {
+        "current"
+    } else if binding["peers"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|peer| peer["owner"] == owner && peer["agentId"] == agent_id)
+    }) {
+        "peer"
+    } else {
+        "other"
+    }
+}
+
 pub(crate) fn agent_bindings_views(
     service: &MessagingService,
     owner: &str,
@@ -2016,20 +2034,7 @@ pub(crate) fn agent_bindings_views(
         .agent_bindings(owner, agent_id)
         .iter()
         .map(|binding| {
-            let responder = if binding["agentId"].is_null() && binding["agentOwner"].is_null() {
-                "unbound"
-            } else if binding["agentId"] != agent_id {
-                "other"
-            } else if binding["agentOwner"] == owner {
-                "current"
-            } else if binding["peers"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|peer| peer["owner"] == owner && peer["agentId"] == agent_id)
-            }) {
-                "peer"
-            } else {
-                "other"
-            };
+            let responder = binding_responder(binding, owner, agent_id);
             json!({
                 "responder": responder,
                 "binding": binding["id"],
