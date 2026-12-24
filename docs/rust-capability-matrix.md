@@ -18,7 +18,8 @@ Node 列表示共享 Node MCP 的参考行为，不承诺每台机器的外部 C
 | 原生 CLI 会话：`agentSessionApi` / `agentContextApi` / `agentModeApi` | 已实现 | Codex app-server、Claude stream-json、Antigravity `agy`、登记的 ACP 适配已实现；Copilot ACP 不提供所需每会话网页 MCP 绑定，显式请求该语义时拒绝 | `scripts/contract/agents*.test.cjs`、`antigravity.test.cjs`、`deepseek-models.test.cjs`；历史 macOS WorkBuddy/Claude 实测不代表 Windows/所有 provider 通过 |
 | CLI 图片轮次：`agentImageTurnApi: v1` | 按 provider 支持 | 已实现；Codex/Claude 原生图片块，ACP 必须握手声明图片；Antigravity 明确拒绝 | `scripts/contract/agents-images.test.cjs`；发现模型或CLI不代表真实图片推理通过 |
 | CLI 原生历史导入 | 按 provider 支持 | Codex 原生历史列表/读取/显式继续已实现；其他 provider 的原生历史目录导入未提供。已登记会话恢复是另一能力 | `scripts/contract/agents-codex.test.cjs`；读取历史不发送 prompt，外部 busy 线程不可被抢占 |
-| 账户切换 / Copilot 编辑器自定义模型 | Node 专有路径 | 未移植；不自动换 provider 或引擎 | 维持局部不可用提示，普通聊天仍可用 |
+| Codex 账号切换：`agentAccountApi: codex-profiles-v1` | 使用单个原生 CLI 账号 | 支持命名账号和本机 GrokX 账号发现，Win7 运行时仅支持 Keepwork 创建的档案 | `scripts/contract/agents-codex-accounts.test.cjs` 覆盖账号隔离、GrokX 档案发现、恢复和移除 |
+| Copilot 编辑器自定义模型 | 已实现 | 待移植 | 维持局部不可用提示，普通聊天仍可用 |
 | 后台本地空间文件工具 | 已实现 | 明确授权的本机空间；修改仅 Craft。云端/Git 文件仍需原网页在线工具；Git 草稿 import/get/drop/ack 可持久保留，远端校验/后台 Git 编辑/受保护 deck 暂存未实现 | `scripts/contract/agents.test.cjs`；未知结果不重放，未校验 remote base 不报告成功 |
 | Persona 对话 / isolated context | 已实现 | Keepwork 执行器、文字流、requestId 幂等、取消、持久历史、`taskContextVersion: 1` 已实现；原生 CLI persona 执行器未移植 | `scripts/contract/personas.test.cjs`；执行次数取真实元数据，缺失表示未知 |
 | Persona 本地工具 | 已实现 | `grep_files`、`web_search`、`fetch_url`，以及仅单条 `dws` / `lark-cli` 的 `run_terminal`；不提供任意 Shell/文件写入能力 | `src/personas/local_tools.rs`、`src/personas/model.rs`；Keepwork `localTools` 与完整参数快照，最多 8 轮工具 |

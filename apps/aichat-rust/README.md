@@ -370,7 +370,9 @@ Rust 开发启动与 Node 一样，每次在 `src-tauri/target/dev-mcp-runtime/r
 
 如显式设置 `AICHAT_MCP_BUNDLED_DIR`（优先）或 `AICHAT_MCP_RUNTIME_DIR`，启动器会校验指定运行时与所选引擎一致；默认 Rust 入口不能借此静默加载 Node。目录设置只在下一次启动读取，不会动态切换运行中的 MCP。
 
-Rust MCP 当前提供原生 ACP（含 WorkBuddy/CodeBuddy）、Codex、Claude 与 Antigravity 会话，以及审批、停止、状态流、AIChat 网页上下文工具桥和页面重连后的工具桥恢复。Codex/Claude 与明确握手支持图片的 ACP 可使用图片轮次；Antigravity 仍为文字。Codex 原生历史导入已实现，其他 provider 的原生历史目录导入、账户切换、Copilot 编辑器自定义模型和离线云端/Git 文件操作仍未提供。背景文件操作只支持明确授权的本机空间，远程文件仍需原网页在线。可选能力缺失时局部说明不可用，不自动切换引擎或 provider；须核验实际 `/health`，不能以桌面版本或源码升版推断共享服务已更新。完整范围见 [能力矩阵](../../docs/rust-capability-matrix.md) 与 [Rust MCP 说明](../mcp-rust/README.md#native-cli-sessions)。
+Rust MCP 当前提供原生 ACP（含 WorkBuddy/CodeBuddy）、Codex、Claude 与 Antigravity 会话，以及审批、停止、状态流、AIChat 网页上下文工具桥和页面重连后的工具桥恢复。Codex/Claude 与明确握手支持图片的 ACP 可使用图片轮次，Antigravity 支持文字。Codex 支持导入原生历史。背景文件操作只支持明确授权的本机空间。远程文件操作需要原网页在线。客户端通过实际 `/health` 判断共享服务支持的可选能力。完整范围见 [能力矩阵](../../docs/rust-capability-matrix.md) 与 [Rust MCP 说明](../mcp-rust/README.md#native-cli-sessions)。
+
+支持 Codex 多账号的 Rust MCP 会在列表中显示带 `(GrokX)` 后缀的本机 GrokX 账号。打开输入区的智能体平台选择器，进入「Codex → 设置 → 登录 / 更换账号」即可选择。首次选择 Codex 时，如果本机默认账号未登录，也会直接打开账号列表。已使用 Codex 的会话可从模型旁的账号按钮切换。切换只影响当前对话并保留历史和草稿，下次发送时由所选账号接续。需要授权时，在账号列表检查并登录所选账号。账号发现条件见 [Codex 账号接口](../../docs/agent-harnesses.md)。
 
 开发页面固定使用 `http://127.0.0.1:1430`。重复启动会先检查开发服务的身份协议和真实项目目录，只复用同一 checkout 的服务。另一个项目、没有身份端点的旧 Vite 服务、无法确认身份的监听者会产生明确的端口占用错误；请在拥有该服务的终端中处理后重试。启动器不结束未知进程，也不自动换端口。关闭复用者不会关闭先前终端拥有的 Vite 服务；关闭原服务的终端后，需要重新启动开发服务。
 
