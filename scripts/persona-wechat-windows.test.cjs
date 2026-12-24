@@ -752,17 +752,22 @@ public static class WxWindow {
     if (requested && ++waits >= 2 && scenario != "stuck") expanded = true;
   }
   public static IntPtr[] MainHandles(int pid,bool visible) {
-    return scenario == "multiple" ? new [] {(IntPtr)1,(IntPtr)2} : new [] {(IntPtr)1};
+    if (scenario == "multiProcess") return new [] {(IntPtr)(pid-6)};
+    return scenario == "multiple" || scenario.StartsWith("pair") ? new [] {(IntPtr)2,(IntPtr)1} : new [] {(IntPtr)1};
   }
   public static string ClassName(IntPtr h) { return h == (IntPtr)10 ? "Shell_TrayWnd" : "Qt51514QWindowIcon"; }
   public static bool IsWindowVisible(IntPtr h) {
-    if (h == (IntPtr)1) return scenario == "visible" || (requested && scenario == "becameVisible");
+    if (h == (IntPtr)1 || h == (IntPtr)2) return scenario == "visible" || (requested && scenario == "becameVisible");
     if (h == (IntPtr)14) return scenario != "hiddenArrow";
     if (h == (IntPtr)20) return expanded;
     if (h == (IntPtr)21) return expanded && scenario != "hiddenBar";
     return true;
   }
-  public static string WindowText(IntPtr h) { return scenario == "wrongTitle" ? "Other" : "微信"; }
+  public static string WindowText(IntPtr h) {
+    if (h == (IntPtr)2 && scenario != "multiple") return "Weixin";
+    if (scenario == "pairMismatch" || (scenario == "pairChanged" && requested)) return "WeChat";
+    return scenario == "wrongTitle" ? "Other" : "微信";
+  }
   static int WindowProcess(IntPtr h) {
     if (scenario == "foreign" && h == (IntPtr)13 || scenario == "foreignArrow" && h == (IntPtr)14 ||
         scenario == "foreignOverflow" && h == (IntPtr)20 || scenario == "newShell" && requested) return 9;
@@ -785,9 +790,9 @@ public static class WxWindow {
   ${classic.replaceAll("Accessibility.IAccessible", "Toolbar")}
 }
 '@
-function Get-WechatWindowProcesses { @{Id=7} }
+function Get-WechatWindowProcesses { @{Id=7}; if ($case -eq 'multiProcess') { @{Id=8} } }
 function Is-Official { $case -ne 'unsigned' }
-function Get-Identity($proc,$handle) { @{hwnd=$handle;pid=$proc.Id} }
+function Get-Identity($proc,$handle) { @{hwnd=$handle;pid=$proc.Id;started='1'} }
 function Resolve-Grant($grant) {
     if ($case -eq 'stale' -or ($case -eq 'newIdentity' -and [WxWindow]::requested)) { return }
     $grant.hwnd
@@ -799,10 +804,11 @@ ${open}
 ${restore.replace('[Environment]::OSVersion.Version.Build', '$build')}
 $direct='classic','modern','multiple','unsigned','stale','visible','wrongTitle','foreign','partial','changed','wrongRole','disabled'
 $overflow='collapsed','expanded','stuck','duplicate','duplicateAfter','renamed','newIdentity','becameVisible',
+    'pairCollapsed','pairChanged','pairMismatch','pairModern','multiProcess',
     'newShell','foreignOverflow','hiddenBar','hiddenIcon','wrongArrowId','wrongArrowRole','disabledArrow',
     'hiddenArrow','offscreenArrow','foreignArrow','missingArrow'
 $cases=foreach ($case in ($direct + $overflow)) {
-    $build=if ($case -eq 'modern') { 22631 } else { 19045 }
+    $build=if ($case -in 'modern','pairModern') { 22631 } else { 19045 }
     [WxWindow]::scenario=$case; [WxWindow]::actions=''; $script:usedUIA=$false
     [WxWindow]::hasOverflow=$case -in $overflow; [WxWindow]::expanded=$case -eq 'expanded'
     [WxWindow]::requested=$false; [WxWindow]::waits=0
@@ -816,12 +822,13 @@ ConvertTo-Json -InputObject @($cases) -Compress
     const shell = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
     const rows = JSON.parse(require('node:child_process').execFileSync(shell, ['-NoProfile','-NonInteractive','-Command',bootstrap],
         {input:probe, encoding:'utf8', timeout:15000, windowsHide:true}));
-    const success = {classic:'13:2;', expanded:'21:1;', collapsed:'14:0;21:1;'};
-    const expandOnly = ['stuck','duplicateAfter','renamed','newIdentity','becameVisible','newShell','hiddenBar','hiddenIcon'];
+    const success = {classic:'13:2;', expanded:'21:1;', collapsed:'14:0;21:1;', pairCollapsed:'14:0;21:1;'};
+    const expandOnly = ['stuck','duplicateAfter','renamed','newIdentity','becameVisible','newShell','hiddenBar','hiddenIcon','pairChanged'];
     for (const row of rows) {
         assert.equal(row.actions, success[row.name] ?? (expandOnly.includes(row.name) ? '14:0;' : ''), row.name);
         assert.equal(row.restored, !!success[row.name], row.name);
-        assert.equal(row.uia, !success[row.name] && !['unsigned','multiple'].includes(row.name), row.name);
+        const ambiguous = ['multiple','pairChanged','pairMismatch','pairModern','multiProcess'];
+        assert.equal(row.uia, !success[row.name] && row.name !== 'unsigned' && !ambiguous.includes(row.name), row.name);
     }
 });
 

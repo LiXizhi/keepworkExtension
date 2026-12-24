@@ -57,7 +57,7 @@ public static class WxWindow {
     return child != IntPtr.Zero && WindowProcess(child) == shellPid ? child : IntPtr.Zero;
   }
   // 0: unavailable, 1: invoked WeChat, 2: expanded the overflow (rescan before invoking).
-  public static int InvokeClassicWechat(IntPtr shell,int shellPid,bool allowExpand) {
+  public static int InvokeClassicWechat(IntPtr shell,int shellPid,bool allowExpand,string[] titles) {
     if (shell == IntPtr.Zero || WindowProcess(shell) != shellPid || ClassName(shell) != "Shell_TrayWnd") return 0;
     var tray = ShellChild(shell,"TrayNotifyWnd",shellPid);
     var pager = ShellChild(tray,"SysPager",shellPid);
@@ -83,6 +83,9 @@ public static class WxWindow {
         inOverflow = parent == overflow;
       }
     }
+    // A localized Qt main window can coexist with a hidden "Weixin" helper.
+    // Only the unique tray label can disambiguate their distinct titles.
+    if (titles.Length > 1 && Array.IndexOf(titles,name) < 0) return 0;
     // Toolbar positions can change between enumeration and the default action.
     if (match == null || WindowProcess(toolbar) != shellPid ||
         (int)match.get_accRole(child) != 0x2b || ((int)match.get_accState(child) & 1) != 0 ||
@@ -419,17 +422,25 @@ function Open-WechatTrayWindow($grant) {
     return $false
 }
 
-function Open-ClassicWechatTray($candidate) {
+function Open-ClassicWechatTray($candidates) {
     $shell=Get-ShellTrayRoot 'Shell_TrayWnd'
     if (!$shell) { return $false }
     $tray=[IntPtr]$shell.Current.NativeWindowHandle
     $explorer=$shell.Current.ProcessId
     for ($attempt=0; $attempt -lt 9; $attempt++) {
         if ($attempt) { Start-Sleep -Milliseconds 100 }
-        $handle=Resolve-Grant $candidate
-        if (!$handle -or [WxWindow]::IsWindowVisible($handle) -or
-            [WxWindow]::WindowText($handle).Trim() -notin '微信','WeChat','Weixin') { return $false }
-        $action=[WxWindow]::InvokeClassicWechat($tray,$explorer,($attempt -eq 0))
+        $titles=@()
+        foreach ($candidate in $candidates) {
+            $handle=Resolve-Grant $candidate
+            if (!$handle -or [WxWindow]::IsWindowVisible($handle)) { return $false }
+            if ($candidates.Count -gt 1 -and ($candidate.pid -ne $candidates[0].pid -or
+                $candidate.started -ne $candidates[0].started -or
+                [WxWindow]::ClassName($handle) -notmatch '^Qt[0-9]+QWindowIcon$')) { return $false }
+            $title=[WxWindow]::WindowText($handle).Trim()
+            if ($title -notin '微信','WeChat','Weixin' -or $title -in $titles) { return $false }
+            $titles+=$title
+        }
+        $action=[WxWindow]::InvokeClassicWechat($tray,$explorer,($attempt -eq 0),$titles)
         if ($action -eq 1) { return $true }
         if (!$attempt -and $action -ne 2) { return $false }
     }
@@ -445,14 +456,14 @@ function Restore-TrayCandidate {
             }
         }
     })
-    if ($candidates.Count -ne 1) { return $false }
-    $candidate=$candidates[0]
+    if (!$candidates.Count) { return $false }
     if ([Environment]::OSVersion.Version.Build -lt 22000) {
         try {
-            if (Open-ClassicWechatTray $candidate) { return $true }
+            if (Open-ClassicWechatTray $candidates) { return $true }
         } catch { return $false }
     }
-    return Open-WechatTrayWindow $candidate
+    if ($candidates.Count -ne 1) { return $false }
+    return Open-WechatTrayWindow $candidates[0]
 }
 function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
     $form = New-Object Windows.Forms.Form -Property @{
