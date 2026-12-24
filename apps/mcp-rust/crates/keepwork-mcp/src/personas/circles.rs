@@ -1413,10 +1413,19 @@ impl Circles {
                 Box::pin(self.snapshot(app, scope, &org, &state, channel)).await
             }
             "history" => {
-                let page = Box::pin(channel.history(&scope.root, b, s(&input["cursor"]))).await?;
+                let page =
+                    Box::pin(channel.history(&scope.root, b, s(&input["cursor"]), true)).await?;
                 guard()?;
-                Self::merge_messages(record(&mut state, &key), &page);
-                record(&mut state, &key)["cursor"] = page["cursor"].clone();
+                let group = record(&mut state, &key);
+                Self::merge_messages(group, &page);
+                group["cursor"] = page["cursor"].clone();
+                if s(&input["cursor"]).is_empty()
+                    && s(&page["cursor"]).is_empty()
+                    && page["incomplete"] == false
+                    && group["error"] == "Message timestamp unavailable"
+                {
+                    group["error"] = json!("");
+                }
                 self.save(scope, &state)?;
                 Ok(page)
             }
@@ -1526,7 +1535,7 @@ impl Circles {
         let mut cursors = HashSet::new();
         let mut finished = false;
         for page_number in 0..5 {
-            let page = Box::pin(channel.history(&scope.root, b, &cursor)).await?;
+            let page = Box::pin(channel.history(&scope.root, b, &cursor, false)).await?;
             Self::binding(app, scope, b)?;
             let overlaps = !resuming
                 && rows(&page["messages"])

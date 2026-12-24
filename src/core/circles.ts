@@ -139,7 +139,7 @@ export class Circles {
         if(!c.binding)return;const binding=this.binding(owner,root,c.binding),record=state.groups[identityKey(c.binding)]||={};
         const known=new Map<string,CircleMessage>((record.messages||[]).map((m:CircleMessage)=>[m.id,m]));const priorIds=new Set(known.keys()),resuming=!!record.catchupCursor;let cursor=record.catchupCursor||'',incomplete=false,finished=false;const cursors=new Set<string>();
         for(let page=0;page<5;page++){
-            const result=await this.channel.history(root,c.binding,cursor);this.guard(owner,root,binding);
+            const result=await this.channel.history(root,c.binding,cursor,false);this.guard(owner,root,binding);
             const overlaps=!resuming&&result.messages.some(m=>priorIds.has(m.id));result.messages.forEach(m=>known.set(m.id,m));
             incomplete=result.incomplete;cursor=result.cursor;
             if(!cursor||overlaps){finished=true;break;}if(cursors.has(cursor))throw Error('Repeated history cursor');cursors.add(cursor);if(page===4)incomplete=true;
@@ -304,7 +304,9 @@ export class Circles {
         if(action==='history'){
             const page=await this.channel.history(root,c.binding,String(input.cursor||''));this.guard(owner,root,binding);
             const messages=new Map<string,CircleMessage>((record.messages||[]).map((m:CircleMessage)=>[m.id,m]));for(const m of page.messages)messages.set(m.id,m);
-            record.messages=[...messages.values()].sort((a,b)=>a.time-b.time).slice(-10000);record.cursor=page.cursor;record.incomplete=page.incomplete;record.lastMessagesAt=Date.now();this.save(owner,root,state);return page;
+            record.messages=[...messages.values()].sort((a,b)=>a.time-b.time).slice(-10000);record.cursor=page.cursor;record.incomplete=page.incomplete;record.lastMessagesAt=Date.now();
+            if(!input.cursor&&!page.cursor&&!page.incomplete&&record.error==='Message timestamp unavailable')record.error='';
+            this.save(owner,root,state);return page;
         }
         if(action==='send'){
             if(typeof input.text!=='string'||!input.text.trim()||input.text.length>16000||!/^[-\w]{1,50}$/.test(input.requestId))throw Error('Invalid message');

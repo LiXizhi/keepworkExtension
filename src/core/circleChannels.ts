@@ -1,15 +1,39 @@
 import {dws,dingtalkGroupName} from './messagingDingtalk';
+import {dingtalkHistorySelf} from './messagingDingtalkSync';
+import {dingtalkMessageTime} from './messagingPolicy';
 import {lark,feishuIdentity,feishuGroups} from './messagingFeishu';
 import {CircleIdentity,GroupSnapshot} from './circleModel';
 export type CircleMessage={id:string;sender:string;name:string;text:string;time:number;kind:string;url?:string};
-export type CirclePage={messages:CircleMessage[];cursor:string;incomplete:boolean};
+export type CirclePage={messages:CircleMessage[];cursor:string;incomplete:boolean;selfSenderId?:string};
 const data=(v:any)=>v.result??v.data??v;
 function rows(v:any,keys:string[]){const d=data(v);if(Array.isArray(d))return d;for(const key of keys)if(Array.isArray(d[key]))return d[key];throw Error('Unexpected channel response; synchronization paused');}
 export class CircleChannels {
     constructor(private callDws=dws,private callLark=lark){}
     async verify(root:string,b:CircleIdentity){
-        if(b.channel==='feishu')await feishuIdentity(root,b.account,this.callLark);
-        else{const v=await this.callDws(['event','status','--profile',b.account,'-f','json'],root);if(`${v.identity?.corp_id}:${v.identity?.user_id}`!==b.account)throw Error('Channel account changed');}
+        if(b.channel==='feishu')return (await feishuIdentity(root,b.account,this.callLark)).self;
+        const v=await this.callDws(['event','status','--profile',b.account,'-f','json'],root);
+        if(`${v.identity?.corp_id}:${v.identity?.user_id}`!==b.account)throw Error('Channel account changed');
+        // null means the status cannot be trusted for display. Only a complete
+        // matching profile without an open ID can use the DWS lookup below.
+        if(v.success===false||v.ok===false||v.error||v.partial||v.failedCount||v.failures?.length)return null;
+        const direct=v.identity.open_dingtalk_id||v.identity.openDingTalkId;
+        return typeof direct==='string'&&direct.trim()?direct:undefined;
+    }
+    private senderLookups=new Map<string,{time:number;id:Promise<string|undefined>}>();
+    private historySender(root:string,account:string){
+        // Group history is still useful if the optional sender lookup fails.
+        // Share in-flight requests and cache misses as well as verified IDs.
+        const key=JSON.stringify([root,account]),cached=this.senderLookups.get(key);
+        if(cached&&Date.now()-cached.time<120000)return cached.id;
+        const id=new Promise<string|undefined>(resolve=>{
+            const timeout=setTimeout(()=>resolve(undefined),2000);
+            dingtalkHistorySelf(root,account,this.callDws)
+                .then(value=>resolve(value.trim()?value:undefined),()=>resolve(undefined))
+                .finally(()=>clearTimeout(timeout));
+        });
+        if(this.senderLookups.size>=100)this.senderLookups.delete(this.senderLookups.keys().next().value!);
+        this.senderLookups.set(key,{time:Date.now(),id});
+        return id;
     }
     private labels=new Map<string,{time:number;value:{organization:string;accountName:string}}>();
     async accountLabel(root:string,b:CircleIdentity){
@@ -30,8 +54,13 @@ export class CircleChannels {
     async operator(root:string,b:CircleIdentity){
         if(b.channel==='feishu'){const user=await feishuIdentity(root,b.account,this.callLark);return {id:user.self,name:user.self};}
         const v=await this.callDws(['event','status','--profile',b.account,'-f','json'],root),user=v.identity;
-        if(!user||`${user.corp_id}:${user.user_id}`!==b.account||!user.open_dingtalk_id)throw Error('无法核实 Agent 背后真人的钉钉 openDingtalkId，请重新连接渠道');
-        return {id:String(user.open_dingtalk_id),name:String(user.user_name||user.open_dingtalk_id)};
+        if(!user||v.success===false||v.ok===false||v.partial||`${user.corp_id}:${user.user_id}`!==b.account)
+            throw Error('钉钉身份与所选企业账号不一致，请核对渠道账号');
+        // Some DWS versions omit the open ID from event status. Only accept an exact profile/user match.
+        const id=user.open_dingtalk_id||await dingtalkHistorySelf(root,b.account,this.callDws).catch(()=>{
+            throw Error('无法核实 Agent 背后真人的钉钉 openDingtalkId，请检查所选企业账号及查询权限');
+        });
+        return {id,name:user.user_name||(await this.accountLabel(root,b)).accountName||id};
     }
     private async call(root:string,b:CircleIdentity,args:string[],write=false){const value=await (b.channel==='feishu'?this.callLark([...args,'--as','user','--profile',b.account.split(':')[0],'--format','json',...(write&&args.includes('delete')?['--yes']:[])],root):this.callDws([...args,'--profile',b.account,'-f','json',...(write?['--yes']:[])],root));if(value?.success===false||value?.ok===false||value?.failedCount||value?.failures?.length||value?.partial)throw Error('Channel operation incomplete');return value;}
     /** Joined groups only; never infer membership from public search results. */
@@ -172,14 +201,23 @@ export class CircleChannels {
             if(v.invalid_id_list?.length||v.not_existed_id_list?.length||v.pending_approval_id_list?.length)throw Error('Some members were not applied; refresh before retry');
         }
     }
-    async history(root:string,b:CircleIdentity,cursor=''):Promise<CirclePage>{
-        await this.verify(root,b);
+    async history(root:string,b:CircleIdentity,cursor='',includeSender=true):Promise<CirclePage>{
+        const direct=await this.verify(root,b);
+        const sender=includeSender&&b.channel==='dingtalk'&&direct===undefined?this.historySender(root,b.account):direct;
         const v=data(await this.call(root,b,b.channel==='feishu'?['im','+chat-messages-list','--chat-id',b.id,'--page-size','50','--no-reactions',...(cursor?['--page-token',cursor]:[])]:['chat','+chat-messages','--group',b.id,'--limit','50',...(cursor?['--time',cursor]:[])]));
         const messages=rows(v,['messages','items']).map((m:any)=>{
             let body=m.text||m.content?.text||m.body?.content||m.content||'';if(typeof body==='string'){try{body=JSON.parse(body).text||body;}catch{}}else body=JSON.stringify(body);
-            return {id:String(m.message_id||m.messageId||m.id||''),sender:String(m.sender?.id||m.sender?.open_id||m.sender?.sender_id?.open_id||m.senderOpenDingTalkId||m.senderId||''),name:String(m.sender?.name||m.senderName||''),text:String(body).slice(0,32000),time:(()=>{const raw=m.create_time||m.createTime||m.timestamp||m.time;const n=Number(raw)||Date.parse(raw);if(!Number.isFinite(n)||n<=0)throw Error('Message timestamp unavailable');return n<1e12?n*1000:n;})(),kind:String(m.msg_type||m.message_type||m.messageType||'text'),...((()=>{try{const u=new URL(m.url||m.message_url||'');return u.protocol==='https:'&&/(^|\.)(feishu\.cn|larksuite\.com|dingtalk\.com)$/.test(u.hostname);}catch{return false;}})()?{url:String(m.url||m.message_url)}:{})};
+            const raw=m.create_time||m.createTime||m.timestamp||m.time;
+            const numeric=Number(raw);
+            // DWS wall times are always in UTC+8, independent of the machine's timezone.
+            const time=Number.isFinite(numeric) ? (numeric<1e12?numeric*1000:numeric)
+                : b.channel==='dingtalk' ? dingtalkMessageTime(raw) : Date.parse(raw);
+            if(!Number.isFinite(time)||time<=0)throw Error('Message timestamp unavailable');
+            return {id:String(m.message_id||m.messageId||m.id||''),sender:String(m.sender?.id||m.sender?.open_id||m.sender?.sender_id?.open_id||m.senderOpenDingTalkId||m.senderId||''),name:String(m.sender?.name||m.senderName||(typeof m.sender==='string'?m.sender:'')),text:String(body).slice(0,32000),time,kind:String(m.msg_type||m.message_type||m.messageType||'text'),...((()=>{try{const u=new URL(m.url||m.message_url||'');return u.protocol==='https:'&&/(^|\.)(feishu\.cn|larksuite\.com|dingtalk\.com)$/.test(u.hostname);}catch{return false;}})()?{url:String(m.url||m.message_url)}:{})};
         });if(messages.some(m=>!m.id||!m.sender))throw Error('Message ID unavailable');
-        return {messages,cursor:String(v.page_token||v.next_page_token||v.nextPage?.time||''),incomplete:!!(v.partial||v.failedCount||v.truncations?.length||(v.has_more&&!v.page_token&&!v.next_page_token))};
+        const next=String(v.page_token||v.next_page_token||v.nextPage?.time||'');
+        const selfSenderId=includeSender?await sender:undefined;
+        return {messages,cursor:next,incomplete:!!(v.partial||v.failedCount||v.truncations?.length||((v.has_more||v.hasMore)&&!next)),...(selfSenderId?{selfSenderId}:{})};
     }
     async send(root:string,b:CircleIdentity,requestId:string,text:string,reply?:CircleMessage,check=()=>{}){
         await this.verify(root,b);

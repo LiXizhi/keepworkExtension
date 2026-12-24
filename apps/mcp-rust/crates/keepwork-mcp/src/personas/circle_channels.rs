@@ -3,13 +3,21 @@
 //! group owner/admin role and the request's current brain/revision again.
 
 use super::*;
-use crate::messaging::{dingtalk_group_name, dws_call, feishu_identity_checked, lark_call};
+use crate::messaging::{
+    dingtalk_group_name, dingtalk_history_self, dws_call, feishu_identity_checked, lark_call,
+};
 
 type Check<'a> = &'a (dyn Fn() -> Result<(), PersonaError> + Send + Sync);
+
+struct SenderLookup {
+    started: std::time::Instant,
+    id: tokio::sync::OnceCell<Option<String>>,
+}
 
 pub(crate) struct CircleChannels {
     _messaging: Arc<MessagingService>,
     labels: Mutex<HashMap<String, (std::time::Instant, Value)>>,
+    sender_lookups: Mutex<HashMap<String, Arc<SenderLookup>>>,
 }
 
 fn args(words: &[&str]) -> Vec<String> {
@@ -106,6 +114,7 @@ impl CircleChannels {
         Self {
             _messaging: messaging,
             labels: Mutex::new(HashMap::new()),
+            sender_lookups: Mutex::new(HashMap::new()),
         }
     }
 
@@ -173,9 +182,10 @@ impl CircleChannels {
     pub(crate) async fn verify(&self, root: &str, b: &Value) -> Result<Value, PersonaError> {
         let (channel, account, _) = identity(b)?;
         if channel == "feishu" {
-            feishu_identity_checked(root, account)
+            let (_, id) = feishu_identity_checked(root, account)
                 .await
                 .map_err(MessageError::into_persona_error)?;
+            Ok(json!(id))
         } else {
             let value = Box::pin(self.dws(
                 root,
@@ -186,8 +196,8 @@ impl CircleChannels {
             if format!("{}:{}", text(user, "corp_id"), text(user, "user_id")) != account {
                 return Err(PersonaError::bad("Channel account changed"));
             }
+            Ok(value)
         }
-        Ok(Value::Null)
     }
 
     pub(crate) async fn account_label(&self, root: &str, b: &Value) -> Result<Value, PersonaError> {
@@ -286,16 +296,22 @@ impl CircleChannels {
         ))
         .await?;
         let user = &value["identity"];
-        if format!("{}:{}", text(user, "corp_id"), text(user, "user_id")) != account
-            || text(user, "open_dingtalk_id").is_empty()
+        if incomplete(&value)
+            || format!("{}:{}", text(user, "corp_id"), text(user, "user_id")) != account
         {
-            return Err(PersonaError::bad(
-                "无法核实 Agent 背后真人的钉钉 openDingtalkId，请重新连接渠道",
-            ));
+            return Err(PersonaError::bad("钉钉身份与所选企业账号不一致，请核对渠道账号"));
         }
-        let id = text(user, "open_dingtalk_id");
-        let name = text(user, "user_name");
-        Ok(json!({"id": id, "name": if name.is_empty() { id } else { name }}))
+        // DWS can omit the open ID even while this profile is listening.
+        // Resolve the exact enterprise user, never a display name or a message author.
+        let id = Box::pin(dingtalk_history_self(root, account, &value))
+            .await
+            .map_err(|_| PersonaError::bad("无法核实 Agent 背后真人的钉钉 openDingtalkId，请检查所选企业账号及查询权限"))?;
+        let mut name = text(user, "user_name").to_owned();
+        if name.is_empty() {
+            let label = Box::pin(self.account_label(root, b)).await?;
+            name = text(&label, "accountName").to_owned();
+        }
+        Ok(json!({"id": id, "name": if name.is_empty() { &id } else { &name }}))
     }
 
     async fn joined(&self, root: &str, b: &Value) -> Result<Vec<Value>, PersonaError> {
@@ -1123,13 +1139,65 @@ impl CircleChannels {
         Ok(Value::Null)
     }
 
+    // Only display metadata is cached. Every page still verifies the current
+    // profile before reading the group, even on a cache hit.
+    async fn history_sender(&self, root: &str, b: &Value, status: &Value) -> Option<String> {
+        if text(b, "channel") == "feishu" {
+            return status.as_str().map(str::to_owned);
+        }
+        if incomplete(status) || !status["error"].is_null() {
+            return None;
+        }
+        let identity = &status["identity"];
+        for field in ["open_dingtalk_id", "openDingTalkId"] {
+            let id = text(identity, field);
+            if !id.trim().is_empty() {
+                return Some(id.to_owned());
+            }
+        }
+        let account = text(b, "account");
+        let key = json!([root, account]).to_string();
+        let lookup = {
+            let mut cache = self
+                .sender_lookups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, entry| entry.started.elapsed() < Duration::from_secs(120));
+            if cache.len() >= 100 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            Arc::clone(cache.entry(key).or_insert_with(|| {
+                Arc::new(SenderLookup {
+                    started: std::time::Instant::now(),
+                    id: tokio::sync::OnceCell::new(),
+                })
+            }))
+        };
+        // Coalesce concurrent searches for an exact DWS user. A failed or slow
+        // lookup must not discard a page or cause retries on every poll.
+        lookup
+            .id
+            .get_or_init(|| async {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    Box::pin(dingtalk_history_self(root, account, status)),
+                )
+                .await
+                .ok()?
+                .ok()
+            })
+            .await
+            .clone()
+    }
+
     pub(crate) async fn history(
         &self,
         root: &str,
         b: &Value,
         cursor: &str,
+        include_sender: bool,
     ) -> Result<Value, PersonaError> {
-        Box::pin(self.verify(root, b)).await?;
+        let status = Box::pin(self.verify(root, b)).await?;
         let feishu = text(b, "channel") == "feishu";
         let mut arguments = if feishu {
             args(&[
@@ -1157,21 +1225,17 @@ impl CircleChannels {
                 cursor,
             ]));
         }
-        let raw = Box::pin(self.call_inner(root, b, arguments, false, true)).await?;
-        let value = data(&raw);
-        let messages: Vec<Value> = rows(value, &["messages", "items"])?
-            .iter()
-            .map(message)
-            .collect::<Result<_, _>>()?;
-        let next = scalar(
-            first(value, &["page_token", "next_page_token"])
-                .or_else(|| value.pointer("/nextPage/time")),
+        let (raw, sender) = tokio::join!(
+            Box::pin(self.call_inner(root, b, arguments, false, true)),
+            async {
+                if include_sender {
+                    Box::pin(self.history_sender(root, b, &status)).await
+                } else {
+                    None
+                }
+            }
         );
-        let incomplete = value["partial"] == true
-            || value["failedCount"].as_u64().unwrap_or(0) > 0
-            || has_rows(value, "truncations")
-            || (value["has_more"] == true && next.is_empty());
-        Ok(json!({"messages": messages, "cursor": next, "incomplete": incomplete}))
+        history_page(&raw?, feishu, sender.as_deref())
     }
 
     pub(crate) async fn send(
@@ -1266,7 +1330,32 @@ fn notice_description(content: &str) -> Option<String> {
     (heading.trim() == "# X:goal").then(|| body.strip_prefix('\n').unwrap_or(body).to_string())
 }
 
-fn message(row: &Value) -> Result<Value, PersonaError> {
+fn history_page(
+    raw: &Value,
+    feishu: bool,
+    self_sender_id: Option<&str>,
+) -> Result<Value, PersonaError> {
+    let value = data(raw);
+    let messages: Vec<Value> = rows(value, &["messages", "items"])?
+        .iter()
+        .map(|row| message(row, feishu))
+        .collect::<Result<_, _>>()?;
+    let next = scalar(
+        first(value, &["page_token", "next_page_token"])
+            .or_else(|| value.pointer("/nextPage/time")),
+    );
+    let incomplete = value["partial"] == true
+        || value["failedCount"].as_u64().unwrap_or(0) > 0
+        || has_rows(value, "truncations")
+        || ((value["has_more"] == true || value["hasMore"] == true) && next.is_empty());
+    let mut page = json!({"messages": messages, "cursor": next, "incomplete": incomplete});
+    if let Some(id) = self_sender_id.filter(|id| !id.trim().is_empty()) {
+        page["selfSenderId"] = json!(id);
+    }
+    Ok(page)
+}
+
+fn message(row: &Value, feishu: bool) -> Result<Value, PersonaError> {
     let id = scalar(choose(&[
         row.get("message_id"),
         row.get("messageId"),
@@ -1315,14 +1404,19 @@ fn message(row: &Value) -> Result<Value, PersonaError> {
                 n
             }
         }
+        // DWS renders wall times in UTC+8, lark-cli in the process timezone.
         _ => raw_time
-            .and_then(Value::as_str)
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|date| date.timestamp_millis() as f64)
-            .filter(|time| *time > 0.0)
+            .and_then(|raw| {
+                if feishu {
+                    crate::messaging::policy::parse_message_time_value(raw)
+                } else {
+                    crate::messaging::dingtalk_message_time(raw)
+                }
+            })
+            .map(|time| time as f64)
             .ok_or_else(|| PersonaError::bad("Message timestamp unavailable"))?,
     };
-    let mut result = json!({"id": id, "sender": sender, "name": scalar(row.pointer("/sender/name").or_else(|| row.get("senderName"))), "text": body.chars().take(32_000).collect::<String>(), "time": millis as i64, "kind": scalar(first(row, &["msg_type", "message_type", "messageType"])).to_string()});
+    let mut result = json!({"id": id, "sender": sender, "name": scalar(choose(&[row.pointer("/sender/name"), row.get("senderName"), row.get("sender").filter(|v| v.is_string())])), "text": body.chars().take(32_000).collect::<String>(), "time": millis as i64, "kind": scalar(first(row, &["msg_type", "message_type", "messageType"])).to_string()});
     if text(&result, "kind").is_empty() {
         result["kind"] = json!("text");
     }
@@ -1379,7 +1473,54 @@ mod tests {
     }
 
     #[test]
+    fn history_page_adds_only_the_verified_account_to_legacy_results() {
+        let dingtalk = json!({"messages":[
+            {"messageId":"m1","senderId":"other","sender":"Alex","createTime":1700000000},
+            {"messageId":"m2","senderId":"me","sender":"Alex","createTime":1700000001}
+        ],"nextPage":{"time":"older"}});
+        let feishu = json!({"data":{"items":[
+            {"message_id":"m1","sender":{"id":"other","name":"Alex"},"create_time":"1700000000"},
+            {"message_id":"m2","sender":{"id":"me","name":"Alex"},"create_time":"1700000001"}
+        ],"page_token":"older"}});
+        for (raw, is_feishu) in [(&dingtalk, false), (&feishu, true)] {
+            let legacy = history_page(raw, is_feishu, None).unwrap();
+            assert!(legacy.get("selfSenderId").is_none());
+            assert_eq!(legacy["cursor"], "older");
+            assert_eq!(legacy["incomplete"], false);
+            assert_eq!(legacy["messages"][0]["sender"], "other");
+            assert_eq!(legacy["messages"][1]["sender"], "me");
+            for id in ["me", "other"] {
+                let mut page = history_page(raw, is_feishu, Some(id)).unwrap();
+                assert_eq!(page["selfSenderId"], id);
+                page.as_object_mut().unwrap().remove("selfSenderId");
+                assert_eq!(page, legacy);
+            }
+        }
+    }
+
+    #[test]
+    fn dingtalk_history_preserves_instant_and_sender_across_cli_formats() {
+        let expected = 1_704_164_645_000_i64;
+        let mut row = json!({"messageId":"m","senderId":"u","sender":"Alex","text":"hello"});
+        for time in [
+            json!("2024-01-02 11:04:05"),
+            json!("2024-01-02T03:04:05Z"),
+            json!(expected),
+            json!("1704164645"),
+        ] {
+            row["createTime"] = time;
+            let item = message(&row, false).unwrap();
+            assert_eq!(item["time"], expected);
+            assert_eq!(item["name"], "Alex");
+            assert_eq!(item["sender"], "u");
+        }
+        row["createTime"] = json!("2024-02-31 11:04:05");
+        assert!(message(&row, false).is_err());
+    }
+
+    #[test]
     fn messages_preserve_platform_identity_and_validate_timestamp_and_links() {
+        let message = |row: &Value| super::message(row, true);
         let result = message(&json!({"message_id": "om_1", "sender": {"id": "ou_1", "name": "小明"}, "body": {"content": "{\"text\":\"hello\"}"}, "create_time": "1700000000", "url": "https://evil-feishu.cn/secret"})).unwrap();
         assert_eq!(result["time"], 1_700_000_000_000i64);
         assert_eq!(result["text"], "hello");

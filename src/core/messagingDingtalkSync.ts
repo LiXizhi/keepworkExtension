@@ -11,14 +11,14 @@ export async function dingtalkHistorySelf(root:string, profile:string, call=dws)
     const senders=value?.resolvedFilters?.senders;
     // A newly opened DWS profile can return an empty resolution once. Never
     // retry explicit denials, ambiguous matches, or conflicting identities.
-    if (value && !value.error && value.success!==false && value.ok!==false &&
+    if (value && !value.error && !value.partial && value.success!==false && value.ok!==false &&
         (senders==null || (Array.isArray(senders) && !senders.length))) {
         await new Promise(resolve=>setTimeout(resolve,300));
         value=await call(args,root);
     }
     const matches=value?.resolvedFilters?.senders;
     const row=Array.isArray(matches)&&matches.length===1?matches[0]:null;
-    if(value?.error||value?.success===false||value?.ok===false||row?.status!=='resolved'||row.profile!==profile||row.selected?.userId!==userId||
+    if(value?.error||value?.partial||value?.success===false||value?.ok===false||row?.status!=='resolved'||row.profile!==profile||row.selected?.userId!==userId||
         typeof row.selected?.openDingTalkId!=='string'||!row.selected.openDingTalkId)
         throw Error('无法核实本人钉钉身份，暂不自动补答');
     return row.selected.openDingTalkId;

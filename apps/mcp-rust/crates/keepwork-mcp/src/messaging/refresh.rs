@@ -85,7 +85,7 @@ fn wall_time(time: i64) -> Result<String, MessageError> {
         .ok_or_else(|| MessageError::bad("Invalid DingTalk history time"))
 }
 
-pub(super) fn message_time(value: &Value) -> Option<i64> {
+pub(crate) fn message_time(value: &Value) -> Option<i64> {
     let numeric = value
         .as_i64()
         .or_else(|| value.as_str()?.parse::<i64>().ok());
@@ -188,7 +188,7 @@ fn history_page(
     Ok((messages, next))
 }
 
-pub(super) async fn history_self(
+pub(crate) async fn history_self(
     root: &str,
     profile: &str,
     status: &Value,
@@ -232,6 +232,9 @@ fn resolved_self_id<'a>(
     profile: &str,
     user: &str,
 ) -> Result<Option<&'a str>, MessageError> {
+    if value["success"] == false || value["ok"] == false || value["partial"] == true {
+        return Err(MessageError::bad("钉钉身份解析结果不完整"));
+    }
     let Some(rows) = value["resolvedFilters"]["senders"]
         .as_array()
         .filter(|r| !r.is_empty())
@@ -265,6 +268,12 @@ fn enterprise_self_resolution_distinguishes_incomplete_and_wrong_identity() {
     let mut value = json!({"resolvedFilters":{"senders":[{"profile":"corp:user","status":"resolved",
         "selected":{"userId":"user","openDingTalkId":"verified"}}]}});
     assert_eq!(check(&value).unwrap().as_deref(), Some("verified"));
+    let row = value["resolvedFilters"]["senders"][0].clone();
+    assert!(check(&json!({"partial":true,"resolvedFilters":{"senders":[row]}})).is_err());
+    assert!(check(&json!({"resolvedFilters":{"senders":[row,row]}})).is_err());
+    let mut mismatch = value.clone();
+    mismatch["resolvedFilters"]["senders"][0]["selected"]["userId"] = json!("other");
+    assert!(check(&mismatch).is_err());
     value["resolvedFilters"]["senders"][0]["profile"] = json!("other:user");
     assert!(check(&value).is_err());
 }

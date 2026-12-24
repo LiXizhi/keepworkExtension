@@ -71,6 +71,83 @@ test('Feishu adapter uses explicit user identity, safe literal content, stable I
  const call=async args=>{calls.push(args);if(args[0]==='auth')return {appId:'app',identities:{user:{status:'ready',available:true,verified:true,openId:'ou_me'}}};if(args.includes('+chat-messages-list'))return {data:{messages:[{message_id:'m',sender:{id:'ou_sender'},create_time:'1700000000',msg_type:'text',content:'{"text":"hello"}'}],page_token:'next'}};return {code:0,data:{}};};
  const channel=new CircleChannels(async()=>{throw Error('wrong channel');},call);await channel.send('root',b,'request','@private-file');const send=calls.find(a=>a.includes('+messages-send'));assert.ok(send.includes('--as')&&send.includes('user'));assert.deepEqual(JSON.parse(send[send.indexOf('--content')+1]),{text:'@private-file'});assert.ok(!send.includes('--text'));
  const page=await channel.history('root',b,'previous');assert.equal(page.messages[0].time,1700000000000);assert.equal(page.cursor,'next');assert.ok(calls.at(-1).includes('previous'));
+ assert.equal(page.selfSenderId,'ou_me');assert.equal(page.messages[0].sender,'ou_sender');
+ await assert.rejects(channel.history('root',{...b,account:'app:ou_other'}));
+ assert.equal(calls.filter(args=>args.includes('+chat-messages-list')).length,1);
+});
+test('history keeps the legacy page intact and uses the verified account for equal display names',async t=>{
+ const f=fixture(t,'dingtalk');await deploy(f,'dingtalk');
+ const {CircleChannels}=load('circleChannels');
+ let openId='open-me';
+ const adapter=new CircleChannels(async args=>{
+   if(args[0]==='event')return {identity:{corp_id:'tenant',user_id:'user',user_name:'Alex',open_dingtalk_id:openId}};
+   if(args[1]==='+search-msg')throw Error('No directory permission');
+   assert.equal(args[1],'+chat-messages');
+   return {messages:['open-other','open-me'].map((senderId,i)=>({messageId:'m'+i,sender:'Alex',senderId,createTime:1700000000+i,text:'Hello'})),nextPage:{time:'older'}};
+ });
+ f.adapter.history=adapter.history.bind(adapter);
+ const {selfSenderId,...legacy}=await f.request('history',{circleId:'product'});
+ assert.equal(selfSenderId,'open-me');
+ assert.deepEqual(legacy.messages.map(m=>[m.sender,m.name]),[['open-other','Alex'],['open-me','Alex']]);
+ assert.equal(legacy.cursor,'older');assert.equal(legacy.incomplete,false);
+ openId=undefined;
+ const unknown=await f.request('history',{circleId:'product',cursor:'older'});
+ assert.deepEqual(unknown,legacy);
+ assert.equal(f.sends,0);
+});
+test('history resolves a missing DingTalk open ID once per brain and profile without bypassing verification',async()=>{
+ const {CircleChannels}=load('circleChannels'),binding={channel:'dingtalk',account:'corp:user',id:'g'};
+ let lookups=0,historyReads=0,wrongAccount=false;
+ const adapter=new CircleChannels(async(args,root)=>{
+   const profile=args[args.indexOf('--profile')+1],corp=profile.split(':')[0];
+   if(args[0]==='event')return {identity:{corp_id:wrongAccount?'mismatch':corp,user_id:'user'}};
+   if(args[1]==='+search-msg'){
+     lookups++;
+     if(corp==='unverified')throw Error('No access');
+     return {resolvedFilters:{senders:[{profile,status:'resolved',selected:{userId:'user',openDingTalkId:root+'-'+corp}}]}};
+   }
+   assert.equal(args[1],'+chat-messages');historyReads++;
+   return {messages:[{messageId:'m',sender:'Alex',senderId:'not-me',createTime:1700000000,text:'Hello'}]};
+ });
+ const background=await adapter.history('root',binding,'',false);
+ assert.equal('selfSenderId' in background,false);assert.equal(lookups,0);
+ const pages=await Promise.all([adapter.history('root',binding),adapter.history('root',binding,'older')]);
+ assert.deepEqual(pages.map(p=>p.selfSenderId),['root-corp','root-corp']);
+ assert.equal(lookups,1);
+ assert.equal((await adapter.history('other',binding)).selfSenderId,'other-corp');
+ assert.equal((await adapter.history('root',{...binding,account:'next:user'})).selfSenderId,'root-next');
+ for(let i=0;i<2;i++){
+   const page=await adapter.history('root',{...binding,account:'unverified:user'});
+   assert.equal('selfSenderId' in page,false);assert.equal(page.messages[0].sender,'not-me');
+ }
+ assert.equal(lookups,4);assert.equal(historyReads,7);
+ wrongAccount=true;
+ await assert.rejects(adapter.history('root',binding));
+ assert.equal(historyReads,7);
+});
+test('DingTalk circle history uses UTC+8 for DWS times and passes the older cursor through unchanged',async()=>{
+ const {CircleChannels}=load('circleChannels'),b={channel:'dingtalk',account:'corp:user',id:'g'};
+ const cursor='2024-01-02T03:04:04.999Z';
+ let result={messages:[{messageId:'m',senderId:'u',sender:'Alex',createTime:'2024-01-02 11:04:05',text:'hello'}],hasMore:true,nextPage:{time:cursor}};
+ const adapter=new CircleChannels(async args=>{
+   if(args[0]==='event')return {identity:{corp_id:'corp',user_id:'user',open_dingtalk_id:'u'}};
+   assert.equal(args[1],'+chat-messages');
+   if(args.includes('--time'))assert.equal(args[args.indexOf('--time')+1],cursor);
+   return result;
+ });
+ const first=await adapter.history('root',b,'');
+ assert.equal(first.messages[0].time,1704164645000);
+ assert.equal(first.messages[0].name,'Alex');
+ assert.equal(first.messages[0].sender,'u');
+ assert.equal(first.cursor,cursor);assert.equal(first.incomplete,false);
+ result={messages:[{messageId:'m0',senderId:'u',createTime:'2024-01-02T03:04:04Z'}],hasMore:false};
+ const older=await adapter.history('root',b,first.cursor);
+ assert.equal(older.messages[0].time,1704164644000);
+ assert.equal(older.cursor,'');assert.equal(older.incomplete,false);
+ result.hasMore=true;
+ assert.equal((await adapter.history('root',b,'')).incomplete,true);
+ result.messages[0].createTime='unavailable';
+ await assert.rejects(adapter.history('root',b,''),/timestamp unavailable/);
 });
 test('DingTalk previews and creates once with the same shortcut, members, type and profile',async()=>{
  const {CircleChannels}=load('circleChannels'),calls=[],b={channel:'dingtalk',account:'corp:user',id:'new'};
@@ -329,6 +406,32 @@ test('related agents project one verified human and suspend routing when that hu
  await f.request('deploy',{circleId:'product',ticket:p.ticket});const agent=f.deps.agents()[0];assert.equal(f.service.assignments(agent).length,1);
  f.setRemote({...f.remote(),members:[]});await f.request('refresh');assert.equal(f.service.assignments(agent).length,0);
  f.setRemote({...f.remote(),members:[{id:'u1',name:'Alex'}]});await f.request('refresh');assert.equal(f.service.assignments(agent).length,1);
+});
+test('DingTalk circle operator resolves missing event open ID only within the authenticated profile',async()=>{
+ const {CircleChannels}=load('circleChannels'),b={channel:'dingtalk',account:'corp:user',id:'g'};
+ const identity={corp_id:'corp',user_id:'user'},selected={userId:'user',openDingTalkId:'verified'};
+ const row={status:'resolved',profile:b.account,selected};
+ let senders=[row],partial=false,lookups=0;
+ const adapter=new CircleChannels(async(args,root)=>{
+   assert.equal(root,'root');
+   if(args[0]==='event')return {identity};
+   if(args[0]==='profile')return {profiles:[{profile:'other:user',userName:'Other'},{profile:b.account,userName:'Alex'}]};
+   assert.deepEqual(args,['chat','+search-msg','--senders','user','--limit','1','--no-reactions','--profile',b.account,'--format','json']);
+   lookups++;
+   return {partial,resolvedFilters:{senders},messages:[{senderId:'do-not-use'}]};
+ });
+ assert.deepEqual(await adapter.operator('root',b),{id:'verified',name:'Alex'});
+ for(senders of [[row,row],[{...row,profile:'other:user'}],[{...row,selected:{...selected,userId:'other'}}],[{...row,selected:{userId:'user'}}]]){
+   await assert.rejects(adapter.operator('root',b),/openDingtalkId/);
+ }
+ senders=[row];partial=true;
+ await assert.rejects(adapter.operator('root',b),/openDingtalkId/);
+ const before=lookups;
+ identity.open_dingtalk_id='direct';
+ assert.equal((await adapter.operator('root',b)).id,'direct');
+ identity.corp_id='other';
+ await assert.rejects(adapter.operator('root',b),/账号不一致/);
+ assert.equal(lookups,before);
 });
 test('verified platform operator IDs never fall back to a display name or corp user ID',async()=>{
  const {CircleChannels}=load('circleChannels');const adapter=new CircleChannels(async()=>({identity:{corp_id:'corp',user_id:'user',user_name:'Alex'}}));
