@@ -299,13 +299,19 @@ impl CircleChannels {
         if incomplete(&value)
             || format!("{}:{}", text(user, "corp_id"), text(user, "user_id")) != account
         {
-            return Err(PersonaError::bad("钉钉身份与所选企业账号不一致，请核对渠道账号"));
+            return Err(PersonaError::bad(
+                "钉钉身份与所选企业账号不一致，请核对渠道账号",
+            ));
         }
         // DWS can omit the open ID even while this profile is listening.
         // Resolve the exact enterprise user, never a display name or a message author.
         let id = Box::pin(dingtalk_history_self(root, account, &value))
             .await
-            .map_err(|_| PersonaError::bad("无法核实 Agent 背后真人的钉钉 openDingtalkId，请检查所选企业账号及查询权限"))?;
+            .map_err(|_| {
+                PersonaError::bad(
+                    "无法核实 Agent 背后真人的钉钉 openDingtalkId，请检查所选企业账号及查询权限",
+                )
+            })?;
         let mut name = text(user, "user_name").to_owned();
         if name.is_empty() {
             let label = Box::pin(self.account_label(root, b)).await?;
