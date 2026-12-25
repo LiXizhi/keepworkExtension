@@ -56,6 +56,7 @@ test('named Codex accounts isolate login, discovery and persisted session execut
 
   await start();
   assert.equal(daemon.health.agentAccountApi, 'codex-profiles-v1');
+  assert.equal(daemon.health.agentNativeAccountApi, 'codex-profiles-v1');
   const empty = await ok('codex/accounts');
   assert.deepEqual(empty, { accounts: [{ id: 'default', name: '默认' }] });
   assert.equal((await request('codex/accounts', undefined, { authorization: '' })).status, 401);
@@ -142,7 +143,8 @@ test('named Codex accounts isolate login, discovery and persisted session execut
   assert.match(shared.id, /^grokx-[0-9a-f]{32}$/);
   assert.equal((await request(probe('a123'))).status, 400);
   assert.equal((await request(probe(shared.id), undefined, foreign)).status, 400);
-  assert.notEqual((await ok('codex/accounts', undefined, foreign)).accounts[1].id, shared.id);
+  const foreignProfile = (await ok('codex/accounts', undefined, foreign)).accounts[1];
+  assert.notEqual(foreignProfile.id, shared.id);
   const status = (await ok(probe(shared.id))).codex;
   assert.equal(status.accountId, shared.id);
   assert.equal(status.account.email, 'fixture@example.invalid');
@@ -154,8 +156,55 @@ test('named Codex accounts isolate login, discovery and persisted session execut
   for (const method of ['account/read', 'account/login/start', 'thread/start']) {
     assertGrokxHome(calls().findLast(row => row.method === method));
   }
+
+  const nativeCatalog = 'account-native-codex/' + shared.id;
+  const nativeThread = nativeCatalog + '/native-fixture-one';
+  const beforeHistory = calls().length;
+  assert.equal((await request(nativeCatalog, undefined, { authorization: '' })).status, 401);
+  assert.equal((await request(nativeCatalog, undefined, { origin: 'https://untrusted.invalid' })).status, 403);
+  assert.equal((await request('account-native-codex/default')).status, 400);
+  assert.equal((await request(nativeCatalog, undefined, foreign)).status, 400);
+  assert.equal((await request(nativeCatalog + '/' + sharedSession.threadId)).status, 400);
+  assert.equal(calls().length, beforeHistory);
+  const firstPage = await ok(nativeCatalog);
+  assert.equal(firstPage.accountId, shared.id);
+  assert.equal(firstPage.sessions[0].threadId, 'native-fixture-one');
+  assert.equal(firstPage.sessions[0].backend, 'codex');
+  const secondPage = await ok(nativeCatalog + '?cursor=' + encodeURIComponent(firstPage.nextCursor));
+  assert.equal(secondPage.accountId, shared.id);
+  assert.deepEqual(secondPage.sessions.map(row => row.threadId), ['native-fixture-two']);
+  assert.equal(secondPage.nextCursor, null);
+  const attached = await ok(nativeThread);
+  assert.equal(attached.accountId, shared.id);
+  assert.equal(attached.native, true);
+  assert.equal(attached.items.find(item => item.type === 'agentMessage').text, 'Original native CLI answer');
+  const reads = calls().slice(beforeHistory);
+  assert.deepEqual(reads.map(row => row.method), ['thread/list', 'thread/list', 'thread/read']);
+  reads.forEach(assertGrokxHome);
+
+  // Moving a GrokX thread between profiles can leave two independently accessible copies.
+  const businessCopy = await ok('account-native-codex/' + business.id + '/' + attached.threadId);
+  assert.equal(businessCopy.accountId, business.id);
+  assert.notEqual(businessCopy.id, attached.id);
+  assert.equal(calls().findLast(row => row.method === 'thread/read').codexHome, businessHome);
+  const defaultCopy = await ok('native-codex/' + attached.threadId);
+  assert.equal(defaultCopy.accountId, undefined);
+  assert.notEqual(defaultCopy.id, attached.id);
+  assert.equal(calls().findLast(row => row.method === 'thread/read').codexHome, defaultHome);
+  const foreignCatalog = 'account-native-codex/' + foreignProfile.id;
+  assert.equal((await request(foreignCatalog + '/' + attached.threadId, undefined, foreign)).status, 400);
+  assert.ok(!(await ok(foreignCatalog, undefined, foreign)).sessions.some(row => row.threadId === attached.threadId));
+
   await daemon.stop();
   await start();
+  const reopened = await ok(nativeThread);
+  assert.equal(reopened.id, attached.id);
+  assert.equal(reopened.accountId, shared.id);
+  assertGrokxHome(calls().findLast(row => row.method === 'thread/read'));
+  await ok('account-sessions/' + attached.id + '/turns', { requestId: 'continue-native-grokx', text: 'Continue' });
+  for (const method of ['thread/resume', 'turn/start']) {
+    assertGrokxHome(calls().findLast(row => row.method === method && row.params.threadId === attached.threadId));
+  }
   await ok('account-sessions/' + sharedSession.id + '/turns', { requestId: 'resume-grokx', text: 'Continue' });
   assertGrokxHome(calls().findLast(row => row.method === 'thread/resume' && row.params.threadId === sharedSession.threadId));
   assertGrokxHome(calls().findLast(row => row.method === 'turn/start' && row.params.threadId === sharedSession.threadId));
@@ -164,7 +213,27 @@ test('named Codex accounts isolate login, discovery and persisted session execut
   assert.ok(!(await ok('codex/accounts')).accounts.some(row => row.id === shared.id));
   const count = calls().length;
   assert.equal((await request(probe(shared.id))).status, 400);
+  assert.equal((await request(nativeCatalog)).status, 400);
+  assert.equal((await request(nativeCatalog + '/native-fixture-two')).status, 400);
   assert.equal((await request('codex/accounts/' + shared.id + '/login', {})).status, 400);
   assert.equal((await request('account-sessions', session('deleted-grokx', shared.id))).status, 400);
   assert.equal(calls().length, count);
+});
+
+test('legacy Node keeps ordinary agent sessions available without named native Codex history', h.nodeReferenceTestOptions(), async (t) => {
+  const node = await h.startNode();
+  t.after(() => node.stop());
+  assert.equal(node.health.agentNativeAccountApi, undefined);
+  const get = route => fetch(node.base + '/agents/' + route, {
+    headers: { origin: node.base, 'x-agent-owner': 'legacy-native-contract-'.padEnd(40, 'a') },
+    signal: AbortSignal.timeout(5000),
+  });
+  for (const route of ['account-native-codex/work', 'account-native-codex/work/native-fixture-one']) {
+    const response = await get(route);
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).sessions, undefined);
+  }
+  const sessions = await get('sessions');
+  assert.equal(sessions.status, 200);
+  assert.deepEqual((await sessions.json()).sessions, []);
 });

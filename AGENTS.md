@@ -99,7 +99,7 @@ Root is a private shared-runtime package; manifests, entry points, tests, and bu
 
 ### Rust desktop debug builds (`apps/aichat-rust`)
 
-- **交互改动同步（2026-12-17）** AIChat 或 Rust 桌面端的交互改动在本地实现，且有对应测试用例通过后，立即把该用例的截图或短视频发到钉钉「X-第二大脑」群。无需等提交、推送或发版。按[本地交互验证与群内同步](apps/aichat-rust/README.md#本地交互验证与群内同步)说明改动和实测结果。跨端同一用例合并发一次。
+- **交互改动自动发群已暂停**。AIChat 和 Rust 桌面端的交互改动照常在本地验证。仅在用户明确要求发送时，才将测试截图或短视频发到钉钉「X-第二大脑」群。发送说明见[本地交互验证与群内同步](apps/aichat-rust/README.md#本地交互验证与群内同步)。
 
 For AIChat Rust, “运行”, “运行下”, “启动” and “重启” mean the development desktop by default. Use the installed or Release version only on explicit request. Launch from `apps/aichat-rust` with `pnpm tauri dev` (VS Code task `keepwork Rust Desktop: Start`) and share the existing Debug cache. Use local AIChat source as in VS Code (AICHAT_DESKTOP_LOCAL_SOURCE=1). Verify the main page uses localhost (loopback AIChat.html from the apps checkout), including when reusing an instance. The public keepwork.com/chat entry is for Release. For a normal launch, reuse a running development instance with the correct page. For a restart, restart that development instance. On Windows, verify the running executable is this checkout’s `src-tauri/target/debug/Keepwork.exe`.
 

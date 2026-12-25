@@ -110,6 +110,7 @@ async fn health_reports_identity_and_only_served_capabilities() {
     }
     assert_eq!(value["personasApi"], "personas-v1");
     assert_eq!(value["agentSessionApi"], "v1");
+    assert_eq!(value["agentNativeAccountApi"], "codex-profiles-v1");
     assert_eq!(value["messagingApi"], "messaging-v1");
 }
 

@@ -95,6 +95,35 @@ fn sidecar(fixture: &Fixture, index: usize) -> PathBuf {
 }
 
 #[test]
+fn named_native_codex_wrappers_preserve_the_legacy_profile_record_format() {
+    let fixture = fixture(1, 0);
+    let account = id();
+    let owner = "a".repeat(64);
+    fixture
+        .manager
+        .edit("session-0", |session| {
+            session.data["backend"] = json!("codex");
+            session.data["accountId"] = json!(account);
+            session.data["accountNative"] = json!(true);
+            Ok(())
+        })
+        .unwrap();
+    let registry: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(&fixture.manager.file).unwrap()).unwrap();
+    assert_eq!(registry[0]["accountId"], account);
+    assert!(registry[0].get("native").is_none());
+    let reopened = AgentManager::open(fixture.manager.file.clone(), 0);
+    assert!(reopened.load_error.is_none());
+    let view = reopened.view("session-0", &owner).unwrap();
+    assert_eq!(view["accountId"], account);
+    assert_eq!(view["native"], true);
+    assert!(view.get("accountNative").is_none());
+    let mut malformed = registry[0].clone();
+    malformed.as_object_mut().unwrap().remove("accountId");
+    assert!(!valid_record(&malformed));
+}
+
+#[test]
 fn streamed_chunks_only_rewrite_the_changed_history_and_keep_registry_durable() {
     let fixture = fixture(16, 4096);
     let unrelated = std::fs::read(sidecar(&fixture, 1)).unwrap();

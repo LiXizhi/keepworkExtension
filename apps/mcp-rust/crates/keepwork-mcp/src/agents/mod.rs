@@ -156,6 +156,7 @@ fn valid_record(data: &Value) -> bool {
                 && data["native"] != true
                 && v.as_str().is_some_and(codex_accounts::valid_account_id)
         })
+        && (data["accountNative"] != true || data["accountId"].is_string())
         && data.get("approvalMode").is_none_or(|value| {
             value.is_null()
                 || approval::selected(
@@ -233,6 +234,11 @@ fn owner(headers: &HeaderMap) -> Result<String, String> {
 fn snapshot(data: &Value) -> Value {
     let mut out = data.clone();
     let obj = out.as_object_mut().expect("session object");
+    // Older Rust registries reject native:true combined with accountId. Keep
+    // the named attachment marker additive on disk and normalize it on the wire.
+    if obj.remove("accountNative") == Some(Value::Bool(true)) {
+        obj.insert("native".into(), Value::Bool(true));
+    }
     for key in [
         "owner",
         "submissions",
@@ -730,10 +736,6 @@ impl AgentManager {
         }
     }
 
-    async fn harness(self: &Arc<Self>, backend: &str, cwd: &Path) -> Result<Arc<Harness>, String> {
-        self.harness_for(backend, cwd, false, None).await
-    }
-
     async fn harness_for(
         self: &Arc<Self>,
         backend: &str,
@@ -1162,15 +1164,31 @@ async fn handle_request(
         ("GET", ["agents", "backends"]) => manager.backends(&owner, query).await,
         ("GET", ["agents", "accounts"]) => Ok(manager.accounts()),
         ("POST", ["agents", "login"]) => manager.login(&owner, &input).await,
-        ("GET", ["agents", "native-codex"]) => manager.native_catalog(&owner, "codex", query).await,
+        ("GET", ["agents", "account-native-codex", account]) => {
+            manager
+                .native_catalog(&owner, "codex", Some(account), query)
+                .await
+        }
+        ("GET", ["agents", "account-native-codex", account, thread_id]) => {
+            manager
+                .native_session(&owner, "codex", Some(account), thread_id)
+                .await
+        }
+        ("GET", ["agents", "native-codex"]) => {
+            manager.native_catalog(&owner, "codex", None, query).await
+        }
         ("GET", ["agents", "native-codex", thread_id]) => {
-            manager.native_session(&owner, "codex", thread_id).await
+            manager
+                .native_session(&owner, "codex", None, thread_id)
+                .await
         }
         ("GET", ["agents", "native-sessions", backend]) => {
-            manager.native_catalog(&owner, backend, query).await
+            manager.native_catalog(&owner, backend, None, query).await
         }
         ("GET", ["agents", "native-sessions", backend, thread_id]) => {
-            manager.native_session(&owner, backend, thread_id).await
+            manager
+                .native_session(&owner, backend, None, thread_id)
+                .await
         }
         ("GET", ["agents", "sessions"]) => manager.list(&owner, query),
         ("POST", ["agents", "sessions"]) => manager.create(&owner, &input).await,

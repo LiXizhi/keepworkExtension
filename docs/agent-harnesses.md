@@ -141,6 +141,8 @@ account is unavailable.
 | Endpoint | Request / result |
 | --- | --- |
 | `GET /agents/codex/accounts` | `{accounts: [{id, name}]}` including `default` |
+| `GET /agents/account-native-codex/:accountId?cursor=` | With `agentNativeAccountApi: "codex-profiles-v1"`, returns `{accountId, sessions, nextCursor}` for one named profile |
+| `GET /agents/account-native-codex/:accountId/:threadId` | Reads the named profile's native thread and returns the owned snapshot including `accountId` |
 | `POST /agents/codex/accounts` | `{name}` creates a named account and returns `{id, name}` |
 | `POST /agents/codex/accounts/:id/login` | `{}` starts authorization for this account and returns `{url}` |
 | `GET /agents/backends?backend=codex&accountId=:id` | Native readiness and models for that account; named responses echo `accountId` |
@@ -1059,8 +1061,18 @@ CLI 账号页使用紧凑卡片与顶部状态计数，已确认在线优先。�
 `GET /agents/native-codex/{threadId}` attaches the selected history to an owned
 session and reads `thread/read` without resume. The returned session ID uses the
 existing turns/interrupt/respond endpoints; the first explicit send resumes the
-original thread in Ask mode. No terminal input injection is performed. The daemon
-uses its configured Codex home, not every OS account or custom installation.
+original thread in Ask mode. The default route uses the daemon's configured
+Codex home.
+
+When `/health` advertises `agentNativeAccountApi: "codex-profiles-v1"`, AIChat
+can also query each named account via `/agents/account-native-codex`. Each
+account has its own pagination cursor. The daemon resolves the profile in the
+requesting owner's roster, including registered GrokX homes. Matching thread IDs
+in different profiles have distinct wrapper IDs. Refresh and explicit continuation
+use the original profile via `/agents/account-sessions/:id`. Older daemons
+provide only the default native catalog, while saved AIChat conversations retain
+their existing account bindings.
+
 Known sessions belonging to another owner are excluded/rejected. Catalog access
 uses the existing Origin, owner and optional pairing-token checks. AIChat cloud
 access additionally uses its same-account relay. Native active status is best

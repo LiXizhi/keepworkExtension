@@ -30,6 +30,41 @@ fn timestamp(thread: &Value) -> i64 {
         .unwrap_or(0)
 }
 
+// The same GrokX home is exposed under different profile IDs to different
+// owners. Check ownership before comparing account IDs. A single owner may
+// have copies of the same native thread in several independent homes.
+fn claimed_thread<'a>(
+    sessions: &'a HashMap<String, Session>,
+    owner: &str,
+    account: Option<&str>,
+    thread_id: &str,
+) -> Result<Option<&'a Value>, &'static str> {
+    let mut found = None;
+    for session in sessions.values() {
+        let data = &session.data;
+        if data["backend"] != "codex" || data["threadId"] != thread_id {
+            continue;
+        }
+        if data["owner"] != owner {
+            return Err("Native session unavailable");
+        }
+        if data["accountId"].as_str() != account {
+            // Preserve the default route's exclusion of managed named chats.
+            if account.is_none() && data["accountNative"] != true {
+                return Err("Native session unavailable");
+            }
+            continue;
+        }
+        if found.is_some()
+            || (account.is_some() && (data["accountNative"] != true || data["removed"] == true))
+        {
+            return Err("Native session unavailable");
+        }
+        found = Some(data);
+    }
+    Ok(found)
+}
+
 /// Reuse the legacy migration's visible-item normalization, including removal
 /// of private AIChat instructions. Invalid history must not become an empty log.
 pub(super) fn thread_items(thread: &Value, thread_id: &str) -> Result<Vec<Value>, String> {
@@ -80,20 +115,35 @@ pub(super) fn thread_items(thread: &Value, thread_id: &str) -> Result<Vec<Value>
 }
 
 impl AgentManager {
-    async fn native_harness(self: &Arc<Self>) -> Result<Arc<Harness>, String> {
+    async fn native_harness(
+        self: &Arc<Self>,
+        owner: &str,
+        account: Option<&str>,
+    ) -> Result<Arc<Harness>, String> {
+        let home = account.map(|id| self.codex_home(owner, id)).transpose()?;
         let cwd = self
             .file
             .parent()
             .ok_or("Invalid agent registry")?
             .join("agent-workspaces/model-discovery");
         std::fs::create_dir_all(&cwd).map_err(|_| "Native Codex history workspace unavailable")?;
-        self.harness("codex", &canonical_root(&cwd.to_string_lossy())?)
-            .await
+        self.harness_for(
+            "codex",
+            &canonical_root(&cwd.to_string_lossy())?,
+            false,
+            home.as_deref(),
+        )
+        .await
     }
 
-    async fn native_thread(self: &Arc<Self>, thread_id: &str) -> Result<Value, String> {
+    async fn native_thread(
+        self: &Arc<Self>,
+        owner: &str,
+        account: Option<&str>,
+        thread_id: &str,
+    ) -> Result<Value, String> {
         let result = self
-            .native_harness()
+            .native_harness(owner, account)
             .await?
             .call(
                 "thread/read",
@@ -108,6 +158,7 @@ impl AgentManager {
         self: &Arc<Self>,
         owner: &str,
         backend: &str,
+        account: Option<&str>,
         query: &BTreeMap<String, String>,
     ) -> Result<Value, String> {
         codex_only(backend)?;
@@ -120,7 +171,7 @@ impl AgentManager {
             params["cursor"] = json!(cursor);
         }
         let result = self
-            .native_harness()
+            .native_harness(owner, account)
             .await?
             .call("thread/list", params, RPC_TIMEOUT)
             .await?;
@@ -135,14 +186,9 @@ impl AgentManager {
         let sessions = self.sessions.lock().unwrap();
         let rows = threads
             .iter()
-            .filter(|t| t["id"].as_str().is_some_and(valid_id))
-            .filter(|t| {
-                !sessions.values().any(|s| {
-                    s.data["backend"] == "codex"
-                        && s.data["threadId"] == t["id"]
-                        && (s.data["owner"] != owner || s.data["accountId"].is_string())
-                })
-            })
+            .filter(|t| t["id"].as_str().is_some_and(|thread_id| {
+                valid_id(thread_id) && claimed_thread(&sessions, owner, account, thread_id).is_ok()
+            }))
             .take(100)
             .map(|t| {
                 let workspace = Path::new(t["cwd"].as_str().unwrap_or(""))
@@ -153,13 +199,18 @@ impl AgentManager {
                     "workspace":workspace,"updatedAt":timestamp(t),"busy":t["status"]["type"]=="active"})
             })
             .collect::<Vec<_>>();
-        Ok(json!({"sessions":rows,"nextCursor":cursor}))
+        let mut result = json!({"sessions":rows,"nextCursor":cursor});
+        if let Some(account) = account {
+            result["accountId"] = json!(account);
+        }
+        Ok(result)
     }
 
     pub(super) async fn native_session(
         self: &Arc<Self>,
         owner: &str,
         backend: &str,
+        account: Option<&str>,
         thread_id: &str,
     ) -> Result<Value, String> {
         codex_only(backend)?;
@@ -171,16 +222,12 @@ impl AgentManager {
         let creation = self.creation.lock().await;
         let existing = {
             let sessions = self.sessions.lock().unwrap();
-            let existing = sessions
-                .values()
-                .find(|s| s.data["backend"] == backend && s.data["threadId"] == thread_id);
-            match existing {
-                Some(s)
-                    if s.data["owner"] == owner
-                        && s.data["removed"] != true
-                        && s.data["native"] == true =>
+            match claimed_thread(&sessions, owner, account, thread_id)? {
+                Some(data)
+                    if data["removed"] != true
+                        && (data["native"] == true || data["accountNative"] == true) =>
                 {
-                    Some(s.data["id"].as_str().unwrap().to_string())
+                    Some(data["id"].as_str().unwrap().to_string())
                 }
                 Some(_) => return Err("Native session unavailable".into()),
                 None => None,
@@ -196,7 +243,7 @@ impl AgentManager {
         if self.sessions.lock().unwrap().len() >= MAX_SESSIONS {
             return Err("Agent session limit reached".into());
         }
-        let thread = self.native_thread(thread_id).await?;
+        let thread = self.native_thread(owner, account, thread_id).await?;
         let items = thread_items(&thread, thread_id)?;
         let root = canonical_root(
             thread["cwd"]
@@ -206,12 +253,15 @@ impl AgentManager {
         let session_id = id();
         // Keep registry identifiers valid even when a provider uses a maximal
         // thread ID. The common native-codex-<uuid> spelling stays unchanged.
-        let conversation = if thread_id.len() <= 147 {
+        let conversation = if let Some(account) = account {
+            let key = Sha256::digest([account.as_bytes(), b"\0", thread_id.as_bytes()].concat());
+            format!("native-codex-account-{key:x}")
+        } else if thread_id.len() <= 147 {
             format!("native-codex-{thread_id}")
         } else {
             format!("native-codex-{:x}", Sha256::digest(thread_id.as_bytes()))
         };
-        let data = json!({"id":session_id,"owner":owner,"backend":"codex","native":true,
+        let mut data = json!({"id":session_id,"owner":owner,"backend":"codex",
             "conversationId":conversation,"threadId":thread_id,
             "title":title(&thread),"roots":[root],"worktrees":[root],
             "rootNames":[root.file_name().unwrap_or_default().to_string_lossy()],
@@ -220,6 +270,12 @@ impl AgentManager {
             "externalBusy":thread["status"]["type"]=="active","cursor":0,"items":items,
             "pending":[],"submissions":{},"updatedAt":if timestamp(&thread)==0 {now()}else{timestamp(&thread)},
             "aichatContext":false});
+        if let Some(account) = account {
+            data["accountId"] = json!(account);
+            data["accountNative"] = json!(true);
+        } else {
+            data["native"] = json!(true);
+        }
         let (events, _) = watch::channel(json!({"cursor":0,"session":snapshot(&data)}));
         {
             let mut sessions = self.sessions.lock().unwrap();
@@ -260,7 +316,11 @@ impl AgentManager {
             return Ok(data);
         }
         let thread = self
-            .native_thread(data["threadId"].as_str().unwrap())
+            .native_thread(
+                owner,
+                data["accountId"].as_str(),
+                data["threadId"].as_str().unwrap(),
+            )
             .await?;
         let items = thread_items(&thread, data["threadId"].as_str().unwrap())?;
         self.edit(session_id, |s| {

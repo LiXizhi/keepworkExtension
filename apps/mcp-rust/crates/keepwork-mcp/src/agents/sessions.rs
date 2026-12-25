@@ -844,7 +844,7 @@ impl AgentManager {
                 }
             }
             session.data["items"] = json!(items);
-            if session.data["native"] == true {
+            if session.data["native"] == true || session.data["accountNative"] == true {
                 session.data["externalBusy"] =
                     json!(response["thread"]["status"]["type"] == "active");
             }

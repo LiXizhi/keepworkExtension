@@ -157,6 +157,10 @@ impl AppState {
             serde_json::json!("codex-profiles-v1"),
         );
         caps.insert(
+            "agentNativeAccountApi".into(),
+            serde_json::json!("codex-profiles-v1"),
+        );
+        caps.insert(
             "codexProxyApi".into(),
             serde_json::json!(crate::agents::codex_proxy::API),
         );
