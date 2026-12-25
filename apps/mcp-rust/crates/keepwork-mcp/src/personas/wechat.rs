@@ -19,6 +19,10 @@ mod attention;
 #[path = "wechat_private.rs"]
 mod private;
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_typing.rs"]
+mod typing;
+
 const LEGACY: &str =
     "本机已有网页版微信绑定，请使用原 Keepwork 助手管理或解除后再连接 Windows 微信";
 const OTHER: &str = "本机微信已绑定其他分身";
@@ -557,6 +561,8 @@ struct Binding {
     #[cfg(all(windows, not(target_vendor = "win7")))]
     alerts: alerts::HiddenAlerts,
     #[cfg(all(windows, not(target_vendor = "win7")))]
+    typing: Option<typing::Monitor>,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     background_drafts: std::collections::HashMap<String, Value>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     history: super::reply_context::History,
@@ -573,6 +579,8 @@ struct Pending {
     id: String,
     cancel: Option<oneshot::Sender<()>>,
     cancel_on_revoke: bool,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    waiting_for_keyboard: bool,
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -621,6 +629,49 @@ struct Operation<'a> {
 
 impl Operation<'_> {
     #[cfg(all(windows, not(target_vendor = "win7")))]
+    async fn wait_for_keyboard(&mut self) -> Result<std::sync::Arc<typing::Signal>, PersonaError> {
+        let signal = self
+            .service
+            .lock()
+            .binding
+            .as_ref()
+            .and_then(|b| b.typing.as_ref())
+            .map(|monitor| monitor.signal.clone())
+            .ok_or_else(|| PersonaError::bad(CHANGED))?;
+        if !signal.busy() {
+            return Ok(signal);
+        }
+        if let Some(pending) = self.service.lock().pending.as_mut() {
+            pending.waiting_for_keyboard = true;
+        }
+        while signal.busy() {
+            tokio::select! {
+                biased;
+                _ = &mut self.canceled => return Err(PersonaError::bad(CHANGED)),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+        }
+        if let Some(pending) = self.service.lock().pending.as_mut() {
+            pending.waiting_for_keyboard = false;
+        }
+        Ok(signal)
+    }
+
+    // Keep the captured notification and the cancellable reservation while
+    // waiting. These calls can only wake or select, never write or send.
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    async fn automatic_open(&mut self, mut packet: Value) -> Result<Value, PersonaError> {
+        loop {
+            let signal = self.wait_for_keyboard().await?;
+            packet["typingEvent"] = json!(signal.name);
+            let result = self.call(packet.clone(), CHANGED).await?;
+            if !typing::deferred(&result) || result["manualReview"] == true {
+                return Ok(result);
+            }
+        }
+    }
+
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     async fn recheck_covered_quote(
         &mut self,
         window: &Window,
@@ -628,11 +679,8 @@ impl Operation<'_> {
         before: &ReplySnapshot,
     ) -> Result<Option<ReplySnapshot>, PersonaError> {
         let opened = self
-            .call(
-                json!({"action":"open-group-chat","window":window,
-            "recipient":recipient,"ifCurrent":recipient,"background":true}),
-                CHANGED,
-            )
+            .automatic_open(json!({"action":"open-group-chat","window":window,
+            "recipient":recipient,"ifCurrent":recipient,"background":true}))
             .await?;
         if opened["verified"] != true || opened["recipient"] != recipient {
             return Ok(None);
@@ -688,6 +736,8 @@ impl Drop for Operation<'_> {
 }
 
 pub(crate) struct PersonaWechat {
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    start_typing: fn() -> Option<typing::Monitor>,
     legacy: PathBuf,
     state: Mutex<State>,
     available: fn() -> bool,
@@ -698,6 +748,8 @@ impl PersonaWechat {
     pub(crate) fn new(dir: &Path) -> Self {
         Self {
             legacy: dir.join("wechat-binding.json"),
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            start_typing: typing::Monitor::start,
             state: Mutex::default(),
             available: wechat_native::available,
             native: Box::new(|packet| Box::pin(wechat_native::request(packet))),
@@ -747,6 +799,8 @@ impl PersonaWechat {
             id: id.into(),
             cancel: Some(sender),
             cancel_on_revoke,
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            waiting_for_keyboard: false,
         });
         Operation {
             service: self,
@@ -1089,6 +1143,15 @@ impl PersonaWechat {
     }
 
     #[cfg(all(windows, not(target_vendor = "win7")))]
+    pub(super) fn typing_active(&self) -> bool {
+        self.lock()
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.typing.as_ref())
+            .is_some_and(|monitor| monitor.signal.busy())
+    }
+
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     pub(super) fn attention_pending(&self) -> bool {
         self.lock()
             .binding
@@ -1166,7 +1229,7 @@ impl PersonaWechat {
                 return Ok(false);
             }
             let woken = operation
-                .call(json!({"action":"wake-window","window":window}), CHANGED)
+                .automatic_open(json!({"action":"wake-window","window":window}))
                 .await?;
             if woken["verified"] != true {
                 return Ok(false);
@@ -1418,9 +1481,8 @@ impl PersonaWechat {
             self.record_background_draft(owner, id, recipient, json!({"status":status}));
         };
         let opened = operation
-            .call(
+            .automatic_open(
                 json!({"action":"open-group-chat","window":window,"recipient":recipient,"background":true}),
-                CHANGED,
             )
             .await;
         let Ok(opened) = opened else {
@@ -1833,7 +1895,10 @@ impl PersonaWechat {
                         return Err(PersonaError::bad("请先授权读取指定微信会话"));
                     }
                     let window = binding.window.clone();
-                    (self.begin(&mut state, owner, id, false), window)
+                    (
+                        self.begin(&mut state, owner, id, input["background"] == true),
+                        window,
+                    )
                 };
                 let mut result = operation
                     .call(
@@ -1857,9 +1922,12 @@ impl PersonaWechat {
                             "draftAvailable": false
                         }));
                     }
-                    operation
-                        .call(json!({"action":"wake-window","window":window}), CHANGED)
-                        .await?;
+                    let packet = json!({"action":"wake-window","window":window});
+                    if input["background"] == true {
+                        operation.automatic_open(packet).await?;
+                    } else {
+                        operation.call(packet, CHANGED).await?;
+                    }
                     result = operation
                         .call(
                             json!({"action":"observe-chat","window":window,"recipient":recipient,"background":input["background"] == true}),
@@ -1956,7 +2024,19 @@ impl PersonaWechat {
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 let mut baseline_operation = {
                     let mut state = self.lock();
-                    let binding = self.connected_window(&mut state, owner, id)?;
+                    // The user must be able to turn off automation during a
+                    // long typing pause. No native operation is in progress
+                    // here, and disabling takes no new reservation.
+                    let stopping = !settings.enabled || !settings.background_drafts;
+                    let binding = if stopping
+                        && state.pending.as_ref().is_some_and(|p| {
+                            p.waiting_for_keyboard && p.owner == owner && p.id == id
+                        }) {
+                        self.ensure_native(&mut state)?;
+                        Self::authorized_window(&state, owner, id)?
+                    } else {
+                        self.connected_window(&mut state, owner, id)?
+                    };
                     // Older clients cannot edit aliases. Only an explicit [] clears them.
                     if input["settings"].get("groupAliases").is_none() {
                         settings
@@ -2094,6 +2174,16 @@ impl PersonaWechat {
                     return Err(PersonaError::bad(
                         "启用自动发送前，请授权微信读取和本次连接直接发送",
                     ));
+                }
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                if baseline_operation.is_some() {
+                    if binding.typing.is_none() {
+                        binding.typing = Some((self.start_typing)().ok_or_else(|| {
+                            PersonaError::bad("无法启用微信打字保护，请重新开启自动回复")
+                        })?);
+                    }
+                } else {
+                    binding.typing = None;
                 }
                 binding.auto_reply = settings;
                 #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -2261,6 +2351,8 @@ impl PersonaWechat {
             #[cfg(all(windows, not(target_vendor = "win7")))]
             alerts: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
+            typing: None,
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             background_drafts: Default::default(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             history: Default::default(),
@@ -2276,6 +2368,14 @@ impl PersonaWechat {
     ) -> Result<&'a Binding, PersonaError> {
         self.ensure_native(state)?;
         state.check_idle()?;
+        Self::authorized_window(state, owner, id)
+    }
+
+    fn authorized_window<'a>(
+        state: &'a State,
+        owner: &str,
+        id: &str,
+    ) -> Result<&'a Binding, PersonaError> {
         let binding = state
             .binding
             .as_ref()
@@ -2410,100 +2510,115 @@ impl PersonaWechat {
             let operation = self.begin(&mut state, owner, id, true);
             (operation, window, transcript_id, bubble_id, alias)
         };
-        let live = operation
-            .call(
-                json!({"action":"observe-chat","window":window,"recipient":recipient}),
-                CHANGED,
-            )
-            .await?;
-        if live["verified"] != true || live["recipient"] != recipient {
-            return Ok(None);
-        }
-        let Ok(mut live) = serde_json::from_value::<ReplySnapshot>(live) else {
-            return Ok(None);
-        };
-        if !live.is_consistent() || live.transcript_id != transcript_id {
-            return Ok(None);
-        }
-        let Some(index) = live.bubble_ids.iter().position(|id| id == &bubble_id) else {
-            return Ok(None);
-        };
-        let earlier = index + 1 < live.bubble_ids.len();
-        let raw = expected
-            .group
-            .as_ref()
-            .map_or(&expected.question, |target| &target.raw_bubble_text);
-        if (earlier && !alias)
-            || live.questions[index].as_ref() != Some(raw)
-            || expected.group.as_ref().is_some_and(|target| {
-                !live.is_group
-                    || (target.sender.is_none() && !earlier)
-                    || (!earlier
-                        && live
-                            .latest_sender
-                            .as_ref()
-                            .is_some_and(|sender| Some(sender) != target.sender.as_ref()))
-            })
-        {
-            return Ok(None);
-        }
-        if (expected.quoted_context.is_some() || alias)
-            && live.latest_sender.is_some()
-            && live.directions[index..].iter().any(Option::is_none)
-        {
-            let Ok(Some(visible)) = operation
-                .recheck_covered_quote(&window, recipient, &live)
-                .await
-            else {
+        let (receipt, earlier, plain) = loop {
+            let signal = operation.wait_for_keyboard().await?;
+            let live = operation
+                .call(
+                    json!({"action":"observe-chat","window":window,"recipient":recipient}),
+                    CHANGED,
+                )
+                .await?;
+            if live["verified"] != true || live["recipient"] != recipient {
+                return Ok(None);
+            }
+            let Ok(mut live) = serde_json::from_value::<ReplySnapshot>(live) else {
                 return Ok(None);
             };
-            if visible.bubble_ids != live.bubble_ids
-                || visible.questions[index].as_ref() != Some(raw)
+            if !live.is_consistent() || live.transcript_id != transcript_id {
+                return Ok(None);
+            }
+            let Some(index) = live.bubble_ids.iter().position(|id| id == &bubble_id) else {
+                return Ok(None);
+            };
+            let earlier = index + 1 < live.bubble_ids.len();
+            let raw = expected
+                .group
+                .as_ref()
+                .map_or(&expected.question, |target| &target.raw_bubble_text);
+            if (earlier && !alias)
+                || live.questions[index].as_ref() != Some(raw)
+                || expected.group.as_ref().is_some_and(|target| {
+                    !live.is_group
+                        || (target.sender.is_none() && !earlier)
+                        || (!earlier
+                            && live
+                                .latest_sender
+                                .as_ref()
+                                .is_some_and(|sender| Some(sender) != target.sender.as_ref()))
+                })
             {
                 return Ok(None);
             }
-            live = visible;
-        }
-        // The plain packet stays compatible with the original text-mention path.
-        // Only the embedded sender may choose between the two before button-down.
-        let mut packet = json!({
-            "action":"send","window":window,"recipient":recipient,"text":text,
-            "stayInChat":true,"background":true
-        });
-        let plain = if let Some(target) = &expected.group {
-            if live.directions[index..]
-                .iter()
-                .any(|d| d.as_deref() != Some("incoming"))
+            if (expected.quoted_context.is_some() || alias)
+                && live.latest_sender.is_some()
+                && live.directions[index..].iter().any(Option::is_none)
             {
-                return Ok(None);
-            }
-            packet["quote"] = json!({
-                "transcriptId":transcript_id,"bubbleId":bubble_id,
-                "sender":target.sender,"question":expected.question,"body":text
-            });
-            if target.raw_bubble_text != expected.question {
-                packet["quote"]["rawBubbleText"] = json!(target.raw_bubble_text);
-            }
-            if earlier {
-                // Never fall back to an @ using the newer message's author.
-                packet["quote"]["requireNative"] = json!(true);
-                packet["quote"]["tailBubbleId"] = json!(live.bubble_ids.last());
-                text.to_owned()
-            } else {
-                let Some(sender) = target.sender.as_deref() else {
+                let Ok(Some(visible)) = operation
+                    .recheck_covered_quote(&window, recipient, &live)
+                    .await
+                else {
                     return Ok(None);
                 };
-                let fallback = format!("@{sender} {text}");
-                if fallback.encode_utf16().count() > 12000 {
+                if visible.bubble_ids != live.bubble_ids
+                    || visible.questions[index].as_ref() != Some(raw)
+                {
                     return Ok(None);
                 }
-                fallback
+                live = visible;
             }
-        } else {
-            text.to_owned()
+            // The plain packet stays compatible with the original text-mention path.
+            // Only the embedded sender may choose between the two before button-down.
+            let mut packet = json!({
+                "action":"send","window":window,"recipient":recipient,"text":text,
+                "stayInChat":true,"background":true,"typingEvent":signal.name
+            });
+            let plain = if let Some(target) = &expected.group {
+                if live.directions[index..]
+                    .iter()
+                    .any(|d| d.as_deref() != Some("incoming"))
+                {
+                    return Ok(None);
+                }
+                packet["quote"] = json!({
+                    "transcriptId":transcript_id,"bubbleId":bubble_id,
+                    "sender":target.sender,"question":expected.question,"body":text
+                });
+                if target.raw_bubble_text != expected.question {
+                    packet["quote"]["rawBubbleText"] = json!(target.raw_bubble_text);
+                }
+                if earlier {
+                    // Never fall back to an @ using the newer message's author.
+                    packet["quote"]["requireNative"] = json!(true);
+                    packet["quote"]["tailBubbleId"] = json!(live.bubble_ids.last());
+                    text.to_owned()
+                } else {
+                    let Some(sender) = target.sender.as_deref() else {
+                        return Ok(None);
+                    };
+                    let fallback = format!("@{sender} {text}");
+                    if fallback.encode_utf16().count() > 12000 {
+                        return Ok(None);
+                    }
+                    fallback
+                }
+            } else {
+                text.to_owned()
+            };
+            packet["text"] = json!(plain);
+            if signal.busy() {
+                continue;
+            }
+            let receipt = operation.call(packet, UNKNOWN_SEND).await?;
+            if typing::deferred(&receipt) {
+                if receipt["manualReview"] == true {
+                    return Ok(None);
+                }
+                // No button-down, menu or draft. Re-read the actual conversation
+                // before trying again, even if typing stopped while IPC completed.
+                continue;
+            }
+            break (receipt, earlier, plain);
         };
-        packet["text"] = json!(plain);
-        let receipt = operation.call(packet, UNKNOWN_SEND).await?;
         if expected.group.is_some() && receipt["notSent"] == true && receipt["verified"] == false {
             return Ok(None);
         }

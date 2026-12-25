@@ -6,6 +6,10 @@ use tokio::sync::oneshot::{Receiver, Sender};
 #[path = "wechat_group_alias_tests.rs"]
 mod group_aliases;
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_typing_tests.rs"]
+mod keyboard;
+
 struct Gate {
     action: &'static str,
     started: Sender<()>,
@@ -326,6 +330,8 @@ impl Fixture {
         }));
         let target = mock.clone();
         let service = Arc::new(PersonaWechat {
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            start_typing: typing::Monitor::simulated,
             available: || true,
             legacy: std::env::temp_dir()
                 .join(uuid::Uuid::new_v4().to_string())

@@ -1,5 +1,9 @@
 // Included in the same PowerShell process as Resolve-Grant and Read-Window.
 export const wechatWindowSend = String.raw`
+function Assert-WechatKeyboardIdle() {
+    if ($null -ne $request.typingEvent -and [WxTyping]::Blocked()) { throw 'typing-deferred' }
+}
+
 function Confirm-WindowMessage([string]$recipient, [string]$message, $grant) {
     $form = New-Object Windows.Forms.Form -Property @{
         Text='Keepwork · 确认发送本条微信'; Width=500; Height=340; StartPosition='CenterScreen'
@@ -62,6 +66,7 @@ function Get-SendRoot($grant) {
 }
 
 function Enter-SendWindow($grant, [bool]$allowListFocus=$false) {
+    Assert-WechatKeyboardIdle
     $handle=Resolve-Grant $grant
     if (!$handle) { throw 'gone' }
     # Only wake-window may restore a background window. The user can minimize
@@ -73,6 +78,7 @@ function Enter-SendWindow($grant, [bool]$allowListFocus=$false) {
         if (!(Open-WechatTrayWindow $grant)) { throw 'window-in-tray' }
         $wakeBy=[DateTime]::UtcNow.AddSeconds(5)
         while (![WxWindow]::IsWindowVisible($handle)) {
+            Assert-WechatKeyboardIdle
             if ((Resolve-Grant $grant) -ne $handle) { throw 'gone' }
             if ([DateTime]::UtcNow -ge $wakeBy) { throw 'window-in-tray' }
             Start-Sleep -Milliseconds 100
@@ -82,9 +88,12 @@ function Enter-SendWindow($grant, [bool]$allowListFocus=$false) {
     } else {
         if (![WxWindow]::IsIconic($handle) -and $foreground -eq $handle) { return }
         $showCommand=if ([WxWindow]::IsIconic($handle)) { 9 } else { 5 }
+        Assert-WechatKeyboardIdle
         [void][WxWindow]::ShowWindowAsync($handle,$showCommand)
     }
+    Assert-WechatKeyboardIdle
     [WxWindow]::ActivateWindow($handle,$foreground)
+    Assert-WechatKeyboardIdle
     $until=[DateTime]::UtcNow.AddSeconds(2)
     if (($allowListFocus -or ($grant.sendMode -is [string] -and $grant.sendMode -ceq 'session')) -and [WxWindow]::GetForegroundWindow() -ne $handle) {
         # No foreground confirmation form exists in this mode. Ask the verified window's own UIA provider for focus.
@@ -101,15 +110,20 @@ function Enter-SendWindow($grant, [bool]$allowListFocus=$false) {
                 } else {
                     $list=Find-SessionList $root
                 }
-                if ($list -and $list.Current.ProcessId -eq $grant.pid) { $list.SetFocus() }
+                if ($list -and $list.Current.ProcessId -eq $grant.pid) {
+                    Assert-WechatKeyboardIdle
+                    $list.SetFocus()
+                }
             }
         } catch {
             # A provider can reject a focus request. Only the foreground HWND below authorizes input.
         }
+        Assert-WechatKeyboardIdle
         if ([WxWindow]::GetForegroundWindow() -ne $handle) { [void][WxWindow]::FlashWindow($handle,$true) }
         $until=[DateTime]::UtcNow.AddSeconds(8)
     }
     do {
+        Assert-WechatKeyboardIdle
         if ([WxWindow]::GetForegroundWindow() -eq $handle -and [WxWindow]::IsWindowVisible($handle) -and ![WxWindow]::IsIconic($handle)) { return }
         Start-Sleep -Milliseconds 80
     } while ([DateTime]::UtcNow -lt $until)
@@ -127,6 +141,7 @@ function Invoke-WindowChat($packet) {
         if ($packet.action -eq 'read-chat') { return Read-ChatWindow $packet }
         try { return Send-WindowMessage $packet }
         catch {
+            if ($null -ne $request.typingEvent -and [WxTyping]::Deferred) { throw }
             # Only explicit pre-dispatch refusals are drafts. Unknown outcomes are never retried.
             if ($packet.quote -and $_.Exception.Message -in 'send-target','send-review','send-draft','send-editor','send-hit','send-button','send-transcript') {
                 return @{verified=$false;notSent=$true}
@@ -169,6 +184,7 @@ function Click-SendElement($grant,$element,[bool]$searchPopup=$false) {
     }
     if (!$at -or ![Windows.Automation.Automation]::Compare($at,$element) -or
         !$element.Current.BoundingRectangle.Contains($point)) { throw 'send-hit' }
+    Assert-WechatKeyboardIdle
     $result=if ($searchPopup) { [WxWindow]::ClickVerifiedSearchResult($handle,$grant.pid,[int]$point.X,[int]$point.Y) }
         else { [WxWindow]::ClickVerifiedClient($handle,$grant.pid,[int]$point.X,[int]$point.Y) }
     if ($result -lt 0) { throw 'send-hit' }
@@ -370,6 +386,7 @@ function Set-SendEditorText($editor,[string]$message) {
     $value=$null
     if (!$editor.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value) -or $value.Current.IsReadOnly) { throw 'send-editor' }
     if (![String]::IsNullOrEmpty($value.Current.Value)) { throw 'send-draft' }
+    Assert-WechatKeyboardIdle
     $value.SetValue($message)
 }
 
@@ -420,9 +437,14 @@ function Open-QuoteMenu($grant,$view,$quote) {
     if (!$rect.Contains($point) -or !$view.list.Current.BoundingRectangle.Contains($point) -or
         ![Windows.Automation.Automation]::Compare($ae::FromPoint($point),$row)) { throw 'send-hit' }
     $prior=@([WxWindow]::ProcessWindows($grant.pid) | Where-Object { [WxWindow]::IsWindowVisible($_) })
+    Assert-WechatKeyboardIdle
     if ([WxWindow]::RightClickBubble($handle,$grant.pid,$x,$y) -ne 1) { throw 'send-hit' }
+    # An interrupted menu or preview belongs to the user. Never close it with
+    # a global Escape or retry the send on top of it.
+    if ($null -ne $request.typingEvent) { [WxTyping]::ManualReview=$true }
     for ($i=0;$i -lt 12;$i++) {
         Start-Sleep -Milliseconds 80
+        Assert-WechatKeyboardIdle
         $new=@([WxWindow]::ProcessWindows($grant.pid) | Where-Object { $_ -notin $prior -and [WxWindow]::IsWindowVisible($_) })
         if (!$new.Count) { continue }
         if ($new.Count -ne 1) { throw 'send-review' }
@@ -501,6 +523,7 @@ function Select-QuoteItem($grant,$menu) {
         $hit=@($rows | Where-Object { $_.Current.BoundingRectangle.Contains($point) })
         if ($hit.Count -eq 1 -and [Windows.Automation.Automation]::Compare($hit[0],$items[0]) -and
             $menu.Current.BoundingRectangle.Contains($point)) {
+            Assert-WechatKeyboardIdle
             $result=[WxWindow]::ClickQuoteItem((Resolve-Grant $grant),$grant.pid,$x,$y,$hwnd)
             if ($result -eq 0) { throw 'send-review' }
             $selected=$result -eq 1
@@ -509,6 +532,7 @@ function Select-QuoteItem($grant,$menu) {
     if (!$selected -and $hwnd -and [WxWindow]::IsWindowVisible($hwnd) -and
         [WxWindow]::GetForegroundWindow() -in @((Resolve-Grant $grant),$hwnd) -and
         [WxWindow]::WindowProcess($hwnd) -eq $grant.pid) {
+        Assert-WechatKeyboardIdle
         [Windows.Forms.SendKeys]::SendWait('{ESC}')
     }
     for ($i=0;$i -lt 10 -and [WxWindow]::IsWindowVisible($hwnd);$i++) { Start-Sleep -Milliseconds 60 }
@@ -540,6 +564,7 @@ function Start-GroupQuote($packet,$view) {
     }
     for ($i=0;$i -lt 12;$i++) {
         Start-Sleep -Milliseconds 80
+        Assert-WechatKeyboardIdle
         $preview=Get-QuotePreview $view
         if ($preview -or !$selected) { break }
     }
@@ -560,6 +585,7 @@ function Start-GroupQuote($packet,$view) {
     if ($native) { throw 'send-review' }
     # Only an unchanged empty composer permits the original text mention.
     if (!$original.Equals($fresh.editor.Current.BoundingRectangle) -or (Get-QuotePreview $fresh)) { throw 'send-review' }
+    if ($null -ne $request.typingEvent) { [WxTyping]::ManualReview=$false }
 }
 
 function Confirm-GroupQuote($view,$quote,$previewId) {
@@ -650,7 +676,10 @@ function Send-WindowMessage($packet) {
     if ($packet.quote -and $draft.Length) { throw 'send-draft' }
     if ($draft.Length -ne 0 -and ![string]::Equals($draft,$message,[StringComparison]::Ordinal)) { throw 'send-draft' }
     $before=Get-MessageEvidence $view $message $quoted
+    Assert-WechatKeyboardIdle
     if ($draft.Length -eq 0) { Set-SendEditorText $view.editor $message }
+    if ($null -ne $request.typingEvent) { [WxTyping]::ManualReview=$true }
+    Assert-WechatKeyboardIdle
     $checked=Get-SendView $grant $recipient
     if (![Windows.Automation.Automation]::Compare($checked.editor,$view.editor) -or
         ![Windows.Automation.Automation]::Compare($checked.list,$view.list) -or

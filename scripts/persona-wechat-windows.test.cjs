@@ -488,11 +488,95 @@ test('native chat receipts require an offered and granted read permission and a 
     assert.deepEqual(seen.at(-1),{action:'read-chat',window:grant,recipient:'定邦'});
 });
 
+test('keyboard activity defers WeChat before activation or dispatch, never after button-down',
+    {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
+    const guard = wechatWindowScript.match(/^public static class WxTyping .*?^\}/ms)[0];
+    const dispatch = wechatWindowScript.slice(wechatWindowScript.lastIndexOf('\ntry {'));
+    const functions = ['Assert-WechatKeyboardIdle', 'Invoke-WindowChat', 'Send-WindowMessage', 'Start-GroupQuote']
+        .map(name => wechatWindowScript.match(new RegExp('^function ' + name + '\\(.*?^\\}', 'ms'))[0])
+        .join('\n').replaceAll('[Windows.Automation.Automation]::Compare', '[WxWindow]::Compare');
+    // Real named event and dispatch, synthetic window and composer. No Win32 input.
+    const fixture = `
+$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @'
+using System.Threading;
+${guard}
+'@
+class WxWindow {
+    static [IntPtr] GetForegroundWindow() { return [IntPtr]3 }
+    static [bool] IsWindowVisible([IntPtr]$h) { return $true }
+    static [bool] IsIconic([IntPtr]$h) { return $false }
+    static [bool] Compare([object]$a,[object]$b) { return $true }
+}
+${functions}
+function Resolve-Grant { [IntPtr]3 }
+function Get-SendRoot {}
+function Test-RecipientTitle { $true }
+function Enter-SendWindow { $script:activated=$true }
+function Get-SendView { @{editor=@{};send=@{Current=@{IsEnabled=$true}}} }
+function Get-SendEditorText { $script:draft }
+function Get-QuotePreview {}
+function Open-QuoteMenu {
+    [WxTyping]::ManualReview=$true
+    [void]$event.Set()
+}
+function Start-Sleep {}
+function Get-MessageEvidence {
+    if ($case -eq 'before-write') { [void]$event.Set() }
+    if ($script:sent) { return @{matching=@('new');lastId='new'} }
+    return @{matching=@()}
+}
+function Set-SendEditorText($editor,$message) {
+    $script:draft=$message
+    if ($case -eq 'after-write') { [void]$event.Set() }
+}
+function Click-SendElement {
+    $script:sent=$true; $script:draft=''
+    [void]$event.Set()
+}
+$rows=foreach ($case in 'before-wake','before-write','quote','after-write','after-send','missing') {
+    [WxTyping]::Deferred=$false
+    [WxTyping]::ManualReview=$false
+    [WxTyping]::Signal=$null
+    $script:draft=''; $script:sent=$false; $script:activated=$false
+    $name='Local\\Keepwork.Wechat.Typing.'+[Guid]::NewGuid()
+    $event=[Threading.EventWaitHandle]::new(($case -eq 'before-wake'),'ManualReset',$name)
+    $request=@{action='send';typingEvent=$name;window=@{sendMode='session';chatReadVersion=1}
+        recipient='Fixture';stayInChat=$true;background=$true;text='reply'}
+    if ($case -eq 'missing') { $event.Dispose() }
+    if ($case -eq 'before-wake') { $request.action='wake-window' }
+    if ($case -eq 'quote') {
+        $request.text='@Alice reply'
+        $request.quote=@{sender='Alice';question='question';body='reply';transcriptId=@(1);bubbleId=@(2)}
+    }
+    try { $result=& { ${dispatch} } | ConvertFrom-Json } finally { $event.Dispose() }
+    @{name=$case;result=$result;sent=$script:sent;draft=$script:draft;activated=$script:activated}
+}
+ConvertTo-Json -InputObject @($rows) -Depth 5 -Compress
+`;
+    const shell = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const output = require('node:child_process').execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+        '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
+        {input:fixture, encoding:'utf8', timeout:15000, windowsHide:true});
+    const rows = JSON.parse(output);
+    assert.equal(rows.length, 6);
+    for (const {name, result, sent, draft, activated} of rows) {
+        assert.equal(result.ok, true, name);
+        assert.equal(activated, !['before-wake', 'missing'].includes(name), name);
+        assert.equal(sent, name === 'after-send', name);
+        assert.equal(draft, name === 'after-write' ? 'reply' : '', name);
+        if (sent) assert.equal(result.value.verified, true);
+        else assert.deepEqual(result.value, {typingDeferred:true, notSent:true,
+            ...(['quote', 'after-write', 'missing'].includes(name) ? {manualReview:true} : {})}, name);
+    }
+});
+
 test('Qt send clicks only the verified button once and requires a new matching message',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowSend} = require('../src/core/wechatWindowSend.ts');
     // Keep the actual recipient, draft, hit-test and receipt checks. Replace the OS lookup and clock.
-    const names = ['Test-RecipientTitle','Get-MessageEvidence','Click-SendElement','Send-WindowMessage',
+    const names = ['Assert-WechatKeyboardIdle','Test-RecipientTitle','Get-MessageEvidence','Click-SendElement','Send-WindowMessage',
         'Get-QuoteTarget','Get-NativeQuoteSender','Test-QuoteLabel','Start-GroupQuote','Confirm-GroupQuote'];
     const selected = names.map(name => {
         const definition = wechatWindowSend.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'));

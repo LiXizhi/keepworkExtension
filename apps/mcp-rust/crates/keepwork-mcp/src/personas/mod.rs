@@ -89,6 +89,10 @@ pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
     let mut next_group = next_poll;
     loop {
         interval.tick().await;
+        // Leave the due times and the alert queue intact while typing.
+        if state.personas.wechat.typing_active() {
+            continue;
+        }
         let now = tokio::time::Instant::now();
         let regular = now >= next_poll || state.personas.wechat.attention_pending();
         if !regular && now < next_group {

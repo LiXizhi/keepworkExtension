@@ -1,6 +1,6 @@
 [package]
 name = "keepwork-mcp"
-version = "0.2.261"
+version = "0.2.262"
 description = "Keepwork local MCP daemon (Rust)"
 edition.workspace = true
 license.workspace = true
@@ -58,4 +58,5 @@ windows-future = "0.3.2"
 windows = { version = "0.62", features = [
     "Devices_Bluetooth", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Enumeration",
     "Foundation", "Storage_Streams", "Win32_System_WinRT",
+    "Win32_Security", "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }

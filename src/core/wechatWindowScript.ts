@@ -18,6 +18,20 @@ using System;
 using System.Text;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
+// A helper processes one request. Once interrupted, never continue this request
+// even if the keyboard becomes quiet again during a slow UIA call.
+public static class WxTyping {
+  public static EventWaitHandle Signal;
+  public static bool Deferred, ManualReview;
+  public static bool Blocked() {
+    if (Signal != null && !Deferred) {
+      try { Deferred = Signal.WaitOne(0); }
+      catch { Deferred = ManualReview = true; }
+    }
+    return Deferred;
+  }
+}
 public static class WxWindow {
   [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
   [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
@@ -123,16 +137,16 @@ public static class WxWindow {
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
   public static void ActivateWindow(IntPtr h, IntPtr foreground) {
-    if (GetForegroundWindow() != foreground || SetForegroundWindow(h) || GetForegroundWindow() == h) return;
+    if (GetForegroundWindow() != foreground || WxTyping.Blocked() || SetForegroundWindow(h) || GetForegroundWindow() == h) return;
     int ignored;
     uint foregroundThread = GetWindowThreadProcessId(foreground, out ignored);
     uint current = GetCurrentThreadId();
     if (foregroundThread == 0 || foregroundThread == current ||
         !AttachThreadInput(current, foregroundThread, true)) return;
     try {
-      if (GetForegroundWindow() != foreground) return;
+      if (GetForegroundWindow() != foreground || WxTyping.Blocked()) return;
       BringWindowToTop(h);
-      SetForegroundWindow(h);
+      if (!WxTyping.Blocked()) SetForegroundWindow(h);
     } finally {
       AttachThreadInput(current, foregroundThread, false);
     }
@@ -229,7 +243,7 @@ public static class WxWindow {
     if ((menu != IntPtr.Zero && GetAncestor(hit,2) != menu) ||
         !HitMatches(main,pid,screen,hit,!right) || !GetPhysicalCursorPos(out previous) ||
         ((GetAsyncKeyState(1) | GetAsyncKeyState(2)) & 0x8000) != 0) return -1;
-    if (!SetPhysicalCursorPos(physicalX,physicalY)) return -1;
+    if (WxTyping.Blocked() || !SetPhysicalCursorPos(physicalX,physicalY)) return -1;
     Point current;
     try {
       if ((menu != IntPtr.Zero && GetAncestor(hit,2) != menu) ||
@@ -240,6 +254,7 @@ public static class WxWindow {
         new Input { data = new InputData { mouse = new MouseInput { flags = right ? 16u : 4u } } }
       };
       int size=Marshal.SizeOf(typeof(Input));
+      if (WxTyping.Blocked()) return -1;
       uint sent=SendInput(2,events,size);
       if (sent == 1) SendInput(1,new[] { events[1] },size);
       return sent == 2 ? 1 : sent == 0 ? -1 : 0;
@@ -266,7 +281,9 @@ public static class WxWindow {
           client.X < 0 || client.Y < 0 || client.X >= bounds.Right || client.Y >= bounds.Bottom ||
           client.X > 32767 || client.Y > 32767) return -1;
       IntPtr coords=new IntPtr((client.Y << 16) | client.X);
-      if (!MouseMessage(hit,0x0200,0,coords) || !HitMatches(main,pid,screen,hit,searchPopup)) return -1;
+      if (WxTyping.Blocked() || !MouseMessage(hit,0x0200,0,coords) || !HitMatches(main,pid,screen,hit,searchPopup)) return -1;
+      // The hover message can take 1.2s. Stop here, never between down and up.
+      if (WxTyping.Blocked()) return -1;
       pressed=true;
       if (!MouseMessage(hit,0x0201,1,coords)) return 0;
       if (!HitMatches(main,pid,screen,hit,searchPopup)) { MouseMessage(hit,0x001F,0,IntPtr.Zero); return 0; }
@@ -400,6 +417,7 @@ function Open-WechatTrayWindow($grant) {
             if ($icons.Count -eq 1) {
                 $invoke=$null
                 if (!$icons[0].TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) { return $false }
+                Assert-WechatKeyboardIdle
                 $invoke.Invoke()
                 return $true
             }
@@ -411,6 +429,7 @@ function Open-WechatTrayWindow($grant) {
                     if ($buttons.Count -eq 1) {
                         $invoke=$null
                         if ($buttons[0].TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+                            Assert-WechatKeyboardIdle
                             $invoke.Invoke(); $expanded=$true
                         }
                     }
@@ -885,6 +904,16 @@ function Get-HiddenWindowProbe($grant, $handle) {
     return @{notifications=$notices.ToArray()}
 }
 try {
+    if ($null -ne $request.typingEvent) {
+        try {
+            [WxTyping]::Signal=[Threading.EventWaitHandle]::OpenExisting($request.typingEvent,[Security.AccessControl.EventWaitHandleRights]::Synchronize)
+        } catch {
+            # A missing monitor is not permission to take focus or retry in a loop.
+            [WxTyping]::Deferred=$true
+            [WxTyping]::ManualReview=$true
+        }
+        Assert-WechatKeyboardIdle
+    }
     if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead }
     elseif ($request.action -eq 'read') { $value=Read-Window $request.window }
     elseif ($request.action -eq 'observe-window') {
@@ -953,6 +982,12 @@ try {
     else { throw 'unknown' }
     @{ok=$true;value=$value} | ConvertTo-Json -Depth 5 -Compress
 } catch {
+    if ($null -ne $request.typingEvent -and [WxTyping]::Deferred) {
+        $deferred=@{typingDeferred=$true;notSent=$true}
+        if ([WxTyping]::ManualReview) { $deferred.manualReview=$true }
+        @{ok=$true;value=$deferred} | ConvertTo-Json -Compress
+        return
+    }
     $message=switch ($_.Exception.Message) {
         'no-window' { '等待微信主窗口超时，请从任务栏或系统托盘打开微信聊天列表后重新连接' }
         'denied' { '已取消本机微信窗口授权' }
@@ -987,5 +1022,7 @@ try {
         default { 'Windows 未能读取该微信窗口，请在本机显示微信主窗口后重试' }
     }
     @{ok=$false;error=$message} | ConvertTo-Json -Compress
+} finally {
+    if ($null -ne $request.typingEvent -and [WxTyping]::Signal) { [WxTyping]::Signal.Dispose() }
 }
 `;

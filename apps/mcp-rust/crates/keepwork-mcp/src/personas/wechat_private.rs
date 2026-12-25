@@ -100,7 +100,7 @@ impl PersonaWechat {
         if v["windowHidden"] == true {
             if !self.consume_hidden_wake(owner, id, name, &v)
                 || op
-                    .call(json!({"action":"wake-window","window":window}), CHANGED)
+                    .automatic_open(json!({"action":"wake-window","window":window}))
                     .await?["verified"]
                     != true
             {
@@ -159,9 +159,8 @@ impl PersonaWechat {
                 return Ok(false);
             }
             let reply = op
-                .call(
+                .automatic_open(
                     json!({"action":"open-private-chat","window":window,"recipient":name,"background":true}),
-                    CHANGED,
                 )
                 .await?;
             if reply["verified"] != true || reply["recipient"] != name {
