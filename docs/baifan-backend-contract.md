@@ -44,6 +44,8 @@
 
 ## 3. AI 模型网关契约（行业标准 OpenAI Chat Completions 协议）
 
+移动端已有的 KeepWork 图文路由、自建网关迁移顺序与模型选型见[白饭语音与看屏架构](baifan-voice-vision-architecture.md)。本节描述自建接口，不能据此推断现有手机端的上游模型。
+
 本仓库 `apps/mcp-rust` 已升级为**默认使用标准 OpenAI Chat Completions 协议**（`api.modelProtocol = "openai"`），可直接对接 OpenRouter、DeepSeek、Qwen/通义、Kimi/Moonshot、GLM/智谱、MiniMax、OpenAI、LiteLLM、New-API、One-API 或你自建的 Fly.io 中转网关。
 
 ### 3.1 端点与请求头
@@ -135,6 +137,8 @@
 ---
 
 ## 5. 云端实时语音识别 WebSocket 契约（Fly.io Voice Gateway）
+
+本节限定为桌面遥控器语音输入。移动端的双向通话还涉及看屏授权、语音合成、插话取消和播放回执，见[移动端通话方案](baifan-voice-vision-architecture.md)。
 
 桌面端遥控器语音输入（`apps/aichat-rust/src-tauri/src/remote_voice/asr.rs`）直连：
 
