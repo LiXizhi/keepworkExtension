@@ -13,6 +13,12 @@ struct PetLiveActivity: Widget {
                     .frame(maxWidth: .infinity)
                     .accessibilityLabel("小伴待命，轻点打开 Chat")
                     .widgetURL(PetActivityAttributes.standbyURL)
+            } else if context.attributes.kind == .voice {
+                HStack {
+                    Label(context.state.statusHeadline, systemImage: "waveform")
+                    Spacer()
+                    Text("返回陪伴").foregroundStyle(.teal)
+                }.padding().widgetURL(PetActivityAttributes.chatURL)
             } else if context.attributes.isRemoteTask {
                 remoteLockScreen(context)
             } else {
@@ -54,6 +60,8 @@ struct PetLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     if context.attributes.isRemoteTask {
                         remoteBottomExpanded(context)
+                    } else if context.attributes.kind == .voice {
+                        Label(context.state.statusHeadline + " · 点按返回", systemImage: "waveform")
                     } else if !context.attributes.isStandby {
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
@@ -296,7 +304,9 @@ struct PetLiveActivity: Widget {
 
     @ViewBuilder
     private func countdown(_ context: ActivityViewContext<PetActivityAttributes>) -> some View {
-        if finished(context) {
+        if context.attributes.kind == .voice {
+            Text(context.state.startedAt, style: .timer).monospacedDigit()
+        } else if finished(context) {
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.teal).accessibilityLabel("陪伴已结束")
         } else {

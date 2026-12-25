@@ -11,15 +11,33 @@ final class PetCompanionModel: ObservableObject {
     @Published var busy = false
     @Published var messages: [String] = []
 
-    func restore() async {
-        let hadActivity = activity != nil || Activity<PetActivityAttributes>.activities.contains { !$0.attributes.isStandby && !$0.attributes.isRemoteTask }
-        for item in Activity<PetActivityAttributes>.activities where !item.attributes.isStandby && !item.attributes.isRemoteTask {
-            if item.content.state.endsAt <= Date() || item.content.state.ended {
-                await item.end(nil, dismissalPolicy: .immediate)
-            }
+    // V5 and classic have separate models. Activity.end can suspend across a mode change.
+    private static var endingIDs = Set<String>()
+
+    func restore(focusDeadline: Double? = nil, paused: Bool = false) async {
+        let items = Activity<PetActivityAttributes>.activities.filter {
+            $0.attributes.kind == .companion && !Self.endingIDs.contains($0.id)
+        }
+        let hadActivity = activity != nil || !items.isEmpty
+        // A persisted V5 pause/deadline wins over a card left by an interrupted end.
+        let allowed = focusDeadline == nil || items.isEmpty || (!paused && ActivityAuthorizationInfo().areActivitiesEnabled)
+        let current = items.first {
+            guard allowed, $0.activityState == .active, !$0.content.state.ended,
+                  $0.content.state.endsAt > Date() else { return false }
+            guard let focusDeadline, focusDeadline > 0 else { return true }
+            return abs($0.content.state.endsAt.timeIntervalSince1970 - focusDeadline) < 0.5
+        }
+        let obsolete = Set(items.compactMap { item -> String? in
+            guard item.id != current?.id else { return nil }
+            return focusDeadline != nil || item.content.state.endsAt <= Date() || item.content.state.ended ? item.id : nil
+        })
+        for item in Activity<PetActivityAttributes>.activities where obsolete.contains(item.id) {
+            await item.end(nil, dismissalPolicy: .immediate)
         }
         activity = Activity<PetActivityAttributes>.activities.first {
-            !$0.attributes.isStandby && !$0.attributes.isRemoteTask && $0.activityState == .active && $0.content.state.endsAt > Date()
+            $0.attributes.kind == .companion && !Self.endingIDs.contains($0.id) &&
+            $0.activityState == .active && $0.content.state.endsAt > Date() &&
+            !$0.content.state.ended && (focusDeadline == nil || $0.id == current?.id)
         }
         if activity != nil {
             status = "陪伴已开启。回到主屏幕查看灵动岛，锁屏查看陪伴卡片。"
@@ -44,17 +62,32 @@ final class PetCompanionModel: ObservableObject {
             activity = try Activity.request(
                 attributes: PetActivityAttributes(petID: "dev-pet", sessionID: UUID().uuidString),
                 content: ActivityContent(state: state, staleDate: state.endsAt), pushType: nil)
+            clearStoredFocus()
             status = "陪伴已开启。回到主屏幕查看灵动岛，锁屏查看陪伴卡片。"
         } catch {
             status = "暂时无法开启实时活动：\(error.localizedDescription)"
         }
     }
 
-    func stop() async {
+    // A new classic timer or an explicit end supersedes any previous V5 timer.
+    private func clearStoredFocus() {
+        UserDefaults.standard.removeObject(forKey: "kw.v5.focusDeadline")
+        UserDefaults.standard.removeObject(forKey: "kw.v5.focusPaused")
+    }
+
+    func stop(preservingPause: Bool = false) async {
         guard !busy else { return }
+        if !preservingPause { clearStoredFocus() }
         busy = true
-        defer { busy = false }
-        for item in Activity<PetActivityAttributes>.activities where !item.attributes.isStandby && !item.attributes.isRemoteTask {
+        let ids = Set(Activity<PetActivityAttributes>.activities.compactMap { item in
+            item.attributes.kind == .companion && !Self.endingIDs.contains(item.id) ? item.id : nil
+        })
+        Self.endingIDs.formUnion(ids)
+        defer {
+            Self.endingIDs.subtract(ids)
+            busy = false
+        }
+        for item in Activity<PetActivityAttributes>.activities where ids.contains(item.id) {
             var state = item.content.state
             state.ended = true
             await item.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate)
@@ -82,17 +115,9 @@ struct PetCompanionView: View {
                     HStack {
                         Label(BrandConfig.shared.displayName, systemImage: "sparkle").font(.headline)
                         Spacer()
-
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("把陪伴，\n放在离你最近的地方。").font(.system(size: 32, weight: .bold, design: .rounded))
-                        Text("\(FeiyuRole.displayName(relay.roleID)) · 你的 AI 桌宠搭子").foregroundStyle(.secondary)
-                    }
-                    PetAnimRotationView(relay: relay, compact: false)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 300)
-                        .background(.white.opacity(0.65), in: RoundedRectangle(cornerRadius: 32))
-                    Button { sheet = .remote } label: {
+                    VoiceStage(relay: relay, realtime: relay.realtime, openConsole: { sheet = .remote }, foreground: sheet == nil)
+                    Button { relay.pauseForSelection(); sheet = .remote } label: {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
@@ -152,21 +177,30 @@ struct PetCompanionView: View {
                             Image(systemName: "arrow.up.right")
                         }.font(.headline).padding(20).background(ink.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
                     }.accessibilityIdentifier("open-pet-chat")
-                    Text("从灵动岛或锁屏卡片轻点回来，即可聊天。\n当前对话为本地脚本演示，不使用麦克风或联网。")
+                    Text("从灵动岛或锁屏卡片回来，可继续聊天或查看任务。")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Button { sheet = .gallery } label: {
+                    Button { relay.pauseForSelection(); sheet = .gallery } label: {
                         Label("工作动作图册", systemImage: "rectangle.stack")
                             .font(.headline).frame(maxWidth: .infinity, alignment: .leading)
                             .padding(20).background(.white, in: RoundedRectangle(cornerRadius: 20))
                     }.accessibilityIdentifier("open-work-gallery")
-                    Button("开发工具 · \(Development.version)") { sheet = .tools }.font(.caption)
+                    Button("开发工具 · \(Development.version)") { relay.pauseForSelection(); sheet = .tools }.font(.caption)
                 }.padding(24)
             }
             .background(Color(red: 0.93, green: 0.96, blue: 0.92))
             .foregroundStyle(ink).tint(ink)
+            .onChange(of: sheet) { _, page in
+                if let page, page != .chat { relay.realtime.phoneScreen.stop() }
+            }
             .sheet(item: $sheet) { destination in
                 switch destination {
-                case .chat: PetChatView(model: model, relay: relay)
+                case .chat:
+                    NavigationStack {
+                        ScrollView { VoiceStage(relay: relay, realtime: relay.realtime, openConsole: { sheet = .remote }).padding() }
+                            .navigationTitle("小伴 · 实时语音")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar { Button("完成") { sheet = nil } }
+                    }
                 case .remote: RemoteAgentView(relay: relay)
                 case .tools: DevelopmentView()
                 case .gallery: WorkGalleryView()
@@ -180,9 +214,11 @@ struct PetCompanionView: View {
                     sheet = .chat
                 } else if url.absoluteString == PetActivityAttributes.remoteTaskURL.absoluteString
                             || url.absoluteString == PetActivityAttributes.approvalURL.absoluteString {
+                    relay.pauseForSelection()
                     sheet = .remote
                     Task { await relay.focusPendingApprovalFromLiveSummary() }
                 } else if WidgetLink.accepts(url) {
+                    relay.pauseForSelection()
                     sheet = .tools
                 } else { linkWarning = true }
             }
@@ -210,198 +246,312 @@ struct PetCompanionView: View {
     }
 }
 
-private struct PetChatView: View {
-    @ObservedObject var model: PetCompanionModel
-    @ObservedObject var relay: RemoteRelayCoordinator
-    @StateObject private var realtime = DoubaoRealtimeEngine()
-    @Environment(\.dismiss) private var dismiss
-    @State private var draft = ""
+private struct VoiceBubble: View {
+    let text: String
+    let user: Bool
+    @State private var expanded = false
+    @State private var clipped = false
 
-    private var petPose: DemoPose {
-        switch realtime.state {
-        case "listening": return .listening
-        case "thinking": return .thinking
-        case "speaking": return .speaking
-        case "paused": return .sleeping
-        case "failed": return .error
-        default: return .happy
+    var body: some View {
+        let label = Text((user ? "我  " : "") + text)
+            .font(.body)
+            .multilineTextAlignment(.leading)
+            .foregroundStyle(Color(red: 0.09, green: 0.21, blue: 0.19))
+        VStack(alignment: .leading, spacing: 4) {
+            if expanded {
+                ScrollView { label.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    .frame(maxHeight: UIScreen.main.bounds.height * 0.40)
+                    .frame(height: UIScreen.main.bounds.height * 0.38)
+                Text("收起").font(.caption.bold()).foregroundStyle(.teal)
+            } else {
+                label.lineLimit(user ? 2 : 3)
+                    .background {
+                        GeometryReader { visible in
+                            label.fixedSize(horizontal: false, vertical: true)
+                                .hidden()
+                                .background(GeometryReader { full in
+                                    Color.clear.task(id: "\(visible.size.height)-\(full.size.height)") {
+                                        clipped = full.size.height > visible.size.height + 1
+                                    }
+                                })
+                        }.hidden()
+                    }
+                if clipped { Text("展开全文").font(.caption.bold()).foregroundStyle(.teal) }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .background(user ? Color(red: 0.77, green: 0.94, blue: 0.82) : .white, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(alignment: .bottom) {
+            if !user { Rectangle().fill(.white).frame(width: 10, height: 10).rotationEffect(.degrees(45)).offset(y: 4) }
+        }
+        .frame(maxWidth: expanded ? .infinity : UIScreen.main.bounds.width * (user ? 0.60 : 0.66), alignment: user ? .trailing : .center)
+        .frame(maxWidth: .infinity, alignment: user ? .trailing : .center)
+        .onTapGesture { if clipped || expanded { expanded.toggle() } }
+        .accessibilityAction { if clipped || expanded { expanded.toggle() } }
+    }
+}
+
+private struct VoiceStage: View {
+    @ObservedObject var relay: RemoteRelayCoordinator
+    @ObservedObject var realtime: DoubaoRealtimeEngine
+    let openConsole: () -> Void
+    var foreground = true
+    @State private var picker: Pick?
+    @State private var consent = false
+    @State private var showHistory = false
+    @State private var memory: Memory?
+    @State private var startID: UUID?
+    @Environment(\.scenePhase) private var phase
+    private struct Memory: Identifiable {
+        let id: UUID
+        let preview: String
+    }
+    @FocusState private var typing: Bool
+
+    enum Pick: String, Identifiable { case workspace, session; var id: String { rawValue } }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if relay.activeHost != nil {
+                HStack(spacing: 8) {
+                    choice(relay.currentWorkspaceName.isEmpty ? "选工作区" : relay.currentWorkspaceName, icon: "folder", action: .workspace)
+                    choice(relay.currentTitle, icon: "text.bubble", action: .session)
+                }
+                .disabled(relay.switching || relay.isSubmitting)
+                if relay.switching { ProgressView("正在接入…") }
+            }
+            if let snap = relay.snapshot, snap.blocksSubmission || !snap.messages.isEmpty {
+                Button {
+                    relay.pauseForSelection()
+                    openConsole()
+                } label: {
+                    Label(snap.displayState.isEmpty ? "查看执行详情" : snap.displayState,
+                          systemImage: snap.pending.isEmpty ? "desktopcomputer" : "hand.raised.fill")
+                        .font(.caption.weight(.semibold)).lineLimit(2)
+                }
+                if !realtime.isActive, let reply = snap.messages.last(where: { $0.role == "assistant" }), !reply.text.isEmpty {
+                    VoiceBubble(text: reply.text, user: false)
+                }
+            }
+            if !realtime.pendingMacApprovalNotice.isEmpty || !relay.macPendingApprovals.isEmpty || !relay.previousTasks.isEmpty {
+                Button("查看其他任务和审批", systemImage: "bell.badge") { relay.pauseForSelection(); openConsole() }
+                    .font(.footnote.bold())
+            }
+            transcript
+            PetAnimRotationView(relay: relay, compact: true)
+                .frame(maxWidth: .infinity)
+                .frame(height: 145)
+                .accessibilityLabel(FeiyuRole.displayName(relay.roleID))
+            if realtime.isActive { ProgressView(value: realtime.audioLevel).tint(.teal) }
+            Text(relay.resumeRequested ? "收音已暂停，请核对会话后继续" : realtime.statusLine)
+                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            controls
+            ClassicPhoneScreen(relay: relay, engine: realtime, screen: realtime.phoneScreen)
+            if relay.contextChanged {
+                Button("接续电脑新回复") {
+                    if relay.contextAllowed == true { relay.adoptContextUpdate() }
+                    else { consent = true }
+                }.font(.footnote)
+            }
+            if realtime.ready && !realtime.isPaused {
+                HStack {
+                    let generation = relay.switchID
+                    TextField("给角色发文字", text: Binding(get: { relay.voiceDraft }, set: { value in
+                        if generation == relay.switchID && !relay.switching { relay.saveVoiceDraft(value) }
+                    }), axis: .vertical)
+                        .focused($typing)
+                        .lineLimit(1...4)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("chat-input")
+                        .onChange(of: typing) { _, focus in
+                            if focus && !realtime.isMuted { realtime.toggleMute() }
+                        }
+                    Button("发送") {
+                        guard generation == relay.switchID, realtime.ready, !realtime.isPaused, !relay.switching else { return }
+                        realtime.sendTextTurn(relay.voiceDraft)
+                        relay.saveVoiceDraft("")
+                    }
+                    .disabled(relay.voiceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("send-chat")
+                }
+            }
+        }
+        .v5VoiceProposal(relay: relay, visible: foreground)
+        .sheet(item: $picker) { mode in
+            TargetChoices(relay: relay, mode: mode)
+                .presentationDetents([.medium, .large])
+        }
+        .v5GrantPrompt(relay: relay, presented: $consent)
+        .onChange(of: relay.switchID) { _, _ in memory = nil; consent = false; startID = nil }
+        .onChange(of: foreground) { _, visible in if !visible { startID = nil } }
+        .sheet(item: $memory) { item in
+            NavigationStack {
+                ScrollView {
+                    Text(item.preview).textSelection(.enabled).padding()
+                }
+                .navigationTitle("保存到" + FeiyuRole.displayName(relay.roleID) + "的记忆？")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { memory = nil } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("保存") {
+                            memory = nil
+                            Task { await relay.saveChosenMemory(preview: item.preview, generation: item.id) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func start(plain: Bool = false) {
+        guard startID == nil, !relay.switching, phase == .active else { return }
+        if !plain && relay.isLoggedIn && !relay.activeWorkspaceID.isEmpty && relay.contextAllowed == nil {
+            consent = true
+            return
+        }
+        let attempt = UUID()
+        startID = attempt
+        let admission = relay.voiceAdmissionID
+        Task {
+            defer { if startID == attempt { startID = nil } }
+            guard startID == attempt, phase == .active else { return }
+            guard relay.voiceAdmissionID == admission else { return }
+            await relay.startVoice(plain: plain)
+        }
+    }
+
+    @ViewBuilder private var transcript: some View {
+        if realtime.transcript.isEmpty && realtime.liveUserSubtitle.isEmpty && realtime.liveAssistantSubtitle.isEmpty && relay.snapshot?.messages.isEmpty != false {
+            VoiceBubble(text: "我在呢。点麦克风就能和我聊。", user: false)
+        }
+        ForEach(realtime.transcript.suffix(showHistory ? 100 : 2)) { line in
+            VoiceBubble(text: line.text, user: line.isUser)
+        }
+        if !realtime.liveUserSubtitle.isEmpty { VoiceBubble(text: realtime.liveUserSubtitle, user: true) }
+        if !realtime.liveAssistantSubtitle.isEmpty { VoiceBubble(text: realtime.liveAssistantSubtitle, user: false) }
+        else if realtime.state == "thinking" { VoiceBubble(text: "正在想…", user: false) }
+    }
+
+    private func choice(_ text: String, icon: String, action: Pick) -> some View {
+        Button {
+            relay.pauseForSelection()
+            picker = action
+        } label: {
+            Label(text, systemImage: icon).font(.subheadline.weight(.medium)).lineLimit(1)
+                .frame(maxWidth: .infinity).frame(minHeight: 44)
+                .padding(.horizontal, 10)
+                .background(.regularMaterial, in: Capsule())
+        }
+        .accessibilityIdentifier("quick-" + action.rawValue)
+    }
+
+    private var controls: some View {
+        HStack(spacing: 10) {
+            if !realtime.isActive && !realtime.connecting || realtime.isPaused {
+                Button { start() } label: {
+                    Label(relay.resumeRequested || realtime.isPaused ? "继续语音" : "开始说话", systemImage: "mic.fill")
+                        .font(.headline).padding(.vertical, 5)
+                }
+                .buttonStyle(.borderedProminent).tint(.teal)
+                .disabled(relay.switching || startID != nil)
+                .accessibilityIdentifier("start-doubao-realtime")
+            } else if realtime.ready {
+                Button(realtime.isMuted ? "取消静音" : "静音") { realtime.toggleMute() }.buttonStyle(.bordered)
+                if realtime.state == "speaking" || realtime.state == "thinking" {
+                    Button("打断") { realtime.triggerBargeIn() }.buttonStyle(.bordered)
+                }
+            }
+            if realtime.isActive || realtime.connecting || relay.resumeRequested || startID != nil {
+                Button("挂断") { startID = nil; relay.terminateVoice() }
+                    .buttonStyle(.borderedProminent).tint(.red)
+                    .accessibilityIdentifier("stop-doubao-realtime")
+            }
+            Menu {
+                Button("电脑任务和听写") { relay.pauseForSelection(); openConsole() }
+                Button(showHistory ? "收起历史" : "本机通话记录") { showHistory.toggle() }
+                if !realtime.isActive && !realtime.connecting {
+                    Button("仅普通聊天") { start(plain: true) }
+                }
+                if relay.activeHost != nil && !relay.activeWorkspaceID.isEmpty {
+                    Button("重新同步") { Task { await relay.syncSession() } }
+                    if relay.contextAllowed == true {
+                        Button("撤回工作区授权", role: .destructive) { relay.setGrant(false) }
+                    } else { Button("允许接续此工作区") { consent = true } }
+                }
+                if !relay.memoryPreview.isEmpty {
+                    Button("保存最近对话摘要") {
+                        relay.pauseForSelection()
+                        memory = Memory(id: relay.switchID, preview: relay.memoryPreview)
+                    }
+                }
+            } label: { Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44) }
+                .accessibilityLabel("更多")
+        }
+    }
+}
+
+private struct TargetChoices: View {
+    @ObservedObject var relay: RemoteRelayCoordinator
+    let mode: VoiceStage.Pick
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    @State private var other = false
+    @State private var confirm: V5TargetReview?
+
+    private var matches: [RelaySessionSummary] {
+        relay.sessions.filter {
+            (other || $0.workspaceId == relay.activeWorkspaceID || ($0.isNative && $0.workspaceId.isEmpty)) &&
+            (search.isEmpty || $0.displayTitle.localizedCaseInsensitiveContains(search) || $0.workspaceName.localizedCaseInsensitiveContains(search))
         }
     }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(realtime.isActive ? (realtime.isPaused ? Color.orange : Color.teal) : Color.secondary.opacity(0.4))
-                        .frame(width: 8, height: 8)
-                    Text(realtime.statusLine)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.bar)
-
-                if !realtime.pendingMacApprovalNotice.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-                        Text(realtime.pendingMacApprovalNotice).font(.caption).lineLimit(2)
-                        Spacer()
-                        Button("清除") { realtime.pendingMacApprovalNotice = "" }.font(.caption2)
+            List {
+                if mode == .workspace {
+                    ForEach((relay.handshake?.workspaces ?? []).filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { ws in
+                        Button {
+                            if ws.id == relay.activeWorkspaceID { dismiss() }
+                            else { confirm = V5TargetReview(.workspace(ws), relay: relay) }
+                        } label: {
+                            Label(ws.name + (ws.exists ? "" : " · 目录缺失"),
+                                  systemImage: ws.id == relay.activeWorkspaceID ? "checkmark" : "folder")
+                        }.disabled(!ws.exists)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.orange.opacity(0.14))
-                }
-
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            DeveloperPetView(
-                                pose: petPose,
-                                mouth: realtime.state == "speaking" ? realtime.outputLevel : 0,
-                                locale: .simplifiedChinese
-                            )
-                            .frame(height: 180)
-                            .frame(maxWidth: .infinity)
-
-                            // Voice call control bar (background & lock-screen capable Doubao S2S 3.0 Pro)
-                            HStack(spacing: 10) {
-                                if !realtime.isActive {
-                                    Button {
-                                        Task {
-                                            let vaultInstructions = await relay.fetchVoiceVaultInstructions()
-                                            await realtime.startCall(
-                                                instructions: vaultInstructions,
-                                                enableMacTools: relay.activeHost != nil
-                                            )
-                                        }
-                                    } label: {
-                                        Label("开启豆包实时语音通话", systemImage: "phone.fill")
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.teal)
-                                    .accessibilityIdentifier("start-doubao-realtime")
-                                } else {
-                                    if realtime.isPaused {
-                                        Button("继续通话") { realtime.resumeAfterInterruption() }
-                                            .buttonStyle(.borderedProminent)
-                                            .tint(.teal)
-                                    } else {
-                                        Button(realtime.isMuted ? "取消静音" : "静音") { realtime.toggleMute() }
-                                            .buttonStyle(.bordered)
-                                        if realtime.state == "speaking" {
-                                            Button("打断") { realtime.triggerBargeIn() }
-                                                .buttonStyle(.bordered)
-                                                .tint(.orange)
-                                        }
-                                    }
-                                    Button("挂断") {
-                                        let recentTurns = realtime.transcript.suffix(4)
-                                            .map { ($0.isUser ? "用户：" : "伙伴：") + $0.text }
-                                            .joined(separator: " / ")
-                                        Task {
-                                            await realtime.stopCall()
-                                            if !recentTurns.isEmpty {
-                                                await relay.recordVoiceVaultReceipt(
-                                                    title: "iOS 实时语音对话摘要",
-                                                    summary: String(recentTurns.prefix(400)),
-                                                    poseHint: "happy"
-                                                )
-                                            }
-                                        }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.red)
-                                    .accessibilityIdentifier("stop-doubao-realtime")
-                                }
+                } else {
+                    Button("新会话", systemImage: "plus.bubble") { relay.resetActiveSession(); dismiss() }
+                    Toggle("全部已加载", isOn: $other)
+                    ForEach(matches) { item in
+                        Button {
+                            if relay.needsConfirmation(item) { confirm = V5TargetReview(.session(item), relay: relay) }
+                            else { choose(item) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.displayTitle).font(.headline)
+                                Text("\(item.workspaceId.isEmpty && item.isNative ? "原生 · 待核对目录" : item.workspaceName) · \(item.backend) · \(item.accountId ?? "默认") · \(item.status)")
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
-
-                            if realtime.isActive {
-                                ProgressView(value: realtime.audioLevel)
-                                    .tint(.teal)
-                            }
-
-                            if !realtime.liveUserSubtitle.isEmpty {
-                                bubble("🎙 " + realtime.liveUserSubtitle, user: true)
-                            }
-                            if !realtime.liveAssistantSubtitle.isEmpty {
-                                bubble(realtime.liveAssistantSubtitle, user: false)
-                            }
-
-                            if realtime.transcript.isEmpty {
-                                bubble("我在呢。点上方按钮开启豆包 3.0 Pro 实时语音通话，切到其他应用或锁屏也能继续和我聊，需要时我可以直接帮你操控配对的 Mac。", user: false)
-                            } else {
-                                ForEach(realtime.transcript) { entry in
-                                    bubble(entry.text, user: entry.isUser).id(entry.id)
-                                }
-                            }
-                        }
-                        .padding()
+                        }.disabled(!relay.canSelect(item))
                     }
-                    .onChange(of: realtime.transcript.count) { _, _ in
-                        if let last = realtime.transcript.last {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
-                    }
-                }
-
-                HStack {
-                    TextField(
-                        realtime.isActive ? "在通话中插发文字指令…" : "开启通话后可语音或文字对话…",
-                        text: $draft,
-                        axis: .vertical
-                    )
-                    .lineLimit(1...4)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityIdentifier("chat-input")
-                    Button("发送", action: send)
-                        .disabled(!realtime.isActive || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityIdentifier("send-chat")
-                }
-                .padding()
-                .background(.bar)
-            }
-            .navigationTitle("小伴 · 豆包实时语音").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
                 }
             }
-            .onAppear {
-                realtime.onExecuteMacTool = { [weak relay] name, args in
-                    guard let relay else {
-                        return ["ok": false, "error": "远程中继未初始化"]
-                    }
-                    let summary = await relay.executeVoiceMacTool(name: name, arguments: args)
-                    let pending = summary.contains("审批") || summary.contains("确认卡片")
-                    return [
-                        "ok": true,
-                        "status": pending ? "pending_approval" : "completed",
-                        "summary": summary,
-                    ]
-                }
-            }
+            .navigationTitle(mode == .workspace ? "工作区" : "会话")
+            .searchable(text: $search, prompt: "搜索已加载记录")
+            .toolbar { Button("取消") { dismiss() } }
+            .task { if mode == .session { await relay.refreshSessions() } else { await relay.refreshHandshake() } }
+            .v5TargetReview($confirm, relay: relay) { dismiss() }
+            .onChange(of: relay.switchID) { _, _ in confirm = nil; dismiss() }
         }
     }
 
-    private func bubble(_ text: String, user: Bool) -> some View {
-        HStack {
-            if user { Spacer(minLength: 40) }
-            Text(text).padding(14).background(user ? Color.teal.opacity(0.16) : Color.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 18))
-            if !user { Spacer(minLength: 40) }
+    private func choose(_ item: RelaySessionSummary) {
+        let generation = relay.switchID
+        Task {
+            guard generation == relay.switchID, !relay.switching, item.id != relay.snapshot?.id else { return }
+            await relay.attachSession(item)
         }
-    }
-
-    private func send() {
-        let text = String(draft.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1000))
-        guard !text.isEmpty else { return }
-        realtime.sendTextTurn(text)
-        draft = ""
+        dismiss()
     }
 }
 
@@ -482,7 +632,18 @@ private struct AnimatedWebPImageView: UIViewRepresentable {
 /// (status / dialogue / task keywords / tap reactions, non-repeating).
 struct PetAnimRotationView: View {
     @ObservedObject var relay: RemoteRelayCoordinator
-    var compact: Bool = false
+    @ObservedObject private var realtime: DoubaoRealtimeEngine
+    let compact: Bool
+
+    init(relay: RemoteRelayCoordinator, compact: Bool = false) {
+        self.relay = relay
+        realtime = relay.realtime
+        self.compact = compact
+    }
+
+    @AppStorage("kw.v5.enabled") private var useV5 = false
+    @Environment(\.v5PetReaction) private var reaction
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var currentAction: String = ""
     @State private var currentLabel: String = ""
@@ -495,7 +656,13 @@ struct PetAnimRotationView: View {
     }
 
     private var workSlot: String {
+        if realtime.isActive && !realtime.isPaused && realtime.captureReady {
+            if realtime.state == "speaking" { return "speaking" }
+            if realtime.state == "thinking" { return "thinking" }
+            if realtime.ready && !realtime.isMuted { return "listening" }
+        }
         if relay.voiceListening { return "listening" }
+        if relay.sendingText { return "thinking" }
         guard let snap = relay.snapshot else { return "idle" }
         if !snap.pending.isEmpty || snap.status == "waiting" { return "waiting" }
         if snap.status == "starting" { return "thinking" }
@@ -526,6 +693,7 @@ struct PetAnimRotationView: View {
     private var fallbackPose: DemoPose {
         switch workSlot {
         case "listening": return .listening
+        case "speaking": return .speaking
         case "thinking", "working", "waiting": return .thinking
         case "success": return .happy
         case "error": return .error
@@ -541,12 +709,15 @@ struct PetAnimRotationView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Group {
-                if let img = animatedImage {
+                if !reduceMotion, let img = animatedImage {
                     AnimatedWebPImageView(image: img)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(compact ? 4 : 16)
+                } else if useV5, let portrait = UIImage(named: "portrait_" + relay.roleID) {
+                    Image(uiImage: portrait).resizable().scaledToFit()
+                        .padding(compact ? 4 : 16)
                 } else {
-                    DeveloperPetView(pose: fallbackPose, mouth: 0, locale: .simplifiedChinese)
+                    DeveloperPetView(pose: fallbackPose, mouth: reduceMotion ? 0 : realtime.outputLevel, locale: .simplifiedChinese)
                         .padding(compact ? 2 : 12)
                 }
             }
@@ -573,11 +744,17 @@ struct PetAnimRotationView: View {
                 .padding(.bottom, 10)
             }
         }
-        .task(id: contextSignature) {
-            await handleContextChanged()
+        .onChange(of: reaction) { _, _ in triggerClickReaction() }
+        .onChange(of: relay.roleID) { _, _ in
+            animatedImage = nil
+            currentLabel = ""
+            currentAction = ""
         }
-        .task(id: "\(relay.roleID)|\(workSlot)|\(pool.allActions.count)") {
-            await runRotationLoop()
+        .task(id: "\(contextSignature)|\(reduceMotion)") {
+            if !reduceMotion { await handleContextChanged() }
+        }
+        .task(id: "\(relay.roleID)|\(workSlot)|\(pool.allActions.count)|\(reduceMotion)") {
+            if !reduceMotion { await runRotationLoop() }
         }
     }
 
@@ -617,7 +794,7 @@ struct PetAnimRotationView: View {
     }
 
     private func triggerClickReaction() {
-        guard !pool.isEmpty else { return }
+        guard !reduceMotion, !pool.isEmpty else { return }
         let picked = pool.pickClick(excluding: currentAction)
         Task { await playAction(picked) }
     }
@@ -626,8 +803,8 @@ struct PetAnimRotationView: View {
         let slot = workSlot
         let ctx = contextText
         switch slot {
-        case "listening":
-            return pool.pickDialogue(text: ctx, isListening: true, excluding: excluding)
+        case "listening", "speaking":
+            return pool.pickDialogue(text: ctx, isListening: slot == "listening", excluding: excluding)
         case "thinking", "working", "waiting", "error":
             return pool.pickWorkStatus(slot: slot, contextText: ctx, excluding: excluding)
         case "success":
@@ -647,13 +824,14 @@ struct PetAnimRotationView: View {
     private func playAction(_ slug: String) async {
         guard !slug.isEmpty else { return }
         let role = relay.roleID
+        let target = relay.switchID
         loadGeneration += 1
         let gen = loadGeneration
         guard let data = await relay.fetchPetSceneData(role: role, action: slug) else { return }
         let decoded = await Task.detached(priority: .userInitiated) {
             AnimatedWebPDecoder.decode(data: data)
         }.value
-        guard !Task.isCancelled, gen == loadGeneration, let decoded else { return }
+        guard !Task.isCancelled, relay.switchID == target, relay.roleID == role, gen == loadGeneration, let decoded else { return }
         currentAction = slug
         currentLabel = pool.labelFor(slug)
         animatedImage = decoded

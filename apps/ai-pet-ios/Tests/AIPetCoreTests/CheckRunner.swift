@@ -35,9 +35,12 @@ struct CheckFailure: Error, CustomStringConvertible {
         let relaySync = RelaySyncTests()
         let appIcon = AppIconCatalogTests()
         let checks: [(String, () throws -> Void)] = [
+            ("V5 stage regression", V5StageTests.run),
             ("six language resources", presentation.resourceCoverage),
             ("persisted preference and widget isolation", presentation.preferenceAndWidgetIsolation),
             ("motion and mouth policy", presentation.presentationPolicy),
+            ("realtime PCM16 byte boundaries", RealtimePCM16Tests.check),
+            ("realtime PCM reply detection and reset", RealtimePCM16Tests.checkDetection),
             ("admission authorities", voice.admissionRequiresEveryAuthority),
             ("audio interruption", { try voice.recoveryNeedsUserAndFreshValidation(reason: .audioInterruption) }),
             ("network interruption", { try voice.recoveryNeedsUserAndFreshValidation(reason: .networkLoss) }),
@@ -69,6 +72,9 @@ struct CheckFailure: Error, CustomStringConvertible {
             ("continuous voice policy invariants", relaySync.continuousVoicePolicyInvariants),
             ("dsh rotation pool and session catalog decoding", relaySync.dshRotationPoolAndSessionCatalogDecoding),
             ("relay failover and session recovery policy", relaySync.routeFailoverAndSessionRecoveryPolicy),
+            ("voice target identity and receipts", relaySync.voiceTargetsAndReceipts),
+            ("native thread requires workspace confirmation", relaySync.nativeWorkspaceConfirmation),
+            ("voice context consent and limits", relaySync.voiceContextIsolation),
             ("phase4 unified approvals and capabilities decoding", relaySync.unifiedApprovalsAndPhase4CapabilitiesDecodeCleanly),
             ("app icon remote schedule and forward compat", appIcon.resolvesScheduleAndIgnoresUnknownFutureIds)
         ]

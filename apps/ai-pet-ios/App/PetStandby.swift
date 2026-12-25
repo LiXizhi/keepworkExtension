@@ -1,11 +1,10 @@
 import ActivityKit
 import AIPetCore
 import SwiftUI
-import UIKit.UIGestureRecognizerSubclass
+import UIKit
 
-struct StandbySettings: View {
-    @Binding var minutes: Int
-    @State private var input = ""
+struct CompanionSettings: View {
+    @AppStorage("kw.v5.enabled") private var v5 = false
     @State private var remoteURLInput = ""
     @State private var urlInvalid = false
     @ObservedObject private var iconManager = AppIconManager.shared
@@ -13,20 +12,10 @@ struct StandbySettings: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("AI Pet 待命") {
-                    LabeledContent("空闲分钟数") {
-                        TextField("1", text: $input)
-                            .keyboardType(.numberPad)
-                            .multilineTextAlignment(.trailing)
-                            .accessibilityLabel("空闲分钟数")
+                if !v5 {
+                    Section("陪伴界面") {
+                        Button("体验 V5 陪伴") { v5 = true }
                     }
-                    Button("保存") {
-                        if let value = Int(input), value >= 0 { minutes = value }
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    }
-                    .disabled(Int(input).map { $0 < 0 || $0 == minutes } ?? true)
-                    Text("默认 1 分钟，设为 0 可关闭。待命时屏幕仅显示小伴，点按进入 Chat。允许实时活动后，手动回到主屏幕或锁屏，也可从灵动岛或锁屏卡片进入 Chat。")
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
 
                 Section("应用图标（大肥鱼表情轮换）") {
@@ -59,7 +48,7 @@ struct StandbySettings: View {
                     }
                     .disabled(iconManager.syncing)
                     if urlInvalid {
-                        Text("远程配置地址必须使用 https:// 或留空。").font(.footnote).foregroundStyle(.red)
+                        Text("请输入有效的 HTTPS 地址，不能包含空格或账号密码。留空恢复默认。").font(.footnote).foregroundStyle(.red)
                     }
                     if !iconManager.lastStatus.isEmpty {
                         Text(iconManager.lastStatus).font(.footnote).foregroundStyle(.secondary)
@@ -68,25 +57,11 @@ struct StandbySettings: View {
             }
             .navigationTitle("设置")
             .onAppear {
-                input = String(minutes)
                 remoteURLInput = iconManager.customRemoteURL
                 iconManager.refreshActiveState()
             }
         }
     }
-}
-
-// Observe input on the scene's window, including its sheets and web view.
-// The recognizer never claims a gesture or delays delivery to other controls.
-@MainActor private final class ActivityRecognizer: UIGestureRecognizer {
-    var activity: (() -> Void)?
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) { activity?() }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) { activity?() }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { activity?(); state = .failed }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
-    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) { activity?(); state = .failed }
-    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
-    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
 }
 
 struct StandbyWindowProbe: UIViewRepresentable {
@@ -107,55 +82,25 @@ struct StandbyWindowProbe: UIViewRepresentable {
     func updateUIView(_ view: Probe, context: Context) {}
 }
 
-@MainActor final class PetStandby: NSObject, ObservableObject {
-    static let webInput = Notification.Name("KeepWorkStandbyWebInput")
-    var minutes = 1 { didSet { restart() } }
-    var active = false { didSet { restart() } }
+/// Only the explicit night-mode button may cover the current screen.
+@MainActor final class PetStandby: ObservableObject {
     var openChat: (() -> Void)?
+    var openStage: (() -> Void)?
+    var blocksStandby: (() -> Bool)?
     private weak var window: UIWindow?
-    private let recognizer = ActivityRecognizer()
     private var overlay: UIView?
     private var petController: UIViewController?
-    private var timer: Timer?
     private var activityUpdate: Task<Void, Never>?
-    private var lastInput = ProcessInfo.processInfo.systemUptime
-
 
     func attach(_ window: UIWindow) {
         guard self.window !== window else { return }
-        self.window?.removeGestureRecognizer(recognizer)
         if self.window == nil { updateActivity(show: false) }
         self.window = window
-        recognizer.cancelsTouchesInView = false
-        recognizer.delaysTouchesBegan = false
-        recognizer.delaysTouchesEnded = false
-        recognizer.activity = { [weak self] in self?.recordInput() }
-        window.addGestureRecognizer(recognizer)
-        let center = NotificationCenter.default
-        center.removeObserver(self)
-        for name in [UITextField.textDidChangeNotification, UITextView.textDidChangeNotification, Self.webInput] {
-            center.addObserver(self, selector: #selector(recordInput), name: name, object: nil)
-        }
-        restart()
     }
 
-    @objc private func recordInput() { lastInput = ProcessInfo.processInfo.systemUptime }
-    private func restart() {
-        timer?.invalidate()
-        timer = nil
-        recordInput()
-        guard active, minutes > 0, overlay == nil, window != nil else { return }
-        schedule(after: Double(minutes) * 60)
-    }
-    private func schedule(after duration: TimeInterval) {
-        let timer = Timer(timeInterval: duration, target: self, selector: #selector(checkDeadline), userInfo: nil, repeats: false)
-        self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-    @objc private func checkDeadline() {
-        guard active, let window, let scene = window.windowScene, scene.activationState == .foregroundActive else { return }
-        let remaining = Double(minutes) * 60 - (ProcessInfo.processInfo.systemUptime - lastInput)
-        if remaining > 0 { schedule(after: remaining); return }
+    func enterNightMode() {
+        guard overlay == nil, let window, window.windowScene?.activationState == .foregroundActive,
+              blocksStandby?() != true, window.rootViewController?.presentedViewController == nil else { return }
         window.endEditing(true)
         let cover = UIView(frame: window.bounds)
         cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -163,8 +108,22 @@ struct StandbyWindowProbe: UIViewRepresentable {
         cover.accessibilityViewIsModal = true
         let button = UIButton(type: .custom)
         button.translatesAutoresizingMaskIntoConstraints = false
-        button.accessibilityLabel = "唤醒小伴并打开 Chat"
+        button.accessibilityLabel = "打开 Chat"
         button.addAction(UIAction { [weak self] _ in self?.wake(openChat: true) }, for: .touchUpInside)
+        let backdrop = UIImageView(image: UIImage(named: "v5_night"))
+        backdrop.contentMode = .scaleAspectFill
+        backdrop.frame = cover.bounds
+        backdrop.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        cover.addSubview(backdrop)
+        let back = UIButton(configuration: .filled())
+        back.setTitle("退出夜间待命", for: .normal)
+        back.translatesAutoresizingMaskIntoConstraints = false
+        back.addAction(UIAction { [weak self] _ in self?.wake(openChat: false); self?.openStage?() }, for: .touchUpInside)
+        cover.addSubview(back)
+        NSLayoutConstraint.activate([
+            back.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+            back.bottomAnchor.constraint(equalTo: cover.safeAreaLayoutGuide.bottomAnchor, constant: -28)
+        ])
         cover.addSubview(button)
         NSLayoutConstraint.activate([
             button.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
@@ -213,7 +172,6 @@ struct StandbyWindowProbe: UIViewRepresentable {
         overlay = nil
         petController = nil
         updateActivity(show: false)
-        restart()
         guard openChat else { return }
         // A modal may hold an unsaved document. Present Chat above it so returning
         // to the editor preserves its draft and navigation stack.

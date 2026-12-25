@@ -9,6 +9,7 @@ struct PetActivityAttributes: ActivityAttributes {
         case companion
         case standby
         case remoteTask
+        case voice
     }
 
     struct ContentState: Codable, Hashable, Sendable {
@@ -48,7 +49,7 @@ struct PetActivityAttributes: ActivityAttributes {
                 phase: projection.phase,
                 roleName: projection.roleName,
                 backendLabel: projection.backendLabel,
-                workspaceName: projection.workspaceName,
+                workspaceName: "",
                 statusHeadline: projection.statusHeadline,
                 actionSlug: projection.actionSlug,
                 pendingApprovalCount: projection.pendingApprovalCount

@@ -9,6 +9,7 @@
 <key>NSBonjourServices</key><array><string>_baifan-relay._tcp</string><string>_keepwork-relay._tcp</string></array>
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>baifan</string></array></dict></array>
 <key>BaifanMdnsServiceType</key><string>_baifan-relay._tcp</string>
+<key>PhoneScreenAccessGroup</key><string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER).screen</string>
 <key>BaifanKeychainService</key><string>com.baifan.mobile.relay-token</string>
 <key>CFBundleIcons</key><dict>
   <key>CFBundlePrimaryIcon</key><dict>

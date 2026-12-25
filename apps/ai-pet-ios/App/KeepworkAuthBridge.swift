@@ -1,4 +1,6 @@
 import Foundation
+import AIPetCore
+import CryptoKit
 import Security
 import WebKit
 
@@ -63,6 +65,101 @@ enum KeepworkAuthBridge {
         return KeepworkCookieAuthProvider()
     }
 
+    @MainActor private(set) static var revision = UUID()
+    @MainActor private static var pendingDeparture: UUID?
+    private static var baifan: Bool { BrandConfig.shared.realtimeProvider.lowercased().hasPrefix("baifan") }
+    private static var service: String { baifan ? baifanKeychainService : keychainService }
+    private static var storageSourceKey: String { service + ".fromWebStorage" }
+    private static var revokedKey: String { service + ".revoked" }
+    private static var stored: String { baifan ? readBaifanToken() : readToken() }
+    private static func fingerprint(_ token: String) -> String {
+        Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()
+    }
+    static var currentToken: String {
+        let token = stored
+        return CompanionSessionPolicy.usable(token) && !isRevoked(token) ? token : ""
+    }
+    static func isRevoked(_ token: String) -> Bool {
+        !token.isEmpty && UserDefaults.standard.string(forKey: revokedKey) == fingerprint(token)
+    }
+
+    /// A new trusted document supersedes all earlier document and cookie reads.
+    @MainActor static func beginDocumentCheck(departing: Bool) -> UUID {
+        revision = UUID()
+        pendingDeparture = departing ? revision : nil
+        return revision
+    }
+
+    @MainActor static func abandonDocumentCheck(_ expected: UUID?) {
+        guard let expected, revision == expected else { return }
+        let unverified = pendingDeparture == expected
+        pendingDeparture = nil
+        revision = UUID()
+        if unverified { retireCredential(revoke: false) }
+    }
+
+    @MainActor static var needsCookieCheck: Bool {
+        !baifan && !UserDefaults.standard.bool(forKey: storageSourceKey)
+    }
+
+    /// A hidden document may invalidate a stale identity, never install a new one.
+    @MainActor static func reconcileWebLogin(_ token: String, fromStorage: Bool, visible: Bool, expected: UUID) {
+        guard revision == expected, visible == (pendingDeparture == nil) else { return }
+        pendingDeparture = nil
+        let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Standalone JWTs can be issued outside the web view. An empty page
+        // must not revoke one unless that page previously supplied the login.
+        if baifan && (!fromStorage || (clean.isEmpty && !UserDefaults.standard.bool(forKey: storageSourceKey))) { return }
+        let previous = stored
+        let valid = CompanionSessionPolicy.usable(clean) && !isRevoked(clean)
+        if clean == previous && valid {
+            if visible && fromStorage { UserDefaults.standard.set(true, forKey: storageSourceKey) }
+            return
+        }
+        guard visible, valid else {
+            // Never erase the replacement login from the website on a passive change.
+            if !previous.isEmpty { retireCredential() }
+            return
+        }
+        if baifan { saveBaifanToken(clean) } else { saveToken(clean) }
+        guard stored == clean else { retireCredential(); return }
+        UserDefaults.standard.set(fromStorage, forKey: storageSourceKey)
+        revision = UUID()
+        NotificationCenter.default.post(name: .init("baifan.auth.changed"), object: nil)
+    }
+
+    @MainActor private static func retireCredential(revoke: Bool = true) {
+        let previous = stored
+        revision = UUID()
+        pendingDeparture = nil
+        guard !previous.isEmpty else { return }
+        if revoke { UserDefaults.standard.set(fingerprint(previous), forKey: revokedKey) }
+        UserDefaults.standard.removeObject(forKey: storageSourceKey)
+        if baifan { clearBaifanToken() } else { clearToken() }
+        NotificationCenter.default.post(name: .init("baifan.auth.changed"), object: nil)
+    }
+
+    @MainActor static func signOut() {
+        let previous = stored
+        retireCredential()
+        guard !previous.isEmpty else { return }
+        NotificationCenter.default.post(name: .init("baifan.auth.logout"), object: nil)
+        let epoch = revision
+        Task {
+            let store = WKWebsiteDataStore.default().httpCookieStore
+            for cookie in await store.allCookies() where matchesChatCookie(cookie) && cookie.value == previous {
+                guard epoch == revision else { return }
+                await store.deleteCookie(cookie)
+            }
+        }
+    }
+
+    private static func matchesChatCookie(_ cookie: HTTPCookie) -> Bool {
+        let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        return domain == BrandConfig.shared.chatHost.lowercased() &&
+            ["token", "keepwork_token", "access_token"].contains(cookie.name.lowercased())
+    }
+
     static func saveToken(_ token: String) {
         saveKeychainSecret(token, service: keychainService, account: accountKey)
     }
@@ -80,8 +177,7 @@ enum KeepworkAuthBridge {
     }
 
     static func readBaifanToken() -> String {
-        let dedicated = readKeychainSecret(service: baifanKeychainService, account: baifanAccountKey)
-        return dedicated.isEmpty ? readToken() : dedicated
+        readKeychainSecret(service: baifanKeychainService, account: baifanAccountKey)
     }
 
     static func clearBaifanToken() {
@@ -96,11 +192,13 @@ enum KeepworkAuthBridge {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        if SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecItemNotFound {
+            SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
+        }
     }
 
     private static func readKeychainSecret(service: String, account: String) -> String {
@@ -129,26 +227,27 @@ enum KeepworkAuthBridge {
         SecItemDelete(query as CFDictionary)
     }
 
-    /// Reads the active session JWT from WKWebsiteDataStore cookies scoped strictly
-    /// to `BrandConfig.shared.chatHost` and caches it in Keychain.
-    @MainActor
-    static func syncTokenFromWebCookies() async -> String {
-        let expectedHost = BrandConfig.shared.chatHost.lowercased()
+    @MainActor static func chatCookie() async -> String {
+        guard !baifan else { return "" }
         let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-        for cookie in cookies {
-            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-            let name = cookie.name.lowercased()
-            let hostMatches = !expectedHost.isEmpty
-                && (expectedHost == domain || expectedHost.hasSuffix("." + domain))
-            if hostMatches && (name == "token" || name == "keepwork_token" || name == "access_token") {
-                let val = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if val.count >= 16 {
-                    saveToken(val)
-                    return val
-                }
-            }
+        let tokens = Set(cookies.filter(matchesChatCookie).map(\.value).filter { CompanionSessionPolicy.usable($0) })
+        return tokens.count == 1 ? tokens.first ?? "" : ""
+    }
+
+    /// Native requests may verify a saved cookie but cannot adopt a different
+    /// identity. Only a visible, verified chat document can authorize that change.
+    @MainActor static func syncTokenFromWebCookies() async -> String {
+        guard pendingDeparture == nil else { return "" }
+        let previous = currentToken
+        guard needsCookieCheck, !previous.isEmpty else { return previous }
+        let epoch = revision
+        let cookie = await chatCookie()
+        guard revision == epoch, !Task.isCancelled else { return "" }
+        if cookie != previous {
+            retireCredential()
+            return ""
         }
-        return readToken()
+        return currentToken
     }
 
     static func startDoubaoS2S3Session(
@@ -314,7 +413,7 @@ struct BaifanJwtAuthProvider: RealtimeAuthProvider {
     let providerID = "baifan-realtime-v1"
 
     func resolveAccessToken() async -> String {
-        KeepworkAuthBridge.readBaifanToken()
+        await KeepworkAuthBridge.syncTokenFromWebCookies()
     }
 
     func startSession(

@@ -34,7 +34,7 @@ final class AppIconManager: ObservableObject {
 
     private init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let initialAuto = defaults.object(forKey: Self.keyAuto) as? Bool ?? true
+        let initialAuto = defaults.object(forKey: Self.keyAuto) == nil || defaults.bool(forKey: Self.keyAuto)
         self.autoSyncEnabled = initialAuto
         self.customRemoteURL = defaults.string(forKey: Self.keyCustomURL) ?? ""
         self.activePreset = AppIconPreset.from(alternateIconName: UIApplication.shared.alternateIconName)
@@ -49,21 +49,32 @@ final class AppIconManager: ObservableObject {
         activePreset = AppIconPreset.from(alternateIconName: UIApplication.shared.alternateIconName)
     }
 
+    private static func configURL(_ raw: String) -> URL? {
+        let forbidden = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        guard raw.hasPrefix("https://"), raw.rangeOfCharacter(from: forbidden) == nil,
+              !raw.contains("\\"), let parts = URLComponents(string: raw),
+              parts.user == nil, parts.password == nil,
+              let host = parts.host, !host.isEmpty, host.rangeOfCharacter(from: forbidden) == nil,
+              !host.contains(where: { "/\\@?#".contains($0) }),
+              parts.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        return parts.url
+    }
+
     @discardableResult
     func saveCustomRemoteURL(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            customRemoteURL = ""
-            defaults.removeObject(forKey: Self.keyCustomURL)
-            defaults.removeObject(forKey: Self.keyETag)
-            return true
-        }
-        guard trimmed.hasPrefix("https://"), URL(string: trimmed) != nil else {
+        guard trimmed.isEmpty || Self.configURL(trimmed) != nil else {
             return false
         }
+        let previous = effectiveRemoteURLString
         customRemoteURL = trimmed
-        defaults.set(trimmed, forKey: Self.keyCustomURL)
-        defaults.removeObject(forKey: Self.keyETag)
+        if trimmed.isEmpty { defaults.removeObject(forKey: Self.keyCustomURL) }
+        else { defaults.set(trimmed, forKey: Self.keyCustomURL) }
+        if previous != effectiveRemoteURLString {
+            defaults.removeObject(forKey: Self.keyETag)
+            defaults.removeObject(forKey: Self.keyCachedJSON)
+            defaults.removeObject(forKey: Self.keyLastSync)
+        }
         return true
     }
 
@@ -81,8 +92,9 @@ final class AppIconManager: ObservableObject {
             await applyCachedScheduleIfNeeded()
             return
         }
-        guard let url = URL(string: effectiveRemoteURLString), url.scheme == "https" else {
-            lastStatus = "远程配置地址必须使用 https://"
+        let source = effectiveRemoteURLString
+        guard let url = Self.configURL(source) else {
+            lastStatus = "请输入有效的 HTTPS 地址，不能包含空格或账号密码"
             return
         }
         syncing = true
@@ -96,6 +108,7 @@ final class AppIconManager: ObservableObject {
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
+            guard source == effectiveRemoteURLString else { return }
             guard let http = response as? HTTPURLResponse else {
                 lastStatus = "同步跳过，保留当前图标"
                 return
@@ -135,6 +148,7 @@ final class AppIconManager: ObservableObject {
                     : "当前版本未预置「\(raw)」，已自动保持现有图标"
             }
         } catch {
+            guard source == effectiveRemoteURLString else { return }
             lastStatus = "同步跳过（离线或网络异常），保留当前图标"
         }
     }

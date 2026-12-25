@@ -31,9 +31,19 @@ final class LanDiscoveryIOS: ObservableObject {
 
     private var browsers: [NetServiceBrowser] = []
     private var delegateProxy: BonjourDelegateProxy?
-    private var resolvingServices: [String: NetService] = [:]
-    private var discoveredByKey: [String: DiscoveredMac] = [:]
-    private var serviceNameToKey: [String: String] = [:]
+    private struct ServiceKey: Hashable {
+        let name: String
+        let type: String
+        let domain: String
+
+        init(_ service: NetService) {
+            name = service.name
+            type = service.type
+            domain = service.domain
+        }
+    }
+    private var resolvingServices: [ServiceKey: NetService] = [:]
+    private var discovered: [ServiceKey: DiscoveredMac] = [:]
     private var started = false
 
     func start() {
@@ -70,35 +80,45 @@ final class LanDiscoveryIOS: ObservableObject {
             service.delegate = nil
         }
         resolvingServices.removeAll()
+        discovered.removeAll()
+        hosts = []
         delegateProxy = nil
+    }
+
+    fileprivate func accepts(_ proxy: BonjourDelegateProxy) -> Bool {
+        started && delegateProxy === proxy
     }
 
     fileprivate func handleFound(service: NetService) {
         guard started else { return }
-        let name = service.name
-        if let old = resolvingServices[name] {
+        let key = ServiceKey(service)
+        if let old = resolvingServices[key] {
+            guard old !== service else { return }
             old.stop()
             old.delegate = nil
+            discovered.removeValue(forKey: key)
+            publishHosts()
         }
-        resolvingServices[name] = service
+        resolvingServices[key] = service
         service.delegate = delegateProxy
         service.schedule(in: .main, forMode: .common)
         service.resolve(withTimeout: 6.0)
     }
 
-    fileprivate func handleRemoved(serviceName: String) {
-        if let existing = resolvingServices.removeValue(forKey: serviceName) {
-            existing.stop()
-            existing.delegate = nil
-        }
-        if let key = serviceNameToKey.removeValue(forKey: serviceName) {
-            discoveredByKey.removeValue(forKey: key)
-            publishHosts()
-        }
+    fileprivate func handleRemoved(service: NetService) {
+        let key = ServiceKey(service)
+        guard resolvingServices[key] === service else { return }
+        resolvingServices.removeValue(forKey: key)
+        service.stop()
+        service.delegate = nil
+        discovered.removeValue(forKey: key)
+        publishHosts()
     }
 
-    fileprivate func handleResolved(name: String, port: Int, addresses: [Data], txtData: Data?) {
-        guard started else { return }
+    fileprivate func handleResolved(service: NetService, port: Int, addresses: [Data], txtData: Data?) {
+        let serviceKey = ServiceKey(service)
+        guard started, resolvingServices[serviceKey] === service else { return }
+        let name = service.name
         guard port > 0 && port <= 65535 else { return }
         guard let ip = Self.pickPrivateIPv4(from: addresses) else { return }
 
@@ -131,10 +151,7 @@ final class LanDiscoveryIOS: ObservableObject {
             port: port,
             certSha256: certPin
         )
-        discoveredByKey[key] = mac
-        if !name.isEmpty {
-            serviceNameToKey[name] = key
-        }
+        discovered[serviceKey] = mac
         publishHosts()
     }
 
@@ -144,7 +161,12 @@ final class LanDiscoveryIOS: ObservableObject {
     }
 
     private func publishHosts() {
-        let sorted = discoveredByKey.values.sorted { $0.hostName.localizedCaseInsensitiveCompare($1.hostName) == .orderedAscending }
+        // A Mac may announce both the current and legacy Bonjour service.
+        var byDevice = [String: DiscoveredMac]()
+        for (key, mac) in discovered where byDevice[mac.id] == nil || key.type == Self.serviceType {
+            byDevice[mac.id] = mac
+        }
+        let sorted = byDevice.values.sorted { $0.hostName.localizedCaseInsensitiveCompare($1.hostName) == .orderedAscending }
         hosts = sorted
         statusMessage = sorted.isEmpty
             ? "正在自动搜索同一 Wi-Fi 下的电脑…"
@@ -189,32 +211,36 @@ private final class BonjourDelegateProxy: NSObject, NetServiceBrowserDelegate, N
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         let box = SendableNetServiceBox(service: service)
-        Task { @MainActor [weak owner] in
-            owner?.handleFound(service: box.service)
+        Task { @MainActor [weak self] in
+            guard let self, let owner, owner.accepts(self) else { return }
+            owner.handleFound(service: box.service)
         }
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
-        let name = service.name
-        Task { @MainActor [weak owner] in
-            owner?.handleRemoved(serviceName: name)
+        let box = SendableNetServiceBox(service: service)
+        Task { @MainActor [weak self] in
+            guard let self, let owner, owner.accepts(self) else { return }
+            owner.handleRemoved(service: box.service)
         }
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
         let code = errorDict[NetService.errorCode]?.intValue ?? -1
-        Task { @MainActor [weak owner] in
-            owner?.handleSearchError(code: code)
+        Task { @MainActor [weak self] in
+            guard let self, let owner, owner.accepts(self) else { return }
+            owner.handleSearchError(code: code)
         }
     }
 
     func netServiceDidResolveAddress(_ sender: NetService) {
-        let name = sender.name
+        let box = SendableNetServiceBox(service: sender)
         let port = sender.port
         let addresses = sender.addresses ?? []
         let txtData = sender.txtRecordData()
-        Task { @MainActor [weak owner] in
-            owner?.handleResolved(name: name, port: port, addresses: addresses, txtData: txtData)
+        Task { @MainActor [weak self] in
+            guard let self, let owner, owner.accepts(self) else { return }
+            owner.handleResolved(service: box.service, port: port, addresses: addresses, txtData: txtData)
         }
     }
 

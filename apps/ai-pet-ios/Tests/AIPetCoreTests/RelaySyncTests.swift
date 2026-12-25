@@ -3,6 +3,251 @@ import AIPetCore
 
 @MainActor
 struct RelaySyncTests {
+    private func companionLoginAndDowngrade() throws {
+        let fixed = Date(timeIntervalSince1970: 2000)
+        try expect(!CompanionSessionPolicy.usable("", now: fixed))
+        try expect(!CompanionSessionPolicy.usable("opaque-secret-123456\n", now: fixed))
+        try expect(CompanionSessionPolicy.usable("opaque-secret-123456", now: fixed))
+        let payload = Data(#"{"exp":2000}"#.utf8).base64EncodedString()
+        try expect(!CompanionSessionPolicy.usable("header.\(payload).sig", now: fixed))
+        try expect(CompanionSessionPolicy.usable("header.\(payload).sig", now: fixed.addingTimeInterval(-1)))
+        let unknown = try JSONDecoder().decode(RelayCapabilities.self, from: Data(#"{"sessionTargetChecks":2}"#.utf8))
+        try expect(!unknown.sessionTargetChecks && !RelayCapabilities().sessionTargetChecks)
+        for code in [401, 403, 404, 408, 429, 503] {
+            try expect(!CompanionSessionPolicy.canReadInstead(status: code, code: "SESSION_NOT_FOUND", message: "missing"))
+        }
+        try expect(CompanionSessionPolicy.canReadInstead(status: 404, code: "NOT_FOUND", message: "Unknown mobile-relay endpoint"))
+        try expect(CompanionSessionPolicy.canReadInstead(status: 405, code: "", message: ""))
+        try expect(CompanionSessionPolicy.canReadInstead(status: 501, code: "", message: ""))
+    }
+
+    func voiceTargetsAndReceipts() throws {
+        try companionLoginAndDowngrade()
+        let handshake = try JSONDecoder().decode(RelayHandshake.self, from: Data("""
+        {"deviceId":"desktop-a","capabilities":{"scopedCharacterVault":true,"progressSync":true,"sessionTargetChecks":true},
+         "voiceVaults":{"gpt":{"userId":"owner","characterId":"chr_one"}},
+         "backends":{"codex":{"approvalModes":["default","on-request","read-only","future"]}}}
+        """.utf8))
+        try expect(handshake.voiceVaults["gpt"]?.userId == "owner")
+        try expect(handshake.capabilities.progressSync && handshake.capabilities.scopedCharacterVault && handshake.capabilities.sessionTargetChecks)
+        try expect(handshake.backends["codex"]?.approvalModes == [.inherited, .onRequest, .readOnly])
+        let snapshot = try JSONDecoder().decode(RelaySessionSnapshot.self, from: Data("""
+        {"id":"s1","roleId":"gpt","workspaceId":"w1","accountId":"a1","backend":"codex","status":"uncertain",
+         "lastSubmission":{"requestId":"r1","state":"accepted"},"progressSync":{"state":"partial"}}
+        """.utf8))
+        let a = RelayTarget(login: "l", host: "h", role: "gpt", backend: "codex", account: "a1", workspace: "w1")
+        let b = RelayTarget(login: "l", host: "h", role: "gpt", backend: "codex", account: "a2", workspace: "w1")
+        try expect(a.matches(snapshot, session: "s1") && !a.matches(snapshot, session: "s2"))
+        try expect(!b.matches(snapshot) && a.identity != b.identity && a.grantScope == b.grantScope)
+        try expect(snapshot.blocksSubmission && snapshot.progressState == "partial")
+        let alternate = RelayTarget(login: "other", host: "h", role: "gpt", backend: "codex", account: "a1", workspace: "w1")
+        try expect(a.grantScope != alternate.grantScope)
+        let legacy = RelaySessionSnapshot(id: "s", workspaceId: "w1")
+        let unspecified = RelayTarget(login: "l", host: "h", role: "gpt", backend: "codex", account: "", workspace: "w1")
+        try expect(!a.matches(legacy) && unspecified.matches(legacy))
+        try expect(!unspecified.matches(.init(id: "native:x", workspaceId: "w1")))
+        let unresolved = try JSONDecoder().decode(RelaySubmission.self, from: Data("""
+        {"requestId":"r1","state":"unknown"}
+        """.utf8))
+        try expect(!unresolved.acknowledges("r1"))
+        for (payload, accepted) in [
+            (#"{"id":"r1","state":"accepted"}"#, true),
+            (#"{"id":"r1","requestId":"r1","state":"accepted"}"#, true),
+            (#"{"id":"other","requestId":"r1","state":"accepted"}"#, false),
+            (#"{"id":"r1","requestId":"other","state":"accepted"}"#, false)
+        ] {
+            let receipt = try JSONDecoder().decode(RelaySubmission.self, from: Data(payload.utf8))
+            try expect(receipt.acknowledges("r1") == accepted)
+        }
+        try expect(snapshot.lastSubmission?.acknowledges("r1") == true && snapshot.lastSubmission?.acknowledges("r2") == false)
+    }
+
+    func nativeWorkspaceConfirmation() throws {
+        let selected = RelayTarget(login: "login", host: "computer", role: "deepseek", backend: "claude", account: "secondary", workspace: "verified")
+        let unbound = RelaySessionSummary(id: "native:t", nativeThreadId: "t", workspaceName: "untrusted-label", source: "native")
+        try expect(!unbound.selectable(from: selected, checks: false))
+        try expect(unbound.selectable(from: selected, checks: true))
+        let mismatch = RelaySessionSummary(id: "native:t", nativeThreadId: "other")
+        try expect(!mismatch.selectable(from: selected, checks: true))
+        let managed = RelaySessionSummary(id: "known", workspaceId: "verified")
+        try expect(managed.selectable(from: selected, checks: false))
+        let refresh = RelaySessionSummary(id: "known", workspaceId: "verified", title: "更新标题", updatedAt: 21)
+        let busy = RelaySessionSummary(id: "known", workspaceId: "verified", status: "running")
+        try expect(managed.stillRepresents(refresh) && managed.stillRepresents(busy))
+        try expect(!busy.selectable(from: selected, checks: true))
+        try expect(!managed.stillRepresents(.init(id: "known", workspaceId: "other")))
+        try expect(!unbound.stillRepresents(mismatch))
+        let prior = RelaySessionSnapshot(id: "s", workspaceId: "root", cursor: 2)
+        try expect(RelaySessionSnapshot(id: "s", workspaceId: "root", cursor: 3).isUpdate(of: prior))
+        try expect(!RelaySessionSnapshot(id: "s", workspaceId: "root", cursor: 1).isUpdate(of: prior))
+        try expect(!RelaySessionSnapshot(id: "s", roleId: "other", workspaceId: "root", cursor: 3).isUpdate(of: prior))
+        try expect(!RelaySessionSnapshot(id: "different", workspaceId: "root", cursor: 3).isUpdate(of: prior))
+        let proposed = unbound.proposedTarget(from: selected)
+        try expect(unbound.workspaceId.isEmpty && proposed?.workspace == "verified")
+        try expect(proposed?.account == "default" && proposed?.backend == "codex" && proposed?.role == selected.role)
+        try expect(RelaySessionSummary(id: "managed", source: "mcp").proposedTarget(from: selected) == nil)
+        for restriction in [#""archived":true"#, #""busy":true"#, #""status":"running""#, #""accountId":"other""#] {
+            let payload = Data("{\"id\":\"native:t\",\(restriction)}".utf8)
+            let blocked = try JSONDecoder().decode(RelaySessionSummary.self, from: payload)
+            try expect(blocked.proposedTarget(from: selected) == nil)
+        }
+        let withRoot = RelaySessionSummary(id: "native:t", workspaceId: "w2", workspaceName: "untrusted-label")
+        try expect(withRoot.proposedTarget(from: selected)?.workspace == "w2")
+    }
+
+    private func trustedTextEndpoint() throws {
+        let base = "https://api.keepwork.com/core/v0"
+        let provider = "keepwork-doubao-s2s3"
+        let endpoint = CompanionText.endpoint(apiBaseURL: base, ticketBaseURL: base, provider: provider)
+        try expect(endpoint?.absoluteString == "https://api.keepwork.com/core/v0/gpt/chat")
+        try expect(CompanionText.endpoint(apiBaseURL: base, ticketBaseURL: base, provider: "baifan-realtime-v1") == nil)
+        for rejected in ["https://api.baifan.app/v1", "http://api.keepwork.com/core/v0",
+                         "https://api.keepwork.com.example.org/core/v0", "https://api.keepwork.com:/core/v0",
+                         "https://api.keepwork.com:443/core/v0", "https://api.keepwork.com:8443/core/v0",
+                         "https://user:secret@api.keepwork.com/core/v0", "https://@api.keepwork.com/core/v0",
+                         "https://%61pi.keepwork.com/core/v0", "https://api.keepwork.com/core/%760",
+                         base + "/", base + "/../v0", base + "?query", base + "#", ""] {
+            try expect(CompanionText.endpoint(apiBaseURL: rejected, ticketBaseURL: rejected, provider: provider) == nil)
+            try expect(CompanionText.endpoint(apiBaseURL: base, ticketBaseURL: rejected, provider: provider) == nil)
+        }
+    }
+
+    private func phoneScreenContext() throws {
+        let host = "speechrtc.keepwork.com"
+        let path = "/voice/v1/realtime"
+        for authority in [host, host + ":443"] {
+            let target = authority + path + "?ticket=fixture%2B1"
+            let ticket = URL(string: "wss://" + target)!
+            let upgrade = URL(string: "https://" + target)!
+            try expect(CompanionText.trustedScreenSocket(ticket))
+            try expect(!CompanionText.trustedScreenSocket(upgrade))
+            try expect(CompanionText.trustedScreenRequest(ticket, ticket: ticket))
+            try expect(CompanionText.trustedScreenRequest(upgrade, ticket: ticket))
+            try expect(!CompanionText.trustedScreenRequest(upgrade, ticket: upgrade))
+            try expect(!CompanionText.trustedScreenRequest(upgrade, ticket: nil))
+            try expect(!CompanionText.trustedScreenRequest(nil, ticket: ticket))
+            for changed in ["http://" + target, "https://other." + target, "https://user@" + target,
+                            "https://" + target + "#", "https://" + target + "&x=1",
+                            "wss://" + target + "2", "https://" + authority + path,
+                            "https://" + host + ":8443" + path + "?ticket=fixture%2B1"] {
+                try expect(!CompanionText.trustedScreenRequest(URL(string: changed), ticket: ticket))
+            }
+        }
+        for rejected in ["ws://" + host + path, "wss://" + host + path + "#",
+                         "wss://" + host + path + "/../realtime", "wss://" + host + "/voice/v1/%72ealtime",
+                         "wss://attacker@" + host + path, "wss://" + host + ".invalid" + path,
+                         "wss://" + host + ":8443" + path, "wss://%73peechrtc.keepwork.com" + path] {
+            if let url = URL(string: rejected) { try expect(!CompanionText.trustedScreenSocket(url)) }
+        }
+        let jpeg = Data([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9])
+        let history = [["role": "user", "content": "上一轮"], ["role": "assistant", "content": "好"]]
+        let text = try CompanionText.request(question: " 这里是什么 ", role: "伙伴", history: history, screenJPEG: jpeg)
+        let voice = try CompanionText.screenRequest(question: "这里是什么", screenJPEG: jpeg)
+        for (data, count) in [(text, 4), (voice, 2)] {
+            let body = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let messages = body?["messages"] as? [[String: Any]]
+            try expect(messages?.count == count && messages?.last?["role"] as? String == "user")
+            try expect(body?["model"] as? String == "keepwork-pro" && body?["tools"] == nil)
+            let parts = messages?.last?["content"] as? [[String: Any]]
+            try expect(parts?.count == 2 && parts?.first?["text"] as? String == "这里是什么")
+            try expect(parts?.last?["type"] as? String == "image_url")
+            let image = parts?.last?["image_url"] as? [String: String]
+            try expect(image?["url"] == "data:image/jpeg;base64," + jpeg.base64EncodedString())
+            try expect(messages?.dropLast().allSatisfy { $0["content"] is String } == true)
+        }
+        let plain = try CompanionText.request(question: "下一轮", role: "伙伴", history: history)
+        try expect(!String(decoding: plain, as: UTF8.self).contains("image_url"))
+        var large = Data([0xff, 0xd8, 0xff]) + Data(repeating: 255, count: 512 * 1024 - 5) + Data([0xff, 0xd9])
+        try expect((try? CompanionText.screenRequest(question: "?", screenJPEG: large)) != nil)
+        large.insert(255, at: 4)
+        for invalid in [large, Data(), Data("png".utf8), jpeg.dropLast()] {
+            try expect((try? CompanionText.screenRequest(question: "?", screenJPEG: invalid)) == nil)
+        }
+        try expect((try? CompanionText.request(question: "?", role: "伙伴",
+            history: [["role": "user", "content": "data:image/jpeg;base64,bad"], history[1]], screenJPEG: jpeg)) == nil)
+    }
+
+    private func independentTextAndMemory() throws {
+        try trustedTextEndpoint()
+        try phoneScreenContext()
+        let request = try CompanionText.request(question: " 你好 ", role: "伙伴", history: [])
+        let body = try JSONSerialization.jsonObject(with: request) as? [String: Any]
+        let messages = body?["messages"] as? [[String: String]]
+        try expect(body?["model"] as? String == "keepwork-pro" && body?["tools"] == nil)
+        try expect(body?["stream"] as? Bool == false && messages?.count == 2 && messages?.last?["content"] == "你好")
+        let incomplete = [["role": "user", "content": "one"]]
+        try expect((try? CompanionText.request(question: "?", role: "伙伴", history: incomplete)) == nil)
+        try expect((try? CompanionText.request(question: String(repeating: "a", count: 131072), role: "伙伴", history: [])) == nil)
+        let simple = Data(#"{"result":"你好","stop_reason":"stop"}"#.utf8)
+        try expect(try CompanionText.parse(simple, streaming: false) == "你好")
+        let stream = "data: {\"result\":\"答\"}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"复\"}}]}\n\n"
+        try expect(try CompanionText.parse(Data((stream + "data: [DONE]\n\n").utf8), streaming: true) == "答复")
+        try expect((try? CompanionText.parse(Data(stream.utf8), streaming: true)) == nil)
+        let tool = "data: {\"result\":\"好<｜｜D\"}\n\ndata: {\"result\":\"SML｜｜hidden\",\"is_end\":true}\n\n"
+        try expect(try CompanionText.parse(Data(tool.utf8), streaming: true) == "好")
+        for rejected in [#"{"result":"bad","stop_reason":"length"}"#, #"{"result":"bad","tool_calls":[{}]}"#,
+                         #"{"result":"bad","error":true}"#, #"{"result":"bad","choices":[{"delta":{"tool_calls":[{}]}}]}"#] {
+            try expect((try? CompanionText.parse(Data(rejected.utf8), streaming: false)) == nil)
+        }
+        let preview = RelayVoiceHistory.preview([.init(role: "user", text: "token=private"),
+                                                .init(role: "assistant", text: String(repeating: "😀", count: 450))])
+        try expect(preview == String(repeating: "😀", count: 400))
+        let family = "👨‍👩‍👧‍👦"
+        let clipped = RelayVoiceHistory.preview([.init(role: "user", text: String(repeating: family, count: 150))])
+        try expect(clipped == String(repeating: family, count: 1_000 / family.utf16.count))
+        let trimmed = RelayVoiceHistory.preview([.init(role: "user", text: "  例子  "),
+                                                 .init(role: "assistant", text: "甲pk_fixtureonly123456乙")])
+        try expect(trimmed == "例子")
+    }
+
+    func voiceContextIsolation() throws {
+        try independentTextAndMemory()
+        let remote = try JSONDecoder().decode(RelaySessionSnapshot.self, from: Data("""
+        {"id":"s","messages":[
+          {"role":"user","type":"userMessage","text":"一","final":true},
+          {"role":"tool","text":"file"},
+          {"role":"assistant","type":"agentMessage","text":"🌍","final":true},
+          {"role":"user","type":"userMessage","text":"private","final":true},
+          {"role":"assistant","type":"agentMessage","text":"token=private","final":true},
+          {"role":"user","type":"userMessage","text":"two","truncated":true},
+          {"role":"assistant","type":"agentMessage","text":"partial","final":true}
+        ]}
+        """.utf8))
+        let local: [RelayVoiceHistory.Line] = [.init(role: "user", text: "一"), .init(role: "assistant", text: "🌍")]
+        try expect(RelayVoiceHistory.context(snapshot: remote, local: local, authorized: false).isEmpty)
+        let result = RelayVoiceHistory.context(snapshot: remote, local: local, authorized: true)
+        try expect(result.count == 2 && result.last?["content"] == "🌍")
+        try expect(!RelayVoiceHistory.safe("路径 /home/demo/project") && !RelayVoiceHistory.safe("Bearer abcdefg"))
+        let many = (1...9).flatMap { n in [RelayVoiceHistory.Line(role: "user", text: "问题\(n)"), .init(role: "assistant", text: "答")] }
+        let mixed = try JSONDecoder().decode(RelaySessionSnapshot.self, from: Data("""
+        {"id":"s","messages":[
+          {"role":"user","type":"userMessage","text":"电脑提问","final":true},
+          {"role":"assistant","type":"agentMessage","text":"进度一","final":true},
+          {"role":"assistant","type":"agentMessage","text":"进度二","final":false},
+          {"role":"tool","text":"输出"},
+          {"role":"assistant","type":"agentMessage","text":"定稿","final":true},
+          {"role":"user","type":"userMessage","text":"无效","final":true},
+          {"role":"assistant","type":"agentMessage","text":"进度","final":true},
+          {"role":"assistant","type":"agentMessage","text":"未完成","truncated":true}
+        ]}
+        """.utf8))
+        let merged = RelayVoiceHistory.context(snapshot: mixed, local: many, authorized: true)
+        try expect(merged.count == 12 && merged[1]["content"] == "定稿" && merged[10]["content"] == "问题9")
+        let bounded = RelayVoiceHistory.context(snapshot: nil, local: many, authorized: true)
+        try expect(bounded.count == 12 && bounded.first?["content"] == "问题4")
+        let complete: [RelayVoiceHistory.Line] = [.init(role: "user", text: "一"), .init(role: "assistant", text: String(repeating: "🌍", count: 5999))]
+        try expect(RelayVoiceHistory.context(snapshot: nil, local: complete, authorized: true).count == 2)
+        let overflow: [RelayVoiceHistory.Line] = [.init(role: "user", text: "一二"), complete[1]]
+        try expect(RelayVoiceHistory.context(snapshot: nil, local: overflow, authorized: true).isEmpty)
+        let interrupted = try JSONDecoder().decode(RelaySessionSnapshot.self, from: Data("""
+        {"id":"s","status":"interrupted","messages":[
+          {"role":"user","type":"userMessage","text":"问题","final":true},
+          {"role":"assistant","type":"agentMessage","text":"正在分析","final":false}
+        ]}
+        """.utf8))
+        try expect(RelayVoiceHistory.context(snapshot: interrupted, local: [], authorized: true).isEmpty)
+    }
+
     func httpsValidationAndTokenMasking() throws {
         try expect(RelayURLValidator.normalizeHTTPS("https://marks-macbook-air-1.tail117efd.ts.net:8443/")?.absoluteString
                    == "https://marks-macbook-air-1.tail117efd.ts.net:8443")
@@ -340,7 +585,7 @@ struct RelaySyncTests {
         try expect(!RelayRouteResolver.shouldFailover(httpStatus: 500, isTransportUnreachable: true, acceptanceUnknown: false))
 
         // 404 stale session auto-recreation safety.
-        try expect(RelayRouteResolver.shouldAutoRecreateSession(httpStatus: 404, acceptanceUnknown: false))
+        try expect(!RelayRouteResolver.shouldAutoRecreateSession(httpStatus: 404, acceptanceUnknown: false))
         try expect(!RelayRouteResolver.shouldAutoRecreateSession(httpStatus: 404, acceptanceUnknown: true))
         try expect(!RelayRouteResolver.shouldAutoRecreateSession(httpStatus: 503, acceptanceUnknown: false))
 

@@ -142,7 +142,9 @@ final class RemoteVoiceController: ObservableObject {
         policy.clearDraft()
     }
 
-    func toggleListening() async {
+    // A permission prompt can outlive its view, target or foreground session.
+    func toggleListening(whileCurrent: () -> Bool) async {
+        guard !Task.isCancelled, whileCurrent() else { return }
         cancelAutoSend(resumeIfListening: false)
         if isListening {
             stopByUser("已暂停收音，可直接微调或发送")
@@ -156,12 +158,14 @@ final class RemoteVoiceController: ObservableObject {
             return
         }
         let micGranted = await requestMicPermission()
+        guard !Task.isCancelled, isForeground, whileCurrent() else { return }
         guard micGranted else {
             _ = policy.startByUser(permissionGranted: false, recognizerAvailable: true, isForeground: isForeground)
             statusNote = "未授予麦克风权限，请在系统设置中开启或改用文字输入"
             return
         }
         let speechGranted = await requestSpeechPermission()
+        guard !Task.isCancelled, isForeground, whileCurrent() else { return }
         guard speechGranted else {
             _ = policy.startByUser(permissionGranted: false, recognizerAvailable: true, isForeground: isForeground)
             statusNote = "未授予语音识别权限，请在系统设置中开启或改用文字输入"
@@ -188,16 +192,20 @@ final class RemoteVoiceController: ObservableObject {
         beginRecognitionCycle()
     }
 
+    private func finishListening() {
+        VoiceArbiter.shared.release(mode: .dictation, ownerID: arbiterOwnerID)
+        onListeningStateChanged?(false)
+    }
+
     func stopByUser(_ note: String = "已停止收音") {
         cancelAutoSend(resumeIfListening: false)
         cycleID += 1
         teardownCapture()
         policy.stopByUser()
-        VoiceArbiter.shared.release(mode: .dictation, ownerID: arbiterOwnerID)
         partialTranscript = ""
         audioLevel = 0
         statusNote = note
-        onListeningStateChanged?(false)
+        finishListening()
     }
 
     func handleSceneActive(_ active: Bool) {
@@ -209,11 +217,10 @@ final class RemoteVoiceController: ObservableObject {
                 teardownCapture()
                 stopSpeaking()
                 policy.handleSceneInactive()
-                VoiceArbiter.shared.release(mode: .dictation, ownerID: arbiterOwnerID)
                 partialTranscript = ""
                 audioLevel = 0
                 statusNote = "切到后台已自动释放麦克风，回到前台后请手动点击继续"
-                onListeningStateChanged?(false)
+                finishListening()
             }
         } else {
             policy.handleRecoverySignal()
@@ -311,7 +318,7 @@ final class RemoteVoiceController: ObservableObject {
                 }
             }
             inputNode.removeTap(onBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable buffer, _ in
                 box.handleBuffer(buffer)
             }
             audioEngine.prepare()
@@ -320,7 +327,7 @@ final class RemoteVoiceController: ObservableObject {
             // Arm silence timeout if user says nothing for 10 seconds in this cycle.
             armSilenceCommitTimer(cycle: activeCycle, seconds: 10.0, hadSpeech: false)
 
-            recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            recognitionTask = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
                 let text = result?.bestTranscription.formattedString ?? ""
                 let isFinal = result?.isFinal ?? false
                 let errDesc = error?.localizedDescription
@@ -395,7 +402,7 @@ final class RemoteVoiceController: ObservableObject {
         case .appendAndIdle(let updated):
             draft = updated
             statusNote = "识别完成，可继续说话或发送"
-            onListeningStateChanged?(false)
+            finishListening()
         case .scheduleAutoSend(let updated):
             draft = updated
             startAutoSendCountdown()
@@ -414,7 +421,7 @@ final class RemoteVoiceController: ObservableObject {
             scheduleNextCycle(delayMs: 320)
         } else {
             statusNote = fallbackNote ?? "连续静默已暂停收音，轻点「开始说话」继续"
-            onListeningStateChanged?(false)
+            finishListening()
         }
     }
 
@@ -444,6 +451,7 @@ final class RemoteVoiceController: ObservableObject {
     }
 
     private func pauseDueTo(_ reason: ContinuousVoicePauseReason, note: String) {
+        guard isListening || isSpeakingReply else { return }
         cancelAutoSend(resumeIfListening: false)
         cycleID += 1
         teardownCapture()
@@ -451,7 +459,7 @@ final class RemoteVoiceController: ObservableObject {
         partialTranscript = ""
         audioLevel = 0
         statusNote = note
-        onListeningStateChanged?(false)
+        finishListening()
     }
 
     private func teardownCapture(deactivateSession: Bool = true) {
@@ -517,7 +525,7 @@ final class RemoteVoiceController: ObservableObject {
         case .denied, .restricted: return false
         case .notDetermined:
             return await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { status in
+                SFSpeechRecognizer.requestAuthorization { @Sendable status in
                     continuation.resume(returning: status == .authorized)
                 }
             }

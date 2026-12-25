@@ -4,6 +4,7 @@ import AIPetCore
 /// Remote Codex / Antigravity task console with Dynamic Island sync and foreground continuous voice input.
 struct RemoteAgentView: View {
     @ObservedObject var relay: RemoteRelayCoordinator
+    var sessionDetail = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var voice = RemoteVoiceController()
@@ -11,17 +12,46 @@ struct RemoteAgentView: View {
     @State private var showHostSettings = false
     @State private var showVoiceDeck = false
     @State private var lastSpokenMessageID = ""
+    @State private var pendingTarget: V5TargetReview?
+    @State private var taskReview: V5TaskReview?
+    @State private var draftGeneration: UUID?
+    @State private var responding: Set<[String]> = []
+    @State private var listeningRequest: UUID?
+    @State private var dictatedDraft = false
     @State private var questionAnswers: [String: String] = [:]
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if relay.resumeRequested {
+                    HStack {
+                        Label("语音已暂停", systemImage: "pause.circle").font(.subheadline)
+                        Spacer()
+                        Button("返回通话") { dismiss() }
+                        Button("挂断", role: .destructive) { relay.terminateVoice() }
+                    }.padding(.horizontal).frame(minHeight: 44)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        petStageHeader
-                        islandSyncCard
-                        roleStrip
-                        routingStrip
+                        if sessionDetail {
+                            Label(relay.v5WorkspaceLabel(relay.activeWorkspaceID), systemImage: "folder")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        } else {
+                            petStageHeader
+                            islandSyncCard
+                            Group {
+                                roleStrip
+                                routingStrip
+                            }.disabled(relay.switching || relay.isSubmitting)
+                        }
+                        if relay.awaitingReceipt != nil {
+                            Button("派发结果待确认，查询原任务", systemImage: "arrow.clockwise") {
+                                Task { await relay.syncSession() }
+                            }.disabled(relay.isSubmitting)
+                        } else if relay.handshake != nil && !relay.targetChecksAvailable {
+                            Text("电脑未提供目标核对，暂不能派发。仍可查询已支持的会话。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         if !relay.statusMessage.isEmpty {
                             HStack(spacing: 6) {
                                 if relay.handshake != nil {
@@ -37,16 +67,10 @@ struct RemoteAgentView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        if let pendingList = relay.snapshot?.pending, !pendingList.isEmpty {
-                            ForEach(pendingList) { pending in
-                                approvalCard(pending)
-                            }
+                        if let snap = relay.snapshot {
+                            ForEach(snap.pending) { pending in approvalCard(pending, task: snap) }
                         }
-                        if relay.handshake?.capabilities.macControl == true
-                            || !relay.macPendingApprovals.isEmpty
-                            || relay.latestMacScreenshotData != nil {
-                            macControlSection
-                        }
+                        if !sessionDetail { otherTasksAndControls }
                         messageFeed
                     }
                     .padding(16)
@@ -68,16 +92,29 @@ struct RemoteAgentView: View {
                     .background(.bar)
             }
             .background(Color(red: 0.96, green: 0.96, blue: 0.94))
-            .navigationTitle("\(FeiyuRole.displayName(relay.roleID)) · 远程控制台")
+            .navigationTitle(sessionDetail ? relay.v5SessionLabel() : "\(FeiyuRole.displayName(relay.roleID)) · 远程控制台")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("配置电脑") { showHostSettings = true }
-                        .accessibilityIdentifier("open-remote-host-settings")
+                    if sessionDetail {
+                        Button("同步", systemImage: "arrow.clockwise") { Task { await relay.syncSession() } }
+                            .disabled(relay.isSubmitting || relay.switching)
+                    } else {
+                        Button("配置电脑") { stopDictation(); showHostSettings = true }
+                            .accessibilityIdentifier("open-remote-host-settings")
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
+            }
+            .v5TargetReview($pendingTarget, relay: relay)
+            .sheet(item: $taskReview) { review in
+                V5TaskReviewSheet(review: review, cancel: { taskReview = nil }, confirm: {
+                    guard taskReview?.id == review.id else { return }
+                    taskReview = nil
+                    Task { await dispatch(review) }
+                })
             }
             .sheet(isPresented: $showHostSettings) {
                 RemoteHostSettingsSheet(relay: relay)
@@ -101,12 +138,21 @@ struct RemoteAgentView: View {
                 }
             }
             .onAppear {
+                draftGeneration = relay.switchID
+                voice.handleSceneActive(scenePhase == .active)
+                voice.setDraftFromEditor(relay.taskDraft)
                 voice.canDispatchNow = { [weak relay] in relay?.canDispatchNow ?? false }
                 voice.onListeningStateChanged = { [weak relay] listening in
                     relay?.setVoiceListening(listening)
                 }
-                voice.onDispatchDraft = { [weak relay] text in
-                    Task { await relay?.sendTask(text, inputMode: "voice") }
+                voice.onDispatchDraft = { [weak relay, weak voice] text in
+                    // The opt-in countdown only applies to foreground dictation.
+                    // Keep the draft until a matching receipt arrives.
+                    guard let relay, let voice, draftGeneration == relay.switchID else { return }
+                    voice.setDraftFromEditor(text)
+                    guard voice.policy.autoSendMode, scenePhase == .active, pendingTarget == nil else { return }
+                    let review = V5TaskReview(relay: relay, text: text, inputMode: "voice")
+                    Task { await dispatch(review) }
                 }
                 if relay.activeHost == nil {
                     showHostSettings = true
@@ -115,14 +161,65 @@ struct RemoteAgentView: View {
                 }
             }
             .onDisappear {
-                voice.stopByUser()
+                stopDictation()
+                voice.onDispatchDraft = nil
+                voice.handleSceneActive(false)
+                draftGeneration = nil
+                taskReview = nil
+            }
+            .onChange(of: relay.switching) { _, busy in
+                if busy { stopDictation(); taskReview = nil }
+            }
+            .onChange(of: relay.switchID) { _, generation in
+                stopDictation()
+                draftGeneration = generation
+                dictatedDraft = false
+                pendingTarget = nil
+                taskReview = nil
+                voice.setDraftFromEditor(relay.taskDraft)
+                questionAnswers.removeAll()
+                lastSpokenMessageID = ""
+            }
+            .onChange(of: voice.draft) { _, next in
+                if taskReview?.text != trimmedDraft { taskReview = nil }
+                if draftGeneration == relay.switchID && next == voice.draft {
+                    if relay.taskDraft != next {
+                        dictatedDraft = !next.isEmpty
+                        relay.taskDraft = next
+                    } else if next.isEmpty { dictatedDraft = false }
+                }
             }
             .onChange(of: scenePhase) { _, next in
+                if next != .active {
+                    taskReview = nil
+                    pendingTarget = nil
+                    listeningRequest = nil
+                }
                 voice.handleSceneActive(next == .active)
             }
             .onChange(of: relay.snapshot?.cursor) { _, _ in
                 maybeSpeakCompletedReply()
             }
+        }
+    }
+
+    @ViewBuilder private var otherTasksAndControls: some View {
+        ForEach(relay.previousTasks.values.sorted { $0.updatedAt > $1.updatedAt }) { previous in
+            VStack(alignment: .leading) {
+                Text("\(previous.workspaceName) · \(previous.title ?? previous.id) · \(previous.backend)")
+                    .font(.caption.bold())
+                Text(previous.displayState).font(.caption)
+                Text(FeiyuRole.displayName(previous.roleId) + " · " + (previous.accountId ?? "默认账号"))
+                    .font(.caption).foregroundStyle(.secondary)
+                if previous.isActive || previous.busy { interruptButton(previous) }
+                ForEach(previous.pending) { item in approvalCard(item, task: previous) }
+            }
+        }
+        if relay.handshake?.capabilities.macControl == true
+            || relay.handshake?.capabilities.screenshots == true
+            || !relay.macPendingApprovals.isEmpty
+            || relay.latestMacScreenshotData != nil {
+            macControlSection
         }
     }
 
@@ -203,7 +300,7 @@ struct RemoteAgentView: View {
                 ForEach(FeiyuRole.all) { role in
                     let selected = role.id == relay.roleID
                     Button {
-                        relay.selectRole(role.id)
+                        if !selected { requestTarget(.role(role.id)) }
                     } label: {
                         Text(role.name)
                             .font(.caption.weight(.semibold))
@@ -224,13 +321,13 @@ struct RemoteAgentView: View {
                 Menu {
                     ForEach(relay.hosts) { host in
                         Button {
-                            relay.selectHost(host.id)
+                            requestTarget(.host(host.id))
                         } label: {
                             Label(host.label, systemImage: host.id == relay.activeHost?.id ? "checkmark" : "desktopcomputer")
                         }
                     }
                     Divider()
-                    Button("新增或编辑远程电脑…") { showHostSettings = true }
+                    Button("新增或编辑远程电脑…") { stopDictation(); showHostSettings = true }
                 } label: {
                     chipLabel(relay.activeHost?.label ?? "配置电脑", icon: "desktopcomputer", tint: .primary)
                 }
@@ -239,7 +336,7 @@ struct RemoteAgentView: View {
                     if let hs = relay.handshake, hs.daemonOnline {
                         ForEach(hs.backends.values.sorted(by: { $0.id < $1.id })) { info in
                             Button {
-                                relay.selectBackend(info.id)
+                                requestTarget(.backend(info.id))
                             } label: {
                                 let suffix = info.isReady ? "可用" : "未安装"
                                 Text("\(FeiyuRole.backendDisplayName(info.id)) · \(suffix)")
@@ -260,7 +357,7 @@ struct RemoteAgentView: View {
                     if let workspaces = relay.handshake?.workspaces, !workspaces.isEmpty {
                         ForEach(workspaces) { ws in
                             Button {
-                                relay.selectWorkspace(ws.id)
+                                requestTarget(.workspace(ws))
                             } label: {
                                 let src = ws.sourceLabel.isEmpty ? "" : " · \(ws.sourceLabel)"
                                 let missing = ws.exists ? "" : "（目录缺失）"
@@ -282,6 +379,7 @@ struct RemoteAgentView: View {
 
                 Menu {
                     Button {
+                        stopDictation()
                         relay.resetActiveSession()
                     } label: {
                         Label("+ 开启新会话", systemImage: "plus.bubble")
@@ -290,27 +388,37 @@ struct RemoteAgentView: View {
                         Divider()
                         ForEach(relay.sessions) { item in
                             Button {
-                                Task { await relay.attachSession(item) }
+                                if relay.needsConfirmation(item) { requestTarget(.session(item)) }
+                                else if item.id != relay.snapshot?.id {
+                                    stopDictation()
+                                    let generation = relay.switchID
+                                    Task {
+                                        guard generation == relay.switchID, !relay.switching else { return }
+                                        await relay.attachSession(item)
+                                    }
+                                }
                             } label: {
                                 let tag = item.isNative ? "[原生]" : "[MCP]"
                                 let wsPart = item.workspaceName.isEmpty ? "" : " · \(item.workspaceName)"
                                 let activeMark = relay.snapshot?.id == item.id ? "✓ " : ""
                                 Text("\(activeMark)\(tag) \(item.displayTitle)（\(FeiyuRole.backendDisplayName(item.backend))\(wsPart)）")
-                            }
+                            }.disabled(!relay.canSelect(item))
                         }
                     } else {
                         Divider()
                         Text("暂无历史会话，直接发任务即可创建")
                     }
                 } label: {
-                    let sessTitle = relay.sessions.isEmpty ? "会话" : "会话 (\(relay.sessions.count))"
+                    let sessTitle = relay.currentTitle
                     chipLabel(sessTitle, icon: "text.bubble", tint: .primary)
                 }
 
-                if relay.handshake?.capabilities.approvalPolicies == true {
+                Button("重新同步") { Task { await relay.syncSession() } }
+                if !relay.approvalChoices.isEmpty {
                     Menu {
-                        ForEach(AgentApprovalMode.allCases, id: \.self) { policy in
+                        ForEach(relay.approvalChoices, id: \.self) { policy in
                             Button {
+                                stopDictation()
                                 relay.selectedApprovalMode = policy
                             } label: {
                                 let prefix = relay.selectedApprovalMode == policy ? "✓ " : ""
@@ -329,13 +437,13 @@ struct RemoteAgentView: View {
                 if relay.activeBackend == "codex", !relay.codexAccounts.isEmpty {
                     Menu {
                         Button {
-                            relay.selectedCodexAccountID = ""
+                            requestTarget(.account(""))
                         } label: {
                             Text("\(relay.selectedCodexAccountID.isEmpty ? "✓ " : "")默认账号")
                         }
-                        ForEach(relay.codexAccounts) { acct in
+                        ForEach(relay.codexAccounts.filter { $0.id != "default" }) { acct in
                             Button {
-                                relay.selectedCodexAccountID = acct.id
+                                requestTarget(.account(acct.id))
                             } label: {
                                 let prefix = relay.selectedCodexAccountID == acct.id ? "✓ " : ""
                                 Text("\(prefix)\(acct.name)")
@@ -357,6 +465,49 @@ struct RemoteAgentView: View {
         }
     }
 
+    private func requestTarget(_ choice: V5TargetReview.Choice) {
+        guard let review = V5TargetReview(choice, relay: relay) else { return }
+        stopDictation()
+        pendingTarget = review
+    }
+
+    private func stopDictation() {
+        listeningRequest = nil
+        voice.cancelAutoSend(resumeIfListening: false)
+        if voice.isListening { voice.stopByUser() }
+        if voice.isSpeakingReply { voice.stopSpeaking() }
+    }
+
+    private var trimmedDraft: String { voice.draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func dispatch(_ review: V5TaskReview) async {
+        guard scenePhase == .active, draftGeneration == relay.switchID,
+              review.valid(relay, text: trimmedDraft) else {
+            relay.showToast("任务或目标已变化，未派发", isError: true)
+            return
+        }
+        let draft = voice.draft
+        relay.taskDraft = draft
+        if await relay.sendTask(review.text, inputMode: review.inputMode), relay.switchID == review.generation,
+           relay.taskDraft == draft {
+            relay.taskDraft = ""
+            if voice.draft == draft { voice.clearDraft() }
+        }
+    }
+
+    private func interruptButton(_ task: RelaySessionSnapshot) -> some View {
+        Button("中断") {
+            let generation = relay.switchID
+            Task {
+                guard relay.switchID == generation else { return }
+                await relay.interruptSession(source: task.id)
+            }
+        }
+        .buttonStyle(.bordered).tint(.red)
+        .disabled(relay.handshake?.capabilities.interrupt != true)
+        .accessibilityLabel("中断任务 " + (task.title ?? task.id))
+    }
+
     private func chipLabel(_ title: String, icon: String, tint: Color) -> some View {
         Label(title, systemImage: icon)
             .font(.caption.weight(.medium))
@@ -366,19 +517,27 @@ struct RemoteAgentView: View {
             .foregroundStyle(tint)
     }
 
-    private func approvalCard(_ pending: RelayPendingApproval) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func approvalCard(_ pending: RelayPendingApproval, task: RelaySessionSnapshot) -> some View {
+        let source = task.id
+        let supported = relay.handshake?.capabilities.approvals == true &&
+            (!pending.hasQuestions || relay.handshake?.capabilities.questionApprovals == true)
+        return VStack(alignment: .leading, spacing: 8) {
             Label(pending.title, systemImage: "exclamationmark.triangle.fill")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(.orange)
+            Text("\(FeiyuRole.displayName(task.roleId)) · \(task.backend) · \(task.accountId ?? "默认账号")")
+                .font(.caption.bold())
+            Text("\(task.workspaceName) · \(task.title ?? source)\n\(task.approvalMode ?? "沿用原策略") · 仅限本次请求")
+                .font(.caption)
+            if !supported { Text("电脑未提供此类审批，请在电脑上处理。").font(.caption) }
             Text(pending.detail)
                 .font(.caption.monospaced())
-                .lineLimit(5)
+                .textSelection(.enabled)
                 .foregroundStyle(.primary)
             if pending.hasQuestions {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(pending.questions) { q in
-                        let key = "\(pending.id)::\(q.id)"
+                        let key = "\(source)::\(pending.id)::\(q.id)"
                         VStack(alignment: .leading, spacing: 6) {
                             if !q.header.isEmpty {
                                 Text(q.header)
@@ -420,18 +579,18 @@ struct RemoteAgentView: View {
                         Button("提交回答") {
                             var payload: [String: String] = [:]
                             for q in pending.questions {
-                                let key = "\(pending.id)::\(q.id)"
+                                let key = "\(source)::\(pending.id)::\(q.id)"
                                 let ans = (questionAnswers[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !ans.isEmpty { payload[q.id] = ans }
                             }
                             guard !payload.isEmpty else { return }
-                            Task { await relay.respondApprovalAnswers(pendingID: pending.id, answers: payload) }
+                            respond(source, pending.id, answers: payload)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.teal)
 
                         Button("取消") {
-                            Task { await relay.respondApproval(pendingID: pending.id, decision: "cancel") }
+                            respond(source, pending.id, decision: "cancel")
                         }
                         .buttonStyle(.bordered)
                     }
@@ -440,31 +599,47 @@ struct RemoteAgentView: View {
                 HStack(spacing: 8) {
                     if pending.decisions.isEmpty || pending.decisions.contains("accept") {
                         Button("允许") {
-                            Task { await relay.respondApproval(pendingID: pending.id, decision: "accept") }
+                            respond(source, pending.id, decision: "accept")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.teal)
                     }
                     if pending.decisions.isEmpty || pending.decisions.contains("decline") {
                         Button("拒绝") {
-                            Task { await relay.respondApproval(pendingID: pending.id, decision: "decline") }
+                            respond(source, pending.id, decision: "decline")
                         }
                         .buttonStyle(.bordered)
                         .tint(.red)
                     }
                     if pending.decisions.contains("cancel") {
                         Button("取消") {
-                            Task { await relay.respondApproval(pendingID: pending.id, decision: "cancel") }
+                            respond(source, pending.id, decision: "cancel")
                         }
                         .buttonStyle(.bordered)
                     }
                 }
             }
         }
+        .disabled(!supported || responding.contains([source, pending.id]))
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(red: 1.0, green: 0.96, blue: 0.89), in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.orange.opacity(0.6), lineWidth: 1))
+    }
+
+    private func respond(_ source: String?, _ id: String, decision: String = "", answers: [String: String]? = nil) {
+        let key = [source ?? "", id]
+        let generation = relay.switchID
+        guard responding.insert(key).inserted else { return }
+        Task {
+            defer { responding.remove(key) }
+            guard relay.switchID == generation else { return }
+            if let source {
+                await relay.respondApproval(source: source, pendingID: id, decision: decision, answers: answers)
+            } else {
+                await relay.respondMacApproval(approvalID: id, decision: decision)
+            }
+        }
     }
 
     private var macControlSection: some View {
@@ -473,16 +648,19 @@ struct RemoteAgentView: View {
                 Label("Mac 远程操控", systemImage: "macwindow")
                     .font(.subheadline.weight(.bold))
                 Spacer()
-                Button {
-                    Task { await relay.captureMacScreenshot() }
-                } label: {
-                    Label("截屏", systemImage: "camera.viewfinder")
-                        .font(.caption.weight(.semibold))
+                if relay.handshake?.capabilities.screenshots == true {
+                    Button {
+                        Task { await relay.captureMacScreenshot() }
+                    } label: {
+                        Label("截屏", systemImage: "camera.viewfinder").font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
-                if relay.macControlPaused {
+                if relay.handshake?.capabilities.macControl != true {
+                    Text("仅截屏").font(.caption)
+                } else if relay.macControlPaused {
                     Button("恢复控制") {
                         Task { await relay.resumeMacControl() }
                     }
@@ -499,6 +677,21 @@ struct RemoteAgentView: View {
                 }
             }
 
+            if relay.handshake?.capabilities.screenshots == true {
+                let owner = relay.switchID
+                Button("撤销电脑记住的截屏许可") {
+                    Task {
+                        guard owner == relay.switchID else { return }
+                        await relay.revokeScreenshotPermission()
+                    }
+                }
+                .disabled(relay.switching)
+                if !relay.screenshotPermissionMessage.isEmpty {
+                    Text(relay.screenshotPermissionMessage).font(.caption)
+                }
+            }
+            Text("截屏和操控分别授权。需要更改系统权限时，请在 Mac 的隐私与安全性设置中操作。")
+                .font(.caption).foregroundStyle(.secondary)
             if let shotData = relay.latestMacScreenshotData, let uiImage = UIImage(data: shotData) {
                 VStack(alignment: .trailing, spacing: 4) {
                     Image(uiImage: uiImage)
@@ -506,8 +699,8 @@ struct RemoteAgentView: View {
                         .scaledToFit()
                         .frame(maxHeight: 200)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
-                    Button("收起预览") {
-                        relay.latestMacScreenshotData = nil
+                    Button("清除截屏预览") {
+                        relay.clearMacScreenshot()
                     }
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -523,7 +716,7 @@ struct RemoteAgentView: View {
                         Text(apr.detail)
                             .font(.caption.monospaced())
                             .foregroundStyle(.primary)
-                            .lineLimit(3)
+                            .textSelection(.enabled)
                     }
                     if let b64 = apr.thumbnailBase64,
                        let thumbData = Data(base64Encoded: b64),
@@ -536,20 +729,21 @@ struct RemoteAgentView: View {
                     }
                     HStack(spacing: 8) {
                         Button("允许执行") {
-                            Task { await relay.respondMacApproval(approvalID: apr.id, decision: "accept") }
+                            respond(nil, apr.id, decision: "accept")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.teal)
                         .controlSize(.small)
 
                         Button("拒绝") {
-                            Task { await relay.respondMacApproval(approvalID: apr.id, decision: "decline") }
+                            respond(nil, apr.id, decision: "decline")
                         }
                         .buttonStyle(.bordered)
                         .tint(.red)
                         .controlSize(.small)
                     }
                 }
+                .disabled(responding.contains(["", apr.id]) || relay.handshake?.capabilities.macControl != true)
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
@@ -584,7 +778,8 @@ struct RemoteAgentView: View {
                         let isUser = msg.role == "user"
                         HStack {
                             if isUser { Spacer(minLength: 36) }
-                            Text(msg.text)
+                            Text(msg.text + (msg.truncated ? "\n（电脑快照已截断）" : ""))
+                                .textSelection(.enabled)
                                 .font(.callout)
                                 .padding(12)
                                 .background(isUser ? Color.teal.opacity(0.16) : Color.white,
@@ -663,11 +858,21 @@ struct RemoteAgentView: View {
                 }
                 Spacer()
                 Button(voice.isListening ? "暂停收音" : "开始说话") {
-                    Task { await voice.toggleListening() }
+                    let request = UUID()
+                    let target = relay.switchID
+                    listeningRequest = request
+                    Task {
+                        await voice.toggleListening {
+                            request == listeningRequest && scenePhase == .active &&
+                                target == relay.switchID && !relay.switching
+                        }
+                        if request == listeningRequest { listeningRequest = nil }
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(voice.isListening ? .red : .cyan)
                 .controlSize(.small)
+                .disabled(listeningRequest != nil || relay.switching)
                 .accessibilityIdentifier("toggle-continuous-voice")
             }
         }
@@ -686,12 +891,11 @@ struct RemoteAgentView: View {
     }
 
     private var composerBar: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        let owner = relay.switchID
+        return HStack(alignment: .bottom, spacing: 8) {
             Button {
                 withAnimation { showVoiceDeck.toggle() }
-                if !showVoiceDeck && voice.isListening {
-                    voice.stopByUser()
-                }
+                if !showVoiceDeck { stopDictation() }
             } label: {
                 Image(systemName: voice.isListening ? "waveform.circle.fill" : "mic.circle.fill")
                     .font(.title2)
@@ -702,38 +906,38 @@ struct RemoteAgentView: View {
             TextField("给\(FeiyuRole.displayName(relay.roleID))派任务…",
                       text: Binding(
                         get: { voice.draft },
-                        set: { voice.setDraftFromEditor($0) }
+                        set: { next in
+                            guard owner == relay.switchID, draftGeneration == owner, !relay.switching else { return }
+                            if next.isEmpty { dictatedDraft = false }
+                            voice.cancelAutoSend(resumeIfListening: true)
+                            voice.setDraftFromEditor(next)
+                            relay.taskDraft = next
+                        }
                       ),
                       axis: .vertical)
                 .lineLimit(1...4)
                 .textFieldStyle(.roundedBorder)
                 .accessibilityIdentifier("remote-task-input")
 
-            if relay.snapshot?.isActive == true {
-                Button("中断") {
-                    Task { await relay.interruptActiveSession() }
-                }
-                .buttonStyle(.bordered)
-                .tint(.red)
+            if let task = relay.snapshot, task.isActive || task.busy {
+                interruptButton(task)
             } else {
                 Button(relay.isSubmitting ? "发送中" : "发送") {
-                    let payload = voice.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !payload.isEmpty else { return }
-                    let mode = showVoiceDeck ? "voice" : "text"
-                    if voice.isListening { voice.stopByUser("任务已派发") }
-                    voice.clearDraft()
-                    Task { await relay.sendTask(payload, inputMode: mode) }
+                    guard !trimmedDraft.isEmpty, owner == relay.switchID, draftGeneration == owner else { return }
+                    stopDictation()
+                    taskReview = V5TaskReview(relay: relay, text: trimmedDraft, inputMode: dictatedDraft ? "voice" : "text")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.teal)
-                .disabled(relay.isSubmitting || voice.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!relay.canDispatchNow || voice.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityIdentifier("remote-task-send")
             }
         }
     }
 
     private func maybeSpeakCompletedReply() {
-        guard voice.speakReplyEnabled,
+        guard scenePhase == .active, voice.speakReplyEnabled, !relay.switching, taskReview == nil,
+              !relay.realtime.isActive, !relay.realtime.connecting,
               let snap = relay.snapshot,
               RelayRouteResolver.isSpeakableCompletionStatus(snap.status),
               let latest = snap.messages.last(where: { $0.role == "assistant" && !$0.text.isEmpty }),
@@ -763,6 +967,16 @@ struct RemoteHostSettingsSheet: View {
     @State private var activePinBadge: String = ""
     @State private var pairingMac: LanDiscoveryIOS.DiscoveredMac?
     @State private var manualPairMac: LanDiscoveryIOS.DiscoveredMac?
+    @State private var nextManualMac: LanDiscoveryIOS.DiscoveredMac?
+    @State private var hostReview: V5TargetReview?
+    @State private var removal: RelayHostProfile?
+    @State private var changedCert: LanDiscoveryIOS.DiscoveredMac?
+    @State private var formError = ""
+
+    private var editedHost: RelayHostProfile? {
+        guard let address = RelayURLValidator.normalizeHTTPS(url)?.absoluteString else { return nil }
+        return relay.hosts.first { $0.id == editingID && $0.baseURLString == address }
+    }
 
     var body: some View {
         NavigationStack {
@@ -778,6 +992,7 @@ struct RemoteHostSettingsSheet: View {
                 .background(.bar)
 
                 Form {
+                    if !formError.isEmpty { Text(formError).font(.footnote).foregroundStyle(.red) }
                     if selectedTab == .wifi {
                         wifiDirectSection
                     } else {
@@ -785,7 +1000,7 @@ struct RemoteHostSettingsSheet: View {
                     }
                 }
             }
-            .navigationTitle("连接电脑（白饭军团）")
+            .navigationTitle("连接电脑")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -812,7 +1027,35 @@ struct RemoteHostSettingsSheet: View {
                     _ = relay.refreshPairedLanURLIfMatched(mac)
                 }
             }
-            .sheet(item: $pairingMac) { mac in
+            .onChange(of: selectedTab) { _, _ in formError = "" }
+            .onChange(of: url) { old, new in
+                if RelayURLValidator.normalizeHTTPS(old) != RelayURLValidator.normalizeHTTPS(new) { token = "" }
+            }
+            .v5TargetReview($hostReview, relay: relay) {
+                guard let host = relay.activeHost else { return }
+                if selectedTab == .manual { populate(from: host) }
+                else { connectHostInBackgroundAndDismiss(host) }
+            }
+            .alert("移除这台电脑的配对？", isPresented: Binding(get: { removal != nil },
+                   set: { if !$0 { removal = nil } }), presenting: removal) { host in
+                Button("移除配对", role: .destructive) {
+                    guard relay.hosts.contains(host), !relay.isSubmitting else { return }
+                    relay.removeHost(id: host.id)
+                    if editingID == host.id { clearForm() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: { host in Text("\(host.label)\n\(host.baseURLString)\n将移除本机保存的连接凭据。") }
+            .alert("电脑的证书已变化", isPresented: Binding(get: { changedCert != nil },
+                   set: { if !$0 { changedCert = nil } }), presenting: changedCert) { mac in
+                Button("重新配对") { if discovery.hosts.contains(mac) { pairingMac = mac } }
+                Button("取消", role: .cancel) {}
+            } message: { mac in
+                Text("\(mac.hostName)\n设备 \(mac.deviceId)\n新指纹 \(mac.shortPin)\n请先在电脑上核对，再发起新配对。")
+            }
+            .sheet(item: $pairingMac, onDismiss: {
+                manualPairMac = nextManualMac
+                nextManualMac = nil
+            }) { mac in
                 InteractivePairSheet(
                     mac: mac,
                     relay: relay,
@@ -826,10 +1069,8 @@ struct RemoteHostSettingsSheet: View {
                         onConnected?()
                     },
                     onSwitchToManualCode: {
+                        nextManualMac = mac
                         pairingMac = nil
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            manualPairMac = mac
-                        }
                     }
                 )
             }
@@ -851,7 +1092,7 @@ struct RemoteHostSettingsSheet: View {
     private var wifiDirectSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
-                Text("自动搜索同一 Wi-Fi 下的电脑：点选后会在对应电脑桌面弹出配对确认窗，点击「允许连接」即可自动直连并可见所有工作区与会话。")
+                Text("选择同一 Wi-Fi 下的电脑，核对两端的安全码后在电脑上批准。找不到电脑时可切换到手动配置。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 6) {
@@ -868,12 +1109,7 @@ struct RemoteHostSettingsSheet: View {
                 let existing = relay.store.findByDeviceId(mac.deviceId)
                 let alreadyPaired = existing != nil && existing?.normalizedPin == mac.certSha256
                 Button {
-                    if alreadyPaired {
-                        let updated = relay.refreshPairedLanURLIfMatched(mac) ?? existing!
-                        connectHostInBackgroundAndDismiss(updated)
-                    } else {
-                        pairingMac = mac
-                    }
+                    requestConnection(mac)
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: alreadyPaired ? "checkmark.seal.fill" : "macbook")
@@ -921,8 +1157,7 @@ struct RemoteHostSettingsSheet: View {
                         .buttonStyle(.plain)
                         Spacer()
                         Button(role: .destructive) {
-                            relay.removeHost(id: host.id)
-                            if editingID == host.id { clearForm() }
+                            removal = host
                         } label: {
                             Image(systemName: "trash")
                         }
@@ -939,8 +1174,8 @@ struct RemoteHostSettingsSheet: View {
                 ForEach(relay.hosts) { host in
                     HStack {
                         Button {
-                            populate(from: host)
-                            relay.selectHost(host.id)
+                            if relay.activeHost?.id == host.id { populate(from: host) }
+                            else { hostReview = V5TargetReview(.host(host.id), relay: relay) }
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 let tag = host.isPinnedLan ? "[Wi-Fi直连] " : "[HTTPS] "
@@ -959,8 +1194,7 @@ struct RemoteHostSettingsSheet: View {
                         .buttonStyle(.plain)
                         Spacer()
                         Button(role: .destructive) {
-                            relay.removeHost(id: host.id)
-                            if editingID == host.id { clearForm() }
+                            removal = host
                         } label: {
                             Image(systemName: "trash")
                         }
@@ -974,16 +1208,19 @@ struct RemoteHostSettingsSheet: View {
 
         Section("手动配置 / Tailscale 远程地址") {
             TextField("主机名称（例如 MacBook Air）", text: $label)
-            TextField("https://marks-macbook-air-1.tail117efd.ts.net:8443", text: $url)
+            TextField("https://relay.example.com:8443", text: $url)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            if !activePinBadge.isEmpty {
+            if !activePinBadge.isEmpty && editedHost != nil {
                 Label("已启用 Wi-Fi 证书固定（SHA-256: \(activePinBadge)）", systemImage: "lock.shield.fill")
                     .font(.caption2)
                     .foregroundStyle(.teal)
             }
-            SecureField("配对 Token（仅保存在 iOS Keychain）", text: $token)
+            if editingID != nil && editedHost == nil {
+                Text("新地址会单独保存，请输入对应的配对凭据。").font(.footnote).foregroundStyle(.secondary)
+            }
+            SecureField(editedHost == nil ? "配对 Token（仅保存在 iOS Keychain）" : "留空沿用这台电脑的配对 Token", text: $token)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("连接并保存") {
@@ -997,7 +1234,8 @@ struct RemoteHostSettingsSheet: View {
         editingID = host.id
         label = host.label
         url = host.baseURLString
-        token = relay.store.token(for: host.id)
+        token = ""
+        formError = ""
         activePinBadge = host.shortPin
     }
 
@@ -1007,10 +1245,23 @@ struct RemoteHostSettingsSheet: View {
         url = ""
         token = ""
         activePinBadge = ""
+        formError = ""
+    }
+
+    private func requestConnection(_ mac: LanDiscoveryIOS.DiscoveredMac) {
+        if let existing = relay.store.findByDeviceId(mac.deviceId) {
+            guard existing.normalizedPin == mac.certSha256 else { changedCert = mac; return }
+            connectHostInBackgroundAndDismiss(relay.refreshPairedLanURLIfMatched(mac) ?? existing)
+        } else { pairingMac = mac }
     }
 
     private func connectHostInBackgroundAndDismiss(_ host: RelayHostProfile) {
-        relay.selectHost(host.id)
+        guard relay.activeHost?.id == host.id else {
+            hostReview = V5TargetReview(.host(host.id), relay: relay)
+            return
+        }
+        let generation = relay.switchID
+        let request = relay.beginHostRequest()
         let savedToken = relay.store.token(for: host.id)
         let coordinator = relay
         let nextFlow = onConnected
@@ -1019,14 +1270,24 @@ struct RemoteHostSettingsSheet: View {
         Task { @MainActor in
             do {
                 let hs = try await RelayHTTPClient.handshake(host: host, token: savedToken)
+                guard request == coordinator.hostRequestID, generation == coordinator.switchID,
+                      coordinator.activeHost?.id == host.id else { return }
+                if let deviceID = host.deviceId, !hs.deviceId.isEmpty, hs.deviceId != deviceID {
+                    coordinator.showToast("电脑身份不一致，请重新配对", isError: true)
+                    return
+                }
                 await coordinator.refreshHandshake()
+                guard request == coordinator.hostRequestID, coordinator.activeHost?.id == host.id,
+                      coordinator.handshake != nil else { return }
                 let msg = hs.daemonOnline
                     ? "连接成功 · \(hs.hostName)（\(hs.availableBackendIDs.count) 个引擎 · \(hs.workspaces.count) 个工作区已就绪）"
                     : "已连上 \(hs.hostName)，但电脑端本地 MCP 未运行"
                 coordinator.showToast(msg, isError: !hs.daemonOnline)
                 nextFlow?()
             } catch {
-                coordinator.showToast("连接失败：\(error.localizedDescription)", isError: true)
+                if request == coordinator.hostRequestID, generation == coordinator.switchID {
+                    coordinator.showToast("连接失败，请核对设备和网络", isError: true)
+                }
             }
         }
     }
@@ -1038,46 +1299,85 @@ struct RemoteHostSettingsSheet: View {
                 return
             }
             if discovery.hosts.count == 1, let only = discovery.hosts.first {
-                pairingMac = only
+                requestConnection(only)
                 return
             }
-            relay.showToast(discovery.hosts.isEmpty
-                            ? "暂未发现同一 Wi-Fi 下的电脑，请稍候或切到「手动配置」"
-                            : "请在上方列表选择要连接哪一台电脑", isError: false)
+            formError = discovery.hosts.isEmpty ? "暂未发现电脑，请稍候或切到手动配置。" : "请选择要连接的电脑。"
             return
         }
 
         let coordinator = relay
-        let capturedID = editingID
+        let generation = relay.switchID
+        let existing = editedHost
+        let capturedID = existing?.id
         let capturedLabel = label
         let capturedURL = url
-        let capturedToken = token
+        // A saved credential can be used only for its original normalized endpoint.
+        let capturedToken = token.isEmpty ? existing.map { relay.store.token(for: $0.id) } ?? "" : token
         let nextFlow = onConnected
 
         guard RelayURLValidator.normalizeHTTPS(capturedURL) != nil else {
-            coordinator.showToast("请输入合法的 https:// 中继地址", isError: true)
+            formError = "请输入合法的 https:// 中继地址。"
             return
         }
         guard capturedToken.trimmingCharacters(in: .whitespacesAndNewlines).count >= 24 else {
-            coordinator.showToast("配对 Token 长度至少 24 位", isError: true)
+            formError = "请输入这台电脑的配对 Token，至少 24 位。"
             return
         }
 
+        let request = relay.beginHostRequest()
         dismiss()
         coordinator.showToast("正在连接并保存…")
         Task { @MainActor in
             do {
-                let hs = try await coordinator.saveHost(existingID: capturedID, label: capturedLabel, baseURL: capturedURL, token: capturedToken)
+                guard generation == coordinator.switchID, !coordinator.isSubmitting else { return }
+                let hs = try await coordinator.saveHost(existingID: capturedID, label: capturedLabel,
+                                                        baseURL: capturedURL, token: capturedToken, request: request)
+                guard request == coordinator.hostRequestID, coordinator.handshake != nil else { return }
                 let msg = hs.daemonOnline
                     ? "连接成功 · \(hs.hostName)（\(hs.availableBackendIDs.count) 个引擎 · \(hs.workspaces.count) 个工作区已就绪）"
                     : "已连上 \(hs.hostName)，但电脑端本地 MCP 未运行"
                 coordinator.showToast(msg, isError: !hs.daemonOnline)
                 nextFlow?()
-            } catch {
-                coordinator.showToast("连接失败：\(error.localizedDescription)", isError: true)
+            } catch is CancellationError { return }
+            catch {
+                coordinator.showToast("连接失败，请核对地址、配对凭据和网络", isError: true)
             }
         }
     }
+}
+
+/// Both pairing paths must still belong to the original account and selected device
+/// at the point the existing coordinator saves the approved credential.
+@MainActor private func finishPairing(_ approved: PairApprovedResult,
+                                      mac: LanDiscoveryIOS.DiscoveredMac, requestDevice: String = "",
+                                      generation: UUID, request: UUID, expiry: ContinuousClock.Instant? = nil,
+                                      relay: RemoteRelayCoordinator) async throws
+    -> (RelayHostProfile, RelayHandshake) {
+    try Task.checkCancellation()
+    guard relay.switchID == generation, relay.hostRequestID == request,
+          !relay.isSubmitting, !relay.switching else {
+        throw WorkspaceIssue("连接目标已改变，请重新配对。")
+    }
+    let identities = Set([mac.deviceId, requestDevice, approved.deviceId].filter { !$0.isEmpty })
+    guard identities.count <= 1, approved.certSha256 == mac.certSha256 else {
+        throw WorkspaceIssue("设备身份或指纹不一致，请重新核对电脑。")
+    }
+    let handshake = try await relay.savePairedHost(
+        label: approved.hostName.isEmpty ? mac.hostName : approved.hostName,
+        baseURL: mac.httpsURLString, token: approved.pairingToken,
+        certSha256: approved.certSha256, deviceId: identities.first ?? "",
+        fallbackURLString: approved.tailscaleURL,
+        tunnelURLString: approved.cloudTunnelURL.isEmpty ? nil : approved.cloudTunnelURL,
+        request: request, expiry: expiry
+    )
+    try Task.checkCancellation()
+    guard request == relay.hostRequestID, let saved = relay.activeHost, relay.handshake != nil,
+          saved.normalizedPin == mac.certSha256,
+          handshake.deviceId.isEmpty || identities.isEmpty || identities.contains(handshake.deviceId) else {
+        throw WorkspaceIssue("未确认配对电脑的身份，请重新核对。")
+    }
+    return (saved, handshake)
 }
 
 private struct InteractivePairSheet: View {
@@ -1099,6 +1399,7 @@ private struct InteractivePairSheet: View {
         NavigationStack {
             VStack(spacing: 18) {
                 VStack(alignment: .leading, spacing: 4) {
+                    if !mac.deviceId.isEmpty { Text("设备 ID \(mac.deviceId)").font(.caption.monospaced()) }
                     Text("局域网地址：\(mac.httpsURLString)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1165,6 +1466,8 @@ private struct InteractivePairSheet: View {
         canRetry = false
         let clientName = UIDevice.current.name.isEmpty ? "iPhone" : UIDevice.current.name
 
+        let generation = relay.switchID
+        let request = relay.beginHostRequest()
         pollTask = Task {
             do {
                 let req = try await RelayHTTPClient.requestInteractivePairing(
@@ -1183,18 +1486,30 @@ private struct InteractivePairSheet: View {
                 }
                 activeRequestID = req.requestId
                 activeClaimSecret = req.claimSecret
+                guard generation == relay.switchID, request == relay.hostRequestID,
+                      req.deviceId.isEmpty || mac.deviceId.isEmpty || req.deviceId == mac.deviceId else {
+                    throw WorkspaceIssue("配对设备或当前账号已变化，请重新核对。")
+                }
+                let expiry = ContinuousClock.now.advanced(by: .seconds(max(0, req.expiresInSeconds)))
                 verifyCode = req.formattedVerifyCode
                 statusText = "Mac 桌面已弹出授权窗，请核对上方 6 位码并点击「允许连接」（剩余 \(req.expiresInSeconds) 秒）"
 
                 while !Task.isCancelled {
                     try await Task.sleep(for: .milliseconds(1100))
-                    guard !Task.isCancelled else { return }
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < expiry else { throw WorkspaceIssue("核对码已过期，请重新发送请求。") }
                     let poll = try await RelayHTTPClient.pollInteractivePairing(
                         lanURL: mac.httpsURLString,
                         expectedCertSha256: mac.certSha256,
                         requestID: req.requestId,
                         claimSecret: req.claimSecret
                     )
+                    try Task.checkCancellation()
+                    guard generation == relay.switchID, request == relay.hostRequestID,
+                          activeRequestID == req.requestId,
+                          ContinuousClock.now < expiry else {
+                        throw WorkspaceIssue("配对请求已过期或目标已变化，请重新发送请求。")
+                    }
                     if poll.status == "pending" {
                         if poll.remainingSeconds > 0 {
                             statusText = "Mac 桌面已弹出授权窗，请核对上方 6 位码并点击「允许连接」（剩余 \(poll.remainingSeconds) 秒）"
@@ -1205,47 +1520,41 @@ private struct InteractivePairSheet: View {
                     activeClaimSecret = ""
                     if poll.status == "approved", let approved = poll.approved {
                         statusText = "已获 Mac 授权，正在建立加密连接…"
-                        let hostLabel = approved.hostName.isEmpty ? mac.hostName : approved.hostName
-                        let devID = approved.deviceId.isEmpty ? mac.deviceId : approved.deviceId
-                        let hs = try await relay.savePairedHost(
-                            label: hostLabel,
-                            baseURL: mac.httpsURLString,
-                            token: approved.pairingToken,
-                            certSha256: approved.certSha256,
-                            deviceId: devID,
-                            fallbackURLString: approved.tailscaleURL,
-                            tunnelURLString: approved.cloudTunnelURL.isEmpty ? nil : approved.cloudTunnelURL
-                        )
-                        if let saved = relay.activeHost {
-                            onPaired(saved, hs)
-                        }
+                        let (saved, handshake) = try await finishPairing(approved, mac: mac,
+                            requestDevice: req.deviceId, generation: generation, request: request,
+                            expiry: expiry, relay: relay)
+                        onPaired(saved, handshake)
                         dismiss()
                         return
                     }
                     isError = true
                     canRetry = true
-                    statusText = poll.error.isEmpty ? "Mac 端未通过本次配对请求" : poll.error
+                    verifyCode = "••• •••"
+                    statusText = poll.status == "expired" ? "核对码已过期，请重新发送请求。" : "电脑未批准本次配对请求。"
                     return
                 }
             } catch let relayErr as RelayError {
                 guard !Task.isCancelled else { return }
                 if relayErr.statusCode == 501 || relayErr.code == "INTERACTIVE_PAIR_UNAVAILABLE" {
-                    onSwitchToManualCode()
+                    cancelAndSwitchManual()
                     return
                 }
+                cancelPending()
                 isError = true
                 canRetry = true
-                statusText = "配对失败：\(relayErr.message)"
+                statusText = "未完成配对，请核对电脑和连接后重试。"
             } catch {
                 guard !Task.isCancelled else { return }
                 isError = true
                 canRetry = true
-                statusText = "连接中断：\(error.localizedDescription)"
+                cancelPending()
+                statusText = (error as? WorkspaceIssue)?.message ?? "连接中断，请重试。"
             }
         }
     }
 
     private func cancelPending() {
+        verifyCode = "••• •••"
         pollTask?.cancel()
         pollTask = nil
         let rid = activeRequestID
@@ -1274,8 +1583,9 @@ private struct SixDigitPairSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var code: String = ""
-    @State private var submitting = false
+    @State private var claimTask: Task<Void, Never>?
     @State private var errorText: String = ""
+    private var submitting: Bool { claimTask != nil }
 
     var body: some View {
         NavigationStack {
@@ -1286,11 +1596,16 @@ private struct SixDigitPairSheet: View {
                     Text("🔒 SHA-256: \(mac.shortPin)").font(.caption.monospaced()).foregroundStyle(.teal)
                 }
                 Section("在 Mac 终端运行 mobile-relay pair 后输入 6 位码") {
-                    TextField("6 位数字配对码", text: $code)
+                    SecureField("6 位数字配对码", text: $code)
+                        .textContentType(.oneTimeCode)
+                        .disabled(submitting)
                         .keyboardType(.numberPad)
                         .font(.title2.monospacedDigit())
                     Button {
-                        Task { await claim() }
+                        guard !submitting else { return }
+                        let generation = relay.switchID
+                        let request = relay.beginHostRequest()
+                        claimTask = Task { await claim(generation: generation, request: request) }
                     } label: {
                         HStack {
                             Text(submitting ? "正在校验…" : "立即配对并连接")
@@ -1309,16 +1624,17 @@ private struct SixDigitPairSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") { claimTask?.cancel(); dismiss() }
                 }
             }
+            .onDisappear { claimTask?.cancel(); claimTask = nil; code = "" }
         }
     }
 
-    private func claim() async {
-        submitting = true
+    private func claim(generation: UUID, request: UUID) async {
+        guard !Task.isCancelled else { return }
         errorText = ""
-        defer { submitting = false }
+        defer { claimTask = nil }
         let clientName = UIDevice.current.name.isEmpty ? "iPhone" : UIDevice.current.name
         do {
             let approved = try await RelayHTTPClient.claimPairing(
@@ -1327,23 +1643,14 @@ private struct SixDigitPairSheet: View {
                 code: code,
                 clientName: clientName
             )
-            let hostLabel = approved.hostName.isEmpty ? mac.hostName : approved.hostName
-            let devID = approved.deviceId.isEmpty ? mac.deviceId : approved.deviceId
-            let hs = try await relay.savePairedHost(
-                label: hostLabel,
-                baseURL: mac.httpsURLString,
-                token: approved.pairingToken,
-                certSha256: approved.certSha256,
-                deviceId: devID,
-                fallbackURLString: approved.tailscaleURL,
-                tunnelURLString: approved.cloudTunnelURL.isEmpty ? nil : approved.cloudTunnelURL
-            )
-            if let saved = relay.activeHost {
-                onPaired(saved, hs)
-            }
+            let (saved, handshake) = try await finishPairing(approved, mac: mac,
+                generation: generation, request: request, relay: relay)
+            onPaired(saved, handshake)
             dismiss()
         } catch {
-            errorText = "配对失败：\(error.localizedDescription)"
+            guard !Task.isCancelled else { return }
+            code = ""
+            errorText = (error as? WorkspaceIssue)?.message ?? "未完成配对，请检查核对码、电脑和网络后重试。"
         }
     }
 }
