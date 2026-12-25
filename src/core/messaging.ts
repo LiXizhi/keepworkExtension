@@ -7,7 +7,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { configValue, confined, defaultMessageConfig, DEFAULT_PROMPT, digestMessage, dingTalkMessageId, incoming, Incoming, knowledgeContext, knowledgeDirectory, MessageConfig, readRules, RULE_DIR, trigger, conversationContext, automatedText, validDingTalkGroupTarget, quotedReplyContext } from './messagingPolicy';
+import { configValue, confined, defaultMessageConfig, DEFAULT_PROMPT, digestMessage, dingTalkMessageId, dingTalkGroupAddress, dingTalkAddressedToSelf, incoming, Incoming, knowledgeContext, knowledgeDirectory, MessageConfig, readRules, RULE_DIR, trigger, conversationContext, automatedText, validDingTalkGroupTarget, quotedReplyContext } from './messagingPolicy';
 import { FeishuDelivery, feishuIdentity, pollFeishu, feishuConversation, feishuGroups, feishuNickname, setFeishuNickname, feishuGroupName, feishuSenderName } from './messagingFeishu';
 import { DingTalkDelivery, DwsError, dws, listenDws, loginDws, dingtalkConversation, dingtalkQuote, dingtalkNickname, setDingtalkNickname, dingtalkGroupName, dingtalkSenderName, parseDingTalkContacts, deliverDingTalkContact } from './messagingDingtalk';
 import { replyImageCapability, ReplyImageMetadata, parseReplyImage, stageReplyImage, saveReplyImageLedger, imageSendReceipt, imageReceiptIds, coalesceImageEchoes } from './messagingImage';
@@ -705,13 +705,18 @@ export class MessagingService {
         this.saveInbox();this.persist(r);
         return {ok:true,remoteSynced:true};
     }
+    private cancelPendingReplies(r:Runtime,conversation:string){
+        r.active.get(conversation)?.abort();
+        for(const job of r.queues.get(conversation)||[])job.receipt.state='cancelled';
+        r.queues.delete(conversation);
+    }
     inboxAction(owner:string,agentId:string,id:string,conversation:string,action:string){this.assertAgentBinding(owner,agentId,id);const box=this.box(id),r=this.get(id);if(['pause','resume'].includes(action)&&!this.gatewayAllowed(r))throw Error('Use the active messaging computer to change takeover state');if(action==='read'){const scope=this.inboxScope(owner,agentId,id);if(scope&&!scope.has(conversation))throw Error('群聊未分配给此智能体');const key=this.readKey(owner,agentId,conversation),now=Date.now();
             box.read[key]=Math.max(box.read[key]||0,now);
             // Upstream clocks may be ahead. Acknowledge those stored IDs without
             // advancing the time cursor and hiding later arrivals with normal timestamps.
             (box.readFutureIds||={})[key]=box.messages.filter(m=>m.conversation===conversation&&m.direction==='in'&&m.time>box.read[key]).map(m=>m.id);}
         else if(action==='clear')box.messages=box.messages.filter(m=>conversation&&m.conversation!==conversation);
-        else if(action==='pause'){if(!box.paused.includes(conversation))box.paused.push(conversation);r.active.get(conversation)?.abort();for(const job of r.queues.get(conversation)||[])job.receipt.state='cancelled';r.queues.delete(conversation);}
+        else if(action==='pause'){if(!box.paused.includes(conversation))box.paused.push(conversation);this.cancelPendingReplies(r,conversation);}
         else if(action==='resume'){box.paused=box.paused.filter(x=>x!==conversation);}else throw Error('Unknown inbox action');this.saveInbox();this.persist(r);return {ok:true};}
     async manualReply(owner:string,agentId:string,id:string,conversation:string,requestId:string,text:string,takeover=true){this.assertAgentBinding(owner,agentId,id);if(!/^[\w-]{1,160}$/.test(requestId)||!text.trim()||text.length>60000)throw Error('Invalid reply');const box=this.box(id);const previous=box.messages.find(m=>m.id===requestId&&m.direction==='out');if(previous)return previous;if(box.sends?.[requestId])return {id:requestId,state:box.sends[requestId]};
         const scope=this.inboxScope(owner,agentId,id);if(scope&&!scope.has(conversation))throw Error('群聊未分配给此智能体');
@@ -818,7 +823,20 @@ export class MessagingService {
             agents:owner=>(this.messageAgents?.()||[]).filter(p=>p.owner===owner),
             bindings:owner=>this.list().filter(b=>b.agentOwner===owner||b.peers?.some(p=>p.owner===owner)).map(b=>({...b,channel:b.channel||'dingtalk'})),
             allowed:(owner,id)=>{const r=this.runs.get(id);return !!r&&r.binding.enabled&&this.gatewayAllowed(r);},
-            pause:(owner,id,group)=>{const r=this.get(id);const peer=r.binding.agentOwner===owner?r.binding.agentId:r.binding.peers?.find(p=>p.owner===owner)?.agentId;if(!peer)throw Error('Channel owner unavailable');this.inboxAction(owner,peer,id,group,'pause');}
+            prepareSend:(owner,id,group)=>{
+                const r=this.get(id);
+                const peer=r.binding.agentOwner===owner?r.binding.agentId:r.binding.peers?.find(p=>p.owner===owner)?.agentId;
+                if(!peer)throw Error('Channel owner unavailable');
+                if(r.binding.channel==='feishu'){
+                    this.inboxAction(owner,peer,id,group,'pause');
+                    return;
+                }
+                this.assertAgentBinding(owner,peer,id);
+                if(!this.gatewayAllowed(r))throw Error('Use the active messaging computer to change takeover state');
+                // Cancel competing replies without changing the owner's persistent pause.
+                this.cancelPendingReplies(r,group);
+                this.persist(r);
+            }
         });
         this.nicknames=new MessagingNicknames(path.join(home,'group-nicknames.json'),{
             read:target=>target.channel==='feishu'?feishuNickname(target.root,target.account,target.group):dingtalkNickname(target.root,target.account,target.group),
@@ -1354,11 +1372,22 @@ export class MessagingService {
                 const nickname = this.availableAgents(r).length > 0;
                 const quote = r.binding.channel !== 'feishu' && !message.quoted && event.quoted_message && r.self && message.sender !== r.self &&
                     message.time >= r.since && this.rules(r.binding.id).config.groups.includes(message.conversation);
-                if (nickname || quote) {
+                const address = r.binding.channel!=='feishu' && message.kind==='group' && !recovered && r.self &&
+                    message.sender!==r.self && message.time>=r.since && event.quoted_message==null && !event.forward_messages?.length &&
+                    dingTalkGroupAddress(message.text);
+                const rules = address && this.rules(r.binding.id).config;
+                const checkAddress = rules && rules.groups.includes(message.conversation) && trigger(message,rules,r.since,r.self)==='not-triggered';
+                if (nickname || quote || checkAddress) {
                     const reservation = id + ':' + message.kind;
                     r.seen.push(reservation);
                     try {
                         if (nickname) await this.refreshNickname(r, message.conversation);
+                        if (checkAddress && address) {
+                            const {root,profile}=r.binding;
+                            message.mentionedSelf=await dingTalkAddressedToSelf(address,r.self,cursor=>
+                                dws(['chat','group','members','--id',message.conversation,'--cursor',cursor,'--profile',profile,'-f','json'],root)
+                            ).catch(()=>false);
+                        }
                         if (quote) message.quoted = await dingtalkQuote(r.binding.root, r.binding.profile, r.self, event, dws).catch(() => undefined);
                     } finally {
                         r.seen = r.seen.filter(key => key !== reservation);

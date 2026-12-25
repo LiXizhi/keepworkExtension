@@ -280,8 +280,20 @@ current brain and revision. DingTalk uses only its dedicated `# X:goal` notice.
 Unknown writes persist their intent before dispatch and cannot be replayed;
 an owner can inspect the remote result and preview any remaining changes.
 
-This implements owner-driven circle operations. Autonomous multi-agent group
-routing and role execution, group nicknames and multi-computer coordination
+For a live DingTalk group message, a default persona can delegate a single
+reply to an enabled persona with an explicit assignment to the same account
+and group, a matching owner and brain, and a role in the active bound circle.
+Address the agent by name at the start of a message in a configured group.
+When mentioning the account owner, a name takes precedence over a role name
+or a testing question for a QA role. A shared role prefers its primary holder.
+Ambiguous matches fall back to normal channel rules. Direct messages and
+Feishu retain the binding responder. DingTalk group replies show a single
+signature on each part. Circle delegates use `【Name · Role】`, directly bound
+assistants use `【Name】`, and the default persona keeps `【AI 代答】`.
+Circle context is read-only, and does
+not grant tools, expand public knowledge, or change the account identity.
+
+Autonomous role execution, group nicknames and multi-computer coordination
 remain outside this Rust implementation. Tests use isolated local metadata and
 fake CLI processes; real DingTalk/Feishu writes and the native desktop UI have
 not been exercised for this change.

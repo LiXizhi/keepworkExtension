@@ -29,7 +29,7 @@ mod wechat_native;
 mod wechat_tools;
 pub(crate) mod wechat_weather;
 
-pub(crate) use circles::Circles;
+pub(crate) use circles::{CircleReply, Circles};
 pub(crate) use http::auto_reply;
 pub use http::handle;
 pub use store::PersonaStore;

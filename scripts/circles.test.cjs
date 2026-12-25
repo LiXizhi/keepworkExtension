@@ -7,7 +7,7 @@ function fixture(t,channel='feishu'){
  const initial=org();initial.members[0].identity.channel=channel;
  let remote={name:'Product',description:channel==='feishu'?'Public':undefined,members:[{id:'u1',name:'Alex'}]};
  const adapter={operator:async()=>({id:'u1',name:'Alex'}),discover:async()=>[],requireOwner:async()=>{},verify:async()=>{},search:async()=>[],snapshot:async()=>structuredClone(remote),create:async(_root,_b,_s,_type,check,dryRun)=>{if(dryRun)return '';check?.();creates++;if(failCreate)throw Error('timeout');remote=structuredClone(_s);return 'group';},update:async(_root,b,s,_old,remove)=>{remote=structuredClone(s);},history:async()=>({messages:[{id:'m1',sender:'u1',name:'Alex',text:'Hello',time:1,kind:'text'}],cursor:'',incomplete:false}),send:async()=>{sends++;}};
- const deps={root:owner=>owner==='owner'?root:'',bindings:()=>[{id:'binding',channel,profile:'tenant:user',root:brain,enabled:true}],allowed:()=>active,agents:()=>[{id:'writer',owner:'owner',root:brain,name:'Writer',prompt:'Base'}],pause:()=>{}};
+ const deps={root:owner=>owner==='owner'?root:'',bindings:()=>[{id:'binding',channel,profile:'tenant:user',root:brain,enabled:true}],allowed:()=>active,agents:()=>[{id:'writer',owner:'owner',root:brain,name:'Writer',prompt:'Base'}],prepareSend:()=>{}};
  const service=new Circles(path.join(home,'state'),deps,adapter);t.after(()=>{service.close();fs.rmSync(home,{recursive:true,force:true});});
  const request=(action,input={})=>service.request('owner',action,input);
  return {service,request,brain,home,deps,initial,adapter,get creates(){return creates;},get sends(){return sends;},remote:()=>remote,setRemote:v=>remote=v,setActive:v=>active=v,setRoot:v=>root=v,failCreate:()=>failCreate=true};
@@ -34,6 +34,14 @@ test('persona roles are scoped to their circle without parent inheritance',()=>{
 });
 test('preview is non-mutating, apply revision checks and isolates owners',async t=>{const f=fixture(t),p=await f.request('preview',{organization:f.initial,expectedRevision:0});assert.equal((await f.request('read')).organization.revision,0);await f.request('apply',{ticket:p.ticket});await assert.rejects(f.request('preview',{organization:f.initial,expectedRevision:0}),/变化/);await assert.rejects(f.service.request('other','read',{}));});
 for(const channel of ['feishu','dingtalk'])test(channel+' deploy and messages: one group, no historical reply triggers, deduplicated send',async t=>{const f=fixture(t,channel);const s=await deploy(f,channel);assert.equal(s.organization.circles[0].binding.id,'group');assert.equal(f.creates,1);assert.equal(f.service.assignments({id:'writer',owner:'owner',root:f.brain}).length,1);await f.request('history',{circleId:'product'});assert.equal(f.sends,0);await f.request('send',{circleId:'product',text:'Hello',requestId:'same'});await f.request('send',{circleId:'product',text:'Hello',requestId:'same'});assert.equal(f.sends,1);});
+test('replaying a circle send receipt does not interrupt a newer reply',async t=>{
+ const f=fixture(t,'dingtalk');await deploy(f,'dingtalk');
+ const calls=[];f.deps.prepareSend=(...args)=>calls.push(args);
+ const input={circleId:'product',text:'hello',requestId:'once'};
+ await f.request('send',input);await f.request('send',input);
+ assert.deepEqual(calls,[['owner','binding','group']]);assert.equal(f.sends,1);
+});
+
 test('confirmed unbind preserves the circle and permits a fresh identical deployment',async t=>{
  const f=fixture(t,'dingtalk'),first=await deploy(f,'dingtalk');
  const original=structuredClone(first.organization.circles[0]);delete original.binding;

@@ -732,7 +732,7 @@ pub(super) fn conversation_messages(
             }
         }
         let text = row["text"].as_str().unwrap_or("[非文本消息]").to_string();
-        let automated = automated_sender(row) || automated_text(&text);
+        let automated = automated_sender(row) || ding_automated_text(&text);
         let sender = if sender_id == user_id {
             if open_id.is_empty() && self_open_id.is_empty() {
                 sender_id.clone()
@@ -762,6 +762,8 @@ pub(super) fn conversation_messages(
                 mentioned_self: false,
                 quoted: if target.kind == "direct" {
                     None
+                } else if row["messageId"] == target.id {
+                    super::dingtalk_quote::target_history_quote(row, rows, target)?
                 } else {
                     history_quote(row, &target.conversation)
                 },
@@ -807,6 +809,69 @@ fn unknown_delivery() -> MessageError {
     }
 }
 
+// Use one public identity for a group reply. The generator still returns
+// the generic marker for the default persona and direct conversations.
+pub(super) fn ding_persona_tag(alias: &str, role: Option<&str>) -> String {
+    fn label(value: &str) -> String {
+        value
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '【' | '】' | '\u{2028}' | '\u{2029}'))
+            .take(80)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    }
+    let name = label(alias);
+    let name = if name.is_empty() { "分身" } else { &name };
+    match role.map(label).filter(|s| !s.is_empty()) {
+        Some(role) => format!("【{name} · {role}】"),
+        None => format!("【{name}】"),
+    }
+}
+
+pub(super) fn ding_persona_reply(text: &str, alias: &str, role: Option<&str>) -> String {
+    let tag = ding_persona_tag(alias, role);
+    let mut body = text.trim_start();
+    while let Some(rest) = body
+        .strip_prefix("【AI 代答】")
+        .or_else(|| body.strip_prefix(&tag))
+    {
+        body = rest.trim_start();
+    }
+    format!("{tag}\n{body}")
+}
+
+// Native replies can have a platform-added @recipient before the signature.
+// Don't classify ordinary bracketed titles as automated messages.
+pub(super) fn ding_automated_text(text: &str) -> bool {
+    automated_text(text)
+        || regex_is_match(
+            r"^\s*(?:[@＠][^\s【】]+\s*)?【[^【】\r\n]{1,80} · [^【】\r\n]{1,80}】\r?\n",
+            text,
+        )
+}
+
+pub(super) fn ding_reply_parts(text: &str, auto_reply: bool) -> Vec<String> {
+    // A persona signature occupies the first line, including its newline.
+    // Repeat it on every part, without interpreting manual messages as signatures.
+    let legacy = marker_tag(text);
+    let marker = if auto_reply && legacy.is_empty() && text.starts_with('【') {
+        text.split_once("】\n")
+            .filter(|(label, _)| label.chars().count() <= 1 + 80 + 3 + 80)
+            .map_or("", |(_, body)| &text[..text.len() - body.len()])
+    } else {
+        &legacy
+    };
+    if marker.is_empty() {
+        return split_reply(text, 6000);
+    }
+    let body = &text.trim_start()[marker.len()..];
+    split_reply(body, 6000 - marker.len())
+        .into_iter()
+        .map(|part| format!("{marker}{part}"))
+        .collect()
+}
+
 pub(crate) async fn dingtalk_send(
     root: &str,
     profile: &str,
@@ -815,25 +880,7 @@ pub(crate) async fn dingtalk_send(
     text: &str,
     auto_reply: bool,
 ) -> Result<(), MessageError> {
-    let marker = if marker_tag(text).is_empty() {
-        "【AI 代答】".to_string()
-    } else {
-        marker_tag(text)
-    };
-    let body = if marker_tag(text).is_empty() {
-        text
-    } else {
-        &text[marker.len()..]
-    };
-    let parts = if marker_tag(text).is_empty() {
-        split_reply(body, 6000)
-    } else {
-        let budget = 6000 - marker.len();
-        split_reply(body, budget)
-            .into_iter()
-            .map(|part| format!("{marker}{part}"))
-            .collect::<Vec<_>>()
-    };
+    let parts = ding_reply_parts(text, auto_reply);
     let mut native_reply = auto_reply && target.kind != "direct";
     for (index, part) in parts.iter().enumerate() {
         if native_reply {
@@ -1178,6 +1225,87 @@ pub(super) fn belongs_to_organization(row: &Value, corp: &str) -> bool {
     })
 }
 
+// A copied DingTalk address can arrive only on the ordinary group stream.
+// Treat it as a form of address, never as a native mention or identity proof.
+pub(super) fn group_address(text: &str) -> Option<&str> {
+    let (token, body) = text.trim_start().split_once(char::is_whitespace)?;
+    let token = token.strip_prefix(['@', '＠'])?;
+    (!body.trim().is_empty() && regex_is_match(r"^[^@＠()\s]{1,64}\([^@＠()\s]{1,64}\)$", token))
+        .then_some(token)
+}
+
+pub(super) fn addressed_member<'a>(row: &'a Value, token: &str) -> Option<(&'a str, bool)> {
+    let id = row["openDingtalkId"].as_str().filter(|id| !id.is_empty())?;
+    let name = row["memberEmpName"]
+        .as_str()
+        .filter(|name| !name.is_empty())?;
+    let matches = ["memberEmpName", "memberNick", "memberGroupNick"]
+        .iter()
+        .filter_map(|key| row[*key].as_str())
+        .any(|nick| !nick.is_empty() && token == format!("{nick}({name})"));
+    Some((id, matches))
+}
+
+pub(super) async fn addressed_to_self(
+    root: &str,
+    profile: &str,
+    group: &str,
+    self_id: &str,
+    token: &str,
+) -> Option<bool> {
+    let mut found = false;
+    let mut cursor = "0".to_owned();
+    for _ in 0..5 {
+        let raw = dingtalk_call_checked(
+            root,
+            &[
+                "chat".into(),
+                "group".into(),
+                "members".into(),
+                "--id".into(),
+                group.into(),
+                "--cursor".into(),
+                cursor.clone(),
+                "--profile".into(),
+                profile.into(),
+                "-f".into(),
+                "json".into(),
+            ],
+        )
+        .await
+        .ok()?;
+        let data = unwrap_envelope(&raw);
+        if raw["success"] == false || raw["partial"] == true || data["partial"] == true {
+            return None;
+        }
+        let rows = data["list"]
+            .as_array()
+            .or_else(|| data["members"].as_array())?;
+        for row in rows {
+            let (id, matches) = addressed_member(row, token)?;
+            if matches {
+                if found || id != self_id {
+                    return Some(false);
+                }
+                found = true;
+            }
+        }
+        if !data["hasMore"].as_bool()? {
+            return Some(found);
+        }
+        let next = match &data["nextCursor"] {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => return None,
+        };
+        if next.is_empty() || next == "0" || next == cursor {
+            return None;
+        }
+        cursor = next;
+    }
+    None
+}
+
 /// ndjson event → Incoming for DingTalk listeners.
 pub fn incoming_from_event(event: &Value) -> Option<Incoming> {
     let event_type = event["type"]
@@ -1228,7 +1356,7 @@ pub fn incoming_from_event(event: &Value) -> Option<Incoming> {
         kind: kind.to_string(),
         thread: event["thread_id"].as_str().map(str::to_string),
         automated: automated_sender(event)
-            || automated_text(content)
+            || ding_automated_text(content)
             || regex_is_match(
                 r"(?i)^(interactivecard|card)$",
                 event["msg_type"]

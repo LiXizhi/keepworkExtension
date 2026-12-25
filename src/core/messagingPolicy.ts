@@ -73,6 +73,33 @@ export function dingTalkEventQuote(event: any, profile?: string): Incoming['quot
     if ((event.corp_id && event.corp_id !== corp) || (ref.corp_id && ref.corp_id !== corp)) return;
     return {id:ref.message_id, sender:ref.sender_open_dingtalk_id, text:ref.content.slice(0,16000)};
 }
+// A copied @display(name) token can arrive on the ordinary group stream.
+// It is a form of address in opt-in groups, not a native mention.
+export function dingTalkGroupAddress(text:string) {
+    return text.trimStart().match(/^[@＠]([^@＠()\s]{1,64}\([^@＠()\s]{1,64}\))\s+\S/u)?.[1];
+}
+export async function dingTalkAddressedToSelf(token:string,self:string,read:(cursor:string)=>Promise<any>) {
+    let found=false, cursor='0';
+    for(let page=0;page<5;page++){
+        const raw=await read(cursor), data=raw?.result??raw?.data??raw;
+        const rows=data?.list??data?.members;
+        if(!Array.isArray(rows)||raw.success===false||raw.partial===true||data.partial===true||typeof data.hasMore!=='boolean')return false;
+        for(const row of rows){
+            const id=row?.openDingtalkId,name=row?.memberEmpName;
+            if(typeof id!=='string'||!id||typeof name!=='string'||!name)return false;
+            if([name,row.memberNick,row.memberGroupNick].some(nick=>typeof nick==='string'&&nick&&token===nick+'('+name+')')){
+                if(found||id!==self)return false;
+                found=true;
+            }
+        }
+        if(!data.hasMore)return found;
+        if(!['number','string'].includes(typeof data.nextCursor))return false;
+        const next=String(data.nextCursor);
+        if(!next||next==='0'||next===cursor)return false;
+        cursor=next;
+    }
+    return false;
+}
 export function incoming(event: any, profile?: string): Incoming | null {
     const type = event?.type || event?.event_type;
     const kind = type === 'user_im_message_receive_at' ? 'mention' : /^user_im_message_receive_o2o(?:_all)?$/.test(type) ? 'direct' : /^user_im_message_receive_group(?:_all)?$/.test(type) ? 'group' : null;
@@ -98,7 +125,8 @@ export function trigger(message: Incoming, config: MessageConfig, since: number,
     if (message.kind === 'direct' || message.kind === 'mention') return 'reply';
     const quotesSelf = !!self && !message.recovered && message.quoted?.sender === self && message.quoted.id &&
         message.quoted.id !== message.id && message.quoted.text.trim();
-    return config.groups.includes(message.conversation) && (quotesSelf || config.keywords.some(word => message.text.includes(word))) ? 'reply' : 'not-triggered';
+    const addressed = message.kind==='group' && message.mentionedSelf && !message.recovered && self && message.sender!==self;
+    return config.groups.includes(message.conversation) && (addressed || quotesSelf || config.keywords.some(word => message.text.includes(word))) ? 'reply' : 'not-triggered';
 }
 export function validDingTalkGroupTarget(message: Incoming, rows: Incoming[]) {
     const current = rows.find(row => row.id === message.id), quote = message.quoted;

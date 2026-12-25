@@ -508,7 +508,6 @@ pub(super) fn reconcile(base: &Value, local: &Value, remote: &Value) -> Value {
 
 // Kept under tests until circle-based persona routing is attached to the
 // messaging service. Owner-operated circle APIs do not grant reply routing.
-#[cfg(test)]
 pub(super) fn circle_agent_context(org: &Value, persona_id: &str, binding: &Value) -> String {
     rows(&org["circles"])
         .iter()

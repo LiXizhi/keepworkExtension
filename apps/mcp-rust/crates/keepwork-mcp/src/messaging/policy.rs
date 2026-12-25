@@ -1219,17 +1219,23 @@ pub(crate) fn trigger(
         return "reply".into();
     }
     if config.groups.contains(&message.conversation)
-        && (message.quoted.as_ref().is_some_and(|quote| {
-            !message.recovered
-                && !self_id.is_empty()
-                && quote.sender == self_id
-                && !quote.id.is_empty()
-                && quote.id != message.id
-                && !quote.text.trim().is_empty()
-        }) || config
-            .keywords
-            .iter()
-            .any(|word| message.text.contains(word.as_str())))
+        && ((message.kind == "group"
+            && message.mentioned_self
+            && !message.recovered
+            && !self_id.is_empty()
+            && message.sender != self_id)
+            || message.quoted.as_ref().is_some_and(|quote| {
+                !message.recovered
+                    && !self_id.is_empty()
+                    && quote.sender == self_id
+                    && !quote.id.is_empty()
+                    && quote.id != message.id
+                    && !quote.text.trim().is_empty()
+            })
+            || config
+                .keywords
+                .iter()
+                .any(|word| message.text.contains(word.as_str())))
     {
         return "reply".into();
     }

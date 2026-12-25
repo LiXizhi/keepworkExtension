@@ -20,7 +20,7 @@ fn configured_name(name: &str) -> Option<&str> {
     .then_some(n)
 }
 
-pub(super) fn public_name<'a>(display_name: &'a str, prompt: &'a str) -> Option<&'a str> {
+pub(crate) fn public_name<'a>(display_name: &'a str, prompt: &'a str) -> Option<&'a str> {
     let portrait = role(prompt);
     public_field(
         portrait,

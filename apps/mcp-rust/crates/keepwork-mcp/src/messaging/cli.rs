@@ -664,7 +664,16 @@ pub(crate) async fn cli_call(
     Ok(value)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static DWS_FIXTURE: fn(&[String]) -> Value;
+}
+
 pub(crate) async fn dws_call(args: &[String], cwd: &str) -> Result<Value, DwsError> {
+    #[cfg(test)]
+    if let Ok(response) = DWS_FIXTURE.try_with(|fake| fake(args)) {
+        return Ok(response);
+    }
     let program = resolve_dws()?;
     cli_call(&program, args, cwd, false).await
 }

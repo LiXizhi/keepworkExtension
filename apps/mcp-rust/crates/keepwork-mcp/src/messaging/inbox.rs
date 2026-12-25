@@ -2,7 +2,7 @@
 
 use super::*;
 use super::{dingtalk::*, feishu::*, lifecycle::*, policy::*, service::*};
-use crate::personas::{auto_reply, wechat_weather};
+use crate::personas::{auto_reply, wechat_weather, CircleReply};
 
 // Channel rules are independent of the persona's serialized role and skills.
 // The default prompt's safety requirements already live in the shared system
@@ -123,12 +123,43 @@ pub(crate) fn trim_inbox(box_: &mut InboxStore) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decide_incoming(
     inner: &mut Inner,
     binding_id: &str,
     message: &Incoming,
     recovered: bool,
     all_groups: bool,
+) -> IncomingDecision {
+    decide_routed(inner, binding_id, message, recovered, all_groups, None)
+}
+
+fn reply_trigger(
+    message: &Incoming,
+    config: &MessageConfig,
+    since: i64,
+    self_id: &str,
+    route: Option<&CircleReply>,
+) -> String {
+    let reason = trigger(message, config, since, self_id);
+    if reason == "not-triggered"
+        && message.kind == "group"
+        && !message.recovered
+        && route.is_some_and(|r| r.named)
+        && config.groups.contains(&message.conversation)
+    {
+        return "reply".into();
+    }
+    reason
+}
+
+pub(super) fn decide_routed(
+    inner: &mut Inner,
+    binding_id: &str,
+    message: &Incoming,
+    recovered: bool,
+    all_groups: bool,
+    circle_reply: Option<CircleReply>,
 ) -> IncomingDecision {
     let total: usize = inner
         .runs
@@ -209,11 +240,12 @@ pub(crate) fn decide_incoming(
     };
     let run = inner.runs.get_mut(binding_id).unwrap();
     let box_ = inner.inbox.get_mut(binding_id).unwrap();
-    let reason = trigger(
+    let reason = reply_trigger(
         message,
         &config,
         if recovered { 0 } else { run.since },
         &run.self_id,
+        circle_reply.as_ref(),
     );
     run.receipts
         .push(json!({ "id": digest, "time": now_ms(), "state": "ignored" }));
@@ -317,6 +349,7 @@ pub(crate) fn decide_incoming(
         return IncomingDecision::Save;
     }
     let job = MessageJob {
+        circle_reply,
         message: message.clone(),
         receipt_id: digest.clone(),
         pending_group: None,
@@ -353,7 +386,7 @@ impl MessagingService {
         generation: u64,
         event: Value,
     ) {
-        let binding = {
+        let (binding, self_id, since) = {
             let inner = self.lock();
             let Some(run) = inner.runs.get(binding_id).filter(|run| {
                 run.generation == generation
@@ -368,11 +401,27 @@ impl MessagingService {
             {
                 return;
             }
-            run.binding.clone()
+            (run.binding.clone(), run.self_id.clone(), run.since)
         };
         let Some(mut message) = incoming_from_event(&event) else {
             return;
         };
+        // A directly bound assistant has no circle role. Only match its
+        // exact public name on our own account, not other users' headings.
+        if message.kind != "direct" && message.sender == self_id && !message.automated {
+            if let (Some(owner), Some(id)) = (&binding.agent_owner, &binding.agent_id) {
+                if id != "default-persona" {
+                    if let Some(profile) = self.personas.persona_reply_profile(owner, id) {
+                        let alias =
+                            crate::personas::identity::public_name(&profile.name, &profile.prompt)
+                                .unwrap_or("分身");
+                        let tag = ding_persona_tag(alias, None);
+                        message.automated =
+                            message.text.lines().next().is_some_and(|line| line == tag);
+                    }
+                }
+            }
+        }
         if message.kind != "direct" && event["quoted_message"].is_object() {
             if self
                 .lock()
@@ -396,8 +445,73 @@ impl MessagingService {
                 .await;
             }
         }
+        // A group event can precede the native @ event. A verified self
+        // quote already triggers a job, but the outer @ still selects its role.
+        let quotes_self = message.quoted.as_ref().is_some_and(|q| q.sender == self_id);
+        if message.kind == "group"
+            && message.time >= since
+            && !message.automated
+            && !self_id.is_empty()
+            && message.sender != self_id
+            && (event["quoted_message"].is_null() || quotes_self)
+            && !event["forward_messages"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+        {
+            if let Some(token) = group_address(&message.text) {
+                let eligible = read_rules(&binding.root, binding.rules_dir.as_deref()).is_ok_and(
+                    |(config, _)| {
+                        config.groups.contains(&message.conversation)
+                            && (quotes_self
+                                || trigger(&message, &config, since, &self_id) == "not-triggered")
+                    },
+                );
+                if eligible {
+                    message.mentioned_self = matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(8),
+                            addressed_to_self(
+                                &binding.root,
+                                &binding.profile,
+                                &message.conversation,
+                                &self_id,
+                                token
+                            ),
+                        )
+                        .await,
+                        Ok(Some(true))
+                    );
+                }
+            }
+        }
         self.handle_incoming_generation(binding_id, message, false, Some(generation))
             .await;
+    }
+
+    pub(super) fn select_circle_reply(
+        &self,
+        binding: &Binding,
+        message: &Incoming,
+    ) -> Option<CircleReply> {
+        if binding.channel != "dingtalk"
+            || binding.agent_id.as_deref() != Some("default-persona")
+            || message.kind == "direct"
+            || message.recovered
+            || message.automated
+            || automated_text(&message.text)
+        {
+            return None;
+        }
+        let target =
+            json!({"channel":binding.channel,"account":binding.profile,"id":message.conversation});
+        self.personas.circle_reply(
+            &self.home,
+            binding.agent_owner.as_deref()?,
+            &binding.root,
+            &target,
+            &message.text,
+            message.kind == "mention" || message.mentioned_self,
+        )
     }
 
     pub(crate) async fn handle_incoming_generation(
@@ -409,15 +523,19 @@ impl MessagingService {
     ) {
         let mut message = message;
         message.recovered = recovered;
-        let all_groups = {
-            let binding = {
-                let inner = self.lock();
-                inner.runs.get(binding_id).map(|run| run.binding.clone())
-            };
-            match binding {
-                Some(binding) => Self::has_available_agent(&binding, &self.personas.lock().rows),
-                None => false,
-            }
+        let Some(binding) = self
+            .lock()
+            .runs
+            .get(binding_id)
+            .map(|run| run.binding.clone())
+        else {
+            return;
+        };
+        let all_groups = Self::has_available_agent(&binding, &self.personas.lock().rows);
+        let route = if all_groups {
+            self.select_circle_reply(&binding, &message)
+        } else {
+            None
         };
         let (decision, pending) = {
             let mut inner = self.lock();
@@ -429,7 +547,9 @@ impl MessagingService {
             }) {
                 return;
             }
-            let decision = decide_incoming(&mut inner, binding_id, &message, recovered, all_groups);
+            let decision = decide_routed(
+                &mut inner, binding_id, &message, recovered, all_groups, route,
+            );
             enterprise::admit(&mut inner, binding_id, &message, decision)
         };
         if let Some(key) = pending {
@@ -597,6 +717,7 @@ impl MessagingService {
         conversation: String,
         job: MessageJob,
     ) {
+        let route = job.circle_reply;
         let mut message = job.message;
         let receipt_id = job.receipt_id;
         let (
@@ -676,6 +797,32 @@ impl MessagingService {
         if cancelled() {
             return;
         }
+        // Keep the binding responder for cancellation and authentication. The
+        // selected persona supplies only this turn's profile and circle role.
+        let route_current = |message: &Incoming| {
+            let Some(expected) = route.as_ref() else {
+                return true;
+            };
+            let binding = self
+                .lock()
+                .runs
+                .get(binding_id)
+                .map(|run| run.binding.clone());
+            binding
+                .and_then(|b| self.select_circle_reply(&b, message))
+                .as_ref()
+                == Some(expected)
+        };
+        if !route_current(&message) {
+            self.set_receipt(
+                binding_id,
+                &receipt_id,
+                "cancelled",
+                Some("圈子分工或智能体设置已变化"),
+            );
+            return;
+        }
+        let responder = route.as_ref().map(|r| &r.agent_id).or(agent_id.as_ref());
         let brain_root = if agent_id.is_some() {
             valid_root(&root).ok()
         } else {
@@ -739,17 +886,20 @@ impl MessagingService {
                 .filter(|parent| parent.sender == self_id)
                 .cloned();
         }
-        if !snapshot.iter().any(|row| row.id == message.id)
-            || (dingtalk_group
-                && (!super::dingtalk_quote::verify_group_target(&message, &snapshot)
-                    || trigger(&message, &config, 0, &self_id) != "reply"))
+        let skip_reason = if !snapshot.iter().any(|row| row.id == message.id) {
+            Some("原消息不可见或已撤回，保持沉默")
+        } else if dingtalk_group && !super::dingtalk_quote::verify_group_target(&message, &snapshot)
         {
-            self.set_receipt(
-                binding_id,
-                &receipt_id,
-                "ignored",
-                Some("原消息不可见或已撤回，保持沉默"),
-            );
+            Some("群消息或引用与历史记录不一致，保持沉默")
+        } else if dingtalk_group
+            && reply_trigger(&message, &config, 0, &self_id, route.as_ref()) != "reply"
+        {
+            Some("群消息未通过自动回复规则复核，保持沉默")
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
+            self.set_receipt(binding_id, &receipt_id, "ignored", Some(reason));
             return;
         }
         if already_answered(&snapshot, &message, &self_id, channel == "feishu") {
@@ -776,12 +926,26 @@ impl MessagingService {
                     && !quote.id.is_empty()
                     && !quote.text.trim().is_empty()
             })
-            .map(|quote| quote.text.as_str());
-        let current_persona = || match (&agent_owner, &agent_id) {
+            .map(|quote| {
+                snapshot
+                    .iter()
+                    .find(|r| r.id == quote.id)
+                    .map_or(quote.text.as_str(), |r| r.text.as_str())
+            });
+        let current_persona = || match (&agent_owner, responder) {
             (Some(owner), Some(id)) => self.personas.persona_reply_profile(owner, id),
             _ => None,
         };
         let persona = current_persona();
+        if route.is_some() && persona.is_none() {
+            self.set_receipt(
+                binding_id,
+                &receipt_id,
+                "cancelled",
+                Some("群聊智能体已不可用"),
+            );
+            return;
+        }
         let read_brain = || match &persona {
             Some(reply) => agent_brain_instructions(&root, &reply.prompt),
             None => Ok(String::new()),
@@ -827,7 +991,7 @@ impl MessagingService {
             profile,
             root,
             owner_hash,
-            agent_id,
+            responder,
             name,
             role,
             model,
@@ -839,11 +1003,15 @@ impl MessagingService {
         ])
         .to_string()
         .as_bytes()]);
+        let history_key = match &route {
+            Some(r) => sha256_hex(&[history_key.as_bytes(), r.context.as_bytes()]),
+            None => history_key,
+        };
         let unchanged = || {
-            if current_persona() != persona {
+            if !route_current(&message) || current_persona() != persona {
                 return false;
             }
-            if let Some(id) = &agent_id {
+            if let Some(id) = responder {
                 let Some(expected_root) = &brain_root else {
                     return false;
                 };
@@ -901,7 +1069,13 @@ impl MessagingService {
                     guidance: ding_guidance(&brain, &prompt),
                 },
                 question: question.to_owned(),
-                group: dingtalk_group.then(|| json!({"quotedContext":quote})),
+                group: dingtalk_group.then(|| {
+                    let mut group = json!({"quotedContext":quote});
+                    if let Some(r) = &route {
+                        group["circleRole"] = json!({"name":r.role,"context":r.context});
+                    }
+                    group
+                }),
                 history,
                 forecast: forecast.clone(),
                 scope: (config.knowledge.clone(), "allow".into()),
@@ -980,6 +1154,15 @@ impl MessagingService {
             self.set_receipt(binding_id, &receipt_id, "ignored", Some("模型判断无需回复"));
             return;
         };
+        let text = if dingtalk_group
+            && responder.is_some_and(|id| !id.is_empty() && id != "default-persona")
+            && persona.is_some()
+        {
+            let alias = crate::personas::identity::public_name(name, role).unwrap_or("分身");
+            ding_persona_reply(&text, alias, route.as_ref().map(|r| r.role.as_str()))
+        } else {
+            text
+        };
         let mut lookup_retried = false;
         let delivery = loop {
             let recheck = if channel == "feishu" {
@@ -992,15 +1175,7 @@ impl MessagingService {
                     // Unrelated new questions in a busy group must not cancel
                     // a verified reply to this specific message.
                     let same = if dingtalk_group && message.quoted.is_some() {
-                        super::dingtalk_quote::verify_group_target(&message, &recheck)
-                            && snapshot
-                                .iter()
-                                .find(|r| r.id == message.id)
-                                .map(|r| (&r.quoted, r.time, r.automated))
-                                == recheck
-                                    .iter()
-                                    .find(|r| r.id == message.id)
-                                    .map(|r| (&r.quoted, r.time, r.automated))
+                        super::dingtalk_quote::verify_quoted_recheck(&message, &snapshot, &recheck)
                     } else {
                         recheck
                             .iter()
@@ -1447,6 +1622,47 @@ impl MessagingService {
         Ok(json!({ "conversations": conversations }))
     }
 
+    fn cancel_pending_replies(run: &mut Runtime, conversation: &str) {
+        run.active.remove(conversation);
+        if let Some(queue) = run.queues.remove(conversation) {
+            for job in queue {
+                if let Some(receipt) = run
+                    .receipts
+                    .iter_mut()
+                    .find(|row| row["id"].as_str() == Some(job.receipt_id.as_str()))
+                {
+                    receipt["state"] = json!("cancelled");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn prepare_circle_send(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        id: &str,
+        conversation: &str,
+    ) -> Result<(), MessageError> {
+        self.assert_agent_binding(owner, agent_id, id)?;
+        let mut inner = self.lock();
+        let run = inner
+            .runs
+            .get_mut(id)
+            .ok_or_else(|| MessageError::bad("Messaging configuration not found"))?;
+        if run.binding.channel != "dingtalk" {
+            drop(inner);
+            return self
+                .inbox_action(owner, agent_id, id, conversation, "pause")
+                .map(|_| ());
+        }
+        // A DingTalk circle post supersedes outstanding replies only. Never
+        // change a persistent pause that the owner controls in the inbox.
+        Self::cancel_pending_replies(run, conversation);
+        self.persist_run(run);
+        Ok(())
+    }
+
     pub fn inbox_action(
         &self,
         owner: &str,
@@ -1498,18 +1714,7 @@ impl MessagingService {
                     box_.paused.push(conversation.to_string());
                 }
                 if let Some(run) = inner.runs.get_mut(id) {
-                    run.active.remove(conversation);
-                    if let Some(queue) = run.queues.remove(conversation) {
-                        for job in queue {
-                            if let Some(receipt) = run
-                                .receipts
-                                .iter_mut()
-                                .find(|row| row["id"].as_str() == Some(job.receipt_id.as_str()))
-                            {
-                                receipt["state"] = json!("cancelled");
-                            }
-                        }
-                    }
+                    Self::cancel_pending_replies(run, conversation);
                 }
             }
             "resume" => {
@@ -1591,18 +1796,7 @@ impl MessagingService {
                 box_.paused.push(conversation.to_string());
             }
             if let Some(run) = inner.runs.get_mut(id) {
-                run.active.remove(conversation);
-                if let Some(queue) = run.queues.remove(conversation) {
-                    for job in queue {
-                        if let Some(receipt) = run
-                            .receipts
-                            .iter_mut()
-                            .find(|row| row["id"].as_str() == Some(job.receipt_id.as_str()))
-                        {
-                            receipt["state"] = json!("cancelled");
-                        }
-                    }
-                }
+                Self::cancel_pending_replies(run, conversation);
             }
             let row = json!({
                 "id": request_id,

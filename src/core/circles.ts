@@ -7,7 +7,7 @@ import {CircleChannels,CircleMessage} from './circleChannels';
 import {MessageAgent} from './personaMessaging';
 type Binding={id:string;channel:string;profile:string;root:string;enabled:boolean};
 type State={groups:Record<string,any>;receipts:Record<string,any>;discovery?:Record<string,any>;memberSync?:Record<string,any>};
-export type CircleDependencies={root:(owner:string)=>string;bindings:(owner:string)=>Binding[];allowed:(owner:string,id:string)=>boolean;agents:(owner:string)=>MessageAgent[];pause:(owner:string,binding:string,group:string)=>void};
+export type CircleDependencies={root:(owner:string)=>string;bindings:(owner:string)=>Binding[];allowed:(owner:string,id:string)=>boolean;agents:(owner:string)=>MessageAgent[];prepareSend:(owner:string,binding:string,group:string)=>void};
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
 const groupVersion=(s:GroupSnapshot)=>JSON.stringify([s.name,s.description??null,s.members.map(m=>m.id).sort()]);
 /** Only a validated host owner can invoke this service. No external-message tool grants. */
@@ -311,8 +311,12 @@ export class Circles {
         if(action==='send'){
             if(typeof input.text!=='string'||!input.text.trim()||input.text.length>16000||!/^[-\w]{1,50}$/.test(input.requestId))throw Error('Invalid message');
             const reply=input.replyId?(record.messages||[]).find((m:CircleMessage)=>m.id===input.replyId):undefined;if(input.replyId&&!reply)throw Error('请先加载被回复消息');
-            this.guard(owner,root,binding);this.revision(this.read(root),org.revision);this.deps.pause(owner,binding.id,c.binding.id);
-            await this.effect(owner,root,state,'send:'+key+':'+input.requestId,()=>this.channel.send(root,c.binding!,input.requestId,input.text,reply,()=>{this.guard(owner,root,binding);this.revision(this.read(root),org.revision);}),hash(JSON.stringify([input.text,input.replyId||''])));return {status:'sent'};
+            this.guard(owner,root,binding);this.revision(this.read(root),org.revision);
+            await this.effect(owner,root,state,'send:'+key+':'+input.requestId,()=>{
+                this.deps.prepareSend(owner,binding.id,c.binding!.id);
+                return this.channel.send(root,c.binding!,input.requestId,input.text,reply,()=>{this.guard(owner,root,binding);this.revision(this.read(root),org.revision);});
+            },hash(JSON.stringify([input.text,input.replyId||''])));
+            return {status:'sent'};
         }
         throw Error('Unknown circles action');
     }

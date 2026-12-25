@@ -1,6 +1,9 @@
 //! Owner-scoped circle design and explicit, receipted IM operations.
 //! The brain files and daemon-local state use the Node runtime's layout.
 
+mod routing;
+pub(crate) use routing::CircleReply;
+
 use super::circle_channels::CircleChannels;
 use super::circle_model::*;
 use super::util::{now_ms, sha256_hex};
@@ -1457,29 +1460,32 @@ impl Circles {
                         .map(|p| s(&p["agentId"]).to_string())
                         .unwrap_or_default()
                 };
-                app.messaging
-                    .inbox_action(
-                        &scope.owner,
-                        &agent,
-                        s(&binding["id"]),
-                        s(&b["id"]),
-                        "pause",
-                    )
-                    .map_err(MessageError::into_persona_error)?;
                 Box::pin(self.effect(
                     scope,
                     &mut state,
                     &format!("send:{key}:{}", s(&input["requestId"])),
                     &hash(&serde_json::to_string(&json!([text, s(&input["replyId"])])).unwrap()),
                     Value::Null,
-                    channel.send(
-                        &scope.root,
-                        b,
-                        s(&input["requestId"]),
-                        text,
-                        reply.as_ref(),
-                        &guard,
-                    ),
+                    async {
+                        app.messaging
+                            .prepare_circle_send(
+                                &scope.owner,
+                                &agent,
+                                s(&binding["id"]),
+                                s(&b["id"]),
+                            )
+                            .map_err(MessageError::into_persona_error)?;
+                        channel
+                            .send(
+                                &scope.root,
+                                b,
+                                s(&input["requestId"]),
+                                text,
+                                reply.as_ref(),
+                                &guard,
+                            )
+                            .await
+                    },
                 ))
                 .await?;
                 Ok(json!({"status":"sent"}))

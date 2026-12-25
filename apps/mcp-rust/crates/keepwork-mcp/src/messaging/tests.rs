@@ -1069,6 +1069,69 @@ fn dingtalk_org_rules_remain_separate_when_bound_to_one_persona() {
 }
 
 #[test]
+fn circle_send_cancels_pending_work_but_keeps_dingtalk_mention_policy() {
+    use super::inbox::{decide_incoming, IncomingDecision};
+    let f = LifecycleFixture::new();
+    let enqueue = |id: &str| {
+        let msg = message(id, "chat", "@self hello", "mention");
+        decide_incoming(&mut f.service.lock(), "binding", &msg, false, false)
+    };
+    let send = || {
+        f.service
+            .prepare_circle_send("owner", "agent", "binding", "chat")
+            .unwrap()
+    };
+    {
+        let mut inner = f.service.lock();
+        let run = inner.runs.get_mut("binding").unwrap();
+        run.binding.agent_owner = Some("owner".into());
+        run.binding.agent_id = Some("agent".into());
+        run.since = 0;
+        run.subscriptions = subscription_key(&MessageConfig::default(), false);
+    }
+    assert!(matches!(enqueue("before"), IncomingDecision::SaveQueue));
+    assert!(f
+        .service
+        .prepare_circle_send("other", "agent", "binding", "chat")
+        .is_err());
+    assert_eq!(f.service.lock().runs["binding"].queues["chat"].len(), 1);
+    send();
+    {
+        let inner = f.service.lock();
+        let run = &inner.runs["binding"];
+        assert!(!run.queues.contains_key("chat"));
+        assert_eq!(run.receipts.last().unwrap()["state"], "cancelled");
+    }
+    assert!(matches!(enqueue("after"), IncomingDecision::SaveQueue));
+    assert!(matches!(enqueue("after"), IncomingDecision::Done));
+    f.service
+        .inbox_action("owner", "agent", "binding", "chat", "pause")
+        .unwrap();
+    send();
+    assert!(matches!(enqueue("paused"), IncomingDecision::Save));
+    assert_eq!(
+        f.service.lock().runs["binding"].receipts.last().unwrap()["reason"],
+        "taken-over"
+    );
+    f.service
+        .inbox_action("owner", "agent", "binding", "chat", "resume")
+        .unwrap();
+    assert!(matches!(enqueue("resumed"), IncomingDecision::SaveQueue));
+    f.service
+        .lock()
+        .runs
+        .get_mut("binding")
+        .unwrap()
+        .binding
+        .channel = "feishu".into();
+    send();
+    assert!(f.service.lock().inbox["binding"]
+        .paused
+        .iter()
+        .any(|id| id == "chat"));
+}
+
+#[test]
 fn feishu_delayed_group_mention_gets_one_more_poll_and_one_queue_entry() {
     let f = LifecycleFixture::new();
     let mut inner = f.service.lock();
@@ -2215,6 +2278,466 @@ fn ding_quote_event() -> Value {
     "sender_open_dingtalk_id":"peer","content":"它怎么用？","create_time":now_ms(),
     "quoted_message":{"message_id":"old","conversation_id":"g","sender_open_dingtalk_id":"me",
         "content":"【AI 代答】活动模型是电影方块的演员。"}})
+}
+
+#[tokio::test]
+async fn ding_group_address_checks_roster_and_deduplicates_native_mention() {
+    fn roster(args: &[String]) -> Value {
+        if args[1] == "+messages-mget" {
+            assert_eq!(args[3], "quote");
+            return json!({"messages":[]});
+        }
+        assert_eq!(&args[..5], ["chat", "group", "members", "--id", "g"]);
+        assert_eq!(args[8], "corp:user");
+        json!({"success":true,"result":{"hasMore":false,"list":[
+            {"memberEmpName":"小林","openDingtalkId":"me","memberNick":"小林"},
+            {"memberEmpName":"小陈","openDingtalkId":"other"}
+        ]}})
+    }
+    for text in [
+        "小林 在吗",
+        "转发 @小林(小林) 在吗",
+        "@小林(小林)同学 在吗",
+        "@小林(小林) ",
+    ] {
+        assert!(group_address(text).is_none());
+    }
+    let f = LifecycleFixture::new();
+    let mut config = default_config();
+    config["groups"] = json!(["g"]);
+    std::fs::write(
+        f.home.join("brain").join(RULE_DIR).join("config.json"),
+        config.to_string(),
+    )
+    .unwrap();
+    let generation = {
+        let mut inner = f.service.lock();
+        let run = inner.runs.get_mut("binding").unwrap();
+        run.since = 0;
+        run.self_id = "me".into();
+        run.subscriptions = subscription_key(&config_value(&config).unwrap(), false);
+        // Keep the job queued; no delivery or model is needed in this test.
+        run.active.insert("g".into(), "busy".into());
+        run.generation
+    };
+    let event = json!({"type":"user_im_message_receive_group_all","message_id":"new",
+        "sender_open_dingtalk_id":"other","conversation_id":"g","event_time":now_ms(),
+        "content":"@小林(小林) 在吗"});
+    let receive = |event| f.service.receive_event("binding", generation, event);
+    super::cli::DWS_FIXTURE
+        .scope(roster, async {
+            for (id, field, value) in [
+                ("wrong", "content", json!("@小陈(小陈) 在吗")),
+                ("outside", "conversation_id", json!("outside")),
+                ("own", "sender_open_dingtalk_id", json!("me")),
+                ("quote", "quoted_message", json!({})),
+                ("forward", "forward_messages", json!([{}])),
+            ] {
+                let mut other = event.clone();
+                other["message_id"] = json!(id);
+                other[field] = value;
+                receive(other).await;
+            }
+            assert!(f.service.lock().runs["binding"].queues.is_empty());
+            receive(event.clone()).await;
+            let mut native = event.clone();
+            native["type"] = json!("user_im_message_receive_at");
+            receive(native).await;
+            let mut quoted = event.clone();
+            quoted["message_id"] = json!("follow-up");
+            quoted["quoted_message"] = ding_quote_event()["quoted_message"].clone();
+            receive(quoted.clone()).await;
+            quoted["type"] = json!("user_im_message_receive_at");
+            receive(quoted).await;
+            let inner = f.service.lock();
+            let jobs = &inner.runs["binding"].queues["g"];
+            assert_eq!(jobs.len(), 2);
+            assert!(jobs[1].message.mentioned_self);
+            assert!(jobs[0].message.mentioned_self);
+            assert_eq!(jobs[0].message.kind, "group");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn ding_group_address_rejects_ambiguous_or_incomplete_rosters() {
+    let lookup = || addressed_to_self("root", "corp:user", "g", "me", "小林(小林)");
+    let ambiguous = |args: &[String]| {
+        if args[6] == "0" {
+            json!({"hasMore":true,"nextCursor":2,"list":[{"memberEmpName":"小林","openDingtalkId":"me"}]})
+        } else {
+            json!({"hasMore":false,"list":[{"memberEmpName":"小林","openDingtalkId":"other"}]})
+        }
+    };
+    assert_eq!(
+        super::cli::DWS_FIXTURE.scope(ambiguous, lookup()).await,
+        Some(false)
+    );
+    let partial = |_: &[String]| json!({"hasMore":true,"list":[{"memberEmpName":"小林","openDingtalkId":"me"}]});
+    assert_eq!(super::cli::DWS_FIXTURE.scope(partial, lookup()).await, None);
+}
+
+#[test]
+fn ding_persona_signatures_preserve_identity_and_ignore_echoes() {
+    let tag = "【AIChat 测试助手 · 测试工程师】";
+    let body = "登录检查。".repeat(1000);
+    let text = ding_persona_reply(
+        &format!("【AI 代答】{tag}\n{body}"),
+        "AIChat 测试助手",
+        Some("测试工程师"),
+    );
+    assert_eq!(text, format!("{tag}\n{body}"));
+    let parts = ding_reply_parts(&text, true);
+    assert!(parts.len() > 1);
+    let mut joined = String::new();
+    for part in parts {
+        assert!(part.len() <= 6000 && ding_automated_text(&part));
+        assert!(ding_automated_text(&format!("@小陈(小陈) {part}")));
+        joined.push_str(part.strip_prefix(&format!("{tag}\n")).unwrap());
+    }
+    assert_eq!(joined, body);
+    assert_eq!(
+        ding_persona_reply("【AI 代答】好", "小林", None),
+        "【小林】\n好"
+    );
+    assert!(!ding_automated_text("【通知】\n请核实"));
+    let long = ding_persona_reply("【AI 代答】正文", &"名".repeat(90), Some(&"岗".repeat(90)));
+    assert!(ding_automated_text(&long));
+    assert!(long.ends_with("岗】\n正文"));
+    let mut echoed = ding_quote_event();
+    echoed["type"] = json!("user_im_message_receive_at");
+    echoed["content"] = json!(text);
+    let m = incoming_from_event(&echoed).unwrap();
+    assert_eq!(trigger(&m, &MessageConfig::default(), 0, "me"), "echo");
+    assert!(!ding_automated_text("请看【名字 · 角色】\n示例"));
+    assert!(ding_automated_text("【AI 代答】【小林 · 测试工程师】\n好"));
+    assert_eq!(
+        ding_reply_parts("【AI 代答】好", true),
+        vec!["【AI 代答】好"]
+    );
+    assert_eq!(ding_reply_parts(&text, false).concat(), text);
+    let titled = format!("【AI 代答】【报告】\n{body}");
+    let main = ding_reply_parts(&titled, true);
+    assert!(main.iter().all(|s| s.starts_with("【AI 代答】")));
+    assert_eq!(main.concat().matches("【报告】").count(), 1);
+}
+
+#[tokio::test]
+async fn ding_circle_role_routes_one_reply_and_preserves_direct_persona() {
+    // Plain @, native reply + @, and @ arriving without its parent metadata.
+    for (quoted, event_has_quote) in [(false, false), (true, true), (true, false)] {
+        run_circle_role_reply(quoted, event_has_quote).await;
+    }
+}
+
+async fn run_circle_role_reply(quoted: bool, event_has_quote: bool) {
+    use super::inbox::{decide_routed, IncomingDecision};
+    const QUESTION: &str = "@主人 请帮忙设计登录测试用例";
+    const DISPLAY: &str = "@小陈(小陈) 登录表单";
+    const RAW: &str = "@12345678 登录表单";
+    let f = LifecycleFixture::new();
+    let svc = &f.service;
+    let root = f.home.join("brain");
+    let dir = root.join(".aichat/circles");
+    std::fs::create_dir_all(&dir).unwrap();
+    let origin = "http://127.0.0.1:3002";
+    let owner = "circle-routing-owner-000000000000000";
+    svc.presence
+        .remember_client(&crate::presence::RememberClientInput {
+            session_id: "fixture",
+            url: origin,
+            token: "fixture",
+            base_url: None,
+            owner: Some(owner),
+            origin,
+            handler: false,
+            brain_root: None,
+            default_executor: None,
+        })
+        .unwrap();
+    let hash = sha256_hex(&[origin.as_bytes(), b"\0", owner.as_bytes()]);
+    let target = json!({"channel":"dingtalk","account":"corp:user","id":"g"});
+    let mut rules = default_config();
+    rules["groups"] = json!(["g"]);
+    std::fs::write(root.join(RULE_DIR).join("config.json"), rules.to_string()).unwrap();
+    let binding = {
+        let mut inner = svc.lock();
+        let run = inner.runs.get_mut("binding").unwrap();
+        run.binding.agent_owner = Some(hash.clone());
+        run.binding.agent_id = Some("default-persona".into());
+        run.self_id = "me".into();
+        run.since = 0;
+        run.subscriptions = subscription_key(&config_value(&rules).unwrap(), true);
+        run.binding.clone()
+    };
+    let row = |id: &str, name: &str| {
+        json!({"owner":hash,"root":binding.root,"name":name,"id":id,
+        "prompt":"回答软件问题","messaging":{"enabled":true,"groups":[target]}})
+    };
+    let key = |id: &str| sha256_hex(&[hash.as_bytes(), b"\0", id.as_bytes()]);
+    {
+        let mut store = svc.personas.lock();
+        store
+            .rows
+            .insert(key("default-persona"), row("default-persona", "主分身"));
+        store.rows.insert(key("qa"), row("qa", "AIChat 测试助手"));
+    }
+    let mut org = json!({"name":"Team","version":1,"revision":0,"members":[
+        {"id":"a","name":"AIChat 测试助手","kind":"persona","personaId":"qa"},
+        {"id":"b","name":"备用助手","kind":"persona","personaId":"backup"}],
+        "circles":[{"id":"product","name":"X-Product","goal":"提高质量","members":[],
+            "binding":target,"platform":"dingtalk","archived":false,"roles":[
+              {"id":"test","name":"测试工程师","responsibility":"分析边界条件","skills":["QA checklist"],
+              "holders":["a","b"],"primaryHolder":"a"}]}]});
+    let save =
+        |org: &Value| std::fs::write(dir.join("organization.json"), org.to_string()).unwrap();
+    save(&org);
+    let select = |m: &Incoming| svc.select_circle_reply(&binding, m);
+    let ask = message("new", "g", QUESTION, "mention");
+    let named = message("named", "g", "AIChat测试助手，你在吗", "group");
+    assert!(select(&named).unwrap().named);
+    let mut other_binding = binding.clone();
+    other_binding.profile = "other:user".into();
+    assert!(svc.select_circle_reply(&other_binding, &named).is_none());
+    other_binding = binding.clone();
+    other_binding.agent_owner = Some("other".into());
+    assert!(svc.select_circle_reply(&other_binding, &named).is_none());
+    other_binding = binding.clone();
+    other_binding.channel = "feishu".into();
+    assert!(svc.select_circle_reply(&other_binding, &named).is_none());
+    let mut replay = named.clone();
+    replay.recovered = true;
+    assert!(select(&replay).is_none());
+    replay.recovered = false;
+    replay.automated = true;
+    assert!(select(&replay).is_none());
+    assert!(select(&message("g1", "g", "讨论 AIChat 测试助手", "group")).is_none());
+    assert!(select(&message("g2", "g", "@主人 今天周几", "mention")).is_none());
+    assert!(select(&message("g3", "other", QUESTION, "mention")).is_none());
+    assert!(select(&message("dm", "g", QUESTION, "direct")).is_none());
+    assert!(select(&message("g4", "g", "请写测试用例", "group")).is_none());
+    let mut address = message("g5", "g", QUESTION, "group");
+    address.mentioned_self = true;
+    assert_eq!(select(&address).unwrap().agent_id, "qa");
+    svc.personas
+        .lock()
+        .rows
+        .insert(key("backup"), row("backup", "备用助手"));
+    assert_eq!(select(&ask).unwrap().agent_id, "qa");
+    assert_eq!(
+        select(&message(
+            "g6",
+            "g",
+            "@主人 备用助手，看看测试用例",
+            "mention"
+        ))
+        .unwrap()
+        .agent_id,
+        "backup"
+    );
+    org["circles"][0]["roles"][0]["primaryHolder"] = Value::Null;
+    save(&org);
+    assert!(select(&ask).is_none());
+    org["circles"][0]["archived"] = json!(true);
+    save(&org);
+    assert!(select(&named).is_none());
+    org["circles"][0]["archived"] = json!(false);
+    org["circles"][0]["roles"][0]["primaryHolder"] = json!("a");
+    save(&org);
+    let enqueue = |m: &Incoming| {
+        let route = select(m);
+        decide_routed(&mut svc.lock(), "binding", m, false, true, route)
+    };
+    let mut ask = ask;
+    if event_has_quote {
+        ask.quoted = Some(QuotedMessage {
+            id: "old".into(),
+            sender: "me".into(),
+            text: RAW.into(),
+        });
+    }
+    assert!(matches!(enqueue(&ask), IncomingDecision::SaveQueue));
+    assert!(matches!(enqueue(&ask), IncomingDecision::Done));
+    fn channel(args: &[String]) -> Value {
+        match args[1].as_str() {
+            "status" => json!({"identity":{"corp_id":"corp","user_id":"user"}}),
+            "+chat-messages" => json!({"contractVersion":"im.message-list.v1","complete":true,
+               "messages":[{"messageId":"new","senderId":"sender-1","conversationId":"g",
+                    "text":QUESTION,"createTime":1798099277000_i64}]}),
+            "message" => {
+                assert!(args.iter().any(|part| part
+                    .starts_with("【AIChat 测试助手 · 测试工程师】\n")
+                    && !part.contains("【AI 代答】")
+                    && part.contains("输入为空")));
+                json!({"deliveryStatus":"SUCCESS","conversationId":"g","referencedMessage":{"messageId":"new"}})
+            }
+            _ => panic!("unexpected DWS request"),
+        }
+    }
+    fn quoted_channel(args: &[String]) -> Value {
+        let mut result = channel(args);
+        if args[1] == "+chat-messages" {
+            result["messages"][0]["quotedMessage"] =
+                json!({"conversationId":"g","messageId":"old","text":RAW});
+            result["messages"].as_array_mut().unwrap().push(json!({
+                "messageId":"old", "senderId":"me", "conversationId":"g",
+                "text":DISPLAY, "createTime":1798099276000_i64
+            }));
+        }
+        result
+    }
+    fn quoted_model(req: &Value) -> Value {
+        let data: Value =
+            serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(data["groupContext"]["quotedContext"]["text"], DISPLAY);
+        model(req)
+    }
+    fn model(req: &Value) -> Value {
+        let data: Value =
+            serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let role = &data["groupContext"]["circleRole"];
+        assert_eq!(role["name"], "测试工程师");
+        assert!(role["context"].as_str().unwrap().contains("分析边界条件"));
+        assert!(req.to_string().contains("AIChat 测试助手"));
+        json!({"result":"输入为空时应提示补全。"})
+    }
+    super::cli::DWS_FIXTURE
+        .scope(
+            if quoted { quoted_channel } else { channel },
+            crate::personas::MODEL_FIXTURE.scope(
+                if quoted { quoted_model } else { model },
+                svc.pump_now("binding"),
+            ),
+        )
+        .await;
+    {
+        let inner = svc.lock();
+        assert_eq!(
+            inner.runs["binding"].receipts.last().unwrap()["state"],
+            "done",
+            "{:?}",
+            inner.runs["binding"].receipts
+        );
+        assert_eq!(
+            inner.inbox["binding"]
+                .messages
+                .iter()
+                .filter(|m| m["direction"] == "out")
+                .count(),
+            1
+        );
+    }
+    assert!(matches!(enqueue(&named), IncomingDecision::SaveQueue));
+    svc.personas.lock().rows.get_mut(&key("qa")).unwrap()["messaging"]["enabled"] = json!(false);
+    assert!(select(&named).is_none());
+    super::cli::DWS_FIXTURE
+        .scope(
+            |_| panic!("revoked route should not read or send"),
+            svc.pump_now("binding"),
+        )
+        .await;
+    assert_eq!(
+        svc.lock().runs["binding"].receipts.last().unwrap()["state"],
+        "cancelled"
+    );
+    svc.personas.lock().rows.get_mut(&key("qa")).unwrap()["messaging"]["enabled"] = json!(true);
+    let dm = message("direct", "private", "AIChat 测试助手 测试用例", "direct");
+    assert!(matches!(enqueue(&dm), IncomingDecision::SaveQueue));
+    {
+        let inner = svc.lock();
+        let run = &inner.runs["binding"];
+        assert!(run.queues["private"][0].circle_reply.is_none());
+        assert_eq!(run.binding.agent_id.as_deref(), Some("default-persona"));
+    }
+    fn dm_channel(args: &[String]) -> Value {
+        match args[1].as_str() {
+            "status" => json!({"identity":{"corp_id":"corp","user_id":"user"}}),
+            "+chat-messages" => json!({"contractVersion":"im.message-list.v1","complete":true,
+                "messages":[{"messageId":"direct","senderId":"sender-1","conversationId":"private",
+                    "text":"AIChat 测试助手 测试用例","createTime":1798099277000_i64}]}),
+            "+messages-send" => {
+                assert!(args.iter().any(|part| part == "【AI 代答】私聊回答。"));
+                json!({"success":true})
+            }
+            _ => panic!("unexpected direct message request"),
+        }
+    }
+    super::cli::DWS_FIXTURE
+        .scope(
+            dm_channel,
+            crate::personas::MODEL_FIXTURE.scope(
+                |req| {
+                    assert!(req["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("主分身"));
+                    let data: Value =
+                        serde_json::from_str(req["messages"][1]["content"].as_str().unwrap())
+                            .unwrap();
+                    assert!(data["groupContext"].is_null());
+                    json!({"result":"私聊回答。"})
+                },
+                svc.pump_now("binding"),
+            ),
+        )
+        .await;
+    let inner = svc.lock();
+    assert_eq!(
+        inner.runs["binding"].receipts.last().unwrap()["state"],
+        "done"
+    );
+}
+
+#[test]
+fn ding_quote_native_at_needs_visible_matching_parent() {
+    use super::dingtalk_quote::verify_group_target;
+    let mut event = ding_quote_event();
+    event["type"] = json!("user_im_message_receive_at");
+    event["quoted_message"]["content"] = json!("@12345678 原文");
+    let m = incoming_from_event(&event).unwrap();
+    let native = json!({"messageId":"new","conversationId":"g","senderId":"peer","text":m.text,
+        "createTime":m.time,"quotedMessage":{"messageId":"old","conversationId":"g","text":"@12345678 原文"}});
+    let parent = json!({"messageId":"old","conversationId":"g","senderId":"me","text":"@小陈(小陈) 原文","createTime":m.time-100});
+    let parse = |rows: &[Value]| conversation_messages(rows, &m, Some("g"), "user", "me", "me");
+    let rows = parse(&[native.clone(), parent.clone()]).unwrap();
+    assert!(verify_group_target(&m, &rows));
+    assert_eq!(rows[1].quoted, m.quoted);
+    let mut display = m.clone();
+    display.quoted.as_mut().unwrap().text = parent["text"].as_str().unwrap().into();
+    assert!(verify_group_target(&display, &rows));
+    assert!(!verify_group_target(&display, &rows[1..]));
+    assert!(!super::dingtalk_quote::verify_quoted_recheck(
+        &m,
+        &rows,
+        &rows[1..]
+    ));
+    let mut changed = rows.clone();
+    changed[0].text = "@小林(小林) 原文".into();
+    assert!(!super::dingtalk_quote::verify_quoted_recheck(
+        &m, &rows, &changed
+    ));
+    for (attr, v) in [
+        ("senderId", "other"),
+        ("conversationId", "other"),
+        ("text", "@小陈(小陈) 改文"),
+        ("text", "@不同 原文"),
+        ("text", "@98765 原文"),
+    ] {
+        let mut bad = parent.clone();
+        bad[attr] = json!(v);
+        assert!(!parse(&[native.clone(), bad]).is_ok_and(|r| verify_group_target(&m, &r)));
+    }
+    for (attr, v) in [
+        ("senderId", "other"),
+        ("conversationId", "other"),
+        ("messageId", "else"),
+        ("text", "@87654321 原文"),
+        ("text", "@12345678 改文"),
+    ] {
+        let mut bad = native.clone();
+        bad["quotedMessage"][attr] = json!(v);
+        assert!(!parse(&[bad, parent.clone()]).is_ok_and(|r| verify_group_target(&m, &r)));
+    }
 }
 
 #[test]

@@ -37,6 +37,7 @@ function fixture(t, channel = 'dingtalk', historyDelay, statusWithoutOpenId = fa
                 assert.equal(events.length, 0, 'the configured group listener must wait for identity resolution');
                 return {resolvedFilters:{senders:[{status:'resolved',profile:'corp:user',selected:{userId:'user',openDingTalkId:'owner'}}]}};
             }
+            if(args[0]==='chat'&&args[1]==='group'&&args[2]==='members')return {success:true,result:{list:[{openDingtalkId:'owner',memberEmpName:'小林'},{openDingtalkId:'other',memberEmpName:'小陈'}],hasMore:false}};
             if(args[0]==='chat'&&args[1]==='message'&&args[2]==='list-all'){historyCalls.push(args);return typeof historyResponse==='function'?historyResponse(args):historyResponse;}statusChecks++;if(connectionFailures-->0)throw Error('temporary connection reset');if(args[0]==='profile')return {currentProfile:'corp:user',profiles:[{corpId:'corp',userId:'user'}]};return {identity:{corp_id:'corp',user_id:'user',open_dingtalk_id:statusWithoutOpenId ? undefined : 'owner'},bus:{live:{consumers:conflict?[{}]:[]}}};},listenDws:async(_r,_p,_c,event,exit)=>{events.push(event);exits.push(exit);return()=>{};},DingTalkDelivery:class{async create(){cards.push('created');return 'test-card';}async update(...args){updates.push(args);}async send(...args){sent.push(args);await sendHook?.();}},...dingOverrides},
         './messagingExecutor':{BeforeSubmission,messagingExecutorChoice:()=>({backend:'copilot',model:''}),restrictedCliAnswer:async()=>{throw new BeforeSubmission();},MessagingWorkers:class{answer(input,signal,_login,executeTool){active++;max=Math.max(max,active);return new Promise((resolve,reject)=>{const end=()=>{active--;failure?reject(Error('unknown')):resolve(answerText);};const fail=error=>{active--;reject(error);};pending.push({input,end,fail,executeTool});signal.addEventListener('abort',()=>{if(!deferAbort)fail(Error('cancelled'));},{once:true});});}close(){}},...executorOverrides},
     });
@@ -942,6 +943,46 @@ test('IM brain tools stay inside the second brain', async t => {
     await assert.rejects(messagingBrainTool(root, 'read_file', { path: '../secret.txt' }, signal), /outside/);
     assert.deepEqual(await messagingBrainTool(root, 'write_file', { path: 'out.txt', content: 'saved' }, signal), { written: true });
     assert.equal(fs.readFileSync(path.join(root, 'out.txt'), 'utf8'), 'saved');
+});
+
+test('DingTalk addressed group text checks the exact roster before replying once',async t=>{
+    const self={openDingtalkId:'owner',memberEmpName:'小林',memberGroupNick:'林工'};
+    const other={openDingtalkId:'other',memberEmpName:'小陈'};
+    const data={list:[self,other],hasMore:false};
+    const token=policy.dingTalkGroupAddress('@林工(小林) 你好');
+    assert.equal(token,'林工(小林)');
+    for(const text of ['小林 好','转述 @林工(小林) 好','@林工(小林)同学 好','@小林(小林) '])assert.equal(policy.dingTalkGroupAddress(text),undefined);
+    const lookup=rows=>policy.dingTalkAddressedToSelf(token,'owner',async()=>rows);
+    assert.equal(await lookup(data),true);
+    assert.equal(await lookup({...data,hasMore:true}),false);
+    assert.equal(await lookup({...data,list:[self,{...self,openDingtalkId:'other'}]}),false);
+    const f=fixture(t);
+    f.service.configure({root:f.root,profile:'corp:user',config:{...policy.defaultMessageConfig(),groups:['group']},prompt:policy.DEFAULT_PROMPT});
+    await f.service.start(f.binding.id);
+    const event={...message('group-address','group'),type:'user_im_message_receive_group_all',content:'@小林(小林) 你好'};
+    f.events[0](event);await tick();
+    assert.equal(f.pending.length,1);
+    f.events[0]({...event,type:'user_im_message_receive_at'});await tick();
+    f.pending[0].end();await tick();
+    assert.equal(f.sent.length,1);
+    for(const [key,patch] of Object.entries({outside:{conversation_id:'outside'},other:{content:'@小陈(小陈) 你好'},quoted:{quoted_message:{}},own:{sender_open_dingtalk_id:'owner'}})){
+        f.events[0]({...event,message_id:key,...patch});await tick();
+    }
+    assert.equal(f.pending.length,1);
+});
+
+test('DingTalk circle send cancels the current reply without taking over later mentions',async t=>{
+    const f=fixture(t),id=f.binding.id;
+    f.service.bindAgent('owner','agent',id);await f.service.start(id);
+    const mention=key=>f.events[0]({...message(key,'group'),type:'user_im_message_receive_at'});
+    const send=()=>f.service.circles.deps.prepareSend('owner',id,'group');
+    const paused=()=>f.service.inboxView('owner','agent',id,'group').paused;
+    mention('before');await tick();assert.equal(f.pending.length,1);
+    send();await tick();assert.equal(paused(),false);assert.equal(f.sent.length,0);
+    mention('after');await tick();assert.equal(f.pending.length,2);
+    f.service.inboxAction('owner','agent',id,'group','pause');await tick();
+    send();assert.equal(paused(),true);
+    mention('paused');await tick();assert.equal(f.pending.length,2);
 });
 
 test('Agent inbox is owner scoped; takeover aborts automatic reply and manual delivery stays idempotent after clear',async t=>{

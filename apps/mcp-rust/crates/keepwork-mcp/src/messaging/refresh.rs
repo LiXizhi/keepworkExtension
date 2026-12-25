@@ -1,7 +1,9 @@
 //! Explicit, receive-only DingTalk history refresh. Ordinary inbox reads stay local.
 
-use super::dingtalk::{dingtalk_call_checked, dingtalk_identity_matches, dingtalk_status};
-use super::policy::{automated_text, now_ms};
+use super::dingtalk::{
+    ding_automated_text, dingtalk_call_checked, dingtalk_identity_matches, dingtalk_status,
+};
+use super::policy::now_ms;
 use super::service::{Binding, Inner};
 use super::*;
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
@@ -164,7 +166,7 @@ fn history_page(
                     .iter()
                     .any(|v| kind.eq_ignore_ascii_case(v))
             }) || text == "[非文本消息]"
-                || automated_text(text);
+                || ding_automated_text(text);
             messages.push(json!({
                 "id":id,"conversation":conversation,"sender":sender,"time":time,
                 "text":text.chars().take(16_000).collect::<String>(),"kind":if direct {"direct"} else {"group"},

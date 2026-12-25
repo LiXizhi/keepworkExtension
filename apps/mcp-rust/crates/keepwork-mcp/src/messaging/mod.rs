@@ -15,7 +15,7 @@
 //!   `<id>.cursor.json`).
 //! - Out of slice (stay Node-only): agent CLI executors, headless worker
 //!   pages, multi-computer coordination, group nicknames, DingTalk
-//!   automatic history backfill and multi-agent group routing. Explicit,
+//!   automatic history backfill and autonomous multi-agent execution. Explicit,
 //!   receive-only DingTalk inbox refresh is available separately. Unsupported surfaces
 //!   keep their `UNSUPPORTED_FEATURE` errors instead of degrading silently.
 

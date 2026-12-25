@@ -87,6 +87,7 @@ impl Binding {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MessageJob {
+    pub(super) circle_reply: Option<crate::personas::CircleReply>,
     pub(crate) message: Incoming,
     pub(crate) receipt_id: String,
     pub(super) pending_group: Option<String>,
