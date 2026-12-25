@@ -240,6 +240,7 @@ impl MessagingService {
         let mut disabled = b.clone();
         disabled.enabled = false;
         disabled.feishu_bot_reply_groups.clear();
+        disabled.feishu_bot_mentions.clear();
         // Commit the stop before creating anything a restarted service could read.
         let rows: Vec<_> = inner
             .runs

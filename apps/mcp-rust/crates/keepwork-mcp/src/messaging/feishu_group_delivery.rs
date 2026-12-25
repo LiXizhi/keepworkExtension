@@ -1,7 +1,7 @@
-//! Voluntary sender choice for one external chat. No group, app or permission
+//! Voluntary sender choice for one verified group. No group, app or permission
 //! is ever created by checking membership or changing local delivery.
 use super::*;
-use crate::messaging::{feishu::feishu_page, refresh::atomic_json};
+use crate::messaging::{feishu::feishu_page, refresh::atomic_json, service::FeishuBotMention};
 
 fn member(list: &Value, group: &str) -> Result<bool, MessageError> {
     let rows = list["chats"]
@@ -54,12 +54,12 @@ async fn inspect_group(b: &Binding, group: &str) -> Result<Value, MessageError> 
     .await
     .map_err(|_| MessageError::bad("无法核对群聊，请确认你仍在该群中。"))?;
     let chat = feishu_page(&details);
-    if chat["external"] != true
+    if !chat["external"].is_boolean()
         || chat["chat_mode"] != "group"
         || chat["chat_status"] != "normal"
         || chat.get("chat_id").is_some_and(|v| v != group)
     {
-        return Err(MessageError::bad("仅支持已加入且可核实的外部群。"));
+        return Err(MessageError::bad("仅支持已加入且可核实的正常群聊。"));
     }
     let ready = bot["available"] == true
         && bot["verified"] == true
@@ -95,7 +95,16 @@ async fn inspect_group(b: &Binding, group: &str) -> Result<Value, MessageError> 
     } else {
         false
     };
-    Ok(json!({"accountName":user_name,"botName":bot_name,"ready":ready,"joined":joined}))
+    let mut info = json!({"accountName":user_name,"botName":bot_name,"ready":ready,"joined":joined,"external":chat["external"]});
+    if joined
+        && bot["openId"]
+            .as_str()
+            .is_some_and(|id| regex_is_match(r"^ou_[A-Za-z0-9_-]{1,128}$", id))
+        && bot["openId"] != status["identities"]["user"]["openId"]
+    {
+        info["botOpenId"] = bot["openId"].clone();
+    }
+    Ok(info)
 }
 
 impl MessagingService {
@@ -142,6 +151,17 @@ impl MessagingService {
                 "机器人或账号已变化，请重新检查入群状态。",
             ));
         }
+        // Older clients confirm only @user in an external group.
+        let mention = input.get("mentionBotId");
+        if mutation
+            && enable
+            && (mention.is_some() || info["external"] != true)
+            && (mention.and_then(Value::as_str).is_none() || mention != info.get("botOpenId"))
+        {
+            return Err(MessageError::bad(
+                "请重新核对该群机器人，并确认是否回复 @ 机器人的消息。",
+            ));
+        }
         let owners = self.with_feishu_binding(owner, agent, id, |inner, b, _| {
             if b.root != original.root
                 || b.profile != original.profile
@@ -162,8 +182,18 @@ impl MessagingService {
             let mut next = b.clone();
             if enable {
                 next.feishu_bot_reply_groups.push(group.into());
+                if let Some(id) = mention.and_then(Value::as_str) {
+                    next.feishu_bot_mentions.insert(
+                        group.into(),
+                        FeishuBotMention {
+                            open_id: id.into(),
+                            since: now_ms(),
+                        },
+                    );
+                }
             } else {
                 next.feishu_bot_reply_groups.retain(|g| g != group);
+                next.feishu_bot_mentions.remove(group);
             }
             let rows: Vec<_> = inner
                 .runs
@@ -180,6 +210,7 @@ impl MessagingService {
                 .map_err(|_| MessageError::bad("无法保存该群的回复身份，原设置未变。"))?;
             inner.runs.get_mut(id).unwrap().binding = next;
             info["enabled"] = json!(enable);
+            info["mentionsBot"] = json!(enable && mention.is_some());
             self.bump_events();
             Ok(binding_owners(inner, id))
         })?;

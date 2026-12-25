@@ -442,6 +442,13 @@ fn feishu_bot_signs_each_part_as_verified_user_and_blocks_echoes() {
         "bot":{"verified":true,"available":true,"status":"ready"}
     }});
     let bot = FeishuSender::Representative;
+    status["identities"]["user"]["scope"] = json!("im:message im:message.send_as_user_other");
+    let failure = FeishuSender::User
+        .signed_text(&status, "app:me", "hi")
+        .unwrap_err();
+    assert!(failure.message.contains("im:message.send_as_user"));
+    assert!(bot.signed_text(&status, "app:me", "hi").is_ok());
+    status["identities"]["user"]["scope"] = json!("im:message im:message.send_as_user");
     let text = format!("【AI 代答】{}", "多字节".repeat(1800));
     let signed = bot.signed_text(&status, "app:me", &text).unwrap();
     let parts = feishu_reply_parts(&signed);
@@ -780,6 +787,12 @@ fn feishu_same_minute_takeover_uses_position_then_page_order() {
     assert!(already_answered(&answered, &target, "self", true));
 }
 
+#[tokio::test]
+async fn feishu_owner_addressing_cli_gets_one_signed_bot_reply() {
+    let reply = feishu_bot_mention("@CLI hi").await;
+    assert_eq!(reply, "【小明 · AI 代答】你好！");
+}
+
 async fn feishu_bot_mention(question: &str) -> String {
     use super::inbox::{decide_incoming, IncomingDecision};
     tokio::task_local! { static HISTORY: Value; }
@@ -820,15 +833,20 @@ async fn feishu_bot_mention(question: &str) -> String {
     } else {
         json!(now)
     };
+    let bot = super::service::FeishuBotMention {
+        open_id: "ou_bot".into(),
+        since: 1,
+    };
+    let recipient = if question.starts_with("@CLI ") {
+        "ou_bot"
+    } else {
+        "user"
+    };
     let row = json!({"message_id":"question","sender":{"id":"user"},"create_time":time,
         "message_position":"33",
-        "msg_type":"text","content":question,"mentions":[{"id":"user"}]});
-    let target = feishu_incoming(
-        &row,
-        &json!({"chat_id":"group","chat_mode":"group"}),
-        "user",
-    )
-    .unwrap();
+        "msg_type":"text","content":question,"mentions":[{"id":recipient}]});
+    let target = feishu_addressed_message(&row, "group", "group", "user", Some(&bot)).unwrap();
+    assert_eq!(target.mentioned_self, recipient == "user");
     let mut page = json!({"data":{"messages":[row,{"message_id":"old","sender":{"id":"bot","sender_type":"app"},
         "create_time":now-60000,"msg_type":"text","content":format!("【小明 · AI 代答】{WRONG}")}]}});
     if followup {
@@ -848,6 +866,7 @@ async fn feishu_bot_mention(question: &str) -> String {
         run.binding.channel = "feishu".into();
         run.binding.agent_owner = Some(sha256_hex(&[origin.as_bytes(), b"\0", owner.as_bytes()]));
         run.binding.feishu_bot_reply_groups = vec!["group".into()];
+        run.binding.feishu_bot_mentions.insert("group".into(), bot);
         run.self_id = "user".into();
         run.subscriptions = subscription_key(&MessageConfig::default(), false);
         run.since = 0;
@@ -883,6 +902,10 @@ async fn feishu_bot_mention(question: &str) -> String {
             });
             HISTORY
                 .with(|p| assert_eq!(messages[2]["content"], p["data"]["messages"][0]["content"]));
+            if messages[2]["content"] == "@CLI hi" {
+                assert_eq!(rows[1]["author"], "本人（本轮向分身提问）");
+                return json!({"result":"你好！"});
+            }
             if messages[2]["content"] == "@小明 活动模型是什么" {
                 assert!(messages[0]["content"]
                     .as_str()

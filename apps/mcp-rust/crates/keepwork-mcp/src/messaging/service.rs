@@ -3,6 +3,13 @@
 use super::policy::*;
 use super::*;
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FeishuBotMention {
+    pub open_id: String,
+    pub since: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Binding {
     pub channel: String,
@@ -12,6 +19,8 @@ pub struct Binding {
     // Explicit local consent, scoped to this account binding. Never read
     // delivery identity from brain rules, generated replies or group names.
     pub feishu_bot_reply_groups: Vec<String>,
+    // Existing approvals cover @user only. An @app needs its own verified ID.
+    pub(crate) feishu_bot_mentions: std::collections::BTreeMap<String, FeishuBotMention>,
     pub enabled: bool,
     pub agent_owner: Option<String>,
     pub agent_id: Option<String>,
@@ -40,9 +49,17 @@ impl Binding {
         } else {
             Vec::new()
         };
+        let mut feishu_bot_mentions: std::collections::BTreeMap<String, FeishuBotMention> =
+            serde_json::from_value(value["feishuBotMentions"].clone()).unwrap_or_default();
+        feishu_bot_mentions.retain(|group, bot| {
+            feishu_bot_reply_groups.contains(group)
+                && bot.since > 0
+                && regex_is_match(r"^ou_[A-Za-z0-9_-]{1,128}$", &bot.open_id)
+        });
         Binding {
             channel,
             feishu_bot_reply_groups,
+            feishu_bot_mentions,
             id: value["id"].as_str().unwrap_or("").to_string(),
             root: value["root"].as_str().unwrap_or("").to_string(),
             profile: value["profile"].as_str().unwrap_or("").to_string(),
@@ -65,6 +82,9 @@ impl Binding {
         });
         if self.channel == "feishu" && !self.feishu_bot_reply_groups.is_empty() {
             binding["feishuBotReplyGroups"] = json!(self.feishu_bot_reply_groups);
+            if !self.feishu_bot_mentions.is_empty() {
+                binding["feishuBotMentions"] = json!(self.feishu_bot_mentions);
+            }
         }
         if let Some(owner) = &self.agent_owner {
             binding["agentOwner"] = json!(owner);

@@ -252,7 +252,10 @@ impl FeishuSender {
     pub(super) fn for_auto_reply(binding: &service::Binding, target: &Incoming) -> Self {
         if binding.channel == "feishu"
             && target.kind == "mention"
-            && target.mentioned_self
+            && (target.mentioned_self
+                || binding
+                    .feishu_bot_mentions
+                    .contains_key(&target.conversation))
             && !target.automated
             && !target.conversation.is_empty()
             && binding
@@ -280,6 +283,17 @@ impl FeishuSender {
     ) -> Result<String, MessageError> {
         parse_feishu_identity(status, Some(profile)).map_err(|e| MessageError::bad(e.message))?;
         if self == Self::User {
+            if status["identities"]["user"]["scope"]
+                .as_str()
+                .is_some_and(|scope| {
+                    !scope.trim().is_empty()
+                        && !scope
+                            .split_whitespace()
+                            .any(|s| s == "im:message.send_as_user")
+                })
+            {
+                return Err(MessageError::bad("飞书缺少本人发送权限 im:message.send_as_user。请在应用开通后重新授权，或为该群设置机器人代答。"));
+            }
             return Ok(text.to_owned());
         }
         let bot = &status["identities"]["bot"];
@@ -581,6 +595,33 @@ pub(crate) async fn feishu_sender_name(
 // DingTalk context / delivery helpers
 // ---------------------------------------------------------------------------
 
+pub(super) fn mentions_id(row: &Value, id: &str) -> bool {
+    !id.is_empty()
+        && row["mentions"].as_array().is_some_and(|mentions| {
+            mentions.iter().any(|m| {
+                m["id"] == id || m.pointer("/id/open_id").and_then(Value::as_str) == Some(id)
+            })
+        })
+}
+
+// Both the search and the group poll feed the same deduplicated inbox.
+// Preserve mentioned_self for the actual human, even for a dual mention.
+pub(super) fn feishu_addressed_message(
+    row: &Value,
+    group: &str,
+    mode: &str,
+    user: &str,
+    bot: Option<&service::FeishuBotMention>,
+) -> Option<Incoming> {
+    let mut message = feishu_incoming(row, &json!({"chat_id":group,"chat_mode":mode}), user)?;
+    if mode == "group"
+        && bot.is_some_and(|b| message.time >= b.since && mentions_id(row, &b.open_id))
+    {
+        message.kind = "mention".into();
+    }
+    Some(message)
+}
+
 /// Feishu search / message rows → Incoming.
 pub fn feishu_incoming(row: &Value, chat: &Value, self_id: &str) -> Option<Incoming> {
     let sender = row
@@ -609,19 +650,7 @@ pub fn feishu_incoming(row: &Value, chat: &Value, self_id: &str) -> Option<Incom
             content = text.to_string();
         }
     }
-    let mentioned_self = !self_id.is_empty()
-        && row["mentions"]
-            .as_array()
-            .map(|rows| {
-                rows.iter().any(|m| {
-                    m["id"].as_str().map(|id| id == self_id).unwrap_or(false)
-                        || m.pointer("/id/open_id")
-                            .and_then(Value::as_str)
-                            .map(|id| id == self_id)
-                            .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false);
+    let mentioned_self = mentions_id(row, self_id);
     let chat_mode = chat["chat_mode"]
         .as_str()
         .unwrap_or(row["chat_type"].as_str().unwrap_or(""));

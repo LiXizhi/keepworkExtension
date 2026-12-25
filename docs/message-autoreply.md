@@ -26,13 +26,11 @@ use existing chats. An initial setup without an app can require separate
 scans to create an app and authorize personal messages. After scanning,
 choose 开启自动回复 to start the listener.
 
-For an external group that restricts personal delivery, open 飞书 → 连接设置
-→ 自动回复设置 → 查找群聊 → 外部群设置. Follow the instructions to add the
-same app's bot if needed. Check membership, review the sender and signature,
-then confirm 用机器人代答 for that group. A group administrator or app owner
-may need to allow external access. Use 机器人代答中 → 恢复本人回复 to revoke
-delivery without removing the bot. Both changes take effect immediately
-without restarting, saving a draft or changing any triggers.
+If personal delivery lacks `im:message.send_as_user`, an authorized owner
+can open 飞书 → 连接设置 → 自动回复设置 → 查找群聊 → 机器人代答.
+Check membership, review the triggers and signature, then confirm 用机器人代答
+for that group. Use 机器人代答中 → 恢复本人回复 to revoke the group's approval.
+External access can require approval by the group administrator or app owner.
 
 Helpers advertising `feishuGroupDeliveryVersion: 1` support `group-check`
 and `group-sender` on the owner-scoped `feishu-settings` route. Enabling
@@ -40,8 +38,12 @@ checks both identities and group membership again before updating
 `feishuBotReplyGroups` on that binding. An older daemon may drop this
 field on save.
 
-Only an automatic response to a real group mention of the bound user can
-select the bot. The listener, persona, knowledge, conversation checks and
+With `feishuBotMentionVersion: 1`, normal internal and external groups can
+opt in to both @user and @app. The client confirms `mentionBotId` from the
+verified group check. The helper saves the verified bot open ID and activation
+time in `feishuBotMentions` for that group. Earlier external-group approvals
+remain @user only. A message mentioning both addresses produces one job.
+The listener, persona, knowledge, conversation checks and
 manual takeover use the existing user identity. Each part of the reply quotes
 the original message and carries `【姓名 · AI 代答】` using the verified user name.
 Preview and live generation remove any model-generated signatures before
@@ -330,7 +332,7 @@ Preview and live replies use the saved scope. An @ mention is stripped for retri
 
 Node verifies the identity every ten minutes and searches the last eleven minutes. Rust targets a five-second cadence. Each scheduled read verifies the personal identity and searches across conversations via `im +messages-search` for up to 50 results. Fast reads cover the last two minutes. At startup and about every two minutes the longer search looks back up to 22 minutes for delayed indexing. Only group messages with a structured mention of the verified user qualify beyond eleven minutes. A search never starts before the initial checkpoint.
 
-For a binding with approved bot groups, the helper starts a local `lark-cli event consume im.message.receive_v1 --as bot` consumer. The [CLI event guide](https://github.com/larksuite/cli/blob/main/skills/lark-event/references/lark-event-im.md) describes its flat event format. A structured mention of the bound person in an approved group wakes an immediate personal history read. Only messages visible through the verified user's CLI enter the inbox. Bot DMs, bot echoes and unrelated chats cannot trigger this path. The consumer never grants permissions, changes subscriptions in the developer console or stops other consumers.
+For a binding with approved bot groups, the helper starts a local `lark-cli event consume im.message.receive_v1 --as bot` consumer. The [CLI event guide](https://github.com/larksuite/cli/blob/main/skills/lark-event/references/lark-event-im.md) describes its flat event format. A structured mention of the bound person or an explicitly approved bot in that group wakes an immediate personal history read. Only messages visible through the verified user's CLI enter the inbox. Bot DMs, bot echoes and unrelated chats cannot trigger this path. The consumer never grants permissions, changes subscriptions in the developer console or stops other consumers.
 
 The periodic check also reads the latest page of one approved group in rotation. This covers missed pushes and groups where only mentions of the bot are pushed. A failed group read backs off independently. Private conversations and other groups depend on search indexing. All paths share the original message-ID deduplication, pause, human takeover, pre-send checks and sender rules.
 

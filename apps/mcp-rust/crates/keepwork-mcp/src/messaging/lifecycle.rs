@@ -738,6 +738,7 @@ impl MessagingService {
                 root: root.to_string(),
                 profile: profile.to_string(),
                 feishu_bot_reply_groups: Vec::new(),
+                feishu_bot_mentions: Default::default(),
                 enabled: false,
                 agent_owner: None,
                 agent_id: None,
@@ -2210,11 +2211,13 @@ async fn feishu_search_page(
         if chat_id.is_empty() || !matches!(chat_type, "p2p" | "group") {
             continue;
         }
-        let Some(message) = feishu_incoming(
-            row,
-            &json!({ "chat_id": chat_id, "chat_mode": chat_type }),
-            user,
-        ) else {
+        let bot = service
+            .lock()
+            .runs
+            .get(binding_id)
+            .and_then(|run| run.binding.feishu_bot_mentions.get(chat_id).cloned());
+        let Some(message) = feishu_addressed_message(row, chat_id, chat_type, user, bot.as_ref())
+        else {
             continue;
         };
         if message.time > query_end || !feishu_in_window(&message, start, end_at.max(message.time))

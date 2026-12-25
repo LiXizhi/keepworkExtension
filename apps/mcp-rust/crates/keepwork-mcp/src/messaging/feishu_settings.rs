@@ -661,6 +661,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn internal_group_requires_explicit_verified_bot_and_revocation_clears_both_mentions() {
+        let f = Fixture::new();
+        f.listen();
+        let mut input = f.draft();
+        input["group"] = json!("oc_test");
+        input["action"] = json!("group-check");
+        super::super::cli::LARK_FIXTURE.scope(|args| {
+            match (args[0].as_str(), args[1].as_str()) {
+                ("auth", "status") => json!({"appId":"app","identities":{
+                    "user":{"openId":"user","userName":"本人","verified":true,"available":true,"status":"ready"},
+                    "bot":{"openId":"ou_bot","appName":"CLI","verified":true,"available":true,"status":"ready"}
+                }}),
+                ("im", "chats") => json!({"data":{"chat_id":"oc_test","external":false,"chat_mode":"group","chat_status":"normal"}}),
+                ("im", "+chat-list") => json!({"data":{"chats":[{"chat_id":"oc_test"}]}}),
+                _ => panic!("unexpected CLI command"),
+            }
+        }, async {
+            let info=f.save(&input).await.unwrap();
+            assert_eq!(info["botOpenId"], "ou_bot");
+            input["action"]=json!("group-sender");
+            input["sender"]=json!("bot");
+            input["confirmed"]=json!(true);
+            input["expectedBot"]=json!(false);
+            input["botName"]=info["botName"].clone();
+            input["accountName"]=info["accountName"].clone();
+            assert!(f.save(&input).await.is_err());
+            input["mentionBotId"]=json!("ou_other");
+            assert!(f.save(&input).await.is_err());
+            input["mentionBotId"]=info["botOpenId"].clone();
+            assert_eq!(f.save(&input).await.unwrap()["mentionsBot"],true);
+            let stored=f.service.lock().runs[&f.id].binding.to_json();
+            let restored=Binding::from_json(&stored);
+            assert_eq!(restored.feishu_bot_mentions["oc_test"].open_id,"ou_bot");
+            input["expectedBot"]=json!(true);
+            input["sender"]=json!("user");
+            assert_eq!(f.save(&input).await.unwrap()["enabled"],false);
+            assert!(f.service.lock().runs[&f.id].binding.feishu_bot_mentions.is_empty());
+        }).await;
+    }
+
+    #[tokio::test]
     async fn only_the_current_owner_can_revoke_one_group_without_restarting_or_calling_cli() {
         let f = Fixture::new();
         f.listen();

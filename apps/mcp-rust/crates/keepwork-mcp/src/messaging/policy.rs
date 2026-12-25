@@ -1252,7 +1252,7 @@ pub(crate) fn conversation_context(
         .map(|m| {
             let author = if m.automated {
                 "AI/机器人"
-            } else if m.id == target.id && m.sender == self_id && target.mentioned_self {
+            } else if m.id == target.id && m.sender == self_id && target.kind == "mention" {
                 "本人（本轮向分身提问）"
             } else if m.sender == self_id {
                 "本人（人类）"

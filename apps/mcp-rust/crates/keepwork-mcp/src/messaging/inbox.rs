@@ -179,6 +179,18 @@ pub(super) fn decide_routed(
     if run.status != "listening" && !first_feishu_sweep && !recovered {
         return IncomingDecision::Done;
     }
+    // An @app can lose consent while the search or group read is in flight.
+    if run.binding.channel == "feishu"
+        && message.kind == "mention"
+        && !message.mentioned_self
+        && !run
+            .binding
+            .feishu_bot_mentions
+            .get(&message.conversation)
+            .is_some_and(|bot| message.time >= bot.since)
+    {
+        return IncomingDecision::Done;
+    }
     // Disjoint-field borrows: `run` lives in inner.runs; the inbox map and the
     // identity set are sibling fields.
     let box_ = inner.inbox.entry(binding_id.to_string()).or_default();
@@ -1950,6 +1962,7 @@ impl MessagingService {
             "feishuSettingsVersion": 1,
             "feishuResponderVersion": 1,
             "feishuGroupDeliveryVersion": 1,
+            "feishuBotMentionVersion": 1,
             "feishuPreviewVersion": 1,
             "feishuPublicBrainVersion": 1,
             "dingtalkAutoReplyPreviewVersion": 1,

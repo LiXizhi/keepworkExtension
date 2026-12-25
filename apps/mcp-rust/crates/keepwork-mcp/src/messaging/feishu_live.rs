@@ -51,22 +51,24 @@ fn current<'a>(inner: &'a Inner, id: &str, generation: u64) -> Option<&'a Runtim
     })
 }
 
-fn hint(event: &Value, groups: &[String], user: &str) -> Option<String> {
+fn hint(event: &Value, binding: &Binding, user: &str) -> Option<String> {
+    let chat = event["chat_id"].as_str()?;
+    let bot = binding.feishu_bot_mentions.get(chat);
     if event["type"] != EVENT
         || event["chat_type"] != "group"
         || event["sender_type"] != "user"
         || !matches!(event["message_type"].as_str(), Some("text" | "post"))
         || !event["message_id"].as_str()?.starts_with("om_")
         || user.is_empty()
-        || !event["mentions"]
-            .as_array()?
-            .iter()
-            .any(|v| v["id"] == user)
+        || !(mentions_id(event, user) || bot.is_some_and(|b| mentions_id(event, &b.open_id)))
     {
         return None;
     }
-    let chat = event["chat_id"].as_str()?;
-    groups.iter().find(|s| s.as_str() == chat).cloned()
+    binding
+        .feishu_bot_reply_groups
+        .iter()
+        .find(|s| s.as_str() == chat)
+        .cloned()
 }
 
 fn ready(service: &MessagingService, id: &str, generation: u64, value: bool) {
@@ -171,7 +173,7 @@ pub(super) async fn events(
                             if let Ok(event) = serde_json::from_slice::<Value>(&data) {
                                 let mut inner = service.lock();
                                 let Some(run) = current(&inner,&id,generation) else {break};
-                                if let Some(group) = hint(&event,&run.binding.feishu_bot_reply_groups,&run.self_id) {
+                                if let Some(group) = hint(&event,&run.binding,&run.self_id) {
                                     inner.runs.get_mut(&id).unwrap().feishu_live.last_hint = Some(now_ms());
                                     // Coalesce bursts. Each wake reads the latest page as the owner.
                                     let _ = hints.try_send(group);
@@ -207,14 +209,15 @@ fn personal_mention(
     row: &Value,
     group: &str,
     user: &str,
+    bot: Option<&FeishuBotMention>,
     start: i64,
     end: i64,
 ) -> Option<Incoming> {
     if row["chat_id"] != group || row["message_id"].as_str()?.is_empty() {
         return None;
     }
-    let msg = feishu_incoming(row, &json!({"chat_id":group,"chat_mode":"group"}), user)?;
-    (msg.mentioned_self && !msg.automated && (start..=end).contains(&msg.time)).then_some(msg)
+    let msg = feishu_addressed_message(row, group, "group", user, bot)?;
+    (msg.kind == "mention" && !msg.automated && (start..=end).contains(&msg.time)).then_some(msg)
 }
 
 pub(super) async fn group_page(
@@ -276,7 +279,7 @@ pub(super) async fn group_page(
     let Some(rows) = data["messages"].as_array() else {
         return false;
     };
-    {
+    let bot = {
         let mut inner = service.lock();
         let Some(run) = current(&inner, id, generation) else {
             return false;
@@ -289,10 +292,12 @@ pub(super) async fn group_page(
         {
             return false;
         }
+        let bot = run.binding.feishu_bot_mentions.get(group).cloned();
         inner.runs.get_mut(id).unwrap().feishu_live.last_group_read = Some(now_ms());
-    }
+        bot
+    };
     for row in rows.iter().rev() {
-        if let Some(msg) = personal_mention(row, group, &user, start, end) {
+        if let Some(msg) = personal_mention(row, group, &user, bot.as_ref(), start, end) {
             service
                 .handle_incoming_generation(id, msg, false, Some(generation))
                 .await;
@@ -306,11 +311,14 @@ mod tests {
     use super::*;
     #[test]
     fn only_confirmed_group_mentions_wake_the_user_read() {
-        let groups = vec!["oc_group".to_string()];
+        let mut groups = Binding {
+            feishu_bot_reply_groups: vec!["oc_group".to_string()],
+            ..Default::default()
+        };
         let event = json!({"type":EVENT,"chat_id":"oc_group","chat_type":"group","message_id":"om_1","sender_type":"user",
             "message_type":"text","mentions":[{"id":"ou_me"}]});
         assert_eq!(hint(&event, &groups, "ou_me").as_deref(), Some("oc_group"));
-        assert!(hint(&event, &[], "ou_me").is_none());
+        assert!(hint(&event, &Binding::default(), "ou_me").is_none());
         for (field, invalid) in [
             ("type", json!("other")),
             ("chat_type", json!("p2p")),
@@ -323,6 +331,21 @@ mod tests {
             bad[field] = invalid;
             assert!(hint(&bad, &groups, "ou_me").is_none(), "{field}");
         }
+        groups.feishu_bot_mentions.insert(
+            "oc_group".into(),
+            FeishuBotMention {
+                open_id: "ou_bot".into(),
+                since: 1,
+            },
+        );
+        let mut app_event = event;
+        app_event["mentions"] = json!([{"id":{"open_id":"ou_bot"}}]);
+        assert_eq!(
+            hint(&app_event, &groups, "ou_me").as_deref(),
+            Some("oc_group")
+        );
+        app_event["chat_id"] = json!("oc_other");
+        assert!(hint(&app_event, &groups, "ou_me").is_none());
     }
 
     #[test]
@@ -330,14 +353,18 @@ mod tests {
         let t = now_ms();
         let row = json!({"chat_id":"oc_a","message_id":"om_1","msg_type":"text","sender":{"id":"ou_me","sender_type":"user"},
             "content":"ping","create_time":t,"mentions":[{"id":"ou_me"}]});
-        let read = |r: &Value| personal_mention(r, "oc_a", "ou_me", t - 10000, t);
+        let read = |r: &Value| personal_mention(r, "oc_a", "ou_me", None, t - 10000, t);
         assert_eq!(read(&row).unwrap().kind, "mention");
         let mut ahead = row.clone();
         ahead["create_time"] = json!(t + 14_000);
         assert!(read(&ahead).is_none());
-        assert!(personal_mention(&ahead, "oc_a", "ou_me", t - 10000, server_end(t)).is_some());
+        assert!(
+            personal_mention(&ahead, "oc_a", "ou_me", None, t - 10000, server_end(t)).is_some()
+        );
         ahead["create_time"] = json!(t + 61_000);
-        assert!(personal_mention(&ahead, "oc_a", "ou_me", t - 10000, server_end(t)).is_none());
+        assert!(
+            personal_mention(&ahead, "oc_a", "ou_me", None, t - 10000, server_end(t)).is_none()
+        );
         for (field, invalid) in [
             ("deleted", json!(true)),
             ("chat_id", json!("oc_b")),
@@ -350,6 +377,23 @@ mod tests {
             bad[field] = invalid;
             assert!(read(&bad).is_none(), "{field}");
         }
+        let bot = FeishuBotMention {
+            open_id: "ou_bot".into(),
+            since: t,
+        };
+        let read_bot = |r: &Value| personal_mention(r, "oc_a", "ou_me", Some(&bot), t - 10000, t);
+        let mut app = row.clone();
+        app["content"] = json!("@CLI hi");
+        app["mentions"] = json!([{"id":"ou_other","name":"CLI"}]);
+        assert!(read_bot(&app).is_none());
+        app["mentions"] = json!([{"id":"ou_bot"}]);
+        assert!(read(&app).is_none());
+        assert!(!read_bot(&app).unwrap().mentioned_self);
+        app["create_time"] = json!(t - 1);
+        assert!(read_bot(&app).is_none());
+        app["create_time"] = json!(t);
+        app["mentions"] = json!([{"id":"ou_bot"},{"id":"ou_me"}]);
+        assert!(read_bot(&app).unwrap().mentioned_self);
         let mut cursor = 0;
         let names = vec!["a".into(), "b".into()];
         assert!(next_group(&[], &mut cursor).is_none());
