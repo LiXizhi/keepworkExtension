@@ -95,8 +95,8 @@ android {
             ?: listOf("arm64-v8a")
         ndk { abiFilters += requestedAbis }
         targetSdk = 35
-        versionCode = 139
-        versionName = "0.2.332"
+        versionCode = 162
+        versionName = "0.2.355"
         buildConfigField("boolean", "PERSONAL_VOICE", "false")
         buildConfigField("String", "PERSONAL_SPEAKER", "\"\"")
         buildConfigField("int", "PERSONAL_CERT", "0")

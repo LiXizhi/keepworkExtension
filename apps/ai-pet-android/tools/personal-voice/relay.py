@@ -18,6 +18,7 @@ import recovery
 from access import Access, PORT, STATE, app_speaker, check_path, config_key
 from streams import BadFrame, Doubao, ProviderFailure, race, relay_rt, relay_tts, upstream_session
 
+RELAY_VERSION = "162.1"
 SESSION_SECONDS = 3600
 MAX_CONNECTIONS = 2
 FISH_HEADER = "X-Baifan-Fish-Voice"
@@ -101,7 +102,7 @@ class VoiceRelay:
             # no_replay pins the TTS URL to one speaker for this socket's lifetime.
             # Never retarget the dragon's session or keep a cache of client IDs.
             async with upstream_session(speaker) as session:
-                yield Doubao(session, self.provider.key, speaker)
+                yield Doubao(session, self.provider.key, speaker, compact_tts=self.provider.compact_tts)
         else:
             from simulated import Offline
             if not isinstance(self.provider, Offline):
@@ -149,6 +150,10 @@ class VoiceRelay:
             except Exception as error:
                 if isinstance(error, (BadFrame, KeyError, ValueError, TypeError)):
                     reason = "请检查音色、模型和语音消息格式"
+                elif stream is relay_tts and isinstance(error, ProviderFailure) and error.status == 403:
+                    # A refusal before audio is not a playback timeout. Keep
+                    # provider payloads private and never replay a billed POST.
+                    reason = "语音服务拒绝了合成请求，请核对个人音色权限和可用额度"
                 elif isinstance(error, TimeoutError):
                     reason = "个人语音会话已超时"
                 else:
@@ -190,7 +195,7 @@ async def serve(db, options):
             from simulated import Offline
             provider = Offline(speaker)
         else:
-            provider = Doubao(session, config_key(speaker), speaker)
+            provider = Doubao(session, config_key(speaker), speaker, compact_tts=options.compact_tts)
         relay = VoiceRelay(db, provider)
         runner = web.AppRunner(relay.application(), access_log=None, shutdown_timeout=1,
                                handler_cancellation=True, auto_decompress=False)
@@ -215,21 +220,62 @@ async def serve(db, options):
                     await model.shutdown()
 
 
+async def check_tts(compact):
+    # Explicit operator action only. A check must not open a listening socket,
+    # load a pairing database, play audio or submit a backup request.
+    speaker = app_speaker()
+    key = config_key(speaker)
+    started = time.monotonic()
+    first = None
+
+    def elapsed():
+        return round((time.monotonic() - started) * 1000)
+
+    try:
+        async with asyncio.timeout(18), upstream_session(speaker, diagnose_tts=True) as session:
+            provider = Doubao(session, key, speaker, compact_tts=compact)
+            async with provider.speech("这是一句语音检查。") as chunks:
+                async for chunk in chunks:
+                    if chunk and first is None:
+                        first = elapsed()
+    except ProviderFailure as error:
+        if first is not None:
+            print("合成中断，首段毫秒", first)
+        else:
+            print("合成失败，HTTP", error.status or "未知", "错误码", error.synthesis_reason or "未确认")
+        return False
+    except TimeoutError:
+        print("合成检查超时")
+        return False
+    if first is None:
+        print("未收到音频")
+        return False
+    print("合成完成，首段毫秒", first, "总毫秒", elapsed())
+    return True
+
+
 def main():
     os.umask(0o077)
     # Prevent request targets, response bodies, authentication fields and exception
     # data from reaching any library access/debug/error log.
     logging.disable(logging.CRITICAL)
     cli = argparse.ArgumentParser()
+    cli.add_argument("--version", action="version", version=RELAY_VERSION)
     cmd = cli.add_subparsers(dest="command", required=True)
     server = cmd.add_parser("serve")
     # Kept for older USB launchers. All modes now bind exclusively to loopback.
     server.add_argument("--loopback-only", action="store_true", help=argparse.SUPPRESS)
+    server.add_argument("--compact-tts", action="store_true", help="独立合成优先低带宽，需本机 FFmpeg")
     server.add_argument("--trial", action="store_true", help="八小时后自动退出")
     cmd.add_parser("simulate").add_argument("--port", type=int, default=19762)
+    check = cmd.add_parser("check-tts", help="向原声线服务提交一次固定短句，可能计费，不外放")
+    check.add_argument("--single-request", action="store_true", required=True, help="确认提交一次合成请求")
+    check.add_argument("--compact-tts", action="store_true", help="沿用低带宽合成设置")
     for name in ("code", "status", "revoke", "stop"):
         cmd.add_parser(name)
     options = cli.parse_args()
+    if options.command == "check-tts":
+        raise SystemExit(0 if asyncio.run(check_tts(options.compact_tts)) else 1)
     simulate = options.command == "simulate"
     with (tempfile.TemporaryDirectory() if simulate else nullcontext(STATE)) as root:
         db = Access(Path(root))

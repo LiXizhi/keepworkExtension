@@ -36,18 +36,21 @@ final class V5Placement {
             in.headerHeight = surface.pickerHeader();
             in.minPanelWidth = in.dp(Math.round(136 * c.getResources().getConfiguration().fontScale));
         }
-        boolean open = !minimal && surface.popup.getVisibility() == View.VISIBLE;
+        boolean open = surface.popup.getVisibility() == View.VISIBLE;
         if (open && (surface.chat() || in.toolbar.editing())) {
             in.fitReply = true;
             in.replyHeight = measure(surface.popup, in.bubbleMaxWidth(), Math.max(1, height - in.dp(56)), false);
             in.replyWidth = surface.popup.getMeasuredWidth();
         }
-        if (in.sharing && surface.chat()) {
-            layout = sharingChat(in, !minimal, callPanel == null ? 0 : callPanel.getMeasuredWidth(),
+        if (!full && surface.chat()) {
+            in.compactTargets = !surface.s.enabled("pinned");
+            in.showTargets &= !in.compactTargets || (!minimal && !surface.s.calling());
+            in.showTargets &= !surface.s.showScreenPrompt();
+            layout = floatingChat(in, !minimal, callPanel == null ? 0 : callPanel.getMeasuredWidth(),
                     callPanel == null ? 0 : callPanel.getMeasuredHeight());
             sheet = false;
             popup = layout.reply;
-            targets = null;
+            targets = shortcuts(layout);
             return;
         }
         Result result = place(in);
@@ -89,7 +92,11 @@ final class V5Placement {
             popup = result.panel;
         } else popup = result.reply;
         layout = result;
-        targets = result.workspace == null ? null : new Box(result.workspace.x, result.workspace.y,
+        targets = shortcuts(result);
+    }
+
+    private static Box shortcuts(Result result) {
+        return result.workspace == null ? null : new Box(result.workspace.x, result.workspace.y,
                 result.session.right() - result.workspace.x, result.workspace.height);
     }
 

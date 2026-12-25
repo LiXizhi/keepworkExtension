@@ -150,6 +150,98 @@ class Tests(IsolatedAsyncioTestCase):
                 await self.end()
                 self.assertTrue(self.client.sent.empty())
 
+    async def test_fast_local_decode_does_not_overtake_a_live_cloud_draft(self):
+        await self.start()
+        draft = {"type": "conversation.item.input_audio_transcription.delta", "delta": "视频"}
+        await self.upstream(draft)
+        await self.phrase()
+        await asyncio.sleep(.02)
+        self.model.recognize.assert_awaited_once()
+        self.assertTrue(self.client.sent.empty())
+        await self.upstream({**FINAL, "text": "视频里有什么"})
+        await self.end()
+        self.assertTrue(self.client.sent.empty())
+
+    async def test_post_commit_words_give_slightly_late_cloud_final_priority(self):
+        await self.start()
+        # Move only the recovery clock. Draining the mock socket may itself
+        # take longer than the extra window on a busy machine.
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        waits = asyncio.Queue()
+        cancelled = asyncio.Event()
+
+        async def wait_for_draft(delay):
+            wake = asyncio.Event()
+            waits.put_nowait((delay, wake))
+            try:
+                await wake.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        clock = SimpleNamespace(time=lambda: now, call_later=loop.call_later)
+        with patch.object(recovery, "asyncio", wraps=asyncio) as runtime:
+            runtime.get_running_loop.return_value = clock
+            runtime.sleep = wait_for_draft
+            await self.upstream({"type": "conversation.item.input_audio_transcription.delta",
+                                 "delta": "吐槽这个"})
+            now += .01
+            await self.phrase()
+            delay, wake = await asyncio.wait_for(waits.get(), 1)
+            self.assertAlmostEqual(delay, recovery._DRAFT_GRACE)
+            await self.upstream({"type": "input_audio_buffer.committed"})
+            now += delay / 2
+            await self.upstream({"type": "conversation.item.input_audio_transcription.delta",
+                                 "delta": "镜头"})
+            now += delay / 2 + .025
+            wake.set()
+            remaining, _ = await asyncio.wait_for(waits.get(), 1)
+            self.assertAlmostEqual(remaining, recovery._LIVE_DRAFT_EXTRA - .025)
+            self.assertGreater(remaining, 0)
+            self.assertTrue(self.client.sent.empty())
+            await self.upstream({**FINAL, "text": "吐槽这个镜头"})
+            await asyncio.wait_for(cancelled.wait(), 1)
+            await self.end()
+            self.assertTrue(self.client.sent.empty())
+
+    async def test_ack_without_draft_does_not_wait_for_the_draft_window(self):
+        await self.start()
+        ready = asyncio.Event()
+
+        async def recognize(_):
+            await ready.wait()
+            return "吐槽一下这个镜头"
+
+        self.model.recognize.side_effect = recognize
+        with patch.object(recovery, "_DRAFT_GRACE", 10):
+            await self.phrase()
+            await self.upstream({"type": "input_audio_buffer.committed"})
+            ready.set()
+            self.assertEqual(await self.client.receive(), {
+                "type": "baifan.local_transcript", "id": 1, "text": "吐槽一下这个镜头"})
+            self.assertTrue(self.cloud.sent.empty() and self.client.sent.empty())
+
+    async def test_ack_with_only_whitespace_still_delivers_one_local_result(self):
+        await self.start()
+        ready = asyncio.Event()
+
+        async def recognize(_):
+            await ready.wait()
+            return "视频里有什么"
+
+        self.model.recognize.side_effect = recognize
+        with patch.object(recovery, "_DRAFT_GRACE", 10):
+            await self.phrase()
+            await self.upstream({"type": "input_audio_buffer.committed"})
+            await self.upstream({"type": "conversation.item.input_audio_transcription.delta",
+                                 "delta": "  ", "item_id": "x"})
+            await self.upstream({**FINAL, "text": "\t ", "transcript": "\n", "item_id": "x"})
+            ready.set()
+            self.assertEqual(await self.client.receive(), {
+                "type": "baifan.local_transcript", "id": 1, "text": "视频里有什么"})
+            self.assertTrue(self.cloud.sent.empty() and self.client.sent.empty())
+
     async def test_partial_before_and_after_commit_does_not_destroy_the_phrase(self):
         await self.start()
         delta={"type":"conversation.item.input_audio_transcription.delta","delta":"画"}
@@ -302,6 +394,83 @@ class Tests(IsolatedAsyncioTestCase):
                 else:
                     release.set()
                     self.assertEqual((await buf.client.receive())["id"], 2)
+                self.assertTrue(buf.client.sent.empty())
+
+    async def test_cloud_followups_keep_only_the_existing_final_drain(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        drains = []
+
+        async def recognize(pcm):
+            if entered.is_set():
+                return "下一句"
+            entered.set()
+            await release.wait()
+            return "迟到的旧句"
+
+        model = SimpleNamespace(warmup=AsyncMock(), recognize=AsyncMock(side_effect=recognize),
+                                discard_completed=drains.append)
+        buf = recovery.Recognition(model, Socket())
+        self.addAsyncCleanup(buf.close)
+        buf.listen(True)
+        self.queued_phrase(buf, 1)
+        await asyncio.wait_for(entered.wait(), 1)
+        reader = buf.task
+        buf.control(FINAL["type"])
+        for kind in ("response.function_call_arguments.done", "response.output_audio.started"):
+            buf.append(QUIET, False)
+            buf.control(kind)
+            await asyncio.sleep(0)
+            self.assertFalse(buf.audio)
+            self.assertFalse(reader.done(), "follow-up killed an already draining reader")
+            self.assertEqual(drains, [reader], "follow-up extended the drain timer")
+        release.set()
+        await asyncio.wait_for(reader, 1)
+        self.assertTrue(buf.client.sent.empty())
+        self.queued_phrase(buf, 2)
+        self.assertEqual(await buf.client.receive(),
+                         {"type": "baifan.local_transcript", "id": 2, "text": "下一句"})
+        self.assertTrue(buf.client.sent.empty())
+
+    async def test_final_drain_still_yields_to_revocation_and_unrelated_controls(self):
+        cases = (("session.update", "final"), ("input_audio_mute.commit", "final"),
+                 ("response.cancel", "final"), ("response.canceled", "final"),
+                 ("response.function_call_arguments.done", "active"),
+                 ("response.output_audio.started", "active"),
+                 ("response.output_audio.started", "queued"))
+        for kind, state in cases:
+            with self.subTest(kind=kind, state=state):
+                entered, cancelled = asyncio.Event(), asyncio.Event()
+                drains = []
+
+                async def recognize(pcm):
+                    entered.set()
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                        return "迟到的旧句"
+
+                model = SimpleNamespace(warmup=AsyncMock(), recognize=AsyncMock(side_effect=recognize),
+                                        discard_completed=drains.append)
+                buf = recovery.Recognition(model, Socket())
+                self.addAsyncCleanup(buf.close)
+                buf.listen(True)
+                self.queued_phrase(buf, 1)
+                await asyncio.wait_for(entered.wait(), 1)
+                if state != "active":
+                    buf.control(FINAL["type"])
+                    buf.control("response.output_audio.started")
+                    await asyncio.sleep(0)
+                    self.assertFalse(cancelled.is_set())
+                if state == "queued":
+                    self.queued_phrase(buf, 2)
+                    self.assertEqual(buf.queued, 2)
+                buf.control(kind)
+                await asyncio.wait_for(cancelled.wait(), 1)
+                self.assertEqual(len(drains), 0 if state == "active" else 1)
+                self.assertIsNone(buf.queued)
+                self.assertIsNone(buf.clip)
+                self.assertEqual(model.recognize.await_count, 1)
                 self.assertTrue(buf.client.sent.empty())
 
     async def test_weak_noise_does_not_retire_committed_phrase(self):

@@ -68,9 +68,59 @@ public final class VoiceUplinkTest {
         plain.close();
     }
 
+    private static void congestion() throws InterruptedException {
+        VoiceUplink stream = VoiceUplink.forCall(true, true);
+        stream.ready();
+        byte[] pcm = new byte[640];
+        Runnable commit = () -> { throw new AssertionError("queue invoked the commit"); };
+        check(stream.offer(pcm, pcm.length), "opening frame");
+        byte[] writing = stream.take();
+        // A writer held for 5.8 s can still send the whole phrase in order.
+        for (int i = 1; i <= 290; i++) {
+            pcm[0] = (byte)i;
+            check(stream.offer(pcm, pcm.length, i == 240 ? commit : null), "early overflow");
+            String marker = stream.takeDiagnostic();
+            check(i == 150 ? "uplink-backlog".equals(marker) : marker == null, "noisy warning");
+        }
+        check(stream.afterSending(writing) == null, "early commit");
+        for (int i = 1; i <= 290; i++) {
+            byte[] frame = stream.take();
+            check(frame[0] == (byte)i, "backlog reordered");
+            check(stream.afterSending(frame) == (i == 240 ? commit : null), "lost commit boundary");
+            String marker = stream.takeDiagnostic();
+            check(i == 260 ? "uplink-drained".equals(marker) : marker == null, "noisy recovery");
+        }
+        check(stream.poll() == null && !stream.closed(), "duplicated or closed after recovery");
+        for (int i = 0; i < 150; i++) check(stream.offer(pcm, pcm.length), "second backlog");
+        check("uplink-backlog".equals(stream.takeDiagnostic()), "warning did not rearm");
+        stream.close();
+        check(!stream.offer(pcm, pcm.length) && stream.takeDiagnostic() == null,
+                "revocation misreported as overflow or recovery");
+    }
+
+    private static void liveOverflow(boolean inFlight) throws InterruptedException {
+        VoiceUplink stream = VoiceUplink.forCall(true, true);
+        stream.ready();
+        byte[] pcm = new byte[640];
+        check(stream.offer(pcm, pcm.length, () -> {}), "first frame");
+        byte[] writing = stream.take();
+        if (!inFlight) check(stream.afterSending(writing) != null, "finished frame lost its action");
+        for (int i = 0; i < 300; i++) check(stream.offer(pcm, pcm.length), "6 s budget");
+        check(!stream.offer(pcm, pcm.length) && stream.closed(), "overflow failed open");
+        stream.close();
+        stream.ready();
+        check((inFlight ? "uplink-full-inflight" : "uplink-full-ready").equals(stream.takeDiagnostic()),
+                "lost writer position on close");
+        check(stream.takeDiagnostic() == null && stream.afterSending(writing) == null
+                && stream.take() == null, "late commit, extra event or audio after overflow");
+    }
+
     public static void main(String[] args) throws Exception {
         playbackOrder();
         screenSilence();
+        congestion();
+        liveOverflow(false);
+        liveOverflow(true);
         java.util.concurrent.atomic.AtomicInteger disposed = new java.util.concurrent.atomic.AtomicInteger();
         VoiceAudio<String, String> devices = new VoiceAudio<>(mic -> disposed.incrementAndGet(),
                 track -> disposed.incrementAndGet());
@@ -179,8 +229,11 @@ public final class VoiceUplinkTest {
         byte[] pcm = new byte[1280];
         VoiceUplink slow = new VoiceUplink();
         for (int i = 0; i < 300; ++i) check(slow.offer(pcm, 1280), "12s budget");
+        check(slow.takeDiagnostic() == null, "startup reported as live congestion");
         check(!slow.offer(pcm, 1280), "unbounded queue");
         slow.ready();
+        check("uplink-full-startup".equals(slow.takeDiagnostic())
+                && slow.takeDiagnostic() == null, "startup overflow diagnosis");
         check(slow.poll() == null, "do not send a truncated utterance on overflow");
 
         for (boolean ready : new boolean[]{false, true}) {

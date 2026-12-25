@@ -12,6 +12,7 @@ import android.widget.Toast;
 /** Only a visible, explicit user gesture can request a projection. A restored activity has no grant. */
 public final class PhoneScreenActivity extends Activity {
     private static final int REQUEST = 403;
+    private boolean videoLead;
     // Some devices silently refuse to open an Activity from an overlay.
     // Only the latest tap may open the explanation or show a failure hint.
     // All accesses, including the timeout, are on the main thread.
@@ -71,11 +72,27 @@ public final class PhoneScreenActivity extends Activity {
         if (!launch.take(getIntent().getLongExtra("launchId", 0))) { finish(); return; }
         CompanionSession session = owner();
         if (saved != null || session == null) { refused(); return; }
-        new AlertDialog.Builder(this).setTitle("让伙伴看手机屏幕？")
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("让伙伴看手机屏幕？");
+        if (BuildConfig.PERSONAL_VOICE && session.calling() && VoiceSessionService.canLeadVideo(session.voiceKey)) {
+            android.widget.CheckBox early = new android.widget.CheckBox(this);
+            early.setText("本次共享开启视频预读");
+            early.setOnCheckedChangeListener((v, enabled) -> videoLead = enabled);
+            android.widget.LinearLayout options = new android.widget.LinearLayout(this);
+            options.setOrientation(android.widget.LinearLayout.VERTICAL);
+            int pad = (int)(20 * getResources().getDisplayMetrics().density);
+            options.setPadding(pad,0,pad,pad/2);
+            options.addView(early);
+            android.widget.TextView note = new android.widget.TextView(this);
+            note.setText("请只共享公开视频。检测到说话即向 Keepwork 提前发一帧，可能误触发或增加费用。其他类型的问题可能另取一帧。");
+            note.setTextSize(13);
+            options.addView(note);
+            dialog.setView(options);
+        }
+        dialog
                 .setMessage((session.calling() ? "通话会继续。授权后，请回到共享的应用重新提问。\n\n" : "")
                         + "请只共享需要看的应用，避开密码、验证码和私人通知。\n\n"
                         + "语音收听时约每秒截屏一次。内存只留最新一张，替换、满 2.5 秒或停止时删除，不存入相册。\n\n"
-                        + "看屏提问或发送陪伴文字时，Keepwork 会收到一张图和问题。语音看视频按提问取单帧。手机最多保留上次的简短画面特征 90 秒，供对比和趣味配音。停止共享时清除。"
+                        + "默认看屏提问或发送陪伴文字时发单帧和问题给 Keepwork。只问上一帧时用已有特征。手机保留上次简短特征最多 90 秒，停止共享即清除。"
                         + (BuildConfig.PERSONAL_VOICE ? "使用个人声线时，伙伴听到明确看屏指令后，可能在你说完前用已识别的问题提前读图。确认问题和画面后，简短的外观、位置、数字和视频描述可提前用个人声线合成。结果以文字经配对的 Mac 发给个人豆包项目，可能额外计费并进入对话记录。" : "") + "\n\n"
                         + "共享时悬浮角色会缩小，轻点角色可展开控制。也可在通知或「更多」里停止共享。锁屏、挂断或满 10 分钟时自动停止。")
                 .setNegativeButton("取消", (d, w) -> finish())
@@ -123,6 +140,7 @@ public final class PhoneScreenActivity extends Activity {
             startForegroundService(new Intent(this, PhoneScreenService.class)
                     .putExtra("owner", session.target.key).putExtra("epoch", session.selectionEpoch())
                     .putExtra("voice", session.voiceKey)
+                    .putExtra("videoLead", videoLead && VoiceSessionService.canLeadVideo(session.voiceKey))
                     .putExtra("grant", data));
         } catch (RuntimeException denied) { refused(); return; }
         finish();

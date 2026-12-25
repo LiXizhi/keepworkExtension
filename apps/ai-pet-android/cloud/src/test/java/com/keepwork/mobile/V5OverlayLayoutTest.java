@@ -85,25 +85,60 @@ public final class V5OverlayLayoutTest {
         check(same(normal.icons.get(START), place(phone(393, RIGHT, OPEN)).icons.get(START)), "no zoom");
     }
 
-    private static void callWithShortcuts() {
-        for (boolean enabled : new boolean[]{false, true}) {
-            for (float anchor : new float[]{0f, .5f, 1f}) {
-                for (int available : new int[]{100, 270, 680}) {
-                    int gap = 6, h = 103;
-                    Box viewport = new Box(12, 22, 393, available + h + gap);
-                    Input in = new Input(new Box(viewport.x, viewport.y, viewport.width, available), 1,
-                            new Anchor(anchor, 1f, false), CALL);
-                    in.showTargets = enabled;
-                    Result out = place(in);
-                    Box panel = out.callPanel(294, h, gap);
-                    check(inside(viewport, panel) && apart(out.bar, panel), "call actions inside screen");
-                    if (out.pet != null) {
-                        check(apart(out.pet, panel), "call actions clear of avatar");
-                        if (enabled) {
-                            check(out.workspace.y == out.pet.bottom() + gap, "shortcuts immediately below avatar");
-                            check(out.session.bottom() + gap == panel.y, "call actions below shortcuts");
-                        } else check(out.workspace == null && panel.y == out.pet.bottom() + gap, "no empty row");
-                    } else check(out.workspace == null && panel.y == out.usable.bottom() + gap, "tiny viewport");
+    private static void floatingActions() {
+        for (float density : new float[]{1, 1.875f, 2.75f, 3.5f}) {
+            for (int[] screen : new int[][]{{393, 790}, {320, 500}, {852, 280}, {304, 212}}) {
+                Box safe = new Box(12, 44, Math.round(screen[0]*density), Math.round(screen[1]*density));
+                for (float horizontal : new float[]{0, .5f, 1}) {
+                    for (float vertical : new float[]{0, .55f, 1}) {
+                        Anchor anchor = new Anchor(horizontal, vertical, false);
+                        for (int preferred : new int[]{MIN_DP, DEFAULT_DP, MAX_DP}) {
+                            Input in = new Input(safe, density, anchor, CALL);
+                            in.sizeDp = preferred;
+                            in.showTargets = false;
+                            int width = 3 * in.dp(48) + 2 * in.dp(3), height = in.dp(48);
+                            Result idle = floatingChat(in, false, width, height);
+                            check(inside(safe, idle.pet) && idle.bar == null && idle.workspace == null
+                                    && idle.callPanel == null && idle.hits.isEmpty(), "only avatar when closed");
+                            Anchor drop = idle.drop(safe.x, safe.bottom() - idle.pet.height, false);
+                            check((idle.pet.width == safe.width || drop.x == 0)
+                                    && (idle.pet.height == safe.height || drop.y == 1), "free drag");
+                            Result open = floatingChat(in, true, width, height);
+                            check(same(idle.pet, open.pet) && open.bar == null && open.hits.isEmpty(),
+                                    "no duplicate toolbar or jump");
+                            Box panel = open.callPanel;
+                            check(panel != null && inside(safe, panel) && apart(panel, open.pet)
+                                    && panel.width == width && panel.height == height, "full action row fits");
+                            if (safe.bottom() >= open.pet.bottom() + in.dp(6) + height)
+                                check(panel.y == open.pet.bottom() + in.dp(6), "prefer the feet");
+                            in.showTargets = true;
+                            Result pinned = floatingChat(in, false, width, height);
+                            check(same(idle.pet, pinned.pet) && pinned.bar == null && pinned.callPanel == null,
+                                    "pinned dock does not open controls");
+                            if (pinned.workspace != null) {
+                                check(inside(safe, pinned.workspace) && inside(safe, pinned.session)
+                                        && apart(pinned.pet, pinned.workspace) && apart(pinned.pet, pinned.session),
+                                        "pinned targets remain independent");
+                            }
+                            Result all = floatingChat(in, true, width, height);
+                            check(same(panel, all.callPanel), "targets never displace call controls");
+                            if (all.workspace != null)
+                                check(apart(panel, all.workspace) && apart(panel, all.session), "no panel overlap");
+                            in.dragging = true;
+                            Result drag = floatingChat(in, true, width, height);
+                            check(same(drag.pet, idle.pet) && drag.workspace == null && drag.callPanel == null
+                                    && drag.bar == null && drag.reply == null, "drag clears all other layers");
+                            Input standby = new Input(safe, density, anchor, OPEN);
+                            standby.sizeDp = preferred;
+                            standby.compactTargets = true;
+                            Result options = floatingChat(standby, true, 0, 0);
+                            if (options.workspace != null)
+                                check(options.workspace.width == in.dp(48) && options.session.width == in.dp(48),
+                                        "icon targets keep their hit width");
+                            check(same(options.pet, idle.pet) && options.bar != null, "idle options fit");
+                            verify(standby, options);
+                        }
+                    }
                 }
             }
         }
@@ -121,29 +156,32 @@ public final class V5OverlayLayoutTest {
                         in.sharing = true;
                         in.keepAvatar = true;
                         in.replyWidth = in.replyHeight = in.dp(128);
-                        Result tiny = sharingChat(in, false, in.dp(294), in.dp(104));
-                        check(inside(safe, tiny.pet) && tiny.pet.width == 100 && tiny.pet.height == 100,
+                        Result tiny = floatingChat(in, false, in.dp(150), in.dp(48));
+                        check(inside(safe, tiny.pet) && tiny.pet.width == 200 && tiny.pet.height == 200,
                                 "sharing uses physical pixels");
                         check(tiny.workspace == null && tiny.session == null && tiny.bar == null
-                                && tiny.hits.isEmpty() && tiny.reply == null && tiny.sharingPanel == null,
+                                && tiny.hits.isEmpty() && tiny.reply == null && tiny.callPanel == null,
                                 "no invisible targets, toolbar or bubbles");
-                        Anchor drop = tiny.drop(safe.x, safe.bottom() - 100, false);
+                        in.fitReply = true;
+                        Result notice = floatingChat(in, false, in.dp(150), in.dp(48));
+                        check(same(tiny.pet, notice.pet) && notice.bar == null && notice.callPanel == null
+                                && notice.reply != null && inside(safe, notice.reply) && apart(tiny.pet, notice.reply),
+                                "collapsed recording notice is independent of controls");
+                        in.fitReply = false;
+                        Anchor drop = tiny.drop(safe.x, safe.bottom() - tiny.pet.height, false);
                         check(drop.x == 0 && drop.y == 1, "entire display available for sharing drag");
-                        boolean compact = screen[1] >= 400;
-                        Result open = sharingChat(in, true, compact ? in.dp(294) : 0, compact ? in.dp(104) : 0);
+                        Result open = floatingChat(in, true, in.dp(150), in.dp(48));
                         check(same(tiny.pet, open.pet) && open.workspace == null && open.session == null,
                                 "tap keeps avatar in place without shortcuts");
                         check(open.reply != null && inside(safe, open.reply) && apart(open.pet, open.reply),
                                 "notice available on demand");
-                        if (compact) {
-                            Box controls = open.sharingPanel;
-                            check(inside(safe, controls) && apart(controls, open.pet) && apart(controls, open.reply),
-                                    "tap keeps avatar reachable");
-                            check(bar != OPEN || apart(open.bar, controls), "idle controls clear of panel");
-                        } else check(bar != CALL || open.hits.containsKey(HANG_UP), "landscape hang-up");
-                        if (open.bar != null) verify(in, open);
+                        Box controls = open.callPanel;
+                        check(controls != null && inside(safe, controls) && apart(controls, open.pet)
+                                && apart(controls, open.reply), "tap keeps avatar reachable");
+                        check(open.bar == null && open.hits.isEmpty(), "one row even before voice starts");
                         Result menu = liveSheet(in, in.dp(294), in.dp(360));
-                        check(menu.pet.width == 100 && menu.reply != null, "sharing menu keeps small pet");
+                        check(menu.pet.width == 200 && menu.pet.height == 200 && menu.reply != null,
+                                "sharing menu keeps small pet");
                         in.sharing = in.keepAvatar = false;
                         in.replyWidth = in.replyHeight = 0;
                         Result restored = place(in);
@@ -152,6 +190,39 @@ public final class V5OverlayLayoutTest {
                     }
                 }
             }
+        }
+    }
+
+    private static void sharingBounds() {
+        for (float d : new float[]{.75f, 1, 2.75f, 3.5f}) {
+            for (int[] screen : new int[][]{{199, 710}, {710, 120}, {200, 200}, {1080, 2100}, {2100, 1080}}) {
+                Box safe = new Box(12, 44, screen[0], screen[1]);
+                for (V5Toolbar bar : new V5Toolbar[]{OPEN, CALL, V5Toolbar.call("listening", false, false, true)}) {
+                    Input in = new Input(safe, d, RIGHT, bar);
+                    in.sharing = true;
+                    in.sizeDp = MAX_DP;
+                    for (int h : new int[]{safe.height, 90, safe.height}) {
+                        in.imeTop = safe.y + h;
+                        Result r = floatingChat(in, false, in.dp(150), in.dp(48));
+                        int expected = Math.min(200, Math.min(safe.width, h));
+                        check(inside(r.usable, r.pet) && r.pet.width == expected && r.pet.height == expected,
+                                "sharing square fits the physical short edge, including keyboard changes");
+                        check(r.bar == null && r.callPanel == null && r.workspace == null && r.session == null
+                                && r.hits.isEmpty(), "compact state leaves only the pet");
+                    }
+                }
+            }
+        }
+        for (float x : new float[]{0, .5f, 1}) {
+            Input landscape = new Input(new Box(0, 0, 852, 280), 1, new Anchor(x, .5f, false), CALL);
+            landscape.sharing = true;
+            landscape.replyWidth = landscape.replyHeight = 128;
+            Result idle = floatingChat(landscape, false, 0, 0);
+            Result controls = floatingChat(landscape, true, 0, 0);
+            check(controls.hits.containsKey(HANG_UP) && controls.reply != null && controls.reply.height == 128,
+                    "short landscape keeps hang-up and sharing notice reachable");
+            check(same(idle.pet, controls.pet), "side controls keep sharing anchor");
+            verify(landscape, controls);
         }
     }
 
@@ -431,8 +502,9 @@ public final class V5OverlayLayoutTest {
 
     public static void main(String[] args) {
         controls();
-        callWithShortcuts();
+        floatingActions();
         sharingAvatar();
+        sharingBounds();
         floatingShare();
         largeAvatar();
         pickers();

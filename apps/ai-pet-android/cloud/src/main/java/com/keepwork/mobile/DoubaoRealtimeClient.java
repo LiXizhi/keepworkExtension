@@ -30,7 +30,7 @@ import java.util.function.BooleanSupplier;
  * (`BuildConfig.REALTIME_*`) with zero hardcoded legacy domains.
  */
 final class DoubaoRealtimeClient {
-    static final String PAIR_VOICE = "请到「右上角头像 → 伙伴声音 → 配对个人语音」完成配对";
+    static final String PAIR_VOICE = "请到「小家 → 个人设置 → 伙伴声音 → 配对个人语音」完成配对";
     static final String VOICE_LIMIT = "个人语音使用已达上限，请稍后重试";
     static final String VOICE_OFFLINE = "个人语音连接失败，请确认中继已启动且手机与电脑在同一网络";
     interface RealtimeAuthProvider {

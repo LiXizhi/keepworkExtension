@@ -9,6 +9,11 @@ from xml.etree import ElementTree as ET
 import ui
 from ui import HOME, PERSONAL, REGULAR, Regression, require
 
+PET = "白饭军团 AI 桌宠"
+DOCK = "白饭军团 · 语音与目标"
+TOOLS = "语音工具栏"
+POPUP = "白饭军团 · 对话"
+
 
 class Extra(Regression):
     def idle(self):
@@ -76,21 +81,21 @@ class Extra(Regression):
             if any(flag in row for flag in ("NOT_VISIBLE", "NOT_TOUCHABLE", "NO_INPUT_CHANNEL", " | SPY", "visible=false")):
                 continue
             owner = re.search(r"ownerPid=" + pid + r"\b", row)
-            title = next((key for key in ("白饭军团 AI 桌宠", "白饭军团 · 语音与目标", "白饭军团 · 对话")
+            title = next((key for key in (PET, DOCK, TOOLS, POPUP)
                           if owner and key in row), "")
             boxes = re.findall(r"\[(-?\d+),\s*(-?\d+)\]\[(-?\d+),\s*(-?\d+)\]", row.split("touchableRegion=")[-1])
             if title:
                 require(len(boxes) == 1 and title not in result, "悬浮触控区域不唯一")
                 result[title] = tuple(map(int, boxes[0]))
             if point and hit is None:
-                x, y = point
+                x, y, _ = point
                 for box in boxes:
                     l, t, r, b = map(int, box)
                     if l <= x < r and t <= y < b:
                         hit = title
                         break
         if point:
-            require(hit == "白饭军团 · 语音与目标", "入口被其他窗口遮挡")
+            require(hit == point[2], "入口被其他窗口遮挡")
         return result
 
     def overlay_labels(self):
@@ -119,36 +124,82 @@ class Extra(Regression):
             require("点按查看片段" not in desc and "点按查看全文" not in desc, "发现对话气泡")
         return labels
 
-    def open_target(self, target):
-        time.sleep(.7)
-        pid = self.shell(f"pidof {self.pkg}")
-        require(pid.isdigit(), "悬浮进程不唯一")
-        before = self.layers(pid)
-        key = "白饭军团 · 语音与目标"
-        popup = "白饭军团 · 对话"
-        require(key in before and "白饭军团 AI 桌宠" in before, "缺少桌宠或脚下双入口")
-        pet = before["白饭军团 AI 桌宠"]
-        l, t, r, b = before[key]
-        require(0 <= l < r <= self.w and 0 <= t < b <= self.h and r-l >= 88*self.dp,
-                "双入口宽度或屏幕边界异常")
-        require(abs(t-pet[3]-6*self.dp) <= 3 and abs(b-t-44*self.dp) <= 3
-                and abs(pet[0]+pet[2]-l-r) <= 3, "入口未位于桌宠脚下")
-        initial = self.overlay_labels()
-        require(not initial or {"工作区", "会话"} <= initial, "悬浮双入口不完整")
-        x = (3*l+r)//4 if target == "工作区" else (l+3*r)//4
-        y = (t+b)//2
+    def tap_overlay(self, pid, expected, bounds, x, y):
         home = self.shell("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME")
         launcher = re.search(r"(?m)^([a-zA-Z0-9_.]+)/", home)
         focus = self.shell("dumpsys window | grep mCurrentFocus")
         require((launcher and " " + launcher[1] + "/" in focus)
                 or any(ui.target_window(focus, pkg) for pkg in (REGULAR, PERSONAL)),
                 "前台不属于桌面或白饭应用，停止悬浮点击")
-        require(self.layers(pid, (x, y)).get(key) == before[key], "悬浮位置变化")
+        require(self.layers(pid, (x, y, expected)).get(expected) == bounds, "悬浮位置变化")
         self.shell(f"input tap {x} {y}")
         time.sleep(.7)
+
+    def open_target(self, target):
+        time.sleep(.7)
+        pid = self.shell(f"pidof {self.pkg}")
+        require(pid.isdigit(), "悬浮进程不唯一")
+        # WindowManager reports the service before its touch regions settle.
+        deadline = time.monotonic() + 5
+        while True:
+            before = self.layers(pid)
+            if PET in before or time.monotonic() >= deadline:
+                break
+            time.sleep(.2)
+        require(PET in before and TOOLS not in before and POPUP not in before, "未确认收起状态")
+        pet = before[PET]
+        l, t, r, b = pet
+        require(0 <= l < r <= self.w and 0 <= t < b <= self.h and r-l == b-t
+                and r-l >= 120*self.dp - 1, "桌宠边界异常")
+        # A pinned target row can already be visible. Otherwise expand by tapping
+        # the safe center of the actor, well clear of the voice mark at its corner.
+        pinned = DOCK in before
+        if not pinned:
+            self.verify()
+            opened = time.monotonic()
+            self.tap_overlay(pid, PET, pet, (l+r)//2, (t+b)//2)
+            before = self.layers(pid)
+            require(before.get(PET) == pet and TOOLS in before, "展开时位置变化或缺少工具栏")
+        require(DOCK in before, "缺少工作区和会话双入口")
+        l, t, r, b = before[DOCK]
+        require(0 <= l < r <= self.w and 0 <= t < b <= self.h and r-l >= 88*self.dp,
+                "双入口宽度或屏幕边界异常")
+        # The toolbar and dock may appear above, below or beside the actor.
+        # Their hit regions must form one contiguous cluster without overlap.
+        regions = [pet]
+        for key in (TOOLS, DOCK):
+            if key not in before:
+                continue
+            row = before[key]
+            x0, y0, x1, y1 = row
+            require(abs(y1-y0-44*self.dp) <= 3 and 0 <= x0 < x1 <= self.w and 0 <= y0 < y1 <= self.h,
+                    "快捷操作高度或屏幕边界异常")
+            require(all(not ui.overlaps(row, box) for box in regions), "快捷操作与桌宠或其他控件重叠")
+            distances = [max(x0-right, left-x1, y0-bottom, top-y1) for left, top, right, bottom in regions]
+            require(abs(min(distances)-6*self.dp) <= 3, "快捷操作未紧邻角色或工具栏")
+            regions.append(row)
+        initial = self.overlay_labels()
+        require(not initial or {"工作区", "会话"} <= initial, "悬浮双入口不完整")
+        # A slow accessibility dump may outlive the six-second controls.
+        # In that case only reopen the same, verified idle actor. Never tap
+        # the old dock position while the launcher is underneath.
+        if not pinned and time.monotonic() - opened > 3.5:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                current = self.layers(pid)
+                if current == {PET: pet}:
+                    break
+                time.sleep(.25)
+            else:
+                raise SystemExit("等待工具栏自动收起超时")
+            self.verify()
+            self.tap_overlay(pid, PET, pet, (pet[0]+pet[2])//2, (pet[1]+pet[3])//2)
+            require(self.layers(pid) == before, "再次展开后工具栏区域已变化")
+        x = (3*l+r)//4 if target == "工作区" else (l+3*r)//4
+        self.tap_overlay(pid, DOCK, before[DOCK], x, (t+b)//2)
         after = self.layers(pid)
-        panel = after.get(popup)
-        require(panel and panel != before.get(popup) and panel[3]-panel[1] > 100*self.dp,
+        panel = after.get(POPUP)
+        require(panel and panel != before.get(POPUP) and panel[3]-panel[1] > 100*self.dp,
                 "未确认入口打开面板")
         labels = self.overlay_labels()
         if {"关闭", "电脑配对与管理"} <= labels:
@@ -161,7 +212,7 @@ class Extra(Regression):
             require(not labels - {"工作区", "会话"}, "弹层与预期不符")
             page = "仅确认独立弹层，系统未提供面板标签"
         self.result.setdefault("targets", {})[target] = dict(
-            avatar=pet, buttons=before[key], panel=panel, labels=sorted(initial), page=page)
+            avatar=pet, buttons=before[DOCK], panel=panel, labels=sorted(initial), page=page)
         self.save()
         print("脚下入口", target, page, flush=True)
 
@@ -190,6 +241,7 @@ class Extra(Regression):
             time.sleep(.6)
             self.see("悬浮后返回", HOME)
             self.more()
+            self.tools()
             if "关闭悬浮" in self.labels:
                 self.step("关闭悬浮", "关闭后首页", HOME)
             else:

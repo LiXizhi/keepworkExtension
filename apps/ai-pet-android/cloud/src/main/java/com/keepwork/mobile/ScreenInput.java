@@ -22,6 +22,22 @@ final class ScreenInput {
     // finish without sending PCM. Neither event wins the speaker.
     static final class PendingAudio<T> {
         private T caption;
+        private boolean realtimeOnly, done;
+
+        // Keep the original guarded tool request even if failure wins the
+        // race with its write callback. Never claim unwritten results.
+        boolean awaitRealtime(boolean video, boolean competing, boolean authorized) {
+            if (!video || !competing || !authorized || done || realtimeOnly) return false;
+            realtimeOnly = true;
+            return true;
+        }
+        boolean realtimeOnly() { return realtimeOnly; }
+        boolean waitingForWrite(boolean sent) { return realtimeOnly && !sent; }
+        void realtimeDone() {
+            done = true;
+            realtimeOnly = false;
+        }
+
         void hold(T value) { caption = value; }
         T take() {
             T value = caption;

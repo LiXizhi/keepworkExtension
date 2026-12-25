@@ -5,8 +5,8 @@ import java.util.Arrays;
 
 /** One microphone run. The reader never waits on the socket or the protocol. */
 final class VoiceUplink {
-    // 16 kHz, mono PCM16 in 40 ms reads. A stalled writer cannot grow memory
-    // without bound. Never trim the start of a phrase and send the rest.
+    // 300 reads at 40 ms during startup, 20 ms on a ready personal socket.
+    // Never trim the start of a phrase and send the rest.
     static final int STARTUP_MS = 12000;
     private static final int MAX_FRAMES = STARTUP_MS / 40;
     private final ArrayDeque<byte[]> frames = new ArrayDeque<>();
@@ -14,6 +14,8 @@ final class VoiceUplink {
     private Runnable boundaryAction;
     private volatile boolean ready;
     private volatile boolean closed;
+    private boolean inFlight, backlogged;
+    private String overflow;
 
     private final boolean personal;
     private boolean reduceIdle;
@@ -74,6 +76,8 @@ final class VoiceUplink {
         if (closed) return false;
         if (reduceIdle && skipIdle(pcm, length)) return true;
         if (frames.size() >= MAX_FRAMES) {
+            overflow = !ready ? "uplink-full-startup"
+                    : inFlight ? "uplink-full-inflight" : "uplink-full-ready";
             close();
             return false;
         }
@@ -86,9 +90,31 @@ final class VoiceUplink {
         return true;
     }
 
+    // Sample after offer, including a rejection. Hysteresis keeps a single
+    // backlog episode to one warning and one recovery. No PCM or callbacks
+    // are retained by diagnostics. Only the socket caller knows write errors.
+    synchronized String takeDiagnostic() {
+        if (overflow != null) {
+            String result = overflow;
+            overflow = null;
+            return result;
+        }
+        if (closed || !ready) return null;
+        if (!backlogged && frames.size() >= MAX_FRAMES / 2) {
+            backlogged = true;
+            return "uplink-backlog";
+        }
+        if (backlogged && frames.size() <= MAX_FRAMES / 10) {
+            backlogged = false;
+            return "uplink-drained";
+        }
+        return null;
+    }
+
     // The socket writer invokes the action outside the queue lock. It cannot
     // overtake the trailing audio, even if the network stalls.
     synchronized Runnable afterSending(byte[] frame) {
+        inFlight = false;
         if (frame != boundaryFrame) return null;
         Runnable result = boundaryAction;
         boundaryFrame = null;
@@ -98,6 +124,7 @@ final class VoiceUplink {
 
     synchronized void close() {
         closed = true;
+        inFlight = false;
         boundaryFrame = null;
         boundaryAction = null;
         for (byte[] pcm : frames) Arrays.fill(pcm, (byte) 0);
@@ -116,6 +143,10 @@ final class VoiceUplink {
 
     synchronized byte[] take() throws InterruptedException {
         while (!closed && (!ready || frames.isEmpty())) wait();
-        return poll();
+        byte[] frame = poll();
+        // The single writer checks its authorization and writes before
+        // afterSending. Do not retain the frame while it is outside the FIFO.
+        inFlight = frame != null;
+        return frame;
     }
 }

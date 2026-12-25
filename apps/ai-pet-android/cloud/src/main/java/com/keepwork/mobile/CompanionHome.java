@@ -4,9 +4,7 @@ import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.SharedPreferences;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
-import android.graphics.drawable.GradientDrawable;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
@@ -39,7 +37,9 @@ final class CompanionHome implements CompanionSession.Observer {
     private final LinearLayout messages;
     private final LinearLayout historyTools;
     private final TextView archive, older, newer;
-    private final TextView role, focus, account, callState, partner, computer;
+    private final TextView focus, account, partner, computer;
+    private final CompanionMark callState;
+    private StageVoiceMeter duration;
     private final EditText search;
     private final Runnable tick = this::refreshClock;
     private final Runnable overlayChange = this::syncOverlay;
@@ -64,33 +64,19 @@ final class CompanionHome implements CompanionSession.Observer {
         home = column();
         home.setBackground(sky());
         LinearLayout heading = bar(owner);
-        heading.addView(circle(owner, "history", "历史记录", () -> owner.selectPage(HISTORY)));
-        FrameLayout middle = new FrameLayout(owner);
-        role = title(owner, roleName());
-        role.setContentDescription("切换伙伴，当前" + roleName());
-        role.setCompoundDrawables(null, null, icon(owner, "down", 19, INK), null);
-        role.setCompoundDrawablePadding(px(6));
-        role.setMinHeight(px(48));
-        pad(role, 8, 0);
-        role.setBackground(ripple(owner, Color.TRANSPARENT, 24));
-        role.setOnClickListener(v -> stageRoles());
-        middle.addView(role, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
-        heading.addView(middle, new LinearLayout.LayoutParams(0,-2,1));
-        heading.addView(circle(owner, "account", "个人设置", () -> owner.selectPage(PROFILE)));
-        home.addView(heading);
+        pad(heading, 10, 2);
+        heading.addView(symbol("home", "小家", () -> showMenu(Menu.HOME)));
         focus = text(owner, "", 14, PURPLE, true);
         focus.setGravity(Gravity.CENTER);
         focus.setOnClickListener(v -> focusDialog());
-        focus.setVisibility(View.GONE);
-        home.addView(focus, new LinearLayout.LayoutParams(-1, px(44)));
+        focus.setVisibility(View.INVISIBLE);
+        heading.addView(focus, new LinearLayout.LayoutParams(0, px(48), 1));
+        heading.addView(symbol("more", "更多", () -> showMenu(Menu.MORE)));
+        home.addView(heading);
         stage = new V5Stage(owner, owner::onBackPressed, standby::remoteSettings);
         stage.preview = this::floatStage;
-        stage.more = () -> showMenu(false);
-        stage.sheetVisibility = expanded -> {
-            updateTabs();
-            heading.setVisibility(expanded ? View.GONE : View.VISIBLE);
-            focus.setVisibility(!expanded && clockActive() ? View.VISIBLE : View.GONE);
-        };
+        stage.more = () -> showMenu(Menu.MORE);
+        stage.sheetVisibility = expanded -> heading.setVisibility(expanded ? View.GONE : View.VISIBLE);
         home.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
 
         profilePage = column();
@@ -192,26 +178,15 @@ final class CompanionHome implements CompanionSession.Observer {
             }
         });
         returnBar = bar(owner);
+        pad(returnBar, 8, 0);
         returnBar.setBackgroundColor(PAPER);
-        callState = text(owner, "", 14, INK, true);
-        returnBar.addView(callState, new LinearLayout.LayoutParams(0,-2,1));
-        TextView resume = text(owner,"返回通话",15,Color.WHITE,true);
-        resume.setBackground(ripple(owner,PURPLE,26));
-        pad(resume,14,10);
-        resume.setMinHeight(px(48));
-        resume.setGravity(Gravity.CENTER);
-        resume.setOnClickListener(v -> owner.selectPage(HOME));
-        returnBar.addView(resume);
-        ImageButton hang = circle(owner,"phone","挂断",session::hangup);
-        hang.setBackground(ripple(owner,0xffec4255,26));
-        hang.setImageDrawable(icon(owner,"phone",25,Color.WHITE));
-        ((LinearLayout.LayoutParams) hang.getLayoutParams()).setMarginStart(px(10));
-        returnBar.addView(hang);
+        returnBar.addView(symbol("home", "返回通话", () -> owner.selectPage(HOME)));
+        callState = new CompanionMark(owner, .68f);
+        returnBar.addView(callState, px(48), px(48));
+        returnBar.addView(symbol("stop", "结束语音", stage.surface::endVoice));
         returnBar.setVisibility(View.GONE);
         PetOverlayService.addRunningListener(overlayChange);
     }
-
-    private void stageRoles() { stage.showRoles(); }
 
     private void floatStage() {
         if (PetOverlayService.isRunning()) owner.moveTaskToBack(true);
@@ -233,7 +208,7 @@ final class CompanionHome implements CompanionSession.Observer {
         updateTabs();
     }
     private void updateTabs() {
-        tabs.setVisibility(showTabs(route, stage.surface.chat(), keyboard) ? View.VISIBLE : View.GONE);
+        tabs.setVisibility(showTabs(route, keyboard) ? View.VISIBLE : View.GONE);
     }
     void route(int next) {
         if (route != next) dismissMenu();
@@ -269,15 +244,11 @@ final class CompanionHome implements CompanionSession.Observer {
     }
     @Override public void changed() {
         owner.syncSavedRole();
-        String name = roleName();
-        if (!name.contentEquals(role.getText())) {
-            role.setText(name);
-            role.setContentDescription("切换伙伴，当前" + name);
-        }
         if (route == PROFILE) account.setText(session.signedIn() ? "已登录" : "未登录");
         boolean showCall = route != HOME && session.calling();
         returnBar.setVisibility(showCall ? View.VISIBLE : View.GONE);
-        if (showCall) callState.setText(session.paused ? "语音已暂停" : session.muted ? "已静音" : "通话中");
+        if (showCall) callState.setSignal(CompanionMark.signal(stage.surface));
+        if (duration != null) duration.sync(session);
         if (visible && route == HISTORY) {
             if (!session.currentSelection(session.selectionEpoch(), session.target.key)) {
                 resetHistoryView();
@@ -306,83 +277,116 @@ final class CompanionHome implements CompanionSession.Observer {
         stage.destroy();
         PetOverlayService.removeRunningListener(overlayChange);
     }
+    private enum Menu { HOME, MORE, TOOLS }
+
+    private ImageButton symbol(String name, String label, Runnable action) {
+        ImageButton button = new ImageButton(owner);
+        button.setContentDescription(label);
+        button.setTooltipText(label);
+        button.setImageDrawable(CompanionIcons.icon(owner, name, 23, INK));
+        button.setScaleType(ImageView.ScaleType.CENTER);
+        button.setBackground(ripple(owner, Color.TRANSPARENT, 24));
+        button.setPadding(0,0,0,0);
+        button.setLayoutParams(new LinearLayout.LayoutParams(px(48), px(48)));
+        button.setOnClickListener(v -> action.run());
+        return button;
+    }
+
     private void dismissMenu() {
         if (sheet != null) { sheet.dismiss(); sheet = null; }
+        duration = null;
     }
-    private void showMenu(boolean tools) {
-        if (!attached || owner.isFinishing() || owner.isDestroyed()) return;
+
+    private LinearLayout shortcuts(LinearLayout panel) {
+        LinearLayout row = new LinearLayout(owner);
+        row.setGravity(Gravity.CENTER);
+        panel.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        return row;
+    }
+
+    private void showMenu(Menu menu) {
+        if (!attached || !stage.surface.chat() || owner.isFinishing() || owner.isDestroyed()) return;
         dismissMenu();
         Dialog dialog = new Dialog(owner, android.R.style.Theme_Material_Light_Dialog_NoActionBar);
         Window window = dialog.getWindow();
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        window.setGravity(Gravity.BOTTOM);
-        window.setDimAmount(.22f);
+        window.setGravity(Gravity.TOP | (menu == Menu.HOME ? Gravity.START : Gravity.END));
+        window.setDimAmount(.12f);
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         LinearLayout panel = column();
-        float r = px(28);
-        GradientDrawable bg = PhoneUi.surface(owner, PAPER, 0, false);
-        bg.setCornerRadii(new float[]{r,r,r,r,0,0,0,0});
-        panel.setBackground(bg);
-        panel.setPadding(px(12),px(12),px(12),px(20));
-        View handle = new View(owner);
-        handle.setBackground(surface(owner,0xffd0c7de,2,false));
-        panel.addView(handle,centered(40,4,0));
-        LinearLayout heading = bar(owner);
-        pad(heading, 8, 6);
-        TextView label = title(owner, tools ? "陪伴工具" : "更多");
-        label.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        heading.addView(label,new LinearLayout.LayoutParams(0,-2,1));
-        heading.addView(circle(owner, "close", "关闭", this::dismissMenu));
-        panel.addView(heading);
-        LinearLayout items = column();
-        panel.addView(items);
-        if (tools) {
-            menu(items, "history", clockActive() ? focus.getText().toString() : "专注", this::focusDialog);
-            menu(items, "photo", "动作体验", owner::previewMotion);
-            menu(items, "tools", "夜间待命", standby::night);
-            menu(items, "settings", "伙伴快捷操作", () -> stage.surface.show(CompanionSurface.Page.MORE));
-        } else {
-            if (session.calling()) menu(items, "keyboard", "键盘输入", stage.surface::requestKeyboard);
-            PhoneScreenService sharing = PhoneScreenService.active();
-            if (sharing != null) menu(items,"monitor","停止共享",() -> {
-                if (PhoneScreenService.active() == sharing) stage.surface.requestScreen();
-            });
-            TextView work = menu(items,"monitor","工作",stage.surface::showComputer);
-            int count = pending();
-            if (count > 0) work.setText(owner.getString(R.string.work_pending, count));
-            boolean floating = PetOverlayService.isRunning();
-            menu(items,"overlay",floating ? "返回悬浮" : "悬浮",this::floatStage);
-            if (floating) menu(items,"close","关闭悬浮",() -> {
+        panel.setBackground(surface(owner, 0xfcffffff, 26, false));
+        pad(panel, 6, 6);
+        LinearLayout first = shortcuts(panel);
+        LinearLayout second = null;
+        if (menu == Menu.HOME) {
+            menu(first, "base", "基地", () -> owner.selectPage(BASE));
+            menu(first, "city", "山城", () -> owner.selectPage(CITY));
+            menu(first, "personSwap", "切换伙伴，当前" + roleName(), stage::showRoles);
+            menu(first, "settings", "个人设置", () -> owner.selectPage(PROFILE));
+        } else if (menu == Menu.TOOLS) {
+            menu(first, "focus", clockActive() ? focus.getText().toString() : "专注", this::focusDialog);
+            menu(first, "photo", "动作体验", owner::previewMotion);
+            menu(first, "night", "夜间待命", standby::night);
+            if (PetOverlayService.isRunning()) menu(first, "stopOverlay", "关闭悬浮", () -> {
                 if (PetOverlayService.isRunning()) standby.toggleOverlay();
             });
-            if (sharing == null && CompanionTextClient.supported()) {
+            second = shortcuts(panel);
+            menu(second, "globe", "网页聊天", () -> owner.selectPage(CHAT_TAB));
+            menu(second, "record", stage.surface.captions() ? "隐藏字幕" : "显示字幕", stage.surface::toggleCaptions);
+            menu(second, "mic", "语音与隐私", stage::showSettings);
+            menu(second, "settings", "伙伴快捷操作", () -> stage.surface.show(CompanionSurface.Page.MORE));
+        } else {
+            menu(first, "keyboard", "键盘输入", stage.surface::requestKeyboard);
+            PhoneScreenService sharing = PhoneScreenService.active();
+            if (sharing != null) menu(first, "stopShare", "停止共享", () -> {
+                if (PhoneScreenService.active() == sharing) stage.surface.requestScreen();
+            });
+            else if (CompanionTextClient.supported()) {
                 long epoch = session.selectionEpoch();
                 String call = session.voiceKey;
-                menu(items,"monitor","看手机屏幕",() -> {
+                menu(first, "screen", "看手机屏幕", () -> {
                     if (epoch == session.selectionEpoch() && call.equals(session.voiceKey)
-                            && PhoneScreenService.active() == null)
-                        stage.surface.requestScreen();
+                            && PhoneScreenService.active() == null) stage.surface.requestScreen();
                 });
             }
-            menu(items,"globe","网页聊天",() -> owner.selectPage(CHAT_TAB));
-            menu(items,"tools","陪伴工具",() -> showMenu(true));
-            if (session.calling()) menu(items,"mic","语音与隐私",stage::showSettings);
+            menu(first, "shrink", PetOverlayService.isRunning() ? "返回悬浮" : "悬浮", this::floatStage);
+            second = shortcuts(panel);
+            // A pending task replaces the normal invitation over the companion's head.
+            if (!session.calling() && CompanionMark.signal(stage.surface) == CompanionSignal.ALERT)
+                menu(second, "bubble", "开始语音", stage::askVoice);
+            menu(second, "history", "历史记录", () -> owner.selectPage(HISTORY));
+            int count = pending();
+            menu(second, "work", count > 0 ? owner.getString(R.string.work_pending, count) : "工作",
+                    stage.surface::showComputer);
+            menu(second, "tools", "陪伴工具", () -> showMenu(Menu.TOOLS));
+            if (session.calling()) {
+                duration = new StageVoiceMeter(owner);
+                duration.sync(session);
+                panel.addView(duration);
+            }
         }
+        first.addView(symbol("close", "关闭", this::dismissMenu));
+        int columns = Math.max(first.getChildCount(), second == null ? 0 : second.getChildCount());
         ScrollView scroll = new ScrollView(owner);
         scroll.addView(panel);
         dialog.setContentView(scroll);
         dialog.setCanceledOnTouchOutside(true);
-        dialog.setOnDismissListener(x -> { if (sheet == dialog) sheet = null; });
+        dialog.setOnDismissListener(x -> {
+            if (sheet == dialog) { sheet = null; duration = null; }
+        });
         sheet = dialog;
         dialog.show();
-        window.setLayout(-1,-2);
+        window.setLayout(Math.min(px(columns * 52 + 12), home.getWidth()), -2);
     }
-    private TextView menu(LinearLayout group, String icon, String text, Runnable action) {
-        return link(group, icon, text, () -> {
+
+    private void menu(LinearLayout row, String glyph, String label, Runnable action) {
+        row.addView(symbol(glyph, label, () -> {
             dismissMenu();
             // Wait until the activity owns focus again (IME, standby and permission launches).
-            home.postOnAnimation(() -> { if (attached && !owner.isFinishing() && !owner.isDestroyed()) action.run(); });
-        });
+            home.postOnAnimation(() -> {
+                if (attached && stage.surface.chat() && !owner.isFinishing() && !owner.isDestroyed()) action.run();
+            });
+        }), new LinearLayout.LayoutParams(0, px(48), 1));
     }
     private void toggleSearch() {
         boolean showing = search.getVisibility() == View.VISIBLE;
@@ -625,7 +629,7 @@ final class CompanionHome implements CompanionSession.Observer {
         }
         focus.setText(seconds == 0 ? "专注" : String.format(Locale.ROOT, "%s %02d:%02d",
                 value < 0 ? "已暂停" : "专注", seconds / 60, seconds % 60));
-        focus.setVisibility(seconds > 0 && !stage.surface.fullSheet() ? View.VISIBLE : View.GONE);
+        focus.setVisibility(seconds > 0 ? View.VISIBLE : View.INVISIBLE);
         if (attached && value > 0 && seconds > 0) home.postDelayed(tick, 1000);
     }
     private int px(int value) { return dp(owner,value); }

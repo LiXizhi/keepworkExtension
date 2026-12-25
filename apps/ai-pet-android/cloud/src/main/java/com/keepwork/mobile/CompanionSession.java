@@ -406,6 +406,12 @@ final class CompanionSession implements VoiceSessionService.StateListener {
 
     void screenGranted() { screenInvitation.clear(); }
 
+    void dismissScreenPrompt() {
+        if (!showScreenPrompt()) return;
+        screenInvitation.clear();
+        publish();
+    }
+
     // Recheck on launch, on return from Android's picker and again in the service.
     boolean acceptsScreenRequest(long epoch, String key, String requestedCall) {
         return !connecting && !waitingForReply() && currentSelection(epoch, key) && signedIn()
@@ -416,7 +422,7 @@ final class CompanionSession implements VoiceSessionService.StateListener {
     boolean hasRemote() { return target.host != null && !target.workspace.isEmpty(); }
     boolean enabled(String feature) {
         // The full-screen and floating surfaces now always use the same session controls.
-        return "overlayV2".equals(feature) || prefs.getBoolean(feature, true);
+        return "overlayV2".equals(feature) || prefs.getBoolean(feature, !"pinned".equals(feature));
     }
     boolean granted() { return enabled("voiceContextSync") && hasRemote() && prefs.getBoolean("grant." + target.grant, false); }
     boolean needsConsent() {
@@ -431,7 +437,7 @@ final class CompanionSession implements VoiceSessionService.StateListener {
         clearSelection();
         prefs.edit().putBoolean("grant." + target.grant, allow).apply();
         prepareHandoff();
-        notice(allow ? "已允许接续，点麦克风继续" : "仅普通聊天，点麦克风继续");
+        notice(allow ? "已允许接续，点气泡继续" : "仅普通聊天，点气泡继续");
     }
 
     private static String read(SharedPreferences prefs, String id) {
@@ -1719,7 +1725,7 @@ final class CompanionSession implements VoiceSessionService.StateListener {
         invalidateVoiceContext();
         browse();
         contextAdopted = true;
-        notice("已准备电脑新回复，点麦克风继续");
+        notice("已准备电脑新回复，点气泡继续");
     }
     private volatile long voiceExpiresAt = Long.MAX_VALUE;
 
@@ -1976,7 +1982,7 @@ final class CompanionSession implements VoiceSessionService.StateListener {
         if (!request.claim(target, savedRole(), selectionEpoch())
                 || (target.host != null && !samePair(target.host, store.activeHost()))) {
             refresh();
-            notice("目标已改变，请核对后重新点麦克风");
+            notice("目标已改变，请核对后重新点气泡");
             return;
         }
         long tapAt = request.tapAt;
@@ -1990,7 +1996,7 @@ final class CompanionSession implements VoiceSessionService.StateListener {
         DragonVoice.Profile selectedVoice = DragonVoice.forRole(app, target.role);
         if (selectedVoice != null && selectedVoice.personal()
                 && !PersonalVoice.paired(app, target.scope)) {
-            notice("请到「右上角头像 → 伙伴声音」配对个人语音");
+            notice("请到「小家 → 个人设置 → 伙伴声音」配对个人语音");
             return;
         }
         boolean sameVoice = selectedVoice == null ? callVoice == null : selectedVoice.matches(callVoice);
@@ -2147,6 +2153,12 @@ final class CompanionSession implements VoiceSessionService.StateListener {
             // A video read already schedules a refresh within 450 ms, or on
             // completion/cancel. Let the new frame arrive before redrawing.
             if (user && complete && screen != null && screen.awaitingVideoFrame()) return;
+            // History and persistence are already up to date. Coalesce the
+            // shared reply redraw with its upcoming speaking state change.
+            if (!user && complete && screen != null && !muted) {
+                scheduleVideoRefresh(120L);
+                return;
+            }
             publish();
         }
     }

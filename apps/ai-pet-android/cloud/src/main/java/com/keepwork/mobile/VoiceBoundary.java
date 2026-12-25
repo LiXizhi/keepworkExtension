@@ -10,6 +10,8 @@ final class VoiceBoundary {
     // Quiet is below the personal relay's 180/32768 RMS threshold.
     private static final float SPEECH = .14f, QUIET = .088f;
     private static final int RESUME_MS = 80;
+    private static final int TAIL_MS = 620, MAX_WINDOW_MS = 12000;
+    private static final int RECOVERY_VOICE_MS = 400, SHORT_EXTRA_MS = 160;
     private static final float CONTINUATION = .115f;
     private static final int MAX_DIP_MS = 80;
     static boolean quiet(float level) { return level <= QUIET; }
@@ -20,10 +22,13 @@ final class VoiceBoundary {
     private volatile long serial, writeSerial;
     private int onsetMs, gapMs;
     private float gain = 1;
+    private String diagnostic;
+    private int weakSpanMs, weakQuietMs;
 
     private void clearPhrase() {
         voicedMs = quietMs = phraseMs = burstMs = longestMs = 0;
         dipMs = bridgedMs = 0;
+        weakSpanMs = weakQuietMs = 0;
         preRollMs = leadingSilenceMs = resumedMs = 0;
     }
 
@@ -42,6 +47,31 @@ final class VoiceBoundary {
 
     int recoveryMs() { return recoveryMs; }
 
+    // Mic thread only. These are eligibility codes for this frame, never
+    // a claim that the writer, relay or recognizer accepted the request.
+    String takeDiagnostic() {
+        String code = diagnostic;
+        diagnostic = null;
+        return code;
+    }
+
+    // Below SPEECH there is no real phrase clock. Keep the diagnostic
+    // counters separate so a weak run cannot change pre-roll or tickets.
+    private void observeWeak(float level, int ms) {
+        if (level >= SPEECH) {
+            weakSpanMs = weakQuietMs = 0;
+        } else if (level > QUIET) {
+            if (weakSpanMs <= MAX_WINDOW_MS) {
+                weakSpanMs += weakQuietMs + ms;
+                if (weakSpanMs > MAX_WINDOW_MS) diagnostic = "voice-tail-no-quiet";
+            }
+            weakQuietMs = 0;
+        } else if (weakSpanMs > 0 && (weakQuietMs += ms) >= TAIL_MS) {
+            if (weakSpanMs <= MAX_WINDOW_MS) diagnostic = "voice-tail-weak";
+            weakSpanMs = weakQuietMs = 0;
+        }
+    }
+
     boolean frame(float level, int ms, long version, boolean listening) {
         return frame(level, ms, version, listening, false);
     }
@@ -54,6 +84,7 @@ final class VoiceBoundary {
     // change several times while the same physical phrase is arriving.
     boolean frame(float level, int ms, long version, boolean listening,
                   boolean completeVisualDraft, boolean personalScreen) {
+        diagnostic = null;
         recoveryMs = 0;
         if (version != revision) reset(version);
         if (!listening || (ms != 20 && ms != 40)) {
@@ -61,6 +92,7 @@ final class VoiceBoundary {
             clearGain();
             return false;
         }
+        if (voicedMs == 0) observeWeak(level, ms);
         // A brief dip after 80 ms of uninterrupted speech can keep some
         // gain. Only a return to real speech validates it for recovery.
         // Never use it to start a turn, cancel a ticket or qualify a hint.
@@ -83,9 +115,10 @@ final class VoiceBoundary {
         // noise floor and the sustained-voice threshold. Include that real
         // elapsed audio in recovery, without counting it as voiced time.
         if (voicedMs == 0 && level < SPEECH) {
-            leadingSilenceMs = level > QUIET ? 0 : Math.min(120, leadingSilenceMs + ms);
-            // Keep the original 120 ms cap for unbroken silence. A previous
-            // noise burst must not extend the window of a later question.
+            // The paired screen route may include a little more quiet PCM
+            // for an unvoiced initial syllable. Never count this as speech.
+            leadingSilenceMs = level > QUIET ? 0 : Math.min(personalScreen ? 240 : 120, leadingSilenceMs + ms);
+            // Still discard an old noise burst after 120 ms of silence.
             preRollMs = leadingSilenceMs >= 120 ? 120 : Math.min(360, preRollMs + ms);
         }
         if (!quiet(level)) {
@@ -103,25 +136,50 @@ final class VoiceBoundary {
                 burstMs = Math.min(1000, burstMs + ms);
                 longestMs = Math.max(longestMs,burstMs);
             }
-            if (voicedMs != 0) phraseMs = Math.min(12001, phraseMs + quietMs + ms);
+            if (voicedMs != 0 && phraseMs <= MAX_WINDOW_MS) {
+                phraseMs = Math.min(MAX_WINDOW_MS + 1, phraseMs + quietMs + ms);
+                if (phraseMs > MAX_WINDOW_MS) diagnostic = "voice-tail-no-quiet";
+            }
             quietMs = 0;
             return false;
         }
         resumedMs = 0;
         if (voicedMs == 0) return false;
         quietMs += ms;
-        if (quietMs < (completeVisualDraft ? 320 : 620)) return false;
+        if (quietMs < (completeVisualDraft ? 320 : TAIL_MS)) return false;
         boolean sustained = voicedMs >= 240 && phraseMs >= 360 && longestMs >= 120;
         if (!sustained) {
             // Silence following an isolated click must not invalidate a
             // previous request, even if local recognition is still running.
-            if (quietMs >= 620) clearPhrase();
+            if (quietMs >= TAIL_MS) {
+                if (phraseMs <= MAX_WINDOW_MS) {
+                    diagnostic = voicedMs < 240 ? "voice-tail-sparse"
+                            : phraseMs < 360 ? "voice-tail-short" : "voice-tail-fragmented";
+                }
+                clearPhrase();
+            }
             return false;
         }
+        int window = preRollMs + phraseMs + quietMs;
+        boolean enoughVoice = voicedMs + bridgedMs >= RECOVERY_VOICE_MS;
+        // A weak syllable can return just after the normal pause. Keep
+        // this short screen phrase intact before issuing a bare commit.
+        // A complete draft or a recoverable question never waits extra.
+        if (personalScreen && !completeVisualDraft && !enoughVoice
+                && window <= MAX_WINDOW_MS && quietMs < TAIL_MS + SHORT_EXTRA_MS) return false;
         // Only the original PCM ending at this exact frame is eligible.
         // Never take the last 12 seconds of a longer utterance.
-        int window = preRollMs + phraseMs + quietMs;
-        if (voicedMs + bridgedMs >= 400 && window <= 12000) recoveryMs = window;
+        if (enoughVoice && window <= MAX_WINDOW_MS) {
+            // Only extend a complete eligible clip into contiguous room
+            // tone already in memory. Never delay the endpoint or trim words.
+            int extra = personalScreen ? Math.max(0, leadingSilenceMs - preRollMs) : 0;
+            recoveryMs = window + Math.min(extra, MAX_WINDOW_MS - window);
+        }
+        // An overlong open phrase already reported once on crossing 12 s.
+        if (phraseMs <= MAX_WINDOW_MS) {
+            diagnostic = recoveryMs > 0 ? "voice-tail-local"
+                    : window > MAX_WINDOW_MS ? "voice-tail-window" : "voice-tail-commit";
+        }
         reset(version);
         return true;
     }

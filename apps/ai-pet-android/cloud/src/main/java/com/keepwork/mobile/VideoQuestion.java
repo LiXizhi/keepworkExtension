@@ -12,7 +12,7 @@ final class VideoQuestion {
     private static final String ASK = "(?:描述|形容|读出|读|念出|念|告诉我|说出|说说|只说|回答)(?:一下)?";
     private static final String SCREEN = "(?:(?:我的?)?(?:现在|当前)?(?:手机)?(?:屏幕|画面)(?:上面?|里|中)?的?)";
     private static final Pattern START = Pattern.compile(
-            "^(?:小龙女|元气小龙女|大肥鱼|豆包)?(?:那么|那|再问一下)?(?:现在)?(?:麻烦|请问|请)?你?"
+            "^[嗯呃]?(?:小龙女|元气小龙女|大肥鱼|豆包)?(?:那么|那|再问一下)?(?:现在)?(?:麻烦|请问|请)?你?"
             + "(?:能不能|能否|可不可以|可以|能)?(?:帮我|给我)?(?:再|重新|直接)?(" + LOOK + ")?"
             + SCREEN + "?(?:请)?(" + ASK + ")?(?:(?:我的?)?手机上?的?)?(?:现在|当前)?"
             + "(?:(?:这段|这个|这条)?(?:正在播放的?|播放中的?)?(?:短|游戏|动画)?视频|(?:当前|这|这一)帧)");
@@ -22,7 +22,7 @@ final class VideoQuestion {
             + "字幕|文字|英文单词|英语单词|英文字母|单词|英文|英语|汉字|标志|标识|播放按钮|按钮|按键|图标|头像|"
             + "动作|物体|东西|动物|颜色|位置|外观|样子|衣服|头发|表情)";
     private static final Pattern TARGET = Pattern.compile(
-            "(?:" + PLACE + "|" + FEATURE + "|当前|现在|动画|卡通|游戏|显示|这个|那个|主要|"
+            "(?:" + PLACE + "|" + FEATURE + "|当前|现在|动画|动漫|卡通|游戏|显示|这个|那个|主要|"
             + "穿着?的|戴着?的|拿着?的|有一个|有个|的){1,12}");
     private static final Pattern FEATURE_END = Pattern.compile(FEATURE + "$");
     // In "现在是什么…", consuming 在 as part of the predicate leaves
@@ -30,7 +30,7 @@ final class VideoQuestion {
     private static final String PROGRESS = "(?:正在|(?<!现)在)?";
     private static final Pattern QUESTION = Pattern.compile(
             "(?:" + PROGRESS + "(?:发生了?|做些?|干|播放|写着|写了|写的|显示的?|穿着?|戴着?|有些?|是)?"
-            + "(?:什么|啥)(?:样子|样的?|内容|东西|颜色的?(?:衣服|按钮|图标)?|位置|动作|姿势|图案|动物|标志|文字|字|英文(?:字母|单词)?|英语单词)?"
+            + "(?:什么|啥)(?:样子|样的?|内容|东西|颜色儿?的?(?:衣服|按钮|图标)?|位置|动作|姿势|图案|动物|标志|文字|字|英文(?:字母|单词)?|英语单词)?"
             + "|(?:能看到|可以看到)(?:什么|啥)(?:东西|内容)?|有哪些(?:东西|内容|物体)"
             + "|长什么样子?|(?<!现)在哪(?:儿|里)|是什么样子的|" + PROGRESS + "干嘛|有没有" + FEATURE + ")(?:呀|啊|吗|呢|吧)?$");
     private static final Pattern PARTIAL = Pattern.compile("(?:正在做|在做|正在|是什么颜|有什|是|在|的)$");
@@ -74,7 +74,7 @@ final class VideoQuestion {
 
     // Select both the request and its decoder from the final voice question, never from OCR.
     private enum Focus {
-        COLOR("只报所问的一个中文色名，末尾带色字。"),
+        COLOR("只看所问物品本身，忽略背景、光影和播放器控件。只报最明显的一个中文色名，末尾带色字。"),
         LABEL("只报所问位置清晰可见的单个英文界面标签，不要翻译。"),
         LOCATION("只报对象在视频中的相对位置。"),
         MOTION("只答所问对象的一项可见动作，动作不明确可答一个清晰的静态姿势。省略主体，不推测意图。"),
@@ -104,6 +104,12 @@ final class VideoQuestion {
             "(?:视频|帧)(?:画面)?(?:里面|里|中|内)?的?(?:现在)?"
             + "(?:(?:有些?|能看到|可以看到)(?:什么|啥)(?:东西|内容)?|有哪些(?:东西|内容|物体))[呢啊呀吗]?$"
             + "|描述(?:一下)?(?:这段|这个|当前|这一|这)?(?:视频的?(?:画面|内容)|帧(?:的?画面)?)$");
+
+    static boolean wholeScene(String question) {
+        return complete(question) && focus(question) == Focus.SCENE
+                && DESCRIPTION.matcher(SPACING.matcher(question).replaceAll("")).find()
+                && sceneSide(question) == 0 && windowSide(question) == 0;
+    }
 
     // Only a whole-scene question can trade away fine detail for faster upload.
     static boolean overview(String question) {
@@ -161,7 +167,7 @@ final class VideoQuestion {
     // face is present or that the subject appears in a picture-in-picture.
     private static final Pattern PERSON_BAND = Pattern.compile(
             "(?:视频|帧)(?:画面)?(?:里|中|内|里面)?的?(?:最)?(?:(上方|上面|顶部|[左右]上角)|下方|下面|底部|[左右]下角)的?"
-            + "(?:这个|那个)?(?:人|主播|(?:游戏|动画|卡通)?(?:人物|小人|火柴人|角色|主角))(?:现在)?"
+            + "(?:这个|那个)?(?:人|主播|(?:游戏|动画|动漫|卡通)?(?:人物|小人|火柴人|角色|主角))(?:现在)?"
             + "(?:(?:正在|在)?(?:干嘛|(?:干|做)(?:什么|啥)(?:动作)?)|是?(?:什么|啥)姿势)[呢呀吗啊]?$");
     static int motionSide(String question) {
         if (!motion(question)) return 0;
@@ -207,7 +213,8 @@ final class VideoQuestion {
     private static final String PERSON_CHOICES =
             "站着、坐着、蹲着、躺着、趴着、侧身、倒立、弯腰、屈膝、身体前倾、身体后仰、身体侧倾、"
             + "抬头、低头、向左看、向右看、看镜头、看屏幕、微笑、张着嘴、举手、伸手、双臂张开、双臂前伸、"
-            + "挥手、鼓掌、走路、跑步、腾空、游泳、跳舞、打字、看书、吃饭、喝水、弹吉他、骑车、打篮球、踢足球";
+            + "挥手、鼓掌、走路、跑步、腾空、游泳、跳舞、打字、看书、吃饭、喝水、弹吉他、骑车、打篮球、踢足球、"
+            + VideoCommentary.SPECIFIC_ACTIONS.replace('|','、');
 
     private static boolean personMotion(Focus focus, String q) {
         return focus == Focus.MOTION && !q.contains("发生")
@@ -220,6 +227,14 @@ final class VideoQuestion {
         if (sceneSide(question) != 0) return "图片已裁至所问区域，查看整张裁图，不要再分上下半幅。";
         if (windowSide(question) != 0) return "图片仅保留所问小窗所在的画面区域，只看其中的小窗。";
         return "";
+    }
+
+    // Keep a whole-scene question neutral too. Region, text and pose
+    // requests keep their separate prompts and their original crop checks.
+    static String observationTask(String question) {
+        if (wholeScene(question) && !ScreenQuestion.refused(question))
+            return VideoCommentary.FRAME_QUESTION + "确为分屏时按分区规则回答。";
+        return VideoCommentary.observationQuestion(question);
     }
 
     static String prompt(String question) {
@@ -235,11 +250,7 @@ final class VideoQuestion {
                     + "只有控件或者看不清时只答看不清。";
         }
         rules += "问小窗时只看小窗。";
-        if (focus == Focus.SCENE && DESCRIPTION.matcher(SPACING.matcher(question).replaceAll("")).find()) {
-            return rules + "概述画面主体，忽略播放控件。若两个区域各有清晰主体，按位置分别说，"
-                    + "每项用方位词加有或是再加通用名词，中间用中文逗号分隔。"
-                    + "只有一个主体清楚时只说这个主体。不超过二十个字，不确定只答看不清。";
-        }
+        if (wholeScene(question)) return VideoCommentary.scenePrompt();
         if (lineFigure(question)) {
             return rules + "只看指定区域的唯一角色，忽略字幕、箭头、按钮和黑边。"
                     + "比较同一角色的头心和腰，左右按观看者视角。腿直立时优先看躯干。"
@@ -254,7 +265,7 @@ final class VideoQuestion {
         }
         if (personMotion(focus, SPACING.matcher(question).replaceAll(""))) {
             return rules + "只看问题指明的唯一人物或角色。按此刻清晰可见的姿势或动作，从下列词中原样输出一项。"
-                    + "不加主语、解释或标点。目标不明确、符合的人物有多个、不确定或没有匹配词时，只答看不清。\n"
+                    + "优先明确的手部动作，不凭半身猜坐姿。不加主语、解释或标点。目标不明确、符合的人物有多个、不确定或没有匹配词时，只答看不清。\n"
                     + PERSON_CHOICES + "\n";
         }
         return rules + focus.format + "最多二十个字，不加解释或引号。不确定只答看不清。";
@@ -266,13 +277,13 @@ final class VideoQuestion {
     private static final String PERSON = "(?:(?:卡通|动画|动漫|游戏|虚拟|男性|女性|男|女)?"
             + "(?:人物头像|人物|角色|主角|人偶|头像|小人|火柴人|人|主播|主持人|玩家|选手)|男孩|女孩|男子|女子|"
             + "男性|女性|男生|女生|青年|少年|少女|小孩|孩子|小朋友|老人|运动员|机器人|士兵)";
-    private static final String ITEM = "(?:衣服|上衣|裙子|外套|衬衫|短袖|长裤|裤子|帽子|头盔|耳机|眼镜|"
+    private static final String ITEM = "(?:" + VideoCommentary.COSTUME + "|围巾|衣服|上衣|裙子|外套|衬衫|短袖|长裤|裤子|帽子|头盔|耳机|眼镜|"
             + "头发|长发|短发|背包|手套|面具|盔甲|铠甲|剑|盾牌|武器|球|篮球|足球|手机|电脑|麦克风|吉他|钢琴)";
     private static final String SCENE = "(?:房间|室内|室外|街道|马路|城市|建筑|房子|舞台|球场|草地|草原|"
             + "天空|白云|山|树林|森林|公园|河流|海边|大海|道路|教室|客厅|沙发|桌子|椅子|床|地面)";
-    private static final String MOBILE = "(?:小?[猫狗鸟兔鱼]|兔子|动物|汽车|轿车|卡车|摩托车|自行车|飞机|船)";
+    private static final String MOBILE = "(?:" + VideoCommentary.ANIMAL + "|小[猫狗鸟兔鱼]|兔|汽车|轿车|卡车|摩托车|自行车|飞机|船)";
     private static final String OBJECT = "(?:" + MOBILE + "|"
-            + "花|树|石头|小窗口|小窗|(?:播放|暂停|音量|全屏|设置|字幕|弹幕|进度|返回)?"
+            + "花|树|石头|圆盘|木盘|木板|圆形木板|小窗口|小窗|(?:播放|暂停|音量|全屏|设置|字幕|弹幕|进度|返回)?"
             + "(?:按钮|图标|标志)|进度条|字幕|弹幕|游戏画面|动画画面|地图)";
     private static final String ATTR = "(?:" + COLOR + "的?)?";
     private static final String WEAR = "(?:穿着?|身穿|戴着?|拿着|手持|背着|留着)" + ATTR + ITEM;
@@ -283,11 +294,11 @@ final class VideoQuestion {
             + "|弯腰前倾|俯身|弓背|屈膝|(?:双臂|双手|两臂)(?:张开|举起|伸直|前伸|上举))";
     private static final String ACTION = "(?:正在|正|在)?(?:说话|讲话|聊天|讲解|唱歌|跳舞|微笑|大笑|挥手|"
             + "站立|坐着|站着|躺着|睡觉|走路|行走|跑步|(?:向[上下左右前后])?(?:奔跑|移动|跳跃|飞行|走|跑)|游泳|"
-            + "打篮球|踢足球|玩游戏|打游戏|战斗|打斗|开车|骑车|骑马|看镜头|看着镜头|"
+            + VideoCommentary.SPECIFIC_ACTIONS + "|打篮球|踢足球|玩游戏|打游戏|战斗|打斗|开车|骑车|骑马|看镜头|看着镜头|"
             + "弹吉他|弹钢琴|演奏|转身|抬头|低头|招手|点头|摇头|打字|看书|吃饭|喝水|做饭|拍手|鼓掌|"
             + "(?:低头|抬头)?(?:看着?|盯着|注视)(?:屏幕|电脑|镜头)|(?:向|往)[上下左右前后]看|"
             + "举手|举起(?:左|右|双)?手|伸手|伸出(?:左|右|双)?手|张着嘴|张嘴|倒立|弯腰|弯着腰|"
-            + "张开双臂|侧身|蹲下|蹲着|趴着|跳起|起跳|腾空|倒下|躺在地上|悬空|" + POSTURE + ")";
+            + "张开双臂|侧身|蹲下|蹲着|趴着|跳起|起跳|腾空|倒下|倒在地上|躺在地上|悬空|" + POSTURE + ")";
     private static final String WHERE = "(?:(?:视频|画面|屏幕|背景|镜头)的?)?(?:" + PLACE + "的?)?"
             + "(?:(?:小窗(?:口)?|画面|视频)[里中内]?的?)?";
     private static final String PREDICATE = "(?:" + WEAR + "|(?:在" + SCENE + "[上下里中]?)?"
@@ -316,7 +327,8 @@ final class VideoQuestion {
     private static final Pattern WORD = Pattern.compile(WHERE
             + "(?:英文单词|英语单词|英文字母|英文|单词|标志|标识|图标|按钮)?"
             + "(?:是|为|写着|显示|有)? ?(" + SYMBOL + ") ?(?:标志|图标|按钮|字样)?",Pattern.CASE_INSENSITIVE);
-    private static final Pattern HUE = Pattern.compile("(" + ITEM + "|按钮|按键|图标)?(?:的?颜色)?(?:是|为)?(" + COLOR + ")的?");
+    private static final Pattern HUE = Pattern.compile("(" + ITEM + "|按钮|按键|图标)?(?:的?颜色)?(?:是|为)?("
+            + COLOR + "|粉红色|玫红色|桃红色|橘红色|橘黄色|橘色|天蓝色|海蓝色|米白色|米黄色|咖啡色)的?");
     private static final Pattern CONTROL = Pattern.compile("按钮|按键|图标|标志|标识");
     private static final Pattern LOCATION = Pattern.compile("(?:在|位于)?(?:视频|画面|屏幕)?的?(" + PLACE + ")");
     // Only whole statements about the requested drawing. Direction must
@@ -412,6 +424,11 @@ final class VideoQuestion {
         }
         if (focus != Focus.CAPTION) {
             String[] parts = fact.split("[|｜]", -1);
+            if (focus == Focus.SCENE && wholeScene(question)) {
+                String scene = VideoCommentary.sceneAnswer(observation);
+                if (!scene.isEmpty() || parts.length >= 3) return scene;
+                if (VideoCommentary.groupClause(fact)) return observation.trim();
+            }
             if (parts.length > 1) {
                 if (parts.length != 2 || parts[0].trim().isEmpty()) return "";
                 if (personMotion(focus,q) && !ONE_PERSON.matcher(parts[0].trim()).matches()) return "";

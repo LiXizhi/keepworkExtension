@@ -14,6 +14,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -56,6 +58,30 @@ final class CompanionTextClient {
     private volatile String timing = "";
     String timingSummary() { return timing; }
     boolean videoFrame() { return videoFrame; }
+
+    // One writer per request. Read milestones newest first so an in-flight
+    // cancellation cannot report a content time without its earlier stages.
+    private volatile long headersMs = -1, bytesMs = -1, contentMs = -1, serverMs = -1;
+    String videoTimings() {
+        long content = contentMs, bytes = bytesMs, server = serverMs;
+        return "video-http headers=" + headersMs + " bytes=" + bytes + " content=" + content + " server=" + server;
+    }
+
+    // Never retain header values, descriptions or labels. An ambiguous or
+    // unsupported timing header must not change the outcome of the request.
+    private static long serverDuration(HttpURLConnection connection) {
+        long duration = -1;
+        try {
+            for (Map.Entry<String,List<String>> entry : connection.getHeaderFields().entrySet()) {
+                if (!"Server-Timing".equalsIgnoreCase(entry.getKey())) continue;
+                if (duration != -1 || entry.getValue().size() != 1) return -1;
+                String value = entry.getValue().get(0);
+                if (value == null || !value.matches("total;dur=[0-9]{1,6}")) return -1;
+                duration = Long.parseLong(value.substring("total;dur=".length()));
+            }
+        } catch (RuntimeException unsupported) { return -1; }
+        return duration;
+    }
 
     CompanionTextClient() {
         this(url -> (HttpsURLConnection) url.openConnection(), false);
@@ -198,9 +224,16 @@ final class CompanionTextClient {
             progress = "wait";
             int code = connection.getResponseCode();
             received = System.nanoTime();
-            progress = "read";
             status = Math.max(0, code);
+            // The first body read can itself hang until cancellation. Publish
+            // the response status before any more blocking calls.
+            if (voice && jpeg != null) {
+                if (videoFrame && code > 0) headersMs = (received - sent) / 1_000_000;
+                timing = phases(jpeg.length, bytes, start, prepared, connected, sent, received, received, status);
+            }
+            progress = "read";
             if (code < 200 || code >= 300) throw new IOException();
+            if (videoFrame && jpeg != null) serverMs = serverDuration(connection);
             long expected = connection.getContentLengthLong();
             if (expected > MAX_RESPONSE) throw new IOException();
             String contentType = connection.getContentType();
@@ -210,7 +243,7 @@ final class CompanionTextClient {
                 throw new IOException();
             String reply;
             try (InputStream in = connection.getInputStream()) {
-                reply = read(in, stream, mode, expected);
+                reply = read(in, stream, mode, expected, sent);
             }
             checkActive();
             progress = "done";
@@ -417,7 +450,19 @@ final class CompanionTextClient {
         return "[DONE]".contentEquals(data) || append(data.toString(), text, strict, true);
     }
 
-    private String read(InputStream in, boolean stream, Reply mode, long expected) throws IOException, JSONException {
+    // An accepted delta is a timing signal only. Completion, tools, and error
+    // checks on the full response still govern whether any answer is returned.
+    private void noteContent(StringBuilder text, int before, long sent) {
+        if (headersMs < 0 || contentMs >= 0) return;
+        for (int i = before; i < text.length(); i++) {
+            if (!Character.isWhitespace(text.charAt(i)) && !Character.isSpaceChar(text.charAt(i))) {
+                contentMs = (System.nanoTime() - sent) / 1_000_000;
+                return;
+            }
+        }
+    }
+
+    private String read(InputStream in, boolean stream, Reply mode, long expected, long sent) throws IOException, JSONException {
         boolean strict = mode == Reply.VERIFY;
         StringBuilder text = new StringBuilder();
         ByteArrayOutputStream data = new ByteArrayOutputStream();
@@ -426,6 +471,7 @@ final class CompanionTextClient {
         boolean done = false, newline = false;
         for (int n; (n = in.read(chunk)) != -1; ) {
             checkActive();
+            if (n > 0 && total == 0 && headersMs >= 0) bytesMs = (System.nanoTime() - sent) / 1_000_000;
             total += n;
             if (total > MAX_RESPONSE) throw new IOException();
             int start = 0;
@@ -440,6 +486,7 @@ final class CompanionTextClient {
                 int before = text.length();
                 boolean terminal = appendSse(decode(data), text, strict);
                 if (done && text.length() != before) throw new IOException();
+                noteContent(text, before, sent);
                 done |= terminal;
                 data.reset();
                 start = i + 1;
@@ -450,8 +497,10 @@ final class CompanionTextClient {
             if (mode.stream && !strict && done && data.size() == 0) break;
         }
         if (strict && expected >= 0 && total != expected) throw new IOException();
-        if (!stream) append(decode(data), text, strict, false);
-        else if (!done || (strict ? data.size() != 0 : !decode(data).trim().isEmpty())) throw new IOException();
+        if (!stream) {
+            append(decode(data), text, strict, false);
+            noteContent(text, 0, sent);
+        } else if (!done || (strict ? data.size() != 0 : !decode(data).trim().isEmpty())) throw new IOException();
         if (strict) {
             // No trimming or DSML removal. Even a split tool marker must invalidate the answer.
             String answer = text.toString();

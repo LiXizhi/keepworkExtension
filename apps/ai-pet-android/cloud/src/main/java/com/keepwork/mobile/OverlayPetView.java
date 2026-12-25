@@ -51,9 +51,8 @@ final class OverlayPetView extends FrameLayout {
     private DragonPlayback playback;
     private boolean dragonQuiet;
     private final TextView badge;
-    private boolean sharing, sharingControls;
-    private int badgeState, badgeCount;
-    private CharSequence normalDescription;
+    private boolean sharing;
+    private CompanionMark mark, shareMark;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Random random = new Random();
     private StatusListener statusListener;
@@ -111,9 +110,7 @@ final class OverlayPetView extends FrameLayout {
             playback = null;
         }
         anim.setRole(role.id);
-        CharSequence description = role.name + "悬浮桌宠，轻点展开控制台，长按切换角色与动作";
-        if (sharing) normalDescription = description;
-        else setContentDescription(description);
+        if (mark == null) setContentDescription(role.name + "悬浮桌宠，轻点展开控制台，长按切换角色与动作");
         if (anim.motionPack() != null) {
             if (playback == null) {
                 cancelTimers();
@@ -347,25 +344,61 @@ final class OverlayPetView extends FrameLayout {
         }
     }
 
-    void setSharingMode(boolean active, boolean controls) {
-        if (active == sharing && controls == sharingControls) return;
+    /** Both indicators are children of the draggable window. No extra overlay or touch region. */
+    CompanionMark installMarks() {
+        badge.setVisibility(GONE);
+        mark = new CompanionMark(getContext(), .74f);
+        addView(mark, new LayoutParams(0, 0, Gravity.TOP | Gravity.LEFT));
+        shareMark = new CompanionMark(getContext());
+        shareMark.setSignal(CompanionSignal.SHARE);
+        shareMark.setVisibility(GONE);
+        shareMark.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        addView(shareMark, new LayoutParams(0, 0, Gravity.BOTTOM | Gravity.RIGHT));
+        return mark;
+    }
+
+    @Override protected void onMeasure(int widthSpec, int heightSpec) {
+        if (mark != null) {
+            int edge = Math.min(MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec));
+            LayoutParams lp = (LayoutParams) mark.getLayoutParams();
+            // A normal avatar can take a full 48dp hit. With a shared screen the
+            // entire window may be only ~56dp, so keep its center clear for dragging.
+            lp.width = lp.height = Math.min(dp(getContext(), 48), Math.round(edge * (sharing ? .32f : .4f)));
+            lp.topMargin = -getPaddingTop();
+            lp.leftMargin = -getPaddingLeft();
+            lp.rightMargin = -getPaddingRight();
+            LayoutParams tag = (LayoutParams) shareMark.getLayoutParams();
+            tag.width = tag.height = Math.round(edge * .23f);
+        }
+        super.onMeasure(widthSpec, heightSpec);
+    }
+
+    void setSharingMode(boolean active, boolean controls, boolean left) {
+        if (mark == null) return;
         if (active != sharing) {
-            if (active) normalDescription = getContentDescription();
             sharing = active;
-            // The normal 8 dp inset on each side would consume most of a 100 px avatar.
+            // Fill the fixed physical-pixel window at every density while sharing.
             int pad = active ? 0 : dp(getContext(), 8);
             setPadding(pad, pad, pad, pad);
-            setBadge(badgeState, badgeCount);
+            shareMark.setVisibility(active ? VISIBLE : GONE);
         }
-        sharingControls = controls;
-        setContentDescription(active ? (controls ? "正在看屏，轻点收起控制，长按打开更多"
-                : "正在看屏，轻点展开停止共享等控制，长按打开更多") : normalDescription);
+        // Keep the invitation on the side away from the system's back gesture.
+        LayoutParams lp = (LayoutParams) mark.getLayoutParams();
+        int gravity = Gravity.TOP | (left ? Gravity.RIGHT : Gravity.LEFT);
+        if (lp.gravity != gravity) {
+            lp.gravity = gravity;
+            mark.requestLayout();
+        }
+        CompanionPicker.Role role = CompanionPicker.Role.find(roleId());
+        String name = role == null ? "伙伴" : role.name;
+        String description = name + (active ? "正在看屏" : "悬浮桌宠") +
+                (controls ? "，轻点收起控制" : active ? "，轻点展开停止共享等控制" : "，轻点展开控制") +
+                "，长按打开更多";
+        if (!description.equals(getContentDescription())) setContentDescription(description);
     }
 
     void setBadge(int state, int approvalCount) {
-        badgeState = state;
-        badgeCount = approvalCount;
-        if (sharing || state == BADGE_IDLE) {
+        if (mark != null || state == BADGE_IDLE) {
             badge.setVisibility(GONE);
             return;
         }

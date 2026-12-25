@@ -7,6 +7,21 @@ public final class VoiceRecoveryTest {
 
     public static void main(String[] args) {
         VoiceRecovery r = new VoiceRecovery();
+        check(!r.afterShare(), "ordinary call gained text fallback before sharing");
+        long screenPhrase = r.request(200, () -> true);
+        r.sharingEnded();
+        r.routeChanged();
+        r.reset();
+        check(r.afterShare() && !r.claim(screenPhrase, 300), "reconnect lost stop or kept stale audio");
+        long chat = r.request(310, () -> true);
+        check(r.claim(chat, 330), "fresh ordinary question");
+        r.reset();
+        check(r.afterShare() && !r.ownsTurn(), "socket reset lost call phase or carried a claim");
+        r.clearShareState();
+        check(!r.afterShare(), "new projection retained post-share chat");
+        r.sharingEnded();
+        r.clearShareState();
+        check(!r.afterShare(), "new call inherited text fallback");
         long initial = r.request(900, () -> true, 275);
         check(r.claimedTail(initial)==0, "unclaimed tail");
         check(r.claim(initial,950) && r.claimedTail(initial)==275, "use pre-commit tail");

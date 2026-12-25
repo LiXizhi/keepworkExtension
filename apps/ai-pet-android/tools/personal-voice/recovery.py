@@ -5,6 +5,8 @@ MAX_MS = 12_000
 BYTES_MS = 32  # mono, 16 kHz S16LE
 CAPACITY = MAX_MS * BYTES_MS
 NEW_SPEECH_MS = 80  # Matches the handset's post-commit speech guard.
+_DRAFT_GRACE = .52  # From commit, concurrent with local inference.
+_LIVE_DRAFT_EXTRA = .08  # Once per phrase, only for words received after commit.
 
 
 def engine():
@@ -34,9 +36,12 @@ class Recognition:
         self.audio = bytearray()
         self.request = self.task = self.warm = self.expiry = self.clip = self.queued = None
         self.version = self.task_version = self.last_id = self.onset_ms = 0
+        self.final_drain_version = None
         self.settled = asyncio.Event()
         self.settled.set()
         self.pulse_timeout = None
+        self.draft_at = None
+        self.committed_at = 0
 
     def _settle(self):
         self.onset_ms = 0
@@ -50,7 +55,10 @@ class Recognition:
                                          and self.task_version == self.version and not self.task.done())
 
     def _invalidate(self, drain=False):
+        self.draft_at = None
         current = self.task_version == self.version
+        if not drain:
+            self.final_drain_version = None
         self.version += 1
         self.request = self.queued = None
         self._settle()
@@ -98,11 +106,19 @@ class Recognition:
             self.listen(False)
         # Draft text can stall forever. Keep the current phrase and its
         # handset-authorized fallback until a final transcript or a real reset.
+        elif kind == "conversation.item.input_audio_transcription.delta":
+            self.draft_at = asyncio.get_running_loop().time()
         elif kind == "conversation.item.input_audio_transcription.completed":
+            if self.task_version == self.version and self.task is not None and not self.task.done():
+                self.final_drain_version = self.task_version
             self.clear(drain=True)
+        elif kind in ("response.output_audio.started", "response.function_call_arguments.done"):
+            # The cloud often starts its reply just after its final. Keep
+            # only that discarded reader's original deadline. New or queued
+            # work must still be cancelled and no text may be delivered.
+            self.clear(drain=self.final_drain_version == self.task_version and self.queued is None)
         elif kind in ("session.update", "response.cancel", "conversation.item.create",
-                      "speech_text_buffer.commit", "response.canceled", "response.output_audio.started",
-                      "response.function_call_arguments.done", "conversation.item.created"):
+                      "speech_text_buffer.commit", "response.canceled", "conversation.item.created"):
             self.clear()
 
     def append(self, raw, voiced, *, speech=None):
@@ -167,7 +183,10 @@ class Recognition:
         if end > len(self.audio):
             return
         clip = self.audio[end-size:end]
+        draft_at = self.draft_at
         self.clear(drain=True)
+        self.draft_at = draft_at
+        self.committed_at = asyncio.get_running_loop().time()
         self.clip = clip
         self.queued = seq
         self._start()
@@ -193,6 +212,19 @@ class Recognition:
             async with asyncio.timeout_at(deadline):
                 text = await self.model.recognize(pcm)
                 del pcm
+                # A fast short-window decode can win a race with the last
+                # cloud syllable. Wait only for a draft already in flight.
+                # A bare committed ACK is not a draft and incurs no delay.
+                while text and version == self.version and self.draft_at is not None:
+                    # Re-check on wake, since words can arrive while a fast
+                    # local result waits. Never slide the deadline on deltas.
+                    until = self.committed_at + _DRAFT_GRACE
+                    if self.draft_at >= self.committed_at:
+                        until += _LIVE_DRAFT_EXTRA
+                    left = until - asyncio.get_running_loop().time()
+                    if left <= 0:
+                        break
+                    await asyncio.sleep(left)
                 while self.onset_ms and version == self.version:
                     await self.settled.wait()
             if (self.enabled and version == self.version and isinstance(text, str)

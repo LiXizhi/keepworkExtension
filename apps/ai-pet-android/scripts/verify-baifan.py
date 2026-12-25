@@ -49,7 +49,7 @@ def verify(variant):
         assert z.testzip() is None
         files = z.namelist()
         dex = b"".join(z.read(n) for n in files if re.fullmatch(r"classes\d*\.dex", n))
-        for cls in ("AppIconManager RiceUi CompanionHome CompanionTabs MotionPack DragonPreview StageButton StageVoiceMeter V5Stage DragonVoice "
+        for cls in ("AppIconManager RiceUi CompanionHome CompanionTabs MotionPack DragonPreview StageButton StageVoiceMeter CompanionSignal CompanionMark CompanionIcons CompanionActions V5Stage DragonVoice "
                     "DragonLive PhoneScreenService ScreenPreflight ScreenInput ScreenQuestion VideoQuestion VideoButton VideoBounds VideoPose VideoPronunciation VideoLabel ScreenFacts ScreenSpeechStream "
                     "VoiceUplink VoiceSessionService PersonalVoice ScreenInvitation FloatingCompanion OverlayPetView "
                     "VoiceBoundary VoiceRecovery SurfaceFloatingPanel").split():

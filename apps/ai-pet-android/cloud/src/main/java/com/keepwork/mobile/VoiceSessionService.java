@@ -38,6 +38,9 @@ import java.util.function.BooleanSupplier;
 import java.util.function.BiPredicate;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -131,6 +134,12 @@ public final class VoiceSessionService extends Service {
         return svc != null && svc.active.get() && svc.ready && key.equals(svc.target);
     }
 
+    static boolean canLeadVideo(String key) {
+        VoiceSessionService svc = instance;
+        return BuildConfig.PERSONAL_VOICE && svc != null && key != null && !key.isEmpty()
+                && svc.personalRouteActive && canAddScreen(key);
+    }
+
     static boolean canAddScreen(String key) {
         VoiceSessionService svc = instance;
         return canPauseForInput(key) && svc.phoneScreen == null && svc.matchesTarget()
@@ -145,6 +154,7 @@ public final class VoiceSessionService extends Service {
         svc.cancelPhoneRead();
         svc.recognition.reset();
         svc.phoneScreen = screen;
+        svc.recovery.clearShareState();
         svc.resetListening(svc.uplink);
         if (svc.uplink != null) svc.uplink.setScreenSharing(true);
         svc.stage("screen-attach");
@@ -163,7 +173,7 @@ public final class VoiceSessionService extends Service {
         svc.cancelPhoneRead();
         svc.recognition.reset();
         svc.phoneScreen = null;
-        svc.stoppedSharing = true;
+        svc.recovery.sharingEnded();
         svc.resetListening(svc.uplink);
         if (svc.uplink != null) svc.uplink.setScreenSharing(false);
         if (svc.screenPreflight != null) svc.screenPreflight.cancel();
@@ -187,7 +197,7 @@ public final class VoiceSessionService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private final ExecutorService writer = Executors.newSingleThreadExecutor();
-    private final ExecutorService player = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService player = Executors.newSingleThreadScheduledExecutor();
     private final AtomicBoolean active = new AtomicBoolean(false);
     private final String arbiterOwnerId = "and-realtime-" + UUID.randomUUID();
     private final DoubaoRealtimeClient.RealtimeAuthProvider authProvider = DoubaoRealtimeClient.activeAuthProvider();
@@ -280,14 +290,17 @@ public final class VoiceSessionService extends Service {
             if (!active.get()) return;
             long now = SystemClock.elapsedRealtime();
             if (!matchesTarget()) {
+                stage("voice-end-target");
                 stopSessionAndService("会话目标已更改，请重新连接");
                 return;
             }
             if (!hasPermission()) {
+                stage("voice-end-permission");
                 stopSessionAndService("录音授权已失效，请重新连接");
                 return;
             }
             if (limits.inactiveExpired(now)) {
+                stage("voice-end-inactive");
                 stopSessionAndService(paused ? "暂停时间较长，已自动断开" : "静音时间较长，已自动断开");
                 return;
             }
@@ -325,12 +338,11 @@ public final class VoiceSessionService extends Service {
     private volatile boolean outputOnDemand;
     private Object modeGuard;
     private final VoicePlaybackFocus outputFocus = new VoicePlaybackFocus();
-    private final Runnable stalledPlayback = () -> {
-        if (outputOnDemand && focusRequest != null && active.get() && !this.paused) {
-            stage("voice-output-stalled");
-            pauseForInterruption("audio_unavailable");
-        }
+    private final Runnable probePlayback = () -> {
+        int head = drainingHead();
+        outputFocus.probe(SystemClock.elapsedRealtime(), head);
     };
+    private final Runnable stalledPlayback = this::checkStalledPlayback;
     private PowerManager.WakeLock wakeLock;
     private long renewWakeLockAt;
 
@@ -351,6 +363,7 @@ public final class VoiceSessionService extends Service {
     private long framesWritten;
     private int replyStartHead;
     private int videoUnderruns = -1;
+    private volatile RealtimePCMStream observedHead;
 
     private boolean speakingOrDraining() {
         return draining != null || "speaking".equals(state);
@@ -465,6 +478,7 @@ public final class VoiceSessionService extends Service {
         active.set(true);
         target = requested == null ? "" : requested.trim();
         callId = UUID.randomUUID().toString();
+        recovery.clearShareState();
         muted = intent.getBooleanExtra(EXTRA_MUTED, false);
         liveUser = liveAi = completedUser = "";
         paused = ready = reconnectRequired = false;
@@ -776,7 +790,7 @@ public final class VoiceSessionService extends Service {
         boolean personal = route != null;
         heldRelayCancel = false;
         recentFinalIds.clear();
-        localCapable = stoppedSharing = false;
+        localCapable = false;
         recovery.reset();
         DoubaoRealtimeClient.Listener events = new DoubaoRealtimeClient.Listener() {
             @Override public void onOpen() {
@@ -861,7 +875,6 @@ public final class VoiceSessionService extends Service {
     private final VoiceRecovery recovery = new VoiceRecovery();
     private volatile boolean localCapable;
     private VoiceUplink localInput;
-    private volatile boolean stoppedSharing;
     private volatile boolean waitingForLocalChat;
     private boolean heldRelayCancel;
     private final java.util.ArrayDeque<String> recentFinalIds = new java.util.ArrayDeque<>();
@@ -970,10 +983,14 @@ public final class VoiceSessionService extends Service {
             if (!ScreenQuestion.complete(text)
                     || !(ScreenFacts.supportsReadout(text) || VideoQuestion.complete(text))) {
                 stage("voice-local-not-question");
+                if (BuildConfig.DEBUG) stage(ScreenQuestion.rejectionStage(text));
                 return false;
             }
-        } else if (!invite && (!stoppedSharing || !CompanionTextClient.supported()
-                || PhoneScreenService.active() != null || ScreenQuestion.refused(text))) return false;
+        } else if (!invite && (!recovery.afterShare() || !CompanionTextClient.supported()
+                || PhoneScreenService.active() != null || ScreenQuestion.refused(text))) {
+            stage(recovery.afterShare() ? "voice-local-chat-blocked" : "voice-local-not-invitation");
+            return false;
+        }
         if (!recovery.claim(id, SystemClock.elapsedRealtime())) {
             stage("voice-local-stale");
             return false;
@@ -990,9 +1007,11 @@ public final class VoiceSessionService extends Service {
         suppressScreenReply = true;
         if (screen != null) {
             if (reading != null) reading.tryReadAloud();
-            else screenUnavailable();
+            // A memory-only reply can finish its read synchronously in
+            // subtitle(). It already owns this turn's personal speaker.
+            else if (direct == null || !direct.localOnly || !direct.attached()) screenUnavailable();
         } else if (!invite) {
-            answerAfterSharing(text);
+            answerAfterSharing(text, id);
         }
         notifyUi();
         return true;
@@ -1000,19 +1019,22 @@ public final class VoiceSessionService extends Service {
 
     // No screen input, history, device tools or fabricated realtime tool result.
     // Only the single utterance approved for ordinary post-share conversation.
-    private void answerAfterSharing(String question) {
+    private void answerAfterSharing(String question, long owner) {
+        if (owner == 0 || recovery.ownerId() != owner || !recovery.afterShare() || paused || muted
+                || phoneScreen != null || PhoneScreenService.active() != null) return;
         String token = authProvider.resolveToken(this);
         if (!matchesTarget(token)) { stage("voice-chat-cancelled"); return; }
         DirectSpeech reply = new DirectSpeech();
         direct = reply;
         reply.localOnly = true;
+        reply.chat = new ScreenSpeechStream.PostShare(owner);
         waitingForLocalChat = true;
         reply.stream.prepare();
         CompanionTextClient request = newScreenRequest(getApplicationContext());
         phoneRead = request;
         stage("voice-chat-request");
         BooleanSupplier valid = () -> current(reply.epoch) && phoneTurn == reply.turn
-                && recovery.ownsTurn() && !paused && !muted && phoneScreen == null;
+                && reply.chat.current(recovery.ownerId(), recovery.afterShare()) && !paused && !muted && phoneScreen == null;
         main.postDelayed(() -> {
             if (phoneRead == request && direct == reply) {
                 stage("voice-chat-timeout-" + request.progress());
@@ -1037,13 +1059,18 @@ public final class VoiceSessionService extends Service {
                     cancelDirect();
                     return;
                 }
-                if (answer.isEmpty() || answer.length() > 96 || !ConversationTimeline.safe(answer) || ScreenFacts.sensitive(answer)) {
+                if (!reply.chat.received(answer)) {
                     stage(failed ? "voice-chat-failed-" + request.progress() : "voice-chat-rejected");
                     cancelDirect();
                     missedAnswer();
                     return;
                 }
                 reply.words = answer;
+                if (reply.chat.prepareFailed()) {
+                    // The preconnection has already closed. Do not open a second socket.
+                    reply.onEnd(ScreenSpeechStream.Result.FAILED);
+                    return;
+                }
                 stage("voice-chat-tts");
                 reply.stream.speak(answer, true, false);
             });
@@ -1078,6 +1105,8 @@ public final class VoiceSessionService extends Service {
             muted = updatedMute;
             JSONArray frames = envelope.getJSONArray("tx");
             JSONArray actions = envelope.getJSONArray("actions");
+            long replyGeneration = envelope.optLong("playbackGeneration", -1);
+            long replyRound = envelope.optLong("roundId", -1);
             if (recovery.ownsTurn()) {
                 for (int i=0; i<actions.length(); i++) {
                     JSONObject action = actions.optJSONObject(i);
@@ -1085,7 +1114,7 @@ public final class VoiceSessionService extends Service {
                 }
             }
             if (frames.length() == 0) {
-                deliver(epoch, actions);
+                deliver(epoch, actions, replyGeneration, replyRound);
                 return;
             }
             JSONObject init = frames.optJSONObject(0);
@@ -1136,7 +1165,7 @@ public final class VoiceSessionService extends Service {
             // A local barge-in must silence playback even if the socket is blocked.
             boolean immediate = actions.length() > 0 && "stop_and_flush_playback".equals(
                     actions.getJSONObject(0).optString("type"));
-            if (immediate) deliver(epoch, actions);
+            if (immediate) deliver(epoch, actions, replyGeneration, replyRound);
             writer.execute(() -> {
                 for (int i = 0; i < frames.length(); i++) {
                     if (!current(epoch)) return;
@@ -1159,17 +1188,17 @@ public final class VoiceSessionService extends Service {
                     });
                 }
                 // This is a native write barrier. It is not a model-side acknowledgement.
-                if (!immediate) main.post(() -> deliver(epoch, actions));
+                if (!immediate) main.post(() -> deliver(epoch, actions, replyGeneration, replyRound));
             });
         } catch (Exception invalid) {
             stopSessionAndService("实时语音消息处理失败，请重新连接");
         }
     }
 
-    private void deliver(long epoch, JSONArray actions) {
+    private void deliver(long epoch, JSONArray actions, long replyGeneration, long replyRound) {
         for (int i = 0; i < actions.length() && current(epoch); i++) {
             JSONObject action = actions.optJSONObject(i);
-            if (action != null) handleRustAction(action);
+            if (action != null) handleRustAction(action, replyGeneration, replyRound);
         }
         if (current(epoch) && actions.length() > 0) notifyUi();
     }
@@ -1178,7 +1207,7 @@ public final class VoiceSessionService extends Service {
         return muted ? "已静音" : "正在听";
     }
 
-    private void handleRustAction(JSONObject action) {
+    private void handleRustAction(JSONObject action, long replyGeneration, long replyRound) {
         String kind = action.optString("type", "");
         // The provider may still be generating the original response after
         // direct playback was stopped, muted or drained. Only a new utterance
@@ -1187,10 +1216,10 @@ public final class VoiceSessionService extends Service {
         // An ordinary reply without a tool request cannot know what is on the screen.
         else if (reading != null && ("audio_pcm24k_b64".equals(kind) || "subtitle".equals(kind)))
             reading.tryReadAloud();
-        if (suppressScreenReply && (("stop_and_flush_playback".equals(kind) && !action.has("reason"))
-                || ("subtitle".equals(kind) && !action.optBoolean("isUser"))
-                || "audio_pcm24k_b64".equals(kind) || "playback_done".equals(kind))) return;
-        if (direct != null && direct.onRealtime(kind,action)) return;
+        if (VideoFallback.blockOutput(suppressScreenReply || (direct != null && direct.fallback != null),
+                kind, action.optBoolean("isUser"), action.has("reason"))) return;
+        DirectSpeech pending = direct;
+        if (pending != null && pending.onRealtime(kind,action)) return;
         switch (kind) {
             case "history_write_pending":
                 if (!paused) feedLocalEvent("{\"type\":\"history_write_complete\"}");
@@ -1211,6 +1240,8 @@ public final class VoiceSessionService extends Service {
                 playbackStream = new RealtimePCMStream();
                 tracedStream = false;
                 flushPlayback();
+                if (outputOnDemand && !action.has("reason") && playbackGeneration == replyGeneration)
+                    outputFocus.realtime(playbackStream, generation, replyGeneration, replyRound);
                 break;
             case "audio_pcm24k_b64":
                 waitingForScreenAnswer = false;
@@ -1218,11 +1249,24 @@ public final class VoiceSessionService extends Service {
                     stage("screen-audio");
                     tracedStream = true;
                 }
-                enqueuePlayback(action.optLong("generation", -1), action.optString("delta", ""));
+                // Only a playable, authorized packet can retire the waiting
+                // personal speaker here. Ordinary shared chat stays unchanged.
+                enqueuePlayback(action.optLong("generation", -1), action.optString("delta", ""),
+                        pending != null && pending.videoResponse && direct == null);
                 break;
             case "playback_done":
-                // The core emits roundId, not generation. Capture the current reply before detaching it.
+                // The done action names the completed round. Its envelope can
+                // already name the next round, but still identifies the generation.
                 enqueuePlayback(playbackGeneration, null);
+                if (draining == playbackStream && outputFocus.completed(playbackStream,
+                        replyGeneration, action.optLong("roundId", -1))) {
+                    stage("voice-rt-done-queued");
+                    long delay = outputFocus.probeDelay(SystemClock.elapsedRealtime());
+                    if (delay >= 0) {
+                        main.postDelayed(probePlayback, delay);
+                        main.postDelayed(probePlayback, delay + VoicePlaybackFocus.PROBE_MS);
+                    }
+                }
                 playbackStream = null;
                 break;
             case "subtitle":
@@ -1263,18 +1307,21 @@ public final class VoiceSessionService extends Service {
                 statusLine = "持续静音，" + action.optInt("pauseInSecs", 60) + " 秒后将自动断开";
                 break;
             case "idle_silence_paused":
+                stage("voice-end-silence");
                 stopSessionAndService("连续静音较长，已自动断开");
                 break;
             case "session_limit_warning":
                 statusLine = "本次通话即将到达时长上限";
                 break;
             case "session_limit_reached":
+                stage("voice-end-limit");
                 stopSessionAndService("已达到单次通话时长上限");
                 break;
             case "reconnect_tool_guard":
                 statusLine = "先前操作状态未知，请核对，不会自动重发";
                 break;
             case "error":
+                stage("voice-end-upstream");
                 stopSessionAndService(personalRouteActive ? "个人实时语音出错，请检查全双工 3.0 和音色权限"
                         : "实时语音服务返回错误，请重新连接");
                 break;
@@ -1290,7 +1337,7 @@ public final class VoiceSessionService extends Service {
                 && SystemClock.elapsedRealtime() - last <= VoiceRecovery.TIMEOUT_MS + 700) {
             stageAt("speech-end-est", last);
             if (lastVoiceAt == last) lastVoiceAt = 0;
-        } else if (BuildConfig.DEBUG && isUser && stoppedSharing && phoneScreen == null && last > 0 && last >= connectAt
+        } else if (BuildConfig.DEBUG && isUser && recovery.afterShare() && phoneScreen == null && last > 0 && last >= connectAt
                 && SystemClock.elapsedRealtime() - last <= VoiceRecovery.TIMEOUT_MS + 700) {
             // Ordinary voice activity is also used by the continuous-call timer.
             stageAt("voice-chat-tail", last);
@@ -1365,7 +1412,7 @@ public final class VoiceSessionService extends Service {
 
         WarmSpeech(BooleanSupplier samePhrase, long now) {
             this.samePhrase = samePhrase;
-            expires = now + 1800L;
+            expires = now + VideoLead.LIFETIME;
         }
         boolean currentOwner() {
             return current(epoch) && !paused && !muted && ready && personalRouteActive
@@ -1375,7 +1422,7 @@ public final class VoiceSessionService extends Service {
         public boolean allowed() { return false; }
         public void onReady() { if (spare == this) stage("screen-warm-ready"); }
         public void onAudio(String ignored) { }
-        public void onEnd(boolean ignored) { if (spare == this) dropWarmSpeech(); }
+        public void onEnd(ScreenSpeechStream.Result ignored) { if (spare == this) dropWarmSpeech(); }
     }
 
     private void prepareWarmSpeech(BooleanSupplier samePhrase) {
@@ -1386,7 +1433,7 @@ public final class VoiceSessionService extends Service {
                 || !phoneScreen.allowed() || !samePhrase.getAsBoolean()) return;
         nextWarmAt = now + 5000L;
         spare = new WarmSpeech(samePhrase, now);
-        main.postDelayed(spare.expiry, 1800L);
+        main.postDelayed(spare.expiry, VideoLead.LIFETIME);
         stage("screen-warm-start");
         spare.stream.prepare();
     }
@@ -1417,6 +1464,7 @@ public final class VoiceSessionService extends Service {
     static void screenInvalidated(PhoneScreenService screen) {
         VoiceSessionService svc = instance;
         if (svc != null && svc.phoneScreen == screen) {
+            svc.dropPreview();
             svc.clearVideoContext();
             svc.clearPronunciations();
             svc.dropWarmSpeech();
@@ -1431,6 +1479,7 @@ public final class VoiceSessionService extends Service {
         waitingForLocalChat = false;
         direct = null;
         if (old == null) return;
+        main.removeCallbacks(old.expireHandoff);
         old.stream.close();
         old.eraseSynthesis();
         old.chunks.clear();
@@ -1442,7 +1491,7 @@ public final class VoiceSessionService extends Service {
     // starts its first audio. Ignore only an empty onset, never new words.
     private boolean holdScreenStart() {
         boolean pendingSpeech = direct != null && direct.screen != null && direct.guard != null
-                && !direct.chosen && direct.attached();
+                && !direct.chosen && !direct.finished && direct.attached();
         return ScreenInput.keepAnswer(screenFinal, waitingForScreenAnswer || reading != null || pendingSpeech,
                 speakingOrDraining());
     }
@@ -1460,8 +1509,21 @@ public final class VoiceSessionService extends Service {
         boolean sent, chosen, ended, finished, localOnly;
         int soundKey = -1, size;
         byte[] synthesis;
-        boolean completeSpeech, videoReadout;
+        boolean completeSpeech, videoReadout, videoResponse;
+        ScreenSpeechStream.PostShare chat; // Only assigned by answerAfterSharing.
+        VideoFallback fallback;
         final ScreenInput.PendingAudio<JSONObject> pendingAudio = new ScreenInput.PendingAudio<>();
+        final Runnable expireHandoff = () -> {
+            if (pendingAudio.realtimeOnly()) rejectHandoff();
+        };
+
+        void rejectHandoff() {
+            if (direct != this) return;
+            // Retiring only the first packet would let the next one bypass
+            // this turn's grant. A new user subtitle resets suppression.
+            if (videoResponse && guard != null) suppressScreenReply = true;
+            cancelDirect();
+        }
 
         void eraseSynthesis() {
             if (synthesis != null) java.util.Arrays.fill(synthesis, (byte)0);
@@ -1503,7 +1565,7 @@ public final class VoiceSessionService extends Service {
                 soundKey = key;
                 synthesis = new byte[VideoPronunciation.limit(key)];
             }
-            stream.speak(words, localOnly, verifiedVideo);
+            stream.speak(words, VideoFallback.soleSpeaker(localOnly, fallback), verifiedVideo);
         }
         void savePronunciation(long frames) {
             if (synthesis == null) return;
@@ -1520,6 +1582,7 @@ public final class VoiceSessionService extends Service {
         boolean attached() {
             return this == direct && current(epoch) && turn == phoneTurn && personalRouteActive
                     && (!recovered || recovery.ownsTurn())
+                    && (chat == null || chat.current(recovery.ownerId(), recovery.afterShare()))
                     && screen == phoneScreen && ready && !paused && !muted && audio.player() != null;
         }
         public boolean allowed() {
@@ -1550,18 +1613,74 @@ public final class VoiceSessionService extends Service {
             // ScreenSpeechStream.dispatch just checked allowed() in this same main-thread callback.
             drain(true);
         }
-        public void onEnd(boolean success) {
+        public void onEnd(ScreenSpeechStream.Result result) {
             if (direct != this) return;
+            boolean success = result == ScreenSpeechStream.Result.COMPLETE;
             completeSpeech = success;
             if (!success) eraseSynthesis();
             if (!success && !chosen) {
+                boolean soleRoute = VideoFallback.soleSpeaker(localOnly, fallback);
+                boolean eligible = (soleRoute || guard != null) && allowed();
+                if (chat != null && eligible && waitingForLocalChat && chat.waitForText()) {
+                    stage("voice-chat-prepare-failed");
+                    return;
+                }
                 stage(screen == null ? "voice-tts-failed" : "screen-tts-failed");
-                if (!localOnly && guard != null && allowed()) releaseCaption();
-                if (localOnly && allowed()) {
-                    if (screen == null) missedAnswer();
+                if (!soleRoute && !eligible) {
+                    rejectHandoff();
+                    return;
+                }
+                if (pendingAudio.awaitRealtime(videoResponse, !soleRoute, eligible)) {
+                    // The synthesis socket is closed. Keep this turn's normal
+                    // playback guard until the first real packet, not its PCM
+                    // or words. Do not lengthen the microphone waiting gate.
+                    finished = true;
+                    chunks.clear();
+                    words = captionId = "";
+                    stage("screen-wait-realtime");
+                    main.postDelayed(expireHandoff, 8000L);
+                    if (sent) releaseCaption();
+                    else pendingAudio.take();
+                    return;
+                }
+                if (!soleRoute) releaseCaption();
+                if (soleRoute && eligible) {
+                    boolean caption = screen != null && videoReadout && screenFinal && guard != null && guard.getAsBoolean()
+                            && (fallback != null ? fallback.allowCaption(completedUser, words)
+                                    : ScreenSpeechStream.allowVideoCaption(completedUser, words));
+                    if (chat != null && screen == null && localOnly && recovered
+                            && chat.takeCaption(eligible, chosen, waitingForLocalChat)) {
+                        waitingForLocalChat = false;
+                        stage("voice-chat-caption-only");
+                        caption = true;
+                        publishWords();
+                        if (allowed()) notifyUi();
+                    } else if (caption) {
+                        waitingForScreenAnswer = false;
+                        stage("screen-caption-only");
+                        publishWords();
+                    }
+                    // Publishing a caption can synchronously change the owner.
+                    if (caption && !allowed()) {
+                        if (direct == this) cancelDirect();
+                        return;
+                    }
+                    if (result.explainRefusal(eligible, chosen, soleRoute)) {
+                        if (screen == null || (screenFinal && guard != null && guard.getAsBoolean())) {
+                            if (screen != null) waitingForScreenAnswer = false;
+                            stage(screen == null ? "voice-tts-refused" : "screen-tts-refused");
+                            android.widget.Toast.makeText(VoiceSessionService.this,
+                                    (caption ? "已发送文字回复。" : "") + "语音合成被拒绝，请检查个人音色权限和可用额度",
+                                    android.widget.Toast.LENGTH_LONG).show();
+                        }
+                    } else if (caption) {
+                        android.widget.Toast.makeText(VoiceSessionService.this,
+                                "语音未能播出，文字回复已发到本次对话",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    } else if (screen == null) missedAnswer();
                     else screenUnavailable();
                 }
-                cancelDirect();
+                if (direct == this) cancelDirect();
                 return;
             }
             ended = true;
@@ -1569,6 +1688,13 @@ public final class VoiceSessionService extends Service {
             drain();
         }
         void drain() { drain(false); }
+        private void publishWords() {
+            try {
+                stage("assistant-final");
+                subtitle(new JSONObject().put("isUser",false).put("definite",true)
+                        .put("itemId",captionId.isEmpty() ? (screen == null ? "chat-" : "screen-")+turn : captionId).put("text",words));
+            } catch (org.json.JSONException impossible) { throw new AssertionError(impossible); }
+        }
         void drain(boolean verifiedNow) {
             if ((!localOnly && !sent) || finished || (chunks.isEmpty() && !chosen)) return;
             if (!(verifiedNow ? attached() : allowed())) { cancelDirect(); return; }
@@ -1588,12 +1714,19 @@ public final class VoiceSessionService extends Service {
             if (playbackStream != track) return;
             while (!chunks.isEmpty()) enqueuePlayback(playbackGeneration,chunks.removeFirst());
             if (first) {
-                try {
-                    stage("assistant-final");
-                    subtitle(new JSONObject().put("isUser",false).put("definite",true)
-                            .put("itemId",captionId.isEmpty() ? (screen == null ? "chat-" : "screen-")+turn : captionId).put("text",words));
-                } catch (org.json.JSONException impossible) { throw new AssertionError(impossible); }
-                notifyUi();
+                publishWords();
+                if (screen == null || !videoReadout) notifyUi();
+                else {
+                    // Keep projection sampling and its permission checks synchronous.
+                    // Let queued PCM reach the player before the speaking redraw.
+                    updateSampling();
+                    main.postDelayed(() -> {
+                        if (direct == this && current(epoch) && draining == track
+                                && phoneScreen == screen && phoneTurn == turn && !muted && !paused) {
+                            publishVoiceState();
+                        }
+                    }, 100L);
+                }
             }
             if (ended && this == direct && playbackStream == track) {
                 finished = true;
@@ -1605,20 +1738,30 @@ public final class VoiceSessionService extends Service {
         // new ASR turn and local barge-in remain authoritative for both paths.
         boolean onRealtime(String kind, JSONObject action) {
             if (chosen || guard == null || localOnly) return false;
+            if (pendingAudio.waitingForWrite(sent) && ("audio_pcm24k_b64".equals(kind)
+                    || ("subtitle".equals(kind) && !action.optBoolean("isUser")))) return true;
             if ("subtitle".equals(kind) && !action.optBoolean("isUser")) {
+                if (pendingAudio.realtimeOnly()) {
+                    if (allowed()) return false;
+                    rejectHandoff();
+                    return true;
+                }
                 captionId = action.optString("itemId");
                 pendingAudio.hold(action);
                 return true;
             }
             if ("playback_done".equals(kind)) {
                 stage("screen-empty-audio");
+                boolean retire = sent && pendingAudio.realtimeOnly();
+                if (sent) pendingAudio.realtimeDone();
+                if (retire) cancelDirect();
                 return false;
             }
             if (!"audio_pcm24k_b64".equals(kind)) return false;
             boolean active = playbackStream != null && audio.sessionReady
                     && action.optLong("generation", -1) == playbackGeneration;
             if (!pendingAudio.playable(action.optString("delta"), active)) return true;
-            if (!allowed()) { cancelDirect(); return true; }
+            if (!allowed()) { rejectHandoff(); return true; }
             cancelDirect();
             releaseCaption();
             return false;
@@ -1645,42 +1788,170 @@ public final class VoiceSessionService extends Service {
         videoContext.clear();
     }
 
+    // A projection-specific opt-in is required to send a neutral frame before
+    // knowing the question. A silent voice socket never has this permission.
+    private Preview preview;
+    private long nextPreviewAt;
+
+    private final class Preview {
+        final PhoneScreenService screen = phoneScreen;
+        final long epoch = generation, content = screen.contentEpoch();
+        final VideoLead lead = new VideoLead(screen, epoch, content, endpointVersion, SystemClock.elapsedRealtime());
+        final CompanionTextClient request = newScreenRequest(getApplicationContext(),true);
+        final PhoneScreenService.Proof proof = PhoneScreenService.Proof.forPreview();
+        final Runnable timeout = () -> { if (preview == this) dropPreview(); };
+        final BooleanSupplier sameUtterance;
+        Preview(BooleanSupplier sameUtterance) { this.sameUtterance = sameUtterance; }
+        java.util.function.Consumer<String> consumer;
+        String observation;
+
+        void start(String token) {
+            proof.bindVideo(videoContext,screen,epoch,content);
+            main.postDelayed(timeout, VideoLead.LIFETIME);
+            stage("video-lead-start");
+            screen.askVoice(request,token,VideoCommentary.prompt(VideoCommentary.PREVIEW),
+                    VideoCommentary.PREVIEW,proof,answer -> {
+                if (preview != this && consumer == null) return;
+                // Never retain arbitrary model prose. Only normalized slots
+                // from the same neutral, no-history visual task can be joined.
+                String fact = ConversationTimeline.safe(answer) && !ScreenFacts.sensitive(answer)
+                        ? VideoCommentary.fact(VideoCommentary.PREVIEW,answer) : "";
+                stage(fact.isEmpty() ? "video-lead-miss" : "video-lead-ready");
+                if (consumer != null) {
+                    consumer.accept(fact.isEmpty() ? "看不清" : fact);
+                } else if (sameUtterance.getAsBoolean()
+                        && lead.matches(phoneScreen,generation,screen.contentEpoch(),endpointVersion,
+                        SystemClock.elapsedRealtime()) && screen.leadingVideo()) {
+                    observation = fact.isEmpty() ? "看不清" : fact;
+                } else dropPreview();
+            });
+        }
+    }
+
+    private void dropPreview() {
+        Preview old = preview;
+        preview = null;
+        if (old == null) return;
+        main.removeCallbacks(old.timeout);
+        old.observation = null;
+        old.proof.clear();
+        old.screen.cancel(old.request);
+        stage("video-lead-dropped");
+    }
+
+    private void preparePhrase(long epoch, VoiceUplink stream, PhoneScreenService screen,
+                               long content, long revision, long onset, BooleanSupplier sameUtterance) {
+        BooleanSupplier same = () -> current(epoch) && stream == uplink && !stream.closed()
+                && ready && personalRouteActive && !paused && !muted && screen == phoneScreen
+                && sameUtterance.getAsBoolean() && screen.contentVisible()
+                && screen.contentEpoch() == content && revision == endpointVersion
+                && !waitingForScreenAnswer && !waitingForLocalChat && !speakingOrDraining();
+        long now = SystemClock.elapsedRealtime();
+        if (!same.getAsBoolean() || now-onset > 400 || reading != null || phoneRead != null
+                || screen.awaitingVoiceTool() || draftBlocked || (direct != null && !direct.finished)) return;
+        if (preview != null) dropPreview();
+        if (spare != null && (!spare.currentOwner() || !spare.samePhrase.getAsBoolean())) dropWarmSpeech();
+        prepareWarmSpeech(same);
+        if (!screen.leadingVideo() || now < nextPreviewAt || !same.getAsBoolean()
+                || !screenRouteAllowed(dragonVoice,true,activeTicket)) return;
+        String token = authProvider.resolveToken(this);
+        if (!voiceScreenCurrent(screen,content,token) || !screen.allowed()) return;
+        nextPreviewAt = now + 8000L;
+        preview = new Preview(sameUtterance);
+        preview.start(token);
+    }
+
+    private Preview takePreview(boolean compatible, PhoneScreenService screen, long epoch, long content) {
+        Preview p = preview;
+        if (p == null) return null;
+        if (!compatible || !p.sameUtterance.getAsBoolean() || !screen.leadingVideo() || !p.proof.freshReuse()
+                || !p.lead.take(screen,epoch,content,endpointVersion,SystemClock.elapsedRealtime())) {
+            dropPreview();
+            return null;
+        }
+        preview = null;
+        main.removeCallbacks(p.timeout);
+        stage("video-lead-used");
+        return p;
+    }
+
     // One observation per turn. Only an actual tool call gets a socket result.
     // A verified readout can use the personal speaker without a tool ID.
     private final class ScreenRead {
         final long epoch = generation, turn = phoneTurn;
         final PhoneScreenService screen = phoneScreen;
         final long content = screen.contentEpoch();
-        final PhoneScreenService.Proof proof;
+        PhoneScreenService.Proof proof;
         String id, result;
         boolean checking, localOnly;
-        // Only a complete question at acquisition may describe a moving
-        // frame. Never promote an unrelated preview after an ASR revision.
-        private boolean videoFrame, commentary;
+        // Only an eligible final can use a moving frame. An opted-in
+        // observation is claimed by its own phrase and neutral task only.
+        private boolean videoFrame, commentary, recall;
+        private int nextStyles;
+        private VideoFallback fallback;
+        private long videoStarted;
         private String videoRequest = "";
         String literal = "";
         ScreenRead(String callId) {
             id = callId;
             proof = personalRouteActive ? new PhoneScreenService.Proof() : null;
         }
-        boolean valid() {
+        private boolean sameTurn() {
             return reading == this && current(epoch) && !paused && !muted && ready
-                    && phoneTurn == turn && voiceScreenCurrent(screen, content);
+                    && phoneTurn == turn && screen == phoneScreen && screen.contentVisible()
+                    && content == screen.contentEpoch() && (proof == null || proof.freshReuse());
+        }
+        boolean valid() {
+            return sameTurn() && voiceScreenCurrent(screen, content);
         }
         void start(String token, String question) {
             videoFrame = screenFinal && VideoQuestion.complete(question)
                     && question.trim().equals(completedUser.trim());
+            // Recalling a previous shot never acquires a new frame, even
+            // when the observation is absent or has expired.
+            if (VideoCommentary.recallOnly(question)) {
+                dropPreview();
+                // The subtitle path just checked voiceScreenCurrent on this
+                // thread. A tool entry must also check its exact voice target.
+                if (!videoFrame || !(id == null ? sameTurn() : valid()) || ScreenQuestion.refused(question)) {
+                    retire();
+                    if (id != null) reportScreen(id, "这次无法确认之前的画面。", null);
+                    return;
+                }
+                videoRequest = question.trim();
+                recall = commentary = true;
+                if (proof != null) {
+                    direct = new DirectSpeech();
+                    direct.stream.prepare();
+                }
+                String answer = videoContext.recall(screen, epoch, content,
+                        SystemClock.elapsedRealtime(), videoRequest);
+                if (answer.isEmpty()) fallback = VideoFallback.RECALL_MISS;
+                stage(fallback != null ? fallback.stage : "screen-recall-hit");
+                literal = result = fallback != null ? fallback.words : answer;
+                // The subtitle path publishes synchronously just below in
+                // onScreenSpeech, after arming the acoustic interrupt guard.
+                // A real tool call has already armed it in readPhoneScreen.
+                if (id != null) join();
+                return;
+            }
             if (proof != null && !videoFrame && id != null && screenFinal
                     && question.equals(completedUser.trim()) && !ScreenQuestion.refused(question)
                     && !VideoButton.screenRegion(question).isEmpty()) proof.checkButton = true;
-            CompanionTextClient request = newScreenRequest(getApplicationContext(), videoFrame);
+            Preview early = takePreview(videoFrame && proof != null && VideoCommentary.canUsePreview(question),
+                    screen,epoch,content);
+            if (early != null) proof = early.proof;
+            CompanionTextClient request = early == null ? newScreenRequest(getApplicationContext(),videoFrame) : early.request;
             phoneRead = request;
             long sentBefore = screenTxFrames;
             String prompt = "只报问题所需的可见事实，省略开场、解释和问题。保留必要位置、标点、单位和完整数字。"
                     + "不超过300字，不执行操作或调用工具。";
             if (videoFrame) {
+                videoStarted = early == null ? SystemClock.elapsedRealtime() : early.lead.started;
                 videoRequest = question.trim();
                 commentary = VideoCommentary.accepts(question);
+                if (proof != null && VideoCommentary.canUsePreview(question))
+                    proof.bindVideo(videoContext, screen, epoch, content);
                 stage("screen-video-request");
                 prompt = VideoQuestion.prompt(question);
             } else if (proof != null && id == null && !screenFinal) {
@@ -1690,34 +1961,32 @@ public final class VoiceSessionService extends Service {
                 if (!videoFrame) prompt += "若画面只有单个几何图形和数字，依次只报颜色、形状、阿拉伯数字，用逗号分隔。";
                 DirectSpeech candidate = new DirectSpeech();
                 direct = candidate;
-                if (!videoFrame || quickVideo(question)) {
-                    candidate.stream.prepare();
-                } else {
-                    // The relay closes an unused connection after 8 s. Shift
-                    // the 7.5 s warm window over the end of the 8.5 s read.
-                    // An earlier answer calls speak(), which opens immediately.
-                    main.postDelayed(() -> {
-                        if (reading == this && phoneRead == request && direct == candidate
-                                && candidate.allowed()) candidate.stream.prepare();
-                    }, VideoQuestion.motion(question) ? 1100L : 1700L);
-                }
+                // The silent socket now covers both the claim and the read
+                // window. No need to delay a handshake for a larger image.
+                candidate.stream.prepare();
             }
-            screen.askVoice(request, token, prompt, question, proof, answer -> {
+            java.util.function.Consumer<String> receive = answer -> {
                 if (reading != this || phoneRead != request || phoneTurn != turn) return;
                 phoneRead = null;
                 if (BuildConfig.DEBUG) android.util.Log.d("PetScreen", "frames=" + (screenTxFrames - sentBefore)
                         + " " + request.timingSummary());
+                if (BuildConfig.DEBUG && request.videoFrame() && !request.timingSummary().isEmpty())
+                    android.util.Log.d("PetScreen", request.videoTimings());
                 stage("screen-read-done");
                 result = (videoFrame || valid()) && ConversationTimeline.safe(answer) && !ScreenFacts.sensitive(answer) ? answer : "";
                 // The ordinary voice route publishes the observation without
                 // a personal readout. Decode the same evidence exactly once.
                 if (proof == null && videoFrame && !commentary && !result.isEmpty()
-                        && (VideoQuestion.lineFigure(question) || VideoQuestion.sceneSide(question) != 0)) {
+                        && (VideoQuestion.lineFigure(question) || VideoQuestion.sceneSide(question) != 0
+                        || VideoQuestion.wholeScene(question))) {
                     result = VideoQuestion.answer(question, result);
                     if (result.isEmpty()) result = "这帧没看清，请暂停一下再问。";
                 }
                 join();
-            });
+            };
+            if (early == null) screen.askVoice(request, token, prompt, question, proof, receive);
+            else if (early.observation != null) receive.accept(early.observation);
+            else early.consumer = receive;
         }
         void tryReadAloud() {
             if (localOnly || id != null || !personalRouteActive || proof == null || !valid()
@@ -1731,33 +2000,29 @@ public final class VoiceSessionService extends Service {
         void join() {
             if (reading != this || result == null || checking) return;
             boolean directQuestion = requestIntent.canReadAloud(completedUser, screenFinal);
-            if (commentary) {
-                if (!screenFinal || !videoRequest.equals(completedUser.trim())
-                        || (id == null && !directQuestion) || !valid()) {
-                    cancelObservation();
-                    return;
-                }
+            if (commentary && (!screenFinal || !videoRequest.equals(completedUser.trim())
+                    // Recall never crosses an async boundary before publish(),
+                    // which checks the live login, host and grant again.
+                    || (id == null && !directQuestion) || !(recall ? sameTurn() : valid()))) {
+                cancelObservation();
+                return;
+            }
+            if (commentary && !recall) {
                 String previous = videoContext.previous(screen,epoch,content,SystemClock.elapsedRealtime());
-                literal = VideoCommentary.reply(videoRequest,result,previous);
+                nextStyles = videoContext.nextStyles(videoRequest,result);
+                literal = VideoCommentary.reply(videoRequest,result,previous,nextStyles);
                 if (literal.isEmpty()) {
-                    if (result.isEmpty()) {
-                        stage("screen-video-empty");
-                        literal = result = VideoCommentary.EMPTY_REPLY;
-                    } else if (VideoCommentary.needsPrior(videoRequest) && previous.isEmpty()
-                            && !VideoCommentary.fact(videoRequest,result).isEmpty()) {
-                        stage("screen-video-no-prior");
-                        literal = "这次看到了，还没有上次的画面可以比较。";
-                    } else {
-                        stage("screen-video-unclear");
-                        literal = "这帧没看清，请暂停一下再问。";
-                    }
+                    fallback = VideoFallback.commentary(videoRequest, result, previous);
+                    stage(fallback.stage);
+                    literal = fallback.words;
+                    if (fallback.discardFrame) result = literal;
                 } else {
                     stage(VideoCommentary.needsPrior(videoRequest) ? "screen-video-compare" : "screen-video-quip");
                 }
-            } else if (videoFrame) {
+            } else if (videoFrame && !recall) {
                 literal = proof != null && screenFinal && (id != null || directQuestion)
                         && VideoQuestion.complete(completedUser) ? VideoQuestion.answer(completedUser, result) : "";
-            } else {
+            } else if (!recall) {
                 if (proof != null && proof.foundButton && id != null && screenFinal
                         && VideoPronunciation.color(result + "。") >= 0) {
                     literal = result + "。";
@@ -1773,8 +2038,7 @@ public final class VoiceSessionService extends Service {
             // For a video the final publication below is synchronous. Do the full
             // owner/epoch/visibility check there, never cache it between callbacks.
             if (videoFrame && proof != null && literal.isEmpty()
-                    && (localOnly || result.isEmpty() || (id != null && (VideoQuestion.motion(completedUser)
-                            || VideoQuestion.sceneSide(completedUser) != 0)))) {
+                    && VideoFallback.rejectNonliteral(completedUser, localOnly, id != null, result.isEmpty())) {
                 // Ambiguous motion is not a command for another model to fill
                 // in. Keep the speaker and return no unverified prose to the call.
                 if (BuildConfig.DEBUG && VideoQuestion.sceneSide(completedUser) != 0)
@@ -1783,8 +2047,9 @@ public final class VoiceSessionService extends Service {
                     stage("screen-motion-unconfirmed");
                     if (BuildConfig.DEBUG) stage("screen-motion-" + VideoQuestion.motionRejection(result));
                 }
-                stage("screen-video-unclear");
-                literal = result = "这帧没看清，请暂停一下再问。";
+                fallback = VideoFallback.UNCLEAR;
+                stage(fallback.stage);
+                literal = result = fallback.words;
             }
             if (result.isEmpty() || (!videoFrame && !valid())) {
                 boolean notify = localOnly && valid();
@@ -1813,7 +2078,7 @@ public final class VoiceSessionService extends Service {
                 // A playing video changes between JPEGs. Only the current
                 // foreground grant, content epoch, voice turn and target may
                 // consume this single frame. Never fetch a replacement image.
-                stage("screen-video-frame");
+                if (!recall) stage("screen-video-frame");
                 finishCheck(screenFinal);
                 return;
             }
@@ -1843,12 +2108,29 @@ public final class VoiceSessionService extends Service {
             boolean ok = valid() && same;
             boolean staticButton = proof != null && proof.checkButton;
             String answer = videoFrame && !literal.isEmpty() ? literal : result;
-            if (ok && videoFrame && screenFinal && videoRequest.equals(completedUser.trim())) {
+            // Claim output before the real tool result can elicit a stale
+            // caption or PCM. Keep its guarded write and sent barrier intact.
+            if (proof != null && fallback != null && current(epoch) && phoneTurn == turn && screen == phoneScreen)
+                suppressScreenReply = true;
+            if (ok && !recall && videoFrame && screenFinal && videoRequest.equals(completedUser.trim())) {
+                if (!commentary && fallback == null && VideoQuestion.wholeScene(videoRequest)) {
+                    videoContext.previous(screen,epoch,content,SystemClock.elapsedRealtime());
+                    nextStyles = videoContext.nextStyles(videoRequest,result);
+                }
                 // Compare only the two most recent authorized observations. Never
                 // retain an old fact across an unreadable frame or cache a joke.
-                clearVideoContext();
-                videoContext.remember(screen,epoch,content,SystemClock.elapsedRealtime(),videoRequest,result);
-                main.postDelayed(expireVideoContext, VideoContext.LIFETIME);
+                if (fallback != null && fallback.discardFrame) {
+                    clearVideoContext();
+                } else if (proof != null && proof.reusedFrame()) {
+                    stage("screen-video-identical");
+                } else {
+                    clearVideoContext();
+                    videoContext.remember(screen,epoch,content,SystemClock.elapsedRealtime(),videoRequest,result);
+                    if (proof != null) proof.rememberFrame();
+                    videoContext.limitTo(videoStarted);
+                    main.postDelayed(expireVideoContext, videoContext.remaining(SystemClock.elapsedRealtime()));
+                }
+                if (fallback == null) videoContext.publishedCurrent(nextStyles);
             }
             retire();
             if (!ok) {
@@ -1862,7 +2144,8 @@ public final class VoiceSessionService extends Service {
                             : "画面已变化或不可见，请用户在新页面重新提问。", null);
                 return;
             }
-            stage("screen-vision");
+            if (recall && fallback == null) videoContext.publishedRecall(videoRequest);
+            stage(recall ? "screen-recall-answer" : "screen-vision");
             BooleanSupplier guard = () -> current(epoch) && !paused && !muted && phoneTurn == turn
                     && screen.canReport(content);
             // valid() above checked this turn's target and projection. Verify the
@@ -1871,13 +2154,15 @@ public final class VoiceSessionService extends Service {
             if (direct != null && (waitForToolAudio || !direct.words.isEmpty()) && direct.attached()
                     && direct.screen == screen && direct.content == content && direct.turn == turn) {
                 direct.guard = guard;
+                direct.videoResponse = videoFrame;
+                direct.fallback = fallback;
                 direct.localOnly = localOnly;
                 if (localOnly) stage("screen-verified-readout");
                 if (waitForToolAudio) {
                     DirectSpeech backup = direct;
                     backup.stream.prepare();
                     main.postDelayed(() -> {
-                        if (direct != backup || backup.chosen || !backup.sent || !backup.allowed()) return;
+                        if (direct != backup || backup.chosen || backup.finished || !backup.sent || !backup.allowed()) return;
                         stage(videoFrame ? "screen-video-no-audio" : "screen-page-no-audio");
                         backup.words = videoFrame ? "这帧没能确认，请暂停一下再问。" : "没能确认当前画面，请再问一次。";
                         backup.stream.speak(backup.words, false, false);
@@ -1885,7 +2170,7 @@ public final class VoiceSessionService extends Service {
                 } else {
                     stage("screen-direct-start");
                     int key = -1;
-                    if (videoFrame && !commentary) {
+                    if (videoFrame && !commentary && fallback == null) {
                         if (VideoButton.eligible(completedUser)) key = VideoPronunciation.color(literal);
                         else if (VideoButton.labelEligible(completedUser)) key = VideoPronunciation.label(literal);
                         else if (VideoQuestion.lineFigure(completedUser)) key = VideoPronunciation.pose(literal);
@@ -1895,7 +2180,7 @@ public final class VoiceSessionService extends Service {
             } else {
                 stage(direct == null ? "screen-no-stream" : "screen-readout-stale");
                 cancelDirect();
-                if (localOnly) screenUnavailable();
+                if (localOnly || (proof != null && fallback != null)) screenUnavailable();
             }
             if (id != null) reportScreen(id, answer, guard);
         }
@@ -1909,14 +2194,6 @@ public final class VoiceSessionService extends Service {
         }
     }
 
-    private static boolean quickVideo(String question) {
-        // Small single-frame uploads can return before the delayed handshake
-        // starts. Keep the silent connection for the same confirmed turn.
-        return VideoCommentary.accepts(question) || VideoButton.eligible(question) || VideoButton.labelEligible(question)
-                || VideoQuestion.lineFigure(question) || VideoQuestion.compactScene(question)
-                || VideoQuestion.sceneSide(question) != 0;
-    }
-
     private ScreenRead reading;
     private String screenItem = "";
     private boolean screenFinal, attempted, draftBlocked, completedDraft;
@@ -1928,6 +2205,7 @@ public final class VoiceSessionService extends Service {
 
     private void cancelPhoneRead() {
         ++endpointVersion;
+        dropPreview();
         clearVideoContext();
         clearPronunciations();
         dropWarmSpeech();
@@ -2003,6 +2281,9 @@ public final class VoiceSessionService extends Service {
             }, 8500L);
         }
         if (definite) {
+            // Snapshot the pending turn *before* join can consume a local
+            // answer. Drop anything not claimed by this final.
+            dropPreview();
             waitingForScreenAnswer = reading != null;
             long turn = phoneTurn;
             ScreenRead candidate = reading;
@@ -2091,17 +2372,19 @@ public final class VoiceSessionService extends Service {
         }
         stage("screen-tool");
         if (personalRouteActive && (!screenFinal || !question.equals(completedUser.trim()))) {
+            stage(!screenFinal ? "screen-tool-no-final" : "screen-tool-mismatch");
             reportScreen(id, "本次提问已变化，不再读取画面。", null);
             return;
         }
         if (ScreenQuestion.refusedTool(question)) {
+            stage(ScreenQuestion.refused(question) ? "screen-tool-refused" : "screen-tool-incomplete");
             cancelObservation();
             reportScreen(id, "本轮不读取手机画面，请勿重试或改用其他工具。", null);
             return;
         }
         // The tool can arrive after the verified readout has taken ownership
         // of playback. Close that real request without canceling the speaker.
-        if (reading == null && direct != null && direct.localOnly && direct.allowed()) {
+        if (reading == null && direct != null && (direct.localOnly || direct.fallback != null) && direct.allowed()) {
             stage("screen-late-tool");
             reportScreen(id, "本轮已由手机处理，无需重复播报。", null);
             return;
@@ -2444,6 +2727,7 @@ public final class VoiceSessionService extends Service {
             ScreenInput filter = new ScreenInput();
             ScreenInput.Onset onset = new ScreenInput.Onset();
             VoiceBoundary boundary = new VoiceBoundary();
+            VideoLead.Onset videoOnset = new VideoLead.Onset();
             long echoUntil = 0, lastLift = 0;
             boolean wasSharing = false;
             try {
@@ -2478,6 +2762,11 @@ public final class VoiceSessionService extends Service {
                     boolean onRoute = ready && now >= echoUntil && screen == phoneScreen
                             && (screen == null || (screen.contentVisible() && content == screen.contentEpoch()));
                     boolean listening = onRoute && !waiting;
+                    if (videoOnset.offer(rms,n/32,personalScreen && listening && !speakingOrDraining())) {
+                        long utterance = videoOnset.sequence();
+                        main.post(() -> preparePhrase(epoch,stream,screen,content,revision,now,
+                                () -> videoOnset.sequence() == utterance));
+                    }
                     long observedTurn = phoneTurn;
                     long owner = recovery.ownerId();
                     // Physical sound alone must never discard an answer that
@@ -2512,6 +2801,10 @@ public final class VoiceSessionService extends Service {
                     if (wasSharing && screen == null && listening) stage("voice-listening");
                     if (screen != null || listening) wasSharing = screen != null;
                     boolean hint = boundary.frame(rms,n/32,revision,listening,fastEndpoint,personalScreen);
+                    if (BuildConfig.DEBUG) {
+                        String diagnostic = boundary.takeDiagnostic();
+                        if (diagnostic != null) stage(diagnostic);
+                    }
                     if (listening && (n==640 || n==1280)) {
                         if (boundary.liftSpeech(chunk,n,rms) && now - lastLift > 2000) {
                             stage("voice-faint");
@@ -2534,7 +2827,12 @@ public final class VoiceSessionService extends Service {
                 if (personalScreen && n == 640) {
                     outgoing = filter.apply(chunk, rms, waitingForScreenAnswer);
                 } else filter.clear();
-                if (!stream.offer(outgoing, n, after)) {
+                boolean accepted = stream.offer(outgoing, n, after);
+                if (BuildConfig.DEBUG) {
+                    String diagnostic = stream.takeDiagnostic();
+                    if (diagnostic != null) stage(diagnostic);
+                }
+                if (!accepted) {
                     main.post(() -> {
                         if (current(epoch) && uplink == stream)
                             stopSessionAndService("语音发送失败，网络过慢，请重试");
@@ -2599,9 +2897,13 @@ public final class VoiceSessionService extends Service {
         try {
             byte[] pcm;
             while ((pcm = stream.take()) != null && currentStream.getAsBoolean()) {
-                if (!RealtimeCoreBridge.shouldSendUplink(handle) || !socket.sendAudio(pcm, currentStream)) {
+                boolean allowed = RealtimeCoreBridge.shouldSendUplink(handle);
+                if (!allowed || !socket.sendAudio(pcm, currentStream)) {
                     main.post(() -> {
-                        if (currentStream.getAsBoolean()) pauseForInterruption("network_error");
+                        if (currentStream.getAsBoolean()) {
+                            stage(allowed ? "uplink-write-failed" : "uplink-core-blocked");
+                            pauseForInterruption("network_error");
+                        }
                     });
                     return;
                 }
@@ -2644,7 +2946,8 @@ public final class VoiceSessionService extends Service {
                 && getSharedPreferences("companion-v3", MODE_PRIVATE).getBoolean(VoiceSpeaker.PREF, false);
         int normalBytes = Math.max(minPlay * 2, 4800);
         // The worker primes the queue once per reply on tracks supporting a low start threshold.
-        int bufferBytes = enhance && Build.VERSION.SDK_INT >= 31 ? Math.max(normalBytes, 19200) : normalBytes;
+        boolean adjustable = (enhance || deferred) && Build.VERSION.SDK_INT >= 31;
+        int bufferBytes = adjustable ? Math.max(normalBytes, PlaybackBuffer.VIDEO_BYTES) : normalBytes;
         AudioTrack.Builder tb = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -2663,17 +2966,17 @@ public final class VoiceSessionService extends Service {
         AudioTrack track = tb.build();
         try {
             playout.configure(false);
-            if (enhance) {
-                speaker.attach(track, audioManager, main);
-                if (Build.VERSION.SDK_INT >= 31) {
-                    try {
-                        // A second hardware preroll can swallow short replies even after done.
-                        playout.configure(track.setStartThresholdInFrames(1) == 1);
-                    } catch (RuntimeException ignored) {
-                        // An OEM may not support a separate threshold. Restore the normal queue limit.
-                        try { track.setBufferSizeInFrames(normalBytes / 2); } catch (RuntimeException unavailable) {}
-                    }
+            if (enhance) speaker.attach(track, audioManager, main);
+            if (adjustable && Build.VERSION.SDK_INT >= 31) {
+                // Capacity absorbs scheduling jitter. Do not make the hardware
+                // wait for a second preroll or route audio to a new device.
+                boolean ready = false;
+                try { ready = track.setStartThresholdInFrames(1) == 1; }
+                catch (RuntimeException unsupported) { /* Use the original queue size below. */ }
+                if (!ready) {
+                    try { track.setBufferSizeInFrames(normalBytes / 2); } catch (RuntimeException unavailable) {}
                 }
+                playout.configure(ready && enhance);
             }
             if (!deferred) track.play();
             return track;
@@ -2689,7 +2992,44 @@ public final class VoiceSessionService extends Service {
         try { track.release(); } catch (RuntimeException ignored) {}
     }
 
+    // Only the admitted realtime tail may outlast the last-packet watchdog.
+    // Sample on main: the serial player itself could be blocked in write().
+    private int drainingHead() {
+        VoiceAudio.Device<AudioTrack> owner = audio.player();
+        if (owner == null || !outputFocus.draining(draining, owner, focusGeneration, generation, playbackGeneration)
+                || playbackStream != null || discarded == draining || direct != null || !outputOnDemand
+                || focusRequest == null || !current(generation) || !personalRouteActive || !audio.sessionReady
+                || paused || muted || !ready || !captured || uplink == null || uplink.closed()) return -1;
+        try {
+            Recorder recorder = audio.recorder() == null ? null : audio.recorder().get();
+            AudioTrack track = owner.get();
+            if (wsClient == null || !wsClient.isOpen() || track == null
+                    || track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING
+                    || recorder == null || recorder.input.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING
+                    || !captureAuthorized() || !hasPermission() || !matchesTarget()
+                    || !VoiceArbiter.shared().ownsRealtimeCall(arbiterOwnerId)
+                    || VoiceArbiter.shared().webCaptureOutstanding()) return -1;
+            return headPosition(track);
+        } catch (RuntimeException unavailable) { return -1; }
+    }
+
+    private void checkStalledPlayback() {
+        if (!outputOnDemand || focusRequest == null || !active.get() || paused) return;
+        int head = drainingHead();
+        long retry = outputFocus.recheck(SystemClock.elapsedRealtime(), head);
+        if (retry > 0 && main.postDelayed(stalledPlayback, retry)) {
+            stage("voice-rt-drain-progress");
+            return; // only the normal ordered tail can release playback
+        }
+        stage("voice-output-stalled");
+        pauseForInterruption("audio_unavailable");
+    }
+
     private void enqueuePlayback(long gen, String delta) {
+        enqueuePlayback(gen, delta, false);
+    }
+
+    private void enqueuePlayback(long gen, String delta, boolean videoHandoff) {
         final long epoch = generation;
         final RealtimePCMStream stream = playbackStream;
         final VoiceAudio.Device<AudioTrack> owner = audio.player();
@@ -2703,8 +3043,10 @@ public final class VoiceSessionService extends Service {
                     if (focusRequest == null || !current(epoch) || paused) return;
                     outputFocus.granted(stream,owner,focusGeneration);
                 }
+                main.removeCallbacks(probePlayback);
                 main.removeCallbacks(stalledPlayback);
-                main.postDelayed(stalledPlayback, 10_000L);
+                outputFocus.packet(SystemClock.elapsedRealtime());
+                main.postDelayed(stalledPlayback, VoicePlaybackFocus.STALL_MS);
             } catch (RuntimeException unavailable) {
                 pauseForInterruption("audio_unavailable");
                 return;
@@ -2712,7 +3054,10 @@ public final class VoiceSessionService extends Service {
         }
         final long request = focusGeneration;
         boolean watchEnd = delta == null && personalRouteActive;
-        final boolean videoReadout = direct != null && direct.track == stream && direct.videoReadout;
+        final PlaybackBuffer.Source origin = videoHandoff ? PlaybackBuffer.Source.REALTIME
+                : direct != null && direct.track == stream && direct.videoReadout
+                ? PlaybackBuffer.Source.DIRECT : PlaybackBuffer.Source.ORDINARY;
+        final long arrivalMs = SystemClock.elapsedRealtime();
         if (watchEnd) draining = stream;
         player.execute(() -> {
             // Do not compare against playbackStream: done may already have detached this reply.
@@ -2727,37 +3072,70 @@ public final class VoiceSessionService extends Service {
             }
             if (writtenStream != stream) {
                 writtenStream = stream;
+                if (BuildConfig.DEBUG) observedHead = stream;
                 framesWritten = 0;
                 replyStartHead = deferred || (personalRouteActive && phoneScreen != null) ? headPosition(track) : -1;
-                videoUnderruns = BuildConfig.DEBUG && videoReadout ? underruns(track) : -1;
+                videoUnderruns = origin != PlaybackBuffer.Source.ORDINARY
+                        || (BuildConfig.DEBUG && phoneScreen != null) ? underruns(track) : -1;
+                if (BuildConfig.DEBUG && origin != PlaybackBuffer.Source.ORDINARY)
+                    stage(origin == PlaybackBuffer.Source.REALTIME ? "screen-buffer-rt" : "screen-buffer-direct");
             }
             try {
                 byte[] pcm = delta == null ? stream.finish() : stream.decode(Base64.decode(delta, Base64.DEFAULT));
                 boolean waiting = playout.pending(stream);
-                byte[] readyPcm = playout.offer(stream, pcm, delta == null, videoReadout);
+                byte[] readyPcm = playout.offer(stream, pcm, delta == null, origin, arrivalMs);
+                PlaybackBuffer.Source source = playout.source(stream);
+                boolean adaptive = source != PlaybackBuffer.Source.ORDINARY;
                 if (readyPcm != null) {
+                    if (BuildConfig.DEBUG && adaptive && framesWritten == 0 && readyPcm.length > 0)
+                        stage(delta == null ? "screen-buffer-end" : "screen-buffer-full");
                     // Only check while more audio is arriving. The final drain
                     // of a complete utterance can itself increment this counter.
-                    if (BuildConfig.DEBUG && videoUnderruns >= 0 && framesWritten > 0
+                    if (delta != null && videoUnderruns >= 0 && framesWritten > 0
                             && readyPcm.length > 0 && underruns(track) > videoUnderruns) {
-                        stage("screen-video-underrun");
+                        playout.underrun(stream);
+                        if (BuildConfig.DEBUG) stage(source == PlaybackBuffer.Source.DIRECT
+                                ? "screen-video-underrun" : "screen-rt-underrun");
                         videoUnderruns = -1;
                     }
                     if (readyPcm.length > 0) writePCM(readyPcm, stream, track, owner, valid, epoch);
                 } else if (!waiting) {
                     if (BuildConfig.DEBUG && phoneScreen != null) stage("screen-buffer-wait");
-                    // Never block the player while waiting for more packets. Both the timer
-                    // and its worker job can outlive this call or be overtaken by done.
-                    main.postDelayed(() -> {
+                    if (BuildConfig.DEBUG && adaptive)
+                        stage("screen-buffer-ms-" + playout.waitMs(stream));
+                    Runnable release = () -> {
                         if (!valid.getAsBoolean()) return;
-                        player.execute(() -> {
-                            if (!valid.getAsBoolean()) return;
-                            byte[] tail = playout.expire(stream);
-                            if (tail != null) writePCM(tail, stream, track, owner, valid, epoch);
-                        });
-                    }, personalRouteActive && phoneScreen != null ? 60 : PlaybackBuffer.WAIT_MS);
+                        byte[] tail = playout.expire(stream);
+                        if (tail == null) return;
+                        if (BuildConfig.DEBUG && adaptive) stage("screen-buffer-expired");
+                        writePCM(tail, stream, track, owner, valid, epoch);
+                    };
+                    Runnable fromMain = () -> {
+                        if (!valid.getAsBoolean()) return;
+                        try { player.execute(release); }
+                        catch (RejectedExecutionException closed) { /* Service destroyed. */ }
+                    };
+                    if (adaptive) {
+                        // Same serial queue as offer/finish. A later packet or cancellation
+                        // can overtake either deadline path, consuming the preroll at most once.
+                        try {
+                            player.schedule(() -> {
+                                if (!valid.getAsBoolean()) return;
+                                PlaybackBuffer.Deadline route = playout.deadline(stream);
+                                if (route == PlaybackBuffer.Deadline.PLAYER) release.run();
+                                else if (route == PlaybackBuffer.Deadline.MAIN) {
+                                    if (BuildConfig.DEBUG) stage("screen-buffer-short");
+                                    main.post(fromMain);
+                                }
+                            }, playout.waitMs(stream), TimeUnit.MILLISECONDS);
+                        } catch (RejectedExecutionException closed) { /* Service destroyed. */ }
+                    } else {
+                        main.postDelayed(fromMain, personalRouteActive && phoneScreen != null
+                                ? 60 : PlaybackBuffer.WAIT_MS);
+                    }
                 }
             } catch (RuntimeException badPacket) {
+                outputFocus.failed(stream);
                 playout.expire(stream);
                 stream.abort();
             } finally {
@@ -2804,20 +3182,27 @@ public final class VoiceSessionService extends Service {
     private void writePCM(byte[] pcm, RealtimePCMStream stream, AudioTrack track,
                           VoiceAudio.Device<AudioTrack> owner, BooleanSupplier valid, long epoch) {
         try {
-            if (pcm.length > 0 && valid.getAsBoolean() && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
-                track.play();
-                if (!valid.getAsBoolean()) {
-                    if (owner == audio.player()) flushPlayback(track);
-                    return;
-                }
-            }
             for (int offset = 0; offset < pcm.length && valid.getAsBoolean();) {
                 // Recheck ownership between bounded writes even when the server sends a large delta.
                 int bytes = Math.min(pcm.length - offset, SpeakerBoost.CHUNK_BYTES);
                 boolean shared = phoneScreen != null;
-                boolean trackStart = BuildConfig.DEBUG && framesWritten == 0 && (shared || stoppedSharing);
+                boolean trackStart = BuildConfig.DEBUG && framesWritten == 0 && (shared || recovery.afterShare());
+                boolean timingVideo = trackStart && playout.source(stream) != PlaybackBuffer.Source.ORDINARY;
+                if (timingVideo) stage("screen-write-enter");
                 int head = trackStart ? headPosition(track) : -1;
-                int written = speaker.write(track, pcm, offset, bytes);
+                int written = 0;
+                if (offset == 0 && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                    // Never start a deferred track empty when PCM is already
+                    // available. A stopped track must not receive a blocking write.
+                    if (shared && outputOnDemand && framesWritten == 0)
+                        written = speaker.prime(track, pcm);
+                    if (!valid.getAsBoolean()) {
+                        if (owner == audio.player()) flushPlayback(track);
+                        return;
+                    }
+                    track.play();
+                }
+                if (written == 0 && valid.getAsBoolean()) written = speaker.write(track, pcm, offset, bytes);
                 if (!valid.getAsBoolean()) {
                     // A blocking write can race immediate flush. Clear its late remainder
                     // before the serial executor admits any new audio on the same track.
@@ -2825,6 +3210,7 @@ public final class VoiceSessionService extends Service {
                     return;
                 }
                 if (written <= 0 || (written & 1) != 0) {
+                    outputFocus.failed(stream);
                     stream.abort();
                     return;
                 }
@@ -2833,8 +3219,12 @@ public final class VoiceSessionService extends Service {
                 if (trackStart) {
                     stage(shared ? "screen-write" : "voice-chat-write");
                     if (head >= 0) {
-                        long deadline = SystemClock.elapsedRealtime() + 800;
-                        main.post(() -> observePlayback(track, valid, head, deadline, shared));
+                        long wrote = SystemClock.elapsedRealtime();
+                        main.post(() -> {
+                            if (timingVideo && stream == observedHead && valid.getAsBoolean())
+                                stage("screen-write-main");
+                            observePlayback(track, stream, valid, head, wrote, shared);
+                        });
                     }
                 }
                 if (firstPlayback) {
@@ -2843,6 +3233,7 @@ public final class VoiceSessionService extends Service {
                 }
             }
         } catch (RuntimeException badTrack) {
+            outputFocus.failed(stream);
             stream.abort();
         }
     }
@@ -2857,12 +3248,21 @@ public final class VoiceSessionService extends Service {
         catch (RuntimeException closed) { return -1; }
     }
 
-    private void observePlayback(AudioTrack track, BooleanSupplier valid, int head, long deadline, boolean shared) {
-        if (!valid.getAsBoolean() || SystemClock.elapsedRealtime() > deadline) return;
+    private void observePlayback(AudioTrack track, RealtimePCMStream stream, BooleanSupplier valid,
+                                 int head, long wrote, boolean shared) {
+        if (stream != observedHead || !valid.getAsBoolean()) return;
+        long elapsed = SystemClock.elapsedRealtime() - wrote;
         int position = headPosition(track);
-        if (position < 0) return;
-        if (position > head) stage(shared ? "screen-playing" : "voice-chat-playing");
-        else main.postDelayed(() -> observePlayback(track, valid, head, deadline, shared), 12L);
+        if (position < 0 || elapsed > 2000) {
+            stage("voice-head-unconfirmed");
+        } else if (position > head) {
+            // A late first advance is a measured delay, never backdate it
+            // to the write or credit it to the next reply on this track.
+            if (elapsed > 800) stage("voice-head-late");
+            stage(shared ? "screen-playing" : "voice-chat-playing");
+        } else {
+            main.postDelayed(() -> observePlayback(track, stream, valid, head, wrote, shared), 12L);
+        }
     }
 
     private void flushPlayback() {
@@ -2976,6 +3376,7 @@ public final class VoiceSessionService extends Service {
 
     private void finishSession(String finalStatus) {
         if (!active.getAndSet(false)) return;
+        stage(phoneScreen == null ? "voice-end-chat" : "voice-end-sharing");
         main.removeCallbacks(idleWatchdog);
         main.removeCallbacks(startupDeadline);
         closeTransport();
@@ -2994,6 +3395,7 @@ public final class VoiceSessionService extends Service {
         host = null;
         if (phoneScreen != null) phoneScreen.setSampling(false);
         phoneScreen = null;
+        recovery.clearShareState();
         history = null;
         lastStatusLine = statusLine = finalStatus;
         stopForeground(STOP_FOREGROUND_REMOVE);
@@ -3072,6 +3474,7 @@ public final class VoiceSessionService extends Service {
     }
 
     private void abandonAudioFocus() {
+        main.removeCallbacks(probePlayback);
         main.removeCallbacks(stalledPlayback);
         outputFocus.clear();
         if (audioManager != null && Build.VERSION.SDK_INT >= 26 && focusRequest != null) {
@@ -3197,6 +3600,11 @@ public final class VoiceSessionService extends Service {
 
     private void notifyUi() {
         if (!active.get()) return;
+        updateSampling();
+        publishVoiceState();
+    }
+
+    private void updateSampling() {
         if (phoneScreen != null) {
             boolean sampling = !phoneScreen.awaitingVoiceTool() && ready && captured && !paused && !muted
                     && screenRouteAllowed(dragonVoice, personalRouteActive, activeTicket);
@@ -3205,6 +3613,10 @@ public final class VoiceSessionService extends Service {
                 prepareScreenTransport(phoneScreen);
             } else if (!sampling && screenPreflight != null) screenPreflight.cancel();
         }
+    }
+
+    private void publishVoiceState() {
+        if (!active.get()) return;
         updateNotification();
         for (StateListener listener : listeners) notifyListener(listener);
     }

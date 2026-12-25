@@ -16,7 +16,7 @@ bash scripts/screen-emulator/check.sh "$out" close
 
 在支持稀疏文件的 Mac 上，也可用 `BAIFAN_SPARSE_AVD=1 bash scripts/screen-emulator/check.sh "$out" boot` 启动。Android SDK 会在本次新建的模拟器目录内初始化按实际写入分配空间的数据镜像。仍需为系统启动、应用安装和测试保留可用空间。
 
-单独检查共享时的悬浮窗，可在 `build` 之后运行 `bash scripts/screen-emulator/check.sh "$out" overlay`，结束时照常运行 `close`。该项先取消一次授权，再用系统选择器共享图卡。开麦前后、静音和横竖屏切换时，检查角色窗口和触摸范围均为 100 × 100 物理像素。验证拖动、临时展开、自动收起、点停止共享后恢复平时的布局和保留语音通话。结果独立写入 `版本码-controlled-overlay/run.log`。
+单独检查共享时的悬浮窗，可在 `build` 之后运行 `bash scripts/screen-emulator/check.sh "$out" overlay`，结束时照常运行 `close`。该项先取消一次授权，再用系统选择器共享图卡。开麦前后、静音和横竖屏切换时，检查角色窗口和触摸范围均为 200 × 200 物理像素。验证拖动、临时展开与自动收起。依次点脚边独立方块后取消，点麦克风静音和恢复，再点屏幕内的方块只停共享，核对布局复原和语音接续。结果独立写入 `版本码-controlled-overlay/run.log`。
 
 单独检查伙伴历史和 Mac 归档，准备 Node.js 20 以上，在 `build` 后运行 `bash scripts/screen-emulator/check.sh "$out" archive`，最后运行 `close`。仅在隔离模拟器输入合成字幕，通过临时配对和本地 TLS 连接生产归档模块，写入临时目录。验证旧预览迁移、超过 100 条的记录、重启后搜索、角色隔离、清除、授权前后范围、丢失回执后重试和去重。结果位于 `版本码-controlled-archive/run.log`。
 

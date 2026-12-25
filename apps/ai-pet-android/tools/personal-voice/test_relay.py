@@ -387,6 +387,46 @@ class Relay(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(exc.exception.status, 429)
         self.provider.preconnect_tts.assert_not_awaited()
 
+    async def test_single_check_from_loopback_to_operator(self):
+        import relay
+        from aiohttp import web
+        from io import StringIO
+        from contextlib import redirect_stdout
+        calls = []
+
+        async def refused(req):
+            calls.append(req.method)
+            await req.read()
+            reply = web.StreamResponse(status=403, headers={"Content-Type":"application/json"})
+            await reply.prepare(req)
+            await reply.write(b'{"event":"error","error":{"type":"authorization_error",')
+            await reply.write(b'"code":"model_access_denied","message":"private","request_id":"private"}}')
+            await reply.write_eof()
+            return reply
+
+        app = web.Application()
+        app.router.add_post("/tts/" + SPEAKER, refused)
+        server = TestServer(app, host="127.0.0.1", access_log=None)
+        await server.start_server(ssl=tls_context(self.certs))
+        self.addAsyncCleanup(server.close)
+        loopback = str(server.make_url("/tts/")) + "{}"
+        connector = aiohttp.TCPConnector(ssl=self.context)
+        self.addAsyncCleanup(connector.close)
+        original = connector.connect
+
+        async def connect(req, *args, **kwargs):
+            self.assertEqual(str(req.url), loopback.format(SPEAKER))
+            return await original(req, *args, **kwargs)
+
+        output = StringIO()
+        with patch("streams.TTS_URL", loopback), patch.object(connector, "connect", connect), \
+                patch("streams.aiohttp.TCPConnector", return_value=connector), \
+                patch.object(relay, "app_speaker", return_value=SPEAKER), \
+                patch.object(relay, "config_key", return_value="local-dummy"), redirect_stdout(output):
+            self.assertFalse(await relay.check_tts(False))
+        self.assertEqual(calls, ["POST"])
+        self.assertEqual(output.getvalue(), "合成失败，HTTP 403 错误码 model_access_denied\n")
+
     async def test_tts_tls_only_then_reuse_for_validated_post(self):
         # A real TLS handshake to an ephemeral loopback listener. Check bytes
         # at the server, not just a mock of the application HTTP client.
@@ -586,10 +626,30 @@ class Relay(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(item["type"], AUDIO_EVENT)
                 chunk = base64.b64decode(item["delta"])
                 self.assertFalse(len(chunk) % 2)
-                self.assertLessEqual(len(chunk), 65536)
+                self.assertLessEqual(len(chunk), 12000)
                 output += chunk
             self.assertEqual(output, self.provider.payload)
             self.assertEqual(self.provider.sent, [SPEAK["text"]])
+
+    async def test_tts_forbidden_is_distinct_and_never_replays(self):
+        for status in (403, 503, None):
+            calls = []
+            @asynccontextmanager
+            async def denied(text):
+                calls.append(text)
+                raise ProviderFailure(status=status, code="private")
+                yield  # pragma: no cover
+
+            with patch.object(self.provider, "speech", denied):
+                async with self.connect("/tts") as ws:
+                    await ws.send_json(SPEAK)
+                    event = await ws.receive_json()
+                    self.assertEqual(set(event), {"type", "message"})
+                    self.assertEqual(event["type"], "error")
+                    self.assertEqual("拒绝" in event["message"], status == 403)
+                    self.assertNotIn("private", event["message"])
+                    self.assertNotIn(SPEAK["text"], event["message"])
+                    self.assertEqual(calls, [SPEAK["text"]])
 
     async def test_reject_non_tts(self):
         for event in (CREATE, {**SPEAK, "voice": "other"}, {**SPEAK, "text": "x"*241}):
@@ -796,11 +856,113 @@ class ScreenEndpointTest(unittest.TestCase):
         self.assertTrue(self.gate.forward(self.commit, 1))
 
 
+class SynthesisCheck(unittest.IsolatedAsyncioTestCase):
+    async def test_one_request_without_pairing_or_playback(self):
+        import relay
+        from types import SimpleNamespace
+        for outcome in ("ok", "empty", "rejected", "interrupted"):
+            calls = []
+            @asynccontextmanager
+            async def upstream(speaker, *, diagnose_tts):
+                self.assertTrue(diagnose_tts)
+                self.assertEqual(speaker, SPEAKER)
+                yield None
+            @asynccontextmanager
+            async def speech(text):
+                calls.append(text)
+                if outcome == "rejected":
+                    error = ProviderFailure(status=403)
+                    error.synthesis_reason = "voice_access_denied"
+                    raise error
+                async def data():
+                    if outcome != "empty":
+                        yield b"\0\0"
+                    if outcome == "interrupted":
+                        raise ProviderFailure()
+                yield data()
+            with patch.object(relay,"app_speaker",return_value=SPEAKER), \
+                    patch.object(relay,"config_key",return_value="test-only"), \
+                    patch.object(relay,"upstream_session",upstream), \
+                    patch.object(relay,"Doubao",return_value=SimpleNamespace(speech=speech)), \
+                    patch.object(relay,"Access",side_effect=AssertionError()), \
+                    patch("builtins.print") as output:
+                success = await relay.check_tts(True)
+            self.assertEqual(success, outcome == "ok")
+            self.assertEqual(len(calls),1)
+            self.assertNotIn(SPEAKER,repr(output.call_args_list))
+            self.assertNotIn(calls[0],repr(output.call_args_list))
+            if outcome == "rejected":
+                self.assertIn("voice_access_denied",repr(output.call_args_list))
+
+    async def test_read_only_documented_errors(self):
+        from types import SimpleNamespace
+        cases = [(403, "authorization_error", name) for name in (
+            "voice_access_denied", "model_access_denied", "insufficient_permissions", "forbidden")]
+        cases.append((402, "payment_required", "insufficient_credits"))
+        for status, kind, code in cases:
+            event = {"event": "error", "error": {"code": code, "type": kind, "message": "private",
+                                                  "request_id": "private", "param": "private"}}
+            for enabled in (False, True):
+                read = AsyncMock(side_effect=asyncio.IncompleteReadError(encode(event).encode(), 4097))
+                closed = []
+                reply = SimpleNamespace(status=status, content=SimpleNamespace(readexactly=read),
+                                        close=lambda: closed.append(True))
+                post = AsyncMock(return_value=reply)
+                with self.assertRaises(ProviderFailure) as exc:
+                    await no_replay(SimpleNamespace(url=TTS_URL.format(SPEAKER)), post,
+                                    speaker=SPEAKER, diagnose_tts=enabled)
+                self.assertEqual(exc.exception.status, status)
+                self.assertEqual(exc.exception.synthesis_reason, code if enabled else None)
+                self.assertNotIn("private", repr(vars(exc.exception)))
+                self.assertIsNone(exc.exception.code)
+                self.assertEqual(post.await_count, 1)
+                self.assertEqual(read.await_count, int(enabled))
+                self.assertEqual(closed, [True])
+
+    async def test_refuse_ambiguous_error_bodies(self):
+        import streams
+        from types import SimpleNamespace
+        inner = {"code": "voice_access_denied", "type": "authorization_error"}
+        for body in (b"x", b"{}", b"[]", b"x"*4097, b"\xff",
+                     b'{"event":"error","error":{"type":"authorization_error","code":"x","code":"forbidden"}}',
+                     encode({"event":"audio","error":inner}).encode(),
+                     encode({"event":"error","error":dict(inner,type="payment_required")}).encode(),
+                     encode({"event":"error","error":dict(inner,code=["forbidden"])}).encode(),
+                     encode({"event":"error","error":dict(inner,code="unrecognized_secret")}).encode()):
+            read = AsyncMock(side_effect=asyncio.IncompleteReadError(body,4097))
+            self.assertIsNone(await streams.synthesis_reason(SimpleNamespace(
+                status=403, content=SimpleNamespace(readexactly=read))))
+        for url,status in [(RT_URL,403),(TTS_URL.format(SPEAKER),302),(TTS_URL.format(SPEAKER),500)]:
+            read = AsyncMock()
+            reply = SimpleNamespace(status=status, content=SimpleNamespace(readexactly=read),close=lambda: None)
+            with self.assertRaises(ProviderFailure) as exc:
+                await no_replay(SimpleNamespace(url=url),AsyncMock(return_value=reply),speaker=SPEAKER,
+                                diagnose_tts=True)
+            read.assert_not_awaited()
+            self.assertIsNone(exc.exception.synthesis_reason)
+
+    async def test_body_cancellation_closes_and_propagates(self):
+        from types import SimpleNamespace
+        for cause in (asyncio.CancelledError(), TimeoutError(), aiohttp.ClientPayloadError("private")):
+            closed = []
+            reply = SimpleNamespace(status=403, content=SimpleNamespace(readexactly=AsyncMock(side_effect=cause)),
+                                    close=lambda: closed.append(True))
+            cancelled = isinstance(cause, asyncio.CancelledError)
+            with self.assertRaises(asyncio.CancelledError if cancelled else ProviderFailure) as exc:
+                await no_replay(SimpleNamespace(url=TTS_URL.format(SPEAKER)),AsyncMock(return_value=reply),
+                                speaker=SPEAKER,diagnose_tts=True)
+            self.assertEqual(closed, [True])
+            if not cancelled:
+                self.assertIsNone(exc.exception.synthesis_reason)
+                self.assertEqual(exc.exception.status,403)
+
+
 class VendorProtocol(unittest.IsolatedAsyncioTestCase):
-    async def tts_chunks(self, pieces, *, disconnect=False):
+    async def tts_chunks(self, pieces, *, disconnect_at=None):
         from types import SimpleNamespace
         chunks, events = [], []
-        first, closed = asyncio.Event(), asyncio.Event()
+        receives = []
+        disconnect, closed = asyncio.Event(), asyncio.Event()
 
         @asynccontextmanager
         async def speech(text):
@@ -814,39 +976,40 @@ class VendorProtocol(unittest.IsolatedAsyncioTestCase):
                 closed.set()
 
         async def receive(timeout=None):
+            receives.append(timeout)
             if timeout is not None:
                 return SimpleNamespace(type=WSMsgType.TEXT, data=encode(SPEAK))
-            if disconnect:
-                await first.wait()
-                return SimpleNamespace(type=WSMsgType.CLOSE)
-            await asyncio.Event().wait()
+            await disconnect.wait()
+            return SimpleNamespace(type=WSMsgType.CLOSE)
 
         async def send_json(item):
             events.append(item["type"])
 
         async def send_str(data):
+            self.assertLess(len(data.encode("utf-8")), 16384)
             item = json.loads(data)
             events.append(item["type"])
             chunks.append(base64.b64decode(item["delta"], validate=True))
-            if disconnect:
-                first.set()
-                await asyncio.Event().wait()  # Disconnect during the first write.
+            if len(chunks) == disconnect_at:
+                disconnect.set()
+                await asyncio.Event().wait()  # Disconnect during this write.
 
         client = SimpleNamespace(receive=receive, send_json=send_json, send_str=send_str)
         await asyncio.wait_for(relay_tts(client, SimpleNamespace(speech=speech)), 1)
+        self.assertEqual(receives, [14, None])  # first text, then disconnect only
         self.assertTrue(closed.is_set())
         self.assertEqual(events, [AUDIO_START] + [AUDIO_EVENT] * len(chunks)
-                         + ([] if disconnect else [AUDIO_END]))
+                         + ([] if disconnect_at else [AUDIO_END]))
         return chunks
 
-    async def test_tts_shortens_only_the_first_complete_pcm_block(self):
+    async def test_tts_bounds_every_pcm_block_without_waiting_for_more(self):
         raw = bytes(range(251)) * 400
         for sizes, expected in (
-                ([90000, 10000], [12000, 65536, 12464, 10000]),
-                ([12000, 15362], [12000, 15362]),
-                ([15360, 15362], [12000, 3360, 15362]),
+                ([90000, 10000], [12000] * 7 + [6000, 10000]),
+                ([12000, 15362], [12000, 12000, 3362]),
+                ([15360, 15362], [12000, 3360, 12000, 3362]),
                 ([7680, 7682], [7680, 7682]),
-                ([2, 16000], [2, 16000]),
+                ([2, 96000], [2] + [12000] * 8),
                 ([0, 1, 15362, 1], [12000, 3362, 2])):
             with self.subTest(sizes=sizes):
                 pieces, offset = [], 0
@@ -854,14 +1017,22 @@ class VendorProtocol(unittest.IsolatedAsyncioTestCase):
                     pieces.append(raw[offset:offset+n])
                     offset += n
                 chunks = await self.tts_chunks(pieces)
-                frame = {"type": AUDIO_EVENT, "delta": base64.b64encode(chunks[0]).decode("ascii")}
-                self.assertLess(len(encode(frame).encode("utf-8")), 16384)
                 self.assertEqual(list(map(len, chunks)), expected)
                 self.assertEqual(b"".join(chunks), raw[:offset])
 
-    async def test_tts_disconnect_aborts_split_first_block(self):
-        chunks = await self.tts_chunks([bytes(30000)], disconnect=True)
-        self.assertEqual(list(map(len, chunks)), [12000])
+    async def test_tts_disconnect_aborts_first_or_later_write(self):
+        for count in (1, 3):
+            chunks = await self.tts_chunks([bytes(60000)], disconnect_at=count)
+            self.assertEqual(list(map(len, chunks)), [12000] * count)
+
+    async def test_tts_total_limit_and_sample_alignment_survive_splitting(self):
+        limit = 90 * 48000
+        chunks = await self.tts_chunks([bytes(limit)])
+        self.assertEqual(list(map(len, chunks)), [12000] * 360)
+        with self.assertRaises(BadFrame):
+            await self.tts_chunks([bytes(2), bytes(limit)])
+        with self.assertRaises(ProviderFailure):
+            await self.tts_chunks([bytes(24001)])
 
     async def test_receive_timeout_cancels_tls(self):
         from types import SimpleNamespace
@@ -875,7 +1046,7 @@ class VendorProtocol(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
 
         async def receive(timeout):
-            self.assertEqual(timeout, 8)
+            self.assertEqual(timeout, 14)
             await asyncio.wait_for(started.wait(), 0.2)
             raise TimeoutError()
 
@@ -907,6 +1078,93 @@ class VendorProtocol(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProviderFailure):
             _ = [x async for x in parse_audio(body("error"))]
 
+    async def test_complete_pcm_does_not_wait_for_next_transport_write(self):
+        from aiohttp.base_protocol import BaseProtocol
+        # Exercise the HTTP reader used by Doubao.speech. Hold the newline
+        # until the phone would already have needed this block of PCM.
+        protocol = BaseProtocol(asyncio.get_running_loop())
+        protocol.connection_made(asyncio.Transport())
+        content = aiohttp.StreamReader(protocol, 1024 * 1024)
+        audio = parse_audio(content)
+        content.feed_data(b'{"event":"ready"}\n{"event":"audio","audio":"AA')
+        content.feed_data(b'E="}')
+        self.assertEqual(await asyncio.wait_for(anext(audio), .3), b'\x00\x01')
+        content.feed_data(b'\r\n{"event":"audio","audio":"AgM="}  ')
+        self.assertEqual(await asyncio.wait_for(anext(audio), .3), b'\x02\x03')
+        content.feed_data(b'\n' + encode({"event":"final", "is_final":True, "reason":TTS_CLOSED}).encode())
+        content.feed_eof()
+        self.assertEqual([item async for item in audio], [])
+
+    async def test_complete_tts_close_does_not_wait_for_http_eof_or_newline(self):
+        from types import SimpleNamespace
+
+        async def chunks():
+            yield b'{"event":"audio","audio":"AAE="}\n'
+            yield encode({"event":"final","is_final":True,"reason":TTS_CLOSED}).encode()
+            self.fail("a complete provider close should finish the handset stream")
+
+        audio = parse_audio(SimpleNamespace(iter_any=chunks))
+        self.assertEqual([item async for item in audio], [b'\x00\x01'])
+
+    async def test_audio_precedes_delimiter_after_split_metadata(self):
+        from types import SimpleNamespace
+
+        async def chunks():
+            yield b'{"event":"audio","audio":"AAE=","meta":{"index":1}'
+            yield b'}'
+            self.assertTrue(delivered, "complete audio waited for a later newline")
+            yield b'\n' + encode({"event":"final","is_final":True,"reason":TTS_CLOSED}).encode()
+
+        delivered = False
+        audio = parse_audio(SimpleNamespace(iter_any=chunks))
+        self.assertEqual(await anext(audio), b'\x00\x01')
+        delivered = True
+        self.assertEqual([item async for item in audio], [])
+
+    async def test_nested_split_metadata_does_not_hold_first_pcm_or_final(self):
+        from types import SimpleNamespace
+
+        async def chunks():
+            # Quotes, braces in a string and several nested endings before
+            # the actual event must not delay delivery until the next LF.
+            yield b'{"event":"audio","audio":"AAE=","meta":{"note":"x\\\"}'
+            yield b'{","more":{"index":1}'
+            yield b'}'
+            yield b'}'
+            self.assertTrue(delivered, "first PCM blocked by split metadata")
+            yield b'\n{"event":"final","is_final":true,"meta":{"extra":{}'
+            yield b'}'
+            yield b',"reason":"' + TTS_CLOSED.encode() + b'"}'
+            self.fail("terminal event blocked by split metadata")
+
+        delivered = False
+        audio = parse_audio(SimpleNamespace(iter_any=chunks))
+        self.assertEqual(await anext(audio), b'\x00\x01')
+        delivered = True
+        self.assertEqual([item async for item in audio], [])
+
+    async def test_tts_line_limits_and_final_survive_early_delivery(self):
+        from types import SimpleNamespace
+
+        def chunks(*data):
+            async def read():
+                for block in data:
+                    yield block
+            return SimpleNamespace(iter_any=read)
+
+        first = b'{"event":"audio","audio":"AAE="}'
+        last = encode({"event":"final","is_final":True,"reason":TTS_CLOSED}).encode()
+        # Nested data can end a write on a brace too. Never release any
+        # samples until the full object and its Base64 have been checked.
+        nested = [b'{"event":"audio","meta":{"index":1}', b',"audio":"AgM="}\n']
+        audio = parse_audio(chunks(*nested, first, b'\n\n' + first + b'\r\n', last))
+        self.assertEqual([piece async for piece in audio], [b'\x02\x03', b'\x00\x01', b'\x00\x01'])
+        with self.assertRaises(ProviderFailure):
+            _ = [piece async for piece in parse_audio(chunks(first))]
+        for tail in (first, b' ' * (2 * 1024 * 1024 - len(first))):
+            with self.subTest(size=len(tail)), self.assertRaises(BadFrame):
+                _ = [piece async for piece in parse_audio(chunks(first, tail, b'\n' + last))]
+
     async def test_upstream_contract(self):
         class Upstream:
             @asynccontextmanager
@@ -922,6 +1180,7 @@ class VendorProtocol(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(kwargs["json"]["output_format"], {"format": "pcm", "sample_rate": 24000})
                 self.assertEqual(kwargs["json"]["model_id"], SYNTH)
                 self.assertEqual(kwargs["headers"]["X-Api-Key"], "test")
+                self.assertEqual(kwargs["headers"]["Accept-Encoding"], "identity")
                 self.assertFalse(kwargs["allow_redirects"])
                 from types import SimpleNamespace
                 yield SimpleNamespace(status=200, content=None)

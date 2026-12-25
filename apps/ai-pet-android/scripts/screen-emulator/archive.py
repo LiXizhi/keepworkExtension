@@ -70,6 +70,7 @@ def tap(label):
 def history_ui():
     assert "Status: ok" in avd.sh(
         f"am start -W -n {APP}/com.keepwork.mobile.MainActivity --ez openCompanionStage true")
+    tap("更多")
     tap("历史记录")
     tap("更早")
     tap("较新")

@@ -9,8 +9,9 @@ final class CompanionNavigation {
         return saved >= WORK && saved <= CITY ? saved : HOME;
     }
 
-    static boolean showTabs(int page, boolean homeChat, boolean keyboard) {
-        return !keyboard && ((page == HOME && homeChat) || page == BASE || page == CITY);
+    static boolean showTabs(int page, boolean keyboard) {
+        // At home the house in the upper corner already provides the destinations.
+        return !keyboard && (page == BASE || page == CITY);
     }
 
     static int parentPage(int saved) {

@@ -12,7 +12,7 @@ import static com.keepwork.mobile.V5Toolbar.Action;
 final class V5OverlayLayout {
     static final int DEFAULT_DP = 160, MIN_DP = 120, MAX_DP = 400, STEP_DP = 10;
     static final int CLASSIC_DP = 88;
-    static final int SHARING_PX = 100;
+    static final int SHARING_PX = 200;
     static final int USER_LINES = 2, REPLY_LINES = 3;
     enum Panel { NONE, WORKSPACE, SESSION, MORE }
     enum Fallback { NONE, PANEL_WIDTH, PANEL_HEIGHT, CONTROLS, AVATAR }
@@ -78,7 +78,7 @@ final class V5OverlayLayout {
         int imeTop; // absolute in safe's coordinate system, even with ADJUST_RESIZE
         int sizeDp = DEFAULT_DP;
         boolean fullscreen, showTargets = true, dragging;
-        boolean fitReply, hideAvatar, keepAvatar;
+        boolean fitReply, hideAvatar, keepAvatar, compactTargets;
         boolean sharing;
         Panel panel = Panel.NONE;
         int minPanelWidth, rowHeight, headerHeight, footerHeight;
@@ -112,7 +112,7 @@ final class V5OverlayLayout {
         final Map<Action, Box> icons = new EnumMap<>(Action.class);
         final int bubbleMaxWidth;
         int bubbleMaxHeight, panelMaxWidth, visibleRows;
-        Box pet, bar, micCircle, divider, workspace, session, targetVisual, sharingPanel;
+        Box pet, bar, micCircle, divider, workspace, session, targetVisual, callPanel;
         Box user, reply, panel, rows;
         boolean left, temporarilyDocked;
         Fallback fallback = Fallback.NONE;
@@ -125,14 +125,6 @@ final class V5OverlayLayout {
             original = in.anchor;
             left = original.x == 0.5f ? original.lastLeft : original.x < 0.5f;
             bubbleMaxWidth = in.bubbleMaxWidth();
-        }
-
-        /** The host reserves height + gap before placement. Keep the switchers at the pet's feet. */
-        Box callPanel(int width, int height, int gap) {
-            int x = pet == null ? usable.x + (usable.width - width) / 2 :
-                    Math.min(usable.right() - gap - width, Math.max(usable.x + gap, left ? pet.x : pet.right() - width));
-            int y = workspace != null ? workspace.bottom() : pet != null ? pet.bottom() : usable.bottom();
-            return new Box(x, y + gap, width, height);
         }
 
         /** Call on DROP only, using the raw final avatar top-left and the pre-drag layout. */
@@ -178,10 +170,19 @@ final class V5OverlayLayout {
 
     /** A tap must not move the pet out from under the user's finger. Use only the
      * space around it for the controls and any pending sharing or approval notice. */
-    static Result sharingChat(Input in, boolean controls, int panelWidth, int panelHeight) {
+    static Result floatingChat(Input in, boolean controls, int panelWidth, int panelHeight) {
         Result out = new Result(in);
         Box u = out.usable;
-        int size = Math.min(SHARING_PX, Math.min(u.width, u.height));
+        int gap = in.dp(6), hit = in.dp(44);
+        int preferred = in.sharing ? SHARING_PX : in.dp(sizeDp(in.sizeDp));
+        int size = Math.min(preferred, Math.min(u.width, u.height));
+        // On a short, narrow display even a centered avatar must leave space for
+        // one complete row, either above/below or alongside it. Do not resize on tap.
+        int rowWidth = 3 * in.dp(48) + 2 * in.dp(3);
+        if (!in.sharing && u.width - size < 2 * (rowWidth + gap)) {
+            int maximum = Math.max(in.dp(56), u.height - 2 * (in.dp(48) + gap));
+            size = Math.min(size, maximum);
+        }
         if (size <= 0) return out;
         out.minX = u.x;
         out.minY = u.y;
@@ -189,47 +190,74 @@ final class V5OverlayLayout {
         out.travelY = u.height - size;
         out.pet = new Box(u.x + Math.round(out.travelX * in.anchor.x),
                 u.y + Math.round(out.travelY * in.anchor.y), size, size);
-        if (!controls) return out;
-
-        SharingSpace space = new SharingSpace(out, in.dp(6));
-        out.sharingPanel = space.take(panelWidth, panelHeight);
-        if (out.sharingPanel == null || in.toolbar.mode != V5Toolbar.Mode.CALL) {
-            int hit = in.dp(44);
+        if (in.dragging) return out;
+        PetSpace space = new PetSpace(out, gap);
+        if (controls) out.callPanel = space.take(panelWidth, panelHeight, true);
+        if (controls && out.callPanel == null) {
             int width = in.toolbar.actions.size() * hit + (in.toolbar.mode == V5Toolbar.Mode.CALL ? in.dp(1) : 0);
-            Box bar = space.take(width, hit);
-            if (bar != null && bar.width == width && bar.height == hit)
-                toolbar(in, out, bar.x, bar.y, width);
+            Box bar = space.take(width, hit, true);
+            if (bar != null) toolbar(in, out, bar.x, bar.y, width);
         }
-        out.reply = space.take(in.replyWidth, in.replyHeight);
+        if (!in.sharing && in.showTargets) {
+            int width = Math.min(u.width, in.compactTargets ? 2 * in.dp(48) : Math.max(in.dp(144), size));
+            Box dock = space.take(width, hit, true);
+            if (dock != null) targets(in, out, dock);
+        }
+        if (controls || in.fitReply) out.reply = space.take(in.replyWidth, in.replyHeight, false);
         return out;
     }
 
-    private static final class SharingSpace {
+    private static final class PetSpace {
         final Box bounds, pet;
         final int gap;
-        int top, bottom;
+        int top, bottom, left, right;
 
-        SharingSpace(Result out, int gap) {
+        PetSpace(Result out, int gap) {
             bounds = out.usable;
             pet = out.pet;
             this.gap = gap;
             top = pet.y;
             bottom = pet.bottom();
+            left = pet.x;
+            right = pet.right();
         }
 
-        Box take(int width, int height) {
+        Box take(int width, int height, boolean fixed) {
+            if (width <= 0 || height <= 0) return null;
             int above = top - bounds.y, below = bounds.bottom() - bottom;
+            // On short landscape displays a centered pet can leave less than one
+            // button above and below. Keep side controls within the pet's vertical band.
+            if (height > Math.max(above, below) - gap && height <= pet.height) {
+                int before = left - bounds.x, after = bounds.right() - right;
+                if (width + gap <= Math.max(before, after)) {
+                    int y = pet.y + (pet.height - height) / 2;
+                    if (after >= before) {
+                        right += gap + width;
+                        return new Box(right - width, y, width, height);
+                    }
+                    left -= gap + width;
+                    return new Box(left, y, width, height);
+                }
+            }
+            if (fixed && (height + gap > Math.max(above, below) || width > bounds.width)) return null;
             height = Math.min(height, Math.max(above, below) - gap);
             width = Math.min(width, bounds.width);
             if (width <= 0 || height <= 0) return null;
             int x = Math.max(bounds.x, Math.min(bounds.right() - width, pet.x + (pet.width - width) / 2));
-            if (below >= above) {
+            if (below >= height + gap) {
                 bottom += gap + height;
                 return new Box(x, bottom - height, width, height);
             }
             top -= gap + height;
             return new Box(x, top, width, height);
         }
+    }
+
+    private static void targets(Input in, Result out, Box dock) {
+        int half = dock.width / 2;
+        out.workspace = new Box(dock.x, dock.y, half, dock.height);
+        out.session = new Box(dock.x + half, dock.y, dock.width - half, dock.height);
+        out.targetVisual = dock.center(dock.width, in.dp(34));
     }
 
     static Result place(Input in) {
@@ -285,12 +313,7 @@ final class V5OverlayLayout {
         int barX = in.toolbar.editing() ? align(in, out, bodyX, body, barWidth)
                 : bodyX + (body - barWidth) / 2;
         toolbar(in, out, barX, barY, barWidth);
-        if (targets) {
-            int half = body / 2, y = groupBottom - hit;
-            out.workspace = new Box(bodyX, y, half, hit);
-            out.session = new Box(bodyX + half, y, body - half, hit);
-            out.targetVisual = new Box(bodyX, y, body, hit).center(body, in.dp(34));
-        }
+        if (targets) targets(in, out, new Box(bodyX, groupBottom - hit, body, hit));
         bubbles(in, out, bodyX, body);
         return out;
     }

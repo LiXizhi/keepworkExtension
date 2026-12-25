@@ -4,6 +4,83 @@ import java.util.Arrays;
 public final class ScreenSpeechTest {
     static void check(boolean ok) { if (!ok) throw new AssertionError(); }
 
+    private static void lateVideoAudio() {
+        for (int flags = 0; flags < 16; ++flags) {
+            ScreenInput.PendingAudio<String> race = new ScreenInput.PendingAudio<>();
+            if ((flags & 8) != 0) race.realtimeDone();
+            boolean keep = race.awaitRealtime((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0);
+            check(keep == (flags == 7) && race.realtimeOnly() == keep);
+            check(race.waitingForWrite(false) == keep && !race.waitingForWrite(true));
+        }
+        for (boolean failedFirst : new boolean[]{false, true}) {
+            ScreenInput.PendingAudio<String> race = new ScreenInput.PendingAudio<>();
+            race.hold("文字");
+            if (failedFirst) {
+                check(race.awaitRealtime(true,true,true));
+                check(!race.awaitRealtime(true,true,true));
+                check("文字".equals(race.take()));
+            }
+            check(!race.playable("AA==",true) && !race.playable("AQI=",false));
+            check(race.playable("AQI=",true));
+            check(failedFirst ? race.take() == null : "文字".equals(race.take()));
+            check(race.take() == null);
+            race.realtimeDone();
+            check(!race.realtimeOnly() && !race.awaitRealtime(true,true,true));
+        }
+        check(!VideoFallback.soleSpeaker(false,null));
+        check(VideoFallback.soleSpeaker(true,null));
+        check(VideoFallback.soleSpeaker(true,VideoFallback.UNCLEAR));
+        check(ScreenSpeechStream.firstAudioMs(VideoFallback.soleSpeaker(false,VideoFallback.UNCLEAR),true) == 5500);
+    }
+
+    private static void postShareCaptions() {
+        for (boolean early : new boolean[]{false, true}) {
+            ScreenSpeechStream.PostShare chat = new ScreenSpeechStream.PostShare(4);
+            check(chat.current(4,true) && !chat.current(3,true) && !chat.current(4,false));
+            if (early) check(chat.waitForText());
+            check(chat.received("三加五等于八。"));
+            check(chat.prepareFailed() == early);
+            check(!chat.waitForText());
+            check(chat.takeCaption(true, false, true));
+            check(!chat.takeCaption(true, false, true));
+        }
+        for (int flags = 0; flags < 8; flags++) {
+            ScreenSpeechStream.PostShare chat = new ScreenSpeechStream.PostShare(2);
+            check(chat.received("八"));
+            check(chat.takeCaption((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0) == (flags == 5));
+        }
+        for (String text : new String[]{null,"","  ","我的验证码是1234","共享口令","密码","1234567890".repeat(10)}) {
+            ScreenSpeechStream.PostShare chat = new ScreenSpeechStream.PostShare(7);
+            check(chat.waitForText() && !chat.received(text) && !chat.takeCaption(true, false, true));
+        }
+        ScreenSpeechStream.PostShare none = new ScreenSpeechStream.PostShare(0);
+        check(!none.current(0,true) && !none.takeCaption(true, false, true));
+    }
+
+    private static void refusedSynthesis() {
+        String denied = "语音服务拒绝了合成请求，请核对个人音色权限和可用额度";
+        ScreenSpeechStream.Result refused = ScreenSpeechStream.Result.error(true, false, 0, 2, "error", denied);
+        check(refused == ScreenSpeechStream.Result.REFUSED);
+        for (ScreenSpeechStream.Result result : new ScreenSpeechStream.Result[]{
+                ScreenSpeechStream.Result.error(false, false, 0, 2, "error", denied),
+                ScreenSpeechStream.Result.error(true, true, 0, 2, "error", denied),
+                ScreenSpeechStream.Result.error(true, false, 2, 2, "error", denied),
+                ScreenSpeechStream.Result.error(true, false, 0, 3, "error", denied),
+                ScreenSpeechStream.Result.error(true, false, 0, 2, "other", denied),
+                ScreenSpeechStream.Result.error(true, false, 0, 2, "error", null),
+                ScreenSpeechStream.Result.error(true, false, 0, 2, "error", 403),
+                ScreenSpeechStream.Result.error(true, false, 0, 2, "error", denied + " "),
+                ScreenSpeechStream.Result.error(true, false, 0, 2, "error", "个人豆包语音不可用，请检查网络、服务开通和额度")}) {
+            check(result == ScreenSpeechStream.Result.FAILED);
+        }
+        for (ScreenSpeechStream.Result result : ScreenSpeechStream.Result.values()) {
+            for (int flags = 0; flags < 8; flags++) {
+                boolean eligible = (flags & 1) != 0, chosen = (flags & 2) != 0, sole = (flags & 4) != 0;
+                check(result.explainRefusal(eligible, chosen, sole) == (result == refused && flags == 5));
+            }
+        }
+    }
+
     private static void firstAudioTiming() {
         java.util.List<String> events = new java.util.ArrayList<>();
         ScreenSpeechStream.FirstAudioTiming timing = new ScreenSpeechStream.FirstAudioTiming(
@@ -26,7 +103,73 @@ public final class ScreenSpeechTest {
         timing.timeout(false, 28000);
         check(events.equals(Arrays.asList("tts-timeout-2500 28000")));
     }
+    private static void pcmBatches() throws Exception {
+        // The reader posts exactly once on transition to pending. A same-reader
+        // "done" must follow every delivery, even if the UI is still rendering.
+        ScreenSpeechStream.PendingPcm queue = new ScreenSpeechStream.PendingPcm();
+        byte[] pair = {1,2};
+        int total = 12000;
+        for (int i = 0; i < 4; i++) {
+            pair[0] = (byte)(i+1);
+            check(queue.offer(pair,total+=2) == (i==0 ? 1 : 0));
+        }
+        Arrays.fill(pair,(byte)0);
+        ScreenSpeechStream.PendingPcm.Batch batch = queue.take();
+        check(batch.total == total && queue.take() == null);
+        check(Arrays.equals(java.util.Base64.getDecoder().decode(batch.delta),
+                new byte[]{1,2,2,2,3,2,4,2}));
+        check(queue.offer(new byte[]{9,10},total+=2)==1);
+        check(Arrays.equals(java.util.Base64.getDecoder().decode(queue.take().delta),new byte[]{9,10}));
+        check(queue.take()==null);
+        for (boolean cancel : new boolean[]{false,true}) {
+            for (int length : new int[]{2,12000,65536}) {
+                ScreenSpeechStream.PendingPcm pending = new ScreenSpeechStream.PendingPcm();
+                int limit = length == 65536 ? 1 : 4;
+                byte[] bytes = new byte[length];
+                for (int i=0;i<limit;i++) check(pending.offer(bytes,(i+1)*length)==(i==0 ? 1 : 0));
+                java.util.concurrent.FutureTask<Integer> blocked = new java.util.concurrent.FutureTask<>(
+                        () -> pending.offer(bytes,(limit+1)*length));
+                Thread reader = new Thread(blocked);
+                reader.start();
+                if (cancel) {
+                    pending.close();
+                    check(blocked.get(2,java.util.concurrent.TimeUnit.SECONDS)==-1);
+                    check(pending.take()==null && pending.offer(bytes,length)==-1);
+                } else {
+                    check(pending.take().total==limit*length);
+                    check(blocked.get(2,java.util.concurrent.TimeUnit.SECONDS)==1);
+                    check(pending.take().total==(limit+1)*length && pending.take()==null);
+                }
+            }
+        }
+    }
     static void testSpeech() {
+        // PCM that keeps arriving beyond the old 12 s cutoff is still
+        // playable. A gap or the absolute deadline cannot revive a turn.
+        ScreenSpeechStream.PacketWindow packets = new ScreenSpeechStream.PacketWindow();
+        int bytes = 0;
+        for (long at = 704562; at <= 716562; at += 1500)
+            check(packets.next(at,bytes += 12000) > 0);
+        check(packets.next(716564,bytes += 12000) > 0);
+        check(packets.next(721500,bytes += 12000) > 0);
+        check(packets.next(722562,bytes + 12000) == 0);
+        packets = new ScreenSpeechStream.PacketWindow();
+        check(packets.next(1000,6000) <= 6000 && packets.next(7000,12000) == 0);
+        // Only an established slow stream earns slack. One small fragment,
+        // on-time delivery or a delayed "done" never moves the hard limit.
+        packets = new ScreenSpeechStream.PacketWindow();
+        check(packets.next(0,12000)==6000);
+        check(packets.next(1500,18000)==6000);
+        check(packets.next(2100,36000)==6000);
+        long gap = packets.next(2800,48000);
+        check(gap > 6000 && gap <= 8500);
+        check(packets.next(9100,60000)>0);
+        check(packets.next(17000,72000)==1000);
+        check(packets.next(18000,84000)==0);
+        packets = new ScreenSpeechStream.PacketWindow();
+        check(packets.next(1000,12000)==6000 && packets.next(7000,24000)==0);
+        packets = new ScreenSpeechStream.PacketWindow();
+        check(packets.next(1000,12000)==6000 && packets.next(1400,48000)==6000);
         ScreenQuestion q = new ScreenQuestion();
         for (String s : new String[]{"你能看屏幕吗", "先别看手机屏幕的标题", "她说请看手机屏幕告诉我图形",
                 "请看手机屏幕的验证码", "请看我的手机屏幕", "假如我说请看屏幕的颜色", "在屏幕上点击按钮",
@@ -109,7 +252,95 @@ public final class ScreenSpeechTest {
         }
     }
 
-    public static void main(String[] args) {
+    private static void recoveredRecall() {
+        String prompt = "刚才那一帧里有什么？";
+        for (int ms : new int[]{20,40}) for (boolean hasFact : new boolean[]{true,false}) {
+            Object owner = new Object();
+            VideoContext memory = new VideoContext();
+            if (hasFact) memory.remember(owner,3,1,100,"吐槽一下这段视频","猫|睡觉|客厅");
+            VoiceRecovery local = new VoiceRecovery();
+            long id = local.request(200, () -> true);
+            check(local.claim(id,300));
+            ScreenQuestion question = new ScreenQuestion();
+            check(question.observe(prompt,true) && question.canReadAloud(prompt,true));
+            check(VideoCommentary.recallOnly(prompt));
+            check(hasFact == !memory.recall(owner,3,1,301,prompt).isEmpty());
+            ScreenInput.Onset gate = new ScreenInput.Onset();
+            // Either a hit or a no-data readout is pending. Simulate a
+            // short sound while waiting 520 ms for the first packet.
+            for (int t=0; t<520; t+=ms) {
+                float rms = t >= 200 && t < 280 ? .25f : 0f;
+                check(!gate.resume(3,id,rms,ms,true));
+                check(!gate.interrupt(3,id,rms,ms,true));
+            }
+            check(local.ownsTurn() && !local.confirmWords(830,prompt,prompt));
+            for (int t=0; t<80; t+=ms) check(gate.resume(3,id,.25f,ms,false)==(t+ms==80));
+            check(local.release(id));
+        }
+    }
+
+    private static void recoveredVideoWording() {
+        String typo = "这段视频效点在哪儿";
+        check(!ScreenQuestion.complete(typo) && ScreenQuestion.refusedTool(typo));
+        for (String[] pair : new String[][]{
+                {typo, "这段视频笑点在哪儿"},
+                {"這段視頻，效點在哪兒？", "这段视频，笑点在哪儿？"},
+                {"这个视频的效点在哪里?", "这个视频的笑点在哪里?"},
+                {"给这个镜头配具台词", "给这个镜头配具台词"},
+                {"給這個鏡頭，配具臺詞。", "给这个镜头，配具台词。"}}) {
+            String heard = ScreenQuestion.localVideo(pair[0]);
+            check(heard.equals(pair[1]) && VideoCommentary.accepts(heard));
+            check(!ScreenInvitation.requested(heard));
+            ScreenQuestion question = new ScreenQuestion();
+            check(!question.observe(heard,false) && question.observe(heard,true));
+            check(!question.canReadAloud(heard,false) && question.canReadAloud(heard,true));
+        }
+        for (String s : new String[]{"效点在哪儿", "这个效点在哪儿", "这段视频效点在", "这段视频特效点在哪儿",
+                "刚才的" + typo, typo + typo, "別看這段視頻效點在哪兒", typo + "，取消", typo + "，点击发送",
+                typo + "，读验证码", "给这个配具台词", "给这个镜头配具", "给这个镜头配具台词给这个镜头配具台词",
+                "給這個鏡頭配具臺詞，停止共享", "给这个镜头配具台词，发给朋友"}) {
+            check(s.equals(ScreenQuestion.localVideo(s)) && !ScreenQuestion.complete(s)
+                    && ScreenQuestion.refusedTool(s));
+        }
+    }
+
+    private static void fixedVideoReplies() {
+        String overview = "视频里有什么？", question = "视频里这只玩偶在干嘛";
+        String old = "两个玩偶|并排坐着|排椅";
+        check(VideoQuestion.wholeScene(overview) && VideoQuestion.answer(overview, "没看清").isEmpty());
+        check(VideoFallback.rejectNonliteral(overview, false, true, false));
+        check(!VideoFallback.rejectNonliteral("视频右上角的英文单词是什么", false, true, false));
+        check(VideoFallback.UNCLEAR.allowCaption(overview, VideoFallback.UNCLEAR.words));
+        check(!VideoFallback.UNCLEAR.allowCaption(overview, old));
+        check(!VideoFallback.UNCLEAR.allowCaption("停止共享", VideoFallback.UNCLEAR.words));
+        VideoFallback ambiguous = VideoFallback.commentary(question, old, "");
+        check(ambiguous.stage.equals("screen-video-ambiguous") && ambiguous.discardFrame);
+        check(ambiguous.allowCaption(question, ambiguous.words) && !ambiguous.words.contains("并排坐着"));
+        check(VideoFallback.commentary(question, "没看清", old) == VideoFallback.UNCLEAR);
+        check(VideoFallback.commentary(question, "", old).discardFrame);
+        check(!VideoFallback.commentary("这段视频刚才发生了什么变化", old, "").discardFrame);
+        for (String kind : new String[]{"stop_and_flush_playback", "subtitle", "audio_pcm24k_b64", "playback_done"}) {
+            check(VideoFallback.blockOutput(true, kind, false, false));
+            check(!VideoFallback.blockOutput(false, kind, false, false));
+        }
+        check(!VideoFallback.blockOutput(true, "subtitle", true, false));
+        check(!VideoFallback.blockOutput(true, "stop_and_flush_playback", false, true));
+        for (String kind : new String[]{"phone_screen_call", "pause_capture", "session_ready"})
+            check(!VideoFallback.blockOutput(true, kind, false, false));
+    }
+
+    public static void main(String[] args) throws Exception {
+        fixedVideoReplies();
+        String story = "这段视频里发生了什么事？";
+        String reply = "只看到这帧，几个角色并排坐着。";
+        check(ScreenSpeechStream.allowVideoCaption(story,reply));
+        for (String q : new String[]{"", "视频", "把这个视频发给我", "视频的字幕是什么", "看一下屏幕上的验证码"})
+            check(!ScreenSpeechStream.allowVideoCaption(q,reply));
+        for (String s : new String[]{"", "  ", "验证码是123456", "账号密码", new String(new char[97]).replace('\0','猫')})
+            check(!ScreenSpeechStream.allowVideoCaption(story,s));
+        pcmBatches();
+        recoveredVideoWording();
+        recoveredRecall();
         recoveredOnset();
         testSpeech();
         String video = "请看手机屏幕，视频右上角的英文单词是什么？";
@@ -140,11 +371,28 @@ public final class ScreenSpeechTest {
         check(ScreenInput.keepAnswer(true, true, false));
         check(ScreenInput.keepAnswer(true, false, true));
         check(!ScreenInput.keepAnswer(false, true, false));
+        postShareCaptions();
+        lateVideoAudio();
+        refusedSynthesis();
         firstAudioTiming();
+        // At 4.2 s the relay already has decoded speech but the first audio
+        // frame can still be in transit. No extra time for an empty socket.
+        check(ScreenSpeechStream.firstPacketGrace(4500, 0, 4500) == 0);
+        check(ScreenSpeechStream.firstPacketGrace(4500, 4200, 4500) == 500);
+        check(ScreenSpeechStream.firstPacketGrace(4500, 4200, 4980) == 20);
+        check(ScreenSpeechStream.firstPacketGrace(4500, 4200, 5000) == 0);
+        check(ScreenSpeechStream.firstPacketGrace(4500, 100, 4500) == 0);
+        check(ScreenSpeechStream.firstPacketGrace(4500, 4499, 4500) == 799);
+        check(ScreenSpeechStream.firstPacketGrace(4500, 4501, 4501) == 0);
+        check(ScreenSpeechStream.firstPacketGrace(0, 4200, 4500) == 0);
+        check(ScreenSpeechStream.firstPacketGrace(4500, 4499, 4498) == 0);
         check(ScreenSpeechStream.firstAudioMs(false, false) == 2500);
         check(ScreenSpeechStream.firstAudioMs(true, false) == 4500);
         check(ScreenSpeechStream.firstAudioMs(false, true) == 4500);
-        check(ScreenSpeechStream.firstAudioMs(true, true) == 4500);
+        // A sole verified video speaker needs to survive a late first packet
+        // without delaying the parallel realtime path or resending text.
+        check(ScreenSpeechStream.firstAudioMs(true, true) > 4500);
+        check(ScreenSpeechStream.firstAudioMs(true, true) <= 5500);
         check(!ScreenInput.keepAnswer(true, false, false));
         String asr = "conversation.item.input_audio_transcription.";
         check(!ScreenInput.newWords(asr+"started","x","",""));
@@ -204,6 +452,15 @@ public final class ScreenSpeechTest {
             check(!ScreenQuestion.direct(blocked));
         }
         check(!ScreenQuestion.refused("这个按钮呢"));
+        for (String chat : new String[]{"停止屏幕共享","请关闭手机屏幕共享","不要截屏","别共享屏幕",
+                "我不想让你看屏幕","我没有叫你看屏幕","請關閉手機螢幕共享","刚才的画面里有什么",
+                "请看屏幕，刚才的页面有什么","三加五等于几","今天天气怎么样","我喜欢蓝色"}) {
+            check(ScreenQuestion.refusedTool(chat));
+            check(!new ScreenQuestion().observe(chat,true));
+        }
+        for (String request : new String[]{"这个按钮呢","请看屏幕，为什么看不到按钮？","右上角的图标有什么用",
+                "请看手机屏幕，视频菜单里有什么","给这个镜头配句台词","刚才那一帧里有什么？"})
+            check(!ScreenQuestion.refusedTool(request));
         check(!ScreenQuestion.refused("请看屏幕，为什么看不到按钮？"));
         check(ScreenFacts.describe("请看手机屏幕数字","五角星").isEmpty());
         check(ScreenFacts.describe("请看手机屏幕的两位数字","数字123").isEmpty());

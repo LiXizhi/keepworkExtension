@@ -58,15 +58,21 @@ public final class PhoneScreenService extends Service {
     private long ownerEpoch, expires;
     private final PhoneScreenFrames frames = new PhoneScreenFrames();
     private boolean sampling;
+    private boolean videoLead;
+    boolean leadingVideo() {
+        return videoLead && sampling && !awaitingVoiceTool && visible && current == this;
+    }
     private boolean awaitingVoiceTool;
     private boolean waitingForVoiceFrame;
     private BiConsumer<byte[], VideoSample> waiting;
     // Only an explicit video question or a confirmed static button lookup.
     // Neither periodic samples nor the verification frame carry a question.
     private String sampleQuestion;
+    private VideoContext.Frame sampleFrame;
     private MediaProjection projection;
     private VirtualDisplay display;
     private int width, height;
+    private int sourceWidth, sourceHeight;
     private boolean registered;
     private volatile boolean visible = true;
     private volatile long contentEpoch;
@@ -154,7 +160,7 @@ public final class PhoneScreenService extends Service {
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .setContentTitle(BuildConfig.BRAND_DISPLAY_NAME + " · 正在共享手机屏幕")
-                .setContentText("提问时会发送当前画面，点此停止共享")
+                .setContentText(videoLead ? "视频预读中，说话时会发送画面，点此停止共享" : "提问时会发送当前画面，点此停止共享")
                 .setContentIntent(stop).setOngoing(true)
                 .addAction(new Notification.Action.Builder(0, "停止共享", stop).build());
         if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
@@ -171,6 +177,8 @@ public final class PhoneScreenService extends Service {
         }
         if (current != null) return START_NOT_STICKY;
         try {
+            videoLead = BuildConfig.PERSONAL_VOICE && intent.getBooleanExtra("videoLead",false)
+                    && VoiceSessionService.canLeadVideo(intent.getStringExtra("voice"));
             foreground();
             session = CompanionSession.current();
             owner = intent.getStringExtra("owner");
@@ -228,9 +236,17 @@ public final class PhoneScreenService extends Service {
 
     private void resize(int w, int h) {
         if (w < 1 || h < 1) return;
+        if (w == sourceWidth && h == sourceHeight) return;
+        sourceWidth = w;
+        sourceHeight = h;
         float scale = Math.min(1f, 1280f / Math.max(w, h));
         int x = Math.max(1, Math.round(w * scale)), y = Math.max(1, Math.round(h * scale));
-        if (x == width && y == height) return;
+        // Two different source sizes can round to the same virtual display.
+        // Retire the old epoch even when Android needs no display resize.
+        if (x == width && y == height) {
+            if (display != null) invalidateFrame();
+            return;
+        }
         width = x;
         height = y;
         if (display != null) {
@@ -382,6 +398,7 @@ public final class PhoneScreenService extends Service {
         localProof = false;
         pending = null;
         sampleQuestion = null;
+        sampleFrame = null;
         waitingForVoiceFrame = false;
         main.removeCallbacks(timeout);
         main.removeCallbacks(visibilityDeadline);
@@ -424,6 +441,57 @@ public final class PhoneScreenService extends Service {
     static final class Proof {
         private byte[] first;
         boolean checkButton, foundButton;
+        private final boolean preview;
+
+        Proof() { this(false); }
+        private Proof(boolean preview) { this.preview = preview; }
+        static Proof forPreview() { return new Proof(true); }
+        // A speculative capture uses a neutral placeholder. An earlier fact
+        // that answers that placeholder may not answer the actual utterance.
+        String reuseQuestion(String question) { return preview ? null : question; }
+
+        // Separate from the static two-JPEG proof. Only a finalized personal
+        // video question can bind its current projection and voice generation.
+        private VideoContext memory;
+        private PhoneScreenService screen;
+        private long generation, content;
+        private VideoContext.Frame sample;
+        private boolean neutral, reused;
+
+        void bindVideo(VideoContext context, PhoneScreenService owner, long session, long epoch) {
+            memory = context;
+            screen = owner;
+            generation = session;
+            content = epoch;
+        }
+
+        private VideoContext.Frame beginFrame(PhoneScreenService owner, String question) {
+            if (memory == null || screen != owner || content != owner.contentEpoch || sample != null) return null;
+            sample = memory.begin(owner,generation,content,SystemClock.elapsedRealtime(),reuseQuestion(question));
+            return sample;
+        }
+
+        private String identical(VideoContext.Frame captured, long now, String question) {
+            if (sample == null || sample != captured || screen != current || screen.contentEpoch != content) return "";
+            neutral = true;
+            String fact = memory.identical(screen,generation,content,now,sample);
+            // A matching image is insufficient if the current question asks
+            // for an unobserved detail. Use this frame for one normal POST.
+            reused = VideoContext.answers(reuseQuestion(question), fact);
+            return reused ? fact : "";
+        }
+
+        boolean reusedFrame() { return reused; }
+        boolean freshReuse() {
+            return !reused || (screen == current && screen.contentEpoch == content
+                    && !memory.identical(screen,generation,content,SystemClock.elapsedRealtime(),sample).isEmpty());
+        }
+        void rememberFrame() {
+            if (!neutral || reused || sample == null) return;
+            memory.rememberFrame(screen,generation,content,SystemClock.elapsedRealtime(),sample);
+            sample = null; // VideoContext took ownership or wiped it.
+        }
+
         boolean check(byte[] jpeg, boolean verify) {
             try {
                 byte[] value = java.security.MessageDigest.getInstance("SHA-256").digest(jpeg);
@@ -436,6 +504,11 @@ public final class PhoneScreenService extends Service {
             }
         }
         void clear() {
+            if (sample != null) sample.clear();
+            sample = null;
+            memory = null;
+            screen = null;
+            neutral = reused = false;
             PhoneScreenFrames.erase(first);
             first = null;
             checkButton = foundButton = false;
@@ -461,6 +534,9 @@ public final class PhoneScreenService extends Service {
         pending = request;
         sampleQuestion = nextSample && !local && (request.videoFrame() || (proof != null && proof.checkButton))
                 ? question : null;
+        sampleFrame = sampleQuestion != null && request.videoFrame() && proof != null
+                && VideoCommentary.canUsePreview(question) && instructions.equals(VideoQuestion.prompt(question))
+                ? proof.beginFrame(this,question) : null;
         localProof = local;
         callback = done;
         // A private frame comparison should not restart the reading animation
@@ -476,6 +552,19 @@ public final class PhoneScreenService extends Service {
             waiting = null;
             waitingForVoiceFrame = false;
             main.removeCallbacks(frameDeadline);
+            if (video != null && video.matchHint) {
+                PhoneScreenFrames.erase(jpeg);
+                long now = SystemClock.elapsedRealtime();
+                String fact = proof != null && !local && video.owner == request && pending == request
+                        && request.videoFrame() && question.equals(video.question)
+                        && now < frames.expiresAt() && visible
+                        ? proof.identical(video.frame,now,question) : "";
+                // Only a local comparison above. finish() synchronously
+                // verifies the current grant before returning any fact.
+                if (!fact.isEmpty()) finish(request,fact);
+                else cancel(request);
+                return;
+            }
             if (video != null && !video.fact.isEmpty() && video.owner == request
                     && request.videoFrame() && !local && pending == request) {
                 // The encoder consumed a live serial. finish() checks the
@@ -523,7 +612,24 @@ public final class PhoneScreenService extends Service {
             String veto = band && question.equals(video.question) ? video.poseVeto : "";
             boolean verify = !candidate.isEmpty();
             String observation = voice && request.videoFrame() && !verify
-                    ? VideoCommentary.observationQuestion(question) : "";
+                    ? VideoQuestion.observationTask(question) : "";
+            // Whole-scene questions can return the same four slots. Include
+            // them in the debug counts without logging model or user text.
+            boolean traceScene = BuildConfig.DEBUG && !observation.isEmpty();
+            if (!verify && !crop && !window && !band && proof != null
+                    && video != null && video.owner == request && video.frame != null
+                    && question.equals(video.question) && pending == request) {
+                long now = SystemClock.elapsedRealtime();
+                String fact = proof.identical(video.frame,now,question);
+                if (!fact.isEmpty()) {
+                    // Consume this fresh JPEG exactly once. The caller renders
+                    // a new answer to the current question from the safe slots.
+                    PhoneScreenFrames.erase(jpeg);
+                    if (now < frames.expiresAt()) finish(request,fact);
+                    else cancel(request);
+                    return;
+                }
+            }
             String prompt = verify ? VideoQuestion.FIGURE_CHECK
                     : crop ? instructions + "图片已裁至所问位置，只读裁剪图中央按钮上的英文。"
                     : window ? instructions + VideoQuestion.regionHint(question)
@@ -554,8 +660,10 @@ public final class PhoneScreenService extends Service {
                             } else {
                                 reply = request.askScreen(token, prompt, history,
                                         observation.isEmpty() ? question : observation, owned, active);
-                                if (BuildConfig.DEBUG && !observation.isEmpty())
+                                if (traceScene) {
                                     android.util.Log.d("PetScreen","video-observation-" + VideoCommentary.observationTag(reply));
+                                    android.util.Log.d("PetScreen","video-profile-" + VideoCommentary.observationProfile(reply));
+                                }
                                 if (!veto.isEmpty() && !VideoQuestion.poseAgrees(question, veto, reply)) {
                                     if (BuildConfig.DEBUG) android.util.Log.d("PetScreen","video-pose-disagreement");
                                     reply = "看不清";
@@ -564,7 +672,7 @@ public final class PhoneScreenService extends Service {
                         }
                     } catch (IOException | RuntimeException ignored) {
                         if (BuildConfig.DEBUG && verify) android.util.Log.d("PetScreen","video-pose-check-failed");
-                        if (BuildConfig.DEBUG && !observation.isEmpty())
+                        if (traceScene)
                             android.util.Log.d("PetScreen","video-observation-failed");
                     }
                     finally { PhoneScreenFrames.erase(owned); }
@@ -645,7 +753,7 @@ public final class PhoneScreenService extends Service {
                         // Capture only the serial, never the raw buffers, in the executor queue.
                         final boolean quick = waitingForVoiceFrame;
                         VideoSample video = quick && sampleQuestion != null
-                                ? new VideoSample(pending, sampleQuestion, started) : null;
+                                ? new VideoSample(pending, sampleQuestion, started, sampleFrame) : null;
                         if (BuildConfig.DEBUG && video != null) android.util.Log.d("PetScreen",
                                 "video-input alloc=" + (allocated-started) + " surface=" + (delivered-allocated)
                                         + " check=" + (video.received-delivered));
@@ -689,13 +797,15 @@ public final class PhoneScreenService extends Service {
 
         final CompanionTextClient owner;
         final String question;
+        final VideoContext.Frame frame;
         final long started, received;
         String fact = "", staticColor = "", poseCandidate = "", poseVeto = "";
-        boolean labelCrop, labelRead, windowCrop, personCrop;
+        boolean labelCrop, labelRead, windowCrop, personCrop, matchHint;
         int buttonWidth, buttonHeight;
-        VideoSample(CompanionTextClient owner, String question, long started) {
+        VideoSample(CompanionTextClient owner, String question, long started, VideoContext.Frame frame) {
             this.owner = owner;
             this.question = question;
+            this.frame = frame;
             this.started = started;
             this.received = SystemClock.elapsedRealtime();
         }
@@ -815,6 +925,17 @@ public final class PhoneScreenService extends Service {
                     }
                     if (BuildConfig.DEBUG) android.util.Log.d("PetScreen", "video-pose-upload height=" + band.height);
                 }
+                // Only an unfocused scene request may omit blank player margins.
+                // The frame identity above still covers all original pixels.
+                if (full && band == bounds && !label && !VideoButton.eligible(question)
+                        && direction == 0 && VideoCommentary.canUsePreview(question)) {
+                    VideoViewport area = VideoViewport.inspect(pixels,w,h);
+                    if (area != null) {
+                        if (BuildConfig.DEBUG) android.util.Log.d("PetScreen","video-viewport-found");
+                        return Bitmap.createBitmap(source,0,area.top,w,area.bottom-area.top);
+                    }
+                    if (BuildConfig.DEBUG) android.util.Log.d("PetScreen","video-viewport-original");
+                }
                 return full && band == bounds ? source
                         : Bitmap.createBitmap(source, band.x, band.y, band.width, band.height);
             } finally {
@@ -828,7 +949,10 @@ public final class PhoneScreenService extends Service {
         try (EncoderInput input = queued.getAndSet(null)) {
             if (input != null) bytes = encode(input.image, quick, video);
         } catch (RuntimeException ignored) {
-            if (video != null) video.fact = "";
+            if (video != null) {
+                video.fact = "";
+                video.matchHint = false;
+            }
         }
         encoded.set(bytes);
         long encodedAt = SystemClock.elapsedRealtime();
@@ -844,7 +968,7 @@ public final class PhoneScreenService extends Service {
                         + " encode=" + (encodedAt - video.received) + " dispatch=" + (now - encodedAt)
                         + " label=" + video.buttonWidth + "x" + video.buttonHeight
                         + " band=" + (video.personCrop || video.windowCrop ? 1 : 0));
-            if (video != null && !video.fact.isEmpty()) {
+            if (video != null && (video.matchHint || !video.fact.isEmpty())) {
                 PhoneScreenFrames.erase(encoded.getAndSet(null));
                 if (!frames.owns(serial)) {
                     sampleQuestionNow();
@@ -880,17 +1004,19 @@ public final class PhoneScreenService extends Service {
         Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         JpegBuffer bytes = new JpegBuffer();
         try {
-            if (pixels == null) {
-                bitmap.copyPixelsFromBuffer(source);
-            } else {
+            if (pixels != null) {
                 for (int y = 0; y < h; y++) {
                     source.limit(y * stride + w * 4);
                     source.position(y * stride);
                     pixels.put(source);
                 }
                 pixels.rewind();
-                bitmap.copyPixelsFromBuffer(pixels);
             }
+            // Include every RGBA byte of the original projection, even black
+            // margins and controls. Only row padding is outside the image.
+            ByteBuffer rgba = pixels == null ? source : pixels;
+            if (video != null && video.frame != null) video.frame.capture(rgba,w,h,video.started);
+            bitmap.copyPixelsFromBuffer(rgba);
             // A protected or hidden surface may be blank. Never substitute an earlier screenshot.
             // Ignore near-black quantization noise and isolated bright specks.
             int hits = 0;
@@ -901,6 +1027,12 @@ public final class PhoneScreenService extends Service {
                 }
             if (hits < 2) return null;
             if (video != null) {
+                // After blank-frame rejection, a pixel match can avoid both
+                // JPEG encodes. It still consumes the live capture serial.
+                if (video.frame != null && video.frame.skipEncoding()) {
+                    video.matchHint = true;
+                    return null;
+                }
                 Bitmap picture = video.prepare(bitmap);
                 if (!video.fact.isEmpty()) return null;
                 if (picture != bitmap) {
@@ -915,7 +1047,11 @@ public final class PhoneScreenService extends Service {
             // A person in a narrow region can occupy very few pixels. Preserve
             // outlines and hands in that one crop without sending a second frame.
             boolean person = video != null && video.personCrop;
-            int limit = person ? 640 : broad ? (video.windowCrop ? 512 : 448) : 896;
+            // A horizontal clip embedded in a tall player can otherwise shrink
+            // to barely 100 pixels high, losing small props and hand actions.
+            boolean tallScene = broad && !video.windowCrop && h > w * 3 / 2
+                    && (VideoCommentary.accepts(video.question) || VideoQuestion.wholeScene(video.question));
+            int limit = person || tallScene ? 640 : broad ? (video.windowCrop ? 512 : 448) : 896;
             if (quick && Math.max(w, h) > limit && (broad || !fineDetail(bitmap))) {
                 // Keep dense text at capture resolution. Sparse screens need fewer
                 // bytes on a weak uplink. Never re-use or send both encodings.
@@ -924,7 +1060,14 @@ public final class PhoneScreenService extends Service {
                         Math.max(1, Math.round(h * scale)), true);
                 try {
                     if (small.compress(Bitmap.CompressFormat.JPEG, person ? 76 : 66, bytes)
-                            && bytes.size() <= CompanionTextClient.MAX_JPEG) return bytes.toByteArray();
+                            && bytes.size() <= CompanionTextClient.MAX_JPEG) {
+                        if (tallScene && !person && !video.labelCrop && !video.labelRead
+                                && !video.question.matches(".*(?:头上|头顶|手里|手上|手中|拿|捧|握).*")) {
+                            int edge = VideoViewport.compactEdge(limit,bytes.size());
+                            if (edge != 0) return compactScene(bitmap,edge,bytes);
+                        }
+                        return bytes.toByteArray();
+                    }
                 } finally {
                     if (small != bitmap) small.recycle();
                 }
@@ -939,6 +1082,28 @@ public final class PhoneScreenService extends Service {
             if (pixels != null) PhoneScreenFrames.erase(pixels.array());
             bytes.erase();
             bitmap.recycle();
+        }
+    }
+
+    // Both encodings come from the same frame. Upload only the smaller
+    // one, while the equality proof still covers the original RGBA image.
+    private static byte[] compactScene(Bitmap source, int edge, JpegBuffer original) {
+        int w = source.getWidth(), h = source.getHeight();
+        float scale = (float) edge / Math.max(w,h);
+        Bitmap reduced = Bitmap.createScaledBitmap(source, Math.max(1, Math.round(w * scale)),
+                Math.max(1, Math.round(h * scale)), true);
+        JpegBuffer compact = new JpegBuffer();
+        try {
+            if (reduced.compress(Bitmap.CompressFormat.JPEG, 61, compact)
+                    && compact.size() > 0 && compact.size() < original.size()) {
+                if (BuildConfig.DEBUG) android.util.Log.d("PetScreen", "video-compact edge=" + edge
+                        + " original=" + original.size() + " sent=" + compact.size());
+                return compact.toByteArray();
+            }
+            return original.toByteArray();
+        } finally {
+            compact.erase();
+            if (reduced != source) reduced.recycle();
         }
     }
 

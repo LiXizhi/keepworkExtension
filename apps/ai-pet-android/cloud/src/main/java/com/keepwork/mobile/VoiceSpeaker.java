@@ -70,6 +70,18 @@ final class VoiceSpeaker {
         }
     }
 
+    int prime(AudioTrack track, byte[] pcm) {
+        // The enhanced path needs the actual route, available only after play().
+        if (preferred == track) return 0;
+        // One non-blocking call before play(). Give the track up to a full
+        // relay chunk without waiting for new PCM or enabling speaker boost.
+        // The worker continues at the accepted offset even on a short write.
+        int bytes = Math.min(pcm.length, 24 * 2 * 250);
+        try {
+            return Math.max(0, track.write(pcm, 0, bytes, AudioTrack.WRITE_NON_BLOCKING));
+        } catch (RuntimeException unsupported) { return 0; }
+    }
+
     int write(AudioTrack track, byte[] pcm, int offset, int bytes) {
         if (!onSpeaker(track)) {
             gain.reset();

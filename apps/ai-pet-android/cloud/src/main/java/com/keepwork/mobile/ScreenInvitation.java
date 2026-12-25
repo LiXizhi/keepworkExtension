@@ -12,13 +12,30 @@ final class ScreenInvitation {
             + "|手机的?(?:平幕|平木|屏木|螢幕|萤幕))";
     private static final Pattern REQUEST = Pattern.compile(
             "(?:^|请|麻烦你?|你|给我|帮我|让你|能不能|能否|可以|小龙女|大肥鱼|豆包)"
-                    + "(?:现在)?(?:能|直接|再|重新|来)?"
+                    + "(?:现在)?(?:能|直接|再|重新|来)?(?:开始(?=看))?"
                     + "(?:(?:看(?:看|一看|一眼|一下|下|到|见|得到|得见|得清)?"
                     + "|瞧(?:瞧|一下|下|一眼)?|查看|(?:我想要?|我要)?(?:[共分]享(?:一下|下)?|" + ENABLE + "))" + DISPLAY
                     + "|把(?:手机)?(?:看屏幕?|屏幕共享|共享屏幕)(?:功能)?" + ENABLE + ")");
     private static final Pattern EXCLUDE = Pattern.compile(
-            "不(?:要|用|许|能|想|需要|准|可以|让|允许|看|必|希望)"
+            "不(?:要|用|许|能|想|需要|准|可以|让|允许|看|必|希望)|没(?:有)?(?:说)?(?:叫|让|请|要求|同意|允许)"
                     + "|禁止|拒绝|无需|停止|关闭|取消|算了|算啦|电脑|隐私|如果|假如|屏幕(?:伤眼|的?时间太长)");
+    // Offline Mandarin recognition can change scripts within the same
+    // sentence. Map refusals and sensitive words before matching requests.
+    private static String spelling(String text) {
+        return ScreenQuestion.videoSpelling(text)
+                .replace('開','开').replace('啟','启').replace('龍','龙').replace('魚','鱼')
+                .replace('許','许').replace('讓','让').replace('絕','绝').replace('無','无')
+                .replace('關','关').replace('閉','闭').replace('腦','脑').replace('電','电')
+                .replace('隱','隐').replace('願','愿').replace('傷','伤').replace('時','时')
+                .replace('間','间').replace('長','长').replace('鑰','钥').replace('記','记')
+                .replace('態','态').replace('沒','没').replace('煩','烦');
+    }
+
+    // Homophones alone are ambiguous. Require an explicit command with
+    // the word 功能 and no trailing condition. This only shows a button.
+    private static final Pattern FEATURE_REQUEST = Pattern.compile(
+            "^(?:小龙女|大肥鱼|豆包)?(?:请|麻烦)?你?(?:帮我|给我)?(?:现在|直接)?"
+                    + "(?:打开|开启|启动)(?:一下)?看[平凭评]功能[吧呀啊]?$");
 
     private static boolean blocked(String text, String words) {
         String statement = words.replace("能不能", "能").replace("可不可以", "可以")
@@ -30,8 +47,9 @@ final class ScreenInvitation {
 
     static boolean requested(String text) {
         if (text == null || text.length() > 160) return false;
+        text = spelling(text);
         String words = SPACING.matcher(text).replaceAll("");
-        return !blocked(text, words) && REQUEST.matcher(words).find();
+        return !blocked(text, words) && (REQUEST.matcher(words).find() || FEATURE_REQUEST.matcher(words).matches());
     }
 
     // Keep only the owning call. A new partial transcript must not make the
@@ -40,8 +58,11 @@ final class ScreenInvitation {
 
     void userSpeech(String call, String text, boolean complete) {
         if (complete) owner = requested(text) ? call : "";
-        else if (pending(call) && (text == null || text.length() > 160
-                || blocked(text, SPACING.matcher(text).replaceAll("")))) clear();
+        else if (pending(call)) {
+            if (text == null || text.length() > 160) { clear(); return; }
+            String mapped = spelling(text);
+            if (blocked(mapped, SPACING.matcher(mapped).replaceAll(""))) clear();
+        }
     }
 
     boolean pending(String call) { return !owner.isEmpty() && owner.equals(call); }

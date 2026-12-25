@@ -57,7 +57,7 @@ public final class VoiceBoundaryTest {
         fan.screen(.20f,80); fan.screen(.12f,80);
         fan.screen(.20f,80); fan.screen(.12f,1200); fan.screen(0,tail);
         check(fan.hints==0,"long fan tail promoted two short pulses");
-        fan.screen(.20f,320); fan.screen(.12f,800); fan.screen(0,tail);
+        fan.screen(.20f,320); fan.screen(.12f,800); fan.screen(0,tail+160);
         check(fan.hints==1 && fan.detector.recoveryMs()==0,"unconfirmed weak tail counted as speech");
 
         Mic gain = new Mic(ms);
@@ -80,6 +80,126 @@ public final class VoiceBoundaryTest {
         gain.listening=false;
         gain.screen(.12f,ms);
         check(gain.sampleAfterLift(.12f)==200,"muted input retained gain");
+    }
+    // Read and drain once per frame, as the microphone loop does. Any
+    // earlier or repeated stage in the same interval is a test failure.
+    private static void trace(Mic mic, float level, int duration, String last) {
+        for (int i=0;i<duration;i+=mic.ms) {
+            mic.screen(level,mic.ms);
+            String expected = i+mic.ms>=duration ? last : null;
+            String actual = mic.detector.takeDiagnostic();
+            check(java.util.Objects.equals(actual,expected),"expected " + expected + ", got " + actual);
+            check(mic.detector.takeDiagnostic()==null,"repeated tail diagnostic");
+        }
+    }
+    private static void diagnostics(int ms) {
+        Mic mic = new Mic(ms);
+        int tail = ms==20 ? 620 : 640;
+        trace(mic,0,1400,null);
+        trace(mic,.12f,240,null);
+        trace(mic,0,tail,"voice-tail-weak");
+        trace(mic,0,1200,null);
+        trace(mic,.24f,80,null);
+        trace(mic,.12f,400,null);
+        trace(mic,0,tail,"voice-tail-sparse");
+        trace(mic,.24f,320,null);
+        trace(mic,0,tail,"voice-tail-short");
+        for (int i=0;i<3;i++) {
+            if (i>0) trace(mic,0,120,null);
+            trace(mic,.24f,80,null);
+        }
+        trace(mic,0,tail,"voice-tail-fragmented");
+        check(mic.hints==0,"failed candidates produced a hint");
+        trace(mic,.24f,360,null);
+        trace(mic,0,tail+160,"voice-tail-commit");
+        check(mic.hints==1 && mic.detector.recoveryMs()==0,"commit-only changed");
+        trace(mic,.24f,520,null);
+        trace(mic,0,tail,"voice-tail-local");
+        check(mic.hints==2 && mic.detector.recoveryMs()==520+tail,"eligible window changed");
+        trace(mic,.24f,11600,null);
+        trace(mic,0,tail,"voice-tail-window");
+        check(mic.hints==3 && mic.detector.recoveryMs()==0,"oversized recovery");
+        trace(mic,.24f,12000+ms,"voice-tail-no-quiet");
+        trace(mic,.24f,800,null);
+        trace(mic,0,tail,null);
+        check(mic.hints==4 && mic.detector.recoveryMs()==0,"long phrase lost its commit");
+        trace(mic,.11f,12000+ms,"voice-tail-no-quiet");
+        trace(mic,.11f,800,null);
+        trace(mic,0,tail,null);
+        trace(mic,.12f,320,null);
+        mic.version++;
+        trace(mic,0,tail,null);
+        trace(mic,.21f,400,null);
+        mic.listening=false;
+        trace(mic,.21f,400,null);
+        mic.listening=true;
+        trace(mic,0,tail,null);
+        check(mic.hints==4,"stale candidate crossed routes");
+        // 120 ms of leading room tone must remain in the recovery window.
+        mic.send(.21f,800);
+        mic.send(0,320,true);
+        check("voice-tail-local".equals(mic.detector.takeDiagnostic())
+                && mic.hints==5 && mic.detector.recoveryMs()==120+800+320,"fast tail changed");
+    }
+    private static void shortScreenPause(int ms) {
+        int tail = ms==20 ? 620 : 640;
+        Mic onset = new Mic(ms);
+        onset.screen(0,1200);
+        onset.screen(.04f,160);
+        onset.screen(.19f,800);
+        onset.screen(0,tail);
+        check(onset.hints==1 && onset.detector.recoveryMs()==240+800+tail,
+                "quiet initial syllable lost before screen speech");
+        onset.screen(0,800);
+        onset.version++;
+        onset.screen(.2f,800);
+        onset.screen(0,tail);
+        check(onset.hints==2 && onset.detector.recoveryMs()==800+tail,
+                "early screen samples crossed a route change");
+        onset.screen(0,800);
+        onset.screen(.2f,11240);
+        onset.screen(0,tail);
+        check(onset.hints==3 && onset.detector.recoveryMs()==12000,
+                "extra silence displaced a recoverable phrase");
+        onset.screen(0,800);
+        onset.screen(.2f,11600);
+        onset.screen(0,tail);
+        check(onset.hints==4 && onset.detector.recoveryMs()==0,
+                "long phrase was truncated for recovery");
+        Mic split = new Mic(ms);
+        split.screen(.22f,360);
+        trace(split,0,640,null);
+        check(split.hints==0,"short screen phrase committed before the next syllable");
+        for (int i=0;i<3;i++) {
+            if (i>0) split.screen(0,120);
+            split.screen(.19f,80);
+        }
+        trace(split,0,tail,"voice-tail-local");
+        check(split.hints==1 && split.detector.recoveryMs()==360+640+3*80+2*120+tail,
+                "fragmented ending lost original phrase or gap");
+        long pending = split.detector.ticket();
+        split.screen(.21f,80);
+        check(split.detector.ticket()!=pending,"new speech failed to retire old request");
+
+        Mic chat = new Mic(ms);
+        chat.send(.22f,360); chat.send(0,tail);
+        check(chat.hints==1 && chat.detector.recoveryMs()==0,"ordinary chat waited for a screen pause");
+        Mic draft = new Mic(ms);
+        draft.screen(.22f,360);
+        for(int i=0;i<320;i+=ms)
+            if(draft.detector.frame(0,ms,draft.version,true,true,true)) ++draft.hints;
+        check(draft.hints==1 && draft.detector.recoveryMs()==0,"complete visual draft was delayed");
+        Mic revoked = new Mic(ms);
+        revoked.screen(.22f,360); revoked.screen(0,640);
+        revoked.version++;
+        revoked.screen(.22f,120); revoked.screen(0,tail+160);
+        check(revoked.hints==0,"held fragment crossed a route or final");
+        revoked.screen(.22f,360); revoked.screen(0,640);
+        revoked.listening=false;
+        revoked.screen(.22f,ms);
+        revoked.listening=true;
+        revoked.screen(.22f,120); revoked.screen(0,tail+160);
+        check(revoked.hints==0,"held fragment crossed a pause");
     }
     public static void main(String[] args) {
         VoiceBoundary.Recognition recognition = new VoiceBoundary.Recognition();
@@ -124,6 +244,8 @@ public final class VoiceBoundaryTest {
         recognition.reset();
         check(recognition.canCommit(22401),"old final held the next route");
         for (int ms:new int[]{20,40}) {
+            shortScreenPause(ms);
+            diagnostics(ms);
             weakScreenSpeech(ms);
             Mic leading = new Mic(ms);
             leading.send(.12f,240);

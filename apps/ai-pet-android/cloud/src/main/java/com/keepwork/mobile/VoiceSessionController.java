@@ -264,7 +264,7 @@ final class VoiceSessionController {
         if (destroyed || text == null || text.trim().isEmpty() || !current.getAsBoolean()) return;
         DragonVoice.Profile profile = DragonVoice.forRole(appContext, roleId);
         if (profile != null && !DragonVoice.canNarrate(appContext)) {
-            replyNotice("请先在「右上角头像 → 伙伴声音」允许联网播报");
+            replyNotice("请先在「小家 → 个人设置 → 伙伴声音」允许联网播报");
             return;
         }
         String clean = profile == null ? sanitizeForSpeech(text) : TaskReplySpeech.forCloud(text);

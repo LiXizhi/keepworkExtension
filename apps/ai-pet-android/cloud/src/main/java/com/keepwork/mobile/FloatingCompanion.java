@@ -3,6 +3,7 @@ package com.keepwork.mobile;
 import android.content.Context;
 import android.graphics.PixelFormat;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.WindowInsets;
@@ -19,19 +20,19 @@ final class FloatingCompanion implements CompanionSurface.Host {
     private final WindowManager.LayoutParams callWindow;
     private final SurfaceFloatingPanel panel;
     private final OverlayPetView avatar;
+    private final CompanionMark mark;
+    private CompanionSignal signal, pressedSignal;
+    private long pressedSelection;
     private int imeHeight;
     private Anchor anchor;
     private PhoneScreenService sharing;
     private Anchor sharingAnchor;
-    private boolean sharingControls;
-    private final Runnable hideSharingControls = () -> {
-        sharingControls = false;
-        move();
-    };
+    private boolean wasCalling, asking, timed;
+    private final Runnable hideControls = this::hideControls;
     private Result last;
     private final OverlayDragHelper drag;
     private final Runnable console, close;
-    private boolean hidden, disposed, editor, imeVisible, wasPeeking, wasCompact;
+    private boolean hidden, disposed, editor, imeVisible, wasPeeking;
     private int screenPrompts;
 
     FloatingCompanion(Context context, CompanionSession s, WindowManager wm, WindowManager.LayoutParams pet,
@@ -49,7 +50,30 @@ final class FloatingCompanion implements CompanionSurface.Host {
         bubbles = params("白饭军团 · 对话");
         surface = new CompanionSurface(context, s, this);
         panel = new SurfaceFloatingPanel(context,surface);
+        mark = surface.tools == null ? null : avatar.installMarks();
         if (surface.tools != null) {
+            // A press beginning on the bubble follows the very same drag/hold path
+            // as a press on the character. Only a completed click may start voice.
+            View.OnTouchListener gestures = drag.listener();
+            mark.setOnTouchListener((view, event) -> {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    pressedSignal = signal;
+                    pressedSelection = s.selectionEpoch();
+                }
+                boolean handled = gestures.onTouch(view, event);
+                if (event.getActionMasked() == MotionEvent.ACTION_UP ||
+                        event.getActionMasked() == MotionEvent.ACTION_CANCEL) pressedSignal = null;
+                return handled;
+            });
+            mark.setOnClickListener(v -> {
+                if (!visiblePet() || !surface.chat() || mark.getVisibility() != View.VISIBLE ||
+                        signal != CompanionMark.signal(surface) ||
+                        (pressedSignal != null && (pressedSignal != signal || pressedSelection != s.selectionEpoch()))) return;
+                switch (signal) {
+                    case IDLE: case ASK: case ALERT: case PAUSE: surface.tapSignal(signal); break;
+                    default: surface.tapPet();
+                }
+            });
             android.content.SharedPreferences prefs = V5Placement.prefs(context);
             anchor = new Anchor(prefs.getFloat("v5-x",1f), prefs.getFloat("v5-y",.55f),
                     prefs.getBoolean("v5-left",false));
@@ -141,40 +165,66 @@ final class FloatingCompanion implements CompanionSurface.Host {
 
     void move() { layout(editor); }
 
-    boolean toggleSharingControls() {
-        if (sharing == null || sharing != PhoneScreenService.active() || hidden || disposed) return false;
-        sharingControls = !sharingControls;
-        surface.s.main.removeCallbacks(hideSharingControls);
-        if (sharingControls) {
-            int timeout = 6000;
-            android.view.accessibility.AccessibilityManager access =
-                    context.getSystemService(android.view.accessibility.AccessibilityManager.class);
-            if (android.os.Build.VERSION.SDK_INT >= 29 && access != null)
-                timeout = access.getRecommendedTimeoutMillis(timeout,
-                        android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS);
-            surface.s.main.postDelayed(hideSharingControls, timeout);
-        }
-        move();
+    boolean visiblePet() {
+        return !hidden && !disposed && screenPrompts == 0 && avatar.isAttachedToWindow()
+                && avatar.isShown() && avatar.getWindowVisibility() == View.VISIBLE;
+    }
+
+    boolean toggleControls() {
+        if (mark == null || !surface.chat() || !visiblePet()) return false;
+        surface.toggle();
         return true;
+    }
+
+    private void hideControls() {
+        timed = false;
+        if (disposed || !surface.chat() || !surface.expanded || surface.s.switching) return;
+        // A timeout must never cancel a selection, dismiss consent or change voice state.
+        surface.expanded = false;
+        surface.changed();
+    }
+
+    private void syncControls(boolean sharingChanged) {
+        boolean call = surface.s.calling();
+        boolean blocked = hidden || drag.isDragging() || screenPrompts != 0;
+        boolean invite = !blocked && surface.chat() && surface.s.showScreenPrompt();
+        boolean reveal = invite && !asking;
+        asking = invite;
+        if (surface.chat() && (reveal || blocked || sharingChanged || call != wasCalling)) {
+            if (surface.expanded != reveal) {
+                surface.expanded = reveal;
+                surface.changed();
+            }
+        }
+        if (wasCalling && !call && !blocked && visiblePet() && surface.voiceFailure())
+            android.widget.Toast.makeText(context, surface.s.status, android.widget.Toast.LENGTH_LONG).show();
+        wasCalling = call;
+        boolean shouldTime = !blocked && surface.chat() && surface.expanded && !surface.s.switching;
+        if (timed == shouldTime && !reveal) return;
+        surface.s.main.removeCallbacks(hideControls);
+        timed = shouldTime;
+        if (!timed) return;
+        int timeout = 6000;
+        android.view.accessibility.AccessibilityManager access =
+                context.getSystemService(android.view.accessibility.AccessibilityManager.class);
+        if (android.os.Build.VERSION.SDK_INT >= 29 && access != null)
+            timeout = access.getRecommendedTimeoutMillis(timeout,
+                    android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS);
+        surface.s.main.postDelayed(hideControls, timeout);
     }
 
     @Override public void layout(boolean focus) {
         editor = focus;
         if (disposed) return;
         PhoneScreenService active = PhoneScreenService.active();
-        if (sharing != active) {
+        boolean sharingChanged = sharing != active;
+        if (sharingChanged) {
             if (drag.isDragging()) avatar.onDragEnd();
             drag.cancelPending();
             sharing = active;
             sharingAnchor = active == null ? null : anchor;
-            sharingControls = false;
-            surface.s.main.removeCallbacks(hideSharingControls);
         }
-        if (sharingControls && (!surface.chat() || hidden || drag.isDragging())) {
-            sharingControls = false;
-            surface.s.main.removeCallbacks(hideSharingControls);
-        }
-        avatar.setSharingMode(sharing != null, sharingControls);
+        if (mark != null) syncControls(sharingChanged);
         avatar.setDragonQuiet(hidden || !surface.chat() || surface.peeking());
         if (screenPrompts != 0 || hidden || drag.isDragging() || !surface.s.enabled("overlayV2")) {
             remove(panel);
@@ -273,38 +323,31 @@ final class FloatingCompanion implements CompanionSurface.Host {
         move();
     }
 
-    // Keep the original controls as a fallback in landscape, at large type and in editors.
+    // Icons do not depend on font scale. Keep the editor and non-chat sheets independent.
     boolean compactCall() {
-        if (surface.tools == null || !surface.chat() || surface.peeking() ||
-                (!surface.s.calling() && PhoneScreenService.active() == null)) return false;
-        OverlayBounds b = drag.viewport();
-        return b.width >= dp(context,292) && b.height >= dp(context,400)
-                && context.getResources().getConfiguration().fontScale <= 1.4f;
+        return surface.tools != null && surface.chat() && !surface.peeking()
+                && (surface.s.calling() || PhoneScreenService.active() != null);
     }
 
     private void layoutV5(boolean focus) {
         if (!focus) imeHeight = 0;
         OverlayBounds b = drag.viewport();
         int height = Math.max(1,b.height - imeHeight);
-        int gap = dp(context,6);
-        boolean minimal = sharing != null && surface.chat() && !sharingControls;
+        boolean minimal = surface.chat() && !surface.expanded;
         boolean compact = !minimal && compactCall();
-        // A size change can move the sharing controls from the panel back to the popup.
-        if (wasCompact != compact) {
-            wasCompact = compact;
-            surface.changed();
-        }
         if (compact) {
             panel.bind();
-            int width = Math.min(b.width - gap * 2, dp(context,294));
-            panel.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST));
-            if (sharing == null) height -= panel.getMeasuredHeight() + gap;
+            measure(panel, b.width, height);
         }
         V5Placement stage = new V5Placement(surface,b.width,height,
                 sharing == null ? anchor : sharingAnchor, minimal, compact ? panel : null);
         last = stage.layout;
         boolean peek = surface.peeking();
+        signal = CompanionMark.signal(surface);
+        boolean showSignal = surface.chat() && !peek && (signal != CompanionSignal.IDLE || minimal);
+        if (showSignal) mark.setSignal(signal);
+        mark.setVisibility(showSignal ? View.VISIBLE : View.GONE);
+        avatar.setSharingMode(sharing != null, surface.expanded, last.left);
         if (peek && !wasPeeking) avatar.peekDragon();
         wasPeeking = peek;
         if (surface.left != last.left) { surface.left = last.left; surface.changed(); }
@@ -327,12 +370,8 @@ final class FloatingCompanion implements CompanionSurface.Host {
             }
         }
         boolean typing = surface.editorBar();
-        if (compact) {
-            Box box = sharing != null ? last.sharingPanel
-                    : last.callPanel(panel.getMeasuredWidth(), panel.getMeasuredHeight(), gap);
-            present(panel, callWindow, box, false);
-        } else remove(panel);
-        present(surface.tools,tools,peek || (compact && surface.s.calling()) ? null : last.bar,focus && typing);
+        present(panel, callWindow, compact ? last.callPanel : null, false);
+        present(surface.tools,tools,peek ? null : last.bar,focus && typing);
         present(surface.dock,controls,peek ? null : stage.targets,false);
         present(surface.popup,bubbles,peek ? null : stage.popup,focus && !typing);
     }
@@ -375,7 +414,7 @@ final class FloatingCompanion implements CompanionSurface.Host {
     }
     void destroy() {
         disposed = true;
-        surface.s.main.removeCallbacks(hideSharingControls);
+        surface.s.main.removeCallbacks(hideControls);
         remove(panel);
         surface.detach();
         if (surface.tools != null) remove(surface.tools);

@@ -135,7 +135,7 @@ public final class CompanionActivity extends Activity implements CompanionSurfac
         if (requested && !permissionPending && !isFinishing() && !isDestroyed()) {
             requested = false;
             if (admission.consume(admissionId, sessions.target.key, android.os.SystemClock.elapsedRealtime())) surface.askVoice(pendingTapAt);
-            else sessions.notice("请核对目标后重新点麦克风");
+            else sessions.notice("请核对目标后重新点语音气泡");
         }
     }
     @Override protected void onStop() {
@@ -209,7 +209,7 @@ public final class CompanionActivity extends Activity implements CompanionSurfac
         requested = startRequested = false;
         if (isFinishing() || isDestroyed()) return;
         if (result.length > 0 && result[0] == PackageManager.PERMISSION_GRANTED) {
-            sessions.notice("已授权，点麦克风开始");
+            sessions.notice("已授权，点语音气泡开始");
             if (returnToOverlay && PetOverlayService.isRunning()) finish();
         } else {
             returnToOverlay = false;

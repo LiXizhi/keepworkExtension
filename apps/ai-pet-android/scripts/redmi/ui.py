@@ -23,15 +23,18 @@ CHECKS = ("voice", "preview", "screen", "settings", "systemback", "menu", "roles
 OPTIONAL = ("tabs", "fishpreview", "fish")
 DESTINATIONS = ("小家", "基地", "山城")
 ROLE_CARDS = {"小龙女卡", "大肥鱼卡", "角色卡"}
-HOME = "历史记录 切换伙伴入口 个人设置 伙伴形象 键盘输入 开始语音 更多"
+HOME = "小家 伙伴形象 更多"
+# The idle invitation is replaced by an alert when a task needs attention.
+# Neither the invitation nor the pet itself is a safe navigation tap.
+MARKS = {"开始语音", "有新提醒"}
 TAPS = set(("个人设置 伙伴声音 语音与隐私 悬浮外观 本机文件 动作图册 返回 更多 陪伴工具 动作体验 关闭 "
             "小家 基地 山城 大肥鱼动作体验 全部75 全部189 下一步 打断 看手机屏幕 工作 切换伙伴入口 键盘输入 保留草稿并关闭 历史记录 搜索记录 电脑 伙伴").split())
 FISH_VOICE = {"当前声线 · Vivi", "当前声线 · 大肥鱼专属音色", "绑定专属音色 ID", "更换专属音色 ID", "恢复 Vivi"}
-VISIBLE = TAPS | ROLE_CARDS | FISH_VOICE | set((HOME + " 敬请期待 大肥鱼声线 大肥鱼演示 账号与登录 版本号 电脑与配对 使用偏好 关于白饭军团 小龙女声线 当前元气声线 已配对 "
+VISIBLE = TAPS | ROLE_CARDS | FISH_VOICE | MARKS | set((HOME + " 敬请期待 大肥鱼声线 大肥鱼演示 账号与登录 版本号 电脑与配对 使用偏好 关于白饭军团 小龙女声线 当前元气声线 已配对 "
     "切换到小龙女 配对个人语音 重新配对 动画原声 元气试听 联网试听 豆包试听 元气个人语音 专属音色 仅互动 低频 "
     "偏好与授权 在其他应用上预览 角色大小 悬浮 返回悬浮 关闭悬浮 停止共享 网页聊天 电脑工作 角色卡 切换伙伴 "
     "登录后和角色聊天 接续电脑对话 让伙伴看手机屏幕？ 取消 选择共享范围 发送 输入框 伙伴快捷操作 夜间待命 "
-    "动作演示 场景演示 连播 音效 重播待机呼吸 重播东张西望 重播被打断 小龙女动作体验 我的 聊天 陪伴").split())
+    "动作演示 场景演示 连播 音效 重播待机呼吸 重播东张西望 重播被打断 小龙女动作体验 我的 聊天 陪伴 显示字幕 隐藏字幕").split())
 
 
 def require(ok, message):
@@ -211,6 +214,8 @@ class Regression:
             self.rows = controls(raw, self.pkg, self.stamp, self.roles_seen)
             self.labels = {row[0] for row in self.rows}
             missing = set(needs.split()) - self.labels
+            if needs == HOME and not self.labels & MARKS:
+                missing.add("头顶符号")
             if self.rows and not missing:
                 break
         require(self.rows, "未读到受测应用控件")
@@ -226,7 +231,23 @@ class Regression:
             require(any(r[0] == selected and r[3] for r in self.rows), "未选中 " + selected)
         for label, (x, y, r, b), *_ in self.rows:
             require(0 <= x < r <= self.w and 0 <= y < b <= self.h, "控件越界 " + label)
+        # Cleanup after an interrupted emulator role switch also inspects home
+        # without knowing the current route ahead of time.
+        at_home = set(HOME.split()) <= self.labels
+        if at_home:
+            require(not self.labels & {"基地", "山城", "历史记录", "切换伙伴入口", "个人设置", "键盘输入"},
+                    "小家仍有常驻底栏或旧入口")
+            pets = [r[1] for r in self.rows if r[0] == "伙伴形象" and r[2]]
+            marks = [r[1] for r in self.rows if r[0] in MARKS and r[2]]
+            require(len(pets) == len(marks) == 1, "伙伴形象或头顶符号缺失或重复")
+            _, t, _, b = pets[0]
+            ml, mt, mr, mb = marks[0]
+            require(min(mr - ml, mb - mt) >= 44*self.dp - 1 and mb <= (t+b)//2,
+                    "头顶交互区域过小或遮住角色中心")
         for a, b in itertools.combinations([r for r in self.rows if r[2]], 2):
+            # The mark can overlap the transparent upper corner of the actor.
+            if at_home and "伙伴形象" in (a[0], b[0]) and {a[0], b[0]} & MARKS:
+                continue
             require(not overlaps(a[1], b[1]), f"可点控件重叠 {a[0]} 与 {b[0]}")
 
     def tap(self, label):
@@ -238,9 +259,9 @@ class Regression:
             require(label in TAPS, "禁止点击 " + label)
         require(len(rows) == 1, "无唯一可点击控件 " + label)
         if label == "关闭":
-            require(bool(self.labels & {"陪伴工具", "动作演示", "大肥鱼演示"})
+            require(bool(self.labels & {"陪伴工具", "伙伴快捷操作", "切换伙伴入口", "动作演示", "大肥鱼演示"})
                     and not self.labels & {"小龙女声线", "大肥鱼声线"},
-                    "仅可关闭工具菜单或动作演示")
+                    "仅可关闭小家菜单、工具菜单或动作演示")
         x, y, r, b = rows[0][1]
         require(min(r-x, b-y) >= 32*self.dp, "目标被裁切 " + label)
         obstacles = self.obstacles()
@@ -264,7 +285,13 @@ class Regression:
             self.tap("返回")
         self.see("回" + title, HOME if title == "首页" else title + " 返回", heading=None if title == "首页" else title)
 
+    def house(self):
+        actor = self.roles_seen.get("actor")
+        self.step("小家", "小家菜单", "基地 山城 切换伙伴入口 个人设置 关闭")
+        require(self.roles_seen.get("title") == actor, "角色与小家菜单中的伙伴不一致")
+
     def profile(self):
+        self.house()
         self.step("个人设置", "个人设置", "个人设置 返回 版本号 账号与登录", heading="个人设置")
 
     def scroll(self, label):
@@ -282,7 +309,7 @@ class Regression:
         raise SystemExit("滚动区域被遮挡")
 
     def voice(self):
-        role = self.roles_seen.get("title")
+        role = self.roles_seen.get("actor")
         page = voice_heading(role)
         self.profile()
         self.scroll("伙伴声音")
@@ -292,7 +319,7 @@ class Regression:
         self.back()
 
     def settings(self, system=False):
-        voice_page = voice_heading(self.roles_seen.get("title"))
+        voice_page = voice_heading(self.roles_seen.get("actor"))
         self.profile()
         for label, page in (("伙伴声音", voice_page), ("语音与隐私", "偏好与授权"), ("悬浮外观", "悬浮外观")):
             self.scroll(label)
@@ -317,15 +344,19 @@ class Regression:
         self.settings(system=True)
 
     def more(self):
-        self.step("更多", "更多", "工作 看手机屏幕 网页聊天 陪伴工具 关闭")
+        self.step("更多", "更多", "键盘输入 工作 看手机屏幕 历史记录 陪伴工具 关闭")
         require({"悬浮", "返回悬浮"} & self.labels, "未见悬浮入口")
+
+    def tools(self):
+        self.step("陪伴工具", "陪伴工具", "网页聊天 夜间待命 伙伴快捷操作 动作体验 关闭")
+        require(len({"显示字幕", "隐藏字幕"} & self.labels) == 1, "字幕开关缺失或重复")
 
     def menu(self):
         self.more()
         self.step("工作", "电脑工作", "电脑工作 返回", heading="电脑工作")
         self.back()
         self.more()
-        self.step("陪伴工具", "陪伴工具", "夜间待命 伙伴快捷操作 动作体验 关闭")
+        self.tools()
         self.step("关闭", "回首页", HOME)
 
     def tabs(self):
@@ -336,21 +367,23 @@ class Regression:
             require([r[0] for r in items if r[3]] == [label], "底部选中项错误")
             for _, (l, t, r, b), *_ in items:
                 require(t > self.h * .65 and min(r-l, b-t) >= 44*self.dp, "底部入口区域异常")
-            if label != "小家":
-                require("敬请期待" in self.labels and not self.labels.intersection(HOME.split()),
-                        "占位页与小家内容未正确切换")
+            require("敬请期待" in self.labels and not self.labels.intersection({"伙伴形象", "更多"} | MARKS),
+                    "占位页与小家内容未正确切换")
 
-        selected("小家")
-        for label in ("基地", "山城", "小家", "山城"):
-            self.step(label, label, HOME if label == "小家" else "敬请期待")
+        self.house()
+        for label in ("基地", "山城"):
+            self.step(label, label, "敬请期待")
             selected(label)
+        self.step("小家", "回首页", HOME)
+        self.house()
+        self.step("山城", "山城", "敬请期待")
+        selected("山城")
         self.back(system=True)
-        selected("小家")
 
     def preview(self):
-        fish = self.roles_seen.get("title") == "大肥鱼"
+        fish = self.roles_seen.get("actor") == "大肥鱼"
         self.more()
-        self.step("陪伴工具", "陪伴工具", "夜间待命 伙伴快捷操作 动作体验 关闭")
+        self.tools()
         self.tap("动作体验")
         self.check_catalog(fish)
         self.step("关闭", "回首页", HOME)
@@ -386,7 +419,7 @@ class Regression:
                 "悬浮已开启，停止切换")
         require(self.shell("dumpsys media_projection | grep -cE '^[[:space:]]*null[[:space:]]*$'") == "1",
                 "已有投影，停止切换")
-        require(self.roles_seen.get("title") == "小龙女", "模拟器初始伙伴应为小龙女")
+        require(self.roles_seen.get("actor") == "小龙女", "模拟器初始伙伴应为小龙女")
         try:
             self.choose_actor("小龙女", "大肥鱼")
             # FLAG_SECURE is left on. Check layer visibility and render
@@ -398,7 +431,7 @@ class Regression:
             self.see("复核当前伙伴")
             if "大肥鱼演示" in self.labels:
                 self.step("关闭", "退出演示", HOME)
-            elif "陪伴工具" in self.labels and "关闭" in self.labels:
+            elif self.labels & {"陪伴工具", "伙伴快捷操作", "切换伙伴入口"} and "关闭" in self.labels:
                 self.step("关闭", "退出菜单", HOME)
             elif "切换伙伴" in self.labels and "返回" in self.labels:
                 self.back()
@@ -406,18 +439,21 @@ class Regression:
                 self.back("个人设置")
             if {"个人设置", "返回"} <= self.labels:
                 self.back()
-            if self.roles_seen.get("title") == "大肥鱼":
+            if self.roles_seen.get("actor") == "大肥鱼":
                 self.choose_actor("大肥鱼", "小龙女")
-            require(self.roles_seen.get("title") == "小龙女", "模拟器原角色未恢复")
+            require(self.roles_seen.get("actor") == "小龙女", "模拟器原角色未恢复")
 
     def choose_actor(self, old, new):
         self.verify()
-        require(self.roles_seen == {"title": old, "actor": old} and set(HOME.split()) <= self.labels,
+        require(self.roles_seen.get("actor") == old and set(HOME.split()) <= self.labels,
                 "首页原伙伴不符，停止切换")
+        self.house()
         self.step("切换伙伴入口", "检查伙伴", "切换伙伴 小龙女卡 大肥鱼卡 返回", heading="切换伙伴", selected=old+"卡")
         require(sum(r[3] for r in self.rows if r[0] in ROLE_CARDS) == 1, "当前伙伴选择不唯一")
         self.step(new+"卡", "切换到"+new, HOME)
-        require(self.roles_seen == {"title": new, "actor": new}, "切换后伙伴不符")
+        require(self.roles_seen.get("actor") == new, "切换后伙伴不符")
+        self.house()
+        self.step("关闭", "回首页", HOME)
 
     def check_animation(self):
         self.focus()
@@ -468,6 +504,7 @@ class Regression:
         self.verify()
 
     def roles(self):
+        self.house()
         self.step("切换伙伴入口", "切换伙伴", "切换伙伴 角色卡 返回", heading="切换伙伴")
         cards = [r for r in self.rows if r[0] in ROLE_CARDS]
         require(len(cards) == 9 and sum(r[3] for r in cards) == 1, "伙伴卡片或选中状态异常")
@@ -479,11 +516,13 @@ class Regression:
                 and any(r[0] == "输入框" and r[4] for r in self.rows), "输入法或焦点异常")
 
     def keyboard(self):
+        self.more()
         self.step("键盘输入", "文字输入", "输入框 发送 保留草稿并关闭")
         self.check_ime()
         self.step("保留草稿并关闭", "回首页", HOME)
 
     def history(self):
+        self.more()
         self.step("历史记录", "历史记录", "搜索记录 伙伴 电脑 返回", heading="历史记录")
         self.step("电脑", "电脑记录", "电脑 伙伴", selected="电脑")
         self.step("伙伴", "伙伴记录", "电脑 伙伴", selected="伙伴")

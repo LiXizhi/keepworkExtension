@@ -27,7 +27,7 @@ final class CompanionSurface implements CompanionSession.Observer {
     }
 
     enum Page { CHAT, WORK, SESSIONS, CONNECT, SESSION_DETAIL, VERIFY, MORE, SETTINGS, CHAT_INPUT, TASK_INPUT, HISTORY,
-        CONSENT, PROPOSAL, ENGINE, ACCOUNT, POLICY, TASKS, LONG, ROLES, DETAILS, MAC, LOGIN, SAVE_MEMORY, APPEARANCE, CONFIRM_ROLE, CLEAR_HISTORY, DRAGON_VOICE }
+        CONSENT, PROPOSAL, ENGINE, ACCOUNT, POLICY, TASKS, LONG, ROLES, DETAILS, MAC, LOGIN, SAVE_MEMORY, APPEARANCE, CONFIRM_ROLE, CONFIRM_END, CLEAR_HISTORY, DRAGON_VOICE }
 
     private final Context c;
     final CompanionSession s;
@@ -59,6 +59,14 @@ final class CompanionSurface implements CompanionSession.Observer {
     }
     private ClearRequest clearRequest;
     private boolean alertPending;
+    private boolean revealText, textTimer;
+    private PhoneScreenService endingScreen;
+    private String endingCall;
+    private long endingEpoch;
+    private final Runnable dismissText = () -> {
+        revealText = textTimer = false;
+        if (attached && chat()) changed();
+    };
     private boolean peek;
     private int pickerHeight;
     boolean chat() { return page == Page.CHAT; }
@@ -82,15 +90,92 @@ final class CompanionSurface implements CompanionSession.Observer {
     boolean blocksStandby() { return !chat() || s.calling() || speech.playing() || s.busy() || s.waitingForReply() || alertPending; }
     @Override public void beforeNavigation() { speech.stop(); }
     void silenceReply() { speech.stop(); }
-    void tapPet() {
-        boolean sharing = chat() && host instanceof FloatingCompanion
-                && ((FloatingCompanion) host).toggleSharingControls();
-        if (speech.playing()) speech.stop();
-        else if (s.calling() && !s.paused && "speaking".equals(s.state)) s.voiceAction(VoiceSessionService.ACTION_BARGE_IN);
-        else if (sharing) return;
-        else if (s.calling()) show(Page.CHAT);
-        else toggle();
+    boolean speakingReply() { return speech.playing(); }
+    boolean hasAttention() { return alertPending || s.hasNewContext() || s.needsResultCheck(); }
+
+    boolean voiceFailure() {
+        return !s.calling() && !s.status.isEmpty() && s.status.equals(s.voiceStatus)
+                && !"通话已结束，麦克风已释放".equals(s.status);
     }
+
+    boolean captions() { return s.prefs.getBoolean("companionCaptions", false); }
+    void toggleCaptions() {
+        s.prefs.edit().putBoolean("companionCaptions", !captions()).apply();
+        changed();
+    }
+
+    void tapSignal(CompanionSignal signal) {
+        if (!attached || !chat() || signal != CompanionMark.signal(this)) return;
+        switch (signal) {
+            case IDLE: case PAUSE: askVoice(); break;
+            case ASK: if (s.showScreenPrompt()) requestScreen(); break;
+            case ALERT:
+                if (host instanceof FloatingCompanion) openRoute("openCompanionTasks");
+                else if (alertPending) show(Page.TASKS);
+                else show(Page.MORE);
+                break;
+            case MUTED:
+                if (s.calling() && s.muted && !s.paused) s.voiceAction(VoiceSessionService.ACTION_TOGGLE_MUTE);
+                break;
+            default: tapPet();
+        }
+    }
+
+    void tapPet() {
+        if (!attached) return;
+        if (!chat()) { back(); return; }
+        boolean interrupted = false;
+        if (speech.playing()) { speech.stop(); interrupted = true; }
+        else if (s.calling() && !s.paused && ("speaking".equals(s.state) || "thinking".equals(s.state))) {
+            s.voiceAction(VoiceSessionService.ACTION_BARGE_IN);
+            interrupted = true;
+        } else if (s.waitingForReply()) { s.stopWaiting(); return; }
+        if (host instanceof FloatingCompanion) {
+            if (interrupted && PhoneScreenService.active() == null) return;
+            if (((FloatingCompanion)host).toggleControls()) return;
+        }
+        if (interrupted) return;
+        if (host instanceof V5Stage) {
+            if (revealText) { s.main.removeCallbacks(dismissText); dismissText.run(); return; }
+            Runnable menu = ((V5Stage)host).more;
+            if (menu != null) menu.run(); else show(Page.MORE);
+        } else toggle();
+    }
+
+    // Sharing and voice have different lifetimes. A delayed confirmation may
+    // only affect the exact call and capture session present on the first tap.
+    void endVoice() {
+        if (!s.calling()) return;
+        PhoneScreenService sharing = PhoneScreenService.active();
+        if (sharing == null) {
+            s.hangup();
+            if (attached) collapse();
+            return;
+        }
+        String call = s.voiceKey;
+        long epoch = s.selectionEpoch();
+        if (c instanceof Activity) {
+            Activity owner = (Activity)c;
+            if (owner.isDestroyed() || owner.isFinishing()) return;
+            new android.app.AlertDialog.Builder(owner)
+                    .setMessage("结束语音也会停止共享屏幕。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("结束语音", (dialog, which) -> finishVoice(call, epoch, sharing))
+                    .show();
+        } else if (attached && page != Page.CONFIRM_END) {
+            endingScreen = sharing;
+            endingCall = call;
+            endingEpoch = epoch;
+            show(Page.CONFIRM_END);
+        }
+    }
+
+    private void finishVoice(String call, long epoch, PhoneScreenService screen) {
+        if (!call.equals(s.voiceKey) || epoch != s.selectionEpoch() || screen != PhoneScreenService.active()) return;
+        s.hangup();
+        if (attached) collapse();
+    }
+
     boolean peeking() { return peek && !expanded && !s.calling() && !s.waitingForReply() && !s.busy(); }
     void sendDraft() { if (chatSend != null && chatSend.isEnabled() && editorBar()) chatSend.performClick(); }
     private static final int INK = 0xff201e2c, MUTED = 0xff625e70, EDGE = 0xffe6e1f0;
@@ -212,6 +297,8 @@ final class CompanionSurface implements CompanionSession.Observer {
     }
     void detach() {
         attached = false;
+        s.main.removeCallbacks(dismissText);
+        revealText = false;
         if (speakerDialog != null) speakerDialog.dismiss();
         speech.detach();
         if (page == Page.CLEAR_HISTORY) {
@@ -530,6 +617,10 @@ final class CompanionSurface implements CompanionSession.Observer {
         pickerReturn = next == Page.VERIFY && page == Page.SESSIONS && !reviewingTask ? new PickerPlace() : null;
         if (next != Page.CONSENT) screenAfterConsent = false;
         if (next != Page.CLEAR_HISTORY) clearRequest = null;
+        if (next != Page.CONFIRM_END) {
+            endingScreen = null;
+            endingCall = null;
+        }
         if ((next == Page.CHAT_INPUT || next == Page.TASK_INPUT) && s.switching) {
             s.notice("切换完成后再输入");
             return;
@@ -609,6 +700,7 @@ final class CompanionSurface implements CompanionSession.Observer {
 
     void askVoice(long tapAt) {
         if (s.connecting || s.switching || s.waitingForReply() || (s.calling() && !s.paused)) return;
+        revealText = false;
         VoiceArbiter.shared().quietCue();
         speech.stop();
         VoiceWarmup.hint(c);
@@ -641,7 +733,7 @@ final class CompanionSurface implements CompanionSession.Observer {
     private void renderChanged() {
         if (!attached) return;
         boolean visible = c instanceof Activity ? ((Activity)c).hasWindowFocus()
-                : !V5Stage.visible() && tools != null && tools.isShown() && tools.isAttachedToWindow();
+                : !V5Stage.visible() && visibleSurface();
         speech.update(visible, page == Page.DRAGON_VOICE);
         draw();
         // Wait for layout to remove a hidden dock and for any target change
@@ -650,14 +742,23 @@ final class CompanionSurface implements CompanionSession.Observer {
             VoiceWarmup.redial(c);
     }
 
+    private boolean visibleSurface() {
+        if (host instanceof FloatingCompanion) return ((FloatingCompanion)host).visiblePet();
+        View active = host instanceof V5Stage ? (V5Stage)host : dock;
+        return active.isAttachedToWindow() && active.isShown() && active.getWindowVisibility() == View.VISIBLE;
+    }
+
     private boolean canRedial() {
-        View active = tools == null ? dock : tools;
         return page == Page.CHAT && !editing && !s.switching && !s.connecting && !s.waitingForReply()
-                && !s.resumeRequested && !s.needsConsent() && active.isAttachedToWindow() && active.isShown()
-                && active.getWindowVisibility() == View.VISIBLE && MainActivity.voiceOwner() != null;
+                && !s.resumeRequested && !s.needsConsent() && visibleSurface() && MainActivity.voiceOwner() != null;
     }
 
     private void draw() {
+        if (page == Page.CONFIRM_END && (endingScreen != PhoneScreenService.active()
+                || !s.voiceKey.equals(endingCall) || endingEpoch != s.selectionEpoch())) {
+            collapse();
+            return;
+        }
         // A grant from the activity can arrive while a previous overlay menu is hidden.
         // Only dismiss that old menu. Leave editors and pending confirmations intact.
         if (host instanceof FloatingCompanion && shownScreen != PhoneScreenService.active()
@@ -686,6 +787,7 @@ final class CompanionSurface implements CompanionSession.Observer {
             clearRequest = null;
             browsingWorkspace = "";
             lastTarget = t.key;
+            revealText = false;
             answers.clear();
             selected = speaker = "";
             confirmAction = null;
@@ -699,7 +801,7 @@ final class CompanionSurface implements CompanionSession.Observer {
             pickerRows.clear();
             readDestination = "";
             openRequest = null;
-            if (attached && expanded && page == Page.CHAT && (tools == null ? dock : tools).isShown()) {
+            if (attached && expanded && page == Page.CHAT && visibleSurface()) {
                 if (host instanceof FloatingCompanion) host.console();
                 else page = Page.SESSION_DETAIL;
             }
@@ -716,7 +818,7 @@ final class CompanionSurface implements CompanionSession.Observer {
         // In the overlay both shortcuts also lead to pairing when there is no computer yet.
         boolean showTargets = s.enabled("quickSessionSwitch") && (expanded || s.enabled("pinned") || call)
                 && (!(host instanceof FloatingCompanion) || PhoneScreenService.active() == null)
-                && (picker() || (host instanceof FloatingCompanion ? chat() : t.host != null));
+                && (picker() || (host instanceof FloatingCompanion && chat()));
         String controls = Arrays.asList(t.key, pickerWorkspace(), workspaceLabel(pickerWorkspace()), t.title, s.switching, s.busy(),
                 s.state, s.paused, s.muted, call, s.waitingForReply(), s.resumeRequested, expanded, showTargets, left, alert, screen()).toString();
         alertPending = alert;
@@ -760,7 +862,7 @@ final class CompanionSurface implements CompanionSession.Observer {
                 else chip(actions, s.muted ? "已静音" : "在听", true, () -> s.voiceAction(VoiceSessionService.ACTION_TOGGLE_MUTE));
                 if (!s.paused && !s.connecting && (s.state.equals("speaking") || s.state.equals("thinking")))
                     chip(actions, s.muted ? "开麦" : "静音", false, () -> s.voiceAction(VoiceSessionService.ACTION_TOGGLE_MUTE));
-                chip(actions, "挂断", false, s::hangup).setTextColor(rust);
+                chip(actions, "结束语音", false, this::endVoice).setTextColor(rust);
                 if (expanded) chip(actions, "•••", false, () -> show(Page.MORE)).setContentDescription("更多");
             } else {
                 TextView mic = chip(actions, s.resumeRequested ? "继续" : "", true, this::askVoice);
@@ -800,7 +902,7 @@ final class CompanionSurface implements CompanionSession.Observer {
         if (page == Page.CHAT_INPUT && chatSend != null) {
             boolean waiting = s.waitingForReply();
             chatSend.setEnabled(!waiting && !s.switching);
-            chatSend.setText(waiting ? "等待回复" : s.calling() ? "挂断并发送" : "发送");
+            chatSend.setText(waiting ? "等待回复" : s.calling() ? "结束语音并发送" : "发送");
         }
         if (tools != null) tools.update(showTargets, editorBar() ? input : null);
         host.layout(editing);
@@ -814,14 +916,16 @@ final class CompanionSurface implements CompanionSession.Observer {
         // Keep transcripts in the activity and explicit history. Never copy them to a
         // cross-app window, its accessibility tree or its redraw key.
         boolean floating = host instanceof FloatingCompanion;
-        List<ConversationTimeline.Line> local = floating ? Collections.emptyList() : s.history().lines();
+        boolean legacy = tools == null;
+        boolean showLines = !floating && (legacy || captions() || revealText);
+        List<ConversationTimeline.Line> local = showLines ? s.history().lines() : Collections.emptyList();
         String user = "", ai = "";
         // A desktop change affects the next turn. Keep the current subtitle
         // visible while the assistant is thinking or speaking.
         boolean live = s.calling() && !s.paused && !local.isEmpty()
                 && ("thinking".equals(s.state) || "speaking".equals(s.state))
                 && local.get(local.size() - 1).key.startsWith(s.voiceKey + ".");
-        boolean desktop = !floating && !live && s.preferDesktop(shown);
+        boolean desktop = showLines && !revealText && !live && s.preferDesktop(shown);
         boolean userTruncated = false, aiTruncated = false;
         if (desktop) {
             for (ChatMessage m : shown.messages) {
@@ -835,30 +939,30 @@ final class CompanionSurface implements CompanionSession.Observer {
                 else ai = line.text;
             }
         }
-        if (!floating && s.waitingForReply()) { user = s.textQuestion(); ai = ""; userTruncated = aiTruncated = false; }
-        if (!floating && s.calling() && ai.isEmpty() && "thinking".equals(s.state)) ai = "思考中…";
+        if (showLines && s.waitingForReply()) { user = s.textQuestion(); ai = ""; userTruncated = aiTruncated = false; }
+        if (revealText && !s.waitingForReply()) {
+            if (local.isEmpty() || !local.get(local.size() - 1).key.startsWith("text.") || !s.status.isEmpty()) {
+                revealText = false;
+                if (!captions()) { user = ""; ai = ""; }
+            } else if (!textTimer) {
+                textTimer = true;
+                s.main.postDelayed(dismissText, 12000);
+            }
+        }
         boolean targetNotice = s.switching || s.inFlightForDisplay() || s.stale || s.canRetry();
         if (targetNotice) { ai = s.status; aiTruncated = false; }
         boolean waiting = s.calling() && (s.connecting || s.paused);
-        String callNotice = waiting || (s.calling() && (s.muted || "listening".equals(s.state)))
-                ? s.voiceStatus : s.waitingForReply() && ai.isEmpty() ? "等待角色回复…" : "";
-        if (!floating && ai.isEmpty() && user.isEmpty()) ai = s.calling() ? s.voiceStatus :
-                s.resumeRequested ? "已暂停 · 点继续后收音" : s.status.isEmpty() ? "点麦克风，和我说话" : s.status;
-        if (host instanceof V5Stage && showingGreeting() && !s.resumeRequested) ai = "今天想聊点什么？";
+        // Readiness, pause, mute and speaker state belong to the character. Only a
+        // failure or privacy-relevant transition merits a persistent explanation.
+        String callNotice = s.calling() && ("buffering".equals(s.state) || (s.paused
+                && !s.voiceStatus.equals("已暂停") && !s.voiceStatus.equals("语音已暂停"))) ? s.voiceStatus : "";
         long attempt = s.selectionEpoch();
         String callKey = s.voiceKey;
-        boolean compact = floating && ((FloatingCompanion)host).compactCall();
-        // Suppress idle notices already visible on the call controls.
-        if ((host instanceof V5Stage || compact) && s.calling() &&
-                ("正在听".equals(callNotice) || "已静音".equals(callNotice))) {
-            if (callNotice.equals(ai) && local.isEmpty() && !desktop) ai = "";
-            callNotice = "";
-        }
         PhoneScreenService sharing = PhoneScreenService.active();
-        String capture = sharing == null ? "" : screenState();
-        // Compact calls keep the spoken action on the call panel itself.
-        boolean invite = !compact && s.showScreenPrompt();
-        String marker = Arrays.asList("bubble", attempt, callKey, s.muted, s.connecting, desktop, s.calling(), s.status, callNotice, user, ai, userTruncated, aiTruncated, expanded, s.paused, left, s.hasNewContext(), s.canRetry(), s.selectionFailed(), s.needsResultCheck(), alertPending, s.waitingForReply(), screen(), compact, capture).toString();
+        String capture = sharing != null && (legacy || !sharing.contentVisible() || sharing.awaitingVoiceTool())
+                ? screenState() : "";
+        boolean invite = legacy && s.showScreenPrompt();
+        String marker = Arrays.asList("bubble", attempt, callKey, s.muted, s.connecting, desktop, s.calling(), s.status, callNotice, user, ai, userTruncated, aiTruncated, expanded, s.paused, left, s.hasNewContext(), s.canRetry(), s.selectionFailed(), s.needsResultCheck(), alertPending, s.waitingForReply(), screen(), legacy, capture, speech.playing()).toString();
         if (invite) marker += ":screen-invite";
         if (marker.equals(cardKey)) return;
         cardKey = marker;
@@ -867,33 +971,36 @@ final class CompanionSurface implements CompanionSession.Observer {
         content.setMinimumWidth(0);
         content.setPadding(d(4), d(4), d(4), d(4));
         content.setGravity(host instanceof V5Stage ? Gravity.CENTER_HORIZONTAL : left ? Gravity.START : Gravity.END);
-        boolean visible = expanded || speech.playing() || sharing != null || (tools != null && (s.calling() || s.waitingForReply() || s.switching || alertPending));
+        // Collapsed overlays may only show the capture/recording notices, never the rest of the card.
+        boolean minimal = floating && !legacy && !expanded;
+        boolean visible = !minimal || !callNotice.isEmpty() || !capture.isEmpty();
         popup.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (!visible) return;
-        if (speech.playing()) chip(content, "停止播报", true, speech::stop);
-        if (floating && !compact && s.calling() && sharing == null && !invite && CompanionTextClient.supported())
+        if (legacy && speech.playing()) chip(content, "停止播报", true, speech::stop);
+        if (floating && legacy && s.calling() && sharing == null && !invite && CompanionTextClient.supported())
             chip(content, "看手机屏幕", true, () -> {
                 if (attached && page == Page.CHAT && callKey.equals(s.voiceKey)
                         && attempt == s.selectionEpoch() && PhoneScreenService.active() == null) requestScreen();
             });
-        if (host instanceof FloatingCompanion && !compact)
+        if (floating && legacy)
             chip(content, "返回应用",false,this::returnToApp);
         if (sharing != null) {
-            if (!compact) chip(content, "正在共享屏幕 · 停止", false, () -> stopScreen(sharing)).setTextColor(rust);
-            if (!compact || !sharing.contentVisible() || s.muted || s.paused || s.connecting || !s.calling())
+            if (legacy) chip(content, "正在共享屏幕 · 停止", false, () -> stopScreen(sharing)).setTextColor(rust);
+            if (!capture.isEmpty())
                 info(content, capture, 13, moss).setBackground(shape(c, WHITE, 12, EDGE, 1));
         }
         if (!callNotice.isEmpty() && !callNotice.equals(ai))
             info(content, callNotice, 13, moss).setBackground(shape(c, WHITE, 12, EDGE, 1));
+        if (minimal) return;
         // A refused switch keeps the old reply. Show why even when a paused call has its own notice.
         boolean refused = s.status.startsWith("目标已变化") || s.status.startsWith("目录不可用")
                 || s.status.startsWith("目录、账号或引擎不可用");
         if (refused && !ai.equals(s.status) && !callNotice.equals(s.status))
             info(content, s.status, 13, rust).setBackground(shape(c, WHITE, 12, EDGE, 1));
-        else if (!s.calling() && callNotice.isEmpty() && !s.status.isEmpty() && !ai.equals(s.status) && (s.status.contains("失败")
+        else if (!s.calling() && callNotice.isEmpty() && !s.status.isEmpty() && !ai.equals(s.status) && (voiceFailure() || s.status.contains("失败")
                 || s.status.contains("已停止等待") || s.status.contains("未收到") || s.status.contains("超时") || s.status.contains("重新连接") || s.status.contains("列表已变化") || s.status.contains("已接收")
                 || s.status.contains("未确认") || s.status.contains("重新接入")
-                || s.status.contains("待确认") || s.status.contains("保存") || s.status.contains("点麦克风") || s.status.startsWith("已授权") || s.status.startsWith("请") || s.status.contains("未发送")))
+                || s.status.contains("待确认") || s.status.contains("保存") || s.status.contains("点语音气泡") || s.status.startsWith("已授权") || s.status.startsWith("请") || s.status.contains("未发送")))
             info(content, s.status, 13, rust).setBackground(shape(c, WHITE, 12, EDGE, 1));
         if (floating) {
             if (targetNotice && !s.status.isEmpty())
@@ -908,7 +1015,7 @@ final class CompanionSurface implements CompanionSession.Observer {
             if (attached && page == Page.CHAT && callKey.equals(s.voiceKey)
                     && attempt == s.selectionEpoch() && s.showScreenPrompt()) requestScreen();
         });
-        if (!s.calling() && s.target.host == null && s.handshake != null)
+        if (legacy && !s.calling() && s.target.host == null && s.handshake != null)
             chip(content, "连接电脑", false, s::refresh);
         boolean uncertain = s.needsResultCheck();
         boolean failed = s.selectionFailed() || s.canRetry();
@@ -939,8 +1046,7 @@ final class CompanionSurface implements CompanionSession.Observer {
         if (s.switching) chip(content, "取消切换", false, () -> {
             if (attached && page == Page.CHAT && attempt == s.selectionEpoch() && s.switching) s.cancelSelection();
         });
-        if (tools != null && s.waitingForReply()) chip(content, "停止等待", false, s::stopWaiting);
-        if (tools != null && alertPending) chip(content, "任务与审批", false, () -> show(Page.TASKS));
+        // Tap the thinking character to cancel a text turn. Pending tasks use the ! mark.
         if (content.getChildCount() == 0) popup.setVisibility(View.GONE);
     }
 
@@ -948,13 +1054,13 @@ final class CompanionSurface implements CompanionSession.Observer {
         String display = truncated ? "【电脑已截断】" + value : value;
         boolean stage = host instanceof V5Stage;
         TextView v = text(c, user && !stage ? "我  " + display : display,
-                stage ? 17 : 15, user && !stage ? WHITE : INK, false);
+                15, user && !stage ? WHITE : INK, false);
         v.setLineSpacing(d(2), 1f);
-        v.setMaxLines(user ? 2 : 3);
+        v.setMaxLines(stage || user ? 2 : 3);
         v.setMaxWidth(tools == null ? Math.min(d(310), Math.round(screen() * (user ? .60f : .66f))) :
                 d(c instanceof Activity ? 304 : 275));
         v.setEllipsize(TextUtils.TruncateAt.END);
-        int side = d(stage ? 21 : 14), gap = d(stage ? 13 : 10);
+        int side = d(14), gap = d(stage ? 7 : 10);
         v.setPadding(side, gap, side, gap);
         v.setBackground(shape(c, user ? (stage ? mint : moss) : WHITE, stage ? 26 : 17, EDGE, 0));
         v.setElevation(d(2));
@@ -965,7 +1071,7 @@ final class CompanionSurface implements CompanionSession.Observer {
         if (stage) lp.gravity = Gravity.CENTER_HORIZONTAL;
         else if (user) lp.gravity = Gravity.END;
         content.addView(v, lp);
-        if (!user) {
+        if (!user && !stage) {
             View tail = new View(c) {
                 final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
                 final Path path = new Path();
@@ -977,7 +1083,6 @@ final class CompanionSurface implements CompanionSession.Observer {
                 }
             };
             LinearLayout.LayoutParams tip = new LinearLayout.LayoutParams(d(18), d(9));
-            if (stage) tip.gravity = Gravity.CENTER_HORIZONTAL;
             tip.leftMargin = tip.rightMargin = d(22);
             tip.topMargin = -d(2);
             tail.setElevation(d(3));
@@ -1076,6 +1181,20 @@ final class CompanionSurface implements CompanionSession.Observer {
         });
     }
 
+    private void shortcut(LinearLayout parent, String icon, String label, Runnable action) {
+        ImageButton button = new ImageButton(c);
+        button.setContentDescription(label);
+        button.setTooltipText(label);
+        button.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        button.setImageDrawable(CompanionIcons.icon(c, icon, 23, RiceUi.PURPLE));
+        button.setBackground(RiceUi.ripple(c, 0x00000000, 24));
+        button.setPadding(0,0,0,0);
+        button.setOnClickListener(v -> {
+            if (attached && page == Page.MORE && v.isShown()) action.run();
+        });
+        parent.addView(button, d(48), d(48));
+    }
+
     private void buildPage() {
         popup.setVisibility(View.VISIBLE);
         content.removeAllViews();
@@ -1092,7 +1211,7 @@ final class CompanionSurface implements CompanionSession.Observer {
             case LOGIN:
                 heading("登录后和角色聊天");
                 info(content, loginDestination(t), 14, INK);
-                info(content, "请在应用的聊天页登录，完成后点麦克风继续。配对电脑和管理任务仍可直接使用。", 15, INK);
+                info(content, "请在应用的聊天页登录，完成后点头顶气泡继续。配对电脑和管理任务仍可直接使用。", 15, INK);
                 chip(content, "前往登录", true, () -> {
                     if (page != Page.LOGIN || !current(epoch, t.key)) return;
                     collapse();
@@ -1201,7 +1320,7 @@ final class CompanionSurface implements CompanionSession.Observer {
                         if (s.calling() && (!value.equals(confirmedText) || confirmedHistory != include.isChecked())) {
                             confirmedText = value;
                             confirmedHistory = include.isChecked();
-                            error.setText("再次点发送将挂断当前语音并发送文字");
+                            error.setText("再次发送将结束语音并发送文字");
                             error.setVisibility(View.VISIBLE);
                             host.layout(true);
                             return;
@@ -1213,6 +1332,9 @@ final class CompanionSurface implements CompanionSession.Observer {
                             host.layout(true);
                             return;
                         }
+                        revealText = host instanceof V5Stage;
+                        textTimer = false;
+                        s.main.removeCallbacks(dismissText);
                     }
                     show(Page.CHAT);
                 });
@@ -1236,7 +1358,7 @@ final class CompanionSurface implements CompanionSession.Observer {
                         Role role = Role.find(t.role);
                         bubble(message, false, role == null ? "伙伴" : role.name, false);
                     } else if (!s.canAttachHistory() && PhoneScreenService.active() == null) {
-                        error.setText(s.calling() ? "发送前需确认挂断当前语音" : "仅发送本次文字，不使用麦克风");
+                        error.setText(s.calling() ? "发送前需确认结束语音" : "仅发送本次文字，不使用麦克风");
                         error.setVisibility(View.VISIBLE);
                     }
                 }
@@ -1270,43 +1392,48 @@ final class CompanionSurface implements CompanionSession.Observer {
                 break;
             }
             case MORE: {
-                heading("快捷操作");
+                boolean floating = host instanceof FloatingCompanion;
                 PhoneScreenService sharing = PhoneScreenService.active();
-                boolean offerScreen = sharing != null || (tools != null && CompanionTextClient.supported());
-                if (offerScreen && s.calling()) screenOption();
-                else if (host instanceof FloatingCompanion) {
-                    option(content, tools != null ? "全屏陪伴" : "打开应用", false, () -> openRoute("openCompanionStage"));
-                } else option(content, "对话记录", false, () -> show(Page.HISTORY));
-                if (s.calling()) {
-                    String callKey = s.voiceKey;
-                    if (host instanceof FloatingCompanion && sharing != null &&
-                            ("speaking".equals(s.state) || "thinking".equals(s.state))) {
-                        option(content,"打断",false,() -> {
-                            if (attached && s.calling() && callKey.equals(s.voiceKey)) {
-                                s.voiceAction(VoiceSessionService.ACTION_BARGE_IN);
-                                show(Page.CHAT);
-                            }
-                        });
-                    }
-                    option(content, "键盘输入", false, () -> {
-                        if (!attached || page != Page.MORE || !callKey.equals(s.voiceKey)
-                                || sharing != PhoneScreenService.active()) return;
-                        requestKeyboard();
+                String call = s.voiceKey;
+                content.setGravity(Gravity.CENTER_HORIZONTAL);
+                if (floating) content.setMinimumWidth(0);
+                LinearLayout quick = row(content);
+                if (floating) shortcut(quick, "home", "返回应用", this::returnToApp);
+                else shortcut(quick, "history", "对话记录", () -> show(Page.HISTORY));
+                shortcut(quick, "keyboard", "键盘输入", () -> {
+                    if (call.equals(s.voiceKey) && sharing == PhoneScreenService.active()) requestKeyboard();
+                });
+                if (sharing != null || CompanionTextClient.supported()) {
+                    shortcut(quick, sharing == null ? "screen" : "stopShare",
+                            sharing == null ? "看手机屏幕" : "停止共享", () -> {
+                        if (sharing == PhoneScreenService.active() && call.equals(s.voiceKey)
+                                && (sharing != null || current(epoch, t.key))) requestScreen();
                     });
-                } else if (offerScreen) {
-                    screenOption();
-                } else if (host instanceof FloatingCompanion) {
-                    option(content, "角色动作", false, PetOverlayService::openRoleStrip);
-                } else if (host instanceof V5Stage) {
-                    option(content, "随机动作", false, () -> { show(Page.CHAT); ((V5Stage)host).playAction(); });
-                } else option(content, "更换角色", false, () -> show(Page.ROLES));
-                option(content, "电脑任务与审批", false, () -> show(Page.TASKS));
-                option(content, "偏好与授权", false, () -> show(Page.SETTINGS));
-                if (host instanceof FloatingCompanion)
-                    option(content, "停止悬浮", false, host::close).setTextColor(rust);
-                else if (host instanceof V5Stage)
-                    option(content, "悬浮外观", false, () -> show(Page.APPEARANCE));
-                if (sharing != null) info(content, screenState() + "。停止共享不挂断，挂断会停止共享。", 13, moss);
+                }
+                shortcut(quick, "close", "关闭", this::back);
+                LinearLayout other = row(content);
+                shortcut(other, "work", "电脑任务与审批", () -> {
+                    if (floating) openRoute("openCompanionTasks"); else show(Page.TASKS);
+                });
+                shortcut(other, "settings", "偏好与授权", () -> show(Page.SETTINGS));
+                if (floating) {
+                    shortcut(other, "personSwap", "更换角色", () -> show(Page.ROLES));
+                    shortcut(other, "stopOverlay", "停止悬浮", host::close);
+                } else {
+                    if (!s.calling()) shortcut(other, "bubble", "开始语音", this::askVoice);
+                    else shortcut(other, "record", captions() ? "隐藏字幕" : "显示字幕", () -> {
+                        toggleCaptions();
+                        show(Page.CHAT);
+                    });
+                    shortcut(other, "overlay", "悬浮外观", () -> show(Page.APPEARANCE));
+                }
+                if (floating && s.calling() && sharing == null && s.enabled("quickSessionSwitch")) {
+                    // Keep selection reachable with a long press while the voice row owns the feet.
+                    LinearLayout targets = row(content);
+                    shortcut(targets, "folder", "工作区", () -> pick(Page.WORK));
+                    shortcut(targets, "chat", "会话", () -> pick(Page.SESSIONS));
+                }
+                if (sharing != null) info(content, screenState(), 13, moss);
                 break;
             }
             case APPEARANCE: {
@@ -1441,10 +1568,22 @@ final class CompanionSurface implements CompanionSession.Observer {
                 else if (host instanceof V5Stage)
                     option(content, "随机动作", false, () -> { show(Page.CHAT); ((V5Stage)host).playAction(); });
                 break;
+            case CONFIRM_END: {
+                heading("结束语音也会停止共享屏幕");
+                String call = endingCall;
+                PhoneScreenService screen = endingScreen;
+                LinearLayout options = row(content);
+                chip(options, "取消", false, this::back);
+                chip(options, "结束语音", true, () -> {
+                    if (attached && page == Page.CONFIRM_END) finishVoice(call, epoch, screen);
+                });
+                break;
+            }
             case CONFIRM_ROLE: {
                 heading("结束通话并切换伙伴？");
                 String role = pendingRole, call = confirmVoice;
-                info(content, "确认后将结束与当前伙伴的通话，切换到" + Role.find(role).name + "。", 15, INK);
+                info(content, "确认后将结束语音" + (PhoneScreenService.active() != null ? "并停止共享" : "")
+                        + "，切换到" + Role.find(role).name + "。", 15, INK);
                 chip(content, "结束并切换", true, () -> {
                     if (!current(epoch, t.key)) return;
                     if (!call.equals(s.voiceKey)) { show(Page.ROLES); return; }
@@ -1864,7 +2003,7 @@ final class CompanionSurface implements CompanionSession.Observer {
 
     private void pairPersonal(Target t, long epoch) {
         if (!(c instanceof Activity)) {
-            Toast.makeText(c, "请到「右上角头像 → 伙伴声音」配对", Toast.LENGTH_SHORT).show();
+            Toast.makeText(c, "请到「小家 → 个人设置 → 伙伴声音」配对", Toast.LENGTH_SHORT).show();
             return;
         }
         if (speakerDialog != null || !current(epoch, t.key) || s.calling() || s.connecting) return;
@@ -1948,7 +2087,7 @@ final class CompanionSurface implements CompanionSession.Observer {
 
     private void customSpeaker(Target t, long epoch, DragonVoice.Profile selected) {
         if (!(c instanceof Activity)) {
-            Toast.makeText(c, "请到「右上角头像 → 伙伴声音」填写专属音色", Toast.LENGTH_SHORT).show();
+            Toast.makeText(c, "请到「小家 → 个人设置 → 伙伴声音」填写专属音色", Toast.LENGTH_SHORT).show();
             return;
         }
         if (speakerDialog != null || !current(epoch, t.key) || s.calling() || s.connecting) return;

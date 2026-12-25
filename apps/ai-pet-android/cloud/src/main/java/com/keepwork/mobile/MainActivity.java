@@ -96,6 +96,8 @@ public final class MainActivity extends Activity {
             root.post(standby::remoteSettings);
         } else if (intent.getBooleanExtra("openCompanionChat", false)) {
             selectPage(CHAT_TAB);
+        } else if (intent.getBooleanExtra("openCompanionTasks", false)) {
+            openTasks();
         } else if (intent.getBooleanExtra("openCompanionStage", false)) {
             selectPage(HOME);
         } else return false;
@@ -699,7 +701,7 @@ public final class MainActivity extends Activity {
                             if (destination != Login.Return.NONE) {
                                 selectPage(HOME, true);
                                 if (destination == Login.Return.OVERLAY) moveTaskToBack(true);
-                                Toast.makeText(this, "已登录，请核对目标后点麦克风", Toast.LENGTH_LONG).show();
+                                Toast.makeText(this, "已登录，请核对目标后点语音气泡", Toast.LENGTH_LONG).show();
                                 return;
                             }
                         }

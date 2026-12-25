@@ -16,10 +16,10 @@ classpath = ":".join(str(p) for p in (
     tools / "android-sdk/platforms/android-35/android.jar"
 ))
 tests = """
-CompanionSessionTest ConversationTimelineTest DragonVoiceTest InlineAutoSendTest
+CompanionSessionTest CompanionSignalTest CompanionActionsTest ConversationTimelineTest DragonVoiceTest InlineAutoSendTest
 OverlayBoundsTest PhoneScreenFramesTest PlaybackBufferTest RealtimePCMStreamTest
 ScreenCadenceTest ScreenInvitationTest ScreenPreflightTest ScreenProofCheck ScreenRouteTest ScreenSpeechTest VideoBoundsTest VideoButtonTest VideoLabelTest VideoPoseTest VideoPronunciationTest VideoQuestionTest VoiceBoundaryTest VoiceRecoveryTest
-VideoContextTest SessionProgressTest SpeakerBoostTest TaskReplySpeechTest V5InteractionTest
+VideoLeadTest VideoContextTest VideoViewportTest SessionProgressTest SpeakerBoostTest TaskReplySpeechTest V5InteractionTest
 V5OverlayLayoutTest V5VoiceAdmissionTest VoiceArbiterTest VoiceSessionLimitsTest
 VoicePlaybackFocusTest VoiceTransportTest VoiceUplinkTest VoiceWarmupTest
 """.split()

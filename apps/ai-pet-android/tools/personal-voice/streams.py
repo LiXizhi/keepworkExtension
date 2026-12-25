@@ -7,13 +7,14 @@ import struct
 import time
 import uuid
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from functools import partial
 
 import aiohttp
 from aiohttp import WSMsgType
 from yarl import URL
 
+import compact_tts as codec
 import recovery
 
 RT_URL = "wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue"
@@ -21,10 +22,10 @@ TTS_URL = "https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{}/streamin
 MODEL = "1.2.6.1"
 SYNTH = "doubao-seed-tts-3.0"
 PCM_CHUNK = 65536
-# Match Android PlaybackBuffer.BYTES so large blocks can prime enhanced playback in one write.
-# A quarter-second of PCM16 stays under 16 KiB including Base64 and JSON.
-# Do not wait for the full block when the first provider packet is shorter.
-TTS_FIRST_BYTES = 24 * 2 * 250
+# The phone decodes whole events and can combine consecutive events during
+# preroll. Keep every TTS write under 16 KiB with Base64/JSON.
+TTS_PCM_CHUNK = 24 * 2 * 250
+TTS_READ_BUFFER = 1024 * 1024
 EVENT_LIMIT = 240 * 1024
 AUDIO_EVENT = "response.output_audio.delta"
 AUDIO_START = "response.output_audio.started"
@@ -45,6 +46,7 @@ class ProviderFailure(Exception):
     def __init__(self, status=None, code=None):
         self.status = status if isinstance(status, int) else None
         self.code = code if isinstance(code, int) or (isinstance(code, str) and code.isdecimal()) else None
+        self.synthesis_reason = None
         super().__init__()
 
 
@@ -108,9 +110,11 @@ async def race(*coros):
 
 
 async def send_audio(ws, data, event=None):
-    for offset in range(0, len(data), PCM_CHUNK):
+    # Only the realtime socket passes a provider event with its own metadata.
+    chunk = PCM_CHUNK if event is not None else TTS_PCM_CHUNK
+    for offset in range(0, len(data), chunk):
         frame = dict(event) if event else {"type": AUDIO_EVENT}
-        frame["delta"] = base64.b64encode(data[offset:offset + PCM_CHUNK]).decode("ascii")
+        frame["delta"] = base64.b64encode(data[offset:offset + chunk]).decode("ascii")
         text = encode(frame)
         require(len(text.encode("utf-8")) <= EVENT_LIMIT)
         await ws.send_str(text)
@@ -347,11 +351,13 @@ async def relay_rt(client, provider):
                     "conversation.item.input_audio_transcription.completed"):
                 return True
             final = kind.endswith(".completed")
-            if final:
-                # An omitted text field can finalize the last draft. Only
-                # an explicitly empty result proves there are no words.
-                fields = (event.get("text"), event.get("transcript"))
-                if "" in fields and all(value in (None, "") for value in fields):
+            if final or kind.endswith(".delta"):
+                # Whitespace-only events contain no new words. Keep the
+                # authorized recovery alive without paying draft grace or
+                # retiring this ID. An omitted final may seal a real draft.
+                keys = ("text", "transcript") if final else ("delta",)
+                fields = [event[key] for key in keys if event.get(key) is not None]
+                if fields and all(isinstance(value, str) and not value.strip() for value in fields):
                     return False
             item = event.get("item_id")
             if isinstance(item, str) and 0 < len(item) <= 256:
@@ -430,7 +436,9 @@ async def relay_tts(client, provider):
     prepare = getattr(provider, "preconnect_tts", None)
     warmup = asyncio.create_task(prepare()) if prepare else None
     try:
-        msg = await client.receive(timeout=8)
+        # Allow the phone's 13 s preconnection plus one second for transit.
+        # This only covers the first text on an already paired TTS socket.
+        msg = await client.receive(timeout=14)
     finally:
         if warmup is not None:
             warmup.cancel()
@@ -454,16 +462,11 @@ async def relay_tts(client, provider):
                 n = len(data) & ~1
                 tail = data[n:]
                 if n:
-                    pcm = memoryview(data)[:n]
                     if not started:
                         await client.send_json({"type": AUDIO_START})
                         started = True
-                        # The phone reads a whole WebSocket message before playback.
-                        # Bound only the first write. Never wait to fill a short one.
-                        if n > TTS_FIRST_BYTES:
-                            await send_audio(client, pcm[:TTS_FIRST_BYTES])
-                            pcm = pcm[TTS_FIRST_BYTES:]
-                    await send_audio(client, pcm)
+                    # Send every complete sample now, even a short first piece.
+                    await send_audio(client, memoryview(data)[:n])
         if not started or tail:
             raise ProviderFailure()
         await client.send_json({"type": AUDIO_END})
@@ -475,7 +478,45 @@ async def relay_tts(client, provider):
     await race(synth(), stop_on_close())
 
 
-async def no_replay(request, handler, *, speaker):
+# For an explicit one-sentence check only. Never forward a provider message,
+# identifier, unrecognised code or another service's HTTP 403.
+_SYNTHESIS_ERRORS = {
+    (403, "authorization_error"): ("voice_access_denied", "model_access_denied",
+                                    "insufficient_permissions", "forbidden"),
+    (402, "payment_required"): ("insufficient_credits",),
+}
+
+
+async def synthesis_reason(response):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError()
+        return obj
+
+    try:
+        async with asyncio.timeout(0.5):
+            try:
+                await response.content.readexactly(4097)
+                return None
+            except asyncio.IncompleteReadError as eof:
+                if len(eof.partial) > 4096:
+                    return None
+                entry = json.loads(eof.partial.decode("utf-8"), object_pairs_hook=unique)
+        if not isinstance(entry, dict) or entry.get("event") != "error":
+            return None
+        error = entry.get("error")
+        if not isinstance(error, dict) or not isinstance(error.get("type"), str):
+            return None
+        for code in _SYNTHESIS_ERRORS.get((response.status, error["type"]), ()):
+            if code == error.get("code"):
+                return code
+    except (aiohttp.ClientError, OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+async def no_replay(request, handler, *, speaker, diagnose_tts=False):
     # aiohttp may otherwise replay GET on dropped connections or follow a redirect
     # with custom authentication headers. Only the two fixed cloud destinations are valid.
     if str(request.url) not in {RT_URL, TTS_URL.format(speaker)}:
@@ -485,24 +526,30 @@ async def no_replay(request, handler, *, speaker):
     except (aiohttp.ClientOSError, aiohttp.ServerDisconnectedError):
         raise ProviderFailure() from None
     if response.status not in (101, 200):
-        response.close()
-        raise ProviderFailure(status=response.status)
+        failure = ProviderFailure(status=response.status)
+        try:
+            if diagnose_tts and response.status in (402, 403) and str(request.url) == TTS_URL.format(speaker):
+                failure.synthesis_reason = await synthesis_reason(response)
+        finally:
+            response.close()
+        raise failure
     return response
 
 
-def upstream_session(speaker):
+def upstream_session(speaker, *, diagnose_tts=False):
     return aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=None, connect=8, sock_read=14),
         cookie_jar=aiohttp.DummyCookieJar(), trust_env=False,
-        middlewares=(partial(no_replay, speaker=speaker),),
+        middlewares=(partial(no_replay, speaker=speaker, diagnose_tts=diagnose_tts),),
         connector=aiohttp.TCPConnector(limit=4, ttl_dns_cache=120),
-        read_bufsize=1024 * 1024,
+        read_bufsize=TTS_READ_BUFFER,
     )
 
 
 class Doubao:
-    def __init__(self, session, key, speaker):
+    def __init__(self, session, key, speaker, *, compact_tts=False):
         self.http, self.key, self.speaker = session, key, speaker
+        self.compact_tts = compact_tts
 
     async def preconnect_tts(self):
         # aiohttp 3.14.5: connect() only acquires a transport. Use the fixed
@@ -529,18 +576,91 @@ class Doubao:
     async def speech(self, text):
         body = {"text": text, "model_id": SYNTH, "enable_subtitle": False,
                 "output_format": {"format": "pcm", "sample_rate": 24000}}
-        headers = {"X-Api-Key": self.key, "X-Request-Id": str(uuid.uuid4())}
+        # Decide exactly once before submission. A decoder failure, cancellation
+        # or missing final must never trigger a second, billable synthesis.
+        path = codec.executable() if self.compact_tts else None
+        if path:
+            body["output_format"] = {"format": "mp3", "sample_rate": 24000, "bit_rate": 64000}
+            body["voice_settings"] = {"fidelity_boost": False}
+        # Avoid a second source of buffering between PCM events. Synthesis
+        # stays a single non-replayed POST on the original voice endpoint.
+        headers = {"X-Api-Key": self.key, "X-Request-Id": str(uuid.uuid4()),
+                   "Accept-Encoding": "identity"}
         async with self.http.post(TTS_URL.format(self.speaker), json=body, headers=headers, allow_redirects=False) as r:
             if r.status != 200:
                 raise ProviderFailure()
-            yield parse_audio(r.content)
+            async with aclosing(parse_audio(r.content)) as source:
+                if not path:
+                    yield source
+                    return
+                try:
+                    async with aclosing(codec.decode(source, path)) as decoded:
+                        yield decoded
+                except codec.DecodeError:
+                    raise ProviderFailure() from None
+
+
+# Only on a split JSON line. Skip escaped characters, including escaped
+# quotes, when locating the outer brace. json.loads remains authoritative.
+_TTS_STRUCTURE = re.compile(rb'\\.|["{}]')
+
+
+async def _tts_events(content):
+    """Deliver complete PCM and terminal objects before a delayed LF or HTTP EOF."""
+    if not hasattr(content, "iter_any"):
+        # A line iterator (e.g. the offline provider) already frames events.
+        async for raw in content:
+            if raw.strip():
+                yield parse(raw)
+        return
+    pending = bytearray()
+    emitted = False
+    checked = depth = 0
+    quoted = False
+    line_size = 0
+    async for chunk in content.iter_any():
+        parts = chunk.split(b"\n")
+        for i, part in enumerate(parts):
+            terminated = i < len(parts) - 1
+            # Retain StreamReader.readline's high-water bound per JSON line.
+            line_size += len(part) + int(terminated)
+            require(line_size <= 2 * TTS_READ_BUFFER)
+            if terminated:
+                line_size = 0
+                checked = depth = 0
+                quoted = False
+            if emitted:
+                require(not part.strip())
+                if terminated:
+                    emitted = False
+                continue
+            pending.extend(part)
+            if terminated:
+                if pending.strip():
+                    yield parse(pending)
+                pending.clear()
+            elif part.rstrip().endswith(b"}"):
+                # A transport can end several writes at nested braces.
+                # Scan each byte at most once; don't reparse long Base64
+                # payloads or wait for a future write after a complete event.
+                for token in _TTS_STRUCTURE.finditer(pending, checked):
+                    value = token[0]
+                    if value == b'"':
+                        quoted = not quoted
+                    elif not quoted:
+                        depth += (value == b"{") - (value == b"}")
+                checked = len(pending)
+                if not quoted and depth == 0:
+                    event = parse(pending)
+                    emitted = True
+                    pending.clear()
+                    yield event
+    if pending.strip():
+        yield parse(pending)
 
 
 async def parse_audio(content):
-    async for raw in content:
-        if not raw.strip():
-            continue
-        event = parse(raw)
+    async for event in _tts_events(content):
         kind = event.get("event")
         if kind == "audio":
             yield base64.b64decode(event["audio"], validate=True)

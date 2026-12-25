@@ -14,6 +14,13 @@ final class VoiceRecovery {
     private BooleanSupplier pending;
     private volatile long owner;
     private long onsetUntil;
+    // This bit belongs to the call, not the connection. It can only
+    // enable the ordinary text fallback, never a screen read or mic start.
+    private volatile boolean afterShare;
+
+    boolean afterShare() { return afterShare; }
+    void sharingEnded() { afterShare = true; }
+    void clearShareState() { afterShare = false; }
     private static final java.util.regex.Pattern SEPARATORS =
             java.util.regex.Pattern.compile("[\\p{P}\\p{Z}\\s]+");
 
@@ -70,6 +77,7 @@ final class VoiceRecovery {
     synchronized void reset() {
         pending = null;
         owner = 0;
+        pendingTail = ownerTail = onsetUntil = 0;
     }
 
     boolean ownsTurn() { return owner != 0; }

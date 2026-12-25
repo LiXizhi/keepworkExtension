@@ -26,7 +26,14 @@ final class ScreenQuestion {
 
     private static final Pattern DECLINE = Pattern.compile(
             "(?:别|不要|不用|不许|不能|不需要|无需)(?:再|继续)?看|算了|取消|停止(?:看|读|共享)|"
-            + "关闭(?:看屏|屏幕共享|共享)|不要(?:读|上传|截图)|别(?:读|上传|截图)");
+            + "(?:停止|关闭|结束|暂停|关掉)(?:看屏|截屏|(?:手机)?屏幕共享|共享)|"
+            + "(?:不想|不许|不让|不希望|不要|不用|别|没(?:有)?(?:说)?)(?:让|请|叫|允许)?你?(?:再|继续)?"
+            + "(?:看|读|上传|截图|截屏|录屏|共享|分享|获取画面)");
+    private static final Pattern VISUAL_TARGET = Pattern.compile(
+            "屏幕|看屏|画面|页面|手机上|按钮|图标|选项|菜单|进度条|弹窗|提示框|界面|网页|对话框|"
+            + "(?:这个|那个|这里的?|那里的?|上面的?|下面的?|左边的?|右边的?)(?:字|颜色|图|标志|形状|数字|标题|报错)");
+    private static final Pattern OLD_VIEW = Pattern.compile(
+            "(?:刚才|刚刚|上次|之前|上一|前一).*(?:画面|屏幕|页面|镜头|视频|帧)");
 
     // Apply explicit refusals to model-initiated tools as well as early reads.
     // Brief follow-ups such as “这个按钮呢” need no repeated command prefix.
@@ -49,7 +56,10 @@ final class ScreenQuestion {
         return !opener.find() || !VIDEO_MENU.matcher(compact.substring(opener.end())).matches();
     }
     static boolean refusedTool(String text) {
-        return refused(text) || (requiresVideo(text) && !VideoQuestion.complete(text));
+        if (refused(text) || text.length() > 128) return true;
+        if (VideoQuestion.complete(text)) return false;
+        String words = videoSpelling(clean(text));
+        return requiresVideo(text) || OLD_VIEW.matcher(words).find() || !VISUAL_TARGET.matcher(words).find();
     }
 
     private static String clean(String s) {
@@ -64,13 +74,29 @@ final class ScreenQuestion {
         }
         return request;
     }
+    // The local decoder sometimes hears 笑点 as 效点. Match the entire
+    // utterance so that e.g. 特效点, a second request or a cut-off stays untouched.
+    private static final Pattern LOCAL_PUNCHLINE = Pattern.compile(
+            "这[段个]视频(?:的|[，, ])?效点在哪[儿兒里][。！？.?!]?");
+
     // The paired recognizer can switch scripts between consecutive turns.
     // Map spelling only for a complete video question. No missing subjects,
     // predicates or permissions are inferred from the previous turn.
     static String localVideo(String text) {
         if (text == null || text.length() > 128 || refused(text)) return text;
         String mapped = videoSpelling(text);
+        if (LOCAL_PUNCHLINE.matcher(mapped).matches())
+            mapped = mapped.replace("效点","笑点").replace('兒','儿');
         return !mapped.equals(text) && VideoQuestion.complete(mapped) && complete(mapped) ? mapped : text;
+    }
+
+    static String rejectionStage(String text) {
+        if (refused(text)) return "voice-local-refused";
+        String plain = videoSpelling(text);
+        if (VideoQuestion.requested(plain)) return "voice-local-incomplete";
+        if (plain.contains("视频") || plain.contains("帧") || plain.contains("镜头"))
+            return "voice-local-unsupported-video";
+        return "voice-local-no-video-anchor";
     }
 
     static String videoSpelling(String text) {
@@ -88,7 +114,10 @@ final class ScreenQuestion {
                 .replace('話','话').replace('點','点').replace('過','过').replace('較','较')
                 .replace('區','区').replace('別','别').replace('號','号').replace('驗','验')
                 .replace('證','证').replace('碼','码').replace('題','题').replace('為','为')
-                .replace('對','对').replace('從','从').replace('結','结')
+                .replace('對','对').replace('從','从').replace('結','结').replace('鏡','镜')
+                .replace('髮','发').replace('幾','几').replace('舊','旧').replace('劇','剧').replace('嗎','吗')
+                .replace('關','关').replace('閉','闭').replace('暫','暂').replace('許','许')
+                .replace('沒','没').replace('讓','让').replace('傳','传').replace('錄','录')
                 .replace('講','讲').replace('處','处').replace('稱','称').replace('據','据');
     }
 
@@ -97,6 +126,7 @@ final class ScreenQuestion {
         if (s.isEmpty() || refused(text)) return false;
         // Only an anchored comparison may use “不同” or “不一样”.
         if (VideoCommentary.accepts(text)) return true;
+        if (OLD_VIEW.matcher(videoSpelling(s)).find()) return false;
         if (BLOCK.matcher(s).find()) return false;
         return VideoQuestion.requested(text) || (!requiresVideo(text)
                 && OPENER.matcher(s).find() && FEATURE.matcher(s).find());

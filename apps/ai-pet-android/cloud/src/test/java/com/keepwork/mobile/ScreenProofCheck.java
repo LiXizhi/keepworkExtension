@@ -6,6 +6,15 @@ import java.util.Arrays;
 public final class ScreenProofCheck {
     public static void main(String[] args) {
         PhoneScreenService.Proof proof = new PhoneScreenService.Proof();
+        String title = VideoCommentary.PREVIEW;
+        String prior = "两个角色|坐着|公园|头上红色帽子";
+        PhoneScreenService.Proof preview = PhoneScreenService.Proof.forPreview();
+        if (!VideoContext.answers(proof.reuseQuestion(title),prior)
+                || VideoContext.answers(preview.reuseQuestion(title),prior)
+                || VideoContext.answers(proof.reuseQuestion("视频里他们手里拿着什么"),prior))
+            throw new AssertionError("Placeholder intent must not authorize a frame shortcut");
+        preview.clear();
+        if (preview.reuseQuestion(title) != null) throw new AssertionError("Preview changed ownership");
         byte[] initial = {1, 2, 3, 4};
         byte[] same = initial.clone();
         byte[] other = {1, 2, 3, 5};

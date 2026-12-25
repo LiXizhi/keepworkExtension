@@ -69,9 +69,8 @@ public final class V5EntryCheck {
             check(CompanionNavigation.parentPage(page) == CompanionNavigation.HOME, "no child loops");
         for (int page = -1; page < 9; page++) {
             boolean place = page == 6 || page == 7;
-            check(CompanionNavigation.showTabs(page, true, false) == (place || page == 3), "top-level pages only");
-            check(CompanionNavigation.showTabs(page, false, false) == place, "hidden on home subpages");
-            check(!CompanionNavigation.showTabs(page, true, true), "IME leaves room for input");
+            check(CompanionNavigation.showTabs(page, false) == place, "only base and city show destination tabs");
+            check(!CompanionNavigation.showTabs(page, true), "IME leaves room for input");
         }
         long pause = CompanionNavigation.Focus.toggle(5000, 1000);
         check(pause == -4000 && CompanionNavigation.Focus.remaining(pause, 9000) == 4000, "pause");

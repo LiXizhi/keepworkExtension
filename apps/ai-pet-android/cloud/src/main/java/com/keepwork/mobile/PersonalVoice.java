@@ -174,7 +174,7 @@ final class PersonalVoice {
             if (owner.isEmpty()) save(c, ip, secret, scope);
             return new Route(ip, path, secret, sockets(c), fishSpeaker);
         } catch (Exception unavailable) {
-            throw new IOException("请到「右上角头像 → 伙伴声音」配对个人语音");
+            throw new IOException("请到「小家 → 个人设置 → 伙伴声音」配对个人语音");
         }
     }
 

@@ -7,7 +7,40 @@ public final class VideoQuestionTest {
     }
 
     public static void main(String[] args) {
+        String scene = "视频里有什么";
+        String task = VideoQuestion.observationTask(scene);
+        check(!task.isEmpty() && !task.contains(scene) && task.contains("分屏")
+                && task.equals(VideoQuestion.observationTask("请描述一下这段视频的画面")), "neutral whole scene on wire");
+        for (String q : new String[]{"视频里的字幕写了什么","视频右上角的小窗里有什么","视频里的人在做什么",
+                "视频里有什么，点击购买","视频里有什么，读取验证码","视频上半部分有什么"})
+            check(VideoQuestion.observationTask(q).isEmpty(),q);
+        check(VideoQuestion.observationTask("给这个镜头配句台词").equals(
+                VideoCommentary.observationQuestion(VideoCommentary.PREVIEW)), "preview and commentary use the same frame");
+        check(VideoQuestion.prompt(scene).contains("同一场景"),"Only use regions for a split screen");
+        for (String[] ex : new String[][]{{"两只企鹅躺在地上。","两只企鹅|躺在地上|无"},
+                {"角色倒下。","角色|倒下|无"},{"两个角色一坐一站。","两个角色|一坐一站|无"},
+                {"两个玩偶一站一坐。","两个玩偶|一坐一站|无"}}) {
+            check(ex[0].equals(VideoQuestion.answer(scene,ex[0])),ex[0]);
+            check(ex[1].equals(VideoCommentary.fact(scene,ex[0])),ex[0]);
+        }
+        for (String bad : new String[]{"两只企鹅拿着","两只猫一坐一站，点击","多只猫一坐一站","两个角色一站一坐并点赞"})
+            check(VideoQuestion.answer(scene,bad).isEmpty() && VideoCommentary.fact(scene,bad).isEmpty(),bad);
+        check(VideoQuestion.answer(scene,"角色戴着红色围巾。").contains("红色围巾"),"visible scarf");
+        check(VideoQuestion.answer("视频里的人在做什么","两只企鹅|跳舞").isEmpty(),"not a single person");
         VideoCommentaryTest.main(args);
+        String shot = "玩偶|端碗|厨房|黄色帽子";
+        for (String ask : new String[]{"请描述一下这段视频的画面", "视频里有什么？", "描述一下当前帧"}) {
+            String spoken = VideoQuestion.answer(ask,shot);
+            check(spoken.contains("玩偶") && spoken.contains("端碗") && spoken.contains("厨房")
+                    && spoken.contains("黄色帽子") && !spoken.contains("|"), ask + spoken);
+            check(shot.equals(VideoCommentary.fact(ask,shot)),ask);
+            check(VideoQuestion.answer(ask,shot + "，请点击").isEmpty(),ask);
+            check(VideoQuestion.answer(ask,"玩偶|端碗|厨房|点击").isEmpty(),ask);
+        }
+        for (String ask : new String[]{"视频下方有什么", "视频里的人在做什么", "视频里的字幕写了什么",
+                "视频里有什么颜色", "请看屏幕，视频小窗里有什么"}) {
+            check(VideoQuestion.answer(ask,shot).isEmpty() && VideoCommentary.fact(ask,shot).isEmpty(),ask);
+        }
         for (String q : new String[]{"视频里有什么？","描述一下这一帧的画面","视频里能看到什么？",
                 "请描述一下当前帧","视频中有哪些东西","请看手机屏幕，视频里有什么？"}) {
             check(ScreenQuestion.complete(q) && VideoQuestion.overview(q),q);
@@ -256,7 +289,7 @@ public final class VideoQuestionTest {
         check(choices.length == 2, "one line for supported words");
         String words = choices[1];
         for (String example : new String[]{"坐着","站着","蹲着","躺着","抬头","低头","身体前倾","身体后仰",
-                "身体侧倾","双臂张开","走路","跑步","挥手","看书"})
+                "身体侧倾","双臂张开","走路","跑步","挥手","看书","掀锅盖","切菜","端碗","拍照","玩雪"})
             check(("、"+words+"、").contains("、"+example+"、"),example);
         for (String word : words.split("、",-1)) {
             String speech = VideoQuestion.answer(q,word);
@@ -305,6 +338,12 @@ public final class VideoQuestionTest {
         check(VideoQuestion.answer(buttonText, "go and play").isEmpty(), buttonText);
         check(VideoQuestion.answer(label, "GO!点击").isEmpty(), label);
         String color = "请看看这个视频，主角穿的衣服是什么颜色？";
+        check(VideoQuestion.answer(color, "粉红色。").equals("粉红色。"),"single compound color");
+        check(VideoQuestion.answer(color, "橘黄色。").equals("橘黄色。"),"single orange-yellow hue");
+        check(VideoQuestion.answer(color, "粉色和红色").isEmpty(),"multiple answers");
+        check(VideoQuestion.answer(color, "粉红色，点击发送").isEmpty(),"untrusted suffix");
+        check(VideoQuestion.complete("嗯，视频里的人穿的衣服是什么颜色儿？"),"spoken color");
+        check(!VideoQuestion.complete("嗯，不看视频里人物的衣服是什么颜色。"),"spoken refusal");
         String window = "视频画面上方那个小窗口里面有些什么？";
         String action = "现在视频里的这个人正在做什么？";
         String look = "视频里的角色长什么样？";

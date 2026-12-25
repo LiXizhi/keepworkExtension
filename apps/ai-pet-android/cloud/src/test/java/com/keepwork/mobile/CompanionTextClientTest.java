@@ -13,6 +13,9 @@ import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.Certificate;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -38,6 +41,9 @@ public final class CompanionTextClientTest {
         final CountDownLatch reading = new CountDownLatch(1);
         int status = 200;
         boolean block, holdOpen;
+        int stallAt = -1;
+        final CountDownLatch stalled = new CountDownLatch(1);
+        String[] timingValues = {};
         CompanionTextClient observed;
         int chunkSize;
         long expected = -1;
@@ -75,12 +81,21 @@ public final class CompanionTextClientTest {
             return status;
         }
         @Override public long getContentLengthLong() { return expected; }
+        @Override public Map<String,List<String>> getHeaderFields() {
+            return Collections.singletonMap("server-timing", Arrays.asList(timingValues));
+        }
         @Override public String getContentType() { return type; }
         @Override public InputStream getInputStream() {
             if (observed != null) check("read".equals(observed.progress()));
             check(status == 200);
             return new ByteArrayInputStream(bytes) {
                 @Override public synchronized int read(byte[] b, int off, int len) {
+                    if (pos == stallAt) {
+                        stalled.countDown();
+                        try { check(disconnected.await(2, TimeUnit.SECONDS)); }
+                        catch (InterruptedException ex) { throw new AssertionError(ex); }
+                        return -1;
+                    }
                     if (holdOpen && available() == 0) throw new AssertionError("waited for HTTP EOF");
                     int chunk = chunkSize > 0 ? chunkSize : (bytes.length < 4096 ? 1 : 8192);
                     return super.read(b, off, Math.min(chunk, len));
@@ -459,6 +474,7 @@ public final class CompanionTextClientTest {
         check("一个人在跑步。".equals(observation.askScreen(TOKEN, "", new JSONArray(),
                 "视频里的人在做什么", video.screen, () -> true)));
         video.verify();
+        check(observation.videoTimings().matches("video-http headers=[0-9]+ bytes=[0-9]+ content=[0-9]+ server=-1"));
         String videoBody = video.body.toString("UTF-8");
         check(videoBody.contains("\"max_tokens\":80") && !videoBody.contains(TOKEN));
         check(videoBody.indexOf("image_url") >= 0 && !videoBody.contains("\"tools\""));
@@ -483,6 +499,42 @@ public final class CompanionTextClientTest {
         }, true);
         fails(() -> failure.askScreen(TOKEN, "", new JSONArray(), "读图", jpeg.clone(), () -> true));
         check(selected[0] == 3 && opens == before);
+    }
+    private static void stalledVideo(String prefix, String pattern, String... headers) throws Exception {
+        Fake f = new Fake(prefix + "data: [DONE]\n\n");
+        f.block = prefix == null;
+        if (!f.block) f.stallAt = prefix.getBytes(StandardCharsets.UTF_8).length;
+        f.timingValues = headers;
+        f.type = "text/event-stream";
+        byte[] jpeg = {(byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xff, (byte) 0xd9};
+        CompanionTextClient client = new CompanionTextClient(url -> f, true, true);
+        FutureTask<Void> job = new FutureTask<>(() -> {
+            fails(() -> client.askScreen(TOKEN, "", new JSONArray(), "读图", jpeg, () -> true));
+            return null;
+        });
+        new Thread(job).start();
+        try {
+            check((f.block ? f.reading : f.stalled).await(2,TimeUnit.SECONDS));
+            check(client.progress().equals(f.block ? "wait" : "read"));
+            check(client.timingSummary().endsWith(f.block ? " status=0" : " status=200"));
+            check(client.videoTimings().matches("video-http " + pattern));
+            check(!job.isDone());
+        } finally {
+            client.cancel();
+            job.get(2,TimeUnit.SECONDS);
+        }
+        f.verify();
+    }
+    private static void videoTimings() throws Exception {
+        stalledVideo(null, "headers=-1 bytes=-1 content=-1 server=-1");
+        stalledVideo("", "headers=[0-9]+ bytes=-1 content=-1 server=123", "total;dur=123");
+        String ping = ": heartbeat\n\ndata: {\"result\":\"  \"}\n\ndata: {\"reasoning_content\":\"hidden\"}\n\n";
+        String noText = "headers=[0-9]+ bytes=[0-9]+ content=-1 server=-1";
+        stalledVideo(ping, noText, "total;dur=8;desc=" + TOKEN);
+        stalledVideo(ping, noText, "total;dur=10", "total;dur=20");
+        stalledVideo(ping, noText, "total;dur=88888888");
+        stalledVideo(ping + "data: {\"result\":\"雪\"}\n\n",
+                "headers=[0-9]+ bytes=[0-9]+ content=[0-9]+ server=-1");
     }
     private static void cancelInFlight() throws Exception {
         Fake f = new Fake("");
@@ -523,6 +575,7 @@ public final class CompanionTextClientTest {
         verification();
         eventStream();
         errors();
+        videoTimings();
         cancelInFlight();
         System.out.println("Companion text requests, cancellation and response checks passed");
     }
