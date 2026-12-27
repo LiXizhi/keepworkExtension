@@ -634,10 +634,9 @@ impl RuntimeSupervisor {
             // or has already used its five automatic attempts.
             let should_takeover = wants_takeover && retry == RustStartRetry::Allow;
 
-            if policy == PendingPolicy::UpgradeOnly
-                && self.configured_rust_mcp()
-                && probe.host_kind == "vscode-extension"
-            {
+            // Rust owns the shared endpoint even if VS Code won a startup race
+            // or filled a gap between heartbeats. Keep normal pending-update policy.
+            if self.configured_rust_mcp() && probe.host_kind == "vscode-extension" {
                 let Some((dir, candidate, _)) = &selected else {
                     return self.observe_peer(probe);
                 };

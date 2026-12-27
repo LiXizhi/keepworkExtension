@@ -46,7 +46,7 @@ fn matching_staged_and_bundled_upgrade_promotes_once_after_an_older_cache() {
 }
 
 #[test]
-fn vscode_handoff_requires_an_older_node_peer_and_a_rust_upgrade() {
+fn rust_takes_priority_over_vscode_node_regardless_of_version() {
     let root = root();
     write_bundle(&root, &fixture_manifest("0.2.224"));
     let mut candidate = validate_runtime_dir(&root, RUST_MCP_PRODUCT).unwrap();
@@ -64,8 +64,11 @@ fn vscode_handoff_requires_an_older_node_peer_and_a_rust_upgrade() {
     assert!(vscode_handoff::eligible(&peer, &candidate));
     for version in ["", "unknown", "0.2.224", "0.3.0"] {
         peer.runtime_version = version.into();
-        assert!(!vscode_handoff::eligible(&peer, &candidate));
+        assert!(vscode_handoff::eligible(&peer, &candidate));
     }
+    peer.runtime_engine = "rust".into();
+    assert!(!vscode_handoff::eligible(&peer, &candidate));
+    peer.runtime_engine = "node".into();
     peer.runtime_version = "0.1.84".into();
     for owner in ["local-helper", "desktop", "unknown"] {
         peer.host_kind = owner.into();
@@ -80,7 +83,12 @@ fn vscode_handoff_requires_an_older_node_peer_and_a_rust_upgrade() {
 #[tokio::test]
 async fn stop_uses_one_connection_and_requires_a_matching_admin_identity() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    for changed in [true, false] {
+    for (version, changed) in [
+        (Some("0.1.84"), true),
+        (Some("0.1.84"), false),
+        (None, true),
+        (None, false),
+    ] {
         let root = root();
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -89,7 +97,7 @@ async fn stop_uses_one_connection_and_requires_a_matching_admin_identity() {
         let peer = HealthProbeResult {
             compatible: true,
             pid: std::process::id() + 1,
-            runtime_version: "0.1.84".into(),
+            runtime_version: version.unwrap_or_default().into(),
             runtime_commit: String::new(),
             runtime_built_at: String::new(),
             runtime_engine: String::new(),
@@ -100,7 +108,9 @@ async fn stop_uses_one_connection_and_requires_a_matching_admin_identity() {
         fs::write(root.join("instance.json"), body.to_string()).unwrap();
         body["ok"] = json!(true);
         body["hostKind"] = json!(peer.host_kind);
-        body["runtimeVersion"] = json!(peer.runtime_version);
+        if let Some(version) = version {
+            body["runtimeVersion"] = json!(version);
+        }
         body["workspaceRoot"] = json!(root);
         body["fsApi"] = json!("workspace");
         body["requireAuth"] = json!(false);
@@ -121,7 +131,11 @@ async fn stop_uses_one_connection_and_requires_a_matching_admin_identity() {
                     }
                 }
                 if changed && requests.len() == 2 {
-                    body["startedAt"] = json!("replacement");
+                    if version.is_some() {
+                        body["startedAt"] = json!("replacement");
+                    } else {
+                        body["runtimeVersion"] = json!("1.0.0");
+                    }
                 }
                 if requests.len() == 3 {
                     body = json!({"ok":true,"stopping":true});
@@ -170,7 +184,7 @@ async fn live_vscode_to_rust_handoff() {
     let bundle = PathBuf::from(std::env::var_os("KP_TEST_RUST_BUNDLE").unwrap());
     let real = validate_runtime_dir(&bundle, RUST_MCP_PRODUCT).unwrap();
     assert!(real.is_rust());
-    for auth in [false, true] {
+    for (startup, auth) in [(true, false), (true, true), (false, false), (false, true)] {
         let root = root();
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
@@ -202,7 +216,8 @@ async fn live_vscode_to_rust_handoff() {
         supervisor.mcp_home = root.join(".keepwork-mcp");
         supervisor
             .save_active_record(&ActiveRuntimeRecord {
-                pending: Some("staged".into()),
+                pending: startup.then(|| "staged".into()),
+                current: (!startup).then(|| "staged".into()),
                 ..Default::default()
             })
             .unwrap();
@@ -222,6 +237,9 @@ async fn live_vscode_to_rust_handoff() {
         if auth {
             node.arg("--require-auth");
         }
+        if !startup {
+            node.env("KEEPWORK_MCP_RUNTIME_VERSION", "99.0.0");
+        }
         let mut child = node.spawn().unwrap();
         let before = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -236,12 +254,14 @@ async fn live_vscode_to_rust_handoff() {
         .unwrap();
         assert_eq!(Some(before.pid), child.id());
         assert_eq!(before.host_kind, "vscode-extension");
-        assert_eq!(supervisor.ensure_started(false).await.state, "attached");
+        if !startup {
+            assert_eq!(before.runtime_version, "99.0.0");
+        }
         // An instance record from another process must never authorize a stop.
         let instance_file = supervisor.mcp_home.join("instance.json");
         let instance = fs::read(&instance_file).unwrap();
         fs::write(&instance_file, b"{}").unwrap();
-        let refused = supervisor.ensure_started(true).await;
+        let refused = supervisor.ensure_started(startup).await;
         assert_eq!(refused.state, "attached");
         assert_eq!(refused.pid, before.pid);
         assert!(!refused.error.is_empty());
@@ -249,10 +269,10 @@ async fn live_vscode_to_rust_handoff() {
         fs::write(&instance_file, instance).unwrap();
         let token = auth.then(|| fs::read_to_string(supervisor.mcp_home.join("token")).unwrap());
         println!(
-            "port={port} auth={auth} | before: {} {} pid={} | heartbeat preserved",
+            "port={port} startup={startup} auth={auth} | before: {} {} pid={} | mismatched instance preserved",
             before.host_kind, before.runtime_version, before.pid
         );
-        let status = supervisor.ensure_started(true).await;
+        let status = supervisor.ensure_started(startup).await;
         assert_eq!(status.state, "running", "{}", status.error);
         assert_eq!(status.engine, "rust");
         assert_eq!(status.version, real.version);
@@ -296,7 +316,7 @@ async fn live_vscode_to_rust_handoff() {
         }
         assert_eq!(Path::new(health["workspaceRoot"].as_str().unwrap()), ws);
         assert_eq!(supervisor.ensure_started(true).await.pid, status.pid);
-        println!("port={port} auth={auth} | after: {} {} pid={} | workspace preserved, staged activated, restart reused PID", status.engine, status.version, status.pid);
+        println!("port={port} auth={auth} | after: {} {} pid={} | workspace preserved, restart reused PID", status.engine, status.version, status.pid);
         drop(supervisor);
         fs::remove_dir_all(root).unwrap();
     }

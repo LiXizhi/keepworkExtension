@@ -2,8 +2,14 @@
 .vscode-test/**
 src/**
 scripts/**
+dist/pet-companion/**
+node_modules/electron/**
 tsconfig.json
 package-lock.json
 **/.eslintrc.json
 **/*.map
+**/*.[pP][dD][bB]
+**/*.dSYM/**
+**/*.debug
+**/*.sym
 **/*.ts

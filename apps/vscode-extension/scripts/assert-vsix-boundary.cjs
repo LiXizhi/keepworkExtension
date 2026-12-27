@@ -14,6 +14,13 @@ function newestVsix(root) {
 
 function assertEntry(name) {
   const normalized = name.replace(/\\/g, '/').toLowerCase();
+  if (/(^|\/)(pet-companion|node_modules\/electron|electron\.exe|electron\.app)(\/|$)/.test(normalized)
+      || normalized.endsWith('/electron')) {
+    throw new Error(`VSIX contains forbidden desktop pet or Electron runtime: ${name}`);
+  }
+  if (/\.(pdb|debug|sym)$|\.dsym(\/|$)/.test(normalized)) {
+    throw new Error(`VSIX contains forbidden debug symbols: ${name}`);
+  }
   const forbidden = [
     /(^|\/)local-model-runtime(\/|$)/,
     /sherpa-onnx/,
@@ -50,7 +57,7 @@ if (require.main === module) {
   const root = path.resolve(__dirname, '..');
   const file = path.resolve(process.argv[2] || newestVsix(root));
   assertVsixBoundary(file).then(
-    () => process.stdout.write(`VSIX contains no local-model resources: ${file}\n`),
+    () => process.stdout.write(`VSIX contains no desktop pet, Electron runtime, debug symbols or local-model resources: ${file}\n`),
     error => {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
       process.exitCode = 1;

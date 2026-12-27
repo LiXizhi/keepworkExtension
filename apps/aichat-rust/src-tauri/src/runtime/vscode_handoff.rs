@@ -1,4 +1,4 @@
-//! Startup-only transfer from the VS Code Node daemon. Never signal a PID
+//! Transfer from the VS Code Node daemon at startup or on a heartbeat. Never signal a PID
 //! supplied by an external listener, or reconnect to send a stop request.
 use super::*;
 use http_body_util::{BodyExt, Empty, Limited};
@@ -29,8 +29,9 @@ pub(super) fn eligible(peer: &HealthProbeResult, candidate: &RuntimeManifest) ->
         && peer.pid != std::process::id()
         // Older extensions (including 0.1.84) omit runtimeEngine.
         && (peer.runtime_engine.is_empty() || peer.runtime_engine.eq_ignore_ascii_case("node"))
+        // Node and Rust ship independently. Versions identify the peer during
+        // revalidation, but do not decide which host owns the shared port.
         && candidate.is_rust()
-        && is_version_newer(&candidate.version, &peer.runtime_version)
 }
 
 async fn request(
@@ -81,7 +82,10 @@ pub(super) async fn release(home: &Path, port: u16, peer: &HealthProbeResult) ->
         matches_instance(value)
             && value["ok"] == true
             && value["hostKind"] == peer.host_kind
-            && value["runtimeVersion"] == peer.runtime_version
+            && value.get("runtimeVersion").map_or_else(
+                || peer.runtime_version.is_empty(),
+                |version| version == &peer.runtime_version,
+            )
             && value["runtimeCommit"].as_str().unwrap_or_default() == peer.runtime_commit
     };
     let health = request(&mut sender, port, "/health", None).await?;

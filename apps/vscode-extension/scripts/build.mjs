@@ -1,4 +1,3 @@
-import { petCompanionPlugin } from '../../../scripts/pet-companion-build.mjs';
 import { aichatRuntimePlugin } from '../../../scripts/aichat-runtime-build.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -18,6 +17,7 @@ const common = {
   platform: 'node',
   format: 'cjs',
   target: 'node18',
+  define: { __KEEPWORK_NO_PET__: 'true' },
   sourcemap: true,
   legalComments: 'none',
   logLevel: 'info',
@@ -34,7 +34,7 @@ const builds = [
     ...common,
     entryPoints: [path.join(extensionRoot, 'src/cli.ts')],
     outfile: path.join(outdir, 'cli.js'),
-    plugins: [...common.plugins, creationSkillPlugin(outdir), petCompanionPlugin(outdir)],
+    plugins: [...common.plugins, creationSkillPlugin(outdir)],
     external: ['node-pty', 'playwright-core'],
   },
 ];

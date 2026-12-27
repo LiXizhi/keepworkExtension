@@ -75,6 +75,7 @@ async function main() {
     platform: 'node',
     format: 'cjs',
     target: 'node18',
+    define: { __KEEPWORK_NO_PET__: 'true' },
     sourcemap: true,
     legalComments: 'none',
     logLevel: 'info',

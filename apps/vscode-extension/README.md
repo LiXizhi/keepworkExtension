@@ -22,6 +22,8 @@ npm run compile:only --prefix apps/vscode-extension
 
 Run `npm run package --prefix apps/vscode-extension` from the repository root for an intentional version bump and VSIX build. The artifact is written to `apps/vscode-extension/`.
 
+The VS Code MCP daemon runs without the desktop pet or its permission listener. The VSIX excludes Electron and native debug symbols while retaining the native terminal binaries. Packaging checks these exclusions in the finished archive.
+
 For F5 debugging, open `apps/vscode-extension` as the VS Code workspace so its application-local `.vscode` launch and task settings are used.
 
 ## Local MCP

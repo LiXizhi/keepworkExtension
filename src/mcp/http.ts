@@ -1,6 +1,5 @@
 const { readDesktopClient } = require('../core/desktopClientIdentity.cjs');
 import { MODEL_STUDIO_UPLOAD_API, handleModelStudioUpload } from '../core/modelStudioUpload';
-import { petPermissionBridge, screenshotPermission } from '../core/petPermissionBridge';
 import { hostname } from 'node:os';
 import { registerMcpPresence } from './aichatPresence';
 import { attachAichatEvents } from './aichatEvents';
@@ -42,6 +41,11 @@ import { ChannelStatus } from '../core/channelStatus';
 import { ClientSupervisor } from '../core/clientSupervisor';
 import { handleMessagingHttp } from './messagingHttp';
 import { runtimeBuildInfo } from '../core/runtimeBuildInfo';
+
+// Keep the desktop-only listener and launcher out of VS Code's MCP bundle.
+declare const __KEEPWORK_NO_PET__: boolean;
+const pet: typeof import('../core/petPermissionBridge') | undefined =
+    typeof __KEEPWORK_NO_PET__ !== 'undefined' && __KEEPWORK_NO_PET__ ? undefined : require('../core/petPermissionBridge');
 
 export interface HttpServerHandle {
     port: number;
@@ -598,7 +602,7 @@ export async function startHttpServer(opts?: HttpServerOptions): Promise<HttpSer
                             onsessionclosed: async (sid) => {
                                 transports.delete(sid);
                                 removeSession(sid);
-                                screenshotPermission.cancelOwner(sid);
+                                pet?.screenshotPermission.cancelOwner(sid);
                                 void managedBrowsers.closeOwner(sid);
                             },
                         });
@@ -607,7 +611,7 @@ export async function startHttpServer(opts?: HttpServerOptions): Promise<HttpSer
                             if (sid) {
                                 transports.delete(sid);
                                 removeSession(sid);
-                                screenshotPermission.cancelOwner(sid);
+                                pet?.screenshotPermission.cancelOwner(sid);
                                 void managedBrowsers.closeOwner(sid);
                             }
                         };
@@ -654,7 +658,8 @@ export async function startHttpServer(opts?: HttpServerOptions): Promise<HttpSer
     });
 
     const pruneTimer = setInterval(() => {
-        pruneIdleSessions(new Set([...activeMcpStreams, ...(screenshotPermission.waitingOwner ? [screenshotPermission.waitingOwner] : [])]));
+        const waitingOwner = pet?.screenshotPermission.waitingOwner;
+        pruneIdleSessions(waitingOwner ? new Set([...activeMcpStreams, waitingOwner]) : activeMcpStreams);
         terminalSessions.prune();
         void managedBrowsers.prune();
     }, 60_000);
@@ -675,13 +680,14 @@ export async function startHttpServer(opts?: HttpServerOptions): Promise<HttpSer
         startedAt: runtime.startedAt,
         name: SERVER_NAME,
     });
-    await petPermissionBridge.start().catch(() => { /* A capture reports companion startup failure. */ });
+    await pet?.petPermissionBridge.start().catch(() => { /* A capture reports companion startup failure. */ });
     startParacraftWatch();
     startCalendarWatch();
     clientSupervisor.start();
 
     const close = async () => {
-        screenshotPermission.close(); petPermissionBridge.close();
+        pet?.screenshotPermission.close();
+        pet?.petPermissionBridge.close();
         clientSupervisor.close();
         clearInterval(pruneTimer);
         stopParacraftWatch();
