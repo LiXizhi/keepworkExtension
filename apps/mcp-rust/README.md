@@ -337,6 +337,14 @@ contracts and remaining scope live in the capability matrix.
 - `taskContextVersion: 1` supports `contextMode: "isolated"`, which omits prior
   conversation history and summaries. Omitted `contextMode` keeps the historical
   conversation behavior.
+- With `taskModelVersion: 1`, an isolated `POST /agents/personas/:id/messages`
+  request may specify `taskModel` as `keepwork-pro`, `keepwork-flash`,
+  `keepwork-max`, `keepwork-lite` or `keepwork-auto`. The chosen Keepwork model
+  handles only that job, including any text tool rounds. Image inputs still use
+  one tool-free turn. The override bypasses WeChat command dispatch and leaves
+  the persona and its default executor preferences unchanged. Check
+  `job.taskModel` for the requested model. Omission preserves legacy routing
+  and omits this field. Unsupported overrides fail before acceptance.
 - A message is accepted only after its text and request ID are persisted.
   Reusing the request ID does not submit another model request. Interrupted runs
   become unknown after restart and are not replayed. Clients must inspect an
@@ -604,6 +612,10 @@ real account, clean-machine and published-feed checks remain separate pending ga
 - Do not advertise an API string in `/health` before its routes exist.
 - Bump `crates/keepwork-mcp/Cargo.toml` version and keep its `Cargo.lock` in sync.
 
+
+For a DingTalk persona binding advertising `inboxConversationRefreshVersion: 1`, opening an existing chat can call `POST /agents/personas/:id/inbox-conversation-refresh` with `{binding,conversation}`. The service verifies the account and conversation, then merges the latest 50 DWS messages by conversation and message ID. A `current` result covers that window only. The response includes `conversation` and `imported`. Explicit truncation returns `partial`. This operation leaves read markers, reply policy and account history cursors alone. It never queues a reply. The same capability allows validated remote outbound images through the image endpoint.
+
+DingTalk incoming rich text supports on-demand image reads via `inboxImageVersion: 1`. The `POST /agents/personas/:id/inbox-images` action accepts only the existing binding, conversation and messageId. It verifies the owner, profile, message, sender, resource references and download ledger, and removes private temporary files. An isolated persona task with `taskImageVersion: 1` can receive one to four inline PNG, JPEG, GIF or WebP data URLs via `images`, up to 5 MiB each and 8 MiB combined. The model receives a single tool-free multimodal turn. Only `job.imageCount`, the text and the answer enter task history. Text requests keep the previous wire format and limits.
 
 DingTalk manual image attachments use the additive conversation `replyImage` contract and `POST /agents/personas/:id/reply-image`. One PNG/JPEG/GIF/WebP up to 5 MiB is validated, staged privately under the binding root, sent through current-user DWS file transport, and cleaned after the attempt. Images arrive as downloadable attachments. Text replies keep their legacy request shape; Feishu and older services keep text usable without advertising this optional capability. The persistent request ledger prevents replay of unknown sends. See [manual image attachments](../../docs/message-autoreply.md#manual-image-attachments).
 

@@ -1,4 +1,4 @@
-import { DingTalkHistorySync, dingtalkHistorySelf } from './messagingDingtalkSync';
+import { DingTalkHistorySync, dingtalkHistorySelf, latestDingTalkPage } from './messagingDingtalkSync';
 import { dingTalkContext, dingTalkIdentityAnswer, dingTalkProfile } from './dingtalkAutoReply';
 import { Circles } from './circles';
 import { MessagingCoordinator, computerIdentity, coordinationKey } from './messagingCoordination';
@@ -17,6 +17,7 @@ import { MessageAgent, routeMessageAgents, agentNameMentioned, agentBrainInstruc
 import { GroupWorkApproval, readGroupKnowledge } from './messagingAgentWork';
 import { AGENT_ROLE_WRITE_POLICY, roleApprovalProperties, roleNeedsApproval, roleToolTarget, executeRoleTool } from './agentRolePolicy';
 import { runTerminal } from './terminal';
+import { downloadInboxImages } from './messagingInboxImages';
 import { clearDingtalkRedPoint } from './messagingRead';
 
 interface Binding { channel?: 'dingtalk' | 'feishu'; id: string; root: string; profile: string; enabled: boolean; agentOwner?: string; agentId?: string; peers?: {owner:string;agentId:string}[]; rulesDir?: string; agentPrompt?: string }
@@ -522,11 +523,62 @@ export class MessagingService {
         return this.box(id).messages.filter(m=>scope===null||(m.kind!=='direct'&&scope.has(m.conversation)));
     }
     agentBindings(owner:string,agentId:string){return this.list().filter(b=>this.hasAgent(b,owner,agentId)).sort((a,b)=>(a.listening?0:a.enabled?1:2)-(b.listening?0:b.enabled?1:2)).map(b=>({...b,
-        ...((b.channel||'dingtalk')==='dingtalk'?{inboxReadVersion:1}:{}),
+        ...((b.channel||'dingtalk')==='dingtalk'?{inboxReadVersion:1,inboxImageVersion:1,inboxConversationRefreshVersion:1}:{}),
         unreadScope:agentId!=='default-persona'&&this.messageAgents?'assigned-groups':'all',
         groups:[...(this.inboxScope(owner,agentId,b.id)||[])].map(id=>({id,name:this.inboxName(owner,agentId,b.id,id)})),
         unread:this.scopedInbox(owner,agentId,b.id).filter(m=>this.inboxUnread(owner,agentId,b.id,m)).length}));}
     assertAgentBinding(owner:string,agentId:string,id:string){const b=this.get(id).binding;if(!this.hasAgent(b,owner,agentId))throw Error('渠道不属于此分身');}
+    private conversationRefreshes = new Map<string,Promise<{status:string;imported:number;conversation:string}>>();
+    async refreshInboxConversation(owner:string,agentId:string,id:string,conversation:string) {
+        if (typeof id!=='string' || !id || !dingTalkMessageId(conversation) || conversation.startsWith('-'))
+            throw Error('Invalid inbox conversation request');
+        this.assertAgentBinding(owner,agentId,id);
+        const runtime=this.get(id), {root,profile}=runtime.binding;
+        if (runtime.binding.channel==='feishu') throw Object.assign(Error('当前渠道不支持主动同步'),{code:'UNSUPPORTED_FEATURE'});
+        const epoch=this.inboxRefreshEpoch.get(runtime)||0;
+        const local=()=>this.scopedInbox(owner,agentId,id).filter(row=>row.conversation===conversation);
+        const existing=local(), anchor=existing.at(-1);
+        if (!anchor) throw Error('请选择已有会话');
+        const direct=anchor.kind==='direct';
+        if (existing.some(row=>direct ? row.kind!=='direct' : !['group','mention'].includes(row.kind)))
+            throw Error('钉钉会话类型不匹配');
+        const peerKey=direct && existing.some(row=>row.direction==='in' && row.sender===conversation);
+        const check=()=>{
+            this.assertAgentBinding(owner,agentId,id);
+            if (this.closed || this.get(id)!==runtime || (this.inboxRefreshEpoch.get(runtime)||0)!==epoch ||
+                runtime.binding.profile!==profile || runtime.binding.root!==root || (runtime.binding.channel||'dingtalk')!=='dingtalk' ||
+                !local().includes(anchor)) throw Error('消息同步已取消，请重新打开会话');
+        };
+        check();
+        const key=JSON.stringify([owner,agentId,id,profile,root,epoch,conversation]);
+        const pending=this.conversationRefreshes.get(key);
+        if (pending) return pending;
+        if (this.conversationRefreshes.size>=3) throw Error('钉钉会话同步繁忙，请重试');
+        const task=latestDingTalkPage(root,profile,conversation,direct,peerKey,check).then(({rows,partial})=>{
+            check();
+            const box=this.box(id), known=new Set<string>();
+            for (const m of box.messages) {
+                if (m.conversation===conversation) known.add(m.id);
+                if (m.direction==='out' && m.image && m.remoteMessageId &&
+                    (m.conversation===conversation || m.remoteConversationId===conversation)) known.add(m.remoteMessageId);
+            }
+            const added:InboxMessage[]=[];
+            for (const row of rows) {
+                if (known.has(row.id)) continue;
+                known.add(row.id);
+                added.push({...row,state:'synced'});
+            }
+            if (added.length) {
+                const previous=box.messages;
+                box.messages=previous.concat(added).sort((a,b)=>a.time-b.time||a.id.localeCompare(b.id));
+                try { this.saveInbox(); } catch (error) { box.messages=previous; throw error; }
+                for (const update of this.watchers.keys()) update();
+            }
+            return {status:partial?'partial':'current',conversation,imported:added.length};
+        }).finally(()=>this.conversationRefreshes.delete(key));
+        this.conversationRefreshes.set(key,task);
+        return task;
+    }
     /** Explicit remote reads only: never admit recovered messages to the reply queue. */
     async refreshInbox(owner:string,agentId:string,id:string) {
         this.assertAgentBinding(owner,agentId,id);
@@ -677,6 +729,36 @@ export class MessagingService {
         this.assertAgentBinding(owner,agentId,id);const box=this.box(id),messages=this.scopedInbox(owner,agentId,id).map(m=>({...m,senderName:this.senderNames.get(this.senderNameKey(id,m))?.name||''}));
         if(conversation){const scope=this.inboxScope(owner,agentId,id);if(scope&&!scope.has(conversation))throw Error('群聊未分配给此智能体');const rows=messages.filter(m=>m.conversation===conversation&&m.time<before).slice(-50);return {name:this.inboxName(owner,agentId,id,conversation),messages:rows,before:rows.length===50?rows[0].time:null,paused:box.paused.includes(conversation),...((this.get(id).binding.channel||'dingtalk')==='dingtalk'?{replyImage:replyImageCapability}:{})};}
         const scope=this.inboxScope(owner,agentId,id);const ids=[...new Set([...(scope||[]),...messages.map(m=>m.conversation)])];return {conversations:ids.map(key=>({id:key,name:this.inboxName(owner,agentId,id,key),last:messages.filter(m=>m.conversation===key).at(-1),unread:messages.filter(m=>m.conversation===key&&this.inboxUnread(owner,agentId,id,m)).length,paused:box.paused.includes(key)}))};
+    }
+    private imageReads = 0;
+    async inboxImages(owner:string,agentId:string,id:string,conversation:string,messageId:string) {
+        if (![id,conversation,messageId].every(value => typeof value === 'string' && value && value.length <= 4096))
+            throw Error('Invalid inbox image request');
+        this.assertAgentBinding(owner,agentId,id);
+        const runtime = this.get(id);
+        const {profile,root} = runtime.binding;
+        if ((runtime.binding.channel || 'dingtalk') !== 'dingtalk')
+            throw Object.assign(Error('该渠道不支持查看原图'),{code:'UNSUPPORTED_FEATURE'});
+        const lookup = () => this.scopedInbox(owner,agentId,id).find(m =>
+            m.id === messageId && m.conversation === conversation && (m.direction === 'in' ||
+                (m.direction==='out' && !m.image && (m.remoteEvent===true || m.state==='synced' || m.state==='recovered'))));
+        const row = lookup();
+        if (!row) throw Error('当前会话中找不到图片消息');
+        const check = () => {
+            this.assertAgentBinding(owner,agentId,id);
+            if (this.closed || this.get(id)!==runtime || runtime.binding.profile!==profile || runtime.binding.root!==root ||
+                (runtime.binding.channel || 'dingtalk')!=='dingtalk' || lookup()!==row)
+                throw Error('渠道或会话已切换，请重新打开会话');
+        };
+        if (this.imageReads >= 4) throw Error('图片正在加载，请稍后重试');
+        this.imageReads++;
+        try {
+            const peerKey = row.kind==='direct' && this.scopedInbox(owner,agentId,id)
+                .some(m=>m.conversation===conversation && m.direction==='in' && m.sender===conversation);
+            const result = await downloadInboxImages(profile,row,check,peerKey);
+            check();
+            return result;
+        } finally { this.imageReads--; }
     }
     async inboxActionRequest(owner:string,agentId:string,id:string,conversation:string,action:string,syncRemote?:unknown) {
         if(syncRemote!==undefined&&typeof syncRemote!=='boolean')throw Error('Invalid syncRemote');

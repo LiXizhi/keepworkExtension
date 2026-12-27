@@ -9,7 +9,24 @@ export async function handlePersonaHttp(req:http.IncomingMessage,res:http.Server
     try{
         const owner=ownerKey(String(req.headers.origin||''),String(req.headers['x-agent-owner']||''));
         const parts=url.pathname.split('/').filter(Boolean),id=parts[2],action=parts[3];
-        let input:any={};if(req.method==='POST'){if(!String(req.headers['content-type']).startsWith('application/json'))throw Error('JSON required');const limit=parts.length===4&&action==='reply-image'?7*1024*1024+65536:131072;const chunks:Buffer[]=[];let size=0;for await(const chunk of req){const bytes=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);size+=bytes.length;if(size>limit)throw Error('Request too large');chunks.push(bytes);}input=JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}');}
+        let input:any={};
+        if(req.method==='POST'){
+            if(!String(req.headers['content-type']).startsWith('application/json'))throw Error('JSON required');
+            const task = parts.length===4 && action==='messages' && id!=='circles' && id!=='messaging-computers';
+            const limit = task ? 12*1024*1024 : parts.length===4&&action==='reply-image'?7*1024*1024+65536:131072;
+            const chunks:Buffer[]=[];let size=0;
+            for await(const chunk of req){
+                const bytes=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+                size+=bytes.length;
+                if(size>limit)throw Error('Request too large');
+                chunks.push(bytes);
+            }
+            input=JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}');
+            if (task && size>131072) {
+                const {images,...rest}=input;
+                if (!Array.isArray(images) || Buffer.byteLength(JSON.stringify(rest))>131072) throw Error('Request too large');
+            }
+        }
         if(id==='circles'){if(req.method!=='POST'){send(405,{error:'POST required'});return;}send(200,await messaging.circleRequest(owner,input));return;}
         if(id==='messaging-computers'){if(!['GET','POST'].includes(req.method||'')){send(405,{error:'Method not allowed',code:'UNSUPPORTED_FEATURE'});return;}send(200,req.method==='GET'?messaging.coordinationView(owner):await messaging.configureCoordination(owner,input));return;}
         if(id==='events'&&req.method==='GET'){
@@ -54,6 +71,7 @@ export async function handlePersonaHttp(req:http.IncomingMessage,res:http.Server
                 return;
             }
             case 'inbox-refresh':send(200,await messaging.refreshInbox(owner,id,String(input.binding||'')));return;
+            case 'inbox-conversation-refresh':send(200,await messaging.refreshInboxConversation(owner,id,input.binding,input.conversation));return;
             case 'messaging-groups':send(200,{groups:await messaging.agentGroups(owner,id,String(input.binding||''),String(input.query||''))});return;
             case 'messages':send(200,personas.submit(owner,id,input));return;
             case 'clear':send(200,personas.clear(owner,id));return;
@@ -69,6 +87,7 @@ export async function handlePersonaHttp(req:http.IncomingMessage,res:http.Server
             case 'bind':{const result=messaging.bindAgent(owner,id,input.binding);messaging.setAgentPrompt(owner,id,personas.read(owner,id).prompt);send(200,result);return;}
             case 'inbox':send(200,await messaging.inboxActionRequest(owner,id,input.binding,input.conversation||'',input.action,input.syncRemote));return;
             case 'reply':send(200,await messaging.manualReply(owner,id,input.binding,input.conversation,input.requestId,input.text));return;
+            case 'inbox-images':send(200,await messaging.inboxImages(owner,id,input.binding,input.conversation,input.messageId));return;
             case 'reply-image':send(200,await messaging.manualImageReply(owner,id,input.binding,input.conversation,input.requestId,input.image));return;
             case 'channel-start':messaging.assertAgentBinding(owner,id,input.binding);await messaging.start(input.binding);send(200,{ok:true});return;
             case 'channel-stop':messaging.assertAgentBinding(owner,id,input.binding);messaging.stop(input.binding);send(200,{ok:true});return;

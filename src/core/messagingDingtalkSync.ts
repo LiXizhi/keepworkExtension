@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import { dws } from './messagingDingtalk';
-import { Incoming, automatedText, dingtalkMessageTime } from './messagingPolicy';
+import { Incoming, automatedSender, automatedText, dingTalkMessageId, dingtalkMessageTime } from './messagingPolicy';
 
 // The event status endpoint on some DWS versions omits the personal open ID.
 // Resolve the authenticated stable user ID; never infer identity from a name.
@@ -28,6 +28,59 @@ const DAY = 86400000;
 const OVERLAP = 10 * 60000;
 export interface DingTalkSyncState { since: number; pending?: { start: number; end: number; cursor: string; visited?: string[] } }
 export interface RecoveredMessage extends Incoming { direction: string }
+
+function belongsToCorp(value:any,corp:string) {
+    return [value?.corpId,value?.corp_id].every(id=>id==null || id==='' || id===corp);
+}
+
+/** Direct events without a conversation ID use the peer's open ID as their local key. */
+export async function dingTalkPeerConversation(root:string,profile:string,peer:string,call=dws) {
+    if (!dingTalkMessageId(peer) || peer.startsWith('-')) throw Error('无法确认钉钉单聊对象');
+    const response=await call(['chat','+conversation-info','--open-dingtalk-id',peer,'--profile',profile,'-f','json'],root);
+    const data=response?.result ?? response?.data ?? response;
+    const info=data?.conversationInfo;
+    if (info?.singleChat!==true || !dingTalkMessageId(info.openConversationId) || info.openConversationId.startsWith('-') ||
+        [response,data,info].some(v=>v.success===false || v.error || v.partial || !belongsToCorp(v,profile.split(':')[0])))
+        throw Error('无法确认钉钉单聊会话');
+    return info.openConversationId;
+}
+
+/** One latest page for an already scoped conversation, independent of account backfill. */
+export async function latestDingTalkPage(root:string, profile:string, conversation:string, direct:boolean,
+    peerKey:boolean, check:()=>void, call=dws) {
+    const flags=['--profile',profile,'--format','json'];
+    const status=await call(['event','status',...flags],root);
+    check();
+    const identity=status?.identity;
+    if (!identity?.corp_id || !identity.user_id || identity.corp_id+':'+identity.user_id!==profile ||
+        status.error || status.success===false) throw Error('DWS identity does not match configured profile');
+    const self=identity.open_dingtalk_id || await dingtalkHistorySelf(root,profile,call);
+    if (!dingTalkMessageId(self)) throw Error('无法核实本人钉钉身份');
+    check();
+    const remote=peerKey ? await dingTalkPeerConversation(root,profile,conversation,call) : conversation;
+    check();
+    const value=await call(['chat','+chat-messages','--group',remote,'--limit','50','--order','desc','--no-reactions',...flags],root);
+    check();
+    if (value?.contractVersion!=='im.message-list.v1' || !Array.isArray(value.messages) || value.messages.length>50 ||
+        value.error || value.success===false || value.ok===false || value.partial || value.failedCount || value.failures?.length ||
+        !belongsToCorp(value,identity.corp_id) ||
+        (value.complete!==true && value.hasMore!==true)) throw Error('钉钉会话消息读取不完整');
+    const rows: (RecoveredMessage & {remoteConversationId?:string})[]=[];
+    for (const row of value.messages) {
+        const time=dingtalkMessageTime(row?.createTime);
+        if (!dingTalkMessageId(row?.messageId) || !dingTalkMessageId(row.senderId) || !Number.isFinite(time) || time<=0 ||
+            row.conversationId!==remote || !belongsToCorp(row,identity.corp_id))
+            throw Error('钉钉会话消息身份或时间不匹配');
+        const text=typeof row.text==='string' && row.text.trim() ? row.text.slice(0,16000) : '[非文本消息]';
+        const outgoing=row.senderId===self || row.senderId===identity.user_id;
+        if (peerKey && !outgoing && row.senderId!==conversation) throw Error('钉钉单聊对象不匹配');
+        rows.push({id:row.messageId, conversation, sender:row.senderId, time, text,
+            ...(peerKey ? {remoteConversationId:remote} : {}), kind:direct?'direct':'group', direction:outgoing?'out':'in',
+            automated:automatedSender(row)||automatedText(text)||text==='[非文本消息]'});
+    }
+    // hasMore alone refers to older pages, not to gaps in the latest window.
+    return {rows,partial:value.truncated===true};
+}
 // DWS list-all uses China-local wall times, independent of the daemon's timezone.
 function wallTime(time: number) { return new Date(time + 8 * 3600000).toISOString().slice(0,19).replace('T',' '); }
 export function historyPage(value: any, self: string, userId: string, corp?: string): { messages: RecoveredMessage[]; next: string } {

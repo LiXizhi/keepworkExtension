@@ -28,13 +28,36 @@ export function parseReplyImage(input: unknown): ReplyImage {
     const bytes = Buffer.from(base64, 'base64');
     if (!bytes.length || bytes.length > replyImageCapability.maxBytes) throw Error('图片不能为空且不能超过 5 MiB');
     if (bytes.toString('base64') !== base64) throw Error('图片数据无效');
-    let extension = '';
-    if (mimeType === 'image/png' && bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) && bytes.toString('ascii', 12, 16) === 'IHDR') extension = 'png';
-    else if (mimeType === 'image/jpeg' && bytes.length >= 4 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) extension = 'jpg';
-    else if (mimeType === 'image/gif' && bytes.length >= 13 && ['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6))) extension = 'gif';
-    else if (mimeType === 'image/webp' && bytes.length >= 20 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') extension = 'webp';
-    if (!extension) throw Error('图片内容与类型不符或图片已损坏');
+    const actual = rasterType(bytes);
+    if (!actual || actual !== mimeType) throw Error('图片内容与类型不符或图片已损坏');
+    const extension = mimeType === 'image/jpeg' ? 'jpg' : mimeType.slice('image/'.length);
     return { bytes, extension, metadata: { name, mimeType, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), transport: 'file' } };
+}
+
+export function rasterType(bytes: Buffer) {
+    if (bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) && bytes.toString('latin1', 12, 16) === 'IHDR') return 'image/png';
+    if (bytes.length >= 4 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'image/jpeg';
+    if (bytes.length >= 13 && ['GIF87a', 'GIF89a'].includes(bytes.toString('latin1', 0, 6))) return 'image/gif';
+    if (bytes.length >= 20 && bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+    return undefined;
+}
+
+export const maxTaskImageBytes = 8 * 1024 * 1024;
+
+/** Only the transient request passed to the model retains these URLs. */
+export function parseTaskImages(input: unknown, context: unknown): string[] | undefined {
+    if (input === undefined) return;
+    if (context !== 'isolated') throw Object.assign(Error('图片仅支持独立分身任务'), {code:'UNSUPPORTED_FEATURE'});
+    if (!Array.isArray(input) || !input.length || input.length > 4) throw Error('请选择 1–4 张图片');
+    let total = 0;
+    return input.map(url => {
+        const prefix = typeof url === 'string' && /^data:(image\/(?:jpeg|png|webp|gif));base64,/.exec(url);
+        if (!prefix) throw Error('需要内嵌的 PNG、JPEG、GIF 或 WebP 图片');
+        const image = parseReplyImage({name:'image', mimeType:prefix[1], base64:url.slice(prefix[0].length)});
+        total += image.bytes.length;
+        if (total > maxTaskImageBytes) throw Error('图片总大小不能超过 8 MiB');
+        return url;
+    });
 }
 
 export function stageReplyImage(root: string, image: ReplyImage): { relative: string; cleanup: () => void } {

@@ -9,7 +9,7 @@ const ts=require('typescript');
 function moduleFor(mocks, entry='./personas') {
     // Persona orchestration tests run independently of the interactive Windows desktop.
     const dependencies = {'./wechatWindow': {windowsWechat:null}, ...mocks};
-    const core = new Set(['./personaWechat','./personaWechatIntent','./personaMessaging','./agentRolePolicy','./personaSales',
+    const core = new Set(['./messagingImage','./personaWechat','./personaWechatIntent','./personaMessaging','./agentRolePolicy','./personaSales',
         './agentJobs','./agentJobProtocol','./personaCredentials']);
     function load(id) {
         const file = path.resolve(__dirname, '../src/core', id + '.ts');
@@ -63,6 +63,103 @@ function fixture(t,backend='keepwork'){
     return {service,home,pending,peerRequests,calls,callbacks,nextPersonaRun,startService,vault,sessions,messaging,factory,setClient:value=>{client=value;}};
 }
 const tick=()=>new Promise(r=>setImmediate(r));
+test('isolated taskModel overrides only one Keepwork text or vision request without new authority or preference changes', async t=>{
+    const f=fixture(t,'codex'), id='first';
+    const view=()=>f.service.read('owner',id);
+    const submit=input=>f.service.submit('owner',id,input);
+    const before=view();
+    assert.equal(before.taskModelVersion,1);
+    assert.equal(f.service.list('owner').find(row=>row.id===id).taskModelVersion,1);
+    const task={requestId:'choose',contextMode:'isolated',text:'答复这条消息'};
+    for(const taskModel of [null,'',' keepwork-pro','keepwork-pro ','keepwork-other','codex',{},['keepwork-pro'],true,0]){
+        assert.throws(()=>submit({...task,taskModel}),{code:'UNSUPPORTED_FEATURE'});
+    }
+    for(const contextMode of [undefined,'conversation']){
+        assert.throws(()=>submit({...task,contextMode,taskModel:'keepwork-pro'}),{code:'UNSUPPORTED_FEATURE'});
+    }
+    assert.deepEqual(view().messages,[]);
+    assert.equal(f.peerRequests.length,0);
+    const png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+    const choices=['keepwork-flash','keepwork-max','keepwork-auto','keepwork-lite','keepwork-pro'];
+    for(const [i,taskModel] of choices.entries()){
+        const request={...task,taskModel,requestId:i ? 'pick-'+i : task.requestId,
+            ...(i===1 ? {images:[png]} : {}), ownerComposer:true, wechatContextVersion:1};
+        assert.equal(submit(request).job.taskModel,taskModel);
+        assert.equal(submit(request).job.taskModel,taskModel);
+        assert.equal(f.peerRequests.length+f.pending.length,i+1);
+        if(i===1){
+            const {input,resolve}=f.peerRequests.at(-1);
+            assert.equal(input.model,taskModel);
+            assert.equal(input.tools,undefined);
+            assert.equal(input.messages.length,2);
+            assert.equal(input.messages[1].content[1].image_url.url,png);
+            resolve({result:'答复'});
+        } else {
+            const {input,resolve,executeTool}=f.pending.at(-1);
+            assert.equal(input.model,taskModel);
+            assert.equal(input.question,task.text);
+            assert.deepEqual(input.history,[]);
+            assert.ok(input.tools.some(t=>t.function.name==='read_file'));
+            assert.equal((await executeTool('get_persona_config',{})).canSelfEdit,false);
+            await assert.rejects(executeTool('update_persona_profile',{}),/主人直接/);
+            resolve('答复');
+        }
+        await tick();
+        const after=view();
+        assert.equal(after.job.state,'done');
+        assert.equal(after.job.taskModel,taskModel);
+        assert.deepEqual(after.preference,before.preference);
+        assert.equal(after.model,before.model);
+        assert.equal(after.executor,before.executor);
+    }
+    submit({...task,requestId:'failed',taskModel:'keepwork-max'});
+    f.pending.at(-1).reject(Error('model rejected'));await tick();
+    assert.equal(view().job.state,'error');
+    assert.equal(f.calls.length,0);
+    assert.equal(f.peerRequests.length,1);
+    assert.equal(f.pending.length,choices.length);
+    const ordinary=submit({requestId:'ordinary',text:'next'});
+    assert.ok(!Object.hasOwn(ordinary.job,'taskModel'));
+    await tick();
+    assert.equal(f.calls[0].input.backend,'codex');
+    assert.equal(f.calls[0].input.model,'preferred');
+    f.callbacks.get('native')({session:{status:'completed',items:[{type:'agentMessage',text:'ok'}]}});await tick();
+});
+test('isolated vision carries transient image_url parts only to the model, without tools, sessions or replay',async t=>{
+    const f=fixture(t,'codex'),id='first',service=f.service;
+    assert.equal(service.read('owner',id).taskImageVersion,1);
+    const png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+    const task={requestId:'see',text:'请根据图片回复',contextMode:'isolated',images:[png]};
+    const submit=body=>service.submit('owner',id,body);
+    for(const images of [null,[],[png,png,png,png,png],['https://example.invalid/a.jpg'],['data:image/jpeg;base64,aGk='],[png.replace('png','jpeg')]])
+        assert.throws(()=>submit({...task,images}));
+    assert.throws(()=>submit({...task,contextMode:'conversation'}),{code:'UNSUPPORTED_FEATURE'});
+    assert.equal(f.peerRequests.length,0);
+    assert.equal(submit(task).job.imageCount,1);
+    assert.equal(submit(task).job.id,'see');
+    assert.equal(f.peerRequests.length,1);
+    const {input,resolve}=f.peerRequests[0];
+    assert.equal(input.tools,undefined);
+    assert.deepEqual(input.messages[1],{role:'user',content:[
+        {type:'text',text:task.text},{type:'image_url',image_url:{url:png}}
+    ]});
+    assert.equal(input.messages.length,2);
+    assert.equal(f.calls.length,0);
+    assert.equal(f.pending.length,0);
+    resolve({result:'图中有一部电梯'});await tick();
+    const view=service.read('owner',id);
+    assert.equal(view.job.state,'done');
+    assert.equal(view.messages.at(-1).text,'图中有一部电梯');
+    assert.equal(JSON.stringify(view).includes(png),false);
+    const files=fs.readdirSync(f.home,{recursive:true}).map(file=>path.join(f.home,file)).filter(file=>fs.statSync(file).isFile());
+    assert.ok(files.length);
+    for(const file of files)assert.equal(fs.readFileSync(file,'utf8').includes(png.slice(png.indexOf(',')+1)),false);
+    submit({...task,requestId:'unsafe'});
+    f.peerRequests[1].resolve({result:'not usable',tool_calls:[{name:'run_terminal'}]});await tick();
+    assert.equal(service.read('owner',id).job.state,'error');
+    assert.equal(f.calls.length,0);
+    assert.equal(f.pending.length,0);
+});
 test('persona chat uses the current name without changing the stored role or skill envelope',async t=>{
     const f=fixture(t),prompt='你是我的长期 AI 分身。对外称呼：小禾。\n\n【已配置技能 · AIChat】\n[]';
     for(const [requestId,name] of [['before','原名'],['after','爱妃']]){

@@ -209,6 +209,144 @@ fn native_cli_model_preferences_never_reach_keepwork() {
 }
 
 #[test]
+fn task_model_is_scoped_and_rejected_before_mutation() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = PersonaStore::open(dir.clone());
+    let presence = Arc::new(PresenceState::new());
+    let origin = "https://keepwork.com";
+    let owner_key = "a".repeat(32);
+    let owner = format!("{:x}", Sha256::digest(format!("{origin}\0{owner_key}")));
+    let id = "default-persona";
+    let preference = json!({"backend":"keepwork","model":"keepwork-lite"});
+    presence
+        .remember_client(&crate::presence::RememberClientInput {
+            session_id: "fixture",
+            url: "https://keepwork.com/chat",
+            token: "fixture",
+            base_url: None,
+            owner: Some(&owner_key),
+            origin,
+            handler: false,
+            brain_root: None,
+            default_executor: Some(&preference),
+        })
+        .unwrap();
+    store
+        .upsert(
+            &presence,
+            &owner,
+            &json!({"id":id,"name":"测试","model":"keepwork-pro","root":""}),
+        )
+        .unwrap();
+    let original = store.read(&owner, id, i64::MAX).unwrap();
+    assert_eq!(original["taskModelVersion"], 1);
+    assert_eq!(store.list(&owner)["agents"][0]["taskModelVersion"], 1);
+    let submit = |body: Value| store.submit(&presence, &owner, id, &body);
+    for model in [
+        json!(null),
+        json!(true),
+        json!(""),
+        json!("keepwork-fast"),
+        json!(" keepwork-max"),
+        json!("codex"),
+    ] {
+        assert!(submit(
+            json!({"requestId":"check","text":"hello","taskModel":model,"contextMode":"isolated"})
+        )
+        .is_err());
+    }
+    assert!(
+        submit(json!({"requestId":"check","text":"hello","taskModel":"keepwork-max"})).is_err()
+    );
+    assert_eq!(store.read(&owner, id, i64::MAX).unwrap(), original);
+    // Enter a runtime without polling it. Observe accepted jobs without starting
+    // any live model requests, then advance each through the store manually.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    for model in [
+        "keepwork-flash",
+        "keepwork-max",
+        "keepwork-lite",
+        "keepwork-auto",
+        "keepwork-pro",
+    ] {
+        let view = submit(
+            json!({"requestId":model,"text":"hello","contextMode":"isolated","taskModel":model}),
+        )
+        .unwrap();
+        assert_eq!(view["job"]["taskModel"], model);
+        assert_eq!(view.get("preference"), original.get("preference"));
+        let spec = RunSpec {
+            key: file_key(&owner, id),
+            owner: owner.clone(),
+            id: id.into(),
+            request_id: model.into(),
+            text: "hello".into(),
+            context_mode: "isolated".into(),
+        };
+        let prepared = store.begin_run(&spec, "").unwrap();
+        assert_eq!(prepared.model, model);
+        assert!(prepared.history.is_empty());
+        assert_eq!(
+            store.read(&owner, id, i64::MAX).unwrap()["job"]["taskModel"],
+            model
+        );
+        store.finish(&spec, Ok("answer".into()), false, 0, 0);
+        let result = store.read(&owner, id, i64::MAX).unwrap();
+        assert_eq!(result["job"]["state"], "done");
+        assert_eq!(result["job"]["taskModel"], model);
+        assert_eq!(result["model"], "keepwork-pro");
+        assert_eq!(result.get("preference"), original.get("preference"));
+    }
+    let ordinary = submit(json!({"requestId":"legacy","text":"ordinary"})).unwrap();
+    assert!(ordinary["job"].get("taskModel").is_none());
+    assert_eq!(ordinary["preference"], preference);
+    assert_eq!(resolve_model(&ordinary), "keepwork-pro");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn task_model_reaches_keepwork_text_and_image_requests() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = PersonaStore::open(dir.clone());
+    let client: AichatClient =
+        serde_json::from_value(json!({"url":"","token":"fixture","baseURL":"","seenAt":0}))
+            .unwrap();
+    let spec = RunSpec {
+        key: "fixture".into(),
+        owner: "owner".into(),
+        id: "agent".into(),
+        request_id: "request".into(),
+        text: "question".into(),
+        context_mode: "isolated".into(),
+    };
+    let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+    for image in [false, true] {
+        let mut row = json!({"id":spec.id,"model":"keepwork-pro","job":{"id":spec.request_id,"taskModel":"keepwork-flash"}});
+        if image {
+            row["job"]["imageCount"] = json!(1);
+        }
+        store.lock().rows.insert(spec.key.clone(), row);
+        let prepared = store.begin_run(&spec, "").unwrap();
+        let answer=MODEL_FIXTURE.scope(|payload|{
+            assert_eq!(payload["model"],"keepwork-flash");
+            assert!(payload.get("localTools").is_none());
+            json!({"result":if payload["messages"][1]["content"].is_array() {"image"} else {"text"}})
+        },async {
+            if image {
+                vision::answer(client.clone(),prepared,vec!["data:image/png;base64,fixture".into()],&mut cancel).await
+            } else {
+                store.run_with_tools(client.clone(),prepared,&spec,&mut cancel).await.0
+            }
+        }).await.unwrap();
+        assert_eq!(answer, if image { "image" } else { "text" });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn snapshots_do_not_advertise_unimplemented_execution_capabilities() {
     let view = project_view(&json!({"id":"role","prompt":"write files"}), None);
     assert_eq!(view["taskContextVersion"], 1);

@@ -32,6 +32,8 @@ pub(crate) async fn handle_inner(
         let route: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
         if route.len() == 4 && route[3] == "reply-image" {
             read_json_bounded(headers, req, 7 * 1024 * 1024 + 65_536).await?
+        } else if route.len() == 4 && route[3] == "messages" {
+            read_json_bounded(headers, req, vision::MAX_BODY_WITH_IMAGES).await?
         } else if route.len() == 4 && route[3] == "feishu-settings" {
             // A save includes both the draft and the expected on-disk pair.
             read_json_bounded(headers, req, 4 * MAX_BODY).await?
@@ -252,6 +254,25 @@ async fn post_action_inner(
             messaging.set_agent_prompt(owner, id, &agent_prompt());
             Ok(store.read(owner, id, i64::MAX)?)
         }
+        "inbox-images" => messaging
+            .inbox_images(
+                owner,
+                id,
+                input["binding"].as_str().unwrap_or(""),
+                input["conversation"].as_str().unwrap_or(""),
+                input["messageId"].as_str().unwrap_or(""),
+            )
+            .await
+            .map_err(|error| error.into_persona_error()),
+        "inbox-conversation-refresh" => messaging
+            .inbox_conversation_refresh(
+                owner,
+                id,
+                input["binding"].as_str().unwrap_or(""),
+                input["conversation"].as_str().unwrap_or(""),
+            )
+            .await
+            .map_err(|error| error.into_persona_error()),
         "inbox-refresh" => messaging
             .inbox_refresh(owner, id, input["binding"].as_str().unwrap_or(""))
             .await
@@ -1143,7 +1164,21 @@ async fn read_json_bounded(
     if bytes.is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_slice(&bytes).map_err(|_| PersonaError::bad("Invalid JSON"))
+    let input: Value =
+        serde_json::from_slice(&bytes).map_err(|_| PersonaError::bad("Invalid JSON"))?;
+    if limit == vision::MAX_BODY_WITH_IMAGES && bytes.len() > MAX_BODY {
+        let image_bytes: usize = input["images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::len)
+            .sum();
+        if bytes.len().saturating_sub(image_bytes) > MAX_BODY {
+            return Err(PersonaError::bad("Request too large"));
+        }
+    }
+    Ok(input)
 }
 
 pub(crate) fn event_stream(store: Arc<PersonaStore>, owner: &str) -> Response {

@@ -206,9 +206,9 @@ async function startRust({ requireAuth = false, env = {}, home, port } = {}) {
   return startDaemon('rust', rustBinary(), requireAuth ? ['--require-auth'] : [], env, { home, port });
 }
 
-async function startNode() {
+async function startNode({ env = {}, home, port } = {}) {
   if (!hasNodeReference()) return null;
-  return startDaemon('node', process.execPath, [nodeEntry], {});
+  return startDaemon('node', process.execPath, [nodeEntry], env, { home, port });
 }
 
 async function mcpInitialize(base, { streamed = false } = {}) {

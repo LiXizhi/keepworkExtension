@@ -197,6 +197,8 @@ pub(crate) fn project_view(row: &Value, detail: Option<Detail>) -> Value {
     view["wechatStatus"] = json!("未绑定");
     view["sales"] = Value::Null;
     view["taskContextVersion"] = json!(1);
+    view["taskImageVersion"] = json!(1);
+    view["taskModelVersion"] = json!(1);
     view["groupWorkActive"] = json!(false);
     view["nicknameSync"] = json!({ "pending": false, "warnings": [] });
     view["cliApproval"] = json!({ "scope": "ask" });

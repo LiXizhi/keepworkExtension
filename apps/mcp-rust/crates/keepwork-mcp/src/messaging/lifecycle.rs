@@ -520,6 +520,9 @@ impl MessagingService {
             }
             if run.binding.channel == "dingtalk" {
                 view["inboxReadVersion"] = json!(1);
+                view["inboxImageVersion"] = json!(1);
+                view["inboxRefreshVersion"] = json!(1);
+                view["inboxConversationRefreshVersion"] = json!(1);
             }
             view["unreadScope"] = json!("all");
             view["groups"] = json!([]);

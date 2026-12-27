@@ -22,6 +22,7 @@ mod store;
 mod tests;
 mod util;
 mod view;
+mod vision;
 mod wechat;
 mod wechat_command;
 mod wechat_identity;

@@ -3,7 +3,7 @@ use super::*;
 use super::{policy::Incoming, service::Inner};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-const MAX_IMAGE: usize = 5 * 1024 * 1024;
+pub(super) const MAX_IMAGE: usize = 5 * 1024 * 1024;
 const TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 pub(crate) fn capability() -> Value {
@@ -16,6 +16,21 @@ struct Image {
     extension: &'static str,
     bytes: Vec<u8>,
     digest: String,
+}
+
+/// Shared raster allowlist for uploads and authenticated DingTalk downloads.
+pub(crate) fn raster_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 && &bytes[12..16] == b"IHDR" {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") && bytes.len() >= 4 {
+        Some("image/jpeg")
+    } else if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) && bytes.len() >= 13 {
+        Some("image/gif")
+    } else if bytes.len() >= 20 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 impl Image {
@@ -44,27 +59,13 @@ impl Image {
         if bytes.is_empty() || bytes.len() > MAX_IMAGE {
             return Err(MessageError::bad("图片不能为空且不能超过 5 MiB"));
         }
-        let extension = match mime {
-            "image/png"
-                if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-                    && bytes.len() >= 24
-                    && &bytes[12..16] == b"IHDR" =>
-            {
-                "png"
-            }
-            "image/jpeg" if bytes.starts_with(b"\xff\xd8\xff") && bytes.len() >= 4 => "jpg",
-            "image/gif"
-                if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
-                    && bytes.len() >= 13 =>
-            {
-                "gif"
-            }
-            "image/webp"
-                if bytes.len() >= 20 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" =>
-            {
-                "webp"
-            }
-            _ => return Err(MessageError::bad("图片内容与类型不符或图片已损坏")),
+        let detected = raster_type(&bytes)
+            .filter(|&detected| detected == mime)
+            .ok_or_else(|| MessageError::bad("图片内容与类型不符或图片已损坏"))?;
+        let extension = if detected == "image/jpeg" {
+            "jpg"
+        } else {
+            &detected[6..]
         };
         let digest = format!("{:x}", Sha256::digest(&bytes));
         Ok(Self {

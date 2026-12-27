@@ -37,6 +37,26 @@ fn multi_enterprise(args: &[String], command: &str, subcommand: &str) {
         _ => panic!("missing or unknown --profile"),
     };
     match (command, subcommand) {
+        ("event", "status") if Path::new(".dws-thread-page.json").exists() => {
+            println!(r#"{{"identity":{{"corpId":"corp{n}","userId":"user{n}","openDingTalkId":"oid-{n}","corp_id":"corp{n}","user_id":"user{n}","open_dingtalk_id":"oid-{n}"}},"bus":{{"live":{{"consumers":[]}}}},"subscriptions":[]}}"#);
+        }
+        ("chat", "+chat-messages") if Path::new(".dws-thread-page.json").exists() => {
+            fs::write(".dws-thread-called", "1").unwrap();
+            assert_eq!(n, 1);
+            let arg = |flag: &str| args.windows(2).find(|p| p[0] == flag).map(|p| p[1].as_str());
+            assert_eq!(
+                arg("--group").or(arg("--conversation-id")).or(arg("--open-conversation-id")),
+                Some("cid1")
+            );
+            assert_eq!(arg("--limit"), Some("50"));
+            assert!(args.iter().any(|a| a == "--no-reactions"));
+            assert!(!args.iter().any(|a| a == "--page-all" || a == "--download-resources"));
+            println!("{}", fs::read_to_string(".dws-thread-page.json").unwrap());
+        }
+        ("chat", "message") if Path::new(".dws-thread-page.json").exists() => {
+            assert_eq!(args[2], "list-all");
+            println!(r#"{{"success":true,"result":{{"conversationMessagesList":[],"hasMore":false}}}}"#);
+        }
         ("event", "status") => {
             println!(r#"{{"identity":{{"corpId":"corp{n}","userId":"user{n}","openDingTalkId":"oid-{n}"}},"bus":{{"live":{{"consumers":[]}}}},"subscriptions":[]}}"#);
         }
@@ -87,6 +107,32 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or_default();
     let subcommand = args.get(1).map(String::as_str).unwrap_or_default();
+    // Inbound images are resolved in a fresh private cwd, not the brain root.
+    // The fixture ledger and bytes live next to this isolated test binary.
+    if (command, subcommand) == ("chat", "+messages-mget")
+        && args.iter().any(|arg| arg == "--download-resources")
+    {
+        let dir = executable.parent().unwrap();
+        let arg = |key: &str| {
+            args.windows(2)
+                .find(|pair| pair[0] == key)
+                .map(|pair| pair[1].as_str())
+        };
+        assert_eq!(arg("--profile"), Some("corp1:user1"));
+        assert_eq!(arg("--msg-ids"), Some("image-1"));
+        assert_eq!(arg("--output-dir"), Some("images"));
+        assert!(args.iter().any(|arg| arg == "--no-reactions"));
+        assert!(!args.iter().any(|arg| arg == "--no-threads"));
+        fs::write(
+            dir.join("download-cwd"),
+            env::current_dir().unwrap().to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        fs::create_dir_all("images").unwrap();
+        fs::copy(dir.join("fixture.png"), "images/fixture.png").unwrap();
+        println!("{}", fs::read_to_string(dir.join("ledger.json")).unwrap());
+        return;
+    }
     if executable.file_stem() == Some(OsStr::new("lark-cli")) {
         if Path::new(".feishu-auth-not-ready").exists() {
             println!(

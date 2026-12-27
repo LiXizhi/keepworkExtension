@@ -54,6 +54,140 @@ function fixture(t, channel = 'dingtalk', fileSystem = fs) {
     return { dir, root, home, service, binding, runtime, calls, taskCalls, create, reply, set hook(value) { hook = value; }, set taskHook(value) { taskHook = value; } };
 }
 
+test('inbox images use scoped native DWS richText references, validate the ledger and clean private files', async t => {
+    const f=fixture(t), id=f.binding.id, service=f.service;
+    const message=service.box(id).messages[0];
+    message.text='[图片消息](mediaId=@picture)caption';
+    const read=(owner='owner',cid='group',mid=message.id) => service.inboxImages(owner,'default-persona',id,cid,mid);
+    assert.equal(service.agentBindings('owner','default-persona')[0].inboxImageVersion,1);
+    await assert.rejects(read('foreign'));
+    await assert.rejects(read('owner','other'));
+    await assert.rejects(read('owner','group','other'));
+    assert.equal(f.calls.length,0);
+    let mutate=()=>{}, dir;
+    f.hook=(args,cwd)=>{
+        assert.equal(args[args.indexOf('--profile')+1],'real-corp:real-user');
+        if(args[0]==='event')return {identity:{corp_id:'real-corp',user_id:'real-user'}};
+        assert.deepEqual(args.slice(0,8),['chat','+messages-mget','--msg-ids',message.id,'--no-reactions','--download-resources','--output-dir','images']);
+        assert.notEqual(cwd,f.root);
+        dir=cwd;
+        fs.mkdirSync(path.join(cwd,'images'));
+        fs.writeFileSync(path.join(cwd,'images','picture.png'),png);
+        const data={complete:true,failedCount:0,messages:[{
+            conversationId:'group',senderId:'peer',messageId:message.id,msgType:'richText',messageType:'richText',text:message.text,
+            resourceRefs:[{resourceId:'@picture',type:'mediaId',download:{ready:true}}]
+        }],resourceDownloads:{ok:true,failedCount:0,partial:false,downloads:[{
+            messageId:message.id,resourceId:'@picture',resourceType:'mediaId',localPath:'images/picture.png',sizeBytes:png.length
+        }]}};
+        mutate(data);
+        return data;
+    };
+    assert.deepEqual(await read(),{messageId:message.id, images:[{mimeType:'image/png',data:png.toString('base64')}]});
+    assert.ok(!fs.existsSync(dir));
+    assert.equal(JSON.stringify(service.box(id)).includes(png.toString('base64')),false);
+    for (mutate of [
+        data=>data.messages[0].conversationId='wrong',
+        data=>data.messages[0].senderId='other',
+        data=>data.messages[0].corpId='foreign',
+        data=>data.resourceDownloads.failures=[{}],
+        data=>data.messages[0].resourceRefs[0].resourceId='@wrong',
+        data=>data.messages[0].messageType='text',
+        data=>data.resourceDownloads.downloads[0].localPath='../picture.png',
+        data=>data.resourceDownloads.downloads[0].messageId='other',
+        data=>data.resourceDownloads.downloads[0].sizeBytes++,
+        data=>data.complete=false,
+        ()=>fs.writeFileSync(path.join(dir,'images','picture.png'),Buffer.alloc(png.length)),
+        ()=>f.runtime.binding.agentOwner='other',
+    ]) {
+        await assert.rejects(read());
+        assert.ok(!fs.existsSync(dir));
+    }
+});
+
+test('opening a scoped DingTalk conversation imports only that latest page, never triggers replies or alters account cursors',async t=>{
+    const f=fixture(t), {service,binding,calls,home,runtime}=f;
+    const box=service.box(binding.id), time=box.messages[0].time, read=time-5000;
+    box.read.group=read;
+    box.paused=['group'];
+    const refresh=(conversation='group',owner='owner')=>service.refreshInboxConversation(owner,'default-persona',binding.id,conversation);
+    assert.equal(service.agentBindings('owner','default-persona')[0].inboxConversationRefreshVersion,1);
+    await assert.rejects(refresh('group','foreign'));
+    await assert.rejects(refresh('unknown'));
+    assert.deepEqual(calls,[]);
+    const status={identity:{corp_id:'real-corp',user_id:'real-user',open_dingtalk_id:'self'}};
+    const photo={messageId:'phone',conversationId:'group',senderId:'self',createTime:time+500,text:'[图片消息](mediaId=@picture)caption'};
+    const result={contractVersion:'im.message-list.v1',complete:false,hasMore:true,partial:false,failedCount:0,stopReason:'single_page',
+        messages:[photo,photo,{...photo,messageId:'in-group',senderId:'peer',text:'existing'},
+        {...photo,messageId:'earlier',createTime:time-1000,senderId:'peer',text:'earlier'}]};
+    f.hook=args=>{
+        assert.equal(args[args.indexOf('--profile')+1],binding.profile);
+        if(args[0]==='event')return status;
+        assert.deepEqual(args.slice(0,4),['chat','+chat-messages','--group','group']);
+        assert.equal(args[args.indexOf('--limit')+1],'50');
+        assert.ok(args.includes('--no-reactions'));
+        return result;
+    };
+    const [a,b]=await Promise.all([refresh(),refresh()]);
+    assert.deepEqual(a,{status:'current',conversation:'group',imported:2});
+    assert.deepEqual(a,b);
+    assert.equal(calls.length,2);
+    assert.equal((await refresh()).imported,0);
+    assert.deepEqual(box.messages.filter(m=>m.conversation==='group').map(m=>[m.id,m.direction,m.state]),
+        [['earlier','in','synced'],['in-group','in',undefined],['phone','out','synced']]);
+    assert.equal(box.read.group,read);assert.deepEqual(box.paused,['group']);
+    assert.equal(runtime.queues.size,0);
+    assert.equal(fs.readdirSync(home).some(file=>file.endsWith('cursor.json')),false);
+    const before=JSON.stringify(box);
+    for (const invalid of [{...result,failedCount:1},{...result,partial:true},
+        {...result,messages:[{...photo,messageId:'candidate'},{...photo,conversationId:'other'}]},
+        {...result,messages:[{...photo,corpId:'foreign'}]}]) {
+        f.hook=args=>args[0]==='event'?status:invalid;
+        await assert.rejects(refresh());
+        assert.equal(JSON.stringify(box),before);
+    }
+    f.hook=args=>{if(args[0]==='event')return status;runtime.binding.agentOwner='other';return result;};
+    await assert.rejects(refresh());
+    const feishu=fixture(t,'feishu');
+    assert.equal(feishu.service.agentBindings('owner','default-persona')[0].inboxConversationRefreshVersion,undefined);
+    await assert.rejects(feishu.service.refreshInboxConversation('owner','default-persona',feishu.binding.id,'group'),e=>e.code==='UNSUPPORTED_FEATURE');
+    assert.equal(feishu.calls.length,0);
+});
+
+test('sender-keyed direct refresh verifies the remote conversation and native outgoing image before download',async t=>{
+    const f=fixture(t), {service,binding}=f;
+    const box=service.box(binding.id);
+    box.messages.push(incoming('peer','direct','peer'));
+    const row={messageId:'native',senderId:'self',conversationId:'cid',createTime:Date.now(),messageType:'richText',
+        text:'[图片消息](mediaId=@picture)',resourceRefs:[{resourceId:'@picture',type:'mediaId'}]};
+    let invalid=false;
+    f.hook=(args,cwd)=>{
+        if(args[0]==='event')return {identity:{corp_id:'real-corp',user_id:'real-user',open_dingtalk_id:'self'}};
+        if(args[1]==='+conversation-info'){
+            assert.equal(args[args.indexOf('--open-dingtalk-id')+1],'peer');
+            return {result:{conversationInfo:{singleChat:true,openConversationId:'cid'}}};
+        }
+        if(args[1]==='+chat-messages'){
+            assert.equal(args[args.indexOf('--group')+1],'cid');
+            return {contractVersion:'im.message-list.v1',complete:true,messages:[row]};
+        }
+        assert.equal(args[1],'+messages-mget');
+        fs.mkdirSync(path.join(cwd,'images'));
+        fs.writeFileSync(path.join(cwd,'images','picture.png'),png);
+        return {complete:true,messages:[invalid?{...row,senderId:'another'}:row],
+            resourceDownloads:{ok:true,downloads:[{messageId:'native',resourceId:'@picture',resourceType:'mediaId',localPath:'images/picture.png',sizeBytes:png.length}]}};
+    };
+    assert.equal((await service.refreshInboxConversation('owner','default-persona',binding.id,'peer')).imported,1);
+    const read=()=>service.inboxImages('owner','default-persona',binding.id,'peer','native');
+    assert.deepEqual((await read()).images,[{mimeType:'image/png',data:png.toString('base64')}]);
+    invalid=true;
+    await assert.rejects(read());
+    invalid=false;
+    box.messages.find(m=>m.id==='native').state='sent';
+    const count=f.calls.length;
+    await assert.rejects(read());
+    assert.equal(f.calls.length,count);
+});
+
 test('image receipt correlation keeps task IDs separate and never merges different messages or senders', () => {
     assert.deepEqual(images.imageReceiptIds({result:{openTaskId:'task'}},'group'),{remoteTaskId:'task'});
     assert.deepEqual(images.imageReceiptIds({data:{result:{openMessageId:'remote',openConversationId:'group'}}},'group',true),{remoteMessageId:'remote'});
@@ -276,7 +410,7 @@ for (const change of ['close', 'gateway', 'profile', 'owner', 'scope']) test('pe
     assert.equal(fs.readdirSync(f.root).some(name => name.startsWith('.keepwork-reply-')), false);
 });
 
-test('dedicated HTTP image route alone accepts large JSON; legacy route, ownership and unsupported route behavior remain bounded', async t => {
+test('dedicated HTTP image and isolated task routes accept bounded large JSON; legacy route, ownership and unsupported route behavior remain bounded', async t => {
     const { handlePersonaHttp } = load('mcp/personaHttp'), calls = [];
     const personas = { read: (_owner, id) => { if (id === 'foreign') throw Error('Agent owner mismatch'); return { id }; } };
     const messaging = { manualImageReply: async (...args) => { calls.push(args); return { id: args[4], state: 'sent', image: { name: args[5].name } }; }, manualReply: async () => ({ id: 'legacy', text: 'hello', state: 'sent' }) };
@@ -288,6 +422,11 @@ test('dedicated HTTP image route alone accepts large JSON; legacy route, ownersh
         await handlePersonaHttp(req, res, new URL('/agents/personas' + route, 'http://127.0.0.1'), personas, messaging);
         return { status, json: async () => result };
     };
+    personas.submit=(_owner,_id,input)=>({count:input.images.length});
+    const large='a'.repeat(131073);
+    assert.equal((await send('/agent/messages',{text:large})).status,400);
+    assert.equal((await send('/agent/messages',{contextMode:'isolated',text:large,images:['x']})).status,400);
+    assert.equal((await send('/agent/messages',{contextMode:'isolated',text:'see',images:[large]})).status,200);
     const maximum = Buffer.alloc(5 * 1024 * 1024); png.copy(maximum);
     const body = { binding: 'real', conversation: 'group', requestId: 'image-request', image: image(maximum) };
     let response = await send('/agent/reply-image', body); assert.equal(response.status, 200); assert.equal((await response.json()).state, 'sent'); assert.equal(calls.length, 1); assert.deepEqual(calls[0].slice(1), ['agent', 'real', 'group', 'image-request', body.image]);

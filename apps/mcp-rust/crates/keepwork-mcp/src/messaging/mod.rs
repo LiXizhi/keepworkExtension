@@ -29,6 +29,7 @@ mod feishu_settings;
 mod http;
 mod image_reply;
 mod inbox;
+mod inbox_images;
 mod lifecycle;
 mod migration;
 pub(crate) mod policy;
@@ -44,6 +45,7 @@ pub(crate) use cli::{dws_call, lark_call};
 pub(crate) use dingtalk::dingtalk_group_name;
 pub(crate) use feishu::feishu_identity_checked;
 pub use http::handle_messaging_http;
+pub(crate) use image_reply::raster_type;
 pub(crate) use inbox::generate_reply;
 pub(crate) use refresh::{
     history_self as dingtalk_history_self, message_time as dingtalk_message_time,
