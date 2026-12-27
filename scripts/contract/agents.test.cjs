@@ -51,7 +51,7 @@ async function start(engine = 'rust') {
     KEEPWORK_WORKBUDDY_PATH: fixture, KEEPWORK_CODEBUDDY_PATH: fixture,
   };
   // Discovery must never fall through to a developer's installed native agents.
-  for (const backend of ['CODEX', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) {
+  for (const backend of ['CODEX', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'QWENWORK', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) {
     env['KEEPWORK_' + backend + '_PATH'] = absent;
   }
   env.KEEPWORK_COPILOT_PATH = fixture;

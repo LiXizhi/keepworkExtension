@@ -14,7 +14,7 @@ let directory, root, log, daemon;
 function environment(logFile = log) {
   const missing = path.join(directory, 'absent-cli');
   const env = { KEEPWORK_MCP_ROOT: root, KEEPWORK_AGENT_FIXTURE_LOG: logFile };
-  for (const backend of ['CODEX', 'WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) {
+  for (const backend of ['CODEX', 'WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'QWENWORK', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) {
     env['KEEPWORK_' + backend + '_PATH'] = missing;
   }
   env.KEEPWORK_DEEPSEEK_PATH = path.join(__dirname, 'fixtures', 'image-agent-cli.cjs');

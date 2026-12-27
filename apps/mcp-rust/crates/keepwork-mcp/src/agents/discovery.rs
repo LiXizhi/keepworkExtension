@@ -54,6 +54,7 @@ pub const BACKENDS: &[&str] = &[
     "cursor",
     "trae",
     "qwen",
+    "qwenwork",
     "gemini",
     "kimi",
     "codebuddy",
@@ -132,6 +133,16 @@ static DEFINITIONS: &[BackendDefinition] = &[
         npm: Some("@qwen-code/qwen-code"),
         login: "qwen",
         install_url: "https://qwenlm.github.io/qwen-code-docs/en/users/quickstart/",
+    },
+    BackendDefinition {
+        id: "qwenwork",
+        name: "千问办公",
+        protocol: Protocol::Acp,
+        commands: &["qoderclicn"],
+        args: &["--acp"],
+        npm: None,
+        login: "qoderclicn login",
+        install_url: "https://qwenwork.cn/download",
     },
     BackendDefinition {
         id: "gemini",
@@ -503,6 +514,61 @@ fn directory_launch(
     None
 }
 
+// Qwen Work keeps several versions side by side. Only consider numeric
+// release directories, newest first, and skip incomplete updates.
+fn qwenwork_windows_bins(root: &Path) -> Vec<PathBuf> {
+    let mut releases = entries(root)
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            if !name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+            {
+                return None;
+            }
+            let (version, build) = name.split_once('-')?;
+            let mut parts = version.split('.');
+            let mut number = || parts.next()?.parse::<u32>().ok();
+            let key = (number()?, number()?, number()?, build.parse::<u64>().ok()?);
+            parts.next().is_none().then_some((key, path))
+        })
+        .collect::<Vec<_>>();
+    releases.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+    releases
+        .into_iter()
+        .map(|(_, path)| path)
+        .chain(std::iter::once(root.to_owned()))
+        .map(|path| path.join("resources").join("bin").join("qoderclicn.exe"))
+        .collect()
+}
+
+fn qwenwork_bundles() -> Vec<PathBuf> {
+    let mut paths = vec![];
+    if cfg!(windows) {
+        let local = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs"));
+        let system = ["ProgramFiles", "ProgramFiles(x86)"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from);
+        for root in local
+            .into_iter()
+            .chain(system)
+            .filter(|path| path.is_absolute())
+        {
+            paths.extend(qwenwork_windows_bins(&root.join("QwenWorkCN")));
+        }
+    } else if cfg!(target_os = "macos") {
+        let user = crate::config::os_home_dir().map(|home| home.join("Applications"));
+        for root in std::iter::once(PathBuf::from("/Applications")).chain(user) {
+            for app in ["QwenWorkCN.app", "千问办公.app", "QwenWork.app"] {
+                paths.push(root.join(app).join("Contents/Resources/bin/qoderclicn"));
+            }
+        }
+    }
+    paths
+}
+
 pub fn discover(backend: &str) -> Result<CliLaunch, String> {
     let definition = definition(backend).ok_or_else(|| "Unsupported agent backend".to_string())?;
     let directories = search_dirs();
@@ -562,6 +628,13 @@ pub fn discover(backend: &str) -> Result<CliLaunch, String> {
             }
         }
         return Err(format!("Configured {} CLI not found or unsupported launcher. Fix {variable}; select its native executable or JavaScript entry.", definition.name));
+    }
+    if backend == "qwenwork" {
+        for path in qwenwork_bundles() {
+            if let Some(launch) = launch_path(&path, "desktop", definition, &directories) {
+                return Ok(launch);
+            }
+        }
     }
     let inherited = std::env::var_os("PATH")
         .or_else(|| std::env::var_os("Path"))
@@ -686,6 +759,25 @@ mod tests {
         );
         assert!(definition("gemini").unwrap().protocol.supported());
         assert!(definition("other").is_none());
+        let work = definition("qwenwork").unwrap();
+        assert_eq!(work.commands, &["qoderclicn"]);
+        assert_eq!(work.args, &["--acp"]);
+        assert_eq!(work.login, "qoderclicn login");
+        assert_eq!(definition("qwen").unwrap().commands, &["qwen"]);
+    }
+
+    #[test]
+    fn qwenwork_numeric_release_order() {
+        let root = std::env::temp_dir().join(format!("kp-qwenwork-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        for version in ["2.9.5-89", "2.10.1-12", "2.10.1-9", "9.0.0-dev", "cache"] {
+            std::fs::create_dir(root.join(version)).unwrap();
+        }
+        let expected = ["2.10.1-12", "2.10.1-9", "2.9.5-89", ""]
+            .map(|dir| root.join(dir).join("resources/bin/qoderclicn.exe"));
+        let bins = qwenwork_windows_bins(&root);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(bins, expected);
     }
 
     #[test]

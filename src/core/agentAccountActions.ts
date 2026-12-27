@@ -12,6 +12,7 @@ const flows: Record<AgentCliBackend, { login: string[]; logout?: string[]; input
     opencode: { login: ['auth', 'login'], logout: ['auth', 'logout'] },
     gemini: { login: [], logout: [], input: '/logout' },
     qwen: { login: [], input: '/auth' },
+    qwenwork: { login: ['login'] },
     kimi: { login: ['login'], logout: [], input: '/logout' },
     copilot: { login: ['login'], logout: [], input: '/logout' },
     workbuddy: { login: ['/login'], logout: [], input: '/logout' },

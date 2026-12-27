@@ -61,7 +61,7 @@ function sanitizeBase(value: unknown): string {
 }
 
 function sanitizeDefaultExecutor(value: { backend?: string; model?: string } | undefined) {
-    const backends = ['keepwork','copilot','codex','claude','workbuddy','cursor','trae','qwen','gemini','kimi','codebuddy','opencode'];
+    const backends = ['keepwork','copilot','codex','claude','workbuddy','cursor','trae','qwen','qwenwork','gemini','kimi','codebuddy','opencode'];
     if (!value || !backends.includes(String(value.backend))) return undefined;
     return { backend: String(value.backend), model: typeof value.model === 'string' ? value.model.slice(0,256) : '' };
 }

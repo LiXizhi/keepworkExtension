@@ -28,7 +28,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  if(m.method==='session/load'&&process.argv.includes('--native-list')) {update({sessionUpdate:'user_message_chunk',content:{type:'text',text:'historical user'}});update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'historical assistant'}});return reply(m.id,{});}
  if(m.method==='session/new') {
    const rejectCwd = process.argv.find(a => a.startsWith('--auth-reject-cwd='))?.slice(18);
-   if(process.argv.includes('--auth-required') || !authenticatedAtStartup || m.params.cwd === rejectCwd) return send({id:m.id,error:{code:-32000,message:'Authentication required'}});
+   if(process.argv.includes('--auth-required') || !authenticatedAtStartup || m.params.cwd === rejectCwd) return send({id:m.id,error:{code:-32000,message:process.argv.includes('--qoder-auth')?'Authentication required: Authentication is required.':'Authentication required'}});
    return reply(m.id,{...(process.argv.includes('--modes') ? {modes:modes()} : {}), ...(process.argv.includes('--config-options')?{sessionId:'same-thread',configOptions:config()}:{sessionId:'same-thread',models:{currentModelId:'fixture',availableModels:[{modelId:'fixture',name:'Fixture model'}]}})});
  }
  if(m.method==='session/set_mode') {mode=m.params.modeId;return reply(m.id,{});}

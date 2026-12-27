@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// Isolated Cursor-like ACP peer: native login is read once at process startup.
+// Isolated Cursor and 千问办公 ACP peer: native login is read once at process startup.
 // Only test-owned marker files are read. No real credentials or provider calls.
 const fs = require('node:fs');
 const readline = require('node:readline');
 
 const read = file => { try { return fs.readFileSync(file, 'utf8').trim(); } catch { return ''; } };
 const signedIn = read(process.env.KEEPWORK_CURSOR_AUTH_FIXTURE_STATE) === 'signed-in';
+const qwenWork = process.argv.includes('--acp');
+const modelId = qwenWork ? 'fixture-qwenwork' : 'fixture-cursor';
 const sessions = new Map();
 let sequence = 0;
 function log(value) {
@@ -30,12 +32,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'session/new') {
     const failure = read(process.env.KEEPWORK_CURSOR_AUTH_FIXTURE_FAILURE);
     if (failure === 'network') return reject(id, 'Connection temporarily unavailable');
-    if (failure === 'auth' || !signedIn) return reject(id, 'Authentication required');
+    if (failure === 'auth' || !signedIn) return reject(id, qwenWork ? 'Authentication required: Authentication is required.' : 'Authentication required');
     const sessionId = 'cursor-auth-' + ++sequence;
     sessions.set(sessionId, {});
     return reply(id, {
       sessionId,
-      models: { currentModelId: 'fixture-cursor', availableModels: [{ modelId: 'fixture-cursor', name: 'Fixture Cursor model' }] },
+      models: { currentModelId: modelId, availableModels: [{ modelId, name: 'Fixture model' }] },
       modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Agent' }] },
     });
   }

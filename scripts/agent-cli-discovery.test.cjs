@@ -34,6 +34,42 @@ function fixture(t, platform) {
     const put = (rel, content = '') => { const target = path.join(home, rel); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, content, { mode: 0o755 }); return target; };
     return { home, options, put };
 }
+test('千问办公 selects the newest complete Windows bundle independently of Qwen Code and PATH', t => {
+    const { home, options, put } = fixture(t, 'win32');
+    options.env.LOCALAPPDATA = path.join(home, 'Local');
+    delete options.applicationDirs;
+    const spec = AGENT_CLI.qwenwork;
+    assert.deepEqual(spec.commands, ['qoderclicn']);
+    assert.deepEqual(spec.args, ['--acp']);
+    assert.equal(spec.login, 'qoderclicn login');
+    assert.equal(spec.installUrl, 'https://qwenwork.cn/download');
+    assert.equal(spec.npm, undefined);
+    const bundle = version => 'Local/Programs/QwenWorkCN/' + version + '/resources/bin/';
+    const legacy = put('path/qwen.exe');
+    options.pathDirs = [path.dirname(legacy)];
+    put(bundle('2.11.0-26120703') + 'qwenwork.exe');
+    put(bundle('2.11.0-26120703') + 'qoderclicn-legacy.exe');
+    put(bundle('not-a-version') + 'qoderclicn.exe');
+    const resolve = () => resolveAgentCli('qwenwork', spec.args, undefined, options);
+    assert.throws(resolve, /CLI not found/);
+    const fallback = put('path/qoderclicn.exe');
+    assert.equal(resolve().path, fallback);
+    const previous = put(bundle('2.9.7-26113001') + 'qoderclicn.exe');
+    const latest = put(bundle('2.10.0-26120702') + 'qoderclicn.exe');
+    assert.deepEqual(resolve(), { executable: latest, args: ['--acp'], path: latest, source: 'desktop' });
+    assert.equal(resolveAgentCli('qwen', ['--acp'], undefined, options).path, legacy);
+    fs.unlinkSync(latest);
+    assert.equal(resolve().path, previous);
+    options.env.KEEPWORK_QWENWORK_PATH = fallback;
+    assert.equal(resolve().path, fallback);
+});
+test('千问办公 selects its macOS application bundle before PATH for login', t => {
+    const { options, put } = fixture(t, 'darwin');
+    const bundled = put('Applications/千问办公.app/Contents/Resources/bin/qoderclicn');
+    options.pathDirs = [path.dirname(put('path/qoderclicn'))];
+    const login = resolveAgentCli('qwenwork', ['login'], undefined, options);
+    assert.deepEqual(login, { executable: bundled, args: ['login'], path: bundled, source: 'desktop' });
+});
 test('Cursor discovery rejects another provider named agent, including aliases in common directories', t => {
     const { home, options, put } = fixture(t, 'darwin');
     const other = put('.grok/downloads/grok-macos', '#!/bin/sh\nexit 0\n');

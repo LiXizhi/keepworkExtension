@@ -322,7 +322,7 @@ export class Personas {
         const name=String(input.name||'').trim().slice(0,80);if(!name)throw Error('请输入分身名称');
         const root=String(input.root === undefined ? (old ? old.root : (this.rows.get(this.key(owner,'default-persona'))?.root ?? latestAichatBrainRoot(owner))) : (input.root || ''));if(root&&(!path.isAbsolute(root)||!fs.statSync(root).isDirectory()))throw Error('请选择现有本机第二大脑目录');
         if(old&&old.root!==(root?fs.realpathSync(root):'')&&this.messaging.isAgentBusy?.(owner,input.id))throw Error('分身正在处理群任务，请稍后更新第二大脑');
-        const executor=String(input.executor||'auto');if(!['auto','keepwork','copilot','codex','claude','workbuddy','cursor','trae','qwen','gemini','kimi','codebuddy','opencode'].includes(executor))throw Error('Invalid executor');
+        const executor=String(input.executor||'auto');if(!['auto','keepwork','copilot','codex','claude','workbuddy','cursor','trae','qwen','qwenwork','gemini','kimi','codebuddy','opencode'].includes(executor))throw Error('Invalid executor');
         const incomingUpdatedAt = Number.isFinite(input.profileUpdatedAt) ? Number(input.profileUpdatedAt) : 0;
         const profileUpdatedAt = Math.max(old?.profileUpdatedAt || 0, incomingUpdatedAt);
         const p:Persona={...(old||{owner,id:input.id,messages:[],requests:{},schedules:[],summary:'',readAt:0}),...(profileUpdatedAt?{profileUpdatedAt}:{}),name,avatar:String(input.avatar||'🧠').slice(0,16),prompt:String(input.prompt||'').slice(0,16000),root:root?fs.realpathSync(root):'',executor,model:String(input.model||'').slice(0,256),pinned:input.pinned!==false,order:Number.isFinite(input.order)?input.order:Date.now()};

@@ -70,6 +70,7 @@ pub(crate) const EXECUTORS: &[&str] = &[
     "cursor",
     "trae",
     "qwen",
+    "qwenwork",
     "gemini",
     "kimi",
     "codebuddy",

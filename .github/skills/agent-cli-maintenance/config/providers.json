@@ -212,6 +212,34 @@
       ]
     },
     {
+      "id": "qwenwork",
+      "name": "千问办公",
+      "protocol": "acp",
+      "commands": [
+        "qoderclicn"
+      ],
+      "args": [
+        "--acp"
+      ],
+      "login": "qoderclicn login",
+      "source": "https://qwenwork.cn/download",
+      "reviewedAt": "2026-12-27",
+      "windows": {
+        "kind": "desktop",
+        "url": "https://qwenwork.cn/download",
+        "evidence": "official download"
+      },
+      "macos": {
+        "kind": "desktop",
+        "url": "https://qwenwork.cn/download",
+        "evidence": "official download"
+      },
+      "notes": [
+        "使用千问办公桌面版随附的 Qoder CLI CN。使用检测到的完整路径执行登录命令，桌面端登录和 CLI 授权可能不同，实际额度以 CLI 账号为准。",
+        "请勿安装 Qwen Code 或执行 qwen /auth。若找不到随附的 CLI，可在 MCP 进程环境中设置 KEEPWORK_QWENWORK_PATH 指向 qoderclicn 可执行文件。"
+      ]
+    },
+    {
       "id": "gemini",
       "name": "Antigravity CLI",
       "protocol": "antigravity",

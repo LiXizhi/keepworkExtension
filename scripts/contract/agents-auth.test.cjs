@@ -29,7 +29,7 @@ async function fixture(t, initialState = '') {
   fs.mkdirSync(workspace);
   fs.writeFileSync(state, initialState);
   const absent = path.join(directory, 'absent-cli');
-  const env = { KEEPWORK_CURSOR_PATH: cli, KEEPWORK_NODE_PATH: process.execPath,
+  const env = { KEEPWORK_CURSOR_PATH: cli, KEEPWORK_QWENWORK_PATH: cli, KEEPWORK_NODE_PATH: process.execPath,
     KEEPWORK_CURSOR_AUTH_FIXTURE_STATE: state, KEEPWORK_CURSOR_AUTH_FIXTURE_FAILURE: failure,
     KEEPWORK_CURSOR_AUTH_FIXTURE_LOG: log, KEEPWORK_MCP_ROOT: workspace, KEEPWORK_MCP_REQUIRE_AUTH: '0' };
   for (const backend of ['CODEX', 'WORKBUDDY', 'COPILOT', 'CLAUDE', 'TRAE', 'QWEN', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'CODEBUDDY', 'OPENCODE', 'DEEPSEEK']) {
@@ -89,6 +89,36 @@ async function waitOwnedPrompt(f, session) {
   } while (Date.now() < deadline);
   assert.fail(`Native fixture did not receive the owned prompt: ${JSON.stringify({ threadId: session.threadId, rows: f.rows() })}`);
 }
+
+test('千问办公 probes the bundled ACP login independently from legacy Qwen Code', async t => {
+  const f = await fixture(t);
+  const inventory = await f.request('/backends?probe=executable');
+  assert.equal(inventory.qwen.available, false);
+  assert.equal(inventory.qwenwork.available, true);
+  assert.equal(inventory.qwenwork.cli.path, cli);
+  const { actions } = (await f.request('/accounts')).qwenwork;
+  assert.ok(actions.login.command.includes(cli));
+  assert.ok(actions.login.command.endsWith(" 'login'"));
+  assert.equal(actions.login.input, undefined);
+  assert.equal(actions.logout, undefined);
+  assert.equal(f.rows().length, 0);
+  const probe = async () => (await f.request('/backends?' + new URLSearchParams({
+    backend: 'qwenwork', cwd: f.workspace, conversationId: 'qwenwork-setup', refresh: '1',
+  }))).qwenwork;
+  const signedOut = await probe();
+  assert.equal(signedOut.name, '千问办公');
+  assert.equal(signedOut.protocol, 'acp');
+  assert.equal(signedOut.available, true);
+  assert.equal(signedOut.authenticated, false);
+  assert.equal(signedOut.authState, 'required');
+  assert.deepEqual(f.rows().find(row => row.event === 'start').args, ['--acp']);
+  fs.writeFileSync(f.state, 'signed-in');
+  const ready = await probe();
+  assert.equal(ready.modelsError, undefined);
+  assert.equal(ready.authenticated, null);
+  assert.equal(ready.models[0].id, 'fixture-qwenwork');
+  assertNoAuthorization(f.rows());
+});
 
 test('Cursor auth rejection preserves installed availability without starting authorization', async t => {
   const f = await fixture(t);

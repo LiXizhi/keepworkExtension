@@ -10,7 +10,7 @@ function compareContributionOrder(a, b) {
     return order || (first < second ? -1 : first > second ? 1 : 0);
 }
 function createRegistry(profile, manifests, baseURL, packageBaseURLs = {}) {
-    const registry = { tools: [], skills: [], panels: [], skins: [], categories: [] };
+    const registry = { tools: [], skills: [], previewSkills: [], panels: [], skins: [], categories: [] };
     const categories = new Set();
     for (const m of (0, profile_resolver_cjs_1.validateComposition)(profile, manifests)) {
         for (const kind of ['tools', 'skills', 'panels', 'skins'])
@@ -22,10 +22,14 @@ function createRegistry(profile, manifests, baseURL, packageBaseURLs = {}) {
                 }
                 if (row.category)
                     categories.add(row.category);
-                registry[kind].push(row);
+                // Preview skills share ID validation and package ownership with released skills.
+                if (kind === 'skills' && row.preview === true)
+                    registry.previewSkills.push(row);
+                else
+                    registry[kind].push(row);
             }
     }
-    for (const kind of ['tools', 'skills', 'panels', 'skins'])
+    for (const kind of ['tools', 'skills', 'previewSkills', 'panels', 'skins'])
         registry[kind].sort(compareContributionOrder);
     registry.categories = [...categories];
     return registry;

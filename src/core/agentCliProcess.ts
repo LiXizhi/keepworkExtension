@@ -89,6 +89,30 @@ export function resolveAgentCli(backend: AgentCliBackend, args: string[], overri
         }
         throw new Error(`Configured ${backend} CLI not found: ${expanded}. Fix KEEPWORK_${backend === 'gemini' ? 'ANTIGRAVITY' : backend.toUpperCase()}_PATH.`);
     }
+    if (backend === 'qwenwork') {
+        // Prefer the agent packaged with the desktop app over a separate Qoder installation.
+        if (platform === 'win32') {
+            const roots = [env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs'),
+                ...(options.applicationDirs || [env.ProgramFiles, env['ProgramFiles(x86)']])];
+            for (const root of roots) {
+                if (!root || !path.isAbsolute(root)) continue;
+                const app = path.join(root, 'QwenWorkCN');
+                const versions = entries(app).filter(v => /^\d+\.\d+\.\d+-\d+$/.test(v))
+                    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+                for (const version of [...versions, '']) {
+                    const launch = tryPath(path.join(app, version, 'resources', 'bin', 'qoderclicn.exe'), 'desktop');
+                    if (launch) return launch;
+                }
+            }
+        } else if (platform === 'darwin') {
+            for (const root of options.applicationDirs || ['/Applications', path.join(home, 'Applications')]) {
+                for (const app of ['QwenWorkCN.app', '千问办公.app', 'QwenWork.app']) {
+                    const launch = tryPath(path.join(root, app, 'Contents', 'Resources', 'bin', 'qoderclicn'), 'desktop');
+                    if (launch) return launch;
+                }
+            }
+        }
+    }
     for (const dir of pathDirs) { const launch = tryDir(dir, 'PATH'); if (launch) return launch; }
     const common = platform === 'win32' ? [
         env.APPDATA && path.join(env.APPDATA, 'npm'), path.join(home, '.local', 'bin'), path.join(home, 'scoop', 'shims'),

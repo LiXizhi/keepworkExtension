@@ -16,11 +16,21 @@ test('one development Skill covers every provider through references and two OS 
         assert.deepEqual(p.args, AGENT_CLI[p.id].args);
         assert.equal(p.protocol, AGENT_CLI[p.id].protocol);
         assert.equal(p.npm, AGENT_CLI[p.id].npm);
-        assert.equal(fs.readFileSync(`.github/skills/agent-cli-maintenance/references/providers/${p.id}.md`, 'utf8'), render(p));
+        assert.equal(fs.readFileSync(`.github/skills/agent-cli-maintenance/references/providers/${p.id}.md`, 'utf8').replaceAll('\r\n', '\n'), render(p));
         assert.ok(!fs.existsSync(`.github/skills/agent-cli-${p.id}/SKILL.md`));
-        assert.equal(fs.readFileSync(`skills/agent-cli-verify/references/providers/${p.id}.md`, 'utf8'), installReference(p));
+        assert.equal(fs.readFileSync(`skills/agent-cli-verify/references/providers/${p.id}.md`, 'utf8').replaceAll('\r\n', '\n'), installReference(p));
     }
     assert.throws(() => validate({ providers: catalog.providers.slice(1) }), /coverage/);
+});
+test('千问办公 uses the desktop download page without treating HTML as an install script', async () => {
+    const calls = [];
+    const result = await audit({ backends: ['qwenwork'], online: true, fetchImpl: async url => {
+        calls.push(url);
+        return new Response('<html>Official Qwen Work download page for desktop clients on Windows and macOS</html>');
+    } });
+    assert.deepEqual(calls, ['https://qwenwork.cn/download']);
+    assert.equal(result.results[0].docs.state, 'fetched_review_needed');
+    assert.deepEqual(result.results[0].installers, {});
 });
 test('offline maintenance preserves all providers as untested and never claims acceptance', async () => {
     const result = await audit({ fetchImpl: () => { throw new Error('offline must not fetch'); } });

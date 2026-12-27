@@ -78,7 +78,7 @@ export async function restrictedCliAnswer(home: string, config: MessageConfig, i
     }
     // The selected CLI runs in the second brain with its own tools. A different installed CLI is never substituted.
     if (config.executor === 'copilot' && !messagingAgentRunner) return copilotAnswer(home, config, input, signal);
-    if (!/^(copilot|codex|claude|workbuddy|cursor|trae|qwen|gemini|kimi|codebuddy|opencode)$/.test(config.executor)) throw new BeforeSubmission('Default CLI has no restricted messaging adapter');
+    if (!/^(copilot|codex|claude|workbuddy|cursor|trae|qwen|qwenwork|gemini|kimi|codebuddy|opencode)$/.test(config.executor)) throw new BeforeSubmission('Default CLI has no restricted messaging adapter');
     try { resolveAgentCli(config.executor as 'codex', []); }
     catch { throw new BeforeSubmission('Default CLI has no restricted messaging adapter'); }
     if (!messagingAgentRunner) throw new BeforeSubmission('Default CLI has no restricted messaging adapter');

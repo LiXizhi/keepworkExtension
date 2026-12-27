@@ -34,7 +34,7 @@ before(async () => {
   directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kp-codex-contract-')));
   root = path.join(directory, 'root'); fs.mkdirSync(root); log = path.join(directory, 'rpc.log');
   const env = { KEEPWORK_CODEX_PATH: fixture, KEEPWORK_MCP_ROOT: root, KEEPWORK_AGENT_FIXTURE_LOG: log };
-  for (const name of ['WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) env['KEEPWORK_' + name + '_PATH'] = path.join(directory, 'missing');
+  for (const name of ['WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'QWENWORK', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) env['KEEPWORK_' + name + '_PATH'] = path.join(directory, 'missing');
   daemon = await h.startRust({ env });
 });
 after(async () => { await daemon?.stop(); if (directory) fs.rmSync(directory, { recursive: true, force: true }); });

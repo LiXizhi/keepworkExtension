@@ -78,7 +78,8 @@ async function audit({ backends, online = false, baseUrl, previous, acceptance, 
                 } catch (error) { row.release = { state: 'fetch_failed', reason: error.message }; }
             } else row.release.state = 'check-official-channel';
             for (const os of ['windows', 'macos']) {
-                const recipe = p[os]; if (!recipe.url) continue;
+                // Desktop links are download pages already checked as docs, not executable installers.
+                const recipe = p[os]; if (!recipe.url || recipe.kind === 'desktop') continue;
                 try {
                     if (!installerTasks.has(recipe.url)) installerTasks.set(recipe.url, get(recipe.url));
                     const text = await installerTasks.get(recipe.url);

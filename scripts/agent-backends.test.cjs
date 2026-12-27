@@ -5,7 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const ts = require('typescript');
 require.extensions['.ts']=(mod,file)=>mod._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,file);
-const {AgentSessions,AGENT_BACKENDS}=require('../src/core/agentSessions.ts');
+const {AgentSessions,AGENT_BACKENDS,canonicalRoot}=require('../src/core/agentSessions.ts');
 const {AcpHarness}=require('../src/core/acpHarness.ts');
 const {CodexHarness}=require('../src/core/codexHarness.ts');
 const {ClaudeHarness}=require('../src/core/claudeHarness.ts');
@@ -205,10 +205,10 @@ test('native model discovery requiring authentication marks the connected CLI as
  const result=await manager.status('cursor');assert.equal(result.available,true);assert.equal(result.authenticated,false);assert.equal(result.authState,'required');assert.equal(result.modelsError,'Authentication required');
 });
 
-for (const backend of ['cursor', 'copilot']) {
+for (const backend of ['cursor', 'copilot', 'qwenwork']) {
  test(`${backend}: refresh reads a login completed after the metadata process started`, async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),backend+'-login-refresh-')),marker=path.join(dir,'signed-in'),log=path.join(dir,'rpc.log');
-  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-marker='+marker,'--log='+log]);
+  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-marker='+marker,'--log='+log,...(backend==='qwenwork'?['--qoder-auth']:[])]);
   const manager=new AgentSessions(path.join(dir,'registry'),undefined,{[backend]:adapter});
   t.after(()=>{manager.close();fs.rmSync(dir,{recursive:true,force:true});});
   const scope={owner:'fixture-owner',cwd:dir,conversationId:'login-refresh'};
@@ -226,7 +226,7 @@ for (const backend of ['cursor', 'copilot']) {
 
  test(`${backend}: metadata authentication failures never recycle an owned running session`, async t => {
   const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),backend+'-login-owned-'))),rejected=path.join(dir,'metadata');fs.mkdirSync(rejected);
-  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-reject-cwd='+rejected]);
+  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-reject-cwd='+canonicalRoot(rejected),...(backend==='qwenwork'?['--qoder-auth']:[])]);
   const manager=new AgentSessions(path.join(dir,'registry'),undefined,{[backend]:adapter});
   t.after(()=>{manager.close();fs.rmSync(dir,{recursive:true,force:true});});
   const session=await manager.create('fixture-owner',{backend:backend,conversationId:'owned',roots:[dir]});

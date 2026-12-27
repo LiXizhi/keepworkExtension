@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { CodexHarness, HarnessAdapter } from './codexHarness';
-import { AcpHarness } from './acpHarness';
+import { AcpHarness, acpLoginRequired } from './acpHarness';
 import { AntigravityHarness } from './antigravityHarness';
 import { TraeHarness } from './traeHarness';
 import { CopilotHarness } from './copilotHarness';
@@ -291,14 +291,17 @@ export class AgentSessions {
             const account = await this.capability(backend, 'account/read');
             let result: any = {}, modelsError: string | undefined;
             try { result = AGENT_CLI[backend as Backend].protocol === 'acp' ? await adapter.call('model/list', { limit: 100, cwd, threadId: session?.threadId,
-                catalogKey: scope.owner && scope.conversationId ? scope.owner + ':' + scope.conversationId : undefined,
+                // Qoder reports login requirements on session/new, not initialize. Probe
+                // with a prompt-free preview even before setup has a conversation.
+                catalogKey: scope.owner && scope.conversationId ? scope.owner + ':' + scope.conversationId
+                    : backend === 'qwenwork' && !session ? (scope.owner || '') + ':@setup' : undefined,
                 ...(backend === 'opencode' ? { routeModel: session?.model, includeManagedOpenCode: scope.includeManagedOpenCode } : {}),
                 readOnly: !!session && (session.archived || ACTIVE.has(session.status)
                     || (backend === 'opencode' && session.aichatContext && !this.loaded.has(session.id))),
                 model: session && (session.archived || ACTIVE.has(session.status)) ? undefined : scope.model }) : await this.capability(backend, 'model/list'); }
             catch (error) { modelsError = (error as Error).message; }
             modelsError ||= result.modelsError;
-            const loginRequired = !!modelsError && /^Authentication required[.!]?$/i.test(modelsError.trim());
+            const loginRequired = !!modelsError && acpLoginRequired(backend, modelsError);
             const authenticated = loginRequired ? false : account.authUnknown ? null : !!account.account || account.requiresOpenaiAuth === false;
             return { name: AGENT_CLI[backend as Backend]?.name, protocol: AGENT_CLI[backend as Backend]?.protocol, installUrl: AGENT_CLI[backend as Backend]?.installUrl, ...(backend === 'trae' ? { aichatContext: false, executionMode: 'one-shot', supportedModes: ['craft'] } : {}), probe: account.probe || 'protocol', account: loginRequired ? undefined : agentAccountDisplay(account.account), available: true, cli: adapter.cliInfo?.(), authenticated, authState: authenticated === null ? 'unknown' : authenticated ? 'verified' : 'required', models: bounded(result.data || []), ...agentApprovalCapabilities(backend), ...(modelsError ? { modelsError } : {}) };
         } catch (error) { return { name: AGENT_CLI[backend as Backend]?.name, protocol: AGENT_CLI[backend as Backend]?.protocol, installUrl: AGENT_CLI[backend as Backend]?.installUrl, ...(backend === 'trae' ? { aichatContext: false, executionMode: 'one-shot', supportedModes: ['craft'] } : {}), available: false, cli: adapter?.cliInfo?.(), authenticated: false, models: [], error: (error as Error).message }; }

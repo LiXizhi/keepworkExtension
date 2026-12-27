@@ -29,6 +29,7 @@ impl AgentManager {
                             }
                             "kimi" | "copilot" => (vec!["login"], Some(vec![]), Some("/logout")),
                             "qwen" => (vec![], None, Some("/auth")),
+                            "qwenwork" => (vec!["login"], None, None),
                             "deepseek" => (vec!["web"], None, None),
                             "trae" => (vec!["--help"], None, None),
                             _ => (vec![], Some(vec![]), Some("/logout")),
@@ -206,7 +207,7 @@ impl AgentManager {
             let status: Result<Value, String> = async {
                 // These ACP providers may snapshot login at process startup.
                 // A rejected preview can be retired without interrupting a session.
-                let auth_preview = matches!(backend, "cursor" | "copilot") && scoped.is_none();
+                let auth_preview = matches!(backend, "cursor" | "copilot" | "qwenwork") && scoped.is_none();
                 // Acquire the preview under the catalog lock as well: a queued
                 // probe must not retain a process retired by an earlier probe.
                 let mut preview_catalog = if auth_preview {
@@ -326,7 +327,9 @@ impl AgentManager {
                             }
                             Err(error) => {
                                 if auth_preview
-                                    && error == "Native RPC rejected: Authentication required"
+                                    && (error == "Native RPC rejected: Authentication required"
+                                        || (backend == "qwenwork"
+                                            && error.starts_with("Native RPC rejected: Authentication required: ")))
                                 {
                                     // Do not replay this request or start browser
                                     // authentication. The next probe reads the

@@ -13,7 +13,7 @@ function strings(value: unknown, name: string): string[] {
 export function configValue(value: any): MessageConfig {
     if (value?.version !== 1) throw new Error('Unsupported messaging configuration');
     const result = { ...value, keywords: strings(value.keywords, 'keywords'), groups: strings(value.groups, 'groups'), knowledge: strings(value.knowledge, 'knowledge') };
-    if (typeof value.executor !== 'string' || !/^(auto|aichat|copilot|codex|claude|workbuddy|cursor|trae|qwen|gemini|kimi|codebuddy|opencode)$/.test(value.executor)) throw new Error('Invalid executor');
+    if (typeof value.executor !== 'string' || !/^(auto|aichat|copilot|codex|claude|workbuddy|cursor|trae|qwen|qwenwork|gemini|kimi|codebuddy|opencode)$/.test(value.executor)) throw new Error('Invalid executor');
     if (typeof value.model !== 'string' || value.model.length > 200) throw new Error('Invalid model');
     for (const p of result.knowledge) safeRelative(p);
     return result;
