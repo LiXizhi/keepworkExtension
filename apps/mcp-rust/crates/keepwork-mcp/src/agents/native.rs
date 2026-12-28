@@ -202,11 +202,9 @@ impl AgentManager {
         _account: Option<&str>,
         thread: &Value,
     ) -> bool {
-        if thread["status"]["type"] == "active" {
-            return true;
-        }
+        let status = &thread["status"]["type"];
         #[cfg(target_os = "macos")]
-        if thread["status"]["type"] == "notLoaded" {
+        if status == "notLoaded" {
             let home = match _account {
                 Some(account) => self.codex_home(_owner, account).ok(),
                 None => match std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
@@ -218,7 +216,7 @@ impl AgentManager {
                 return super::native_activity::is_running(home, thread).await;
             }
         }
-        false
+        status == "active"
     }
 
     pub(super) async fn native_catalog(
