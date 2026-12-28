@@ -4,15 +4,32 @@ use super::*;
 use super::{dingtalk::*, feishu::*, lifecycle::*, policy::*, service::*};
 use crate::personas::{auto_reply, wechat_weather, CircleReply};
 
-// Channel rules are independent of the persona's serialized role and skills.
-// The default prompt's safety requirements already live in the shared system
-// prompt. Custom behavioral guidance is parsed as rules, never as identity.
-fn ding_guidance(brain: &str, prompt: &str) -> String {
-    if prompt == DEFAULT_PROMPT {
-        brain.to_owned()
-    } else {
-        format!("{brain}\n{prompt}")
+fn ding_guidance(brain: &str, prompt: &str) -> auto_reply::DingGuidance {
+    auto_reply::DingGuidance {
+        brain: brain.into(),
+        policy: if prompt == DEFAULT_PROMPT {
+            DING_DEFAULT_PROMPT
+        } else {
+            prompt
+        }
+        .into(),
     }
+}
+
+fn direct_current(rows: &[Incoming], target: &Incoming) -> bool {
+    let Some(current) = rows.iter().find(|r| r.id == target.id) else {
+        return false;
+    };
+    !target.sender.is_empty()
+        && current.sender == target.sender
+        && current.conversation == target.conversation
+        && !current.automated
+        && !rows.iter().any(|r| {
+            r.id != current.id
+                && r.sender == target.sender
+                && r.conversation == target.conversation
+                && r.time > current.time
+        })
 }
 
 // Feishu history is chronological even when the CLI rounds several messages
@@ -23,6 +40,10 @@ pub(super) fn already_answered(
     self_id: &str,
     feishu: bool,
 ) -> bool {
+    let target_time = rows
+        .iter()
+        .find(|r| r.id == message.id)
+        .map_or(message.time, |r| r.time);
     let later = if feishu {
         let Some(index) = rows.iter().position(|row| row.id == message.id) else {
             return true;
@@ -34,7 +55,7 @@ pub(super) fn already_answered(
     later.iter().any(|row| {
         row.conversation == message.conversation
             && row.id != message.id
-            && (feishu || row.time >= message.time)
+            && (feishu || row.time >= target_time)
             && if row.automated {
                 message.recovered
             } else {
@@ -133,6 +154,9 @@ pub(crate) fn decide_incoming(
 ) -> IncomingDecision {
     decide_routed(inner, binding_id, message, recovered, all_groups, None)
 }
+
+type DingScope = (Vec<String>, String);
+const DING_WAIT_MS: i64 = 5 * 60 * 1000;
 
 fn reply_trigger(
     message: &Incoming,
@@ -252,13 +276,26 @@ pub(super) fn decide_routed(
     };
     let run = inner.runs.get_mut(binding_id).unwrap();
     let box_ = inner.inbox.get_mut(binding_id).unwrap();
-    let reason = reply_trigger(
+    let mut reason = reply_trigger(
         message,
         &config,
         if recovered { 0 } else { run.since },
         &run.self_id,
         circle_reply.as_ref(),
     );
+    // Only the bound account can ask itself in a private chat. The
+    // subsequent DWS read must confirm that row and delivery goes to self_id.
+    if reason == "self"
+        && run.binding.channel == "dingtalk"
+        && message.kind == "direct"
+        && config.dingtalk_brain.as_deref() == Some("all")
+        && !message.automated
+        && !recovered
+        && !automated_text(&message.text)
+        && message.conversation == run.self_id
+    {
+        reason = "reply".into();
+    }
     run.receipts
         .push(json!({ "id": digest, "time": now_ms(), "state": "ignored" }));
     if run.receipts.len() > 200 {
@@ -266,6 +303,20 @@ pub(super) fn decide_routed(
         run.receipts.drain(0..drop_from);
     }
     if reason == "self" {
+        if run.binding.channel == "dingtalk" && !message.automated {
+            if let Some(queue) = run.queues.get_mut(&message.conversation) {
+                queue.retain(|job| {
+                    if job.message.time > message.time {
+                        return true;
+                    }
+                    if let Some(r) = run.receipts.iter_mut().find(|r| r["id"] == job.receipt_id) {
+                        r["state"] = json!("ignored");
+                        r["reason"] = json!("本人已回复，保持沉默");
+                    }
+                    false
+                });
+            }
+        }
         // Frequent overlapping personal searches also return our own messages.
         // A later enriched self-mention has a different kind and remains eligible.
         if run.binding.channel == "feishu" {
@@ -344,6 +395,28 @@ pub(super) fn decide_routed(
         }
         return IncomingDecision::Save;
     }
+    let now = now_ms();
+    let ding = run.binding.channel == "dingtalk";
+    // One pending turn per private conversation. Reordered events must
+    // neither replace a newer question nor create a second reply.
+    let mut total = total;
+    if ding && message.kind == "direct" {
+        if let Some(queue) = run.queues.get_mut(&message.conversation) {
+            if queue.iter().any(|job| job.message.time > message.time) {
+                if let Some(r) = run.receipts.last_mut() {
+                    r["reason"] = json!("已有更新的私聊消息");
+                }
+                return IncomingDecision::Save;
+            }
+            for job in queue.drain(..) {
+                total -= 1;
+                if let Some(r) = run.receipts.iter_mut().find(|r| r["id"] == job.receipt_id) {
+                    r["state"] = json!("ignored");
+                    r["reason"] = json!("已合并到最新私聊消息");
+                }
+            }
+        }
+    }
     let queue_length = run
         .queues
         .get(&message.conversation)
@@ -360,7 +433,13 @@ pub(super) fn decide_routed(
         }
         return IncomingDecision::Save;
     }
+    let ready_at = if ding {
+        now.max(message.time).saturating_add(DING_WAIT_MS)
+    } else {
+        now
+    };
     let job = MessageJob {
+        ready_at,
         circle_reply,
         message: message.clone(),
         receipt_id: digest.clone(),
@@ -376,13 +455,12 @@ pub(super) fn decide_routed(
             map.remove("reason");
         }
     }
-    let now = now_ms();
     let times = box_
         .auto_reply_times
         .get(&message.conversation)
         .cloned()
         .unwrap_or_default();
-    let wake = next_auto_reply_at(&times, now);
+    let wake = next_auto_reply_at(&times, now).max(ready_at);
     run.queues
         .entry(message.conversation.clone())
         .or_default()
@@ -622,7 +700,9 @@ impl MessagingService {
         }
         let mut pick: Option<(String, i64)> = None;
         for (conversation, queue) in &run.queues {
-            if queue.front().is_none_or(|job| job.pending_group.is_some())
+            if queue
+                .front()
+                .is_none_or(|job| job.pending_group.is_some() || job.ready_at > now)
                 || run.active.contains_key(conversation)
             {
                 continue;
@@ -672,7 +752,12 @@ impl MessagingService {
             .and_then(|box_| box_.auto_reply_times.get(conversation))
             .cloned()
             .unwrap_or_default();
-        let wake = next_auto_reply_at(&times, now_ms());
+        let wake = next_auto_reply_at(&times, now_ms()).max(
+            run.queues
+                .get(conversation)
+                .and_then(|q| q.front())
+                .map_or(0, |j| j.ready_at),
+        );
         run.wake.insert(conversation.to_string(), wake);
     }
 
@@ -900,6 +985,11 @@ impl MessagingService {
         }
         let skip_reason = if !snapshot.iter().any(|row| row.id == message.id) {
             Some("原消息不可见或已撤回，保持沉默")
+        } else if channel == "dingtalk"
+            && message.kind == "direct"
+            && !direct_current(&snapshot, &message)
+        {
+            Some("私聊身份不符或已收到新消息，保持沉默")
         } else if dingtalk_group && !super::dingtalk_quote::verify_group_target(&message, &snapshot)
         {
             Some("群消息或引用与历史记录不一致，保持沉默")
@@ -1047,8 +1137,7 @@ impl MessagingService {
         let mut turn_history = Vec::new();
         let mut forecast = None;
         let answer = if channel == "dingtalk" {
-            // Only confirmed sends in this binding, conversation and sender's
-            // stream enter history. The live transcript is for verification only.
+            // Retain the verified-send cache for forecast state and anchored group quotes.
             let quote = quoted_text.map(dingtalk_quoted_context);
             let (history, previous) = if message.sender.is_empty()
                 || (message.quoted.is_some() && quote.is_none())
@@ -1063,6 +1152,16 @@ impl MessagingService {
                             .context(&history_key, None, quote.as_ref(), Some("本人"))
                     })
                     .unwrap_or_default()
+            };
+            let history = if !dingtalk_group || (quote.is_none() && message.quoted.is_none()) {
+                let live = auto_reply::ding_history(&snapshot, &message, &self_id);
+                if live.is_empty() && dingtalk_group {
+                    history
+                } else {
+                    live
+                }
+            } else {
+                history
             };
             let question = if message.kind == "mention" || message.mentioned_self {
                 question
@@ -1090,7 +1189,9 @@ impl MessagingService {
                 }),
                 history,
                 forecast: forecast.clone(),
-                scope: (config.knowledge.clone(), "allow".into()),
+                scope: config.dingtalk_scope(
+                    !dingtalk_group && !self_id.is_empty() && message.sender == self_id,
+                ),
                 root: root.clone(),
                 name: name.to_owned(),
                 prompt: role.to_owned(),
@@ -1198,7 +1299,13 @@ impl MessagingService {
                                 (row.id.as_str(), row.text.as_str(), row.time, row.automated)
                             }))
                     };
-                    if !same || already_answered(&recheck, &message, &self_id, channel == "feishu")
+                    let context_changed = channel == "dingtalk"
+                        && ((message.kind == "direct" && !direct_current(&recheck, &message))
+                            || auto_reply::ding_history(&snapshot, &message, &self_id)
+                                != auto_reply::ding_history(&recheck, &message, &self_id));
+                    if !same
+                        || context_changed
+                        || already_answered(&recheck, &message, &self_id, channel == "feishu")
                     {
                         self.set_receipt(
                             binding_id,
@@ -1990,7 +2097,7 @@ impl MessagingService {
         binding_id: &str,
         root: &str,
         saved_prompt: &str,
-    ) -> Result<(Vec<String>, String, Option<String>), PersonaError> {
+    ) -> Result<(DingScope, auto_reply::DingGuidance, Option<String>), PersonaError> {
         if binding_id.is_empty() {
             return Ok(Default::default());
         }
@@ -1999,7 +2106,11 @@ impl MessagingService {
         // prompt can change advice, never which files are read.
         let brain = agent_brain_instructions(root, saved_prompt).map_err(PersonaError::bad)?;
         let model = rules.dingtalk_model().map(str::to_owned);
-        Ok((rules.knowledge, ding_guidance(&brain, &prompt), model))
+        Ok((
+            rules.dingtalk_scope(false),
+            ding_guidance(&brain, &prompt),
+            model,
+        ))
     }
 
     pub fn messaging_options(&self, owner: &str, agent_id: &str) -> Value {
@@ -2016,12 +2127,13 @@ impl MessagingService {
             "feishuPublicBrainVersion": 1,
             "dingtalkAutoReplyPreviewVersion": 1,
             "dingtalkPreviewWikiVersion": 1,
+            "dingtalkBrainSearchVersion": 1,
             "dingtalkResponderVersion": 1,
             "dingtalkMultiAccountVersion": 1,
             "dingtalkBrainMigrationVersion": 1,
             "dingtalkBrainConflict": self.dingtalk_brain_conflict(owner, agent_id,
                 &self.personas.agent_root(owner, agent_id).unwrap_or_default()),
-            "dingtalkNewAccountDefaults": { "config": default_config(), "prompt": DEFAULT_PROMPT },
+            "dingtalkNewAccountDefaults": { "config": default_config(), "prompt": DING_DEFAULT_PROMPT },
             "channels": agent_bindings_views(self, owner, agent_id),
         })
     }

@@ -111,6 +111,7 @@ pub(crate) struct MessageJob {
     pub(crate) message: Incoming,
     pub(crate) receipt_id: String,
     pub(super) pending_group: Option<String>,
+    pub(super) ready_at: i64,
 }
 
 pub(crate) struct Runtime {

@@ -603,7 +603,12 @@ impl MessagingService {
         {
             config["feishuExcludedDirectories"] = json!([]);
         }
-        let (id, woke) = self.configure(inner, channel, root, profile, config, &prompt)?;
+        let prompt = if channel == "dingtalk" && prompt == DEFAULT_PROMPT {
+            DING_DEFAULT_PROMPT
+        } else {
+            &prompt
+        };
+        let (id, woke) = self.configure(inner, channel, root, profile, config, prompt)?;
         debug_assert!(woke.is_empty());
         let _ = woke;
         Ok(id)

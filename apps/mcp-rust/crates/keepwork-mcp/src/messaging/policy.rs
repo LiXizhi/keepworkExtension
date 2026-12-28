@@ -383,6 +383,13 @@ pub struct MessageConfig {
     pub keywords: Vec<String>,
     pub groups: Vec<String>,
     pub knowledge: Vec<String>,
+    // Explicit per-binding opt-in. Legacy readers see an empty allowlist.
+    #[serde(
+        default,
+        rename = "dingtalkBrain",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dingtalk_brain: Option<String>,
     // Never put excluded paths in the legacy allowlist. Older readers must
     // see no authorized directories when they cannot interpret exclusions.
     #[serde(
@@ -396,6 +403,14 @@ pub struct MessageConfig {
 }
 
 impl MessageConfig {
+    pub(crate) fn dingtalk_scope(&self, owner: bool) -> (Vec<String>, String) {
+        if self.dingtalk_brain.as_deref() == Some("all") && self.knowledge.is_empty() {
+            (vec![], if owner { "ding-owner" } else { "ding-all" }.into())
+        } else {
+            (self.knowledge.clone(), "allow".into())
+        }
+    }
+
     pub(crate) fn feishu_scope(&self) -> (&[String], &'static str) {
         match &self.feishu_excluded_directories {
             Some(paths) => (paths, "exclude"),
@@ -416,6 +431,17 @@ pub(crate) fn config_value(value: &Value) -> Result<MessageConfig, MessageError>
     let keywords = strings_field(value.get("keywords"), "keywords")?;
     let groups = strings_field(value.get("groups"), "groups")?;
     let knowledge = strings_field(value.get("knowledge"), "knowledge")?;
+    let dingtalk_brain = match value.get("dingtalkBrain") {
+        None => None,
+        Some(v)
+            if v == "all"
+                && knowledge.is_empty()
+                && value.get("feishuExcludedDirectories").is_none() =>
+        {
+            Some("all".into())
+        }
+        _ => return Err(MessageError::bad("钉钉全脑检索与目录列表不能同时设置")),
+    };
     let feishu_excluded_directories = value
         .get("feishuExcludedDirectories")
         .map(|v| strings_field(Some(v), "feishuExcludedDirectories"))
@@ -449,6 +475,7 @@ pub(crate) fn config_value(value: &Value) -> Result<MessageConfig, MessageError>
         keywords,
         groups,
         knowledge,
+        dingtalk_brain,
         feishu_excluded_directories,
         model: value["model"].as_str().unwrap_or_default().into(),
     })
@@ -760,6 +787,9 @@ pub(crate) fn scoped_knowledge_context(
     mode: &str,
     question: &str,
 ) -> String {
+    if matches!(mode, "ding-all" | "ding-owner") {
+        return ding_brain_context(root, question, mode == "ding-owner").0;
+    }
     if mode != "exclude" {
         return knowledge_context(
             root,
@@ -780,6 +810,78 @@ pub(crate) fn scoped_knowledge_context(
         .knowledge
         .sort_by(|a, b| wiki_rank(a).cmp(&wiki_rank(b)).then(a.cmp(b)));
     knowledge_context_limited(root, &config, question, 1_500, paths)
+}
+
+// Whole-brain access is opt-in, distinct from granting public access to
+// directories. Never present raw filenames as public citations.
+pub(crate) fn ding_brain_context(root: &str, question: &str, owner: bool) -> (String, Vec<String>) {
+    let terms = knowledge_terms(question);
+    if terms.is_empty() {
+        return Default::default();
+    }
+    let mut scan = KnowledgeScan {
+        ding: true,
+        ..Default::default()
+    };
+    visit_knowledge(Path::new(root), &terms, &mut scan, root, 0, 4000, &[]);
+    scan.candidates.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| wiki_rank(&a.0).cmp(&wiki_rank(&b.0)))
+    });
+    let mut excerpts = vec![];
+    let mut guides = vec![];
+    let mut seen = HashSet::new();
+    for (name, text, _) in scan.candidates {
+        if !owner
+            && regex_is_match(
+                r"(?i)diar(y|ies)|私人日记|个人研究|private|私密|保密",
+                &name,
+            )
+        {
+            continue;
+        }
+        let excerpt = text.lines().filter(|line| {
+            !regex_is_match(r"(?i)password|secret|api[-_ ]?key|bearer\s|token\s*[:=]|private key|cookie\s*[:=]|口令|密码|密钥|验证码", line)
+                && (owner || !crate::personas::auto_reply::ding_private(line))
+        }).collect::<Vec<_>>().join("\n");
+        let lower = excerpt.to_lowercase();
+        if !terms.iter().any(|term| lower.contains(term)) {
+            continue;
+        }
+        // Only follow the ancestry of an actual local hit. No paths from
+        // messages, model calls or markdown links are interpreted as rules.
+        for parent in Path::new(&name).ancestors().skip(1) {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            let guide = format!("{}/AGENTS.md", parent.to_string_lossy().replace('\\', "/"));
+            if !seen.insert(guide.clone()) {
+                continue;
+            }
+            let Ok(path) = checked_path(root, &guide) else {
+                return Default::default();
+            };
+            if !path.exists() {
+                continue;
+            }
+            if guides.len() >= 16
+                || !path.is_file()
+                || confined(root, &guide).is_err()
+                || path.metadata().map_or(true, |m| m.len() > 32768)
+            {
+                return Default::default();
+            }
+            let Ok(body) = std::fs::read_to_string(path) else {
+                return Default::default();
+            };
+            guides.push(body);
+        }
+        excerpts.push(format!("来源：第二大脑\n{excerpt}"));
+        if excerpts.len() == 6 {
+            break;
+        }
+    }
+    (excerpts.join("\n\n").chars().take(10000).collect(), guides)
 }
 
 fn wiki_rank(path: &str) -> u8 {
@@ -949,6 +1051,7 @@ fn overlaps_question_word(chars: &[char], start: usize, len: usize) -> bool {
 
 #[derive(Default)]
 struct KnowledgeScan {
+    ding: bool,
     candidates: Vec<(String, String, usize)>,
     count: usize,
     bytes: usize,
@@ -1000,9 +1103,10 @@ fn visit_knowledge(
     limit: usize,
     excluded: &[String],
 ) {
+    let byte_limit = if scan.ding { 32_000_000 } else { 4_000_000 };
     if depth > 12
         || scan.count >= limit
-        || scan.bytes > 4_000_000
+        || scan.bytes > byte_limit
         || path_excluded(root, dir, excluded)
     {
         return;
@@ -1013,8 +1117,14 @@ fn visit_knowledge(
     let Ok(base) = std::fs::canonicalize(root) else {
         return;
     };
-    for entry in entries.flatten() {
-        if scan.count >= limit || scan.bytes > 4_000_000 {
+    let mut entries = entries.flatten();
+    let mut first = Vec::new();
+    if scan.ding && depth == 0 {
+        first.extend(entries.by_ref().take(4096));
+        first.sort_by_key(|e| wiki_rank(&e.file_name().to_string_lossy()));
+    }
+    for entry in first.into_iter().chain(entries) {
+        if scan.count >= limit || scan.bytes > byte_limit {
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1037,6 +1147,15 @@ fn visit_knowledge(
         }
         if path.is_dir() {
             visit_knowledge(&path, terms, scan, root, depth + 1, limit, excluded);
+            continue;
+        }
+        if scan.ding
+            && (name.eq_ignore_ascii_case("AGENTS.md")
+                || regex_is_match(
+                    r"(?i)(credential|password|secret|private[-_ ]key|密钥|密码)",
+                    &name,
+                ))
+        {
             continue;
         }
         if !path.is_file() || !regex_is_match(r"(?i)\.(md|txt)$", &name) {

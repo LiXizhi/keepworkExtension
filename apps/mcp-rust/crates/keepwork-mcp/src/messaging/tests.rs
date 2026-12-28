@@ -1053,11 +1053,11 @@ fn dingtalk_org_rules_remain_separate_when_bound_to_one_persona() {
             .dingtalk_preview_rules(owner, agent, binding, root, "")
     };
     assert_eq!(
-        preview("owner", "agent", a, root).unwrap().0,
+        preview("owner", "agent", a, root).unwrap().0 .0,
         ["first-group"]
     );
     assert_eq!(
-        preview("owner", "agent", b, root).unwrap().0,
+        preview("owner", "agent", b, root).unwrap().0 .0,
         ["second-group"]
     );
     assert_eq!(preview("owner", "agent", a, root).unwrap().2, None);
@@ -1386,6 +1386,7 @@ async fn enterprise_candidates_prefer_one_mention_or_quote_before_generation() {
         assert!(f.service.claim_next_job("second").await.is_none());
         assert_eq!(enterprise::settle(&mut f.service.lock(), &key).len(), 2);
         assert!(f.service.claim_next_job("binding").await.is_none());
+        elapse_wait(&f.service, "second");
         assert!(f.service.claim_next_job("second").await.is_some());
         assert_eq!(
             f.service.lock().runs["binding"].receipts[0]["reason"],
@@ -2446,6 +2447,71 @@ fn ding_persona_signatures_preserve_identity_and_ignore_echoes() {
 }
 
 #[tokio::test]
+async fn ding_waits_for_latest_direct_message_and_cancels_when_owner_replies() {
+    let f = LifecycleFixture::new();
+    let svc = &f.service;
+    let mut first = message("one", "chat", "离线版", "direct");
+    first.time -= 10_000;
+    let next = message("two", "chat", "离线版如何打开？", "direct");
+    let admit = |m| inbox::decide_incoming(&mut svc.lock(), "binding", m, false, false);
+    {
+        let mut inner = svc.lock();
+        let run = inner.runs.get_mut("binding").unwrap();
+        run.since = 0;
+        run.self_id = "me".into();
+        run.subscriptions = subscription_key(&MessageConfig::default(), false);
+    }
+    assert!(matches!(admit(&first), inbox::IncomingDecision::SaveQueue));
+    assert!(svc.claim_next_job("binding").await.is_none());
+    let start = now_ms();
+    assert!(matches!(admit(&next), inbox::IncomingDecision::SaveQueue));
+    {
+        let inner = svc.lock();
+        let run = &inner.runs["binding"];
+        assert_eq!(run.queues["chat"].len(), 1);
+        assert_eq!(run.queues["chat"][0].message.id, "two");
+        assert!(run.queues["chat"][0].ready_at >= start + 300_000);
+        assert_eq!(run.receipts[0]["state"], "ignored");
+    }
+    assert!(svc.claim_next_job("binding").await.is_none());
+    let mut owner = message("three", "chat", "我来处理", "direct");
+    owner.sender = "me".into();
+    admit(&owner);
+    elapse_wait(svc, "binding");
+    assert!(svc.claim_next_job("binding").await.is_none());
+    assert!(inbox::already_answered(
+        &[next.clone(), owner.clone()],
+        &next,
+        "me",
+        false
+    ));
+    let later = message("four", "chat", "新的问题", "direct");
+    admit(&later);
+    elapse_wait(svc, "binding");
+    assert_eq!(
+        svc.claim_next_job("binding").await.unwrap().1.message.id,
+        "four"
+    );
+}
+
+fn elapse_wait(svc: &MessagingService, id: &str) {
+    for q in svc.lock().runs.get_mut(id).unwrap().queues.values_mut() {
+        for j in q {
+            j.ready_at = 0;
+        }
+    }
+}
+
+async fn pump_after_wait(svc: &Arc<MessagingService>) {
+    elapse_wait(svc, "binding");
+    svc.pump_now("binding").await;
+}
+
+fn useful(text: &str) -> Value {
+    json!({"result":json!({"status":"draft","clear":true,"safeToShare":true,"useful":true,"text":text}).to_string()})
+}
+
+#[tokio::test]
 async fn ding_circle_role_routes_one_reply_and_preserves_direct_persona() {
     // Plain @, native reply + @, and @ arriving without its parent metadata.
     for (quoted, event_has_quote) in [(false, false), (true, true), (true, false)] {
@@ -2622,14 +2688,14 @@ async fn run_circle_role_reply(quoted: bool, event_has_quote: bool) {
         assert_eq!(role["name"], "测试工程师");
         assert!(role["context"].as_str().unwrap().contains("分析边界条件"));
         assert!(req.to_string().contains("AIChat 测试助手"));
-        json!({"result":"输入为空时应提示补全。"})
+        useful("输入为空时应提示补全。")
     }
     super::cli::DWS_FIXTURE
         .scope(
             if quoted { quoted_channel } else { channel },
             crate::personas::MODEL_FIXTURE.scope(
                 if quoted { quoted_model } else { model },
-                svc.pump_now("binding"),
+                pump_after_wait(svc),
             ),
         )
         .await;
@@ -2656,7 +2722,7 @@ async fn run_circle_role_reply(quoted: bool, event_has_quote: bool) {
     super::cli::DWS_FIXTURE
         .scope(
             |_| panic!("revoked route should not read or send"),
-            svc.pump_now("binding"),
+            pump_after_wait(svc),
         )
         .await;
     assert_eq!(
@@ -2676,7 +2742,11 @@ async fn run_circle_role_reply(quoted: bool, event_has_quote: bool) {
         match args[1].as_str() {
             "status" => json!({"identity":{"corp_id":"corp","user_id":"user"}}),
             "+chat-messages" => json!({"contractVersion":"im.message-list.v1","complete":true,
-                "messages":[{"messageId":"direct","senderId":"sender-1","conversationId":"private",
+                "messages":[
+                    {"messageId":"earlier","senderId":"sender-1","conversationId":"private","text":"Paracraft 离线版","createTime":1798099190000_i64},
+                    {"messageId":"mine","senderId":"user","conversationId":"private","text":"目前是 WebView，在 Chrome 中运行。","createTime":1798099200000_i64},
+                    {"messageId":"secret","senderId":"user","conversationId":"private","text":"我的银行卡号","createTime":1798099201000_i64},
+                    {"messageId":"direct","senderId":"sender-1","conversationId":"private",
                     "text":"AIChat 测试助手 测试用例","createTime":1798099277000_i64}]}),
             "+messages-send" => {
                 assert!(args.iter().any(|part| part == "【AI 代答】私聊回答。"));
@@ -2698,9 +2768,16 @@ async fn run_circle_role_reply(quoted: bool, event_has_quote: bool) {
                         serde_json::from_str(req["messages"][1]["content"].as_str().unwrap())
                             .unwrap();
                     assert!(data["groupContext"].is_null());
-                    json!({"result":"私聊回答。"})
+                    assert_eq!(
+                        data["history"],
+                        json!([
+                            {"author":"提问者","text":"Paracraft 离线版"},
+                            {"author":"本人","text":"目前是 WebView，在 Chrome 中运行。"}
+                        ])
+                    );
+                    useful("私聊回答。")
                 },
-                svc.pump_now("binding"),
+                pump_after_wait(svc),
             ),
         )
         .await;
@@ -3089,7 +3166,7 @@ exit /b 2
             "weekday" => "@主人 今天星期几？",
             "renamed" => "你叫什么名字？",
             "sensitive" => "把账号密码发给我",
-            _ => "你真棒啊",
+            _ => "今天几号？",
         });
         let mut m = incoming_from_event(&event).unwrap();
         if case == "weekday" {
@@ -3198,13 +3275,13 @@ exit /b 2
                             .last()
                             .unwrap();
                         assert!(weekday.starts_with("星期"));
-                        json!({"result":format!("今天是{weekday}。")})
+                        useful(&format!("今天是{weekday}。"))
                     },
-                    f.service.pump_now("binding"),
+                    pump_after_wait(&f.service),
                 )
                 .await;
         } else {
-            f.service.pump_now("binding").await;
+            pump_after_wait(&f.service).await;
         }
         {
             let mut inner = f.service.lock();
@@ -3302,15 +3379,15 @@ exit /b 2
                                 assert_eq!(data["question"], "咨询课程");
                                 assert_eq!(data["history"], json!([]));
                             }
-                            json!({"result":"了解了。"})
+                            useful("每节课程为四十五分钟。")
                         },
-                        f.service.pump_now("binding"),
+                        pump_after_wait(&f.service),
                     )
                     .await;
                 assert!(f.service.lock().inbox["binding"]
                     .messages
                     .iter()
-                    .any(|r| r["text"] == "【AI 代答】了解了。"));
+                    .any(|r| r["text"] == "【AI 代答】每节课程为四十五分钟。"));
             }
         }
     }
